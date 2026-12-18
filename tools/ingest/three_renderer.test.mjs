@@ -1864,8 +1864,11 @@ test('Studio tracks the live r186 Sky independently of its captured environment'
     values.cloudCoverage.value=1;
     values.cloudDensity.value=.5;
     values.time.value=0;
-    await draw();
+    renderer.render(scene,camera);
+    values.cloudCoverage.value=0;
+    await renderer.waitForGPU();
     const covered=shade();
+    values.cloudCoverage.value=1;
     assert.ok(Math.abs(covered-(1-Math.exp(-3)))<1e-6,String(covered));
     camera.rotation.y=.2;
     values.showSunDisc.value=0;
@@ -1874,6 +1877,27 @@ test('Studio tracks the live r186 Sky independently of its captured environment'
     values.time.value=83;
     await draw();
     assert.notEqual(shade(),covered);
+    // The sky program reads both uniforms. Studio must not trigger an
+    // extra call to an application getter when deriving its lighting.
+    const reads={rayleigh:0,cloudScale:0};
+    for(const name of Object.keys(reads)){
+      const value=values[name].value;
+      Object.defineProperty(values[name],'value',{configurable:true,get(){ reads[name]++; return value; }});
+    }
+    await draw();
+    assert.ok(reads.rayleigh>0);
+    assert.equal(reads.cloudScale,reads.rayleigh);
+    for(const name of Object.keys(reads)){
+      Object.defineProperty(values[name],'value',{writable:true,value:values[name].value});
+    }
+    for(const scale of [.0002,.002,.02]){
+      values.cloudScale.value=scale;
+      await draw();
+      const moving=Math.fround(shade());
+      values.cloudScale.value=Math.fround(scale);
+      await draw();
+      assert.equal(Math.fround(shade()),moving,'identical uploaded scales must give the same lighting at '+scale);
+    }
     values.cloudDensity.value=0;
     await draw();
     assert.equal(shade(),0);

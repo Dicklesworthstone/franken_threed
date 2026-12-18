@@ -4673,9 +4673,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             staged[offset + 35] = sky ? 1 : 0;
             if (sky) {
               // Unmapped affine padding. A negative half-height restricts
-              // the shade to matching emitters. Instance batches use the last
-              // slot for shop height. Single panes use it for a stable room
-              // seed, independent of camera sorting and automatic batching.
+              // the shade to matching emitters. The third column stores
+              // shop height for batches or a stable room seed for single
+              // panes, independent of camera sorting and automatic batching.
               const {windowRows, paneHeight, desc, object} = input.source;
               staged[offset + 39] = paneHeight ? -paneHeight : windowRows?.shopRow != null ? 2 :
                 windowRows || desc?.[0]?.glazing ? 1 : 0;

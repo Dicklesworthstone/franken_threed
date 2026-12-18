@@ -1,5 +1,5 @@
 /** Device negotiation and owned canvas execution for explicit renderer factories.
- * A factory receives (device, rendererOptions, {signal}) and returns
+ * A factory receives (device, rendererOptions, {signal, canvasVersion}) and returns
  * {render(input, frame, presentationTexture), dispose(), whenIdle(), prepare?(options)}.
  * Extra arguments are optional for existing factories. The texture must not
  * escape its synchronous submitted use; signal ends on session teardown.
@@ -181,7 +181,9 @@ export async function createGpuCanvasRenderer(canvas, createRenderer, options = 
     targetOptions.format ??= gpu?.getPreferredCanvasFormat?.() ?? 'bgra8unorm';
     target = createGpuCanvasTarget(device, canvas, targetOptions);
     await wait(target.whenIdle()); live();
-    const construction = Promise.resolve(createRenderer(device, target.rendererOptions, Object.freeze({signal: lifetime.signal}))).then(value => {
+    // A resize can return to the same dimensions before a fence settles.
+    const context = Object.freeze({signal: lifetime.signal, canvasVersion: () => target?.diagnostics.version});
+    const construction = Promise.resolve(createRenderer(device, target.rendererOptions, context)).then(value => {
       if (closed()) { value?.dispose?.(); throw terminal; }
       renderer = value;
       if (!value || ['render', 'dispose', 'whenIdle'].some(key => typeof value[key] !== 'function'))

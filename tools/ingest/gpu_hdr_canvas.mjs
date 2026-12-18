@@ -118,7 +118,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     fail('OPTIONS', 'Use renderTarget for scene depth/MSAA; the output pass is single-sample and depthless');
   session.target = {...target, depthFormat: null, sampleCount: 1};
   session.lazyAttachments = true;
-  return createGpuCanvasRenderer(canvas, async (device, presentation, {signal}) => {
+  return createGpuCanvasRenderer(canvas, async (device, presentation, {signal, canvasVersion}) => {
     let offscreen = null, finalOutput = null, renderer = null;
     let activeVisualPipeline = null, ownsVisualPipeline = false, visualBloom = null, autoExposure = null;
     let bokehDof = null, bokehDofDepthKind = null, studioCyclorama = null, studioCycloramaKey = null;
@@ -147,10 +147,13 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     // Reuse the scene fence when possible. Never wait for it in render().
     const fallbackAdapter = forwardExposure && device.adapterInfo?.isFallbackAdapter === true;
     let framesUntilProbe = 24, probePending = false, pressure = false, streak = 0;
-    let forwardBudget = 'standard', budgetSamples = 0, lensLevel = 1;
+    let forwardBudget = 'standard', budgetSamples = 0, effectLevel = 1;
+    let streakVersion;
     function sampleCompletion(start, fence, width, height) {
       if (start === undefined || probePending) return;
       framesUntilProbe = 24;
+      const version = canvasVersion();
+      if (version !== streakVersion) { streakVersion = version; streak = 0; }
       let completion;
       try { completion = fence ?? device.queue.onSubmittedWorkDone(); }
       catch { streak = 0; return; } // A diagnostic failure cannot replay a submitted draw.
@@ -160,7 +163,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         if (closed()) return;
         const elapsed = performance.now() - start;
         // A failed or stale probe cannot connect two runs of slow or fast frames.
-        if (!(elapsed > 0 && elapsed < 250) || width !== canvas.width || height !== canvas.height) {
+        if (!(elapsed > 0 && elapsed < 250) || version !== canvasVersion() ||
+            width !== canvas.width || height !== canvas.height) {
           streak = 0;
           return;
         }
@@ -772,20 +776,22 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 overPixelLimit ? 'pixel-limit' : 'standard';
               const sun = renderMeta?.contactSun;
               const ground = renderMeta?.contactGround;
-              const staged = renderMeta?.contactWater || ground || renderMeta?.contactSky || sun;
+              const authoredExposure = forwardExposure && !activePreset && selected.exposure !== 1;
+              const staged = renderMeta?.contactWater || ground || renderMeta?.contactSky || sun ||
+                renderMeta?.contactCatcher || (authoredExposure && renderMeta?.contactLamp);
+              // Share the pressure ramp, including on views with no glare.
+              // Stage lighting stays at full strength throughout.
+              const nextLevel = pressure ? Math.max(0, effectLevel - 1/8) : Math.min(1, effectLevel + 1/8);
               contactActive = singleLens && Boolean(contactSamples) &&
-                (Boolean(staged) || !(pressure || fallbackAdapter));
+                (Boolean(staged) || (!fallbackAdapter && nextLevel > 0));
               const plainStage = contactActive && !renderMeta?.contactWater &&
                 lens[0]>0 && sceneFrame.loadOp!=='load' && sceneFrame.depthLoadOp!=='load';
               studioSweep = plainStage && Boolean(ground);
               daylightSky = plainStage && !studioSweep && Boolean(renderMeta?.contactSky);
-              const authoredExposure = forwardExposure && !activePreset && selected.exposure !== 1;
               // Fade only on pressure transitions. Keep sampling the current
               // frame's atlas until the last step, never a stale bright image.
               const allowLens = singleLens && Boolean(autoExposure?.glareAtlas) && !authoredExposure &&
                 !fallbackAdapter && !overPixelLimit;
-              const nextLevel = !allowLens ? (pressure ? 0 : 1) :
-                pressure ? Math.max(0, lensLevel - 1/8) : Math.min(1, lensLevel + 1/8);
               sensorGlare = allowLens && nextLevel > 0;
               const automaticTone = forwardExposure && input?.automaticTone === true &&
                 selected.toneMapping === 'agx' && !renderMeta?.panelLighting;
@@ -844,8 +850,12 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 ...(plainStage && !daylightSky && sun ? {contactSun: sun} : {}),
                 ...(plainStage && authoredExposure && renderMeta?.contactLamp ? {contactLamp: renderMeta.contactLamp} : {}),
                 ...(plainStage && renderMeta?.contactCatcher ? {contactCatcher: renderMeta.contactCatcher} : {}),
+                ...(contactActive && !staged && nextLevel < 1 ? {contactFade: 1-nextLevel} : {}),
                 ...(contactActive || sensorGlare ? {contactProjection:
-                  [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near),
+                  // A zero depth scale disables contact_light. In that case
+                  // the lens alone uses the spare depth offset for its focal length.
+                  [contactActive ? yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5) : 0,
+                    contactActive ? cam.near / (cam.far - cam.near) : 0.5*yScale,
                     0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)]} : {}),
                 target,
                 ...selected,
@@ -855,7 +865,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   : {}),
                 timestamp: frame.timestamp,
               }, post, bloom);
-              lensLevel = nextLevel;
+              effectLevel = nextLevel;
               // A skipped or failed presentation must not consume the next cut.
               if (meteredView) {
                 exposureLocked = authoredExposure;

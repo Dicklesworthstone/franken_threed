@@ -366,6 +366,10 @@ test(`forward lens uses metered color without sampling ${options.renderTarget?'m
       return new DataView(packet.buffer,packet.byteOffset,packet.byteLength).getFloat32(packet.byteLength-24,true);
     };
     assert.equal(enabled(),1);
+    const bytes=f.calls.writes.at(-1).bytes;
+    const packet=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+    assert.equal(packet.getFloat32(bytes.byteLength-32,true),0);
+    assert.equal(packet.getFloat32(bytes.byteLength-28,true),1,'a lens-only frame retains its vertical focal length');
     f.source.bridge={lastRenderMetadata:{hasArrayViews:true}};
     owner.render({camera});
     assert.equal(enabled(),0,'a split view cannot share a lens');
@@ -418,15 +422,22 @@ test('forward budget waits for sustained completion pressure and recovers withou
     const pending = deferred();
     f.controls.completion = pending;
     const previous = owner.diagnostics.renderer.forwardBudget;
-    const lens = [];
+    const lens = [], contacts = [];
     for (let i=0; i<24; i++) {
       owner.render({camera});
       const bytes = f.calls.writes.at(-1).bytes;
-      lens.push(new DataView(bytes.buffer,bytes.byteOffset).getFloat32(bytes.byteLength-240+8,true));
+      const packet = new DataView(bytes.buffer,bytes.byteOffset);
+      const active = owner.diagnostics.renderer.contactActive;
+      assert.equal(packet.getFloat32(bytes.byteLength-240,true)!==0,active,
+        'the glare fade must not enable an unreported depth gather');
+      contacts.push(active ? 1-packet.getFloat32(bytes.byteLength-240+28,true) : 0);
+      lens.push(packet.getFloat32(bytes.byteLength-240+8,true));
     }
     if (previous!==owner.diagnostics.renderer.forwardBudget) {
       const down = owner.diagnostics.renderer.forwardBudget==='frame-pressure';
-      assert.deepEqual(lens,Array.from({length:24},(_,i)=>(down ? Math.max(0,7-i)/8 : Math.min(8,i+1)/8)**2));
+      const levels = Array.from({length:24},(_,i)=>(down ? Math.max(0,7-i)/8 : Math.min(8,i+1)/8));
+      assert.deepEqual(lens,levels.map(level=>level**2));
+      assert.deepEqual(contacts,levels,'ordinary contact shading fades instead of switching abruptly');
     }
     now += duration;
     pending.resolve();
@@ -468,7 +479,9 @@ test('forward pressure ignores failed fences and late samples from a previous si
     const fence = f.controls.completion = deferred();
     for (let i=0;i<24;i++) owner.render({camera});
     now += ms;
+    if (action==='external') f.canvas.width = 20;
     if (action==='resize') owner.setSize(24,12);
+    if (action==='roundtrip') { owner.setSize(32,16); owner.setSize(24,12); }
     if (action==='dispose') {
       owner.dispose();
       performance.now.mock.mockImplementation(() => assert.fail('no timing after disposal'));
@@ -481,9 +494,18 @@ test('forward pressure ignores failed fences and late samples from a previous si
     await sample(25); await sample(25); await sample(25,'reject');
     await sample(25); await sample(25);
     assert.equal(owner.diagnostics.renderer.forwardBudget,'standard','rejected probe interrupts a streak');
+    await sample(25,'external');
+    assert.equal(owner.diagnostics.renderer.budgetSamples,4,'external size changes invalidate a pending probe');
+    owner.setSize(16,8);
     await sample(25,'resize');
     assert.equal(owner.diagnostics.renderer.budgetSamples,4);
-    for (const ms of [25,19,25,25,25]) await sample(ms);
+    await sample(25,'roundtrip');
+    assert.equal(owner.diagnostics.renderer.budgetSamples,4,'a replacement canvas can have the same dimensions');
+    await sample(25); await sample(25);
+    owner.setSize(32,16);
+    await sample(25); await sample(19);
+    assert.equal(owner.diagnostics.renderer.forwardBudget,'standard','a new target starts a fresh streak');
+    for (let i=0;i<3;i++) await sample(25);
     assert.equal(owner.diagnostics.renderer.forwardBudget,'standard');
     f.source.bridge = {lastRenderMetadata:{contactSky:new Float32Array(16)}};
     for (const ms of [8,8,14,8,8,8,8,8,8]) {
@@ -518,6 +540,18 @@ test('fallback adapter protects daylight and manual exposure, including after a 
       await Promise.resolve();
     }
     assert.equal(owner.diagnostics.renderer.budgetSamples,0);
+    for(const [name,value,mode] of [
+      ['contactCatcher',[0,1,0,2,1,0,0,0,0,0,1,0,.1,0,0,0],5],
+      ['contactLamp',[.5,.5,.02,.25,1,.9,.5,0],4],
+    ]){
+      f.source.bridge.lastRenderMetadata={[name]:new Float32Array(value)};
+      owner.render({camera},{output:{exposure:1.3}});
+      const bytes=f.calls.writes.at(-1).bytes;
+      assert.equal(new DataView(bytes.buffer,bytes.byteOffset).getFloat32(bytes.byteLength-240+12,true),mode);
+    }
+    f.source.bridge.lastRenderMetadata={};
+    owner.render({camera});
+    assert.equal(owner.diagnostics.renderer.contactActive,false);
   } finally { owner.dispose(); }
   drained(f);
 });

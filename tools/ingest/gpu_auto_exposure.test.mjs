@@ -87,7 +87,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
       const keyValues=[],authored=[],folds=[],pans=[];
       const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
-      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[];
+      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[],faded=[];
       const stone=pixels.slice();
       new Uint32Array(stone.buffer).fill(0xffa0a0a0);
       const rolls=[[0,1],[0,-1],[1,0],[-1,0],[-Math.SQRT1_2,Math.SQRT1_2]];
@@ -144,11 +144,12 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             (sign===1?'return z;}':'return 1.0-z;}')+
             // Translate the lens and horizon by whole pixels. The same wet
             // patch sees the same ray while its sky projection leaves the frame.
-            '@group(0) @binding(0) var<uniform> camera:array<vec4f,5>;'+
+            // The wall switch follows the daylight payload. lens.w is cloud opacity.
+            '@group(0) @binding(0) var<uniform> camera:array<vec4f,11>;'+
             '@fragment fn pan(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let origin=vec2f(256,128)*(0.5+camera[2].yz);'+
             'let y=dot((floor(p.xy)+0.5-origin)*vec2f(-1,1),camera[4].xy);'+
-            'let z=select(1.0-max(0.0,y)/1024.0,.9921875,y<0 && camera[2].w>0.0);'+
+            'let z=select(1.0-max(0.0,y)/1024.0,.9921875,y<0 && camera[10].x>0.0);'+
             (sign===1?'return z;}':'return 1.0-z;}')+
             // Depth evaluated 3/8 of a pixel above the pixel-centre ray.
             '@fragment fn offset_road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
@@ -162,7 +163,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const ledge=await depthPass('ledge'),pan=await depthPass('pan');
           const panGroup=device.createBindGroup({layout:pan.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:info}}]});
           // No pool, covering water, water behind the wall, water off to one side.
-          const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
+          const cases=[[0,0,0],[0,0,0,null,null,'fade'],[1,.6,0],[1,.4,0],[1,.6,2]];
           if(composed && sign===1)cases.push([6,0,0]);
           for(let k=0;k<6;k++){
             const fold=await depthPass('fold'+k);
@@ -242,7 +243,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             device.queue.writeBuffer(info,0,new Float32Array(active===9?
               [1,0,0,0,sign,0,0,3,.5,0,0,0,1,0,0,1,0,1,0,.5,0,.6,.8,offset,0,.6,.8,offset,1,.5,depthScale]:
               active===8?
-              [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale]:
+              [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale,0]:
               active===7?
               [1,0,0,0,sign,0,0,-1,.5,0,0,.125,offset,-1,-.2,.1,0,1,0,2,1,0,0,1,0,0,0,1]:
               active===5?
@@ -250,8 +251,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               active===4?
               [offset,0,0,0,sign,0,0,4,.5,0,0,0,144.5/256,64.5/128,depthScale,1,1,0,0,0]:
               active===3?
-              [1,0,0,0,sign,0,0,2,.5,lensX,lensY,axis==='wall'?1:0,b,-a,0,.1,a,b,0,0,0,1,0,.5,.14,.5,.9,1,depthPipeline===ledge||axis==='split'?0:offset,0,-.8+depthScale,.3,0,0,10,10,
-                ...(Array.isArray(axis)?[...axis,5,40]:[0,0,0,0])]:
+              [1,0,0,0,sign,0,0,2,.5,lensX,lensY,0,b,-a,0,.1,a,b,0,0,0,1,0,.5,.14,.5,.9,1,depthPipeline===ledge||axis==='split'?0:offset,0,-.8+depthScale,.3,0,0,10,10,
+                ...(Array.isArray(axis)?[...axis,5,40]:[0,0,0,0]),axis==='wall'?1:0]:
               active===2?
               [1,0,0,0,sign,0,0,2,.5,depthScale/256,0,0,1-offset,0,offset,.1,0,1,0,.3,0,.6,.8,.5,160/255,160/255,160/255,1,0,0,0,0]:
               active===-2?
@@ -259,7 +260,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
                160/255,160/255,160/255,1,0,0,0,0,1.25,0,1,1,depthScale,depthScale,depthScale,2,offset,0,1,1,0,0,0,2]:
               active<0?
               [1,0,0,0,sign,0,0,-1,.5,0,0,0,0,-1,-8,.1,0,1,0,2,1,0,0,1,160/255,160/255,160/255,1]:
-              [1,0,0,0,sign,0,0,active,0.5,0.125,-0.25,0,
+              [1,0,0,0,sign,0,0,active,0.5,0.125,-0.25,axis==='fade' ? .5 : 0,
               1,0,0,0,0,1,0,0,offset,0,-1,-depthScale]));
             const enc=device.createCommandEncoder();
             const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
@@ -296,7 +297,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               }
             }else if(active===5)floors.push(data[4*(256*80+112)]);
             else if(active===4)lamps.push(data[4*(256*64+140)]);
-            else if(axis==='split'){
+            else if(axis==='fade'){
+              let green=0;
+              for(let y=16;y<112;y++)green+=data[4*(256*y+94)+1];
+              faded.push(green/96);
+            }else if(axis==='split'){
               partial.push(Array.from(data.slice(4*(256*84+144),4*(256*84+144)+3)));
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
             }else if(depthPipeline===pan){
@@ -326,7 +331,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,grazing,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit};
+      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
@@ -454,6 +459,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       assert.equal(hidden[3],0);
     }
     assert.equal(values.length,16);
+    assert.equal(gpu.result.faded.length,4);
+    for(const [i,green] of gpu.result.faded.entries()){
+      const crease=values[i*4][2][1];
+      assert.ok(Math.abs(green-(160+crease)/2)<=1,'half-weight contact in both depth directions and sample counts');
+    }
     for(const i of [0,8])assert.deepEqual(values.slice(i,i+4),values.slice(i+4,i+8));
   }finally{await session.close();}
 });
@@ -591,7 +601,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
         {binding:3,resource:meter.glareAtlas.view},{binding:4,resource:meter.glareAtlas.sampler},
         pipeline===forward?{binding:7,resource:depth.createView()}:{binding:2,resource:{buffer:meter.stateBuffer}}]});
       const withDepth=bind(forward),withoutDepth=bind(colorOnly);
-      async function sample(active,alpha,centers=null,pipeline=forward,radius=3){
+      async function sample(active,alpha,centers=null,pipeline=forward,radius=3,projection=null){
         const data=new Uint16Array(512*288*4);
         for(let i=0;i<512*288;i++){
           const x=i%512,y=Math.floor(i/512);
@@ -601,7 +611,9 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
           data[4*i+3]=lit?alpha:x===253?0x3800:0x3c00;
         }
         device.queue.writeTexture({texture:input},data,{bytesPerRow:4096},size);
-        device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,0,1,1,0,0,active===0.5?0x3f000000:active?0x3f800000:0,0]));
+        const packet=new Float32Array([1,0,0,0,...(projection??[0,0]),Number(active),0,.5,0,.4,0]);
+        new Uint32Array(packet.buffer).set([projection?7:0,1,1],1);
+        device.queue.writeBuffer(params,0,packet);
         const enc=device.createCommandEncoder();
         meter.dispatchTexture(enc,input,{reset:true,glareEnabled:active});
         const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
@@ -627,8 +639,13 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const transparent=await sample(true,0,[160]);
       const noDepth=await sample(true,0x3c00,[160],colorOnly);
       const glint=await sample(true,0x3c00,[160],forward,1);
+      // Shift the principal point vertically and compare the same lens
+      // with a signed depth scale, a lens-only focal length, and no falloff.
+      const shifted=[];
+      for(const projection of [[-.5,.001],[0,.5],[0,0]])
+        shifted.push((await sample(true,0x3c00,null,colorOnly,3,projection)).shoulder);
       meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
-      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,uncapturedErrors};
+      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,shifted,uncapturedErrors};
     })()`);
     assert.deepEqual(result.uncapturedErrors,[]);
     const {on,off,hidden}=result;
@@ -647,6 +664,9 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
     assert.ok(result.left.wings[0]>12 && result.left.wings[2]===0,JSON.stringify(result.left));
     assert.ok(result.right.wings[2]>12 && result.right.wings[0]===0,JSON.stringify(result.right));
     assert.deepEqual(result.noDepth,result.left,'the lens does not depend on a depth attachment');
+    const [reversed,lensOnly,flat]=result.shifted;
+    assert.deepEqual(lensOnly,reversed);
+    assert.ok(lensOnly.some((v,i)=>v<flat[i]),'lens-only frames retain off-axis falloff');
     assert.deepEqual(result.glint.wings,[0,0,0],'a tiny highlight must not project a star across the frame');
     for(const sample of [result.closed,result.twin,result.transparent]){
       assert.deepEqual(sample.wings,[0,0,0],'no stale, midpoint or transparent source');

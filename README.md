@@ -162,14 +162,18 @@ bounds. Offscreen surfaces and hidden sides of objects are missing.
 The optional lens effect switches off above 2560 × 1440 pixels. On a
 fallback adapter or under sustained frame pressure, Studio also skips
 extra screen-space contact shading where the scene needs no ground,
-sky or water treatment. Authored shadows and scene samples stay intact.
+sky, water, floor reflection or lamp treatment. Authored shadows and
+scene samples stay intact.
 Studio samples the delay from encoding through queue completion about
 once every 24 displayed frames. Three consecutive samples above 20 ms
 trigger the reduction and six below 12 ms restore the effects. Failed
-samples and completions from a different canvas size break the streak.
+samples and canvas resizes break the streak. Studio ignores a pending
+sample even if a resize returns the canvas to its original dimensions.
 The delay includes queue backlog and browser scheduling. On pressure
-changes, glare and lens detail fade over eight frames. Studio keeps
-updating the glare pyramid for the seven intermediate frames.
+changes, optional contact shading, glare and lens detail fade over
+eight frames. For the seven intermediate frames, Studio still samples
+depth for fading contact shading and updates the glare pyramid for
+fading lens effects.
 Inspect `renderer.info.f3d.visualPreset` for `forwardBudget`,
 `budgetSamples`, `sensorGlare` and `exposureLocked`.
 

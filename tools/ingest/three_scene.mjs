@@ -123,8 +123,6 @@ function daylightBackdrop(camera,r,g,b){
 }
 // Scale only when both clip planes indicate a large-unit world.
 const daylightUnit=camera=>Math.max(1,Math.min(camera.near*40,camera.far/850));
-// A visible r186 Sky used alongside image lighting still carries its
-// original solar direction. The PMREM alone has lost that information.
 // One world-space sample along the key, independent of the camera. Match
 // the two admitted cloud fields. Neither a coverage knob nor the visibility
 // of the disc itself measures how much daylight reaches a surface.
@@ -191,22 +189,22 @@ function daylightOpacity(x,y,z){
   }
   return .84*sunFade((density-.38)/.18)*sunFade(y/.13);
 }
-function solarOcclusion(cache,view,values){
+function solarOcclusion(cache,view,authored=false,elevation=0,scale=0,drift=0){
   const x=view[8],y=view[9],z=view[10];
-  const coverage=values?view[3]:0, density=values?view[7]:0;
-  const elevation=values?.cloudElevation?.value??0, scale=values?.cloudScale?.value??0;
-  const drift=coverage>0 && density>0 ? Math.fround(values.time?.value)*Math.fround(values.cloudSpeed?.value) : 0;
-  if(cache.x===x && cache.y===y && cache.z===z && cache.authored===!!values &&
+  const coverage=authored?view[3]:0, density=authored?view[7]:0;
+  if(cache.x===x && cache.y===y && cache.z===z && cache.authored===authored &&
      cache.coverage===coverage && cache.density===density && cache.elevation===elevation &&
      cache.scale===scale && cache.drift===drift)return cache.opacity;
-  const result=values?skyOpacity(x,y,z,coverage,density,elevation,scale,drift):daylightOpacity(x,y,z);
+  const result=authored?skyOpacity(x,y,z,coverage,density,elevation,scale,drift):daylightOpacity(x,y,z);
   const opacity=Number.isFinite(result)?clampSun(result):0;
-  Object.assign(cache,{x,y,z,authored:!!values,coverage,density,elevation,scale,drift,opacity});
+  Object.assign(cache,{x,y,z,authored,coverage,density,elevation,scale,drift,opacity});
   return opacity;
 }
-function skySun(draws,camera,three,captured,cache){
-  let values;
-  for(const d of draws){
+// A visible r186 Sky used alongside image lighting still carries its
+// original solar direction. The PMREM alone has lost that information.
+function skySun(opaque,draws,camera,three,captured,cache){
+  let item;
+  for(const d of opaque){
     if(!d.program || !d.material.isShaderMaterial)continue;
     // A queued rigid draw can be a private view inheriting the source
     // Sky. Only unwrap the exact view registered for this pass.
@@ -218,18 +216,36 @@ function skySun(draws,camera,three,captured,cache){
     const sky=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(source),'constructor')?.value;
     const shader=sky && Object.getOwnPropertyDescriptor(sky,'SkyShader')?.value;
     if(!shader || m.vertexShader!==shader.vertexShader || m.fragmentShader!==shader.fragmentShader)return null;
-    if(values || m.depthWrite || m.side!==three.BackSide || m.transparent ||
+    if(item || m.depthWrite || m.side!==three.BackSide || m.transparent ||
        m.onBeforeCompile!==three.Material.prototype.onBeforeCompile)return null;
-    values=m.uniforms;
+    item=d;
   }
-  const sun=values?.sunPosition?.value;
-  if(!sun?.isVector3 || !(sun.y>0))return null;
-  const size=Math.hypot(sun.x,sun.y,sun.z);
+  if(!item)return null;
+  // Read the same per-draw f32 snapshot as the sky shader. Re-reading live
+  // uniforms can invoke getters twice or observe a different cloud field.
+  const bytes=draws.find(draw=>draw.source===item)?.programUniforms;
+  if(!bytes)return null;
+  const reflection=item.desc[0].program.program.reflection;
+  if(cache.reflection!==reflection){
+    const offsets=Object.fromEntries(reflection.uniforms.filter(u=>u.blockName===undefined).map(u=>[u.name,u.offset]));
+    // Specialization must have retained the stock Sky fields.
+    cache.offsets=['sunPosition','cloudCoverage','cloudDensity','showSunDisc','cloudScale','cloudElevation','time','cloudSpeed']
+      .every(name=>Number.isInteger(offsets[name]))?offsets:null;
+    cache.reflection=reflection;
+  }
+  const slot=cache.offsets;
+  if(!slot)return null;
+  const data=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+  const read=offset=>data.getFloat32(offset,true);
+  const x=read(slot.sunPosition),y=read(slot.sunPosition+4),z=read(slot.sunPosition+8);
+  if(!(y>0))return null;
+  const size=Math.hypot(x,y,z);
   const e=camera.matrixWorld.elements;
-  const view=new Float32Array([e[0],e[4],e[8],values.cloudCoverage?.value,
-    e[1],e[5],e[9],values.cloudDensity?.value,sun.x/size,sun.y/size,sun.z/size,values.showSunDisc?.value]);
+  const view=new Float32Array([e[0],e[4],e[8],read(slot.cloudCoverage),
+    e[1],e[5],e[9],read(slot.cloudDensity),x/size,y/size,z/size,read(slot.showSunDisc)]);
   if(!view.every(Number.isFinite) || !(Math.abs(Math.hypot(e[1],e[5],e[9])-1)<.001))return null;
-  solarOcclusion(cache,view,values);
+  const drift=view[3]>0 && view[7]>0 ? Math.fround(read(slot.time)*read(slot.cloudSpeed)) : 0;
+  solarOcclusion(cache,view,true,read(slot.cloudElevation),read(slot.cloudScale),drift);
   return view;
 }
 // Keep a moving vehicle or articulated detail out of the ground fit.
@@ -3999,8 +4015,8 @@ export async function createGpuThreeScene(device,scene,{
       const sun=allowSky&&!studio&&!daylight&&!lightSources.length&&phase==='all'&&!passOverride&&
         !fogFrame&&!arrayViews&&!clippingFrame?.planes.length&&!shadowFrame&&!drawCallbacksRan&&
         clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'&&sourceEnvironment()?.isTexture
-        ? skySun(opaque,camera,three,passMaterialFrame?.instanceFrame?.objects,solarCache) : null;
-      const cloudShade=sun?solarCache.opacity:daylight&&sky?solarOcclusion(solarCache,daylight,null):0;
+        ? skySun(opaque,draws,camera,three,passMaterialFrame?.instanceFrame?.objects,solarCache) : null;
+      const cloudShade=sun?solarCache.opacity:daylight&&sky?solarOcclusion(solarCache,daylight):0;
       if(sun&&studioFootprint)studio=skyGround(opaque,camera,sun,studioFootprint);
       const bulb=programPoint && !studio && !daylight && !sun && phase==='all' && !passOverride &&
         !arrayViews && !drawCallbacksRan && lightSources.filter(light=>light.isPointLight).length===1

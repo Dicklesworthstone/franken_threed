@@ -253,9 +253,12 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
       result+=energy*inverseSqrt(1.0+0.021*flux*flux)*(veil+0.14*rays)*(1.0-smoothstep(0.18,0.4,r));
     }
   }
-  if(info.mode==${AUTOMATIC_AGX}u && info.lens.x>0.0 && info.contact.x!=0.0){
+  // A lens-only frame stores the vertical scale in the unused depth
+  // offset, keeping contact.x zero so the depth gather remains off.
+  let focal=select(abs(info.contact.x),info.contact.y,info.contact.x==0.0);
+  if(info.mode==${AUTOMATIC_AGX}u && info.lens.x>0.0 && focal>0.0){
     // Off-axis falloff follows the projection, including shifted lenses.
-    let ray=(st-0.5-info.lens.yz)/vec2f(info.lens.x,abs(info.contact.x));
+    let ray=(st-0.5-info.lens.yz)/vec2f(info.lens.x,focal);
     let cos2=1.0/(1.0+dot(ray,ray));
     result*=mix(0.92,1.0,cos2*cos2);
   }
@@ -1244,7 +1247,10 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
     }
   }` : ""}
   ${samples===4 ? `if(uncovered>0.0){return mix(lit,floor_color,uncovered);}` : ""}
-  lit*=1.0-occlusion/(1.0+0.25*peak*peak);
+  // Only ordinary contact uses lens.w for a pressure fade. Daylight and
+  // studio shadows own the slot in their respective projection modes.
+  let strength=select(1.0,1.0-info.lens.w,info.contact.w==0.0);
+  lit*=1.0-strength*occlusion/(1.0+0.25*peak*peak);
   if(info.contact.w==2.0){return daylight(p,lit,inv,0.0,view_normal);}
   return lit;
 }
@@ -1816,7 +1822,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "contactSun", "cloudShade", "contactLamp", "contactCatcher", "studioShadow", "automaticTone", "sensorGlare"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactFade", "contactWater", "contactGround", "contactSky", "contactSun", "cloudShade", "contactLamp", "contactCatcher", "studioShadow", "automaticTone", "sensorGlare"].includes(
               key,
             )
           )
@@ -1879,6 +1885,11 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
             const ground=frame.contactSun && !(studioMask && frame.studioShadow) ? null : frame.contactGround;
             const surface=frame.contactWater??ground??frame.contactSky??frame.contactSun;
             const extra=frame.contactCatcher??frame.contactLamp;
+            if(contactSamples && !surface && !extra && frame.contactFade!==undefined){
+              const fade=frame.contactFade;
+              if(!Number.isFinite(fade) || fade<0 || fade>1)fail("OPTIONS","Invalid contact fade");
+              data.setFloat32(contactOffset+28,fade,true);
+            }
             if(contactSamples && !surface && extra && projection[2]>0){
               const floor=Boolean(frame.contactCatcher);
               if(!(extra instanceof Float32Array && extra.every(Number.isFinite) &&
