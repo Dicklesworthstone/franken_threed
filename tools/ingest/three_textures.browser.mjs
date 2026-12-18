@@ -58,6 +58,19 @@ export async function runThreeTextureSceneChecks(device,T){
       if(renderBundles&&bridge.diagnostics.bundles.reuses<1)throw Error('No native bundle reuse observed');
       bridge.dispose();bridge=null;
     }
+    // At the last mip, ordinary filtering averages in the transparent green
+    // texels. The opt-in cutout filter weights RGB by the visible red texels.
+    const cutout=texture([255,0,0,255,0,255,0,0,0,255,0,0,255,0,0,255],2,2);
+    cutout.wrapS=cutout.wrapT=T.RepeatWrapping;cutout.repeat.set(128,128);
+    cutout.generateMipmaps=true;cutout.minFilter=T.LinearMipmapLinearFilter;
+    material.map=cutout;material.alphaTest=.5;
+    for(const visualConditioning of [false,true]){
+      bridge=await createGpuThreeScene(device,scene,{three:T,texture:{visualConditioning},renderer:{depthFormat:'depth32float'}});
+      bridge.render(camera,frame);await bridge.whenIdle();
+      pixel(await image(),32,32,visualConditioning?[255,0,0,255]:[128,128,0,255],
+        visualConditioning?'conditioned cutout mip':'ordinary cutout mip');
+      bridge.dispose();bridge=null;
+    }
     if(errors.length)throw Error(errors.join('\n'));
     return {status:'passed',execution:'actual WebGPU source texture pixels',results,performanceClaim:false};
   }finally{bridge?.dispose();for(const r of resources)r.destroy();device.removeEventListener('uncapturederror',onError);}

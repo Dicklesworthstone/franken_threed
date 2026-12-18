@@ -118,6 +118,23 @@ measurement. The focused `three_texture_packed_hdr.test.mjs` and
 queued histories and allocation capabilities with recording devices. They do
 not establish browser pixel parity.
 
+## Opt-in generated mipmaps
+
+With `texture.visualConditioning` enabled, the scene bridge can use the
+JavaScript asset filters on full RGBA8 DataTexture uploads. Alpha-tested
+color maps use alpha-weighted, coverage-preserving mips. Linear roughness
+maps can fold normal variance into the green channel when a matching normal
+map was uploaded earlier in the same batch. Pairing requires matching
+dimensions, UV channel and transform, wrapping and orientation. The owner
+uses the normal pixels accepted by the queue and releases its temporary
+copy at the end of that batch.
+
+The source array, level zero and authored mipmaps keep their normal upload
+semantics. Partial row updates regenerate from GPU pixels. Conflicting map
+uses, unavailable pairs and premultiplied inputs keep the ordinary filter.
+The parity preset leaves these visual changes off. The texture diagnostic
+`conditionedUploads` counts uploaded chains that used the filters.
+
 ## Source history and lifetime
 
 Texture objects sharing a Source and complete upload/sampling description share

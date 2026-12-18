@@ -4,6 +4,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
+import {createGpuThreeScene} from './three_scene.mjs';
 import {textureDevice} from './fixtures/gpu_texture_device.mjs';
 const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
@@ -119,6 +120,41 @@ test('generated sRGB mip passes bind one level at a time and reuse pipelines on 
   assert.equal(a.groups.get(0).entries[0].resource.baseMipLevel,0);assert.equal(a.pipeline.fragment.targets[0].format,'rgba8unorm-srgb');
   assert.equal(b.desc.colorAttachments[0].view.baseMipLevel,2);
   t.needsUpdate=true;p.update([t]);assert.equal(d.mipPasses.length,4);assert.equal(d.mipPipelines.length,1);p.dispose();
+});
+
+test('opt-in scene mips use accepted normal pixels and reject incompatible map uses',async()=>{
+  for(const mode of ['parity','enhanced','differentUV','shared','alias']){
+    const d=textureDevice(),scene=new T.Scene(),geometry=new T.PlaneGeometry();
+    const normal=make(),rough=make(),map=make();
+    for(const t of [normal,rough,map]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+    normal.image.data.set([255,128,128,255,0,127,127,255,0,127,127,255,255,128,128,255]);
+    rough.image.data.set([14,22,32,255,14,22,32,255,14,22,32,255,14,22,32,255]);
+    map.image.data.set([255,0,0,255,0,255,0,0,0,255,0,0,255,0,0,255]);
+    const material=new T.MeshStandardMaterial({map,alphaTest:.5,normalMap:normal,roughnessMap:rough,metalnessMap:rough});
+    if(mode==='differentUV')normal.offset.x=.25;
+    if(mode==='shared'||mode==='alias'){
+      const other=material.clone();other.normalMap=null;other.alphaTest=0;
+      if(mode==='alias'){other.map=map.clone();other.roughnessMap=other.metalnessMap=rough.clone();}
+      scene.add(new T.Mesh(geometry,other));
+    }
+    scene.add(new T.Mesh(geometry,material));
+    const bridge=await createGpuThreeScene(d,scene,{three:T,textureTransforms:true,texture:{visualConditioning:mode!=='parity'}});
+    try{
+      const expected=mode==='enhanced'?[[255,0,0,128],[14,255,32,255]]:mode==='differentUV'?[[255,0,0,128]]:[];
+      assert.deepEqual(d.textureWrites.filter(w=>w.destination.mipLevel===1).map(w=>[...w.pixels]),expected,mode);
+      assert.equal(bridge.diagnostics.textures.conditionedUploads,expected.length);
+      assert.deepEqual([...rough.image.data.slice(0,4)],[14,22,32,255]);
+      if(mode==='enhanced'){
+        const before=d.textureWrites.length;
+        normal.image.data.fill(255); // CPU-only normal edit cannot feed a later roughness mip
+        map.image.data.fill(0);map.addUpdateRange(4,4);map.needsUpdate=true;
+        rough.needsUpdate=true;await bridge.prepare();
+        assert.equal(d.textureWrites.length,before+2,'partial map and unmatched roughness use GPU downsampling');
+        assert.equal(bridge.diagnostics.textures.conditionedUploads,2);
+        assert.deepEqual([...d.textureWrites[0].destination.texture.levels[0].slice(0,4)],[255,0,0,255]);
+      }
+    }finally{bridge.dispose();}
+  }
 });
 
 test('authored mips are uploaded verbatim with no generated replacement levels',()=>{

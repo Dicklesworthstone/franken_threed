@@ -585,7 +585,7 @@ export function createGpuThreeTextures(device,{
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;
   const stopped=new Promise((_,reject)=>{rejectStop=reject;});stopped.catch(()=>{});
   const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0,conditionedUploads:0};
-  const conditionedCache=new WeakMap();
+  const normalUploads=visualConditioning&&conditioningHints?new Map():null;
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
     if(accepted?.externalTexture){
@@ -743,6 +743,34 @@ export function createGpuThreeTextures(device,{
     }
     native(()=>device.queue.submit([encoder.finish()]));
   }
+  // Work from exactly the full, tightly packed bytes just handed to the
+  // queue. In particular a partial update clears its public ranges before
+  // downsampling, so the absence of ranges there cannot prove a full upload.
+  function conditionMips(t,d,data){
+    const hint=conditioningHints.get(t);
+    if(!hint||d.cube||d.manual||d.premultiplyAlpha||d.format!=='rgba8unorm'||
+        d.sampler.addressModeU==='mirror-repeat'||d.sampler.addressModeV==='mirror-repeat'||
+        data.byteLength!==d.width*d.height*4)return null;
+    const base={width:d.width,height:d.height,data};
+    const srgb=d.viewFormat==='rgba8unorm-srgb';
+    if(hint.kind==='normal'){
+      // An onUpdate hook may replace or mutate the normal pixels before the
+      // roughness map uploads. Keep this snapshot only for this upload batch.
+      if(!srgb)normalUploads.set(t,{...base,data:data.slice(),flipY:d.flipY});
+      return null;
+    }
+    if(d.levels===1)return null;
+    const wrap={wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'};
+    if(hint.kind==='alpha-cutout')
+      return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,isSrgb:srgb});
+    const n=hint.normalTexture,normal=normalUploads.get(n);
+    if(!normal||srgb||normal.width!==d.width||normal.height!==d.height||normal.flipY!==d.flipY||
+        n.channel!==t.channel||n.wrapS!==t.wrapS||n.wrapT!==t.wrapT||n.matrixAutoUpdate!==t.matrixAutoUpdate)return null;
+    if(t.matrixAutoUpdate
+        ? n.rotation!==t.rotation||['offset','repeat','center'].some(k=>n[k].x!==t[k].x||n[k].y!==t[k].y)
+        : !n.matrix.equals(t.matrix))return null;
+    return foldToksvigNormalVarianceMips(normal,base,wrap);
+  }
   function upload(t,r,d){
     if(d.externalTexture){r.version=t.version;r.resource.sourceVersion=t.source.version;return;}
     if((!d.video||d.nativeMedia)&&t.version===0){r.version=0;return;}
@@ -760,6 +788,7 @@ export function createGpuThreeTextures(device,{
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     const a=r.resource;
     if(a.sourceVersion!==t.source.version){
+      let conditioned=null;
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
       else if(d.data){
         if(d.blockUploads){
@@ -826,6 +855,7 @@ export function createGpuThreeTextures(device,{
           else if(flipY){data=new Uint8Array(row*image.height);for(let y=0;y<image.height;y++)data.set(src.subarray((image.height-1-y)*pitch,(image.height-1-y)*pitch+row),y*row);}
           const size=[image.width,image.height,1];
           native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:flipY||d.premultiplyAlpha?row:pitch},size));stats.writeCalls++;
+          if(normalUploads&&level===0&&(flipY||pitch===row))conditioned=conditionMips(t,d,data);
         }
       }else if(!d.video||d.videoReady)for(const {image,level,layer} of d.uploads){
         native(()=>device.queue.copyExternalImageToTexture({source:image,flipY:d.flipY},
@@ -833,64 +863,15 @@ export function createGpuThreeTextures(device,{
             ...(d.cube?{origin:[0,0,layer]}:{})},
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }
-      let usedConditionedMips=false;
-      if(visualConditioning&&conditioningHints&&!d.premultiplyAlpha&&d.generate&&d.levels>1&&!d.cube&&!d.layered&&!d.blockUploads&&
-          d.channels===4&&d.bpc===1&&!d.manual&&!t.updateRanges.length&&d.uploads?.length===1&&d.uploads[0].image?.data){
-        const hint=conditioningHints.get(t);
-        if(hint){
-          const baseImg=d.uploads[0].image;
-          const baseData=new Uint8Array(baseImg.data.buffer,baseImg.data.byteOffset,baseImg.data.byteLength);
-          const expectedLen=baseImg.width*baseImg.height*4;
-          if(baseData.byteLength===expectedLen){
-            let levels=null;
-            if(hint.kind==='toksvig-roughness'&&hint.normalTexture?.image?.data){
-              const nImg=hint.normalTexture.image;
-              const nData=new Uint8Array(nImg.data.buffer,nImg.data.byteOffset,nImg.data.byteLength);
-              if(nData.byteLength===nImg.width*nImg.height*4){
-                const key=`toksvig:${t.source?.version??0}:${hint.normalTexture.source?.version??0}:${baseImg.width}x${baseImg.height}:${nImg.width}x${nImg.height}`;
-                const cached=conditionedCache.get(t);
-                if(cached&&cached.key===key&&cached.partner===hint.normalTexture)levels=cached.levels;
-                else{
-                  levels=foldToksvigNormalVarianceMips(
-                    {width:nImg.width,height:nImg.height,data:nData},
-                    {width:baseImg.width,height:baseImg.height,data:baseData},
-                    {wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'},
-                  );
-                  conditionedCache.set(t,{key,partner:hint.normalTexture,levels});
-                }
-              }
-            }else if(hint.kind==='alpha-cutout'){
-              const key=`alpha:${t.source?.version??0}:${hint.alphaTest}:${hint.isSrgb?1:0}:${baseImg.width}x${baseImg.height}`;
-              const cached=conditionedCache.get(t);
-              if(cached&&cached.key===key)levels=cached.levels;
-              else{
-                levels=generateCoveragePreservingAlphaMips(
-                  {width:baseImg.width,height:baseImg.height,data:baseData},
-                  {alphaTest:hint.alphaTest,isSrgb:Boolean(hint.isSrgb),wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'},
-                );
-                conditionedCache.set(t,{key,partner:null,levels});
-              }
-            }
-            if(levels&&levels.length>=d.levels){
-              const flipY=Boolean(d.flipY);
-              for(let lvl=1;lvl<d.levels;lvl++){
-                const mip=levels[lvl];
-                const row=mip.width*4;
-                let uploadBytes=mip.data;
-                if(flipY){
-                  uploadBytes=new Uint8Array(row*mip.height);
-                  for(let y=0;y<mip.height;y++)uploadBytes.set(mip.data.subarray((mip.height-1-y)*row,(mip.height-y)*row),y*row);
-                }
-                native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:lvl},uploadBytes,{bytesPerRow:row},[mip.width,mip.height,1]));
-                stats.writeCalls++;
-              }
-              stats.conditionedUploads++;
-              usedConditionedMips=true;
-            }
-          }
+      if(conditioned){
+        for(let level=1;level<d.levels;level++){
+          const mip=conditioned[level];
+          native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level},mip.data,
+            {bytesPerRow:mip.width*4},[mip.width,mip.height,1]));
+          stats.writeCalls++;
         }
-      }
-      if(!usedConditionedMips)downsample(a,d);
+        stats.conditionedUploads++;
+      }else downsample(a,d);
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
       if(d.manual&&!d.cube&&!d.native2D)t.generateMipmaps=false;
@@ -971,7 +952,7 @@ export function createGpuThreeTextures(device,{
         if(!copyOnly)upload(t,r,d);
       }
       return api;
-    }finally{busy=false;}
+    }finally{normalUploads?.clear();busy=false;}
   }
   function check(t){live();const d=inspect(t,{initialize:records.has(t)}),r=match(t,d);if(!r)fail('PREPARE','Prepare the current texture storage and sampler before drawing');return {r,d};}
   function binding(t){const {r,d}=check(t);return Object.freeze({view:r.resource.view,sampler:r.resource.sampler,samplerDescriptor:Object.freeze({...d.sampler}),version:r.version,sourceVersion:r.resource.sourceVersion,
@@ -980,7 +961,8 @@ export function createGpuThreeTextures(device,{
   function update(input){
     const list=plans(input);if(busy)fail('REENTRANT','Cannot update during a texture operation');
     for(const {t,d} of list)if(!match(t,d))fail('PREPARE','Texture structure changed; call prepare');
-    busy=true;try{for(const {t,d} of list){const r=match(t,d);remember(r,d);upload(t,r,d);}return api;}finally{busy=false;}
+    busy=true;try{for(const {t,d} of list){const r=match(t,d);remember(r,d);upload(t,r,d);}return api;}
+    finally{normalUploads?.clear();busy=false;}
   }
   const api=Object.freeze({prepare,update,binding,inspect,
     sampler(descriptor){live();return samplerFor(descriptor);},

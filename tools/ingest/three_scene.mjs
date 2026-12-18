@@ -596,31 +596,29 @@ export async function createGpuThreeScene(device,scene,{
   let waterTransmission=null;
   let opaqueTransmission=null;
   const conditioningHints=textureOptions.visualConditioning===true?new WeakMap():null;
-  const registerConditioningHints=m=>{
-    if(!conditioningHints||!m)return;
-    const roughTex=m.roughnessMap??(m.metalnessMap===m.roughnessMap?m.metalnessMap:null);
-    if(roughTex){
-      const existing=conditioningHints.get(roughTex);
-      if(m.normalMap){
-        if(existing===undefined)conditioningHints.set(roughTex,{kind:'toksvig-roughness',normalTexture:m.normalMap});
-        else if(existing&&existing.kind==='toksvig-roughness'&&existing.normalTexture!==m.normalMap)conditioningHints.set(roughTex,null);
-      }else if(existing!==undefined){
-        conditioningHints.set(roughTex,null);
-      }
-    }
-    if(m.map&&Number(m.alphaTest??0)>0){
-      const existing=conditioningHints.get(m.map);
-      if(existing===undefined){
-        conditioningHints.set(m.map,{
-          kind:'alpha-cutout',
-          alphaTest:Number(m.alphaTest),
-          isSrgb:m.map.colorSpace===three.SRGBColorSpace||m.map.colorSpace==='srgb',
-        });
-      }else if(existing&&existing.kind==='alpha-cutout'&&Math.abs(existing.alphaTest-Number(m.alphaTest))>1e-4){
-        conditioningHints.set(m.map,null);
-      }
-    }
-  };
+  // One Source can back several public maps. Incompatible uses must agree
+  // on ordinary mip generation, regardless of material traversal order.
+  const conditioningSources=conditioningHints&&new WeakMap();
+  function registerConditioningUse(t,hint){
+    if(!t?.isDataTexture||!t.source)return;
+    const alias=conditioningSources.get(t.source);
+    if(alias&&alias!==t){conditioningHints.set(alias,null);hint=null;}
+    else conditioningSources.set(t.source,t);
+    const old=conditioningHints.get(t);
+    if(old===undefined)conditioningHints.set(t,hint);
+    else if(old&&(!hint||old.kind!==hint.kind||old.alphaTest!==hint.alphaTest||old.normalTexture!==hint.normalTexture))
+      conditioningHints.set(t,null);
+  }
+  function registerConditioningHints(m){
+    const cutout=m.alphaTest>0&&m.alphaTest<1&&!m.alphaMap&&!m.transparent&&m.opacity===1;
+    registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
+    const normal=m.normalMap;
+    registerConditioningUse(m.roughnessMap,normal?.isDataTexture?{kind:'toksvig-roughness',normalTexture:normal}:null);
+    registerConditioningUse(normal,m.roughnessMap?.isDataTexture?{kind:'normal'}:null);
+    if(m.metalnessMap!==m.roughnessMap)registerConditioningUse(m.metalnessMap,null);
+    for(const [name] of MAPS)if(name!=='map'&&name!=='normalMap'&&
+      !(name==='aoMap'&&m.aoMap===m.roughnessMap))registerConditioningUse(m[name],null);
+  }
   const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints}:{})});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
@@ -1616,6 +1614,7 @@ export async function createGpuThreeScene(device,scene,{
     (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+
     (poolInterface(m,object)?'|water':'')+panelKey(m,object);
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
+    if(conditioningHints&&textureScan)registerConditioningHints(materialState(m));
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     // The facade builds a fresh snapshot including device features. Share
     // it within this route decision only, never across materials or passes.
@@ -1807,7 +1806,6 @@ export async function createGpuThreeScene(device,scene,{
         }
       }
     }
-    registerConditioningHints(m);
     let transform=null,mapChannels,mapTransforms;const textureKey=[];
     function texture(t,field){
       const generated=field==='matcapTexture';
