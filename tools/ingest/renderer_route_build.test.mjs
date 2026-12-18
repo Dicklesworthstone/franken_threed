@@ -1128,14 +1128,15 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
       scene.add(mesh,new T.DirectionalLight(0xffffff,2));
       const maps=[map,normalMap,roughnessMap];
       if(mixed){
-        const dataOf=src=>{
-          const t=new T.DataTexture(new Uint8Array(src.image.data),2,2);
+        const dataOf=(src,rg=false)=>{
+          const data=new Uint8Array(src.image.data);
+          const t=rg?new T.DataTexture(data.filter((_,i)=>i%4<2),2,2,T.RGFormat):new T.DataTexture(data,2,2);
           t.flipY=src.flipY;t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
           t.needsUpdate=true;
           return t;
         };
         for(const typedNormal of [true,false]){
-          const n=typedNormal?dataOf(normalMap):make(normalMap.image.data);
+          const n=typedNormal?dataOf(normalMap,mixed==='rg'):make(normalMap.image.data);
           const r=typedNormal?make(roughnessMap.image.data):dataOf(roughnessMap);
           const m=new T.MeshStandardMaterial({normalMap:n,roughnessMap:r,metalnessMap:r});
           scene.add(new T.Mesh(mesh.geometry,m));
@@ -1168,6 +1169,69 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
   const mixed=await browser.evaluate(`import('./main.js').then(m=>m.draw('data:image/png;base64,${png}',true))`);
   assert.deepEqual(mixed.frames,[[5,4,1],[5,4,2],[5,4,3],[5,5,4]]);
   assert.deepEqual(mixed.after,mixed.versions);
+  const rg=await browser.evaluate(`import('./main.js').then(m=>m.draw('data:image/png;base64,${png}','rg'))`);
+  assert.deepEqual(rg.frames,mixed.frames);
+  assert.deepEqual(rg.after,rg.versions);
+});
+
+for(const webgl of [true,false])
+test(`automatic Studio lights RG and RGB Phong normals alike in packaged ${webgl?'WebGL':'WebGPU'}`, {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from '${webgl?'three/legacy':'three/webgpu'}';
+    export async function draw(rg) {
+      const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}();
+      ${webgl?'':'await renderer.init();'}
+      renderer.setSize(64,64);
+      const scene=new T.Scene(),camera=new T.OrthographicCamera(-1,1,1,-1,.1,10);
+      camera.position.z=3;
+      // 216 encodes the nearest UNORM8 blue for the reconstructed Z.
+      const map=new T.DataTexture(rg?Uint8Array.of(179,204):Uint8Array.of(179,204,216,255),
+        1,1,rg?T.RGFormat:T.RGBAFormat);
+      map.needsUpdate=true;
+      const m=new T.MeshPhongMaterial({normalMap:map,specular:0});
+      scene.add(new T.Mesh(new T.PlaneGeometry(1.8,1.8),m));
+      const green=new T.DirectionalLight(0x00ff00,Math.PI),blue=new T.DirectionalLight(0x0000ff,Math.PI);
+      green.position.set(0,1,0);blue.position.set(0,0,1);scene.add(green,blue);
+      try{
+        for(const y of [-1,1]){
+          m.normalScale.set(.5,y);
+          renderer.render(scene,camera);
+          await renderer.waitForGPU();
+        }
+        return renderer.info.f3d.presentedRenders;
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const browser=await openStudioApp(t,a.out);
+  const {frames,presented}=await browser.evaluate(`(async()=>{
+    const {draw}=await import('./main.js');
+    const ctx=new OffscreenCanvas(64,64).getContext('2d'),frames=[];
+    const acquire=GPUCanvasContext.prototype.getCurrentTexture,submit=GPUQueue.prototype.submit;
+    let canvas;
+    try{
+      GPUCanvasContext.prototype.getCurrentTexture=function(){canvas=this.canvas;return acquire.call(this);};
+      GPUQueue.prototype.submit=function(commands){
+        submit.call(this,commands);
+        if(!canvas)return;
+        ctx.drawImage(canvas,0,0);canvas=null;
+        frames.push(Array.from(ctx.getImageData(32,32,1,1).data));
+      };
+      // Hold world position, exposure and temporal history fixed.
+      return {frames,presented:[await draw(true),await draw(false)]};
+    }finally{GPUCanvasContext.prototype.getCurrentTexture=acquire;GPUQueue.prototype.submit=submit;}
+  })()`);
+  assert.deepEqual(presented,[2,2]);
+  assert.equal(frames.length,4);
+  for(let i=0;i<2;i++){
+    const rg=frames[i],rgb=frames[i+2];
+    assert.ok(rg[2]>60 && rg.every((c,i)=>Math.abs(c-rgb[i])<=3),JSON.stringify(frames));
+  }
+  assert.ok(frames[1][1]>frames[0][1]+40,JSON.stringify(frames));
 });
 
 test('automatic Studio doorway keeps the forward path through moving light and camera changes', {

@@ -1483,6 +1483,25 @@ test("fixed composed lighting shares one lens shader across light order and fram
   }
 });
 
+test("packed normals share the map layout, but never use the RGB length as mip variance", async () => {
+  const d=deviceSpy(),r=await createGpuAnimationRenderer(d,{threeLights:true,
+    visualQuality:{forwardStudio:true,specularAA:'kaplanyan-hill'}});
+  try {
+    const opts={shading:'metallic-roughness',normalTexture:texture(),texCoords:uvTriangle()};
+    await assert.rejects(r.addMesh(normalGpu(),{shading:'phong',packedNormalMap:true}),{code:'ANIMATION_RENDER_OPTIONS'});
+    await assert.rejects(r.addMesh(normalGpu(),{...opts,packedNormalMap:1}),{code:'ANIMATION_RENDER_OPTIONS'});
+    await assert.rejects(r.addMesh(normalGpu(),{...opts,shading:'phong',normalScale:[1,1e40]}),{code:'ANIMATION_RENDER_VALUE'});
+    const rgb=await r.addMesh(normalGpu(),opts);
+    const rg=await r.addMesh(normalGpu(),{...opts,packedNormalMap:true});
+    r.render(frame([rgb,rg],{lighting:lighting()}));
+    const [full,packed]=d.passes[0].draws.map(draw=>draw.pipeline.fragment.module.code);
+    assert.match(full,/let slope_variance/);
+    assert.doesNotMatch(full,/mapped\.z = sqrt/);
+    assert.match(packed,/mapped\.z = sqrt\(saturate/);
+    assert.doesNotMatch(packed,/slope_variance|bump_pixels/);
+  } finally { r.dispose(); }
+});
+
 test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {
   for (const forwardStudio of [true,false]) {
     const d=deviceSpy();

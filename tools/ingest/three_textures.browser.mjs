@@ -78,6 +78,49 @@ export async function runThreeTextureSceneChecks(device,T){
       if(renderBundles&&bridge.diagnostics.bundles.reuses<1)throw Error('No native bundle reuse observed');
       bridge.dispose();bridge=null;
     }
+    // With specular masked out, three orthogonal lights encode the positive
+    // components of the shading normal directly into linear RGB.
+    for(const bundled of [false,true]){
+      const lit=new T.Scene(),geometry=new T.PlaneGeometry(2,2);
+      if(bundled)geometry.computeTangents();
+      const rg=new T.DataTexture(Uint8Array.of(179,204),1,1,T.RGFormat);rg.needsUpdate=true;
+      const phong=new T.MeshPhongMaterial({normalMap:rg,specularMap:texture([0,0,0,255])});
+      lit.add(new T.Mesh(geometry,phong));
+      for(const [color,axis] of [[0xff0000,'x'],[0x00ff00,'y'],[0x0000ff,'z']]){
+        const light=new T.DirectionalLight(color,Math.PI);
+        light.position.set(0,0,0);light.position[axis]=1;lit.add(light);
+      }
+      bridge=await createGpuThreeScene(device,lit,{three:T,renderer:{depthFormat:'depth32float',renderBundles:bundled}});
+      const checkNormal=async (x,y,z,label)=>{
+        bridge.render(camera,frame);await bridge.whenIdle();
+        const length=Math.hypot(x,y,z);
+        if(!(length>0))throw Error('Expected a nonzero reference direction');
+        pixel(await image(),32,32,[...[x,y,z].map(v=>Math.round(255*Math.max(0,v)/length)),255],
+          label+(bundled?' authored tangent':' derivative frame'));
+      };
+      const x=103/255,y=153/255,z=Math.sqrt(1-x*x-y*y);
+      await checkNormal(x,y,z,'RG positive Z');
+      phong.normalScale.set(.5,-1);
+      await checkNormal(.5*x,-y,z,'independent live Phong axes');
+      phong.normalScale.set(2,.5);
+      await checkNormal(2*x,.5*y,z,'unpack before scale');
+      rg.image.data.fill(255);rg.needsUpdate=true;
+      await checkNormal(2,.5,0,'over-length RG');
+      phong.normalMap=texture([179,204,0,255]);await bridge.prepare();
+      await checkNormal(2*x,.5*y,-1,'RGB keeps authored negative Z');
+      // Each block stores two independent 8-byte components. Index zero
+      // selects the first BC endpoint or EAC's first table modifier.
+      for(const [family,format] of [['bc',T.RED_GREEN_RGTC2_Format],['etc2',T.RG11_EAC_Format]]){
+        if(!device.features.has('texture-compression-'+family))continue;
+        const data=new Uint8Array(16);data[0]=179;data[8]=204;
+        const map=new T.CompressedTexture([{data,width:4,height:4}],4,4,format);
+        map.minFilter=T.LinearFilter;map.needsUpdate=true;
+        phong.normalMap=map;await bridge.prepare();
+        const u=family==='bc'?x:2*(8*179+1)/2047-1,v=family==='bc'?y:2*(8*204+1)/2047-1;
+        await checkNormal(2*u,.5*v,Math.sqrt(1-u*u-v*v),family+' two-channel');
+      }
+      bridge.dispose();bridge=null;
+    }
     // At the last mip, ordinary filtering averages in the transparent green
     // texels. The Studio cutout filter weights RGB by the visible red texels.
     const cutout=texture([255,0,0,255,0,255,0,0,0,255,0,0,255,0,0,255],2,2);
@@ -201,6 +244,25 @@ export async function runThreeTextureSceneChecks(device,T){
           new Uint8Array(16).fill(255),{bytesPerRow:8},[2,2]));
         pool.update(pair);
         await check(orm,1,[76,40,193,255],'native normal write invalidates derived roughness');
+        // Opposing slopes of 0.6 leave mean normal length 0.8. Their
+        // one-axis spread adds 2 * (1/0.8 - 1) * 0.25 to roughness^4.
+        const xy=Uint8Array.of(204,128,51,127,204,128,51,127);
+        const rg=new T.DataTexture(xy.slice(),2,2,T.RGFormat);
+        rg.generateMipmaps=true;rg.minFilter=T.LinearMipmapLinearFilter;rg.needsUpdate=true;
+        hints.set(rg,{kind:'normal'});
+        hints.set(orm,{kind:'toksvig-roughness',normalTexture:rg});
+        pool.prepare([orm,rg]);
+        await check(orm,1,[76,152,193,255],'resident roughness with RG8 normals');
+        rg.image.data.fill(128);rg.needsUpdate=true;pool.update([orm,rg]);
+        await check(orm,1,[76,40,193,255],'RG8 normal-only refresh');
+        rg.image.data.set(xy);rg.needsUpdate=true;orm.needsUpdate=true;
+        pool.update([orm,rg]);
+        await check(orm,1,[76,152,193,255],'RG8 Kaiser roughness');
+        rg.flipY=true;rg.needsUpdate=true;
+        const mixed=decoded(()=>[48,40,23,255]);
+        hints.set(mixed,{kind:'toksvig-roughness',normalTexture:rg});
+        pool.prepare([rg,mixed]);
+        await check(mixed,1,[48,152,23,255],'decoded roughness with RG8 normals');
         const detail=decoded(i=>i%2?[95,127,250,255]:[160,128,250,255]);
         hints.set(detail,{kind:'normal'});
         hints.set(orm,{kind:'toksvig-roughness',normalTexture:detail});

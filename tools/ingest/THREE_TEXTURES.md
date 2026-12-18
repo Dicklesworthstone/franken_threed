@@ -147,7 +147,10 @@ image upload, the GPU uses this same color filter on resident pixels.
 Another full upload can apply the small-mask coverage correction again.
 
 **Roughness.** A linear roughness map can fold tangent-space normal
-variation into green. Both maps need matching dimensions, UV channel,
+variation into green. Linear RGBA8 normals supply XYZ directly. For
+RG8 DataTexture normals, both the upload filter and the GPU mip pass
+recover positive Z from XY before computing directional variation.
+Both maps need matching dimensions, UV channel,
 transform, wrapping and orientation. Each normal scale component must have
 unit magnitude. Directional variation contributes less than isotropic
 variation. Packed occlusion and metalness channels retain their usual

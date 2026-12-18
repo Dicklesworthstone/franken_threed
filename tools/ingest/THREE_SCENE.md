@@ -215,8 +215,10 @@ roughness maps may share one packed texture, use distinct textures, or be used
 individually. Blue modulates metalness; green modulates roughness. By default,
 mutable maps use UV0 and one shared affine transform. With
 `textureTransforms:true`, each map selects UV0–UV3 and its own live affine matrix
-(see `THREE_SCENE_UV.md`). Normal
-mapping currently requires equal X/Y scale. Toon gradient maps use lighting
+(see `THREE_SCENE_UV.md`). Tangent-space normal maps accept independent signed
+X and Y strengths, including live edits on Phong materials. As in r186,
+RG, RGTC2 and RG11 EAC maps reconstruct positive Z from the sampled XY
+before scaling. Other formats retain the sampled Z. Toon gradient maps use lighting
 angle, not geometry UVs. Unsupported combinations remain errors, not ignored
 fields or proof of full material coverage.
 

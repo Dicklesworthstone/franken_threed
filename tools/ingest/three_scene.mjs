@@ -1966,7 +1966,12 @@ export async function createGpuThreeScene(device,scene,{
     }
     if(m.normalMap){
       if(m.normalMapType!==three.TangentSpaceNormalMap)fail('MATERIAL','The current profile requires tangent-space normal maps');
-      if(shading==='phong'&&m.normalScale.x!==m.normalScale.y)fail('MATERIAL','Phong normal maps require equal XY normal scale');
+      // r186 selects NormalRGPacking by source format, even for borrowed views.
+      const format=m.normalMap.format;
+      if(format!==undefined&&(format===three.RGFormat||format===three.RED_GREEN_RGTC2_Format||format===three.RG11_EAC_Format)){
+        options.packedNormalMap=true;
+        textureKey.push('packed-normal');
+      }
       values.normalScale=[m.normalScale.x,m.normalScale.y];
     }
     if(m.aoMap)values.occlusionStrength=m.aoMapIntensity;

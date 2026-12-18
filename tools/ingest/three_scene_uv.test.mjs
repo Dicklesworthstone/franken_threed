@@ -68,6 +68,38 @@ function shadow(h,type='DirectionalLight'){
   h.mesh.castShadow=true;h.mesh.receiveShadow=true;return light;
 }
 function clean(h,b){b.dispose();assert.ok(h.d.buffers.every(x=>x.destroyed));assert.ok(h.d.textures.every(x=>x.destroyed));}
+for(const kind of ['rigid','instances','skin'])
+test(`${kind}: packed Phong normals keep live signed scales independent of reflection, specular and AO`,async()=>{
+  const h=setup('MeshPhongMaterial',kind),m=h.material,n=h.texture(2);
+  n.format=T.RGFormat;n.offset.y=.25;m.normalMap=n;
+  m.normalScale.set(.25,-.75);m.specular.setRGB(.125,.25,.5);m.shininess=37;
+  m.specularMap=h.texture(1);m.aoMap=h.texture(3);m.aoMapIntensity=.625;
+  h.mesh.scale.x=-1;
+  const b=await createGpuThreeScene(h.d,h.scene,options(h,{renderer:{maxDraws:8,instancing:true,renderBundles:true}}));
+  try{
+    const check=(x,y)=>{
+      b.render(h.camera,frame());
+      const draw=colorDraws(h.d).at(-1),w=words(draw);
+      assert.deepEqual([w[27],w[43],w[31],w[23],w[55],w[59],w[63],w[51]],[x,y,-1,.125,.25,.5,37,.625]);
+      assert.deepEqual(uv(draw,2),matrixPacket(n));
+      return draw.pipeline;
+    };
+    const packed=check(.25,-.75);
+    assert.match(packed.fragment.module.code,/mapped\.z = sqrt\(saturate/);
+    m.normalScale.set(-.5,1.5);
+    assert.equal(check(-.5,1.5),packed);
+    // Same borrowed binding, different decoding. Only the packing class
+    // changes the shader. No compressed pixels are uploaded by this fixture.
+    for(const f of [T.RED_GREEN_RGTC2_Format,T.RG11_EAC_Format]){
+      n.format=f;assert.equal(check(-.5,1.5),packed);
+    }
+    n.format=T.RGBAFormat;
+    assert.throws(()=>b.render(h.camera,frame()),{code:'THREE_SCENE_PREPARE'});
+    await b.prepare();
+    assert.doesNotMatch(check(-.5,1.5).fragment.module.code,/mapped\.z = sqrt/);
+    await b.whenIdle();
+  }finally{clean(h,b);}
+});
 for(const type of ['MeshBasicMaterial','MeshLambertMaterial','MeshPhongMaterial','MeshToonMaterial','MeshStandardMaterial'])
 test(`${type}: independent source map matrices stay live without preparation`,async()=>{
   const h=setup(type),base=h.texture(1);h.material.map=base;base.repeat.set(2,3);base.offset.x=.125;

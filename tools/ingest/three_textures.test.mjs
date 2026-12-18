@@ -125,11 +125,11 @@ test('generated sRGB mip passes bind one level at a time and reuse pipelines on 
 });
 
 test('opt-in scene mips use accepted normal pixels and reject incompatible map uses',async()=>{
-  for(const mode of ['parity','enhanced','differentUV','shared','alias']){
+  for(const rg of [false,true])for(const mode of ['parity','enhanced','differentUV','shared','alias']){
     const d=textureDevice(),scene=new T.Scene(),geometry=new T.PlaneGeometry();
-    const normal=make(),rough=make(),map=make();
+    const normal=make(2,2,rg?T.RGFormat:T.RGBAFormat),rough=make(),map=make();
     for(const t of [normal,rough,map]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
-    normal.image.data.set([255,128,128,255,0,127,127,255,0,127,127,255,255,128,128,255]);
+    normal.image.data.set(rg?[255,255,0,0,0,0,255,255]:[255,128,128,255,0,127,127,255,0,127,127,255,255,128,128,255]);
     rough.image.data.set([14,22,32,255,14,22,32,255,14,22,32,255,14,22,32,255]);
     map.image.data.set([255,0,0,255,0,255,0,0,0,255,0,0,255,0,0,255]);
     const material=new T.MeshStandardMaterial({map,alphaTest:.5,normalMap:normal,roughnessMap:rough,metalnessMap:rough});
@@ -174,20 +174,24 @@ test('opt-in scene mips use accepted normal pixels and reject incompatible map u
 });
 
 test('typed pairs use the queued bytes in either order with callbacks and base-only normals',()=>{
+  for(const rg of [false,true])
   for(const baseOnly of [false,true])for(const reverse of [false,true])for(const callbacks of [false,true]){
-    const d=textureDevice(),normal=make(4,2),rough=make(4,2);
+    const d=textureDevice(),normal=make(4,2,rg?T.RGFormat:T.RGBAFormat),rough=make(4,2);
     const batch=reverse?[rough,normal]:[normal,rough];
     for(const t of batch){
       if(t===normal&&baseOnly)continue;
       t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
     }
     for(let i=0;i<8;i++){
-      normal.image.data.set(i%2?[95,127,250,255]:[160,128,250,255],4*i);
+      if(rg)normal.image.data.set(i%2?[51,127]:[204,128],2*i);
+      else normal.image.data.set(i%2?[95,127,250,255]:[160,128,250,255],4*i);
       rough.image.data.set([i*24,40,219-i,255],4*i);
     }
     const hints=new Map([[normal,{kind:'normal'}],[rough,{kind:'toksvig-roughness',normalTexture:normal}]]);
     const p=pool(d,{visualConditioning:true,conditioningHints:hints}),seen=[];
-    const expected=foldToksvigNormalVarianceMips(normal.image,rough.image,{wrapX:false,wrapY:false,directional:true});
+    const expected=rg?generateKaiserMipChain(rough.image,{isSrgb:false,wrapX:false,wrapY:false}):
+      foldToksvigNormalVarianceMips(normal.image,rough.image,{wrapX:false,wrapY:false,directional:true});
+    if(rg)for(const mip of expected.slice(1))for(let i=1;i<mip.data.length;i+=4)mip.data[i]=152;
     if(callbacks)for(const t of batch)t.onUpdate=()=>{
       seen.push(t);
       if(t===rough&&reverse)assert.equal(d.mipPasses.length,2,'ordinary chain precedes callback');

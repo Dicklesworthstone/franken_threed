@@ -100,10 +100,11 @@ const CUTOUT_MIP=IMAGE_MIP+`
   return vec4f(color,textureSampleLevel(source,linearSampler,k.uv,0.0).a);
 }`;
 
-const ROUGHNESS_MIP=IMAGE_MIP+`
+const roughnessMip=packedRG=>IMAGE_MIP+`
 @group(0) @binding(2) var normals: texture_2d<f32>;
 fn axis(p:vec2i)->vec3f {
-  let n=textureLoad(normals,p,0).xyz*2.0-1.0;
+  var n=textureLoad(normals,p,0).xyz*2.0-1.0;${packedRG?`
+  n.z=sqrt(saturate(1.0-dot(n.xy,n.xy)));`:''}
   return n*inverseSqrt(max(dot(n,n),1e-10));
 }
 @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
@@ -809,10 +810,12 @@ export function createGpuThreeTextures(device,{
     // Refreshing only the normal must not replace Kaiser-filtered AO,
     // metalness or alpha with a different reconstruction of the same bytes.
     const greenOnly=normal&&resource.filterShape.kaiser;
-    const key=(filter?.kind??(d.volume?'3d':'2d'))+'/'+d.viewFormat+(greenOnly?'/green':'');
-    const code=normal?ROUGHNESS_MIP:filter?CUTOUT_MIP:d.volume?VOLUME_MIP_SHADER:MIP_SHADER;
+    const packedRG=normal?.filterShape.packedRG;
+    const key=(filter?.kind??(d.volume?'3d':'2d'))+'/'+d.viewFormat+(greenOnly?'/green':'')+(packedRG?'/rg':'');
     let pipeline=pipelines.get(key);
-    if(!pipeline){pipeline=native(()=>device.createRenderPipeline({label:label+'/mips',layout:'auto',
+    if(!pipeline){
+      const code=normal?roughnessMip(packedRG):filter?CUTOUT_MIP:d.volume?VOLUME_MIP_SHADER:MIP_SHADER;
+      pipeline=native(()=>device.createRenderPipeline({label:label+'/mips',layout:'auto',
       vertex:{module:device.createShaderModule({code}),entryPoint:'vs'},
       fragment:{module:device.createShaderModule({code}),entryPoint:'fs',targets:[{format:d.viewFormat,...(greenOnly?{writeMask:2}:{})}]},primitive:{topology:'triangle-list'}}));
       pipelines.set(key,pipeline);}
@@ -848,9 +851,10 @@ export function createGpuThreeTextures(device,{
   // Only a complete upload establishes that every generated level belongs
   // to this base. In particular, updateRanges is cleared during the upload.
   function filterShape(t,d){
+    const packedRG=d.data&&d.format==='rg8unorm';
     if(!pairUploads||d.manual||d.reservedMips||
        d.cube||d.layered||d.video||t.isCanvasTexture||d.nativeAllocation||d.premultiplyAlpha||
-       d.format!=='rgba8unorm'||d.uploads?.length!==1)return null;
+       (!packedRG&&d.format!=='rgba8unorm')||d.uploads?.length!==1)return null;
     const mipped=d.levels>1&&d.sampler.lodMaxClamp!==0&&t.minFilter!==T.LinearFilter&&t.minFilter!==T.NearestFilter;
     // CPU normal moments only need the base, even for a single-level map.
     if(!mipped&&!(d.data&&conditioningHints.get(t)?.kind==='normal'))return null;
@@ -859,7 +863,7 @@ export function createGpuThreeTextures(device,{
       if(t.updateRanges.length&&!d.native2DData||
          d.sampler.addressModeU==='mirror-repeat'||d.sampler.addressModeV==='mirror-repeat')return null;
     }else if(!instance(image,'HTMLImageElement')&&!instance(image,'ImageBitmap')&&!instance(image,'ImageData'))return null;
-    return {width:d.width,height:d.height,mipped,levels:d.levels,linear:d.viewFormat==='rgba8unorm',
+    return {width:d.width,height:d.height,mipped,levels:d.levels,packedRG,linear:packedRG||d.viewFormat==='rgba8unorm',
       flipY:!decodedBitmap&&d.flipY};
   }
   // Bilinear coverage search is bounded to small decoded masks. Retain
@@ -916,7 +920,7 @@ export function createGpuThreeTextures(device,{
       const hint=conditioningHints.get(t);
       if(hint?.kind!=='toksvig-roughness')continue;
       const a=records.get(t)?.resource;
-      if(!a?.filterShape)continue;
+      if(!a?.filterShape||a.filterShape.packedRG)continue;
       // In reverse order both complete data uploads can still use the
       // same Kaiser chain as a normal-first pair, even across onUpdate.
       const pending=pairUploads.get(t);
@@ -951,15 +955,15 @@ export function createGpuThreeTextures(device,{
   // downsampling, so the absence of ranges there cannot prove a full upload.
   function conditionMips(t,d,data){
     const hint=conditioningHints.get(t);
-    if(!hint||d.cube||d.manual||d.premultiplyAlpha||d.format!=='rgba8unorm'||
-        d.sampler.addressModeU==='mirror-repeat'||d.sampler.addressModeV==='mirror-repeat'||
-        data.byteLength!==d.width*d.height*4)return null;
+    // filterShape admits only RGBA8 destinations and RGBA8 or RG8 normals.
+    if(!hint||d.sampler.addressModeU==='mirror-repeat'||d.sampler.addressModeV==='mirror-repeat'||
+        data.byteLength!==d.width*d.height*d.channels)return null;
     const base={width:d.width,height:d.height,data};
     const srgb=d.viewFormat==='rgba8unorm-srgb';
     if(hint.kind==='normal'){
       // An onUpdate hook may replace or mutate the normal pixels before the
       // roughness map uploads. Keep this snapshot only for this upload batch.
-      if(!srgb&&pairUploads.has(t))pairUploads.set(t,{...base,data:data.slice(),flipY:d.flipY});
+      if(!srgb&&pairUploads.has(t))pairUploads.set(t,{...base,channels:d.channels,data:data.slice(),flipY:d.flipY});
       return null;
     }
     if(d.levels===1||d.sampler.lodMaxClamp===0)return null;
@@ -1000,7 +1004,8 @@ export function createGpuThreeTextures(device,{
     if(a.sourceVersion!==t.source.version){
       let conditioned=null;
       a.filterShape=filterShape(t,d);
-      const hint=a.filterShape&&conditioningHints.get(t);
+      const candidate=a.filterShape&&conditioningHints.get(t);
+      const hint=a.filterShape?.packedRG&&candidate?.kind!=='normal'?null:candidate;
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
       else if(d.data){
         if(d.blockUploads){

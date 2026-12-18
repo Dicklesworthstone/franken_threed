@@ -71,7 +71,9 @@
  * present, otherwise a fragment-derivative cotangent frame from current world
  * positions and normal-map UVs. This is not MikkTSpace tangent generation.
  * normalScale (default 1, a number or [x, y] pair, also a per-draw override)
- * scales tangent X/Y before normalization; Phong requires equal components. Tangents are transformed as directions, not normals;
+ * scales tangent X/Y before normalization. For two-channel normal maps,
+ * packedNormalMap recovers positive Z before scaling either axis.
+ * Tangents are transformed as directions, not normals;
  * reflected worlds and back faces preserve the mapped normal's orientation.
  * Collapsed UV derivatives retain the unperturbed normal; no tangent buffers
  * are allocated or synthesized for the derivative path.
@@ -1164,6 +1166,7 @@ function surfaceShader(
   glRows = false,
   panelSurface = false,
   shadowCatcher = false,
+  packedNormalMap = false,
 ) {
   // Keep the original screen-space derivative basis for generated normals.
   const dy = glRows ? "-" : "";
@@ -1230,7 +1233,8 @@ function surfaceShader(
   const normalInput = lit && !(flat && geometryChannels?.normal === false);
   const exterior = panelSurface && solidFinish && normalInput && !surface && !instanceColor;
   const finishNormal = flat ? "flat_normal" : "unit_vector(input.normal)";
-  const mipVariance = lit && studio && normalMapped && useKaplanyanAA;
+  // Reconstructing Z from XY discards the filtered vector length.
+  const mipVariance = lit && studio && normalMapped && !packedNormalMap && useKaplanyanAA;
   // Independent PBR/specular maps must fit with coating/opacity maps, fog and
   // batched draw indices. Pack pairs of UVs into vec4
   // varyings in this profile, without changing the legacy shader interfaces.
@@ -2018,16 +2022,15 @@ ${(() => {
   let tangent = unit_vector(input.tangent.xyz - normal * dot(normal, input.tangent.xyz));
   let bitangent = cross(normal, tangent) * select(-1.0, 1.0, input.tangent.w >= 0.0);`
         }
-  var mapped = normal_map_texel.xyz * 2.0 - vec3<f32>(1.0);${mipVariance ? `
+  var mapped = normal_map_texel.xyz * 2.0 - vec3<f32>(1.0);${packedNormalMap ? `
+  mapped.z = sqrt(saturate(1.0 - dot(mapped.xy, mapped.xy)));` : ""}${mipVariance ? `
   // The length of the averaged tangent normal falls as its lobes diverge.
   // Recover that subpixel variance before normalizing. Ignore quantization
   // near unit length and respect independent X/Y normal-map strengths.
   let bump_scale = vec2f(draw_info.uv_x.w, draw_info.normal_from_local.pad0);
   let subpixel = smoothstep(1.0, 2.0, max(bump_pixels.x,bump_pixels.y));
   let slope_variance = subpixel * max(0.0, 0.985 - dot(mapped,mapped)) * 0.5 * dot(bump_scale,bump_scale);` : ""}
-  // Source normalScale X in word 27; Y in matrix padding word 55 (Phong keeps
-  // that word for specular G and admits only equal X/Y scales).
-  mapped = vec3<f32>(mapped.xy * vec2<f32>(draw_info.uv_x.w, ${phong ? "draw_info.uv_x.w" : "draw_info.normal_from_local.pad0"}), mapped.z);
+  mapped = vec3<f32>(mapped.xy * vec2<f32>(draw_info.uv_x.w, ${phong ? "draw_info.world_from_local[2].w" : "draw_info.normal_from_local.pad0"}), mapped.z);
   normal = unit_vector(tangent * mapped.x + bitangent * mapped.y + normal * mapped.z);`
       : ""
   }
@@ -2239,8 +2242,8 @@ function packLighting(input, output, indirectLights, threeLights, capacity, bulb
     if (!Number.isFinite(v)) fail("ANIMATION_RENDER_VALUE", "Lighting exceeds finite f32");
 }
 /** Source normalScale: a number (both axes) or an [x, y] pair, e.g. GLTFLoader's
- * (1, -1) for derivative tangent frames. Phong reuses word 55 and needs x === y. */
-function normalScalePair(value, phong) {
+ * (1, -1) for derivative tangent frames. */
+function normalScalePair(value) {
   let pair;
   if (typeof value === "number") pair = [value, value];
   else if ((Array.isArray(value) || value instanceof Float32Array || value instanceof Float64Array) && value.length === 2) pair = [value[0], value[1]];
@@ -2248,7 +2251,6 @@ function normalScalePair(value, phong) {
   for (const v of pair)
     if (typeof v !== "number" || !Number.isFinite(Math.fround(v)))
       fail("ANIMATION_RENDER_VALUE", "Normal scale must be finite f32");
-  if (phong && pair[0] !== pair[1]) fail("ANIMATION_RENDER_OPTIONS", "Phong normal maps require equal X/Y normal scale");
   return pair;
 }
 
@@ -3210,6 +3212,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               glRows,
               variant.includes("panel-"),
               variant.includes("catcher-"),
+              variant.includes("packed-rg-"),
             )
           : ANIMATION_RENDER_WGSL;
     const module = device.createShaderModule({label, code});
@@ -3622,6 +3625,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         ...COAT_FIELDS,
         "mutableClearcoat",
         "normalScale",
+        "packedNormalMap",
         "occlusionStrength",
         "uvTransform",
         "shading",
@@ -3766,7 +3770,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       (!lit && mapMask & 30) ||
       (mode !== 2 && !phong && !toon && !matcap && mapMask & 2) ||
       (matcap && mapMask & 24) ||
-      (!(mapMask & 4) && options.normalScale !== undefined) ||
+      (!(mapMask & 4) && (options.normalScale !== undefined || options.packedNormalMap !== undefined)) ||
+      (options.packedNormalMap !== undefined && typeof options.packedNormalMap !== "boolean") ||
       (!(mapMask & 16) && options.occlusionStrength !== undefined)
     ) {
       fail("ANIMATION_RENDER_OPTIONS", "Texture parameters do not apply to shading model");
@@ -3774,7 +3779,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     const occlusionStrength = finite(options.occlusionStrength ?? 1, "Occlusion strength");
     if (occlusionStrength < 0 || occlusionStrength > 1)
       fail("ANIMATION_RENDER_VALUE", "Occlusion strength must be in [0,1]");
-    const normalScale = normalScalePair(options.normalScale ?? 1, phong);
+    const normalScale = normalScalePair(options.normalScale ?? 1);
     const derivative =
       (mapMask & 132) !== 0 &&
       (flat || !(mutable ? mutable.channels.tangent : gpu.vertexLayout.attributes.some(
@@ -3965,6 +3970,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       (noSurface ? "no-surface-" : "") +
       (coated ? "coat-" : "") +
       (derivative ? "derivative-" : "") +
+      (options.packedNormalMap ? "packed-rg-" : "") +
       (coordinateMask ? `uv-${coordinateMask}-` : "") +
       (channelKey ? `channels-${channelKey}-` : "") +
       attributeVariant + (mutable ? geometryVariant(layout, geometryColors, instances) : "");
@@ -4665,10 +4671,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           fail("ANIMATION_RENDER_OPTIONS", "Normal scale requires a normal map");
         if (record.mapMask & 128 && !(record.mapMask & 4))
           staged[offset + 31] = determinant < 0 ? -1 : 1;
+        let normalScaleY;
         if (record.mapMask & 4) {
-          const scale = input.normalScale === undefined ? record.normalScale : normalScalePair(input.normalScale, record.mode === 3);
-          // Reuse the UV rows' unused W components; the uniform arena stays 256 bytes.
-          // Y is written after the normal matrix below (its padding word 55).
+          const scale = input.normalScale === undefined ? record.normalScale : normalScalePair(input.normalScale);
+          normalScaleY = scale[1];
           staged[offset + 27] = scale[0];
           staged[offset + 31] = determinant < 0 ? -1 : 1;
         }
@@ -4736,8 +4742,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             const grid = finish && surfaceLight?.tileGrid?.(input.source.object);
             staged[offset + 39] = grid >= 2 ? grid : finish;
           }
-          if (record.mapMask & 4 && record.mode !== 3)
-            staged[offset + 55] = (input.normalScale === undefined ? record.normalScale : normalScalePair(input.normalScale, false))[1];
+          // Phong stores specular G at 55. Its normal-mapped draws can use
+          // affine word 43 instead, since only unmapped panels need it.
+          if (record.mapMask & 4) staged[offset + (record.mode === 3 ? 43 : 55)] = normalScaleY;
           if (record.mapMask & 16) {
             const strength = finite(
               input.occlusionStrength ?? record.occlusionStrength,

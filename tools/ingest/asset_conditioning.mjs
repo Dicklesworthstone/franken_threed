@@ -189,6 +189,7 @@ export function foldToksvigRoughnessScalar(baseRoughness, nAvgLen, spread = 1) {
 /**
  * Folds sub-texel normal-map variance from `normalBase` into glTF metallic-roughness
  * mips `1..N` (Green channel), leaving mip 0 and flat-normal maps bit-identical.
+ * Two-channel normals store tangent XY and imply a positive Z hemisphere.
  */
 export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
   wrapX = true, wrapY = true, directional = false,
@@ -204,11 +205,12 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
   const stride = directional ? 5 : 3;
   const sums = nested ? new Float64Array(levels[1].width * levels[1].height * stride) : null;
   const unitN = nested ? null : new Float32Array(nw * nh * 3);
+  const packedRG = normalBase.channels === 2;
   function unpack(i, dst, at) {
-    const o = i * 4;
+    const o = i * (packedRG ? 2 : 4);
     const x = (normalBase.data[o] / 255) * 2 - 1;
     const y = (normalBase.data[o + 1] / 255) * 2 - 1;
-    const z = (normalBase.data[o + 2] / 255) * 2 - 1;
+    const z = packedRG ? Math.sqrt(Math.max(0, 1 - (x*x + y*y))) : (normalBase.data[o + 2] / 255) * 2 - 1;
     const l = Math.hypot(x, y, z);
     dst[at] = l > 1e-6 ? x / l : 0;
     dst[at + 1] = l > 1e-6 ? y / l : 0;

@@ -13,7 +13,8 @@ let device;
 try {
   const adapter=await navigator.gpu?.requestAdapter();
   if(!adapter)throw Error('No WebGPU adapter; texture checks have not passed.');
-  device=await adapter.requestDevice();
+  const requiredFeatures=['texture-compression-bc','texture-compression-etc2'].filter(f=>adapter.features.has(f));
+  device=await adapter.requestDevice({requiredFeatures});
   globalThis.__f3dThreeTextureResult=await runThreeTextureSceneChecks(device,THREE);
 } catch(error) {
   globalThis.__f3dThreeTextureResult={status:'failed',error:error.stack||String(error)};
