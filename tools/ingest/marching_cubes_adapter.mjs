@@ -12,7 +12,7 @@
 import {instantiateNumericKernel,isNumericIntrinsic,isolatedNumericF32View,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
-const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn;
+const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn, create=Object.create;
 const prototype=Object.getPrototypeOf,setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add;
 const materialPrototypes=new WeakSet();
 // The primordial object is an ordinary identity, not an application's chain.
@@ -35,7 +35,12 @@ const moduleType=data(wasm,'Module'),instanceType=data(wasm,'Instance'),memoryTy
 const memoryPrototype=memoryType?.prototype;
 const moduleMethods=['customSections','imports','exports'].map(key=>[key,data(moduleType,key)]);
 const grow=data(memoryPrototype,'grow'),bufferGetter=memoryPrototype && descriptor(memoryPrototype,'buffer')?.get;
+const arrayType=Array,arrayPush=data(arrayType.prototype,'push');
 function platformIntact() {
+  // Check before destructuring method pairs, reading the snapshot or packing
+  // field arguments. None of those private arrays should reach caller hooks.
+  if(data(globalThis,'Array')!==arrayType || !numericArrayIterationIntact() ||
+     data(arrayType.prototype,'push')!==arrayPush)return false;
   if (!wasm || data(globalThis,'WebAssembly')!==wasm || data(wasm,'Module')!==moduleType ||
       data(wasm,'Instance')!==instanceType || data(wasm,'Memory')!==memoryType ||
       data(memoryType,'prototype')!==memoryPrototype || data(memoryPrototype,'grow')!==grow ||
@@ -124,7 +129,9 @@ function kernelFor(record) {
   return record.kernel;
 }
 function snapshot(object) {
-  const values={};
+  // Public fields are already own data properties. Mirroring them must never
+  // consult an application setter on Object.prototype.
+  const values=create(null);
   for (const key of names) {
     const d=own(object,key);
     if (!d || (key==='count' && !d.writable)) return null;
@@ -418,14 +425,15 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   if (receiver!==object || !objects.has(object)) return fallback('MARCHING_CUBES_RECEIVER');
   const record=dispatches.get(token);
   if (!record) return fallback('MARCHING_CUBES_UNREGISTERED');
+  if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   let input=snapshot(object);
   if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
-  if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   const initialized=record.attempted;
   const kernel=kernelFor(record);
   if (!kernel) return fallback(record.initializationFailure);
   // Initialization can encounter host policy hooks. Re-read admitted data.
   if (!initialized) {
+    if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
     input=snapshot(object);
     if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   }
@@ -514,7 +522,7 @@ export function createMarchingCubesBallRecipe(prepare,scalarCount,countIndex,mat
   const token=Object.freeze({});ballRecipes.set(token,{prepare,scalarCount,countIndex,math,condition,planes});return token;
 }
 function ballPlatform(recipe) {
-  if(!numericArrayIterationIntact()||!platformIntact()||data(globalThis,'Math')!==mathObject)return false;
+  if(!platformIntact()||data(globalThis,'Math')!==mathObject)return false;
   for(const name of ['sign','abs','sqrt','floor',...recipe.math])
     if(!ballMath.get(name)||data(mathObject,name)!==ballMath.get(name))return false;
   return true;
@@ -847,12 +855,12 @@ export function tryMarchingCubesField(receiver,object,token,name,locals,color) {
   if (receiver!==object || !objects.has(object)) return fallback('MARCHING_CUBES_RECEIVER');
   const record=dispatches.get(token)?.fields?.get(name);
   if (!record) return fallback('MARCHING_CUBES_UNREGISTERED');
-  if(name==='reset'&&tryResetInPlace(object,record.resetIterationLimit)){
+  if(name==='reset'&&data(globalThis,'Array')===arrayType&&tryResetInPlace(object,record.resetIterationLimit)){
     stats.inPlaceCalls=(stats.inPlaceCalls??0)+1;stats.lastFailure=null;return true;
   }
+  if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   let values=fieldInput(record,object,locals,color);
   if (!values) return fallback('MARCHING_CUBES_FIELD_GUARD');
-  if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   const initialized=record.attempted;
   const kernel=kernelFor(record);
   if (!kernel) return fallback(record.initializationFailure);

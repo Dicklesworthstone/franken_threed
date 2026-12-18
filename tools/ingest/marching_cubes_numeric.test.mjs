@@ -274,8 +274,44 @@ function polygonize(effect,pages=2048,binary=artifact.wasm) {
   registerMarchingCubesObject(effect);
   registerMarchingCubesObject(effect.material);
   const token=createMarchingCubesDispatch(Buffer.from(binary).toString('base64'),oracle.edgeTable,oracle.triTable,pages);
-  return ()=>tryMarchingCubesUpdate(effect,effect,token,...effect.__f3dLists);
+  // Like the emitted addon, pass the three private lists without iterating at call time.
+  const [positions,normals,colors]=effect.__f3dLists;
+  return ()=>tryMarchingCubesUpdate(effect,effect,token,positions,normals,colors);
 }
+
+test('late array hooks retain the source update without observing private dispatch work',()=>{
+  const [actual,expected]=pair(12,7,1000),run=polygonize(actual);
+  for(const effect of [actual,expected])effect.addBall(.5,.5,.5,1,12);
+  const hooks=[[Array.prototype,Symbol.iterator],[Array.prototype,'push'],[globalThis,'Array']];
+  for(const [target,key] of hooks){
+    const original=Object.getOwnPropertyDescriptor(target,key);
+    let calls=0,accepted;
+    try {
+      Object.defineProperty(target,key,{configurable:true,get(){calls++;throw Error('array hook');}});
+      accepted=run();
+      if(!accepted)actual.update();
+    } finally {Object.defineProperty(target,key,original);}
+    assert.equal(calls,0);
+    assert.equal(accepted,false);
+    expected.update();sameEffect(actual,expected);
+    assert.equal(run(),true);expected.update();sameEffect(actual,expected);
+  }
+  const stats=marchingCubesDiagnostics(actual);
+  assert.equal(stats.fallbackCalls,hooks.length);assert.equal(stats.wasmCalls,hooks.length);
+});
+
+test('copying own field values into a private snapshot cannot invoke an inherited setter',()=>{
+  const [actual,expected]=pair(12,7,1000),run=polygonize(actual);
+  for(const effect of [actual,expected])effect.addBall(.5,.5,.5,1,12);
+  assert.equal(Object.hasOwn(Object.prototype,'isolation'),false);
+  let calls=0,accepted;
+  try {
+    Object.defineProperty(Object.prototype,'isolation',{configurable:true,set(){calls++;throw Error('setter');}});
+    accepted=run();
+  } finally {delete Object.prototype.isolation;}
+  assert.equal(calls,0);assert.equal(accepted,true);
+  expected.update();sameEffect(actual,expected);
+});
 
 test('bounded surface batches preserve triangle order, edge history and untouched tails',()=>{
   const pages=3,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
