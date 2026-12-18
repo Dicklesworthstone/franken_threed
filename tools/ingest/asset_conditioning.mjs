@@ -1,7 +1,7 @@
 /**
- * OPT-IN (`--visual-preset studio|cinematic`, `isParity: false`) Build-Time
- * Texture Conditioning (`F3D-VQ2.19`, `0.00 ms` runtime GPU cost,
- * `0 B` extra VRAM), mirroring `crates/f3d-assets/src/texture_conditioning.rs`
+ * Opt-in texture conditioning (`--visual-preset studio|cinematic`, `F3D-VQ2.19`).
+ * The live uploader also runs these filters on eligible source updates.
+ * Offline defaults mirror `crates/f3d-assets/src/texture_conditioning.rs`
  * (with offline MikkTSpace tangent generation in `crates/f3d-assets/src/mesh_opt.rs`):
  * - Toksvig / vMF normal-map variance folding into roughness mips `1..N`
  * - Coverage-preserving alpha-test (`MASK`) mipmaps across mips `1..N`
@@ -248,14 +248,19 @@ export function measureAlphaCoverage(img, alphaTest = 0.5) {
  */
 export function generateCoveragePreservingAlphaMips(base, {
   alphaTest = 0.5,
+  shaderCutoff = false,
   isSrgb = true,
   wrapX = true,
   wrapY = true,
 } = {}) {
   const levels = generateKaiserMipChain(base, { isSrgb, wrapX, wrapY, alphaWeightedRgb: true });
-  const alphaCut = Math.max(1 / 255, Math.min(254 / 255, alphaTest));
-  const thresh = roundU8(alphaCut);
-  const targetCov = measureAlphaCoverage(base, alphaCut);
+  // The live shader discards sampled alpha below its f32 cutoff. Use the
+  // first passing UNORM8 value, including exact ties and opaque-only masks.
+  const cutoff = Math.fround(alphaTest);
+  const lower = Math.floor(cutoff * 255);
+  const thresh = shaderCutoff ? lower + Number(Math.fround(lower / 255) < cutoff)
+    : roundU8(Math.max(1 / 255, Math.min(254 / 255, alphaTest)));
+  const targetCov = measureAlphaCoverage(base, thresh / 255);
   if (targetCov <= 0 || targetCov >= 1) return levels;
 
   for (let lvl = 1; lvl < levels.length; lvl++) {

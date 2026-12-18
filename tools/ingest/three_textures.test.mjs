@@ -145,16 +145,52 @@ test('opt-in scene mips use accepted normal pixels and reject incompatible map u
       assert.equal(bridge.diagnostics.textures.conditionedUploads,expected.length);
       assert.deepEqual([...rough.image.data.slice(0,4)],[14,22,32,255]);
       if(mode==='enhanced'){
+        const passes=d.mipPasses.length;
+        normal.offset.x=.25;await bridge.prepare();
+        assert.equal(d.mipPasses.length,passes+1,'changed UV pairing invalidates the roughness mips');
+        normal.offset.x=0;normal.needsUpdate=true;rough.needsUpdate=true;await bridge.prepare();
+        assert.equal(bridge.diagnostics.textures.conditionedUploads,3);
+        normal.needsUpdate=true;await bridge.prepare();
+        assert.equal(d.mipPasses.length,passes+4,'a new normal upload invalidates the earlier roughness result');
         const before=d.textureWrites.length;
         normal.image.data.fill(255); // CPU-only normal edit cannot feed a later roughness mip
         map.image.data.fill(0);map.addUpdateRange(4,4);map.needsUpdate=true;
         rough.needsUpdate=true;await bridge.prepare();
         assert.equal(d.textureWrites.length,before+2,'partial map and unmatched roughness use GPU downsampling');
-        assert.equal(bridge.diagnostics.textures.conditionedUploads,2);
+        assert.equal(bridge.diagnostics.textures.conditionedUploads,3);
         assert.deepEqual([...d.textureWrites[0].destination.texture.levels[0].slice(0,4)],[255,0,0,255]);
       }
     }finally{bridge.dispose();}
   }
+});
+
+test('live alpha coverage follows the first visible UNORM8 texel across cutoff changes',async()=>{
+  const d=textureDevice(),scene=new T.Scene(),map=make();
+  map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
+  const material=new T.MeshBasicMaterial({map,alphaTest:.55});
+  scene.add(new T.Mesh(new T.PlaneGeometry(),material));
+  const setAlpha=values=>map.image.data.set(values.flatMap(a=>[255,0,0,a]));
+  setAlpha([140,140,140,148]);
+  const bridge=await createGpuThreeScene(d,scene,{three:T,texture:{visualConditioning:true}});
+  try{
+    const mipAlpha=()=>{
+      const last=d.textureWrites.at(-1);
+      assert.equal(last.destination.mipLevel,1);
+      return last.pixels[3];
+    };
+    assert.ok(mipAlpha()<141,'one visible texel out of four rounds to zero at 1x1');
+    material.alphaTest=140/255;map.needsUpdate=true;await bridge.prepare();
+    assert.equal(mipAlpha(),142,'texels exactly at the cutoff stay visible');
+    material.alphaTest=.999;setAlpha([250,255,255,255]);map.needsUpdate=true;await bridge.prepare();
+    assert.equal(mipAlpha(),255,'only opaque texels pass a cutoff above 254/255');
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,3);
+    const other=new T.Mesh(new T.PlaneGeometry(),new T.MeshBasicMaterial({map}));
+    scene.add(other);await bridge.prepare();
+    assert.equal(d.mipPasses.length,1,'new shared use falls back to ordinary GPU filtering');
+    assert.equal(bridge.diagnostics.textures.uploads,3);
+    scene.remove(other);map.needsUpdate=true;await bridge.prepare();
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,4,'a removed conflict no longer blocks conditioning');
+  }finally{bridge.dispose();}
 });
 
 test('authored mips are uploaded verbatim with no generated replacement levels',()=>{

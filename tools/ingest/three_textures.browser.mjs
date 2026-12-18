@@ -73,6 +73,14 @@ export async function runThreeTextureSceneChecks(device,T){
       bridge.render(camera,frame);await bridge.whenIdle();
       pixel(await image(),32,32,visualConditioning?[255,0,0,255]:[128,128,0,255],
         visualConditioning?'conditioned cutout mip':'ordinary cutout mip');
+      if(visualConditioning){
+        const original=cutout.image.data.slice();cutout.image.data.fill(255);
+        material.alphaTest=0;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+        pixel(await image(),32,32,[128,128,0,255],'opaque mip restored from resident pixels');
+        material.alphaTest=.5;cutout.image.data.set(original);cutout.needsUpdate=true;
+        await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+        pixel(await image(),32,32,[255,0,0,255],'cutout mip after a fresh upload');
+      }
       bridge.dispose();bridge=null;
     }
     if(errors.length)throw Error(errors.join('\n'));

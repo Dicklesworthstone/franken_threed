@@ -122,7 +122,9 @@ not establish browser pixel parity.
 
 With `texture.visualConditioning` enabled, the scene bridge can use the
 JavaScript asset filters on full RGBA8 DataTexture uploads. Alpha-tested
-color maps use alpha-weighted, coverage-preserving mips. Linear roughness
+color maps use alpha-weighted mips that target the base level's coverage
+at the first normalized byte value passing the shader's float32 cutoff.
+Coarse levels can only approximate that coverage. Linear roughness
 maps can fold normal variance into the green channel when a matching normal
 map was uploaded earlier in the same batch. Pairing requires matching
 dimensions, UV channel and transform, wrapping and orientation. The owner
@@ -132,6 +134,10 @@ copy at the end of that batch.
 The source array, level zero and authored mipmaps keep their normal upload
 semantics. Partial row updates regenerate from GPU pixels. Conflicting map
 uses, unavailable pairs and premultiplied inputs keep the ordinary filter.
+If material usage, the cutoff or an accepted normal map invalidates a
+conditioned chain, the owner restores ordinary mips from GPU level zero.
+It does not read unrequested CPU edits or replay the upload callback.
+The next eligible full upload can apply the filters again.
 The parity preset leaves these visual changes off. The texture diagnostic
 `conditionedUploads` counts uploaded chains that used the filters.
 
