@@ -154,16 +154,83 @@ test('opt-in scene mips use accepted normal pixels and reject incompatible map u
         assert.equal(bridge.diagnostics.textures.conditionedUploads,3);
         normal.needsUpdate=true;await bridge.prepare();
         assert.equal(d.mipPasses.length,passes+4,'a new normal upload invalidates the earlier roughness result');
+        const accepted=d.textureWrites.at(-1).destination.texture;
+        assert.equal(d.mipPasses.at(-1).groups.get(0).entries[2].resource.texture,accepted);
+        assert.equal(bridge.diagnostics.textures.conditionedUploads,4);
         const before=d.textureWrites.length;
         normal.image.data.fill(255); // CPU-only normal edit cannot feed a later roughness mip
         map.image.data.fill(0);map.addUpdateRange(4,4);map.needsUpdate=true;
         rough.needsUpdate=true;await bridge.prepare();
-        assert.equal(d.textureWrites.length,before+2,'partial map and unmatched roughness use GPU downsampling');
-        assert.equal(bridge.diagnostics.textures.conditionedUploads,3);
+        assert.equal(d.textureWrites.length,before+2,'partial map and roughness-only update use GPU downsampling');
+        assert.equal(bridge.diagnostics.textures.conditionedUploads,5);
+        assert.equal(d.mipPasses.at(-1).groups.get(0).entries[2].resource.texture,accepted);
+        const stable=d.mipPasses.length;
+        await bridge.prepare();
+        assert.equal(d.mipPasses.length,stable,'no repeated downsampling on an unchanged frame');
         assert.deepEqual([...d.textureWrites[0].destination.texture.levels[0].slice(0,4)],[255,0,0,255]);
       }
     }finally{bridge.dispose();}
   }
+});
+
+test('typed pairs use the queued bytes in either order with callbacks and base-only normals',()=>{
+  for(const baseOnly of [false,true])for(const reverse of [false,true])for(const callbacks of [false,true]){
+    const d=textureDevice(),normal=make(4,2),rough=make(4,2);
+    const batch=reverse?[rough,normal]:[normal,rough];
+    for(const t of batch){
+      if(t===normal&&baseOnly)continue;
+      t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+    }
+    for(let i=0;i<8;i++){
+      normal.image.data.set(i%2?[95,127,250,255]:[160,128,250,255],4*i);
+      rough.image.data.set([i*24,40,219-i,255],4*i);
+    }
+    const hints=new Map([[normal,{kind:'normal'}],[rough,{kind:'toksvig-roughness',normalTexture:normal}]]);
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints}),seen=[];
+    const expected=foldToksvigNormalVarianceMips(normal.image,rough.image,{wrapX:false,wrapY:false,directional:true});
+    if(callbacks)for(const t of batch)t.onUpdate=()=>{
+      seen.push(t);
+      if(t===rough&&reverse)assert.equal(d.mipPasses.length,2,'ordinary chain precedes callback');
+      t.image.data.fill(0);
+    };
+    try{
+      p.prepare(batch);p.update(batch);
+      assert.deepEqual(seen,callbacks?batch:[]);
+      assert.equal(p.diagnostics.conditionedUploads,1);
+      assert.equal(d.mipPasses.length,(baseOnly?0:2)+(callbacks&&reverse?2:0));
+      assert.deepEqual(d.textureWrites.filter(w=>w.destination.mipLevel>0).map(w=>w.pixels),
+        expected.slice(1).map(m=>m.data));
+    }finally{p.dispose();}
+  }
+});
+
+test('partial source writes and interrupted batches cannot publish stale roughness levels',()=>{
+  const d=textureDevice(),n=make(),r=make();
+  const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
+  const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+  for(const t of [n,r]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+  try{
+    p.prepare([r]);
+    assert.equal(d.mipPasses.length,1,'missing normal keeps ordinary chain');
+    const stop=new Error('normal upload callback');
+    n.onUpdate=()=>{throw stop;};
+    r.needsUpdate=true;
+    assert.throws(()=>p.prepare([r,n]),e=>e===stop);
+    assert.equal(d.mipPasses.length,3,'both chains exist even after a callback exception');
+    p.prepare([r,n]);
+    assert.equal(p.diagnostics.conditionedUploads,1,'retry uses the acknowledged GPU normal');
+    n.onUpdate=null;
+    for(const changed of [n,r]){
+      const count=p.diagnostics.conditionedUploads;
+      changed.addUpdateRange(0,4);changed.needsUpdate=true;
+      p.update([r,n]);p.update([r,n]);
+      assert.equal(changed.updateRanges.length,0);
+      assert.equal(p.diagnostics.conditionedUploads,count);
+      assert.equal(d.mipPasses.at(-1).groups.get(0).entries.length,2,'ordinary mip after partial write');
+      changed.needsUpdate=true;p.update([r,n]);
+      assert.equal(p.diagnostics.conditionedUploads,count+1,'full upload restores the resident pair');
+    }
+  }finally{p.dispose();}
 });
 
 test('separable Kaiser rows keep the scalar filter bytes on odd, mixed-wrap and one-row levels', () => {

@@ -142,6 +142,9 @@ export async function runThreeTextureSceneChecks(device,T){
       }
       try{
         pool.prepare(batch);await pool.whenIdle();
+        // Both normal and packed texture have one generated level. The large
+        // mask has eight. Only the small enhanced mask writes CPU levels.
+        if(pool.diagnostics.mipPasses!==(visualConditioning?10:11))throw Error('Duplicate or missing mip generation');
         await check(small,0,[255,0,0,140],'decoded source level');
         if(!visualConditioning){
           await check(small,1,[225,137,0,105],'ordinary sRGB mask');
@@ -171,6 +174,58 @@ export async function runThreeTextureSceneChecks(device,T){
           Uint8Array.of(9,31,85,127),{bytesPerRow:4},[1,1]));
         normal.needsUpdate=true;pool.update(batch);
         await check(rough,1,[9,31,85,127],'explicit GPU mip survives a later normal upload');
+        const n=texture([160,128,250,255,95,127,250,255,160,128,250,255,95,127,250,255],2,2);
+        const orm=texture(Array(4).fill([48,40,23,255]).flat(),2,2);
+        for(const t of [n,orm]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+        hints.set(n,{kind:'normal'});
+        hints.set(orm,{kind:'toksvig-roughness',normalTexture:n});
+        const pair=[orm,n];
+        pool.prepare(pair);
+        await check(orm,1,[48,93,23,255],'data roughness before normal');
+        orm.image.data.fill(0); // The packed values belong to the accepted upload.
+        for(let i=0;i<4;i++)n.image.data.set([128,128,255,255],4*i);
+        n.needsUpdate=true;pool.update(pair);
+        await check(orm,1,[48,40,23,255],'data normal flattens without a new roughness upload');
+        for(let i=0;i<4;i++)n.image.data.set(i%2?[95,127,250,255]:[160,128,250,255],4*i);
+        n.needsUpdate=true;pool.update(pair);
+        await check(orm,1,[48,93,23,255],'data normal detail returns');
+        n.image.data.fill(0);
+        for(let i=0;i<4;i++)orm.image.data.set([76,40,193,255],4*i);
+        orm.needsUpdate=true;pool.update(pair);
+        await check(orm,1,[76,93,193,255],'data roughness uses resident normal only');
+        n.offset.x=.25;pool.update(pair);
+        await check(orm,1,[76,40,193,255],'mismatched data UVs restore ordinary filtering');
+        n.offset.x=0;pool.update(pair);
+        await check(orm,1,[76,93,193,255],'restored data UVs resume filtering');
+        pool.writeTexture(n,dst=>device.queue.writeTexture({texture:dst},
+          new Uint8Array(16).fill(255),{bytesPerRow:8},[2,2]));
+        pool.update(pair);
+        await check(orm,1,[76,40,193,255],'native normal write invalidates derived roughness');
+        const detail=decoded(i=>i%2?[95,127,250,255]:[160,128,250,255]);
+        hints.set(detail,{kind:'normal'});
+        hints.set(orm,{kind:'toksvig-roughness',normalTexture:detail});
+        pool.prepare([orm,detail]);
+        await check(orm,1,[76,40,193,255],'mixed maps with opposite upload orientations');
+        orm.flipY=true;orm.needsUpdate=true;pool.prepare([orm,detail]);
+        await check(orm,1,[76,93,193,255],'typed packed texture with decoded normal');
+        const packed=decoded(()=>[16,40,145,255]);
+        hints.set(packed,{kind:'toksvig-roughness',normalTexture:n});
+        n.flipY=true;n.image.data.set(detail.image.data);n.needsUpdate=true;
+        pool.prepare([packed,n]);
+        await check(packed,1,[16,93,145,255],'decoded packed texture with typed normal');
+        const striped=texture(Array.from({length:8},(_,i)=>i%4<2?[255,40,0,175]:[0,40,255,100]).flat(),4,2);
+        const grooves=texture(Array.from({length:8},(_,i)=>i%2?[95,127,250,255]:[160,128,250,255]).flat(),4,2);
+        for(const t of [striped,grooves]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+        hints.set(grooves,{kind:'normal'});
+        hints.set(striped,{kind:'toksvig-roughness',normalTexture:grooves});
+        pool.prepare([striped,grooves]);
+        await check(striped,1,[240,93,15,171],'Kaiser packed edge with grooves');
+        for(let i=0;i<8;i++)grooves.image.data.set([128,128,255,255],i*4);
+        grooves.needsUpdate=true;pool.update([grooves,striped]);
+        await check(striped,1,[240,40,15,171],'normal-only refresh leaves packed edges intact');
+        for(let i=0;i<8;i++)striped.image.data.set([17,40,162,201],i*4);
+        striped.needsUpdate=true;pool.update([striped,grooves]);
+        await check(striped,1,[17,40,162,201],'new packed upload replaces every channel');
         await pool.whenIdle();
       }finally{pool.dispose();}
     }

@@ -62,7 +62,7 @@ function fixture({source: sourceOptions, destination: destinationOptions, colorI
   const events = [], copies = [], submissions = [], writes = [], controls = {};
   let references = 0;
   let storageBusy = false, targetBusy = false, storageValidation = Promise.resolve();
-  const device = {limits: {maxTextureDimension2D: 8192, maxTextureDimension3D: 2048},
+  const device = {limits: {maxTextureDimension2D: 8192, maxTextureDimension3D: 2048, maxTextureArrayLayers: 16},
     createCommandEncoder() {
       let command;
       return {copyTextureToTexture(from, to, size) {
@@ -150,6 +150,14 @@ for (const format of ['rgba8unorm', 'rgba16float', 'r32float', 'rg32float', 'rgb
     assert.equal(f.copies[0].from.mipLevel, 1); assert.equal(f.copies[0].to.mipLevel, 2);
     assert.equal(f.submissions.length, 1); await f.idle();
   });
+
+test('a small mip copy cannot bypass the destination array layer limit', () => {
+  const f = fixture({destination:{viewDimension:'2d-array', depth:17}});
+  const copy=f.capture(box(0,0,0,1,1,1),point(0,0,0),1,2);
+  assert.throws(()=>copy.issue(),{code:'THREE_STORAGE_COPY_LIMIT'});
+  assert.equal(f.submissions.length,0);
+  assert.equal(f.references,0);
+});
 
 for (const from of ['2d-array', '3d']) for (const to of ['2d-array', '3d'])
   test(`authored mip subvolumes preserve neighbors (${from} to ${to})`, async () => {

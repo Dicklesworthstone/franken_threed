@@ -153,13 +153,19 @@ unit magnitude. Directional variation contributes less than isotropic
 variation. Packed occlusion and metalness channels retain their usual
 filtering.
 
-- Two decoded images with matching generated mip chains use the GPU.
-  Each roughness level incorporates the spread between directions at
-  the preceding normal level. The owner resolves pairs in either upload
-  order and revisits them when just the normal image changes.
-- Two DataTextures use the JavaScript filter when the normal map uploads
-  first in the same batch. It snapshots the queued bytes for that batch
-  and reuses partial sums for nested power-of-two footprints.
+- Two complete, tightly packed DataTexture uploads in one batch use the
+  JavaScript Kaiser filter in either order. It snapshots the queued bytes
+  for that batch and reuses sums for nested power-of-two footprints.
+  A single-level data normal can supply these sums from its base.
+- Decoded images and mixed image/DataTexture pairs with matching generated
+  mip chains use the GPU. Each roughness level incorporates the spread
+  between directions at the preceding normal level. If roughness arrives
+  first, the owner can wait for the normal and generate the chain once.
+  Upload callbacks still see complete levels in the original order.
+- When only one map uploads, the GPU can reuse the other map's resident
+  levels. A normal-only refresh preserves packed channels that already
+  received Kaiser filtering. An explicit GPU write to a map prevents the
+  owner from treating it as a generated chain until a fresh upload.
 
 Decoded sources include HTML images, ImageBitmap and ImageData. Canvas,
 video, partial row updates, premultiplied inputs, nonmip samplers and

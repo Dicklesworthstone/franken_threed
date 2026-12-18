@@ -1108,7 +1108,7 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
 }, async t => {
   const a = app(`
     import * as T from '${webgl?'three/legacy':'three/webgpu'}';
-    export async function draw(maskUrl) {
+    export async function draw(maskUrl,mixed=false) {
       const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}();
       ${webgl?'':'await renderer.init();'}
       renderer.setSize(128,128);
@@ -1126,7 +1126,23 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
       const material=new T.MeshStandardMaterial({map,alphaTest:.5,normalMap,roughnessMap,metalnessMap:roughnessMap});
       const mesh=new T.Mesh(new T.PlaneGeometry(2,2),material);
       scene.add(mesh,new T.DirectionalLight(0xffffff,2));
-      const versions=[map,normalMap,roughnessMap].map(t=>t.version);
+      const maps=[map,normalMap,roughnessMap];
+      if(mixed){
+        const dataOf=src=>{
+          const t=new T.DataTexture(new Uint8Array(src.image.data),2,2);
+          t.flipY=src.flipY;t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+          t.needsUpdate=true;
+          return t;
+        };
+        for(const typedNormal of [true,false]){
+          const n=typedNormal?dataOf(normalMap):make(normalMap.image.data);
+          const r=typedNormal?make(roughnessMap.image.data):dataOf(roughnessMap);
+          const m=new T.MeshStandardMaterial({normalMap:n,roughnessMap:r,metalnessMap:r});
+          scene.add(new T.Mesh(mesh.geometry,m));
+          maps.push(n,r);
+        }
+      }
+      const versions=maps.map(t=>t.version);
       const frames=[];
       try{
         for(const strength of [1,1,0,1]){
@@ -1137,7 +1153,7 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
           const textures=info.sessionDiagnostics.renderer.scene.bridges[0].textures;
           frames.push([textures.externalCopies,textures.conditionedUploads,info.presentedRenders]);
         }
-        return {frames,versions,after:[map,normalMap,roughnessMap].map(t=>t.version)};
+        return {frames,versions,after:maps.map(t=>t.version)};
       }finally{renderer.dispose();}
     }
   `);
@@ -1149,6 +1165,9 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
   const {frames,versions,after}=await browser.evaluate(`import('./main.js').then(m=>m.draw('data:image/png;base64,${png}'))`);
   assert.deepEqual(frames,[[3,2,1],[3,2,2],[3,2,3],[3,3,4]]);
   assert.deepEqual(after,versions);
+  const mixed=await browser.evaluate(`import('./main.js').then(m=>m.draw('data:image/png;base64,${png}',true))`);
+  assert.deepEqual(mixed.frames,[[5,4,1],[5,4,2],[5,4,3],[5,5,4]]);
+  assert.deepEqual(mixed.after,mixed.versions);
 });
 
 test('automatic Studio doorway keeps the forward path through moving light and camera changes', {

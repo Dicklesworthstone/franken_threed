@@ -197,6 +197,16 @@ function rendererFixture(t){
 }
 const drain=async renderer=>{while(renderer._drain)await renderer._drain;};
 const nativeDraws=device=>device.snapshots.flat().filter(draw=>draw.pipeline.vertex.entryPoint==='main');
+// Each sRGB frame ends with a native color conversion after the scene draws.
+function textureContextDraws(device,frames,perFrame=1){
+  const draws=nativeDraws(device);
+  assert.equal(draws.length,frames*(perFrame+1));
+  return draws.filter((draw,i)=>{
+    if(i%(perFrame+1)!==perFrame)return true;
+    assert.match(draw.pipeline.fragment.module.code,/sRGBTransferOETF/);
+    return false;
+  });
+}
 function uniformValues(draw){
   const result=[];
   for(const {group,offsets} of draw.groups.values()){
@@ -312,7 +322,7 @@ test(`native ${scope} texture contexts capture live uniforms and queued context 
   if(scope==='material')f.material.needsUpdate=true;
   f.renderer._advanceAnimationFrame();f.renderer.render(f.scene,f.camera);
   first.value.set(99,99);next.value.set(99,99);release();await drain(f.renderer);
-  const draws=nativeDraws(f.device);assert.equal(draws.length,3);
+  const draws=textureContextDraws(f.device,3);assert.equal(draws.length,3);
   for(const [index,pair] of [[.125,.375],[.625,.875],[.25,.5]].entries())assert.ok(containsUniform(draws[index],pair));
   assert.ok(draws.every(draw=>!containsUniform(draw,[99,99])));
   assert.deepEqual(updates,[[f.object,f.material],[f.object,f.material]]);
@@ -335,14 +345,14 @@ test('native PassNode composes renderer, pass and material texture contexts with
   const cached=pass._contextNodeCache.context;
   assert.equal(cached.getFlowContextData().getUV,pass.contextNode.value.getUV);
   assert.equal(cached.getFlowContextData().getTextureLevel,global.value.getTextureLevel);
-  assert.match(nativeDraws(f.device)[0].pipeline.fragment.module.code,/vec2<f32>\( 0\.25, 0\.5 \)/);
+  assert.match(textureContextDraws(f.device,1,2)[0].pipeline.fragment.module.code,/vec2<f32>\( 0\.25, 0\.5 \)/);
   pass.contextNode=N.context({getUV:()=>N.vec2(.625,.875)});
   f.renderer._advanceAnimationFrame();f.renderer.render(outer,f.camera);await drain(f.renderer);
   assert.equal(pass._contextNodeCache.context,cached,'source PassNode caches composition by its own version');
-  assert.match(nativeDraws(f.device)[2].pipeline.fragment.module.code,/vec2<f32>\( 0\.25, 0\.5 \)/);
+  assert.match(textureContextDraws(f.device,2,2)[2].pipeline.fragment.module.code,/vec2<f32>\( 0\.25, 0\.5 \)/);
   pass.needsUpdate=true;f.material.contextNode=N.context({getUV:()=>N.vec2(.75,.25)});f.material.needsUpdate=true;
   f.renderer._advanceAnimationFrame();f.renderer.render(outer,f.camera);await drain(f.renderer);
   assert.notEqual(pass._contextNodeCache.context,cached);assert.equal(f.renderer.contextNode,global);
-  assert.match(nativeDraws(f.device)[4].pipeline.fragment.module.code,/vec2<f32>\( 0\.75, 0\.25 \)/);
+  assert.match(textureContextDraws(f.device,3,2)[4].pipeline.fragment.module.code,/vec2<f32>\( 0\.75, 0\.25 \)/);
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });

@@ -730,8 +730,8 @@ export async function createGpuThreeScene(device,scene,{
     const normal=m.normalMap;
     // Variance from unscaled normal texels is invariant to axis reflection,
     // but not to changes in normal strength, including disabling the map.
+    // The upload owner checks the actual sampled orientations and mip chains.
     const paired=m.roughnessMap?.isTexture&&normal?.isTexture&&
-      Boolean(m.roughnessMap.isDataTexture)===Boolean(normal.isDataTexture)&&
       m.normalMapType===three.TangentSpaceNormalMap&&Math.abs(m.normalScale?.x)===1&&Math.abs(m.normalScale?.y)===1;
     registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal}:null);
     registerConditioningUse(normal,paired?{kind:'normal'}:null);
