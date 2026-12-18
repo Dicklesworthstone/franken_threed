@@ -626,18 +626,19 @@ export function createAdaptiveQualityGovernor({
   const upperThresholdMs = targetMs * 0.96;
   const lowerThresholdMs = targetMs * 0.76;
 
-  // Initialize tier closest to caller's initialRenderScale (clamped into [0, 9])
-  let tier = 0;
-  if (effEnabled && Number.isFinite(initialRenderScale) && initialRenderScale < 0.999) {
+  function closestTier(scale) {
     let bestIdx = 0, bestDiff = Infinity;
     for (let i = 0; i <= 9; i++) {
-      const d = Math.abs(GOVERNOR_LADDER[i].renderScale - initialRenderScale);
+      const d = Math.abs(GOVERNOR_LADDER[i].renderScale - scale);
       if (d < bestDiff) { bestDiff = d; bestIdx = i; }
     }
-    tier = bestIdx;
+    return bestIdx;
   }
+  let scale = effEnabled && Number.isFinite(initialRenderScale) ? Math.max(.5, Math.min(1, initialRenderScale)) : 1;
+  let tier = closestTier(scale);
 
-  let sampleCount = 0;
+  let sampleCount = 0, windowSamples = 0;
+  let lastFrame = -1, droppedSamples = 0, lastRaster = null;
   let framesSinceChange = dwellMin;
   let ewmaMs = null;
   let integralErr = 0;
@@ -653,7 +654,8 @@ export function createAdaptiveQualityGovernor({
   }
 
   function currentKnobs() {
-    return isParity ? GOVERNOR_LADDER[0] : GOVERNOR_LADDER[tier];
+    const knobs = GOVERNOR_LADDER[tier];
+    return scale === knobs.renderScale ? knobs : Object.freeze({...knobs, renderScale: scale});
   }
 
   function provenance() {
@@ -667,6 +669,9 @@ export function createAdaptiveQualityGovernor({
       targetFrameMs: targetMs,
       minDwellFrames: dwellMin,
       samplesObserved: sampleCount,
+      droppedSamples,
+      lastFrame: lastFrame < 0 ? null : lastFrame,
+      lastRaster,
       ewmaMs: ewmaMs !== null ? +ewmaMs.toFixed(3) : null,
       nominalQuantizationUs: lastQuantizationUs,
       scaleHistogram: Object.freeze({ ...scaleHistogram }),
@@ -683,6 +688,16 @@ export function createAdaptiveQualityGovernor({
     get renderScale() { return currentKnobs().renderScale; },
     get knobs() { return currentKnobs(); },
     get provenance() { return provenance(); },
+    // Rebase only on an application edit. Applying our own returned scale
+    // must preserve dwell and the non-resolution tiers at the scale floor.
+    setRenderScale(next) {
+      if (!effEnabled || next === scale) return;
+      scale = next;
+      tier = closestTier(scale);
+      ewmaMs = null;
+      windowSamples = integralErr = quantizedStepStreak = 0;
+      state = 'warmup';
+    },
 
     /**
      * Ingests one measured GPU timestamp sample from `createVisualPassTimings` / `TelemetryRing`
@@ -695,17 +710,15 @@ export function createAdaptiveQualityGovernor({
       }
 
       const knobsBefore = currentKnobs();
-      recordHistogram(knobsBefore.renderScale);
-
-      // Gate 1: Unavailable timestamps -> hold current tier cleanly, never guess!
-      if (sample.unavailable) {
-        state = 'gated-no-timestamps';
-        return { changed: false, knobs: knobsBefore, provenance: provenance() };
-      }
+      // A missing interval, duplicate or partial pass sum must not count
+      // toward warmup, dwell, recovery, or the histogram of measured frames.
       const gpuMs = Number.isFinite(sample.gpuMs)
         ? sample.gpuMs
         : (Number.isFinite(sample.totalNs) ? sample.totalNs / 1e6 : null);
-      if (gpuMs === null || gpuMs < 0) {
+      if (sample.unavailable || !Number.isSafeInteger(sample.frame) || sample.frame <= lastFrame ||
+          sample.skippedPasses || !(gpuMs > 0)) {
+        droppedSamples++;
+        quantizedStepStreak = 0;
         state = 'gated-no-timestamps';
         return { changed: false, knobs: knobsBefore, provenance: provenance() };
       }
@@ -719,51 +732,37 @@ export function createAdaptiveQualityGovernor({
       lastQuantizationUs = quantUs;
       const deadbandMs = upperThresholdMs - lowerThresholdMs;
       if (quantUs !== null && (quantUs / 1000) * 3.0 >= deadbandMs) {
+        droppedSamples++;
+        quantizedStepStreak = 0;
         state = 'gated-quantized';
         return { changed: false, knobs: knobsBefore, provenance: provenance() };
       }
-      if (sample.matchesNominalGrid === true && quantUs !== null && gpuMs <= (quantUs / 1000) * 2.0) {
-        quantizedStepStreak += 1;
-        if (quantizedStepStreak >= 4) {
-          // Measured frame time is at or below 2 quantization ticks (~0.2 ms) — plenty of headroom,
-          // no reactive stepping needed and avoid quantization chatter.
-          ewmaMs = ewmaMs === null ? gpuMs : ewmaMs * 0.8 + gpuMs * 0.2;
-          sampleCount += 1;
-          framesSinceChange += 1;
-          state = sampleCount < warmup ? 'warmup' : 'active';
-          if (sampleCount >= warmup && tier > 0 && framesSinceChange >= dwellMin) {
-            const fromTier = tier;
-            tier -= 1;
-            framesSinceChange = 0;
-            integralErr = 0;
-            if (tierChanges.length < maxLogEntries) {
-              tierChanges.push({
-                frame: sample.frame ?? sampleCount,
-                fromTier,
-                toTier: tier,
-                renderScale: GOVERNOR_LADDER[tier].renderScale,
-                ewmaMs: +ewmaMs.toFixed(3),
-                reason: 'under-budget-step-up',
-              });
-            }
-            return { changed: true, knobs: currentKnobs(), provenance: provenance() };
-          }
-          return { changed: false, knobs: currentKnobs(), provenance: provenance() };
-        }
-      } else {
-        quantizedStepStreak = 0;
+      // A new canvas extent has a different workload. Keep the global dwell
+      // and history, but warm up its cost estimate from fresh measurements.
+      if (sample.raster && lastRaster &&
+          (sample.raster.width !== lastRaster.width || sample.raster.height !== lastRaster.height)) {
+        ewmaMs = null;
+        windowSamples = integralErr = quantizedStepStreak = 0;
       }
+      lastFrame = sample.frame;
+      lastRaster = sample.raster ? Object.freeze({...sample.raster}) : null;
+      recordHistogram(knobsBefore.renderScale);
+      sampleCount++;
+      windowSamples++;
+      framesSinceChange++;
+      state = windowSamples < warmup ? 'warmup' : 'active';
+      // Four consecutive readings at one or two ticks establish headroom
+      // even if a previous slow frame is still in the moving average.
+      quantizedStepStreak = sample.matchesNominalGrid === true && quantUs !== null && gpuMs <= quantUs * .002
+        ? quantizedStepStreak + 1 : 0;
+      const nearFloor = quantizedStepStreak >= 4;
+      ewmaMs = ewmaMs === null ? gpuMs : nearFloor
+        ? ewmaMs * .8 + gpuMs * .2
+        : ewmaMs * .82 + gpuMs * .18;
 
-      // Update smoothed EWMA + bounded PI integral error
-      sampleCount += 1;
-      framesSinceChange += 1;
-      ewmaMs = ewmaMs === null ? gpuMs : ewmaMs * 0.82 + gpuMs * 0.18;
-
-      if (sampleCount < warmup) {
-        state = 'warmup';
+      if (windowSamples < warmup) {
         return { changed: false, knobs: knobsBefore, provenance: provenance() };
       }
-      state = 'active';
 
       // Enforce strict minimum dwell window (`>= 15` frames) to guarantee zero oscillation!
       if (framesSinceChange < dwellMin) {
@@ -773,7 +772,12 @@ export function createAdaptiveQualityGovernor({
       // PI error relative to target deadband
       let nextTier = tier;
       let reason = null;
-      if (ewmaMs > upperThresholdMs) {
+      // A slow first frame can dominate the average long after startup.
+      // Require the latest measurement to confirm the direction of a step.
+      if (nearFloor && tier > 0) {
+        nextTier = tier - 1;
+        reason = 'under-budget-step-up';
+      } else if (ewmaMs > upperThresholdMs && gpuMs > upperThresholdMs) {
         integralErr = Math.min(targetMs * 4, Math.max(0, integralErr) + (ewmaMs - upperThresholdMs));
         const severeOverrun = ewmaMs > targetMs * 1.25;
         const step = severeOverrun && tier <= 7 ? 2 : 1;
@@ -781,7 +785,7 @@ export function createAdaptiveQualityGovernor({
           nextTier = Math.min(GOVERNOR_LADDER.length - 1, tier + step);
           reason = severeOverrun ? 'over-budget-step-down-fast' : 'over-budget-step-down';
         }
-      } else if (ewmaMs < lowerThresholdMs) {
+      } else if (ewmaMs < lowerThresholdMs && gpuMs < lowerThresholdMs) {
         integralErr = Math.max(-targetMs * 4, Math.min(0, integralErr) - (lowerThresholdMs - ewmaMs));
         // Only recover when comfortably below lower deadband with sustained headroom
         if (tier > 0 && integralErr <= -(lowerThresholdMs * 0.08)) {
@@ -796,6 +800,9 @@ export function createAdaptiveQualityGovernor({
       if (nextTier !== tier) {
         const fromTier = tier;
         tier = nextTier;
+        // The public scale range extends down to .5. Overload must never
+        // increase a caller's smaller raster to the ladder's .55 floor.
+        if (tier < 9 || scale >= .55) scale = GOVERNOR_LADDER[tier].renderScale;
         framesSinceChange = 0;
         integralErr = 0;
         if (tierChanges.length < maxLogEntries) {
@@ -803,7 +810,7 @@ export function createAdaptiveQualityGovernor({
             frame: sample.frame ?? sampleCount,
             fromTier,
             toTier: tier,
-            renderScale: GOVERNOR_LADDER[tier].renderScale,
+            renderScale: scale,
             ewmaMs: +ewmaMs.toFixed(3),
             reason,
           });

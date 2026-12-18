@@ -36,7 +36,7 @@ import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
 import {createSurfaceLight, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
-import {createThreeTimestampQueries, createVisualPassTimings} from './three_timestamp_queries.mjs';
+import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGridUs} from './three_timestamp_queries.mjs';
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
 import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {captureThreeMaterialState, captureThreeLodSource} from './three_material_snapshot.mjs';
@@ -861,11 +861,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._lastIdleSnapshot = null;
       const govOpts = adaptiveGovernor && typeof adaptiveGovernor === 'object' ? adaptiveGovernor : {};
       this._governor = createAdaptiveQualityGovernor({
-        visualPreset: resolvedVisualPreset.name,
-        enabled: !resolvedVisualPreset.isParity && Boolean(adaptiveGovernor),
-        initialRenderScale: resolvedRenderScale,
         ...govOpts,
+        visualPreset: resolvedVisualPreset.name,
+        enabled: !resolvedVisualPreset.isParity && Boolean(adaptiveGovernor) && govOpts.enabled !== false,
+        initialRenderScale: resolvedRenderScale,
       });
+      this._governorFrame = this._governorEpoch = 0;
       this._width = this.domElement.width;
       this._height = this.domElement.height;
       // Source CanvasTarget viewport/scissor: logical units, top-left origin on
@@ -1108,6 +1109,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // Synchronous WebGL PMREM captures can precede device acquisition. Bind
       // their accepted geometry histories before any renderer bridge uploads.
       this._passSnapshots.bindDevice(this._device);
+      if (this._governor.enabled && !forwardStudio) {
+        if (this._timestamps.supported) {
+          this._governorQueries = createThreeTimestampQueries({getDevice: () => this._device,
+            enabled: () => true, signal: this._targetLifetime.signal, maxQueries: 2, maxFrames: 1});
+        } else this.observeVisualGovernorSample({unavailable: 'FeatureNotEnabled'});
+      }
       const autoExtendedHdr = !resolvedVisualPreset.isParity &&
         resolvedVisualPreset.output.preferExtendedHdr === true &&
         p.outputType === undefined &&
@@ -1336,6 +1343,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     setRenderScale(scale) {
       if (resolvedVisualPreset.isParity) return 1.0;
       const next = resolveRenderScale(scale, resolvedVisualPreset);
+      if (next !== this.getRenderScale()) {
+        this._governorEpoch++;
+        this._governor.setRenderScale(next);
+      }
       this._renderScale = next;
       this._idleTracker?.reset('render-scale');
       if (typeof this._session?.setRenderScale === 'function') {
@@ -1348,6 +1359,63 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
     getRenderScale() {
       return resolvedVisualPreset.isParity ? 1.0 : (this._renderScale ?? resolvedRenderScale);
+    }
+    _beginGovernorSample() {
+      // One outstanding map per renderer. The public frame counter can be
+      // reset or reused across several submissions, so use a private serial.
+      const frame = ++this._governorFrame;
+      if (this._governorPending) return null;
+      const uid = 'governor:f' + frame;
+      const queries = this._governorQueries;
+      const sample = {frame, uid, session: this._session, device: this._device, epoch: this._governorEpoch};
+      // The first writes() may allocate a query set inside the scene pass.
+      // Optional instrumentation must never turn an allocation failure into
+      // a failed draw. Leave the Inspector's own error handling untouched.
+      let query;
+      sample.timestamp = {
+        get written() { return !!query && !sample.failed; },
+        writes() {
+          if (sample.failed) return;
+          try {
+            query ??= queries.begin('render', uid);
+            return query.writes();
+          } catch { sample.failed = true; }
+        },
+        validate: result => query?.validate(result),
+        cancel: () => query?.cancel(),
+      };
+      this._governorPending = true;
+      return sample;
+    }
+    async _finishGovernorSample(sample) {
+      const queries = this._governorQueries;
+      try {
+        if (sample.failed) {
+          queries.dispose();
+          this._governorQueries = null;
+          this.observeVisualGovernorSample({unavailable: 'TimestampAllocationFailed'});
+          return;
+        }
+        if (!sample.raster) { sample.timestamp.cancel(); return; }
+        await queries.resolve('render');
+        if (this._disposed || sample.device !== this._device) return;
+        const {session, raster, frame, uid} = sample;
+        if (session !== this._session || session.failed || session.disposed ||
+            sample.epoch !== this._governorEpoch || sample.version !== session.diagnostics.canvas?.version ||
+            raster.width !== this.domElement.width || raster.height !== this.domElement.height ||
+            !queries.hasTimestampQuery(uid)) {
+          this.observeVisualGovernorSample({frame, unavailable: 'StaleFrame'});
+          return;
+        }
+        const gpuMs = queries.getTimestamp(uid), nominalQuantizationUs = nominalTimestampGridUs();
+        this.observeVisualGovernorSample({frame, gpuMs, raster, nominalQuantizationUs,
+          matchesNominalGrid: nominalQuantizationUs !== null && Math.round(gpuMs * 1e6) % (1000 * nominalQuantizationUs) === 0});
+      } catch {
+        // A failed readback must never fail or replay a submitted frame.
+        queries.dispose();
+        this._governorQueries = null;
+        if (!this._disposed) this.observeVisualGovernorSample({unavailable: 'TimestampReadFailed'});
+      } finally { this._governorPending = false; }
     }
     observeVisualGovernorSample(sample) {
       if (resolvedVisualPreset.isParity || !this._governor?.enabled) {
@@ -2976,6 +3044,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const occlusion = nodeFrame && !clearOnly ? this._occlusionQueries?.begin(this._occlusionContexts.get(nodeFrame),
         {requested: nodeFrame.occlusionRequested, arrayCamera: camera.isArrayCamera === true && camera.cameras.length > 0}) : null;
       if (occlusion) frame = {...frame, occlusion};
+      let governorSample;
       // Immediate source callbacks must still be able to change live program
       // state. Only deferred calls need the queued renderer-state snapshot.
       this._programFrame = deferred ? programFrame : this._shaderEncodedOutput ? {
@@ -3138,11 +3207,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             } else if (this._idleTracker) {
               this._idleTracker.reset('non-canvas-pass');
             }
+            if (this._governorQueries && this._hdr && !frame.timestamp && !clearOnly && !materialFrame?.shadowOnly)
+              governorSample = this._beginGovernorSample();
             this._session.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState,
               frameReversedZ,
               ...(forwardStudio ? {automaticTone: programFrame?.toneMapping === THREE.NoToneMapping} : {}),
               renderScale: this._renderScale ?? resolvedRenderScale,
               ...(this._governor?.enabled ? {governorKnobs: this._governor.knobs} : {}),
+              ...(governorSample ? {governorSample} : {}),
               ...(idleState ? {idleState} : {}),
               ...(visualCamera ? {visualCamera} : {}),
               ...(studioGroundPayload ? {studioGround: studioGroundPayload} : {})},
@@ -3197,7 +3269,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         } else readStorage();
         occlusion?.commit();
         finishThreePassState(programFrame.passState, {render: !clearOnly && !materialFrame?.shadowOnly});
-      } catch (error) { this._idleTracker?.reset('render-error'); occlusion?.cancel(); if (!isPrepareBoundary(error)) frame.timestamp?.cancel(); throw error; }
+        if (governorSample) this._finishGovernorSample(governorSample);
+      } catch (error) {
+        if (governorSample) {
+          governorSample.timestamp.cancel();
+          this._governorPending = false;
+        }
+        this._idleTracker?.reset('render-error'); occlusion?.cancel();
+        if (!isPrepareBoundary(error)) frame.timestamp?.cancel();
+        throw error;
+      }
       finally {
         this._programFrame = previous; this._programFramebufferFrame = previousFramebufferFrame; this._webglSubmissionDepth = previousSubmissionDepth;
         this._webglFrameToken = previousFrameToken;
@@ -3899,6 +3980,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       });
       dispose(() => this._occlusionQueries?.dispose());
       dispose(() => this._timestamps.dispose());
+      dispose(() => this._governorQueries?.dispose());
       dispose(() => this.info.f3d.visualTimings?.dispose());
       dispose(() => this._targetLifetime.abort(stopped));
       dispose(() => this._targets.dispose());

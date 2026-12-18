@@ -13,17 +13,22 @@ export class ThreeTimestampError extends Error {
 const fail = (code, message) => { throw new ThreeTimestampError(code, message); };
 const types = ['render', 'compute'];
 
+export function nominalTimestampGridUs() {
+  // The negotiated feature does not declare resolution. A browser name
+  // alone cannot certify the nominal 100 us Dawn grid for a live sample.
+  return /(?:Chrome|Chromium)\//.test(globalThis.navigator?.userAgent) ? 100 : null;
+}
+
 // Opt-in, one visual frame at a time. The inspector keeps its own queries and
 // logical-call IDs. Readback is requested explicitly, outside frame submission.
 export function createVisualPassTimings(device, wasm) {
   const supported = device.features.has('timestamp-query');
-  // The negotiated feature does not declare resolution. A browser name
-  // alone cannot certify the nominal 100 us Dawn grid for a live sample.
-  const nominalQuantizationUs = supported && /(?:Chrome|Chromium)\//.test(globalThis.navigator?.userAgent) ? 100 : null;
+  const nominalQuantizationUs = supported ? nominalTimestampGridUs() : null;
   const ring = new wasm.WasmVisualTelemetry(supported, undefined);
   const queries = createThreeTimestampQueries({getDevice: () => device, enabled: () => true, maxQueries: 128});
   let sample = null, disposed = false;
   return Object.freeze({
+    get requested() { return sample !== null && !sample.resolving; },
     request(frame) {
       if (disposed || sample || !Number.isSafeInteger(frame) || frame < 0 || frame > 0xffffffff)
         fail('SAMPLE', 'Expected one outstanding visual frame');

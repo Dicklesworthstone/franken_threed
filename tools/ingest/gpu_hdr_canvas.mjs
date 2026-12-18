@@ -440,14 +440,19 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               hizCuller?.resetHistory?.();
             }
             const canJitterProjection = !(input?.nodeFrame?.draws?.length > 0);
-            const useSubNative = Boolean(
+            const canScale = Boolean(
               activeVisualPipeline?.zeroStorageIngress &&
               canJitterProjection &&
               !input?.camera?.isArrayCamera &&
               !sceneFrame.viewport &&
-              !sceneFrame.scissor &&
-              activeRenderScale < 0.999,
+              !sceneFrame.scissor,
             );
+            const useSubNative = canScale && activeRenderScale < 0.999;
+            // A single pair spans the scene and all work through the output
+            // quad. Inspector and explicitly requested per-pass timings win.
+            const sample = canScale && outputEnabled && !frame.timestamp && !visualTimings?.requested
+              ? input?.governorSample : null;
+            if (sample) sceneFrame.timestamp = sample.timestamp;
             const activeW = useSubNative ? Math.max(1, Math.floor(source.width * activeRenderScale)) : source.width;
             const activeH = useSubNative ? Math.max(1, Math.floor(source.height * activeRenderScale)) : source.height;
             const effectiveMipLodBias = useSubNative ? computeSubNativeMipLodBias(activeW, source.width) : 0.0;
@@ -840,6 +845,12 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               } else if (!idleState?.progressiveN) {
                 convergedCache = null;
               }
+              // An output-only pass cannot measure a scene. Capture the
+              // actual dimensions at submission, before a resize or scale edit.
+              if (sample?.timestamp.written) {
+                sample.raster = {width, height, requestedScale: activeRenderScale, activeWidth: activeW, activeHeight: activeH};
+                sample.version = canvasVersion();
+              }
               finalOutput.render({
                 source: presentSource,
                 ...(forwardExposure ? {automaticTone, sensorGlare: sensorGlare && nextLevel * nextLevel} : {}),
@@ -863,7 +874,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 ...(autoExposure && !autoExposure.disposed && autoExposure.localExposureEnabled && autoExposure.localExposureView
                   ? {localExposureView: autoExposure.localExposureView, localExposureSampler: autoExposure.localExposureSampler}
                   : {}),
-                timestamp: frame.timestamp,
+                timestamp: sample?.raster ? sample.timestamp : frame.timestamp,
               }, post, bloom);
               effectLevel = nextLevel;
               // A skipped or failed presentation must not consume the next cut.

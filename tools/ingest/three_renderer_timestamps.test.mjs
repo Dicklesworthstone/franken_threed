@@ -5,16 +5,21 @@ import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
-function fixture(t, {supported = true, enabled = true} = {}) {
+function fixture(t, {supported = true, enabled = true, adaptive = false} = {}) {
   const device = geometryDevice(), querySets = [];
   device.features = new Set(supported ? ['timestamp-query'] : []);
   device.limits.maxTextureDimension2D = 8192;
-  device.createTexture = descriptor => ({...descriptor, width: descriptor.size[0], height: descriptor.size[1],
+  device.createTexture = descriptor => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
+    width: descriptor.size[0] ?? descriptor.size.width, height: descriptor.size[1] ?? descriptor.size.height,
     createView(options = {}) { return {texture: this, ...options}; }, destroy() {this.destroyed = true;}});
   device.createSampler = value => value;
   device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout() {return {};}});
   device.createComputePipeline = device.createRenderPipeline;
   device.createComputePipelineAsync = async descriptor => device.createComputePipeline(descriptor);
+  if (adaptive) {
+    device.createRenderPipelineAsync = device.createComputePipelineAsync;
+    device.queue.writeTexture = () => {};
+  }
   device.computePasses = [];
   device.dispatches = 0;
   device.createQuerySet = descriptor => {
@@ -24,7 +29,7 @@ function fixture(t, {supported = true, enabled = true} = {}) {
   const allocate = device.createBuffer;
   device.createBuffer = descriptor => {
     const buffer = allocate(descriptor);
-    if (descriptor.usage & 1) buffer.mapAsync = async () => device.onMap?.();
+    if (descriptor.usage & 1) buffer.mapAsync = async () => device.onMap?.(descriptor.label);
     return buffer;
   };
   let clock = 1000000n;
@@ -40,7 +45,7 @@ function fixture(t, {supported = true, enabled = true} = {}) {
         pass.end();
         if (timestamps?.endOfPassWriteIndex !== undefined) timestamps.querySet.values[timestamps.endOfPassWriteIndex] = clock;
       }};
-    }, beginComputePass(descriptor) {
+    }, beginComputePass(descriptor = {}) {
       device.computePasses.push(descriptor);
       const timestamps = descriptor.timestampWrites;
       if (timestamps?.beginningOfPassWriteIndex !== undefined)
@@ -61,14 +66,101 @@ function fixture(t, {supported = true, enabled = true} = {}) {
       unconfigure() {}, getCurrentTexture: () => device.createTexture({size: [32, 32], format: configured.format, usage: 16})})};
   };
   const canvas = makeCanvas();
-  const Renderer = createWebGPURendererClass(T), renderer = new Renderer({canvas, device, trackTimestamp: enabled});
+  const Renderer = createWebGPURendererClass(T, adaptive ? {visualPreset: 'studio', idleRefine: false,
+    adaptiveGovernor: {targetFrameMs: 2, warmupFrames: 2}} : {});
+  const renderer = new Renderer({canvas, device, trackTimestamp: enabled});
   renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 20); camera.position.z = 4;
-  const geometry = new T.PlaneGeometry(), material = new T.MeshBasicNodeMaterial();
+  const geometry = new T.PlaneGeometry(), material = adaptive ? new T.MeshBasicMaterial() : new T.MeshBasicNodeMaterial();
   scene.add(new T.Mesh(geometry, material));
   t.after(() => {renderer.dispose(); geometry.dispose(); material.dispose();});
   return {renderer, scene, camera, device, querySets, makeCanvas};
 }
+
+test('adaptive canvas times scene through presentation with a single reusable query pair', async t => {
+  const f = fixture(t, {adaptive: true, enabled: false});
+  await f.renderer.compileAsync(f.scene, f.camera);
+  for (let i = 0; i < 3; ++i) {
+    f.renderer.render(f.scene, f.camera);
+    await f.renderer.waitForGPU();
+  }
+  const gov = f.renderer.info.f3d.visualPreset.governor;
+  assert.equal(gov.samplesObserved, 3);
+  assert.ok(gov.ewmaMs > 2, 'includes intervening visual dispatches');
+  assert.equal(gov.tierChanges.length, 1);
+  assert.equal(gov.renderScale, .9);
+  assert.deepEqual(gov.lastRaster, {width: 32, height: 32, requestedScale: .9, activeWidth: 28, activeHeight: 28});
+  assert.deepEqual(f.querySets.map(q => q.count), [2]);
+  assert.equal(f.renderer.info.render.timestamp, 0, 'private samples never publish to Inspector');
+});
+
+test('a delayed adaptive sample cannot cross resize and restore, or block later submissions', async t => {
+  const {renderer, scene, camera, device, querySets} = fixture(t, {adaptive: true, enabled: false});
+  await renderer.compileAsync(scene, camera);
+  let release;
+  device.onMap = label => label === 'f3d-timestamp-readback' && new Promise(resolve => { release = resolve; });
+  renderer.render(scene, camera);
+  assert.ok(release);
+  renderer.render(scene, camera);
+  assert.equal(renderer.info.f3d.presentedRenders, 2);
+  assert.equal(querySets.length, 1);
+  renderer.setSize(64, 32);
+  renderer.setSize(32, 32);
+  device.onMap = null;
+  release();
+  await renderer.waitForGPU();
+  assert.equal(renderer.info.f3d.visualPreset.governor.samplesObserved, 0);
+  assert.equal(renderer.info.f3d.visualPreset.governor.droppedSamples, 1);
+  renderer.render(scene, camera);
+  await renderer.waitForGPU();
+  assert.equal(renderer.info.f3d.visualPreset.governor.samplesObserved, 1);
+  assert.equal(renderer.getRenderScale(), 1);
+});
+
+test('a manual scale edit retires a pending sample and rebases the next adaptive step', async t => {
+  const {renderer, scene, camera} = fixture(t, {adaptive: true, enabled: false});
+  await renderer.compileAsync(scene, camera);
+  renderer.render(scene, camera);
+  renderer.setRenderScale(.65);
+  await renderer.waitForGPU();
+  assert.equal(renderer.info.f3d.visualPreset.governor.samplesObserved, 0);
+  for (let i = 0; i < 2; i++) {
+    renderer.render(scene, camera);
+    await renderer.waitForGPU();
+  }
+  assert.equal(renderer.info.f3d.visualPreset.governor.lastRaster.requestedScale, .65);
+  assert.equal(renderer.getRenderScale(), .55, 'overload must not jump back up from .65 to .90');
+});
+
+test('adaptive sampling defers to Inspector, explicit viewports and devices without timestamps', async t => {
+  for (const options of [{supported: false}, {enabled: true}, {viewport: true}]) {
+    const {renderer, scene, camera, querySets} = fixture(t, {adaptive: true, enabled: false, ...options});
+    await renderer.compileAsync(scene, camera);
+    if (options.viewport) renderer.setViewport(0, 0, 24, 24);
+    renderer.render(scene, camera);
+    await renderer.waitForGPU();
+    if (options.enabled) assert.ok(await renderer.resolveTimestampsAsync() > 0);
+    else assert.equal(querySets.length, 0);
+    assert.equal(renderer.info.f3d.visualPreset.governor.samplesObserved, 0);
+    assert.equal(renderer.getRenderScale(), 1);
+  }
+});
+
+test('adaptive timing failure leaves subsequent presentations at fixed quality', async t => {
+  for (const allocation of [false, true]) {
+    const {renderer, scene, camera, device} = fixture(t, {adaptive: true, enabled: false});
+    await renderer.compileAsync(scene, camera);
+    if (allocation) device.createQuerySet = () => { throw Error('no query sets'); };
+    else device.onMap = label => { if (label === 'f3d-timestamp-readback') throw Error('failed read'); };
+    for (let i = 0; i < 2; i++) {
+      renderer.render(scene, camera);
+      await renderer.waitForGPU();
+    }
+    assert.equal(renderer.info.f3d.presentedRenders, 2);
+    assert.equal(renderer.info.f3d.visualPreset.governor.state, 'gated-no-timestamps');
+    assert.equal(renderer.getRenderScale(), 1);
+  }
+});
 
 test('native renderer exposes asynchronous GPU timestamp resolution and honors the source constructor option', t => {
   const f = fixture(t);

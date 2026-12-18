@@ -572,6 +572,14 @@ comparisons. To use the Rust visual runtime, supply
 a web-target wasm-bindgen package built from `f3d-runtime` with the
 `browser,visual-telemetry` features.
 
+With an explicit Studio or Cinematic preset, `--visual-adaptive-governor`
+allows the renderer to adjust internal resolution and effects on eligible
+full-canvas frames. It uses GPU timestamps from the first scene pass through
+the output pass. Without timestamp support it holds the selected quality.
+Inspector and explicit per-pass measurements take priority. Check
+`renderer.info.f3d.visualPreset.governor` for the last measured raster,
+dropped samples and tier changes. Leave this flag off for fixed-quality runs.
+
 ```bash
 "$f3d" build ./app/index.html --standalone --out ./demo/studio.html \
   --route-webgpu-renderer --visual-preset studio \

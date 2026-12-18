@@ -33,6 +33,41 @@ test('F3D-VQ2.15: shader-f16 feature-gate fallback and strict parity disable', (
   assert.equal(VQ_F16_GOVERNOR_POLICY.usesAdapterDeviceLookupTable, false);
 });
 
+test('a cold first presentation cannot cut quality after recovery, and resize warms up again', () => {
+  const gov = createAdaptiveQualityGovernor({visualPreset: 'studio', warmupFrames: 6, targetFrameMs: 4});
+  for (const [frame, gpuMs] of [16.9, 2.8, 2.5, 2.3, 2.4, 2.2].entries()) {
+    assert.equal(gov.observe({frame, gpuMs, raster: {width: 1440, height: 960}}).changed, false);
+  }
+  assert.ok(gov.provenance.ewmaMs > 4);
+  const resized = gov.observe({frame: 6, gpuMs: 9, raster: {width: 240, height: 160}});
+  assert.equal(resized.changed, false);
+  assert.equal(resized.provenance.ewmaMs, 9);
+  assert.equal(resized.provenance.state, 'warmup');
+  assert.equal(resized.provenance.samplesObserved, 7);
+});
+
+test('overload preserves an explicit half-scale raster through the lower effects tiers', () => {
+  const gov = createAdaptiveQualityGovernor({visualPreset: 'studio', warmupFrames: 2, initialRenderScale: .5});
+  for (let frame = 0; frame < 32; frame++) gov.observe({frame, gpuMs: 40});
+  assert.equal(gov.tier, 12);
+  assert.equal(gov.renderScale, .5);
+  assert.deepEqual(gov.provenance.scaleHistogram, {'0.50': 32});
+});
+
+test('only complete, ordered GPU measurements contribute to governor warmup and dwell', () => {
+  const gov = createAdaptiveQualityGovernor({visualPreset: 'studio', warmupFrames: 2});
+  assert.equal(gov.observe({frame: 7, gpuMs: 25}).changed, false);
+  for (const sample of [
+    {frame: 7, gpuMs: 25}, {frame: 5, gpuMs: 25}, {frame: 8, gpuMs: 25, skippedPasses: 1},
+    {frame: 9, gpuMs: 0}, {frame: 10, totalNs: -1}, {frame: 11, gpuMs: NaN}, {gpuMs: 25},
+  ]) assert.equal(gov.observe(sample).changed, false);
+  assert.equal(gov.provenance.samplesObserved, 1);
+  assert.equal(gov.provenance.droppedSamples, 7);
+  assert.deepEqual(gov.provenance.scaleHistogram, {'1.00': 1});
+  assert.equal(gov.observe({frame: 12, totalNs: 25e6}).changed, true);
+  assert.equal(gov.provenance.lastFrame, 12);
+});
+
 test('F3D-VQ2.15: adaptive governor hard-disables under parity and never reads GPU device strings', () => {
   const gov = createAdaptiveQualityGovernor({ visualPreset: 'parity', enabled: true, targetFrameMs: 16.67 });
   assert.equal(gov.enabled, false);
