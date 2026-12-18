@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import test from 'node:test';
+import * as Three from '../../upstream/three.js/build/three.core.js';
+import {GLTFLoader} from '../../upstream/three.js/examples/jsm/loaders/GLTFLoader.js';
+import {createAnimationDeformer} from './animation_deformer.mjs';
 import {createThreeDeformationBinding, inspectThreeDeformation, hasThreeDeformation} from './three_deformation_binding.mjs';
 import {fixture, THREE, attr, Matrix4, Bone, BufferAttribute, InterleavedBuffer, InterleavedBufferAttribute} from './fixtures/animation/three_deformation_fixture.mjs';
 const code = name => ({code: `THREE_DEFORMATION_${name}`});
@@ -37,6 +41,57 @@ test('skin palettes apply inverse bind, bone world and mesh bind matrices in sou
   assert.deepEqual(transform(b.pose.jointMatrices, v), expected);
   assert.deepEqual([...b.pose.worldMatrices], m.matrixWorld.elements);
   assert.deepEqual(b.pose.instances, [{node:0, offset:0, jointCount:1}]); b.dispose();
+});
+test('r186 RobotExpressive walking poses agree with SkinnedMesh without rewriting inverse binds', async t => {
+  const bytes = await readFile(new URL('../../upstream/three.js/examples/models/gltf/RobotExpressive/RobotExpressive.glb', import.meta.url));
+  const {scene, animations} = await new GLTFLoader().parseAsync(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), '');
+  const mixer = new Three.AnimationMixer(scene);
+  mixer.clipAction(Three.AnimationClip.findByName(animations, 'Walking')).play();
+  const meshes = [];
+  scene.traverse(object => { if (object.isSkinnedMesh) meshes.push(object); });
+  assert.equal(meshes.length, 4);
+  const bindings = new Map(), expected = new Three.Vector3(), actual = new Three.Vector3();
+  for (const time of [0, 0.125, 0.375]) {
+    mixer.setTime(time);
+    scene.updateMatrixWorld(true);
+    for (const mesh of meshes) {
+      const inverse = mesh.bindMatrixInverse.clone();
+      if (!bindings.has(mesh)) {
+        const binding = createThreeDeformationBinding(mesh, {three: Three});
+        const deformer = createAnimationDeformer(binding.pose, binding.geometry);
+        bindings.set(mesh, {binding, deformer});
+        t.after(() => { deformer.dispose(); binding.dispose(); });
+      }
+      const {binding, deformer} = bindings.get(mesh);
+      binding.capture();
+      deformer.update();
+      assert.deepEqual(mesh.bindMatrixInverse.elements, inverse.elements);
+      for (let i = 0; i < deformer.vertexCount; i++) {
+        mesh.getVertexPosition(i, expected);
+        actual.fromArray(deformer.positions, 3 * i);
+        assert.ok(actual.distanceTo(expected) < 1e-6, mesh.name + ' vertex ' + i + ' at ' + time);
+      }
+    }
+  }
+});
+test('only inverse roundoff is repaired and failed captures preserve the last palette', () => {
+  const f = fixture({skin:true}), inverse = f.mesh.bindMatrixInverse.elements, rest = f.mesh.skeleton.boneInverses[0].elements;
+  inverse[15] = 1 - Number.EPSILON / 2;
+  rest[15] = 1 + Number.EPSILON;
+  const b = create(f), palette = b.pose.jointMatrices.slice(), version = b.pose.version;
+  assert.equal(palette[15], 1);
+  assert.equal(inverse[15], 1 - Number.EPSILON / 2);
+  assert.equal(rest[15], 1 + Number.EPSILON);
+  for (const [m, index, value] of [[rest, 3, Number.EPSILON], [inverse, 15, 1.000001], [inverse, 15, 0],
+    [f.mesh.matrixWorld.elements, 15, 1 + Number.EPSILON]]) {
+    const before = m[index];
+    m[index] = value;
+    assert.throws(() => b.capture(), code('SKIN'));
+    assert.equal(b.pose.version, version);
+    assert.deepEqual(b.pose.jointMatrices, palette);
+    m[index] = before;
+  }
+  b.dispose();
 });
 test('shared geometry does not share per-mesh morph state', () => {
   const f = fixture({morph:true}), other = new THREE.Mesh(f.geometry); other.morphTargetInfluences = [0.9];

@@ -130,10 +130,13 @@ export function inspectThreeDeformation(source, options) {
   return Object.freeze({signature: Object.freeze(s.signature), vertexCount: s.count, targetCount: s.targets,
     jointCount: s.skeleton?.bones.length ?? 0, components: s.components});
 }
-function matrix(value, out, label) {
+function matrix(value, out, label, inverted = false) {
   const e = value?.elements;
   if (!e || e.length !== 16) fail('SKIN', `Missing ${label}`);
   for (let i = 0; i < 16; i++) out[i] = finite(e[i], label);
+  // r186 Matrix4.invert multiplies cofactors by the reciprocal determinant.
+  // Restore the affine one only in our inverse copy, never on the skeleton.
+  if (inverted && Math.abs(out[15] - 1) <= 4 * Number.EPSILON) out[15] = 1;
   if (out[3] !== 0 || out[7] !== 0 || out[11] !== 0 || out[15] !== 1) fail('SKIN', `${label} must be affine`);
 }
 function multiply(a, b, out) {
@@ -226,10 +229,10 @@ export function createThreeDeformationBinding(source, options, retainInputs = nu
         if (shape.targets && (!Array.isArray(weights) || weights.length !== shape.targets)) fail('MORPH', 'Morph influences must match the prepared targets');
         for (let i = 0; i < shape.targets; i++) morphWeights[i] = finite(weights[i], 'Morph influence');
         if (shape.skeleton) {
-          matrix(source.bindMatrix, bind, 'bind matrix'); matrix(source.bindMatrixInverse, inverse, 'inverse bind matrix');
+          matrix(source.bindMatrix, bind, 'bind matrix'); matrix(source.bindMatrixInverse, inverse, 'inverse bind matrix', true);
           for (let i = 0; i < shape.skeleton.bones.length; i++) {
             matrix(shape.skeleton.bones[i].matrixWorld, bone, 'bone world matrix');
-            matrix(shape.skeleton.boneInverses[i], rest, 'bone inverse');
+            matrix(shape.skeleton.boneInverses[i], rest, 'bone inverse', true);
             multiply(bone, rest, ab); multiply(inverse, ab, abc); multiply(abc, bind, result);
             palette.set(result, i * 16);
           }
