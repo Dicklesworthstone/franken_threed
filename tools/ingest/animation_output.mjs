@@ -780,6 +780,13 @@ fn reflected_sky_texel(q:vec2i) -> vec4f {
   let sky=textureLoad(source,q,0);
   return select(vec4f(0),vec4f(sky.rgb,1),sky.a>=0.999);
 }
+${samples===4 ? `// Reject resolved color that straddles a silhouette. Sample zero was
+// already checked by the trace or filter before calling this function.
+fn paving_covered(q:vec2i,hit:f32,tolerance:f32) -> bool {
+  let z=vec3f(textureLoad(contact_z,q,1),textureLoad(contact_z,q,2),textureLoad(contact_z,q,3));
+  let depth=select(1.0-z,z,info.contact.x<0.0);
+  return all(depth>vec3f(0)) && all(abs(depth-hit)<vec3f(tolerance));
+}` : ""}
 // A thin water film on satin paving. The same hollows absorb diffuse
 // light, settle the reflected normal and narrow the reflection cone.
 fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color:vec3f,key:vec3f) -> vec3f {
@@ -860,80 +867,105 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let tilt=transpose(basis)*(vec2f(chip+grit,chip-grit)+crown*relief)*(0.017-0.015*film);
   let reflected_dir=reflect(dir,normalize(vec3f(tilt.x,1.0,tilt.y)));
   let reflected=reflected_dir.x*x+reflected_dir.y*up+reflected_dir.z*cross(x,up);
-  if(reflected.z>=-0.12){return base;}
   let scale=vec2f(info.lens.x,-abs(info.contact.x));
-  let delta=0.5+info.lens.yz+scale*reflected.xy/(-reflected.z)-uv;
   let size=vec2f(textureDimensions(contact_z));
-  // Inverse view depth is affine along the projected ray. Bracket the
-  // first crossing, then bisect it without tracing past foreground objects.
+  // In projected coordinates the ray advances by axis*t and its inverse
+  // depth scales by 1+reflected.z*t. Clip at infinity or the first edge
+  // before dividing, including for rays parallel to the camera plane.
+  let axis=scale*(reflected.xy+ray.xy*reflected.z);
+  let exits=max(axis/(1.0-uv),-axis/uv);
+  let limit=max(-reflected.z,max(exits.x,exits.y));
+  if(limit<=1e-6){return base;}
+  let delta=axis/limit;
+  let dz=reflected.z/limit;
+  let clipped=limit > -reflected.z;
+  // Keep the original step size on the visible prefix, including one
+  // last interior sample before the exit. Bisect the first bracket.
+  let fraction=min(1.0,max(0.12,-reflected.z)/limit);
+  let stride=0.125/fraction;
+  let end=select(1.0,0.99999,clipped);
   var lo=0.0;
-  var hi=1.125;
+  var hi=end;
   var hit_depth=0.0;
   for(var i=0;i<13;i++){
-    let s=select(lo+0.125,0.5*(lo+hi),hi<=1.0);
+    let s=select(min(lo+stride,end),0.5*(lo+hi),hit_depth>0.0);
     let st=uv+s*delta;
-    if(any(st<vec2f(0))||any(st>=vec2f(1))){return base;}
+    if(any(st<vec2f(0))||any(st>=vec2f(1))){break;}
     let z=textureLoad(contact_z,vec2i(st*size),0);
     let d=select(1.0-z,z,info.contact.x<0.0);
-    if(d>0.0 && (d+info.contact.y)*depth>info.surface[0].w*(1.0-s)){hi=s;hit_depth=d;}
-    else{lo=s;if(s==1.0){hi=s;break;}}
-    if(hi-lo<=0.004){break;}
+    if(d>0.0 && (d+info.contact.y)*depth>info.surface[0].w*(1.0+s*dz)){hi=s;hit_depth=d;}
+    else{lo=s;if(s==end){break;}}
+    if(hit_depth>0.0 && hi-lo<=0.004){break;}
   }
   let sample_px=(uv+hi*delta)*size;
-  let width=1.0+size.y*abs(scale.y)*plane.w*hi*(0.061-0.048*film);
+  let width=1.0+size.y*abs(scale.y)*plane.w*hi*fraction*(0.061-0.048*film);
+  let edge=min(sample_px,size-sample_px);
+  let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
   var mirror=vec3f(0);
   var support=1.0;
+  var visibility=1.0;
   // A smooth pool resolves clouds. A broken coat also sees diffuse
   // skylight across the wider cone, even when its center hits white cloud.
   if(hit_depth==0.0){
+    if(reflected_dir.y<=0.0){return base;}
     if(ground){
       // No independent PMREM is guaranteed to match this frame's Sky.
-      let center=reflected_sky_texel(vec2i(sample_px));
+      if(clipped){return base;}
+      let center=reflected_sky_texel(vec2i(floor(sample_px)));
       if(center.w==0.0){return base;}
       let dx=vec2f(width,0);
       let dy=dx.yx;
-      let sky=2.0*center+reflected_sky_texel(vec2i(sample_px+dx))+reflected_sky_texel(vec2i(sample_px-dx))
-        +reflected_sky_texel(vec2i(sample_px+dy))+reflected_sky_texel(vec2i(sample_px-dy));
+      let sky=2.0*center+reflected_sky_texel(vec2i(floor(sample_px+dx)))+reflected_sky_texel(vec2i(floor(sample_px-dx)))
+        +reflected_sky_texel(vec2i(floor(sample_px+dy)))+reflected_sky_texel(vec2i(floor(sample_px-dy)));
       mirror=sky.rgb/sky.w;
-    }else{
-      let clear=info.sweep_clear.rgb;
-      let clouds=daylight_sky(reflected_dir,info.surface[2].xyz,clear,key);
-      mirror=mix(clouds,clear,plane.w*(1.0-0.84*film));
+      support=confidence;
     }
   }else{
     // The trace already sampled the center depth. Reject unrelated
     // foreground donors before fetching their color. Use relative
     // inverse depth so the tolerance follows the reflected distance.
-    var total=1.0;
-    mirror=textureLoad(source,vec2i(sample_px),0).rgb;
+    let gap=(hit_depth+info.contact.y)*depth/info.surface[0].w-(1.0+hi*dz);
+    if(gap>=0.13){return base;}
+    visibility=1.0-smoothstep(0.018,0.13,gap);
     let tolerance=(hit_depth+info.contact.y)*(0.16-0.08*film);
+    ${samples===4 ? "if(!paving_covered(vec2i(sample_px),hit_depth,tolerance)){return base;}" : ""}
+    let center=textureLoad(source,vec2i(sample_px),0);
+    if(center.a<0.999){return base;}
+    var total=1.0;
+    mirror=center.rgb;
     for(var i=-2;i<=2;i++){
       if(i==0){continue;}
-      let q=vec2i(clamp(sample_px+vec2f(f32(i)*0.22,f32(i))*width,vec2f(0),size-1.0));
+      let q=vec2i(floor(sample_px+vec2f(f32(i)*0.22,f32(i))*width));
+      if(any(q<vec2i(0)) || any(q>=vec2i(size))){continue;}
       let z=textureLoad(contact_z,q,0);
       let d=select(1.0-z,z,info.contact.x<0.0);
       let gap=abs(d-hit_depth);
       if(d<=0.0 || gap>=tolerance){continue;}
+      ${samples===4 ? "if(!paving_covered(q,hit_depth,tolerance)){continue;}" : ""}
       let weight=1.0-smoothstep(0.25*tolerance,tolerance,gap);
-      mirror+=weight*textureLoad(source,q,0).rgb;
+      let tap=textureLoad(source,q,0);
+      if(tap.a<0.999){continue;}
+      mirror+=weight*tap.rgb;
       total+=weight;
     }
     mirror/=total;
     support=smoothstep(1.0,3.0,total);
-    if(ground){
-      // The reflected ray travels away from the camera. A much nearer
-      // depth belongs to the front of the model, not to its far side.
-      let gap=(hit_depth+info.contact.y)*depth/info.surface[0].w-(1.0-hi);
-      support*=1.0-smoothstep(0.018,0.13,gap);
-    }
+    if(ground || reflected_dir.y<=0.0){support*=confidence;}
+  }
+  // Only inferred daylight supplies radiance beyond the viewport. Keep
+  // failed depth support separate from loss of screen coverage.
+  if(!ground && reflected_dir.y>0.0 && (hit_depth==0.0 || (confidence<1.0 && support>0.0))){
+    let clear=info.sweep_clear.rgb;
+    let clouds=daylight_sky(reflected_dir,info.surface[2].xyz,clear,key);
+    let sky=mix(clouds,clear,plane.w*(1.0-0.84*film));
+    mirror=mix(sky,mix(base,mirror,support),select(confidence,0.0,hit_depth==0.0));
+    support=1.0;
   }
   let fresnel=0.021+0.979*pow(clamp(1.0+dir.y,0.0,1.0),5.0);
-  let edge=min(sample_px,size-sample_px);
-  let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
   let coat=select(0.068+0.17*wet+0.762*film,0.37+0.25*wet+0.38*film,ground)*(1.0-0.86*joint*relief);
   // In the authored Sky layout sweep_clear holds a direction, not RGB.
   let glancing=select(glint*(1.0-film)*wet*fresnel,0.0,ground);
-  return mix(base,mirror,support*confidence*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
+  return mix(base,mirror,visibility*support*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
 }
 // Along a directional ray, both the pixel offset and the inverse depth
 // vary linearly with distance / (1 - distance * key.z).

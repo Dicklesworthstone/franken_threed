@@ -85,7 +85,12 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[],strips=[],donors=[],lamps=[],contacts=[],floors=[];
       const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
-      const keyValues=[],authored=[],folds=[];
+      const keyValues=[],authored=[],folds=[],pans=[];
+      const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
+      const walls=[],blockedSky=[],partial=[];
+      const stone=pixels.slice();
+      new Uint32Array(stone.buffer).fill(0xffa0a0a0);
+      const rolls=[[0,1],[0,-1],[1,0],[-1,0],[-Math.SQRT1_2,Math.SQRT1_2]];
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
         const module=device.createShaderModule({code:codes[count===1?0:1]});
@@ -124,6 +129,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               'let z='+(k>=4?'.5+.001*r': 'select(.5+.004*max(0.,r+1.),.501,r>=3 && r<12)')+';'+
               (sign===1?'return z;}':'return 1.0-z;}')).join('')+
             '@fragment fn sky()->@builtin(frag_depth) f32 {return '+(sign===1?'1.0':'0.0')+';} '+
+            // Sample zero sees the far wall. The resolve also contains a
+            // foreground rail at the other samples.
+            (count===4?'@fragment fn partial(@builtin(position) p:vec4f,@builtin(sample_index) s:u32)->@builtin(frag_depth) f32 {'+
+              'let z=select(1.0-(floor(p.y)+0.5-64.0)/1024.0,select(.9921875,.75,s!=0u),p.y<64);'+
+              (sign===1?'return z;}':'return 1.0-z;}'):'')+
             // A level road 0.8 units below the eye facing an open blue sky.
             '@fragment fn road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let z=1.0-max(0.0,floor(p.y)+0.5-64.0)/1024.0;'+
@@ -131,6 +141,14 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             // Reflected wall beyond the road and a much closer red ledge.
             '@fragment fn ledge(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let z=select(1.0-(floor(p.y)+0.5-64.0)/1024.0,select(.9921875,.75,p.y<57),p.y<64);'+
+            (sign===1?'return z;}':'return 1.0-z;}')+
+            // Translate the lens and horizon by whole pixels. The same wet
+            // patch sees the same ray while its sky projection leaves the frame.
+            '@group(0) @binding(0) var<uniform> camera:array<vec4f,5>;'+
+            '@fragment fn pan(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            'let origin=vec2f(256,128)*(0.5+camera[2].yz);'+
+            'let y=dot((floor(p.xy)+0.5-origin)*vec2f(-1,1),camera[4].xy);'+
+            'let z=select(1.0-max(0.0,y)/1024.0,.9921875,y<0 && camera[2].w>0.0);'+
             (sign===1?'return z;}':'return 1.0-z;}')+
             // Depth evaluated 3/8 of a pixel above the pixel-centre ray.
             '@fragment fn offset_road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
@@ -141,7 +159,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             depthStencil:{format:'depth32float',depthWriteEnabled:true,depthCompare:'always'}});
           const fill=await depthPass('scene'),pair=await depthPass('pair'),road=await depthPass('road');
           const offsetRoad=await depthPass('offset_road'),sky=await depthPass('sky');
-          const ledge=await depthPass('ledge');
+          const ledge=await depthPass('ledge'),pan=await depthPass('pan');
+          const panGroup=device.createBindGroup({layout:pan.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:info}}]});
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
           if(composed && sign===1)cases.push([6,0,0]);
@@ -164,9 +183,18 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           // Same paving, subpixel depth offset and a quarter-turn of the road.
           cases.push([3,0,0,null,road,[0,1]],[3,0,0,null,offsetRoad,[0,1]],[3,0,0,null,road,[1,0]]);
           cases.push([3,0,0,null,ledge],[3,0,1,null,ledge]);
+          if(count===4){
+            const split=await depthPass('partial');
+            cases.push([3,0,0,null,split,'split'],[3,0,1,null,split,'split']);
+          }
+          for(const roll of rolls)for(const dy of shifts)cases.push([3,0,0,null,pan,null,dy,roll]);
+          for(const dy of wallShifts)cases.push([3,0,0,null,pan,'wall',dy]);
           // The HDR source already includes the authored sky. Toggle the
           // source hue without changing the sun or the receiver.
           cases.push([8,0,0,null,sky],[8,0,1,null,sky],[8,1,0,null,sky],[8,1,1,null,sky]);
+          // The projection has left the image. An unrelated border color
+          // cannot stand in for the missing authored environment.
+          for(const hue of [0,1])cases.push([8,1,hue,null,sky,null,-48]);
           // Polished, rough, then the red donor outside its declared bounds.
           cases.push([-2,1,-1.25],[-2,0,-1.25],[-2,1,4]);
           // A solid occluder split across blur bands must cast the same
@@ -174,7 +202,12 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           for(const bands of [[0,0,0,0],[255,0,0,0],[0,127,128,0],[0,0,0,255]])cases.push([-2,0,-1.25,bands]);
           // Empty, coplanar (1/8), above (1/2), outside the projected square.
           cases.push([7,0,0],[7,0x3000,0],[7,0x3800,0],[7,0x3800,10]);
-          for(const [active,depthScale,offset,bands,depthPipeline,axis] of cases){
+          for(const [active,depthScale,offset,bands,depthPipeline,axis,dy=0,[a,b]=[0,1]] of cases){
+            // Roll the camera around the viewing axis and keep the same
+            // local camera ray (16.5,-20.5,-128) at a texel center.
+            const x=a===0?144:(a>0?255:0)-Math.round(a*(84+dy));
+            const y=b===0?84:(b<0?127:0)+Math.round(b*(84+dy));
+            const lensX=(x+0.5-16.5*b+20.5*a)/256-0.5, lensY=(y+0.5-16.5*a-20.5*b)/128-0.5;
             const crease=(offset%2?64:128)+(offset<2?1:0);
             if(axis==='crease'){
               const colors=pixels.slice();
@@ -184,9 +217,14 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               }
               device.queue.writeTexture({texture:input},colors,{bytesPerRow:1024},size);
             }
-            if(active===8){
+            if(active===8 || axis==='split'){
               const colors=pixels.slice();
-              for(let i=0;i<256*64;i++)colors.set(offset?[20,20,235,255]:[235,20,20,255],4*i);
+              for(let i=0;i<256*(64+dy);i++)colors.set(offset?[20,20,235,255]:[235,20,20,255],4*i);
+              device.queue.writeTexture({texture:input},colors,{bytesPerRow:1024},size);
+            }
+            if(depthPipeline===pan){
+              const colors=axis==='wall'?stone.slice():stone;
+              if(axis==='wall')for(let i=0;i<256*(64+dy);i++)colors.set([0,0,255,255],i*4);
               device.queue.writeTexture({texture:input},colors,{bytesPerRow:1024},size);
             }
             if(depthPipeline===ledge){
@@ -199,7 +237,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             if(active===7)device.queue.writeTexture({texture:heights},
               new Uint16Array(32*32).fill(depthScale),{bytesPerRow:64},[32,32]);
             device.queue.writeBuffer(info,0,new Float32Array(active===8?
-              [1,0,0,0,sign,0,0,3,.5,0,0,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale]:
+              [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale]:
               active===7?
               [1,0,0,0,sign,0,0,-1,.5,0,0,.125,offset,-1,-.2,.1,0,1,0,2,1,0,0,1,0,0,0,1]:
               active===5?
@@ -207,8 +245,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               active===4?
               [offset,0,0,0,sign,0,0,4,.5,0,0,0,144.5/256,64.5/128,depthScale,1,1,0,0,0]:
               active===3?
-              [1,0,0,0,sign,0,0,2,.5,0,0,0,1,0,0,.1,0,1,0,0,0,1,0,.5,.14,.5,.9,1,depthPipeline===ledge?0:offset,0,-.8+depthScale,.3,0,0,10,10,
-                ...(axis?[...axis,5,40]:[0,0,0,0])]:
+              [1,0,0,0,sign,0,0,2,.5,lensX,lensY,axis==='wall'?1:0,b,-a,0,.1,a,b,0,0,0,1,0,.5,.14,.5,.9,1,depthPipeline===ledge||axis==='split'?0:offset,0,-.8+depthScale,.3,0,0,10,10,
+                ...(Array.isArray(axis)?[...axis,5,40]:[0,0,0,0])]:
               active===2?
               [1,0,0,0,sign,0,0,2,.5,depthScale/256,0,0,1-offset,0,offset,.1,0,1,0,.3,0,.6,.8,.5,160/255,160/255,160/255,1,0,0,0,0]:
               active===-2?
@@ -221,7 +259,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             const enc=device.createCommandEncoder();
             const pre=enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{
               view:depth.createView(),depthLoadOp:'clear',depthClearValue:sign===1?1:0,depthStoreOp:'store'}});
-            pre.setPipeline(depthPipeline??(active===-2?pair:active===3?road:fill));pre.draw(3);pre.end();
+            pre.setPipeline(depthPipeline??(active===-2?pair:active===3?road:fill));
+            if(depthPipeline===pan)pre.setBindGroup(0,panGroup);
+            pre.draw(3);pre.end();
             const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
             pass.setPipeline(active===6?composed:pipeline);pass.setBindGroup(0,active===6?composeGroup:group);pass.draw(3);pass.end();
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
@@ -238,7 +278,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
             }else if(active===8){
               const rgb=y=>Array.from(data.slice(4*(y*256+144),4*(y*256+144)+3));
-              authored.push([rgb(43),rgb(84)]);
+              if(dy)blockedSky.push(rgb(84+dy));
+              else authored.push([rgb(43),rgb(84)]);
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
             }else if(active===7)keyValues.push(data[4*(256*64+144)+1]);
             else if(active===6){
@@ -249,7 +290,13 @@ test('forward contact light rejects depth breaks and transparent donors and trac
               }
             }else if(active===5)floors.push(data[4*(256*80+112)]);
             else if(active===4)lamps.push(data[4*(256*64+140)]);
-            else if(depthPipeline===ledge){
+            else if(axis==='split'){
+              partial.push(Array.from(data.slice(4*(256*84+144),4*(256*84+144)+3)));
+              device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
+            }else if(depthPipeline===pan){
+              (axis==='wall'?walls:pans).push([0,1,2].map(c=>data[4*(256*y+x)+c]));
+              device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
+            }else if(depthPipeline===ledge){
               donors.push(Array.from(data.slice(4*(256*84+144),4*(256*84+144)+3)));
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
             }else if(axis)strips.push(Array.from(data.slice(4*(256*117+130),4*(256*117+210))));
@@ -270,7 +317,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored,folds};
+      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
@@ -313,10 +360,28 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       assert.deepEqual(strips[i],strips[i+1],'sample placement must not move the paving');
       assert.notDeepEqual(strips[i],strips[i+2],'rotating the slab must rotate its courses');
     }
+    const {pans,pathLength,walls,wallShifts,partial,blockedSky}=gpu.result;
+    assert.equal(partial.length,4);
+    assert.equal(blockedSky.length,8);
+    for(let i=0;i<8;i+=2)assert.deepEqual(blockedSky[i],blockedSky[i+1],'no offscreen authored sky proxy');
+    for(let i=0;i<4;i+=2)assert.deepEqual(partial[i],partial[i+1],'reject mixed foreground color in a 4x resolve');
+    assert.equal(walls.length,4*wallShifts.length);
+    assert.equal(pans.length,4*pathLength);
     assert.equal(roads.length,16);
     for(let i=0;i<16;i+=4){
       const [r,g,b]=roads[i];
       assert.ok(r<g && g<b,JSON.stringify(roads));
+      const path=pans.slice(i/4*pathLength,(i/4+1)*pathLength);
+      for(const pixel of path)assert.deepEqual(pixel,roads[i],JSON.stringify({count:i<8?1:4,path}));
+      const wall=walls.slice(i/4*wallShifts.length,(i/4+1)*wallShifts.length);
+      assert.ok(wall[0][2]>wall[0][0],JSON.stringify(wall));
+      assert.deepEqual(wall[1],wall[0],'supported wall remains stable until the filter reaches the border');
+      assert.deepEqual(wall.at(-1),roads[i]);
+      for(const pixel of wall)for(let c=0;c<3;c++){
+        // A fade to bare stone overshoots both the wall and sky.
+        assert.ok(pixel[c]>=Math.min(wall[0][c],roads[i][c]) && pixel[c]<=Math.max(wall[0][c],roads[i][c]),
+          JSON.stringify(wall));
+      }
       assert.deepEqual(roads[i+1],[160,160,160]);
       assert.deepEqual(roads[i+2],roads[i+1]);
       assert.deepEqual(roads[i+3],roads[i],'the same wet patch under a subpixel depth shift');
