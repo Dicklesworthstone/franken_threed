@@ -16,6 +16,18 @@ const own=(object,key)=>{const d=descriptor(object,key);return d&&hasOwn(d,'valu
 const data=(object,key)=>object&&own(object,key)?.value;
 const objects=new WeakSet(),owners=new WeakSet(),arrays=new WeakSet(),records=new WeakMap(),classes=new WeakMap();
 const statistics=()=>({wasmCalls:0,bones:0,fallbackCalls:0,lastFailure:null});
+let rustPalette=null;
+/** Compiler-private registration once a routed renderer has initialized the
+ * application's f3d-runtime package. Float32 palettes then come from Rust's
+ * `f3d_batch_skeleton_palette`; Float64 palettes and older packages keep the
+ * source-derived kernel. */
+export function installRustSkeletonPalette(wasm){
+  const entry=wasm?.f3d_batch_skeleton_palette;
+  if(typeof entry!=='function')return false;
+  if(rustPalette&&rustPalette!==entry)
+    throw new Error('SKELETON_RUNTIME: one application runtime must own skeleton palettes');
+  rustPalette=entry;return true;
+}
 export function registerSkeletonObject(object){
   // A replaced superclass may return a proxy to Object3D. Only the original
   // EventDispatcher allocation authorizes later descriptor-only inspection.
@@ -76,19 +88,29 @@ function inputs(record,bones,inverses,output,scratch,identity) {
   if(inverseCount===null||inverseCount<count||!kind||!target||
     !matrixMethod(scratch,'multiplyMatrices',record.multiply,record)||!matrixMethod(scratch,'toArray',record.toArray,record))return null;
   const state=new F64(count*48),result=kind==='f32'?new F32(count*16):new F64(count*16);
+  let lastLeft,lastRight;
   for(let i=0;i<count;i++) {
     const boneEntry=descriptor(bones,i),inverseEntry=own(inverses,i);
     if(boneEntry&&!hasOwn(boneEntry,'value')||!inverseEntry)return null;
     const bone=boneEntry?.value;
     if(bone&&!apply(has,objects,[bone]))return null;
-    const left=matrixNumericElements(bone?data(bone,'matrixWorld'):identity),right=matrixNumericElements(inverseEntry.value);
+    lastLeft=bone?data(bone,'matrixWorld'):identity;lastRight=inverseEntry.value;
+    const left=matrixNumericElements(lastLeft),right=matrixNumericElements(lastRight);
     // The source scratch can escape through a previously replaced method. Its
     // sequential feedback is deliberately left to JS if reused as an operand.
     if(!left||!right||left===target||right===target)return null;
     const offset=i*48;
     for(let j=0;j<16;j++){state[offset+j]=left[j];state[offset+16+j]=right[j];}
   }
-  return {count,kind,state,result,output,target};
+  return {count,kind,state,result,output,target,lastLeft,lastRight,rust:false};
+}
+/** Rust multiplies in f64 and narrows once, as `toArray` into a Float32Array does. */
+function rustResult(input) {
+  const {count,state}=input,worlds=new F64(count*16),inverses=new F64(count*16);
+  for(let i=0;i<count;i++)for(let j=0;j<16;j++){worlds[i*16+j]=state[i*48+j];inverses[i*16+j]=state[i*48+16+j];}
+  const result=apply(rustPalette,undefined,[worlds,inverses]);
+  if(!(result instanceof F32)||apply(length,result,[])!==count*16)throw new Error('SKELETON_WASM_OUTPUT');
+  return result;
 }
 function kernel(record,kind) {
   let result=record.kernels[kind];
@@ -111,18 +133,25 @@ export function trySkeletonUpdate(owner,token,bones,inverses,output,scratch,iden
   try {
     input=inputs(record,bones,inverses,output,scratch,identity);if(!input)return fallback('SKELETON_GUARD');
     if(input.count===0)return true;
-    const initialized=record.kernels[input.kind]!==undefined;
-    runtime=kernel(record,input.kind);if(!runtime)return fallback('SKELETON_INITIALIZATION');
-    if(!platform()||!initialized&&!(input=inputs(record,bones,inverses,output,scratch,identity)))return fallback('SKELETON_GUARD');
-    runtime.run(input.state,input.result,input.count);
-  }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'SKELETON_EXECUTION');}
+    if(rustPalette&&input.kind==='f32') {
+      input.rust=true;input.result=rustResult(input);
+    } else {
+      const initialized=record.kernels[input.kind]!==undefined;
+      runtime=kernel(record,input.kind);if(!runtime)return fallback('SKELETON_INITIALIZATION');
+      if(!platform()||!initialized&&!(input=inputs(record,bones,inverses,output,scratch,identity)))return fallback('SKELETON_GUARD');
+      runtime.run(input.state,input.result,input.count);
+    }
+  }catch{return fallback(runtime?.diagnostics.lastGuardFailure??(input?.rust?'SKELETON_RUST':'SKELETON_EXECUTION'));}
   // NaN payloads are visible through typed aliases; refuse before publication.
   const values=input.count*16;
   for(let i=0;i<values;i++)if(input.result[i]!==input.result[i])return fallback('SKELETON_NAN');
   const last=(input.count-1)*48+32;
-  for(let j=0;j<16;j++)if(input.state[last+j]!==input.state[last+j])return fallback('SKELETON_NAN');
+  if(!input.rust)for(let j=0;j<16;j++)if(input.state[last+j]!==input.state[last+j])return fallback('SKELETON_NAN');
   for(let i=0;i<values;i++)input.output[i]=input.result[i];
-  for(let row=0;row<4;row++)for(let column=0;column<4;column++) {
+  // The scratch keeps the last product, as in the source loop. Rust returns only
+  // the narrowed palette, so the verified pinned method computes that one matrix.
+  if(input.rust)apply(record.multiply,scratch,[input.lastLeft,input.lastRight]);
+  else for(let row=0;row<4;row++)for(let column=0;column<4;column++) {
     const index=row+column*4;input.target[index]=input.state[last+index];
   }
   stats.wasmCalls++;stats.bones+=input.count;stats.lastFailure=null;return true;

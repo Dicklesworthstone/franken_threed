@@ -743,6 +743,24 @@ export function createGpuThreeTextures(device,{
     }
     native(()=>device.queue.submit([encoder.finish()]));
   }
+  function matchingUV(t,n){
+    if(n.channel!==t.channel||n.wrapS!==t.wrapS||n.wrapT!==t.wrapT||n.matrixAutoUpdate!==t.matrixAutoUpdate)return false;
+    if(!t.matrixAutoUpdate)return n.matrix.elements.every((v,i)=>v===t.matrix.elements[i]);
+    return n.rotation===t.rotation&&n.offset.x===t.offset.x&&n.offset.y===t.offset.y&&
+      n.repeat.x===t.repeat.x&&n.repeat.y===t.repeat.y&&n.center.x===t.center.x&&n.center.y===t.center.y;
+  }
+  // A new use can invalidate a previous filter without a texture upload.
+  // Regenerate from GPU level zero, which may differ from the public array.
+  function checkConditionedMips(t,d,a){
+    const old=a.conditioned,hint=conditioningHints.get(t);
+    if(old.kind==='alpha-cutout'&&hint?.kind===old.kind&&hint.alphaTest===old.alphaTest)return;
+    if(old.kind==='toksvig-roughness'&&hint?.normalTexture===old.normalTexture){
+      const normal=records.get(old.normalTexture);
+      if(normal?.resource===old.normalResource&&normal.resource.sourceVersion===old.normalVersion&&
+          normal.version===old.normalTexture.version&&matchingUV(t,old.normalTexture))return;
+    }
+    downsample(a,d);a.conditioned=null;
+  }
   // Work from exactly the full, tightly packed bytes just handed to the
   // queue. In particular a partial update clears its public ranges before
   // downsampling, so the absence of ranges there cannot prove a full upload.
@@ -762,13 +780,9 @@ export function createGpuThreeTextures(device,{
     if(d.levels===1)return null;
     const wrap={wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'};
     if(hint.kind==='alpha-cutout')
-      return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,isSrgb:srgb});
+      return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,isSrgb:srgb});
     const n=hint.normalTexture,normal=normalUploads.get(n);
-    if(!normal||srgb||normal.width!==d.width||normal.height!==d.height||normal.flipY!==d.flipY||
-        n.channel!==t.channel||n.wrapS!==t.wrapS||n.wrapT!==t.wrapT||n.matrixAutoUpdate!==t.matrixAutoUpdate)return null;
-    if(t.matrixAutoUpdate
-        ? n.rotation!==t.rotation||['offset','repeat','center'].some(k=>n[k].x!==t[k].x||n[k].y!==t[k].y)
-        : !n.matrix.equals(t.matrix))return null;
+    if(!normal||srgb||normal.width!==d.width||normal.height!==d.height||normal.flipY!==d.flipY||!matchingUV(t,n))return null;
     return foldToksvigNormalVarianceMips(normal,base,wrap);
   }
   function upload(t,r,d){
@@ -781,12 +795,13 @@ export function createGpuThreeTextures(device,{
       // Never subscribe, seek, play, pause or dispose the application's video.
       t.update();
     }
+    const a=r.resource;
+    if(a.conditioned&&(r.version===t.version||a.sourceVersion===t.source.version))checkConditionedMips(t,d,a);
     if(r.version===t.version)return;
     // Target clones receive independent zero-initialized storage. Like the
     // source Textures.updateTexture target branch, allocation never uploads an
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
-    const a=r.resource;
     if(a.sourceVersion!==t.source.version){
       let conditioned=null;
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
@@ -871,8 +886,14 @@ export function createGpuThreeTextures(device,{
             {bytesPerRow:mip.width*4},[mip.width,mip.height,1]));
           stats.writeCalls++;
         }
+        const hint=conditioningHints.get(t);
+        const normalResource=records.get(hint.normalTexture)?.resource;
+        a.conditioned=normalResource?{...hint,normalResource,normalVersion:normalResource.sourceVersion}:hint;
         stats.conditionedUploads++;
-      }else downsample(a,d);
+      }else{
+        if(a.conditioned)a.conditioned=null;
+        downsample(a,d);
+      }
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
       if(d.manual&&!d.cube&&!d.native2D)t.generateMipmaps=false;

@@ -1799,6 +1799,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           operation: "ordered-ball-and-plane-field-transaction",
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
+      ...(integrateRustCore && options.specializeNumeric &&
+        (!enabledLibraryKernels || enabledLibraryKernels.has("skeletonUpdates")) ? {skeletonPalettes: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-runtime-when-export-present",
+          operation: "float32-bone-palette", fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
       implementationOwner: integrateRustCore ? "rust-wasm-program-uniform-allocation"
         : rustWasmPackage ? "packaged-wasm-not-executed" : "host-bridge-awaiting-wasm",
       bridgeEntry: "f3d_rust_core_bridge.mjs",

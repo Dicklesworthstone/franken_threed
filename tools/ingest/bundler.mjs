@@ -1291,7 +1291,7 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
-  rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false,
+  rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
   probeAdapter = false, surfaceLighting = false }) {
   const runtime = "./f3d_wasm/f3d_runtime.js";
@@ -1401,7 +1401,7 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
         // One lazy edge and one initialization promise serve every routed
         // renderer in this graph. Constructor/import evaluation stays sync;
         // renderer.init() owns both initialization and ABI failures.
-        return `${rustTransformBatches ? 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";\n' : ''}${rustMarchingCubesFields ? 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";\n' : ''}let pending;
+        return `${rustTransformBatches ? 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";\n' : ''}${rustMarchingCubesFields ? 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";\n' : ''}${rustSkeletonPalettes ? 'import {installRustSkeletonPalette} from "\\u0000f3d-skeleton-update-adapter";\n' : ''}let pending;
 export function loadRustCore() {
   return pending ??= import(${JSON.stringify(rustCoreModuleUrl)}).then(async module => {
     if (typeof module.default !== 'function' || typeof module.WasmUniformPageAllocator !== 'function')
@@ -1409,6 +1409,7 @@ export function loadRustCore() {
     await module.default();
     ${rustTransformBatches ? 'installRustTransformBatch(module);' : ''}
     ${rustMarchingCubesFields ? 'installRustMarchingCubesField(module);' : ''}
+    ${rustSkeletonPalettes ? 'installRustSkeletonPalette(module);' : ''}
     return module;
   });
 }
@@ -1603,6 +1604,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
   const routePlugin = options.rendererRoute ? rendererRoutePlugin({...options.rendererRoute,
     rustTransformBatches: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('transformBatches'))),
     rustMarchingCubesFields: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('marchingCubes'))),
+    rustSkeletonPalettes: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('skeletonUpdates'))),
   }) : null;
   const publicPeers = new Map();
   if (options.networkedImports && isHtml) {

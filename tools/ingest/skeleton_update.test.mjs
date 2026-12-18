@@ -24,7 +24,8 @@ function make(api,count,inverses=true) {
   if(inverses)for(const bone of bones)rest.push(new api.Matrix4().copy(bone.matrixWorld).invert());
   const skeleton=new api.Skeleton(bones,rest);skeleton.computeBoneTexture();return skeleton;
 }
-async function fixture(core=false,options={}) {
+// A distinct salt yields a separate module instance, so installing a runtime stays local to one test.
+async function fixture(core=false,options={},salt='') {
   const entry='\0skeleton-fixture',plugin=marchingCubesRollupPlugin(options);
   const source=(core?`import {${Object.keys(constructors)}} from ${JSON.stringify(path.join(upstream,'build/three.core.js'))};`:
     Object.entries(constructors).map(([name,file])=>`import {${name}} from ${JSON.stringify(path.join(upstream,'src',file))};`).join('\n'))+
@@ -32,7 +33,8 @@ async function fixture(core=false,options={}) {
     make.toString()+`\nexport const create=(count,inverses=true)=>${make.name}(api,count,inverses);`;
   const codeSource=source+
     `\nexport function array(...values){return [...values];}\n`+
-    `export {skeletonUpdateDiagnostics as diagnostics} from ${JSON.stringify('\0f3d-skeleton-update-adapter')};`;
+    `export {skeletonUpdateDiagnostics as diagnostics,installRustSkeletonPalette} from ${JSON.stringify('\0f3d-skeleton-update-adapter')};`+
+    (salt?`\n// ${salt}`:'');
   const bundle=await rollup({input:entry,plugins:[{name:'skeleton-fixture',resolveId:id=>id===entry?id:null,
     load:id=>id===entry?codeSource:null},plugin]});
   try {
@@ -326,6 +328,91 @@ test('loaded Xbot clones keep independent palette updates and preserve customize
     assert.equal(actual.length,2);actual.forEach((skeleton,i)=>same(skeleton,expected[i]));
     assert.equal(api.diagnostics(api.Skeleton).fallbackCalls-before.fallbackCalls,2);
   }
+});
+
+const rustPackage=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE??path.resolve(upstream,'../../out/browser-probe'));
+const rustMissing=!fs.existsSync(path.join(rustPackage,'f3d_runtime_bg.wasm'))&&`no f3d-runtime package in ${rustPackage}`;
+test('f3d-runtime Rust palettes replace the kernel for Float32 bones and match the pinned loop',{skip:rustMissing},async()=>{
+  const wasm=await import(pathToFileURL(path.join(rustPackage,'f3d_runtime.js')));
+  wasm.initSync({module:fs.readFileSync(path.join(rustPackage,'f3d_runtime_bg.wasm'))});
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'f3d-skeleton-rust-')),out=path.join(root,'out');
+  const entry=path.join(root,'main.mjs');
+  fs.writeFileSync(entry,`export {Bone,Matrix4,Skeleton,AnimationMixer} from 'three';
+    export {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+    export {clone} from 'three/addons/utils/SkeletonUtils.js';
+    export {skeletonUpdateDiagnostics as diagnostics,installRustSkeletonPalette} from "\\0f3d-skeleton-update-adapter";`);
+  const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
+  const app=await import(pathToFileURL(path.join(out,built.entryFiles[0])));
+  const {api}=await fixture(false,{},'f3d-runtime palettes');
+  let calls=0,mode='exact';
+  const entryPoint=(worlds,inverses)=>{
+    calls++;const palette=wasm.f3d_batch_skeleton_palette(worlds,inverses);
+    if(mode==='perturb')palette[5]+=1;else if(mode==='nan')palette[0]=NaN;
+    return palette;
+  };
+  for(const target of [api,app]) {
+    assert.equal(target.installRustSkeletonPalette({}),false);
+    assert.equal(target.installRustSkeletonPalette({f3d_batch_skeleton_palette:entryPoint}),true);
+    assert.equal(target.installRustSkeletonPalette({f3d_batch_skeleton_palette:entryPoint}),true);
+    assert.throws(()=>target.installRustSkeletonPalette({f3d_batch_skeleton_palette(){}}),/one application runtime/);
+  }
+
+  // Generated chains with live poses, scale and missing inverses.
+  for(const count of [1,7,73])for(const generated of [false,true]) {
+    const values=pair(api,count,!generated),before=calls;
+    for(let frame=0;frame<9;frame++){for(const skeleton of values)pose(skeleton,frame/7+count);both(values);}
+    assert.equal(calls-before,9);
+  }
+  // The shared scratch keeps the last f64 product, as after the source loop.
+  {
+    const values=pair(api,4),scratches=[];
+    for(let index=0;index<2;index++) {
+      const Class=index===0?api:reference,original=Class.Matrix4.prototype.toArray;
+      try {Class.Matrix4.prototype.toArray=function(...args){scratches[index]=this;return original.apply(this,args);};values[index].update();}
+      finally{Class.Matrix4.prototype.toArray=original;}
+    }
+    scratches[0].identity();scratches[1].identity();
+    const before=calls;for(const skeleton of values)pose(skeleton,.75);both(values);
+    assert.equal(calls,before+1);
+    assert.deepEqual(scratches[0].elements,scratches[1].elements);
+    assert.notDeepEqual(scratches[0].elements,new api.Matrix4().elements);
+  }
+  // Two animated Xbot clones from the pinned GLTFLoader and SkeletonUtils.
+  const {GLTFLoader}=await import('../../upstream/three.js/examples/jsm/loaders/GLTFLoader.js');
+  const {clone}=await import('../../upstream/three.js/examples/jsm/utils/SkeletonUtils.js');
+  const asset=fs.readFileSync(path.join(upstream,'examples/models/gltf/Xbot.glb'));
+  const animate=async T=>{
+    const {scene,animations}=await new T.GLTFLoader().parseAsync(Uint8Array.from(asset).buffer,'');
+    const palettes=[];
+    for(const [index,clip] of ['walk','run'].entries()) {
+      const model=T.clone(scene),mixer=new T.AnimationMixer(model);
+      mixer.clipAction(animations.find(a=>a.name===clip)).play();
+      for(let frame=0;frame<6;frame++) {
+        mixer.update((index+1)/7+frame/30);model.updateMatrixWorld(true);
+        model.traverse(node=>{if(node.isSkinnedMesh&&!palettes.includes(node.skeleton))palettes.push(node.skeleton);});
+        for(const skeleton of palettes)skeleton.update();
+      }
+    }
+    return palettes;
+  };
+  const before=calls,ours=await animate(app),theirs=await animate({GLTFLoader,clone,AnimationMixer:reference.AnimationMixer});
+  assert.equal(ours.length,theirs.length);ours.forEach((skeleton,i)=>same(skeleton,theirs[i]));
+  assert.equal(app.diagnostics(app.Skeleton).fallbackCalls,0);
+  assert.equal(calls-before,app.diagnostics(app.Skeleton).wasmCalls);
+  assert.ok(calls>before);
+
+  // The Rust result is what reaches the palette, and a NaN result reruns the source loop.
+  const posed=()=>{const values=pair(api,5);for(const s of values)pose(s,0.3);return values;};
+  let values=posed();mode='perturb';for(const skeleton of values)skeleton.update();mode='exact';
+  assert.notDeepEqual(bytes(values[0].boneMatrices),bytes(values[1].boneMatrices));
+  values=posed();const failures=api.diagnostics(api.Skeleton).fallbackCalls;mode='nan';both(values);mode='exact';
+  assert.equal(api.diagnostics(api.Skeleton).fallbackCalls,failures+1);
+  assert.equal(api.diagnostics(api.Skeleton).lastFailure,'SKELETON_NAN');
+  // Float64 palettes keep the source-derived kernel.
+  values=posed();const rustBefore=calls,wasmBefore=api.diagnostics(api.Skeleton).wasmCalls;
+  for(const skeleton of values)skeleton.boneMatrices=new Float64Array(skeleton.boneMatrices.length);
+  both(values);
+  assert.equal(calls,rustBefore);assert.equal(api.diagnostics(api.Skeleton).wasmCalls,wasmBefore+1);
 });
 
 test('application builds report the palette island and execute their original path without WebAssembly',async()=>{

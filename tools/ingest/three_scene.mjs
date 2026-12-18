@@ -595,10 +595,13 @@ export async function createGpuThreeScene(device,scene,{
   let programTransmissionMode=false,transmissionOwner=null,programViewportSize=null,transmissionCamera=null,transmissionView=null;
   let waterTransmission=null;
   let opaqueTransmission=null;
-  const conditioningHints=textureOptions.visualConditioning===true?new WeakMap():null;
+  const conditioningHints=textureOptions.visualConditioning===true?new Map():null;
   // One Source can back several public maps. Incompatible uses must agree
   // on ordinary mip generation, regardless of material traversal order.
-  const conditioningSources=conditioningHints&&new WeakMap();
+  const conditioningSources=conditioningHints&&new Map();
+  function resetConditioningUses(){
+    conditioningHints?.clear();conditioningSources?.clear();
+  }
   function registerConditioningUse(t,hint){
     if(!t?.isDataTexture||!t.source)return;
     const alias=conditioningSources.get(t.source);
@@ -610,14 +613,20 @@ export async function createGpuThreeScene(device,scene,{
       conditioningHints.set(t,null);
   }
   function registerConditioningHints(m){
-    const cutout=m.alphaTest>0&&m.alphaTest<1&&!m.alphaMap&&!m.transparent&&m.opacity===1;
-    registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
+    if(m.map?.isDataTexture){
+      const cutout=m.alphaTest>0&&m.alphaTest<=1&&!m.alphaMap&&!m.transparent&&m.opacity===1;
+      registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
+    }
     const normal=m.normalMap;
     registerConditioningUse(m.roughnessMap,normal?.isDataTexture?{kind:'toksvig-roughness',normalTexture:normal}:null);
     registerConditioningUse(normal,m.roughnessMap?.isDataTexture?{kind:'normal'}:null);
     if(m.metalnessMap!==m.roughnessMap)registerConditioningUse(m.metalnessMap,null);
     for(const [name] of MAPS)if(name!=='map'&&name!=='normalMap'&&
       !(name==='aoMap'&&m.aoMap===m.roughnessMap))registerConditioningUse(m[name],null);
+    if(m.isMeshPhysicalMaterial){
+      for(const [name] of COAT_MAPS)registerConditioningUse(m[name],null);
+      for(const [name] of PHYSICAL_SPECULAR_MAPS)registerConditioningUse(m[name],null);
+    }
   }
   const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints}:{})});
   const textureBindings=createThreeTextureBindings(device,{
@@ -697,6 +706,7 @@ export async function createGpuThreeScene(device,scene,{
     }
   }
   function release(){
+    resetConditioningUses();
     sunSpans=null;
     if(motionStreams){for(const buffer of motionStreams.values())buffer.destroy();motionStreams.clear();}
     presentedMotion=null;
@@ -1614,7 +1624,7 @@ export async function createGpuThreeScene(device,scene,{
     (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+
     (poolInterface(m,object)?'|water':'')+panelKey(m,object);
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
-    if(conditioningHints&&textureScan)registerConditioningHints(materialState(m));
+    if(conditioningHints&&(textureScan||frameTextures))registerConditioningHints(materialState(m));
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
     // The facade builds a fresh snapshot including device features. Share
     // it within this route decision only, never across materials or passes.
@@ -2072,6 +2082,7 @@ export async function createGpuThreeScene(device,scene,{
     }
   }
   function scanTextures(){
+    resetConditioningUses();
     textureScan=new Set();
     try{
       if(!passMaterialFrame?.shadowOnly)desired(graph());
@@ -2717,6 +2728,9 @@ export async function createGpuThreeScene(device,scene,{
       }
       for(const key of ['draws','viewProjection','lighting','fog','clippingPlanes',...(shadowEnabled?['shadow']:[]),...(environmentEnabled?['environment']:[]),...(backgroundEnabled?['background']:[])])if(Object.hasOwn(frame,key))fail('FRAME',`${key} belongs to the source scene/camera`);
       const clippingFrame=clippingState();
+      // A material can change its alpha cutoff or texture pairing without
+      // changing the source pixels. Collect the uses of this submission.
+      resetConditioningUses();
       frameTextures=new Set();frameSkeletons=new Set();
       const nodes=graph(camera);
       if(programShadowMode!==preparedShadowMode)fail('PREPARE','Shadow ownership changed; call prepare()');

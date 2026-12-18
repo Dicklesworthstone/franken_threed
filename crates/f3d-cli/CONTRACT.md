@@ -48,6 +48,16 @@ request to those constructors. Substitution requires a real construction
 site and the usual graph checks. Check `application.renderer_route` for the
 build decision and the live renderer diagnostics for applied effects.
 
+Studio and Cinematic accept the renderer options `--render-scale`,
+`--dof-focus` with `--dof-fstop`, `--visual-staging`, `--agx-look`,
+`--visual-idle-refine`, `--visual-shader-f16`, `--visual-hiz-cull`,
+`--visual-motion-blur`, `--visual-adaptive-governor` and, for Cinematic,
+`--sky-backdrop`. They use `tools/ingest/cli.mjs` spellings and produce the
+same routed output. Parity refuses them. `application.visual_options` records
+the request. It reaches the renderer only when `renderer_route.routed` is true.
+`--specialize-library-all` and `--marching-cubes-kernels <list>` refine
+`--specialize-numeric`.
+
 `--specialize-rust-core` requires `f3d_runtime.js` and `f3d_runtime_bg.wasm`
 in `--rust-wasm-pkg <dir>` or the compiler checkout's `out/browser-probe`.
 Networked output includes the package and bridge. A single HTML file embeds

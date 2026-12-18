@@ -40,6 +40,21 @@ loop. That path preserves its partial mutations and exceptions. Exceptional NaN
 results also retain source execution to preserve payload bits visible through
 typed aliases. Hosts without WebAssembly continue executing the original code.
 
+## Rust palette owner
+
+When a routed build also sets `--specialize-rust-core` and the packaged
+`f3d-runtime` exports `f3d_batch_skeleton_palette`, renderer init installs that
+export through `installRustSkeletonPalette()`. Then Float32 palettes use Rust
+(`crates/f3d-runtime/src/skeleton.rs`) in place of the source-derived kernel.
+The report shows this as `rustCore.skeletonPalettes`. The same guards decide
+eligibility. Rust receives the f64 world and inverse rows and returns the
+Float32 palette. The adapter rejects a result of the wrong type or length. A
+NaN result reruns the source loop. The shared scratch matrix keeps the last
+product, as it does after the source loop. Float64 palettes, updates before
+renderer init and runtimes without the export keep the source-derived kernel.
+One application installs one runtime entry. A second, different entry throws
+`SKELETON_RUNTIME`.
+
 The mixer, action/event control flow, scene hierarchy and renderer remain their
 existing owners. This is a guarded CPU palette transaction with input/output
 copying. It is not a Rust Skeleton implementation, complete pose propagation,
@@ -55,6 +70,17 @@ storage/resource guards, mixer crossfades, an ordinary application build and a
 host without WebAssembly. The Xbot test loads the pinned GLB, animates two
 clones independently and compares all four 67-bone palettes to Three.js.
 It also compares observable reads when custom map or species returns a proxy.
+
+When `out/browser-probe` holds a built `f3d_runtime` package, the same file
+installs the real Rust export into a built application and a source fixture.
+It compares generated chains of 1, 7 and 73 bones, the scratch matrix and two
+animated Xbot clones to the pinned loop byte for byte, with one Rust call per
+update. It also checks rejection of a changed result, NaN fallback and that
+Float64 palettes keep the source kernel. `rust_core_application.test.mjs`
+builds a routed Xbot application with a host ABI fixture. In the emitted
+output, after relocation and in the single-file pack, it checks that palettes
+reach Rust only after renderer init and that older runtimes, and builds
+without numeric specialization, never call it.
 
 `node tools/ingest/skeleton_update.browser.mjs` loads the actual pinned
 Soldier.glb twice and animates each model independently. Chromium 151.0.7922.34

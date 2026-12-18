@@ -1805,6 +1805,8 @@ fn help_text() -> String {
          \n\
          USAGE:\n\
            f3d build <entry> --out <destination> [--compat full] [--standalone | --deployment networked|networked-html] [--document-root <dir>] [--target browser|node] [--profile <run.json>] [--specialize-numeric [--max-memory-pages <n>]] [--route-webgpu-renderer] [--route-webgl-renderer] [--visual-preset parity|studio|cinematic] [--specialize-rust-core [--rust-wasm-pkg <dir>]] [--require-accelerated-webgpu] [--format text|json]\n\
+             numeric options: [--specialize-library-all] [--marching-cubes-kernels <list>]\n\
+             studio and cinematic options: [--render-scale 0.5..1] [--dof-focus <m> [--dof-fstop 0.7..32]] [--visual-staging none|shadows|full|ground] [--agx-look none|medium-high|punchy] [--visual-idle-refine auto|off] [--visual-shader-f16 auto|off] [--visual-hiz-cull auto|off] [--visual-motion-blur on|off|<scale>] [--visual-adaptive-governor] [--sky-backdrop (cinematic)]\n\
            f3d serve <directory-or-html> [--document-root <dir>] [--port 8080] [--isolate] [--csp] [--format text|json]\n\
            f3d inspect [--preset parity|studio|cinematic]\n\
            f3d inspect <entry> [--document-root <dir>] [--target browser|node] [--preset parity|studio|cinematic] [--format text|json]\n\

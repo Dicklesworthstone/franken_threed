@@ -37,7 +37,15 @@ let release,constructed;
 const atConstructor=new Promise(resolve=>{constructed=resolve;});
 const host=globalThis.__f3dRust={device,events:[],evaluations:0,initializations:0,fetches:[],
   gate:new Promise(resolve=>{release=resolve;}),constructed,
-  reference,MarchingCubes,transformCalls:0,transformReturns:0,transformRows:[],fieldCalls:0,fieldReturns:0,runtimeReady:false};
+  reference,MarchingCubes,transformCalls:0,transformReturns:0,transformRows:[],fieldCalls:0,fieldReturns:0,
+  paletteCalls:0,paletteReturns:0,runtimeReady:false,
+  readAsset:url=>Uint8Array.from(fs.readFileSync(new URL(url))).buffer};
+// Host ABI fixture only: the pinned multiply and Float32 narrowing, as Skeleton.update.
+host.referencePalette=(worlds,inverses)=>{
+  const output=new Float32Array(worlds.length),a=new reference.Matrix4(),b=new reference.Matrix4(),m=new reference.Matrix4();
+  for(let i=0;i<worlds.length;i+=16){a.fromArray(worlds,i);b.fromArray(inverses,i);m.multiplyMatrices(a,b).toArray(output,i);}
+  return output;
+};
 host.referenceField=(field,palette,size,balls,planes,fieldBase,paletteBase)=>{
   const effect=new MarchingCubes(size,new reference.MeshBasicMaterial(),false,false,1);
   effect.field.set(field,fieldBase);effect.palette.set(palette,paletteBase);
@@ -105,7 +113,8 @@ async function execute(entry) {
   } finally {clearTimeout(timer); await thread.terminate();}
 }
 
-function fixture(source, {allocator = true, runtimePackage = null, transformBatch = false, marchingCubesField = false} = {}) {
+function fixture(source, {allocator = true, runtimePackage = null, transformBatch = false, marchingCubesField = false,
+  skeletonPalette = false} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-rust-application-'));
   const sourceDir = path.join(root, 'source'), pkg = path.join(root, 'pkg'), out = path.join(root, 'out');
   fs.mkdirSync(sourceDir); fs.mkdirSync(pkg);
@@ -153,6 +162,12 @@ export function f3d_update_transform_batch(state,parent,force){
       if(!host.runtimeReady)throw new Error('FIELD_BEFORE_RUNTIME_INIT');
       host.fieldCalls++;
       const output=host.referenceField(...args);host.fieldReturns++;return output;
+    }` : ''}
+    ${skeletonPalette ? `export function f3d_batch_skeleton_palette(worlds,inverses){
+      const host=globalThis.__f3dRust;
+      if(!host.runtimeReady)throw new Error('PALETTE_BEFORE_RUNTIME_INIT');
+      host.paletteCalls++;
+      const output=host.referencePalette(worlds,inverses);host.paletteReturns++;return output;
     }` : ''}
     export default async function init(){
       globalThis.__f3dRust.initializations++;
@@ -378,6 +393,60 @@ for(const [name,marchingCubesField,specializeNumeric]of[
     assert.equal(result.observed.returns,rust?3:0);
     assert.deepEqual(result.observed.matches,[true,true,true,true]);
     assert.equal(result.observed.identities,true);
+  }
+});
+
+const XBOT=pathToFileURL(path.join(upstream,'examples/models/gltf/Xbot.glb')).href;
+const SKELETON_PROGRAM=`import {AnimationMixer,WebGPURenderer} from 'three/webgpu';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+const host=globalThis.__f3dRust,calls=[],matches=[];
+const asset=host.readAsset(${JSON.stringify(XBOT)});
+const {scene,animations}=await new GLTFLoader().parseAsync(asset,'');
+let skeleton=null;scene.traverse(node=>{if(node.isSkinnedMesh)skeleton??=node.skeleton;});
+const mixer=new AnimationMixer(scene);mixer.clipAction(animations.find(clip=>clip.name==='walk')).play();
+function capture(time){
+  mixer.update(time);scene.updateMatrixWorld(true);skeleton.update();
+  const worlds=[],inverses=[];
+  skeleton.bones.forEach((bone,i)=>{worlds.push(...bone.matrixWorld.elements);inverses.push(...skeleton.boneInverses[i].elements);});
+  const expected=host.referencePalette(worlds,inverses);
+  matches.push(expected.length===skeleton.bones.length*16&&expected.every((v,i)=>Object.is(v,skeleton.boneMatrices[i])));
+  calls.push(host.paletteCalls);
+}
+capture(.1);
+const renderer=new WebGPURenderer({device:host.device});
+host.constructed();await host.gate;
+await renderer.init();calls.push(host.paletteCalls);
+capture(.2);capture(.3);
+renderer.dispose();capture(.4);
+export const observed={calls,matches,returns:host.paletteReturns,bones:skeleton.bones.length};
+`;
+
+for(const [name,skeletonPalette,specializeNumeric]of[
+  ['optional palette export',true,true],['older runtime without palette export',false,true],
+  ['numeric specialization disabled',true,false],
+])test(`emitted skinned applications adopt Rust palettes after renderer init with ${name} (host ABI fixture)`,async()=>{
+  const f=fixture(SKELETON_PROGRAM,{skeletonPalette}),result=await build(f,{specializeNumeric});
+  assert.equal(result.rendererRoute.routed,true,JSON.stringify(result.rendererRoute));
+  assert.equal(result.rustCore.runtimeIntegrated,true);
+  if(specializeNumeric)assert.deepEqual(result.rustCore.skeletonPalettes,{
+    initialization:'renderer-init',implementationOwner:'rust-wasm-f3d-runtime-when-export-present',
+    operation:'float32-bone-palette',fallback:'source-derived-wasm-or-retained-js',accelerationClaim:false,
+  });
+  else assert.equal(result.rustCore.skeletonPalettes,undefined);
+  const packed=path.join(f.root,'standalone.html');packHtml(path.join(f.out,'index.html'),packed);
+  const standalone=await packedEntry(packed);
+  fs.renameSync(f.sourceDir,path.join(f.root,'source-unavailable'));
+  fs.renameSync(f.pkg,path.join(f.root,'package-unavailable'));
+  const relocated=path.join(f.root,'relocated');fs.renameSync(f.out,relocated);
+  const rust=skeletonPalette&&specializeNumeric;
+  for(const entry of [{url:pathToFileURL(path.join(relocated,result.entryFiles[0])).href,gated:true},standalone]){
+    const result=await execute(entry);
+    assert.equal(result.ok,true,result.message);
+    assert.equal(result.initializations,1);
+    assert.ok(result.observed.bones>40,`Xbot has ${result.observed.bones} bones`);
+    assert.deepEqual(result.observed.calls,rust?[0,0,1,2,3]:[0,0,0,0,0]);
+    assert.equal(result.observed.returns,rust?3:0);
+    assert.deepEqual(result.observed.matches,[true,true,true,true]);
   }
 });
 

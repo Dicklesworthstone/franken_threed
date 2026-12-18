@@ -24,6 +24,48 @@ function readProfile(file) {
   return { path: path.resolve(file), fields };
 }
 
+const VISUAL_CHOICES = {
+  "visual-staging": ["none", "shadows", "full", "ground"], "agx-look": ["none", "medium-high", "punchy"],
+  "visual-idle-refine": ["auto", "off"], "visual-shader-f16": ["auto", "off"], "visual-hiz-cull": ["auto", "off"],
+};
+
+function number(values, name, low, high, lowOpen = false) {
+  const text = values[name];
+  if (text === undefined) return undefined;
+  const value = Number(text);
+  if (!/^\d+(\.\d+)?$/.test(text) || (lowOpen ? value <= low : value < low) || value > high)
+    throw new Error(`--${name} expects a number ${lowOpen ? "above" : "from"} ${low}${lowOpen ? " up" : ""} to ${high}`);
+  return value;
+}
+
+/** Visual options use cli.mjs's spellings. buildApplication keeps the parity and preset rules. */
+function visualOptions(values) {
+  for (const [name, choices] of Object.entries(VISUAL_CHOICES))
+    if (values[name] !== undefined && !choices.includes(values[name]))
+      throw new Error(`--${name} expects ${choices.join(", ")}`);
+  const focus = number(values, "dof-focus", 0.05, 1e6, true), fStop = number(values, "dof-fstop", 0.7, 32);
+  if (fStop !== undefined && focus === undefined) throw new Error("--dof-fstop requires --dof-focus");
+  const blur = values["visual-motion-blur"];
+  let motionBlur;
+  if (blur !== undefined) {
+    motionBlur = blur === "on" ? true : blur === "off" ? false : Number(blur);
+    if (typeof motionBlur === "number" && !(/^\d+(\.\d+)?$/.test(blur) && motionBlur > 0 && motionBlur <= 2))
+      throw new Error("--visual-motion-blur expects on, off or a shutter scale above 0 up to 2");
+  }
+  const options = {
+    visualStaging: values["visual-staging"], agxLook: values["agx-look"],
+    dof: focus === undefined ? undefined : {enabled: true, focusDistance: focus, ...(fStop === undefined ? {} : {fStop})},
+    renderScale: number(values, "render-scale", 0.5, 1),
+    idleRefine: values["visual-idle-refine"] === undefined ? undefined : values["visual-idle-refine"] !== "off",
+    shaderF16: values["visual-shader-f16"],
+    adaptiveGovernor: values["visual-adaptive-governor"], motionBlur,
+    hizCulling: values["visual-hiz-cull"] === undefined ? undefined : values["visual-hiz-cull"] !== "off",
+    skyBackdrop: values["sky-backdrop"],
+  };
+  for (const key of Object.keys(options)) if (options[key] === undefined) delete options[key];
+  return options;
+}
+
 // Use the same position-preserving frontend in the graph and in emission.
 // No project configuration, plugins, or application code are executed here.
 function transformModule(source, {url}) {
@@ -42,6 +84,11 @@ async function application(command, args) {
     "route-webgpu-renderer": flag, "route-webgl-renderer": flag, "specialize-numeric": flag,
     "max-memory-pages": string,
     "visual-preset": string, "specialize-rust-core": flag, "rust-wasm-pkg": string,
+    "specialize-library-all": flag, "marching-cubes-kernels": string,
+    "visual-staging": string, "agx-look": string, "dof-focus": string, "dof-fstop": string,
+    "render-scale": string, "visual-idle-refine": string, "visual-shader-f16": string,
+    "visual-adaptive-governor": flag, "visual-motion-blur": string, "visual-hiz-cull": string,
+    "sky-backdrop": flag,
   });
   const { values, positionals, tokens } = parseArgs({args, allowPositionals: true, tokens: true, options});
   const seen = new Set();
@@ -69,6 +116,11 @@ async function application(command, args) {
       throw new Error("--max-memory-pages expects an integer from 1 to 16384");
     specializeNumeric = {maxMemoryPages};
   }
+  for (const name of ["specialize-library-all", "marching-cubes-kernels"])
+    if (values[name] !== undefined && !specializeNumeric) throw new Error(`--${name} requires --specialize-numeric`);
+  if (values["specialize-library-all"])
+    specializeNumeric = {...(specializeNumeric === true ? {} : specializeNumeric), includeLibraryChunks: true};
+  const visual = visualOptions(values);
   const rustCore = values["specialize-rust-core"] ?? false;
   if (values["rust-wasm-pkg"] !== undefined && (!rustCore || !values["rust-wasm-pkg"]))
     throw new Error("--rust-wasm-pkg requires a package directory and --specialize-rust-core");
@@ -89,8 +141,8 @@ async function application(command, args) {
   const app = await buildApplication(entry, outDir, {
     ...frontend,
     routeWebGPURenderer: values["route-webgpu-renderer"], routeWebGLRenderer: values["route-webgl-renderer"],
-    specializeNumeric,
-    visualPreset: values["visual-preset"],
+    specializeNumeric, marchingCubesKernels: values["marching-cubes-kernels"],
+    visualPreset: values["visual-preset"], ...visual,
     specializeRustCore: rustCore, requireRustWasm: rustCore, rustWasmPkgDir: values["rust-wasm-pkg"],
     prepareStandaloneLoaders: packed, prepareStandaloneWorkers: packed,
     networkedImports, inMemory: packed, includeGraph: true,
@@ -118,6 +170,8 @@ async function application(command, args) {
     file_count: packed ? 1 : app.emittedFiles.length, single_html: singleHtml,
     renderer_route: app.rendererRoute ?? null,
     ...(app.visualPreset ? {visual_preset: app.visualPreset.name} : {}),
+    // Requested, not proof of a visible effect: they reach the renderer only on a routed build.
+    ...(Object.keys(visual).length ? {visual_options: visual} : {}),
     ...(rustCore ? {rust_core_wasm_bytes: rustCoreBytes} : {}),
     numeric_kernels: app.numericSpecialization?.compiledKernels ?? 0,
     require_accelerated_webgpu: values["require-accelerated-webgpu"] ?? false,

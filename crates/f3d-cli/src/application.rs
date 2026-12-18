@@ -69,6 +69,9 @@ struct Application {
     renderer_route: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     visual_preset: Option<String>,
+    /// Renderer options as requested. They take effect only on a routed build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visual_options: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rust_core_wasm_bytes: Option<usize>,
     numeric_kernels: usize,
@@ -102,6 +105,9 @@ impl Application {
         );
         if let Some(preset) = &self.visual_preset {
             summary.push_str(&format!("\nRequested visual preset {preset}."));
+        }
+        if let Some(options) = &self.visual_options {
+            summary.push_str(&format!("\nRequested visual options {options}."));
         }
         match self.rust_core_wasm_bytes {
             Some(0) => summary.push_str("\nRust core Wasm was unreachable from the packed entry."),
@@ -234,4 +240,43 @@ pub(super) fn explain(args: &[String]) -> Result<String, CliError> {
         Some(app) => format!("{}\n\nSource analysis\n{analysis}", app.summary()),
         None => analysis,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Application;
+
+    fn application(extra: &str) -> Application {
+        serde_json::from_str(&format!(
+            r#"{{"output": "dist", "report": "dist.f3d-report.json", "deployment": "networked",
+               "compat": "full", "target": "browser", "entries": ["index.html"], "file_count": 3,
+               "single_html": null, "renderer_route": {{"routed": true}}, "numeric_kernels": 0,
+               "profile": null, "require_accelerated_webgpu": false{extra}}}"#
+        ))
+        .expect("application section")
+    }
+
+    #[test]
+    fn report_keeps_requested_visual_options() {
+        let app = application(
+            r#", "visual_preset": "cinematic", "visual_options": {"renderScale": 0.75, "hizCulling": true}"#,
+        );
+        let json = serde_json::to_value(&app).expect("serialize");
+        assert_eq!(json["visual_options"]["renderScale"], 0.75);
+        assert_eq!(json["visual_options"]["hizCulling"], true);
+        assert!(
+            app.summary()
+                .contains(r#"Requested visual options {"hizCulling":true,"renderScale":0.75}."#),
+            "{}",
+            app.summary()
+        );
+    }
+
+    #[test]
+    fn report_omits_visual_options_that_were_not_requested() {
+        let app = application("");
+        let json = serde_json::to_value(&app).expect("serialize");
+        assert!(json.get("visual_options").is_none());
+        assert!(!app.summary().contains("visual options"));
+    }
 }
