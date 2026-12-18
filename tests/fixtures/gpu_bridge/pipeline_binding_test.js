@@ -114,7 +114,6 @@ export async function testPipelineBindingChange(host) {
   } finally {
     host.buffers.delete(uniformId);
     host.buffers.delete(readbackId);
-    host.bufferEpochs.delete(readbackId);
     host.textures.delete(targetId);
     for (const id of pipelineIds) host.pipelines.delete(id);
     uniform.destroy();
@@ -244,7 +243,6 @@ async function testTextureBindingAndWriteOrder(host) {
     for (const id of readbackIds) {
       host.buffers.get(id)?.destroy();
       host.buffers.delete(id);
-      host.bufferEpochs.delete(id);
     }
     for (const id of [sourceId, targetId]) {
       host.textures.get(id)?.destroy();
@@ -331,7 +329,6 @@ async function testSameIdBufferReplacement(host) {
     for (const id of [readbackAId, readbackBId]) {
       host.buffers.get(id)?.destroy();
       host.buffers.delete(id);
-      host.bufferEpochs.delete(id);
     }
     host.textures.get(targetId)?.destroy();
     host.textures.delete(targetId);

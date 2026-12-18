@@ -14,11 +14,12 @@ export async function testDeviceReplacement(buildPacket) {
     "pipelines",
     "bindGroups",
     "bundles",
-    "bufferEpochs",
   ];
+  let readbackBuffer;
   const assertEmpty = () => {
     for (const name of resourceMaps)
       assert(host[name].size === 0, `${name} retained old-device residency`);
+    assert(!host.bufferEpochs.has(readbackBuffer), "Readback epoch survived device loss");
   };
 
   async function render() {
@@ -33,6 +34,8 @@ export async function testDeviceReplacement(buildPacket) {
     });
     assert(observed === 1, "Submission observer did not run synchronously exactly once");
     await completion;
+    readbackBuffer = host.buffers.get(40);
+    assert(host.bufferEpochs.has(readbackBuffer), "Submitted readback has no epoch");
     const red = await host.readbackBuffer(40, 256 * 64);
     const blue = await host.readbackBuffer(41, 256 * 64);
     const offset = 32 * 256 + 32 * 4;

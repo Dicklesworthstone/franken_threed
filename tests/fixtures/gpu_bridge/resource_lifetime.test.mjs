@@ -468,6 +468,30 @@ test("a decode failure unwinds the scope stack and rejects while native validati
   await complete(f); assert.equal(f.host.textures.get(2), fresh);
 });
 
+test("a submitted copy stamps the surviving alias, never a reused destination ID", async () => {
+  const f = fixture();
+  await f.host.executePacket(packet([buffer(1), buffer(20, 16, 9)]));
+  f.host.buffers.set(21, f.host.buffers.get(20));
+  await f.host.executePacket(packet([copyBuffer(1, 20), release(0, 20), buffer(20, 16, 9)]));
+  const original = await f.host.readbackBuffer(21, 16);
+  const replacement = await f.host.readbackBuffer(20, 16);
+  assert.deepEqual([original.bufferId, original.epochHi, original.epochLo], [21, 5, 3]);
+  assert.deepEqual([replacement.bufferId, replacement.epochHi, replacement.epochLo], [20, 0, 0]);
+});
+
+test("a full upload through an alias recovers a failed copy and clears its epoch", async () => {
+  const f = fixture();
+  await f.host.executePacket(packet([buffer(1), buffer(20, 16, 9)]));
+  f.host.buffers.set(21, f.host.buffers.get(20));
+  f.validations.push({ message: "failed copy" });
+  await assert.rejects(f.host.executePacket(packet([copyBuffer(1, 20)])), /failed copy/);
+  await assert.rejects(f.host.readbackBuffer(21, 16), /failed copy/);
+  await f.host.executePacket(packet([[2, [21, 0, 0, 16]]], new Uint8Array(16).fill(37)));
+  const recovered = await f.host.readbackBuffer(20, 16);
+  assert.deepEqual([...recovered], Array(16).fill(37));
+  assert.deepEqual([recovered.epochHi, recovered.epochLo], [0, 0]);
+});
+
 test("overlapping readbacks through aliased IDs leave the first mapping intact", async () => {
   const f = fixture(), gate = deferred();
   await f.host.executePacket(packet([buffer(20, 16, 9)]));

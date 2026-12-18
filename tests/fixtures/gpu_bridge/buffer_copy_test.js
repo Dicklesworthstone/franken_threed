@@ -42,7 +42,6 @@ async function drainAndCleanup(host, srcId, dstId) {
         host.buffers.get(id).destroy();
         host.buffers.delete(id);
       }
-      host.bufferEpochs?.delete(id);
     }
   }
 }
@@ -109,6 +108,17 @@ export async function testBufferCopy(host, wasmExports, canvasContext) {
       throw new Error(
         `Epoch mismatch: expected hi=0x80000001 lo=2, got hi=${readback.epochHi} lo=${readback.epochLo}`,
       );
+    }
+    const alias = 0x7ffffffd;
+    if (host.buffers.has(alias)) throw new Error("Copy regression alias already in use");
+    host.buffers.set(alias, host.buffers.get(dstBufferId));
+    try {
+      const shared = await host.readbackBuffer(alias, totalSize);
+      assertBufferMatches(shared, "Aliased copy");
+      if (shared.bufferId !== alias || shared.epochHi !== readback.epochHi || shared.epochLo !== readback.epochLo)
+        throw new Error("Aliased readback lost its ID or native copy epoch");
+    } finally {
+      host.buffers.delete(alias);
     }
   } finally {
     await drainAndCleanup(host, srcBufferId, dstBufferId);

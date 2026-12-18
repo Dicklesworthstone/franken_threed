@@ -130,7 +130,6 @@ function releaseProbe(host, previousTarget) {
   }
   host.buffers.get(812)?.destroy();
   host.buffers.delete(812);
-  host.bufferEpochs.delete(812);
   host.pipelines.delete(813);
   host.bundles.delete(815);
   host.lastRenderTargetId = host.textures.has(previousTarget) ? previousTarget : null;

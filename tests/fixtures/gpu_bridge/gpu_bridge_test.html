@@ -1013,7 +1013,7 @@
         }
 
         // Cleanup bridge resources created for 5c
-        for (const id of [511, 512, 513]) { bridge.buffers.get(id)?.destroy(); bridge.buffers.delete(id); bridge.bufferEpochs.delete(id); }
+        for (const id of [511, 512, 513]) { bridge.buffers.get(id)?.destroy(); bridge.buffers.delete(id); }
         for (const id of [500, 501, 502, 503, 504, 505]) { bridge.textures.get(id)?.destroy(); bridge.textures.delete(id); }
         for (const id of [521, 522, 523]) bridge.pipelines.delete(id);
 
@@ -1119,7 +1119,7 @@
         }
 
         // Cleanup bridge resources created for 5d
-        for (const id of [1, 2, 20]) { bridge.buffers.get(id)?.destroy(); bridge.buffers.delete(id); bridge.bufferEpochs.delete(id); }
+        for (const id of [1, 2, 20]) { bridge.buffers.get(id)?.destroy(); bridge.buffers.delete(id); }
         bridge.textures.get(10)?.destroy(); bridge.textures.delete(10);
         bridge.pipelines.delete(100);
 

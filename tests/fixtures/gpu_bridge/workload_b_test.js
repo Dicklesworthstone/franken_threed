@@ -99,7 +99,6 @@ async function drainAndCleanup(host, srcId, dstId) {
         host.buffers.get(id).destroy();
         host.buffers.delete(id);
       }
-      host.bufferEpochs?.delete(id);
     }
   }
 }
@@ -268,7 +267,6 @@ function createVariant(
                 host.buffers.get(id).destroy();
                 host.buffers.delete(id);
               }
-              host.bufferEpochs?.delete(id);
             }
           }
         },

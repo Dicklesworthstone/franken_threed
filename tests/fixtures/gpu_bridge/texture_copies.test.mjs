@@ -197,7 +197,7 @@ for (const [name, options, command] of [
     await assert.rejects(f.host.executePacket(packet([command])));
     assert.equal(f.copies.length, 0);
     assert.equal(f.events.includes("submit"), false);
-    assert.equal(f.host.bufferEpochs.has(20), false);
+    assert.equal(f.host.bufferEpochs.has(f.target), false);
     assert.deepEqual(f.scopes, []);
   });
 }
@@ -220,13 +220,13 @@ test("empty copies retain prior readback epochs and bytes", async () => {
   const f = fixture();
   await f.host.executePacket(packet([readback()]));
   const before = [...f.bytes];
-  const epoch = f.host.bufferEpochs.get(20);
+  const epoch = f.host.bufferEpochs.get(f.target);
   for (const [width, height] of [[0, 2], [2, 0]]) {
     const command = readback(512, width, height);
     command[1][5] = 99;
     await f.host.executePacket(packet([command]));
     assert.deepEqual([...f.bytes], before);
-    assert.equal(f.host.bufferEpochs.get(20), epoch);
+    assert.equal(f.host.bufferEpochs.get(f.target), epoch);
   }
 });
 
@@ -530,9 +530,9 @@ test("failed producer rejects a stalled mapping promptly and unmaps it", async (
 test("zero-size buffer copy preserves previous readback epoch and content receipt", async () => {
   const f = transferFixture(), release = deferNextValidation(f);
   const writer = observe(f.host.executePacket(packet([readTexture(10)])));
-  const epoch = f.host.bufferEpochs.get(20), receipt = f.host.pendingWrites.get(f.target);
+  const epoch = f.host.bufferEpochs.get(f.target), receipt = f.host.pendingWrites.get(f.target);
   const empty = observe(f.host.executePacket(packet([bufferCopy(21, 20, 0)])));
-  assert.equal(f.host.bufferEpochs.get(20), epoch);
+  assert.equal(f.host.bufferEpochs.get(f.target), epoch);
   assert.equal(f.host.pendingWrites.get(f.target), receipt);
   release(null);
   await Promise.all([writer.promise, empty.promise]);

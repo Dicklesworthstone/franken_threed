@@ -165,7 +165,9 @@ export class WebGpuBridgeHost {
     this.destroyedResources = new WeakSet();
     this.retiredDevices = new WeakSet();
     this.readbackPins = new WeakSet();
-    this.bufferEpochs = new Map();
+    // The bytes and their epoch belong to the same native allocation. Multiple
+    // IDs can share it, and a writer's ID can be reassigned before submission.
+    this.bufferEpochs = new WeakMap();
     this.errorScopeActive = false;
     this.lastRenderTargetId = null;
     this.wrongImplSkipBundleStateReset = options.wrongImplSkipBundleStateReset === true;
@@ -200,7 +202,7 @@ export class WebGpuBridgeHost {
     this.pendingPreparations = new WeakMap();
     this.pendingWrites = new WeakMap();
     this.bundleResources = new WeakMap();
-    this.bufferEpochs.clear();
+    this.bufferEpochs = new WeakMap();
     this.lastRenderTargetId = null;
     this.flushRetirements();
   }
@@ -675,7 +677,6 @@ export class WebGpuBridgeHost {
         if (failed && this.device === device && this.deviceGeneration === deviceGeneration &&
             cache.get(id) === value) {
           cache.delete(id);
-          if (cache === this.buffers) this.bufferEpochs.delete(id);
           if (cache === this.textures && this.lastRenderTargetId === id) this.lastRenderTargetId = null;
         }
         // Even a displaced allocation remains owned by its failed producer.
@@ -946,10 +947,6 @@ export class WebGpuBridgeHost {
               if (!cache) throw new Error("ReleaseResource: invalid resource kind " + kind);
               const value = cache.get(id);
               cache.delete(id);
-              if (kind === 0) {
-                this.bufferEpochs.delete(id);
-                encodedEpochs.delete(id);
-              }
               if (kind === 1 && this.lastRenderTargetId === id) this.lastRenderTargetId = null;
               if (kind === 0 || kind === 1) this.retireResource(value, device, deviceGeneration);
               break;
@@ -971,8 +968,6 @@ export class WebGpuBridgeHost {
                 usage: usage,
               });
               publishPrepared(this.buffers, bufferId, buffer);
-              this.bufferEpochs.delete(bufferId);
-              encodedEpochs.delete(bufferId);
               break;
             }
 
@@ -1005,7 +1000,7 @@ export class WebGpuBridgeHost {
               if (!commandEncoder) {
                 device.queue.writeBuffer(buffer, offset, chunk);
                 if (dataLength) {
-                  this.bufferEpochs.delete(bufferId);
+                  this.bufferEpochs.delete(buffer);
                   publishWrite(buffer);
                 }
               } else {
@@ -1021,7 +1016,7 @@ export class WebGpuBridgeHost {
                 stagingBuffer.unmap();
                 commandEncoder.copyBufferToBuffer(stagingBuffer, 0, buffer, offset, dataLength);
                 if (dataLength) {
-                  encodedEpochs.set(bufferId, { epochHi: 0, epochLo: 0, preparation });
+                  encodedEpochs.set(buffer, { epochHi: 0, epochLo: 0 });
                   encodedWrites.add(buffer);
                 }
               }
@@ -2188,7 +2183,7 @@ export class WebGpuBridgeHost {
                 [width, height, 1],
               );
               if (width > 0 && height > 0) {
-                encodedEpochs.set(bufferId, { epochHi, epochLo, preparation });
+                encodedEpochs.set(buffer, { epochHi, epochLo });
                 encodedWrites.add(buffer);
               }
               break;
@@ -2415,7 +2410,7 @@ export class WebGpuBridgeHost {
                 size,
               );
               if (size > 0) {
-                encodedEpochs.set(destinationBufferId, { epochHi, epochLo, preparation });
+                encodedEpochs.set(dstBuffer, { epochHi, epochLo });
                 encodedWrites.add(dstBuffer);
               }
               break;
@@ -3229,7 +3224,6 @@ export class WebGpuBridgeHost {
 
                 parsedBindings.push({
                   bindingIndex,
-                  bufferId,
                   buffer,
                   offset,
                   size,
@@ -3257,7 +3251,7 @@ export class WebGpuBridgeHost {
                   if (indirect && pb.buffer === indirectBuffer) {
                     throw new Error("DispatchComputeIndirect: argument buffer cannot also be bound as writable storage");
                   }
-                  encodedEpochs.set(pb.bufferId, { epochHi: pb.epochHi, epochLo: pb.epochLo, preparation });
+                  encodedEpochs.set(pb.buffer, { epochHi: pb.epochHi, epochLo: pb.epochLo });
                   encodedWrites.add(pb.buffer);
                 }
               }
@@ -3305,8 +3299,8 @@ export class WebGpuBridgeHost {
         submitted = true;
         for (const value of encodedWrites) publishWrite(value);
         // Recording can fail after a copy or dispatch. Publish its epoch only
-        // after submit returns, and retain the validation receipt for readback.
-        for (const [id, epoch] of encodedEpochs) this.bufferEpochs.set(id, epoch);
+        // after submit returns. pendingWrites carries the validation receipt.
+        for (const [buffer, epoch] of encodedEpochs) this.bufferEpochs.set(buffer, epoch);
       } finally {
         for (const sb of stagingBuffers) {
           sb.destroy();
@@ -3365,7 +3359,7 @@ export class WebGpuBridgeHost {
     // while mapAsync is pending, but must not relabel these older GPU bytes.
     const allocation = this.pendingPreparations.get(buffer);
     const content = this.pendingWrites.get(buffer);
-    const { epochHi, epochLo, preparation } = this.bufferEpochs.get(bufferId) || { epochHi: 0, epochLo: 0 };
+    const { epochHi, epochLo } = this.bufferEpochs.get(buffer) || { epochHi: 0, epochLo: 0 };
     this.readbackPins.add(buffer);
     const retirement = this.retiringResources.get(buffer);
     if (retirement) retirement.lastUse++;
@@ -3377,7 +3371,7 @@ export class WebGpuBridgeHost {
       // producer; the finally block also cancels a still-pending mapping.
       const mapped = Promise.all([
         buffer.mapAsync(GPUMapMode.READ, 0, byteLength),
-        allocation?.promise, content?.promise, preparation?.promise,
+        allocation?.promise, content?.promise,
       ]);
       if (this.wrongImplSkipReadbackDeviceCheck) await mapped;
       else await this.waitForDevice(mapped, device, deviceGeneration,

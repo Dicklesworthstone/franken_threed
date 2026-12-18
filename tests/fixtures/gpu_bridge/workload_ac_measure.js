@@ -204,7 +204,6 @@ function createWorkloadARunner(vKey, bridge, wasmExports, sharedRows, memory = n
             for (const id of [1, 2, 20]) {
               bridge.buffers.get(id)?.destroy();
               bridge.buffers.delete(id);
-              bridge.bufferEpochs?.delete(id);
             }
             bridge.textures.get(10)?.destroy();
             bridge.textures.delete(10);
@@ -281,7 +280,6 @@ function createWorkloadARunner(vKey, bridge, wasmExports, sharedRows, memory = n
             for (const id of [1, 2, 20]) {
               bridge.buffers.get(id)?.destroy();
               bridge.buffers.delete(id);
-              bridge.bufferEpochs?.delete(id);
             }
             bridge.textures.get(10)?.destroy();
             bridge.textures.delete(10);
@@ -530,7 +528,6 @@ function createWorkloadCRunner(vKey, bridge, wasmExports, sharedRows) {
             for (const id of [1, 2, 20]) {
               bridge.buffers.get(id)?.destroy();
               bridge.buffers.delete(id);
-              bridge.bufferEpochs?.delete(id);
             }
             bridge.textures.get(10)?.destroy();
             bridge.textures.delete(10);

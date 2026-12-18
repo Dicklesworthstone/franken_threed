@@ -12,12 +12,12 @@ export async function testReadbackIdReuse(host) {
     host.device.queue.writeBuffer(oldBuffer, 0, oldBytes);
     host.device.queue.writeBuffer(newBuffer, 0, newBytes);
     host.buffers.set(id, oldBuffer);
-    host.bufferEpochs.set(id, { epochHi: 2, epochLo: 7 });
+    host.bufferEpochs.set(oldBuffer, { epochHi: 2, epochLo: 7 });
 
     // Reach the real mapAsync await, then reuse the ID before its continuation.
     const pendingOldReadback = host.readbackBuffer(id, 16);
     host.buffers.set(id, newBuffer);
-    host.bufferEpochs.set(id, { epochHi: 3, epochLo: 9 });
+    host.bufferEpochs.set(newBuffer, { epochHi: 3, epochLo: 9 });
     const oldReadback = await pendingOldReadback;
     if (
       oldReadback.epochHi !== 2 ||
@@ -43,7 +43,6 @@ export async function testReadbackIdReuse(host) {
     return "JS host bridge: real GPU mapping preserves old and new bytes with their respective epochs across ID reuse";
   } finally {
     host.buffers.delete(id);
-    host.bufferEpochs.delete(id);
     oldBuffer.destroy();
     newBuffer.destroy();
   }

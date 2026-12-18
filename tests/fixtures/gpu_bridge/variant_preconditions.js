@@ -196,7 +196,6 @@ async function runRedABlueBForVariant(variantKey, bridge, wasmExports) {
       for (const id of [1, 40, 41]) {
         bridge.buffers.get(id)?.destroy();
         bridge.buffers.delete(id);
-        bridge.bufferEpochs?.delete(id);
       }
       for (const id of [30, 31]) {
         bridge.textures.get(id)?.destroy();
@@ -235,7 +234,6 @@ async function runRedABlueBForVariant(variantKey, bridge, wasmExports) {
       for (const id of [1, 40, 41]) {
         bridge.buffers.get(id)?.destroy();
         bridge.buffers.delete(id);
-        bridge.bufferEpochs?.delete(id);
       }
       for (const id of [30, 31]) {
         bridge.textures.get(id)?.destroy();
@@ -702,7 +700,6 @@ async function runBundleThenDirectForVariant(variantKey, bridge, wasmExports) {
       for (const id of [1, 2, 3, 20]) {
         bridge.buffers.get(id)?.destroy();
         bridge.buffers.delete(id);
-        bridge.bufferEpochs?.delete(id);
       }
       bridge.textures.get(10)?.destroy();
       bridge.textures.delete(10);
