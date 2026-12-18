@@ -184,7 +184,7 @@ const topics = [
     text: [
       "Take the sphere out of spotlight A and put a second one under B. Studio checks both positions against each light’s reach. That clears the old shadow as well as drawing the new one.",
       "C keeps its cached shadow map. If Studio can’t tell how far the object extends, it refreshes every layer. The same check works for sun shadow cascades.",
-      "For large groups of repeated objects under a fitted sun, Studio can skip rows whose shadows miss the view. A roof outside the frame still counts if it shades the street.",
+      "For an eligible `InstancedMesh` with more than 512 copies, Studio can trim whole blocks outside the camera view. A fitted sun shadow needs a separate check, in groups of 16. A roof outside the frame still counts if it shades the street.",
     ],
   },
   {
@@ -202,8 +202,8 @@ const topics = [
     title: "A cloud softens the light below it.",
     text: [
       "With an r186 `Sky`, an environment and no explicit lights, forward Studio can infer sunlight. Cloud cover weakens that light. In a sunlit corner, contact shading darkens the diffuse fill while the direct beam keeps its own shadow.",
-      "When Studio draws its own clouds, it can share a 144 KiB table of noise values across views on the same device. The first frame calculates them directly while the table gets ready.",
-      "Walk from the street into shade and the exposure meter adjusts in photographic stops. Cut to a different camera and it takes the new reading immediately.",
+      "When Studio draws its own clouds, the same cloud cover can dim highlights on a façade and sunlight inside its windows. Views on one device share a 144 KiB noise table. The first frame calculates the noise directly while the table gets ready.",
+      "Walk into shade and exposure adjusts in photographic stops. Cut to a different camera and the meter takes the new reading immediately. Set your own exposure away from one and Studio leaves it alone.",
       "Inside a room, a shaft of sunlight picks up the colour of each pane it crosses. Light scattered near the far wall travels through more air before reaching the eye, so it contributes a little less.",
     ],
   },
@@ -230,9 +230,9 @@ const topics = [
     title: "Brushed metal keeps its grain.",
     text: [
       "From across a room, hundreds of scratches can fit inside one pixel. Studio reads the spread of directions in a normal map and adds less roughness when the scratches line up. That keeps highlights from spreading too far across the grain.",
-      "Load matching normal and roughness images and the GPU does this as it builds the smaller copies. It adjusts only the green channel, so a metalness map packed into blue stays intact. [Try another texture filter on a fern](#coverage).",
-      "If a scratch tilts a reflection down into the metal, Studio fades that reflection. A rough finish can still catch light from above. Fully metallic props outside the room’s lightmaps skip diffuse lookups.",
-      "On a polished floor, Studio can skip the blurriest copies of the reflection. Change the finish and it refreshes the view, including how the floor looks in the metal above it.",
+      "This works with ordinary images loaded through `TextureLoader`. When the normal and roughness maps line up, the GPU adjusts only the green channel as it builds smaller copies. Metalness packed into blue stays intact. [Try another texture filter on a fern](#coverage).",
+      "A fully metallic prop outside the room’s lightmaps skips the diffuse lookup. If a dry mirror supplies the entire sharp reflection, Studio can also skip tracing a ray through the room behind it.",
+      "Change the floor’s finish and Studio captures the view again. Even the metal above it can reflect the new floor. [Try the floor and rim controls](#highlights).",
     ],
   },
   {
@@ -242,7 +242,7 @@ const topics = [
       "As the hand moves away, the wall comes back into view. Even if the colours match, Studio can tell them apart by checking the depth of each sample it wants to reuse from the previous frame.",
       "A hand coming straight towards you can stay in the same pixel. When the device has room, Studio carries the hand’s previous depth alongside its motion, even when the sideways motion is zero.",
       "The yellow dot marks the sample point. Move it closer to the red square and more of the blend lands on the wrong surface. The dial shows how much of the usual history weight survives the depth check.",
-      "A camera cut or a visibility change resets history. The current frame always supplies the alpha.",
+      "A sudden camera roll, a jump in projection or a change in which objects are visible can discard the old frame. The current frame always supplies the alpha.",
     ],
   },
   {

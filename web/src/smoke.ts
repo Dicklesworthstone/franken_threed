@@ -111,6 +111,32 @@ async function checkFigures(page: Page, name: string) {
   await studio.locator('button[data-v="shadows"]').click();
   await studio.locator('[data-seg="frame"] button[data-v="2"]').click();
 
+  // Both sliders must drive the illustration and the numerical readout.
+  const highlights = page.locator("#fig-highlights");
+  const floor = highlights.locator("#floor-finish");
+  for (const [key, count] of [["End", 3], ["Home", 1]] as const) {
+    await floor.press(key);
+    const opacity = Number(await highlights.locator("[data-reflection]").getAttribute("opacity"));
+    if (await highlights.locator("[data-resolution].lit").count() !== count + 1 ||
+        await highlights.locator("[data-levels]").textContent() !== `${count} of 3 filters` ||
+        (key === "End" ? opacity > 0.01 : opacity < 0.75)) fail(`${name}: floor finish at ${key}`);
+  }
+  await floor.fill("0.1");
+  await highlights.locator('button[data-v="metal"]').press("Space");
+  const tilt = highlights.locator("#rim-tilt");
+  for (const [key, kept] of [["End", 0], ["Home", 1]] as const) {
+    await tilt.press(key);
+    if (await highlights.locator("[data-glint]").getAttribute("opacity") !== String(kept) ||
+        await highlights.locator("[data-reflected]").textContent() !== `${kept * 100}%`)
+      fail(`${name}: rim visibility at ${key}`);
+  }
+  await tilt.fill("1.5");
+  await highlights.locator('button[data-v="hdr"]').click();
+  if (!(await highlights.locator(".hl-hdr").isVisible()) || await tilt.isVisible() ||
+      (await highlights.locator(".glint-bar b:visible").allTextContents()).join("/") !== "9,992/16,384/9,992/65,504")
+    fail(`${name}: HDR comparison out of sync`);
+  await highlights.locator('button[data-v="floor"]').click();
+
   // Verify the readouts against the actual decoded images at every size.
   const cutouts = page.locator("#fig-coverage");
   for (const size of [64, 32, 16, 8]) {

@@ -1529,6 +1529,175 @@ html:not(.js) .spread + .spread {
     justify-self: center;
   }
 }
+/* A shared illustration keeps the floor, rim and glint in the same place. */
+.glint-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  column-gap: clamp(1.5rem, 4vw, 4rem);
+  row-gap: 1.5rem;
+  align-content: center;
+}
+.glint-scene {
+  grid-area: 1 / 1 / 3 / 2;
+  align-self: center;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  overflow: hidden;
+  background: #0b0c16;
+}
+.glint-plate {
+  width: 100%;
+  font: 600 18px var(--mono);
+  letter-spacing: 0.08em;
+}
+.hl-point,
+html:not(.js) .glint-layout .seg,
+html:not(.js) .glint-control {
+  display: none;
+}
+/* Size to the tallest panel so switching views never moves the sphere. */
+.js .glint-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.js .glint-details [data-optic] {
+  grid-area: 1 / 1;
+}
+.js #fig-highlights:not([data-ready]) [data-optic]:not(:first-child),
+.glint-details [inert] {
+  visibility: hidden;
+}
+html:not(.js) .hl-point,
+#fig-highlights:not([data-mode]) .hl-floor,
+#fig-highlights[data-mode="floor"] .hl-floor,
+#fig-highlights[data-mode="metal"] .hl-metal,
+#fig-highlights[data-mode="hdr"] .hl-hdr {
+  display: inline;
+}
+html:not(.js) [data-optic] + [data-optic] {
+  margin-top: 2rem;
+}
+.glint-layout .seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  align-self: end;
+}
+.glint-layout .seg button {
+  padding-inline: 0.3rem;
+  min-height: 2.65rem;
+}
+.glint-layout .seg button:focus-visible {
+  outline-offset: -2px;
+}
+.glint-control,
+.glint-tests {
+  margin-top: 1.25rem;
+}
+.glint-control label,
+.glint-key {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+.glint-control input {
+  width: 100%;
+  height: 2.8rem;
+  margin: 0;
+  display: block;
+  accent-color: var(--chapter);
+  cursor: ew-resize;
+}
+.glint-control input:focus-visible {
+  outline-offset: -3px;
+}
+.glint-levels {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 0.35rem;
+  text-align: center;
+  margin-bottom: 0.6rem;
+}
+.glint-levels span {
+  padding-block: 0.55rem;
+  border-radius: 0.45rem;
+  background: #0b0e16;
+  color: var(--muted);
+  font-size: 0.84rem;
+  border: 1px dashed var(--line-2);
+}
+.glint-levels .lit {
+  background: #46d4e614;
+  border: 1px solid #46d4e675;
+  color: #9ff5ff;
+}
+.glint-levels .lit:first-child {
+  background: #ffb05612;
+  border-color: #ffb05680;
+  color: #ffcf96;
+}
+.glint-key {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.82rem;
+}
+.glint-key b {
+  color: var(--pool);
+  font: 600 0.8rem var(--mono);
+  white-space: nowrap;
+}
+.glint-key strong {
+  color: white;
+}
+.glint-tests {
+  display: grid;
+  gap: 1rem;
+}
+.glint-bar {
+  display: grid;
+  grid-template-columns: 3.6rem 1fr 4rem;
+  align-items: center;
+  gap: 0.3rem;
+  margin-top: 0.32rem;
+  color: var(--soft);
+  font-size: 0.81rem;
+}
+.glint-bar i,
+.glint-bar i::before {
+  height: 0.5rem;
+  border-radius: 1rem;
+  background: #282d3a;
+}
+.glint-bar i::before {
+  content: "";
+  display: block;
+  width: calc(100% * var(--fraction));
+  background: #8994ae;
+}
+.glint-bar:last-child i::before {
+  background: linear-gradient(90deg, #dc6543, #ffb056 70%, #fff3b2);
+}
+.glint-bar b {
+  text-align: right;
+}
+@media (max-width: 900px) {
+  .glint-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1.25rem;
+    max-width: 35rem;
+    margin: auto;
+  }
+  .glint-scene {
+    grid-area: auto;
+  }
+}
+@media (max-width: 520px) {
+  .glint-plate {
+    font-size: 23px;
+  }
+}
 /* A contact sheet of cutouts. Each square has one grid line per texel. */
 .leaf-tools,
 .leaf p {

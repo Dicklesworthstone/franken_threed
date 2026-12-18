@@ -10,6 +10,7 @@ import { code, session } from "./highlight";
 import { visualPresetProvenance } from "../../tools/ingest/visual_preset.mjs";
 import { liveNote, promo, studioCount, teaser } from "./examples";
 import { renderingSection } from "./relight";
+import { highlightsSection } from "./highlights";
 
 type Asset = (file: string) => string;
 
@@ -301,7 +302,7 @@ const PATTERNS: Pattern[] = [
     key: "room",
     when: "A room",
     trigger: "Two or more meshes built from rectangles, such as walls and a floor",
-    adds: "Progressive lightmaps with up to five bounces and 128 to 768 samples per texel. In a dry room, dimming a fixed lamp can reuse its bounce while glowing panels keep their own light.",
+    adds: "Lightmaps with up to five bounces and 128 to 768 samples per texel. In a dry room, dimming a fixed lamp can reuse its bounce. Glowing panels keep their own light. Moving a wall rebuilds the affected lighting.",
     alt: "the changing-room doors along Winter Baths",
   },
   {
@@ -326,7 +327,7 @@ const patternCards = (a: Asset) =>
   `<ul class="patterns">${PATTERNS.map(
     (p) =>
       `<li class="pat">${mini(a, p)}<div class="pat-body"><h4>${escape(p.when)}</h4><p class="trigger">${copy(p.trigger)}</p><p class="adds">${copy(p.adds)}</p></div></li>`,
-  ).join("")}<li class="pat base"><div class="curve" aria-hidden="true"><svg viewBox="0 0 160 100" preserveAspectRatio="none"><path class="grid" d="M0 25h160M0 50h160M0 75h160M40 0v100M80 0v100M120 0v100"/><path class="lin" d="M0 100 L160 0"/><path class="ease" d="M0 100 C 46 92, 70 40, 160 6"/><circle cx="160" cy="6" r="3.5"/></svg><span class="micro">Exposure and tone</span></div><div class="pat-body"><h4>Everything else</h4><p class="trigger">Any scene the build routes</p><p class="adds">Automatic exposure, a tone curve that eases in as views darken, and contact shading in creases.</p></div></li></ul>`;
+  ).join("")}<li class="pat base"><div class="curve" aria-hidden="true"><svg viewBox="0 0 160 100" preserveAspectRatio="none"><path class="grid" d="M0 25h160M0 50h160M0 75h160M40 0v100M80 0v100M120 0v100"/><path class="lin" d="M0 100 L160 0"/><path class="ease" d="M0 100 C 46 92, 70 40, 160 6"/><circle cx="160" cy="6" r="3.5"/></svg><span class="micro">Exposure and tone</span></div><div class="pat-body"><h4>Through the lens</h4><p class="trigger">Eligible views in forward Studio</p><p class="adds">Exposure and tone follow the light. When sustained frame delays change the budget, optional contact shading, glare and lens detail fade over eight frames.</p></div></li></ul>`;
 
 // Studio against parity, from the module the build itself uses. The report must agree with it.
 const parity = visualPresetProvenance("parity", false) as Record<string, unknown>;
@@ -371,6 +372,7 @@ const relight = (a: Asset, coverage: string) =>
         ["forty", `${studioCount} Three.js examples`],
         ["patterns", "What it looks for"],
         ["rendering", "What’s new in Studio"],
+        ["highlights", "Inside a reflection"],
         ["coverage", "Cutouts at a distance"],
         ["settings", "Studio against parity"],
       ],
@@ -404,6 +406,7 @@ const relight = (a: Asset, coverage: string) =>
         body: figure({ name: "patterns", live: true, title: "If the scene has this, Studio adds that", badge: "interactive", body: patternCards(a) }),
       }) +
       renderingSection +
+      highlightsSection +
       coverage +
       section({
         id: "settings",
@@ -424,7 +427,7 @@ const relight = (a: Asset, coverage: string) =>
                   .join("")}</div>`,
             )
             .join("")}</div>`,
-          note: "Studio also runs the forward-studio pipeline, which carries the five patterns above. Parity keeps every value as Three.js r186 has it.",
+          note: "On eligible scenes the default build uses forward Studio. Explicit Studio and Cinematic presets add the full effects pipeline. Parity keeps the look you authored.",
         }),
       }),
   );
