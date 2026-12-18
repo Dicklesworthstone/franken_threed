@@ -151,3 +151,34 @@ test("successful measured rounds cannot mask failed counting or partial initiali
   assert.equal(partial.init_ms_median, null);
   assert.equal(partial.total_measured_frames, 1200);
 });
+
+for (const failure of ["lost", "blank"]) test(`a ${failure} direct readback invalidates every matched comparison`, async () => {
+  const pixels = new Uint8Array(BATCH_READBACK_SIZE);
+  pixels[0] = 1;
+  const black = new Uint8Array(BATCH_READBACK_SIZE);
+  black[3] = 255;
+  function factory(direct = false) {
+    let round = 0;
+    return () => ({
+      implementation_owner: "test runner",
+      async init() {}, async submit() {}, async destroy() {},
+      async readback() {
+        if (round++ !== 2) return pixels;
+        if (direct && failure === "lost") throw new Error("mapping lost");
+        return failure === "blank" ? black : pixels;
+      },
+    });
+  }
+  const { variants, measurements } = await testWorkloadAMeasurementMode({ device: { queue: {} } }, {}, {
+    workload_a_direct: factory(true), workload_a_bulk: factory(),
+    workload_a_chatty: factory(), workload_a_generated: factory(),
+  });
+  assert.equal(measurements.rounds.length, 5);
+  assert.equal(variants.workload_a_direct.status, "FAIL");
+  assert.match(variants.workload_a_direct.error, failure === "lost" ? /mapping lost/ : /non-zero RGB/);
+  for (const key of ["workload_a_bulk", "workload_a_chatty", "workload_a_generated"]) {
+    assert.equal(variants[key].status, "FAIL", key);
+    assert.match(variants[key].error, /direct reference.*round 2/i);
+    assert.equal(measurements.per_variant_summary[key].total_measured_frames, 1200);
+  }
+});

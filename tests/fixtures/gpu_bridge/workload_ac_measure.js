@@ -1087,6 +1087,7 @@ async function runWorkloadMeasurement(config) {
   // 3. TIMED ROUNDS: 5 rounds of 16 warmup + 240 measured frames with rotated order
   const roundRecords = [];
   const variantErrors = {};
+  let referenceError;
   const allMeasuredRows = {};
   const allThroughputFps = {};
   for (const vKey of variantKeys) {
@@ -1157,18 +1158,13 @@ async function runWorkloadMeasurement(config) {
 
     // (4) End-of-round pixel identity against direct reference
     const directPixels = roundPixels[directKey];
-    if (directPixels) {
-      let directNonZeroRgb = 0;
-      for (let i = 0; i < directPixels.byteLength; i++) {
-        if (i % 4 !== 3 && directPixels[i] !== 0) directNonZeroRgb++;
-      }
-      if (directNonZeroRgb === 0) {
-        const noRgbErr = new Error(
-          `Direct reference rendered image in round ${r} has no non-zero RGB color channels`,
-        );
-        if (!variantErrors[directKey]) variantErrors[directKey] = noRgbErr;
-      }
-
+    if (!directPixels?.some((byte, i) => i % 4 !== 3 && byte !== 0)) {
+      // Every comparison needs a usable reference in every round. Keep the
+      // completed samples and each runner's own failure for diagnostics.
+      referenceError ??= new Error(directPixels
+        ? `Direct reference in round ${r} has no non-zero RGB color channels`
+        : `Direct reference missing readback pixels in round ${r}`);
+    } else {
       for (const vKey of variantKeys) {
         if (vKey === directKey) continue;
         const vPixels = roundPixels[vKey];
@@ -1182,10 +1178,6 @@ async function runWorkloadMeasurement(config) {
           }
         }
       }
-    } else if (!variantErrors[directKey]) {
-      variantErrors[directKey] = new Error(
-        `Direct reference missing readback pixels in round ${r}`,
-      );
     }
 
     roundRecords.push(roundData);
@@ -1320,7 +1312,7 @@ async function runWorkloadMeasurement(config) {
   const variants = {};
   for (const vKey of variantKeys) {
     const owner = perVariantSummary[vKey].implementation_owner;
-    const err = variantErrors[vKey] ?? initErrors[vKey] ?? countsMap[vKey].error;
+    const err = variantErrors[vKey] ?? initErrors[vKey] ?? countsMap[vKey].error ?? referenceError;
     const summary = perVariantSummary[vKey];
     if (err) {
       variants[vKey] = {
