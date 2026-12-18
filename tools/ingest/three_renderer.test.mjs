@@ -1837,6 +1837,41 @@ test('Studio fits the daylight map off origin, reuses it and respects authored s
   }finally{renderer.dispose();subject.geometry.dispose();subject.material.dispose();}
 });
 
+test('Studio fields require dense opaque depth, active environment illumination and a sky clear',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,100);
+  const field=new TC.InstancedMesh(new TC.BoxGeometry(),new TC.MeshStandardMaterial(),100);
+  scene.add(field);
+  camera.position.set(0,3,9);camera.lookAt(0,0,0);
+  scene.background=new TC.Color(0xadd8e6);
+  const map=scene.environment=new TC.DataTexture(new Uint8Array(336*256*4).fill(255),336,256);
+  map.mapping=TC.CubeUVReflectionMapping;map.needsUpdate=true;
+  const renderer=new Renderer({canvas:canvasFixture().canvas,device:recordingDevice()});
+  const draw=async()=>{
+    await renderer.renderAsync(scene,camera);
+    return renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactSky;
+  };
+  try{
+    await renderer.init();
+    assert.ok((await draw())[15]<0);
+    field.count=1;
+    assert.equal(await draw(),null);
+    field.count=100;
+    scene.environmentIntensity=0;
+    assert.equal(await draw(),null);
+    scene.environmentIntensity=1;
+    field.material.depthWrite=false;
+    assert.equal(await draw(),null);
+    field.material.depthWrite=true;
+    scene.background.setHex(0xfedcba);
+    assert.equal(await draw(),null);
+    scene.background.setHex(0xadd8e6);
+    assert.ok((await draw())[15]<0);
+    assert.deepEqual(scene.children,[field]);
+  }finally{renderer.dispose();field.geometry.dispose();field.material.dispose();field.dispose();map.dispose();}
+});
+
 test('Studio follows daylight and resident paving while respecting authored backgrounds and depthless overlays',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
@@ -2082,6 +2117,7 @@ test('Studio projects distinct poses once per caster change and skips authored l
     await renderer.init();
     const first=(await draw()).at(-1);
     assert.deepEqual(first.draws.map(d=>[d.indexed,...d.args]),[[true,36,1,0,0,0],[false,36,1,0,1]]);
+    assert.equal(first.desc.colorAttachments.length,2,'the same caster pass also stores blocker heights');
     const buffer=first.draws[0].groups.get(0).group.entries[0].resource.buffer;
     const rows=new Float32Array(buffer.data);
     assert.ok(rows[3]<0 && rows[15]>0 && rows[0]===-rows[12]);
@@ -2105,6 +2141,9 @@ test('Studio projects distinct poses once per caster change and skips authored l
   }finally{renderer.dispose();geometry.dispose();b.geometry.dispose();material.dispose();}
   const masks=device.textures.filter(t=>t.label==='Studio key mask');
   assert.ok(masks.length>=2 && masks.every(t=>t.destroyed));
+  const heights=device.textures.filter(t=>t.label==='Studio key height');
+  assert.equal(heights.length,1);
+  assert.ok(heights[0].destroyed);
 });
 
 test('resize during queued WebGL pipeline creation keeps accepted delivery and latest canvas size', async () => {

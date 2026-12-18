@@ -35,7 +35,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
-import { analyzeModuleAst, classifyDynamicImportArgument, classifyImportType, createDynamicImportClassifier, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
+import { analyzeModuleAst, classifyDynamicImportArgument, classifyImportType, createDynamicImportClassifier, isIdentifierShadowedAtAncestors, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
 import { bundleWithRollup } from "./bundler.mjs";
 import {
@@ -2018,8 +2018,8 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
  * source WebGL backend, and every graph import of its build file is the admitted
  * pinned build. WebGLRenderer additionally requires that no application module
  * reads GL-context state (capabilities/extensions/context attributes/loss), which
- * this route cannot provide. Anything else keeps the retained upstream build
- * unchanged, with the reason recorded.
+ * this route cannot provide. A retained renderer can still receive built-in
+ * material changes if the application does not depend on the original pixels.
  */
 function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSources, documentRoot) {
   let routingGraph = graph;
@@ -2065,6 +2065,9 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
   const targets = [];
   const reasons = [];
   const glUsage = {materialSets: []};
+  let contextRead;
+  const inspectUsage = () => contextRead ??= readsGlContextState(
+    graph, entryAbs, packageRootUrl, moduleSources, documentRoot, glUsage);
   // A frontend may change a library as well as application code. The source
   // path alone cannot authorize replacing that changed implementation. Keep
   // the actual normalized library on its ordinary route, including core edits.
@@ -2100,7 +2103,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (!grouped && decisions.some((d) => d.route === "exact-backend" && (gl || !sourceSelected(d))))
       reason = "exact-backend-renderer-present";
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
-    else if (gl && readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, glUsage)) reason = "gl-context-state-read";
+    else if (gl && inspectUsage()) reason = "gl-context-state-read";
     else if (gl && glUsage.integerTarget) reason = "webgl-integer-render-target";
     else if (gl && enabled.automatic && (glUsage.sharedCapture || (glUsage.composers > 1 && glUsage.viewport))) {
       // Keep one upload owner for an arbitrary shared PMREM input. Likewise
@@ -2132,17 +2135,21 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     ? Object.entries(graph.modules).filter(([, mod]) => mod.gpu_computation_transform)
       .map(([id, mod]) => ({id, ...mod.gpu_computation_transform})) : [];
   const native = candidates.find(c => c.exportName === decisions[0]?.constructorName);
-  const readsImageData = glUsage.imageReadback || Object.values(graph.modules).some(mod => {
-    if (pinned.has(mod.id) || /\/examples\/jsm\//.test(mod.id)) return false;
-    const facts = mod.routing_facts;
-    return facts?.has_native_context_access || facts?.has_unresolved_context_access ||
-      facts?.escapes?.some(e => e.type === 'opaque_gl_method_call' && e.method === 'readPixels');
-  });
   const surfaceModule = enabled.automatic && !changedThree && !targets.length && decisions.length === 1 &&
     native?.urls.length === 1 && pinned.has(native.urls[0]) &&
     decisions[0].reasons.length === 1 && (['opaque-gl-escape', 'inspector-bundle-cost', 'webgl-composer-viewports'].includes(decisions[0].reasons[0]) ||
       (native.exportName === 'WebGLRenderer' && decisions[0].reasons[0] === 'explicit-source-selection'))
       ? native.urls[0] : null;
+  // The construction-site check can retain either renderer before WebGL
+  // routing inspects application calls. Check those calls before modifying
+  // materials, including native WebGPU async readback.
+  const readsImageData = (surfaceModule && inspectUsage()) || glUsage.imageReadback ||
+    glUsage.integerTarget || glUsage.framebufferCopy || Object.values(graph.modules).some(mod => {
+    if (pinned.has(mod.id) || /\/examples\/jsm\//.test(mod.id)) return false;
+    const facts = mod.routing_facts;
+    return facts?.has_native_context_access || facts?.has_unresolved_context_access ||
+      facts?.escapes?.some(e => e.type === 'opaque_gl_method_call' && e.method === 'readPixels');
+  });
   return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites, surfaceModule, readsImageData,
     probeAdapter: enabled.automatic && targets.length === 1 && targets[0].exportName === 'WebGLRenderer' &&
       glUsage.singleEntry === true && !glUsage.observesStartup,
@@ -2276,11 +2283,16 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     }
     const sourceNames = node => node.type === "MemberExpression" ? propertyNames(node) :
       node.type === "Identifier" ? [aliases.get(node.name) ?? node.name] : [];
-    const freshRoom = node => {
-      if (node?.type !== "NewExpression" || node.arguments.length) return false;
-      const names = sourceNames(node.callee);
-      return names?.length === 1 && names[0] === "RoomEnvironment";
-    };
+    // A same-named user constructor can return a shared object. Verify the
+    // imported implementation, then exclude bindings below module scope.
+    const pinnedConstructor = (node, ancestors, name, hash) =>
+      node?.type === 'NewExpression' && !node.arguments.length && node.callee.type === 'Identifier' &&
+      graph.modules[id].static_imports?.some(edge =>
+        graph.modules[edge.resolved_id]?.content_hash === hash &&
+        edge.imported_bindings.some(b => b.imported === name && b.local === node.callee.name)) &&
+      !isIdentifierShadowedAtAncestors(node.callee.name, ancestors.slice(1));
+    const freshRoom = (node, ancestors) => pinnedConstructor(node, ancestors, 'RoomEnvironment',
+      'sha256:55f466192cc84298755a424c5e040345006b2ee1455589b3b54126c2ea4123f4');
     // The pinned Sky constructs its own box. Only admit a direct, top-level
     // capture before any live draw, with no escape of its geometry.
     function sharedSky(root, call, ancestors) {
@@ -2289,10 +2301,8 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       const declaration = ast.body.find(n => n.type === 'VariableDeclaration' && n.kind === 'const' &&
         n.declarations.some(d => d.id.name === root.name))?.declarations.find(d => d.id.name === root.name);
       const init = declaration?.init;
-      if (init?.type !== 'NewExpression' || init.arguments.length || init.callee.type !== 'Identifier' ||
-          !graph.modules[id].static_imports?.some(edge =>
-            graph.modules[edge.resolved_id]?.content_hash === 'sha256:34121b60a3bd9adc004a5a637f6135e9d2b72757eeb9e476ae1988fe2db6a9fb' &&
-            edge.imported_bindings.some(b => b.imported === 'Sky' && b.local === init.callee.name))) return false;
+      if (!pinnedConstructor(init, ancestors, 'Sky',
+          'sha256:34121b60a3bd9adc004a5a637f6135e9d2b72757eeb9e476ae1988fe2db6a9fb')) return false;
       let safe = true;
       walk.ancestor(ast, {
         Identifier(node, _, parents) {
@@ -2312,11 +2322,11 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       return safe;
     }
     function privateCapture(root, ancestors) {
-      if (freshRoom(root)) return true;
+      if (freshRoom(root, ancestors)) return true;
       if (root?.type !== "Identifier") return false;
       const scope = ancestors.findLast(node => node.type === "BlockStatement" || node.type === "Program");
       if (!scope?.body.some(stmt => stmt.type === "VariableDeclaration" && stmt.kind === "const" &&
-          stmt.declarations.some(d => d.id.name === root.name && freshRoom(d.init)))) return false;
+          stmt.declarations.some(d => d.id.name === root.name && freshRoom(d.init, ancestors)))) return false;
       // Count both the declaration and the capture. An alias, another use
       // or even an ambiguous shadowing declaration keeps the source route.
       let mentions = 0;

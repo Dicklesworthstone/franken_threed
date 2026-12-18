@@ -3381,10 +3381,12 @@ export function createStudioFootprint(){
   const bounds=new WeakMap();
   const transforms=new Map();
   let previous;
-  function project(draws,cx,floor,cz,rx,rz,h,r){
+  function project(draws,cx,floor,cz,rx,rz,h,r,key){
+    const kx=key===true ? .645/.685 : -key[8]/key[9];
+    const kz=key===true ? -.34/.685 : -key[10]/key[9];
     // Orbit without re-sorting, packing poses or allocating per-mesh data.
     // A replacement bounds record has no previous transform.
-    if(previous && draws.length===previous.casters.length && draws.every(({object})=>{
+    if(previous && kx===previous.kx && kz===previous.kz && draws.length===previous.casters.length && draws.every(({object})=>{
       const world=transforms.get(bounds.get(object));
       if(!world)return false;
       const e=object.matrixWorld.elements;
@@ -3393,8 +3395,7 @@ export function createStudioFootprint(){
     }))return previous;
     // Parallel projection onto y=floor along the world-space Studio key
     // in animation_render. Center its swept box and leave room for the blur.
-    const kx=.645/.685,kz=-.34/.685;
-    const span=2.4*Math.max(rx+.5*kx*h,rz-.5*kz*h);
+    const span=2.4*Math.max(rx+.5*Math.abs(kx)*h,rz+.5*Math.abs(kz)*h);
     // Draw order may change on orbit. Each caster gets its own 48-byte
     // affine pose, independent of material sorting and queue write order.
     const objects=draws.map(d=>d.object).sort((a,b)=>a.id-b.id);
@@ -3412,13 +3413,13 @@ export function createStudioFootprint(){
         poses[k+8]=y/span;
       }
     }
-    previous=poses.every(Number.isFinite)?{casters,poses,scale:r/span}:null;
+    previous=poses.every(Number.isFinite)?{casters,poses,scale:r/span,kx,kz}:null;
     return previous;
   }
   return function footprint(draws,camera,clear=[0,0,0,1],castKey=false){
     if(!draws.length || draws.length>64 || !camera.isPerspectiveCamera || camera.isArrayCamera)return null;
     let x0=Infinity,y0=Infinity,z0=Infinity,x1=-Infinity,y1=-Infinity,z1=-Infinity;
-    let vertices=0,corners=0,lit=false;
+    let vertices=0,corners=0,lit=false,slabBottom=Infinity,slabArea=0;
     const assemblies=draws.length>1?new Map():null;
     for(const {object,studioShape:g,material:m,group} of draws){
       if(!g?.positionBounds || group || !isRoomProp(object) || m.alphaHash || !m.depthWrite || !m.depthTest || !m.colorWrite)return null;
@@ -3444,8 +3445,12 @@ export function createStudioFootprint(){
       }
       const x=e[0]*b.x+e[4]*b.y+e[8]*b.z+e[12],dx=Math.abs(e[0])*b.dx+Math.abs(e[4])*b.dy+Math.abs(e[8])*b.dz;
       const z=e[2]*b.x+e[6]*b.y+e[10]*b.z+e[14],dz=Math.abs(e[2])*b.dx+Math.abs(e[6])*b.dy+Math.abs(e[10])*b.dz;
-      // A broad horizontal slab or plane supplies its own ground.
-      if(b.top-b.bottom<.12*Math.max(dx,dz) && Math.min(dx,dz)>.2*Math.max(dx,dz))return null;
+      // Defer the ground test until we have the whole model. A small
+      // elevated horizontal part (e.g. a label) is not a floor.
+      if(b.top-b.bottom<.12*Math.max(dx,dz) && Math.min(dx,dz)>.2*Math.max(dx,dz)){
+        slabBottom=Math.min(slabBottom,b.bottom+e[13]);
+        slabArea=Math.max(slabArea,dx*dz);
+      }
       // Parts of one glTF root share a contact patch. Separate objects
       // get independent patches so the gaps between them stay lit.
       if(assemblies){
@@ -3470,6 +3475,7 @@ export function createStudioFootprint(){
       z0=Math.min(z0,z-dz);z1=Math.max(z1,z+dz);
     }
     const rx=(x1-x0)*.5,rz=(z1-z0)*.5,h=y1-y0;
+    if(slabBottom<=y0+.1*h || slabArea>.2*rx*rz)return null;
     const count=assemblies?.size??1;
     let r=Math.sqrt(rx*rz);
     if(count>1){
@@ -3525,7 +3531,7 @@ export function createStudioFootprint(){
       }
     }
     if(!rows.every(Number.isFinite))return null;
-    const shadow=castKey?project(draws,(x0+x1)*.5,y0,(z0+z1)*.5,rx,rz,h,r):null;
+    const shadow=castKey?project(draws,(x0+x1)*.5,y0,(z0+z1)*.5,rx,rz,h,r,castKey):null;
     return {plane:rows,shadow};
   };
 }

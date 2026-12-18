@@ -23,9 +23,9 @@
  */
 import {compileEsslProgram} from './essl_wgsl.mjs';
 import {threeUniformGroupState} from './three_uniform_group_state.mjs';
-import {SHADER_IDS, webglParameters, webglProgramSources, webglLights, webglMaterialUniforms, refreshWebGLMaterialUniforms, materialNeedsLights} from './three_webgl_program.mjs';
+import {SHADER_IDS, replaceLightNums, webglParameters, webglProgramSources, webglLights, webglMaterialUniforms, refreshWebGLMaterialUniforms, materialNeedsLights} from './three_webgl_program.mjs';
 import {createGpuProgramGeometry, programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
-import {surfaceLightingEdits} from './visual_preset.mjs';
+import {studioEnvironmentEdit, studioGlassEdit, surfaceLightingEdits} from './visual_preset.mjs';
 import {animationDfgHalves} from './animation_dfg.mjs';
 import {threeProgramStencil} from './three_program_stencil.mjs';
 
@@ -49,6 +49,7 @@ export function inspectThreeProgram(T, material, object) {
 export function studioStandardFragment(fragment, lights) {
   const output = 'vec3 outgoingLight = totalDiffuse + totalSpecular + totalEmissiveRadiance;';
   if (!lights.directional.length) {
+    if (!lights.point.length && !lights.spot.length) return fragment.replace(...studioEnvironmentEdit(true));
     // Preserve the program's point-shadow sampling. The extra emitters
     // are the diffuse return from the surfaces nearest the lamp.
     const point = 'getPointLightInfo( pointLight, geometryPosition, directLight );';
@@ -509,7 +510,8 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     // pipeline sees their color. Local light bounce stays forward-only.
     const studio = !renderTarget && material.isMeshStandardMaterial && !material.transparent && !material.transmission &&
       (lights.state.directional.length ? s.forwardStudio || (s.studioReflections && envMap != null)
-        : s.forwardStudio && lights.state.point.length === 1) &&
+        : s.forwardStudio && (lights.state.point.length === 1 ||
+          (envMap != null && !lights.state.point.length && !lights.state.spot.length))) &&
       material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
     // GL storage orientation is independent of the canvas transfer and tone map.
     const rows = renderTarget || glRows ? 'gl' : 'webgpu';
@@ -519,7 +521,9 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
       lights.state.numLightProbes > 0 || lights.state.ambient.some(x => x !== 0));
     const surface = s.surfaceLighting && ['physical', 'phong', 'lambert'].includes(SHADER_IDS[material.type]) &&
       material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
-    const modeSuffix = (surface ? '\u0000surface' : '') + (vertexAo ? '\u0000vertex-ao' : '') + (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
+    const glass = s.forwardStudio && !renderTarget && envMap != null && material.isMeshPhysicalMaterial &&
+      material.transmission > 0 && material.onBeforeCompile === T.Material.prototype.onBeforeCompile;
+    const modeSuffix = (glass ? '\u0000glass' : '') + (surface ? '\u0000surface' : '') + (vertexAo ? '\u0000vertex-ao' : '') + (points ? '\u0000points' : '') + (rows === 'gl' ? '\u0000gl-rows' : '') +
       (forwardMrt ? '\u0000forward-mrt' : '') + (studio ? '\u0000studio' : '') + '\u0000' + clipDepth;
     let byMode = compiledBySourceKey.get(sources.key);
     let entry = byMode?.get(modeSuffix);
@@ -533,7 +537,11 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
       // Only the final sources, after the material hook and chunk expansion,
       // can select a prepared program. Uniforms still belong to this material.
       let vertex = sources.vertex, fragment = studio ? studioStandardFragment(sources.fragment, lights.state) : sources.fragment;
-      if (surface) for (const [source, shaded] of surfaceLightingEdits) fragment = fragment.replace(source, shaded);
+      if (glass) fragment = fragment.replace(...studioGlassEdit);
+      // The original shader already went through r186's light substitution.
+      // Resolve counts in the new snippets too, before preprocessing to WGSL.
+      if (surface) for (const [source, shaded] of surfaceLightingEdits)
+        fragment = fragment.replace(source, replaceLightNums(shaded, sources.parameters));
       const diffuse = 'vec3 totalDiffuse = reflectedLight.directDiffuse + reflectedLight.indirectDiffuse;';
       vertexAo = vertexAo && sources.vertex.includes('void main() {') && sources.fragment.includes('void main() {') &&
         sources.fragment.includes(diffuse);

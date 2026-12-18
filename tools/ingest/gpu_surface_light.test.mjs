@@ -3,10 +3,56 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createSurfaceLight,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
-import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot,
+  createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {captureThreeMaterialState} from './three_material_snapshot.mjs';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
+
+test('studio supports rigid program positions, distinguishing an elevated label from a floor',()=>{
+  const device=geometryDevice(), camera=new THREE.PerspectiveCamera(45,1,.1,100);
+  camera.position.set(0,1,5);camera.updateMatrixWorld();
+  const geometry=new THREE.BoxGeometry(),material=new THREE.MeshPhysicalMaterial();
+  const shape=(name,options)=>createGpuProgramGeometry(device,geometry,[{name,location:0,locations:1,components:3,scalar:'float'}],options);
+  const gpu=shape('position'), normal=shape('normal');
+  const substitute=shape('position',{privateAttribute:{name:'position',attribute:geometry.attributes.position}});
+  const model=new THREE.Mesh(geometry,material),label=new THREE.Mesh(geometry,material);
+  const root=new THREE.Group().add(model,label);
+  const measure=createStudioFootprint();
+  const draw=(key=true)=>{
+    root.updateMatrixWorld();
+    const studioShape=programGeometrySnapshot(gpu,device);
+    return measure([model,label].map(object=>({object,material,studioShape})),camera,undefined,key);
+  };
+  try{
+    assert.equal(programGeometrySnapshot(normal,device).positionBounds,null);
+    assert.equal(programGeometrySnapshot(substitute,device).positionBounds,null);
+    label.scale.set(.2,.01,.2);
+    const initial=draw();
+    assert.equal(initial.shadow.casters.length,2);
+    assert.equal(draw().shadow,initial.shadow);
+    const sun=new Float32Array(12);
+    sun.set([-.8,.19,.56,1],8);
+    const morning=draw(sun).shadow;
+    assert.notDeepEqual(morning.poses,initial.shadow.poses);
+    camera.position.x=1;camera.lookAt(0,0,0);camera.updateMatrixWorld();
+    assert.equal(draw(sun).shadow,morning);
+    sun[8]*=-1;
+    assert.notDeepEqual(draw(sun).shadow.poses,morning.poses);
+    const restored=draw().shadow;
+    assert.deepEqual(restored.poses,initial.shadow.poses);
+    geometry.attributes.position.array[1]=-2;
+    assert.equal(draw().shadow,restored);
+    geometry.attributes.position.needsUpdate=true;gpu.update();
+    assert.notEqual(draw().shadow,restored);
+    geometry.attributes.position.array[1]=.5;
+    geometry.attributes.position.needsUpdate=true;gpu.update();
+    label.position.y=-.5;
+    assert.equal(draw(),null);
+    label.position.y=0;label.scale.set(3,.01,3);
+    assert.equal(draw(),null);
+  }finally{gpu.dispose();normal.dispose();substitute.dispose();geometry.dispose();material.dispose();}
+});
 
 test('studio support follows interleaved uploads and the view without mutating source bounds',()=>{
   const geometry=new THREE.BufferGeometry(), material=new THREE.MeshStandardMaterial();

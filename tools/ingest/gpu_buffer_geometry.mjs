@@ -804,9 +804,12 @@ function createResidency(device, geometry, {
       // Do not expose the shadow or read an author's pending edits. Restrict
       // the copy to a packed position or instance matrix at binding zero.
       const primary = shape.streams[0], first = primary?.attributes?.[0];
-      const positions = registry === states && !shared.length && first?.shaderLocation === 0 && first.format === 'float32x3';
+      // Program inputs are assigned by reflection. Location zero alone
+      // cannot distinguish a position from a normal or a color.
+      const positions = (registry === states || primary?.programPosition === true) &&
+        !shared.length && first?.shaderLocation === 0 && first.format === 'float32x3';
       const packed = !shared.length && !indexRecord?.shadowStale && (
-        positions && primary.stride === 3 && !first.offset ||
+        registry === states && positions && primary.stride === 3 && !first.offset ||
         registry === instanceStates && primary?.stride === 16 && first?.shaderLocation === 5);
       function residentPositions(){
         const record = positions && records.get(primary.owner);
@@ -1077,7 +1080,8 @@ function describeProgram(program, attributeTypes, topology, privateAttribute) {
     let vertexCount = attributes.position || geometry.vertexCount !== undefined
       ? integer(attributes.position?.count ?? geometry.vertexCount, 0, 0xffffffff, 'vertex count') : null, instanceCapacity = Infinity;
     for (const a of program) {
-      const attribute = privateAttribute && privateAttribute.name === a.name ? privateAttribute.attribute : attributes[a.name];
+      const usePrivate = privateAttribute && privateAttribute.name === a.name;
+      const attribute = usePrivate ? privateAttribute.attribute : attributes[a.name];
       const integerInput = a.scalar !== 'float';
       if (!attribute) {
         if (integerInput) fail('FORMAT', `Integer attribute ${a.name} is missing; its GL default has no float constant stream`);
@@ -1124,6 +1128,9 @@ function describeProgram(program, attributeTypes, topology, privateAttribute) {
       if (!entry) owners.set(owner, entry = {owner, array, source, stride, divisor, attributes: [], requiredBytes: 0, conversion, borrowed, stepMode: perInstance ? 'instance' : 'vertex'});
       if (entry.stride !== stride || entry.divisor !== divisor || entry.stepMode !== (perInstance ? 'instance' : 'vertex')) fail('SHAPE', 'Shared attributes require one stride, divisor and step mode');
       if (entry.conversion?.key !== conversion?.key) fail('FORMAT', 'Attributes sharing interleaved storage require one conversion profile');
+      if (attributeTypes === 'webgl' && a.name === 'position' && a.location === 0 &&
+          columns === 1 && !perInstance && !conversion && !usePrivate)
+        entry.programPosition = true;
       entry.requiredBytes = Math.max(entry.requiredBytes, count ? ((count - 1) * stride + offset + itemSize) * 4 : 0);
       for (let k = 0; k < columns; k++)
         entry.attributes.push({shaderLocation: a.location + k, offset: (offset + k * width) * 4,
@@ -1177,8 +1184,22 @@ export function programGeometrySnapshot(handle, device) {
   const snapshot = state.current();
   if (!snapshot) fail('RELEASED', 'Call geometry.update() after releasing residency');
   snapshot.assertCurrent?.();
-  if (!state.settled?.())
-    return {...snapshot, source: state.geometry, drawRange: range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount)};
+  if (!state.settled?.()) {
+    // The live program layout always includes instance capacity. Copy it
+    // directly instead of enumerating this frozen record for every caster.
+    // Read the revision and corner getters *now*, even on a shared buffer.
+    return {
+      assertCurrent:snapshot.assertCurrent, primaryRevision:snapshot.primaryRevision,
+      positionBounds:snapshot.positionBounds, samplePositionSpan:snapshot.samplePositionSpan,
+      copyPrimaryFloats:snapshot.copyPrimaryFloats, shared:snapshot.shared,
+      indexRevision:snapshot.indexRevision, corners:snapshot.corners, readIndex:snapshot.readIndex,
+      layouts:snapshot.layouts, signature:snapshot.signature, channels:snapshot.channels,
+      vertexBuffers:snapshot.vertexBuffers, vertexCount:snapshot.vertexCount, indexBuffer:snapshot.indexBuffer,
+      indexFormat:snapshot.indexFormat, indexCount:snapshot.indexCount, generation:snapshot.generation,
+      instanceCapacity:snapshot.instanceCapacity, instanced:snapshot.instanced,
+      source:state.geometry, drawRange:range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount),
+    };
+  }
   // A settled immutable source has one snapshot per accepted residency state.
   let settled = settledSnapshots.get(snapshot);
   if (!settled) {

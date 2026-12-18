@@ -227,6 +227,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
   const forwardStudio = classOptions.forwardStudio === true && resolvedVisualPreset.name === 'studio';
   const surface = classOptions.surfaceLighting === true && resolvedVisualPreset.isParity ? {
+    lensLighting: true,
     specularAA: 'kaplanyan-hill', specularAAVariance: 0.08, specularAAThreshold: 0.0081,
     multiScattering: 'multiple', diffuseModel: 'eon', horizonSpecularOcclusion: true, mipLodBias: false,
   } : null;

@@ -1054,14 +1054,32 @@ test("capture ownership accounts for computed access and fresh environments", ()
     ['gen["from" + "Scene"](sky)', true],
     ['gen?.fromSceneAsync(scene)', true],
     ['const sky = new Sky(); gen.fromScene(sky)', true],
-    ['gen.fromScene(new RoomEnvironment())', false],
-    ['const room = new RoomEnvironment(); gen.fromScene(room)', false],
+    ['class RoomEnvironment { constructor() { return shared; } } gen.fromScene(new RoomEnvironment())', true],
+    ['const room = new RoomEnvironment(); gen.fromScene(room)', true],
     ['const room = new RoomEnvironment(); scene.add(room); gen.fromScene(room)', true],
     ['const room = new RoomEnvironment(); gen.fromScene(room); draw(room)', true],
     ['gen.fromEquirectangular(map)', false],
   ]) {
     const usage = {};
     readsGlContextState({modules:{[id]:{}}}, '/application/main.mjs', undefined, {read:()=>({code})}, undefined, usage);
+    assert.equal(Boolean(usage.sharedCapture), shared, code);
+  }
+});
+
+test('capture ownership requires the imported r186 room constructor at the use site', async () => {
+  const entry = path.resolve(upstreamBuild, '../examples/webgl_loader_gltf_sheen.html');
+  const graph = await buildModuleGraph(entry);
+  const id = Object.keys(graph.modules).find(key => key.includes('#inline-module-'));
+  const room = graph.modules[id].static_imports.find(edge => edge.specifier.endsWith('/RoomEnvironment.js'));
+  const modules = {[id]: graph.modules[id], [room.resolved_id]: graph.modules[room.resolved_id]};
+  for (const [code, shared] of [
+    ['gen.fromScene(new RoomEnvironment())', false],
+    ['function main(){ const room = new RoomEnvironment(); gen.fromScene(room); }', false],
+    ['function main(RoomEnvironment){ gen.fromScene(new RoomEnvironment()); }', true],
+    ['function main(){ const room = new RoomEnvironment(); scene.add(room); gen.fromScene(room); }', true],
+  ]) {
+    const usage = {};
+    readsGlContextState({modules}, entry, undefined, {read:()=>({code})}, undefined, usage);
     assert.equal(Boolean(usage.sharedCapture), shared, code);
   }
 });
@@ -1085,6 +1103,7 @@ test('split composer viewports retain synchronous presentation and get material 
   assert.equal(result.rendererRoute.routed, false);
   assert.equal(result.rendererRoute.surfaceEnhancement,'retained-materials');
   assert.ok(result.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes('f3dSurfaceDiffuse')));
+  assert.ok(result.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes('f3dAxial')));
 });
 
 test('automatic material lighting reaches pinned retained builds while explicit parity keeps the original shaders', async () => {
@@ -1100,15 +1119,42 @@ test('automatic material lighting reaches pinned retained builds while explicit 
         assert.deepEqual(r.rendererRoute.substitutedModules,[]);
       } else assert.equal(r.rendererRoute, undefined);
       assert.equal(r.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes(marker)), !parity);
+      if (name.startsWith('webgl_'))
+        assert.equal(r.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes('StudioBackdrop')), !parity);
+      if (!parity && name.startsWith('webgl_')) {
+        const source = r.chunks.map(c=>fs.readFileSync(path.join(out,c.fileName),'utf8')).join('\n');
+        for (const stage of ['vertexShader', 'fragmentShader'])
+          assert.ok(source.includes(`parameters.${stage} === ShaderLib[parameters.shaderID].${stage}`));
+      }
       if (name.startsWith('webgpu_')) {
         const source = r.chunks.map(c=>fs.readFileSync(path.join(out,c.fileName),'utf8')).join('\n');
         assert.equal(source.includes('surfaceAnisotropy'), !parity);
+        assert.equal(source.includes('f3dSunAir'), !parity);
+        assert.equal(source.includes('f3dSpotBeam'), !parity);
+        assert.equal(source.includes('f3dPointReturn'), !parity);
+        assert.equal(source.includes('f3dPassLight'), !parity);
         if (!parity) {
+          assert.match(source, /pass\.renderTarget\.samples <= 1/);
+          assert.match(source, /pass\._textureNodes\.output === this/);
           assert.match(source, /surfaceAnisotropy \+ '-' \+ \( texture.isDepthTexture/);
           assert.match(source, /maxAnisotropy = surfaceAnisotropy/);
         }
       }
     }
+  }
+});
+
+test('automatic retained renderers preserve source pixels for readback and integer targets', async () => {
+  for (const [base, body] of [
+    [GL_PROGRAM, 'export function read(t,b) { renderer.readRenderTargetPixels(t,0,0,1,1,b); }'],
+    [PROGRAM, 'plugin(renderer); export function read(t) { return renderer["readRenderTargetPixels" + "Async"](t,0,0,1,1); }'],
+    [GL_PROGRAM, 'plugin(renderer); export const ids = new THREE.WebGLRenderTarget(1,1,{format:THREE.RGBAIntegerFormat});'],
+  ]) {
+    const a = app(base + body);
+    const r = await buildApplication(a.entry, a.out);
+    assert.equal(r.rendererRoute.routed, false);
+    assert.equal(r.rendererRoute.surfaceEnhancement, undefined, body);
+    assert.ok(!r.chunks.some(c => /f3dSurfaceBend|surfaceAnisotropy/.test(fs.readFileSync(path.join(a.out,c.fileName),'utf8'))));
   }
 });
 

@@ -280,7 +280,9 @@ fn resolve_source(i:u32) {
     let variance=max(0.0,mean.z-dot(mean.xy,mean.xy));
     let uv=mean.xy/vec2f(256,144)+0.5;
     let edge=min(uv,1.0-uv);
-    let power=smoothstep(0.04,1.45,total.w)*(1.0-smoothstep(1.0,6.0,variance))
+    // A sub-texel specular glint still contributes to the scatter pyramid.
+    // Require a resolved source before adding a separate diffraction star.
+    let power=smoothstep(1.0,5.0,total.w)*(1.0-smoothstep(1.0,6.0,variance))
       *smoothstep(0.0,0.065,min(edge.x,edge.y));
     // The last sample of the last packed level ends at (287,125).
     textureStore(glare_out,vec2u(383,143),vec4f(uv,power,0));

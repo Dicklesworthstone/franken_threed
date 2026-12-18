@@ -44,12 +44,43 @@ test('forward studio lights only change stock display programs, including on cac
   } finally { support.dispose(); }
 });
 
+test('late Studio edits resolve light counts on cached, fogged, shadowed and head-on draws', () => {
+  const support = createThreeProgramSupport({three:T, state:()=>({...state, surfaceLighting:true})});
+  const material = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(),material);
+  const sun = new T.DirectionalLight(), bulb = new T.PointLight();
+  const compile = (lights, options) => {
+    support.setLights(lights);
+    return support.compile(material, mesh, options).program.fragment;
+  };
+  try {
+    assert.doesNotMatch(compile([]), /f3dAxial|f3dSunlit/);
+    const front = compile([sun]);
+    assert.match(front,/f3dAxial/);
+    assert.doesNotMatch(front,/f3dLens/);
+    assert.match(compile([bulb]),/f3dLens/);
+    assert.doesNotMatch(compile([sun, bulb]),/f3dAxial/);
+    assert.equal(compile([sun]),front);
+    material.transparent = true;
+    assert.doesNotMatch(compile([bulb]),/f3dAxial/);
+    material.transparent = false;
+    sun.castShadow = true;
+    const fog = new T.Fog(0x948678,1,30);
+    const lit = compile([sun],{shadows:true,fog});
+    assert.match(lit,/f3dSunlit/);
+    assert.doesNotMatch(lit,/f3dAxial/);
+    assert.doesNotMatch(compile([sun],{shadows:true,fog:new T.FogExp2()}),/f3dSunlit/);
+    assert.doesNotMatch(compile([sun],{shadows:true}),/f3dSunlit/);
+  } finally { support.dispose(); mesh.geometry.dispose();material.dispose();sun.shadow.dispose();bulb.shadow.dispose(); }
+});
+
 test('surface lighting shades built-in color passes before composition and preserves hooks and data passes', () => {
   const profile = {...state};
   const support = createThreeProgramSupport({three:T, state:()=>profile});
   const geometry = new T.BoxGeometry();
   try {
-    support.setLights([new T.DirectionalLight()]);
+    const sun = new T.DirectionalLight();
+    sun.castShadow = true;
+    support.setLights([sun]);
     for (const Material of [T.MeshStandardMaterial,T.MeshPhysicalMaterial,T.MeshPhongMaterial,T.MeshLambertMaterial,
       T.MeshNormalMaterial,T.MeshDepthMaterial,T.MeshBasicMaterial]) {
       const m = new Material(), mesh = new T.Mesh(geometry,m);
@@ -62,6 +93,9 @@ test('surface lighting shades built-in color passes before composition and prese
         assert.equal(shaded.vertex, plain.vertex);
         if (lit) {
           assert.match(shaded.fragment,/f3dSurfaceDiffuse/);
+          assert.doesNotMatch(shaded.fragment,/f3dRim/);
+          const shadowed = support.compile(m,mesh,{renderTarget, shadows:true}).program;
+          assert.match(shadowed.fragment,/f3dRim/);
           if (m.isMeshStandardMaterial) assert.match(shaded.fragment,/f3dSurfaceBend/);
         } else assert.equal(shaded, plain);
         m.onBeforeCompile = () => {};
@@ -92,6 +126,51 @@ test('stock Studio reflections use every directional light across intensity chan
       assert.deepEqual(support.refresh(m).directionalLights.value.map(l => l.color.r), lights.map(l => l.intensity));
     }
   } finally { support.dispose(); }
+});
+
+test('environment-only lighting reaches both automatic paths and keeps unlit, baked and refractive inputs intact', () => {
+  const profile = {...state};
+  const support = createThreeProgramSupport({three:T, state:()=>profile});
+  const geometry = new T.BoxGeometry();
+  const envMap = new T.Texture({height: 256}, T.CubeUVReflectionMapping);
+  const material = new T.MeshPhysicalMaterial({clearcoat:1, roughness:0.7, clearcoatRoughness:0.1});
+  const mesh = new T.Mesh(geometry,material);
+  const compile = (options = {}) => support.compile(material,mesh,{envMap,...options}).program.fragment;
+  try {
+    support.setLights([]);
+    const original = compile(), target = compile({renderTarget:true});
+    assert.doesNotMatch(original,/f3dPanelLight/);
+    for (const forwardStudio of [true,false]) {
+      Object.assign(profile,{forwardStudio,surfaceLighting:!forwardStudio});
+      const lit = compile();
+      assert.match(lit,/f3dPanelLight/);
+      assert.match(lit,/f3dSatin/);
+      assert.match(lit,/f3dPolish/);
+      assert.match(lit,/f3dCoatRay/);
+      assert.doesNotMatch(compile({envMap:null}),/f3dPanelLight/);
+      if (forwardStudio) assert.equal(compile({renderTarget:true}),target);
+      material.onBeforeCompile = () => {};
+      assert.equal(compile(),original);
+      material.onBeforeCompile = T.Material.prototype.onBeforeCompile;
+      material.lightMap = new T.Texture();
+      assert.doesNotMatch(compile(),/f3dPanelLight/);
+      material.lightMap = null;
+      material.transmission = 0.5;
+      const glass = compile();
+      assert.doesNotMatch(glass,/f3dPanelLight/);
+      assert.equal(glass.includes('f3dGlassRay'),forwardStudio);
+      assert.doesNotMatch(compile({renderTarget:true}),/f3dGlassRay/);
+      material.transmissionMap = new T.Texture();
+      assert.doesNotMatch(compile(),/f3dGlassRay/);
+      material.transmissionMap = null;
+      material.onBeforeCompile = () => {};
+      assert.doesNotMatch(compile(),/f3dGlassRay/);
+      material.onBeforeCompile = T.Material.prototype.onBeforeCompile;
+      assert.equal(compile(),glass);
+      material.transmission = 0;
+      assert.equal(compile(),lit);
+    }
+  } finally { support.dispose(); geometry.dispose(); }
 });
 
 test('enhanced HDR displays share softbox reflections only on stock directional environment programs', () => {

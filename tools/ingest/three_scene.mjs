@@ -26,6 +26,7 @@
  * See THREE_SCENE.md for the supported source and preparation contract.
  */
 import {createGpuAnimationRenderer} from './animation_render.mjs';
+import {createSurfaceBackdrop} from './visual_preset.mjs';
 import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
   instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,
@@ -64,6 +65,56 @@ const samePassRaster=(a,b)=>a===b||!!a&&!!b&&a.writeMask===b.writeMask&&
 const rgba=(color,alpha=1)=>[color.r,color.g,color.b,alpha];
 const rgb=color=>[color.r,color.g,color.b];
 const position=object=>{const e=object.matrixWorld.elements;return [e[12],e[13],e[14]];};
+// One intact rectangular shadow receiver. Transform view-space hits back
+// to the actual quad so a reflection cannot spill onto the backdrop.
+function catcherProjection(draws,camera,three){
+  if(!camera.isPerspectiveCamera || camera.isArrayCamera || draws.length<2)return null;
+  let plane;
+  for(const draw of draws){
+    const {material:m,geometry:g,object}=draw;
+    if(m.depthWrite)continue;
+    if(plane || draw.program || !object.receiveShadow || !m.isMeshPhongMaterial || !m.depthTest ||
+       !m.colorWrite || m.wireframe || m.map || m.normalMap || m.alphaMap || m.vertexColors ||
+       m.opacity!==1 || object.isInstancedMesh || g.type!=='PlaneGeometry' || !g.parameters || draw.group ||
+       g.attributes.position.count!==4 || g.attributes.position.version || g.index?.count!==6 ||
+       g.index.version || g.drawRange.start || g.drawRange.count<6 || g.morphAttributes.position)return null;
+    const {r,g:green,b}=m.color;
+    if(Math.min(r,green,b)<0.52 || Math.max(r,green,b)-Math.min(r,green,b)>0.01)return null;
+    plane=draw;
+  }
+  if(!plane)return null;
+  const world=plane.object.matrixWorld, e=world.elements, eye=camera.matrixWorld.elements;
+  const height=eye[13]-e[13];
+  if(!(height>camera.near && e[9]>0 && Math.abs(e[1])+Math.abs(e[5])<1e-6 && world.determinant()>0))return null;
+  const {width,height:span}=plane.geometry.parameters;
+  if(!(width>0 && span>0))return null;
+  const t=new three.Matrix4().copy(world).invert().multiply(camera.matrixWorld).elements;
+  const row=(i,size)=>[t[i],t[i+4],t[i+8],t[i+12]].map(v=>2*v/size);
+  const data=new Float32Array([eye[1],eye[5],eye[9],height,...row(0,width),...row(1,span),
+    camera.near*camera.far/(camera.far-camera.near),0,0,0]);
+  return data.every(Number.isFinite)?data:null;
+}
+// A point light by itself is invisible. Only consider a lamp with a drawn,
+// luminous housing at its origin. Confirm its visibility in the HDR image.
+function lampProjection(point,draws,camera,three){
+  if(!point || point.intensity<=0 || !camera.isPerspectiveCamera || camera.isArrayCamera)return null;
+  const bulb=draws.find(({object,material})=>object.parent?.isPointLight &&
+    material.isMeshStandardMaterial && material.emissiveIntensity>0 &&
+    Math.max(material.emissive.r,material.emissive.g,material.emissive.b)>0);
+  if(!bulb)return null;
+  const center=new three.Vector3(...point.position);
+  const offset=center.distanceTo(new three.Vector3().setFromMatrixPosition(bulb.object.matrixWorld));
+  center.applyMatrix4(camera.matrixWorldInverse);
+  const depth=-center.z;
+  if(!(depth>camera.near && depth<camera.far && offset<0.001*depth))return null;
+  center.applyMatrix4(camera.projectionMatrix);
+  if(Math.max(Math.abs(center.x),Math.abs(center.y))>=1)return null;
+  const intensity=point.intensity/(depth*depth);
+  const inv=camera.near/(camera.far-camera.near)*camera.far/depth;
+  if(!(inv>0 && intensity>0))return null;
+  const data=new Float32Array([0.5+0.5*center.x,0.5-0.5*center.y,inv,Math.min(100,intensity),...point.color,0]);
+  return data.every(Number.isFinite)?data:null;
+}
 // Only infer open air from a sky-coloured clear and an above-horizon key.
 // An arbitrary backdrop or a depthless overlay must keep its authored colour.
 function daylightBackdrop(camera,r,g,b){
@@ -72,7 +123,54 @@ function daylightBackdrop(camera,r,g,b){
 }
 // Scale only when both clip planes indicate a large-unit world.
 const daylightUnit=camera=>Math.max(1,Math.min(camera.near*40,camera.far/850));
-function daylightProjection(draws,camera,clear,lights,three,sky){
+// A visible r186 Sky used alongside image lighting still carries its
+// original solar direction. The PMREM alone has lost that information.
+function skySun(draws,camera,three){
+  let values;
+  for(const d of draws){
+    if(!d.program || !d.material.isShaderMaterial)continue;
+    if(Object.getOwnPropertyDescriptor(d.object,'isSky')?.value!==true)continue;
+    const m=d.material;
+    // A replacement shader may interpret the same uniform names differently.
+    const sky=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(d.object),'constructor')?.value;
+    const shader=sky && Object.getOwnPropertyDescriptor(sky,'SkyShader')?.value;
+    if(!shader || m.vertexShader!==shader.vertexShader || m.fragmentShader!==shader.fragmentShader)return null;
+    if(values || m.depthWrite || m.side!==three.BackSide || m.transparent ||
+       m.onBeforeCompile!==three.Material.prototype.onBeforeCompile)return null;
+    values=m.uniforms;
+  }
+  const sun=values?.sunPosition?.value;
+  if(!sun?.isVector3 || !(sun.y>0))return null;
+  const size=Math.hypot(sun.x,sun.y,sun.z);
+  const e=camera.matrixWorld.elements;
+  const view=new Float32Array([e[0],e[4],e[8],values.cloudCoverage?.value,
+    e[1],e[5],e[9],values.cloudDensity?.value,sun.x/size,sun.y/size,sun.z/size,values.showSunDisc?.value]);
+  return view.every(Number.isFinite) && Math.abs(Math.hypot(e[1],e[5],e[9])-1)<.001 ? view : null;
+}
+// Keep a moving vehicle or articulated detail out of the ground fit.
+// Require one shared rigid pose to account for most of the model, and
+// let the ordinary footprint checks reject floors, interiors and crowds.
+function skyGround(draws,camera,sun,footprint){
+  if(sun[9]<.12 || draws.length>128)return null;
+  let largest=0,total=0,anchor;
+  for(const d of draws){
+    const count=d.studioShape?.vertexCount;
+    if(!count)continue;
+    total+=count;
+    if(count>largest){largest=count;anchor=d.object.matrixWorld;}
+  }
+  if(!anchor)return null;
+  let mass=0;
+  const rigid=draws.filter(d=>{
+    if(!d.studioShape?.positionBounds || d.material.alphaTest || !d.object.matrixWorld.equals(anchor))return false;
+    mass+=d.studioShape.vertexCount;
+    return true;
+  });
+  if(mass<.8*total || rigid.length<2 || rigid.length>64)return null;
+  const fit=footprint(rigid,camera,undefined,sun);
+  return fit?.shadow && fit.plane.length===16 ? fit : null;
+}
+function daylightProjection(draws,camera,clear,lights,three,sky,fieldIntensity=0){
   const [r,g,b]=clear;
   let key,lum=0;
   for(const light of lights){
@@ -81,18 +179,29 @@ function daylightProjection(draws,camera,clear,lights,three,sky){
     const power=(.2126*x+.7152*y+.0722*z)*light.intensity;
     if(power>lum){key=light;lum=power;}
   }
+  if(fieldIntensity>0){
+    key={direction:[.645,-.685,-.34],color:[1,.85,.69]};
+    lum=fieldIntensity;
+  }
   if(!key)return null;
   const [x,y,z]=key.direction,n=-Math.hypot(x,y,z);
   const e=camera.matrixWorld.elements;
   if(Math.abs(Math.hypot(e[1],e[5],e[9])-1)>.001)return null;
   // In large-unit worlds a fixed nine-unit clear zone can already be
   // behind the nearest surface. Scale only when both clip planes agree.
-  const unit=daylightUnit(camera);
+  // The sign of the inverse unit distinguishes the synthetic field key
+  // from a source light. Use a shorter haze distance for dense geometry.
+  const unit=daylightUnit(camera)*(fieldIntensity>0?-0.28:1);
   // The sky must survive looking upwards until every mesh is culled.
   // Only the optional ground reflection depends on visible geometry.
   let paving;
   for(const d of draws){
     const state=d.desc?.[0]?.options;
+    if(fieldIntensity>0&&d.program){
+      if(!state?.raster?.depthWriteEnabled || state.raster.writeMask!==15 || state.raster.blend ||
+         state.topology!=='triangles' || d.material.onBeforeCompile!==three.Material.prototype.onBeforeCompile)return null;
+      continue;
+    }
     if(d.program||d.nodeProgram||!state?.depthWrite||!state.depthTest||!state.colorWrite)return null;
     if(sky&&d.studioWorld&&paving!==null){
       const plane=daylightPaving(d,e,three);
@@ -769,7 +878,12 @@ export async function createGpuThreeScene(device,scene,{
     nativeLightMode=!!passNodeFrame&&activeNodes.every(object=>!drawable(object)||capturedNodeObject(object));
     // Shadow ownership: the core's single projected map, or (WebGL surface) the
     // r186 WebGLShadowMap port drawing depth/distance programs for every caster.
-    programShadowMode=wantsProgramShadows(activeNodes);
+    const shadowLights=sourceShadowMaps()&&programRoute()&&!passMaterialFrame?.shadowFrame
+      ? activeNodes.filter(o=>o.isLight&&o.castShadow) : null;
+    programShadowMode=wantsProgramShadows(activeNodes,shadowLights);
+    // When the last light stops casting, even a custom shadow callback is
+    // dormant. Keep validating the fixed renderer and captured shadow passes.
+    const checkFixedCasters=sourceShadowMaps()&&!programShadowMode&&shadowLights?.length!==0;
     // If the projected list exceeds the selected packet capacity,
     // let ShaderLib shade the entire list, keeping source order and shadow IDs.
     // Ordinary small scenes need no extra traversal for layer/visibility tests.
@@ -817,7 +931,7 @@ export async function createGpuThreeScene(device,scene,{
     for(const object of activeNodes){
       if(!nativeLightMode&&!capturedNodeLight(object)&&(object.isLightProbeGrid||object.isLightProbe&&!programRoute()))fail('OBJECT',`Unsupported source renderable: ${object.type}`);
       if(!queuedLights&&object.isLight&&!programLightMode&&!nativeLightMode&&!capturedNodeLight(object))light(object);
-      if(sourceShadowMaps()&&object.isMesh&&object.castShadow&&!programShadowMode&&!capturedNodeObject(object)){
+      if(checkFixedCasters&&object.isMesh&&object.castShadow&&!capturedNodeObject(object)){
         if(object.customDepthMaterial!=null||object.customDistanceMaterial!=null||
             object.onBeforeShadow!==three.Object3D.prototype.onBeforeShadow||object.onAfterShadow!==three.Object3D.prototype.onAfterShadow)
           fail('HOOK','Custom shadow materials and callbacks need their original renderer');
@@ -851,11 +965,13 @@ export async function createGpuThreeScene(device,scene,{
     return shadowEnabled && (passMaterialFrame?.shadowFrame ||
       (passBackgroundState?.shadowMapEnabled ?? shadowRendererMapEnabled));
   }
-  function wantsProgramShadows(nodes){
+  function wantsProgramShadows(nodes,lights){
     if(!sourceShadowMaps()||!programRoute()||!programSupport.createShadows)return false;
     if(passMaterialFrame?.shadowFrame)return true;
-    const lights=nodes.filter(o=>!excludedNodeObject(o)&&o.isLight&&o.castShadow);
-    if(!lights.length)return false;
+    if(!lights?.length)return false;
+    // A single ordinary directional light can still need the two moment
+    // filters. The fixed depth-comparison path cannot represent VSM.
+    if(three.VSMShadowMap!==undefined && shadowControls().type===three.VSMShadowMap)return true;
     // Probe lighting selects ShaderLib even when a single shadow map could use
     // the fixed path. Decide ownership before render's preparation check so a
     // probe added to an already prepared shadow scene can transition safely.
@@ -1303,7 +1419,24 @@ export async function createGpuThreeScene(device,scene,{
   // plane/box meshes and ShaderLib background programs, drawn first.
   const programBackgroundMeshes={plane:null,box:null};
   let bgRotation=null,bgFlip=null;
-  function programBackground(){
+  let surfaceBackdrop;
+  function programBackground(opaque,transparent,nodes){
+    const c=scene.background;
+    if(programRoute() && c?.isColor && !passOverride && !passNodeFrame){
+      const state=programSupport.state?.(), owner=state?.renderer;
+      const surface=state?.surfaceLighting && state.canvasOutput && (scene.environment || scene.fog?.isFog);
+      const baked=renderOptions.visualQuality?.daylightSky && state?.forwardStudio &&
+        !scene.environment && !scene.fog && c.r>=c.g && c.g>=c.b && c.b>0.44 && c.r-c.b>0.04 &&
+        nodes.length<=128 && nodes.some(o=>o.isMesh && sourceMaterial(o)?.isMeshBasicMaterial && sourceMaterial(o).transparent);
+      if((surface || baked) && !owner?.alpha && state.passBackgroundClear?.color && !owner.getScissorTest()){
+        // Prepare the single binding before visibility and transforms are
+        // known. Only the submitted lists determine the live footprint.
+        surfaceBackdrop??=createSurfaceBackdrop(three);
+        if(!opaque)return surfaceBackdrop.mesh;
+        return surfaceBackdrop.update(scene,programCamera,opaque,transparent,
+          surface && state.shadowMap.enabled?castingLights(programCamera):[],baked);
+      }
+    }
     if(!programBackgroundOwned)return null;
     return programToneMapping()?toneMappedProgram(programBackgroundMesh):programBackgroundMesh();
   }
@@ -1381,8 +1514,15 @@ export async function createGpuThreeScene(device,scene,{
   function programDescription(m,topology,object,direct=null){
     if(!programRoute())fail('MATERIAL',`Unsupported source material: ${m?.type}`);
     if(!object)fail('MATERIAL','Program materials need their object for program assembly');
-    if(sourceShadowMaps()&&object.castShadow&&!programShadowMode)fail('PROGRAM_SHADOW','Program shadow casters draw through the program shadow map');
-    const shadows=sourceShadowMaps()&&castingLights(programCamera).length>0;
+    // The program owner already collected the visible lights for this
+    // projection. Read the live flags on that list. Walking every mesh per
+    // material is quadratic for a crowd with independently tinted skins.
+    // A direct draw can supply its own camera outside the projection.
+    const shadows=sourceShadowMaps() && (!direct && programSupport.lightList
+      ? programSupport.lightList.some(light=>light.castShadow)
+      : castingLights(programCamera).length>0);
+    // A dormant caster has no depth pass when this view has no shadow light.
+    if(shadows&&object.castShadow&&!programShadowMode)fail('PROGRAM_SHADOW','Program shadow casters draw through the program shadow map');
     if(programSupport.needsLights(m)&&shadows&&!programShadowMode)
       fail('PROGRAM_SHADOW','Programs receiving shadow-casting lights read the program shadow map');
     const epoch=trackMaterial(m);
@@ -1914,7 +2054,7 @@ export async function createGpuThreeScene(device,scene,{
       out.push({key:binding.object,geometry:binding.geometry,instanceSource:null,instanceSignature:null,deformationSource:null,
         material:binding.material,desc:nodeDescription(binding),programSource:binding.programGeometry??binding.geometry});
     }
-    const bg=programBackground();
+    const bg=programBackground(null,null,nodes);
     if(bg)for(const desc of get(bg.material,'triangles',bg))out.push({key:programKeyOf(bg),geometry:bg.geometry,instanceSource:null,instanceSignature:null,deformationSource:null,material:bg.material,desc,programSource:programSource(bg)});
     if(usedGeometry.size>maxGeometries||usedInstances.size>maxInstanceMeshes||out.length>maxBindings)fail('LIMIT','Source geometry/instance/material binding capacity exceeded');
     return out;
@@ -3053,7 +3193,7 @@ export async function createGpuThreeScene(device,scene,{
       // Native sky draws lead even when fixed meshes share this scene or sorting is disabled.
       if(nativeBackground)opaque.unshift(nativeBackground);
       // WebGLBackground.addToRenderList: after sorting, the background mesh leads.
-      const bg=programBackground();
+      const bg=programBackground(opaque,transparent,nodes);
       if(bg){
         const desc=get(bg.material,'triangles',bg),records=lookup.get(programKeyOf(bg))?.get(bg.material);
         const bindings=desc.map(d=>records?.find(e=>!e.mesh.disposed&&e.programGeometry&&same(e.structural,d.structural)));
@@ -3458,7 +3598,8 @@ export async function createGpuThreeScene(device,scene,{
         if(item.program){
           const gpu=item.bindings[0].programGeometry;
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
-          if(item.bindings.some(e=>e.signature!=='program:'+programSupport.geometrySnapshot(gpu,device).signature))
+          const shape=programSupport.geometrySnapshot(gpu,device);
+          if(item.bindings.some(e=>e.signature!=='program:'+shape.signature))
             fail('PREPARE','Program geometry layout changed; call prepare() before drawing it');
           const object=item.object,start=item.group?integer(item.group.start,0,Number.MAX_SAFE_INTEGER,'group start'):0;
           // Geometry extents are bounded to uint32. Point expansion validates
@@ -3467,6 +3608,12 @@ export async function createGpuThreeScene(device,scene,{
           // renderObject: onBeforeRender, matrices, draw (uniforms packed now), onAfterRender.
           const hasBeforeRender=object.onBeforeRender!==three.Object3D.prototype.onBeforeRender;
           const hasAfterRender=object.onAfterRender!==three.Object3D.prototype.onAfterRender;
+          // CubeUV materials take the program path even for a rigid glTF.
+          // Use the uploaded positions only for unmodified built-in draws.
+          if(studioFootprint && !item.shadowPass && opaque.length<=128)
+            item.studioShape=!hasBeforeRender && !hasAfterRender &&
+              item.material.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
+              item.material.onBeforeRender===three.Material.prototype.onBeforeRender ? shape : null;
           if(hasBeforeRender&&!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
             publicRenderer._programDrawContext.flush();
           if(hasBeforeRender){drawCallbacksRan=true;object.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);}
@@ -3691,16 +3838,35 @@ export async function createGpuThreeScene(device,scene,{
       const plainStage=(studioFootprint||allowSky)&&phase==='all'&&!transparentItems.length&&!backgroundOwner&&!fogFrame&&!passOverride&&
         !clippingFrame?.planes.length&&!arrayViews&&clearPolicy.clearColor?.[3]===1&&
         clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load';
-      const studio=plainStage&&studioFootprint
+      let studio=plainStage&&studioFootprint
         ? studioFootprint(opaque,camera,clearPolicy.clearColor,
-            !lightSources.length&&!environmentEnabled&&!lighting.fixtures?.length) : null;
+            !lightSources.length&&!lighting.fixtures?.length&&(!environmentEnabled||
+              (!environmentFrame&&opaque.every(item=>item.program&&item.material.isMeshStandardMaterial)))) : null;
       // The sun can light a subject against an authored neutral clear. Keep
       // the clear itself, and never synthesize a horizon in the contact pass.
       const clear=plainStage&&allowSky&&!studio&&!passNodeFrame?.background&&!sourceBackground()&&!scene.fog
         ? clearPolicy.clearColor:null;
       const sky=clear&&daylightBackdrop(camera,clear[0],clear[1],clear[2]);
       const neutral=clear&&shadowFrame?.fitted&&clear[0]===clear[1]&&clear[1]===clear[2];
-      const daylight=sky||neutral?daylightProjection(opaque,camera,clear,lighting.lights,three,sky):null;
+      // For a field of repeated opaque meshes under image lighting the
+      // environment supplies no directional light record. Align the sky
+      // with the existing Studio softbox. Never add a light to the graph.
+      const field=sky&&!lightSources.length&&!lighting.fixtures?.length&&sourceEnvironment()?.isTexture&&
+        scene.environmentIntensity>0&&opaque.length===1&&opaque[0].object.isInstancedMesh&&
+        opaque[0].object.count>=64&&opaque[0].material.isMeshStandardMaterial;
+      const daylight=sky||neutral?daylightProjection(opaque,camera,clear,lighting.lights,three,sky,
+        field?scene.environmentIntensity:0):null;
+      const sun=allowSky&&!studio&&!daylight&&!lightSources.length&&phase==='all'&&!passOverride&&
+        !fogFrame&&!arrayViews&&!clippingFrame?.planes.length&&!shadowFrame&&!drawCallbacksRan&&
+        clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'&&sourceEnvironment()?.isTexture
+        ? skySun(opaque,camera,three) : null;
+      if(sun&&studioFootprint)studio=skyGround(opaque,camera,sun,studioFootprint);
+      const bulb=programPoint && !studio && !daylight && !sun && phase==='all' && !passOverride &&
+        !arrayViews && !drawCallbacksRan && lightSources.filter(light=>light.isPointLight).length===1
+        ? lampProjection(programPoint,opaque,camera,three) : null;
+      const catcher=allowSky && !studio && !daylight && !sun && !bulb && phase==='all' && !passOverride &&
+        shadowFrame && !arrayViews && !drawCallbacksRan && !transparentItems.length && !transmissive.length &&
+        !clippingFrame?.planes.length ? catcherProjection(opaque,camera,three) : null;
       if(daylight && !environmentFrame){
         if(shadowFrame?.fitted)lighting.daylight=daylight[11];
         let panes,emitters;
@@ -4240,6 +4406,9 @@ export async function createGpuThreeScene(device,scene,{
           contactWater:surfaceLight?.contactWater?.(camera),
           contactGround:studio?.plane??null,
           contactSky:sky?daylight:null,
+          contactSun:sun,
+          contactLamp:bulb,
+          contactCatcher:catcher,
           studioShadow:studio?.shadow??null,
           synthesizedShadowProbe,
           csm3Shadow,

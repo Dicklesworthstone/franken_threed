@@ -1329,6 +1329,24 @@ test("an environment-capable Studio pipeline keeps full fallback lighting until 
   } finally { r.dispose(); }
 });
 
+test("forward fill respects colored hemisphere light without dimming a neutral rig", async () => {
+  const d = deviceSpy();
+  const r = await createGpuAnimationRenderer(d, {threeLights: true, indirectLights: true, visualQuality: {forwardStudio: true}});
+  try {
+    const mesh = await r.addMesh(normalGpu(), {shading: "metallic-roughness"});
+    const fill = (color, groundColor, intensity = 1) => {
+      const lights = [{type:"directional", intensity:2.5}, {type:"hemisphere", color, groundColor, intensity}];
+      r.render(frame([mesh], {lighting: {...lighting(lights), viewMatrix:identity()}}));
+      return d.passes.at(-1).draws[0].lights[6];
+    };
+    const white = [1,1,1], blue = [0.25,0.5,0.75];
+    assert.equal(fill(white,white), 1);
+    assert.ok(fill(blue,white) < 0.15);
+    assert.ok(fill(white,blue) < 0.15);
+    assert.equal(fill(blue,blue,0), 1);
+  } finally { r.dispose(); }
+});
+
 test("forward fixtures leave source indices intact and clear their slots on the next view", async () => {
   const d = deviceSpy();
   const r = await createGpuAnimationRenderer(d, { threeLights: true, visualQuality: { forwardStudio: true } });
@@ -1413,6 +1431,29 @@ test("daylight leaves unrelated and UV-mapped shaders alone with alpha hashing e
     assert.doesNotMatch(code, /exterior_finish|daylight_sky/);
     assert.doesNotMatch(textured.pipeline.fragment.module.code, /exterior_finish|daylight_sky/);
   } finally { renderer.dispose(); }
+});
+
+test("fixed composed lighting shares one lens shader across light order and frame changes", async () => {
+  for (const lensLighting of [true,false]) {
+    const d=deviceSpy();
+    const r=await createGpuAnimationRenderer(d,{threeLights:true,indirectLights:true,visualQuality:{lensLighting}});
+    try {
+      const mesh=await r.addMesh(normalGpu(),{shading:"metallic-roughness",roughnessFactor:0.6});
+      const fill={type:"ambient"}, lamp={type:"point",position:[0,0,3]};
+      for (const lights of [[fill,lamp],[lamp,fill],[fill],[]])
+        r.render(frame([mesh],{lighting:{cameraPosition:[0,0,3],lights}}));
+      const draws=d.passes.flatMap(pass=>pass.draws);
+      assert.equal(draws.length,4);
+      assert.equal(new Set(draws.map(draw=>draw.pipeline)).size,1);
+      const shader=draws[0].pipeline.fragment.module.code;
+      assert.equal(shader.includes("lens_key"),lensLighting);
+      assert.equal(shader.includes("lens_fill"),lensLighting);
+      if(lensLighting){
+        assert.match(shader,/lighting.camera.w == 0.0 && draw_info.options.y == 0.0/);
+        assert.match(shader,/var result = emission;/);
+      }
+    } finally { r.dispose(); }
+  }
 });
 
 test("forward studio filters normal-map variance before normalization only for mapped standard materials", async () => {

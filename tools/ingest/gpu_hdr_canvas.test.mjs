@@ -306,6 +306,30 @@ for(const sampleCount of [1,4]) test(`automatic forward output samples ${sampleC
   const sky=f.calls.writes.at(-1).bytes;
   assert.deepEqual([...new Float32Array(sky.buffer,sky.byteOffset+sky.byteLength-size,29)],
     [2,.5,.125,.25,0,...contactSky]);
+  // Without the projected mask, keep the sky basis instead of reading
+  // a model center as the world X axis. Cloud settings stay independent.
+  const contactSun=new Float32Array([1,0,0,.4,0,1,0,.6,-.8,.19,.56,1]);
+  f.source.bridge.lastRenderMetadata={contactSun,contactGround};
+  owner.render({camera});
+  const solar=f.calls.writes.at(-1).bytes;
+  assert.deepEqual([...new Float32Array(solar.buffer,solar.byteOffset+solar.byteLength-size,23)],
+    [3,.5,.125,.25,0,...contactSun,...contactSun.slice(8),contactSun[3],contactSun[7]]);
+  const contactCatcher=new Float32Array([0,1,0,2,1,0,0,0,0,0,1,0,.1,0,0,0]);
+  f.source.bridge.lastRenderMetadata={contactCatcher};
+  owner.render({camera});
+  const floor=f.calls.writes.at(-1).bytes;
+  assert.deepEqual([...new Float32Array(floor.buffer,floor.byteOffset+floor.byteLength-size,21)],
+    [5,.5,.125,.25,0,...contactCatcher]);
+  const contactLamp=new Float32Array([.5,.5,.02,.25,1,.9,.5,0]);
+  f.source.bridge.lastRenderMetadata={contactLamp};
+  owner.render({camera},{output:{toneMapping:'reinhard',exposure:.25}});
+  const lamp=f.calls.writes.at(-1).bytes;
+  assert.deepEqual([...new Float32Array(lamp.buffer,lamp.byteOffset+lamp.byteLength-size,13)],
+    [4,.5,.125,.25,0,...contactLamp]);
+  assert.equal(owner.diagnostics.renderer.sensorGlare,false);
+  owner.render({camera});
+  const auto=f.calls.writes.at(-1).bytes;
+  assert.equal(new DataView(auto.buffer,auto.byteOffset).getFloat32(auto.byteLength-size,true),0);
   owner.render({camera:{isOrthographicCamera:true}});
   const reset=f.calls.writes.at(-1).bytes;
   assert.ok(new Float32Array(reset.buffer,reset.byteOffset+reset.byteLength-size,size/4).every(x=>x===0));

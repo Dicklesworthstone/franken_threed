@@ -10,6 +10,7 @@ import {
   assertParityHonestyGuard,
   computeClampedActiveRect,
   computeSubNativeMipLodBias,
+  createSurfaceBackdrop,
   projectReversedZDepth,
   resolveRenderScale,
   resolveVisualPreset,
@@ -17,6 +18,72 @@ import {
   unprojectReversedZDepth,
   visualPresetProvenance,
 } from "./visual_preset.mjs";
+
+test('Studio fits the visible grid in world space and never moves the source background', () => {
+  const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera();
+  const grid=new THREE.GridHelper(), model=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  const bg=scene.background=new THREE.Color(0x444444);
+  scene.environment=new THREE.Texture();
+  model.geometry.computeBoundingBox();
+  grid.material.transparent=true;
+  grid.material.depthWrite=false;
+  model.position.set(1,0.5,2);
+  camera.position.set(0,2,5);
+  scene.add(grid,model,camera);
+  const stage=createSurfaceBackdrop(THREE);
+  const draw=object=>({object,material:object.material});
+  const frame=()=>{
+    scene.updateMatrixWorld();
+    return stage.update(scene,camera,[draw(model)],[draw(grid)],[]);
+  };
+  assert.equal(frame(),stage.mesh);
+  const plane=stage.mesh.material.uniforms.stagePlane.value;
+  assert.deepEqual(plane.toArray(),[1,0,2,.5]);
+  model.position.x=-1;
+  assert.equal(frame(),stage.mesh);
+  assert.equal(plane.x,-1);
+  grid.rotation.x=.01;
+  assert.equal(frame(),null);
+  grid.rotation.x=0;
+  model.position.y=2;
+  assert.equal(frame(),null);
+  model.position.y=.5;
+  camera.position.y=-2;
+  assert.equal(frame(),null);
+  camera.position.y=2;
+  scene.environmentIntensity=0;
+  assert.equal(frame(),null);
+  assert.equal(scene.background,bg);
+  assert.equal(bg.getHex(),0x444444);
+  assert.equal(stage.mesh.parent,null);
+  assert.equal(stage.mesh.material.depthWrite,false);
+  assert.equal(stage.mesh.material.depthTest,false);
+});
+
+test('Open sky requires matching linear fog, an upward floor and a live shadow light', () => {
+  const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera();
+  const light=new THREE.DirectionalLight(), stage=createSurfaceBackdrop(THREE);
+  const floor=new THREE.Mesh(new THREE.PlaneGeometry(),new THREE.MeshPhongMaterial());
+  scene.add(floor,camera,light);
+  scene.background=new THREE.Color(0x778899);
+  scene.fog=new THREE.Fog(scene.background,4,35);
+  light.castShadow=floor.receiveShadow=true;
+  camera.position.y=1;
+  const frame=()=>{
+    scene.updateMatrixWorld();
+    return stage.update(scene,camera,[{object:floor,material:floor.material}],[],[light]);
+  };
+  assert.equal(frame(),null);
+  floor.rotation.x=-Math.PI/2;
+  assert.equal(frame(),stage.mesh);
+  light.intensity=0;
+  assert.equal(frame(),null);
+  light.intensity=1;
+  scene.fog.color.set(0);
+  assert.equal(frame(),null);
+  scene.fog=new THREE.FogExp2(scene.background,.02);
+  assert.equal(frame(),null);
+});
 import {
   ANIMATION_DITHER_MODES,
   ANIMATION_OUTPUT_WGSL,

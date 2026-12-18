@@ -33,7 +33,8 @@ import { analyzeDocumentStylesheets } from "./document_stylesheet_assets.mjs";
 import { gltfAssetUris } from "./pack_gltf.mjs";
 import { cssResources } from "./css_resources.mjs";
 import { createCoreLoaderBuildCheck, FFLATE_SHA256, isPinnedRendererSource } from "./pinned_renderer_builds.mjs";
-import { surfaceLightingEdits } from "./visual_preset.mjs";
+import { createSurfaceBackdrop, surfaceLightingEdits } from "./visual_preset.mjs";
+import { PASS_CONTACT_WGSL } from "./animation_output.mjs";
 import { collectThreeLoaderAssets, createThreeLoaderDiscovery } from "./three_loader_assets.mjs";
 import { prepareUsdAssetUris } from "./pack_usd.mjs";
 import {
@@ -938,18 +939,85 @@ function addSurfaceLighting(code, id, edits) {
     edits.push({type:'replace', pos, end:pos+anchor.length, priority:2, text});
   }
   if (new URL(id).pathname.endsWith('/three.module.js')) {
+    const background = 'function WebGLBackground( renderer, environments, state, objects, alpha, premultipliedAlpha ) {';
+    replace(background, background + `
+      let f3dStage;
+      ${createSurfaceBackdrop.toString()}`);
+    const list = 'function addToRenderList( renderList, scene ) {';
+    replace(list, `function addToRenderList( renderList, scene, camera, lights ) {
+      if (scene.background?.isColor && (scene.environment || scene.fog?.isFog) && !scene.overrideMaterial &&
+          !alpha && renderer.autoClearColor && !renderer.xr.isPresenting && renderer.getRenderTarget()===null &&
+          !renderer.getScissorTest() && !renderList.transmissive.length) {
+        f3dStage ??= createSurfaceBackdrop({Mesh,PlaneGeometry,ShaderMaterial,Vector3,Vector4});
+        const mesh = f3dStage.update(scene,camera,renderList.opaque,renderList.transparent,lights);
+        if (mesh) {
+          objects.update(mesh);
+          renderList.unshift(mesh,mesh.geometry,mesh.material,0,0,null);
+        }
+      }`);
+    replace('background.addToRenderList( currentRenderList, scene );',
+      'background.addToRenderList( currentRenderList, scene, camera, shadowMap.enabled ? currentRenderState.state.shadowsArray : [] );');
+    const dispose = 'if ( boxMesh !== undefined ) {';
+    replace(dispose, `if (f3dStage) {
+        f3dStage.mesh.geometry.dispose();
+        f3dStage.mesh.material.dispose();
+        f3dStage = undefined;
+      }
+      ${dispose}`);
     const expand = 'fragmentShader = resolveIncludes( fragmentShader );';
     replace(expand, expand + `
       if ( (parameters.shaderID === 'physical' || parameters.shaderID === 'phong' || parameters.shaderID === 'lambert')
+        && parameters.vertexShader === ShaderLib[parameters.shaderID].vertexShader
         && parameters.fragmentShader === ShaderLib[parameters.shaderID].fragmentShader ) {
         for (const [source, shaded] of ${JSON.stringify(surfaceLightingEdits)})
           fragmentShader = fragmentShader.replace(source, shaded);
       }`);
     return;
   }
+  // Reuse one TSL function. A graph can combine several
+  // scene passes and WGSL forbids redeclaring a helper in the same module.
+  const native = "const wgslFn = ( code, includes ) => nativeFn( code, includes, 'wgsl' );";
+  replace(native, native + `
+const f3dContact = /*@__PURE__*/ wgslFn(${JSON.stringify(PASS_CONTACT_WGSL)});`);
+  // Attach the gather only to the default full-frame color lookup. The
+  // render target itself, history textures, reference bindings and offset
+  // samples (blur taps, reprojection, etc.) keep their original values.
+  // MSAA resolves color but leaves depth multisampled. Avoid forcing a
+  // depth store or matching the resolved color to just one coverage sample.
+  const passSetup = 'this.updateTexture();\n\n\t\treturn super.setup( builder );';
+  replace(passSetup, `this.updateTexture();
+    const result = super.setup(builder);
+    const pass = this.passNode;
+    if (this.textureName === 'output' && !this.previousTexture && pass.constructor === PassNode &&
+        pass._textureNodes.output === this && pass.scope === PassNode.COLOR &&
+        !pass.overrideMaterial && !pass.scene?.overrideMaterial && pass._resolutionScale === 1 &&
+        !pass._viewport && !pass._scissor && !pass._previousTextures.output &&
+        (!pass._mrt || pass._mrt.outputNodes?.output === output) &&
+        pass.camera?.isPerspectiveCamera && !pass.camera.isArrayCamera && !builder.renderer.xr?.isPresenting &&
+        (pass.options.samples ?? builder.renderer.samples) <= 1 && pass.renderTarget.samples <= 1 &&
+        pass.renderTarget.depthTexture && !pass.options.depthTexture && this.value.format === RGBAFormat &&
+        builder.object?.isQuadMesh && builder.shaderStage === 'fragment' &&
+        (builder.material.name === 'RenderPipeline' || builder.material.name === 'RTT') &&
+        builder.renderer.backend?.isWebGPUBackend && !builder.renderer.logarithmicDepthBuffer &&
+        !builder.renderer.reversedDepthBuffer && !builder.renderer.backend.device?.adapterInfo?.isFallbackAdapter &&
+        !builder.context.getUV && !builder.context.getTextureLevel && !this.uvNode && !this.levelNode &&
+        !this.biasNode && !this.gradNode && !this.compareNode && !this.offsetNode && !this.gatherNode &&
+        !this.depthNode && !this.updateMatrix && this.sampler) {
+      const image = this.clone();
+      const depth = texture(pass.renderTarget.depthTexture);
+      const project = uniform(pass.camera.projectionMatrix).onRenderUpdate(() => pass.camera.projectionMatrix);
+      const properties = builder.getNodeProperties(this);
+      properties.f3dLight = f3dContact(image,image,depth,properties.uvNode,project,screenCoordinate);
+    }
+    return result;
+  }
+
+  generate( builder, output ) {
+    const light = builder.getNodeProperties(this).f3dLight;
+    if (light && !builder.isReference(output) && !/^sampler/.test(output)) return light.build(builder,output);
+    return super.generate(builder,output);`);
   // Mirror the GLSL direct-light factor in the built-in node models. The
-  // Lambert node shares Phong's diffuse branch. Toon keeps its two authored
-  // bands and any gradient map, widening only the subpixel transition.
+  // Lambert node shares Phong's diffuse branch. Toon has its own ramp.
   for (const [albedo, width] of [['diffuseColor.rgb', 'float(0.14)'], ['diffuseContribution', 'roughness.pow2().pow2().mul(0.28)']]) {
     const direct = 'reflectedLight.directDiffuse.addAssign( irradiance.mul( BRDF_Lambert( { diffuseColor: ' + albedo + ' } ) )';
     const anchor = albedo === 'diffuseColor.rgb' ? direct + ' );\n\n\t\tif ( this.specular === true )' : direct;
@@ -969,8 +1037,150 @@ function addSurfaceLighting(code, id, edits) {
     }`);
   replace('roughnessFactor = roughnessFactor.add( geometryRoughness );',
     'roughnessFactor = roughnessFactor.add( geometryRoughness ).max(footprint);');
+  // Same incoming-light edit as studioEnvironmentEdit. Change the two
+  // accumulators only after all environment nodes have contributed, before
+  // the physical model integrates the material and applies its AO.
+  const ibl = 'const { radiance, iblIrradiance, reflectedLight } = builder.context;';
+  replace(ibl, ibl + `
+    if ((builder.environmentNode || builder.material.envMap) && !builder.material.envNode &&
+        !builder.material.lightMap && !this.transmission) {
+      const probe = iblIrradiance.mul(1 / Math.PI).max(0).toVar();
+      const panelLight = probe.div(probe.add(0.65));
+      const key = normalView.dot(vec3(-0.706,0.620,0.342)).clamp();
+      const rim = normalView.dot(vec3(0.840,0.200,-0.504)).clamp();
+      iblIrradiance.mulAssign(vec3(0.36,0.42,0.54).add(vec3(1.55,1.26,0.92).mul(key)).add(vec3(0.64,1.24,2.15).mul(rim)));
+      const ray = positionViewDirection.negate().reflect(normalView).toVar();
+      const over = vec2(ray.x,ray.y.mul(0.6).sub(ray.z.mul(0.8))).abs().sub(vec2(0.64,0.095)).max(0);
+      const strip = vec2(ray.x.mul(0.28).add(ray.z.mul(0.96)),ray.y).abs().sub(vec2(0.048,0.63)).max(0);
+      const alpha = roughness.pow2();
+      const span = vec2(0.042,0.026).add(alpha).pow2();
+      const lobe = span.div(span.add(vec2(over.dot(over),strip.dot(strip))));
+      const facing = vec2(ray.y.mul(0.8).add(ray.z.mul(0.6)),ray.x.mul(0.96).sub(ray.z.mul(0.28)));
+      const panels = lobe.pow2().mul(facing.clamp()).div(vec2(12,20).mul(alpha).add(1)).toVar();
+      const flag = smoothstep(-0.30,0.25,ray.y).mul(smoothstep(0.44,0.86,ray.y).oneMinus());
+      const metal = metalness.mul(alpha.oneMinus());
+      radiance.mulAssign(metal.mul(flag.mul(0.42).sub(0.58)).add(1));
+      radiance.addAssign(metal.mul(panelLight).mul(flag).mul(vec3(0.62,0.65,0.71)));
+      radiance.addAssign(panelLight.mul(vec3(12,10.9,9.6).mul(panels.x).add(vec3(6.2,10,16).mul(panels.y))));
+      // A low strip behind the subject shows up on grazing floors and
+      // rolled edges which never see either of the front softboxes.
+      const level = probe.dot(vec3(0.2126,0.7152,0.0722)).toVar();
+      const night = level.div(level.add(0.025)).div(level.mul(8).add(1)).toVar();
+      const back = ray.z.negate().clamp();
+      const width = alpha.add(0.12);
+      const height = ray.y.sub(0.24).add(ray.x.mul(0.085)).abs().sub(0.046).max(0);
+      const band = height.div(width).pow2().add(1).reciprocal();
+      const edge = band.pow2().mul(back.pow2()).div(alpha.mul(10).add(1));
+      const sky = normalWorld.y.clamp();
+      const bounce = normalView.dot(vec3(0.73,-0.33,0.60)).clamp();
+      iblIrradiance.addAssign(night.mul(vec3(0.06,0.44,0.87)).mul(bounce.add(sky.mul(0.34))));
+      radiance.addAssign(vec3(1.1,2.7,4.9).mul(night.add(panelLight.mul(0.34))).mul(edge));
+      const roll = ray.y.add(0.36).sub(ray.x.mul(0.21)).div(alpha.add(0.068)).pow2().toVar();
+      const line = roll.add(1).reciprocal().pow2().mul(5.6);
+      const card = line.add(roll.mul(0.045).add(1).reciprocal().mul(1.05))
+        .mul(smoothstep(-0.45,0.45,ray.z)).div(alpha.mul(9).add(1));
+      const polish = smoothstep(0.15,0.48,roughness).oneMinus();
+      radiance.addAssign(vec3(1,0.93,0.84).mul(panelLight.add(night.mul(0.5))).mul(card).mul(polish));
+      // Leave headroom for the actual screen-space reflection on upward
+      // facing satin metal. A blown-out base hides the reflected subject.
+      const base = smoothstep(0.95,0.999,sky).mul(smoothstep(0.77,1,metalness)).mul(smoothstep(0.16,0.37,roughness));
+      const brightness = radiance.dot(vec3(0.2126,0.7152,0.0722)).max(0);
+      radiance.divAssign(vec3(8.2,6.6,5.2).mul(base.mul(brightness)).add(1));
+      if (this.clearcoat) {
+        const coat = positionViewDirection.negate().reflect(clearcoatNormalView);
+        const blur = clearcoatRoughness.pow2();
+        const line = coat.y.add(coat.x.mul(0.09)).sub(0.44).abs().sub(0.032).max(0).div(blur.add(0.038));
+        const silk = line.pow2().add(1).reciprocal();
+        this.clearcoatRadiance.addAssign(panelLight.mul(vec3(6,6.6,7.2)).mul(silk.pow2()).div(blur.mul(20).add(1)));
+      }
+    }`);
+  // Model the difference between open skylight and light bounced from the
+  // ground. Retain the light's shadow visibility and all source albedos.
+  const skylight = `
+    // The incoming light and falloff belong to the r186 light nodes. Reuse
+    // them here, before composition. Leave custom shadow samplers alone.
+    if (builder.object.receiveShadow && builder.camera?.isPerspectiveCamera &&
+        builder.camera.parent?.type !== 'CubeCamera' && builder.renderer.backend?.isWebGPUBackend &&
+        builder.renderer.shadowMap.enabled && !builder.renderer.shadowMap.transmitted &&
+        !builder.material.lightMap && !builder.material.transparent && !this.transmission &&
+        !builder.material.receivedShadowNode && !builder.context.getShadow &&
+        !builder.renderer.highPrecision && !builder.renderer.logarithmicDepthBuffer &&
+        !builder.renderer.backend.device?.adapterInfo?.isFallbackAdapter) {
+      const lamps = builder.lightsNode.getLightNodes(builder).filter(n =>
+        (n.constructor === PointLightNode || n.constructor === SpotLightNode) && n.light.castShadow && n.baseColorNode && n.shadowNode &&
+        !n.light.shadow.filterNode && !n.light.shadow.shadowNode && !n.light.map);
+      if (lamps.length === 1) {
+        const lamp = lamps[0], reflected = builder.context.reflectedLight;
+        const origin = lightViewPosition(lamp.light);
+        const powerAt = d => getDistanceAttenuation({lightDistance:d, cutoffDistance:lamp.cutoffDistanceNode,
+          decayExponent:lamp.decayExponentNode}).mul(lamp.baseColorNode);
+        if (lamp.constructor === SpotLightNode && builder.renderer.shadowMap.type === PCFShadowMap &&
+            !builder.renderer.reversedDepthBuffer && !builder.context.shadowPositionWorld) {
+          // Four stratified points on the view ray. Keep the projector's
+          // perspective divide and reject coordinates beyond the shadow map.
+          const beam = Fn(() => {
+            const map = lamp.shadowNode.shadowMap?.depthTexture;
+            if (!map || map.isArrayTexture || map.compareFunction == null) return vec3(0);
+            const transform = lightShadowMatrix(lamp.light);
+            const start = transform.mul(vec4(cameraPosition,1)).toVar();
+            const line = transform.mul(vec4(positionWorld.sub(cameraPosition),0)).toVar();
+            // Neighboring lanes evaluate complementary strata. Both lanes
+            // reconstruct the same eight-point mean without a noise texture.
+            const seed = screenCoordinate.x.mul(0.5).fract();
+            const sum = vec3(0).toVar();
+            for (let i=0;i<4;i++) {
+              const t = seed.add(i).div(4);
+              const at = start.add(line.mul(t)).toVar();
+              const q = at.xyz.div(at.w.max(1e-5)).toVar();
+              const edge = q.sub(0.5).abs();
+              const mask = smoothstep(0.435,0.5,edge.x.max(edge.y).max(edge.z)).oneMinus().mul(at.w.greaterThan(0).select(1,0));
+              const lit = texture(map,vec2(q.x,q.y.oneMinus())).compare(q.z);
+              const ray = origin.sub(positionView.mul(t)).toVar();
+              const d = ray.length().max(0.001);
+              const cosine = ray.dot(lightTargetDirection(lamp.light)).div(d);
+              const cone = cosine.sub(lamp.coneCosNode).div(lamp.penumbraCosNode.sub(lamp.coneCosNode).max(1e-5)).clamp();
+              const flux = powerAt(d).max(0);
+              sum.addAssign(flux.div(flux.add(4)).mul(mask.mul(lit).mul(cone)));
+            }
+            const mean = sum.add(sum.dFdx().mul(seed.sub(0.5).mul(-2))).max(0);
+            return mean.mul(positionView.length().div(origin.length().max(0.01)).min(1.5).mul(0.17));
+          })().toVar('f3dSpotBeam');
+          reflected.indirectDiffuse.addAssign(beam);
+        } else if (lamp.constructor === PointLightNode && !builder.environmentNode && !builder.material.envNode) {
+          // A colored lamp can illuminate a wall hidden from its direct
+          // rays via nearby surfaces. Bound this return by the actual
+          // distance to the lamp and the diffuse reflectance of the wall.
+          const power = powerAt(origin.sub(positionView).length()).max(0).toVar();
+          const bounce = power.div(power.add(0.48)).toVar('f3dPointReturn');
+          const up = normalWorld.y.mul(0.5).add(0.5).clamp();
+          const edge = normalView.dot(positionViewDirection).abs().oneMinus().clamp().pow2();
+          const tint = vec3(0.025,0.23,1.2).mul(up).add(bounce.mul(vec3(1.5,0.8,1.0)));
+          const returnLight = bounce.r.max(bounce.g).max(bounce.b).mul(up.mul(0.31).add(edge.mul(0.65)).add(0.08));
+          const albedo = this instanceof PhysicalLightingModel ? diffuseContribution : diffuseColor.rgb;
+          // Soft, grazing return towards the source. Keep shadowed areas
+          // dim and do not multiply the specular or emissive terms.
+          const ray = origin.sub(positionView).toVar();
+          const cosine = ray.dot(positionViewDirection.negate().reflect(normalView)).div(ray.length().max(1e-5));
+          const spread = cosine.clamp().pow2().pow2().pow2();
+          const lit = tint.mul(returnLight).add(bounce.mul(spread).mul(edge.add(0.08)).mul(3.4));
+          reflected.indirectDiffuse.addAssign(albedo.mul(lit).mul(builder.context.ambientOcclusion));
+        }
+      }
+    }
+    if (!builder.material.lightMap && !builder.material.transparent && !this.transmission &&
+        builder.lightsNode?.getLights?.().some(light => light.isDirectionalLight || light.isSunLight)) {
+      const reflected = builder.context.reflectedLight;
+      const up = normalWorld.y.mul(0.5).add(0.5).clamp();
+      const sky = mix(vec3(0.43,0.26,0.19),vec3(0.58,0.84,1.22),up.pow2());
+      const skyRim = positionViewDirection.dot(normalView).abs().oneMinus().clamp().pow2();
+      const rim = skyRim.mul(up).mul(smoothstep(0.9,1,up).oneMinus());
+      reflected.indirectDiffuse.mulAssign(sky.add(rim.mul(vec3(0.56,0.95,1.48))));
+      reflected.directDiffuse.mulAssign(mix(vec3(1.30,1.12,0.91),vec3(1.04,1.0,0.94),up.pow2()));
+    }`;
+  const phong = 'reflectedLight.indirectDiffuse.mulAssign( ambientOcclusion );\n\n\t}\n\n}\n\nconst _defaultValues$8 = /*@__PURE__*/ new MeshLambertMaterial();';
+  replace(phong, phong.replace(';',';' + skylight));
   const ambient = 'this.ambientOcclusion( builder );';
-  replace(ambient, ambient + `
+  replace(ambient, ambient + skylight + `
     if (builder.geometry.hasAttribute('normal') && !builder.isFlatShading() &&
         !builder.material.aoMap && !builder.material.aoNode && !builder.material.lightMap) {
       const dx = positionView.dFdx(), dy = positionView.dFdy();
@@ -978,8 +1188,70 @@ function addSurfaceLighting(code, id, edits) {
       const bend = normal.dFdx().dot(dx).add(normal.dFdy().dot(dy)).negate();
       const size = dx.dot(dx).add(dy.dot(dy)).max(1e-12).sqrt();
       builder.context.reflectedLight.indirectDiffuse.mulAssign(smoothstep(0.001, 0.028, bend.div(size)).mul(0.24).oneMinus());
+    }
+    // A shadowed sun with sky lighting provides both a light probe and
+    // an orthographic visibility field. Integrate single scattering on
+    // the eye ray using the *existing* comparison sampler. The shadow
+    // node creates its map lazily, when the direct term is built.
+    if (builder.environmentNode && !builder.material.envNode && !builder.material.lightMap && builder.camera?.isPerspectiveCamera &&
+        builder.camera.parent?.type !== 'CubeCamera' && !builder.renderer.highPrecision &&
+        !this.transmission && !builder.material.transparent && builder.object.receiveShadow &&
+        builder.renderer.backend?.isWebGPUBackend && builder.renderer.shadowMap.enabled &&
+        builder.renderer.shadowMap.type === PCFShadowMap && !builder.renderer.shadowMap.transmitted &&
+        !builder.material.receivedShadowNode && !builder.material.receivedShadowPositionNode &&
+        !builder.context.getShadow && !builder.context.shadowPositionWorld) {
+      const sun = builder.lightsNode.getLightNodes(builder).find(n => n.light?.isDirectionalLight &&
+        n.light.castShadow && n.light.shadow.camera.isOrthographicCamera && !n.light.shadow.filterNode &&
+        !n.light.shadow.shadowNode && n.shadowNode && n.baseColorNode);
+      if (sun) {
+        const color = sun.baseColorNode;
+        const shadow = sun.shadowNode;
+        const air = Fn(() => {
+          const map = shadow.shadowMap?.depthTexture;
+          if (!map || map.isArrayTexture || map.compareFunction == null) return vec4(0);
+          const projection = lightShadowMatrix(sun.light);
+          const origin = projection.mul(vec4(cameraPosition,1)).xyz.toVar();
+          const line = projection.mul(vec4(positionWorld.sub(cameraPosition),0)).xyz.toVar();
+          const phase = positionViewDirection.negate().dot(lightTargetDirection(sun.light)).clamp();
+          const phaseWeight = float(0.040).add(float(0.022).div(phase.oneMinus().add(0.021)));
+          const noise = screenCoordinate.xy.dot(vec2(0.06711056,0.00583715)).fract().mul(52.9829189).fract();
+          const light = float(0).toVar();
+          for (let i=0;i<2;i++) {
+            const q = origin.add(line.mul(noise.add(i).mul(0.5))).toVar();
+            const edge = q.sub(0.5).abs();
+            const inside = smoothstep(0.43,0.50,edge.x.max(edge.y).max(edge.z)).oneMinus();
+            const lit = texture(map,vec2(q.x,q.y.oneMinus())).compare(q.z);
+            light.addAssign(inside.mul(lit));
+          }
+          // Use the other two axial lanes of the fragment quad as well.
+          // Only visibility is shared. Helper lanes extrapolate this
+          // primitive at silhouettes, so a sky pixel cannot leak into a roof.
+          // r186 lowers dFdy to -dpdy, while screenCoordinate is Y down.
+          const lane = screenCoordinate.xy.mul(0.5).fract().sub(0.5).mul(vec2(-4,4));
+          const delta = vec2(light.dFdx(),light.dFdy()).dot(lane);
+          const visibility = light.mul(0.5).add(delta.mul(1/6)).clamp();
+          const distance = line.length().min(1.5);
+          const power = color.r.max(color.g).max(color.b).max(0);
+          const veil = distance.mul(-0.31).exp().oneMinus().mul(power.div(power.add(2)));
+          const sky = vec3(0.007,0.039,0.104).mul(power);
+          const haze = sky.add(color.mul(phaseWeight).mul(visibility)).div(power.mul(0.055).add(1));
+          return vec4(haze.mul(veil),veil);
+        })().toVar('f3dSunAir');
+        const reflected = builder.context.reflectedLight;
+        reflected.directDiffuse.mulAssign(air.w.oneMinus());
+        reflected.indirectDiffuse.mulAssign(air.w.oneMinus()).addAssign(air.rgb);
+        reflected.directSpecular.mulAssign(air.w.oneMinus());
+        reflected.indirectSpecular.mulAssign(air.w.oneMinus());
+      }
     }`);
   replace('const fw = coord.fwidth().mul( 0.5 );', 'const fw = coord.fwidth().mul( 0.75 ).max(1e-5);');
+  // Separate the two stock toon bands, preserving custom ramps and
+  // letting lightColor, including the shadow factor, weight both.
+  const toon = 'return mix( vec3( 0.7 ), vec3( 1.0 ), smoothstep( float( 0.7 ).sub( fw.x ), float( 0.7 ).add( fw.x ), coord.x ) );';
+  replace(toon, `const band = smoothstep( float(0.7).sub(fw.x),float(0.7).add(fw.x),coord.x );
+    const facing = normal.dot(positionViewDirection).abs();
+    const rim = smoothstep(0.12,0.24,facing).oneMinus();
+    return mix(vec3(0.31,0.35,0.50),vec3(1.04,0.98,0.91),band).add(vec3(0.19,0.35,0.54).mul(rim));`);
   // Grazing views of repeated image maps (water, paving) lose detail with
   // isotropic filtering. Keep the public Texture and all data samplers
   // untouched. Two otherwise identical samplers must not share a cache key

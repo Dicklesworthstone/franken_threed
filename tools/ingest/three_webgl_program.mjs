@@ -228,7 +228,7 @@ const unrollLoops = s => s.replace(unrollLoopPattern, (m, start, end, snippet) =
   for (let i = parseInt(start); i < parseInt(end); i++) out += snippet.replace(/\[\s*i\s*\]/g, '[ ' + i + ' ]').replace(/UNROLLED_LOOP_INDEX/g, i);
   return out;
 });
-function replaceLightNums(s, p) {
+export function replaceLightNums(s, p) {
   const numSpotLightCoords = p.numSpotLightShadows + p.numSpotLightMaps - p.numSpotLightShadowsWithMaps;
   return s.replace(/NUM_SUN_LIGHTS/g, p.numSunLights).replace(/NUM_DIR_LIGHTS/g, p.numDirLights).replace(/NUM_SPOT_LIGHTS/g, p.numSpotLights)
     .replace(/NUM_SPOT_LIGHT_MAPS/g, p.numSpotLightMaps).replace(/NUM_SPOT_LIGHT_COORDS/g, numSpotLightCoords)

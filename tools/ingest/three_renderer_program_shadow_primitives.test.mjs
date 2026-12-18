@@ -38,6 +38,77 @@ async function fixture(t, object, pointLight = false, classOptions = {}) {
   return {device, renderer, scene, camera, light, render, shadowDraws};
 }
 
+test('forward Studio fits a depthless shadow receiver and drops stale reflections on edits', async t => {
+  const subject = new T.Mesh(new T.BoxGeometry(),new T.MeshStandardMaterial());
+  const f = await fixture(t,subject,false,{visualPreset:'studio',forwardStudio:true});
+  const floor = new T.Mesh(new T.PlaneGeometry(8,12),new T.MeshPhongMaterial({depthWrite:false}));
+  floor.receiveShadow = true;
+  floor.rotation.x = -Math.PI/2;
+  floor.position.y = -1;
+  f.scene.add(floor);
+  t.after(()=>{floor.geometry.dispose();floor.material.dispose();});
+  const draw = async () => {
+    await f.render();
+    return f.renderer._dispatcher.entry(f.scene).bridge.lastRenderMetadata.contactCatcher;
+  };
+  const active = await draw();
+  assert.equal(active?.length,16);
+  assert.equal(active[3],1);
+  assert.equal(active[4],.25);
+  assert.ok(f.device.snapshots.flat().some(d=>d.pipeline.fragment?.module.code.includes('let matte =')));
+  floor.material.depthWrite = true;
+  assert.equal(await draw(),null);
+  floor.material.depthWrite = false;
+  floor.position.y = -2;
+  assert.equal((await draw())[3],2);
+  floor.geometry.setDrawRange(0,3);
+  assert.equal(await draw(),null);
+});
+
+test('program materials follow the current projection when a shadow light changes layers or stops casting', async t => {
+  const object = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
+  object.receiveShadow = true;
+  const variants = [];
+  object.material.onBeforeCompile = p => variants.push([p.numDirLights, p.shadowMapEnabled]);
+  const f = await fixture(t, object, false, {visualPreset:'studio', forwardStudio:true});
+  const draws = async () => {
+    const before = f.shadowDraws().length;
+    await f.render();
+    return f.shadowDraws().length - before;
+  };
+  assert.equal(await draws(), 1);
+  assert.deepEqual(variants.at(-1), [1, true]);
+  f.light.layers.set(1);
+  assert.equal(await draws(), 0);
+  assert.deepEqual(variants.at(-1), [0, false]);
+  f.camera.layers.enable(1);
+  f.light.castShadow = false;
+  assert.equal(await draws(), 0);
+  assert.deepEqual(variants.at(-1), [1, false]);
+  let callbacks = 0;
+  object.onBeforeShadow = () => { callbacks++; };
+  assert.equal(await draws(), 0);
+  assert.equal(callbacks, 0);
+  f.light.castShadow = true;
+  assert.equal(await draws(), 1);
+  assert.equal(callbacks, 1);
+});
+
+test('forward Studio uses both VSM moment filters for a single ordinary directional caster', async t => {
+  const object = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
+  object.receiveShadow = true;
+  const f = await fixture(t, object, false, {visualPreset:'studio', forwardStudio:true});
+  f.renderer.shadowMap.type = T.VSMShadowMap;
+  await f.render();
+  assert.equal(f.light.shadow.map.texture.format, T.RGFormat);
+  const moments = f.device.passes.filter(pass => pass.desc.colorAttachments[0]?.view.texture.format === 'rg16float');
+  assert.equal(moments.length, 2);
+  const samples = (draw, pass) => [...draw.groups.values()].some(({group}) =>
+    group.entries.some(e => e.resource?.texture === pass.desc.colorAttachments[0].view.texture));
+  assert.ok(samples(moments[1].draws[0], moments[0]));
+  assert.ok(f.device.snapshots.flat().some(draw => samples(draw, moments[1])));
+});
+
 for (const pointLight of [false, true]) for (const indexed of [false, true])
 test(`${pointLight ? 'point' : 'directional'} light retains ${indexed ? 'indexed' : 'nonindexed'} point shadow order and source hooks`, async t => {
   const geometry = new T.BufferGeometry();

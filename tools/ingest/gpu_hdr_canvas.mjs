@@ -765,12 +765,14 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               // the extra display-space gather and lens are discretionary.
               forwardBudget = fallbackAdapter ? 'fallback-adapter' : pressure ? 'frame-pressure' :
                 source.width * source.height > 2560 * 1440 ? 'pixel-limit' : 'standard';
-              const staged = renderMeta?.contactWater || renderMeta?.contactGround || renderMeta?.contactSky;
+              const sun = renderMeta?.contactSun;
+              const ground = renderMeta?.contactGround;
+              const staged = renderMeta?.contactWater || ground || renderMeta?.contactSky || sun;
               contactActive = singleLens && Boolean(contactSamples) &&
                 (Boolean(staged) || !(pressure || fallbackAdapter));
               const plainStage = contactActive && !renderMeta?.contactWater &&
                 lens[0]>0 && sceneFrame.loadOp!=='load' && sceneFrame.depthLoadOp!=='load';
-              studioSweep = plainStage && Boolean(renderMeta?.contactGround);
+              studioSweep = plainStage && Boolean(ground);
               daylightSky = plainStage && !studioSweep && Boolean(renderMeta?.contactSky);
               const authoredExposure = forwardExposure && !activePreset && selected.exposure !== 1;
               sensorGlare = singleLens && Boolean(autoExposure?.glareAtlas) &&
@@ -828,6 +830,9 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 ...(contactSamples ? {contactDepth: handles.depth, contactWater:renderMeta?.contactWater} : {}),
                 ...(studioSweep ? {contactGround: renderMeta.contactGround, studioShadow: renderMeta.studioShadow} : {}),
                 ...(daylightSky ? {contactSky: renderMeta.contactSky} : {}),
+                ...(plainStage && !daylightSky && sun ? {contactSun: sun} : {}),
+                ...(plainStage && authoredExposure && renderMeta?.contactLamp ? {contactLamp: renderMeta.contactLamp} : {}),
+                ...(plainStage && renderMeta?.contactCatcher ? {contactCatcher: renderMeta.contactCatcher} : {}),
                 ...(contactActive || sensorGlare ? {contactProjection:
                   [yScale * ((input.frameReversedZ ?? reversedDepthBuffer) ? -0.5 : 0.5), cam.near / (cam.far - cam.near),
                     0.5*Math.abs(lens[0] ?? 0), -0.5*(lens[8] ?? 0), 0.5*(lens[9] ?? 0)]} : {}),

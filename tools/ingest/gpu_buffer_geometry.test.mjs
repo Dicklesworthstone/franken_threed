@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {pathToFileURL} from 'node:url';
 import path from 'node:path';
-import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
+import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot,createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const root = process.env.F3D_THREE_ROOT ?? path.resolve('upstream/three.js');
@@ -29,6 +29,32 @@ function same(actual, expected) {
   const a=bytes(actual), b=bytes(expected); assert.deepEqual(a.slice(0,b.length),b);
   assert.ok(a.slice(b.length).every(v=>v===0),'alignment tail');
 }
+
+test('live program draws capture their own range and revisions while reading only uploaded vertices and indices',()=>{
+  const d=geometryDevice(),g=geometry().setIndex([0,1,2]);
+  const gpu=createGpuProgramGeometry(d,g,[{name:'position',location:0,locations:1,components:3,scalar:'float'}]);
+  const draw=()=>programGeometrySnapshot(gpu,d),first=draw();
+  assert.equal(first.source,g);
+  assert.equal(first.instanceCapacity,Infinity);assert.equal(first.instanced,false);
+  g.setDrawRange(1,2);
+  g.index.array[0]=2;g.attributes.position.array[3]=4;
+  gpu.update();
+  const pending=draw();
+  assert.deepEqual(first.drawRange,{first:0,count:3});
+  assert.deepEqual(pending.drawRange,{first:1,count:2});
+  assert.equal(pending.readIndex(0),0);
+  assert.equal(pending.primaryRevision,first.primaryRevision);
+  assert.equal(pending.indexRevision,first.indexRevision);
+  assert.equal(new Float32Array(pending.vertexBuffers[0].data)[3],1);
+  g.index.needsUpdate=g.attributes.position.needsUpdate=true;
+  gpu.update();
+  const uploaded=draw();
+  assert.equal(uploaded.readIndex(0),2);
+  assert.equal(new Float32Array(uploaded.vertexBuffers[0].data)[3],4);
+  assert.ok(uploaded.primaryRevision>pending.primaryRevision);
+  assert.ok(uploaded.indexRevision>pending.indexRevision);
+  gpu.dispose();
+});
 
 test('pinned native upload oracle never reads onUploadCallback for ordinary or interleaved attributes',()=>{
   for(const interleaved of [false,true]){

@@ -1128,6 +1128,7 @@ function surfaceShader(
   motionLocations = null,
   glRows = false,
   panelSurface = false,
+  shadowCatcher = false,
 ) {
   // Keep the original screen-space derivative basis for generated normals.
   const dy = glRows ? "-" : "";
@@ -1173,6 +1174,8 @@ function surfaceShader(
   const sourcePhysical = threeLights && !phong && !toon && !matcap;
   const studio = visualQuality?.forwardStudio === true && threeLights && !toon && !matcap && !depthOnly && !mrtActive;
   const shadowedKey = studio && shadowed && !spotShadows;
+  const lensLighting = visualQuality?.lensLighting && threeLights && !toon && !matcap && !coated &&
+    !shadowed && !environmentReceiver && !depthOnly && !mrtActive && !visualQuality.clusters;
   const solarDisc = shadowedKey && sourcePhysical && !csm3Shadow;
   const surface = lit && studio && visualQuality.surfaceLight;
   const roomLighting = surface?.singlePlane ? null : surface;
@@ -1314,6 +1317,29 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   var result = emission${exterior ? " * shade_transmission" : ""};${environmentCode ? `
   ${environmentGate ? "if (" + environmentGate + ") { " : ""}result += environment_lighting(base, normal, view, metallic, roughness, draw_info.options.z == 2.0${sourcePhysical ? ", specular_color, specular_f90" : ""}${planeLighting ? ", plane" : ""})${ambientOcclusion ? " * occlusion" : ""};${environmentGate ? " }" : ""}` : ""}
   ${shadowedKey ? "var studio_key = vec3f(1.0);" : ""}
+  ${lensLighting ? `
+  // One direct light, optionally accompanied by ambient illumination.
+  // Both orders use the existing frame packet. An ambient-only frame has
+  // no direct contribution and a zero lens weight.
+  var lens_key = vec3f(1.0);
+  var lens_fill = vec3f(1.0);
+  if (lighting.camera.w == 0.0 && draw_info.options.y == 0.0 &&
+      (lighting.light_params.x == 1.0 || (lighting.light_params.x == 2.0 &&
+      (lighting.lights[0].radiance.w == 3.0 || lighting.lights[1].radiance.w == 3.0)))) {
+    let head = lighting.lights[select(0u,1u,lighting.lights[0].radiance.w == 3.0 && lighting.light_params.x == 2.0)];
+    let offset = head.vector.xyz - lighting.camera.xyz;
+    let ray = position - lighting.camera.xyz;
+    let point = head.radiance.w == 1.0;
+    let beam = select(0.0, smoothstep(0.87,0.985,-dot(head.vector.xyz,lighting.view_z.xyz)),head.radiance.w == 0.0);
+    let weight = select(beam,1.0-smoothstep(0.001,0.06,dot(offset,offset)/max(1e-8,dot(ray,ray))),point);
+    let n = vec3f(dot(lighting.view_x.xyz,normal),dot(lighting.view_y.xyz,normal),dot(lighting.view_z.xyz,normal));
+    let key = saturate(dot(n,vec3f(-0.75,0.60,0.28))+0.13);
+    let edge = saturate(dot(n,vec3f(0.93,0.26,-0.26)));
+    let side = vec3f(0.24,0.25,0.34)+vec3f(1.10,0.94,0.77)*key+vec3f(0.54,1.14,2.06)*edge*edge;
+    let grazing = (1.0-nv)*(1.0-nv)*(vec3f(0.94,0.62,0.43)*key+vec3f(0.44,1.17,2.28)*edge);
+    lens_key = mix(vec3f(1.0),side+grazing,weight);
+    if (point) { lens_fill = mix(vec3f(1.0),vec3f(0.40,0.50,0.71),weight); }
+  }` : ""}
   ${compact ? `let cell = forward_cell(position);
   for (var k = 0u; k < cell.count; k++) {
     var i = k;
@@ -1342,7 +1368,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
         let fms = fss_ess * favg / (vec3<f32>(1.0) - ems * favg);
         indirect_energy = vec3<f32>(1.0) - (fss_ess + fms * ems);
       }` : ""}
-      result += irradiance * diffuse / 3.141592653589793${threeLights ? " * indirect_energy" : ""}${ambientOcclusion ? " * occlusion" : ""};
+      result += irradiance * diffuse / 3.141592653589793${threeLights ? " * indirect_energy" : ""}${ambientOcclusion ? " * occlusion" : ""}${lensLighting ? " * lens_fill" : ""};
     } else {
     ` : ""}var incoming = -light.vector.xyz;
     var attenuation = 1.0;${bulbs ? "\n    var angular_radius = 0.0;" : ""}
@@ -1481,7 +1507,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       studio_key -= light.direction.xyz * (saturate(nl) * (1.0 - visibility));
     }` : ""}
     ${roomLighting ? "let before_window = result;" : ""}
-    ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : ""};${usePennerSss ? `
+    ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : lensLighting ? "* lens_key" : ""};${usePennerSss ? `
     if (f3d_sss_back_on) {
       let f3d_thick = ${csm3Shadow ? "select(draw_info.sss_params.z * 0.5, f3d_last_shadow_thickness, f3d_last_shadow_thickness > 0.0)" : "draw_info.sss_params.z * 0.5"};
       result += light.radiance.rgb * f3d_backlit_translucency(f3d_thick, draw_info.sss_params.z, draw_info.sss_tint.rgb, view, incoming, normal, draw_info.sss_params.w, draw_info.sss_tint.w, draw_info.sss_params.y) * attenuation;
@@ -1628,6 +1654,16 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     result += strength * (base * (1.0 - m) * fill + fresnel * spec${planeLighting && !environmentCode ? " * (1.0 - plane.a)" : ""})${ambientOcclusion ? " * occlusion" : ""};
   }` : ""}
   ${planeLighting && !environmentCode ? `result += plane.rgb * (mix(specular_color, base, metallic) * dfg.x + vec3f(specular_f90 * dfg.y))${ambientOcclusion ? " * occlusion" : ""};` : ""}
+  ${shadowCatcher && shadowedKey && !csm3Shadow && phong && !mapMask && !colorWidth && !environmentCode ? `
+  // A matte shadow catcher can have no depth in the final image. Shape
+  // its light here using the directional projection, before scene fog.
+  let neutral = max(base.r,max(base.g,base.b))-min(base.r,min(base.g,base.b));
+  let stage = smoothstep(0.97,0.999,normal.y)*smoothstep(0.22,0.52,base.g)*(1.0-smoothstep(0.01,0.08,neutral));
+  let footprint = (shadow_info.clip_from_world * vec4f(position,1)).xy;
+  let pool = exp2(-5.6*dot(footprint,footprint));
+  let direct = max(vec3f(0),result-emission);
+  let matte = direct/(1.0+0.38*direct)*mix(vec3f(0.16,0.21,0.32),vec3f(0.92,0.89,0.84),pool);
+  result = mix(result,emission+matte,stage);` : ""}
   return result;
 }
 `}
@@ -3075,6 +3111,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               motionLocations,
               glRows,
               variant.includes("panel-"),
+              variant.includes("catcher-"),
             )
           : ANIMATION_RENDER_WGSL;
     const module = device.createShaderModule({label, code});
@@ -3819,6 +3856,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     } : mutable;
     const variant = prefix +
       (panel ? "panel-" : "") +
+      (visualQuality?.forwardStudio && phong && !mapMask && !geometryColors && !instances &&
+        options.depthWrite === false && options.depthTest !== false && alphaMode === "OPAQUE" &&
+        !raster.blend && mutable?.source.type === "PlaneGeometry" ? "catcher-" : "") +
       (phong ? "phong-" : "") +
       (toon ? "toon-" : "") +
       (matcap ? "matcap-" : "") +
@@ -4244,11 +4284,19 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           // Derive the rig from this frame's uploaded radiance, never mutate scene lights.
           const minimum = 0.08, ramp = 1.2;
           const shadowedKey = shadow !== null && !spotShadowMode;
-          let daylight = 0, sunR = 0, sunG = 0, sunB = 0;
+          let daylight = 0, skyChroma = 0, sunR = 0, sunG = 0, sunB = 0;
           for (let i = 0; i < lightWords[4]; i++) {
             const k = 12 + 16 * i;
             if (lightWords[k + 3] === 0 || lightWords[k + 3] >= 3)
               daylight = Math.max(daylight, lightWords[k], lightWords[k + 1], lightWords[k + 2]);
+            if (lightWords[k + 3] === 4) {
+              // Both halves of a hemisphere can set the color of shadows.
+              // Use radiance so a disabled or very dim light has no veto.
+              for (let offset = k; offset <= k + 4; offset += 4) {
+                const r = lightWords[offset], g = lightWords[offset + 1], b = lightWords[offset + 2];
+                skyChroma = Math.max(skyChroma, Math.max(r, g, b) - Math.min(r, g, b));
+              }
+            }
             if (shadowedKey && lightWords[k + 3] === 0) {
               sunR += lightWords[k];
               sunG += lightWords[k + 1];
@@ -4258,6 +4306,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           // A pipeline can support IBL while its panorama is still loading.
           // Reduce the fallback fill only when this pass has a bound map.
           lightWords[6] = lightWords[4] ? Math.min(1, Math.max(0, (daylight - minimum) / ramp)) : environmentInput ? 0.12 : 0.6;
+          // Fade the camera-relative rig and its attenuation of the original
+          // light together as the sky tint rises above the low-light floor.
+          if (skyChroma > 0) lightWords[6] *= minimum / (minimum + skyChroma);
           // Let the actual sun set the contrast outdoors. As the sky's
           // bounded solar radiance rises, retire the camera-relative fill
           // and its direct-light attenuation together, once per view.

@@ -247,7 +247,7 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
       let rays=pow(min(1.0,abs(blade)),82.0)/(1.0+950.0*r2);
       // Limit veiling flare from a solar disc without clipping the disc
       // itself. Keep one scalar for every channel to preserve its tint.
-      let veil=0.13/(1.0+410.0*r2)+1.22/(1.0+5600.0*r2);
+      let veil=0.13/(1.0+410.0*r2)+0.24/(1.0+5600.0*r2);
       let energy=radiance*emitter.z;
       let flux=max(energy.r,max(energy.g,energy.b));
       result+=energy*inverseSqrt(1.0+0.021*flux*flux)*(veil+0.14*rays)*(1.0-smoothstep(0.18,0.4,r));
@@ -270,7 +270,7 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
 function createStudioMask(device) {
   const size=320, format="rgba8unorm";
   const pipelines=new Map();
-  let mask, scratch, view, poses, group, shapeLayout, module, filters, previous;
+  let mask, scratch, view, heights, heightView, poses, group, shapeLayout, module, filters, previous;
   function allocate(n) {
     return device.createTexture({label:"Studio key mask",size:[n,n],format,usage:4|16});
   }
@@ -279,6 +279,10 @@ function createStudioMask(device) {
     mask=allocate(size);
     view=mask.createView();
     scratch=allocate(size);
+    // Keep the nearest surface along the key as well as the four soft
+    // coverage bands. Height increases towards the light on every ray.
+    heights=device.createTexture({label:"Studio key height",size:[size,size],format:"r16float",usage:4|16});
+    heightView=heights.createView();
     const temp=scratch.createView();
     poses=device.createBuffer({label:"Studio shadow transforms",size:64*48,usage:64|8});
     const layout=device.createBindGroupLayout({entries:[{binding:0,visibility:1,buffer:{type:"uniform"}}]});
@@ -286,14 +290,16 @@ function createStudioMask(device) {
     shapeLayout=device.createPipelineLayout({bindGroupLayouts:[layout]});
     module=device.createShaderModule({label:"Studio key projection",code:/* wgsl */ `
       @group(0) @binding(0) var<uniform> poses:array<mat3x4f,64>;
-      struct Projected { @builtin(position) clip:vec4f, @location(0) spread:f32 }
+      struct Projected { @builtin(position) clip:vec4f, @location(0) height:f32 }
       @vertex fn project_key(@location(0) p:vec3f,@builtin(instance_index) i:u32) -> Projected {
         let q=vec4f(p,1)*poses[i];
-        return Projected(vec4f(q.x,-q.y,0.5,1),q.z*${size}.0*0.095);
+        return Projected(vec4f(q.x,-q.y,0.5,1),q.z);
       }
-      @fragment fn cover(inpt:Projected) -> @location(0) vec4f {
-        let band=smoothstep(vec3f(1.1,2.7,5.4),vec3f(1.6,3.7,7.4),vec3f(inpt.spread));
-        return vec4f(1.0-band.x,band.x-band.y,band.y-band.z,band.z);
+      struct KeyMask { @location(0) coverage:vec4f, @location(1) height:f32 }
+      @fragment fn cover(inpt:Projected) -> KeyMask {
+        let width=inpt.height*${size}.0*0.095;
+        let band=smoothstep(vec3f(1.1,2.7,5.4),vec3f(1.6,3.7,7.4),vec3f(width));
+        return KeyMask(vec4f(1.0-band.x,band.x-band.y,band.y-band.z,band.z),inpt.height);
       }
       @group(0) @binding(1) var src:texture_2d<f32>;
       @vertex fn full(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
@@ -322,9 +328,9 @@ function createStudioMask(device) {
       return {pipeline,bind,target:horizontal?temp:view};
     });
   }
-  function begin(encoder,label,target){
-    return encoder.beginRenderPass({label,colorAttachments:[{view:target,loadOp:"clear",
-      clearValue:[0,0,0,0],storeOp:"store"}]});
+  function begin(encoder,label,...targets){
+    return encoder.beginRenderPass({label,colorAttachments:targets.map(view=>({view,loadOp:"clear",
+      clearValue:[0,0,0,0],storeOp:"store"}))});
   }
   function encode(encoder,shadow,fallback){
     if(!shadow){
@@ -347,7 +353,7 @@ function createStudioMask(device) {
     }
     if(!poses)init();
     device.queue.writeBuffer(poses,0,shadow.poses);
-    const pass=begin(encoder,"F3D studio shadow",view);
+    const pass=begin(encoder,"F3D studio shadow",view,heightView);
     pass.setBindGroup(0,group);
     for(let i=0;i<shadow.casters.length;i++){
       const c=shadow.casters[i];
@@ -356,7 +362,7 @@ function createStudioMask(device) {
         const max={operation:"max",srcFactor:"one",dstFactor:"one"};
         pipeline=device.createRenderPipeline({layout:shapeLayout,vertex:{module,entryPoint:"project_key",
           buffers:[{arrayStride:c.stride,attributes:[{shaderLocation:0,offset:0,format:"float32x3"}]}]},
-          fragment:{module,entryPoint:"cover",targets:[{format,blend:{color:max,alpha:max}}]}});
+          fragment:{module,entryPoint:"cover",targets:[format,"r16float"].map(format=>({format,blend:{color:max,alpha:max}}))}});
         pipelines.set(c.stride,pipeline);
       }
       pass.setPipeline(pipeline);
@@ -374,8 +380,8 @@ function createStudioMask(device) {
     previous=shadow;
     return view;
   }
-  return {encode,get bytes(){return poses ? 64*48+8*size*size : mask ? 4 : 0;},
-    dispose(){mask?.destroy();scratch?.destroy();poses?.destroy();pipelines.clear();previous=null;}};
+  return {encode,get heightView(){return heightView;},get bytes(){return poses ? 64*48+10*size*size : mask ? 4 : 0;},
+    dispose(){mask?.destroy();scratch?.destroy();heights?.destroy();poses?.destroy();pipelines.clear();previous=null;}};
 }
 
 // Gather the hemisphere above the visible tangent plane. Perspective depth
@@ -387,8 +393,27 @@ function contactWgsl(samples, studioShadows) {
 ${studioShadows ? `
 @group(0) @binding(8) var studio_mask: texture_2d<f32>;
 @group(0) @binding(9) var studio_filter: sampler;
+@group(0) @binding(10) var studio_height: texture_2d<f32>;
+fn key_occlusion(ray:vec3f,inv:f32,sun:vec3f,angle:f32) -> f32 {
+  let east=info.surface[2].xyz;
+  let up=info.surface[1].xyz;
+  let delta=ray*(info.surface[0].w/inv)-info.surface[0].xyz;
+  let y=dot(delta,up);
+  let xz=vec2f(dot(delta,east),dot(delta,cross(east,up)));
+  let uv=0.5+(xz-(sun.xz/sun.y)*(y-0.5*info.surface[1].w))*info.lens.w;
+  let size=vec2f(textureDimensions(studio_height));
+  if(any(abs(uv-0.5)>0.5-1.0/size)){return 0.0;}
+  // Compare before filtering so the silhouette of a high roof doesn't
+  // turn into an opaque wall. Increase the bias on grazing receivers.
+  let bias=(0.65+0.82*sun.y/max(angle,0.12))/size.x;
+  let gap=textureGather(0,studio_height,studio_filter,uv)-y*info.lens.w;
+  let cover=smoothstep(vec4f(bias),vec4f(bias+2.0/size.x),gap);
+  let f=fract(uv*size-0.5);
+  return mix(mix(cover.w,cover.z,f.x),mix(cover.x,cover.y,f.x),f.y);
+}
 fn studio_key_shadow(uv:vec2f) -> f32 {
-  let key=vec2f(0.645,-0.34)/0.685;
+  var key=vec2f(0.645,-0.34)/0.685;
+  if(info.contact.w==3.0){key=-info.sweep_clear.xz/info.sweep_clear.y;}
   let st=0.5+(uv-key*(0.5*info.surface[1].w))*info.lens.w;
   if(any(abs(st-0.5)>=vec2f(0.5))){return 0.0;}
   // Bands divide the coverage of a single triangle. Sum before applying
@@ -397,9 +422,19 @@ fn studio_key_shadow(uv:vec2f) -> f32 {
   let coverage=textureSampleLevel(studio_mask,studio_filter,st,0.0);
   return smoothstep(0.0,0.9,dot(coverage,vec4f(1)));
 }` : ""}
-fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
-  let a=textureLoad(contact_z,max(p-axis,vec2i(0)),0);
-  let b=textureLoad(contact_z,min(p+axis,last),0);
+${contactGatherWgsl(samples)}
+${contactSurfacesWgsl(studioShadows,samples)}`;
+}
+
+// The same local hemisphere is available when a Three.js composition
+// already samples a pass with a depth buffer. Keep bindings with
+// the caller so the two paths agree on slopes, rejection and color bleed.
+function contactGatherWgsl(samples, composition = false) {
+  const depthType=samples===4?'texture_depth_multisampled_2d':'texture_depth_2d';
+  return /* wgsl */ `
+fn f3d_slope(zbuf:${depthType}, p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
+  let a=textureLoad(zbuf,max(p-axis,vec2i(0)),0);
+  let b=textureLoad(zbuf,min(p+axis,last),0);
   let left=all(p>=axis) && a>0.0 && a<1.0;
   let right=all(p+axis<=last) && b>0.0 && b<1.0;
   if(!left && !right){return 0.0;}
@@ -409,22 +444,23 @@ fn contact_slope(p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
   if(left && right && abs((a-z)-(z-b))<=2.0/16777216.0){return (a-b)*0.5;}
   return select(z-b,a-z,left && (!right || abs(a-z)<abs(b-z)));
 }
-fn contact_gather(p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
-  let extent=vec2i(textureDimensions(contact_z));
+fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
+              p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
+  let extent=vec2i(textureDimensions(zbuf));
   let h=f32(extent.y);
-  let focal=h*abs(info.contact.x);
-  let aspect=select(1.0,info.lens.x*f32(extent.x)/focal,info.lens.x>0.0);
-  let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
-  let scale=h*info.contact.x/max(inv,1e-7);
+  let focal=h*abs(contact.x);
+  let aspect=select(1.0,lens.x*f32(extent.x)/focal,lens.x>0.0);
+  let inv=select(1.0-z,z,contact.x<0.0)+contact.y;
+  let scale=h*contact.x/max(inv,1e-7);
   let last=extent-vec2i(1);
-  let g=scale*vec2f(contact_slope(p,vec2i(1,0),last,z),contact_slope(p,vec2i(0,1),last,z));
+  let g=scale*vec2f(f3d_slope(zbuf,p,vec2i(1,0),last,z),f3d_slope(zbuf,p,vec2i(0,1),last,z));
   let axis=vec2f(aspect,1.0);
-  let ray=(vec2f(p)+0.5-(0.5+info.lens.yz)*vec2f(extent))/(focal*axis);
+  let ray=(vec2f(p)+0.5-(0.5+lens.yz)*vec2f(extent))/(focal*axis);
   let normal=normalize(vec3f(-g*axis,1.0-dot(g*axis,ray)));
   *view_normal=normal*vec3f(1,-1,1);
   // Work in projected pixel units at the receiver. The radius tracks lens
   // magnification without assuming a particular world unit or near plane.
-  let radius=clamp(0.105*focal,4.0,max(4.0,0.13*h));
+  let radius=clamp(${composition ? "0.063" : "0.105"}*focal,4.0,max(4.0,0.13*h));
   let bias=0.14+min(radius,abs(scale)*1.2e-7);
   // A two-pixel derivative can still be half a depth step off per axis.
   // Project that diagonal uncertainty once per receiver, keeping the
@@ -433,7 +469,7 @@ fn contact_gather(p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
   // Interleave neighbouring arcs. A small, frame-stable phase offset
   // breaks up repeated silhouettes at the outer samples of the spiral.
   let j=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
-  let angle=f32((p.x & 1)+2*(p.y & 1))*1.57079633+0.68*j;
+  let angle=f32((p.x & 1)+2*(p.y & 1))*1.57079633+${composition ? "0.31" : "0.68"}*j;
   var dir=vec2f(cos(angle),sin(angle));
   var blocked=0.0;
   var returned=vec3f(0);
@@ -443,7 +479,7 @@ fn contact_gather(p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
     dir=mat2x2f(-0.737369,0.675490,-0.675490,-0.737369)*dir;
     let q=p+vec2i(offset);
     if(any(q<vec2i(0)) || any(q>last)){continue;}
-    let depth=textureLoad(contact_z,q,0);
+    let depth=textureLoad(zbuf,q,0);
     if(depth<=0.0 || depth>=1.0){continue;}
     // Divide the view-space displacement by the sampled depth. In this
     // basis the projected tangent cancels exactly on a tilted plane.
@@ -454,7 +490,7 @@ fn contact_gather(p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
     let facing=(dot(normal,delta)-bias)*inverseSqrt(max(dist2,1e-6));
     let weight=max(facing-horizon,0.0)*max(0.0,1.0-dist2/max(reach*reach,1e-5));
     if(weight>0.0){
-      let donor=textureLoad(source,q,0);
+      let donor=textureLoad(image,q,0);
       if(donor.a<0.999){continue;}
       let radiance=max(vec3f(0),donor.rgb);
       let peak=max(radiance.r,max(radiance.g,radiance.b));
@@ -465,10 +501,47 @@ fn contact_gather(p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
   // Return some intercepted radiance in the neighbour's hue.
   return vec3f(blocked)-0.58*returned;
 }
+`;
+}
+
+export const PASS_CONTACT_WGSL = /* wgsl */ `
+fn f3dPassLight(beauty: vec4f, image: texture_2d<f32>, zbuf: texture_depth_2d, coord: vec2f, proj: mat4x4f, pixel: vec2f) -> vec4f {
+  let extent=vec2i(textureDimensions(zbuf));
+  if(extent.x*extent.y>2560*1440 || any(textureDimensions(image)!=vec2u(extent))){return beauty;}
+  let p=clamp(vec2i(coord*vec2f(extent)),vec2i(0),extent-1);
+  let z=textureLoad(zbuf,p,0);
+  let focal=0.5*proj[1].y;
+  let inv=1.0-z+max(0.0,-proj[2].z-1.0);
+  let valid=beauty.a>=0.999 && z>0.0 && z<1.0 && proj[2].w == -1.0 && focal>0.0;
+  var normal=vec3f(0);
+  var blocked=vec3f(0);
+  if(valid){
+    let lens=0.5*vec3f(abs(proj[0].x),-proj[2].x,proj[2].y);
+    blocked=f3d_gather(zbuf,image,vec2f(focal,max(0.0,-proj[2].z-1.0)),lens,p,z,&normal);
+  }
+  let v=vec4f(blocked,select(-1.0,inv,valid));
+  let dx=dpdxFine(v);
+  let dy=dpdyFine(v);
+  if(!valid){return beauty;}
+  let gap=vec2f(dx.w,dy.w)*(focal*f32(extent.y)/max(inv,1e-7));
+  let blend=1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap));
+  let w=blend/(1.0+blend.x+blend.y)*(1.0-2.0*vec2f(vec2i(pixel) & vec2i(1)));
+  let density=max(vec3f(0),blocked+w.x*dx.xyz+w.y*dy.xyz);
+  let visibility=exp2(-0.72*density*smoothstep(vec3f(0),vec3f(0.68),density));
+  let peak=max(beauty.r,max(beauty.g,beauty.b));
+  let shade=mix(vec3f(1),visibility,0.86/(1.0+0.25*peak*peak));
+  return vec4f(beauty.rgb*shade,beauty.a);
+}
+${contactGatherWgsl(1,true)}`;
+
+function contactSurfacesWgsl(studioShadows,samples) {
+  return /* wgsl */ `
 fn studio_shadow(local:vec2f,lift:f32) -> f32 {
   let soft=(local-vec2f(0.4,-0.24)*(1.0+lift))/(1.0+0.55*lift);
   let r2=dot(local,local);
-  let close=exp2(-5.0*lift);
+  // The projected silhouette already resolves contacts. A second dark
+  // spot at the box center would fill in the space between raised legs.
+  let close=select(1.0,0.13,info.lens.w>0.0)*exp2(-5.0*lift);
   let broad=select(0.74,0.23,info.lens.w>0.0);
   return (1.0-broad*exp2(-0.89*dot(soft,soft)-1.5*lift))*
     (1.0-0.86*close*exp2(-2.6*r2))*(1.0-0.77*close*exp2(-12.0*r2));
@@ -491,7 +564,7 @@ fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
   let glow=offset.xy-vec2f(-0.36,0.38);
   let halo=exp2(-2.4*dot(glow,glow));
   let neutral=vec3f(0.010,0.013,0.019);
-  let wall=color*(0.48+halo*0.95)+neutral*(0.26+halo);
+  let wall=color*(vec3f(0.16,0.20,0.28)+halo*vec3f(1.04,1.02,0.98))+neutral*(0.26+halo);
   if(slope<=0.0){return wall;}
   let t=elevation/slope;
   let delta=ray*t-c;
@@ -500,7 +573,7 @@ fn studio_sweep(p:vec2i,color:vec3f) -> vec3f {
   if(d2>=64.0){return wall;}
   let key=uv+vec2f(1.1,-0.4);
   let radiance=color+neutral;
-  let sweep=mix(wall,radiance*(0.78+1.3*exp2(-0.17*dot(key,key))),1.0-smoothstep(4.0,64.0,d2));
+  let sweep=mix(wall,radiance*(0.48+1.12*exp2(-0.17*dot(key,key))),1.0-smoothstep(4.0,64.0,d2));
   var shade=1.0;
   var distance2=d2;
   var center_z=c.z;
@@ -692,8 +765,13 @@ ${DAYLIGHT_SKY_WGSL}
 // light, settle the reflected normal and narrow the reflection cone.
 fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color:vec3f,key:vec3f) -> vec3f {
   let up=info.surface[1].xyz;
-  let plane=info.lifts;
-  let bounds=info.supports[0][0];
+  // The support under a sky-lit model is in footprint radii. For an
+  // authored road the receiver and the depth scale are in scene units.
+  let ground=info.contact.w==3.0;
+  let x=select(info.surface[0].xyz,info.surface[2].xyz,ground);
+  let c=info.surface[0].xyz;
+  let plane=select(info.lifts,vec4f(0,0,dot(c,up),0.46),ground);
+  let bounds=select(info.supports[0][0],vec4f(-dot(c,x),-dot(c,cross(x,up)),5,5),ground);
   // MSAA depth and the pixel-centre ray can differ by half a pixel.
   // Check coverage in pixel units, then anchor the film to the plane.
   let pixel=1.0/(abs(info.contact.x)*f32(textureDimensions(contact_z).y));
@@ -704,10 +782,10 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let w=dir.xz*(length(ray)*depth)+bounds.xy;
   if(any(abs(w-plane.xy)>bounds.zw)){return color;}
   let strip=info.supports[0][1];
-  let unit=info.sweep_clear.w;
+  let unit=select(info.sweep_clear.w,3.4,ground);
   var basis=mat2x2f(1,0,0,1);
   var local_plane=w;
-  let setts=strip.z>0.0 && strip.w>3.0*strip.z;
+  let setts=!ground && strip.z>0.0 && strip.w>3.0*strip.z;
   if(setts){
     basis=mat2x2f(vec2f(strip.y,strip.x),vec2f(-strip.x,strip.y));
     let offset=basis*(w-plane.xy);
@@ -757,12 +835,11 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   let wet=smoothstep(0.28,0.65,low+0.17*joint);
   let film=smoothstep(0.56,0.67,low-0.13*bed);
   let relief=1.0-smoothstep(0.61,0.77,low);
-  let base=color*(1.06+0.65*grit+0.34*chip+0.48*bed)*(1.0-0.53*wet)*(1.0-0.76*joint*relief);
+  let base=color*(1.06+0.65*grit+0.34*chip+0.48*bed)*(1.0-select(0.53,0.29,ground)*wet)*(1.0-0.76*joint*relief);
   // Tilt the reflection in the stone's own basis. The depth trace and
   // reflected sky must follow the same ray as the camera turns.
   let tilt=transpose(basis)*(vec2f(chip+grit,chip-grit)+crown*relief)*(0.017-0.015*film);
   let reflected_dir=reflect(dir,normalize(vec3f(tilt.x,1.0,tilt.y)));
-  let x=info.surface[0].xyz;
   let reflected=reflected_dir.x*x+reflected_dir.y*up+reflected_dir.z*cross(x,up);
   if(reflected.z>=-0.12){return base;}
   let scale=vec2f(info.lens.x,-abs(info.contact.x));
@@ -790,8 +867,8 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
   // A smooth pool resolves clouds. A broken coat also sees diffuse
   // skylight across the wider cone, even when its center hits white cloud.
   if(hit_depth==0.0){
-    let clear=info.sweep_clear.rgb;
-    let clouds=daylight_sky(reflected_dir,info.surface[2].xyz,clear,key);
+    let clear=select(info.sweep_clear.rgb,vec3f(0.18,0.39,0.72),ground);
+    let clouds=daylight_sky(reflected_dir,select(info.surface[2].xyz,info.sweep_clear.xyz,ground),clear,key);
     mirror=mix(clouds,clear,plane.w*(1.0-0.84*film));
   }else{
     // The trace already sampled the center depth. Reject unrelated
@@ -813,13 +890,39 @@ fn paving_light(uv:vec2f,ray:vec3f,dir:vec3f,normal:vec3f,sample_depth:f32,color
     }
     mirror/=total;
     support=smoothstep(1.0,3.0,total);
+    if(ground){
+      // The reflected ray travels away from the camera. A much nearer
+      // depth belongs to the front of the model, not to its far side.
+      let gap=(hit_depth+info.contact.y)*depth/info.surface[0].w-(1.0-hi);
+      support*=1.0-smoothstep(0.018,0.13,gap);
+    }
   }
   let fresnel=0.021+0.979*pow(clamp(1.0+dir.y,0.0,1.0),5.0);
   let edge=min(sample_px,size-sample_px);
   let confidence=smoothstep(0.0,2.0*width,min(edge.x,edge.y));
-  let coat=(0.068+0.17*wet+0.762*film)*(1.0-0.86*joint*relief);
+  let coat=select(0.068+0.17*wet+0.762*film,0.37+0.25*wet+0.38*film,ground)*(1.0-0.86*joint*relief);
   let glancing=glint*(1.0-film)*wet*fresnel;
   return mix(base,mirror,support*confidence*coat*fresnel)+info.sweep_clear.rgb*0.53*glancing;
+}
+// Along a directional ray, both the pixel offset and the inverse depth
+// vary linearly with distance / (1 - distance * key.z).
+fn projected_occlusion(p:vec2i,ray:vec3f,key:vec3f,inv:f32,taps:i32) -> f32 {
+  let extent=vec2f(textureDimensions(contact_z));
+  let focal=extent*vec2f(info.lens.x,-abs(info.contact.x));
+  let axis=(key.xy+key.z*ray.xy)*focal;
+  let dither=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
+  var shade=0.0;
+  for(var i=0;i<taps;i++){
+    let u=(f32(i)+0.38+0.42*dither)*(1.0/f32(taps));
+    let t=0.002+0.114*u*u;
+    let q=p+vec2i(round(t*axis));
+    if(any(q<vec2i(0)) || any(q>=vec2i(extent))){break;}
+    let depth=textureLoad(contact_z,q,0);
+    let gap=(select(1.0-depth,depth,info.contact.x<0.0)+info.contact.y)/inv-1.0-t*key.z;
+    let hit=smoothstep(0.0015,0.005,gap)*(1.0-smoothstep(0.07,0.22,gap));
+    shade=max(shade,hit*(1.0-u*u));
+  }
+  return shade;
 }
 fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
@@ -830,14 +933,24 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   let clear=info.sweep_clear.rgb;
   let sun=info.surface[2].xyz;
   let key=info.surface[2].w*mix(vec3f(1),vec3f(1.32,0.81,0.42),info.surface[1].w);
+  let field=info.sweep_clear.w<0.0;
   var sky=vec3f(0);
   if(uncovered>0.0){
-    sky=daylight_sky(dir,sun,clear,key);
+    var sky_ray=dir;
+    if(field){
+      // Lift the cloud bank above the far edge of a finite field.
+      sky_ray=normalize(dir+vec3f(0.0,0.22,0.0));
+    }
+    sky=daylight_sky(sky_ray,sun,clear,key);
+    if(field){
+      let height=smoothstep(0.0,0.30,sky_ray.y);
+      sky=mix(vec3f(0.81,0.55,0.44)+clear*0.43,sky*vec3f(0.32,0.57,0.88),height);
+    }
     if(uncovered==1.0){return sky;}
   }
   // Recover path length in scene units before applying airlight. Leave
   // the first few metres alone, cap the veil for very large worlds.
-  let distance=length(ray)*info.surface[0].w*info.sweep_clear.w/max(inv,1e-9);
+  let distance=length(ray)*info.surface[0].w*abs(info.sweep_clear.w)/max(inv,1e-9);
   let veil=min(0.47,1.0-exp2(-0.0019*max(0.0,distance-9.0)));
   let air=clear*0.94+key*(0.29/(1.0+6.0*max(0.0,1.0-dot(dir,sun))));
   if(uncovered>0.0){
@@ -845,10 +958,132 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
     return covered*(1.0-veil)+air*(veil*(1.0-uncovered))+sky*uncovered;
   }
   var surface=color;
+  if(field){
+    let light=sun.x*x+sun.y*up+sun.z*cross(x,up);
+    let nl=saturate(dot(light,normal));
+    var shade=0.0;
+    if(nl>0.0){shade=projected_occlusion(p,ray,light,inv,6);}
+    let diffuse=vec3f(0.31,0.39,0.54)+vec3f(1.58,1.12,0.78)*(nl*(1.0-shade));
+    let sheen=pow(saturate(dot(reflect(normalize(ray),normal),light)),18.0);
+    surface=color*diffuse+key*(sheen*(1.0-shade)*min(1.0,max(color.g,color.b)));
+  }
   if(info.lifts.w>0.0 && dir.y<0.0){
     surface=paving_light(uv,ray,dir,normal,info.surface[0].w/max(inv,1e-9),color,key);
   }
   return mix(surface,air,veil);
+}
+fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
+  let extent=vec2f(textureDimensions(contact_z));
+  let focal=extent*vec2f(info.lens.x,-abs(info.contact.x));
+  let ray=vec3f((vec2f(p)+0.5-extent*(0.5+info.lens.yz))/focal,-1.0);
+  let grounded=info.lens.w>0.0;
+  let east=select(info.surface[0].xyz,info.surface[2].xyz,grounded);
+  let up=info.surface[1].xyz;
+  let south=cross(east,up);
+  let sun=info.sweep_clear.xyz;
+  let key=sun.x*east+sun.y*up+sun.z*south;
+  let low=1.0-smoothstep(0.08,0.55,sun.y);
+  let solar=mix(vec3f(1,0.96,0.89),vec3f(1.42,0.72,0.32),low);
+  if(uncovered>0.0){
+    let dir=normalize(vec3f(dot(ray,east),dot(ray,up),dot(ray,south)));
+    let altitude=smoothstep(-0.15,0.48,dir.y);
+    let zenith=mix(vec3f(1.16,0.70,0.41),vec3f(0.07,0.34,0.78),altitude);
+    let deck=clamp(info.lifts.x*info.lifts.y*3.5,0.0,1.0);
+    let cloud=daylight_sky(dir,sun,vec3f(0.18,0.39,0.72),0.45*solar*saturate(info.sweep_clear.w));
+    var sky=mix(color,color*mix(zenith,cloud,deck*smoothstep(0.0,0.13,dir.y)),0.86);
+    ${studioShadows ? `if(grounded && dir.y<0.0){
+      let c=info.surface[0].xyz;
+      let depth=dot(c,up)/dot(ray,up);
+      let delta=ray*depth-c;
+      let uv=vec2f(dot(delta,east),dot(delta,south));
+      let r2=dot(uv,uv);
+      let near=(1.0-smoothstep(8.0,64.0,r2))*smoothstep(0.0,0.18,-dir.y);
+      let shade=studio_key_shadow(uv);
+      let matte=mix(vec3f(0.46,0.35,0.31),vec3f(0.105,0.135,0.19),smoothstep(0.0,0.57,-dir.y));
+      let shadow=mix(vec3f(1),vec3f(0.18,0.25,0.37),shade)*(1.0-0.52*exp2(-1.5*r2));
+      var floor_light=matte*shadow;
+      if(r2<24.0 && near>0.0){
+        let uv0=(vec2f(p)+0.5)/extent;
+        let gloss=paving_light(uv0,ray,dir,up,depth,floor_light,0.45*solar);
+        floor_light=mix(floor_light,gloss,1.0-smoothstep(9.0,24.0,r2));
+      }
+      sky=mix(sky,floor_light,near);
+    }` : ""}
+    return mix(color,sky,uncovered);
+  }
+  let angle=dot(normal,key);
+  let ndl=smoothstep(-0.09,0.62,angle);
+  var shade=0.0;
+  if(angle>0.0){
+    ${studioShadows ? `if(grounded){
+      shade=key_occlusion(ray,inv,sun,angle);
+    }else{` : ""}
+    shade=projected_occlusion(p,ray,key,inv,10);
+    ${studioShadows ? "}" : ""}
+  }
+  let diffuse=vec3f(0.52,0.68,0.87)+solar*(ndl*(1.0-shade)*0.94);
+  let energy=max(color.r,max(color.g,color.b));
+  return mix(color*diffuse,color,smoothstep(1.3,4.5,energy));
+}
+fn catcher_light(p:vec2i,base:vec3f) -> vec3f {
+  let size=vec2f(textureDimensions(contact_z));
+  let origin=0.5+info.lens.yz;
+  let scale=vec2f(info.lens.x,-abs(info.contact.x));
+  let ray=vec3f(((vec2f(p)+0.5)/size-origin)/scale,-1.0);
+  let up=info.surface[0].xyz;
+  let angle=-dot(ray,up);
+  if(angle<=0.025){return base;}
+  let hit=ray*(info.surface[0].w/angle);
+  let uv=vec4f(hit,1)*info.surface;
+  if(any(abs(uv.yz)>vec2f(1))){return base;}
+  // March outwards from the feet. Only accept donors near the reflected
+  // ray in view space. A distant wall or a clear texel cannot cast a print.
+  let dir=reflect(ray,up);
+  var shadow=0.0;
+  var light=vec3f(0);
+  var total=0.0;
+  for(var i=0;i<10;i++){
+    let t=(f32(i)+0.85)*0.1;
+    let dist=0.36*t*t;
+    let point=ray+dist*dir;
+    let st=origin-scale*point.xy/point.z;
+    if(any(st<vec2f(0)) || any(st>=vec2f(1))){break;}
+    let q=vec2i(st*size);
+    let z=textureLoad(contact_z,q,0);
+    if(z<=0.0 || z>=1.0){continue;}
+    let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
+    let gap=abs(point.z-info.sweep_clear.x/(hit.z*inv));
+    let weight=1.0-smoothstep(0.006,0.036+0.24*dist,gap);
+    if(weight>0.0){
+      let donor=textureLoad(source,q,0);
+      if(donor.a<0.999){continue;}
+      shadow=max(shadow,exp2(-95.0*(dist+gap)));
+      light+=weight*exp2(-10.0*dist)*(min(donor.rgb,base*2.0)-base);
+      total+=weight;
+    }
+  }
+  let mirror=0.43*light/max(1.0,total);
+  return (base+mirror)*(1.0-0.86*shadow);
+}
+fn lamp_halo(p:vec2i) -> vec3f {
+  let size=vec2f(textureDimensions(contact_z));
+  let lamp=info.surface[0];
+  let delta=(vec2f(p)+0.5-lamp.xy*size)/size.y;
+  let r2=dot(delta,delta);
+  if(r2>0.09){return vec3f(0);}
+  let q=clamp(vec2i(lamp.xy*size),vec2i(0),vec2i(size)-1);
+  let z=textureLoad(contact_z,q,0);
+  let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
+  let relative=abs(inv-lamp.z)/max(lamp.z,1e-7);
+  if(relative>=0.04 || z<=0.0 || z>=1.0){return vec3f(0);}
+  let core=textureLoad(source,q,0);
+  let power=smoothstep(2.0,16.0,max(core.r,max(core.g,core.b))*info.exposure);
+  let strength=power*(1.0-smoothstep(0.012,0.04,relative))*smoothstep(0.98,1.0,core.a);
+  let h=8.0/(1.0+22000.0*r2)+0.49/(1.0+480.0*r2);
+  let d=delta*inverseSqrt(max(1e-9,r2));
+  let iris=4.0*d.x*d.y*(d.x*d.x-d.y*d.y);
+  let rays=pow(min(1.0,abs(iris)),48.0)/(1.0+2350.0*r2);
+  return info.surface[1].rgb*strength*sqrt(lamp.w)*(h+1.5*rays)*(1.0-smoothstep(0.03,0.09,r2));
 }
 fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   if(info.contact.x==0.0){return input_rgb;}
@@ -856,7 +1091,7 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   var z=textureLoad(contact_z,p,0);
   ${samples===4 ? `var uncovered=0.0;
   var floor_color=vec3f(0);
-  if((info.contact.w<0.0 || info.contact.w==2.0) && alpha>=0.999){
+  if((info.contact.w<0.0 || info.contact.w==2.0 || info.contact.w==3.0) && alpha>=0.999){
     let clear_z=select(1.0,0.0,info.contact.x<0.0);
     let depths=vec4f(z,textureLoad(contact_z,p,1),textureLoad(contact_z,p,2),textureLoad(contact_z,p,3));
     uncovered=dot(vec4f(0.25),select(vec4f(0),vec4f(1),depths==vec4f(clear_z)));
@@ -873,13 +1108,22 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   }
   var blocked=vec3f(0);
   var view_normal=vec3f(0);
-  if(valid){blocked=contact_gather(p,z,&view_normal);}
+  if(valid){blocked=f3d_gather(contact_z,source,info.contact.xy,info.lens.xyz,p,z,&view_normal);}
   // Share estimates between adjacent lanes of the raster quad. Weight
   // against relative depth as in a bilateral upsample, so sky and distant
   // silhouettes cannot contaminate a surface. Derivatives stay uniform.
   let value=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
+  if(info.contact.w==4.0 && alpha>=0.999){color+=lamp_halo(p);}
+  if(info.contact.w==5.0 && alpha>=0.999 && z==select(1.0,0.0,info.contact.x<0.0)){
+    return catcher_light(p,color);
+  }
+  if(info.contact.w==3.0 && alpha>=0.999){
+    let sky=${samples===4 ? 'uncovered' : 'select(0.0,1.0,z==select(1.0,0.0,info.contact.x<0.0))'};
+    if(sky>0.0 || valid){color=sky_light(p,color,inv,view_normal,sky);}
+    if(sky>0.0){return color;}
+  }
   if(info.contact.w==2.0 && alpha>=0.999){
     ${samples===4 ? "if(uncovered>0.0){return daylight(p,color,inv,uncovered,view_normal);}" :
       "if(z==select(1.0,0.0,info.contact.x<0.0)){return daylight(p,color,inv,1.0,view_normal);}"}
@@ -919,6 +1163,18 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   if(info.contact.w < -1.0){
     lit=studio_surface(p,inv,view_normal,color);
   }
+  ${studioShadows ? `if(info.contact.w<0.0 && info.lens.w>0.0){
+    let east=info.surface[2].xyz;
+    let up=info.surface[1].xyz;
+    let key=vec3f(-0.645,0.685,0.34);
+    let angle=dot(view_normal,key.x*east+key.y*up+key.z*cross(east,up));
+    if(angle>0.0){
+      let uv=(vec2f(p)+0.5)/vec2f(textureDimensions(contact_z));
+      let ray=vec3f((uv-0.5-info.lens.yz)/vec2f(info.lens.x,-abs(info.contact.x)),-1.0);
+      let shade=key_occlusion(ray,inv,key,angle)*smoothstep(0.0,0.5,angle);
+      lit*=1.0-vec3f(0.61,0.50,0.38)*shade/(1.0+0.22*peak*peak);
+    }
+  }` : ""}
   ${samples===4 ? `if(uncovered>0.0){return mix(lit,floor_color,uncovered);}` : ""}
   lit*=1.0-occlusion/(1.0+0.25*peak*peak);
   if(info.contact.w==2.0){return daylight(p,lit,inv,0.0,view_normal);}
@@ -1130,11 +1386,12 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
     // Near daylight white, avoid mapping an already exposed surface to
     // middle gray. The gain is temporally adapted on the GPU. Preserve the
     // explicit AgX operator and the HDR shoulder on their original paths.
+    // Fade only the meter and curve, never the user's exposure control.
     base = base.replace("if (info.mode == 5u) {", `if (info.mode == 5u || info.mode == ${AUTOMATIC_AGX}u) {
-    if (info.mode == ${AUTOMATIC_AGX}u && auto_exposure.x <= 0.75) { return input_color; }`)
+    if (info.mode == ${AUTOMATIC_AGX}u && auto_exposure.x <= 0.75) { return input_color * info.exposure; }`)
       .replace("return f3d_sdr_shoulder(from_rec2020*color);",
         `if (info.mode == ${AUTOMATIC_AGX}u && auto_exposure.x < 1.35) {
-      return mix(clamp(input_color,vec3f(0),vec3f(1)), f3d_sdr_shoulder(from_rec2020*color),
+      return mix(clamp(input_color * info.exposure,vec3f(0),vec3f(1)), f3d_sdr_shoulder(from_rec2020*color),
         smoothstep(0.75, 1.35, auto_exposure.x));
     }
     return f3d_sdr_shoulder(from_rec2020*color);`);
@@ -1394,7 +1651,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           { binding: 1, visibility: 2, buffer: { type: "uniform", minBindingSize: parameterBytes } },
           ...(contactSamples ? [{binding: 7, visibility: 2, texture: {sampleType: "depth", multisampled: contactSamples === 4}}] : []),
           ...(studioShadows ? [{binding:8,visibility:2,texture:{sampleType:"float"}},
-            {binding:9,visibility:2,sampler:{type:"filtering"}}] : []),
+            {binding:9,visibility:2,sampler:{type:"filtering"}},
+            {binding:10,visibility:2,texture:{sampleType:"float"}}] : []),
           ...(glareAtlas ? [
             {binding: 3, visibility: 2, texture: {sampleType: "float"}},
             {binding: 4, visibility: 2, sampler: {type: "filtering"}},
@@ -1487,7 +1745,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         object(frame, "output frame");
         for (const key of Object.keys(frame))
           if (
-            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "studioShadow", "automaticTone", "sensorGlare"].includes(
+            !["source", "target", "toneMapping", "exposure", "inputAlpha", "outputAlpha", "timestamp", "autoExposureBuffer", "localExposureView", "localExposureSampler", "contactDepth", "contactProjection", "contactWater", "contactGround", "contactSky", "contactSun", "contactLamp", "contactCatcher", "studioShadow", "automaticTone", "sensorGlare"].includes(
               key,
             )
           )
@@ -1540,14 +1798,25 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");
               data.setFloat32(contactOffset+16+i*4,lens,true);
             }
-            // Shared payload. 1 selects water, 2 daylight, negative counts
-            // select one through four studio supports.
-            const surface=frame.contactWater??frame.contactGround??frame.contactSky;
+            // Shared payload. 1 selects water, 2 daylight, 3 sky sun,
+            // 4 lamp, 5 matte floor. Negative counts select studio supports.
+            const ground=frame.contactSun && !(studioMask && frame.studioShadow) ? null : frame.contactGround;
+            const surface=frame.contactWater??ground??frame.contactSky??frame.contactSun;
+            const extra=frame.contactCatcher??frame.contactLamp;
+            if(contactSamples && !surface && extra && projection[2]>0){
+              const floor=Boolean(frame.contactCatcher);
+              if(!(extra instanceof Float32Array && extra.every(Number.isFinite) &&
+                   (floor ? extra.length===16 && extra[3]>0 && extra[12]>0 :
+                            extra.length===8 && extra[2]>0 && extra[3]>=0)))fail("OPTIONS","Invalid floor or lamp projection");
+              data.setFloat32(contactOffset+12,floor?5:4,true);
+              for(let i=0;i<extra.length;i++)data.setFloat32(contactOffset+32+i*4,extra[i],true);
+            }
             if(contactSamples && surface && projection[2]>0){
               const water=Boolean(frame.contactWater);
-              const sky=!water&&!frame.contactGround;
+              const sky=!water&&!ground;
+              const sun=!water&&!frame.contactSky&&frame.contactSun;
               const count=surface.length===16?1:(surface.length-20)/8;
-              const validLength=water?surface.length===12:sky?surface.length===16||surface.length===24||surface.length===28:
+              const validLength=water||(sky&&sun)?surface.length===12:sky?surface.length===16||surface.length===24||surface.length===28:
                 surface.length===16 || (Number.isInteger(count)&&count>=2&&count<=4);
               if(!(surface instanceof Float32Array && validLength && surface.every(Number.isFinite)))
                 fail("OPTIONS","Invalid surface contact projection");
@@ -1555,12 +1824,21 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 if(surface[i+2]<=0 || surface[i+3]<=0 || surface[i+7]<=0)
                   fail("OPTIONS","Invalid studio support dimensions");
               }
-              data.setFloat32(contactOffset+12,water?1:sky?2:-count,true);
+              data.setFloat32(contactOffset+12,water?1:sun?3:sky?2:-count,true);
               if(!water && !sky && studioMask && frame.studioShadow){
                 shadow=frame.studioShadow;
                 data.setFloat32(contactOffset+28,shadow.scale,true);
               }
               for(let i=0;i<surface.length;i++)data.setFloat32(contactOffset+32+i*4,surface[i],true);
+              if(sun){
+                if(!(sun instanceof Float32Array && sun.length===12 && sun.every(Number.isFinite) && sun[9]>0) ||
+                   (ground && surface.length!==16))fail("OPTIONS","Invalid solar projection");
+                // The single outdoor support needs no wall colour or
+                // separate lift values. Reuse those slots for the sky.
+                for(let i=0;i<4;i++)data.setFloat32(contactOffset+80+i*4,sun[8+i],true);
+                data.setFloat32(contactOffset+96,sun[3],true);
+                data.setFloat32(contactOffset+100,sun[7],true);
+              }
             }
           }
         }
@@ -1593,7 +1871,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                   { binding: 0, resource: view },
                   { binding: 1, resource: { buffer: uniform, size: parameterBytes } },
                   ...(contactSamples ? [{binding: 7, resource: frame.contactDepth.createView({aspect: "depth-only"})}] : []),
-                  ...(mask ? [{binding:8,resource:mask},{binding:9,resource:studioFilter}] : []),
+                  ...(mask ? [{binding:8,resource:mask},{binding:9,resource:studioFilter},
+                    {binding:10,resource:studioMask.heightView??mask}] : []),
                   ...(glareAtlas ? [
                     {binding: 3, resource: glareAtlas.view}, {binding: 4, resource: glareAtlas.sampler},
                   ] : []),
