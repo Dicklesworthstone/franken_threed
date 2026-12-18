@@ -750,7 +750,9 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
   // Check both sides of the transport path. An emitter can be in the
   // beam yet hidden from the receiver by a partition.
   var lamp=vec3f(0);
-  if(areaActive){lamp=room.panelFlux[idx].rgb;}
+  // A panel-only room can use the direct slot without a second fetch.
+  // In a mixed room it must hold just the scalable beam response.
+  if(areaActive && room.lamp.w<=0.0){lamp=room.panelFlux[idx].rgb;}
   if(room.lamp.w>0.0){
     for(var i=0u;i<${PATCHES}u;i++){
       let e=room.emitters[i];
@@ -1681,7 +1683,9 @@ ${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
   let light=room.radiance[i].rgb*room.sampling.w;
   if(room.lamp.w<=0.0 && room.sky.w<2.0){return light;}
-  return light+room.cells[i].lamp.rgb*room.probeLo.w;
+  var direct=room.cells[i].lamp.rgb*room.probeLo.w;
+  if(room.sky.w>=2.0 && room.lamp.w>0.0){direct+=room.panelFlux[i].rgb;}
+  return light+direct;
 }
 fn bilerp_light(i:u32,step:u32,f:vec2f) -> vec3f {
   return mix(mix(cached_light(i),cached_light(i+1u),f.x),
@@ -1758,7 +1762,7 @@ fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
     // The baked directional colors include the panels. The moving lamp
     // updates independently and must never enter the accumulation.
     var rgb=probe_reflection(k,f,n);
-    if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,f.xy),probe_lamp(i+${SLICE}u,f.xy),f.z);}
+    if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,f.xy),probe_lamp(i+${SLICE}u,f.xy),f.z)*room.probeLo.w;}
     return rgb;
   }
   let a=mix(probe_moment(k,f.xy),probe_moment(k+${SLICE}u,f.xy),f.z)*room.sampling.w;
@@ -4487,8 +4491,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     hasEmission=!singlePlane && count>0 && emitted>0;
     const dry=count && !singlePlane && !water;
     const sunSource=dry && !independentSky && !skyRecord && sun && Math.hypot(...sun.direction)>0 ? sun:null;
-    // The lamp cell also contains panel flux in area-lit rooms.
-    const beamSource=dry && !hasEmission?lamp:null;
+    const beamSource=dry?lamp:null;
     const daylight=gain(sunBase,sunSource),beam=gain(lampBase,beamSource);
     columnsDirty ||= dirty;
     for(let i=0;i<WORDS;i++){

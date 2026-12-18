@@ -332,6 +332,41 @@ test('fixed sun and beam gains preserve paths, independent lights and edits inva
   assert.ok(calls.includes('sun_main'));
 });
 
+test('a fixed lamp reuses bounce beside a panel and refreshes for changes beyond scalar gain',()=>{
+  for(const type of ['spot','point']){
+    const {device,encoder,calls}=roomCommands(),{scene,floor}=interior(THREE);
+    floor.material.roughness=.7;
+    const panel=new THREE.Mesh(new THREE.PlaneGeometry(2,1),new THREE.MeshStandardMaterial());
+    panel.material.emissive.setRGB(2,1.4,.6);
+    panel.position.y=3.8;panel.rotation.x=Math.PI/2;scene.add(panel);scene.updateMatrixWorld();
+    const lamp={type,position:[0,2,1],direction:[0,0,-1],color:[1,1,1],intensity:40,outerConeAngle:.45};
+    const owner=createSurfaceLight(device,roomCandidate(scene));
+    owner.allocate(x=>x);
+    function frame(){
+      calls.length=0;owner.update(scene.children,[lamp]);owner.encode(encoder);
+      return owner.diagnostics.samples;
+    }
+    assert.equal(frame(),8);
+    lamp.intensity=20;assert.equal(frame(),16);
+    assert.deepEqual(calls,['bake_main']);
+    lamp.intensity=40;
+    for(let i=2;i<120;i++)frame();
+    for(let i=0;i<60;i++){
+      lamp.intensity+=.25;
+      assert.equal(frame(),768);assert.deepEqual(calls,[],type);
+    }
+    for(const edit of [{position:[1,2,1]},{color:[.5,1,.3]},{range:5},{decay:1},
+        ...(type==='spot'?[{outerConeAngle:.3}]:[]),{intensity:.0001}]){
+      Object.assign(lamp,edit);assert.equal(frame(),768);
+      assert.deepEqual(calls,['beam_main','bake_main']);
+    }
+    lamp.intensity=0;frame();assert.ok(!calls.includes('beam_main'));
+    lamp.intensity=30;frame();assert.deepEqual(calls,['beam_main','bake_main']);
+    panel.material.emissiveIntensity=.5;assert.equal(frame(),8);
+    assert.ok(calls.includes('area_main')&&calls.includes('beam_main'));
+  }
+});
+
 test('a single polished plane needs a rigid prop and never promotes a room bake or shadow',()=>{
   const {scene,floor,wall}=interior(THREE);
   scene.remove(wall);
@@ -915,6 +950,66 @@ test('translated point-shadow materials receive bounded patches and drop them ou
   wall.material.opacity=0;
   lighting.update(scene.children,[],null,bulb);
   assert.equal(lighting.diagnostics.charts,0);
+});
+
+if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy in charts and probes during and after convergence',async()=>{
+  const {launchChromeWebGpuSession}=await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
+  const chrome=await launchChromeWebGpuSession({requireHardware:true});
+  const url=file=>'data:text/javascript;base64,'+readFileSync(new URL(file,import.meta.url)).toString('base64');
+  try{
+    const result=await chrome.runGpuScript(`async ({device})=>{
+      const T=await import("${url('../../upstream/three.js/build/three.core.js')}");
+      const {createSurfaceLight}=await import("${url('./gpu_surface_light.mjs')}");
+      const {scene}=(${interior})(T);
+      const panel=new T.Mesh(new T.PlaneGeometry(2,1),new T.MeshStandardMaterial({color:0,emissive:0x0000ff,emissiveIntensity:4}));
+      panel.rotation.x=Math.PI/2;panel.position.y=3.8;scene.add(panel);scene.updateMatrixWorld();
+      const lamp={type:'spot',position:[0,1.5,-1.5],direction:[0,0,-1],color:[1,0,0],intensity:40,outerConeAngle:.45};
+      const owner=createSurfaceLight(device),binding=owner.allocate(x=>x)[0];
+      const module=device.createShaderModule({code:owner.fragment(0)+\`
+        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,2>;
+        @compute @workgroup_size(1) fn sample_room(){
+          out[0]=vec4f(chart_light(0u,vec2f(.5)),1);
+          out[1]=vec4f(grid_light(vec3f(0,1,0),vec3f(0,1,0),vec3f(0,0,1),.5),1);
+        }\`});
+      const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'sample_room'}});
+      const output=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const read=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[binding,{binding:0,resource:{buffer:output}}]});
+      function frame(power){
+        lamp.intensity=power;owner.update(scene.children,[lamp]);
+        const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
+      }
+      async function sample(power){
+        frame(power);
+        const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
+        pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);pass.end();
+        enc.copyBufferToBuffer(output,0,read,0,32);device.queue.submit([enc.finish()]);
+        await read.mapAsync(1);const values=[...new Float32Array(read.getMappedRange())];read.unmap();return values;
+      }
+      const pairs=[];
+      for(const type of ['spot','point']){
+        lamp.type=type;
+        frame(40);
+        const half=await sample(20);
+        while(owner.diagnostics.samples<owner.diagnostics.budget)frame(40);
+        const base=await sample(40),gain=await sample(60),off=await sample(0),fresh=await sample(60);
+        pairs.push({half,base,gain,off,fresh});
+        frame(0);
+      }
+      output.destroy();read.destroy();binding.resource.buffer.destroy();
+      return pairs;
+    }`);
+    assert.ok(result.ok,JSON.stringify(result));
+    assert.equal(result.result.length,2);
+    for(const {half,base,gain,off,fresh} of result.result)for(const i of [0,4]){
+      assert.ok(base[i]>0 && base[i+2]>0,JSON.stringify({base,i}));
+      assert.ok(Math.abs(2*half[i]-base[i])<1e-5);
+      assert.ok(Math.abs(gain[i]-1.5*base[i])<1e-5);
+      assert.equal(off[i],0);
+      assert.equal(off[i+2],base[i+2]);
+      for(let j=i;j<i+3;j++)assert.ok(Math.abs(gain[j]-fresh[j])<1e-5);
+    }
+  }finally{await chrome.close();}
 });
 
 // Run with F3D_SURFACE_GPU=1 to read the production light buffer in Chrome.

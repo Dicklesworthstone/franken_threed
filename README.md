@@ -234,9 +234,10 @@ and accumulate 128 to 768 samples per texel across rendered frames.
 Camera movement preserves the bake. In dry rooms lit by a directional
 light and its inferred sky, changing the light’s intensity preserves the
 accumulated paths. Independent ambient light, emissive panels and panorama
-lighting require a fresh bake when the sun changes. A fixed lamp can also
-reuse its bounce when its intensity changes and no area emitter shares
-its stored contribution. Moving a partition rebuilds the affected lighting.
+lighting require a fresh bake when the sun changes. In dry rooms, a fixed
+spotlight or point light can reuse its bounce as its intensity changes.
+Emissive panels keep their own illumination. Moving a partition rebuilds
+the affected lighting.
 Within a probe cell, an axis-aligned opaque panel spanning the entire
 cross-section limits interpolation to the same side of the wall. Partial
 panels, panes of glass and ambiguous splits keep the ordinary blend.
