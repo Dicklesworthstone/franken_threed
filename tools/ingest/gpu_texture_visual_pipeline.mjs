@@ -2895,6 +2895,9 @@ export async function createGpuTextureVisualPipeline(device, {
       });
     },
 
+    // Start idle averaging only after a whole frame used settled lighting.
+    // A readback can freeze the grid after the last relight was submitted.
+    get probeGiUpdating() { return usingProbes && probeGi.relitProbes > 0; },
     get probeGiProvenance() {
       if (!probeGi || probeGi.disposed) return null;
       const info = probeGi.provenance;

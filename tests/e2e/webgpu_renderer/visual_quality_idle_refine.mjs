@@ -2,9 +2,9 @@
 /**
  * Live Dual-Browser WebGPU E2E Verification for F3D-VQ2.14:
  * Fail-Safe Idle Progressive Refinement & Converged-Frame Reuse ("Cycles Viewport" Settling):
- *   1. Renders a stationary noisy rough-SSR + temporal-PCSS scene for 70 frames (`studio` preset,
+ *   1. Renders a stationary noisy rough-SSR + temporal-PCSS scene through probe convergence (`studio` preset,
  *      `idleMaxSamples = 64`), verifying:
- *        - Smooth monotonic temporal convergence from frame 1..64
+ *        - No premature reuse, then progressive refinement for frames 1..64 after lighting settles
  *        - `converged === true`, `idleReused === true`, `frameDrawCalls === 0`, `nativeDrawCalls === 0`
  *          for frames >= 65, with pixel-identical swapchain re-presentation (safe on Safari WebKit!)
  *        - Instant wake on frame 68 when orbiting the camera (`converged === false`, `samples === 0`,
@@ -181,7 +181,7 @@ async function run() {
   if (!navigator.gpu) throw new Error('WebGPU unavailable');
   const gpuErrors = [];
 
-  // --- PART 1: Stationary 70-frame progressive settling (0..64 -> converged 0-draw reuse -> frame 68 orbit wake!) ---
+  // --- PART 1: Count idle samples from the first settled frame, then orbit on frame 68. ---
   let settling = null;
   {
     const canvas = document.createElement('canvas');
@@ -204,7 +204,8 @@ async function run() {
     const nativeCounts = [];
     const idleStates = [];
 
-    for (let f = 0; f < 68; f++) {
+    let lightingFrames = 0, exposureFrames = 0;
+    for (let f = 0; f < 68; ) {
       const prevDraws = renderer.info.render.drawCalls;
       let px = null;
       if (f === 1 || f === 2 || f === 62 || f === 63 || f === 64 || f === 66 || f === 67) {
@@ -214,9 +215,29 @@ async function run() {
         await renderer.renderAsync(scene, cam);
       }
       const deltaDraws = renderer.info.render.drawCalls - prevDraws;
-      drawCounts.push(deltaDraws);
-      nativeCounts.push(renderer.info.f3d.nativeDrawCalls);
-      idleStates.push(renderer.info.f3d.idle);
+      const gi = renderer.info.f3d.visualPreset.gi;
+      if (gi?.state !== 'frozen' || gi.relitProbes !== 0) {
+        const idle = renderer.info.f3d.idle;
+        if (f > 0 || idle.samples !== 0 || idle.converged || !deltaDraws || ++lightingFrames > 512) {
+          throw new Error('Unsettled probe lighting at idle sample ' + f + ': ' + JSON.stringify({ gi, idle }));
+        }
+        await renderer.waitForGPU();
+        continue;
+      }
+      if (gi.capturedProbes !== gi.probeCount) throw new Error('Incomplete frozen probe grid');
+      // A late meter readback can interrupt the very first samples. Require
+      // all 64 consecutive samples after the last exposure correction.
+      const idle = renderer.info.f3d.idle;
+      if (idle.reason === 'auto-exposure-adapting') {
+        if (idle.samples !== 0 || !deltaDraws || ++exposureFrames > 128) throw new Error('Exposure did not settle');
+        f = 0;
+      } else if (idle.samples !== Math.min(f, 64)) {
+        throw new Error('Unexpected progression at sample ' + f + ': ' + JSON.stringify(idle));
+      }
+      drawCounts[f] = deltaDraws;
+      nativeCounts[f] = renderer.info.f3d.nativeDrawCalls;
+      idleStates[f] = idle;
+      f++;
     }
 
     // Frame 68: Orbit camera — MUST wake immediately on frame 0 with non-zero draws and accurate new image!
@@ -238,6 +259,8 @@ async function run() {
     frozenMeanLuma /= (W * H);
 
     settling = {
+      lightingFrames,
+      exposureFrames,
       frame0Draws: drawCounts[0],
       frame64Converged: Boolean(idleStates[64]?.converged),
       frame64Samples: idleStates[64]?.samples ?? null,
@@ -456,6 +479,7 @@ async function main() {
   assert.deepEqual(report.gpuErrors, [], `GPU errors: ${report.gpuErrors.join('; ')}`);
 
   // Part 1: Progressive 64-spp convergence -> 0-draw reuse -> instant orbit wake
+  assert.ok(report.settling.lightingFrames > 0, 'Exercise unfinished probe lighting before reuse');
   assert.ok(report.settling.frame0Draws > 0, 'Frame 0 must execute scene draws');
   assert.equal(report.settling.frame64Converged, true, 'Frame 64 must mark converged=true');
   assert.equal(report.settling.frame64Samples, 64, 'Frame 64 must reach 64 samples');

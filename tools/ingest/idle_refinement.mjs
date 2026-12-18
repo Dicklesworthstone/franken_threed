@@ -2,7 +2,7 @@
  * OPT-IN (`--visual-preset studio|cinematic`, `isParity: false`) Fail-Safe Idle
  * Progressive Refinement & Converged-Frame Reuse ("Cycles Viewport" Settling) (`F3D-VQ2.14`).
  *
- * When a scene, camera, lighting, materials, viewport, renderScale, and auto-exposure
+ * When a scene, camera, probe lighting, materials, viewport, renderScale, and auto-exposure
  * are completely stationary:
  *   1. Frames `1 .. maxSamples - 1` (default `maxSamples = 64`) advance stochastic jitter
  *      (`frameIndex`) while switching TSR resolve to an exact unbiased `1 / (progressiveN + 1)`
@@ -460,6 +460,7 @@ export function createIdleRefinementTracker({
       eligible = false,
       reason = 'ineligible',
       signature = null,
+      probeGiUpdating = false,
       exposureDelta = null,
       exposureConverged = true,
     } = {}) {
@@ -479,14 +480,14 @@ export function createIdleRefinementTracker({
         return snapshot(false, 0, lastReason);
       }
 
-      // Scene & camera are identical to previous frame!
-      // Hold convergence while GPU auto-exposure is still actively adapting (`|targetEv - currentEv| >= eps`).
+      // Static source inputs do not imply a finished frame. Reusing the
+      // output here would also stop the remaining probe captures and bounces.
       const expSettled = exposureConverged !== false &&
         (exposureDelta === null || exposureDelta === undefined || Math.abs(exposureDelta) < effEps);
-      if (!expSettled) {
+      if (probeGiUpdating || !expSettled) {
         samples = 0;
         converged = false;
-        lastReason = 'auto-exposure-adapting';
+        lastReason = probeGiUpdating ? 'probe-gi-updating' : 'auto-exposure-adapting';
         return snapshot(false, 0, lastReason);
       }
 
@@ -521,6 +522,7 @@ export function createIdleRefinementTracker({
         eligible: insp.eligible,
         reason: insp.reason,
         signature: insp.signature,
+        probeGiUpdating: opts.probeGiUpdating,
         exposureDelta: opts.exposureDelta ?? null,
         exposureConverged: opts.exposureConverged ?? true,
       });

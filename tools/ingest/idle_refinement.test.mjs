@@ -28,6 +28,29 @@ function makeStaticScene() {
   return { scene, cam, light, mesh, mat };
 }
 
+test('idle reuse waits for settled probe lighting and restarts the full sample budget after a light edit', () => {
+  const { scene, cam, light } = makeStaticScene();
+  const tracker = createIdleRefinementTracker({ maxSamples: 4 });
+  const frame = probeGiUpdating => tracker.evaluateScene(scene, cam, { three: THREE, probeGiUpdating });
+  for (let cycle = 0; cycle < 2; cycle++) {
+    light.color.g += .1;
+    assert.equal(frame(false).reason, 'scene-changed');
+    for (let i = 0; i < 8; i++) {
+      const pending = frame(true);
+      assert.equal(pending.reason, 'probe-gi-updating');
+      assert.equal(pending.samples, 0);
+      assert.equal(pending.progressiveN, 0);
+      assert.equal(pending.converged, false);
+    }
+    for (let i = 1; i <= 4; i++) {
+      const sample = frame(false);
+      assert.equal(sample.samples, i);
+      assert.equal(sample.converged, i === 4);
+    }
+    assert.equal(frame(false).reason, 'converged-reuse');
+  }
+});
+
 test('F3D-VQ2.14: quiescent ramp 0..64 -> converged-reuse, camera/light/material moves reset on frame 0', () => {
   const { scene, cam, light, mesh, mat } = makeStaticScene();
   const tracker = createIdleRefinementTracker({ enabled: true, maxSamples: 64 });

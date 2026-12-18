@@ -3196,6 +3196,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                 agxLook: resolvedAgxLook,
                 dof: resolvedDof,
                 studioGround: resolvedVisualStaging === 'ground',
+                probeGiUpdating: this._visualPipeline?.probeGiUpdating,
                 exposureDelta: sessDiagPrev?.autoExposureEvDelta ?? 0,
                 exposureConverged: sessDiagPrev?.autoExposureConverged ?? true,
               });
