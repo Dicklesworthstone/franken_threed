@@ -233,6 +233,39 @@ test('WebGL premultiplies only requested padded row pixels and native WebGPU kee
   native.dispose();p.dispose();
 });
 
+test('canvas byte views share queued row history with ordinary bytes and retain native upload semantics',()=>{
+  const d=textureDevice(),snapshots=createThreeComputeTextures({storage:{async whenIdle(){},validateDispatch(){}},
+    poolFactory:options=>pool(d,{...options,webglVersioning:true})});
+  const t=make(2,1),leases=[],original=new Uint8ClampedArray(12).subarray(2,10);
+  original.set([255,128,1,64,85,80,75,255]);t.premultiplyAlpha=true;
+  const capture=(data,start)=>{
+    t.image.data=data;t.clearUpdateRanges();if(start!==undefined)t.addUpdateRange(start,4);
+    t.needsUpdate=true;leases.push(snapshots.captureBinding({texture:t,isSampledTexture:true}));
+  };
+  try{
+    capture(original);
+    capture(Uint8Array.of(99,99,99,99,40,60,80,255),4);
+    original.set([250,10,200,128,0,0,0,0]);capture(original,0);
+    const native=pool(d,{nativeMedia:true});native.prepare([t]);
+    assert.deepEqual([...native.nativeTexture(t).levels[0]],[...original]);
+    assert.deepEqual(t.updateRanges,[{start:0,count:4}]);native.dispose();
+    original.fill(7);
+    const levels=leases.map(lease=>[...snapshots.resolve(lease).texture.levels[0]]);
+    assert.deepEqual(levels,[[64,32,0,64,85,80,75,255],[64,32,0,64,40,60,80,255],[125,5,100,128,40,60,80,255]]);
+    assert.deepEqual(t.updateRanges,[]);assert.ok(original.every(v=>v===7));
+  }finally{for(const lease of leases)snapshots.release(lease);snapshots.dispose();}
+});
+
+test('clamped byte admission retains storage and component checks',()=>{
+  const d=textureDevice(),p=pool(d),t=make();
+  for(const data of [new Uint8ClampedArray(15),new Uint8ClampedArray(new SharedArrayBuffer(16)),
+    new Uint8ClampedArray(new ArrayBuffer(16,{maxByteLength:32}))]){
+    t.image.data=data;assert.throws(()=>p.prepare([t]),{code:'THREE_TEXTURE_STORAGE'});
+  }
+  t.type=T.FloatType;t.image.data=new Uint8ClampedArray(64);
+  assert.throws(()=>p.prepare([t]),{code:'THREE_TEXTURE_STORAGE'});assert.equal(d.textures.length,0);p.dispose();
+});
+
 test('RGBA partial ranges preserve source rounding/coalescing and unrequested pixels',()=>{
   const d=textureDevice(),p=pool(d),t=make(4,2);p.prepare([t]);const data=p.binding(t).view.texture.levels[0],before=data.slice();
   t.image.data.fill(66);t.addUpdateRange(8,4);t.addUpdateRange(3,4);const first=t.updateRanges[1];t.needsUpdate=true;p.update([t]);
@@ -561,6 +594,16 @@ test(`partial ${integral ? 'integer ' : ''}${name} ignores source subarray and s
   const expected = new Uint8Array(12 * bpc); expected.set(bytes.subarray(4 * bpc, 8 * bpc), 4 * bpc);
   assert.deepEqual(p.nativeTexture(texture).levels[0], expected); assert.deepEqual(texture.updateRanges, []);
   p.dispose();
+  const snapshots=createThreeComputeTextures({storage:{async whenIdle(){},validateDispatch(){}},
+    poolFactory:options=>pool(d,{...options,webglVersioning:true})});
+  for(const partial of [true,false]){
+    if(partial)texture.addUpdateRange(4,4);
+    texture.needsUpdate=true;
+    const lease=snapshots.captureBinding({texture,isSampledTexture:true});
+    try{assert.deepEqual(snapshots.resolve(lease).texture.levels[0],partial?expected:bytes);}
+    finally{snapshots.release(lease);}
+  }
+  snapshots.dispose();
 });
 
 for (const [name, Kind, integral] of rgbaStorageTypes)

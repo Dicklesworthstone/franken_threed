@@ -519,7 +519,11 @@ function textureInspector(T,{
       if(extent.width!==Math.max(1,width>>level)||extent.height!==Math.max(1,height>>level))fail('MIPS','Invalid face or authored mip dimensions');
       if(data){
         const a=image.data,Kind=packed?Uint32Array:integral?kind.Kind:norm?norm.Kind:bpc===1?Uint8Array:bpc===2?Uint16Array:Float32Array;
-        if(!(a instanceof Kind)||!(a.buffer instanceof ArrayBuffer)||a.buffer.resizable)fail('STORAGE',`Expected fixed, unshared ${Kind.name} source`);
+        // ImageData.data clamps on CPU assignment. Uploads read the same
+        // unsigned bytes and share the same residency as a Uint8Array.
+        const clamped=Kind===Uint8Array&&a instanceof Uint8ClampedArray;
+        if(!(a instanceof Kind||clamped)||!(a.buffer instanceof ArrayBuffer)||a.buffer.resizable)
+          fail('STORAGE',`Expected fixed, unshared ${Kind.name}${Kind===Uint8Array?' or Uint8ClampedArray':''} source`);
         try{new Uint8Array(a.buffer,0,0);}catch{fail('STORAGE','Source pixels are detached');}
         const row=image.width*channels*bpc,pitch=Math.ceil(row/alignment)*alignment;
         if(a.byteLength<((layered?layers:1)*image.height-1)*pitch+row)fail('STORAGE','Source pixels do not fill the unpacked image');

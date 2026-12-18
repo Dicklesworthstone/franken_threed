@@ -20,6 +20,7 @@ export class ThreeComputeTextureError extends Error {
 }
 const fail = (code, message) => { throw new ThreeComputeTextureError(code, message); };
 const positive = n => Number.isSafeInteger(n) && n > 0;
+const componentTypes = [Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array, Float32Array];
 const instance = (value, name) => typeof globalThis[name] === 'function' && value instanceof globalThis[name];
 const decodedImage = image => instance(image, 'ImageData') || instance(image, 'ImageBitmap');
 const mutableImage = image => instance(image, 'HTMLImageElement') || instance(image, 'HTMLCanvasElement') || instance(image, 'OffscreenCanvas');
@@ -451,23 +452,24 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         if (copies.has(copyKey)) return copies.get(copyKey);
         if (data.byteLength > maxSnapshotBytes - snapshotBytes - bytes)
           fail('BUDGET', 'Captured compute texture pixels exceed maxSnapshotBytes');
-        let copy;
+        // Never invoke an application-provided constructor during capture.
+        // A clamped view and a plain byte view can alternate on one Source.
+        const Kind = shape.blockUploads || data instanceof Uint8ClampedArray ? Uint8Array
+          : componentTypes.find(type => data instanceof type);
+        if (!Kind) fail('SOURCE', 'Unsupported texture component type');
+        const copy = new Kind(data.byteLength / Kind.BYTES_PER_ELEMENT);
+        const destination = new Uint8Array(copy.buffer);
+        const incoming = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
         if (partial) {
           const previous = partial.level === null ? previousPixels?.source.data?.data : previousPixels?.mipmaps[partial.level]?.data;
-          copy = shape.blockUploads ? new Uint8Array(data.byteLength) : new data.constructor(data.length);
-          const destination = new Uint8Array(copy.buffer, copy.byteOffset, copy.byteLength);
           if (previous) {
-            if (!shape.blockUploads && previous.constructor !== data.constructor) fail('RANGES', 'Partial snapshot component type changed');
+            if (!(previous instanceof Kind)) fail('RANGES', 'Partial snapshot component type changed');
             destination.set(new Uint8Array(previous.buffer, previous.byteOffset, Math.min(previous.byteLength, copy.byteLength)));
           }
-          const incoming = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
           for (const [offset, size, target = offset] of partial.spans) destination.set(incoming.subarray(offset, offset + size), target);
         } else {
-          // Preserve compressed bit patterns and view ranges verbatim, including
-          // HDR half-word views. Their element type is not a texel conversion.
-          copy = shape.blockUploads
-            ? new Uint8Array(new Uint8Array(data.buffer, data.byteOffset, data.byteLength))
-            : new data.constructor(data);
+          // Preserve typed bit patterns, including NaN payloads and HDR blocks.
+          destination.set(incoming);
         }
         copies.set(copyKey, copy); bytes += copy.byteLength;
         return copy;

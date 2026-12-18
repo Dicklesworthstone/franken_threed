@@ -59,6 +59,11 @@ export async function runThreeTextureSceneChecks(device,T){
       const canvas=new OffscreenCanvas(2,2),context=canvas.getContext('2d',{colorSpace:'srgb'});context.fillStyle='#00ffff';context.fillRect(0,0,2,2);
       const canvasMap=new T.CanvasTexture(canvas);canvasMap.colorSpace=T.SRGBColorSpace;material.map=canvasMap;await bridge.prepare();bridge.render(camera,frame);
       await bridge.whenIdle();pixel(await image(),32,32,[0,255,255,255],'decoded canvas external copy');
+      context.fillStyle='#ff00ff';context.fillRect(0,0,2,2);
+      const pixels=context.getImageData(0,0,2,2).data;
+      const fromCanvas=new T.DataTexture(pixels,2,2);fromCanvas.needsUpdate=true;material.map=fromCanvas;
+      await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+      pixel(await image(),32,32,[255,0,255,255],'canvas bytes as a DataTexture');
       if(renderBundles&&bridge.diagnostics.bundles.reuses<1)throw Error('No native bundle reuse observed');
       bridge.dispose();bridge=null;
     }
