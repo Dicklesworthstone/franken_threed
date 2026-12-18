@@ -391,7 +391,7 @@ const relight = (a: Asset) =>
       section({
         id: "forty",
         title: `${studioCount} Three.js examples, *relit*.`,
-        kicker: `The official r186 examples as Three.js publishes them, and again after \`f3d build\`: same camera, same frame. Open one to compare it full size.`,
+        kicker: `The official r186 examples as Three.js publishes them, and again after \`f3d build\`: same camera, same frame. Open one to run both versions live.`,
         body: figure({ name: "forty", title: "Six of the forty, stock Three.js against Studio", badge: "real", body: teaser(a) }),
       }) +
       section({

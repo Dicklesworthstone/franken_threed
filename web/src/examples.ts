@@ -3,6 +3,7 @@
  * teaser for it on the front page. Captures and measurements come from src/data/studio40.json (src/studio40.ts).
  */
 import data from "./data/studio40.json";
+import liveData from "./data/live.json";
 import { escape } from "./layout";
 import { copy, icon, seg, title } from "./parts";
 
@@ -26,6 +27,17 @@ const OPEN = "webgl_animation_keyframes";
 const TEASER = ["webgl_animation_keyframes", "webgl_shadowmap", "webgl_loader_gltf_avif", "webgl_loader_gltf_compressed", "webgl_lightprobes_sponza", "webgpu_postprocessing_lensflare"];
 const teaserScenes = TEASER.map((slug) => data.scenes.find((s) => s.slug === slug)!);
 if (teaserScenes.some((s) => !s) || !data.scenes.some((s) => s.slug === OPEN)) throw Error("A featured example is missing from studio40.json");
+
+/** The two real pages for an example (src/live.ts), when both loaded cleanly in Chrome. */
+type Live = { route: string; studio: string; stock: string; bytes: { studio: number; stock: number; elsewhere?: number }; problems: string[] };
+const lives = liveData.scenes as Record<string, Live>;
+const live = (slug: string) => {
+  const l = lives[slug];
+  if (!l || l.problems.length) return undefined;
+  const total = l.bytes.stock + l.bytes.studio + (l.bytes.elsewhere ?? 0);
+  return { stock: l.stock, studio: l.studio, size: `${Math.max(1, Math.round(total / 1e6))} MB` };
+};
+const liveCount = data.scenes.filter((s) => live(s.slug)).length;
 
 const img = (a: Asset, slug: string, version: "stock" | "studio", small = false, orbit = false) =>
   a(`/media/examples/${slug}${orbit ? "-orbit" : ""}-${version}${small ? "-sm" : ""}.webp`);
@@ -59,15 +71,17 @@ function viewer(a: Asset) {
     href: example(s.slug),
     main: { stock: img(a, s.slug, "stock"), studio: img(a, s.slug, "studio") },
     ...(s.orbit ? { orbit: { stock: img(a, s.slug, "stock", false, true), studio: img(a, s.slug, "studio", false, true) } } : {}),
+    ...(live(s.slug) ? { live: live(s.slug) } : {}),
   }));
+  const openLive = live(open.slug);
   return `<figure class="xview reveal" data-fig="gallery" data-eager aria-label="Stock Three.js and Studio, one example at a time">
-<header class="xview-head"><div class="xview-name"><p class="micro"><span data-count>${String(ranked.indexOf(open) + 1).padStart(2, "0")} / ${data.scenes.length}</span> · <span data-route>${escape(r.long)}</span></p><h2 class="d3" id="viewer-title" data-title>${escape(open.title)}</h2><a class="txt xview-file" data-link href="${example(open.slug)}">${escape(open.slug)}.html${icon("out")}</a></div>
+<header class="xview-head"><div class="xview-name"><p class="micro"><span data-count>${String(ranked.indexOf(open) + 1).padStart(2, "0")} / ${data.scenes.length}</span> · <span data-route>${escape(r.long)}</span></p><h2 class="d3" id="viewer-title" data-title>${escape(open.title)}</h2><p class="xview-links"><a class="txt xview-file" data-link href="${example(open.slug)}">${escape(open.slug)}.html${icon("out")}</a><a class="txt xview-file" data-studio href="${openLive?.studio ?? "#viewer"}" target="_blank" rel="noopener"${openLive ? "" : " hidden"}>Open the Studio build${icon("out")}</a></p></div>
 <div class="xview-nav"><button type="button" class="btn sm icon" data-step="-1" aria-label="Previous example">${icon("left")}</button><button type="button" class="btn sm icon" data-step="1" aria-label="Next example">${icon("right")}</button></div></header>
-<div class="stage xstage" data-mode="wipe" style="--cut:50%"><picture class="after"><img src="${img(a, open.slug, "studio")}" width="1440" height="900" alt="${escape(`${open.title} after f3d build with Studio`)}" fetchpriority="high" decoding="async"></picture><picture class="before"><img src="${img(a, open.slug, "stock")}" width="1440" height="900" alt="${escape(`${open.title} drawn by stock Three.js r186`)}" fetchpriority="high" decoding="async"></picture>
+<div class="stage xstage" data-mode="wipe" style="--cut:50%"><picture class="after"><img src="${img(a, open.slug, "studio")}" width="1440" height="900" alt="${escape(`${open.title} after f3d build with Studio`)}" fetchpriority="high" decoding="async"></picture><picture class="before"><img src="${img(a, open.slug, "stock")}" width="1440" height="900" alt="${escape(`${open.title} drawn by stock Three.js r186`)}" fetchpriority="high" decoding="async"></picture><div class="live" hidden></div>
 <span class="side l" aria-hidden="true">Stock Three.js r186</span><span class="side r" aria-hidden="true">f3d build · Studio</span>
 <div class="seam" role="slider" tabindex="0" aria-label="Seam between stock Three.js and Studio" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" aria-valuetext="Seam in the middle"><span class="thread" aria-hidden="true"></span><span class="knot" aria-hidden="true">${icon("left")}${icon("right")}</span></div>
 <button type="button" class="flip-hit" aria-label="Show the other version" hidden></button></div>
-<div class="console xconsole"><div class="pick">${seg("mode", "How to compare", [["wipe", "Wipe"], ["pair", "Side by side"], ["flip", "Flip"]], "wipe")}<span data-angles ${open.orbit ? "" : "hidden"}>${seg("angle", "Viewpoint", [["main", "Main view"], ["orbit", "Orbit view"]], "main")}</span></div><button type="button" class="btn sm" data-expand aria-pressed="false">${icon("out")}${icon("cross")}<span>Full screen</span></button></div>
+<div class="console xconsole"><div class="pick">${seg("mode", "How to compare", [["wipe", "Wipe"], ["pair", "Side by side"], ["flip", "Flip"]], "wipe")}<span data-angles ${open.orbit ? "" : "hidden"}>${seg("angle", "Viewpoint", [["main", "Main view"], ["orbit", "Orbit view"]], "main")}</span></div><div class="xconsole-go"><button type="button" class="btn sm" data-live aria-pressed="false">${icon("play")}${icon("stop")}<span>Run live</span></button><button type="button" class="btn sm" data-expand aria-pressed="false">${icon("out")}${icon("cross")}<span>Full screen</span></button></div></div>
 <p class="status" role="status" data-status>Drag the seam, or press ← and → to move through all ${data.scenes.length}.</p>
 <ol class="film" aria-label="All ${data.scenes.length} examples, most changed first">${ranked
     .map(
@@ -80,14 +94,18 @@ function viewer(a: Asset) {
 
 export const examplesNav = `<a href="/">Front page</a><a href="#viewer">Viewer</a><a href="#all">All ${data.scenes.length}</a><a href="#method">Method</a>`;
 
-export const examplesDescription = `${data.scenes.length} official Three.js r186 examples, captured as published and again after f3d build with Studio. Same camera, same frame.`;
+export const examplesDescription = `${data.scenes.length} official Three.js r186 examples, live in your browser as published and again after f3d build with Studio, with matched captures.`;
+const liveLede =
+  liveCount === data.scenes.length
+    ? "Both versions of every one run live right here, under one seam, and captures from the same camera stand in while they load."
+    : `${liveCount} of them run live right here, both versions under one seam, and captures from the same camera stand in while they load.`;
 
 export function examplesPage(a: Asset) {
   return `
 <section class="hero xhero" aria-labelledby="hero-title"><div class="hero-bg" aria-hidden="true"></div><div class="wrap">
-<div class="hero-copy"><p class="pill"><span class="pulse" aria-hidden="true"></span>Studio on the Three.js examples<span class="sep" aria-hidden="true"></span><span class="warn">r186 · 1440 × 900</span></p>
+<div class="hero-copy"><p class="pill"><span class="pulse" aria-hidden="true"></span>Studio on the Three.js examples<span class="sep" aria-hidden="true"></span><span class="warn">r186 · live</span></p>
 <h1 class="d1" id="hero-title">${title(`${words(data.scenes.length)} Three.js examples, *relit*.`)}</h1>
-<div class="hero-side"><p class="lede">We took ${data.scenes.length} of the official Three.js examples, ran each one through <code>f3d build</code> with its default Studio look, and captured both versions from the same camera. Drag any seam to compare.</p>
+<div class="hero-side"><p class="lede">We took ${data.scenes.length} of the official Three.js examples, ran each one through <code>f3d build</code> with its default Studio look. ${liveLede}</p>
 <div class="cta"><a class="btn go" href="#viewer">Open the viewer${icon("down")}</a><a class="btn" href="#all">See all ${data.scenes.length}</a></div></div></div>
 ${strip()}
 </div></section>
@@ -95,11 +113,12 @@ ${strip()}
 <section class="sec" id="all" aria-labelledby="all-title"><div class="wrap"><div class="sec-head reveal"><h2 class="d3" id="all-title">${title(`All ${data.scenes.length}, *most changed first*.`)}</h2><p class="kicker">${copy(`Open any card to compare it full size. The bar shows how much of the frame Studio changed: the share of pixels where a color channel moved by 12 or more out of 255.`)}</p></div>
 <div class="xall" data-fig="cards"><div class="xtools">${seg("show", "Show", [["all", `All ${data.scenes.length}`], ["ours", `FrankenThreeD renderer · ${ours}`], ["theirs", `Three.js renderer · ${data.scenes.length - ours}`]], "all")}${seg("sort", "Order", [["changed", "Most changed"], ["name", "A to Z"]], "changed")}<p class="xcount" role="status" data-shown>${data.scenes.length} examples, most changed first</p></div>
 <ul class="xgrid">${ranked.map((s) => card(a, s, `#${s.slug}`)).join("")}</ul></div></div></section>
-<section class="sec" id="method" aria-labelledby="method-title"><div class="wrap"><div class="sec-head reveal"><h2 class="d3" id="method-title">${title("How these were *captured*.")}</h2></div>
+<section class="sec" id="method" aria-labelledby="method-title"><div class="wrap"><div class="sec-head reveal"><h2 class="d3" id="method-title">${title("How these were *made*.")}</h2></div>
 <ul class="xmethod reveal">
 <li><b>The pages</b><span>${copy(`Each example is the page Three.js publishes at r186 (\`${data.three.split(" at ")[1]!.slice(0, 8)}\`). The Studio side is the same page after \`f3d build\` with its automatic defaults.`)}</span></li>
-<li><b>The frame</b><span>${copy(`For the main views both sides run on a fixed clock with seeded randomness, so each pair shows the same moment from the same camera. Orbit views run live and repeat one pointer gesture on both sides.`)}</span></li>
-<li><b>The machine</b><span>${copy(`${data.machine}, ${data.size[0]} × ${data.size[1]} at a device pixel ratio of 1, on ${new Date(`${data.captured}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}.`)}</span></li>
+<li><b>Live</b><span>${copy(`The viewer loads both real pages from this site: the example exactly as published, and the folder \`f3d build\` wrote for it, as built. A drag in the picture reaches both at the same spot, so the two cameras turn together. Live runs where WebGPU does: recent Chrome, Edge and Safari.`)}</span></li>
+<li><b>The captures</b><span>${copy(`For the main views both sides run on a fixed clock with seeded randomness, so each pair shows the same moment from the same camera. Orbit views come from running pages that repeat one pointer gesture on both sides.`)}</span></li>
+<li><b>The machine</b><span>${copy(`Captured on ${data.machine}, ${data.size[0]} × ${data.size[1]} at a device pixel ratio of 1, on ${new Date(`${data.captured}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}.`)}</span></li>
 <li><b>The renderer</b><span>${copy(`${ours} examples draw through FrankenThreeD’s WebGPU renderer. The other ${data.scenes.length - ours} keep their own Three.js renderer, and Studio relights them there. Each card says which.`)}</span></li>
 <li><b>The credits</b><span>${copy(`The examples and their models belong to their authors. Each one links to its page on [threejs.org](https://threejs.org/examples/), where the credits are.`)}</span></li>
 </ul></div></section>`;

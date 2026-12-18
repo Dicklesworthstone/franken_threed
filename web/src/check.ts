@@ -18,7 +18,8 @@ const walk = (dir: string): string[] =>
 
 const files = walk(out);
 // The scenes are applications in their own right, built elsewhere. The checks below are about our pages.
-const pages = files.filter((f) => f.endsWith(".html") && !relative(out, f).startsWith("scenes/"));
+const ours = (f: string) => !/^(?:scenes|live)\//.test(relative(out, f));
+const pages = files.filter((f) => f.endsWith(".html") && ours(f));
 const local = (url: string) => !/^(?:[a-z]+:|\/\/|#|data:)/i.test(url);
 const resolves = (url: string) => {
   const path = decodeURI(url.split(/[?#]/)[0]!);
@@ -65,14 +66,14 @@ for (const page of pages) {
   }
 }
 
-for (const css of files.filter((f) => f.endsWith(".css"))) {
+for (const css of files.filter((f) => f.endsWith(".css") && ours(f))) {
   const text = (await Bun.file(css).text()).replace(/url\((["'])data:[\s\S]*?\1\)/g, "");
   for (const [, url] of text.matchAll(/url\(["']?([^"')]+)["']?\)/g))
     if (local(url!) && !resolves(url!.startsWith("/") ? url! : `/${relative(out, join(css, "..", url!))}`))
       problems.push(`${relative(out, css)}: ${url} does not resolve`);
 }
 
-for (const needed of ["scenes/LICENSE.txt", "scenes/three/LICENSE.txt", "robots.txt", "sitemap.xml", "icon.svg"])
+for (const needed of ["scenes/LICENSE.txt", "scenes/three/LICENSE.txt", "live/studio/LICENSE.txt", "live/three/LICENSE", "robots.txt", "sitemap.xml", "icon.svg"])
   if (!existsSync(join(out, needed))) problems.push(`${needed} is missing`);
 // Workers static assets refuse files over 25 MiB.
 for (const f of files) if (statSync(f).size > 25 * 1024 ** 2) problems.push(`${relative(out, f)} is over 25 MiB`);

@@ -4,7 +4,7 @@
  * Each run writes a new folder and swaps it in, moving the old one to .previous/. A build that fails
  * half way leaves the last good site in place, and nothing is ever deleted.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import manifest from "../scenes/manifest.json";
 import { home, homeNav } from "./home";
@@ -148,6 +148,16 @@ page("404.html", {
 /* ---------- Files ---------- */
 cpSync(join(root, "static"), out, { recursive: true, filter: (from) => !from.endsWith("home.css") });
 cpSync(join(root, "media"), join(out, "media"), { recursive: true });
+// The forty live example pairs (src/live.ts) run to hundreds of megabytes, so each build links them in place.
+const liveFiles = join(root, "live");
+if (!existsSync(liveFiles)) throw Error(`${liveFiles} is missing: run \`bun src/live.ts\` first.`);
+for (const name of new Bun.Glob("**/*").scanSync({ cwd: liveFiles, onlyFiles: true, dot: false })) {
+  if (name.endsWith(".f3d-report.json")) continue;
+  const dest = join(out, "live", name);
+  mkdirSync(dirname(dest), { recursive: true });
+  linkSync(join(liveFiles, name), dest);
+}
+emit("live/studio/LICENSE.txt", readFileSync(join(repo, "LICENSE")));
 for (const [font, pkg, file] of [
   ["inter-latin", "inter", "inter-latin-opsz-normal"],
   ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],

@@ -2,6 +2,7 @@ node_modules/
 out/
 .previous/
 .scenes/
+live/
 .preview/
 .wrangler/
 tmp/

@@ -170,6 +170,39 @@ async function examples(name: string, viewport: { width: number; height: number 
   await page.keyboard.press("Escape");
   if (await page.evaluate(() => document.body.classList.contains("expanded"))) fail(`${name} examples: Escape left full screen open`);
 
+  // Live: a desktop starts both pages by itself, a phone on the button. Both frames must draw, and a drag must reach both.
+  await page.evaluate(() => document.getElementById("viewer")!.scrollIntoView());
+  if (mobile) await page.locator("[data-live]").click();
+  const liveOk = await page
+    .waitForFunction(() => document.querySelector(".xstage")!.classList.contains("is-live"), null, { timeout: 90_000 })
+    .then(() => true)
+    .catch(() => false);
+  if (!liveOk) fail(`${name} examples: live never started (${await page.locator("[data-status]").textContent()})`);
+  else {
+    await page.waitForTimeout(3000);
+    const drawn = await page.locator(".xstage .live iframe").evaluateAll((frames) =>
+      frames.map((f) => {
+        const w = (f as HTMLIFrameElement).contentWindow as Window & { relayed?: number };
+        w.relayed = 0;
+        w.addEventListener("pointerdown", () => w.relayed!++, true);
+        w.addEventListener("pointerup", () => w.relayed!++, true);
+        return !!w.document.querySelector("canvas");
+      }),
+    );
+    if (drawn.length !== 2 || !drawn.every(Boolean)) fail(`${name} examples: live frames ${JSON.stringify(drawn)}`);
+    await page.locator(".xstage").evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    const box = (await page.locator(".xstage").boundingBox())!;
+    await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.4, box.y + box.height * 0.45, { steps: 8 });
+    await page.mouse.up();
+    const relayed = await page.locator(".xstage .live iframe").evaluateAll((frames) => frames.map((f) => ((f as HTMLIFrameElement).contentWindow as Window & { relayed?: number }).relayed));
+    if (!relayed.every((n) => n === 2)) fail(`${name} examples: the drag reached the frames ${JSON.stringify(relayed)} times`);
+    if (capture) await page.screenshot({ path: join(shots, `${name}-examples-live.png`) });
+    await page.locator("[data-live]").click();
+    if (await page.locator(".xstage .live iframe").count()) fail(`${name} examples: Stop live left frames running`);
+  }
+
   await page.locator("#all").scrollIntoViewIfNeeded();
   await page.waitForFunction(() => "ready" in document.querySelector<HTMLElement>("#all [data-fig]")!.dataset, null, { timeout: 15_000 }).catch(() => fail(`${name} examples: the cards never started`));
   await page.locator('[data-seg="show"] [data-v="theirs"]').click();

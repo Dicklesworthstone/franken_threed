@@ -2973,6 +2973,80 @@ a.file:hover {
 .xconsole .btn[aria-pressed="true"] {
   border-color: var(--x);
 }
+.xconsole-go {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+[data-live][aria-pressed="false"] svg:nth-of-type(2),
+[data-live][aria-pressed="true"] svg:nth-of-type(1) {
+  display: none;
+}
+.xview-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1.1rem;
+  margin: 0;
+}
+.xview-links [hidden] {
+  display: none;
+}
+
+/* Live: both real pages in frames over the captures, revealed once they have loaded. */
+.xstage .live {
+  opacity: 0;
+  transition: opacity 0.5s;
+}
+.xstage.is-live .live {
+  opacity: 1;
+}
+.xstage.is-live {
+  cursor: grab;
+}
+.xstage.is-live:active {
+  cursor: grabbing;
+}
+.xstage.is-live .seam {
+  cursor: ew-resize;
+}
+.xstage.is-live .flip-hit {
+  pointer-events: none;
+}
+/* On a wide screen the examples keep their stats, credits and controls along the top, so live labels sit along the bottom. */
+@media (min-width: 700px) {
+  .xstage.is-live .side {
+    top: auto;
+    bottom: 0.9rem;
+  }
+}
+.xstage[data-mode="pair"] .live:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+}
+.xstage[data-mode="pair"] .live iframe {
+  position: relative;
+  inset: auto;
+  clip-path: none;
+}
+.xstage.warming::after {
+  content: "";
+  position: absolute;
+  z-index: 7;
+  inset: 0 0 auto;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--x), transparent) no-repeat;
+  background-size: 35% 100%;
+  animation: warming 1.3s linear infinite;
+}
+@keyframes warming {
+  from {
+    background-position: -50% 0;
+  }
+  to {
+    background-position: 150% 0;
+  }
+}
 [data-expand] svg + svg,
 [data-expand][aria-pressed="true"] svg:first-of-type {
   display: none;
@@ -3073,11 +3147,11 @@ body.expanded {
 /* The picture takes what the header and the controls leave of the window. */
 .xview.is-expanded .xstage {
   flex: none;
-  width: min(100%, calc((100svh - 13rem) * 1.6));
+  width: min(100%, calc((100svh - 15rem) * 1.6));
   margin-inline: auto;
 }
 .xview.is-expanded .xstage[data-mode="pair"] {
-  width: min(100%, calc((100svh - 13rem) * 3.2));
+  width: min(100%, calc((100svh - 15rem) * 3.2));
 }
 .xview.is-expanded :is(.xview-head, .xconsole, .status) {
   width: min(100%, 90rem);
@@ -3299,12 +3373,16 @@ body.expanded {
     grid-row: 2;
     font-size: 1.55rem;
   }
-  .xview-file {
+  .xview-links {
     grid-row: 3;
   }
   .xview-nav {
     grid-column: 2;
     grid-row: 2 / 4;
+  }
+  .xstage[data-mode="pair"] .live:not([hidden]) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: repeat(2, minmax(0, 1fr));
   }
   .xconsole {
     flex-direction: column;
@@ -3363,6 +3441,11 @@ body.expanded {
 @media (prefers-reduced-motion: reduce) {
   .xmini.settle {
     transition: none;
+  }
+  .xstage.warming::after {
+    animation: none;
+    background-size: 100% 100%;
+    opacity: 0.5;
   }
   .xcard-link:hover {
     transform: none;

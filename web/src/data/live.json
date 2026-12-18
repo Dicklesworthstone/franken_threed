@@ -1,0 +1,410 @@
+{
+ "built": {
+  "commit": "d9f0dc9b36e598565aba83b8d2c7db182093fb3e",
+  "uncommitted": 0,
+  "date": "2026-12-18",
+  "three": "r186 at 148ef33ecb6d2502ff796d4554abd1549c95d519"
+ },
+ "scenes": {
+  "webgl_animation_keyframes": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_animation_keyframes/webgl_animation_keyframes.html",
+   "stock": "/live/three/examples/webgl_animation_keyframes.html",
+   "bytes": {
+    "studio": 10455736,
+    "stock": 6751999
+   },
+   "problems": []
+  },
+  "webgpu_postprocessing_lensflare": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_postprocessing_lensflare/webgpu_postprocessing_lensflare.html",
+   "stock": "/live/three/examples/webgpu_postprocessing_lensflare.html",
+   "bytes": {
+    "studio": 5877667,
+    "stock": 7355361
+   },
+   "problems": []
+  },
+  "webgl_postprocessing_advanced": {
+   "route": "theirs",
+   "studio": "/live/studio/webgl_postprocessing_advanced/webgl_postprocessing_advanced.html",
+   "stock": "/live/three/examples/webgl_postprocessing_advanced.html",
+   "bytes": {
+    "studio": 2025886,
+    "stock": 3132337
+   },
+   "problems": []
+  },
+  "webgl_instancing_dynamic": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_instancing_dynamic/webgl_instancing_dynamic.html",
+   "stock": "/live/three/examples/webgl_instancing_dynamic.html",
+   "bytes": {
+    "studio": 5911923,
+    "stock": 2168024
+   },
+   "problems": []
+  },
+  "webgl_shadowmap_performance": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_shadowmap_performance/webgl_shadowmap_performance.html",
+   "stock": "/live/three/examples/webgl_shadowmap_performance.html",
+   "bytes": {
+    "studio": 6197528,
+    "stock": 2575653
+   },
+   "problems": []
+  },
+  "webgpu_shadowmap": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_shadowmap/webgpu_shadowmap.html",
+   "stock": "/live/three/examples/webgpu_shadowmap.html",
+   "bytes": {
+    "studio": 2667912,
+    "stock": 4099119
+   },
+   "problems": []
+  },
+  "webgpu_performance_renderbundle": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_performance_renderbundle/webgpu_performance_renderbundle.html",
+   "stock": "/live/three/examples/webgpu_performance_renderbundle.html",
+   "bytes": {
+    "studio": 2669746,
+    "stock": 4100571
+   },
+   "problems": []
+  },
+  "webgpu_postprocessing_godrays": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_postprocessing_godrays/webgpu_postprocessing_godrays.html",
+   "stock": "/live/three/examples/webgpu_postprocessing_godrays.html",
+   "bytes": {
+    "studio": 2897231,
+    "stock": 4373449
+   },
+   "problems": []
+  },
+  "webgl_postprocessing_unreal_bloom": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_postprocessing_unreal_bloom/webgl_postprocessing_unreal_bloom.html",
+   "stock": "/live/three/examples/webgl_postprocessing_unreal_bloom.html",
+   "bytes": {
+    "studio": 11822308,
+    "stock": 8217189
+   },
+   "problems": []
+  },
+  "webgl_postprocessing_gtao": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_postprocessing_gtao/webgl_postprocessing_gtao.html",
+   "stock": "/live/three/examples/webgl_postprocessing_gtao.html",
+   "bytes": {
+    "studio": 10655761,
+    "stock": 6957960
+   },
+   "problems": []
+  },
+  "webgl_shadowmap": {
+   "route": "theirs",
+   "studio": "/live/studio/webgl_shadowmap/webgl_shadowmap.html",
+   "stock": "/live/three/examples/webgl_shadowmap.html",
+   "bytes": {
+    "studio": 1866495,
+    "stock": 2852294
+   },
+   "problems": []
+  },
+  "webgl_materials_car": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_materials_car/webgl_materials_car.html",
+   "stock": "/live/three/examples/webgl_materials_car.html",
+   "bytes": {
+    "studio": 9427869,
+    "stock": 5722722
+   },
+   "problems": []
+  },
+  "webgl_loader_gltf_avif": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_loader_gltf_avif/webgl_loader_gltf_avif.html",
+   "stock": "/live/three/examples/webgl_loader_gltf_avif.html",
+   "bytes": {
+    "studio": 6519947,
+    "stock": 2906684
+   },
+   "problems": []
+  },
+  "webgl_loader_gltf_compressed": {
+   "route": "theirs",
+   "studio": "/live/studio/webgl_loader_gltf_compressed/webgl_loader_gltf_compressed.html",
+   "stock": "/live/three/examples/webgl_loader_gltf_compressed.html",
+   "bytes": {
+    "studio": 6751240,
+    "stock": 7837346
+   },
+   "problems": []
+  },
+  "webgl_morphtargets_face": {
+   "route": "theirs",
+   "studio": "/live/studio/webgl_morphtargets_face/webgl_morphtargets_face.html",
+   "stock": "/live/three/examples/webgl_morphtargets_face.html",
+   "bytes": {
+    "studio": 2371343,
+    "stock": 3422824
+   },
+   "problems": []
+  },
+  "webgl_loader_gltf_sheen": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_loader_gltf_sheen/webgl_loader_gltf_sheen.html",
+   "stock": "/live/three/examples/webgl_loader_gltf_sheen.html",
+   "bytes": {
+    "studio": 10463589,
+    "stock": 6764660
+   },
+   "problems": []
+  },
+  "webgpu_postprocessing_ssr": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_postprocessing_ssr/webgpu_postprocessing_ssr.html",
+   "stock": "/live/three/examples/webgpu_postprocessing_ssr.html",
+   "bytes": {
+    "studio": 6902222,
+    "stock": 8379449
+   },
+   "problems": []
+  },
+  "webgl_animation_skinning_blending": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_animation_skinning_blending/webgl_animation_skinning_blending.html",
+   "stock": "/live/three/examples/webgl_animation_skinning_blending.html",
+   "bytes": {
+    "studio": 8130126,
+    "stock": 4506437
+   },
+   "problems": []
+  },
+  "webgl_animation_multiple": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_animation_multiple/webgl_animation_multiple.html",
+   "stock": "/live/three/examples/webgl_animation_multiple.html",
+   "bytes": {
+    "studio": 8120646,
+    "stock": 4497039
+   },
+   "problems": []
+  },
+  "webgl_lights_physical": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_lights_physical/webgl_lights_physical.html",
+   "stock": "/live/three/examples/webgl_lights_physical.html",
+   "bytes": {
+    "studio": 9163840,
+    "stock": 5513168
+   },
+   "problems": []
+  },
+  "webgpu_water": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_water/webgpu_water.html",
+   "stock": "/live/three/examples/webgpu_water.html",
+   "bytes": {
+    "studio": 5221760,
+    "stock": 6699341
+   },
+   "problems": []
+  },
+  "webgpu_postprocessing_dof_basic": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_postprocessing_dof_basic/webgpu_postprocessing_dof_basic.html",
+   "stock": "/live/three/examples/webgpu_postprocessing_dof_basic.html",
+   "bytes": {
+    "studio": 4405200,
+    "stock": 5882221
+   },
+   "problems": []
+  },
+  "webgpu_postprocessing_ssr_denoise": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_postprocessing_ssr_denoise/webgpu_postprocessing_ssr_denoise.html",
+   "stock": "/live/three/examples/webgpu_postprocessing_ssr_denoise.html",
+   "bytes": {
+    "studio": 12474447,
+    "stock": 13952787
+   },
+   "problems": []
+  },
+  "webgl_watch": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_watch/webgl_watch.html",
+   "stock": "/live/three/examples/webgl_watch.html",
+   "bytes": {
+    "studio": 9341623,
+    "stock": 5657798
+   },
+   "problems": []
+  },
+  "webgpu_generator_city": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_generator_city/webgpu_generator_city.html",
+   "stock": "/live/three/examples/webgpu_generator_city.html",
+   "bytes": {
+    "studio": 2908912,
+    "stock": 4372517
+   },
+   "problems": []
+  },
+  "webgl_lightprobes_sponza": {
+   "route": "theirs",
+   "studio": "/live/studio/webgl_lightprobes_sponza/webgl_lightprobes_sponza.html",
+   "stock": "/live/three/examples/webgl_lightprobes_sponza.html",
+   "bytes": {
+    "studio": 1293074,
+    "stock": 2395868
+   },
+   "problems": []
+  },
+  "webgpu_custom_fog": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_custom_fog/webgpu_custom_fog.html",
+   "stock": "/live/three/examples/webgpu_custom_fog.html",
+   "bytes": {
+    "studio": 2693476,
+    "stock": 4158165
+   },
+   "problems": []
+  },
+  "webgpu_postprocessing_sss": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_postprocessing_sss/webgpu_postprocessing_sss.html",
+   "stock": "/live/three/examples/webgpu_postprocessing_sss.html",
+   "bytes": {
+    "studio": 6908173,
+    "stock": 8384515
+   },
+   "problems": []
+  },
+  "games_fps": {
+   "route": "ours",
+   "studio": "/live/studio/games_fps/games_fps.html",
+   "stock": "/live/three/examples/games_fps.html",
+   "bytes": {
+    "studio": 6077042,
+    "stock": 2453606
+   },
+   "problems": []
+  },
+  "webgpu_loader_gltf_transmission": {
+   "route": "ours",
+   "studio": "/live/studio/webgpu_loader_gltf_transmission/webgpu_loader_gltf_transmission.html",
+   "stock": "/live/three/examples/webgpu_loader_gltf_transmission.html",
+   "bytes": {
+    "studio": 11809737,
+    "stock": 8894697
+   },
+   "problems": []
+  },
+  "webgl_materials_physical_transmission_alpha": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_materials_physical_transmission_alpha/webgl_materials_physical_transmission_alpha.html",
+   "stock": "/live/three/examples/webgl_materials_physical_transmission_alpha.html",
+   "bytes": {
+    "studio": 13193280,
+    "stock": 9505805
+   },
+   "problems": []
+  },
+  "webgl_materials_physical_transmission": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_materials_physical_transmission/webgl_materials_physical_transmission.html",
+   "stock": "/live/three/examples/webgl_materials_physical_transmission.html",
+   "bytes": {
+    "studio": 6504108,
+    "stock": 2771050
+   },
+   "problems": []
+  },
+  "webgl_marchingcubes": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_marchingcubes/webgl_marchingcubes.html",
+   "stock": "/live/three/examples/webgl_marchingcubes.html",
+   "bytes": {
+    "studio": 6853578,
+    "stock": 3065380
+   },
+   "problems": []
+  },
+  "webgl_tonemapping": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_tonemapping/webgl_tonemapping.html",
+   "stock": "/live/three/examples/webgl_tonemapping.html",
+   "bytes": {
+    "studio": 12114100,
+    "stock": 8421249
+   },
+   "problems": []
+  },
+  "webgl_materials_envmaps_groundprojected": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_materials_envmaps_groundprojected/webgl_materials_envmaps_groundprojected.html",
+   "stock": "/live/three/examples/webgl_materials_envmaps_groundprojected.html",
+   "bytes": {
+    "studio": 9578677,
+    "stock": 5891243
+   },
+   "problems": []
+  },
+  "webgl_performance": {
+   "route": "ours",
+   "studio": "/live/studio/webgl_performance/webgl_performance.html",
+   "stock": "/live/three/examples/webgl_performance.html",
+   "bytes": {
+    "studio": 14587333,
+    "stock": 10899611
+   },
+   "problems": []
+  },
+  "webgpu_compute_particles_fluid": {
+   "route": "ours",
+   "studio": "/live/studio/webgpu_compute_particles_fluid/webgpu_compute_particles_fluid.html",
+   "stock": "/live/three/examples/webgpu_compute_particles_fluid.html",
+   "bytes": {
+    "studio": 7663186,
+    "stock": 4727482
+   },
+   "problems": []
+  },
+  "webgpu_skinning_instancing_individual": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_skinning_instancing_individual/webgpu_skinning_instancing_individual.html",
+   "stock": "/live/three/examples/webgpu_skinning_instancing_individual.html",
+   "bytes": {
+    "studio": 6103817,
+    "stock": 7579660
+   },
+   "problems": []
+  },
+  "webgpu_tsl_procedural_terrain": {
+   "route": "theirs",
+   "studio": "/live/studio/webgpu_tsl_procedural_terrain/webgpu_tsl_procedural_terrain.html",
+   "stock": "/live/three/examples/webgpu_tsl_procedural_terrain.html",
+   "bytes": {
+    "studio": 4220067,
+    "stock": 5651135
+   },
+   "problems": []
+  },
+  "webgpu_materials_lightmap": {
+   "route": "ours",
+   "studio": "/live/studio/webgpu_materials_lightmap/webgpu_materials_lightmap.html",
+   "stock": "/live/three/examples/webgpu_materials_lightmap.html",
+   "bytes": {
+    "studio": 7198851,
+    "stock": 4314720
+   },
+   "problems": []
+  }
+ }
+}
