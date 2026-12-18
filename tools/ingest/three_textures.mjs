@@ -796,10 +796,11 @@ export function createGpuThreeTextures(device,{
     if(d.levels===1||d.sampler.lodMaxClamp===0)return null;
     const wrap={wrapX:d.sampler.addressModeU==='repeat',wrapY:d.sampler.addressModeV==='repeat'};
     if(hint.kind==='alpha-cutout')
-      return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,isSrgb:srgb});
+      return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,
+        bilinear:d.sampler.minFilter==='linear',isSrgb:srgb});
     const n=hint.normalTexture,normal=normalUploads.get(n);
     if(!normal||srgb||normal.width!==d.width||normal.height!==d.height||normal.flipY!==d.flipY||!matchingUV(t,n))return null;
-    return foldToksvigNormalVarianceMips(normal,base,wrap);
+    return foldToksvigNormalVarianceMips(normal,base,{...wrap,directional:true});
   }
   function upload(t,r,d){
     if(d.externalTexture){r.version=t.version;r.resource.sourceVersion=t.source.version;return;}

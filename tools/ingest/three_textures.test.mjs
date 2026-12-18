@@ -7,6 +7,7 @@ import {createGpuThreeTextures,createThreeTextureBindings} from './three_texture
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
 import {textureDevice} from './fixtures/gpu_texture_device.mjs';
+import {foldToksvigNormalVarianceMips, foldToksvigRoughnessScalar, generateCoveragePreservingAlphaMips} from './asset_conditioning.mjs';
 const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const make=(w=2,h=2,format=T.RGBAFormat)=>{
@@ -162,6 +163,57 @@ test('opt-in scene mips use accepted normal pixels and reject incompatible map u
         assert.deepEqual([...d.textureWrites[0].destination.texture.levels[0].slice(0,4)],[255,0,0,255]);
       }
     }finally{bridge.dispose();}
+  }
+});
+
+test('bilinear cutout coverage includes repeat seams and clamped half texels', () => {
+  const base = {width:8, height:8, data:Uint8Array.from({length:256}, (_,i) => (i >> 2)%8 < 3 ? 255 : 0)};
+  for (const wrapX of [false, true]) {
+    const error = bilinear => {
+      const mip = generateCoveragePreservingAlphaMips(base, {shaderCutoff:true, wrapX, bilinear})[2];
+      const a = mip.data[3], b = mip.data[7];
+      let hits = 0;
+      for (let i = 0; i < 4096; i++) {
+        const x = (i + .5)/2048 - .5;
+        const t = wrapX ? 1 - Math.abs(1 - Math.abs(x)) : Math.max(0, Math.min(1,x));
+        if (a + (b-a)*t >= 127.5) hits++;
+      }
+      return Math.abs(hits/4096 - 3/8);
+    };
+    assert.ok(error(true) < .002 && error(false) > .01);
+  }
+});
+
+test('rotating a stripe preserves its bilinear silhouette through the 2x2 mip', () => {
+  const width=128;
+  const coverage=horizontal=>{
+    const data=new Uint8Array(width*width*4);
+    for(let i=0;i<width*width;i++)
+      if((horizontal ? Math.floor(i/width) : i%width)<33)data[4*i+3]=255;
+    const mip=generateCoveragePreservingAlphaMips({width,height:width,data},{shaderCutoff:true}).at(-2);
+    const a=mip.data[3],b=mip.data[horizontal?11:7];
+    return (a-127.5)/(a-b);
+  };
+  const x=coverage(false),y=coverage(true);
+  assert.ok(Math.abs(x-33/128)<.001 && Math.abs(y-33/128)<.001, JSON.stringify({x,y}));
+});
+
+test('normal moments retain rectangular and odd footprints and distinguish grooves from isotropic noise', () => {
+  const x = [160,128,250,255], y = [128,160,250,255];
+  const mirror = ([u,v,z,a]) => [255-u,255-v,z,a];
+  for (const [width,height] of [[8,2],[5,3],[1,8]]) {
+    const image = pixels => ({width,height,data:Uint8Array.from(Array.from({length:width*height},
+      (_,i) => pixels[i%pixels.length]).flat())});
+    const rough = image([[31,40,52,255]]);
+    const calc = (pixels, directional) => foldToksvigNormalVarianceMips(image(pixels),rough,{directional}).at(-1).data;
+    const axial = [x,mirror(x)], noise = [...axial,y,mirror(y)];
+    const scalar = calc(axial,false), groove = calc(axial,true);
+    const residual = width*height%2 ? 1/(width*height) : 0;
+    const len = Math.hypot(65*residual,residual,245)/Math.hypot(65,1,245);
+    assert.equal(scalar[1],Math.round(255*foldToksvigRoughnessScalar(40/255,len)));
+    assert.deepEqual([...calc([x],true)],[31,40,52,255]);
+    assert.ok(groove[1] < calc(noise,true)[1] && groove[1] > 40);
+    assert.equal(groove[1],calc([y,mirror(y)],true)[1]);
   }
 });
 

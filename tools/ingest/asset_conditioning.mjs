@@ -169,61 +169,96 @@ export function generateKaiserMipChain(base, opts = {}) {
   return levels;
 }
 
-export function foldToksvigRoughnessScalar(baseRoughness, nAvgLen) {
+export function foldToksvigRoughnessScalar(baseRoughness, nAvgLen, spread = 1) {
   const r = Math.max(0, Math.min(1, baseRoughness));
   const len = Math.max(0, Math.min(1, nAvgLen));
   if (len >= 1 - 1e-6) return r;
   const sigma2 = Math.max(0, Math.min(4, (1 - len) / Math.max(len, 1e-4)));
   const r2 = r * r;
-  return Math.pow(Math.max(0, Math.min(1, r2 * r2 + 2 * sigma2)), 0.25);
+  return Math.pow(Math.max(0, Math.min(1, r2 * r2 + 2 * sigma2 * spread)), 0.25);
 }
 
 /**
  * Folds sub-texel normal-map variance from `normalBase` into glTF metallic-roughness
  * mips `1..N` (Green channel), leaving mip 0 and flat-normal maps bit-identical.
  */
-export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, { wrapX = true, wrapY = true } = {}) {
+export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
+  wrapX = true, wrapY = true, directional = false,
+} = {}) {
   const levels = generateKaiserMipChain(roughnessBase, { isSrgb: false, wrapX, wrapY });
   const nw = normalBase.width;
   const nh = normalBase.height;
-  const unitN = new Float32Array(nw * nh * 3);
-  for (let i = 0; i < nw * nh; i++) {
+  if (levels.length === 1) return levels;
+  // Only nested footprints can reuse sums. Uneven partitions must keep
+  // their original boundaries in mip zero, including the last row/column.
+  const nested = nw === roughnessBase.width && nh === roughnessBase.height &&
+    (nw & (nw - 1)) === 0 && (nh & (nh - 1)) === 0;
+  const stride = directional ? 5 : 3;
+  const sums = nested ? new Float64Array(levels[1].width * levels[1].height * stride) : null;
+  const unitN = nested ? null : new Float32Array(nw * nh * 3);
+  function unpack(i, dst, at) {
     const o = i * 4;
     const x = (normalBase.data[o] / 255) * 2 - 1;
     const y = (normalBase.data[o + 1] / 255) * 2 - 1;
     const z = (normalBase.data[o + 2] / 255) * 2 - 1;
     const l = Math.hypot(x, y, z);
-    unitN[i * 3] = l > 1e-6 ? x / l : 0;
-    unitN[i * 3 + 1] = l > 1e-6 ? y / l : 0;
-    unitN[i * 3 + 2] = l > 1e-6 ? z / l : 1;
+    dst[at] = l > 1e-6 ? x / l : 0;
+    dst[at + 1] = l > 1e-6 ? y / l : 0;
+    dst[at + 2] = l > 1e-6 ? z / l : 1;
   }
+  if (unitN) for (let i = 0; i < nw * nh; i++) unpack(i, unitN, i * 3);
+  const lane = new Float32Array(3);
 
   for (let lvl = 1; lvl < levels.length; lvl++) {
     const mip = levels[lvl];
     const mw = mip.width;
     const mh = mip.height;
+    const sw = nested ? levels[lvl - 1].width : nw;
+    const sh = nested ? levels[lvl - 1].height : nh;
     for (let y = 0; y < mh; y++) {
-      const y0 = Math.floor((y * nh) / mh);
-      const y1 = Math.min(nh, Math.max(y0 + 1, Math.floor(((y + 1) * nh) / mh)));
+      const y0 = Math.floor((y * sh) / mh);
+      const y1 = Math.min(sh, Math.max(y0 + 1, Math.floor(((y + 1) * sh) / mh)));
       for (let x = 0; x < mw; x++) {
-        const x0 = Math.floor((x * nw) / mw);
-        const x1 = Math.min(nw, Math.max(x0 + 1, Math.floor(((x + 1) * nw) / mw)));
-        let sx = 0, sy = 0, sz = 0, cnt = 0;
+        const x0 = Math.floor((x * sw) / mw);
+        const x1 = Math.min(sw, Math.max(x0 + 1, Math.floor(((x + 1) * sw) / mw)));
+        let sx = 0, sy = 0, sz = 0, diff = 0, cross = 0;
         for (let py = y0; py < y1; py++) {
           for (let px = x0; px < x1; px++) {
-            const ni = (py * nw + px) * 3;
-            sx += unitN[ni];
-            sy += unitN[ni + 1];
-            sz += unitN[ni + 2];
-            cnt++;
+            const i = py * sw + px;
+            if (nested && lvl > 1) {
+              const at = i * stride;
+              sx += sums[at]; sy += sums[at + 1]; sz += sums[at + 2];
+              if (directional) { diff += sums[at + 3]; cross += sums[at + 4]; }
+            } else {
+              if (nested) unpack(i, lane, 0);
+              const src = unitN ?? lane, at = nested ? 0 : i * 3;
+              const u = src[at], v = src[at + 1];
+              sx += u; sy += v; sz += src[at + 2];
+              if (directional) { diff += u*u - v*v; cross += 2*u*v; }
+            }
           }
         }
-        if (cnt === 0) continue;
+        if (nested) {
+          // Write behind the read cursor, keeping unnormalized sums even
+          // for flat children that need no adjustment at their own level.
+          const at = (y * mw + x) * stride;
+          sums[at] = sx; sums[at + 1] = sy; sums[at + 2] = sz;
+          if (directional) { sums[at + 3] = diff; sums[at + 4] = cross; }
+        }
+        const cnt = nested ? (nw / mw) * (nh / mh) : (x1 - x0) * (y1 - y0);
         const avgLen = Math.min(1, Math.hypot(sx / cnt, sy / cnt, sz / cnt));
         if (avgLen >= 1 - 1e-5) continue;
+        // A scalar roughness widens both axes. Taper that correction for
+        // grooves using the rotationally invariant covariance eigenvalue gap.
+        let spread = 1;
+        if (directional) {
+          const u = sx / cnt, v = sy / cnt;
+          const gap2 = (diff / cnt - u*u + v*v) ** 2 + (cross / cnt - 2*u*v) ** 2;
+          spread -= 0.75 * Math.min(1, gap2 / (1 - avgLen * avgLen) ** 2);
+        }
         const idx = (y * mw + x) * 4;
         const rU8 = mip.data[idx + 1];
-        const folded = roundU8(foldToksvigRoughnessScalar(rU8 / 255, avgLen));
+        const folded = roundU8(foldToksvigRoughnessScalar(rU8 / 255, avgLen, spread));
         mip.data[idx + 1] = Math.max(rU8, folded);
       }
     }
@@ -242,6 +277,56 @@ export function measureAlphaCoverage(img, alphaTest = 0.5) {
   return cov / n;
 }
 
+// Signed corner distances to the cutoff. Split at the two possible vertical
+// edge crossings. Inside each strip a row is full, empty, or has passing
+// width n(y)/d(y), where both n and d are linear. Integrating the ratio
+// avoids biasing thin horizontal features with a fixed number of rows.
+function passingArea(a,b,c,d) {
+  const left = a*c < 0 ? a/(a-c) : 1;
+  const right = b*d < 0 ? b/(b-d) : 1;
+  let sum = 0, y = 0, l = a, r = b;
+  for (const end of [Math.min(left,right), Math.max(left,right), 1]) {
+    if (end === y) continue;
+    const u = end === 1 ? c : end === left ? 0 : a+(c-a)*end;
+    const v = end === 1 ? d : end === right ? 0 : b+(d-b)*end;
+    if (l+u >= 0 && r+v >= 0) {
+      sum += end-y;
+    } else if (l+u > 0 || r+v > 0) {
+      const n0 = Math.max(l,r), n1 = Math.max(u,v);
+      const d0 = Math.abs(l-r), d1 = Math.abs(u-v), delta = d1-d0;
+      // At a saddle endpoint the ratio is constant. For nearly parallel
+      // edges the midpoint gives the same limit without cancellation.
+      const mean = d0 === 0 || d1 === 0 || Math.abs(delta) <= 1e-6*(d0+d1)
+        ? (n0+n1)/(d0+d1)
+        : (n1-n0)/delta + (n0*d1-n1*d0)*Math.log(d1/d0)/(delta*delta);
+      sum += (end-y)*mean;
+    }
+    y = end; l = u; r = v;
+  }
+  return sum;
+}
+
+// Repeat includes the last-to-first seam. Clamp contributes two half-texel
+// strips with the edge value extended to the boundary.
+function filteredCoverage({width: w, height: h, data}, codes, cut, wrapX, wrapY) {
+  let sum = 0;
+  for (let y = wrapY ? 0 : -1; y < h; y++) {
+    const top = Math.max(y, 0) * w;
+    const bottom = (y + 1 < h ? y + 1 : wrapY ? 0 : h - 1) * w;
+    const dy = !wrapY && (y < 0 || y === h - 1) ? 0.5 : 1;
+    for (let x = wrapX ? 0 : -1; x < w; x++) {
+      const left = Math.max(x, 0), right = x + 1 < w ? x + 1 : wrapX ? 0 : w - 1;
+      const a = codes[data[4*(top + left) + 3]], b = codes[data[4*(top + right) + 3]];
+      const c = codes[data[4*(bottom + left) + 3]], d = codes[data[4*(bottom + right) + 3]];
+      if (Math.max(a,b,c,d) < cut) continue;
+      const area = !wrapX && (x < 0 || x === w - 1) ? dy * 0.5 : dy;
+      if (Math.min(a,b,c,d) >= cut) { sum += area; continue; }
+      sum += area * passingArea(a-cut,b-cut,c-cut,d-cut);
+    }
+  }
+  return sum / (w*h);
+}
+
 /**
  * Generates coverage-preserving alpha-test (`MASK`) mipmaps with alpha-weighted
  * sRGB Kaiser RGB filtering and bisection alpha scaling per mip `1..N`.
@@ -249,6 +334,7 @@ export function measureAlphaCoverage(img, alphaTest = 0.5) {
 export function generateCoveragePreservingAlphaMips(base, {
   alphaTest = 0.5,
   shaderCutoff = false,
+  bilinear = shaderCutoff,
   isSrgb = true,
   wrapX = true,
   wrapY = true,
@@ -260,21 +346,36 @@ export function generateCoveragePreservingAlphaMips(base, {
   const lower = Math.floor(cutoff * 255);
   const thresh = shaderCutoff ? lower + Number(Math.fround(lower / 255) < cutoff)
     : roundU8(Math.max(1 / 255, Math.min(254 / 255, alphaTest)));
-  const targetCov = measureAlphaCoverage(base, thresh / 255);
-  if (targetCov <= 0 || targetCov >= 1) return levels;
+  const centerTarget = measureAlphaCoverage(base, thresh / 255);
+  if (centerTarget <= 0 || centerTarget >= 1) return levels;
+  const cut = Math.fround(thresh / 255) === cutoff ? thresh : cutoff * 255;
+  const codes = Uint8Array.from({length: 256}, (_, i) => i);
+  const target = bilinear ? filteredCoverage(base, codes, cut, wrapX, wrapY) : centerTarget;
 
   for (let lvl = 1; lvl < levels.length; lvl++) {
     const mip = levels[lvl];
     const n = mip.width * mip.height;
-    const rawA = new Float32Array(n);
-    for (let i = 0; i < n; i++) rawA[i] = mip.data[i * 4 + 3] / 255;
+    // A single texel has no filter footprint. Keep the discrete decision
+    // there and for nearest sampling, including exact UNORM cutoff ties.
+    const filtered = bilinear && n > 1;
+    const targetCov = filtered ? target : centerTarget;
+    const present = new Uint8Array(256);
+    for (let i = 3; i < mip.data.length; i += 4) present[mip.data[i]] = 1;
+    let last;
     const evalCov = (s) => {
+      let changed = false;
+      for (let i = 0; i < 256; i++) if (present[i]) {
+        const q = roundU8(Math.fround(i / 255) * s);
+        if (codes[i] !== q) { codes[i] = q; changed = true; }
+      }
+      if (!changed && last !== undefined) return last;
+      if (filtered) return last = filteredCoverage(mip, codes, cut, wrapX, wrapY);
       let c = 0;
-      for (let i = 0; i < n; i++) if (roundU8(rawA[i] * s) >= thresh) c++;
-      return c / n;
+      for (let i = 3; i < mip.data.length; i += 4) if (codes[mip.data[i]] >= thresh) c++;
+      return last = c / n;
     };
     let lo = 0.0625, hi = 16.0, bestScale = 1.0, bestErr = Math.abs(evalCov(1.0) - targetCov);
-    for (let it = 0; it < 24; it++) {
+    for (let it = 0; it < 24 && bestErr > 0; it++) {
       const mid = 0.5 * (lo + hi);
       const cov = evalCov(mid);
       const err = Math.abs(cov - targetCov);
@@ -282,7 +383,8 @@ export function generateCoveragePreservingAlphaMips(base, {
       if (cov < targetCov) lo = mid; else hi = mid;
     }
     for (let i = 0; i < n; i++) {
-      mip.data[i * 4 + 3] = roundU8(rawA[i] * bestScale);
+      const j = i * 4 + 3;
+      mip.data[j] = roundU8(Math.fround(mip.data[j] / 255) * bestScale);
     }
   }
   return levels;
