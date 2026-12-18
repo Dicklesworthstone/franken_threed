@@ -4,6 +4,7 @@
 // Buffers are COPY_SRC|COPY_DST; this is a packed-layout upload/readback proof only.
 
 import { createDirectPersistentPackedBufferRunner } from "./direct_reference.js";
+import { measureBridgeRound, startupNotes } from "./bridge_measurement.js";
 
 export const WORKLOAD_B_MEASURE_ROUNDS = 5;
 export const WORKLOAD_B_MEASURE_WARMUP = 16;
@@ -599,7 +600,8 @@ export async function testWorkloadBVariants(host, wasmExports) {
  * - Records raw per-frame rows for measured frames only, plus per-variant median and p95 of cpu_ms and gpu_elapsed_ms
  * - NO cross-variant ratios, rankings, or speedup wording
  */
-export async function testWorkloadBMeasurementMode(host, wasmExports) {
+export async function testWorkloadBMeasurementMode(host, wasmExports,
+  startup = { wasm_fetch_ms: "unavailable", wasm_instantiate_ms: "unavailable" }) {
   if (!host || !host.device) throw new Error("WebGpuBridgeHost device not initialized");
 
   const recordCount = WORKLOAD_B_RECORD_COUNT;
@@ -883,18 +885,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
     initPasses.push(passData);
   }
 
-  // Resource-timing entry for f3d_runtime_bg.wasm measures download duration (wasm_fetch_ms).
-  // Wasm instantiate time is unavailable in this lane without modifying gpu_bridge_test.html.
-  let wasmFetchMs = "unavailable";
-  if (typeof performance !== "undefined" && typeof performance.getEntriesByType === "function") {
-    const res = performance
-      .getEntriesByType("resource")
-      ?.find((e) => e.name?.includes("f3d_runtime_bg.wasm"));
-    if (res?.duration != null) wasmFetchMs = res.duration;
-  }
-  const wasmInstantiateMs = "unavailable";
-
-  // 3. TIMED ROUNDS: byte-for-byte same execution logic
+  // 3. TIMED ROUNDS: alternate uploads and readback slots across both phases.
   const roundRecords = [];
   const variantErrors = {};
   const allMeasuredRows = {
@@ -913,7 +904,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
   const totalRounds = WORKLOAD_B_MEASURE_ROUNDS;
   const warmupCount = WORKLOAD_B_MEASURE_WARMUP;
   const measuredCount = WORKLOAD_B_MEASURE_MEASURED;
-  const totalFrames = warmupCount + measuredCount; // 256 frames per variant per round
+  const slotFor = (f) => f % 2 === 0 ? 611 : 612;
 
   for (let r = 0; r < totalRounds; r++) {
     // Rotate variant execution order each round
@@ -935,68 +926,9 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
       try {
         await variant.init();
 
-        const inFlight = [];
-        const measuredFrameRows = [];
-        let firstError = null;
-        let cpuDurationMs = 0;
-        let tMeasuredStart = 0;
-
-        for (let f = 0; f < totalFrames; f++) {
-          if (firstError) break;
-
-          if (inFlight.length >= 2) {
-            await inFlight.shift();
-            if (firstError) break;
-          }
-
-          if (f === warmupCount) {
-            tMeasuredStart = performance.now();
-          }
-
-          const slot = f % 2 === 0 ? 611 : 612;
-          const upload = f % 2 === 0 ? upload0 : upload1;
-
-          const isWarmup = f < warmupCount;
-          const measuredIndex = f - warmupCount;
-
-          const tFrameStart = performance.now();
-          let framePromise;
-          try {
-            framePromise = variant.submitFrame(upload.floats, slot);
-          } catch (submitErr) {
-            if (!firstError) firstError = submitErr;
-            break;
-          }
-          const cpuMs = performance.now() - tFrameStart;
-          if (!isWarmup) {
-            cpuDurationMs += cpuMs;
-          }
-
-          const tracked = framePromise.then(
-            () => {
-              if (!isWarmup) {
-                const gpuElapsedMs = performance.now() - tFrameStart;
-                measuredFrameRows.push({
-                  frame: measuredIndex,
-                  slot,
-                  cpu_ms: cpuMs,
-                  gpu_elapsed_ms: gpuElapsedMs,
-                });
-              }
-            },
-            (err) => {
-              if (!firstError) firstError = err;
-            },
-          );
-          inFlight.push(tracked);
-        }
-
-        await Promise.all(inFlight);
-        const elapsedMs = tMeasuredStart > 0 ? performance.now() - tMeasuredStart : 0;
-        if (firstError) throw firstError;
-
-        const throughputFps = elapsedMs > 0 ? (measuredCount * 1000) / elapsedMs : 0;
-        allThroughputFps[vKey].push(throughputFps);
+        const round = await measureBridgeRound(warmupCount, measuredCount, (f) =>
+          variant.submitFrame((f % 2 === 0 ? upload0 : upload1).floats, slotFor(f)));
+        for (const row of round.per_frame) row.slot = slotFor(warmupCount + row.frame);
 
         // Drain GPU queue before readback
         if (host.device?.queue) {
@@ -1022,17 +954,9 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
         assertBytesEqual(rb612, expected1, `${vKey} round ${r} readback 612`, 1);
         assertSpecialBits(rb612, `${vKey} round ${r} readback 612`, 1);
 
-        roundData.variants[vKey] = {
-          order_index: orderIdx,
-          warmup_count: warmupCount,
-          measured_count: measuredCount,
-          cpu_duration_ms: cpuDurationMs,
-          elapsed_ms: elapsedMs,
-          throughput_fps: throughputFps,
-          per_frame: measuredFrameRows,
-        };
-
-        allMeasuredRows[vKey].push(...measuredFrameRows);
+        roundData.variants[vKey] = { order_index: orderIdx, ...round };
+        allThroughputFps[vKey].push(round.throughput_fps);
+        allMeasuredRows[vKey].push(...round.per_frame);
       } catch (err) {
         if (!variantErrors[vKey]) {
           variantErrors[vKey] = err;
@@ -1078,7 +1002,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
     const jsBytesCopied = countsValid ? countsEntry.js_bytes_copied_per_frame : null;
 
     const initSamples = initSamplesMap[vKey];
-    const initValid = Array.isArray(initSamples) && initSamples.length > 0;
+    const initValid = initSamples.length === totalInitPasses;
     const initMedian = initValid ? calculateMedian(initSamples) : null;
     const initP95 = initValid ? calculateP95(initSamples) : null;
 
@@ -1100,7 +1024,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
       implementation_owner: owner,
       total_measured_frames: rows.length,
       init_ms: initMedian,
-      init_ms_samples: initValid ? initSamples : null,
+      init_ms_samples: initSamples.length ? initSamples : null,
       init_ms_median: initMedian,
       init_ms_p95: initP95,
       init_order: initPasses.map((p) => p.variant_order),
@@ -1126,8 +1050,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
       expected_bytes: WORKLOAD_B_EXPECTED_BYTES,
       init_passes: totalInitPasses,
       init_orders: initPasses.map((p) => p.variant_order),
-      wasm_fetch_ms: wasmFetchMs,
-      wasm_instantiate_ms: wasmInstantiateMs,
+      ...startup,
       timing_notes: {
         cpu_ms: "runs from floats in to queue submitted",
         gpu_elapsed_ms: "runs from submit start to completion callback, including credit-loop wait",
@@ -1138,15 +1061,12 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
           "asserts host.device.queue === countedQueue on every counted frame; if false, per-frame counts are reported as null with unavailable_reason naming the frame",
         init_ms:
           "variant persistent init plus first completed frame across 5 separate passes with rotated variant order; records init_ms_samples (5 values), init_ms_median, init_ms_p95, and the init_order of every pass",
-        wasm_fetch_ms:
-          "resource-timing download duration for f3d_runtime_bg.wasm, or 'unavailable' if no resource timing entry matches",
-        wasm_instantiate_ms: "unavailable in this lane without html changes",
+        ...startupNotes,
         throughput_fps:
           "measured frames divided by measured-only elapsed seconds (measured_count * 1000 / elapsed_ms) per round",
       },
     },
-    wasm_fetch_ms: wasmFetchMs,
-    wasm_instantiate_ms: wasmInstantiateMs,
+    ...startup,
     init_passes: initPasses,
     counts: countsMap,
     rounds: roundRecords,
@@ -1156,7 +1076,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports) {
   const variants = {};
   for (const vKey of variantKeys) {
     const owner = perVariantSummary[vKey].implementation_owner;
-    const err = variantErrors[vKey];
+    const err = variantErrors[vKey] ?? initErrors[vKey] ?? countsMap[vKey].error;
     const summary = perVariantSummary[vKey];
     if (err) {
       variants[vKey] = {

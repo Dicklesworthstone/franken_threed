@@ -1,0 +1,99 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
+import { measureBridgeRound, startBridgeWasm } from "./bridge_measurement.js";
+import { BATCH_READBACK_SIZE, testWorkloadAMeasurementMode } from "./workload_ac_measure.js";
+
+test("drain both warmup credits before timing and both measured credits before readback", async () => {
+  let clock = 0;
+  const fences = [];
+  const run = measureBridgeRound(2, 3, (frame) => {
+    assert.equal(frame, fences.length);
+    const fence = Promise.withResolvers();
+    fences.push(fence);
+    clock += 1;
+    return fence.promise;
+  }, () => clock);
+
+  assert.equal(fences.length, 2);
+  fences[0].resolve();
+  await nextTurn();
+  assert.equal(fences.length, 2);
+  clock = 100;
+  fences[1].resolve();
+  await nextTurn();
+  assert.equal(fences.length, 4);
+  // Completions can settle out of submission order.
+  fences[3].resolve();
+  await nextTurn();
+  assert.equal(fences.length, 4);
+  clock = 110;
+  fences[2].resolve();
+  await nextTurn();
+  assert.equal(fences.length, 5);
+  clock = 125;
+  fences[4].resolve();
+  const result = await run;
+  assert.equal(result.elapsed_ms, 25);
+  assert.equal(result.measured_count, 3);
+  assert.equal(result.cpu_duration_ms, 3);
+  assert.equal(result.throughput_fps, 120);
+  assert.deepEqual(result.per_frame.map(row => [row.frame, row.gpu_elapsed_ms]),
+    [[0, 10], [1, 1], [2, 15]]);
+});
+
+test("a failed warmup drains the other submission and starts no measured frames", async () => {
+  const submitted = [];
+  const pending = Promise.withResolvers();
+  const run = measureBridgeRound(2, 3, (frame) => {
+    submitted.push(frame);
+    return frame === 0 ? pending.promise : Promise.reject(new Error("device lost"));
+  });
+  const rejected = assert.rejects(run, /device lost/);
+  await nextTurn();
+  pending.resolve();
+  await rejected;
+  assert.deepEqual(submitted, [0, 1]);
+});
+
+test("the initializer receives a compiled module once and returns that instance's memory", async () => {
+  // Minimal Wasm module exporting one page of memory.
+  const url = new URL("data:application/wasm;base64,AGFzbQEAAAAFAwEAAQcKAQZtZW1vcnkCAA==");
+  let instance;
+  const { runtime, startup } = await startBridgeWasm(async ({ module_or_path }) => {
+    assert.equal(instance, undefined);
+    assert.ok(module_or_path instanceof WebAssembly.Module);
+    instance = await WebAssembly.instantiate(module_or_path);
+    return instance.exports;
+  }, url);
+  assert.equal(runtime.memory, instance.exports.memory);
+  assert.equal(runtime.memory.buffer.byteLength, 65536);
+  assert.ok(Number.isFinite(startup.wasm_instantiate_ms));
+  assert.ok(Number.isFinite(startup.wasm_fetch_compile_ms));
+});
+
+test("successful measured rounds cannot mask failed counting or partial initialization", async () => {
+  // Exercise the report logic through its runner seam, without a GPU.
+  const pixels = new Uint8Array(BATCH_READBACK_SIZE);
+  pixels[0] = 1;
+  function failOnce(pass) {
+    let starts = 0;
+    return () => ({
+      implementation_owner: "test runner",
+      async init() { if (++starts === pass) throw new Error("setup failed"); },
+      async submit() {}, async readback() { return pixels; }, async destroy() {},
+    });
+  }
+  const { variants, measurements } = await testWorkloadAMeasurementMode({ device: { queue: {} } }, {}, {
+    workload_a_direct: failOnce(0), workload_a_bulk: failOnce(1),
+    workload_a_chatty: failOnce(3), workload_a_generated: failOnce(0),
+  });
+  assert.equal(variants.workload_a_bulk.status, "FAIL");
+  assert.equal(variants.workload_a_chatty.status, "FAIL");
+  assert.equal(variants.workload_a_direct.status, "PASS");
+  assert.equal(variants.workload_a_generated.status, "PASS");
+  const partial = measurements.per_variant_summary.workload_a_chatty;
+  assert.equal(partial.init_ms_samples.length, 4);
+  assert.equal(partial.init_ms_median, null);
+  assert.equal(partial.total_measured_frames, 1200);
+});

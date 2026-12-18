@@ -19,6 +19,7 @@
 
   <script type="module">
     import * as wasmExports from "/pkg/f3d_runtime.js";
+    import { startBridgeWasm } from "./bridge_measurement.js";
     import init, {
       f3d_build_first_frame_packet,
       f3d_build_nested_viewport_scissor_packet,
@@ -283,11 +284,15 @@
 
     async function runSuite() {
       try {
-        await init();
+        const searchParams = new URLSearchParams(window.location.search);
+        const measuring = ["workload_a_measure", "workload_b_measure", "workload_c_measure", "borrowed_bulk_measure"]
+          .includes(searchParams.get("lane"));
+        const { runtime, startup } = measuring
+          ? await startBridgeWasm(init, new URL("/pkg/f3d_runtime_bg.wasm", location.href))
+          : { runtime: await init() };
         results.wasm_backed = true;
         logPass("wasm_runtime_linked", "Imported /pkg/f3d_runtime.js and initialized application Wasm");
 
-        const searchParams = new URLSearchParams(window.location.search);
         if (searchParams.get("lane") === "multisample_resolve") {
           const bridge = new WebGpuBridgeHost();
           try {
@@ -303,7 +308,7 @@
             const cap = await bridge.negotiateAndCreateDevice({ requiredFeatures: [] });
             results.capabilityRecord = cap;
 
-            const measureResults = await testWorkloadBMeasurementMode(bridge, wasmExports);
+            const measureResults = await testWorkloadBMeasurementMode(bridge, wasmExports, startup);
             results.workload_b_measure = measureResults.measurements;
             for (const key of [
               "workload_b_bulk_packet",
@@ -328,7 +333,7 @@
             const cap = await bridge.negotiateAndCreateDevice({ requiredFeatures: [] });
             results.capabilityRecord = cap;
 
-            const measureResults = await testWorkloadAMeasurementMode(bridge, wasmExports);
+            const measureResults = await testWorkloadAMeasurementMode(bridge, wasmExports, null, startup);
             results.workload_a_measure = measureResults.measurements;
             for (const key of [
               "workload_a_direct",
@@ -353,7 +358,7 @@
             const cap = await bridge.negotiateAndCreateDevice({ requiredFeatures: [] });
             results.capabilityRecord = cap;
 
-            const measureResults = await testWorkloadCMeasurementMode(bridge, wasmExports);
+            const measureResults = await testWorkloadCMeasurementMode(bridge, wasmExports, null, startup);
             results.workload_c_measure = measureResults.measurements;
             for (const key of [
               "workload_c_direct_bundle",
@@ -391,12 +396,12 @@
           }
         } else if (searchParams.get("lane") === "borrowed_bulk_measure") {
           if (await executeMeasurementPreflight(wasmExports)) {
-            const memory = (await init()).memory;
+            const memory = runtime.memory;
             const bridge = new WebGpuBridgeHost();
             const cap = await bridge.negotiateAndCreateDevice({ requiredFeatures: [] });
             results.capabilityRecord = cap;
 
-            const measureResults = await testBorrowedBulkMeasurementMode(bridge, wasmExports, memory);
+            const measureResults = await testBorrowedBulkMeasurementMode(bridge, wasmExports, memory, null, startup);
             results.borrowed_bulk_measure = measureResults.measurements;
             for (const key of [
               "workload_a_direct",

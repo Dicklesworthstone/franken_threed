@@ -27,6 +27,7 @@
  */
 
 import { currentPacketView } from "./borrowed_view.js";
+import { measureBridgeRound, startupNotes } from "./bridge_measurement.js";
 import { createDirectReferenceRenderer } from "./direct_reference.js";
 
 export const BATCH_WIDTH = 256;
@@ -633,6 +634,7 @@ async function runWorkloadMeasurement(config) {
     createRunnerFn,
     bridge,
     wasmExports,
+    startup = { wasm_fetch_ms: "unavailable", wasm_instantiate_ms: "unavailable" },
     sharedRows,
     repeatedFrames,
   } = config;
@@ -1081,16 +1083,6 @@ async function runWorkloadMeasurement(config) {
     initPasses.push(passData);
   }
 
-  // Resource-timing entry for f3d_runtime_bg.wasm measures download duration (wasm_fetch_ms).
-  let wasmFetchMs = "unavailable";
-  if (typeof performance !== "undefined" && typeof performance.getEntriesByType === "function") {
-    const res = performance
-      .getEntriesByType("resource")
-      ?.find((e) => e.name?.includes("f3d_runtime_bg.wasm"));
-    if (res?.duration != null) wasmFetchMs = res.duration;
-  }
-  const wasmInstantiateMs = "unavailable";
-
   // 3. TIMED ROUNDS: 5 rounds of 16 warmup + 240 measured frames with rotated order
   const roundRecords = [];
   const variantErrors = {};
@@ -1104,7 +1096,6 @@ async function runWorkloadMeasurement(config) {
   const totalRounds = WORKLOAD_AC_MEASURE_ROUNDS;
   const warmupCount = WORKLOAD_AC_MEASURE_WARMUP;
   const measuredCount = WORKLOAD_AC_MEASURE_MEASURED;
-  const totalFrames = warmupCount + measuredCount; // 256
 
   for (let r = 0; r < totalRounds; r++) {
     const roundOrder = [];
@@ -1127,64 +1118,8 @@ async function runWorkloadMeasurement(config) {
       try {
         await runner.init();
 
-        const inFlight = [];
-        const measuredFrameRows = [];
-        let firstError = null;
-        let cpuDurationMs = 0;
-        let tMeasuredStart = 0;
-
-        for (let f = 0; f < totalFrames; f++) {
-          if (firstError) break;
-
-          if (inFlight.length >= 2) {
-            await inFlight.shift();
-            if (firstError) break;
-          }
-
-          if (f === warmupCount) {
-            tMeasuredStart = performance.now();
-          }
-
-          const isWarmup = f < warmupCount;
-          const measuredIndex = f - warmupCount;
-
-          const tFrameStart = performance.now();
-          let framePromise;
-          try {
-            framePromise = runner.submit(repeatedFrames[f]);
-          } catch (submitErr) {
-            if (!firstError) firstError = submitErr;
-            break;
-          }
-          const cpuMs = performance.now() - tFrameStart;
-          if (!isWarmup) {
-            cpuDurationMs += cpuMs;
-          }
-
-          const tracked = framePromise.then(
-            () => {
-              if (!isWarmup) {
-                const gpuElapsedMs = performance.now() - tFrameStart;
-                measuredFrameRows.push({
-                  frame: measuredIndex,
-                  cpu_ms: cpuMs,
-                  gpu_elapsed_ms: gpuElapsedMs,
-                });
-              }
-            },
-            (err) => {
-              if (!firstError) firstError = err;
-            },
-          );
-          inFlight.push(tracked);
-        }
-
-        await Promise.all(inFlight);
-        const elapsedMs = tMeasuredStart > 0 ? performance.now() - tMeasuredStart : 0;
-        if (firstError) throw firstError;
-
-        const throughputFps = elapsedMs > 0 ? (measuredCount * 1000) / elapsedMs : 0;
-        allThroughputFps[vKey].push(throughputFps);
+        const round = await measureBridgeRound(warmupCount, measuredCount,
+          (f) => runner.submit(repeatedFrames[f]));
 
         // Readback at end of round
         const finalPixels = await runner.readback();
@@ -1195,17 +1130,9 @@ async function runWorkloadMeasurement(config) {
         }
         roundPixels[vKey] = finalPixels;
 
-        roundData.variants[vKey] = {
-          order_index: orderIdx,
-          warmup_count: warmupCount,
-          measured_count: measuredCount,
-          cpu_duration_ms: cpuDurationMs,
-          elapsed_ms: elapsedMs,
-          throughput_fps: throughputFps,
-          per_frame: measuredFrameRows,
-        };
-
-        allMeasuredRows[vKey].push(...measuredFrameRows);
+        roundData.variants[vKey] = { order_index: orderIdx, ...round };
+        allThroughputFps[vKey].push(round.throughput_fps);
+        allMeasuredRows[vKey].push(...round.per_frame);
       } catch (err) {
         if (!variantErrors[vKey]) {
           variantErrors[vKey] = err;
@@ -1289,7 +1216,7 @@ async function runWorkloadMeasurement(config) {
         : null;
 
     const initSamples = initSamplesMap[vKey];
-    const initValid = Array.isArray(initSamples) && initSamples.length > 0;
+    const initValid = initSamples.length === totalInitPasses;
     const initMedian = initValid ? calculateMedian(initSamples) : null;
     const initP95 = initValid ? calculateP95(initSamples) : null;
 
@@ -1318,7 +1245,7 @@ async function runWorkloadMeasurement(config) {
       implementation_owner: owner,
       total_measured_frames: rows.length,
       init_ms: initMedian,
-      init_ms_samples: initValid ? initSamples : null,
+      init_ms_samples: initSamples.length ? initSamples : null,
       init_ms_median: initMedian,
       init_ms_p95: initP95,
       init_order: initPasses.map((p) => p.variant_order),
@@ -1351,8 +1278,7 @@ async function runWorkloadMeasurement(config) {
       draw_count: BATCH_DRAW_COUNT,
       init_passes: totalInitPasses,
       init_orders: initPasses.map((p) => p.variant_order),
-      wasm_fetch_ms: wasmFetchMs,
-      wasm_instantiate_ms: wasmInstantiateMs,
+      ...startup,
       total_wall_time_ms: totalWallTimeMs,
       timing_notes: {
         cpu_ms: "runs from frame rows in to queue submitted",
@@ -1375,17 +1301,14 @@ async function runWorkloadMeasurement(config) {
           : {}),
         init_ms:
           "runner persistent init plus first completed frame across 5 separate passes with rotated runner order; records init_ms_samples (5 values), init_ms_median, init_ms_p95, and the init_order of every pass",
-        wasm_fetch_ms:
-          "resource-timing download duration for f3d_runtime_bg.wasm, or 'unavailable' if no resource timing entry matches",
-        wasm_instantiate_ms: "unavailable in this lane without html changes",
+        ...startupNotes,
         throughput_fps:
           "measured frames divided by measured-only elapsed seconds (measured_count * 1000 / elapsed_ms) per round",
         total_wall_time_ms:
           "total wall clock elapsed time for the measurement lane from lane start to completion",
       },
     },
-    wasm_fetch_ms: wasmFetchMs,
-    wasm_instantiate_ms: wasmInstantiateMs,
+    ...startup,
     total_wall_time_ms: totalWallTimeMs,
     init_passes: initPasses,
     counts: countsMap,
@@ -1396,7 +1319,7 @@ async function runWorkloadMeasurement(config) {
   const variants = {};
   for (const vKey of variantKeys) {
     const owner = perVariantSummary[vKey].implementation_owner;
-    const err = variantErrors[vKey];
+    const err = variantErrors[vKey] ?? initErrors[vKey] ?? countsMap[vKey].error;
     const summary = perVariantSummary[vKey];
     if (err) {
       variants[vKey] = {
@@ -1431,7 +1354,7 @@ async function runWorkloadMeasurement(config) {
 /**
  * Runs tmt.5 workload (a) in MEASUREMENT MODE (§6.4, §16.7, §21).
  */
-export async function testWorkloadAMeasurementMode(bridge, wasmExports, externalFactories = null) {
+export async function testWorkloadAMeasurementMode(bridge, wasmExports, externalFactories = null, startup) {
   if (!bridge || !bridge.device) throw new Error("WebGpuBridgeHost device not initialized");
 
   const sharedRows = buildSharedRows();
@@ -1453,6 +1376,7 @@ export async function testWorkloadAMeasurementMode(bridge, wasmExports, external
 
   return runWorkloadMeasurement({
     laneName: "workload_a_measure",
+    startup,
     workloadLabel: "(a)",
     variantKeys,
     directKey: "workload_a_direct",
@@ -1467,7 +1391,7 @@ export async function testWorkloadAMeasurementMode(bridge, wasmExports, external
 /**
  * Runs tmt.5 workload (c) in MEASUREMENT MODE (§6.4, §16.7, §21).
  */
-export async function testWorkloadCMeasurementMode(bridge, wasmExports, externalFactories = null) {
+export async function testWorkloadCMeasurementMode(bridge, wasmExports, externalFactories = null, startup) {
   if (!bridge || !bridge.device) throw new Error("WebGpuBridgeHost device not initialized");
 
   const sharedRows = buildSharedRows();
@@ -1489,6 +1413,7 @@ export async function testWorkloadCMeasurementMode(bridge, wasmExports, external
 
   return runWorkloadMeasurement({
     laneName: "workload_c_measure",
+    startup,
     workloadLabel: "(c)",
     variantKeys,
     directKey: "workload_c_direct_bundle",
@@ -1511,6 +1436,7 @@ export async function testBorrowedBulkMeasurementMode(
   wasmExports,
   memory,
   externalFactories = null,
+  startup,
 ) {
   if (!bridge || !bridge.device) throw new Error("WebGpuBridgeHost device not initialized");
 
@@ -1528,6 +1454,7 @@ export async function testBorrowedBulkMeasurementMode(
 
   return runWorkloadMeasurement({
     laneName: "borrowed_bulk_measure",
+    startup,
     workloadLabel: "(a)",
     variantKeys,
     directKey: "workload_a_direct",
