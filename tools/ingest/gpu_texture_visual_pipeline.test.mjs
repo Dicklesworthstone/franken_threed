@@ -788,6 +788,9 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         // 8 must test its own history, even with a closer neighbour at 9.
         depths[5*W+9] = 2;
         const previous = new Float32Array(W*H).fill(5);
+        // At fixed UV the camera predicts 5, but this object came from 6.
+        previous[2*W+8] = 6;
+        depths[2*W+9] = 3.98; // a slightly closer neighbour has unrelated motion
         previous[5*W+8] = 2;
         previous[10*W+9] = 2;
         previous[11*W+10] = 2;
@@ -810,7 +813,13 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           layout:'auto',compute:{module:device.createShaderModule({code:p.tsrHalf}),entryPoint:'main'}
         }));
         // Changing world units must not change which surface owns a pixel.
-        for (const variant of variants) for (const scale of [1,1/1024]) {
+        for (const variant of variants) for (const scale of [1,1/1024]) for(const flags of [1,3]) {
+          tu[15]=flags;
+          for(const y of [2,3]){
+            speeds[(y*W+8)*4]=0;
+            speeds[(y*W+8)*4+2]=f32ToF16(6*scale);
+          }
+          device.queue.writeTexture({texture:velTex}, speeds, {bytesPerRow:W*8}, [W,H]);
           device.queue.writeTexture({texture:depthDilTex}, depths.map(z=>z*scale), {bytesPerRow:W*4}, [W,H]);
           device.queue.writeTexture({texture:prevZ}, previous.map(z=>z*scale), {bytesPerRow:W*4}, [W,H]);
           tf[19]=scale;
@@ -821,7 +830,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           device.queue.submit([enc.finish()]);
           await readTsr.mapAsync(GPUMapMode.READ);
           const edgePixels = new Uint16Array(readTsr.getMappedRange());
-          edge.push([9,10,11,12,5].map(y=>f16ToF32(edgePixels[y*128+8*4])));
+          edge.push([9,10,11,12,5,2,3].map(y=>f16ToF32(edgePixels[y*128+8*4])));
           alpha.push([8,9,10,11,12].map(y=>f16ToF32(edgePixels[y*128+8*4+3])));
           readTsr.unmap();
           enc = device.createCommandEncoder();
@@ -1033,10 +1042,17 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
     assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
     // 1. Exact unjitter cancellation (error < 0.01; old inverted bug was off by 0.125!)
     assert.equal(r.reactive, r.resolvedX8);
-    assert.equal(r.edge.length, session.features.includes('shader-f16') ? 4 : 2);
+    assert.equal(r.edge.length, session.features.includes('shader-f16') ? 8 : 4);
     for (const depths of r.recorded) assert.deepEqual(depths, [4,4,4,4], 'reactive and disoccluded pixels publish current depth');
     for (const values of r.alpha) assert.deepEqual(values, Array(5).fill(.375), 'history cannot overwrite authored alpha');
-    for (const [valid, exposed, outer, unoccluded, vacated] of r.edge) {
+    for (const [i,[valid, exposed, outer, unoccluded, vacated, axial, wrongObject]] of r.edge.entries()) {
+      if(i%2===0){
+        assert.ok(axial < exposed, 'object depth recovers axial motion despite a closer neighbour');
+        assert.equal(wrongObject, exposed, 'camera depth alone cannot validate a moving object');
+      }else{
+        assert.equal(axial,exposed,'orthographic clip W cannot validate history');
+        assert.ok(wrongObject<exposed,'orthographic depth follows the previous view plane');
+      }
       assert.equal(vacated, r.resolvedX8, 'exposed background cannot borrow foreground motion');
       assert.equal(exposed, r.resolvedX8, 'a disoccluded bilinear tap rejects history');
       assert.ok(valid < exposed && outer < exposed, 'valid reprojection and safe bilinear fallback reuse history');

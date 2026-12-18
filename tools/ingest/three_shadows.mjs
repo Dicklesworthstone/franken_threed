@@ -1280,6 +1280,34 @@ export function planAutoShadowStaging(nodes, {
   });
 }
 
+// In an orthographic sun map every point along a light ray shares XY.
+// Project the eight camera corners onto the map. Support planes around
+// their projection bound the entire extrusion, including unseen casters.
+export function shadowReceiverPlanes(three, cameraClip, sunClip, size, radius) {
+  if(!cameraClip || sunClip[3] || sunClip[7] || sunClip[11] || sunClip[15]!==1)return null;
+  const inverse=new three.Matrix4().fromArray(cameraClip).invert();
+  const map=new three.Matrix4().fromArray(sunClip).multiply(inverse);
+  const corners=[];
+  for(const z of [0,1])for(const y of [-1,1])for(const x of [-1,1]){
+    const v=new three.Vector4(x,y,z,1).applyMatrix4(map);
+    if(!(v.w>1e-7 && Number.isFinite(v.w)))return null;
+    v.divideScalar(v.w);
+    if(!(Math.max(Math.abs(v.x),Math.abs(v.y))<1e5))return null;
+    corners.push(v);
+  }
+  // PCSS reaches six radii plus bilinear neighbours. Pad both axes
+  // and include raster/rounding slack before testing diagonal planes.
+  const pad=2*Math.SQRT2*(6*radius+3)/size;
+  const planes=[];
+  for(let i=0;i<16;i++){
+    const x=Math.cos(i*Math.PI/8),y=Math.sin(i*Math.PI/8);
+    let limit=-Infinity;
+    for(const v of corners)limit=Math.max(limit,v.x*x+v.y*y);
+    planes.push(x,y,limit+pad);
+  }
+  return planes;
+}
+
 // A private camera keeps synthesized coverage independent of the source
 // shadow camera, its coordinate system and its update hooks.
 function stagedSpotProjection(three, light) {
@@ -1334,6 +1362,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
   const hasBuiltStatic = [false, false, false];
   const staticLayerDirty = [true, true, true];
   const casterMobility = new WeakMap();
+  let cachedReceivers=null;
   // Retain the actual footprint written into the static atlas. A demoted
   // or removed caster no longer has a current draw to tell us what to erase.
   let lastStaticMeshes = new Map();
@@ -1558,7 +1587,10 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       // a receiver footprint. Capture edits to authored bias on every frame.
       const defaults = shadowBiasIsZero(light) && stagedBias !== null;
       const receiverPlane = defaults && autoSun && shadow.normalBias === 0;
+      const receivers=fitted && update && receiverPlane && shadow.autoUpdate && captureOptions.receiverClip
+        ? shadowReceiverPlanes(three,captureOptions.receiverClip,viewProjection,Math.min(effWidth,effHeight),Math.max(3,shadow.radius)) : null;
       const frame = Object.freeze({update, viewProjection, frustum,
+        ...(receivers ? {receivers:Object.freeze(receivers)} : {}),
         ...(fitted ? {fitted, fitState} : {}),
         bias: defaults ? (autoSun ? 0 : -stagedBias) : -shadow.bias,
         ...(receiverPlane ? {receiverPlane:true} : {}),
@@ -1777,7 +1809,10 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         if (frame.update) {
           const canReuseStatic = staticCache && snapshot !== null && !shape.shadow.needsUpdate;
           const sig = staticCache ? buildStaticShadowSignature(frame, draws, resolveCasterMeta, canReuseStatic ? lastStaticSig : null) : null;
-          if (canReuseStatic && lastStaticSig && lastStaticSig === sig) {
+          const unchanged=canReuseStatic && lastStaticSig && lastStaticSig === sig;
+          const covered=!cachedReceivers || (frame.receivers &&
+            frame.receivers.every((v,i)=>i%3!==2 || v<=cachedReceivers[i]));
+          if (unchanged && covered) {
             cachedHits++;
           } else {
             const cleanNonCsmDraws = draws.map(raw => {
@@ -1785,11 +1820,20 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
               const {hashedAlpha: drawHashedAlpha, ...rest} = raw;
               return hashedAlpha && drawHashedAlpha ? {...rest, hashedAlphaFrame: -1} : rest;
             });
+            // Allow small camera moves. On leaving this region with the
+            // same map and casters, restore full coverage once for reuse.
+            const planes=!unchanged && frame.receivers && draws.some(d=>{
+              if(!d?.trimInstances)return false;
+              const n=resolveCasterMeta(d.mesh)?.instances?.activeCount;
+              return n>512 && n*d.count>=32768;
+            })
+              ? frame.receivers.map((v,i)=>i%3===2?v+0.04:v) : null;
             if (frame.cascades) map.render({cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, viewport: c.viewport})), draws: cleanNonCsmDraws});
-            else map.render({viewProjection: frame.viewProjection, draws: cleanNonCsmDraws});
+            else map.render({viewProjection: frame.viewProjection, draws: cleanNonCsmDraws,receiverPlanes:planes});
             const next = map.sample(device); live();
             snapshot = next; rendered++;
             lastStaticSig = sig;
+            cachedReceivers=planes;
             guardBandStates[0] = frame.fitState ?? null;
             shape.shadow.needsUpdate = false;
           }

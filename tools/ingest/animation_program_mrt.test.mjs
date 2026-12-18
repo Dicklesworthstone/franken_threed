@@ -95,8 +95,9 @@ const arrayProgram = (declarations, body, options) => compileEsslProgram(
   '#version 300 es\nvoid main(){gl_Position=vec4(0.,0.,0.,1.);}',
   '#version 300 es\nprecision highp float;precision highp int;\n' + declarations + '\nvoid main(){' + body + '}', options);
 
-test('forward WebGL canvas programs overwrite covered motion and flags without exposing private targets', async t => {
-  const f = fixture(t, ['rgba16float', 'rgba8unorm', 'rgba8unorm', 'rg16float', 'rg8unorm']);
+for(const motion of ['rg16float','rgba16float'])
+test(`forward WebGL canvas programs overwrite covered motion and flags without exposing private targets (${motion})`, async t => {
+  const f = fixture(t, ['rgba16float', 'rgba8unorm', 'rgba8unorm', motion, 'rg8unorm']);
   const decl = 'layout(location=0) out vec4 color; layout(location=3) out vec4 extra;';
   const body = 'extra=vec4(.5); color=extra;';
   assert.deepEqual(arrayProgram(decl, body).reflection.outputs.map(o => o.location), [0, 3]);
@@ -104,7 +105,8 @@ test('forward WebGL canvas programs overwrite covered motion and flags without e
   const record = await f.add();
   assert.deepEqual(record.reflection.outputs.map(o => o.location), [0, 3, 4]);
   assert.deepEqual(f.pipelines[0].fragment.targets.map(t => t.writeMask), [15, 0, 0, 15, 15]);
-  assert.match(f.program.fragment, /f3d_motion = vec2<f32>\(100\.0\)/);
+  assert.equal(record.reflection.outputs[1].glslType,'vec4');
+  assert.match(f.program.fragment, /f3d_motion = vec4<f32>\(100\.0, 100\.0, 0\.0, 0\.0\)/);
   assert.match(f.program.fragment, /f3d_flags = vec2<f32>\(0\.0, 1\.0 \/ 255\.0\)/);
 });
 

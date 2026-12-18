@@ -276,6 +276,13 @@ test('Thin-MRT v1.5 byte budgets, adapter limit selection, and fail-closed fallb
   assert.equal(extPlan.storageBytesPerSample, 34);
   assert.equal(extPlan.hasSeparateEmissive, true);
   assert.deepEqual(inspectGpuRenderTargetColors(extDevice, extPlan.colorFormats), GBUFFER_MRT_V15_EXTENDED_FORMATS);
+  const history = {objectDepth:true,contactPairs:true};
+  const extended = selectThinMrtAttachmentPlan(extDevice,history);
+  assert.equal(extended.colorFormats[3],'rgba16float');
+  assert.equal(extended.storageBytesPerSample,40);
+  assert.equal(selectThinMrtAttachmentPlan(coreDevice,history).colorFormats[3],'rg16float');
+  const limited = selectThinMrtAttachmentPlan(extDevice,{...history,maxColorStorageBytesPerSample:36});
+  assert.deepEqual(limited.colorFormats.slice(3,5),['rg16float','rg16float']);
 
   for (const [device, render, storage] of [[coreDevice, 32, 32], [extDevice, 40, 36]]) {
     const plan = selectThinMrtAttachmentPlan(device, {contactPairs: true});

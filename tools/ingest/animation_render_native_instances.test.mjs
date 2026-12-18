@@ -5,6 +5,7 @@ import {pathToFileURL} from 'node:url';
 import {createGpuBufferGeometry,createGpuInstanceAttributes,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
 import {createGpuAnimationRenderer} from './animation_render.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+import {shadowReceiverPlanes} from './three_shadows.mjs';
 const T=await import(pathToFileURL(path.join(process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js'),'build/three.core.js')));
 const I=()=>new T.Matrix4().elements;
 const frame=draws=>({draws,colorView:{},depthView:{},viewProjection:I()});
@@ -76,6 +77,39 @@ for(const renderBundles of [false,true])test(`native instance streams retain sou
   }
   if(renderBundles)assert.deepEqual([r.bundleDiagnostics.builds,r.bundleDiagnostics.reuses],[1,1]);
   r.dispose();assert.equal(freed,1);
+});
+
+test('fitted sun bounds preserve original ordinals, partial GPU uploads and bundle identity',async t=>{
+  const {d,s,gpu,instances}=fixture(12288,true);
+  const depth=await createGpuAnimationRenderer(d,{format:null,renderBundles:true});
+  t.after(()=>{depth.dispose();gpu.dispose();instances.dispose();});
+  const mesh=await depth.addMesh(gpu,{instances});
+  const clip=new T.Matrix4().makeScale(2,1,1).elements;
+  const planes=shadowReceiverPlanes(T,clip,I(),1024,3);
+  assert.ok(planes[2]>.55 && planes[2]<.56);
+  assert.equal(shadowReceiverPlanes(T,Array(16).fill(0),I(),1024,3),null);
+  const render=receiverPlanes=>{
+    depth.render({depthView:{},viewProjection:I(),draws:[{mesh,trimInstances:true}],receiverPlanes});
+    return d.snapshots.at(-1).map(d=>[d.args[4],d.args[1]]);
+  };
+  const move=(at,x,n=16)=>{
+    const m=new T.Matrix4().makeTranslation(x,0,0);
+    for(let i=at;i<at+n;i++)s.setMatrixAt(i,m);
+  };
+  move(0,.8,s.count);
+  for(const i of [0,64,192])move(i,0);
+  s.instanceMatrix.needsUpdate=true;instances.update();
+  const expected=[[0,16],[64,16],[192,16]];
+  assert.deepEqual(render(planes),expected);
+  assert.deepEqual(render(planes),expected);
+  assert.equal(depth.bundleDiagnostics.reuses,1);
+  move(0,.8); // CPU only. The depth map must still see this block.
+  move(64,.8);move(128,.74); // just inside the PCSS margin
+  s.instanceMatrix.addUpdateRange(64*16,80*16);
+  s.instanceMatrix.needsUpdate=true;instances.update();
+  assert.deepEqual(render(planes),[[0,16],[128,16],[192,16]]);
+  assert.deepEqual(render(null),[[0,s.count]]);
+  await depth.whenIdle();
 });
 
 test('each depth view selects its own original instance range independently of the color pass',async t=>{

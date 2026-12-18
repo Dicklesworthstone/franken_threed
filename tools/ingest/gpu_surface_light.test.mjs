@@ -1940,6 +1940,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
               water_pixel=mat2x3f(vec3f(0.12,0,0.16),vec3f(0,0,0.0001));
               let k=mirror_kernel(p.center.xyz,up,ray,hit.z,0.0008);
               samples[24]=vec4f(k[0],length(k[1]),dot(k[0],k[1]));
+              let axis=vec2f(3,0)/512.0;
+              let thin=mirror_taps(mirror_ellipse(axis,axis,0.38/512.0));
+              let rotated=mirror_taps(mirror_ellipse(sqrt(2.0)*axis,vec2f(0),0.38/512.0));
+              samples[2]=512.0*vec4f(thin[0],thin[1]);
+              samples[3]=512.0*vec4f(rotated[0],rotated[1]);
+              let flat=mirror_ellipse(vec2f(0),vec2f(0),0.001);
+              samples[4]=vec4f(flat[0],flat[1]);
               return;
             }
             samples[0]=submerged(p,p.center.xyz,up,-up,1.0);
@@ -2160,6 +2167,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         const v=await underwater(-2,undefined,undefined,5,camera.position.toArray(),undefined,vp.elements);
         turns.push([...v.slice(0,4),wet.diagnostics.mirror.frames,wet.diagnostics.mirror.shadowFrames]);
         area.kernel=detail.slice(16,20);
+        area.taps=v.slice(8,20);
       }
       const submergedTurns=[];
       camera.position.set(0,2,0);
@@ -2282,6 +2290,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     const [dx,dy,minor,orthogonal]=a.kernel;
     assert.ok(dx*dy!==0 && Math.hypot(dx,dy)>minor && Math.hypot(dx,dy)<=2/512+1e-8);
     assert.ok(Math.abs(minor-0.0008)<1e-7 && Math.abs(orthogonal)<1e-9);
+    const [kx,ky,lx,ly]=a.taps;
+    assert.ok(Math.abs(kx*kx+lx*lx-3)<1e-5 && Math.abs(ky*ky+ly*ly-0.38**2)<1e-5);
+    assert.ok(Math.abs(kx*ky+lx*ly)<1e-6 && Math.abs(kx+3*lx)<1e-5);
+    for(let i=0;i<4;i++)assert.ok(Math.abs(a.taps[i]-a.taps[i+4])<1e-5);
+    assert.deepEqual(a.taps.slice(8),[Math.fround(.001),0,0,Math.fround(.001)]);
     const [dryDeck,splash,held,porous,evaporated,,rewet,rewound,again,resized]=a.moisture;
     assert.ok(splash[0]>0.9 && splash[1]>0.9 && splash[2]===0 && splash[3]===0);
     assert.deepEqual(held,splash);

@@ -119,6 +119,22 @@ function studioFixture() {
   return {f, compute, intermediateViews: () => intermediateViews};
 }
 
+test('wider object motion preserves the existing HDR resize capacity and explicit caps',async()=>{
+  for(const capped of [false,true]){
+    const {f}=studioFixture();
+    Object.assign(f.device.limits,{maxColorAttachments:5,maxColorAttachmentBytesPerSample:40,maxTextureDimension2D:8192});
+    // Core MRT with paired contacts and depth costs 36 B/pixel before widening.
+    const [w,h]=capped?[32,16]:[4096,3456];
+    const owner=await make(f,{visualPreset:'studio',renderTarget:capped?{maxBytes:(w*h+16*8)*36}:{}});
+    try{
+      owner.resize(w,h);
+      owner.render(null);
+      await owner.whenIdle();
+      assert.equal(f.factoryOptions.colorFormats[3],capped?'rg16float':'rgba16float');
+    }finally{owner.dispose();}
+  }
+});
+
 test('HDR programs use the active raster and keep explicit viewports at native scale', async () => {
   const {f} = studioFixture();
   const owner = await make(f, {visualPreset: 'studio', renderScale: 0.5});

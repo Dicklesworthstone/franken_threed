@@ -218,7 +218,7 @@ export function compileEsslProgram(vertexSource, fragmentSource, {defines = {}, 
   if (forwardMrt) {
     reflection.outputs = reflection.outputs.filter(o => o.location === 0);
     if (reflection.outputs.length) reflection.outputs.push(
-      {name: 'f3d_motion', glslType: 'vec2', location: 3},
+      {name: 'f3d_motion', glslType: 'vec4', location: 3},
       {name: 'f3d_flags', glslType: 'vec2', location: 4});
   }
   return {vertex, fragment, reflection: {...reflection, points, maxPointSize: points ? maxPointSize : null, rows}};
@@ -842,8 +842,10 @@ class Unit {
     if (this.shared.forwardMrt && locations.has(0)) {
       // Overwriting an opaque PBR fragment must also invalidate its velocity
       // and deferred-lighting flag. Discard and depth tests cover all outputs.
-      outFields.push('@location(3) f3d_motion: vec2<f32>,', '@location(4) f3d_flags: vec2<f32>,');
-      outCopy.push('out.f3d_motion = vec2<f32>(100.0);', 'out.f3d_flags = vec2<f32>(0.0, 1.0 / 255.0);');
+      // A pretranslated program may run on either motion layout. RG keeps
+      // the velocity sentinel and RGBA also invalidates object depth.
+      outFields.push('@location(3) f3d_motion: vec4<f32>,', '@location(4) f3d_flags: vec2<f32>,');
+      outCopy.push('out.f3d_motion = vec4<f32>(100.0, 100.0, 0.0, 0.0);', 'out.f3d_flags = vec2<f32>(0.0, 1.0 / 255.0);');
     }
     if (this.used.has('gl_FragDepth')) { outFields.push('@builtin(frag_depth) f3d_frag_depth: f32,'); outCopy.push('out.f3d_frag_depth = f3d_FragDepth;'); }
     const lines = [];

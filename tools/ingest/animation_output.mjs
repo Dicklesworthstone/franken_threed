@@ -390,7 +390,7 @@ function createStudioMask(device) {
 // Gather the hemisphere above the visible tangent plane. Perspective depth
 // is affine on a plane. The nearer of the two one-sided derivatives usually
 // stays on the receiver even where a silhouette cuts across the pixel quad.
-function contactWgsl(samples, studioShadows) {
+function contactWgsl(samples, studioShadows, cachedSky) {
   return /* wgsl */ `
 @group(0) @binding(7) var contact_z: texture_depth_${samples === 4 ? "multisampled_" : ""}2d;
 ${studioShadows ? `
@@ -426,7 +426,7 @@ fn studio_key_shadow(uv:vec2f) -> f32 {
   return smoothstep(0.0,0.9,dot(coverage,vec4f(1)));
 }` : ""}
 ${contactGatherWgsl(samples)}
-${contactSurfacesWgsl(studioShadows,samples)}`;
+${contactSurfacesWgsl(studioShadows,samples,cachedSky)}`;
 }
 
 // The same local hemisphere is available when a Three.js composition
@@ -453,6 +453,13 @@ fn f3d_contact_agreement(n:vec3f) -> vec2f {
   let x=dpdxFine(n);
   let y=dpdyFine(n);
   return 1.0-smoothstep(vec2f(0.04),vec2f(0.32),vec2f(dot(x,x),dot(y,y)));
+}
+// A circle perpendicular to the local view ray projects to an ellipse.
+// Its radial stretch is sqrt(1 + |ray|²). Factor the outer product
+// once per pixel. This form stays finite on the optical axis.
+fn f3d_contact_basis(ray:vec2f) -> mat2x2f {
+  let radial=ray/(1.0+sqrt(1.0+dot(ray,ray)));
+  return mat2x2f(vec2f(1,0)+radial*ray.x,vec2f(0,1)+radial*ray.y);
 }
 fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
               p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
@@ -481,11 +488,13 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
   let j=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
   let angle=f32((p.x & 1)+2*(p.y & 1))*1.57079633+${composition ? "0.31" : "0.68"}*j;
   var dir=vec2f(cos(angle),sin(angle));
+  let basis=f3d_contact_basis(ray);
   var blocked=0.0;
   var returned=vec3f(0);
   for(var i=0u;i<12u;i++){
     let t=(f32(i)+0.25+0.5*j)/12.0;
-    let offset=round(dir*(1.5+radius*t*t)*axis);
+    let sector=normalize(basis*dir);
+    let offset=round(sector*(1.5+radius*t*t)*axis);
     dir=mat2x2f(-0.737369,0.675490,-0.675490,-0.737369)*dir;
     let q=p+vec2i(offset);
     if(any(q<vec2i(0)) || any(q>last)){continue;}
@@ -545,7 +554,7 @@ fn f3dPassLight(beauty: vec4f, image: texture_2d<f32>, zbuf: texture_depth_2d, c
 }
 ${contactGatherWgsl(1,true)}`;
 
-function contactSurfacesWgsl(studioShadows,samples) {
+function contactSurfacesWgsl(studioShadows,samples,cachedSky) {
   return /* wgsl */ `
 fn studio_shadow(local:vec2f,lift:f32) -> f32 {
   let soft=(local-vec2f(0.4,-0.24)*(1.0+lift))/(1.0+0.55*lift);
@@ -771,7 +780,7 @@ fn studio_surface(p:vec2i,inv:f32,normal:vec3f,color:vec3f) -> vec3f {
   }
   return base*(1.0-weight*gloss)+weight*finish*bounce;
 }
-${DAYLIGHT_SKY_WGSL}
+${cachedSky ? daylightSkyWgsl(true) : DAYLIGHT_SKY_WGSL}
 // An authored Sky already occupies the clear samples of the linear HDR
 // source. A partially covered resolve cannot supply sky radiance alone.
 fn reflected_sky_texel(q:vec2i) -> vec4f {
@@ -1042,7 +1051,17 @@ fn daylight(p:vec2i,color:vec3f,inv:f32,uncovered:f32,normal:vec3f) -> vec3f {
   }
   return mix(surface,air,veil);
 }
-fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
+fn sky_diffuse(color:vec3f,fill:vec3f,direct:vec3f,beam:ptr<function,vec3f>) -> vec3f {
+  let energy=max(color.r,max(color.g,color.b));
+  let protect=smoothstep(1.3,4.5,energy);
+  // Only our added sun has already passed an independent visibility test.
+  *beam=color*direct*(1.0-protect);
+  return mix(color*(fill+direct),color,protect);
+}
+fn contact_visibility(lit:vec3f,beam:vec3f,visibility:vec3f) -> vec3f {
+  return lit*visibility+beam*(1.0-visibility);
+}
+fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32,beam:ptr<function,vec3f>) -> vec3f {
   let extent=vec2f(textureDimensions(contact_z));
   let focal=extent*vec2f(info.lens.x,-abs(info.contact.x));
   let ray=vec3f((vec2f(p)+0.5-extent*(0.5+info.lens.yz))/focal,-1.0);
@@ -1091,9 +1110,8 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32) -> vec3f {
     ${studioShadows ? "}" : ""}
   }
   let fill=mix(vec3f(0.52,0.68,0.87),vec3f(0.76,0.81,0.88),info.lifts.z);
-  let diffuse=fill+solar*(ndl*transmission*(1.0-shade)*0.94);
-  let energy=max(color.r,max(color.g,color.b));
-  return mix(color*diffuse,color,smoothstep(1.3,4.5,energy));
+  let direct=solar*(ndl*transmission*(1.0-shade)*0.94);
+  return sky_diffuse(color,fill,direct,beam);
 }
 fn catcher_light(p:vec2i,base:vec3f) -> vec3f {
   let size=vec2f(textureDimensions(contact_z));
@@ -1190,9 +1208,10 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   if(info.contact.w==5.0 && alpha>=0.999 && z==select(1.0,0.0,info.contact.x<0.0)){
     return catcher_light(p,color);
   }
+  var beam=vec3f(0);
   if(info.contact.w==3.0 && alpha>=0.999){
     let sky=${samples===4 ? 'uncovered' : 'select(0.0,1.0,z==select(1.0,0.0,info.contact.x<0.0))'};
-    if(sky>0.0 || valid){color=sky_light(p,color,inv,view_normal,sky);}
+    if(sky>0.0 || valid){color=sky_light(p,color,inv,view_normal,sky,&beam);}
     if(sky>0.0){return color;}
   }
   if(info.contact.w==2.0 && alpha>=0.999){
@@ -1250,14 +1269,18 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   // Only ordinary contact uses lens.w for a pressure fade. Daylight and
   // studio shadows own the slot in their respective projection modes.
   let strength=select(1.0,1.0-info.lens.w,info.contact.w==0.0);
-  lit*=1.0-strength*occlusion/(1.0+0.25*peak*peak);
+  let visibility=1.0-strength*occlusion/(1.0+0.25*peak*peak);
+  lit=contact_visibility(lit,beam,visibility);
   if(info.contact.w==2.0){return daylight(p,lit,inv,0.0,view_normal);}
   return lit;
 }
 `;
 }
 // Shared by visible sky and daylight material reflections.
-export const DAYLIGHT_SKY_WGSL = /* wgsl */ `
+export const DAYLIGHT_SKY_WGSL = daylightSkyWgsl(false);
+function daylightSkyWgsl(cached) {
+  const noise=cached?"sky_lattice":"cloud_noise";
+  return /* wgsl */ `
 // Integer lattice hashes keep the cloud field stationary across camera
 // turns and consistent between direct and reflected rays.
 fn cloud_noise(p:vec2f) -> f32 {
@@ -1272,6 +1295,17 @@ fn cloud_noise(p:vec2f) -> f32 {
   let rows=mix(v.xz,v.yw,t.x);
   return mix(rows.x,rows.y,t.y);
 }
+${cached ? `
+@group(0) @binding(11) var cloud_grid:texture_2d<u32>;
+@group(0) @binding(12) var grid_sampler:sampler;
+fn sky_lattice(p:vec2f) -> f32 {
+  // Gather around the corner between texel centres, then restore hash order.
+  let v=vec4f(textureGather(0,cloud_grid,grid_sampler,(floor(p)+97.0)/192.0).wzxy)*(1.0/16777216.0);
+  let f=fract(p);
+  let t=f*f*(3.0-2.0*f);
+  let rows=mix(v.xz,v.yw,t.x);
+  return mix(rows.x,rows.y,t.y);
+}` : ""}
 fn daylight_key(power:f32,warmth:f32) -> vec3f {
   return power*mix(vec3f(1),vec3f(1.32,0.81,0.42),saturate(warmth));
 }
@@ -1283,18 +1317,23 @@ fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
   if(elevation==0.0){return horizon;}
   let q=dir.xz*vec2f(2.3,3.6)/(elevation+0.21);
   let turn=mat2x2f(1.69,1.28,-1.28,1.69);
-  let broad=cloud_noise(q);
+  let broad=${noise}(q);
   var density=0.38*broad;
   var octave=turn*q+vec2f(1.6,-2.1)*broad;
   var amplitude=0.265;
-  for(var i=0;i<5;i++){
+  ${cached ? `for(var i=0;i<2;i++){
+    density+=amplitude*sky_lattice(octave);
+    octave=turn*octave;
+    amplitude*=0.61;
+  }` : ""}
+  for(var i=${cached?2:0};i<5;i++){
     density+=amplitude*cloud_noise(octave);
     octave=turn*octave;
     amplitude*=0.61;
   }
   // Offset the upper deck towards the sun. A gap there illuminates
   // the leading edge of the lower deck even outside the solar halo.
-  let light=cloud_noise(q+0.38*sun.xz);
+  let light=${noise}(q+0.38*sun.xz);
   let cover=smoothstep(0.38,0.56,density);
   let rim=smoothstep(-0.16,0.24,0.55*(broad-light)+0.48-density);
   let blue=clear*mix(vec3f(1.55,1.42,1.34),vec3f(0.17,0.47,1.07),pow(elevation,0.31));
@@ -1303,6 +1342,39 @@ fn daylight_sky(dir:vec3f,sun:vec3f,clear:vec3f,key:vec3f) -> vec3f {
   return mix(horizon,vault,smoothstep(0.0,0.13,elevation));
 }
 `;
+}
+
+// Only the normalized daylight rays use this grid. |q| <= 3.6/0.21,
+// |turn| < 2.121 and the first warp is <= 2.65. The second octave thus
+// stays within 83 cells of zero. Higher octaves and paving stay analytic.
+const skyGrids=new WeakMap();
+const skyGridBytes=192*192*4;
+function acquireSkyGrid(device) {
+  let grid=skyGrids.get(device);
+  if(!grid){
+    const words=new Uint32Array(192*192);
+    for(let y=-96;y<96;y++)for(let x=-96;x<96;x++){
+      let h=Math.imul(x,0x9e3779b9)+Math.imul(y,0x85ebca6b);
+      h=Math.imul(h^(h>>>16),0x7feb352d);
+      words[(y+96)*192+x+96]=Math.imul(h^(h>>>15),0x846ca68b)>>>8;
+    }
+    const size=[192,192];
+    const texture=device.createTexture({label:"Daylight noise",size,format:"r32uint",usage:6});
+    try {
+      device.queue.writeTexture({texture},words,{bytesPerRow:768},size);
+      grid={texture,view:texture.createView(),sampler:device.createSampler({}),users:0};
+      skyGrids.set(device,grid);
+    } catch(error) {texture.destroy();throw error;}
+  }
+  grid.users++;
+  return grid;
+}
+function releaseSkyGrid(device,grid){
+  if(grid && --grid.users===0){
+    skyGrids.delete(device);
+    grid.texture.destroy();
+  }
+}
 /** Builds the final output shader WGSL for inspection, compilation, or hardware GPU testing. */
 export function buildAnimationOutputWgsl({
   format = "bgra8unorm",
@@ -1313,6 +1385,7 @@ export function buildAnimationOutputWgsl({
   dither = "none",
   autoExposure = false,
   contactSamples = 0,
+  cachedSky = false,
   studioShadows = false,
   sensorGlare = false,
   agxLook = "none",
@@ -1485,7 +1558,7 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
     (punchy ? AGX_PUNCHY_SHADOW_WGSL : "") +
     (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
     (sensorGlare ? sensorGlareWgsl : "") +
-    (contactSamples ? contactWgsl(contactSamples,studioShadows) : "") +
+    (contactSamples ? contactWgsl(contactSamples,studioShadows,cachedSky) : "") +
     base
       .replace(
         "output_alpha: u32 }",
@@ -1561,7 +1634,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
   const outputColorMatrix = animationOutputColorMatrix(options.outputColorMatrix);
   const contactOffset = outputColorMatrix ? 64 : 16;
   const studioShadows=Boolean(contactSamples && device?.createRenderPipeline && device.createTexture && device.createSampler);
-  let studioMask, studioFilter, boundMask;
+  let studioMask, studioFilter, boundMask, prepareSky, skyGrid, cachedSky, usingGrid=false;
   // Contact + lens, shared plane, clear, lifts and four pairs of support rows.
   const parameterBytes = contactOffset + (contactSamples ? 15*16 : glareAtlas ? 32 : 0);
   if (options.sourceOutput !== undefined && typeof options.sourceOutput !== 'boolean')
@@ -1632,6 +1705,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     uniform?.destroy();
     uniform = undefined;
     studioMask?.dispose();
+    releaseSkyGrid(device,skyGrid);
+    skyGrid=cachedSky=prepareSky=undefined;
     studioMask = studioFilter = boundMask = undefined;
     boundSource = undefined;
     boundDepth = undefined;
@@ -1662,7 +1737,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         ),
       stop,
     );
-  function checked(operation) {
+  function checked(operation, optional=false) {
     live();
     device.pushErrorScope("out-of-memory");
     device.pushErrorScope("validation");
@@ -1684,7 +1759,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       live();
       return result;
     });
-    checked.catch(stop);
+    if(!optional)checked.catch(stop);
     return checked;
   }
   const onAbort = () => stop(signal.reason ?? new DOMException("Aborted", "AbortError"));
@@ -1694,7 +1769,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     // The native renderer retains RenderOutputNode's signed RGB and exact
     // source transfer and tone-expression grouping. The explicit helper keeps its
     // original nonnegative-radiance profile unless that source mode is chosen.
-    const outputCode = buildAnimationOutputWgsl({
+    const outputSource = cachedSky => buildAnimationOutputWgsl({
       format,
       outputColorSpace,
       outputColorMatrix,
@@ -1703,22 +1778,24 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       dither,
       autoExposure,
       contactSamples,
+      cachedSky,
       studioShadows,
       sensorGlare: Boolean(glareAtlas),
       agxLook,
       localExposure,
       localExposureStrength,
     });
-    const code = bloomWgsl ? bloomWgsl + outputCode.replace(
+    const compile = cached => {
+      const outputCode=outputSource(cached);
+      const code = bloomWgsl ? bloomWgsl + outputCode.replace(
       "textureLoad(source,vec2<i32>(position.xy),0)", "f3d_bloom_pixel(source,vec2<i32>(position.xy))",
-    ) : outputCode;
-    const compiled = checked(() => {
+      ) : outputCode;
       const module = device.createShaderModule({ label: "Animation HDR output", code });
-      if(studioShadows){
+      if(studioShadows && !cached){
         studioMask=createStudioMask(device);
         studioFilter=glareAtlas?.sampler??device.createSampler({magFilter:"linear",minFilter:"linear"});
       }
-      layout = device.createBindGroupLayout({
+      const groupLayout = device.createBindGroupLayout({
         entries: [
           {
             binding: 0,
@@ -1730,6 +1807,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           ...(studioShadows ? [{binding:8,visibility:2,texture:{sampleType:"float"}},
             {binding:9,visibility:2,sampler:{type:"filtering"}},
             {binding:10,visibility:2,texture:{sampleType:"float"}}] : []),
+          ...(cached ? [{binding:11,visibility:2,texture:{sampleType:"uint"}},
+            {binding:12,visibility:2,sampler:{type:"non-filtering"}}] : []),
           ...(glareAtlas ? [
             {binding: 3, visibility: 2, texture: {sampleType: "float"}},
             {binding: 4, visibility: 2, sampler: {type: "filtering"}},
@@ -1747,15 +1826,42 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           ] : []),
         ],
       });
-      return device.createRenderPipelineAsync({
+      const ready=device.createRenderPipelineAsync({
         label: "Animation HDR output " + format,
-        layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+        layout: device.createPipelineLayout({ bindGroupLayouts: [groupLayout] }),
         vertex: { module, entryPoint: "vertex_main" },
         fragment: { module, entryPoint: "fragment_main", targets: [{ format }] },
         primitive: { topology: "triangle-list" },
       });
-    });
-    pipeline = await waitForGpuWork(compiled, stopped);
+      return Promise.resolve(ready).then(value=>({pipeline:value,layout:groupLayout}));
+    };
+    ({pipeline,layout}=await waitForGpuWork(checked(()=>compile(false)), stopped));
+    const limits=device.limits;
+    if(studioShadows && device.queue.writeTexture && !device.adapterInfo?.isFallbackAdapter &&
+        limits?.maxBindingsPerBindGroup>=13 && limits.maxTextureDimension2D>=192 &&
+        limits.maxSampledTexturesPerShaderStage>=7 && limits.maxSamplersPerShaderStage>=4){
+      // The first frame uses the analytic pipeline. Never block presentation
+      // or publish a replacement until both compilation and upload succeed.
+      prepareSky=()=>{
+        prepareSky=undefined;
+        const warming=checked(()=>compile(true),true).then(async variant=>{
+          if(disposed || terminal)return;
+          const uploaded=checked(()=>{
+            skyGrid=acquireSkyGrid(device);
+            return skyGrid.ready;
+          },true);
+          // Concurrent owners must also wait for the first upload's scopes.
+          if(skyGrid)skyGrid.ready??=uploaded;
+          await uploaded;
+          if(!disposed && !terminal)cachedSky=variant;
+        }).catch(()=>{
+          releaseSkyGrid(device,skyGrid);
+          skyGrid=undefined;
+        });
+        pendingValidation.add(warming);
+        warming.then(()=>pendingValidation.delete(warming));
+      };
+    }
     live();
     abort();
     await waitForGpuWork(
@@ -1804,7 +1910,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       return version;
     },
     get allocatedBytes() {
-      return uniform ? parameterBytes+(studioMask?.bytes??0) : 0;
+      return uniform ? parameterBytes+(studioMask?.bytes??0)+(skyGrid?skyGridBytes:0) : 0;
     },
     get disposed() {
       return disposed;
@@ -1939,6 +2045,13 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         if (outputColorMatrix) for (let column = 0; column < 3; column++)
           for (let row = 0; row < 3; row++)
             data.setFloat32(16 + column * 16 + row * 4, outputColorMatrix[column * 3 + row], true);
+        if(prepareSky && data.getFloat32(contactOffset+12,true)===2)prepareSky();
+        if(cachedSky){
+          ({pipeline,layout}=cachedSky);
+          usingGrid=true;
+          cachedSky=undefined;
+          boundSource=undefined;
+        }
         let syncError;
         const next = checked(() => {
           try {
@@ -1967,6 +2080,8 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                   ...(contactSamples ? [{binding: 7, resource: frame.contactDepth.createView({aspect: "depth-only"})}] : []),
                   ...(mask ? [{binding:8,resource:mask},{binding:9,resource:studioFilter},
                     {binding:10,resource:studioMask.heightView??mask}] : []),
+                  ...(usingGrid ? [
+                    {binding:11,resource:skyGrid.view},{binding:12,resource:skyGrid.sampler}] : []),
                   ...(glareAtlas ? [
                     {binding: 3, resource: glareAtlas.view}, {binding: 4, resource: glareAtlas.sampler},
                   ] : []),

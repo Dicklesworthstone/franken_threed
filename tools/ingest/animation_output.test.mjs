@@ -138,6 +138,41 @@ function gpu({ compilation, scopes = [], done } = {}) {
     },
   };
 }
+for(const fault of ["limits","compile","upload","dispose"])test(`optional cloud grid handles ${fault} without publishing an invalid texture`,async()=>{
+  const g=gpu(),d=g.device,grids=[];
+  d.limits={maxBindingsPerBindGroup:fault==="limits"?12:13,maxTextureDimension2D:2048,
+    maxSampledTexturesPerShaderStage:16,maxSamplersPerShaderStage:16};
+  d.createRenderPipeline=d.createSampler=()=>({});
+  d.createTexture=({label,format})=>{
+    const t=g.texture(format);
+    if(label==="Daylight noise")grids.push(t);
+    return t;
+  };
+  d.queue.writeTexture=()=>{throw Error("optional upload failed");};
+  const pass=await createGpuAnimationOutput(d,{contactSamples:1});
+  const frame={source:g.texture(),target:g.texture("bgra8unorm"),contactDepth:g.texture("depth24plus"),
+    contactProjection:[.5,0,.25,0,0],contactSky:new Float32Array(16)};
+  const pending=later();
+  let attempts=0;
+  d.createRenderPipelineAsync=()=>{attempts++;return pending.promise;};
+  pass.render(frame);
+  assert.equal(g.depth,0);
+  assert.equal(attempts,fault==="limits"?0:1);
+  if(fault==="dispose")pass.dispose();
+  if(fault==="compile")pending.reject(Error("optional pipeline failed"));
+  else pending.resolve({});
+  await tick();
+  assert.deepEqual(grids.map(t=>t.destroyed),fault==="upload"?[1]:[]);
+  if(!pass.disposed){
+    pass.render(frame);await pass.whenIdle();
+    assert.equal(pass.failed,false);
+    assert.equal(g.calls.filter(([op])=>op==="submit").length,2);
+    assert.equal(g.calls.filter(([op])=>op==="bind").length,1);
+    pass.dispose();
+  }
+  assert.equal(pass.allocatedBytes,0);
+});
+
 test("allocates one 16-byte parameter block, no textures/samplers, and scopes never span async compilation", async () => {
   const compilation = later(),
     g = gpu({ compilation }),

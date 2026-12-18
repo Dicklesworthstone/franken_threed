@@ -57,6 +57,112 @@ test('studio and cinematic meter HDR while parity keeps the original output shad
   assert.equal(typeof createGpuAutoExposure, 'function');
 });
 
+test('forward daylight switches from analytic clouds to a shared integer lattice without changing the sky',async()=>{
+  const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
+  const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+  const moduleUrl=url(source('./animation_output.mjs')
+    .replace('./gpu_device_loss.mjs',url(source('./gpu_device_loss.mjs')))
+    .replace('./visual_preset.mjs',url(source('./visual_preset.mjs')))
+    .replace('./gpu_auto_exposure.mjs',url(source('./gpu_auto_exposure.mjs')
+      .replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))))));
+  const session=await launchChromeWebGpuSession();
+  try{
+    const r=await session.runGpuScript(`async ({device},url)=>{
+      const {createGpuAnimationOutput}=await import(url);
+      const size=[256,128], make=(format,usage)=>device.createTexture({size,format,usage});
+      const source=make('rgba8unorm',6),target=make('rgba16float',17),depth=make('depth24plus',20);
+      device.queue.writeTexture({texture:source},new Uint8Array(256*128*4).fill(255),{bytesPerRow:1024},size);
+      const enc=device.createCommandEncoder();
+      enc.beginRenderPass({colorAttachments:[],depthStencilAttachment:{view:depth.createView(),depthLoadOp:'clear',
+        depthClearValue:1,depthStoreOp:'store'}}).end();
+      device.queue.submit([enc.finish()]);
+      const read=device.createBuffer({size:256*128*8,usage:9});
+      const build=()=>createGpuAnimationOutput(device,{format:'rgba16float',contactSamples:1,outputColorSpace:'linear'});
+      let uploads=0,uses=0;
+      const write=device.queue.writeTexture,bind=device.createBindGroup;
+      device.queue.writeTexture=function(dst,...args){
+        if(dst.texture.label==='Daylight noise')uploads++;
+        return write.call(this,dst,...args);
+      };
+      device.createBindGroup=function(desc){
+        if(desc.entries.some(e=>e.binding===11))uses++;
+        return bind.call(this,desc);
+      };
+      try{
+        const a=await build(),b=await build();
+        const frame={source,target,contactDepth:depth,contactProjection:[.5,0,.25,0,0],
+          contactSky:new Float32Array([1,0,0,.1,0,1,0,.3,0,.6,.8,.5,.39,.57,.78,1])};
+        const render=async owner=>{
+          owner.render(frame);
+          const cmd=device.createCommandEncoder();
+          cmd.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:2048},size);
+          device.queue.submit([cmd.finish()]);
+          await read.mapAsync(GPUMapMode.READ);
+          const values=new Float16Array(read.getMappedRange()).slice();
+          read.unmap();await owner.whenIdle();return values;
+        };
+        const before=await render(a),bytes=a.allocatedBytes;
+        await render(a);await render(b);a.dispose();
+        const after=await render(b);b.dispose();
+        let diff=0,min=Infinity,max=0;
+        for(let i=0;i<before.length;i++){
+          diff=Math.max(diff,Math.abs(before[i]-after[i]));
+          if(i%4===0){min=Math.min(min,before[i]);max=Math.max(max,before[i]);}
+        }
+        return {diff,uploads,uses,bytes,contrast:max-min,disposed:b.allocatedBytes};
+      }finally{
+        device.queue.writeTexture=write;device.createBindGroup=bind;
+        for(const x of [source,target,depth,read])x.destroy();
+      }
+    }`,moduleUrl,{fresh:true});
+    assert.equal(r.ok,true,r.thrown);
+    assert.deepEqual(r.gpuErrors,[]);
+    assert.equal(r.result.uploads,1);
+    assert.equal(r.result.uses,2);
+    assert.ok(r.result.bytes>=192*192*4 && r.result.disposed===0);
+    assert.ok(r.result.contrast>.1 && r.result.diff<.005,JSON.stringify(r.result));
+  }finally{await session.close();}
+});
+
+test('contact sectors have uniform local azimuth and occlusion preserves the visible sun',async()=>{
+  const session=await launchChromeWebGpuSession();
+  try{
+    const shader=buildAnimationOutputWgsl({contactSamples:1,format:'rgba8unorm'})+`
+      @group(0) @binding(12) var<storage,read_write> result:array<vec4f>;
+      @compute @workgroup_size(12)
+      fn probe(@builtin(global_invocation_id) id:vec3u){
+        let ray=array(vec2f(0),vec2f(2,0),vec2f(-1.7,0.9))[id.y];
+        let a=f32(id.x)*0.523598776;
+        let sector=normalize(f3d_contact_basis(ray)*vec2f(cos(a),sin(a)));
+        // Project the image offset back onto the plane normal to the ray.
+        let n=normalize(vec3f(ray,1));
+        let local=normalize(vec3f(sector,0)-n*dot(n.xy,sector));
+        let sun=array(0.0,0.25,1.0)[id.y];
+        var beam=vec3f(0);
+        let lit=sky_diffuse(vec3f(0.5),vec3f(0.75),vec3f(sun),&beam);
+        let rgb=contact_visibility(lit,beam,vec3f(f32(id.x)/11.0));
+        result[id.y*12+id.x]=vec4f(local,rgb.x);
+      }`;
+    const run=await session.runGpuScript(`async({device:d},code)=>{
+      const pipe=await d.createComputePipelineAsync({layout:'auto',compute:{module:d.createShaderModule({code}),entryPoint:'probe'}});
+      const size=36*16,b=d.createBuffer({size,usage:132}),r=d.createBuffer({size,usage:9});
+      const enc=d.createCommandEncoder(),pass=enc.beginComputePass();
+      pass.setPipeline(pipe);pass.setBindGroup(0,d.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[{binding:12,resource:{buffer:b}}]}));
+      pass.dispatchWorkgroups(1,3);pass.end();enc.copyBufferToBuffer(b,0,r,0,size);d.queue.submit([enc.finish()]);
+      await r.mapAsync(1);const values=Array.from(new Float32Array(r.getMappedRange()));
+      r.unmap();b.destroy();r.destroy();return values;
+    }`,shader);
+    assert.equal(run.ok,true,run.thrown);assert.deepEqual(run.gpuErrors,[]);
+    const v=run.result;
+    for(let i=0;i<36;i++){
+      const at=i*4,next=at+(i%12===11?-44:4);
+      const dot=v[at]*v[next]+v[at+1]*v[next+1]+v[at+2]*v[next+2];
+      assert.ok(Math.abs(dot-Math.sqrt(.75))<1e-5);
+      assert.ok(Math.abs(v[at+3]-(.375*(i%12)/11+[0,.125,.5][Math.floor(i/12)]))<1e-6);
+    }
+  }finally{await session.close();}
+});
+
 test('forward contact light rejects depth breaks and transparent donors and tracks reversed Z',async()=>{
   const session=await launchChromeWebGpuSession();
   try{

@@ -396,19 +396,29 @@ function fitInstanceBlock(m, first, end, box, bounds, k) {
 
 // Test the actual staged clip_from_local against all six WebGPU planes.
 // Bound dot-product error before combining rows, including reversed depth.
-function outsideInstanceBlock(b,k,m,o,projectionError) {
+function outsideInstanceBlock(b,k,m,o,projectionError,receivers) {
   const x=Math.max(Math.abs(b[k]),Math.abs(b[k+1]));
   const y=Math.max(Math.abs(b[k+2]),Math.abs(b[k+3]));
   const z=Math.max(Math.abs(b[k+4]),Math.abs(b[k+5]));
   const w=Math.abs(m[o+3])*x+Math.abs(m[o+7])*y+Math.abs(m[o+11])*z+Math.abs(m[o+15]);
+  let slack=0;
   for (let j=0;j<3;j++) {
     const a=m[o+j], c=m[o+j+4], d=m[o+j+8], t=m[o+j+12];
     const eps=projectionError*(1+x+y+z)+2e-6*(1+w+Math.abs(a)*x+Math.abs(c)*y+Math.abs(d)*z+Math.abs(t));
+    slack+=eps;
     for (let s=-1;s<=1;s+=2) {
       const h=j===2 && s===1 ? 0 : 1;
       const px=h*m[o+3]+s*a, py=h*m[o+7]+s*c, pz=h*m[o+11]+s*d;
       if (px*b[k+(px>0?1:0)] + py*b[k+(py>0?3:2)] + pz*b[k+(pz>0?5:4)] + h*m[o+15]+s*t < -eps)
         return true;
+    }
+  }
+  if(receivers && m[o+3]===0 && m[o+7]===0 && m[o+11]===0 && m[o+15]===1){
+    for(let i=0;i<receivers.length;i+=3){
+      const u=receivers[i],v=receivers[i+1];
+      const px=u*m[o]+v*m[o+1],py=u*m[o+4]+v*m[o+5],pz=u*m[o+8]+v*m[o+9];
+      const low=px*b[k+(px<0?1:0)]+py*b[k+(py<0?3:2)]+pz*b[k+(pz<0?5:4)]+u*m[o+12]+v*m[o+13];
+      if(low>receivers[i+2]+slack)return true;
     }
   }
   return false;
@@ -442,13 +452,16 @@ function createResidency(device, geometry, {
   // One cache per matrix residency. A changed geometry invalidates every
   // box. The byte per block records its fitted length (including a tail).
   let ranges=null;
-  function visibleInstances(record, shape, clip, offset, count, projectionError=0) {
+  function visibleInstances(record, shape, clip, offset, count, projectionError=0, receivers=null) {
     if (!shape?.positionBounds || shape.primaryRevision===undefined || !count ||
         !record || record.shadowStale || record.closed || record.borrowed || busy ||
         !Number.isInteger(count) || count<0 || count*64>record.logicalBytes || disposed || terminal) return null;
     for (let i=0;i<16;i++) if (!(Math.abs(clip[offset+i])<1e12)) return null;
-    const blocks=Math.ceil(count/INSTANCE_BLOCK);
-    if (ranges?.record!==record || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
+    // Reuse fine blocks on later color passes instead of repeatedly
+    // dropping the residency's GPU-visible bounds between views.
+    const step=receivers ? 16 : ranges?.step??INSTANCE_BLOCK;
+    const blocks=Math.ceil(count/step);
+    if (ranges?.record!==record || ranges.step!==step || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
         ranges.vertexCount!==shape.vertexCount || ranges.indexCount!==shape.indexCount ||
         ranges.layout!==shape.signature || ranges.positions!==shape.primaryRevision ||
         ranges.indices!==shape.indexRevision || ranges.lengths.length<blocks) {
@@ -461,19 +474,19 @@ function createResidency(device, geometry, {
         const extent='d'+key;
         box[extent]+=1e-6*(1+Math.abs(box[key])+box[extent]);
       }
-      ranges={record,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
+      ranges={record,step,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
         vertexCount:shape.vertexCount,indexCount:shape.indexCount,positions:shape.primaryRevision,indices:shape.indexRevision,box,
         matrices:new Float32Array(record.shadow.buffer),bounds:new Float64Array(blocks*6),lengths:new Uint8Array(blocks)};
     }
     const {matrices,bounds,lengths,box}=ranges;
     function outside(block) {
-      const first=block*INSTANCE_BLOCK, end=Math.min(count,first+INSTANCE_BLOCK);
+      const first=block*step, end=Math.min(count,first+step);
       if (lengths[block]!==end-first) {
         if (!fitInstanceBlock(matrices,first,end,box,bounds,6*block)) return null;
         lengths[block]=end-first;
         stats.instanceRefits++;
       }
-      return outsideInstanceBlock(bounds,6*block,clip,offset,projectionError);
+      return outsideInstanceBlock(bounds,6*block,clip,offset,projectionError,receivers);
     }
     let lo=0, hi=blocks;
     while (lo<hi) {
@@ -489,8 +502,29 @@ function createResidency(device, geometry, {
       if (!skip) break;
       hi--;
     }
-    const first=lo*INSTANCE_BLOCK;
-    return first===0 && hi===blocks ? null : {first,count:Math.min(count,hi*INSTANCE_BLOCK)-first};
+    const first=lo*step, end=Math.min(count,hi*step);
+    if(receivers && hi-lo>3){
+      // Only split at substantial gaps, with at most four native draws.
+      // Preserve firstInstance and order, including per-instance colors.
+      const spans=[];
+      let start=first,gap=0;
+      for(let j=lo+1;j<hi;j++){
+        const skip=outside(j);
+        if(skip===null)return null;
+        if(skip){gap++;continue;}
+        if(gap>=2){
+          spans.push(start,(j-gap)*step-start);
+          start=j*step;
+          if(spans.length===6)break;
+        }
+        gap=0;
+      }
+      if(spans.length){
+        spans.push(start,end-start);
+        return {first,count:end-first,spans};
+      }
+    }
+    return first===0 && hi===blocks ? null : {first,count:end-first};
   }
   const detached = new Map();
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
@@ -670,7 +704,7 @@ function createResidency(device, geometry, {
   function writeBytes(record, from, bytes) {
     record.shadow.set(bytes, from);
     if (ranges?.record===record) {
-      const span=64*INSTANCE_BLOCK;
+      const span=64*ranges.step;
       ranges.lengths.fill(0,Math.floor(from/span),Math.ceil((from+bytes.byteLength)/span));
     }
     if (from === 0 && bytes.byteLength >= record.logicalBytes) record.shadowStale = false;
@@ -986,9 +1020,9 @@ function createResidency(device, geometry, {
           },
         } : {}),
         ...(registry === instanceStates && packed ? {
-          visibleInstances(shape, clip, offset, count) {
+          visibleInstances(shape, clip, offset, count, receivers) {
             const record=records.get(primary.owner);
-            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count) : null;
+            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count, 0, receivers) : null;
           },
         } : {}),
         copyPrimaryFloats: packed ? destination => {

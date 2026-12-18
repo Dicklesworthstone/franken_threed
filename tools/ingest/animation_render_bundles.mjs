@@ -87,6 +87,15 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
     return 1;
   }
   const firstInstance = native ? command.firstInstance ?? 0 : instancing ? offset / stride : 0;
+  if(native && command.instanceSpans){
+    const spans=command.instanceSpans;
+    if(command.indexBuffer)encoder.setIndexBuffer(command.indexBuffer,command.indexFormat);
+    for(let i=0;i<spans.length;i+=2){
+      if(command.indexBuffer)encoder.drawIndexed(count,spans[i+1],first,0,spans[i]);
+      else encoder.draw(count,spans[i+1],first,spans[i]);
+    }
+    return spans.length/2;
+  }
   if (command.indexBuffer) {
     encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
     encoder.drawIndexed(count, native ? command.instanceCount : instances, first, 0, firstInstance);
@@ -129,6 +138,7 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
 function snapshot(command, lightGroup) {
   return {pipeline: command.pipeline, first: command.first, count: command.count,
     instanceCount: command.instanceCount, instanceBindGroup: command.instanceBindGroup,
+    instanceSpans:command.instanceSpans??null,
     uniformOffset: command.uniformOffset ?? null,
     vertexBuffers: command.vertexBuffers.slice(), indexBuffer: command.indexBuffer,
     indexFormat: command.indexFormat, surfaceBuffer: command.record.surfaceBuffer,
@@ -163,6 +173,7 @@ function matches(recorded, commands, length, lightGroup, start) {
         a.blend !== blended(r) || a.vertexBuffers.length !== b.vertexBuffers.length ||
         a.programGroup !== (b.program?.group ?? null) || a.programOffset !== (b.program?.offset ?? null) ||
         a.firstInstance !== (b.firstInstance ?? 0) ||
+        !samePointRuns(a.instanceSpans,b.instanceSpans??null) ||
         a.indirectBuffer !== (b.nodeIndirect?.buffer ?? null) ||
         a.indirectSkip !== (b.nodeIndirect?.skip ?? false) ||
         !samePointRuns(a.indirectOffsets, b.nodeIndirect?.offsets ?? null) ||

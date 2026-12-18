@@ -1352,9 +1352,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let prev_uv = reproject_uv(uv, in_coord, in_max, surface_z);
+  let projected = reproject_uv(uv, in_coord, in_max, surface_z);
+  let prev_uv = projected.xy;
   let vel = uv - prev_uv;
-  let support = history_support(uv, prev_uv, surface_z);
+  let support = history_support(uv, projected, surface_z);
   if (support == 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
     return;

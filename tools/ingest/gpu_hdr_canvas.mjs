@@ -989,7 +989,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         typeof device.createComputePipelineAsync === 'function' &&
         (!borrowedVisualPipeline || borrowedVisualPipeline.zeroStorageIngress),
       );
-      const mrtBudget = requested.maxBytes !== undefined ? hdr.maxBytes : Math.max(hdr.maxBytes, 512 * 1024 * 1024);
+      let mrtBudget = requested.maxBytes !== undefined ? hdr.maxBytes : Math.max(hdr.maxBytes, 512 * 1024 * 1024);
       if (wantThinMrt) {
         // Keep a previously admissible canvas within its allocation limit.
         // Depth/stencil has the same conservative charge as gpu_render_target.
@@ -999,8 +999,17 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           sampleCount: hdr.sampleCount,
           preferExtended: true,
           contactPairs: activePreset.shadows.contactShadows,
+          // This layout is fixed for the renderer lifetime. With an explicit
+          // cap, even a small initial canvas may need every byte on resize.
+          objectDepth: activePreset.taa.enabled && requested.maxBytes === undefined,
           maxColorStorageBytesPerSample: Math.floor(mrtBudget / (canvas.width * canvas.height)) - depthBytes,
         });
+        if (mrtPlan.colorFormats[3] === 'rgba16float') {
+          // Preserve the previous default peak pixel count across live
+          // and retiring targets, charging the extra half-float pair.
+          const priorBytes = depthBytes + mrtPlan.storageBytesPerSample - 4;
+          mrtBudget += 4 * Math.floor(mrtBudget / priorBytes);
+        }
       }
       const useThinMrtTarget = Boolean(mrtPlan && mrtPlan.mode !== 'single-attachment-fallback');
       checkSurface(canvas.width, canvas.height);

@@ -37,6 +37,8 @@ export const GBUFFER_MRT_FORMATS = Object.freeze([
  *   @location(4) rg8unorm    (2 B): r = reactive coverage, g = bit flags / 255.0
  *   Paired contacts use rg16float at location 4. Core costs 32 B, extended
  *   still costs 40 B because the next attachment requires 4-byte alignment.
+ *   Where both limits allow, location 3 widens to rgba16float (+4 B
+ *   storage) to carry the object's previous clip W alongside its motion.
  */
 export const GBUFFER_MRT_V15_CORE_FORMATS = Object.freeze([
   'rgba16float',
@@ -101,6 +103,7 @@ export function selectThinMrtAttachmentPlan(device, {
   sampleCount = 1,
   preferExtended = true,
   contactPairs = false,
+  objectDepth = false,
   maxColorStorageBytesPerSample = Infinity,
 } = {}) {
   const maxAttachments = Number(device?.limits?.maxColorAttachments);
@@ -121,14 +124,24 @@ export function selectThinMrtAttachmentPlan(device, {
   }
   const hasRg11Renderable = device?.features?.has?.('rg11b10ufloat-renderable') === true;
   const paired = contactPairs && sampleCount === 1 && maxBytesPerSample >= 32;
-  const contactFormats = formats => {
-    if (!paired) return formats;
-    const wide = formats.with(4, 'rg16float');
-    return computeColorAttachmentBytesPerSample(wide).storageBytesPerSample <= maxColorStorageBytesPerSample
-      ? Object.freeze(wide) : formats;
+  const motionFormats = formats => {
+    // Preserve the original route, including the two-lamp contact format.
+    // A velocity-only device can still validate camera reprojection.
+    if (paired) {
+      const wide = formats.with(4, 'rg16float');
+      if (computeColorAttachmentBytesPerSample(wide).storageBytesPerSample <= maxColorStorageBytesPerSample)
+        formats = Object.freeze(wide);
+    }
+    if (objectDepth && sampleCount === 1) {
+      const wide = formats.with(3, 'rgba16float');
+      const bytes = computeColorAttachmentBytesPerSample(wide);
+      if (bytes.storageBytesPerSample <= maxColorStorageBytesPerSample && bytes.renderBytesPerSample <= maxBytesPerSample)
+        return Object.freeze(wide);
+    }
+    return formats;
   };
   if (preferExtended && hasRg11Renderable) {
-    const formats = contactFormats(GBUFFER_MRT_V15_EXTENDED_FORMATS);
+    const formats = motionFormats(GBUFFER_MRT_V15_EXTENDED_FORMATS);
     const ext = computeColorAttachmentBytesPerSample(formats);
     if (maxAttachments >= GBUFFER_MRT_V15_EXTENDED_FORMATS.length && maxBytesPerSample >= ext.renderBytesPerSample) {
       return Object.freeze({
@@ -142,7 +155,7 @@ export function selectThinMrtAttachmentPlan(device, {
       });
     }
   }
-  const coreFormats = contactFormats(GBUFFER_MRT_V15_CORE_FORMATS);
+  const coreFormats = motionFormats(GBUFFER_MRT_V15_CORE_FORMATS);
   const core = computeColorAttachmentBytesPerSample(coreFormats);
   if (maxAttachments >= coreFormats.length && maxBytesPerSample >= core.renderBytesPerSample) {
     return Object.freeze({
@@ -364,8 +377,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 `;
 
 /**
- * Texture-native variant merging `rg16float` MRT motion texture + camera velocity texture
- * directly into a `rg16float` / `rgba16float` storage texture.
+ * Preserve previous clip W with the winning motion vector. RG textures
+ * return zero for Z, as does the camera fallback.
  */
 export const MOTION_MERGE_TEX_WGSL = /* wgsl */ `
 struct MotionMergeParams {
@@ -385,14 +398,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= mp.width || gid.y >= mp.height) { return; }
   let coord = vec2<i32>(gid.xy);
   let cam_v = textureLoad(cam_motion_tex, coord, 0).xy;
-  var out_v = cam_v;
+  var out_v = vec3f(cam_v,0);
   if (mp.has_object_motion != 0u) {
-    let obj_v = textureLoad(obj_motion_tex, coord, 0).xy;
+    let obj_v = textureLoad(obj_motion_tex, coord, 0).xyz;
     if (abs(obj_v.x) < 10.0 && abs(obj_v.y) < 10.0) {
       out_v = obj_v;
     }
   }
-  textureStore(merged_motion_tex, coord, vec4<f32>(out_v, 0.0, 0.0));
+  textureStore(merged_motion_tex, coord, vec4<f32>(out_v, 0.0));
 }
 `;
 

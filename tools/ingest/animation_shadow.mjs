@@ -333,7 +333,7 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     },
     render(frame) {
       return exclusive(() => {
-        fields(frame, ["viewProjection", "draws", "cascades"]);
+        fields(frame, ["viewProjection", "draws", "cascades", "receiverPlanes"]);
         // cascades: [{viewProjection, viewport: [x, y, w, h]}] render into tiles of
         // one atlas (top-left pixel rects); each tile is its own submission.
         const cascades = frame.cascades === undefined ? null : frame.cascades.map((c) => {
@@ -350,7 +350,7 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
           draws = prepareDraws(list, nextDependencies);
         if (!nextDependencies.every(current))
           fail("Caster changed during shadow preparation", "ANIMATION_SHADOW_STALE");
-        if (!cascades) renderer.render({ depthView: view, viewProjection, draws, clearDepth: 1 });
+        if (!cascades) renderer.render({ depthView: view, viewProjection, draws, clearDepth: 1, receiverPlanes:frame.receiverPlanes });
         else cascades.forEach((c, i) => renderer.render({ depthView: view, viewProjection: c.viewProjection, draws, clearDepth: 1,
           depthLoadOp: i === 0 ? "clear" : "load", viewport: [...c.viewport, 0, 1] }));
         dependencies = nextDependencies;

@@ -1773,7 +1773,7 @@ struct MrtFragmentOutput {
   @location(0) color: vec4<f32>,
   @location(1) normal_material: vec4<f32>,
   @location(2) albedo_ao: vec4<f32>,
-  @location(3) motion: vec2<f32>,
+  @location(3) motion: ${mrtGbuffer.objectDepth ? "vec4<f32>" : "vec2<f32>"},
   @location(4) reactive_flags: vec2<f32>,${mrtExtended ? "\n  @location(5) emissive: vec4<f32>," : ""}
 }` : ""}
 ${lighting}${fogCode}${clippingCapacity ? animationClippingWgsl() : ""}
@@ -1930,7 +1930,7 @@ ${(() => {
     vec4<f32>(mrt_rgb, output_alpha),
     vec4<f32>(f3d_mrt_oct_encode(mrt_view_n), ${roughExpr}, ${metalExpr}),
     vec4<f32>(clamp(rgba.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), ${matAoExpr}),
-    velocity,
+    ${mrtGbuffer.objectDepth ? "vec4f(velocity,select(0.0,previous_w,previous_w>=0.00006103515625 && previous_w<=65504.0),0.0)" : "velocity"},
     vec2<f32>(reactive, ${deferCall && contactPairs ? "flag_word" : "f32(mrt_flags) / 255.0"})${mrtExtended ? `,\n    vec4<f32>(${deferCall ? "select(vec3<f32>(0.0), mrt_emission, defer_pbr)" : "vec3<f32>(0.0)"}, 1.0)` : ""}
   );`;
     })();
@@ -2358,7 +2358,7 @@ const CORE_DRAW_KEYS = new Set([
 ]);
 const RENDER_FRAME_KEYS = new Set([
   "colorView", "colorViews", "depthSlice", "depthView", "resolveTarget", "resolveTargets",
-  "viewProjection", "draws", "loadOp", "loadOps", "storeOp", "depthLoadOp", "depthStoreOp",
+  "viewProjection", "draws", "receiverPlanes", "loadOp", "loadOps", "storeOp", "depthLoadOp", "depthStoreOp",
   "clearColor", "clearColors", "clearDepth",
   "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
   "clearAttachmentsBeforeScissor", "viewport", "scissor", "lighting", "shadow", "hizCull",
@@ -2500,7 +2500,8 @@ export async function createGpuAnimationRenderer(
     const minTargets = mrtGbuffer.mode === "extended" ? 6 : 5;
     if (!Array.isArray(colorFormats) || colorFormats.length < minTargets)
       fail("ANIMATION_RENDER_OPTIONS", `Thin-MRT ${mrtGbuffer.mode} requires at least ${minTargets} color attachments`);
-    mrtGbuffer = {...mrtGbuffer, contactPairs: colorFormats[4] === "rg16float" && sampleCount === 1};
+    mrtGbuffer = {...mrtGbuffer, contactPairs: colorFormats[4] === "rg16float" && sampleCount === 1,
+      objectDepth: colorFormats[3] === "rgba16float" && sampleCount === 1};
   }
   // 'srgb': shaders apply the sRGB OETF and write a non-sRGB 8-bit attachment,
   // so blending operates on encoded values (the WebGL default-framebuffer model).
@@ -4786,8 +4787,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (instances?.instanceCount > 512 && input.trimInstances === true && count > 0 &&
             !frame.occlusion && !frame.hizCull?.objectBounds?.[i] &&
             (!frame.operations || frame.operations.canEncodeDirectly?.())) {
-          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount);
+          const receivers=format===null && count*instances.instanceCount>=32768 ? frame.receiverPlanes : null;
+          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount, receivers);
           if (span) {
+            command.instanceSpans=span.spans;
             command.firstInstance = span.count ? span.first : instances.instanceCount;
             command.instanceCount = span.count;
           }
@@ -5215,6 +5218,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         // Bundle identity includes both fields, even when the next use is
         // an ordinary draw with no native starting instance or argument buffer.
         command.firstInstance = 0;
+        command.instanceSpans = null;
         command.nodeIndirect = null;
         command.vertexBuffers = null;
         command.indexBuffer = null;

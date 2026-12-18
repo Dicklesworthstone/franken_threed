@@ -3246,6 +3246,10 @@ export async function createGpuThreeScene(device,scene,{
             stagingPlan:frameStagingPlan,casterBounds,
             fitSunDistance,
             fitSunNear:camera.isOrthographicCamera?receiverRange?.near:undefined,
+            // The full camera depth range can sample the fitted map, even
+            // beyond the distance used to choose its texel density.
+            receiverClip:fitSun && !arrayViews && !occlusion && !passNodeFrame &&
+              casterObjects.some(o=>o.isInstancedMesh && o.count>512) ? clip.elements : null,
           });
       // Fitted automatic maps can see many more objects than the camera.
       // Avoid describing a color program for each depth draw. The normal

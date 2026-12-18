@@ -188,6 +188,17 @@ only where the whole footprint is uniformly lit or shaded. Wet paving
 uses the reflected hit depth to keep foreground colors out of distant
 reflections and fades isolated hits back to the underlying stone.
 
+Several Studio changes draw on [CDMX Eagle](https://github.com/nim442/cdmx-eagle/tree/fc648fd3307e3a8e2e44286209ea4e9998e01248).
+On wide perspective views, the contact shader accounts for the local
+viewing angle when placing its twelve depth samples. On an eligible
+fitted sun map, Studio projects the whole camera frustum onto the light
+plane. This keeps offscreen objects that can shade a visible surface.
+For large, rigid instance draws it can skip groups of 16 outside the
+padded footprint, splitting a draw into at most four ordered ranges.
+If the camera leaves the cached region on an otherwise unchanged map,
+Studio restores full coverage once. This trades extra draws for less
+geometry in some views.
+
 The default path also adapts three techniques from [Open Water](https://github.com/ivanfioravanti/open-water-webgpu/tree/71bd9234e783cbd370a34e573dfc6aca80f278c8).
 On eligible full-frame perspective views the HDR meter packs four scales
 of highlights into a 432 KiB texture. The output shader uses a cubic
@@ -399,6 +410,11 @@ excludes straight-view contact shadows behind the water. Thin railings can
 lose detail at this resolution. Unsupported draws, including textured or
 instanced submerged props, keep the original blended path.
 
+For a pool or wet deck with a projected reflection, Studio estimates the
+long and short axes of the reflected pixel from both screen directions.
+As the footprint narrows past 3:1, the four samples shift along the long
+axis to avoid reading the same stripe twice on a reflected railing.
+
 The renderer filters each short ripple along both axes of the pixel.
 Resolved ripples break up the reflected image and sun glints. Smaller
 ripples broaden the highlights. Underwater, direct shading and prop
@@ -439,6 +455,8 @@ With an unmodified r186 `Sky`, environment lighting and no explicit
 lights, Forward Studio can use the sky's sun direction in a perspective
 view. It estimates cloud opacity in that direction from the sky's noise,
 drift and density. A cloud softens the added light and its ground shadow.
+Contact occlusion attenuates the diffuse fill separately, so a corner
+can still receive the direct sunlight that passed its shadow test.
 Hiding the solar disc alone leaves the light on. Camera motion reuses
 the world-space estimate. The original sky and captured environment keep
 their own radiance. Studio estimates short shadows from the visible
@@ -490,6 +508,13 @@ estimate reaches sunlit window interiors on eligible facades. Reflected
 sky already includes the clouds. Six depth samples look for nearby blockers,
 so shadows can disappear at a screen edge. Alpha canvases, authored fog
 and materials that disable depth writes keep their own presentation.
+
+For Studio's generated daylight sky, compatible devices can share a
+192×192 table of integer noise values (144 KiB) across output passes.
+The first frame uses the analytic cloud shader. Once the table and
+pipeline are ready, four of seven noise evaluations read the table.
+The finest three still compute their hashes directly. If preparation
+fails, the analytic shader remains active.
 
 In retained WebGPU scenes, an eligible shadowed spotlight can illuminate
 the air in front of opaque receivers. Four points along the eye ray use
@@ -571,6 +596,16 @@ the full effects pipeline. All enhanced looks are excluded from parity
 comparisons. To use the Rust visual runtime, supply
 a web-target wasm-bindgen package built from `f3d-runtime` with the
 `browser,visual-telemetry` features.
+
+On the full effects path, a single-sample motion attachment can carry
+the object's previous perspective depth as well as its screen motion.
+This lets the temporal filter check objects moving straight towards the
+camera. The wider attachment costs four additional bytes per input pixel.
+The default allocation budget grows by that amount for each pixel it
+previously supported, including the old target during a resize. An explicit
+HDR memory cap keeps the compact motion attachment. Orthographic views,
+devices with limited attachment space and pixels without object depth
+use camera depth for validation. Forward Studio skips this pass.
 
 With an explicit Studio or Cinematic preset, `--visual-adaptive-governor`
 allows the renderer to adjust internal resolution and effects on eligible

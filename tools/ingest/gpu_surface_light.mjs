@@ -1254,6 +1254,35 @@ fn mirror_axis(dp:vec3f,n:vec3f,d:vec3f,ratio:f32,clip:vec4f)->vec2f {
   let dc=room.mirrorClip*vec4f(atHeight,0);
   return vec2f(0.5,-0.5)*${MIRROR_SCALE}*(dc.xy-dc.w*clip.xy/clip.w)/clip.w;
 }
+fn mirror_ellipse(a:vec2f,b:vec2f,r:f32)->mat2x2f {
+  let base=mat2x2f(r,0,0,r);
+  // The projected pixel's covariance is (aaᵀ + bbᵀ)/12. The two
+  // differentials can be nearly parallel at grazing incidence.
+  let diag=a*a+b*b;
+  let trace=diag.x+diag.y;
+  if(trace<=6.0*r*r){return base;}
+  let skew=vec2f(diag.x-diag.y,2.0*(a.x*a.y+b.x*b.y));
+  let gap=length(skew);
+  let limit=max(r,2.0/${ATLAS}.0);
+  let major=min(limit,sqrt((trace+gap)/12.0));
+  if(major<=r){return base;}
+  let minor=clamp(sqrt(max(0.0,trace-gap)/12.0),r,limit);
+  if(gap<=1e-5*trace || minor==major){return mat2x2f(major,0,0,major);}
+  let field=select(vec2f(skew.y,gap-skew.x),vec2f(gap+skew.x,skew.y),skew.x>=0.0);
+  let u=normalize(field);
+  return mat2x2f(u*major,vec2f(-u.y,u.x)*minor);
+}
+fn mirror_taps(k:mat2x2f)->mat2x2f {
+  // A thin cross puts both short-axis taps on the same stripe. Rotate
+  // in unit-circle space so all four positions differ along the long
+  // axis, preserving the covariance and maximum radius.
+  let short2=dot(k[1],k[1]);
+  let long2=dot(k[0],k[0]);
+  if(long2<=9.0*short2){return k;}
+  let t=smoothstep(9.0*short2,16.0*short2,long2)/3.0;
+  let cs=normalize(vec2f(1,t));
+  return k*mat2x2f(cs,vec2f(-cs.y,cs.x));
+}
 fn mirror_kernel(x:vec3f,n:vec3f,d:vec3f,path:f32,r:f32)->mat2x2f {
   let base=mat2x2f(r,0,0,r);
   if(abs(d.y)<0.002){return base;}
@@ -1264,16 +1293,7 @@ fn mirror_kernel(x:vec3f,n:vec3f,d:vec3f,path:f32,r:f32)->mat2x2f {
   let ratio=path/max(length(room.eye.xyz-x),1e-5);
   let a=mirror_axis(water_pixel[0],n,d,ratio,clip);
   let b=mirror_axis(water_pixel[1],n,d,ratio,clip);
-  let major=select(a,b,dot(a,a)<dot(b,b));
-  let span=length(major);
-  // A four-tap cross has variance r²/2. Match a pixel box along its
-  // long axis and retain the roughness floor across the short one.
-  if(span<=2.45*r){return base;}
-  let u=major/span;
-  let v=vec2f(-u.y,u.x);
-  let limit=max(r,2.0/${ATLAS}.0);
-  let minor=abs(dot(v,a+b));
-  return mat2x2f(u*min(0.40825*span,limit),v*clamp(0.40825*minor,r,limit));
+  return mirror_ellipse(a,b,r);
 }
 // GGX with a finite angular footprint to keep glints bounded on a
 // polished surface. The incident irradiance already includes N.L.
@@ -2186,7 +2206,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       }`:""}
       var kernel=mat2x2f(r,0,0,r);
       ${water?`if((waterFace || deck) && projected_mirror()){
-        kernel=mirror_kernel(x,reflectedN,reflect(-v,reflectedN),reflectedPath,r);
+        kernel=mirror_taps(mirror_kernel(x,reflectedN,reflect(-v,reflectedN),reflectedPath,r));
       }`:""}
       let a=kernel[0];
       let b=kernel[1];

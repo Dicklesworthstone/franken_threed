@@ -20,6 +20,7 @@ import {
 import {projectedCsm3PcssWgsl, projectedShadowWgsl, packCsm3Shadow, CSM3_SHADOW_UNIFORM_BYTES} from './animation_shadow_receiver.mjs';
 import {resolveVisualPreset, resolveVisualStaging} from './visual_preset.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
+import {createGpuBufferGeometry,createGpuInstanceAttributes} from './gpu_buffer_geometry.mjs';
 
 function createMockShadowDevice() {
   let depthSubmits = 0;
@@ -428,6 +429,26 @@ test('Auto-CSM3 multi-group static mesh (shared casterKey, distinct casterSubKey
   assert.equal(owner.csm3Diagnostics.staticCascadeRebuilds, 3);
   assert.equal(owner.csm3Diagnostics.staticCascadeHits, 6);
   owner.dispose();
+});
+
+test('a fitted map leaving the cached receiver area restores full coverage once',async t=>{
+  const {device}=createMockShadowDevice();
+  const light=new THREE.DirectionalLight();
+  light.position.set(5,10,5);light.updateMatrixWorld();light.target.updateMatrixWorld();
+  const owner=await createGpuThreeShadow(device,light,{three:THREE,filter:'pcss',texelSnap:true,
+    synthesized:true,staticCache:true,overrideBias:0});
+  const camera=new THREE.PerspectiveCamera(60,1,.1,32);
+  const boxes=new THREE.InstancedMesh(new THREE.BoxGeometry(),new THREE.MeshBasicMaterial(),1024);
+  const geo=createGpuBufferGeometry(device,boxes.geometry),instances=createGpuInstanceAttributes(device,boxes);
+  t.after(()=>{owner.dispose();instances.dispose();geo.dispose();});
+  const mesh=await owner.addMesh(geo,{instances});
+  function render(scale){
+    const frame=owner.capture(camera,{fitSunDistance:32,receiverClip:new THREE.Matrix4().makeScale(scale,scale,scale).elements});
+    assert.ok(frame.receivers);
+    owner.render(frame,[{mesh,trimInstances:true,first:0,count:36,worldMatrix:boxes.matrixWorld.elements}]);
+    return owner.renderCount;
+  }
+  assert.deepEqual([render(2),render(2),render(.02),render(.01)],[1,1,2,2]);
 });
 
 test('createGpuThreeShadow standard staticCache (non-CSM3) still skips redundant depth passes', async () => {

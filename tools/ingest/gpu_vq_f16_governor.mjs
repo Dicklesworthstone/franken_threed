@@ -240,10 +240,15 @@ fn depth_tolerance(z: f32) -> f32 {
   return 0.015 * z;
 }
 
-fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec2f {
+fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec3f {
   // The camera pass clears velocity when there is no reprojection.
   // Only bypass dilation when there was also no object-motion merge.
-  if ((tp.flags & 4u) != 0u) { return uv; }
+  if ((tp.flags & 4u) != 0u) { return vec3f(uv,0); }
+  let center = textureLoad(velocity_tex, coord, 0).xyz;
+  // An object moving along the optical axis can have exactly zero XY
+  // velocity. Keep its own prior depth and UV together in that case too.
+  let perspective = (tp.flags & 2u) == 0u;
+  if (perspective && center.z > 0.0) { return vec3f(uv-center.xy,center.z); }
   var best = coord;
   var nearest = z;
   if (z > 0.0) {
@@ -259,16 +264,23 @@ fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec2f {
       }
     }
   }
-  return uv - textureLoad(velocity_tex, best, 0).xy;
+  var velocity = center.xy;
+  if (any(best != coord)) {
+    let neighbour = textureLoad(velocity_tex, best, 0).xyz;
+    if (!perspective || neighbour.z == 0.0) { velocity = neighbour.xy; }
+  }
+  return vec3f(uv-velocity,0);
 }
 
 // Return 0 to reject history, 1 for a validated bilinear footprint and
 // 2 for the complete five-sample Catmull-Rom cross. Never blend depths.
-fn history_support(uv: vec2f, prev: vec2f, z: f32) -> u32 {
+fn history_support(uv: vec2f, projected: vec3f, z: f32) -> u32 {
+  let prev = projected.xy;
   if (!all(prev >= vec2f(0)) || !all(prev <= vec2f(1))) { return 0u; }
   if ((tp.flags & 1u) == 0u) { return 2u; }
   let scale = select(z, 1.0, (tp.flags & 2u) != 0u);
-  let expected = dot(tp.previous_z, vec4f((uv*2.0 - 1.0)*scale, z, 1.0));
+  let camera_z = dot(tp.previous_z, vec4f((uv*2.0 - 1.0)*scale, z, 1.0));
+  let expected = select(camera_z, projected.z, projected.z > 0.0);
   if (!(z > 0.0 && expected > 0.0)) { return 0u; }
   let tolerance = depth_tolerance(expected);
   let extent = vec2i(i32(tp.out_width), i32(tp.out_height));
@@ -403,9 +415,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let prev_uv = reproject_uv(uv, in_coord, in_max, surface_z);
+  let projected = reproject_uv(uv, in_coord, in_max, surface_z);
+  let prev_uv = projected.xy;
   let vel = uv - prev_uv;
-  let support = history_support(uv, prev_uv, surface_z);
+  let support = history_support(uv, projected, surface_z);
   if (support == 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
     return;
