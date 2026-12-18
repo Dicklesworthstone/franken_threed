@@ -8,6 +8,7 @@ import { cpSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, ren
 import { dirname, join, resolve } from "node:path";
 import manifest from "../scenes/manifest.json";
 import { home, homeNav } from "./home";
+import { coverageSection } from "./coverage";
 import { examplesDescription, examplesNav, examplesPage } from "./examples";
 import { origin, shell, type Shell } from "./layout";
 import { icon } from "./parts";
@@ -116,10 +117,15 @@ const share = {
   alt: "FrankenThreeD: Three.js, rebuilt for WebGPU. A street scene split by a stitched seam, flat stock Three.js on the left and the f3d build with wet stone and a sky on the right.",
 };
 const page = (path: string, o: Omit<Shell, "version" | "share"> & { share?: Shell["share"] }) => emit(path, shell({ share, ...o, version: asset }));
+const coverage = await coverageSection((png) => {
+  const url = `/assets/fern.${hash(png)}.png`;
+  emit(url, png);
+  return url;
+});
 page("index.html", {
   path: "/",
   title: "FrankenThreeD · Three.js, rebuilt for WebGPU",
-  body: home(asset, kernel, runtime),
+  body: home(asset, kernel, runtime, coverage),
   nav: homeNav,
   // If the script fails to load, the page falls back to what it shows without one.
   head: `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,

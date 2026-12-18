@@ -9,6 +9,7 @@ import { source as kernelSource } from "./kernel";
 import { code, session } from "./highlight";
 import { visualPresetProvenance } from "../../tools/ingest/visual_preset.mjs";
 import { liveNote, promo, studioCount, teaser } from "./examples";
+import { renderingSection } from "./relight";
 
 type Asset = (file: string) => string;
 
@@ -123,7 +124,7 @@ const hero = (a: Asset) => `
 <div class="hero-copy">
 <p class="pill"><span class="pulse" aria-hidden="true"></span>A WebGPU build step for Three.js r186<span class="sep" aria-hidden="true"></span><span class="warn">Rust · WebGPU · open source</span></p>
 <div class="hero-head"><h1 class="d1" id="hero-title">Three.js, <em class="g">rebuilt</em> for&nbsp;WebGPU.</h1>${promo(a)}</div>
-<div class="hero-side"><p class="lede"><code>f3d build</code> takes the Three.js page you already have and writes a new one on FrankenThreeD’s own WebGPU renderer. Keep the frame you wrote, or let Studio relight the scenes it recognises. You don’t edit a line.</p>
+<div class="hero-side"><p class="lede"><code>f3d build</code> takes the Three.js page you already have and writes a new one on FrankenThreeD’s own WebGPU renderer. Keep the frame you wrote, or let <a class="txt" href="#rendering">Studio</a> relight the scenes it recognises. You don’t edit a line.</p>
 <div class="cta"><a class="btn go" href="#build">See how it works${icon("down")}</a><a class="btn" href="#rust">${icon("play")}Watch the Rust run</a></div></div>
 </div>
 ${wipe(a)}
@@ -300,7 +301,7 @@ const PATTERNS: Pattern[] = [
     key: "room",
     when: "A room",
     trigger: "Two or more meshes built from rectangles, such as walls and a floor",
-    adds: "Progressive lightmaps: up to five bounces, 128 to 768 samples per texel.",
+    adds: "Progressive lightmaps with up to five bounces and 128 to 768 samples per texel. In a dry room, dimming a fixed lamp can reuse its bounce while glowing panels keep their own light.",
     alt: "the changing-room doors along Winter Baths",
   },
   {
@@ -359,7 +360,7 @@ const SETTINGS: [label: string, what: string, read: (p: Record<string, unknown>)
   ["Dither", "Hides banding in smooth gradients", (p) => word(p.dither)],
 ];
 
-const relight = (a: Asset) =>
+const relight = (a: Asset, coverage: string) =>
   chapter(
     {
       ...C.relight,
@@ -369,6 +370,8 @@ const relight = (a: Asset) =>
         ["source", "The whole file"],
         ["forty", `${studioCount} Three.js examples`],
         ["patterns", "What it looks for"],
+        ["rendering", "What’s new in Studio"],
+        ["coverage", "Cutouts at a distance"],
         ["settings", "Studio against parity"],
       ],
     },
@@ -400,6 +403,8 @@ const relight = (a: Asset) =>
         kicker: "Each card is one rule. Drag across a picture to compare stock Three.js with Studio.",
         body: figure({ name: "patterns", live: true, title: "If the scene has this, Studio adds that", badge: "interactive", body: patternCards(a) }),
       }) +
+      renderingSection +
+      coverage +
       section({
         id: "settings",
         title: "Studio against parity, *setting by setting*.",
@@ -740,6 +745,6 @@ const closing = () => `
 )}</div></div>
 <ul class="paths reveal">${PATHS.map(([t, x, c]) => `<li><h3>${t}</h3><p>${x}</p>${session(c, { label: t })}</li>`).join("")}</ul></div></section>`;
 
-export function home(a: Asset, kernel: { url: string; bytes: number }, rt: Runtime) {
-  return hero(a) + build() + relight(a) + match() + rustChapter(rt) + guard(kernel.url, kernel.bytes) + ship() + proof() + closing();
+export function home(a: Asset, kernel: { url: string; bytes: number }, rt: Runtime, coverage: string) {
+  return hero(a) + build() + relight(a, coverage) + match() + rustChapter(rt) + guard(kernel.url, kernel.bytes) + ship() + proof() + closing();
 }

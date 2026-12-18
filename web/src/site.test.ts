@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { instantiateNumericKernel } from "../../tools/ingest/numeric_kernel_runtime.mjs";
 import facts from "./data/facts.json";
+import { fernLevels } from "./coverage";
 import { compile } from "./kernel";
 import { decide } from "./figures/route";
 import { copy, title } from "./parts";
@@ -19,6 +20,15 @@ describe("routing figure", () => {
 
 describe("evidence on the page", () => {
   const list = facts.examples.list;
+  test("each corrected fern is closer to the original area at the same cutoff", () => {
+    const { original, levels } = fernLevels();
+    expect(levels.map(level => level.size)).toEqual([64, 32, 16, 8]);
+    for (const { plain, studio } of levels) {
+      const error = Math.abs(studio.coverage - original.coverage);
+      expect(error).toBeLessThan(Math.abs(plain.coverage - original.coverage));
+      expect(error).toBeLessThan(0.001);
+    }
+  });
   test("every example is counted once, and the bins add up", () => {
     expect(facts.examples.unique).toBe(facts.examples.total);
     expect(list.length).toBe(facts.examples.total);

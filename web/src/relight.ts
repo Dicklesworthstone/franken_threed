@@ -1,0 +1,191 @@
+import { CLUSTER_DEFAULT_DIMS, FORWARD_GRID_BYTES, FORWARD_LIGHTS } from "../../tools/ingest/gpu_clustered_lighting.mjs";
+import { copy, figure, section, seg } from "./parts";
+
+// These are explanatory drawings, distinct from the captured scenes in the gallery.
+const repeat = (count: number, draw: (i: number) => string) => Array.from({ length: count }, (_, i) => draw(i)).join("");
+const number = (n: number) => n.toLocaleString("en-US");
+const cells = CLUSTER_DEFAULT_DIMS.x * CLUSTER_DEFAULT_DIMS.y * CLUSTER_DEFAULT_DIMS.z;
+// The previous fixed grid allocation at b9e1ae38, including bounds, headers and spill buffers.
+const previousBytes = 612_472;
+
+// Follow the static-caster sequence in gpu_csm_pcss.test.mjs. The fixed block under C
+// makes it clear which shadow stays in place. The controls select a frame, not a new edit.
+const shadowFrames = [
+  { label: "Start", dirty: "ABC", caption: "First frame. All three spotlights need a shadow map." },
+  { label: "Hold", dirty: "", caption: "Nothing moves. All three maps can be reused." },
+  { label: "Replace", dirty: "AB", caption: "A loses a shadow. B gains one. C keeps its map." },
+  { label: "Remove", dirty: "B", caption: "The sphere comes out. Only B needs to clear a shadow." },
+];
+const replacement = 2;
+const sphere = `<ellipse cy="196" rx="27" ry="5" fill="#2c1424"/><circle cy="166" r="30" fill="url(#ceramic)"/>`;
+const outline = `<circle cy="166" r="30" fill="none" stroke="#ffd89d" stroke-dasharray="4 4"/>`;
+const shadows = `
+  <defs>
+    <linearGradient id="shaft" x2="0" y2="1"><stop stop-color="#fff4d0" stop-opacity=".85"/><stop offset=".25" stop-color="#ffd08a" stop-opacity=".3"/><stop offset="1" stop-color="#ffa445" stop-opacity=".06"/></linearGradient>
+    <radialGradient id="pool"><stop stop-color="#ffdc99"/><stop offset=".8" stop-color="#fb9b47" stop-opacity=".75"/><stop offset="1" stop-color="#ff8535" stop-opacity="0"/></radialGradient>
+    <radialGradient id="ceramic" cx=".35" cy=".1" r=".85"><stop stop-color="#fff6df"/><stop offset=".45" stop-color="#d0936a"/><stop offset=".85" stop-color="#392139"/><stop offset="1" stop-color="#191729"/></radialGradient>
+  </defs>
+  <path d="M0 171H480M0 196H480M0 232H480${repeat(11, i => `M${40 * i + 40} 171l${(i - 5) * 16} 80`)}" stroke="#ffffff14"/>
+  ${repeat(3, i => `<g transform="translate(${88 + i * 152} 0)">
+    <path d="M-70 196L-8 42H8L70 196Q0 233-70 196" fill="url(#shaft)"/>
+    <path d="M0 0V24" stroke="#818391"/><rect x="-12" y="24" width="24" height="18" rx="4" fill="#272936" stroke="#555763"/>
+    <ellipse cy="42" rx="10" ry="3" fill="#fff4d3"/><ellipse cy="196" rx="76" ry="21" fill="url(#pool)"/>
+  </g>`)}
+  <g transform="translate(392 0)">
+    <ellipse cy="196" rx="33" ry="5" fill="#392139"/>
+    <path d="M-22 148h44v47h-44z" fill="#986546"/><path d="M-22 148l14-7h42l-12 7" fill="#fff2bd"/><path d="M22 148l12-7v47l-12 7" fill="#422940"/>
+  </g>
+  ${shadowFrames.map(({ dirty }, frame) => `<g data-frame="${frame}"${frame === replacement ? "" : ' display="none"'}>
+    ${frame === replacement ? `<g transform="translate(88 0)">${outline}</g><path d="M126 157Q164 127 202 157l-4-11m4 11-12-1" stroke="#fff" stroke-width="1.6" fill="none"/>` : ""}
+    <g transform="translate(${frame < replacement ? 88 : 240} 0)">${frame > replacement ? outline : sphere}</g>
+    ${["A", "B", "C"].map((lamp, i) => `<text x="${88 + 152 * i}" y="256" fill="${dirty.includes(lamp) ? "var(--lamp)" : "var(--y)"}">${lamp} · ${dirty.includes(lamp) ? "REDRAW" : "REUSE"}</text>`).join("")}
+  </g>`).join("")}`;
+
+const shadowControls = seg("frame", "Shadow sequence", shadowFrames.map(({ label }, i) => [String(i), label]), String(replacement)) +
+  shadowFrames.map(({ caption }, i) => `<p data-caption="${i}"${i === replacement ? "" : " hidden"}>${caption}</p>`).join("");
+
+const lights = `
+  <text x="240" y="41">ONE CELL · TWO 32-BIT MASKS</text>
+  ${repeat(2, row => `<g transform="translate(43 ${61 + 38 * row})">
+    ${repeat(32, i => `<rect x="${i * 12.4}" width="9" height="26" rx="2" fill="${(i * 7 + 3 * row) % 13 < 5 ? "var(--lamp)" : "#252b38"}"/>`)}
+  </g>`)}
+  ${[previousBytes, FORWARD_GRID_BYTES].map((bytes, i) => `<g transform="translate(43 ${172 + 61 * i})">
+    <text text-anchor="start">${i ? "MASK GRID" : "LIST GRID"}</text><text x="394" text-anchor="end">${number(bytes)} B</text>
+    <rect y="13" width="394" height="10" rx="5" fill="#252b38"/><rect y="13" width="${394 * bytes / previousBytes}" height="10" rx="5" fill="${i ? "var(--y)" : "#8491aa"}"/>
+  </g>`).join("")}`;
+
+const daylight = `
+  <defs>
+    <linearGradient id="twilight" x2="0" y2="1"><stop stop-color="#263464"/><stop offset=".44" stop-color="#e5827a"/><stop offset=".61" stop-color="#ffd089"/><stop offset=".63" stop-color="#623b52"/><stop offset="1" stop-color="#131728"/></linearGradient>
+    <radialGradient id="sunset"><stop stop-color="#ffed92"/><stop offset="1" stop-color="#ff9133" stop-opacity="0"/></radialGradient>
+    <g id="roofline">${repeat(14, i => {
+      const x = i * 36, h = Math.round(32 + 0.35 * Math.abs(x - 240) + 17 * Math.sin(i * 7));
+      return `<path d="M${x} 179v-${h}l18-12 18 12v${h}z" fill="#16182c"/><path d="M${x + 9} ${185 - h}v${h - 12}m14 0v-${h - 12}" stroke="#fbbc76" stroke-width="5" stroke-dasharray="8 7" opacity="${i % 3 === 1 ? 0.15 : 0.7}"/>`;
+    })}</g>
+  </defs>
+  <rect width="480" height="288" fill="url(#twilight)"/><circle cx="266" cy="74" r="111" fill="url(#sunset)"/><circle cx="266" cy="74" r="26" fill="#fff7c2"/>
+  <path d="M105 88q34-13 58-9 22-26 49-6 21-15 39 1l58 12z" fill="#966180" opacity=".8"/>
+  <use href="#roofline"/><use href="#roofline" transform="translate(0 305) scale(1 -.7)" opacity=".56"/>
+  <path d="M266 166L292 288H230Z" fill="#ffcc72" opacity=".1"/>
+  ${repeat(16, i => `<path d="M${235 + i * 37 % 47} ${179 + 6 * i}h${i * 17 % 42}" stroke="#ffdb97" stroke-width="2"/>`)}
+  <path d="M0 179H480M0 207H480M0 252H480" stroke="#0c0d1a" stroke-width="3"/>`;
+
+const surfaces = `
+  <defs>
+    <linearGradient id="alloy" x1=".1" y1="0" x2=".9" y2="1"><stop stop-color="#596277"/><stop offset=".4" stop-color="#ced5e8"/><stop offset=".52" stop-color="#fff"/><stop offset=".67" stop-color="#959db4"/><stop offset="1" stop-color="#2a3146"/></linearGradient>
+    <pattern id="brushed" width="71" height="19" patternUnits="userSpaceOnUse" patternTransform="rotate(-23)">
+      <path d="M0 2H49M16 5H71M0 9H71M7 14H60M30 16H65" stroke="#0b0e26" opacity=".36"/>
+      <path d="M10 3H67M0 10H71M3 13H55M15 18H61" stroke="white" opacity=".5"/>
+    </pattern>
+    <pattern id="pitted" width="31" height="29" patternUnits="userSpaceOnUse">
+      <path d="M2 3l3 4m7-5-2 6m8-7 1 3m6-1 5 3M4 11l-3 1m7 3 6-3m4-2 3 5m7-5-3 2M1 19l6 1m5-2 3 3m4-1-3 7m9-11 4 5M2 28l5-4m6 1-2 3m12-6 6 4" stroke="#32354f" stroke-width="1.5" opacity=".4"/>
+    </pattern>
+  </defs>
+  ${["pitted", "brushed"].map((texture, i) => `<g transform="translate(${129 + 222 * i} 128)">
+    <circle r="88" cy="5" fill="#303547"/><circle r="88" fill="url(#alloy)" stroke="#c3cde8"/>
+    <circle r="86" fill="url(#${texture})"/><circle r="20" fill="#090b10" stroke="#afb6c9" stroke-width="3"/>
+    <text y="127">${i ? "BRUSHED" : "SCATTERED"}</text></g>`).join("")}`;
+
+const motion = `
+  ${repeat(2, i => `<g transform="translate(${46 + 224 * i} 42)">
+    ${repeat(16, j => {
+      const x = j % 4, y = Math.floor(j / 4);
+      const core = x > 0 && x < 3 && y > 0 && y < 3;
+      if (!core && (x === 0 || x === 3) && (y === 0 || y === 3)) return "";
+      const wrong = x === 3 - i && y === 1;
+      return `<g transform="translate(${x * 42} ${y * 42})">
+        <rect width="37" height="37" rx="6" fill="${wrong ? "var(--x)" : core ? "var(--pool)" : "#35475b"}" opacity="${core || wrong ? 1 : 0.65}"/>
+        ${wrong ? '<path d="M12 12l13 13m0-13L12 25" stroke="white" stroke-width="3"/>' : ""}
+      </g>`;
+    })}
+    <rect x="39" y="39" width="84" height="84" rx="9" stroke="#e2fcff" stroke-dasharray="3 4" fill="none"/>
+    <text x="82" y="208">${i ? "CURRENT FRAME" : "BILINEAR"}</text>
+  </g>`)}`;
+
+const budget = `
+  <defs><linearGradient id="duration"><stop stop-color="#6ea4ff"/><stop offset="1" stop-color="#46d4e6"/></linearGradient></defs>
+  <text x="240" y="51">GPU TIMESTAMPS</text>
+  <path d="M47 136V95H433V136M47 95l11-6m-11 6 11 6m375-6-11-6m11 6-11 6" stroke="#a5b5ce" fill="none"/>
+  <rect x="47" y="125" width="386" height="54" rx="6" fill="url(#duration)"/>
+  <path d="M183 125v54M321 125v54" stroke="#10131a" stroke-width="4"/>
+  <g fill="#07080b"><text x="115" y="157">SCENE</text><text x="252" y="157">EFFECTS</text><text x="377" y="157">OUTPUT</text></g>
+  <path d="M47 183v32H433v-32" stroke="#657590" fill="none"/>
+  <text x="240" y="251">ONE COMPLETED FRAME</text>`;
+
+const topics = [
+  {
+    id: "shadows", label: "Shadows", art: shadows,
+    title: "Which shadows need redrawing?",
+    text: [
+      "Take the sphere out of spotlight A and put a second one under B. Studio checks both positions against each light’s reach. That clears the old shadow as well as drawing the new one.",
+      "C keeps its cached shadow map. If Studio can’t tell how far the object extends, it refreshes every layer. The same check works for sun shadow cascades.",
+    ],
+  },
+  {
+    id: "lights", label: "Lights", art: lights,
+    caption: `Each lit bit marks a candidate light. Grid storage fell from ${number(previousBytes)} to ${number(FORWARD_GRID_BYTES)} bytes.`,
+    title: "One bit per light.",
+    text: [
+      `In eligible scenes with 9 to ${FORWARD_LIGHTS} lights, Studio divides the view into ${number(cells)} cells. The old list filled up at 32 lights, forcing the shader to check every light. Two 32-bit masks now fit all ${FORWARD_LIGHTS} in source order. Studio reuses the cell boundaries across frames.`,
+      "A narrow spotlight keeps its soft edge, too. At a 0.02° outer angle with a 25% penumbra, the inner and outer cosines round to the same 32-bit value. Measuring squared distance between directions keeps them distinct.",
+    ],
+  },
+  {
+    id: "daylight", label: "Daylight", art: daylight,
+    caption: "A cloud crosses the sun. The street and its reflection share the sky.",
+    title: "A cloud softens the light below it.",
+    text: [
+      "With an r186 `Sky`, an environment and no explicit lights, forward Studio can infer sunlight. It samples the cloud cover towards the sun to soften the light and its ground shadow. Wet paving checks the reflected sky against the visible scene.",
+      "Walk from the street into shade and the exposure meter adjusts in photographic stops. Cut to a different camera and it takes the new reading immediately.",
+    ],
+  },
+  {
+    id: "surfaces", label: "Surfaces", art: surfaces,
+    caption: "Random pits scatter light in many directions. Parallel scratches favour one.",
+    title: "Brushed metal keeps its grain.",
+    text: [
+      "From across a room, hundreds of scratches can fit inside one pixel. Studio reads the spread of directions in a normal map and adds less roughness when the scratches line up. That keeps highlights from spreading too far across the grain.",
+      "For matching power-of-two normal and roughness maps, each smaller texture reuses the sums from the last. Odd sizes use the original pixels so the last row and column still count. [Try another texture filter on a fern](#coverage).",
+    ],
+  },
+  {
+    id: "motion", label: "Motion", art: motion, fullEffects: true,
+    caption: "Red marks a depth mismatch. The four squares inside the dotted box decide whether any history survives.",
+    title: "The wall behind a moving hand.",
+    text: [
+      "As the hand moves away, the wall comes back into view. Even if the colours match, Studio can tell them apart by checking the depth of each sample it wants to reuse from the previous frame.",
+      "If only an outer sample fails, the four central samples can still give a bilinear blend. If one of those fails, the current frame wins. A camera cut or a visibility change resets history. The material keeps its own alpha.",
+    ],
+  },
+  {
+    id: "budget", label: "Frame budget", art: budget, fullEffects: true,
+    caption: "The timing starts at the first scene pass and ends at output. Pass widths are illustrative.",
+    title: "When the camera comes to rest.",
+    text: [
+      "Studio lets the lighting probes settle before averaging still frames. An edit to the lights wakes the probes again, so a lamp switched on in a quiet room can change the bounce on the walls.",
+      "Opt in with `--visual-adaptive-governor` to let completed GPU timings guide internal resolution, effects and probe updates. Without timestamps the renderer holds the selected quality.",
+    ],
+  },
+];
+
+export const renderingSection = section({
+  id: "rendering",
+  title: "What’s new in *Studio*.",
+  kicker: "Follow a shadow from one pool of light to the next, see how a brushed finish catches the light, or find out when the renderer can trust the last frame.",
+  body: figure({
+    name: "rendering", live: true, badge: "interactive", title: "Inside the renderer, in six diagrams",
+    body: `${seg("topic", "Rendering feature", topics.map(({ id, label }) => [id, label]), "shadows")}
+      <div class="spreads" aria-live="polite">${topics.map(({ id, label, art, caption, title, text, fullEffects }, index) => `
+        <div class="spread" data-topic="${id}">
+          <div class="drawing">
+            <svg viewBox="0 0 480 288" aria-hidden="true" text-anchor="middle" fill="#dce4f4">${art}</svg>
+            ${id === "shadows" ? shadowControls : `<p>${caption}</p>`}
+          </div>
+          <div class="feature-copy">
+            <p class="micro">0${index + 1} / ${label} · ${fullEffects ? "Full effects" : "Studio"}</p>
+            <h4>${title}</h4>${text.map(line => `<p>${copy(line)}</p>`).join("")}
+          </div>
+        </div>`).join("")}</div>`,
+    note: "By default, `f3d build` uses forward Studio on eligible scenes. Request the full effects pipeline with `--visual-preset studio` or `--visual-preset cinematic` for temporal reconstruction and idle refinement. Adaptive quality is a separate opt-in.",
+  }),
+});

@@ -1428,6 +1428,209 @@ pre.code code {
 }
 
 /* Studio against parity */
+/* Studio diagrams. Leave the whole sequence readable without JavaScript. */
+#fig-rendering .seg button:focus-visible,
+#fig-coverage .seg button:focus-visible {
+  outline-offset: -2px;
+}
+#fig-rendering [data-seg="topic"] {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  margin-bottom: var(--inset);
+}
+#fig-rendering .drawing .seg {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 0 0.7rem 0.7rem;
+}
+#fig-rendering .drawing .seg button {
+  padding-inline: 0;
+  font-size: clamp(0.72rem, 3vw, 0.82rem);
+}
+html:not(.js) #fig-rendering [data-seg],
+.js #fig-rendering:not([data-ready]) .spread:not(:first-child) {
+  display: none;
+}
+.spread {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: clamp(1.5rem, 4vw, 4rem);
+  align-items: center;
+}
+html:not(.js) .spread + .spread {
+  margin-top: 3rem;
+}
+.drawing {
+  background: radial-gradient(ellipse at 50% 0%, #1c2030, transparent 86%), #07090e;
+  border: 1px solid var(--line-2);
+  border-radius: 1rem;
+  overflow: hidden;
+}
+.drawing svg {
+  width: 100%;
+  font: 600 14px var(--mono);
+  letter-spacing: 0.06em;
+}
+.drawing p {
+  padding: 0.8rem 1rem;
+  font-size: 0.83rem;
+  line-height: 1.5;
+  color: var(--soft);
+  border-top: 1px solid var(--line);
+}
+.feature-copy .micro {
+  color: color-mix(in srgb, var(--chapter) 72%, white);
+}
+.feature-copy h4 {
+  margin-top: 0.75rem;
+  font-size: clamp(1.45rem, 2.4vw, 2.15rem);
+  line-height: 1.12;
+  letter-spacing: -0.035em;
+  color: white;
+  text-wrap: balance;
+}
+.feature-copy p:not(.micro) {
+  margin-top: 0.9rem;
+  color: var(--soft);
+  font-size: clamp(0.9rem, 1.2vw, 1rem);
+  text-wrap: pretty;
+}
+#fig-rendering code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .js .spread,
+  .js .leaf[data-size] {
+    animation: develop 0.35s var(--ease);
+  }
+  @keyframes develop {
+    from { opacity: 0.4; }
+  }
+}
+@media (max-width: 900px) {
+  #fig-rendering [data-seg="topic"] {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  #fig-rendering .seg button {
+    padding-inline: 0.15rem;
+    font-size: clamp(0.75rem, 2.9vw, 0.84rem);
+    white-space: normal;
+  }
+  .spread {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .drawing {
+    width: min(100%, 35rem);
+    justify-self: center;
+  }
+}
+/* A contact sheet of cutouts. Each square has one grid line per texel. */
+.leaf-tools,
+.leaf p {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.leaf-tools {
+  flex-wrap: wrap;
+  margin-bottom: 1.25rem;
+}
+html:not(.js) .leaf-tools {
+  display: none;
+}
+.leaves {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: clamp(0.7rem, 2vw, 1.35rem);
+}
+.leaf {
+  --tint: var(--pool);
+}
+.leaf.plain {
+  --tint: var(--lamp);
+}
+.leaf.corrected {
+  --tint: var(--y);
+}
+.leaf-plate {
+  position: relative;
+  overflow: hidden;
+  border-radius: 0.85rem;
+  background: radial-gradient(ellipse at 55% 43%, color-mix(in srgb, var(--tint) 13%, transparent), transparent 72%), #070a0e;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+.leaf-plate::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px);
+  background-size: calc(100% / var(--cells)) calc(100% / var(--cells));
+}
+.leaf.original .leaf-plate::after {
+  opacity: 0.4;
+}
+.leaf-plate img {
+  width: 100%;
+  height: auto;
+  filter: drop-shadow(0 0 0.65rem color-mix(in srgb, var(--tint) 34%, transparent));
+}
+.leaf-plate .micro {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  padding-inline: 0.7rem;
+  text-align: center;
+  color: var(--tint);
+}
+.leaf p {
+  padding: 0.95rem 0.2rem 0;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.leaf small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+.leaf b {
+  color: var(--tint);
+  font-size: clamp(1.4rem, 2.5vw, 2.3rem);
+  line-height: 1.2;
+  letter-spacing: -0.055em;
+}
+@media (max-width: 760px) {
+  .leaves {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .leaf.original {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: 30% auto;
+    align-items: center;
+    gap: 1rem;
+  }
+  .leaf p {
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 0.6rem 0 0;
+    font-size: 0.9rem;
+  }
+  .leaf.original p {
+    padding: 0;
+  }
+  .leaf-tools .seg {
+    width: 100%;
+  }
+  .leaf-tools button {
+    flex: 1;
+    padding-inline: 0.15rem;
+    font-size: clamp(0.72rem, 3vw, 0.84rem);
+  }
+}
 .diffs {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

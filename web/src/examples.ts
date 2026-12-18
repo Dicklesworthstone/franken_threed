@@ -125,7 +125,7 @@ ${strip()}
 <li><b>Live</b><span>${copy(`The viewer loads both real pages from this site: the example exactly as published, and the folder \`f3d build\` wrote for it, as built. A drag in the picture reaches both at the same spot, so in an example with camera controls the two cameras turn together. Live runs where WebGPU does: recent Chrome, Edge and Safari.`)}</span></li>
 <li><b>The captures</b><span>${copy(`For the main views both sides run on a fixed clock with seeded randomness, so each pair shows the same moment from the same camera. Orbit views come from running pages that repeat one pointer gesture on both sides.`)}</span></li>
 <li><b>The machine</b><span>${copy(`Captured on ${data.machine}, ${data.size[0]} × ${data.size[1]} at a device pixel ratio of 1, on ${new Date(`${data.captured}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}.`)}</span></li>
-<li><b>The renderer</b><span>${copy(`${ours} examples draw through FrankenThreeD’s WebGPU renderer. The other ${data.scenes.length - ours} keep their own Three.js renderer, and Studio relights them there. Each card says which.`)}</span></li>
+<li><b>The renderer</b><span>${copy(`${ours} examples draw through FrankenThreeD’s WebGPU renderer. The other ${data.scenes.length - ours} keep their own Three.js renderer, and Studio relights them there. Each card says which. [Explore the latest Studio changes](/#rendering) or [try the cutout filter](/#coverage).`)}</span></li>
 <li><b>The credits</b><span>${copy(`The examples and their models belong to their authors. Each one links to its page on [threejs.org](https://threejs.org/examples/), where the credits are.`)}</span></li>
 </ul></div></section>`;
 }

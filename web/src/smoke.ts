@@ -82,6 +82,48 @@ async function visit(name: string, viewport: { width: number; height: number }, 
 }
 
 async function checkFigures(page: Page, name: string) {
+  // Relight: step through the cached spotlight sequence, then switch to depth rejection.
+  const studio = page.locator("#fig-rendering");
+  for (const [frame, count] of [3, 0, 2, 1].entries()) {
+    await studio.locator('[data-seg="frame"] button').nth(frame).click();
+    const redraws = await studio.locator("[data-frame]:visible text").filter({ hasText: "REDRAW" }).count();
+    if (redraws !== count || !(await studio.locator(`[data-caption="${frame}"]`).isVisible()))
+      fail(`${name}: shadow step ${frame} shows ${redraws} redraws`);
+  }
+  await studio.locator('button[data-v="motion"]').click();
+  if (!(await studio.locator('[data-topic="motion"]').isVisible()) || await studio.locator('[data-topic="shadows"]').isVisible())
+    fail(`${name}: the motion diagram did not replace the shadows`);
+  await studio.locator('button[data-v="shadows"]').click();
+  await studio.locator('[data-seg="frame"] button[data-v="2"]').click();
+
+  // Verify the readouts against the actual decoded images at every size.
+  const cutouts = page.locator("#fig-coverage");
+  for (const size of [64, 32, 16, 8]) {
+    await cutouts.locator(`button[data-v="${size}"]`).click();
+    const matches = await cutouts.locator(".leaf:visible").evaluateAll(async (tiles, size) => {
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw Error("Could not read the fern masks");
+      for (const tile of tiles) {
+        if (tile.hasAttribute("data-size") && tile.getAttribute("data-size") !== String(size)) return false;
+        const image = tile.querySelector("img");
+        if (!image) return false;
+        await image.decode();
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        ctx.drawImage(image, 0, 0);
+        const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        let visible = 0;
+        for (let i = 3; i < data.length; i += 4) if (data[i]) visible++;
+        const fraction = visible / (canvas.width * canvas.height);
+        if (tile.querySelector("b")?.textContent !== (100 * fraction).toFixed(2) + "%") return false;
+      }
+      return tiles.length === 3;
+    }, size);
+    if (!matches) fail(`${name}: cutout readout at ${size} does not match the masks`);
+  }
+  await cutouts.locator('button[data-v="32"]').click();
+
   // The guard: overlapping windows fall back, separate ones run the Wasm.
   const guard = page.locator("#fig-guard");
   await guard.scrollIntoViewIfNeeded();
