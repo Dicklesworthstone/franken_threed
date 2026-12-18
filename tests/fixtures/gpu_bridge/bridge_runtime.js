@@ -435,11 +435,13 @@ export class WebGpuBridgeHost {
       };
     }
 
+    // Current browsers expose this on GPUAdapterInfo. Absence is not evidence of hardware.
+    const fallback = device.adapterInfo?.isFallbackAdapter ?? adapter.info?.isFallbackAdapter ?? adapter.isFallbackAdapter;
     const capabilityRecord = {
       hostEnvironment: navigator.userAgent,
       webgpuSupported: true,
       adapter: adapterInfo,
-      isFallbackAdapter: adapter.isFallbackAdapter || false,
+      isFallbackAdapter: typeof fallback === "boolean" ? fallback : null,
       enabledFeatures: Array.from(device.features),
       limits: {
         maxTextureDimension2D: device.limits.maxTextureDimension2D,

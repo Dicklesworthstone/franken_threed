@@ -7,7 +7,8 @@ import { test } from "node:test";
 const dataUrl = source => "data:text/javascript;base64," + Buffer.from(source).toString("base64");
 const memory = await readFile(new URL("./memory_transport.js", import.meta.url), "utf8");
 const source = await readFile(new URL("./bridge_runtime.js", import.meta.url), "utf8");
-const { WebGpuBridgeHost } = await import(dataUrl(
+const { WebGpuBridgeHost, navigator: testNavigator } = await import(dataUrl(
+  "export const navigator = { userAgent: 'recording-device' };\n" +
   "const GPUBufferUsage={MAP_READ:1,COPY_SRC:4,COPY_DST:8,VERTEX:32,UNIFORM:64}," +
   "GPUShaderStage={VERTEX:1,FRAGMENT:2,COMPUTE:4},GPUMapMode={READ:1};\n" +
   source.replace('"./memory_transport.js"', JSON.stringify(dataUrl(memory))) +
@@ -159,6 +160,29 @@ async function complete(f) { f.complete(); await tick(); }
 async function drawable(f) {
   await f.host.executePacket(packet([buffer(1, 16, 72), buffer(2, 60, 40), texture(10), texture(11), pipeline()], shader));
 }
+
+test("device negotiation preserves reported fallback status and leaves missing flags unknown", async () => {
+  for (const [deviceInfo, info, legacy, expected] of [
+    [{ isFallbackAdapter: true }, {}, undefined, true],
+    [{}, { isFallbackAdapter: true }, undefined, true],
+    [{ isFallbackAdapter: false }, {}, undefined, false],
+    [undefined, undefined, true, true],
+    [undefined, undefined, false, false],
+    [undefined, {}, undefined, null],
+    [undefined, { isFallbackAdapter: "false" }, undefined, null],
+  ]) {
+    const { device } = deviceFixture();
+    Object.assign(device, { adapterInfo: deviceInfo, features: new Set(), addEventListener() {} });
+    const adapter = { info, isFallbackAdapter: legacy, features: device.features, limits: device.limits,
+      requestDevice: async () => device };
+    testNavigator.gpu = { requestAdapter: async () => adapter, getPreferredCanvasFormat: () => "bgra8unorm" };
+    const host = new WebGpuBridgeHost();
+    const record = await host.negotiateAndCreateDevice();
+    assert.equal(record.isFallbackAdapter, expected);
+    assert.equal(host.capabilityRecord, record);
+    host.destroyDevice();
+  }
+});
 
 test("release detaches buffer and texture IDs immediately, then destroys after GPU completion", async () => {
   const f = fixture();

@@ -229,13 +229,14 @@ async function h2PageEval({offscreen, frames, laneUrl, candidate}) {
   if (candidate) {
     const a = app.renderer.backend?.adapter;
     const info = device?.adapterInfo ?? a?.info ?? null;
-    if (info) {
+    const fallback = info?.isFallbackAdapter ?? a?.info?.isFallbackAdapter ?? a?.isFallbackAdapter;
+    if (info || typeof fallback === 'boolean') {
       adapterInfo = {
-        vendor: info.vendor || '',
-        architecture: info.architecture || '',
-        device: info.device || '',
-        description: info.description || '',
-        isFallbackAdapter: Boolean(a?.isFallbackAdapter ?? info.isFallbackAdapter ?? false),
+        vendor: info?.vendor || '',
+        architecture: info?.architecture || '',
+        device: info?.device || '',
+        description: info?.description || '',
+        isFallbackAdapter: typeof fallback === 'boolean' ? fallback : null,
       };
     }
   }
