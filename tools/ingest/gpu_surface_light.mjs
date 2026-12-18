@@ -290,6 +290,12 @@ fn direct_sun(x: vec3f, n: vec3f) -> vec3f {
 }
 fn lamp_cone(d: vec3f) -> f32 {
   if(room.cone.w < -1.0){return 1.0;}
+  if(room.cone.w < 0.0){
+    let delta=d-room.cone.xyz;
+    let t=-dot(delta,delta);
+    if(room.lampColor.w==room.cone.w){return step(room.cone.w,t);}
+    return smoothstep(room.cone.w,room.lampColor.w,t);
+  }
   return smoothstep(room.cone.w, max(room.lampColor.w,room.cone.w+0.0001),dot(d,room.cone.xyz));
 }
 fn lamp_flux(x: vec3f,n: vec3f) -> vec3f {
@@ -387,11 +393,13 @@ fn beam_main(@builtin(local_invocation_index) i:u32) {
   room.emitters[i].hit=vec4f(0);
   let spot=room.cone.w>=-1.0;
   let axis=select(vec3f(0,1,0),room.cone.xyz,spot);
-  let solid=select(2.0,1.0-room.cone.w,spot);
-  let z=1.0-solid*(f32(i)+0.5)/${PATCHES}.0;
+  let narrow=spot && room.cone.w<0.0;
+  let solid=select(2.0,select(1.0-room.cone.w,-0.5*room.cone.w,narrow),spot);
+  let cap=solid*(f32(i)+0.5)/${PATCHES}.0;
+  let z=1.0-cap;
   let a=f32(i)*2.39996323;
   let u=normalize(cross(axis,select(vec3f(0,0,1),vec3f(0,1,0),abs(axis.z)>0.9)));
-  let d=axis*z+sqrt(max(0.0,1.0-z*z))*(u*cos(a)+cross(axis,u)*sin(a));
+  let d=axis*z+sqrt(max(0.0,cap*(2.0-cap)))*(u*cos(a)+cross(axis,u)*sin(a));
   var origin=room.lamp.xyz;
   var distance=0.0;
   for(var b=0u;b<6u;b++){
@@ -1827,7 +1835,7 @@ fn probe_reflection(i:u32,f:vec3f,d:vec3f) -> vec3f {
 // Integrate along the visible view segment. Reject occluded samples even
 // when the wall between the light and the camera is outside the frustum.
 fn beam(x:vec3f,v:vec3f,depth:f32) -> vec3f {
-  if(room.cone.w<0.0 || room.lamp.w<=0.0 || depth<=0.0){return vec3f(0);}
+  if(room.cone.w < -1.0 || room.lamp.w<=0.0 || depth<=0.0){return vec3f(0);}
   // Clip the view segment to the finite cone before integration. Uniform
   // steps from camera to wall produce disconnected rings in narrow beams.
   let rel=x-room.lamp.xyz;
@@ -1842,15 +1850,29 @@ fn beam(x:vec3f,v:vec3f,depth:f32) -> vec3f {
   let halfSpan=sqrt(half2);
   var lo=max(0.0,closest-halfSpan);
   var hi=min(depth,closest+halfSpan);
-  let a=u*u-k;
-  let b=h*u+k*closest;
-  let c=h*h-k*dot(rel,rel);
-  if(abs(a)<1e-6){
+  var a=u*u-k;
+  var b=h*u+k*closest;
+  var c=h*h-k*dot(rel,rel);
+  var disc=b*b-a*c;
+  if(room.cone.w<0.0){
+    // sin²(theta) |p|² - |axis cross p|² avoids subtracting nearly
+    // equal squared lengths for rays that run along the beam.
+    let s2=-room.cone.w*(1.0+0.25*room.cone.w);
+    let lateral=cross(axis,rel);
+    let slope=cross(axis,v);
+    a=s2-dot(slope,slope);
+    b=-s2*closest-dot(lateral,slope);
+    c=s2*dot(rel,rel)-dot(lateral,lateral);
+    // A transverse ray can lose both roots to cancellation in b²−ac.
+    // Express the discriminant in the plane perpendicular to the ray.
+    let miss=dot(slope,off);
+    disc=(1.0-s2)*(s2*dot(off,off)-miss*miss);
+  }
+  if(abs(a)<select(1e-6,1e-6*(-room.cone.w),room.cone.w<0.0)){
     if(b>0.0){lo=max(lo,-0.5*c/b);}
     else if(b<0.0){hi=min(hi,-0.5*c/b);}
     else if(c<=0.0){return vec3f(0);}
   }else{
-    let disc=b*b-a*c;
     if(disc<=0.0 && a<0.0){return vec3f(0);}
     let radius=sqrt(max(0.0,disc))/abs(a);
     let center=-b/a;
@@ -4515,9 +4537,12 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       if(lamp){
         next[7]=lamp.decay??2;
         next.set([...lamp.position,lamp.range||1e8],16);
-        next.set([...lamp.color.map(x=>x*lamp.intensity),Math.cos(lamp.innerConeAngle??0)],20);
         const spot=lamp.type==='spot'&&Math.hypot(...lamp.direction)>0;
-        next.set(spot?[...unit(lamp.direction),Math.cos(lamp.outerConeAngle)]:[0,0,0,-2],24);
+        // Match the forward light packet. -2 remains reserved for point lights.
+        const narrow=spot && lamp.outerConeAngle>0 && lamp.outerConeAngle<=.125;
+        const edge=angle=>narrow?-4*Math.sin(angle/2)**2:Math.cos(angle);
+        next.set([...lamp.color.map(x=>x*lamp.intensity),edge(lamp.innerConeAngle??0)],20);
+        next.set(spot?[...unit(lamp.direction),edge(lamp.outerConeAngle)]:[0,0,0,-2],24);
       }
       if(!next.every(Number.isFinite)){next.fill(0);optics.fill(0);count=0;ids.clear();}
     }

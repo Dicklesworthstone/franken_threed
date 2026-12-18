@@ -356,7 +356,7 @@ test('a fixed lamp reuses bounce beside a panel and refreshes for changes beyond
       assert.equal(frame(),768);assert.deepEqual(calls,[],type);
     }
     for(const edit of [{position:[1,2,1]},{color:[.5,1,.3]},{range:5},{decay:1},
-        ...(type==='spot'?[{outerConeAngle:.3}]:[]),{intensity:.0001}]){
+        ...(type==='spot'?[{outerConeAngle:.3},{outerConeAngle:.00010},{outerConeAngle:.00011}]:[]),{intensity:.0001}]){
       Object.assign(lamp,edit);assert.equal(frame(),768);
       assert.deepEqual(calls,['beam_main','bake_main']);
     }
@@ -982,6 +982,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
           sweep[i]=1.0+lamp_tilt(vec4f(1,0,0,packed),n,vec3f(0,0,1),1).r;
         }
         @compute @workgroup_size(1) fn sample_room(){
+          if(room.cone.w<0.0 && room.cone.w>=-1.0){
+            // Cross the cone one unit down its axis, then miss it by a full radius.
+            let eye=room.lamp.xyz+vec3f(-2,0,-1);
+            let ray=vec3f(1,0,0);
+            out[0]=vec4f(beam(eye,ray,4).r,beam(eye+vec3f(0,.0002,0),ray,4).r,
+              lamp_cone(normalize(vec3f(.0000875,0,-1))),lamp_cone(room.cone.xyz));
+            return;
+          }
           let up=vec3f(0,1,0);
           let toward=lamp_relief(0u,vec2f(0),normalize(vec3f(0,1,-.25)),up,1);
           let away=lamp_relief(0u,vec2f(0),normalize(vec3f(0,1,.25)),up,1);
@@ -1015,6 +1023,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         enc.copyBufferToBuffer(output,0,read,0,32);device.queue.submit([enc.finish()]);
         await read.mapAsync(1);const values=[...new Float32Array(read.getMappedRange())];read.unmap();return values;
       }
+      lamp.outerConeAngle=.0001;
+      lamp.innerConeAngle=.000075;
+      const narrow=(await sample(40)).slice(0,4);
+      lamp.outerConeAngle=.45;
+      lamp.innerConeAngle=0;
       const pairs=[];
       for(const type of ['spot','point']){
         lamp.type=type;
@@ -1078,10 +1091,16 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       }
       shades.destroy();pixels.destroy();
       output.destroy();read.destroy();binding.resource.buffer.destroy();
-      return {pairs,values,changed,bad,times};
+      return {pairs,values,changed,bad,times,narrow};
     }`);
     assert.ok(result.ok,result.error);
-    const {pairs,values,changed,bad,times}=result.result;
+    const {pairs,values,changed,bad,times,narrow}=result.result;
+    const [crossing,miss,penumbra,axis]=narrow;
+    assert.ok(crossing>0 && Number.isFinite(crossing),JSON.stringify(narrow));
+    assert.equal(miss,0);
+    assert.equal(axis,1);
+    const ramp=(Math.cos(.0000875)-Math.cos(.0001))/(Math.cos(.000075)-Math.cos(.0001));
+    assert.ok(Math.abs(penumbra-ramp*ramp*(3-2*ramp))<1e-5);
     t.diagnostic(JSON.stringify({changed,bad,times}));
     assert.equal(bad,0);
     assert.ok(changed>0);

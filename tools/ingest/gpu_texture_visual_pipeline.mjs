@@ -47,6 +47,7 @@ import {
   BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL,
   SSGI_TEMPORAL_ACCUM_F16_WGSL,
   TEX_TSR_TAA_RESOLVE_F16_WGSL,
+  TSR_DEPTH_WGSL,
   resolveShaderF16Enabled,
 } from './gpu_vq_f16_governor.mjs';
 import {
@@ -1240,37 +1241,11 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
 
 /**
  * Texture-native TSR / TAA Resolve supporting arbitrary internal render scale (`in_w x in_h` -> `out_w x out_h`).
- * Uses hardware bilinear `linear_sampler` for 5-tap Catmull-Rom bicubic history resampling (4x faster than manual storage loads!),
+ * Uses depth-validated 5-tap Catmull-Rom history with a bilinear fallback,
  * 3x3 YCoCg variance clipping anti-ghosting, and Reinhard-luma HDR weighting.
  */
 export const TEX_TSR_TAA_RESOLVE_WGSL = /* wgsl */ `
-struct TsrParams {
-  in_width: u32,
-  in_height: u32,
-  out_width: u32,
-  out_height: u32,
-  frame_index: u32,
-  reset_history: u32,
-  blend_min: f32,
-  blend_max: f32,
-  variance_gamma: f32,
-  jitter_x: f32,
-  jitter_y: f32,
-  has_reactive: u32,
-  tex_width: u32,
-  tex_height: u32,
-  progressive_n: u32,
-  flags: u32,           // bit0 = depth_dilate is half-res (hizMip1)
-}
-
-@group(0) @binding(0) var<uniform> tp: TsrParams;
-@group(0) @binding(1) var current_hdr: texture_2d<f32>;
-@group(0) @binding(2) var history_hdr: texture_2d<f32>;
-@group(0) @binding(3) var velocity_tex: texture_2d<f32>;
-@group(0) @binding(4) var linear_sampler: sampler;
-@group(0) @binding(5) var resolved_out: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(6) var reactive_flags: texture_2d<f32>;
-@group(0) @binding(7) var depth_dilate: texture_2d<f32>;
+${TSR_DEPTH_WGSL}
 
 fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(
@@ -1355,13 +1330,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cur_rgba = textureSampleLevel(current_hdr, linear_sampler, unjitter_uv, 0.0);
   let cur = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
 
+  let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
+  let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
+  let surface_z = record_depth(in_coord, out_coord);
   if (tp.reset_history != 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
     return;
   }
 
-  let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
-  let in_coord = clamp(vec2<i32>(uv * in_dim), vec2<i32>(0), in_max);
   if (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
     return;
@@ -1376,28 +1352,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  // F3D-VQ2.13: 3x3 closest-depth velocity dilation so moving foreground silhouettes
-  // never smear background velocity vectors across thin edges.
-  let d_dim = vec2<i32>(textureDimensions(depth_dilate));
-  let d_max = max(d_dim - vec2<i32>(1), vec2<i32>(0));
-  let d_shift = select(0u, 1u, (tp.flags & 1u) != 0u);
-  var best_coord = in_coord;
-  var best_depth = 1e30;
-  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
-      let dc = clamp(vec2<i32>(i32(u32(sc.x) >> d_shift), i32(u32(sc.y) >> d_shift)), vec2<i32>(0), d_max);
-      let z = textureLoad(depth_dilate, dc, 0).x;
-      if (z > 0.0 && z < best_depth) {
-        best_depth = z;
-        best_coord = sc;
-      }
-    }
-  }
-
-  let vel = textureLoad(velocity_tex, best_coord, 0).xy;
-  let prev_uv = uv - vel;
-  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+  let prev_uv = reproject_uv(uv, in_coord, in_max, surface_z);
+  let vel = uv - prev_uv;
+  let support = history_support(uv, prev_uv, surface_z);
+  if (support == 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
     return;
   }
@@ -1418,7 +1376,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_min = mean - sigma * tp.variance_gamma;
   let box_max = mean + sigma * tp.variance_gamma;
 
-  let hist_raw = sample_history_catmull_rom(prev_uv);
+  var hist_raw: vec3f;
+  if (all(prev_uv == uv)) {
+    hist_raw = clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3f(0), vec3f(65504));
+  } else if (support == 1u) {
+    hist_raw = clamp(textureSampleLevel(history_hdr, linear_sampler, prev_uv, 0.0).rgb, vec3f(0), vec3f(65504));
+  } else { hist_raw = sample_history_catmull_rom(prev_uv); }
   let hist_y = clamp(rgb_to_ycocg(tonemap_weight(hist_raw)), box_min, box_max);
   let hist_clamped = ycocg_to_rgb(hist_y);
 
@@ -1823,7 +1786,7 @@ export async function createGpuTextureVisualPipeline(device, {
   let res = null;
   let historyFlip = 0;
   let framesExecuted = 0;
-  let previousSky = false, previousFog = false, previousTransparent = false;
+  let previousSky = false, previousFog = false, previousTransparent = false, previousHasDepth = false;
   let usingProbes = false;
   let usingReflectionProbes = false;
   let totalPasses = 0;
@@ -1937,6 +1900,10 @@ export async function createGpuTextureVisualPipeline(device, {
         trackT('f3d-tv-tsr-hist0', outW, outH, 'rgba16float', COPY_DST),
         trackT('f3d-tv-tsr-hist1', outW, outH, 'rgba16float', COPY_DST),
       ],
+      tsrDepth: [
+        trackT('f3d-tv-tsr-z0', outW, outH, 'r32float'),
+        trackT('f3d-tv-tsr-z1', outW, outH, 'r32float'),
+      ],
       motionBlurOut: (() => {
         let texture = shareBlur ? blurSlot : null;
         return () => texture ??= trackT('f3d-tv-mb-out', outW, outH, 'rgba16float');
@@ -1962,7 +1929,7 @@ export async function createGpuTextureVisualPipeline(device, {
       uDeferredIndirect: trackU('f3d-tv-u-def-ind', DEFERRED_INDIRECT_UNIFORM_BYTES),
       uCamVel: trackU('f3d-tv-u-cvel', 96),
       uMotionMerge: trackU('f3d-tv-u-mmerge', 16),
-      uTsr: trackU('f3d-tv-u-tsr', 64),
+      uTsr: trackU('f3d-tv-u-tsr', 80),
       uMotionTile: trackU('f3d-tv-u-mtile', 32),
       uMotionNeighbor: trackU('f3d-tv-u-mneigh', 16),
       uMotionBlur: trackU('f3d-tv-u-mblur', 48),
@@ -2228,9 +2195,11 @@ export async function createGpuTextureVisualPipeline(device, {
       );
       const hasUserFog = inputs.hasUserFog === true || Boolean(deferredIndirect?.fogFrame);
       const transparentEmbedBg = inputs.isCompositedAlpha === true && inputs.hasUserBackground !== true;
-      // Do not reproject last frame's generated sky or haze onto newly authored content.
+      // Depth-free frames cannot validate history from a depth-backed frame.
+      // Reset in both directions, including progressive accumulation.
       const effectiveReset = Boolean(resetHistory) || didResize || framesExecuted === 0 ||
-        paintSkyBackdrop !== previousSky || hasUserFog !== previousFog || transparentEmbedBg !== previousTransparent;
+        hasDepth !== previousHasDepth || paintSkyBackdrop !== previousSky ||
+        hasUserFog !== previousFog || transparentEmbedBg !== previousTransparent;
       const wgInX = ceilDiv(inW, 8), wgInY = ceilDiv(inH, 8);
       const wgOutX = ceilDiv(outW, 8), wgOutY = ceilDiv(outH, 8);
       const fallbackTanY = Math.tan(fovYRadians * 0.5);
@@ -2673,6 +2642,8 @@ export async function createGpuTextureVisualPipeline(device, {
           paintSkyBackdrop, hasUserFog, transparentEmbedBg,
           r, texW, texH, inW, inH, outW, outH, wgOutX, wgOutY, effectiveReset,
           frameIndex, taaJitterApplied, activeVelTex, passes, gbufReactiveFlagsTexture,
+          hasDepth, orthographic, tanX, tanY, pOffX, pOffY, prevClipFromCurView,
+          previousViewDepth: inputs.previousViewDepth,
           progressiveN: Math.max(0, Math.floor(progressiveN || 0)),
           // TSR is the last reader of the blended composite. The later RCAS
           // pass reads history (or motion blur) and can overwrite the composite
@@ -2711,7 +2682,7 @@ export async function createGpuTextureVisualPipeline(device, {
       const [jx, jy] = preset.taa.enabled && taaJitterApplied ? haltonJitterPx(frameIndex >>> 0, 16) : [0, 0];
       const readHist = r.tsrHistory[historyFlip & 1];
       const writeHist = r.tsrHistory[(historyFlip + 1) & 1];
-      const tsrBuf = new ArrayBuffer(64);
+      const tsrBuf = new ArrayBuffer(80);
       const tsrU = new Uint32Array(tsrBuf), tsrF = new Float32Array(tsrBuf);
       tsrU[0] = inW; tsrU[1] = inH; tsrU[2] = outW; tsrU[3] = outH;
       tsrU[4] = frameIndex >>> 0; tsrU[5] = effectiveReset ? 1 : 0;
@@ -2719,12 +2690,26 @@ export async function createGpuTextureVisualPipeline(device, {
       tsrU[11] = s.gbufReactiveFlagsTexture ? 1 : 0;
       tsrU[12] = texW; tsrU[13] = texH;
       tsrU[14] = progressiveN >>> 0;
-      tsrU[15] = inlineDepth ? 1 : 0;
+      const stationary = activeVelTex === r.camVel && !(s.prevClipFromCurView?.length >= 16);
+      tsrU[15] = Number(s.hasDepth) | (s.orthographic ? 2 : 0) | (stationary ? 4 : 0);
+      // Previous view depth is a linear form in the current view position.
+      // Fold the projection into that row once per camera. Perspective clip W
+      // also carries this value for callers supplying just a clip transform.
+      const m = s.prevClipFromCurView;
+      const row = s.previousViewDepth ?? (m?.length >= 16 && !s.orthographic
+        ? [m[3], m[7], m[11], m[15]] : null);
+      if (row) {
+        tsrF[16] = row[0] * s.tanX;
+        tsrF[17] = -row[1] * s.tanY;
+        tsrF[18] = -row[2];
+        tsrF[19] = row[3];
+        tsrF[s.orthographic ? 19 : 18] += row[0] * s.pOffX + row[1] * s.pOffY;
+      } else tsrF[18] = 1;
       device.queue.writeBuffer(r.uTsr, 0, tsrBuf);
-      const depthDilateTex = inlineDepth ? r.hizMip1 : (r.linearDepth ?? r.hizMip1);
       dispatch(commandEncoder, tsrTaaPipe, [
         r.uTsr, r.compositedHdrView, readHist, activeVelTex, linearSampler, writeHist,
-        s.gbufReactiveFlagsTexture ?? fallbackBlack1x1, depthDilateTex,
+        s.gbufReactiveFlagsTexture ?? fallbackBlack1x1, r.linearDepth,
+        r.tsrDepth[historyFlip], r.tsrDepth[historyFlip ^ 1],
       ], wgOutX, wgOutY);
       historyFlip ^= 1;
       passes += 1;
@@ -2836,6 +2821,7 @@ export async function createGpuTextureVisualPipeline(device, {
       previousSky = s.paintSkyBackdrop;
       previousFog = s.hasUserFog;
       previousTransparent = s.transparentEmbedBg;
+      previousHasDepth = s.hasDepth;
       framesExecuted += 1;
       totalPasses += passes;
       return {

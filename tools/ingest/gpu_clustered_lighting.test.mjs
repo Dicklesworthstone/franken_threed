@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import { test } from "node:test";
 import {
   CLUSTER_ASSIGN_LIGHTS_WGSL,
@@ -11,6 +12,68 @@ import {
 } from "./gpu_clustered_lighting.mjs";
 import { launchChromeWebGpuSession } from "../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs";
 import { BULB_SPECULAR_WGSL } from "./animation_render.mjs";
+
+test("forward masks retain all 64 source slots, overwrite stale words and reuse submitted bounds", async () => {
+  const session = await launchChromeWebGpuSession();
+  try {
+    const source = readFileSync(new URL("./gpu_clustered_lighting.mjs", import.meta.url), "base64");
+    const result = await session.runGpuScript(`async ({device}, source) => {
+      const {createForwardClusters, FORWARD_GRID_BYTES} = await import("data:text/javascript;base64," + source);
+      const owned = [];
+      const grid = createForwardClusters(device, b => {
+        if (b.label === "f3d-cluster-masks" || b.label === "f3d-cluster-bounds") {
+          const readable = device.createBuffer({label:b.label, size:b.size, usage:b.usage | GPUBufferUsage.COPY_SRC});
+          b.destroy(); b = readable;
+        }
+        owned.push(b); return b;
+      });
+      const masks = grid.entries[1].resource.buffer;
+      const read = device.createBuffer({size:masks.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const packet = new Float32Array(8 + 16*64 + 12);
+      packet.set([1,0,0,0, 0,1,0,0, 0,0,1,0], 8 + 16*64);
+      const results = [];
+      for (const n of [64,33,32,31,9,0]) {
+        packet[4] = n;
+        // Cull only slot 1. All other sources are global, including bits 31 and 63.
+        packet[24] = 10000; packet[35] = 1;
+        const enc = device.createCommandEncoder();
+        grid.encode(enc, packet);
+        enc.copyBufferToBuffer(masks,0,read,0,masks.size);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        grid.confirmBuild();
+        const words = new Uint32Array(read.getMappedRange());
+        results.push([words[0],words[1],words.every((v,i) => v === words[i%2])]);
+        read.unmap();
+      }
+      const bounds = owned.find(b => b.label === "f3d-cluster-bounds");
+      const radii = [];
+      packet[4] = 1; packet[19] = 1;
+      for (const shear of [0,2,-2]) {
+        packet[8+16*64+1] = shear;
+        const enc = device.createCommandEncoder();
+        grid.encode(enc,packet);
+        enc.copyBufferToBuffer(bounds,0,read,0,16);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(GPUMapMode.READ);
+        radii.push(new Float32Array(read.getMappedRange())[3]);
+        read.unmap();
+      }
+      for (const b of [...owned,read]) b.destroy();
+      return {results,radii,bytes:FORWARD_GRID_BYTES};
+    }`, source);
+    assert.equal(result.ok, true, result.thrown);
+    assert.deepEqual(result.gpuErrors, []);
+    assert.equal(result.result.bytes, 139360);
+    const [rigid, positive, negative] = result.result.radii;
+    assert.ok(rigid >= 1 && rigid < 1.001);
+    // Largest singular value of a unit shear by ±2 is 1 + sqrt(2).
+    assert.equal(positive, negative);
+    assert.ok(positive >= 1 + Math.SQRT2);
+    assert.deepEqual(result.result.results, [[0xfffffffd,0xffffffff,true],[0xfffffffd,1,true],
+      [0xfffffffd,0,true],[0x7ffffffd,0,true],[0x1fd,0,true],[0,0,true]]);
+  } finally { await session.close(); }
+});
 
 test("enhanced GGX bulb moves toward the reflection ray and normalizes the enlarged lobe", async () => {
   const session = await launchChromeWebGpuSession();

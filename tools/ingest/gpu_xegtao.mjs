@@ -928,6 +928,9 @@ export async function createGpuSsgiBitmaskPass(
   ]);
 
   const bindings = createVisualBindings(device);
+  // Radiance and bent normals share the shader, but each needs both history
+  // phases with camera-only and merged velocity across scene transitions.
+  const bentHistoryBindings = createVisualBindings(device);
   const uniforms = createVisualUniformSlots(() => ({
     uBitmask: device.createBuffer({label: 'f3d-ssgi-u-bm', size: SSGI_BITMASK_UNIFORM_BYTES, usage: BUF_U}),
     uTemp: device.createBuffer({label: 'f3d-ssgi-u-temp', size: 48, usage: BUF_U}),
@@ -960,6 +963,7 @@ export async function createGpuSsgiBitmaskPass(
   function ensureHalf(hw, hh, rawScratch) {
     if (halfW === hw && halfH === hh && (rawScratch || ownedRaw) && bnRawTex && atrousPing) return false;
     bindings.clear();
+    bentHistoryBindings.clear();
     retireTextures([ownedRaw, bnRawTex, hist[0], hist[1], bnHist[0], bnHist[1], momentsHist[0], momentsHist[1], atrousPing, atrousPong]);
     ownedRaw = rawScratch ? null : device.createTexture({label: 'f3d-ssgi-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
     bnRawTex = device.createTexture({label: 'f3d-ssgi-bn-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
@@ -1096,7 +1100,7 @@ export async function createGpuSsgiBitmaskPass(
         bnTF[4] = 0.14; bnTF[5] = 1.5;
         bnTU[8] = inW; bnTU[9] = inH; bnTU[10] = prevHW; bnTU[11] = prevHH;
         device.queue.writeBuffer(uTempBn, 0, bnTBuf);
-        const bgBnT = bindings.group(temporalPipe, [
+        const bgBnT = bentHistoryBindings.group(temporalPipe, [
           uTempBn, bnRawTex, readBnH, velocityTexture, linearSampler, writeBnH,
         ]);
         const pBnT = commandEncoder.beginComputePass({label: 'bent-normal-temporal'});
@@ -1130,6 +1134,7 @@ export async function createGpuSsgiBitmaskPass(
       atrousPing?.destroy?.();
       atrousPong?.destroy?.();
       bindings.clear();
+      bentHistoryBindings.clear();
       for (const slot of uniforms.slots) for (const buffer of Object.values(slot)) buffer.destroy?.();
     },
   });

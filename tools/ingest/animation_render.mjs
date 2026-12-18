@@ -1374,10 +1374,12 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       lens_fill = mix(vec3f(1.0),vec3f(0.40,0.50,0.71),weight * smoothstep(0.0,0.01,incident));
     }
   }` : ""}
-  ${compact ? `let cell = forward_cell(position);
-  for (var k = 0u; k < cell.count; k++) {
-    var i = k;
-    if (cell.overflowed == 0u) { i = cell_indices[cell.offset + k]; }` :
+  ${compact ? `var cell = forward_cell(position);
+  while (any(cell != vec2u(0))) {
+    let word = select(0u, 1u, cell.x == 0u);
+    let bits = cell[word];
+    let i = word * 32u + firstTrailingBit(bits);
+    cell[word] = bits & (bits - 1u);` :
     "for (var i = 0u; i < u32(lighting.light_params.x); i++) {"}
     let light = lighting.lights[i];
     ${indirectLights ? `// Light kind is frame-uniform. Keep derivative/
@@ -1427,7 +1429,11 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
         ${phong || toon || threeLights ? "let window = clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);\n        attenuation *= window * window;" : "attenuation *= clamp(1.0 - ratio * ratio * ratio * ratio, 0.0, 1.0);"}
       }
       if (light.radiance.w == 2.0) {
-        let cosine = dot(-incoming, light.direction.xyz);
+        ${threeLights && visualQuality?.bulbHighlights ? `var cosine = dot(-incoming, light.direction.xyz);
+        if (light.cone.y < 0.0) {
+          let chord = incoming + light.direction.xyz;
+          cosine = -dot(chord, chord);
+        }` : "let cosine = dot(-incoming, light.direction.xyz);"}
         var angular = select(0.0, 1.0, cosine >= light.cone.y);
         if (light.cone.x > light.cone.y) { angular = clamp((cosine - light.cone.y) / (light.cone.x - light.cone.y), 0.0, 1.0); }
         attenuation *= ${phong || toon || threeLights ? "angular * angular * (3.0 - 2.0 * angular)" : "angular * angular"};
@@ -2185,8 +2191,15 @@ function packLighting(input, output, indirectLights, threeLights, capacity, bulb
         outer = finite(light.outerConeAngle ?? Math.PI / 4, "Outer cone angle");
       if (inner < 0 || (threeLights ? inner > outer : inner >= outer) || outer > Math.PI / 2)
         fail("ANIMATION_RENDER_LIGHT", "Invalid spot cone angles");
-      output[at + 12] = Math.cos(inner);
-      output[at + 13] = Math.cos(outer);
+      // The negative squared chord is affine in cosine and retains the
+      // source ramp even when both cosines would round to 1 in f32.
+      if (threeLights && bulbHighlights && outer > 0 && outer <= 0.125) {
+        output[at + 12] = -4 * Math.sin(inner / 2) ** 2;
+        output[at + 13] = -4 * Math.sin(outer / 2) ** 2;
+      } else {
+        output[at + 12] = Math.cos(inner);
+        output[at + 13] = Math.cos(outer);
+      }
     }
   }
   // The forward shader reads finite emitters after the authored lights.
@@ -3793,10 +3806,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         );
       }
       if (clusters) {
-        limit("maxStorageBuffersPerShaderStage", 6);
+        // Two read-only inputs and one mask output in forward assignment.
+        limit("maxStorageBuffersPerShaderStage", 3);
         limit("maxBufferSize", clusters.FORWARD_MAX_BUFFER_BYTES);
         limit("maxStorageBufferBindingSize", clusters.FORWARD_MAX_BUFFER_BYTES);
-        limit("maxBindingsPerBindGroup", 12);
+        limit("maxBindingsPerBindGroup", 11);
       }
       limit("maxUniformBuffersPerShaderStage", 2 + Number(shadows) + Number(environment) + Number(fog) + Number(!!clusters));
       limit("maxUniformBufferBindingSize", lightBytes);
@@ -5174,9 +5188,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         bundleCache?.clear();
         throw terminal;
       }
+      const encodedGrid = usesLighting && clusterGrid;
       completion = Promise.race([Promise.all(work), lost]).then(
         () => {
           if (terminal) throw terminal;
+          if (encodedGrid) encodedGrid.confirmBuild();
         },
         (error) => {
           terminal ??= error;

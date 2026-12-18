@@ -819,6 +819,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   const rz = validRight ? mw[2] / rawRightLen : 0;
 
   let prevClipFromCurView = null;
+  let previousViewDepth = null;
   const mwiCam = camera?.matrixWorldInverse?.elements;
   let curViewProj = null;
   if (pm && pm.length >= 16 && mwiCam && mwiCam.length >= 16 && hasMw) {
@@ -876,11 +877,19 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
             break;
           }
         }
-        if (finiteReproj) prevClipFromCurView = reproj;
+        if (finiteReproj) {
+          prevClipFromCurView = reproj;
+          // Orthographic clip W is constant. Carry the previous view-space
+          // depth plane independently of the backend's NDC convention.
+          const z = prevState.depthPlane;
+          if (z) previousViewDepth = [0, 4, 8, 12].map(i =>
+            z[0]*mw[i] + z[1]*mw[i+1] + z[2]*mw[i+2] + z[3]*mw[i+3]);
+        }
       }
     }
     Object.assign(prevState, pose);
     prevState.prevViewProj = curViewProj;
+    prevState.depthPlane = curViewProj ? [-mwiCam[2], -mwiCam[6], -mwiCam[10], -mwiCam[14]] : null;
   }
 
   const fogNear = Math.max(near, Math.min(0.5, far * 0.25));
@@ -902,6 +911,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
     camUp: [ux, uy, uz],
     camFwd: [fx, fy, fz],
     prevClipFromCurView,
+    previousViewDepth,
     fogNear,
     fogFar,
     resetHistory,

@@ -335,7 +335,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     if (resolvedVisualPreset.isParity || destination !== renderer || !scene.isScene ||
         !camera || camera.isArrayCamera || mrt || renderer._outputRenderTarget ||
         (renderer._shaderEncodedOutput ? renderer._webglVisualReason(renderer._toneMapping()) : renderer._toneMapping() === 'source') ||
-        renderer._device?.limits?.maxStorageBuffersPerShaderStage < 6 ||
+        renderer._device?.limits?.maxStorageBuffersPerShaderStage < 3 ||
         renderer.lighting?.enabled === false) return background;
     let count = 0, bounded = false, supported = true, spots = 0, masked = false, directional = false;
     scene.traverseVisible(object => {

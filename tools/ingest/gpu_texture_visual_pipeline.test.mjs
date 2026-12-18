@@ -30,6 +30,7 @@ import {
   packFusedOutputUniforms,
 } from './gpu_texture_visual_pipeline.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
+import {TEX_TSR_TAA_RESOLVE_F16_WGSL} from './gpu_vq_f16_governor.mjs';
 
 function serveDirCors(rootDir) {
   const server = http.createServer((req, res) => {
@@ -369,6 +370,8 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
         const air = [], backdrops = [
           {hasUserBackground: true}, {}, {isCompositedAlpha: true}, {},
           {hasUserBackground: true, deferredIndirect: {continuousLaw: sky}},
+          {hasUserBackground: true},
+          {hasUserBackground: true, depthTexture: null}, {hasUserBackground: true, depthTexture: null},
           {hasUserBackground: true}, {hasUserFog: true}, {deferredIndirect: {fogFrame: {}}},
           {continuousLaw: {paintSkyBackdrop: false, skyBackdropGain: 0}}, {},
         ];
@@ -491,8 +494,9 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
     assert.equal(r.res64ZeroIngress, true);
     assert.deepEqual(r.air, [
       [0, true], [1, true], [0, true], [1, true], [0, true], [0, false],
+      [0, true], [0, false], [0, true],
       [0, true], [0, false], [0, true], [1, true],
-    ], 'reset on changes to sky, compositing or fog ownership and preserve stable history');
+    ], 'reset when depth availability, sky, compositing or fog changes and preserve stable history');
     assert.notDeepEqual(r.pixels[0], r.pixels[1], 'aerial haze must change the distant surface');
     assert.deepEqual(r.pixels[4], r.pixels[0], 'the previous sky must not contaminate an authored frame');
     assert.equal(r.res64ZeroBlit, true);
@@ -706,7 +710,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
             const v = trueAt(x - jx);
             const i = (y * W + x) * 4;
             const h = f32ToF16(v);
-            jit16[i] = h; jit16[i + 1] = h; jit16[i + 2] = h; jit16[i + 3] = f32ToF16(1.0);
+            jit16[i] = h; jit16[i + 1] = h; jit16[i + 2] = h; jit16[i + 3] = f32ToF16(.375);
           }
         }
         const curTex = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
@@ -717,15 +721,17 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         const resTex = device.createTexture({ size: [W, H, 1], format: 'rgba16float', usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC });
         device.queue.writeTexture({ texture: curTex }, jit16, { bytesPerRow: W * 8 }, [W, H, 1]);
         device.queue.writeTexture({ texture: velTex }, new Uint16Array(W * H * 4), { bytesPerRow: W * 8 }, [W, H, 1]);
-        const uTsr = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-        const tb = new ArrayBuffer(64);
+        const prevZ = device.createTexture({size:[W,H], format:'r32float', usage:GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST});
+        const nextZ = device.createTexture({size:[W,H], format:'r32float', usage:GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC});
+        const uTsr = device.createBuffer({ size: 80, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+        const tb = new ArrayBuffer(80);
         const tu = new Uint32Array(tb), tf = new Float32Array(tb);
         tu[0] = W; tu[1] = H; tu[2] = W; tu[3] = H; tu[4] = 0; tu[5] = 1; // reset_history = 1
         tf[6] = 0.06; tf[7] = 0.22; tf[8] = 1.25; tf[9] = jx; tf[10] = 0.0;
         tu[12] = W; tu[13] = H; tu[14] = 0; tu[15] = 0;
         device.queue.writeBuffer(uTsr, 0, tb);
-        const bgTsr = device.createBindGroup({
-          layout: tsrPipe.getBindGroupLayout(0),
+        const bindTsr = pipeline => device.createBindGroup({
+          layout: pipeline.getBindGroupLayout(0),
           entries: [
             { binding: 0, resource: { buffer: uTsr } },
             { binding: 1, resource: curTex.createView() },
@@ -735,8 +741,11 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
             { binding: 5, resource: resTex.createView() },
             { binding: 6, resource: maskTex.createView() },
             { binding: 7, resource: depthDilTex.createView() },
+            { binding: 8, resource: prevZ.createView() },
+            { binding: 9, resource: nextZ.createView() },
           ],
         });
+        const bgTsr = bindTsr(tsrPipe);
         const readTsr = device.createBuffer({ size: 256 * H, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         let enc = device.createCommandEncoder();
         let cp = enc.beginComputePass();
@@ -759,7 +768,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         const mask = new Uint8Array(W * H);
         mask[8 * W + 8] = 255;
         device.queue.writeTexture({texture: maskTex}, mask, {bytesPerRow: W}, [W, H]);
-        tu[5] = 0; tu[11] = 1;
+        tu[5] = 0; tu[11] = 1; tu[15] = 4; // stationary with no depth attachment
         device.queue.writeBuffer(uTsr, 0, tb);
         enc = device.createCommandEncoder();
         cp = enc.beginComputePass();
@@ -771,7 +780,51 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         const trail = f16ToF32(pixels[3 * 128 + 3 * 4]);
         const reactive = f16ToF32(pixels[row8 + 8 * 4]), retained = f16ToF32(pixels[row8 + 128 + 8 * 4]);
         readTsr.unmap();
-        for (const r of [curTex, histTex, maskTex, velTex, resTex, uTsr, readTsr]) r.destroy();
+        // At x=8 the previous UV lies halfway between columns 8 and 9.
+        // The camera moved one unit. A mismatched second tap invalidates
+        // the entire bilinear support even when the first depth is correct.
+        const depths = new Float32Array(W*H).fill(4);
+        device.queue.writeTexture({texture:depthDilTex}, depths, {bytesPerRow:W*4}, [W,H]);
+        depths.fill(5);
+        depths[10*W+9] = 2;
+        depths[11*W+10] = 2;
+        device.queue.writeTexture({texture:prevZ}, depths, {bytesPerRow:W*4}, [W,H]);
+        // The bright outer tap is occluded on row 11 and valid on row 12.
+        // Only the latter may contribute the negative Catmull-Rom lobe.
+        const history = new Uint16Array(W*H*4).fill(f32ToF16(.4375));
+        for (const y of [11,12]) history.fill(f32ToF16(2), (y*W+10)*4, (y*W+11)*4);
+        device.queue.writeTexture({texture:histTex}, history, {bytesPerRow:W*8}, [W,H]);
+        const speeds = new Uint16Array(4*W*H);
+        for (let i=0;i<speeds.length;i+=4) speeds[i]=f32ToF16(-.5/W);
+        device.queue.writeTexture({texture:velTex}, speeds, {bytesPerRow:W*8}, [W,H]);
+        tu[15]=1; tf[18]=1; tf[19]=1;
+        device.queue.writeBuffer(uTsr, 0, tb);
+        const edge = [];
+        const alpha = [];
+        const recorded = [];
+        const variants = [tsrPipe];
+        if (device.features.has('shader-f16')) variants.push(await device.createComputePipelineAsync({
+          layout:'auto',compute:{module:device.createShaderModule({code:p.tsrHalf}),entryPoint:'main'}
+        }));
+        for (const variant of variants) {
+          enc=device.createCommandEncoder(); cp=enc.beginComputePass();
+          cp.setPipeline(variant); cp.setBindGroup(0,bindTsr(variant)); cp.dispatchWorkgroups(2,2); cp.end();
+          enc.copyTextureToBuffer({texture:resTex}, {buffer:readTsr,bytesPerRow:256}, [W,H]);
+          device.queue.submit([enc.finish()]);
+          await readTsr.mapAsync(GPUMapMode.READ);
+          const edgePixels = new Uint16Array(readTsr.getMappedRange());
+          edge.push([9,10,11,12].map(y=>f16ToF32(edgePixels[y*128+8*4])));
+          alpha.push([8,9,10,11,12].map(y=>f16ToF32(edgePixels[y*128+8*4+3])));
+          readTsr.unmap();
+          enc = device.createCommandEncoder();
+          enc.copyTextureToBuffer({texture:nextZ}, {buffer:readTsr,bytesPerRow:256}, [W,H]);
+          device.queue.submit([enc.finish()]);
+          await readTsr.mapAsync(GPUMapMode.READ);
+          const historyDepths = new Float32Array(readTsr.getMappedRange());
+          recorded.push([8,9,10,11].map(y=>historyDepths[y*64+8]));
+          readTsr.unmap();
+        }
+        for (const r of [curTex, histTex, maskTex, velTex, resTex, uTsr, readTsr, depthDilTex, prevZ, nextZ]) r.destroy();
 
         // 2. LDR + HDR fo_rcas Step-Chart Sharpening Test (proving LDR no-op & HDR halo bugs are fixed!)
         const fusedMod = device.createShaderModule({ code: p.fusedWgsl });
@@ -945,7 +998,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         pipe.dispose();
         for (const r of [s32.cTex, s32.dTex, s32.outT, s48.cTex, s48.dTex, s48.outT, readVel]) r.destroy();
         return {
-          resolvedX8, expectedX8, reactive, retained, trail,
+          resolvedX8, expectedX8, reactive, retained, trail, edge, recorded, alpha,
           ldrCol7, ldrCol8, hdrCol7, hdrCol8,
           maxAbsVel,
           zLogWebGpu, zLogWebGl,
@@ -955,6 +1008,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
       {
         baseUrl: server.baseUrl,
         tsrWgsl: TEX_TSR_TAA_RESOLVE_WGSL,
+        tsrHalf: TEX_TSR_TAA_RESOLVE_F16_WGSL,
         fusedWgsl: FUSED_FINAL_OUTPUT_WGSL,
         depthLinWgsl: TEX_DEPTH_LINEARIZE_WGSL,
         fusedUniforms: Array.from(new Uint8Array(packFusedOutputUniforms({
@@ -963,6 +1017,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           useDisplayP3: false, applySrgb: false, applyDither: false,
         }))),
       },
+      session.features.includes('shader-f16') ? {fresh:true,requiredFeatures:['shader-f16']} : {},
     );
 
     assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
@@ -970,6 +1025,15 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
     assert.equal(r.valErr, null, `WebGPU validation error: ${r.valErr}`);
     // 1. Exact unjitter cancellation (error < 0.01; old inverted bug was off by 0.125!)
     assert.equal(r.reactive, r.resolvedX8);
+    assert.equal(r.edge.length, session.features.includes('shader-f16') ? 2 : 1);
+    for (const depths of r.recorded) assert.deepEqual(depths, [4,4,4,4], 'reactive and disoccluded pixels publish current depth');
+    for (const values of r.alpha) assert.deepEqual(values, Array(5).fill(.375), 'history cannot overwrite authored alpha');
+    for (const [valid, exposed, outer, unoccluded] of r.edge) {
+      assert.equal(exposed, r.resolvedX8, 'a disoccluded bilinear tap rejects history');
+      assert.ok(valid < exposed && outer < exposed, 'valid reprojection and safe bilinear fallback reuse history');
+      assert.equal(outer, valid, 'a disoccluded outer tap leaves only the bilinear footprint');
+      assert.ok(unoccluded < outer, 'the same outer tap at matching depth must affect the reconstruction');
+    }
     assert.equal(r.trail, 0, 'a displaced highlight must not persist on exposed black');
     assert.ok(r.retained < r.reactive, 'unmasked pixel should still receive history');
     assert.ok(Math.abs(r.resolvedX8 - r.expectedX8) < 0.01,

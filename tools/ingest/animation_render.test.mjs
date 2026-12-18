@@ -1299,6 +1299,30 @@ test("point/spot lights pack range and cones and later frames retain prior light
   r.dispose();
 });
 
+test("Studio retains narrow spot penumbrae when both source cosines round to the same float", async () => {
+  const outer = Math.PI / 9000, inner = outer * .75;
+  assert.equal(Math.fround(Math.cos(inner)), Math.fround(Math.cos(outer)));
+  for (const enhanced of [false, true]) {
+    const d = deviceSpy(), r = await createGpuAnimationRenderer(d, {threeLights: true,
+      ...(enhanced ? {visualQuality: {bulbHighlights: true}} : {})});
+    try {
+      const mesh = await r.addMesh(normalGpu(), {shading: "lambert"});
+      const spot = {type: "spot", position: [0,0,1], innerConeAngle: inner, outerConeAngle: outer};
+      r.render(frame([mesh], {lighting: {...lighting([spot, {...spot, innerConeAngle:outer}]), viewMatrix:identity()}}));
+      const packet = d.passes[0].draws[0].lights;
+      assert.equal(packet[36], packet[37]);
+      if (!enhanced) assert.equal(packet[20], Math.fround(Math.cos(inner)));
+      else {
+        const theta = (outer + inner) / 2;
+        const ray = Math.fround(Math.sin(theta)), dz = 1 - Math.fround(Math.cos(theta));
+        const t = (-ray*ray - dz*dz - packet[21]) / (packet[20] - packet[21]);
+        const expected = (Math.cos(theta) - Math.cos(outer)) / (Math.cos(inner) - Math.cos(outer));
+        assert.ok(Math.abs(t - expected) < 1e-5);
+      }
+    } finally { r.dispose(); }
+  }
+});
+
 test("orthographic lighting explicitly uses parallel view rays", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d),

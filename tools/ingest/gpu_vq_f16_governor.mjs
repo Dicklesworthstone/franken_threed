@@ -195,14 +195,8 @@ override extract_scale: f32 = 1.0;
 
 export const ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL = dualKawaseF16Wgsl();
 
-/**
- * Feature-gated `enable f16;` TSR/TAA Resolve shader (`TsrParams` = 64 B, bindings 0..7).
- * UV coordinates, velocity dilation, and depth comparisons stay strictly `f32`;
- * YCoCg 3x3 neighborhood variance box, Karis weighting, and Catmull-Rom blending run in `f16`.
- */
-export const TEX_TSR_TAA_RESOLVE_F16_WGSL = /* wgsl */ `
-enable f16;
-
+// Shared by both resolve precisions. Depth and motion stay in f32.
+export const TSR_DEPTH_WGSL = /* wgsl */ `
 struct TsrParams {
   in_width: u32,
   in_height: u32,
@@ -219,7 +213,8 @@ struct TsrParams {
   tex_width: u32,
   tex_height: u32,
   progressive_n: u32,
-  flags: u32,
+  flags: u32, // 1 = depth present, 2 = orthographic, 4 = known zero velocity
+  previous_z: vec4f, // dot with ((2*uv-1) * view scale, linear z, 1)
 }
 
 @group(0) @binding(0) var<uniform> tp: TsrParams;
@@ -229,7 +224,77 @@ struct TsrParams {
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var resolved_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(6) var reactive_flags: texture_2d<f32>;
-@group(0) @binding(7) var depth_dilate: texture_2d<f32>;
+@group(0) @binding(7) var linear_depth: texture_2d<f32>;
+@group(0) @binding(8) var history_depth: texture_2d<f32>;
+@group(0) @binding(9) var depth_out: texture_storage_2d<r32float, write>;
+
+fn record_depth(coord: vec2i, pixel: vec2i) -> f32 {
+  var z = 0.0;
+  if ((tp.flags & 1u) != 0u) { z = textureLoad(linear_depth, coord, 0).x; }
+  textureStore(depth_out, pixel, vec4f(z, 0, 0, 0));
+  return z;
+}
+
+fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec2f {
+  // The camera pass clears velocity when there is no reprojection.
+  // Only bypass dilation when there was also no object-motion merge.
+  if ((tp.flags & 4u) != 0u) { return uv; }
+  var best = coord;
+  var nearest = z;
+  if (z > 0.0) {
+    for (var y = -1; y <= 1; y++) {
+      for (var x = -1; x <= 1; x++) {
+        if (x == 0 && y == 0) { continue; }
+        let p = clamp(coord + vec2i(x,y), vec2i(0), hi);
+        let d = textureLoad(linear_depth, p, 0).x;
+        if (d > 0.0 && d < nearest) { nearest = d; best = p; }
+      }
+    }
+  }
+  return uv - textureLoad(velocity_tex, best, 0).xy;
+}
+
+// Return 0 to reject history, 1 for a validated bilinear footprint and
+// 2 for the complete five-sample Catmull-Rom cross. Never blend depths.
+fn history_support(uv: vec2f, prev: vec2f, z: f32) -> u32 {
+  if (!all(prev >= vec2f(0)) || !all(prev <= vec2f(1))) { return 0u; }
+  if ((tp.flags & 1u) == 0u) { return 2u; }
+  let scale = select(z, 1.0, (tp.flags & 2u) != 0u);
+  let expected = dot(tp.previous_z, vec4f((uv*2.0 - 1.0)*scale, z, 1.0));
+  if (!(z > 0.0 && expected > 0.0)) { return 0u; }
+  let tolerance = max(0.005, 0.015 * expected);
+  let extent = vec2i(i32(tp.out_width), i32(tp.out_height));
+  if (all(uv == prev)) {
+    let old = textureLoad(history_depth, vec2i(uv * vec2f(extent)), 0).x;
+    return select(0u, 2u, old > 0.0 && abs(old - expected) <= tolerance);
+  }
+  let at = prev * vec2f(extent) - 0.5;
+  let origin = vec2i(floor(at));
+  // An integral sample has neither neighbours nor negative lobes.
+  let fractional = fract(at) != vec2f(0.0);
+  let first = origin;
+  let last = first + select(vec2i(0), vec2i(1), fractional);
+  var support = 2u;
+  for (var y = first.y - i32(fractional.y); y <= last.y + i32(fractional.y); y++) {
+    for (var x = first.x - i32(fractional.x); x <= last.x + i32(fractional.x); x++) {
+      let outside = (x < first.x || x > last.x);
+      let vertical = (y < first.y || y > last.y);
+      if (outside && vertical) { continue; }
+      let old = textureLoad(history_depth, clamp(vec2i(x,y),vec2i(0),extent-1), 0).x;
+      if (!(old > 0.0 && abs(old - expected) <= tolerance)) {
+        if (!outside && !vertical) { return 0u; }
+        support = 1u;
+      }
+    }
+  }
+  return support;
+}
+`;
+
+/** TsrParams occupies 80 bytes. Only the color filtering runs in f16. */
+export const TEX_TSR_TAA_RESOLVE_F16_WGSL = /* wgsl */ `
+enable f16;
+${TSR_DEPTH_WGSL}
 
 fn rgb_to_ycocg_h(c: vec3<f16>) -> vec3<f16> {
   let y = dot(c, vec3<f16>(0.25h, 0.5h, 0.25h));
@@ -308,13 +373,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let cur_f32 = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65000.0));
   let cur = vec3<f16>(cur_f32);
 
+  let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
+  let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
+  let surface_z = record_depth(in_coord, out_coord);
   if (tp.reset_history != 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
     return;
   }
 
-  let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
-  let in_coord = clamp(vec2<i32>(uv * in_dim), vec2<i32>(0), in_max);
   if (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
     return;
@@ -329,27 +395,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  // 3x3 closest-depth velocity dilation (strictly f32)
-  let d_dim = vec2<i32>(textureDimensions(depth_dilate));
-  let d_max = max(d_dim - vec2<i32>(1), vec2<i32>(0));
-  let d_shift = select(0u, 1u, (tp.flags & 1u) != 0u);
-  var best_coord = in_coord;
-  var best_depth = 1e30;
-  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
-      let dc = clamp(vec2<i32>(i32(u32(sc.x) >> d_shift), i32(u32(sc.y) >> d_shift)), vec2<i32>(0), d_max);
-      let z = textureLoad(depth_dilate, dc, 0).x;
-      if (z > 0.0 && z < best_depth) {
-        best_depth = z;
-        best_coord = sc;
-      }
-    }
-  }
-
-  let vel = textureLoad(velocity_tex, best_coord, 0).xy;
-  let prev_uv = uv - vel;
-  if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+  let prev_uv = reproject_uv(uv, in_coord, in_max, surface_z);
+  let vel = uv - prev_uv;
+  let support = history_support(uv, prev_uv, surface_z);
+  if (support == 0u) {
     textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
     return;
   }
@@ -373,7 +422,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_min = mean - sigma * gamma_h;
   let box_max = mean + sigma * gamma_h;
 
-  let hist_raw = sample_history_catmull_rom_h(prev_uv);
+  var hist_raw: vec3h;
+  if (all(prev_uv == uv)) {
+    hist_raw = vec3h(clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3f(0), vec3f(65000)));
+  } else if (support == 1u) {
+    hist_raw = vec3h(clamp(textureSampleLevel(history_hdr, linear_sampler, prev_uv, 0.0).rgb, vec3f(0), vec3f(65000)));
+  } else { hist_raw = sample_history_catmull_rom_h(prev_uv); }
   let hist_y = clamp(rgb_to_ycocg_h(tonemap_weight_h(hist_raw)), box_min, box_max);
   let hist_clamped = ycocg_to_rgb_h(hist_y);
 

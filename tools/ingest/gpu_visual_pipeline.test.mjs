@@ -366,7 +366,7 @@ for (const backend of ['WebGL', 'WebGPU']) for (const visualPreset of ['studio',
         if (pixelLights) {
           // The same unlimited point and last-slot spot contribute in all
           // three frames. Distant lamps miss the sparse cell, dark lamps
-          // overlap the dense one and force a spill before reaching the spot.
+          // overlap the dense one and fill both mask words before the spot.
           const fill = new T.PointLight(0x2040ff, 2);
           fill.position.set(-.5, 0, 2);
           scene.add(fill);
@@ -739,7 +739,10 @@ for (const backend of ['WebGL', 'WebGPU']) for (const visualPreset of ['studio',
           GPUDevice.prototype.createCommandEncoder = createEncoder;
           GPUDevice.prototype.createBindGroup = createGroup;
         }
-        const wasm = await import(new URL('./f3d_wasm/f3d_runtime.js', url));
+        // Use the instance initialized by the routed renderer. The staged
+        // wasm-bindgen source is a separate module when Rollup emits a chunk.
+        const wasm = await import(new URL(${JSON.stringify(fs.readdirSync(out).find(name =>
+          /^f3d_runtime-.*\.js$/.test(name)) ?? './f3d_wasm/f3d_runtime.js')}, url));
         const {createRustCoreWebGpuBridge} = await import(new URL('./f3d_rust_core_bridge.mjs', url));
         const bridge = createRustCoreWebGpuBridge({device, wasm});
         const q = [0, 0, 0, 1], s = [1, 1, 1];
@@ -786,7 +789,7 @@ for (const backend of ['WebGL', 'WebGPU']) for (const visualPreset of ['studio',
     assert.ok(frosted.left[0] > moved.left[0] + 32, 'roughness must spread the highlight');
     t.diagnostic(`${backend} ${visualPreset} spotlight center RGB ${JSON.stringify(samples)}`);
     assert.deepEqual(telemetry, {routes: Array(2).fill([webgl ? 'core-mrt' : true, true, true]), count: 1, split: true,
-      grids: [[8, 0, []], [9, 7, stages], [64, 0, stages], [9, 0, stages], [8, 0, []]],
+      grids: [[8, 0, []], [9, 4, stages], [64, 0, stages.slice(1)], [9, 0, stages.slice(1)], [8, 0, []]],
       blended: Array(2).fill({encoders: 2, submits: 2, groups: 0, intermediateViews: 0, canvasViews: 1}),
       frames: Array(2).fill({encoders: 1, submits: 1, groups: 0, intermediateViews: 0, canvasViews: 1}),
       motion: [[], [[0, 2, 1], [1, 12, 11]], [[0, 3, 1], [1, 13, 11]], [[0, 4, 1], [1, 14, 11]], []]});
@@ -1903,6 +1906,19 @@ test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho project
   assert.equal(mPan.resetHistory, false);
   assert.ok(mPan.prevClipFromCurView instanceof Float32Array && mPan.prevClipFromCurView.length === 16);
   assert.ok(Math.abs(mPan.prevClipFromCurView[12] - 0.5) < 1e-6);
+  for (const ortho of [false, true]) {
+    const view = { ...camMove, isPerspectiveCamera:!ortho, isOrthographicCamera:ortho,
+      matrixWorld: {elements:camMove.matrixWorld.elements.slice()},
+      matrixWorldInverse: {elements:camMove.matrixWorldInverse.elements.slice()} };
+    if (ortho) view.projectionMatrix = {elements:[1,0,0,0, 0,1,0,0, 0,0,-.01,0, 0,0,0,1]};
+    const history = {};
+    extractVisualCameraAndLightParams({camera:view},history);
+    view.matrixWorld.elements[14] = -.25;
+    view.matrixWorldInverse.elements[14] = .25;
+    const moved = extractVisualCameraAndLightParams({camera:view},history);
+    assert.equal(moved.previousViewDepth[2], -1);
+    assert.equal(moved.previousViewDepth[3], .25);
+  }
 
   // In a large scene the old five-unit cutoff discarded every orbit step.
   camMove.near = 1;
