@@ -594,6 +594,69 @@ test('forward exposure meters visible color independent of canvas coverage', asy
   }finally{await session.close();}
 });
 
+test('automatic forward iris follows stops across dark and bright steps, holds and cuts',async t=>{
+  const session=await launchChromeWebGpuSession();
+  const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
+  const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+  const moduleUrl=url(source('./gpu_auto_exposure.mjs').replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))));
+  try{
+    const {runs,uncapturedErrors}=await session.evaluate(`(async()=>{
+      const {createGpuAutoExposure}=await import("${moduleUrl}");
+      const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
+      const meter=await createGpuAutoExposure(device,{compactMeter:true,highlightCap:true,maxExposure:3,sensorGlare:true});
+      const input=device.createTexture({format:'rgba16float',size:[16,16],usage:6});
+      const read=device.createBuffer({size:1024,usage:9});
+      const runs=[];
+      async function step(minExposure,start,half,intervals){
+        device.queue.writeTexture({texture:input},new Uint16Array(1024).fill(half),{bytesPerRow:128},[16,16]);
+        device.queue.writeBuffer(meter.stateBuffer,0,new Float32Array([start]));
+        const enc=device.createCommandEncoder();
+        let count=0;
+        function tick(deltaTime,reset){
+          meter.dispatchTexture(enc,input,{reset,deltaTime,minExposure,glareEnabled:false});
+          enc.copyBufferToBuffer(meter.stateBuffer,0,read,4*count++,4);
+        }
+        tick(0,false);
+        for(const dt of intervals)tick(dt,false);
+        tick(0,true);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(1);
+        const gains=Array.from(new Float32Array(read.getMappedRange(),0,count));
+        read.unmap();
+        runs.push({start:Number.isFinite(start)&&start>0?start:1,intervals,half,gains});
+      }
+      for(const min of [.08,.6])for(const [from,to] of [[min,0x2800],[3,0x4400]]){
+        for(const hz of [30,60,120])await step(min,from,to,Array(hz/2).fill(1/hz));
+        await step(min,from,to,[.02,.11,0,.2,.17]);
+      }
+      for(const bad of [0,-1,NaN,Infinity])await step(.08,bad,0x3000,[.01,.09]);
+      await step(.08,3,0,[.125]);
+      meter.dispose();input.destroy();read.destroy();
+      return {runs,uncapturedErrors};
+    })()`);
+    assert.deepEqual(uncapturedErrors,[]);
+    const first=[];
+    for(const {start,intervals,half,gains} of runs){
+      const target=gains.at(-1);
+      assert.equal(gains[0],Math.fround(start));
+      if(half===0x2800)assert.equal(target,3);
+      if(half===0x4400)assert.ok(target===Math.fround(.08)||target===Math.fround(.6));
+      if(half===0)assert.equal(target,1);
+      let ref=start;
+      for(const [i,dt] of intervals.entries()){
+        const a=1-Math.exp(-dt*(target>ref?2:4));
+        ref=half?2**(Math.log2(ref)*(1-a)+Math.log2(target)*a):ref+(target-ref)*a;
+        const prev=gains[i],gain=gains[i+1];
+        assert.ok(gain>=Math.min(prev,target) && gain<=Math.max(prev,target));
+        assert.ok(Math.abs(Math.log2(gain/ref))<2e-5,JSON.stringify({gain,ref,dt,i}));
+        if(!dt)assert.equal(gain,prev);
+      }
+      if(intervals.length===30)first.push(Math.log2(gains[1]/gains[0]));
+    }
+    t.diagnostic('First frame at 60 Hz in stops '+first.join(', '));
+  }finally{await session.close();}
+});
+
 test('compact highlight protection limits saturated HDR boosts without dimming neutral scenes or chasing glints', async () => {
   const session=await launchChromeWebGpuSession();
   const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');

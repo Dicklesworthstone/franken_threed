@@ -134,8 +134,10 @@ unrelated foreground geometry.
 The exposure meter weights visible color by alpha. To avoid exposure
 pulses while panning past evenly spaced lights, the compact meter takes
 one sample at a fixed offset within each cell of a grid up to 256×144.
-The offsets vary across cells and stay fixed
-across frames. On full-frame perspective views with ordinary depth, the
+The offsets vary across cells and stay fixed across frames. The automatic
+forward meter adapts in photographic stops, so a bright-to-dark move
+starts without a large jump in gain. A camera cut takes the new reading
+immediately. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
 It skips translucent pixels and keeps the original 1× or 4× scene samples.
 

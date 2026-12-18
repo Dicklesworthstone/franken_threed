@@ -399,7 +399,7 @@ fn main(
  * Also zeroes `histogram_bins` in place so the next frame needs no separate clear!
  * Output `exposure_state = vec4<f32>(exposure, avg_luma, ev100, active_pixels)`.
  */
-function adaptationShader(glare) {
+function adaptationShader(glare, compact = false) {
   return /* wgsl */ `
 ${AUTO_EXPOSURE_PARAMS_WGSL}
 ${meterLayout(glare)}
@@ -431,7 +431,7 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   let prev_exp = select(
     clamp(prev_exp_raw, params.min_exposure, params.max_exposure),
     1.0,
-    !(prev_exp_raw > 0.0) || reset,
+    !(prev_exp_raw > 0.0) || reset${compact ? ' || bitcast<u32>(prev_exp_raw) >= 0x7f800000u' : ''},
   );
 
   if (total_active == 0u) {
@@ -503,7 +503,15 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   let target_exp = clamp(raw_target_exp, params.min_exposure, params.max_exposure);
   let rate = select(params.speed_down, params.speed_up, target_exp >= prev_exp);
   let blend = select(1.0 - exp(-params.delta_time * rate), 1.0, reset);
-  let adapted_exp = clamp(mix(prev_exp, target_exp, blend), params.min_exposure, params.max_exposure);
+  ${compact ? `// Move the automatic forward iris in stops. Preserve exact gain on
+  // holds and cuts, and bound round-off at the end of a transition.
+  var adapted_exp = prev_exp;
+  if (reset || blend >= 1.0) {
+    adapted_exp = target_exp;
+  } else if (blend > 0.0 && target_exp != prev_exp) {
+    let gain = exp2(mix(log2(prev_exp), log2(target_exp), blend));
+    adapted_exp = clamp(gain, min(prev_exp, target_exp), max(prev_exp, target_exp));
+  }` : 'let adapted_exp = clamp(mix(prev_exp, target_exp, blend), params.min_exposure, params.max_exposure);'}
   let ev100 = log2(max(avg_luma * (100.0 / 12.5), 1e-4));
 
   exposure_state = vec4<f32>(adapted_exp, avg_luma, ev100, f32(total_active));
@@ -641,7 +649,7 @@ export async function createGpuAutoExposure(device, {
   });
   const adaptMod = device.createShaderModule({
     label: 'f3d-auto-exposure-adapt',
-    code: glare ? adaptationShader(true) : AUTO_EXPOSURE_ADAPT_WGSL,
+    code: compact ? adaptationShader(glare, true) : AUTO_EXPOSURE_ADAPT_WGSL,
   });
 
   const wantLocalExp = localExposure === true && typeof device.createTexture === 'function' && typeof device.createSampler === 'function';
