@@ -943,6 +943,33 @@ export const nativeTSLScenarios = {
     result.materials[2].shininessNode = texture(gloss).g.mul(60).add(8);
     return result;
   },
+  native_tsl_float_masks(T, renderer) {
+    const { texture, texture3D, uniform, uv, vec3 } = T.TSL;
+    const result = {scene: scene(T), camera: camera(T, true)};
+    const cutoff = uniform(.25), geometry = new T.PlaneGeometry(1.8, 2.4);
+    // Use the same source graph on both devices. r186 chooses loads or
+    // filtered samples from the device's float32-filterable capability.
+    for (const volume of [false, true]) {
+      const pixels = new Float32Array([
+        1, .125, 0, 1, 0, .25, 1, 1, 0, .75, .25, 1, 1, .75, 0, 1,
+        .25, 0, 1, 1, 1, .25, .5, 1, 0, .75, 1, 1, .75, .25, .125, 1,
+      ]);
+      const map = volume ? new T.Data3DTexture(pixels, 2, 2, 2) : new T.DataTexture(pixels.subarray(0, 16), 2, 2);
+      map.type = T.FloatType; map.format = T.RGBAFormat;
+      map.minFilter = map.magFilter = T.LinearFilter; map.needsUpdate = true;
+      const material = new T.MeshBasicNodeMaterial();
+      material.colorNode = volume ? texture3D(map, vec3(uv(), .625)) : texture(map, uv());
+      material.maskNode = (volume ? uv().y : uv().x).lessThan(cutoff);
+      const mesh = new T.Mesh(geometry, material);
+      mesh.position.x = volume ? 1 : -1; result.scene.add(mesh);
+    }
+    const render = renderer.render.bind(renderer); let frame = 0;
+    renderer.render = (...args) => {
+      if (++frame === 8) cutoff.value = .75;
+      return render(...args);
+    };
+    return result;
+  },
   native_tsl_uniforms(T, renderer) {
     const {uniform, vec3, positionLocal} = T.TSL;
     const phase = uniform(.2), tint = uniform(new T.Color(0xd97c42));
