@@ -14,7 +14,7 @@
  * using the source's frame versions and built-in update() fallback. No frame
  * callbacks, playback controls or frame loop are installed here.
  * Native ImageBitmap copies preserve source flipY/premultiplyAlpha flags. The
- * WebGL-compatible profile keeps those flags false (decode-time orientation).
+ * WebGL 2D profile uses the straight-alpha ImageBitmapLoader decode as-is.
  * DataArrayTexture/Data3DTexture share this owner, its budgets and source versions.
  * Byte/half/float volumes support padded full uploads and GPU-generated mipmaps;
  * arrays also support source layerUpdates. See THREE_VOLUME_TEXTURES.md.
@@ -499,19 +499,20 @@ function textureInspector(T,{
     if(!nativeAllocation&&data&&t.premultiplyAlpha&&!nativeMedia&&
         (t.format!==T.RGBAFormat||t.type!==T.UnsignedByteType||nativeCube&&cube))
       fail('FORMAT','WebGL data premultiplication requires unsigned-byte RGBA storage');
-    for(const {image,level} of uploads){
+    for(const upload of uploads){
+      const {image,level}=upload;
       if(!data){
         const bitmap=instance(image,'ImageBitmap');
         if(!(video||bitmap||pendingImages.has(image)||instance(image,'HTMLImageElement')||instance(image,'HTMLCanvasElement')||instance(image,'OffscreenCanvas')||instance(image,'ImageData')))
           fail('SOURCE','Use decoded images, ImageBitmaps, canvases or ImageData');
-        // r186 WebGLTextures skips UNPACK_FLIP_Y/PREMULTIPLY for ImageBitmaps (their
-        // decode options already decided both) while WebGPUTextureUtils applies them.
-        // Native copies follow WebGPU; the WebGL-compatible profile admits
-        // only bitmap flags where both source renderers agree.
-        // A private bitmap captured from a mutable image/canvas retains that
-        // source's upload contract. It is not an application-authored ImageBitmap.
-        if(bitmap&&!capturedImages.has(image)&&!nativeMedia&&!(nativeCube&&cube)&&(t.flipY||t.premultiplyAlpha))
-          fail('SOURCE','ImageBitmap sources require flipY=false and premultiplyAlpha=false (orientation and alpha are decided at decode)');
+        // WebGL consumes ImageBitmapLoader's straight-alpha decode as-is.
+        // Only the actual bitmap level ignores the public flags. A private
+        // bitmap of a canvas still needs the canvas's upload transforms.
+        if(bitmap&&!capturedImages.has(image)&&!nativeMedia){
+          if(!cube)upload.decodedBitmap=true;
+          else if(!nativeCube&&(t.flipY||t.premultiplyAlpha))
+            fail('SOURCE','ImageBitmap cube faces require flipY=false and premultiplyAlpha=false');
+        }
         if(channels!==4)fail('FORMAT','External images require RGBA storage');
         if(instance(image,'ImageData')&&image.colorSpace&&image.colorSpace!=='srgb')fail('COLOR','ImageData requires the sRGB copy profile');
       }
@@ -877,9 +878,9 @@ export function createGpuThreeTextures(device,{
           native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:flipY||d.premultiplyAlpha?row:pitch},size));stats.writeCalls++;
           if(normalUploads&&level===0&&(flipY||pitch===row))conditioned=conditionMips(t,d,data);
         }
-      }else if(!d.video||d.videoReady)for(const {image,level,layer} of d.uploads){
-        native(()=>device.queue.copyExternalImageToTexture({source:image,flipY:d.flipY},
-          {texture:a.texture,colorSpace:'srgb',premultipliedAlpha:d.premultiplyAlpha,mipLevel:level,
+      }else if(!d.video||d.videoReady)for(const {image,level,layer,decodedBitmap} of d.uploads){
+        native(()=>device.queue.copyExternalImageToTexture({source:image,flipY:!decodedBitmap&&d.flipY},
+          {texture:a.texture,colorSpace:'srgb',premultipliedAlpha:!decodedBitmap&&d.premultiplyAlpha,mipLevel:level,
             ...(d.cube?{origin:[0,0,layer]}:{})},
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }

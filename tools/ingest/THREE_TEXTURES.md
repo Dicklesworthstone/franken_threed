@@ -41,12 +41,14 @@ ImageData use WebGPU external-image copies with the requested flip and alpha
 premultiplication. This is the browser-managed **sRGB external-copy profile**,
 not an assertion of raw embedded-profile equivalence with every WebGL image
 upload. Wide-gamut/raw decode requirements can keep using caller-owned bindings.
-ImageBitmap flags are fixed at bitmap creation in WebGL (r186 skips the unpack
-flip/premultiply state for bitmaps) while the r186 WebGPU backend applies them at
-copy time. The WebGL-compatible profile admits ImageBitmap only with `flipY=false` and
-`premultiplyAlpha=false`, the profile where both renderers agree (GLTFLoader's
-ImageBitmapLoader path); other flags are refused rather than guessing which
-renderer's behavior the application expected. Video, float, depth,
+The WebGL-compatible 2D path uses decoded ImageBitmap orientation and straight
+alpha, including the default `ImageBitmapLoader` decode (`premultiplyAlpha: 'none'`).
+It ignores public `flipY` and `premultiplyAlpha` on those bitmap levels. Private
+bitmap captures of a mutable canvas still apply the canvas upload flags.
+An ImageBitmap does not expose its decode options. Translucent bitmaps decoded
+with premultiplied alpha can therefore differ from WebGL on this path.
+WebGL cube bitmaps still require both flags false. The native WebGPU path
+applies both public flags at copy time. Video, float, depth,
 cube/array/3D, render-target, external and compressed textures also retain their
 separate paths. These are implementation boundaries, not removed project goals.
 

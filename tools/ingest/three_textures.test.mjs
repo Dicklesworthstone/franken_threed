@@ -396,19 +396,40 @@ test('decoded external copies preserve explicit flip, alpha and transfer/view ch
   }finally{if(prior===undefined)delete globalThis.ImageData;else globalThis.ImageData=prior;}
 });
 
-test('ImageBitmaps copy only under the decode-time profile both source renderers agree on',()=>{
+test('WebGL bitmap uploads keep decoded orientation and alpha, including on warm reuse',()=>{
   const prior=globalThis.ImageBitmap;globalThis.ImageBitmap=class {constructor(w=2){this.width=w;this.height=w;}};
   try{
-    const d=textureDevice(),p=pool(d),image=new ImageBitmap(),t=new T.Texture(image);t.needsUpdate=true;t.flipY=false;
-    p.prepare([t]);const copy=d.externalCopies[0];assert.equal(copy.source.source,image);assert.equal(copy.source.flipY,false);
-    assert.equal(copy.destination.premultipliedAlpha,false);
-    // Default Texture flipY=true is ignored by WebGL for bitmaps but applied by WebGPU: refuse.
-    for(const change of [x=>{x.flipY=true;},x=>{x.premultiplyAlpha=true;}]){
-      const u=new T.Texture(new ImageBitmap());u.flipY=false;change(u);u.needsUpdate=true;
-      assert.throws(()=>p.prepare([u]),{code:'THREE_TEXTURE_SOURCE'});
+    const d=textureDevice(),p=pool(d,{webglVersioning:true});
+    for(const flipY of [true,false])for(const premultiplyAlpha of [true,false]){
+      const image=new ImageBitmap(),t=new T.Texture(image);
+      t.flipY=flipY;t.premultiplyAlpha=premultiplyAlpha;t.needsUpdate=true;
+      const alias=t.clone(),before=d.externalCopies.length;
+      p.prepare([t,alias]);
+      const copy=d.externalCopies.at(-1);
+      assert.equal(copy.source.source,image);assert.equal(copy.source.flipY,false);
+      assert.equal(copy.destination.premultipliedAlpha,false);
+      assert.equal(t.flipY,flipY);assert.equal(t.premultiplyAlpha,premultiplyAlpha);
+      image.width=0; // the caller released its bitmap after the upload
+      p.update([t,alias]);assert.equal(d.externalCopies.length,before+1);
+      t.needsUpdate=true;assert.throws(()=>p.prepare([t]),{code:'THREE_TEXTURE_VALUE'});
     }
     const closed=new T.Texture(new ImageBitmap(0));closed.flipY=false;closed.needsUpdate=true;assert.throws(()=>p.prepare([closed]));
     p.dispose();
+  }finally{if(prior===undefined)delete globalThis.ImageBitmap;else globalThis.ImageBitmap=prior;}
+});
+
+test('a bitmap captured from a mutable canvas keeps the canvas transforms beside an authored bitmap mip',()=>{
+  const prior=globalThis.ImageBitmap;globalThis.ImageBitmap=class {constructor(size){this.width=this.height=size;}};
+  try{
+    const imageSnapshots=new WeakMap(),d=textureDevice(),p=pool(d,{imageSnapshots});
+    const canvas={},capture=new ImageBitmap(2),tail=new ImageBitmap(1);
+    imageSnapshots.set(canvas,capture);
+    const t=new T.Texture(canvas);t.mipmaps=[canvas,tail];t.premultiplyAlpha=true;t.needsUpdate=true;
+    p.prepare([t]);
+    assert.deepEqual(d.externalCopies.map(({source,destination})=>
+      [source.source,source.flipY,destination.premultipliedAlpha,destination.mipLevel]),
+    [[capture,true,true,0],[tail,false,false,1]]);
+    assert.equal(t.generateMipmaps,false);p.dispose();
   }finally{if(prior===undefined)delete globalThis.ImageBitmap;else globalThis.ImageBitmap=prior;}
 });
 

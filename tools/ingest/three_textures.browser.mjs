@@ -64,6 +64,16 @@ export async function runThreeTextureSceneChecks(device,T){
       const fromCanvas=new T.DataTexture(pixels,2,2);fromCanvas.needsUpdate=true;material.map=fromCanvas;
       await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
       pixel(await image(),32,32,[255,0,255,255],'canvas bytes as a DataTexture');
+      const bitmap=await createImageBitmap(new ImageData(Uint8ClampedArray.of(220,100,40,128,0,0,255,255),1,2),
+        {premultiplyAlpha:'none',colorSpaceConversion:'none'});
+      try{
+        const decoded=new T.Texture(bitmap);decoded.premultiplyAlpha=true;decoded.needsUpdate=true;
+        decoded.minFilter=decoded.magFilter=T.NearestFilter;decoded.generateMipmaps=false;
+        material.map=decoded;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+        bytes=await image();
+        pixel(bytes,32,16,[0,0,255,255],'decoded bitmap orientation');
+        pixel(bytes,32,48,[220,100,40,255],'decoded bitmap straight RGB');
+      }finally{bitmap.close();}
       if(renderBundles&&bridge.diagnostics.bundles.reuses<1)throw Error('No native bundle reuse observed');
       bridge.dispose();bridge=null;
     }
