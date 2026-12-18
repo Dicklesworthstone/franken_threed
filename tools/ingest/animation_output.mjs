@@ -444,6 +444,13 @@ fn f3d_slope(zbuf:${depthType}, p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
   if(left && right && abs((a-z)-(z-b))<=2.0/16777216.0){return (a-b)*0.5;}
   return select(z-b,a-z,left && (!right || abs(a-z)<abs(b-z)));
 }
+// For two unit normals the squared difference is 2*(1-cos(theta)).
+// Keep smooth slopes, isolate hard folds and invalid (zero normal) lanes.
+fn f3d_contact_agreement(n:vec3f) -> vec2f {
+  let x=dpdxFine(n);
+  let y=dpdyFine(n);
+  return 1.0-smoothstep(vec2f(0.04),vec2f(0.32),vec2f(dot(x,x),dot(y,y)));
+}
 fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
               p:vec2i,z:f32,view_normal:ptr<function,vec3f>) -> vec3f {
   let extent=vec2i(textureDimensions(zbuf));
@@ -522,9 +529,10 @@ fn f3dPassLight(beauty: vec4f, image: texture_2d<f32>, zbuf: texture_depth_2d, c
   let v=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(v);
   let dy=dpdyFine(v);
+  let agreement=f3d_contact_agreement(normal);
   if(!valid){return beauty;}
   let gap=vec2f(dx.w,dy.w)*(focal*f32(extent.y)/max(inv,1e-7));
-  let blend=1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap));
+  let blend=agreement*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
   let w=blend/(1.0+blend.x+blend.y)*(1.0-2.0*vec2f(vec2i(pixel) & vec2i(1)));
   let density=max(vec3f(0),blocked+w.x*dx.xyz+w.y*dy.xyz);
   let visibility=exp2(-0.72*density*smoothstep(vec3f(0),vec3f(0.68),density));
@@ -1136,6 +1144,7 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   let value=vec4f(blocked,select(-1.0,inv,valid));
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
+  let agreement=f3d_contact_agreement(view_normal);
   if(info.contact.w==4.0 && alpha>=0.999){color+=lamp_halo(p);}
   if(info.contact.w==5.0 && alpha>=0.999 && z==select(1.0,0.0,info.contact.x<0.0)){
     return catcher_light(p,color);
@@ -1174,7 +1183,7 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   }
   if(!valid){return color;}
   let gap=vec2f(dx.w,dy.w)*(abs(info.contact.x)*f32(textureDimensions(contact_z).y)/max(inv,1e-7));
-  let blend=0.83*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
+  let blend=0.83*agreement*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
   let weight=blend/(1.0+blend.x+blend.y)*(1.0-2.0*vec2f(p & vec2i(1)));
   let filtered=blocked+weight.x*dx.xyz+weight.y*dy.xyz;
   // Protect self-luminous pixels and keep lens glare outside the AO.

@@ -85,7 +85,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[],strips=[],donors=[],lamps=[],contacts=[],floors=[];
       const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
-      const keyValues=[],authored=[];
+      const keyValues=[],authored=[],folds=[];
       for(const count of [1,4]){
         const depth=device.createTexture({size,sampleCount:count,format:'depth32float',usage:20});
         const module=device.createShaderModule({code:codes[count===1?0:1]});
@@ -116,6 +116,13 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             'var z=1.0; if(p.y<80 && p.x>=96 && p.x<128){z=.98;} '+
             'if(p.y<80 && p.x>=160 && p.x<192){z=.98-.02*(p.x-176.5)/128.0;} '+
             (sign===1?'return z;}':'return 1.0-z;}')+
+            // A receding face at a crease can see a red strip three pixels
+            // beyond it. The strip stays behind the tangent of the flat face.
+            [0,1,2,3,4,5].map(k=>
+              '@fragment fn fold'+k+'(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+              'let r=floor(p.'+(k%2?'y':'x')+')-'+((k%2?64:128)+(k<2?1:0))+'.0;'+
+              'let z='+(k>=4?'.5+.001*r': 'select(.5+.004*max(0.,r+1.),.501,r>=3 && r<12)')+';'+
+              (sign===1?'return z;}':'return 1.0-z;}')).join('')+
             '@fragment fn sky()->@builtin(frag_depth) f32 {return '+(sign===1?'1.0':'0.0')+';} '+
             // A level road 0.8 units below the eye facing an open blue sky.
             '@fragment fn road(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
@@ -138,6 +145,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[1,.6,0],[1,.4,0],[1,.6,2]];
           if(composed && sign===1)cases.push([6,0,0]);
+          for(let k=0;k<6;k++){
+            const fold=await depthPass('fold'+k);
+            cases.push([0,0,k,null,fold,'crease']);
+            if(composed && sign===1)cases.push([6,0,k,null,fold,'crease']);
+          }
           // At x=144 the linear inverse depth is 0.5. Check alignment,
           // foreground occlusion and an extinguished core independently.
           cases.push([4,.5,32],[4,.25,32],[4,.5,1]);
@@ -163,6 +175,15 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           // Empty, coplanar (1/8), above (1/2), outside the projected square.
           cases.push([7,0,0],[7,0x3000,0],[7,0x3800,0],[7,0x3800,10]);
           for(const [active,depthScale,offset,bands,depthPipeline,axis] of cases){
+            const crease=(offset%2?64:128)+(offset<2?1:0);
+            if(axis==='crease'){
+              const colors=pixels.slice();
+              for(let i=0;i<256*128;i++){
+                const r=(offset%2?i>>8:i%256)-crease;
+                colors.set(r>=3&&r<12?[255,0,0,255]:[160,160,160,255],4*i);
+              }
+              device.queue.writeTexture({texture:input},colors,{bytesPerRow:1024},size);
+            }
             if(active===8){
               const colors=pixels.slice();
               for(let i=0;i<256*64;i++)colors.set(offset?[20,20,235,255]:[235,20,20,255],4*i);
@@ -206,7 +227,16 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(active===8){
+            if(axis==='crease'){
+              const row=[];
+              for(const pos of [crease-1,crease])for(const c of [0,1]){
+                let sum=0;
+                for(let j=16;j<112;j++)sum+=data[4*(offset%2?pos*256+j+64:j*256+pos)+c];
+                row.push(sum/96);
+              }
+              folds.push({count,sign,active,offset,row});
+              device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
+            }else if(active===8){
               const rgb=y=>Array.from(data.slice(4*(y*256+144),4*(y*256+144)+3));
               authored.push([rgb(43),rgb(84)]);
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
@@ -240,10 +270,17 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored};
+      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored,folds};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
+    assert.equal(gpu.result.folds.length,30);
+    for(const {offset,row} of gpu.result.folds){
+      const [red,green,otherRed,otherGreen]=row;
+      assert.deepEqual([red,green],[160,160]);
+      if(offset<4)assert.ok(otherRed>otherGreen+5 && otherGreen<150,JSON.stringify(row));
+      else assert.deepEqual([otherRed,otherGreen],[160,160]);
+    }
     assert.equal(gpu.result.authored.length,16);
     for(let i=0;i<16;i+=2){
       const [[redSky,red],[blueSky,blue]]=gpu.result.authored.slice(i,i+2);
