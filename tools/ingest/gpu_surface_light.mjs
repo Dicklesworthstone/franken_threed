@@ -750,6 +750,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
   // Check both sides of the transport path. An emitter can be in the
   // beam yet hidden from the receiver by a partition.
   var lamp=vec3f(0);
+  var incident=vec4f(0);
   // A panel-only room can use the direct slot without a second fetch.
   // In a mixed room it must hold just the scalable beam response.
   if(areaActive && room.lamp.w<=0.0){lamp=room.panelFlux[idx].rgb;}
@@ -761,13 +762,19 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       let delta=e.hit.xyz-x;
       let dist=max(length(delta),room.state.z);
       let l=delta/dist;
-      let f=max(dot(e.normal.xyz,-l),0.0)*select(max(dot(n,l),0.0),0.25,probe)*r2/max(dist*dist+r2,1e-6);
-      if(f>0.0){
-        lamp+=e.radiance.rgb*f*room_visibility(x,l,dist-room.state.z);
+      let facing=select(dot(n,l),0.25,probe);
+      let f=max(dot(e.normal.xyz,-l),0.0)*r2/max(dist*dist+r2,1e-6);
+      if(f>0.0 && facing>0.0){
+        let incoming=e.radiance.rgb*f*room_visibility(x,l,dist-room.state.z);
+        lamp+=incoming*facing;
+        // Measure spread before the receiver cosine so a grazing patch
+        // cannot make two broad sources look like one focused beam.
+        if(!probe){incident+=vec4f(l,1)*power(incoming);}
       }
     }
   }
-  room.cells[idx].lamp=vec4f(lamp,0.0);
+  let axis=incident.xyz/max(incident.w,1e-7);
+  room.cells[idx].lamp=vec4f(lamp,f32(pack4x8snorm(vec4f(axis,0))));
 }
 // Resolve across workgroup boundaries from immutable accumulators. Clamp
 // taps to the actual face, keeping lamp visibility and wear unfiltered.
@@ -1696,6 +1703,24 @@ fn chart_light(id:u32,uv:vec2f) -> vec3f {
   let t=chart_coord(c,uv);
   return bilerp_light(chart_index(c,vec2u(t)),c.x,fract(t));
 }
+// Adjust only the lamp's diffuse share. Decode before interpolation so
+// neighbouring cells cannot blend packed bits or steer a different light.
+fn lamp_tilt(lamp:vec4f,n:vec3f,g:vec3f,response:f32) -> vec3f {
+  let axis=unpack4x8snorm(u32(lamp.w)).xyz;
+  let h=dot(axis,g);
+  let focus=smoothstep(0.90,0.98,length(axis))*smoothstep(0.18,0.36,h);
+  let ratio=clamp(1.0+dot(axis,n-g)/max(h,0.18),0.18,2.4);
+  return lamp.rgb*(focus*(ratio-response));
+}
+fn lamp_relief(id:u32,uv:vec2f,n:vec3f,g:vec3f,response:f32) -> vec3f {
+  if(room.lamp.w<=0.0 || dot(n,g)<=0.0 || dot(n-g,n-g)<1e-7){return vec3f(0);}
+  let c=room.charts[id];
+  let t=chart_coord(c,uv);
+  let i=chart_index(c,vec2u(t));
+  let a=mix(lamp_tilt(room.cells[i].lamp,n,g,response),lamp_tilt(room.cells[i+1u].lamp,n,g,response),fract(t.x));
+  let b=mix(lamp_tilt(room.cells[i+c.x].lamp,n,g,response),lamp_tilt(room.cells[i+c.x+1u].lamp,n,g,response),fract(t.x));
+  return mix(a,b,fract(t.y))*room.probeLo.w;
+}
 fn chart_moment(i:u32) -> vec4f {
   var m=room.chartMoment[i]*room.sampling.w;
   if(room.sky.w>=2.0){
@@ -1972,6 +1997,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   let origin=x+n*room.state.z;
   var indirect:vec3f;
   var glossyCorrection=vec3f(0);
+  var relief=vec3f(0);
   var finish=rough;
   var planar=vec4f(0);
   var tint=vec3f(1);
@@ -1991,6 +2017,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let uv=panel_uv(p,x);
     let response=chart_response(u32(face),uv,n,p.n.xyz,reflect(-v,n),rough);
     let irradiance=chart_light(u32(face),uv);
+    relief=lamp_relief(u32(face),uv,n,p.n.xyz,response.x);
     indirect=irradiance*response.x;
     glossyCorrection=irradiance*(response.y-response.x);
     ${water?`waterFace=f32(face+1)==room.optics.x;
@@ -2056,6 +2083,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let back=max(-dot(n,room.sun.xyz),0.0);
       let scatter=1.0-smoothstep(0.48,1.0,p.color.w);
       glossyCorrection*=scatter;
+      relief*=scatter;
       indirect=scatter*(indirect+p.color.w*(room.sky.rgb+room.sunlight.rgb*back*0.31830989));
     }
     // Vary finish in surface space. Keep photographic color in its own map.
@@ -2154,7 +2182,11 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }`:""}
   }
   ${water?`if(!waterFace){indirect+=pool_return(x,n)*0.31830989;}`:""}
-  ${volume?`${opaque?`if(${opaque})`:""}{indirect=local_diffuse(x,n,indirect);}`:""}
+  ${volume?`${opaque?`if(${opaque})`:""}{
+    let nearbyLight=local_diffuse(x,n,indirect);
+    relief*=nearbyLight/max(indirect,vec3f(1e-7));
+    indirect=nearbyLight;
+  }`:""}
   var visibility=vec2f(1);
   if(room.boxCount.x>0.0){
     visibility=contact_visibility(x,n);
@@ -2164,7 +2196,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let ao=floor_contact(x);
     contact*=ao;
   }
-  var rgb=tint*(lit+base*(1.0-metal)*indirect*(1.0-f0));
+  let diffuse=indirect+relief*visibility.x;
+  var rgb=tint*(lit+base*(1.0-metal)*diffuse*(1.0-f0));
   let blur=smoothstep(0.12,0.52,finish);
   let d=reflect(-v,reflectedN);
   var reflected=vec3f(0);

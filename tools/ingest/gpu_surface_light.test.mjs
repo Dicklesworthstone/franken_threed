@@ -952,7 +952,7 @@ test('translated point-shadow materials receive bounded patches and drop them ou
   assert.equal(lighting.diagnostics.charts,0);
 });
 
-if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy in charts and probes during and after convergence',async()=>{
+if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy in charts and probes during and after convergence',async t=>{
   const {launchChromeWebGpuSession}=await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
   const chrome=await launchChromeWebGpuSession({requireHardware:true});
   const url=file=>'data:text/javascript;base64,'+readFileSync(new URL(file,import.meta.url)).toString('base64');
@@ -967,10 +967,39 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const owner=createSurfaceLight(device),binding=owner.allocate(x=>x)[0];
       const module=device.createShaderModule({code:owner.fragment(0)+\`
         @group(0) @binding(0) var<storage,read_write> out:array<vec4f,2>;
+        @group(0) @binding(15) var<storage,read_write> sweep:array<f32>;
+        @compute @workgroup_size(64) fn angles(@builtin(global_invocation_id) gid:vec3u){
+          let i=gid.x;
+          if(i>=17388u){return;}
+          let broad=i>=9828u;
+          let j=select(i,i-9828u,broad);
+          let tilt=radians(f32(j%21u)*2.0-20.0);
+          let az=radians(f32(j/21u%36u)*10.0);
+          let inc=radians(f32(j/756u)*5.0);
+          let axis=vec3f(cos(az)*sin(inc),sin(az)*sin(inc),cos(inc))*select(1.0,cos(radians(45.0)),broad);
+          let packed=f32(pack4x8snorm(vec4f(axis,0)));
+          let n=vec3f(sin(tilt),0,cos(tilt));
+          sweep[i]=1.0+lamp_tilt(vec4f(1,0,0,packed),n,vec3f(0,0,1),1).r;
+        }
         @compute @workgroup_size(1) fn sample_room(){
-          out[0]=vec4f(chart_light(0u,vec2f(.5)),1);
-          out[1]=vec4f(grid_light(vec3f(0,1,0),vec3f(0,1,0),vec3f(0,0,1),.5),1);
+          let up=vec3f(0,1,0);
+          let toward=lamp_relief(0u,vec2f(0),normalize(vec3f(0,1,-.25)),up,1);
+          let away=lamp_relief(0u,vec2f(0),normalize(vec3f(0,1,.25)),up,1);
+          out[0]=vec4f(chart_light(0u,vec2f(0)),toward.r);
+          out[1]=vec4f(grid_light(vec3f(0,1,0),up,vec3f(0,0,1),.5),away.r);
         }\`});
+      const angles=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'angles'}});
+      const size=17388*4;
+      const sweep=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const results=device.createBuffer({size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const encoder=device.createCommandEncoder(),pass=encoder.beginComputePass();
+      pass.setPipeline(angles);
+      pass.setBindGroup(0,device.createBindGroup({layout:angles.getBindGroupLayout(0),entries:[{binding:15,resource:{buffer:sweep}}]}));
+      pass.dispatchWorkgroups(Math.ceil(17388/64));pass.end();
+      encoder.copyBufferToBuffer(sweep,0,results,0,size);device.queue.submit([encoder.finish()]);
+      await results.mapAsync(1);
+      const values=Array.from(new Float32Array(results.getMappedRange()));results.unmap();
+      results.destroy();sweep.destroy();
       const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'sample_room'}});
       const output=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const read=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
@@ -993,15 +1022,96 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         const half=await sample(20);
         while(owner.diagnostics.samples<owner.diagnostics.budget)frame(40);
         const base=await sample(40),gain=await sample(60),off=await sample(0),fresh=await sample(60);
-        pairs.push({half,base,gain,off,fresh});
+        const barrier=new T.Mesh(new T.PlaneGeometry(6,4),panel.material.clone());
+        barrier.material.emissive.set(0);
+        barrier.position.set(0,2,-.8);scene.add(barrier);scene.updateMatrixWorld();
+        const blocked=await sample(60);
+        scene.remove(barrier);
+        const clear=await sample(60);
+        pairs.push({half,base,gain,off,fresh,blocked,clear});
         frame(0);
       }
+      // Sample a rippled diffuse finish with an identical fixed lighting cache.
+      const sizeBytes=256*192*16;
+      const shades=device.createBuffer({size:sizeBytes,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const pixels=device.createBuffer({size:sizeBytes,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const variants=[];
+      for(const enabled of [false,true]){
+        const source=owner.fragment(0);
+        const module=device.createShaderModule({code:(enabled?source:source.replace(/relief=lamp_relief[^;]+;/,'relief=vec3f(0);'))+\`
+          @group(0) @binding(0) var<storage,read_write> data:array<vec4f>;
+          @compute @workgroup_size(8,8) fn shade(@builtin(global_invocation_id) gid:vec3u){
+            let p=vec2f(gid.xy)/vec2f(256,192)-.5;
+            let x=vec3f(5*p.x,0,5*p.y);
+            let n=normalize(vec3f(.2*sin(p.x*34),1,.25*cos(p.y*45)));
+            let v=normalize(vec3f(0,2,4)-x);
+            data[gid.x+256u*gid.y]=vec4f(surface_light(0,x,n,v,vec3f(.8),0,.78,vec3f(.04),vec3f(0),4),1);
+          }\`});
+        const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'shade'}});
+        const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[binding,{binding:0,resource:{buffer:shades}}]});
+        variants.push(async repeats=>{
+          const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
+          pass.setPipeline(pipeline);pass.setBindGroup(0,group);
+          for(let r=0;r<repeats;r++)pass.dispatchWorkgroups(32,24);
+          pass.end();
+          if(repeats===1)enc.copyBufferToBuffer(shades,0,pixels,0,sizeBytes);
+          device.queue.submit([enc.finish()]);await device.queue.onSubmittedWorkDone();
+          if(repeats!==1)return;
+          await pixels.mapAsync(1);
+          const copy=new Float32Array(pixels.getMappedRange()).slice();pixels.unmap();return copy;
+        });
+      }
+      lamp.type='spot';frame(40);
+      const baseline=await variants[0](1),candidate=await variants[1](1);
+      let changed=0,bad=0;
+      for(let i=0;i<candidate.length;i+=4){
+        if(Math.abs(candidate[i]-baseline[i])>1e-6)changed++;
+        if(!Number.isFinite(candidate[i]) || candidate[i]<0 || candidate[i+2]!==baseline[i+2])bad++;
+      }
+      const times=[];
+      for(let i=0;i<7;i++){
+        const pair=[];
+        for(const k of i%2?[1,0]:[0,1]){
+          const start=performance.now();await variants[k](32);pair[k]=(performance.now()-start)/32;
+        }
+        if(i)times.push(pair);
+      }
+      shades.destroy();pixels.destroy();
       output.destroy();read.destroy();binding.resource.buffer.destroy();
-      return pairs;
+      return {pairs,values,changed,bad,times};
     }`);
-    assert.ok(result.ok,JSON.stringify(result));
-    assert.equal(result.result.length,2);
-    for(const {half,base,gain,off,fresh} of result.result)for(const i of [0,4]){
+    assert.ok(result.ok,result.error);
+    const {pairs,values,changed,bad,times}=result.result;
+    t.diagnostic(JSON.stringify({changed,bad,times}));
+    assert.equal(bad,0);
+    assert.ok(changed>0);
+    let index=0;
+    const rad=Math.PI/180;
+    for(const spread of [0,45]){
+      let before=0,after=0;
+      const start=index;
+      for(let inc=0;inc<=(spread?45:60);inc+=5)for(let az=0;az<360;az+=10)for(let tilt=-20;tilt<=20;tilt+=2){
+        const sum=t=>[inc-spread,inc+spread].reduce((v,a)=>v+Math.max(0,
+          Math.cos(t*rad)*Math.cos(a*rad)+Math.sin(t*rad)*Math.sin(a*rad)*Math.cos(az*rad)),0);
+        const exact=sum(tilt)/sum(0),actual=values[index++];
+        before+=(1-exact)**2;
+        after+=(actual-exact)**2;
+        if(!tilt || spread)assert.equal(actual,1);
+      }
+      assert.equal(index-start,spread?7560:9828);
+      assert.ok(after<=before && (spread || Math.sqrt(after/(index-start))<0.001),String(after));
+    }
+    assert.equal(pairs.length,2);
+    const spot=pairs[0];
+    assert.ok(spot.base[3]>0 && spot.base[7]<0,JSON.stringify(spot));
+    for(const i of [3,7]){
+      assert.equal(spot.off[i],0);
+      assert.equal(spot.blocked[i],0);
+      assert.ok(Math.abs(spot.clear[i]-spot.gain[i])<1e-5);
+      assert.ok(Math.abs(spot.gain[i]-1.5*spot.base[i])<1e-5);
+      assert.ok(Math.abs(spot.fresh[i]-spot.gain[i])<1e-5);
+    }
+    for(const {half,base,gain,off,fresh} of pairs)for(const i of [0,4]){
       assert.ok(base[i]>0 && base[i+2]>0,JSON.stringify({base,i}));
       assert.ok(Math.abs(2*half[i]-base[i])<1e-5);
       assert.ok(Math.abs(gain[i]-1.5*base[i])<1e-5);
