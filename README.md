@@ -116,10 +116,25 @@ for a networked JavaScript module that needs Node package resolution.
 The default `forward-studio` path keeps the source resolution and MSAA
 request. It meters HDR scenes on the GPU, darkening the image when you face
 bright windows and recovering more slowly in shade. Other defaults include
-softbox reflections, fill and shadows. The exposure meter weights visible
-color by alpha. To avoid exposure pulses while panning past evenly spaced
-lights, the compact meter takes one sample at a fixed offset within each
-cell of a grid up to 256×144. The offsets vary across cells and stay fixed
+softbox reflections, fill and shadows. When a hemisphere light tints the
+shadows, Studio reduces its camera-relative fill to preserve that color.
+Small rigid models lit by a filtered environment map can also cast
+shadows onto the studio floor. The renderer projects the uploaded
+triangles along the key light and reuses the projection during camera
+orbits. Geometry uploads and model transforms invalidate the projection.
+An existing floor, deformation or custom draw callbacks can rule it out.
+The same 320×320 projection stores the highest blocker along each light
+ray in a second attachment (200 KiB). Comparing heights before filtering
+lets a roof shade a wall even if the camera cannot see the roof. Very thin
+parts can fall between samples. On a model under a Three.js Sky, the
+inferred ground also reflects visible surfaces through a patchy film.
+Reflections fade when the reflected ray leaves the view or encounters
+unrelated foreground geometry.
+
+The exposure meter weights visible color by alpha. To avoid exposure
+pulses while panning past evenly spaced lights, the compact meter takes
+one sample at a fixed offset within each cell of a grid up to 256×144.
+The offsets vary across cells and stay fixed
 across frames. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
 It skips translucent pixels and keeps the original 1× or 4× scene samples.
@@ -129,8 +144,18 @@ AgX curve fades in as the scene gets darker. In a bright view it leaves
 the linear colors alone. An explicit tone curve keeps a narrower range
 of automatic gain outside HDR interiors. When an app sets exposure to
 a value other than one, the renderer applies that exposure with no extra
-meter gain or lens glare. It reuses the fixed gain until the app returns
-to one, then meters the current view again.
+meter gain and skips the glare pyramid. It reuses the fixed gain until
+the app returns to one, then meters the current view again. In this
+manual mode a single point light inside an emissive mesh can still show
+a small halo. The center of the lamp must be bright at the selected
+exposure and match the visible depth.
+
+For a neutral, untextured Phong floor that receives a directional shadow
+with depth writes disabled, Forward Studio shapes the light across the
+shadow projection before fog. With a single intact rectangular receiver
+and opaque subjects, the output shader can also trace a short reflection
+from the floor into the visible scene. The reflection ends at the plane
+bounds. Offscreen surfaces and hidden sides of objects are missing.
 
 The optional lens effect switches off above 2560 × 1440 pixels. On a
 fallback adapter or under sustained frame pressure, Studio also skips
@@ -396,18 +421,74 @@ with the original display transform. This includes ungraded multiply
 shadows that must blend in display space. When a WebGL app may draw
 geometry also used for a PMREM scene capture, the automatic build keeps
 the original renderer. Two common exceptions can use the new backend.
-A private `RoomEnvironment` has independent geometry. An r186 `Sky`
+A private `RoomEnvironment` from r186 has independent geometry. An r186 `Sky`
 captured before the first draw, as in Littlest Tokyo, can share the
 uploaded box attributes between the sky draw and the environment capture.
 
+With an unmodified r186 `Sky`, environment lighting and no explicit
+lights, Forward Studio can use the sky's sun direction in a perspective
+view. It estimates short shadows from the visible depth buffer. Occluders
+outside the view cannot contribute to those shadows. For a compact model
+where one rigid assembly dominates, Studio also projects that assembly
+onto a matte ground plane. Moving details with separate transforms stay
+out of the projection. Rotating the camera reuses the cached silhouette.
+
+On eligible physical glass in Forward Studio, narrow, roughness-filtered
+reflections enter the material's specular term. The source shader still
+controls transmission, refraction and opacity. Baked light maps and
+transmission maps disable the extra reflections.
+
 When the app handles the final image, the automatic build can still
-improve built-in materials. It uses rough diffuse lighting and filters
-narrow highlights based on how quickly the normal changes across a pixel.
+adjust lighting on built-in materials. It uses rough diffuse lighting and
+filters narrow highlights based on how quickly the normal changes across a pixel.
 On smooth physical materials without a light map or occlusion map,
 inward bends reduce indirect diffuse light by up to 24%. These changes
 run in the material shader, before the app applies effects. Toon nodes
 without a gradient map get a smoother transition between the two bands.
-There is no second exposure adjustment or additional full-screen pass.
+There is no second exposure adjustment.
+
+On an opaque perspective canvas, Studio can draw a backdrop before the
+subject in the same render pass. This costs two triangles and changes
+the appearance of a solid background. In eligible WebGLRenderer scenes,
+a horizontal grid under a rigid model gets a pool of light and a soft
+shadow estimated from the visible mesh bounds. Gaps between parts can
+receive too much shadow. A neutral background behind a morphing model
+can get a gradient. A shadowed floor with matching linear fog and
+background colors can get a sky tied to the direction of the light.
+Forward Studio can also put mist behind an unlit, textured cutout on a
+warm clear color. The renderer draws the backdrop before transparent
+edges and leaves the scene graph and source background value intact.
+Use `--visual-preset parity` when the flat color is part of the design.
+
+For retained WebGPU effects that read the primary color of an ordinary
+perspective scene pass, Studio can reuse its depth buffer in the composition
+shader. Nearby opaque surfaces darken corners and return some of their color.
+The render targets retain the original pass data. This extra shading skips
+custom sample coordinates, multisampled or custom depth textures, reversed
+and logarithmic depth, fallback adapters and images above 2560 × 1440 pixels.
+Thin surfaces can show grain or lose contact near a depth discontinuity.
+
+For directional lighting, eligible material shaders can separate warm
+direct light from cool sky fill using the surface orientation. With
+environment lighting and a shadow-casting directional light, the
+retained WebGPU physical shader can also sample its existing PCF shadow
+map at two points between the eye and the surface. It combines those
+readings with nearby samples from the same triangle to estimate light
+scattering in the air. This can miss thin shafts of light. Transparent
+and light-mapped surfaces skip this effect.
+
+For eligible standard and physical materials, Studio shapes the incoming
+environment light with a warm key, a cool rim and two softbox highlights.
+A low strip illuminates grazing reflections. A reflector below the lens
+adds a narrow highlight to polished edges. Bright upward-facing satin
+metals get a softer highlight to leave room for the reflected subject.
+Rough finishes spread the reflections and clearcoat gets a separate
+highlight based on its own normal and roughness. The highlights follow
+the camera and fade with the sampled environment. Materials with baked
+light maps or transmission skip this treatment. With a WebGL light
+probe grid, the tone-mapped material shader also lifts dim bounce light
+and compresses sunlit highlights. These are artistic lighting changes.
+Use `--visual-preset parity` to preserve the original lighting.
 
 Check `rendererRoute.surfaceEnhancement` in the build report.
 `webgpu-materials` uses the FrankenThreeD backend with the app's original
@@ -415,8 +496,12 @@ composition. `retained-materials` means that Three.js still submits the
 draws with a material shader variant compiled into the bundle. For example,
 multiple composers drawing separate viewports keep synchronous Three.js
 presentation so that the display receives all the views together.
-Both values describe eligible shaders. An unlit mesh, a custom shader,
-or a diagnostic output such as depth can still show the original image.
+Both values describe shader eligibility. Neither measures image quality.
+An unlit mesh, a custom shader or a diagnostic output such as depth can
+still show the original image. Recognized pixel readbacks, framebuffer
+copies and integer targets disable these material changes. On retained
+WebGL, both shader stages must still match their built-in sources after
+`onBeforeCompile`.
 Retained WebGPU builds also give repeating, trilinear UV image maps
 4× anisotropic filtering when the application leaves it at one.
 The sampler keeps explicit higher settings and skips data textures,

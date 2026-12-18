@@ -41,6 +41,24 @@ for (const name of [...Object.keys(manifest.scenes), "three"]) cpSync(join(scene
 // Both projects ask for their licence to travel with their code.
 emit("scenes/LICENSE.txt", readFileSync(join(repo, "LICENSE")));
 emit("scenes/three/LICENSE.txt", readFileSync(join(repo, "upstream/three.js/LICENSE")));
+// The Rust figures check FrankenThreeD's kernels against these stock addons, unmodified apart from where they find Three.js.
+for (const [name, from] of [
+  ["MarchingCubes", "objects/MarchingCubes.js"],
+  ["RoomEnvironment", "environments/RoomEnvironment.js"],
+] as const) {
+  const text = readFileSync(join(repo, "upstream/three.js/examples/jsm", from), "utf8");
+  if (!text.includes("from 'three';")) throw Error(`${from} no longer imports 'three' the way the copy expects.`);
+  emit(`scenes/three/addons/${name}.js`, text.replaceAll("from 'three';", "from '../three.module.js';"));
+}
+
+/* ---------- FrankenThreeD's Rust runtime, compiled to Wasm ---------- */
+// The wasm-bindgen package `f3d-runtime` builds for the browser (AGENTS.md: out/browser-probe). The figures
+// bundle its JavaScript glue; the binary is served as it is.
+const runtimeDir = join(repo, "out/browser-probe");
+if (!existsSync(join(runtimeDir, "f3d_runtime_bg.wasm"))) throw Error(`${runtimeDir} has no f3d_runtime_bg.wasm: build the f3d-runtime browser package first.`);
+const runtimeWasm = readFileSync(join(runtimeDir, "f3d_runtime_bg.wasm"));
+const runtime = { url: `/assets/f3d-runtime.${hash(runtimeWasm)}.wasm`, bytes: runtimeWasm.length, gzip: Bun.gzipSync(runtimeWasm, { level: 9 }).length };
+emit(runtime.url, runtimeWasm);
 
 /* ---------- Styles and scripts ---------- */
 const css = readFileSync(join(root, "static/home.css"), "utf8");
@@ -68,6 +86,8 @@ const bundle = await Bun.build({
     },
   ],
   entrypoints: [join(root, "src/client/home.ts")],
+  // Three.js and its addons are files on the site, loaded by the Rust figures at run time.
+  external: ["/scenes/*"],
   target: "browser",
   format: "esm",
   splitting: true,
@@ -91,13 +111,14 @@ emit(kernel.url, wasm);
 const js = `<script>document.documentElement.classList.add("js")</script>`;
 const share = {
   src: asset("/media/share/home.jpg"),
-  alt: "One Three.js street scene split down the middle by a stitched seam: plain grey boxes on the left, wet stone and lit windows on the right.",
+  x: asset("/media/share/home-x.jpg"),
+  alt: "FrankenThreeD: Three.js, rebuilt for WebGPU. A street scene split by a stitched seam, flat stock Three.js on the left and the f3d build with wet stone and a sky on the right.",
 };
 const page = (path: string, o: Omit<Shell, "version" | "share">) => emit(path, shell({ ...o, share, version: asset }));
 page("index.html", {
   path: "/",
-  title: "FrankenThreeD · Your Three.js scene, relit",
-  body: home(asset, kernel),
+  title: "FrankenThreeD · Three.js, rebuilt for WebGPU",
+  body: home(asset, kernel, runtime),
   nav: homeNav,
   // If the script fails to load, the page falls back to what it shows without one.
   head: `${js}<link rel="stylesheet" href="${homeCss}"><link rel="modulepreload" href="${client}"><script type="module" src="${client}" onerror="document.documentElement.classList.remove('js')"></script>`,

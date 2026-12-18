@@ -4,34 +4,44 @@ import { $, $$, clamp } from "./lib";
 export default function examples(root: HTMLElement) {
   const grid = $(root, "[data-grid]");
   const cells = $$(grid, "i");
-  const name = $(root, ".ex-name");
-  const value = $(root, "[data-val]");
-  const summary = [name.textContent, value.textContent] as const;
+  const out = {
+    kind: $(root, "[data-kind]"),
+    name: $(root, ".ex-name"),
+    mean: $(root, "[data-mean]"),
+    max: $(root, "[data-max]"),
+    mark: $(root, "[data-mark]"),
+    val: $(root, "[data-val]"),
+    link: $<HTMLAnchorElement>(root, "[data-link]"),
+  };
+  const worst = Math.max(...cells.map((c) => Number(c.dataset.m)));
+  // At rest the panel shows the example the page names in data-rest.
+  const resting = Math.max(0, cells.findIndex((c) => c.dataset.n === grid.dataset.rest));
   let at = -1;
 
   const show = (i: number) => {
     if (cells[at]) cells[at]!.classList.remove("on");
     at = i;
-    const cell = cells[i];
-    if (!cell) {
-      [name.textContent, value.textContent] = summary;
-      return;
-    }
-    cell.classList.add("on");
+    const cell = cells[i] ?? cells[resting]!;
+    if (cells[i]) cell.classList.add("on");
     const mean = Number(cell.dataset.m);
     const max = Number(cell.dataset.x);
-    name.textContent = cell.dataset.n!;
-    value.textContent =
-      max === 0 ? "Identical to stock: no pixel differs at all" : `${mean.toFixed(2)} levels on average · largest single difference ${max}`;
+    const rank = cells.indexOf(cell) + 1;
+    out.kind.textContent = cells[i] ? `${rank} of ${cells.length}, sorted by difference` : "For example";
+    out.name.textContent = cell.dataset.n!;
+    out.mean.textContent = mean.toFixed(2);
+    out.max.textContent = String(max);
+    // A square-root scale, so the many small differences don't all sit on the left edge.
+    out.mark.style.left = `${Math.sqrt(mean / worst) * 100}%`;
+    out.val.textContent =
+      max === 0 ? "Identical to stock: not one pixel differs." : mean < 1 ? "Under one level per channel on average." : `${mean.toFixed(1)} levels per channel on average.`;
+    out.link.href = `https://threejs.org/examples/#${cell.dataset.n}`;
+    root.dataset.cls = cell.className.replace("on", "").trim();
   };
   const index = (e: Event) => cells.indexOf((e.target as Element).closest("i") as HTMLElement);
 
   grid.addEventListener("pointerover", (e) => {
     const i = index(e);
     if (i >= 0) show(i);
-  });
-  grid.addEventListener("pointerleave", (e) => {
-    if ((e as PointerEvent).pointerType === "mouse" && document.activeElement !== grid) show(-1);
   });
   grid.addEventListener("click", (e) => {
     const i = index(e);
@@ -51,5 +61,5 @@ export default function examples(root: HTMLElement) {
     show(clamp((at < 0 ? 0 : at) + (at < 0 ? 0 : step), 0, cells.length - 1));
   });
   grid.addEventListener("focus", () => at < 0 && show(0));
-  grid.addEventListener("blur", () => show(-1));
+  show(-1);
 }

@@ -6,6 +6,8 @@
     "facts": "bun src/facts.ts",
     "scenes": "bun src/scenes.ts",
     "shots": "bun src/shots.ts",
+    "crops": "bun src/crops.ts",
+    "og": "bun src/og.ts",
     "build": "bun src/build.ts && bun src/check.ts",
     "test": "tsc && bun test src",
     "serve": "bun src/serve.ts",

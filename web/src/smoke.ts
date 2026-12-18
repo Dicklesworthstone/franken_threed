@@ -76,6 +76,7 @@ async function visit(name: string, viewport: { width: number; height: number }, 
       }
   }
   if (live && !mobile) await runLive(page, name);
+  await rustFigures(page, name);
   if (errors.length) fail(`${name}: console: ${errors.slice(0, 4).join(" | ")}`);
   await context.close();
 }
@@ -124,6 +125,25 @@ async function runLive(page: Page, name: string) {
   await page.screenshot({ path: join(shots, `${name}-live.png`) });
   const said = await page.locator("[data-status]").textContent();
   if (!said?.startsWith("Live")) fail(`${name}: live status says ${said}`);
+}
+
+/** Both Rust figures must start, run frames, and still agree with Three.js. */
+async function rustFigures(page: Page, name: string) {
+  for (const id of ["cubes", "graph"]) {
+    await page.evaluate((id) => document.getElementById(`fig-${id}`)!.scrollIntoView({ block: "center" }), id);
+    const box = `#fig-${id} .rs`;
+    const ran = await page
+      .waitForFunction((box) => document.querySelector<HTMLElement>(box)?.dataset.same !== undefined, box, { timeout: 60_000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!ran) {
+      fail(`${name}: the ${id} figure never ran a frame`);
+      continue;
+    }
+    await page.waitForTimeout(1500);
+    const same = await page.locator(box).getAttribute("data-same");
+    if (same !== "true") fail(`${name}: the ${id} figure says Rust and Three.js differ`);
+  }
 }
 
 /** The packed files must start from disk and ask the network for nothing. */

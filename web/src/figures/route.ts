@@ -41,12 +41,20 @@ export default function route(root: HTMLElement) {
     look: $(root, "[data-look]"),
     reason: $(root, "[data-reason]"),
     explain: $(root, "[data-explain]"),
+    dst: $(root, "[data-dst]"),
   };
   const update = () => {
     const d = decide(new Set(boxes.filter((b) => b.checked).map((b) => b.dataset.rule!)));
     out.renderer.textContent = d.routed ? "FrankenThreeD WebGPU" : "Your original renderer";
     out.look.textContent = d.studio ? "Studio" : "As you wrote it";
-    out.reason.textContent = d.reason;
+    out.dst.textContent = d.routed ? "FrankenThreeD" : "WebGLRenderer";
+    // The report line, coloured the way the code blocks are: key, then value.
+    const [, key, value] = d.reason.match(/^("[^"]+"): (".*")$/)!;
+    out.reason.replaceChildren(
+      Object.assign(document.createElement("span"), { className: "t-key", textContent: `${key}:` }),
+      " ",
+      Object.assign(document.createElement("span"), { className: "t-str", textContent: value }),
+    );
     out.explain.textContent = d.why;
     out.verdict.dataset.state = d.studio ? "studio" : d.routed ? "routed" : "kept";
   };
