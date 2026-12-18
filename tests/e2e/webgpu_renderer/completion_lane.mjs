@@ -1,13 +1,14 @@
 /** Measure completed logical frames with two outstanding credits. A completion
  * may acknowledge later submissions too, but can only retire its own credit.
  * When `trace: true`, also records per-frame `{frame, submit_ts, ack_ts, credits, api}`
- * events and `maxObservedInFlight` (default false preserves compact output). */
-export async function measureCompletedFrames({frames, update, complete, now = () => performance.now(), trace = false, api = 'unknown'}) {
+ * events and `maxObservedInFlight` (default false preserves compact output).
+ * checkOnly exercises the same credits without sampling a clock or reporting rates. */
+export async function measureCompletedFrames({frames, update, complete, now = () => performance.now(), trace = false, api = 'unknown', checkOnly = false}) {
   if (!Number.isSafeInteger(frames) || frames < 1 || frames > 10000) {
     throw new RangeError('Expected 1 to 10000 logical frames');
   }
   const pending = [];
-  const events = trace ? [] : null;
+  const events = trace && !checkOnly ? [] : null;
   let credited = 0;
   let maxObservedInFlight = 0;
   async function retire() {
@@ -26,7 +27,7 @@ export async function measureCompletedFrames({frames, update, complete, now = ()
     }
   }
   await complete(); // Exclude earlier application work.
-  const start = now();
+  const start = checkOnly ? 0 : now();
   if (!Number.isFinite(start)) throw new Error('Invalid measurement start');
   function timestamp() {
     const t = now();
@@ -34,17 +35,18 @@ export async function measureCompletedFrames({frames, update, complete, now = ()
   }
   for (let frame = 0; frame < frames; frame++) {
     if (pending.length === 2) await retire();
-    const submitTs = trace ? timestamp() : 0;
+    const submitTs = events ? timestamp() : 0;
     update(frame);
     // Observe rejections immediately even when an older credit is still pending.
     const promise = Promise.resolve(complete()).then(
-      () => ({ok: true, ackTs: trace ? timestamp() : 0}),
+      () => ({ok: true, ackTs: events ? timestamp() : 0}),
       error => ({ok: false, error}),
     );
     pending.push({frame, submitTs, promise});
     if (pending.length > maxObservedInFlight) maxObservedInFlight = pending.length;
   }
   while (pending.length) await retire();
+  if (checkOnly) return {completedFrames: credited, maxObservedInFlight};
   const elapsedMs = timestamp();
   if (!(elapsedMs > 0) || !Number.isFinite(elapsedMs)) throw new Error('Invalid measurement duration');
   const summary = {completedFrames: credited, elapsedMs, completedFramesPerSecond: credited * 1000 / elapsedMs};

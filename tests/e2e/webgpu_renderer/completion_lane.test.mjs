@@ -3,6 +3,19 @@ import assert from 'node:assert/strict';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import {completeWebGL2, completeWebGPU, measureCompletedFrames} from './completion_lane.mjs';
 
+test('clock-free canvas checks drain two credits, propagate failures and report no timing', async () => {
+  let steps = 0, completions = 0;
+  const options = {frames: 3, update: () => { steps++; }, checkOnly: true, trace: true,
+    now: () => assert.fail('clock sampled during correctness check')};
+  const result = await measureCompletedFrames({...options, complete: async () => { completions++; }});
+  assert.deepEqual(result, {completedFrames: 3, maxObservedInFlight: 2});
+  assert.equal(steps, 3);
+  assert.equal(completions, 4); // Initial drain and one acknowledgement per step.
+  await assert.rejects(measureCompletedFrames({...options, complete: async () => {
+    if (steps === 5) throw new Error('lost canvas');
+  }}), /lost canvas/);
+});
+
 test('traces reject absent, out-of-order and out-of-window completion times', async () => {
   for (const times of [[null, 2], [1, NaN], [1, undefined], [-1, 1], [2, 1], [1, 21], [1, Infinity]]) {
     const clock = [0, ...times, 20];

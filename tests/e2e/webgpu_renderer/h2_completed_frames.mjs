@@ -2,7 +2,10 @@
 // CHROMIUM_PATH=... PLAYWRIGHT_MODULE_DIR=... node tests/e2e/webgpu_renderer/h2_completed_frames.mjs
 // Add --candidate-report /path/to/cli-build.json for a paired routed-WebGPU run.
 // Use the normal --build-app --route-webgl-renderer --specialize-numeric --output build.
-// F3D_H2_FRAMES defaults to 12. Timings describe this software renderer only.
+// --canvas-check runs one untimed 1280x720 pair. --canvas runs eight alternating
+// diagnostic pairs on a reserved device. Both take --candidate-report FILE.
+// Supply --baseline-report FILE to compare two Studio builds instead of original WebGL2.
+// F3D_H2_FRAMES defaults to 12. Completed logical frames do not measure display cadence.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
@@ -14,6 +17,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {startApplicationServer} from '../../../tools/ingest/serve_application.mjs';
+import {acquireReservedDeviceLock, evaluateReservedDevicePolicy} from '../../../tools/harness/reserved_device_check.mjs';
 import {findChromeBinary} from './chrome_gpu_verify.mjs';
 import {instrumentH2, validateH2State, compareH2Pixels} from './h2_reference_probe.mjs';
 
@@ -26,14 +30,32 @@ const exampleBlob = createHash('sha1').update('blob ' + bytes.length + '\0').upd
 assert.equal(exampleBlob, 'c969d0b5ca1e0aa57eed7f0a5fee7b1d01378a1c', 'Expected pinned r186 H2 source');
 const instrumented = instrumentH2(bytes.toString('utf8'));
 const lane = await readFile(new URL('completion_lane.mjs', import.meta.url), 'utf8');
-const width = 192, height = 144;
+const userAgent = 'OpenAI File Downloader, XaiImageApiFetch/1.0';
 
 const rawArgs = process.argv.slice(2);
 let requestedDriver = 'auto';
+let canvas = false, checkOnly = false, baselineReport;
 const args = [];
 for (let i = 0; i < rawArgs.length; i++) {
   if (rawArgs[i] === '--driver') { requestedDriver = rawArgs[++i]; continue; }
+  if (rawArgs[i] === '--baseline-report') {
+    assert.ok(!baselineReport && rawArgs[i + 1] && !rawArgs[i + 1].startsWith('--'), 'Expected one baseline report');
+    baselineReport = rawArgs[++i];
+    continue;
+  }
+  if (rawArgs[i] === '--canvas' || rawArgs[i] === '--canvas-check') {
+    assert.ok(!canvas, 'Choose one canvas mode');
+    canvas = true;
+    checkOnly = rawArgs[i] === '--canvas-check';
+    continue;
+  }
   args.push(rawArgs[i]);
+}
+const [width, height] = canvas ? [1280, 720] : [192, 144];
+assert.ok(!baselineReport || canvas, '--baseline-report requires a canvas mode');
+if (canvas) {
+  assert.ok(args.length, 'Canvas comparison requires --candidate-report FILE');
+  if (requestedDriver === 'auto') requestedDriver = 'cdp';
 }
 assert.ok(['auto', 'playwright', 'cdp'].includes(requestedDriver), 'Expected --driver auto|playwright|cdp');
 assert.ok(!args.length || (args.length === 2 && args[0] === '--candidate-report'), 'Expected --candidate-report FILE');
@@ -78,7 +100,7 @@ async function launchDriver() {
   const profileDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'f3d_h2_cdp_'));
   const proc = spawn(chromeBin, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profileDir}`,
-    '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu',
+    '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu', '--user-agent=' + userAgent,
     '--disable-background-timer-throttling', `--window-size=${width},${height}`, 'about:blank',
   ], {stdio: ['ignore', 'pipe', 'pipe']});
   const wsUrl = await new Promise((resolve, reject) => {
@@ -93,7 +115,8 @@ async function launchDriver() {
     proc.on('exit', code => { clearTimeout(timer); reject(new Error(`CDP Chrome exited ${code}`)); });
   });
   const cdpPort = new URL(wsUrl).port;
-  const verInfo = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`)).json();
+  const headers = {'User-Agent': userAgent};
+  const verInfo = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`, {headers})).json();
   const browserWs = new WebSocket(wsUrl);
   await new Promise((r, j) => { browserWs.onopen = r; browserWs.onerror = j; });
   let bid = 1;
@@ -129,7 +152,7 @@ async function launchDriver() {
               port: targetBase.port,
               path: reqUrl.pathname + reqUrl.search,
               agent: false,
-              headers: {connection: 'close'},
+              headers: {...headers, connection: 'close'},
             }, resolve);
             r.on('error', reject);
           });
@@ -145,7 +168,7 @@ async function launchDriver() {
       const proxyOrigin = `http://127.0.0.1:${proxy.address().port}`;
       const pageUrl = new URL(targetBase.pathname + targetBase.search, proxyOrigin).href;
       const {targetId} = await bsend('Target.createTarget', {url: 'about:blank'});
-      const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`)).json();
+      const targets = await (await fetch(`http://127.0.0.1:${cdpPort}/json/list`, {headers})).json();
       const pageInfo = targets.find(t => t.id === targetId);
       const ws = new WebSocket(pageInfo.webSocketDebuggerUrl);
       await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
@@ -217,7 +240,7 @@ async function launchDriver() {
   };
 }
 
-async function h2PageEval({offscreen, frames, laneUrl, candidate}) {
+async function h2PageEval({offscreen, frames, laneUrl, candidate, canvas, checkOnly}) {
   const {measureCompletedFrames, completeWebGL2} = await import(laneUrl);
   const app = window.h2Reference;
   await app.assets;
@@ -253,14 +276,41 @@ async function h2PageEval({offscreen, frames, laneUrl, candidate}) {
   const target = offscreen ? app.offscreen() : null;
   const {width, height} = app.renderer.domElement;
   const complete = candidate ? async () => {
-    await app.renderer.waitForGPU();
-    await device.queue.onSubmittedWorkDone();
+    if (canvas) {
+      // Capture the canvas queue mark before the next step can issue its submission.
+      await Promise.all([app.renderer.waitForGPU(), device.queue.onSubmittedWorkDone()]);
+    } else {
+      await app.renderer.waitForGPU();
+      await device.queue.onSubmittedWorkDone();
+    }
     if (gpuFailure) throw gpuFailure;
   } : () => completeWebGL2(gl);
   const checkpoints = [];
   function checkContext() {
     if (gpuFailure) throw gpuFailure;
     if (gl && (gl.isContextLost() || gl.getError() !== gl.NO_ERROR)) throw new Error('WebGL2 context or validation failure');
+  }
+  if (canvas) {
+    if (offscreen || width !== 1280 || height !== 720) throw new Error('Expected a 1280x720 H2 canvas');
+    if (!checkOnly && candidate && adapterInfo?.isFallbackAdapter !== false) {
+      throw new Error('Canvas timing requires a verified non-fallback WebGPU adapter');
+    }
+    for (let i = 0; i < (checkOnly ? 2 : 24); i++) { app.step(); await complete(); }
+    checkContext();
+    const options = {frames, complete, checkOnly, trace: true, api: candidate ? 'webgpu' : 'webgl2'};
+    const calibration = await measureCompletedFrames({...options, update() {}});
+    const first = app.state();
+    const before = app.renderer.info.f3d?.presentedRenders;
+    const measured = await measureCompletedFrames({...options, update: app.step});
+    checkContext();
+    const presented = candidate ? app.renderer.info.f3d.presentedRenders - before : null;
+    if (candidate && presented !== frames) throw new Error('Incomplete H2 canvas submissions: ' + presented);
+    const preset = app.renderer.info.f3d?.visualPreset;
+    const renderScale = preset?.renderScale ?? app.renderer.getRenderScale?.() ?? null;
+    if (candidate && renderScale !== 1) throw new Error('H2 requires full render scale, got ' + renderScale);
+    return {first, last: app.state(), calibration, measured, presented, adapterInfo,
+      preset: candidate ? preset?.name ?? null : 'original', renderScale,
+      hdr: preset?.webglVqAdmitted ?? null, shaderF16: preset?.shaderF16 ?? null};
   }
   function record(pixels) {
     let rgba = '';
@@ -306,6 +356,7 @@ async function h2PageEval({offscreen, frames, laneUrl, candidate}) {
 }
 
 async function runPage(browser, server, offscreen, candidate = null) {
+  const options = {offscreen, frames, candidate: !!candidate, canvas, checkOnly};
   if (browser.kind === 'cdp') {
     const overrides = new Map([['/__f3d_completed_frames.mjs', {contentType: 'text/javascript', body: lane}]]);
     if (candidate) {
@@ -314,9 +365,9 @@ async function runPage(browser, server, offscreen, candidate = null) {
     } else {
       overrides.set(new URL(server.url).pathname, {contentType: 'text/html; charset=utf-8', body: instrumented});
     }
-    return browser.runProxyPage(server.url, overrides, h2PageEval, {offscreen, frames, candidate: !!candidate});
+    return browser.runProxyPage(server.url, overrides, h2PageEval, options);
   }
-  const page = await browser.pwBrowser.newPage({viewport: {width, height}, deviceScaleFactor: 1});
+  const page = await browser.pwBrowser.newPage({viewport: {width, height}, deviceScaleFactor: 1, userAgent});
   const errors = [];
   let timeout;
   try {
@@ -332,7 +383,7 @@ async function runPage(browser, server, offscreen, candidate = null) {
     await page.goto(server.url);
     await page.waitForFunction(() => !!window.h2Reference);
     const result = await Promise.race([
-      page.evaluate(h2PageEval, {offscreen, frames, laneUrl, candidate: !!candidate}),
+      page.evaluate(h2PageEval, {...options, laneUrl}),
       new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('H2 lane exceeded 120s')), 120000); }),
     ]);
     assert.deepEqual(errors, []);
@@ -343,10 +394,40 @@ async function runPage(browser, server, offscreen, candidate = null) {
   } finally { clearTimeout(timeout); await page.close(); }
 }
 
-const browser = await launchDriver();
-let server, compiledServer;
-try {
-  server = await startApplicationServer(entry, {documentRoot: upstream, port: 0});
+async function canvasPairs(build, baseline, pairs) {
+  const warmup = checkOnly ? 2 : 24;
+  const reference = baseline ? 'baseline' : 'original';
+  for (let round = 0; round < (checkOnly ? 1 : 8); round++) {
+    const order = round % 2 ? ['candidate', reference] : [reference, 'candidate'];
+    const pair = {round, order};
+    pairs.push(pair);
+    for (const route of order) {
+      pair[route] = route === reference ? await runPage(browser, server, false, baseline)
+        : await runPage(browser, compiledServer, false, build);
+      const run = pair[route];
+      validateH2State(run.first, warmup);
+      validateH2State(run.last, warmup + frames);
+      assert.equal(run.measured.completedFrames, frames);
+      assert.equal(run.measured.maxObservedInFlight, Math.min(2, frames));
+    }
+    assert.deepEqual(pair.candidate.first, pair[reference].first);
+    assert.deepEqual(pair.candidate.last, pair[reference].last);
+    if (baseline) {
+      for (const run of [pair.baseline, pair.candidate]) {
+        assert.equal(run.preset, 'studio', 'Expected Studio on both sides of the filter comparison');
+        assert.equal(run.hdr, true, 'Expected active HDR canvas rendering');
+        assert.equal(typeof run.shaderF16, 'boolean', 'Missing shader precision');
+      }
+      assert.equal(pair.candidate.shaderF16, pair.baseline.shaderF16, 'Mismatched shader precision');
+      assert.deepEqual(pair.candidate.adapterInfo, pair.baseline.adapterInfo);
+    }
+    if (!checkOnly) checkCanvasHost();
+  }
+  return {diagnostic: true, workload: 'H2 shiny canvas', checkOnly, browser: browser.version(),
+    exampleBlob, width, height, frames, warmup, maxInFlight: 2, pairs};
+}
+
+async function offscreenComparison() {
   const screen = await runPage(browser, server, false);
   const target = await runPage(browser, server, true);
   assert.equal(screen.checkpoints.length, 3);
@@ -372,7 +453,43 @@ try {
         return {frame: actual.state[0], ...compareH2Pixels(Buffer.from(ref.rgba, 'base64'), Buffer.from(actual.rgba, 'base64'), width, height)};
       })};
   }
+  return result;
+}
+
+function checkCanvasHost() {
+  const loadAvg1m = os.loadavg()[0];
+  const policy = evaluateReservedDevicePolicy({loadAvg1m, cpuCount: os.cpus().length});
+  assert.ok(Number.isFinite(loadAvg1m) && loadAvg1m >= 0 && !policy.contended,
+    'Canvas timing requires an uncontended device. Use --canvas-check for correctness only.');
+}
+
+let browser, server, compiledServer, lock;
+try {
+  if (canvas && !checkOnly) {
+    assert.equal(requestedDriver, 'cdp', 'Playwright uses SwiftShader in this runner');
+    checkCanvasHost();
+    lock = acquireReservedDeviceLock('.f3d-bench-device.lock');
+  }
+  browser = await launchDriver();
+  const baseline = baselineReport ? await candidateBuild(baselineReport) : null;
+  server = baseline
+    ? await startApplicationServer(path.join(baseline.root, baseline.htmlFile), {documentRoot: baseline.root, port: 0})
+    : await startApplicationServer(entry, {documentRoot: upstream, port: 0});
+  let result;
+  if (canvas) {
+    const build = await candidateBuild(args[1]);
+    compiledServer = await startApplicationServer(path.join(build.root, build.htmlFile), {documentRoot: build.root, port: 0});
+    const pairs = [];
+    try {
+      result = await canvasPairs(build, baseline, pairs);
+    } catch (error) {
+      console.log(JSON.stringify({diagnostic: true, checkOnly, failed: true, error: error.message, pairs}));
+      throw error;
+    }
+  } else result = await offscreenComparison();
   console.log(JSON.stringify(result, null, 2));
 } finally {
-  try { await compiledServer?.close(); } finally { try { await server?.close(); } finally { await browser.close(); } }
+  try {
+    try { await compiledServer?.close(); } finally { try { await server?.close(); } finally { await browser?.close(); } }
+  } finally { lock?.release(); }
 }
