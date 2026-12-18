@@ -389,6 +389,55 @@ async function run() {
     };
   }
 
+  // A layer edit can exchange two draws without moving either object or the
+  // camera. Verify the first presented pixels, including a transparent mesh.
+  const layerFrames = [];
+  {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 96;
+    document.body.appendChild(canvas);
+    const R = createWebGPURendererClass(THREE, {visualPreset: 'studio', idleMaxSamples: 4});
+    const renderer = new R({canvas, antialias: false});
+    await renderer.init();
+    renderer.setSize(96, 96, false);
+    renderer._device.addEventListener('uncapturederror', e => gpuErrors.push('layers: ' + e.error.message));
+    const cap = attachSwapchainCapture(canvas, renderer._device, 96, 96);
+    const scene = new THREE.Scene(), group = new THREE.Group();
+    scene.background = new THREE.Color(0);
+    const cam = new THREE.PerspectiveCamera(45, 1, 0.1, 20);
+    cam.position.z = 3;
+    const geo = new THREE.BoxGeometry();
+    const red = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color: 0xff0000}));
+    const green = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color: 0x00ff00, transparent: true, opacity: .9}));
+    green.layers.set(31);
+    group.add(red, green);
+    scene.add(group);
+    const draw = () => renderer.renderAsync(scene, cam);
+    for (const edit of [
+      () => cam.layers.set(31),
+      () => { renderer.transparent = false; },
+      () => { renderer.transparent = true; },
+      () => { red.layers.set(31); green.layers.set(0); },
+    ]) {
+      for (let i = 0; i < 128 && renderer.info.f3d.idle?.reason !== 'converged-reuse'; i++) {
+        await draw();
+        await renderer.waitForGPU(); // Let the exposure meter finish after the fully dark frame.
+      }
+      if (renderer.info.f3d.idle?.reason !== 'converged-reuse')
+        throw new Error('Layer control ' + layerFrames.length + ' did not settle: ' + renderer.info.f3d.idle?.reason);
+      edit();
+      const px = await cap.captureFrame(draw);
+      const center = 4 * (48 * 96 + 48);
+      layerFrames.push({reason: renderer.info.f3d.idle.reason, red: px[center], green: px[center + 1]});
+    }
+    cap.dispose();
+    await renderer.dispose();
+    geo.dispose();
+    red.material.dispose();
+    green.material.dispose();
+    canvas.remove();
+  }
+
   const report = {
     ok: true,
     gpuErrors,
@@ -396,6 +445,7 @@ async function run() {
     optOutCheck,
     failSafeCheck,
     parityCheck,
+    layerFrames,
   };
   await fetch('/__report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(report) });
 }
@@ -520,6 +570,12 @@ async function main() {
   // Part 4: Parity isolation
   assert.equal(report.parityCheck.maxPixelDiff, 0);
   assert.equal(report.parityCheck.idle, null);
+  assert.deepEqual(report.layerFrames.map(f => f.reason), Array(4).fill('scene-changed'));
+  const [cameraEdit, hidden, restored, objectEdit] = report.layerFrames;
+  assert.ok(cameraEdit.green > cameraEdit.red + 40, 'Camera layer must show the green child immediately');
+  assert.ok(hidden.green < cameraEdit.green - 100, 'Disabling the transparent pass must clear green immediately');
+  assert.ok(restored.green > restored.red + 40, 'Restoring the transparent pass must bring back green immediately');
+  assert.ok(objectEdit.red > objectEdit.green + 40, 'Object layer swap must restore red immediately');
 
   console.log(`[visual_quality_idle_refine:${BROWSER}] PASS`);
 }

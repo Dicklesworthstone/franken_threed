@@ -166,6 +166,7 @@ export function inspectSceneQuiescence(scene, camera, {
   if (camera.isArrayCamera) return { eligible: false, reason: 'array-camera', signature: null };
   if (overrideMaterial != null) return { eligible: false, reason: 'override-material', signature: null };
   if (nodeFrame?.draws?.length > 0) return { eligible: false, reason: 'node-frame', signature: null };
+  if (nodeFrame?.visualSelection === null) return { eligible: false, reason: 'unknown-visibility', signature: null };
 
   const objProtoBefore = three?.Object3D?.prototype?.onBeforeRender;
   const objProtoAfter = three?.Object3D?.prototype?.onAfterRender;
@@ -173,6 +174,13 @@ export function inspectSceneQuiescence(scene, camera, {
   const matProtoCompile = three?.Material?.prototype?.onBeforeCompile;
 
   hasher.reset();
+  // A queued render can observe a different selection from the live objects
+  // by the time the renderer checks for reuse.
+  const selection = nodeFrame?.visualSelection;
+  if (selection) {
+    hasher.u32(selection.length);
+    for (let i = 0; i < selection.length; i++) hasher.u32(selection[i]);
+  }
   // Frame & presentation state
   hasher.u32(width);
   hasher.u32(height);
@@ -210,6 +218,7 @@ export function inspectSceneQuiescence(scene, camera, {
 
   // Camera state (hash BOTH local TRS and world/projection matrices so moves before updateMatrixWorld break idle on frame 0!)
   hasher.u32(camera.id ?? 0);
+  hasher.u32(camera.layers?.mask ?? 1);
   if (camera.position) { hasher.f32(camera.position.x); hasher.f32(camera.position.y); hasher.f32(camera.position.z); }
   if (camera.quaternion) { hasher.f32(camera.quaternion.x); hasher.f32(camera.quaternion.y); hasher.f32(camera.quaternion.z); hasher.f32(camera.quaternion.w); }
   if (camera.scale) { hasher.f32(camera.scale.x); hasher.f32(camera.scale.y); hasher.f32(camera.scale.z); }
@@ -286,6 +295,7 @@ export function inspectSceneQuiescence(scene, camera, {
     }
 
     hasher.u32(obj.id ?? 0);
+    hasher.u32(obj.layers?.mask ?? 1);
     hasher.u32(obj.renderOrder ?? 0);
     hasher.u32(obj.castShadow ? 1 : 0);
     hasher.u32(obj.receiveShadow ? 1 : 0);

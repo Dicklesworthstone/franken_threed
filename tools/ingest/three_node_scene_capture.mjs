@@ -606,6 +606,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // edit membership before deferred preparation. Never traverse that newer tree.
   const sceneHierarchy = nativeCompanionScene || (nativeHookScene || nativeGeometryScene) && root.isScene === true ? hierarchy : null;
   if (sceneHierarchy && renderRoot.isScene === true) objects.add(renderRoot);
+  // Keep the accepted view selection, before frustum culling and depth
+  // sorting. A pan can change both without changing authored visibility.
+  // Object IDs are nonnegative. Negative entries identify hidden material
+  // slots of the preceding object, including multi-material meshes.
+  let visualSelection = preferFixedVisualPipeline && uniforms ? [] : undefined;
+  const cameraMask = visualSelection && dataProperty(camera.layers, 'mask');
+  if (visualSelection && typeof cameraMask !== 'number') visualSelection = null;
+  if (visualSelection) for (const light of projectedLights) visualSelection.push(light.id);
   for (const object of hierarchy.keys()) {
     if (!visibility.get(object)) continue;
     if (!object.material) continue;
@@ -623,6 +631,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const batch = object.isBatchedMesh === true;
     const originals = Array.isArray(object.material) ? object.material.slice() : [object.material];
     if (originals.length > maxNodes) fail('LIMIT', 'Native scene material array exceeds its budget');
+    const mask = visualSelection && dataProperty(object.layers, 'mask');
+    if (visualSelection && typeof mask !== 'number') visualSelection = null;
+    if (visualSelection && object !== backgroundMesh && (mask & cameraMask)) {
+      visualSelection.push(object.id);
+      for (let i = 0; i < originals.length; i++) {
+        // Do not invoke application getters during history inspection.
+        const visible = originals[i] && dataProperty(originals[i], 'visible');
+        if (originals[i] && visible === undefined) { visualSelection = null; break; }
+        if (!visible) visualSelection.push(-1 - i);
+      }
+      if (visualSelection && visualSelection.length > maxNodes + maxDraws) visualSelection = null;
+    }
     if (shadowPass && originals.some(original => original && original.allowOverride !== true))
       fail('SHADOW', 'Native shadow casters currently require the source shadow override material');
     const effective = originals.map(original => object !== backgroundMesh && original?.allowOverride === true && overrideMaterial !== null ? overrideMaterial : original);
@@ -732,6 +752,15 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         material.addEventListener('dispose', dispose);
       }
     }
+  };
+  // Like hierarchy and visibility, bound this metadata by scene limits.
+  // It must not consume the upload budget of another queued draw. Append
+  // the pass flags only after the source has selected both render lists.
+  const finishVisualSelection = () => {
+    if (!visualSelection) return visualSelection;
+    if (visualSelection.length > maxNodes + maxDraws) return null;
+    visualSelection.push((phases.opaque ? 1 : 0) | (phases.transparent ? 2 : 0));
+    return Object.freeze(visualSelection);
   };
   const captureFixedGeometry = () => {
     const fixedGeometries = new Map(), bundleGeometries = [], captured = new Map();
@@ -916,7 +945,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       scenes.set(renderRoot, {context: renderer.contextNode, version: renderer.contextNode.version});
     }
     return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy, sortObjects, sceneEnvironmentNode, sceneFogNode, phases: Object.freeze(phases), bindings: Object.freeze([]), draws: Object.freeze([]),
-      ...fixed, background: false, prepareAttributes() {}, installAttributes() {},
+      ...fixed, visualSelection: finishVisualSelection(), background: false, prepareAttributes() {}, installAttributes() {},
       textureOwner: null, textureUses: Object.freeze([]), storageOwner: null, storageUses: Object.freeze([])});
   }
   rememberFixedAttributes(null, null, true);
@@ -1906,7 +1935,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
-    get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), countedNativeDraws, bytes, background: backgroundMesh !== null,
+    get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,
     prepareAttributes() { for (const step of preparationSteps(false)) { /* publish without node updates */ } },
     ...(nodeCompilation ? {async compileAttributes(prepare) { for (const step of preparationSteps(true)) await prepare(); }} : {}),
     installAttributes() { for (const draw of draws) draw.nodeAttributes?.install(); },

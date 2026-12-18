@@ -33,6 +33,37 @@ const floats = packets => packets.flatMap(bytes => Array.from(new Float32Array(b
 const planeValues = context => Object.fromEntries(['unionPlanes', 'intersectionPlanes'].map(key =>
   [key, (context?.[key] ?? []).map(plane => plane.toArray())]));
 
+test('visual selection tracks inherited visibility, layers and material slots before frustum culling', t => {
+  const f = rig(t), group = new THREE.Group(), light = new THREE.PointLight();
+  f.scene.add(group, light);
+  const a = new THREE.MeshBasicMaterial(), b = new THREE.MeshBasicMaterial({transparent: true});
+  const mesh = f.mesh([a, b], group);
+  mesh.geometry.addGroup(0, 3, 0); mesh.geometry.addGroup(3, 3, 1);
+  const lists = {opaque: true, transparent: true};
+  const capture = () => f.capture({preferFixedVisualPipeline: true, renderLists: lists}).visualSelection;
+  const original = capture();
+  assert.deepEqual(original, [light.id, mesh.id, 3]);
+  lists.transparent = false;
+  assert.deepEqual(capture(), [light.id, mesh.id, 1]);
+  lists.transparent = true;
+  mesh.position.x = 1e4;
+  assert.deepEqual(capture(), original, 'leaving the frustum alone is not a cut');
+  a.visible = false;
+  assert.deepEqual(capture(), [light.id, mesh.id, -1, 3]);
+  a.visible = true; b.visible = false;
+  assert.deepEqual(capture(), [light.id, mesh.id, -2, 3]);
+  group.visible = false;
+  assert.deepEqual(capture(), [light.id, 3]);
+  group.visible = true; b.visible = true;
+  mesh.layers.set(31);
+  assert.deepEqual(capture(), [light.id, 3]);
+  f.camera.layers.set(31);
+  assert.deepEqual(capture(), [mesh.id, 3], 'the child uses its own layer mask');
+  assert.deepEqual(original, [light.id, mesh.id, 3], 'queued selection must remain stable');
+  Object.defineProperty(b, 'visible', {get: () => true});
+  assert.equal(capture(), null, 'an accessor cannot supply a stable selection');
+});
+
 test('offscreen light panels keep accepted pose and radiance without entering the camera draw list', t => {
   const {mesh, capture, bundles} = rig(t);
   const material = new THREE.MeshStandardMaterial({emissive: 0xff0000, emissiveIntensity: 8});

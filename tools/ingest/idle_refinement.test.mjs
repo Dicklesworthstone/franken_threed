@@ -28,6 +28,26 @@ function makeStaticScene() {
   return { scene, cam, light, mesh, mat };
 }
 
+test('camera, object, and queued layer selections wake a settled view', () => {
+  const { scene, cam, mesh } = makeStaticScene();
+  const tracker = createIdleRefinementTracker({ maxSamples: 2 });
+  const opts = { three: THREE };
+  const draw = () => tracker.evaluateScene(scene, cam, opts).reason;
+  assert.equal(draw(), 'scene-changed');
+  for (const change of [
+    () => cam.layers.set(31), () => mesh.layers.set(31),
+    () => { opts.nodeFrame = {visualSelection: [mesh.id]}; },
+    () => { opts.nodeFrame = {visualSelection: []}; },
+  ]) {
+    draw(); draw();
+    assert.equal(draw(), 'converged-reuse');
+    change();
+    assert.equal(draw(), 'scene-changed');
+  }
+  opts.nodeFrame.visualSelection = null;
+  assert.equal(draw(), 'unknown-visibility');
+});
+
 test('idle reuse waits for settled probe lighting and restarts the full sample budget after a light edit', () => {
   const { scene, cam, light } = makeStaticScene();
   const tracker = createIdleRefinementTracker({ maxSamples: 4 });

@@ -1764,6 +1764,23 @@ test('createGpuHdrCanvasRenderer wires FULL live Cinematic visual pipeline + cur
   }
 });
 
+test('extractVisualCameraAndLightParams resets on accepted visibility changes even at equal draw counts', () => {
+  const camera = {layers: {mask: 1}}, scene = {}, state = {};
+  const cut = visualSelection => extractVisualCameraAndLightParams({
+    camera, scene, nodeFrame: {visualSelection},
+  }, state).resetHistory;
+  assert.equal(cut([1, 3]), true);
+  assert.equal(cut([1, 3]), false);
+  assert.equal(cut([1, 4]), true);
+  assert.equal(cut([1, 4]), false);
+  camera.layers.mask = 1 << 31;
+  assert.equal(cut([1, 4]), true);
+  assert.equal(cut(null), true);
+  assert.equal(cut(null), true);
+  assert.equal(cut([1, 4]), true);
+  assert.equal(cut([1, 4]), false);
+});
+
 test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho projection, view-space DirectionalLight, and TAA camera-cut resetHistory', () => {
   const state = {initialized: false};
   const camA = {

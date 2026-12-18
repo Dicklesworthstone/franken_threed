@@ -664,6 +664,16 @@ export function captureVisualCameraHistory(camera, identity, pm, mw, previous, n
   return cut;
 }
 
+// Undefined means this route has no selection capture. Null means the
+// selection was indeterminate, so neither side can supply reusable history.
+function sameVisualSelection(previous, current) {
+  if (previous === null || current === null) return false;
+  if (previous === current) return true;
+  if (previous?.length !== current?.length) return false;
+  for (let i = 0; i < current.length; i++) if (previous[i] !== current[i]) return false;
+  return true;
+}
+
 /**
  * Extracts physically accurate camera projection (`fovYRadians`, `near`, `far`,
  * `orthographic`, `orthoHalfWidth`, `orthoHalfHeight`), primary directional-light
@@ -680,9 +690,11 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   const tracked = Boolean(prevState && typeof prevState === 'object');
   // Commit the pose with its view-projection only after scene extraction
   // succeeds. An exception from a scene getter must leave both unchanged.
-  const pose = {scene: input?.visualScene ?? scene};
+  const selection = input?.nodeFrame?.visualSelection;
+  const pose = {scene: input?.visualScene ?? scene, layers: camera?.layers?.mask, selection};
   const cameraCut = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose);
-  const resetHistory = tracked && (cameraCut || prevState.scene !== pose.scene);
+  const resetHistory = tracked && (cameraCut || prevState.scene !== pose.scene ||
+    prevState.layers !== pose.layers || !sameVisualSelection(prevState.selection, selection));
   const {orthographic, near, far, fovYRadians, hasMw, fx, fy, fz} = pose;
 
   let orthoHalfWidth = 1.0;
