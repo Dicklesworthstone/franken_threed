@@ -1428,8 +1428,9 @@ test("daylight leaves unrelated and UV-mapped shaders alone with alpha hashing e
     assert.deepEqual(textured.snapshot, reference.snapshot);
     const code = unmapped.pipeline.fragment.module.code;
     assert.match(code, /hash_pos:/);
-    assert.doesNotMatch(code, /exterior_finish|daylight_sky/);
-    assert.doesNotMatch(textured.pipeline.fragment.module.code, /exterior_finish|daylight_sky/);
+    for (const draw of [unmapped, plain, textured, reference]) {
+      assert.doesNotMatch(draw.pipeline.fragment.module.code, /exterior_finish|fn window_light|daylight_sky|cloud_noise/);
+    }
   } finally { renderer.dispose(); }
 });
 

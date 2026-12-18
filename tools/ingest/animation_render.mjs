@@ -880,14 +880,18 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
       let light=ambient+sunlight*direct*0.56;
       var fabric=linen*light;
       if(variation.x>0.53){
-        let slat=fract(mask*22.0);
-        let rib=smoothstep(0.02,0.87,slat)*(1.0-smoothstep(0.85,1.0,slat));
+        let resolve_slat=1.0-smoothstep(0.009,0.035,width.y);
+        var cloth_light=0.56;
+        if(resolve_slat>0.0){
+          let slat=fract(mask*22.0);
+          let rib=smoothstep(0.02,0.87,slat)*(1.0-smoothstep(0.85,1.0,slat));
+          cloth_light=mix(0.56,0.16+0.81*rib,resolve_slat);
+        }
         let cord=abs(abs(cloth.x)-half_size.x*0.81);
         let ladder=1.0-smoothstep(0.002,0.006+pixel,cord);
         let rail=1.0-smoothstep(0.023,0.027+pixel,mask);
-        let resolve_slat=1.0-smoothstep(0.009,0.035,width.y);
-        fabric*=mix(0.56,0.16+0.81*rib,resolve_slat)*(1.0-0.53*ladder*detail)*(1.0-0.74*rail);
-      }else{
+        fabric*=cloth_light*(1.0-0.53*ladder*detail)*(1.0-0.74*rail);
+      }else if(detail>0.0){
         let wave=59.0*(abs(cloth.x)-0.26*mask)+0.68*sin(19.0*cloth.x+variation.y*7.0)+0.73*cloth.y;
         let fold=sin(wave);
         let tilt=cos(wave)*sign(cloth.x);
@@ -895,7 +899,7 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
         let relief=(0.59+0.31*fold)*(0.66+0.5*key);
         let hem=1.0-0.49*exp2(-92.0*abs(mask-0.023));
         fabric*=mix(0.57,relief*hem,detail);
-      }
+      }else{fabric*=0.57;}
       shade=vec4f(mix(distant,fabric,0.96),covered);
       if(covered>=1.0){return mix(distant,mix(lining,shade.rgb,reveal),resolve);}
     }
@@ -964,7 +968,8 @@ fn window_light(panel:vec4f,width:vec2f,eye_depth:f32,slope:vec2f,sun:vec3f,seed
     let brass=exp2(-156.0*abs(counter+0.015));
     let inset=min(0.78*(0.5-abs(fract(near.x/0.78)-0.5)),-counter)-0.056;
     let moulding=exp2(-87.0*abs(inset))-0.54*exp2(-90.0*abs(inset-0.018));
-    let grain=cloud_noise(near*vec2f(82,4)+seed);
+    var grain=0.5;
+    if(detail>0.0){grain=cloud_noise(near*vec2f(82,4)+seed);}
     let wood=0.054*exp2(counter*1.8)*(1.0+detail*(0.72*moulding+0.45*(grain-0.5)));
     lit=mix(warm*(wood+0.37*brass),lit,smoothstep(-pixel,pixel,counter));
     if(variation.y<0.58){
@@ -1006,10 +1011,13 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) 
     if(!thin || abs(panel.w+window)>0.015*panel.w){return fallback;}
     // Diffuse the authored emission through a pleated shade. Keep the
     // source hue, and leave differently sized lamps in this draw alone.
-    let rib=cos(54.0*st.x+variation+0.5*sin(st.y*2.3));
+    var rib=0.0;
+    if(width.x<0.08){
+      rib=0.081*cos(54.0*st.x+variation+0.5*sin(st.y*2.3))*(1.0-smoothstep(0.02,0.08,width.x));
+    }
     let spread=exp2(-5.0*dot(panel.xy,panel.xy));
     let frame=smoothstep(0.0,0.16,min(edge.x,edge.y));
-    shade_transmission=frame*(0.21+0.62*spread+0.081*rib*(1.0-smoothstep(0.02,0.08,width.x)));
+    shade_transmission=frame*(0.21+0.62*spread+rib);
     finish_albedo=vec3f(0.075);
     pane_reflection=frame;
     return vec4f(n,0.19);
@@ -1055,11 +1063,17 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) 
   let inside=vec2f(run*(fract(bay)-select(0.0,split,right)),2.0*rise*(fract(pair)-select(0.0,cut,upper)));
   let local=inside-0.5*pitch;
   let span=max(width.x,width.y);
-  let grain=mat2x2f(43,29,-29,43)*st+variation;
-  var chip=(cloud_noise(grain)-0.5)*(1.0-smoothstep(0.007,0.024,span));
-  if(span<0.009){
-    let fine=cloud_noise(st*173.0+stone*8.0)-0.5;
-    chip=mix(0.65*chip+fine,chip,smoothstep(0.002,0.009,span));
+  // Keep the same filtered means when a footprint covers a band.
+  // Chips drive the joints and color too, even if the bevel fades.
+  let chip_keep=1.0-smoothstep(0.007,0.024,span);
+  var chip=0.0;
+  if(chip_keep>0.0){
+    let grain=mat2x2f(43,29,-29,43)*st+variation;
+    chip=(cloud_noise(grain)-0.5)*chip_keep;
+    if(span<0.009){
+      let fine=cloud_noise(st*173.0+stone*8.0)-0.5;
+      chip=mix(0.65*chip+fine,chip,smoothstep(0.002,0.009,span));
+    }
   }
   let seam=min(inside,pitch-inside);
   let radius=max(width*0.54,vec2f(0.001));
@@ -1073,12 +1087,18 @@ fn exterior_finish(panel:vec4f,world:vec3f,n:vec3f,variation:f32,thickness:f32) 
   let bevel=sign(local)*ramp*(1.0-ramp)*fade*(0.042/(bevel_width+2.0*radius));
   let mortar=max(joint.x*fade.x,joint.y*fade.y);
   let band=vec2f(3.8,32.0);
-  let strata=(cloud_noise(st*band+stone*4.0)-0.5)*(1.0-smoothstep(0.35,1.0,dot(width,band)));
+  let strata_keep=1.0-smoothstep(0.35,1.0,dot(width,band));
+  var strata=0.0;
+  if(strata_keep>0.0){strata=(cloud_noise(st*band+stone*4.0)-0.5)*strata_keep;}
   // Weather spans several blocks. Rain washes exposed faces, leaving a
   // darker crust under the coping and mineral streaks down the corners.
   let exposure=cloud_noise(st*vec2f(0.69,0.47)+variation);
   let streak=vec2f(7.8,0.72);
-  let runoff=mix(cloud_noise(st*streak+exposure*0.55+variation),0.5,smoothstep(0.35,1.0,dot(width,streak)));
+  let streak_span=dot(width,streak);
+  var runoff=0.5;
+  if(streak_span<1.0){
+    runoff=mix(cloud_noise(st*streak+exposure*0.55+variation),0.5,smoothstep(0.35,1.0,streak_span));
+  }
   let foot=exp2(-st.y*1.95);
   let shelter=exp2(-max(0.0,panel.w-panel.y)*1.9)+0.58*exp2(-edge.x*3.9);
   let damp=select(smoothstep(0.56,0.90,runoff),saturate(foot*(0.52+runoff)+0.22*shelter),wall);

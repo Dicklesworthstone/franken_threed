@@ -87,7 +87,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
       const keyValues=[],authored=[],folds=[],pans=[];
       const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
-      const walls=[],blockedSky=[],partial=[],sunlit=[];
+      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[];
       const stone=pixels.slice();
       new Uint32Array(stone.buffer).fill(0xffa0a0a0);
       const rolls=[[0,1],[0,-1],[1,0],[-1,0],[-Math.SQRT1_2,Math.SQRT1_2]];
@@ -305,8 +305,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             }else if(depthPipeline===ledge){
               donors.push(Array.from(data.slice(4*(256*84+144),4*(256*84+144)+3)));
               device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
-            }else if(axis)strips.push(Array.from(data.slice(4*(256*117+130),4*(256*117+210))));
-            else if(active===3)roads.push([0,1,2].map(c=>data[4*(256*84+144)+c]));
+            }else if(axis){
+              const course=y=>Array.from(data.slice(4*(256*y+130),4*(256*y+210)));
+              strips.push(course(117));
+              grazing.push(course(76));
+            }else if(active===3)roads.push([0,1,2].map(c=>data[4*(256*84+144)+c]));
             else if(active===2)skies.push([data[0],data[4],data[8],data[4*(256*64+52)],data[4*(256*64+92)]]);
             else if(bands)shadows.push(data[4*(256*90+144)+1]);
             else if(active===-2){
@@ -323,7 +326,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit};
+      return {values,edges,pairs,shadows,skies,roads,strips,grazing,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
@@ -367,10 +370,16 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       assert.ok(b>r,JSON.stringify(gpu.result.donors));
       assert.deepEqual(gpu.result.donors[i+1],gpu.result.donors[i],'reject foreground at a wet reflection edge');
     }
+    const {grazing}=gpu.result;
+    assert.equal(grazing.length,12);
     assert.equal(strips.length,12);
     for(let i=0;i<strips.length;i+=3){
       assert.deepEqual(strips[i],strips[i+1],'sample placement must not move the paving');
       assert.notDeepEqual(strips[i],strips[i+2],'rotating the slab must rotate its courses');
+      // The atmospheric veil uses sampled depth, even when the paving
+      // intersection is fixed. Compare like placements across Z modes and MSAA.
+      assert.deepEqual(grazing.slice(i,i+3),grazing.slice(0,3),'stable distant courses across depth modes');
+      assert.ok(new Set(grazing[i].filter((_,j)=>j%4===1)).size>4,'retain low-frequency weathering');
     }
     const {pans,pathLength,walls,wallShifts,partial,blockedSky}=gpu.result;
     assert.equal(partial.length,4);

@@ -1973,6 +1973,10 @@ test('Studio follows daylight and resident paving while respecting authored back
       assert.equal(shade(),firstShade);
       const code=submittedSurfaceDraws(device).at(-1).pipeline.fragment.module.code;
       assert.match(code,/exterior_finish\(input.panel/);
+      assert.match(code,/if\(chip_keep>0\.0\)\{\s*let grain=/);
+      assert.match(code,/if\(strata_keep>0\.0\)\{strata=\(cloud_noise/);
+      assert.match(code,/var runoff=0\.5;\s*if\(streak_span<1\.0\)/);
+      assert.match(code,/if\(detail>0\.0\)\{grain=cloud_noise/);
       assert.match(code,/daylight_sky\(ray,sun.xyz/);
       floor.material.emissive.setHex(0x442211);
       await draw();
