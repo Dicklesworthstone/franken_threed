@@ -131,7 +131,8 @@ server = createServer((req, res) => {
   if (url.pathname.startsWith("/pkg/") && pkgDir) {
     filePath = join(pkgDir, url.pathname.slice(5));
   } else if (url.pathname.startsWith("/out/browser-probe/")) {
-    filePath = join(repoRoot, url.pathname.slice(1));
+    // The generated draw and upload modules belong to the selected Wasm package.
+    filePath = join(pkgDir, url.pathname.slice("/out/browser-probe/".length));
   } else if (url.pathname.startsWith("/browser_execution/pkg/")) {
     const bPkg = resolve(repoRoot, "tests/fixtures/browser_execution/pkg");
     filePath = join(bPkg, url.pathname.slice("/browser_execution/pkg/".length));
