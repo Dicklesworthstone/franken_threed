@@ -37,6 +37,13 @@ export async function runThreeTextureSceneChecks(device,T){
       await bridge.whenIdle();let bytes=await image();pixel(bytes,16,32,[255,0,0,255],'queued old texture version');pixel(bytes,48,32,[0,0,255,255],'queued new texture version');
       const encoded=texture([128,128,128,255]);encoded.colorSpace=T.SRGBColorSpace;material.map=encoded;await bridge.prepare();bridge.render(camera,frame);
       await bridge.whenIdle();pixel(await image(),32,32,[55,55,55,255],'sRGB decode to linear output');
+      const alpha=texture([255,24,71,127,45,76,21,120],2,1);alpha.premultiplyAlpha=true;
+      material.map=alpha;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+      bytes=await image();pixel(bytes,16,32,[127,11,35,255],'premultiplied byte map');
+      alpha.image.data.fill(0);alpha.image.data.set([200,80,255,64],4);alpha.addUpdateRange(4,4);
+      alpha.needsUpdate=true;bridge.render(camera,frame);await bridge.whenIdle();bytes=await image();
+      pixel(bytes,16,32,[127,11,35,255],'premultiplied CPU-only edit');
+      pixel(bytes,48,32,[50,20,64,255],'premultiplied partial upload');
       const rows=texture([255,0,0,255,0,255,0,255],1,2);material.map=rows;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
       bytes=await image();pixel(bytes,32,16,[0,255,0,255],'unflipped upper UV row');pixel(bytes,32,48,[255,0,0,255],'unflipped lower UV row');
       rows.flipY=true;rows.needsUpdate=true;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();

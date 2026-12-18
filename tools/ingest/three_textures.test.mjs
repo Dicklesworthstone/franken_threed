@@ -128,6 +128,39 @@ test('authored mips are uploaded verbatim with no generated replacement levels',
   assert.ok(p.binding(t).view.texture.levels[2].every(x=>x===99));assert.equal(t.generateMipmaps,false);p.dispose();
 });
 
+test('WebGL premultiplies encoded RGBA8 before sampling, including flipped padded authored levels',()=>{
+  const d=textureDevice(),p=pool(d,{webglVersioning:true}),t=make(1,2);
+  const bytes=Uint8Array.of(42,255,24,71,127,11,22,33,44,45,76,21,120,98);
+  t.image.data=bytes.subarray(1,13);t.colorSpace=T.SRGBColorSpace;
+  t.mipmaps=[t.image,{width:1,height:1,data:Uint8Array.of(255,14,22,0)}];
+  t.flipY=true;t.unpackAlignment=8;t.premultiplyAlpha=true;
+  const original=bytes.slice();p.prepare([t]);
+  const storage=p.nativeTexture(t);
+  assert.deepEqual([...storage.levels[0]],[21,35,9,120,127,11,35,127]);
+  assert.deepEqual([...storage.levels[1]],[0,0,0,0]);
+  assert.equal(p.binding(t).view.format,'rgba8unorm-srgb');
+  assert.deepEqual(bytes,original);assert.equal(d.mipPasses.length,0);
+  t.dispose();assert.ok(storage.destroyed);p.prepare([t]);
+  assert.deepEqual(p.nativeTexture(t).levels,storage.levels);p.dispose();
+});
+
+test('WebGL premultiplies only requested padded row pixels and native WebGPU keeps raw bytes',()=>{
+  const d=textureDevice(),p=pool(d,{webglVersioning:true}),t=make(3,2);
+  const bytes=new Uint8Array(30).fill(255);
+  t.image.data=bytes.subarray(1,29);t.unpackAlignment=8;t.premultiplyAlpha=true;
+  p.prepare([t]);const pixels=p.nativeTexture(t).levels[0];
+  t.image.data.fill(0);t.image.data.set([253,3,128,128],20);
+  t.addUpdateRange(16,4);t.needsUpdate=true;p.update([t]);
+  const expected=new Uint8Array(24).fill(255);expected.set([126,1,64,128],16);
+  assert.deepEqual(pixels,expected);assert.deepEqual(t.updateRanges,[]);
+  assert.deepEqual(d.textureWrites.at(-1).destination.origin,[1,1,0]);
+  assert.deepEqual([...d.textureWrites.at(-1).pixels],[126,1,64,128]);
+  const native=pool(d,{nativeMedia:true});native.prepare([t]);
+  assert.deepEqual(native.nativeTexture(t).levels[0],t.image.data.slice(0,24));
+  assert.deepEqual([...t.image.data.slice(20,24)],[253,3,128,128]);
+  native.dispose();p.dispose();
+});
+
 test('RGBA partial ranges preserve source rounding/coalescing and unrequested pixels',()=>{
   const d=textureDevice(),p=pool(d),t=make(4,2);p.prepare([t]);const data=p.binding(t).view.texture.levels[0],before=data.slice();
   t.image.data.fill(66);t.addUpdateRange(8,4);t.addUpdateRange(3,4);const first=t.updateRanges[1];t.needsUpdate=true;p.update([t]);
@@ -240,7 +273,7 @@ test('sampling or source shape changes require preparation and respect peak stor
 test('unsupported sources, missing readiness and incomplete pyramids fail explicitly',()=>{
   const d=textureDevice(),p=pool(d);
   const cases=[t=>{t.version=0;},t=>{t.source.dataReady=false;},t=>{t.type=T.FloatType;},
-    t=>{t.minFilter=T.LinearMipmapLinearFilter;},t=>{t.anisotropy=17;},t=>{t.premultiplyAlpha=true;},
+    t=>{t.minFilter=T.LinearMipmapLinearFilter;},t=>{t.anisotropy=17;},t=>{t.premultiplyAlpha=true;t.format=T.RGBAIntegerFormat;},
     t=>{t.colorSpace='display-p3';},t=>{t.image.data=new Uint8Array(new SharedArrayBuffer(16));},
     t=>{t.mipmaps=[{width:3,height:2,data:new Uint8Array(24)}];},t=>{t.flipY=true;t.addUpdateRange(0,4);}];
   for(const change of cases){const t=make();change(t);assert.throws(()=>p.prepare([t]));}

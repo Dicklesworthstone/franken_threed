@@ -496,7 +496,9 @@ function textureInspector(T,{
     for(let level=0;level<levels;level++)bytes+=Math.max(1,width>>level)*Math.max(1,height>>level)*channels*bpc*(volume?Math.max(1,layers>>level):layers);
     if(cube&&nativeAllocation==='default')bytes=24;
     if(bytes>maxTextureBytes)fail('LIMIT','Texture exceeds byte budget');
-    if(!nativeAllocation&&data&&t.premultiplyAlpha&&!nativeMedia)fail('FORMAT','Premultiplied byte data requires an explicit upload profile');
+    if(!nativeAllocation&&data&&t.premultiplyAlpha&&!nativeMedia&&
+        (t.format!==T.RGBAFormat||t.type!==T.UnsignedByteType||nativeCube&&cube))
+      fail('FORMAT','WebGL data premultiplication requires unsigned-byte RGBA storage');
     for(const {image,level} of uploads){
       if(!data){
         const bitmap=instance(image,'ImageBitmap');
@@ -697,6 +699,22 @@ export function createGpuThreeTextures(device,{
       else rs[++last]=b;}
     rs.length=last+1;return rs;
   }
+  // WebGL UNPACK_PREMULTIPLY_ALPHA_WEBGL truncates in the encoded byte
+  // domain. Pack only the requested pixels, leaving source and padding alone.
+  function premultiplyRGBA8(src,row,pitch,height,flipY){
+    const out=new Uint8Array(row*height);
+    for(let y=0;y<height;y++){
+      let i=(flipY?height-1-y:y)*pitch;
+      for(let j=y*row,end=j+row;j<end;j+=4,i+=4){
+        const alpha=src[i+3];
+        out[j]=src[i]*alpha/255;
+        out[j+1]=src[i+1]*alpha/255;
+        out[j+2]=src[i+2]*alpha/255;
+        out[j+3]=alpha;
+      }
+    }
+    return out;
+  }
   function downsample(resource,d,force=false){
     if((d.manual||d.reservedMips)&&!force||d.levels===1)return;
     const key=(d.volume?'3d/':'2d/')+d.viewFormat,code=d.volume?VOLUME_MIP_SHADER:MIP_SHADER;
@@ -790,7 +808,8 @@ export function createGpuThreeTextures(device,{
           for(const range of ranges(t,d.width)){
             const pixel=Math.floor(range.start/4),x=pixel%d.width,y=Math.floor(pixel/d.width),width=Math.ceil(range.count/4);
             if(width){const source=t.image.data,offset=y*pitch+x*4*d.bpc;
-              const data=new Uint8Array(source.buffer,source.byteOffset+offset,source.byteLength-offset);
+              const src=new Uint8Array(source.buffer,source.byteOffset+offset,source.byteLength-offset);
+              const data=d.premultiplyAlpha?premultiplyRGBA8(src,width*4,pitch,1,false):src;
               native(()=>device.queue.writeTexture({texture:a.texture,origin:[x,y,0]},data,{bytesPerRow:pitch},[width,1,1]));}
             if(width)stats.writeCalls++;
           }
@@ -803,9 +822,10 @@ export function createGpuThreeTextures(device,{
           // r186's typed-data helper flips the base after every authored mip
           // upload, for 2D and cube data. Higher mip rows remain unchanged.
           const flipY=(d.nativeData||nativeCube&&d.cube)&&d.manual?d.flipY&&level===0&&d.levels%2===1:d.flipY;
-          if(flipY){data=new Uint8Array(row*image.height);for(let y=0;y<image.height;y++)data.set(src.subarray((image.height-1-y)*pitch,(image.height-1-y)*pitch+row),y*row);}
+          if(d.premultiplyAlpha)data=premultiplyRGBA8(src,row,pitch,image.height,flipY);
+          else if(flipY){data=new Uint8Array(row*image.height);for(let y=0;y<image.height;y++)data.set(src.subarray((image.height-1-y)*pitch,(image.height-1-y)*pitch+row),y*row);}
           const size=[image.width,image.height,1];
-          native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:flipY?row:pitch},size));stats.writeCalls++;
+          native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:flipY||d.premultiplyAlpha?row:pitch},size));stats.writeCalls++;
         }
       }else if(!d.video||d.videoReady)for(const {image,level,layer} of d.uploads){
         native(()=>device.queue.copyExternalImageToTexture({source:image,flipY:d.flipY},
@@ -814,7 +834,7 @@ export function createGpuThreeTextures(device,{
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }
       let usedConditionedMips=false;
-      if(visualConditioning&&conditioningHints&&d.generate&&d.levels>1&&!d.cube&&!d.layered&&!d.blockUploads&&
+      if(visualConditioning&&conditioningHints&&!d.premultiplyAlpha&&d.generate&&d.levels>1&&!d.cube&&!d.layered&&!d.blockUploads&&
           d.channels===4&&d.bpc===1&&!d.manual&&!t.updateRanges.length&&d.uploads?.length===1&&d.uploads[0].image?.data){
         const hint=conditioningHints.get(t);
         if(hint){

@@ -27,7 +27,11 @@ RGBA sRGB textures use an unorm upload texture and sRGB sampling/render views;
 the encoded source bytes are not gamma-converted on the CPU. Linear-sRGB and
 NoColorSpace are sampled as linear numeric channels. The WebGL-compatible
 profile honors unpackAlignment and optional flipY without mutating source
-arrays; premultiplied DataTexture bytes require a separate explicit profile.
+arrays. For unsigned-byte RGBA data, `premultiplyAlpha` truncates each
+encoded color byte times alpha divided by 255, preserving the alpha byte.
+This applies to each uploaded face, authored mip and requested row range.
+Generated mips use the resulting GPU pixels. Other typed formats still
+require an explicit conversion profile for WebGL premultiplication.
 
 Already decoded HTMLImageElement, HTMLCanvasElement, OffscreenCanvas and sRGB
 ImageData use WebGPU external-image copies with the requested flip and alpha
@@ -126,8 +130,8 @@ own source generation, preventing accidental cross-domain acknowledgment.
 RGBA partial updates admit normalized bytes, half/float values and signed/unsigned
 8-, 16- and 32-bit integers. They execute the pinned uploader's component-to-pixel
 rounding, in-place row-local merging and range clearing. Source offsets preserve
-typed-array view offsets and byte-aligned row padding without converting numeric
-values or integer bits. Row-crossing/unsupported ranges
+typed-array view offsets and byte-aligned row padding. Only the explicit
+RGBA8 premultiplication above changes values. Row-crossing/unsupported ranges
 are rejected before writes. Only requested source pixels are published; an
 initial partial upload leaves the other native pixels zero-initialized. Mips
 are regenerated from GPU state after a partial update, not stale CPU neighbors.
