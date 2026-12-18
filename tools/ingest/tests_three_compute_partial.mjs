@@ -103,11 +103,19 @@ function consume(r, t) {
   try { return r.owner.resolve(lease); } finally { r.owner.release(lease); }
 }
 async function publicRig() {
-  const r = poolRig(), events = [], buffers = new Map();
+  const r = poolRig(), events = [], encoded = [], buffers = new Map();
   const gpu = {prepareSync: s => s, async prepare() {},
     upload(key, data) { const buffer = {data: [...data]}; buffers.set(key, buffer); return buffer; },
     getBuffer: key => buffers.get(key) ?? {}, release: key => buffers.delete(key),
-    dispatch(shader, groups, dimensions) { events.push({shader, groups, dimensions}); },
+    createDispatchGroup() {
+      const batch = [];
+      return {begin() {}, dispatch(shader, groups, dimensions) {
+        const command = {shader, groups, dimensions}; encoded.push(command); batch.push(command);
+      },
+        submit() { events.push(...batch); }, abort() { batch.length = 0; }};
+    },
+    async validationSnapshot() {},
+    async readCaptured(_attribute, _request, sourceCompletion) { await sourceCompletion(); return this.read(); },
     async whenIdle() {}, async read() { return new ArrayBuffer(4); }, dispose() {}};
   const context = vm.createContext({console, ArrayBuffer, DataView, Uint8Array, Uint16Array, Uint32Array,
     Int8Array, Int16Array, Int32Array, Float32Array, Map, Set, WeakMap, WeakSet});
@@ -115,7 +123,10 @@ async function publicRig() {
     for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
   }, {context});
   const modules = new Map([
-    ['./gpu_compute.mjs', synthetic({createGpuCompute: () => gpu})],
+    ['./gpu_compute.mjs', synthetic({...await import('./gpu_compute.mjs'), createGpuCompute: () => gpu})],
+    ['./gpu_compute_attributes.mjs', synthetic(await import('./gpu_compute_attributes.mjs'))],
+    ['./three_storage_texture_copy.mjs', synthetic(await import('./three_storage_texture_copy.mjs'))],
+    ['./three_node_shadows.mjs', synthetic(await import('./three_node_shadows.mjs'))],
     ['./gpu_compute_texture_copy.mjs', synthetic({copyComputeBufferToTarget: async (_a, _b, _c, _d, _e, o) => o.sourceCompletion()})],
     ['./three_storage_textures.mjs', synthetic({createThreeStorageTextures: () => r.storage, inspectThreeStorageTexture() {}})],
     ['./three_textures.mjs', synthetic({createGpuThreeTextures: () => r.pool})],
@@ -134,11 +145,15 @@ async function publicRig() {
   class Base {
     constructor() {
       this.isF3DRenderer = this.isWebGPURenderer = this._initialized = true; this._device = {limits: {}, features: new Set()};
-      this._targetLifetime = new AbortController(); this._targets = {capture: t => t}; this._backend = {};
+      this._targetLifetime = new AbortController(); this._targets = {capture: t => t, retainGeneration: () => () => {}}; this._backend = {};
       this._nodes = {nodeFrame: {updateNode: fn => fn(), updateBeforeNode: fn => fn(), updateAfterNode: fn => fn()}};
       this.info = {calls: 0, compute: {calls: 0, frameCalls: 0}}; this.queue = [];
     }
-    _enqueue(request) { if (this.queueFailure) throw this.queueFailure; this.queue.push(request); }
+    _enqueue(request) {
+      if (this.queueFailure) throw this.queueFailure;
+      this.queue.push(request);
+      if (!this._preparing) void this.flush();
+    }
     async flush() {
       while (this.queue.length) { const request = this.queue.shift();
         try { request.resolve(await request.issue()); } catch (error) { request.reject(error); } }
@@ -147,7 +162,7 @@ async function publicRig() {
     dispose() { this._disposed = true; }
   }
   const Renderer = module.namespace.withThreeCompute(Base, {REVISION: '186', WGSLNodeBuilder: Builder});
-  return {...r, renderer: new Renderer(), events};
+  return {...r, renderer: new Renderer(), events, encoded};
 }
 const seen = r => r.events.map(e => bytes(e.groups[0].entries[0].resource));
 
@@ -183,6 +198,14 @@ test('unpack-aligned rows use padded byte offsets and never upload padding as te
   const r = poolRig(), t = new Texture({width: 3, height: 2, alignment: 8}); consume(r, t);
   t.image.data.fill(9); t.updateRanges = [{start: 12, count: 4}]; t.touch();
   const got = bytes(consume(r, t)); assert.deepEqual(got, [...Array(16).fill(1), ...Array(4).fill(9), ...Array(12).fill(1)]); r.owner.dispose();
+});
+test('flipped row patches compose into the opposite padded row before the full snapshot upload', () => {
+  const r = poolRig(), t = new Texture({width: 3, height: 2, alignment: 8}); t.flipY = true;
+  consume(r, t); t.image.data.fill(9); t.image.data.set([2,3,4,5], 20);
+  t.updateRanges = [{start: 16, count: 4}]; t.touch();
+  const got = bytes(consume(r, t));
+  assert.deepEqual(got, [...Array(4).fill(1), 2,3,4,5, ...Array(24).fill(1)]);
+  r.owner.dispose();
 });
 test('zero-count row updates retain prior pixels and are acknowledged only on submission', () => {
   const r = poolRig(), t = new Texture(); consume(r, t); t.image.data.fill(6);
@@ -257,7 +280,7 @@ test('replacement budgets charge the old baseline until the replacement commits'
 });
 test('invalid partial layouts and rows are refused before any snapshot or upload', () => {
   for (const mutate of [t => t.updateRanges.push({start: 12, count: 8}), t => t.updateRanges.push({start: -1, count: 1}),
-    t => { t.flipY = true; t.updateRanges.push({start: 0, count: 4}); },
+    t => { t.flipY = true; t.updateRanges.push({start: 12, count: 8}); },
     t => { t.mipmaps = [{data: t.image.data}]; t.updateRanges.push({start: 0, count: 4}); }]) {
     const r = poolRig(), t = new Texture(); mutate(t);
     assert.throws(() => r.owner.captureBinding(sampled(t)), {code: 'THREE_COMPUTE_TEXTURE_RANGES'});
@@ -300,7 +323,11 @@ test('after-update nested compute stays ordered and is not mistaken for transact
   const r = await publicRig(), t = new Texture(), child = kernel([sampled(t)]), parent = kernel([sampled(t)]);
   parent.after = [() => { t.image.data.fill(7); t.updateRanges = [{start: 0, count: 4}]; t.touch(); r.renderer.compute(child); }];
   r.renderer._preparing = true; const done = r.renderer.computeAsync(parent); await r.renderer.flush(); await done;
-  assert.deepEqual(seen(r), [Array(32).fill(1), [...Array(4).fill(7), ...Array(28).fill(1)]]); r.renderer.dispose();
+  // r186 encodes the parent before updateAfterForCompute, but the nested
+  // group reaches finishCompute and submits before its parent.
+  const original = Array(32).fill(1), patched = [...Array(4).fill(7), ...Array(28).fill(1)];
+  assert.deepEqual(seen({events:r.encoded}), [original, patched]);
+  assert.deepEqual(seen(r), [patched, original]); r.renderer.dispose();
 });
 test('partial input validation errors remain dependencies of wait/read/copy completion', async () => {
   const r = await publicRig(), t = new Texture(); t.updateRanges = [{start: 0, count: 4}]; r.renderer.compute(kernel([sampled(t)]));

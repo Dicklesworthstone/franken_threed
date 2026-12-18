@@ -458,9 +458,11 @@ test('ordinary sampled copies retain resident patches and isolate Source aliases
   await f.renderer.waitForGPU();
 });
 
-test('the generic row-update owner preserves GPU patches outside explicitly uploaded ranges', async t => {
+for (const flipY of [false,true])
+test(`the generic row-update owner preserves GPU patches outside explicitly uploaded ranges (flipY=${flipY})`, async t => {
   const f = cubeSetup(t, {native: false}), source = new f.T.DataTexture(rgba([21]), 1, 1);
   const destination = new f.T.DataTexture(rgba([1, 2, 3, 4]), 2, 2);
+  destination.flipY = flipY;
   let uploads = 0; destination.onUpdate = () => { uploads++; };
   f.renderer.copyTextureToTexture(source, destination, null, point(0, 0, 0));
   const old = f.inputs.captureBinding({texture: destination, isSampledTexture: true});
@@ -469,12 +471,12 @@ test('the generic row-update owner preserves GPU patches outside explicitly uplo
   destination.updateRanges.push({start: 8, count: 4}); destination.needsUpdate = true;
   const next = sampledNative(f, destination);
   assert.notEqual(next, oldNative);
-  assert.deepEqual(next.levels[0].data, rgba([21, 2, 93, 4]));
-  assert.deepEqual(oldNative.levels[0].data, rgba([21, 2, 3, 4]), 'earlier captured version retains its GPU contents');
+  assert.deepEqual(next.levels[0].data, rgba(flipY ? [21, 4, 93, 2] : [21, 2, 93, 4]));
+  assert.deepEqual(oldNative.levels[0].data, rgba(flipY ? [21, 4, 1, 2] : [21, 2, 3, 4]), 'earlier captured version retains its GPU contents');
   assert.equal(destination.updateRanges.length, 0); assert.equal(uploads, 2);
   destination.needsUpdate = true;
   const full = sampledNative(f, destination);
-  assert.deepEqual(full.levels[0].data, rgba([91, 92, 93, 94])); assert.equal(uploads, 3);
+  assert.deepEqual(full.levels[0].data, rgba(flipY ? [93, 94, 91, 92] : [91, 92, 93, 94])); assert.equal(uploads, 3);
   f.inputs.release(old); await f.renderer.waitForGPU();
 });
 

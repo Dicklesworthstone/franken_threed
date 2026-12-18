@@ -528,7 +528,7 @@ function textureInspector(T,{
     const images=uploads.map(entry=>entry.image);
     if(!Array.isArray(t.updateRanges))fail('RANGE','Expected source update ranges');
     if(!nativeAllocation&&t.updateRanges.length&&!(nativeMedia&&data&&!layered&&!cube)){
-      if(cube||layered||!data||manual||channels!==4||t.flipY)fail('RANGE','Partial source uploads require unflipped RGBA base pixels');
+      if(cube||layered||!data||manual||channels!==4)fail('RANGE','Partial source uploads require RGBA base pixels');
       for(const r of t.updateRanges){
         integer(r.start,0,width*height*4,'range start');integer(r.count,0,width*height*4-r.start,'range count');
         const x=Math.floor(r.start/4)%width,count=Math.ceil(r.count/4);
@@ -830,7 +830,8 @@ export function createGpuThreeTextures(device,{
           }
         }else if(t.updateRanges.length&&!d.native2DData){
           // r186's ranges count RGBA components for every scalar type. GL's
-          // row/skip pixel state addresses the padded source in bytes. An
+          // row/skip pixel state addresses the padded source in bytes. flipY
+          // acts inside each one-row rectangle, so both y offsets stay put. An
           // intrinsic byte view also avoids invoking application subarray or
           // species hooks that the pinned GL upload never calls.
           const rowBytes=d.width*4*d.bpc,pitch=Math.ceil(rowBytes/d.alignment)*d.alignment;

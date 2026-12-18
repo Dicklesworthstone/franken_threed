@@ -151,7 +151,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   // validates formats, row extents and device limits and uploads the completed
   // private image. Keeping the deltas on the CPU is necessary for queued older
   // versions; applying them to one mutable native texture would lose FIFO state.
-  function updatePlan(texture, shape) {
+  function updatePlan(texture, shape, seeded = false) {
     // Pinned WebGPUTextureUtils uploads an entire DataTexture image on every
     // requested version. Its row ranges are a WebGL upload contract only.
     if (shape.native2DData || shape.nativeAllocation) return null;
@@ -189,8 +189,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const rowBytes = width * channels * bpc, pitch = Math.ceil(rowBytes / alignment) * alignment;
     const spans = [];
     if (ranges.length) {
-      if (layers.length || shape.layered || channels !== 4 || shape.flipY)
-        fail('RANGES', 'Partial rows require unflipped RGBA base pixels');
+      if (layers.length || shape.layered || channels !== 4)
+        fail('RANGES', 'Partial rows require RGBA base pixels');
       for (const {start, count} of ranges) {
         if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 0 ||
             start + count > width * height * 4 || Math.floor(start / 4) % width + Math.ceil(count / 4) > width)
@@ -211,8 +211,11 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         // Source ranges count RGBA components, while UNPACK_ROW_LENGTH and
         // UNPACK_SKIP_PIXELS address whole pixels for every admitted scalar
         // type. Convert to byte spans only after source rounding/coalescing.
-        const pixel = Math.floor(start / 4), offset = Math.floor(pixel / width) * pitch + pixel % width * 4 * bpc;
-        if (count) spans.push([offset, Math.ceil(count / 4) * 4 * bpc]);
+        const pixel = Math.floor(start / 4), y = Math.floor(pixel / width), xBytes = pixel % width * 4 * bpc;
+        // r186 flips the upload rectangle, not the destination. A one-row
+        // patch is unchanged. Only a later full-image upload will flip again.
+        const targetY = shape.flipY && !seeded ? height - 1 - y : y;
+        if (count) spans.push([y * pitch + xBytes, Math.ceil(count / 4) * 4 * bpc, targetY * pitch + xBytes]);
       }
     } else {
       if (!shape.array || !positive(shape.layers) || pitch !== rowBytes)
@@ -224,7 +227,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         spans.push([layer * slice, slice]);
       }
     }
-    if (spans.some(([offset, size]) => !Number.isSafeInteger(offset + size) || offset + size > texture.image.data.byteLength))
+    if (spans.some(([offset, size, target = offset]) => {
+      const end = Math.max(offset, target) + size;
+      return !Number.isSafeInteger(end) || end > texture.image.data.byteLength;
+    }))
       fail('RANGES', 'Partial upload span exceeds the source data');
     return new Map([[texture.image, {level: null, spans}]]);
   }
@@ -351,9 +357,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (original.layerUpdates instanceof Set) texture.layerUpdates = new Set();
     return texture;
   }
-  function snapshot(original, shape, existingPixels = null, privateDestination = false) {
+  function snapshot(original, shape, existingPixels, {privateDestination, seeded}) {
     const texture = privateDescriptor(original);
-    const updates = updatePlan(original, shape), imageAtCapture = original.image;
+    const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
     const rangesAtCapture = original.updateRanges, rangeValues = (rangesAtCapture ?? []).map(r => ({ref: r, start: r.start, count: r.count}));
     const layersAtCapture = original.layerUpdates, layerValues = [...layersAtCapture ?? []];
     const dataAtCapture = imageAtCapture?.data, mipsAtCapture = original.mipmaps;
@@ -455,7 +461,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
             destination.set(new Uint8Array(previous.buffer, previous.byteOffset, Math.min(previous.byteLength, copy.byteLength)));
           }
           const incoming = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-          for (const [offset, size] of partial.spans) destination.set(incoming.subarray(offset, offset + size), offset);
+          for (const [offset, size, target = offset] of partial.spans) destination.set(incoming.subarray(offset, offset + size), target);
         } else {
           // Preserve compressed bit patterns and view ranges verbatim, including
           // HDR half-word views. Their element type is not a texel conversion.
@@ -637,7 +643,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // A sampler change must not reread an advancing video or wait for an
       // earlier bitmap capture to finish. Its accepted frame remains immutable.
       const mediaPixels = shape.nativeMedia && record?.source === original.source && record.version === original.version ? record.pixels : null;
-      const replacement = snapshot(original, shape, sharedPixels ?? mediaPixels, privateDestination);
+      const seeded = privateDestination && record?.privateDestination && record.key === shape.key && record.source === original.source;
+      const replacement = snapshot(original, shape, sharedPixels ?? mediaPixels, {privateDestination, seeded});
       const pixels = replacement.pixels;
       try { watch(original); }
       catch (error) { if (pixels.refs === 0) pixels.disposeImages?.(); throw error; }
@@ -651,8 +658,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (privateDestination) {
         replacement.privateDestination = true;
         replacement.texture.source = {...replacement.texture.source};
-        const partial = (replacement.partialRanges || replacement.partialLayers) &&
-          record?.key === replacement.key && record.source === replacement.source;
+        const partial = seeded && (replacement.partialRanges || replacement.partialLayers);
         // Even a full host upload of a layered mip allocation only writes level
         // zero. Keep higher GPU-produced levels across compatible sampler and
         // base-pixel updates, including pending copies earlier in the FIFO.

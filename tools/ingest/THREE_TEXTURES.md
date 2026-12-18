@@ -149,7 +149,9 @@ RGBA partial updates admit normalized bytes, half/float values and signed/unsign
 rounding, in-place row-local merging and range clearing. Source offsets preserve
 typed-array view offsets and byte-aligned row padding. Only the explicit
 RGBA8 premultiplication above changes values. Row-crossing/unsupported ranges
-are rejected before writes. Only requested source pixels are published; an
+are rejected before writes. The WebGL flip operates within each uploaded
+rectangle, so a one-row patch keeps both its source and destination row
+even when the full image was flipped. Only requested source pixels are published; an
 initial partial upload leaves the other native pixels zero-initialized. Mips
 are regenerated from GPU state after a partial update, not stale CPU neighbors.
 

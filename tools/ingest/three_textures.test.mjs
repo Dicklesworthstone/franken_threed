@@ -311,7 +311,7 @@ test('unsupported sources, missing readiness and incomplete pyramids fail explic
   const cases=[t=>{t.version=0;},t=>{t.source.dataReady=false;},t=>{t.type=T.FloatType;},
     t=>{t.minFilter=T.LinearMipmapLinearFilter;},t=>{t.anisotropy=17;},t=>{t.premultiplyAlpha=true;t.format=T.RGBAIntegerFormat;},
     t=>{t.colorSpace='display-p3';},t=>{t.image.data=new Uint8Array(new SharedArrayBuffer(16));},
-    t=>{t.mipmaps=[{width:3,height:2,data:new Uint8Array(24)}];},t=>{t.flipY=true;t.addUpdateRange(0,4);}];
+    t=>{t.mipmaps=[{width:3,height:2,data:new Uint8Array(24)}];},t=>{t.flipY=true;t.addUpdateRange(4,8);}];
   for(const change of cases){const t=make();change(t);assert.throws(()=>p.prepare([t]));}
   assert.equal(d.textures.length,0);p.dispose();assert.throws(()=>p.update([]),{code:'THREE_TEXTURE_DISPOSED'});
 });
@@ -429,8 +429,8 @@ const rgbaStorageTypes = [
   ['ShortType', Int16Array, true, 'SHORT'], ['UnsignedShortType', Uint16Array, true, 'UNSIGNED_SHORT'],
   ['IntType', Int32Array, true, 'INT'], ['UnsignedIntType', Uint32Array, true, 'UNSIGNED_INT'],
 ];
-for (const [name, Kind, integral, glType] of rgbaStorageTypes)
-test(`partial ${integral ? 'integer ' : ''}${name} uploads and queued captures match pinned source bytes and histories`, async t => {
+for (const flipY of [false,true]) for (const [name, Kind, integral, glType] of rgbaStorageTypes)
+test(`partial ${flipY ? 'flipped ' : ''}${integral ? 'integer ' : ''}${name} uploads and queued captures match pinned source bytes and histories`, async t => {
   const {WebGLTextures} = await import(pathToFileURL(path.join(root, 'src/renderers/webgl/WebGLTextures.js')));
   const {WebGLProperties} = await import(pathToFileURL(path.join(root, 'src/renderers/webgl/WebGLProperties.js')));
   const bpc = Kind.BYTES_PER_ELEMENT, width = 3, height = 3, pitch = Math.ceil(width * 4 * bpc / 8) * 8;
@@ -439,7 +439,7 @@ test(`partial ${integral ? 'integer ' : ''}${name} uploads and queued captures m
     // mixing of component, pixel and byte offsets, including 16/32-bit storage.
     const data = new Kind(pitch * height / bpc + 6).subarray(2, -4);
     const texture = new T.DataTexture(data, width, height, integral ? T.RGBAIntegerFormat : T.RGBAFormat, T[name]);
-    texture.unpackAlignment = 8; texture.needsUpdate = true; return texture;
+    texture.unpackAlignment = 8; texture.flipY = flipY; texture.needsUpdate = true; return texture;
   };
   const a = makeTexture(), b = makeTexture(), captured = makeTexture(), d = textureDevice(), p = pool(d, {webglVersioning: true});
   const capturedDevice = textureDevice(), snapshots = createThreeComputeTextures({storage: {async whenIdle() {}, validateDispatch() {}},

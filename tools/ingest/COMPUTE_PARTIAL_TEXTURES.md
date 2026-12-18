@@ -27,7 +27,11 @@ texture.needsUpdate = true;
 renderer.compute(kernelReadingTexture);
 ```
 
-The row must fit within the inspector's admitted unflipped RGBA byte base image.
+The row must fit within the inspector's admitted RGBA base image.
+With `flipY`, each one-row patch stays at its requested GPU row. The private
+snapshot stores it in the opposite row when the next upload will flip the
+whole image. A GPU-seeded copy already holds the previous pixels and receives
+the patch directly at the requested row.
 Coalescing, component-to-pixel rounding and UNPACK_ALIGNMENT offsets follow the
 existing `three_textures.mjs` uploader. Public range order/objects are not sorted
 or merged by capture. Array-layer requests use tightly packed whole layers and

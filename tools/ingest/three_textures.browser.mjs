@@ -48,6 +48,10 @@ export async function runThreeTextureSceneChecks(device,T){
       bytes=await image();pixel(bytes,32,16,[0,255,0,255],'unflipped upper UV row');pixel(bytes,32,48,[255,0,0,255],'unflipped lower UV row');
       rows.flipY=true;rows.needsUpdate=true;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
       bytes=await image();pixel(bytes,32,16,[255,0,0,255],'flipped upper UV row');pixel(bytes,32,48,[0,255,0,255],'flipped lower UV row');
+      rows.image.data.set([0,0,255,255,255,255,0,255]);rows.addUpdateRange(0,4);rows.needsUpdate=true;
+      bridge.render(camera,frame);await bridge.whenIdle();bytes=await image();
+      pixel(bytes,32,16,[255,0,0,255],'flipped row neighbor stays resident');
+      pixel(bytes,32,48,[0,0,255,255],'single-row patch keeps its destination');
       const checker=[];for(let y=0;y<4;y++)for(let x=0;x<4;x++){const value=(x+y)%2?255:0;checker.push(value,value,value,255);}
       const mips=texture(checker,4,4);mips.colorSpace=T.SRGBColorSpace;mips.generateMipmaps=true;mips.minFilter=T.LinearMipmapLinearFilter;
       mips.wrapS=T.RepeatWrapping;mips.wrapT=T.RepeatWrapping;mips.repeat.set(128,128);material.map=mips;
