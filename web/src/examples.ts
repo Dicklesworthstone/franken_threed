@@ -29,13 +29,13 @@ const teaserScenes = TEASER.map((slug) => data.scenes.find((s) => s.slug === slu
 if (teaserScenes.some((s) => !s) || !data.scenes.some((s) => s.slug === OPEN)) throw Error("A featured example is missing from studio40.json");
 
 /** The two real pages for an example (src/live.ts), when both loaded cleanly in Chrome. */
-type Live = { route: string; studio: string; stock: string; bytes: { studio: number; stock: number; elsewhere?: number }; problems: string[] };
+type Live = { route: string; studio: string; stock: string; steer: boolean; bytes: { studio: number; stock: number; elsewhere: number }; problems: string[] };
 const lives = liveData.scenes as Record<string, Live>;
 const live = (slug: string) => {
   const l = lives[slug];
   if (!l || l.problems.length) return undefined;
-  const total = l.bytes.stock + l.bytes.studio + (l.bytes.elsewhere ?? 0);
-  return { stock: l.stock, studio: l.studio, size: `${Math.max(1, Math.round(total / 1e6))} MB` };
+  const mb = Math.max(1, Math.round((l.bytes.stock + l.bytes.studio + l.bytes.elsewhere) / 1e6));
+  return { stock: l.stock, studio: l.studio, steer: l.steer, mb, size: `${mb} MB` };
 };
 const liveCount = data.scenes.filter((s) => live(s.slug)).length;
 
@@ -94,7 +94,10 @@ function viewer(a: Asset) {
 
 export const examplesNav = `<a href="/">Front page</a><a href="#viewer">Viewer</a><a href="#all">All ${data.scenes.length}</a><a href="#method">Method</a>`;
 
-export const examplesDescription = `${data.scenes.length} official Three.js r186 examples, live in your browser as published and again after f3d build with Studio, with matched captures.`;
+export const examplesDescription =
+  liveCount === data.scenes.length
+    ? `${data.scenes.length} official Three.js r186 examples, live in your browser as published and again after f3d build with Studio, with matched captures.`
+    : `${data.scenes.length} official Three.js r186 examples as published and again after f3d build with Studio, with matched captures and ${liveCount} of them live in your browser.`;
 const liveLede =
   liveCount === data.scenes.length
     ? "Both versions of every one run live right here, under one seam, and captures from the same camera stand in while they load."
@@ -105,7 +108,7 @@ export function examplesPage(a: Asset) {
 <section class="hero xhero" aria-labelledby="hero-title"><div class="hero-bg" aria-hidden="true"></div><div class="wrap">
 <div class="hero-copy"><p class="pill"><span class="pulse" aria-hidden="true"></span>Studio on the Three.js examples<span class="sep" aria-hidden="true"></span><span class="warn">r186 · live</span></p>
 <h1 class="d1" id="hero-title">${title(`${words(data.scenes.length)} Three.js examples, *relit*.`)}</h1>
-<div class="hero-side"><p class="lede">We took ${data.scenes.length} of the official Three.js examples, ran each one through <code>f3d build</code> with its default Studio look. ${liveLede}</p>
+<div class="hero-side"><p class="lede">We took ${data.scenes.length} of the official Three.js examples and ran each one through <code>f3d build</code> with its default Studio look. ${liveLede}</p>
 <div class="cta"><a class="btn go" href="#viewer">Open the viewer${icon("down")}</a><a class="btn" href="#all">See all ${data.scenes.length}</a></div></div></div>
 ${strip()}
 </div></section>
@@ -116,7 +119,7 @@ ${strip()}
 <section class="sec" id="method" aria-labelledby="method-title"><div class="wrap"><div class="sec-head reveal"><h2 class="d3" id="method-title">${title("How these were *made*.")}</h2></div>
 <ul class="xmethod reveal">
 <li><b>The pages</b><span>${copy(`Each example is the page Three.js publishes at r186 (\`${data.three.split(" at ")[1]!.slice(0, 8)}\`). The Studio side is the same page after \`f3d build\` with its automatic defaults.`)}</span></li>
-<li><b>Live</b><span>${copy(`The viewer loads both real pages from this site: the example exactly as published, and the folder \`f3d build\` wrote for it, as built. A drag in the picture reaches both at the same spot, so the two cameras turn together. Live runs where WebGPU does: recent Chrome, Edge and Safari.`)}</span></li>
+<li><b>Live</b><span>${copy(`The viewer loads both real pages from this site: the example exactly as published, and the folder \`f3d build\` wrote for it, as built. A drag in the picture reaches both at the same spot, so in an example with camera controls the two cameras turn together. Live runs where WebGPU does: recent Chrome, Edge and Safari.`)}</span></li>
 <li><b>The captures</b><span>${copy(`For the main views both sides run on a fixed clock with seeded randomness, so each pair shows the same moment from the same camera. Orbit views come from running pages that repeat one pointer gesture on both sides.`)}</span></li>
 <li><b>The machine</b><span>${copy(`Captured on ${data.machine}, ${data.size[0]} × ${data.size[1]} at a device pixel ratio of 1, on ${new Date(`${data.captured}T12:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" })}.`)}</span></li>
 <li><b>The renderer</b><span>${copy(`${ours} examples draw through FrankenThreeD’s WebGPU renderer. The other ${data.scenes.length - ours} keep their own Three.js renderer, and Studio relights them there. Each card says which.`)}</span></li>
@@ -137,3 +140,5 @@ export const teaser = (a: Asset) =>
   `<div class="xall" data-fig="cards"><ul class="xgrid six">${teaserScenes.map((s) => card(a, s, `/examples/#${s.slug}`)).join("")}</ul><div class="xmore"><a class="btn go" href="/examples/">Compare all ${data.scenes.length} examples${icon("right")}</a><p>${views} viewpoints, each captured from the same camera in stock Three.js r186 and in Studio.</p></div></div>`;
 
 export const studioCount = data.scenes.length;
+export const liveNote =
+  liveCount === studioCount ? " Open one to run both versions live." : liveCount ? ` ${liveCount} of them run both versions live.` : "";

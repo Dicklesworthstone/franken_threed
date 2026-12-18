@@ -58,6 +58,9 @@ for (const page of pages) {
       if (url!.length > 1 && !seen.has(url!.slice(1))) problems.push(`${name}: anchor ${url} has no target`);
     } else if (local(url!) && !resolves(url!)) problems.push(`${name}: ${url} does not resolve`);
   }
+  // The viewer reads its pictures and live pages from JSON, which the pass above strips with the scripts.
+  for (const [, json] of html.matchAll(/<script type="application\/json" data-scenes>([\s\S]*?)<\/script>/g))
+    for (const [, url] of json!.matchAll(/"(\/[^"]*)"/g)) if (!resolves(url!)) problems.push(`${name}: ${url} in the viewer data does not resolve`);
   for (const [, set] of markup.matchAll(/\ssrcset="([^"]+)"/g))
     for (const part of set!.split(",")) if (!resolves(part.trim().split(" ")[0]!)) problems.push(`${name}: ${part.trim()} does not resolve`);
   for (const [tag] of markup.matchAll(/<img\b[^>]*>/g)) {

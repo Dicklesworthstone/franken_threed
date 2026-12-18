@@ -3000,10 +3000,14 @@ a.file:hover {
 .xstage.is-live .live {
   opacity: 1;
 }
-.xstage.is-live {
+/* Live, only the seam moves the cut; the rest of the picture turns cameras where an example has controls. */
+.xstage.is-live:not([data-mode="flip"]) {
+  cursor: default;
+}
+.xstage.is-live.steer {
   cursor: grab;
 }
-.xstage.is-live:active {
+.xstage.is-live.steer:active {
   cursor: grabbing;
 }
 .xstage.is-live .seam {

@@ -17,8 +17,11 @@ interface Scene {
   href: string;
   main: Pair;
   orbit?: Pair;
-  live?: Pair & { size: string };
+  /** `steer`: the example has camera controls, so a drag turns its camera. */
+  live?: Pair & { steer: boolean; size: string; mb: number };
 }
+/** Above this, an example waits for Run live instead of loading as the viewer steps onto it. */
+const HEAVY_MB = 40;
 type Frame = HTMLIFrameElement & { held?: Element | null };
 type FrameWindow = Window & typeof globalThis;
 
@@ -112,7 +115,7 @@ export default function gallery(root: HTMLElement) {
   // Touch screens have no keys to mention, and a phone stacks the pair instead of setting it side by side.
   function howTo() {
     const touch = matchMedia("(hover: none)").matches;
-    const turn = isLive() ? " Drag the scene to turn both cameras." : "";
+    const turn = isLive() && scenes[at]!.live?.steer ? " Drag the scene to turn both cameras." : "";
     if (mode === "flip") return `Showing ${flipLabel()}. ${touch ? "Tap the picture to switch." : "Click the picture or press F to switch."}${turn}`;
     if (mode === "pair") return `${matchMedia("(max-width: 699px)").matches ? "Stock Three.js on top, Studio below." : "Stock Three.js on the left, Studio on the right."}${turn}`;
     if (isLive()) return `Drag the seam to compare.${turn}`;
@@ -206,10 +209,11 @@ export default function gallery(root: HTMLElement) {
     }
     frames = [];
     liveBox.hidden = true;
-    stage.classList.remove("is-live", "warming");
+    stage.classList.remove("is-live", "warming", "steer");
     angles.hidden = !scenes[at]!.orbit;
   }
 
+  // `auto` is any start the visitor did not ask for by pressing Run live: arriving, or stepping while live.
   async function goLive(auto = false) {
     drop();
     const mine = job;
@@ -219,9 +223,15 @@ export default function gallery(root: HTMLElement) {
       if (wanted) say(`${s.title} shows its captures here. The next example runs live again.`);
       return;
     }
+    if (auto && s.live.mb > HEAVY_MB) {
+      button("off");
+      say(`${s.title} fetches about ${s.live.size} to run live, so it waits for Run live.`);
+      return;
+    }
     button("loading");
     if (!(await gpu())) {
       wanted = false;
+      drop();
       button("off");
       if (!auto)
         say(
@@ -278,6 +288,7 @@ export default function gallery(root: HTMLElement) {
       for (const f of frames) f.contentDocument?.querySelector<HTMLElement>(".lil-gui.root:not(.closed) > .title")?.click();
     stage.classList.remove("warming");
     stage.classList.add("is-live");
+    stage.classList.toggle("steer", !!scenes[at]!.live?.steer);
     button("on");
     say(`Live: both pages are running in your browser. ${howTo()}`);
   }
@@ -306,6 +317,8 @@ export default function gallery(root: HTMLElement) {
       }) ?? frames[0];
     if (!anchor) return;
     const from = anchor.getBoundingClientRect();
+    // Frames scrolled out of sight are hidden and have no size until the observer shows them again.
+    if (!from.width || !from.height) return;
     const u = (e.clientX - from.left) / from.width;
     const v = (e.clientY - from.top) / from.height;
     for (const f of frames) {
@@ -325,9 +338,15 @@ export default function gallery(root: HTMLElement) {
     if (e.type === "pointerup" || e.type === "pointercancel") anchor = undefined;
   }
 
+  // Set below on a roomy desktop; the visitor's own choice on the button ends it.
+  let sight: IntersectionObserver | undefined;
   liveButton.addEventListener("click", () => {
-    wanted = !wanted;
-    if (wanted) return void goLive();
+    sight?.disconnect();
+    if (!frames.length) {
+      wanted = true;
+      return void goLive();
+    }
+    wanted = false;
     drop();
     button("off");
     say(`Stopped. ${howTo()}`);
@@ -340,10 +359,10 @@ export default function gallery(root: HTMLElement) {
   const roomy = matchMedia("(hover: hover) and (pointer: fine) and (min-width: 900px)").matches;
   const saving = (navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData;
   if (roomy && !saving && !reduced) {
-    const sight = new IntersectionObserver(
-      ([e]) => {
+    sight = new IntersectionObserver(
+      ([e], seen) => {
         if (!e?.isIntersecting) return;
-        sight.disconnect();
+        seen.disconnect();
         wanted = true;
         void goLive(true);
       },
@@ -378,7 +397,7 @@ export default function gallery(root: HTMLElement) {
     if (how.history) history.replaceState(null, "", `#${s.slug}`);
     if (how.scroll && !document.body.classList.contains("expanded")) root.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "start" });
     void paint();
-    if (wanted) void goLive();
+    if (wanted) void goLive(true);
   }
 
   for (const b of $$<HTMLButtonElement>(root, "[data-step]")) b.addEventListener("click", () => show(at + Number(b.dataset.step), { history: true }));

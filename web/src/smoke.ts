@@ -172,6 +172,9 @@ async function examples(name: string, viewport: { width: number; height: number 
 
   // Live: a desktop starts both pages by itself, a phone on the button. Both frames must draw, and a drag must reach both.
   await page.evaluate(() => document.getElementById("viewer")!.scrollIntoView());
+  // Sponza fetches about 56 MB from GitHub, so it waits for Run live instead of loading as the viewer steps onto it.
+  if ((await title()) === "Sponza atrium" && (await page.locator(".xstage .live iframe").count())) fail(`${name} examples: Sponza loaded live without being asked`);
+  await page.locator('[data-step="1"]').click();
   if (mobile) await page.locator("[data-live]").click();
   const liveOk = await page
     .waitForFunction(() => document.querySelector(".xstage")!.classList.contains("is-live"), null, { timeout: 90_000 })
@@ -191,6 +194,7 @@ async function examples(name: string, viewport: { width: number; height: number 
     );
     if (drawn.length !== 2 || !drawn.every(Boolean)) fail(`${name} examples: live frames ${JSON.stringify(drawn)}`);
     await page.locator(".xstage").evaluate((el) => el.scrollIntoView({ block: "center", behavior: "instant" }));
+    await page.waitForTimeout(300);
     const box = (await page.locator(".xstage").boundingBox())!;
     await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.5);
     await page.mouse.down();
