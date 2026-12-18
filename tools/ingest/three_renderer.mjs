@@ -2322,9 +2322,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const nodeCaptureDeferred = native && !this._initialized;
       const request = {frame, nativeRenderDepth, depthClearValue, stencilClearValue,
         resolveColor: !(this._shaderEncodedOutput && clearOnly && destination.shape?.sampleCount > 1)};
-      // Queued renders capture a fresh pose. Preserve camera identity separately
-      // so the transition to immediate rendering does not look like a cut.
-      if (destination === this && !resolvedVisualPreset.isParity) request.visualCamera = camera;
+      // Queued poses and pass snapshots can be fresh objects even when
+      // the source scene and camera still share the same visual history.
+      if (destination === this && !resolvedVisualPreset.isParity) {
+        request.visualCamera = camera;
+        if (snapshot) request.visualScene = scene;
+      }
       if (target && !this._shaderEncodedOutput && captureCameras) {
         // Freeze the source descriptor at beginRender, not during compilation
         // or after queued object/node updates. A clear establishes the same
@@ -3001,7 +3004,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       return request.frame.operations ? request.frame.operations.run(() => this._submitFrame(request)) : this._submitFrame(request);
     }
     _submitFrame({scene, camera, frame, destination, mipLevel = 0, face = 0, generateCubeMipmaps = false, generateColorMipmaps = null, programFrame, programTextures, snapshot, overrideSnapshot, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, hiddenObjects = null, sortState, clearOnly, outputPass = false, initializeOutputDepth = null, canvasFrameToken = null,
-      webglSourceCamera = null, passCameraRequired = false, resolveColor = true, visualCamera,
+      webglSourceCamera = null, passCameraRequired = false, resolveColor = true, visualCamera, visualScene,
       sourceTarget = destination === this ? null : destination.target, deferred = false, resetFrame = null}) {
       const cameraSafe = webglSourceCamera || programFrame?.toneMappingChunk !== undefined || programFrame?.uniformSnapshots
         ? materialFrame?.cameraSafe?.() : true;
@@ -3219,6 +3222,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               ...(governorSample ? {governorSample} : {}),
               ...(idleState ? {idleState} : {}),
               ...(visualCamera ? {visualCamera} : {}),
+              ...(visualScene ? {visualScene} : {}),
               ...(studioGroundPayload ? {studioGround: studioGroundPayload} : {})},
               this._hdr ? {...frame, outputEnabled: nodeFrame?.phases?.output !== false} : frame, {frameToken: canvasFrameToken});
           }

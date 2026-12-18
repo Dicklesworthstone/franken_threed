@@ -192,6 +192,43 @@ test('forward draws preserve fog and background policy without assuming borrowed
   drained(f);
 });
 
+test('a static camera clears its pan in command order while object motion survives until a cut', async () => {
+  const {f, compute} = studioFixture();
+  const pipeline = await createGpuTextureVisualPipeline(f.device, {
+    visualPreset: 'studio', outputFormat: 'rgba16float', sampleCount: 1, enableAutoExposure: false,
+  });
+  const inputs = {
+    colorTexture: f.texture(), depthTexture: f.texture(16, 8, 'depth32float'),
+    targetTexture: null, hdrPassThrough: true, enableMotionBlur: true, objectMotionTexture: f.texture(),
+  };
+  const pan = new Float32Array(16);
+  pan[0] = pan[5] = pan[15] = 1;
+  pan[12] = 0.1;
+  const frame = (prevClipFromCurView, resetHistory, cut, moving) => {
+    compute.length = 0;
+    const encoder = f.device.createCommandEncoder();
+    const result = pipeline.executeTextureFrame(encoder, {...inputs, prevClipFromCurView, resetHistory});
+    const commands = encoder.finish();
+    const clear = commands.passes.find(p => p.descriptor.label === 'f3d-texvis-zero-camera-motion');
+    const ran = name => compute.some(([, label]) => label === 'f3d-texvis-' + name);
+    assert.equal(result.effectiveReset, cut);
+    assert.equal(ran('cam-vel'), moving);
+    assert.equal(Boolean(clear), !moving);
+    if (clear) assert.deepEqual(clear.descriptor.colorAttachments[0].clearValue, [0, 0, 0, 0]);
+    assert.equal(ran('motion-merge'), !cut);
+    assert.equal(ran('motion-blur-tile'), !cut);
+    assert.equal(result.velocityTexture.label, cut ? 'f3d-tv-cam-vel' : 'f3d-tv-merged-vel');
+    f.device.queue.submit([commands]);
+  };
+  frame(pan, false, true, false); // First frame has no usable predecessor.
+  frame(pan, false, false, true);
+  frame(null, false, false, false);
+  frame(pan, true, true, false);
+  frame(pan, false, false, true);
+  pipeline.dispose();
+  drained(f);
+});
+
 test('optional visual textures follow actual draws and are shared between uniform slots', async () => {
   const {f} = studioFixture();
   const pipeline = await createGpuTextureVisualPipeline(f.device, {

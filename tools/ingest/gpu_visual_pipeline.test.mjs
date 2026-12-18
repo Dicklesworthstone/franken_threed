@@ -1794,11 +1794,18 @@ test('extractVisualCameraAndLightParams extracts exact Perspective/Ortho project
   const captured = {...camA};
   const queued = extractVisualCameraAndLightParams({camera: captured, visualCamera: camA, scene}, state);
   assert.equal(queued.resetHistory, false, 'a fresh snapshot of the same source camera keeps history');
+  const queuedScene = extractVisualCameraAndLightParams({
+    camera: captured, visualCamera: camA, scene: {...scene}, visualScene: scene,
+  }, state);
+  assert.equal(queuedScene.resetHistory, false, 'a fresh pass snapshot retains the source scene identity');
+  const sceneCut = extractVisualCameraAndLightParams({camera: camA, scene: {...scene}}, {...state});
+  assert.equal(sceneCut.resetHistory, true, 'a second scene using the same camera starts a new history');
   const cut = extractVisualCameraAndLightParams({camera: captured, visualCamera: {...camA}, scene}, {...state});
   assert.equal(cut.resetHistory, true, 'different source cameras with identical transforms still cut');
   const badScene = {get children() { throw Error('scene unavailable'); }};
   assert.throws(() => extractVisualCameraAndLightParams({camera: captured, scene: badScene}, state), /scene unavailable/);
   assert.equal(state.camera, camA, 'failed light extraction must not publish a new pose over the old projection');
+  assert.equal(state.scene, scene);
   assert.deepEqual(r0.sunDirection, [1, 0, 0]);
   // World +X rotated by matrixWorldInverse -> view +Z (behind camera)
   assert.ok(Math.abs(r0.lightViewDir[2] - 1) < 1e-6 && Math.abs(r0.lightViewDir[0]) < 1e-6);

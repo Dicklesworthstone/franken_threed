@@ -1902,6 +1902,7 @@ export async function createGpuTextureVisualPipeline(device, {
       return () => texture ??= trackT(label, inW, inH, 'rgba16float');
     };
     const linearDepthTex = inlineDepth ? null : trackT('f3d-tv-lin-depth', inW, inH, 'r32float');
+    const camVel = trackT('f3d-tv-cam-vel', inW, inH, 'rgba16float', RENDER_ATTACHMENT);
     const hizMip4Tex = trackT('f3d-tv-hiz4', m4W, m4H, 'r32float');
     const textures = {
       inW, inH, outW, outH, m1W, m1H, m2W, m2H, m3W, m3H, m4W, m4H,
@@ -1926,7 +1927,11 @@ export async function createGpuTextureVisualPipeline(device, {
       ssrHalf, ssrFull, hdrPyramid,
       ssrWithProbes: scratch('f3d-tv-ssr-probes'),
       compositedHdr, compositedHdrView: compositedHdr.createView(),
-      camVel: trackT('f3d-tv-cam-vel', inW, inH, 'rgba16float'),
+      camVel,
+      clearCameraMotion: {
+        label: 'f3d-texvis-zero-camera-motion',
+        colorAttachments: [{view: camVel.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}],
+      },
       mergedVel: scratch('f3d-tv-merged-vel'),
       tsrHistory: [
         trackT('f3d-tv-tsr-hist0', outW, outH, 'rgba16float', COPY_DST),
@@ -2301,18 +2306,25 @@ export async function createGpuTextureVisualPipeline(device, {
       }
 
       // 4. Camera Velocity + Per-Object Motion Merge (MUST run BEFORE SSGI/SSR so they read current-frame activeVelTex!)
-      device.queue.writeBuffer(r.uCamVel, 0, packCameraVelocityUniforms({
-        width: inW, height: inH, tanHalfFovX: tanX, tanHalfFovY: tanY,
-        projOffsetX: pOffX, projOffsetY: pOffY, farPlane: far, orthographic,
-        prevClipFromCurView: prevClipFromCurView ?? undefined,
-      }));
-      dispatch(commandEncoder, camVelPipe, [
-        r.uCamVel, r.linearDepth, r.camVel,
-      ], wgInX, wgInY);
+      if (!effectiveReset && prevClipFromCurView?.length >= 16) {
+        device.queue.writeBuffer(r.uCamVel, 0, packCameraVelocityUniforms({
+          width: inW, height: inH, tanHalfFovX: tanX, tanHalfFovY: tanY,
+          projOffsetX: pOffX, projOffsetY: pOffY, farPlane: far, orthographic,
+          prevClipFromCurView,
+        }));
+        dispatch(commandEncoder, camVelPipe, [
+          r.uCamVel, r.linearDepth, r.camVel,
+        ], wgInX, wgInY);
+      } else {
+        // The extractor omits reprojection on a stationary view. Identity
+        // would mistake view-space positions for clip coordinates. Clear in
+        // command order so a stopped camera cannot inherit the previous pan.
+        commandEncoder.beginRenderPass(r.clearCameraMotion).end();
+      }
       passes += 1;
 
       let activeVelTex = r.camVel;
-      if (objectMotionTexture) {
+      if (objectMotionTexture && !effectiveReset) {
         device.queue.writeBuffer(r.uMotionMerge, 0, packMotionMergeUniforms({width: inW, height: inH, hasObjectMotion: true}));
         dispatch(commandEncoder, motionMergePipe, [
           r.uMotionMerge, objectMotionTexture, r.camVel, r.mergedVel(),
@@ -2718,7 +2730,7 @@ export async function createGpuTextureVisualPipeline(device, {
       passes += 1;
 
       let presentHdrTex = writeHist;
-      if (enableMotionBlur && progressiveN === 0) {
+      if (enableMotionBlur && !effectiveReset && progressiveN === 0) {
         const mbTileW = ceilDiv(outW, 16);
         const mbTileH = ceilDiv(outH, 16);
         const tileMaxTex = r.motionTileMax();

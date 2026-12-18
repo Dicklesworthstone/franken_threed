@@ -63,7 +63,7 @@ import { createWebGPURendererClass } from '/tools/ingest/three_renderer.mjs';
 const W = 256, H = 144;
 
 function attachSwapchainCapture(canvas, device, width, height) {
-  let curTex = null, want = false;
+  let curTex = null, want = false, copied = false;
   const bpr = Math.ceil((width * 4) / 256) * 256;
   const readBuf = device.createBuffer({ size: bpr * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const ctx = canvas.getContext('webgpu');
@@ -76,15 +76,21 @@ function attachSwapchainCapture(canvas, device, width, height) {
     const e = device.createCommandEncoder();
     e.copyTextureToBuffer({ texture: curTex }, { buffer: readBuf, bytesPerRow: bpr, rowsPerImage: height }, [width, height, 1]);
     origSub([e.finish()]);
+    copied = true;
   };
   return {
     async captureFrame(renderFn) {
+      // Scene passes can submit before this presentation acquires the canvas.
+      // Never copy from the previous, possibly expired swapchain texture.
+      curTex = null;
+      copied = false;
       want = true;
       try {
         await renderFn();
       } finally {
         want = false;
       }
+      if (!copied) throw new Error('No current canvas submission captured');
       await device.queue.onSubmittedWorkDone();
       await readBuf.mapAsync(GPUMapMode.READ);
       const raw = new Uint8Array(readBuf.getMappedRange());
@@ -253,14 +259,21 @@ async function run() {
       await renderer.renderAsync(scene, cam);
       sphere.position.x = 0.20;
       const px = await cap.captureFrame(() => renderer.renderAsync(scene, cam));
+      // The sphere still has motion, but the replacement camera has no
+      // shared history. Even with the shutter open the cut must be sharp.
+      sphere.position.x = 1.0;
+      const cutCamera = cam.clone();
+      const cut = await cap.captureFrame(() => renderer.renderAsync(scene, cutCamera));
       cap.dispose();
       renderer.dispose();
       canvas.remove();
-      return px;
+      return { px, cut };
     };
 
-    const pxSharp = await runMotionScene(false);
-    const pxBlur = await runMotionScene(0.85);
+    const { px: pxSharp, cut: cutSharp } = await runMotionScene(false);
+    const { px: pxBlur, cut: cutBlur } = await runMotionScene(0.85);
+    let cutMaxDiff = 0;
+    for (let i = 0; i < cutSharp.length; i++) cutMaxDiff = Math.max(cutMaxDiff, Math.abs(cutSharp[i] - cutBlur[i]));
 
     // Find the left-most red pixel of the crisp sphere along midline y = H/2,
     // then inspect the trailing silhouette halo 3..14 px LEFT of that crisp edge!
@@ -298,6 +311,7 @@ async function run() {
     }
 
     motionBlurTest = {
+      cutMaxDiff,
       sharpLeftEdge,
       sharpTrailRedExcess: +sharpTrailRedExcess.toFixed(2),
       blurTrailRedExcess: +blurTrailRedExcess.toFixed(2),
@@ -442,6 +456,8 @@ async function main() {
     report.motionBlurTest.staticCornerMaxDiff <= 2,
     `Stationary distant corner must hit uniform tile early-out (diff=${report.motionBlurTest.staticCornerMaxDiff})`,
   );
+
+  assert.equal(report.motionBlurTest.cutMaxDiff, 0, 'Camera cut must not blur using the previous shot');
 
   // Part 3: Parity isolation
   assert.equal(report.parityMaxPixelDiff, 0);

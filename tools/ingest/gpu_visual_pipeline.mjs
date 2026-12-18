@@ -680,8 +680,9 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   const tracked = Boolean(prevState && typeof prevState === 'object');
   // Commit the pose with its view-projection only after scene extraction
   // succeeds. An exception from a scene getter must leave both unchanged.
-  const pose = {};
-  const resetHistory = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose) && tracked;
+  const pose = {scene: input?.visualScene ?? scene};
+  const cameraCut = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose);
+  const resetHistory = tracked && (cameraCut || prevState.scene !== pose.scene);
   const {orthographic, near, far, fovYRadians, hasMw, fx, fy, fz} = pose;
 
   let orthoHalfWidth = 1.0;

@@ -67,7 +67,7 @@ import { createWebGPURendererClass } from '/tools/ingest/three_renderer.mjs';
 const W = 200, H = 120;
 
 function attachSwapchainCapture(canvas, device, width, height) {
-  let curTex = null, want = false;
+  let curTex = null, want = false, copied = false;
   const bpr = Math.ceil((width * 4) / 256) * 256;
   const readBuf = device.createBuffer({ size: bpr * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
   const ctx = canvas.getContext('webgpu');
@@ -80,15 +80,21 @@ function attachSwapchainCapture(canvas, device, width, height) {
     const e = device.createCommandEncoder();
     e.copyTextureToBuffer({ texture: curTex }, { buffer: readBuf, bytesPerRow: bpr, rowsPerImage: height }, [width, height, 1]);
     origSub([e.finish()]);
+    copied = true;
   };
   return {
     async captureFrame(renderFn) {
+      // Scene passes can submit before this presentation acquires the canvas.
+      // Never copy from the previous, possibly expired swapchain texture.
+      curTex = null;
+      copied = false;
       want = true;
       try {
         await renderFn();
       } finally {
         want = false;
       }
+      if (!copied) throw new Error('No current canvas submission captured');
       await device.queue.onSubmittedWorkDone();
       await readBuf.mapAsync(GPUMapMode.READ);
       const raw = new Uint8Array(readBuf.getMappedRange());
