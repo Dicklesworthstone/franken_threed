@@ -24,8 +24,9 @@ owner.dispose(); // Does not dispose texture, its image, or device.
 
 Unsigned-byte DataTexture R, RG and RGBA storage maps to native unorm formats.
 Both fixed, unshared `Uint8Array` and `Uint8ClampedArray` views, including
-canvas `getImageData().data`, provide the same byte storage. Switching between
-these views preserves the last accepted pixels outside requested row updates.
+canvas `getImageData().data` from another window, provide the same byte storage.
+Switching between these views preserves the last accepted pixels outside
+requested row updates.
 RGBA sRGB textures use an unorm upload texture and sRGB sampling/render views;
 the encoded source bytes are not gamma-converted on the CPU. Linear-sRGB and
 NoColorSpace are sampled as linear numeric channels. The WebGL-compatible

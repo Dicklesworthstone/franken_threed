@@ -20,6 +20,7 @@ export class ThreeComputeTextureError extends Error {
 }
 const fail = (code, message) => { throw new ThreeComputeTextureError(code, message); };
 const positive = n => Number.isSafeInteger(n) && n > 0;
+const componentKind = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
 const componentTypes = [Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array, Float32Array];
 const instance = (value, name) => typeof globalThis[name] === 'function' && value instanceof globalThis[name];
 const decodedImage = image => instance(image, 'ImageData') || instance(image, 'ImageBitmap');
@@ -454,8 +455,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           fail('BUDGET', 'Captured compute texture pixels exceed maxSnapshotBytes');
         // Never invoke an application-provided constructor during capture.
         // A clamped view and a plain byte view can alternate on one Source.
-        const Kind = shape.blockUploads || data instanceof Uint8ClampedArray ? Uint8Array
-          : componentTypes.find(type => data instanceof type);
+        const kind = componentKind.call(data);
+        const Kind = shape.blockUploads || kind === 'Uint8ClampedArray' ? Uint8Array
+          : componentTypes.find(type => type.name === kind);
         if (!Kind) fail('SOURCE', 'Unsupported texture component type');
         const copy = new Kind(data.byteLength / Kind.BYTES_PER_ELEMENT);
         const destination = new Uint8Array(copy.buffer);

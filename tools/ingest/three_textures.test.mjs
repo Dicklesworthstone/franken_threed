@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {runInNewContext} from 'node:vm';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
@@ -271,10 +272,17 @@ test('WebGL premultiplies only requested padded row pixels and native WebGPU kee
   native.dispose();p.dispose();
 });
 
-test('canvas byte views share queued row history with ordinary bytes and retain native upload semantics',()=>{
+for(const foreign of [false,true])
+test(`canvas byte views share queued row history with ordinary bytes and retain native upload semantics (foreign=${foreign})`,()=>{
   const d=textureDevice(),snapshots=createThreeComputeTextures({storage:{async whenIdle(){},validateDispatch(){}},
     poolFactory:options=>pool(d,{...options,webglVersioning:true})});
-  const t=make(2,1),leases=[],original=new Uint8ClampedArray(12).subarray(2,10);
+  const Bytes=foreign?runInNewContext('Uint8ClampedArray'):Uint8ClampedArray;
+  const t=make(2,1),leases=[],original=new Bytes(12).subarray(2,10);
+  if(foreign){
+    assert.equal(original instanceof Uint8ClampedArray,false);
+    Object.defineProperty(original,Symbol.toStringTag,{get(){throw Error('unexpected tag read');}});
+    Object.defineProperty(original,'constructor',{get(){throw Error('unexpected constructor read');}});
+  }
   original.set([255,128,1,64,85,80,75,255]);t.premultiplyAlpha=true;
   const capture=(data,start)=>{
     t.image.data=data;t.clearUpdateRanges();if(start!==undefined)t.addUpdateRange(start,4);
@@ -296,8 +304,12 @@ test('canvas byte views share queued row history with ordinary bytes and retain 
 
 test('clamped byte admission retains storage and component checks',()=>{
   const d=textureDevice(),p=pool(d),t=make();
+  const foreign=runInNewContext(`[new Uint8ClampedArray(new SharedArrayBuffer(16)),
+    new Uint8ClampedArray(new ArrayBuffer(16,{maxByteLength:32})),new Uint8ClampedArray(16),
+    Object.defineProperty(new Uint16Array(16),Symbol.toStringTag,{value:'Uint8ClampedArray'})]`);
+  structuredClone(foreign[2].buffer,{transfer:[foreign[2].buffer]});
   for(const data of [new Uint8ClampedArray(15),new Uint8ClampedArray(new SharedArrayBuffer(16)),
-    new Uint8ClampedArray(new ArrayBuffer(16,{maxByteLength:32}))]){
+    new Uint8ClampedArray(new ArrayBuffer(16,{maxByteLength:32})),...foreign]){
     t.image.data=data;assert.throws(()=>p.prepare([t]),{code:'THREE_TEXTURE_STORAGE'});
   }
   t.type=T.FloatType;t.image.data=new Uint8ClampedArray(64);

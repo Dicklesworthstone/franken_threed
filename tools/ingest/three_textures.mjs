@@ -43,6 +43,16 @@ export const hasThreeWebGLTextureResidency=(device,texture)=>
   (webglSourceResidencies.get(device)?.get(texture?.source)??0)>0;
 const integer=(v,min,max,label)=>{if(!Number.isSafeInteger(v)||v<min||v>max)fail('VALUE',`Invalid ${label}`);return v;};
 const instance=(value,name)=>typeof globalThis[name]==='function'&&value instanceof globalThis[name];
+// Canvas pixels can come from another window. Check their built-in slots,
+// independent of that window's constructors or an own Symbol.toStringTag.
+const componentKind=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get;
+const resizable=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'resizable')?.get;
+const bufferLength=Object.getOwnPropertyDescriptor(ArrayBuffer.prototype,'byteLength').get;
+function fixedBuffer(buffer){
+  // Both ArrayBuffer getters reject SharedArrayBuffer receivers.
+  try{return resizable?!resizable.call(buffer):bufferLength.call(buffer)>=0;}
+  catch{return false;}
+}
 // Same native downsample profile as gltf_textures.mjs. The source and destination
 // views select linear vs sRGB filtering; no gamma approximation or CPU mip bake.
 const MIP_SHADER=`
@@ -214,7 +224,7 @@ function textureInspector(T,{
       // Compression formats describe bytes, independently of the view's element
       // type. In particular, the pinned KTX2 HDR worker returns BC6H blocks in a
       // Uint16Array while retaining HalfFloatType on the public texture.
-      if(!ArrayBuffer.isView(data)||!(data.buffer instanceof ArrayBuffer)||data.buffer.resizable)
+      if(!ArrayBuffer.isView(data)||!fixedBuffer(data.buffer))
         fail('STORAGE','Expected fixed unshared compressed buffer views');
       try{new Uint8Array(data.buffer,0,0);}catch{fail('STORAGE','Compressed source blocks are detached');}
       const row=Math.ceil(w/blockWidth)*blockBytes,rowsPerImage=Math.ceil(h/blockHeight);
@@ -522,8 +532,8 @@ function textureInspector(T,{
         const a=image.data,Kind=packed?Uint32Array:integral?kind.Kind:norm?norm.Kind:bpc===1?Uint8Array:bpc===2?Uint16Array:Float32Array;
         // ImageData.data clamps on CPU assignment. Uploads read the same
         // unsigned bytes and share the same residency as a Uint8Array.
-        const clamped=Kind===Uint8Array&&a instanceof Uint8ClampedArray;
-        if(!(a instanceof Kind||clamped)||!(a.buffer instanceof ArrayBuffer)||a.buffer.resizable)
+        const actual=componentKind.call(a),clamped=Kind===Uint8Array&&actual==='Uint8ClampedArray';
+        if(!(actual===Kind.name||clamped)||!fixedBuffer(a.buffer))
           fail('STORAGE',`Expected fixed, unshared ${Kind.name}${Kind===Uint8Array?' or Uint8ClampedArray':''} source`);
         try{new Uint8Array(a.buffer,0,0);}catch{fail('STORAGE','Source pixels are detached');}
         const row=image.width*channels*bpc,pitch=Math.ceil(row/alignment)*alignment;
