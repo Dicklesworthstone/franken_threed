@@ -417,7 +417,17 @@ test('forward budget waits for sustained completion pressure and recovers withou
   async function sample(duration) {
     const pending = deferred();
     f.controls.completion = pending;
-    for (let i=0; i<24; i++) owner.render({camera});
+    const previous = owner.diagnostics.renderer.forwardBudget;
+    const lens = [];
+    for (let i=0; i<24; i++) {
+      owner.render({camera});
+      const bytes = f.calls.writes.at(-1).bytes;
+      lens.push(new DataView(bytes.buffer,bytes.byteOffset).getFloat32(bytes.byteLength-240+8,true));
+    }
+    if (previous!==owner.diagnostics.renderer.forwardBudget) {
+      const down = owner.diagnostics.renderer.forwardBudget==='frame-pressure';
+      assert.deepEqual(lens,Array.from({length:24},(_,i)=>(down ? Math.max(0,7-i)/8 : Math.min(8,i+1)/8)**2));
+    }
     now += duration;
     pending.resolve();
     await Promise.resolve();
@@ -443,6 +453,71 @@ test('forward budget waits for sustained completion pressure and recovers withou
     assert.equal(owner.diagnostics.renderer.sensorGlare,false);
     assert.equal(owner.diagnostics.renderer.contactActive,true);
     await owner.whenIdle();
+  } finally { owner.dispose(); }
+  drained(f);
+});
+
+test('forward pressure ignores failed fences and late samples from a previous size or disposed view', async t => {
+  const {f} = studioFixture();
+  f.source.forwardStudio = true;
+  const owner = await make(f, {forwardExposure:true});
+  const camera = {isPerspectiveCamera:true, projectionMatrix:{elements:[1,0,0,0,0,2]}, near:0.1, far:100};
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const sample = async (ms, action) => {
+    const fence = f.controls.completion = deferred();
+    for (let i=0;i<24;i++) owner.render({camera});
+    now += ms;
+    if (action==='resize') owner.setSize(24,12);
+    if (action==='dispose') {
+      owner.dispose();
+      performance.now.mock.mockImplementation(() => assert.fail('no timing after disposal'));
+    }
+    if (action==='reject') fence.reject(new Error('probe failed'));
+    else fence.resolve();
+    await Promise.resolve();
+  };
+  try {
+    await sample(25); await sample(25); await sample(25,'reject');
+    await sample(25); await sample(25);
+    assert.equal(owner.diagnostics.renderer.forwardBudget,'standard','rejected probe interrupts a streak');
+    await sample(25,'resize');
+    assert.equal(owner.diagnostics.renderer.budgetSamples,4);
+    for (const ms of [25,19,25,25,25]) await sample(ms);
+    assert.equal(owner.diagnostics.renderer.forwardBudget,'standard');
+    f.source.bridge = {lastRenderMetadata:{contactSky:new Float32Array(16)}};
+    for (const ms of [8,8,14,8,8,8,8,8,8]) {
+      await sample(ms);
+      assert.equal(owner.diagnostics.renderer.forwardBudget,'frame-pressure');
+      assert.equal(owner.diagnostics.renderer.daylightSky,true);
+    }
+    await sample(16);
+    assert.equal(owner.diagnostics.renderer.forwardBudget,'standard');
+    await sample(25,'dispose');
+    assert.equal(owner.diagnostics.renderer,null);
+  } finally { owner.dispose(); }
+  drained(f);
+});
+
+test('fallback adapter protects daylight and manual exposure, including after a split view', async () => {
+  const {f} = studioFixture();
+  f.device.adapterInfo = {isFallbackAdapter:true};
+  f.source.forwardStudio = true;
+  f.source.bridge = {lastRenderMetadata:{contactSky:new Float32Array(16)}};
+  const owner = await make(f,{forwardExposure:true});
+  const camera = {isPerspectiveCamera:true, projectionMatrix:{elements:[1,0,0,0,0,2]}, near:0.1, far:100};
+  try {
+    for (let i=0;i<26;i++) {
+      camera.isArrayCamera = i===24;
+      owner.render({camera},{output:{exposure:1.3}});
+      const d = owner.diagnostics.renderer;
+      assert.equal(d.forwardBudget,'fallback-adapter');
+      assert.equal(d.sensorGlare,false);
+      assert.equal(d.daylightSky,!camera.isArrayCamera);
+      assert.equal(d.exposureLocked,true);
+      await Promise.resolve();
+    }
+    assert.equal(owner.diagnostics.renderer.budgetSamples,0);
   } finally { owner.dispose(); }
   drained(f);
 });

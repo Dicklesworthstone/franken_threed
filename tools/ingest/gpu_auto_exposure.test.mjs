@@ -601,7 +601,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
           data[4*i+3]=lit?alpha:x===253?0x3800:0x3c00;
         }
         device.queue.writeTexture({texture:input},data,{bytesPerRow:4096},size);
-        device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,0,1,1,0,0,active?0x3f800000:0,0]));
+        device.queue.writeBuffer(params,0,new Uint32Array([0x3f800000,0,1,1,0,0,active===0.5?0x3f000000:active?0x3f800000:0,0]));
         const enc=device.createCommandEncoder();
         meter.dispatchTexture(enc,input,{reset:true,glareEnabled:active});
         const pass=enc.beginRenderPass({colorAttachments:[{view:target.createView(),loadOp:'clear',storeOp:'store'}]});
@@ -617,6 +617,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
         read.unmap();return {pixels,exposure,shoulder,wings};
       }
       const on=await sample(true,0x3c00),off=await sample(false,0x3c00),hidden=await sample(true,0);
+      const half=await sample(0.5,0x3c00);
       // A compact source crossing a workgroup corner. Probe beyond all
       // four pyramid levels, first to its right and then to its left.
       const left=await sample(true,0x3c00,[160]);
@@ -627,11 +628,13 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const noDepth=await sample(true,0x3c00,[160],colorOnly);
       const glint=await sample(true,0x3c00,[160],forward,1);
       meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
-      return {on,off,hidden,left,right,closed,twin,transparent,noDepth,glint,uncapturedErrors};
+      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,uncapturedErrors};
     })()`);
     assert.deepEqual(result.uncapturedErrors,[]);
     const {on,off,hidden}=result;
     assert.equal(on.exposure,off.exposure);
+    assert.equal(result.half.exposure,on.exposure);
+    for(const [i,v] of on.shoulder.entries()) assert.ok(Math.abs(result.half.shoulder[i]*2-v)<=1);
     const [far,outer,edge,inner]=on.pixels;
     assert.deepEqual(far,[0,0,0,255]);
     assert.deepEqual(edge,[0,0,0,128]);

@@ -198,7 +198,7 @@ fn lens_detail(color:vec3f, p:vec2i) -> vec3f {
   let y=vec3f(0.2126,0.7152,0.0722);
   let contrast=dot(abs(diff),y)/max(0.01,dot(color+around.rgb,y));
   let gain=0.56*(1.0-smoothstep(0.07,0.27,contrast));
-  return color+gain*clamp(diff,-0.23*color,0.23*color);
+  return color+(info.contact.z*gain)*clamp(diff,-0.23*color,0.23*color);
 }
 fn glare_level(uv:vec2f, origin:vec2f, size:vec2f) -> vec3f {
   // Cubic B-spline reconstruction. Pair adjacent positive weights into
@@ -259,7 +259,7 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
     let cos2=1.0/(1.0+dot(ray,ray));
     result*=mix(0.92,1.0,cos2*cos2);
   }
-  return result;
+  return mix(color,result,info.contact.z);
 }
 `;
 
@@ -1863,7 +1863,12 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
               fail("OPTIONS", "Invalid contact depth projection");
             data.setFloat32(contactOffset, projection[0], true);
             data.setFloat32(contactOffset+4, projection[1], true);
-            if (glareAtlas && frame.sensorGlare !== false) data.setFloat32(contactOffset+8, 1, true);
+            if (glareAtlas && frame.sensorGlare !== false) {
+              const strength = frame.sensorGlare ?? 1;
+              if (strength !== true && !(Number.isFinite(strength) && strength >= 0 && strength <= 1))
+                fail("OPTIONS", "Invalid lens strength");
+              data.setFloat32(contactOffset+8, strength, true);
+            }
             for(let i=0;i<3;i++){
               const lens=projection[i+2] ?? 0;
               if(!Number.isFinite(Math.fround(lens))) fail("OPTIONS","Invalid contact lens");
