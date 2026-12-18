@@ -36,7 +36,10 @@ function fixture(t, Material = THREE.MeshStandardNodeMaterial) {
     configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [16, 16], format: configuration.format, usage: 16}); }
   })};
-  const renderer = new Renderer({canvas, device}); t.after(() => renderer.dispose());
+  const renderer = new Renderer({canvas, device});
+  // Inspect the linear scene passes independently of canvas color conversion.
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  t.after(() => renderer.dispose());
   const material = new Material({roughness: .5, metalness: .25});
   material.colorNode = N.uniform(new THREE.Color(.5, .25, .125)).setName('cubeEnvironmentSurface');
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), material), scene = new THREE.Scene(); scene.add(mesh);

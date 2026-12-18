@@ -2408,7 +2408,6 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ? previous.sharedBuilder.key : construction?.key;
     let sharedBuilder = construction ? sharedBuilders.get(sharedKey) : null;
     if (!sharedBuilder) assertEnvironmentVersion(environment);
-    for (const entry of entries) for (const node of entry.pmremNodes) assertEnvironmentVersion(node.value);
     let builder = sharedBuilder?.builder ?? new three.WGSLNodeBuilder(object, renderer);
     let captureShadowGraphs = sharedBuilder?.captureShadowGraphs ?? captureThreeNativeShadowGraphs(three, builder);
     const authoredState = authoredLightsState(preparedMaterial);
@@ -2438,6 +2437,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const computeChildren = new Set(), graphicsNodes = new Set(), generatedNodes = new Set(), addChain = builder.addChain;
       const loadingPanorama = basicEnvironmentMaterial(preparedMaterial) && pendingPanorama(environment);
       builder.addChain = function (node) {
+        // r186 enters the chain before PMREMNode.setup can rewrite an atlas.
+        // Check only sources reached by this graph, including those created
+        // during TSL construction. Other scenes can have pending refreshes.
+        if (this.buildStage === 'setup' && node.constructor === three.PMREMNode)
+          assertEnvironmentVersion(node.value);
         if (loadingPanorama && node.constructor === three.CubeMapNode)
           admitLoadingCube(node, environment, preparedMaterial);
         (this.chaining.some(parent => parent.isComputeNode) ? computeChildren : graphicsNodes).add(node);
@@ -2519,7 +2523,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Initial source setup has generated its atlas. Later versions are
     // prepared at a source-ordered boundary outside draw resource capture.
     const pmremNodes = [...builder.nodes].filter(node => node.constructor === three.PMREMNode);
-    for (const node of pmremNodes) if (node.value.mapping !== three.CubeUVReflectionMapping && !node.value.isPMREMTexture)
+    // A reused builder has not run setup again. Only preparePMREM may
+    // acknowledge a newer version of a previously generated source.
+    for (const node of pmremNodes) if (node.value.mapping !== three.CubeUVReflectionMapping &&
+        !node.value.isPMREMTexture && !environmentVersions.has(node.value))
       environmentVersions.set(node.value, node.value.pmremVersion);
     const pmremKey = pmremSignature(pmremNodes);
     if (builder.nodes.size > maxNodes) fail('LIMIT', 'Generated native node graph exceeds its node budget');

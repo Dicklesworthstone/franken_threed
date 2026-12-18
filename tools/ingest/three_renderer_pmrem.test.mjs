@@ -40,7 +40,10 @@ function fixture(t) {
     configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [32, 32], format: configuration.format, usage: 16}); }
   })};
-  const renderer = new Renderer({canvas, device}); t.after(() => renderer.dispose());
+  const renderer = new Renderer({canvas, device});
+  // Inspect the linear scene passes independently of canvas color conversion.
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  t.after(() => renderer.dispose());
   return {renderer, device};
 }
 function observeDisposal(resources) {

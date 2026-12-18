@@ -26,6 +26,8 @@ async function fixture(t, Material = THREE.MeshStandardMaterial) {
   const canvas = {width: 16, height: 16, style: {}, getContext: () => ({configure(value) { configuration = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [16, 16], format: configuration.format, usage: configuration.usage}); }})};
   const Renderer = createWebGPURendererClass(THREE), renderer = new Renderer({canvas, device});
+  // Inspect the linear scene passes independently of canvas color conversion.
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
   t.after(() => renderer.dispose()); await renderer.init();
   const scene = new THREE.Scene(), material = new Material({roughness: .375});
   const object = new THREE.Mesh(new THREE.PlaneGeometry(), material); object.frustumCulled = false; scene.add(object);
@@ -73,7 +75,7 @@ test('queued scene environment values, graph replacement and removal keep accept
   assert.equal(f.renderer._nodeCaptureBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
-test('scene nodes override unused ordinary maps while mixed fixed objects retain their own draws', async t => {
+test('scene nodes override unused ordinary maps while mixed native companions retain their own draws', async t => {
   const f = await fixture(t);
   f.scene.environment = new THREE.Texture();
   const other = new THREE.Mesh(f.object.geometry, new THREE.MeshPhysicalMaterial());
@@ -86,7 +88,14 @@ test('scene nodes override unused ordinary maps while mixed fixed objects retain
   const draws = f.device.snapshots.flat().filter(isSceneDraw), native = draws.filter(isEnvironment);
   assert.equal(native.length, 2); assert.equal(f.updates.length, 2);
   assert.ok(values(native[0]).includes(.1875)); assert.ok(values(native[1]).includes(.6875));
-  assert.equal(draws.filter(draw => draw.pipeline.vertex.entryPoint === 'vertex_main').length, 4);
+  // Mixed scenes use the ordered native owner, including the four unlit
+  // companions. Neither scene environment may leak into their programs.
+  const companions = draws.filter(draw => !isEnvironment(draw));
+  assert.deepEqual(companions.map(({pipeline, indexed, args}) =>
+    [pipeline.vertex.entryPoint, pipeline.primitive.topology, indexed, ...args.slice(0, 2)]), [
+    ['main', 'triangle-list', true, 6, 1], ['main', 'point-list', false, 2, 1],
+    ['main', 'line-strip', false, 2, 1], ['main', 'triangle-list', true, 6, 1],
+  ]);
 });
 
 test('disabled or unused scene environments keep existing fixed ArrayCamera rendering', async t => {

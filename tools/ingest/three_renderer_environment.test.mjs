@@ -14,7 +14,7 @@ function panorama(value = 0x3800) {
   texture.colorSpace = THREE.LinearSRGBColorSpace; texture.needsUpdate = true;
   return texture;
 }
-function fixture(t) {
+function fixture(t, {linear = true} = {}) {
   const device = geometryDevice();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.textures = []; device.panoramaUploads = [];
@@ -38,6 +38,8 @@ function fixture(t) {
     getCurrentTexture() { return device.createTexture({size: [32, 32], format: configuration.format, usage: 16}); }
   })};
   const renderer = new Renderer({canvas, device}); t.after(() => renderer.dispose());
+  // Isolate PMREM passes from the native canvas output conversion.
+  if (linear) renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
   const material = new THREE.MeshStandardNodeMaterial({metalness: .25, roughness: .5});
   material.colorNode = N.uniform(new THREE.Color(.5, .25, .125)).setName('environmentSurface');
@@ -80,6 +82,39 @@ test('native PBR reuses its atlas and prepares requested refresh before draw cal
   assert.equal(targetTextures(pbrDraws(f.device)[2])[0], atlas);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
+
+test('a pending PMREM refresh does not block another scene or its default output transform', async t => {
+  const f = fixture(t, {linear: false}); await f.renderer.init();
+  const draw = async scene => {
+    f.renderer.render(scene, f.camera);
+    await f.renderer.waitForGPU();
+  };
+  const info = f.renderer.info.f3d;
+  await draw(f.scene);
+  // Each presentation uses one private linear target before the output quad.
+  assert.equal(info.offscreenRenders, 13 + 1);
+  const atlas = targetTextures(pbrDraws(f.device)[0])[0];
+  assert.ok(atlas);
+  f.scene.environment.needsPMREMUpdate = true;
+  const other = new THREE.Scene();
+  const material = new THREE.MeshStandardNodeMaterial();
+  material.colorNode = N.uniform(new THREE.Color(.125, .25, .375)).setName('otherEnvironment');
+  other.add(new THREE.Mesh(new THREE.PlaneGeometry(), material));
+  other.environment = panorama(0x3400);
+  await draw(other);
+  assert.equal(info.offscreenRenders, 26 + 2);
+  const second = f.device.snapshots.flat().find(d => d.pipeline.fragment?.module?.code?.includes('otherEnvironment'));
+  const otherAtlas = targetTextures(second)[0];
+  assert.ok(otherAtlas && otherAtlas !== atlas);
+  await draw(f.scene);
+  assert.equal(info.offscreenRenders, 39 + 3);
+  await draw(f.scene);
+  assert.equal(info.offscreenRenders, 39 + 4);
+  assert.equal(info.presentedRenders, 4);
+  assert.deepEqual(pbrDraws(f.device).map(draw => targetTextures(draw)[0] === atlas), [true, true, true]);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('queued source environment replacement keeps atlas identity and source uniform updates per call', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
   f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });
@@ -231,6 +266,25 @@ test('a stale PMREM graph recompile refuses before source setup can enqueue filt
   assert.equal(updates, 1); assert.equal(f.device.submissions.length, submissions);
   assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs, programs);
   assert.equal(f.renderer.info.f3d.offscreenRenders, 13); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('a new authored PMREM graph cannot regenerate a queued atlas during node setup', async t => {
+  const f = fixture(t); await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  const source = f.scene.environment, pending = f.renderer._pending.length;
+  source.needsPMREMUpdate = true;
+  const other = new THREE.Scene(), material = new THREE.NodeMaterial();
+  material.lights = false;
+  material.colorNode = N.vec4(N.pmremTexture(source, N.vec3(0, 0, 1), N.float(.375)));
+  other.add(new THREE.Mesh(new THREE.PlaneGeometry(), material));
+  assert.throws(() => f.renderer.render(other, f.camera), {code: 'THREE_NODE_PROGRAM_ENVIRONMENT_REFRESH'});
+  assert.equal(f.renderer._pending.length, pending);
+  await f.renderer.waitForGPU();
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 13);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 26);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('accepted refresh filters survive a later outer callback failure and remain reusable', async t => {
