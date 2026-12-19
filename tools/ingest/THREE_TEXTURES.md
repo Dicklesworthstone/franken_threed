@@ -133,15 +133,17 @@ The application image, level zero and authored mipmaps keep their ordinary
 upload semantics.
 
 **Hard cutouts.** Transparent texels contribute less RGB when filtering
-an alpha-tested color map. With clamp or repeat wrapping, the JavaScript
-Kaiser filter handles full, tightly packed DataTexture uploads and
-readable decoded masks of up to 16,384 pixels.
+an alpha-tested color map. With clamp, repeat or mirrored repeat, the JavaScript
+Kaiser filter handles full DataTexture uploads and readable decoded
+masks of up to 16,384 pixels. For typed data, the filter excludes
+padding between rows and any bytes beyond the last texel.
 A search adjusts quantized alpha toward the base level's
 coverage at the shader's float32 cutoff. Linear sampling estimates the
 area between texels. Nearest sampling and single-texel levels use discrete
 coverage. Coarse levels can only approximate the original shape.
-A GPU pass handles padded data rows and decoded images that are larger,
-mirror-wrapped or unreadable as 2D pixels. It weights RGB by alpha and
+Mirrored seams reflect the filter taps around the texel boundary on each
+mirrored axis. A GPU pass handles larger decoded images or those unreadable
+as 2D pixels. It weights RGB by alpha and
 keeps the ordinary bilinear alpha without an image readback.
 
 For small masks the owner keeps up to 64 KiB of accepted level-zero
@@ -165,24 +167,24 @@ unused alpha channel can carry the normal variance separately. This lets
 each material scale its own roughness before adding the variance, even
 when several materials share the map.
 
-- Two complete, tightly packed DataTexture uploads in one batch use the
+- Two complete DataTexture uploads in one batch use the
   JavaScript Kaiser filter in either order. It snapshots the queued bytes
   for that batch and reuses sums for nested power-of-two footprints.
   A single-level data normal can supply these sums from its base.
-- Decoded images and mixed image/DataTexture pairs with matching generated
-  mip chains use the GPU. Each roughness level incorporates the spread
+- Decoded images and mixed image/DataTexture pairs use the GPU.
+  Each roughness level incorporates the spread
   between directions at the preceding normal level. If roughness arrives
   first, the owner can wait for the normal and generate the chain once.
   Upload callbacks still see complete levels in the original order.
 - When one map uploads or a material restores unit normal strength, the
   GPU can reuse the resident levels. A normal-only refresh preserves
-  packed channels that already received Kaiser filtering. For a
-  single-level data normal the GPU
-  generates just the intermediate levels needed for this refresh and
-  releases them after submission. If they exceed the remaining texture
-  budget, roughness uses ordinary mips. An explicit GPU write to a map
-  prevents the owner from treating it as a generated chain until a fresh
-  upload.
+  packed channels that already received Kaiser filtering.
+- For a single-level normal, including a decoded image, the GPU generates
+  only the intermediate levels needed for roughness and releases them
+  after submission. The public normal texture keeps its original layout.
+  If these levels exceed the remaining texture budget, roughness uses
+  ordinary mips. An explicit GPU write to a map prevents the owner from
+  treating it as a generated chain until a fresh upload.
 
 Decoded sources include HTML images, ImageBitmap and ImageData. Canvas,
 video, partial row updates, premultiplied inputs, nonmip destinations and
@@ -192,6 +194,11 @@ If a use becomes incompatible, the owner restores the ordinary chain from
 GPU level zero without exposing unrequested CPU edits or replaying the
 upload callback. The diagnostic `conditionedUploads` counts filtered chains,
 including regeneration from resident images.
+
+In the WebGL profile, source sharing and wrap modes follow the last
+accepted upload. Assigning a new source or changing a wrap mode affects
+filtering when the texture requests an update. UV transform changes take
+effect on the next draw.
 
 ## Source history and lifetime
 

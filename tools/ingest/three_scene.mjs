@@ -716,14 +716,17 @@ export async function createGpuThreeScene(device,scene,{
     conditioningHints?.clear();conditioningSources?.clear();roughnessSources?.clear();cutoutSources?.clear();
   }
   function registerConditioningUse(t,hint){
-    if(!t?.isTexture||!t.source)return;
-    const alias=conditioningSources.get(t.source);
+    if(!t?.isTexture)return;
+    const source=programSupport&&textureOwner?textureOwner.conditioningSource(t):t.source;
+    if(!source)return;
+    const alias=conditioningSources.get(source);
     if(alias&&alias!==t){conditioningHints.set(alias,null);hint=null;}
-    else conditioningSources.set(t.source,t);
+    else conditioningSources.set(source,t);
     const old=conditioningHints.get(t);
     if(old===undefined)conditioningHints.set(t,hint);
     else if(old&&(!hint||old.kind!==hint.kind||old.alphaTest!==hint.alphaTest||old.normalTexture!==hint.normalTexture))
       conditioningHints.set(t,null);
+    return source;
   }
   function registerConditioningHints(m){
     if(m.map?.isTexture){
@@ -733,8 +736,8 @@ export async function createGpuThreeScene(device,scene,{
         !m.vertexColors&&!m.alphaToCoverage&&!m.alphaHash;
       // A later material edit can enable alpha testing without a new upload.
       // Keep an active cutout request even if an ordinary alias follows it.
-      if(cutout||!cutoutSources.has(m.map.source))cutoutSources.set(m.map.source,cutout);
-      registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
+      const source=registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
+      if(source&&(cutout||!cutoutSources.has(source)))cutoutSources.set(source,cutout);
     }
     if(m.isMeshMatcapMaterial||m.isMeshMatcapNodeMaterial)registerConditioningUse(m.matcap,null);
     const normal=m.normalMap;
@@ -743,8 +746,8 @@ export async function createGpuThreeScene(device,scene,{
     // The upload owner checks the actual sampled orientations and mip chains.
     const paired=m.roughnessMap?.isTexture&&normal?.isTexture&&
       m.normalMapType===three.TangentSpaceNormalMap&&Math.abs(m.normalScale?.x)===1&&Math.abs(m.normalScale?.y)===1;
-    if(roughnessSources&&m.roughnessMap?.isTexture)roughnessSources.add(m.roughnessMap.source);
-    registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal,separateVariance}:null);
+    const roughSource=registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal,separateVariance}:null);
+    if(roughSource)roughnessSources?.add(roughSource);
     registerConditioningUse(normal,paired?{kind:'normal'}:null);
     if(m.metalnessMap!==m.roughnessMap)registerConditioningUse(m.metalnessMap,null);
     for(const [name] of MAPS)if(name!=='map'&&name!=='normalMap'&&

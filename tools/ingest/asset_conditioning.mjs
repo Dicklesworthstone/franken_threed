@@ -64,11 +64,16 @@ export function kaiserSincWeight(x, radius = 3.0, alpha = 4.0) {
   return (sinc * besselI0(alpha * Math.sqrt(inside))) / Math.max(besselI0(alpha), 1e-6);
 }
 
+// Standalone callers use booleans for repeat and clamp. The texture
+// owner also supplies WebGPU address modes, independently on each axis.
+const repeats = mode => mode === true || mode === 'repeat';
+
 // Every row uses the same horizontal filter and every column the same
 // vertical filter. Keep duplicate edge taps in source order and normalize
 // after summing, just as in the scalar filter.
 function kaiserAxis(size, count, wrap, radius, alpha) {
   const scale = size / count, support = radius * Math.max(1, scale);
+  const period = wrap === 'mirror-repeat' ? 2 * size : repeats(wrap) ? size : 0;
   const starts = new Uint32Array(count + 1), inverse = new Float64Array(count);
   const indices = [], weights = [];
   for (let i = 0; i < count; i++) {
@@ -78,7 +83,10 @@ function kaiserAxis(size, count, wrap, radius, alpha) {
     for (let j = Math.floor(center - support) - 1; j <= last; j++) {
       const w = kaiserSincWeight((j - center) / Math.max(1, scale), radius, alpha);
       if (w === 0) continue;
-      indices.push(wrap ? ((j % size) + size) % size : Math.max(0, Math.min(size - 1, j)));
+      // Reflect around the half-texel border. Both sides of a mirrored
+      // seam sample the same edge texel, even for kernels wider than a tile.
+      const index = period ? ((j % period) + period) % period : Math.max(0, Math.min(size - 1, j));
+      indices.push(index < size ? index : period - 1 - index);
       weights.push(w);
       sum += w;
     }
@@ -322,9 +330,10 @@ function passingArea(a,b,c,d) {
   return sum;
 }
 
-// Repeat includes the last-to-first seam. Clamp contributes two half-texel
-// strips with the edge value extended to the boundary.
-function filteredCoverage({width: w, height: h, data}, codes, cut, wrapX, wrapY) {
+// Repeat includes the last-to-first seam. For bilinear sampling both clamp
+// and mirror extend the edge value through the two half-texel strips.
+function filteredCoverage({width: w, height: h, data}, codes, cut, modeX, modeY) {
+  const wrapX = repeats(modeX), wrapY = repeats(modeY);
   let sum = 0;
   for (let y = wrapY ? 0 : -1; y < h; y++) {
     const top = Math.max(y, 0) * w;

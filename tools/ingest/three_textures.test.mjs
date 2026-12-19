@@ -311,6 +311,29 @@ test('bilinear cutout coverage includes repeat seams and clamped half texels', (
   }
 });
 
+test('mirrored Kaiser taps and cutout coverage match a reflected repeat tile',()=>{
+  for(const [width,height] of [[8,4],[8,1],[1,8],[4,4]]){
+    const data=Uint8Array.from({length:width*height*4},(_,i)=>(i*73+i*i*31+17)%256);
+    for(const [mx,my] of [[true,false],[false,true],[true,true]]){
+      const w=mx?width*2:width,h=my?height*2:height;
+      const tile=new Uint8Array(w*h*4);
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+        const i=4*((y<height?y:h-1-y)*width+(x<width?x:w-1-x));
+        tile.set(data.subarray(i,i+4),4*(y*w+x));
+      }
+      for(const filter of [generateKaiserMipChain,generateCoveragePreservingAlphaMips]){
+        const actual=filter({width,height,data},{shaderCutoff:true,
+          wrapX:mx?'mirror-repeat':'repeat',wrapY:my?'mirror-repeat':'repeat'})[1];
+        const ref=filter({width:w,height:h,data:tile},{shaderCutoff:true})[1];
+        for(let y=0;y<actual.height;y++){
+          const row=4*y*ref.width,n=4*actual.width;
+          assert.deepEqual(actual.data.subarray(y*n,(y+1)*n),ref.data.subarray(row,row+n));
+        }
+      }
+    }
+  }
+});
+
 test('Kaiser ringing cannot cut holes or add islands to a uniform cutout decision', () => {
   for (const wrapX of [false,true]) for (const visible of [false,true]) {
     const data = new Uint8Array(16*4);
@@ -443,7 +466,61 @@ test('live masks use accepted pixels across conflicts and retire them on partial
   }finally{p.dispose();}
 });
 
-test('padded cutouts use the resident color filter on the first upload',()=>{
+test('WebGL keeps conflicting consumers on the same accepted source until upload',async()=>{
+  for(const reverse of [false,true]){
+    const d=textureDevice(),scene=new T.Scene(),map=make();
+    map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
+    map.image.data.set([255,0,0,140,0,255,0,0,255,0,0,140,255,0,0,140]);
+    const alias=map.clone(),geometry=new T.PlaneGeometry();
+    const leaf=new T.Mesh(geometry,new T.MeshBasicMaterial({map,alphaTest:.5}));
+    const solid=new T.Mesh(geometry,new T.MeshBasicMaterial({map:alias}));
+    scene.add(...(reverse?[solid,leaf]:[leaf,solid]));
+    const bridge=await createGpuThreeScene(d,scene,{three:T,texture:{visualConditioning:true},
+      program:{setLights(){},shaderLibMaterial:()=>false}});
+    try{
+      const before=bridge.diagnostics.textures;
+      assert.equal(before.resources,1);
+      assert.equal(before.conditionedUploads,0);
+      map.image.data.fill(0);
+      alias.source=new T.TextureSource({width:2,height:2,data:new Uint8Array(16).fill(255)});
+      await bridge.prepare();
+      assert.deepEqual(bridge.diagnostics.textures,before);
+      alias.needsUpdate=true;await bridge.prepare();
+      assert.equal(bridge.diagnostics.textures.resources,2);
+      assert.deepEqual([...d.textures[0].levels[1]],[255,0,0,158]);
+      const updated=bridge.diagnostics.textures;await bridge.prepare();
+      assert.deepEqual(bridge.diagnostics.textures,updated);
+    }finally{bridge.dispose();}
+  }
+});
+
+test('WebGL conditions from accepted wrap modes while UV transforms remain live',()=>{
+  for(const reverse of [false,true])for(const match of [false,true]){
+    const d=textureDevice(),n=make(2,2,T.RGFormat),r=make(),batch=reverse?[r,n]:[n,r];
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n,separateVariance:true}]]);
+    const p=pool(d,{webglVersioning:true,visualConditioning:true,conditioningHints:hints});
+    n.wrapS=match?T.ClampToEdgeWrapping:T.MirroredRepeatWrapping;
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;r.image.data.fill(255);
+    n.onUpdate=()=>{n.wrapS=match?T.MirroredRepeatWrapping:T.ClampToEdgeWrapping;};
+    try{
+      p.prepare(batch);n.onUpdate=null;
+      const binding=p.binding(r),before=p.diagnostics;
+      assert.equal(binding.roughnessMode,match?2:0);
+      assert.equal(p.binding(n).samplerDescriptor.addressModeU,match?'clamp-to-edge':'mirror-repeat');
+      n.source=new T.TextureSource({...n.image,data:n.image.data.slice()});
+      p.update(batch);
+      assert.deepEqual(p.diagnostics,before);
+      n.needsUpdate=true;p.prepare(batch);
+      assert.equal(binding.roughnessMode,match?0:2);
+      n.offset.x=.25;p.update(batch);
+      assert.equal(binding.roughnessMode,0);
+      n.offset.x=0;p.update(batch);
+      assert.equal(binding.roughnessMode,match?0:2);
+    }finally{p.dispose();}
+  }
+});
+
+test('padded cutouts use only the active texels for color and coverage',()=>{
   const d=textureDevice(),map=make(1,2),cut={kind:'alpha-cutout',alphaTest:.5};
   map.unpackAlignment=8;map.image.data=Uint8Array.of(255,0,0,255,9,9,9,9,0,255,0,0);
   map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
@@ -451,10 +528,39 @@ test('padded cutouts use the resident color filter on the first upload',()=>{
   try{
     p.prepare([map]);
     assert.equal(p.diagnostics.conditionedUploads,1);
+    assert.deepEqual([...d.textures[0].levels[0]],[255,0,0,255,0,255,0,0]);
+    assert.deepEqual([...d.textures[0].levels[1]],[255,0,0,128]);
     p.update([map]);
-    assert.equal(d.mipPasses.length,1);
-    assert.equal(d.textureWrites.length,1);
+    assert.equal(d.mipPasses.length,0);
+    assert.deepEqual(d.textureWrites.map(w=>w.destination.mipLevel),[0,1]);
   }finally{p.dispose();}
+});
+
+test('Studio excludes padding, view offsets and trailing storage from packed variance',()=>{
+  for(const reverse of [false,true])for(const flipY of [false,true]){
+    const d=textureDevice(),n=make(1,2,T.RGFormat),r=make(1,2);
+    const batch=reverse?[r,n]:[n,r];
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n,separateVariance:true}]]);
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+    n.image.data=Uint8Array.of(1,204,128,0,0,51,127).subarray(1);
+    n.unpackAlignment=4;
+    const pixel=[76,40,193,255];
+    r.image.data=Uint8Array.of(7,...pixel,0,0,0,0,...pixel,0,0,0,0).subarray(1);
+    r.unpackAlignment=8;
+    n.flipY=r.flipY=flipY;
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    try{
+      p.prepare(batch);
+      assert.equal(p.binding(r).roughnessMode,2);
+      assert.deepEqual([...p.nativeTexture(n).levels[0]],flipY?[51,127,204,128]:[204,128,51,127]);
+      assert.deepEqual([...p.nativeTexture(r).levels[0]],[...pixel,...pixel]);
+      assert.deepEqual([...p.nativeTexture(r).levels[1]],[76,40,193,103]);
+      assert.equal(d.mipPasses.length,0);
+      r.needsUpdate=true;p.update(batch);
+      assert.equal(p.binding(r).roughnessMode,2);
+      assert.equal(d.mipPasses.length,1);
+    }finally{p.dispose();}
+  }
 });
 
 test('roughness mips follow normal strength without rereading either source',async()=>{

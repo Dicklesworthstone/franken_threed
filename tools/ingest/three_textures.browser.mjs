@@ -216,6 +216,30 @@ export async function runThreeTextureSceneChecks(device,T){
           continue;
         }
         await check(small,1,[255,0,0,158],'decoded coverage clears the cutoff');
+        for(const data of [true,false]){
+          const mask=data?texture(small.image.data,2,2):decoded(i=>small.image.data.subarray(4*i,4*i+4));
+          mask.generateMipmaps=true;mask.minFilter=T.LinearMipmapLinearFilter;
+          mask.wrapS=T.MirroredRepeatWrapping;mask.wrapT=T.RepeatWrapping;
+          hints.set(mask,{kind:'alpha-cutout',alphaTest:.5});
+          pool.prepare([mask]);
+          await check(mask,1,[255,0,0,158],data?'mirrored typed cutout':'mirrored decoded cutout');
+          mask.image.data.fill(0);
+          hints.set(mask,{kind:'alpha-cutout',alphaTest:.3});pool.update([mask]);
+          await check(mask,1,[255,0,0,105],'mirrored cutoff uses accepted pixels');
+        }
+        // The center sample alone loses this mask. Extra bytes between
+        // rows or after the final texel must not change its coverage.
+        for(const alignment of [4,8]){
+          const row=[255,0,0,140,0,255,0,0,255,0,0,140];
+          const padding=[0,0,255,255];
+          const data=alignment===8?[...row,...padding,...row]:[...row,...row,...padding];
+          const cutout=texture(data,3,2);
+          cutout.generateMipmaps=true;cutout.minFilter=T.LinearMipmapLinearFilter;
+          cutout.unpackAlignment=alignment;
+          hints.set(cutout,{kind:'alpha-cutout',alphaTest:.5});
+          pool.prepare([cutout]);await pool.whenIdle();
+          await check(cutout,1,[255,0,0,140],'cutout coverage with alignment '+alignment);
+        }
         await check(large,1,[255,0,0,128],'alpha-weighted GPU color');
         await check(large,8,[255,0,0,128],'alpha-weighted GPU 1D tail');
         await check(rough,1,[48,93,23,255],'only roughness changes');
@@ -316,6 +340,12 @@ export async function runThreeTextureSceneChecks(device,T){
         baseOnly.image.data.set([...xy,...xy]);
         baseOnly.needsUpdate=true;pool.update([finish,baseOnly]);await pool.whenIdle();
         await check(finish,2,[76,84,193,103],'base-only variance restored');
+        baseOnly.wrapT=finish.wrapT=T.MirroredRepeatWrapping;
+        finish.image.data.set(Array.from({length:8},()=>[76,84,193,255]).flat());
+        baseOnly.needsUpdate=true;finish.needsUpdate=true;pool.prepare([baseOnly,finish]);
+        await check(finish,2,[76,84,193,103],'mirrored pair retains independent variance');
+        baseOnly.image.data.fill(128);baseOnly.needsUpdate=true;pool.update([finish,baseOnly]);
+        await check(finish,2,[76,84,193,255],'mirrored resident normal refresh');
         // Only one quadrant contains grooves. A quarter of its variance
         // reaches the last mip, even though all four means point up.
         const band=texture(Array.from({length:16},(_,i)=>i<8&&i%4<2?
@@ -337,6 +367,21 @@ export async function runThreeTextureSceneChecks(device,T){
         hints.set(stripe,{kind:'toksvig-roughness',normalTexture:row,separateVariance:true});
         pool.prepare([row,stripe]);
         await check(stripe,2,[43,67,81,190],'weighted variance along an odd 1D tail');
+        // A decoded image can contribute its resident base even when
+        // the application requests no mip storage for the normal itself.
+        const imageNormal=decoded(i=>i%2?[95,127,250,255]:[160,128,250,255],4,2);
+        imageNormal.generateMipmaps=false;imageNormal.minFilter=T.LinearFilter;
+        const imageRough=decoded(()=>[48,40,23,255],4,2);
+        hints.set(imageNormal,{kind:'normal'});
+        hints.set(imageRough,{kind:'toksvig-roughness',normalTexture:imageNormal});
+        pool.prepare([imageRough,imageNormal]);await pool.whenIdle();
+        if(pool.nativeTexture(imageNormal).mipLevelCount!==1)throw Error('unexpected normal mip allocation');
+        await check(imageRough,2,[48,93,23,255],'decoded base normal reaches the last roughness level');
+        for(let i=0;i<8;i++)imageNormal.image.data.set([128,128,255,255],4*i);
+        imageRough.needsUpdate=true;pool.update([imageNormal,imageRough]);
+        await check(imageRough,2,[48,93,23,255],'decoded base ignores pending CPU edits');
+        imageNormal.needsUpdate=true;pool.update([imageRough,imageNormal]);
+        await check(imageRough,2,[48,40,23,255],'decoded base refresh removes variance');
         hints.set(orm,null);pool.update([orm,rg]);
         if(paired.roughnessMode!==0)throw Error('stale independent variance');
         await check(orm,1,[76,40,193,255],'alias restores ordinary alpha');
