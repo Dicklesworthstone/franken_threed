@@ -624,6 +624,49 @@ export async function runThreeTextureSceneChecks(device,T){
       results.push({name:packed?'RG shared variance':'RGB shared variance',reference,scaled,matte,flat,resumed,enabled});
       bridge.dispose();bridge=null;
     }
+    // The two halves have perpendicular grooves. A final mip based on
+    // filtered directions alone loses their combined spread.
+    {
+      const side=256,n=new T.DataTexture(new Uint8Array(side*side*2),side,side,T.RGFormat);
+      const orm=texture(new Uint8Array(side*side*4),side,side);
+      const alongX=[191,128,64,127],alongY=[128,191,127,64],pair=[0,40,0,255,0,40,0,255];
+      for(let i=0;i<side*side;i+=2){
+        n.image.data.set(i<side*side/2?alongX:alongY,i*2);
+        orm.image.data.set(pair,i*4);
+      }
+      for(const t of [n,orm]){
+        t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+        t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(side,side);t.needsUpdate=true;
+      }
+      const lit=new T.Scene(),light=new T.DirectionalLight(0xffffff,6);
+      light.position.set(0,0,1);
+      const m=new T.MeshStandardMaterial({color:0x111111,normalMap:n,roughnessMap:orm});
+      lit.add(light,new T.Mesh(mesh.geometry,m));
+      bridge=await createGpuThreeScene(device,lit,{three:T,texture:{visualConditioning:true},
+        renderer:{depthFormat:'depth32float',visualQuality:{forwardStudio:true,specularAA:'kaplanyan-hill'}}});
+      const sample=async()=>{
+        bridge.render(camera,frame);await bridge.whenIdle();
+        return (await image())[(32*64+32)*4];
+      };
+      const reference=await sample();
+      m.normalScale.setScalar(.5);
+      const reduced=await sample();
+      m.normalScale.setScalar(1);
+      const restored=await sample();
+      m.normalScale.setScalar(0);
+      n.needsUpdate=orm.needsUpdate=true;
+      const flat=await sample();
+      m.normalScale.setScalar(1);
+      n.image.data.fill(128); // This edit becomes visible only on the last frame.
+      const resumed=await sample();
+      n.needsUpdate=true;
+      const edited=await sample();
+      const samples={reference,reduced,restored,flat,resumed,edited};
+      if(restored!==reference||resumed!==reference||Math.min(reduced,flat,edited)<=reference)
+        throw Error('large normal activation '+JSON.stringify(samples));
+      results.push({name:'large typed pair across normal strength edits',...samples});
+      bridge.dispose();bridge=null;
+    }
     if(errors.length)throw Error(errors.join('\n'));
     return {status:'passed',execution:'actual WebGPU source texture pixels',results,performanceClaim:false};
   }finally{bridge?.dispose();for(const r of resources)r.destroy();device.removeEventListener('uncapturederror',onError);}

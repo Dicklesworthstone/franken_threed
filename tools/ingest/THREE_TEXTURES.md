@@ -166,8 +166,9 @@ shared allowance described below. During a cutoff change they use the
 GPU color filter. Returning to the original cutoff restores the saved
 levels, even if the application has unsubmitted edits. For either size,
 an identical upload with the same cutoff and saved pixels can keep the
-mips and still invoke the upload callback. Partial updates and explicit
-GPU writes invalidate the saved bytes.
+mips and still invoke the upload callback. A matching full typed upload
+while alpha testing is off keeps the saved chain for later use. Partial
+updates and explicit GPU writes invalidate the saved bytes.
 
 **Roughness.** A linear roughness map can fold tangent-space normal
 variation into green. Linear RGBA8 normals supply XYZ directly. For
@@ -203,6 +204,13 @@ when several materials share the map.
   single-map edits use the resident GPU filter. If both maps upload
   identical bytes in one batch, either order can preserve the existing
   levels unless a callback needs to see the intermediate result.
+- For larger typed pairs, spare space in the same allowance can hold
+  the derived roughness levels. A temporary change in normal strength,
+  UV alignment or shared use restores ordinary filtering. Once eligible
+  again, the pair can recover the exact levels if the normal residency,
+  accepted pixels and variance channel still match. Identical full
+  uploads during the interruption preserve that match. These optional
+  levels yield space to accepted bases and cutout chains first.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
   Each roughness level incorporates the spread between directions at
   the preceding normal level. Odd dimensions use area weights for normal
@@ -213,7 +221,7 @@ when several materials share the map.
   calculation, particularly for uneven footprints. If roughness arrives
   first, the owner can wait for the normal and generate the chain once.
   Upload callbacks still see complete levels in the original order.
-- When the owner lacks a full pair of saved pixels, a single-map update
+- When the owner cannot restore or recompute the pair, a single-map update
   or a change back to unit normal strength uses the resident GPU levels.
   A normal-only refresh preserves packed channels outside the derived
   channel. The GPU estimate can differ from the original Kaiser result.

@@ -313,6 +313,80 @@ test('accepted typed pixels share one budget per owner and retire with their res
   }finally{p.dispose();}
 });
 
+test('large pair recovery respects the shared byte limit and yields to accepted bases',()=>{
+  const side=129,base=side*side*6;
+  let tail=0;
+  for(let w=side>>1;w;w>>=1)tail+=w*w*4;
+  for(const spare of [tail-1,tail]){
+    const d=textureDevice(),hints=new Map();
+    const pair=size=>{
+      const n=make(size,size,T.RGFormat),r=make(size,size);
+      r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+      hints.set(n,{kind:'normal'});hints.set(r,{kind:'toksvig-roughness',normalTexture:n});
+      return [n,r];
+    };
+    const [n,r]=pair(side),[m,s]=pair(8);
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:8*(base+spare)});
+    const restore=exact=>{
+      n.offset.x=.25;p.update([n,r]);
+      assert.equal(p.binding(r).roughnessMode,0);
+      const before=p.diagnostics;
+      n.offset.x=0;p.update([r,n]);
+      assert.equal(p.binding(r).roughnessMode,1);
+      assert.equal(p.diagnostics.writeCalls-before.writeCalls,exact?7:0);
+      assert.equal(p.diagnostics.mipPasses-before.mipPasses,exact?0:7);
+    };
+    try{
+      p.prepare([r,n]);
+      restore(spare===tail);
+      p.prepare([m,s]);
+      const before=p.diagnostics;
+      s.needsUpdate=r.needsUpdate=true;p.update([s,m,r,n]);
+      assert.equal(p.diagnostics.writeCalls-before.writeCalls,2,'both bases remained eligible');
+      assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+      restore(false);
+    }finally{p.dispose();}
+  }
+});
+
+test('inactive uploads retain only matching typed pairs and never reuse another normal residency',()=>{
+  for(const webglVersioning of [true,false])for(const side of [8,129]){
+    const d=textureDevice(),n=make(side,side,T.RGFormat),r=make(side,side);
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    for(let i=3;i<r.image.data.length;i+=4)r.image.data[i]=255;
+    const hint={kind:'toksvig-roughness',normalTexture:n,separateVariance:true};
+    const hints=new Map([[n,{kind:'normal'}],[r,hint]]);
+    const p=pool(d,{webglVersioning,visualConditioning:true,conditioningHints:hints});
+    try{
+      p.prepare([n,r]);
+      const binding=p.binding(r),levels=p.nativeTexture(r).levels.slice(1).map(l=>l.slice());
+      const calls=[];
+      for(const t of [n,r])t.onUpdate=()=>calls.push(t);
+      for(const batch of [[r,n],[n,r]]){
+        hints.clear();n.needsUpdate=r.needsUpdate=true;p.update(batch);
+        assert.equal(binding.roughnessMode,0);
+        assert.deepEqual(calls.splice(0),batch);
+        hints.set(n,{kind:'normal'});hints.set(r,hint);
+        const before=p.diagnostics;
+        p.update(batch);
+        assert.equal(binding.roughnessMode,2);
+        assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+        assert.equal(p.diagnostics.writeCalls-before.writeCalls,levels.length);
+        assert.deepEqual(p.nativeTexture(r).levels.slice(1),levels);
+      }
+      hint.separateVariance=false;p.update([n,r]);
+      assert.equal(binding.roughnessMode,1);
+      hint.separateVariance=true;p.update([r,n]);
+      assert.equal(binding.roughnessMode,2);
+      n.dispose();n.image.data.fill(128);
+      const before=p.diagnostics;
+      p.prepare([n,r]);
+      assert.equal(p.diagnostics.writeCalls-before.writeCalls,1,'no replay from a disposed normal');
+      assert.equal(p.diagnostics.mipPasses-before.mipPasses,levels.length);
+    }finally{p.dispose();}
+  }
+});
+
 test('single-level normals need only the intermediate levels during a roughness refresh',()=>{
   for(const channels of [2,4])for(const spare of [0,6*channels]){
     const d=textureDevice(),n=make(9,1,channels===2?T.RGFormat:T.RGBAFormat),r=make(9,1);
@@ -764,6 +838,12 @@ test('identical mask reuploads honor callbacks and retire large chains within th
   try{
     p.prepare([a,b]);
     refresh(a,1);refresh(a,1);assert.equal(calls,3);
+    const cut=hints.get(a);
+    hints.delete(a);refresh(a,1);
+    const before=p.diagnostics;
+    hints.set(a,cut);p.update([a]);
+    assert.equal(p.diagnostics.writeCalls-before.writeCalls,7,'restore the original cutout after an ordinary upload');
+    assert.equal(p.diagnostics.mipPasses,before.mipPasses);
     refresh(b,8);
     a.image.data[a.image.data.length-1]^=1;refresh(a,8);
     refresh(a,1);refresh(b,8);
