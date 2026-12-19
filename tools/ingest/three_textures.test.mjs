@@ -229,11 +229,20 @@ test('verified identical normal uploads retain ordinary mips but still write the
       assert.equal(p.binding(n).sourceVersion,n.source.version);
       assert.equal(calls,1);
       const same=p.diagnostics;
-      n.image.data[3*pitch+row-1]=7;
+      n.image.data[3*pitch+row-(rg?1:2)]=7; // Last direction component, Y or Z.
       n.needsUpdate=true;p.update([n,r]);
       assert.equal(p.diagnostics.mipPasses-same.mipPasses,2,'a visible edit must reduce the normal again');
       assert.equal(p.diagnostics.writeCalls-same.writeCalls,enhanced?3:1);
       assert.equal(calls,2);
+      if(!rg){
+        const direction=p.diagnostics;
+        n.image.data[3*pitch+row-1]=7;
+        n.needsUpdate=true;p.update([r,n]);
+        assert.equal(p.diagnostics.mipPasses-direction.mipPasses,2,'normal alpha has ordinary mips');
+        assert.equal(p.diagnostics.writeCalls-direction.writeCalls,1,'normal alpha leaves roughness intact');
+        assert.equal(p.nativeTexture(n).levels[0][row-1],7);
+        assert.equal(calls,3);
+      }
     }finally{p.dispose();}
   }
 });
@@ -441,6 +450,45 @@ test('single-map edits refresh the saved comparison even while pairing is paused
         assert.equal(calls,1);
         assert.equal(p.diagnostics.writeCalls-before.writeCalls,1);
         assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+      }
+    }finally{p.dispose();}
+  }
+});
+
+test('large packed edits touch only changed channels and consume normals only for folded green',()=>{
+  const side=129;
+  for(const separateVariance of [false,true]){
+    const d=textureDevice(),n=make(side,side),r=make(side,side);
+    const data=r.image.data=new Uint8Array(side*side*4+1).subarray(1);
+    data.fill(255);
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n,separateVariance}]]);
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+    try{
+      p.prepare([n,r]);
+      const binding=p.binding(r);
+      for(let mask=1;mask<=(separateVariance?7:15);mask++){
+        for(let c=0;c<4;c++)if(mask&(1<<c))data[data.length-4+c]^=31;
+        const before=d.mipPasses.length;
+        r.needsUpdate=true;p.update([r,n]);
+        assert.equal(binding.roughnessMode,separateVariance?2:1);
+        assert.equal(d.mipPasses.length-before,7);
+        for(const pass of d.mipPasses.slice(before)){
+          assert.equal(pass.pipeline.fragment.targets[0].writeMask,mask);
+          assert.equal(pass.desc.colorAttachments[0].loadOp,mask===15?'clear':'load');
+          assert.equal(pass.groups.get(0).entries.length,!separateVariance&&(mask&2)?3:2);
+        }
+      }
+      // A new direction must still replace the derived channel after a
+      // partial write. No authored color should be filtered a second time.
+      n.image.data[0]^=127;n.needsUpdate=true;p.update([n,r]);
+      assert.equal(d.mipPasses.at(-1).pipeline.fragment.targets[0].writeMask,separateVariance?8:2);
+      if(separateVariance){
+        for(const alpha of [63,255]){
+          data[3]=alpha;r.needsUpdate=true;p.update([r,n]);
+          assert.equal(binding.roughnessMode,alpha===255?2:1);
+          assert.equal(d.mipPasses.at(-1).pipeline.fragment.targets[0].writeMask,10,'refresh green and alpha');
+        }
       }
     }finally{p.dispose();}
   }

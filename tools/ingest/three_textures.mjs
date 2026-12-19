@@ -87,7 +87,8 @@ fn footprint(p:vec2f)->Footprint {
 `;
 // Color weighting alone has no dependency on the material's cutoff.
 const GPU_CUTOUT=Object.freeze({kind:'alpha-cutout'});
-const KEEP_VARIANCE=Object.freeze({kind:'rgb-only'});
+// GPUColorWrite bits, also used by the browser-independent upload planner.
+const GREEN=2,RGB=7,ALPHA=8,RGBA=15;
 const MASK_PIXELS=128*128;
 const SINGLE_MAP_FILTER_PIXELS=128*128;
 const CUTOUT_MIP=IMAGE_MIP+`
@@ -915,16 +916,16 @@ export function createGpuThreeTextures(device,{
     }
     return out;
   }
-  function mipPipeline(format,volume,filter,partial,meanFormat,readGreen){
+  function mipPipeline(format,volume,filter,writeMask,meanFormat,readGreen){
     const normal=filter?.normalResource;
     const separate=filter?.separateVariance;
     const packedRG=normal?.filterShape.packedRG&&!readGreen;
-    const key=(filter?.kind??(volume?'3d':'2d'))+'/'+format+(partial?'/partial':'')+(packedRG?'/rg':'')+
+    const key=(filter?.kind??(volume?'3d':'2d'))+'/'+format+'/'+writeMask+(packedRG?'/rg':'')+
       (separate?'/variance':'')+(meanFormat?'/'+meanFormat:'')+(readGreen?'/green':'');
     let pipeline=pipelines.get(key);
     if(!pipeline){
       const code=normal?roughnessMip(packedRG,separate,meanFormat,readGreen):filter===GPU_CUTOUT?CUTOUT_MIP:volume?VOLUME_MIP_SHADER:MIP_SHADER;
-      const targets=[{format,...(partial?{writeMask:filter===KEEP_VARIANCE?7:separate?8:2}:{})}];
+      const targets=[{format,writeMask}];
       if(meanFormat)targets.push({format:meanFormat});
       pipeline=native(()=>{
         const module=device.createShaderModule({code});
@@ -935,13 +936,9 @@ export function createGpuThreeTextures(device,{
     }
     return pipeline;
   }
-  function downsample(resource,d,force=false,filter=null){
+  function downsample(resource,d,force=false,filter=null,writeMask=RGBA){
     if((d.manual||d.reservedMips)&&!force||d.levels===1)return;
     const normal=filter?.normalResource;
-    // An RGB edit keeps independent variance. A normal edit keeps the
-    // authored Kaiser channels when the storage mode hasn't changed.
-    const partial=filter===KEEP_VARIANCE || normal && resource.filterShape.kaiser &&
-      !!resource.conditioned?.separateVariance===!!filter.separateVariance;
     mipSampler??=native(()=>device.createSampler({minFilter:'linear',magFilter:'linear'}));
     const encoder=native(()=>device.createCommandEncoder({label:label+'/mips'}));
     // Store the mean alongside the roughness that used it. The next pass
@@ -949,10 +946,10 @@ export function createGpuThreeTextures(device,{
     const start=filter?.tailStart;
     const format=filter?.tailFormat;
     const green=start&&!filter.separateVariance&&format==='rgba8unorm';
-    const pipeline=(!start||start>1||!green)&&mipPipeline(d.viewFormat,d.volume,filter,partial);
-    const first=start&&mipPipeline(d.viewFormat,false,filter,partial,format);
-    const middle=green&&start<d.levels-2?mipPipeline(d.viewFormat,false,filter,partial,format,true):first;
-    const last=green?mipPipeline(d.viewFormat,false,filter,partial,null,true):pipeline;
+    const pipeline=(!start||start>1||!green)&&mipPipeline(d.viewFormat,d.volume,filter,writeMask);
+    const first=start&&mipPipeline(d.viewFormat,false,filter,writeMask,format);
+    const middle=green&&start<d.levels-2?mipPipeline(d.viewFormat,false,filter,writeMask,format,true):first;
+    const last=green?mipPipeline(d.viewFormat,false,filter,writeMask,null,true):pipeline;
     const tail=start?native(()=>device.createTexture({label:label+'/normal-mips',format,
       size:[Math.max(1,d.width>>start),Math.max(1,d.height>>start),1],mipLevelCount:d.levels-1-start,usage:4|16})):null;
     if(tail)stats.allocations++;
@@ -974,7 +971,7 @@ export function createGpuThreeTextures(device,{
       if(normal&&!normals)normals=normal.texture.createView({baseMipLevel:level-1,mipLevelCount:1});
       const next=tail&&level>=start&&level<d.levels-1?tail.createView({baseMipLevel:level-start,mipLevelCount:1}):null;
       const pipe=!tail||level<start?pipeline:level===start?first:next?middle:last;
-      draw(pipe,view(level-1),view(level),layer,normals,partial,next);
+      draw(pipe,view(level-1),view(level),layer,normals,writeMask!==RGBA,next);
       normals=next;
     });
     try{
@@ -987,7 +984,6 @@ export function createGpuThreeTextures(device,{
       }
       native(()=>device.queue.submit([encoder.finish()]));
     }finally{tail?.destroy();}
-    if(resource.filterShape&&!partial)resource.filterShape.kaiser=false;
   }
   // WebGL keeps the last accepted source and sampler until needsUpdate.
   // UV transforms and channel selection are live draw state.
@@ -1056,12 +1052,24 @@ export function createGpuThreeTextures(device,{
   }
   // replaceShape retired this private base and debited its bytes. A full
   // upload on the same allocation can refill it even if pairing is paused.
-  // Only a byte match also preserves the identity of the derived levels.
-  function refreshBase(saved,data){
+  // Only changed inputs to a derived channel invalidate that channel.
+  function refreshBase(saved,data,channels=0){
     snapshotBytes+=saved.byteLength;
-    if(samePixels(saved,data))return true;
-    saved.set(data);
-    return false;
+    let changed=0;
+    if(channels){
+      // A single packed map can drive occlusion, roughness and metalness.
+      // Compare the accepted bytes even for views at unaligned offsets.
+      let r=0,g=0,b=0,a=0;
+      for(let i=0;i<data.length;i+=4){
+        r|=saved[i]^data[i];g|=saved[i+1]^data[i+1];
+        b|=saved[i+2]^data[i+2];a|=saved[i+3]^data[i+3];
+        // For normal maps a single changed direction invalidates the pair.
+        if(channels===RGB&&(r|g|b))break;
+      }
+      changed=(r?1:0)|(g?GREEN:0)|(b?4:0)|(a?ALPHA:0);
+    }else if(!samePixels(saved,data))changed=RGBA;
+    if(changed)saved.set(data);
+    return changed;
   }
   function matchesTail(x,y,separateVariance){
     return x.tail&&x.tail.dependents===y.dependents&&x.tail.separateVariance===separateVariance;
@@ -1121,21 +1129,21 @@ export function createGpuThreeTextures(device,{
     try{flushWaiting();}
     finally{pairUploads?.clear();busy=false;}
   }
-  function refreshPair(t,d,a,hint,roughness,initial,previous){
+  function refreshPair(t,d,a,hint,roughness,initial,previous=a.conditioned,changed=initial?RGBA:0){
     const x=a.filterShape,normal=records.get(hint.normalTexture),y=normal?.resource.filterShape;
-    // Large saved maps are for exact equality checks. Keep genuine large
+    // Large saved maps are for channel comparisons. Keep genuine large
     // single-map edits on the GPU instead of re-filtering both maps in JS.
     const normals=y&&(pairUploads.get(y)??(y.filterSingle?y.normals:null));
     const fromBase=!!(roughness&&normals);
     // A level-zero write leaves the old mips intact. Only the immediate
     // upload path can rely on that, since a callback can flush waiting maps.
-    const retained=!fromBase&&previous?.separateVariance?previous:null;
+    const retained=!fromBase&&(previous?.separateVariance||!(changed&GREEN))?previous:null;
     const next=residentPair(t,a,hint,normal,fromBase,a.conditioned??retained);
     if(!initial&&(a.conditioned??null)===next)return;
     if(next&&next===retained){
-      // Same eligible normal pixels and verified opaque base. Its variance
-      // is independent of RGB, even when recomputing it would lose detail.
-      downsample(a,d,false,KEEP_VARIANCE);
+      // The normal is unchanged. Keep its variance and every untouched
+      // channel at the original footprint, including folded green.
+      downsample(a,d,false,null,next.separateVariance?changed&RGB:changed);
     }else if(next&&matchesTail(x,y,next.separateVariance)){
       writeMips(a,x.tail.levels);
     }else if(next&&roughness&&normals){
@@ -1165,7 +1173,15 @@ export function createGpuThreeTextures(device,{
           }
         }
       }
-    }else downsample(a,d,false,next);
+    }else{
+      // Refresh the variance channel and restore the authored value of
+      // the old one if variance moved. Neither step depends on red or blue.
+      let writeMask=RGBA;
+      if(next&&previous?.kind===next.kind){
+        writeMask=changed|(previous.separateVariance?ALPHA:GREEN)|(next.separateVariance?ALPHA:GREEN);
+      }
+      downsample(a,d,false,next,writeMask);
+    }
     a.conditioned=next;
     if(next)stats.conditionedUploads++;
   }
@@ -1234,11 +1250,9 @@ export function createGpuThreeTextures(device,{
       return;
     }
     // A caller can edit the same hint object between frames.
-    shape.kaiser=true;
     a.conditioned={kind:'alpha-cutout',alphaTest};
   }
   function writeMips(a,levels){
-    a.filterShape.kaiser=true;
     for(let level=1;level<levels.length;level++){
       const mip=levels[level];
       native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level},mip.data,
@@ -1264,7 +1278,7 @@ export function createGpuThreeTextures(device,{
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     if(a.sourceVersion!==t.source.version){
-      let mask=null,roughness=null,matchedBase=false;
+      let mask=null,roughness=null,matchedBase=false,changed=RGBA;
       const previousTail=a.filterShape?.tail;
       const previous=replaceShape(a,filterShape(t,d)),old=a.conditioned;
       a.conditioned=null;
@@ -1359,7 +1373,6 @@ export function createGpuThreeTextures(device,{
           native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:data===src?pitch:row},size));stats.writeCalls++;
           if(!conditionPixels||level!==0)continue;
           if(data.byteLength>row*d.height)data=data.subarray(0,row*d.height);
-          if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
           if(inactive?.maskChain&&samePixels(inactive.maskChain.levels[0].data,data)){
             a.filterShape.maskChain=inactive.maskChain;
             snapshotBytes+=a.bytes;
@@ -1374,7 +1387,9 @@ export function createGpuThreeTextures(device,{
               roughness=data;
               if(previous?.roughness){
                 a.filterShape.roughness=previous.roughness;
-                matchedBase=refreshBase(previous.roughness,data);
+                const active=hint?.kind==='toksvig-roughness'&&old?.kind===hint.kind;
+                changed=refreshBase(previous.roughness,data,active?RGBA:0);
+                matchedBase=changed===0;
                 if(matchedBase&&previousTail)retainTail(a.filterShape,previousTail);
               }
             }
@@ -1383,14 +1398,21 @@ export function createGpuThreeTextures(device,{
               // native copies cannot revive bytes from a prior residency.
               if(previous?.normals){
                 a.filterShape.normals=previous.normals;
-                matchedBase=refreshBase(previous.normals,data);
-                if(matchedBase){
+                const normalChanges=refreshBase(previous.normals,data,a.filterShape.packedRG?0:RGB);
+                matchedBase=normalChanges===0;
+                // Alpha is published on the normal texture but neither the
+                // CPU nor GPU variance calculation reads it.
+                if(!(normalChanges&RGB)){
                   a.filterShape.normalVersion=previous.normalVersion??a.sourceVersion;
                   a.filterShape.dependents=previous.dependents;
                 }
               }
               if(hint&&pairUploads.has(t))pairUploads.set(a.filterShape,a.filterShape.normals??data.slice());
             }
+          }
+          if(inspectAlpha){
+            const known=!(changed&ALPHA)&&previous?.opaque!==undefined;
+            a.filterShape.opaque=known?previous.opaque:opaqueAlpha(data,d.width,d.height);
           }
         }
       }else if(!d.video||d.videoReady)for(const {image,level,layer,decodedBitmap} of d.uploads){
@@ -1416,16 +1438,13 @@ export function createGpuThreeTextures(device,{
         // UVs and storage mode. A callback flush replaces it with ordinary
         // levels and clears the old pairing before it becomes observable.
         const reuse=old?.kind===hint.kind&&matchedBase;
-        if(reuse){
-          a.filterShape.kaiser=previous.kaiser;
-          a.conditioned=old;
-        }
+        if(reuse)a.conditioned=old;
         if(a.filterShape.linear&&
             conditioningHints.get(hint.normalTexture)?.kind==='normal'&&
             records.get(hint.normalTexture)?.version!==hint.normalTexture.version){
           if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,a.filterShape.roughness??roughness.slice());
           waiting.set(t,{a,d});
-        }else refreshPair(t,d,a,hint,roughness,!reuse,old);
+        }else refreshPair(t,d,a,hint,roughness,!reuse,old,changed);
       }else if(old||!matchedBase){
         // An identical full write leaves ordinary levels valid on this
         // residency. Leaving a conditioned role still needs a fresh chain.
