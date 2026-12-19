@@ -1002,11 +1002,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (texture && environmentVersions.has(texture) && environmentVersions.get(texture) !== texture.pmremVersion)
       fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration must precede authored draw updates at the first native draw preparation boundary');
   }
+  const nativeGenerators = new WeakSet();
   function inspectPMREMNode(node) {
-    const texture = sourcePMREMTexture(node.value), target = node._generator?._pingPongRenderTarget;
+    const texture = sourcePMREMTexture(node.value);
+    // A value swap clears _pmrem. A cache hit can then select an atlas of
+    // another size without touching the generator's last scratch target.
+    // Only our deferred-disposal helper can safely resize that scratch space.
+    const target = nativeGenerators.has(node._generator)
+      ? node._pmrem?.renderTarget : node._generator?._pingPongRenderTarget;
     if (target && texture.mapping !== three.CubeUVReflectionMapping && texture.isPMREMTexture !== true) {
-      // Match the pinned generator's source size and CubeUV target allocation.
-      // Resizing would dispose resources still held by accepted queued draws.
+      // Reusing the same input still reuses its fixed-size output atlas.
       const inputSize = texture.isCubeTexture
         ? texture.image[0].width || texture.image[0].image.width : texture.image.width / 4;
       const size = 2 ** Math.floor(Math.log2(inputSize));
@@ -1018,8 +1023,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function pmremSignature(nodes) {
     return JSON.stringify(nodes.map(node => {
       const texture = inspectPMREMNode(node);
-      // Source PMREMNode.setup chooses its atlas and Y orientation from this
-      // input. A same-format replacement still needs source setup to run again.
+      // Generated atlases always have the same sampling orientation. r186
+      // switches them in updateBefore without rebuilding the RenderObject or
+      // losing its refresh history. Direct CubeUV inputs still require setup.
+      if (nativeGenerators.has(node._generator) && texture.mapping !== three.CubeUVReflectionMapping &&
+          !texture.isPMREMTexture) return 'generated';
       return [texture.id, texture.mapping, texture.isRenderTargetTexture === true, texture.isPMREMTexture === true];
     }));
   }
@@ -2503,8 +2511,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         // r186 enters the chain before PMREMNode.setup can rewrite an atlas.
         // Check only sources reached by this graph, including those created
         // during TSL construction. Other scenes can have pending refreshes.
-        if (this.buildStage === 'setup' && node.constructor === three.PMREMNode)
+        if (this.buildStage === 'setup' && node.constructor === three.PMREMNode) {
           assertEnvironmentVersion(node.value);
+          if (node._generator === null && renderer.isWebGPURenderer && !renderer._shaderEncodedOutput &&
+              typeof renderer._createNodePMREMGenerator === 'function') {
+            node._generator = renderer._createNodePMREMGenerator();
+            nativeGenerators.add(node._generator);
+          }
+        }
         if (this.buildStage === 'analyze' && node.constructor === three.PMREMNode)
           admitLoadingPMREM(node);
         if (this.buildStage === 'analyze' && node.constructor === three.CubeMapNode)
@@ -2776,6 +2790,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     const descriptor = Object.freeze({nodeProgram: true, key: `native-node-${++serial}`,
       vertex: shaders.vertex, fragment: shaders.fragment, colorCount, colorTypes,
+      ...(pmremNodes.length ? {usesPMREM: true} : {}),
       cameraIndex,
       ...primitiveLayout(object, preparedMaterial),
       attributes: Object.freeze(attributes), attributesKey: JSON.stringify(attributes), groups: Object.freeze(groups),
@@ -3428,9 +3443,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       } else if (effects.ownsReflector(node)) effects.updateReflector(node, frame);
       else if (effects.owns(node)) effects.update(node, frame);
       else frame.updateBeforeNode(node);
+      if (node.constructor === three.PMREMNode) rememberInitialPMREM(node);
       const release = pendingEnvironments.get(node);
       if (release && (node.constructor === three.PMREMNode ? node._pmrem : node._cubeTexture !== node._defaultTexture)) {
-        if (node.constructor === three.PMREMNode) rememberInitialPMREM(node);
         release();
         pendingEnvironments.delete(node);
       }

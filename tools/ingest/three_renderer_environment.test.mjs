@@ -16,7 +16,7 @@ function panorama(value = 0x3800) {
 }
 function fixture(t, {linear = true} = {}) {
   const device = geometryDevice();
-  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.textures = []; device.panoramaUploads = [];
   device.createTexture = descriptor => {
     const texture = {dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
@@ -184,25 +184,59 @@ test('authored equirectangular PMREM inputs prepare, replace and refresh the sam
   assert.equal(f.renderer.info.f3d.offscreenRenders, 39); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('authored PMREM size changes refuse before retiring queued filter targets', async t => {
+test('authored PMREM swaps retire only the old filter targets after queued draws finish', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
-  const pmrem = N.pmremTexture(f.scene.environment, N.vec3(0, 0, 1), N.float(.375));
+  const first = f.scene.environment, pmrem = N.pmremTexture(first, N.vec3(0, 0, 1), N.float(.375));
   const material = new THREE.NodeMaterial(); material.lights = false;
   material.colorNode = N.vec4(pmrem).mul(N.uniform(1).setName('environmentSurface').onObjectUpdate(() => { updates++; return 1; }));
   f.scene.children[0].material = material; f.scene.environment = null;
   f.renderer.render(f.scene, f.camera);
-  const pending = f.renderer._pending.length, submissions = f.device.submissions.length;
-  let disposed = 0;
-  pmrem._generator._pingPongRenderTarget.addEventListener('dispose', () => { disposed++; });
+  const oldScratch = pmrem._generator._pingPongRenderTarget;
+  let disposed = 0, liveDisposed = 0;
+  oldScratch.addEventListener('dispose', () => { disposed++; });
   const larger = panorama(0x3400);
   larger.image = {data: new Uint16Array(128 * 64 * 4).fill(0x3400), width: 128, height: 64};
   larger.needsUpdate = true; pmrem.value = larger;
-  assert.throws(() => f.renderer.render(f.scene, f.camera), error =>
-    error.code === 'THREE_NODE_PROGRAM_ENVIRONMENT_REFRESH' && /new PMREMNode/.test(error.message));
-  assert.equal(updates, 1); assert.equal(disposed, 0);
-  assert.equal(f.renderer._pending.length, pending); assert.equal(f.device.submissions.length, submissions);
-  await drain(f.renderer);
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 13); assert.equal(pbrDraws(f.device).length, 1);
+  t.after(() => { first.dispose(); larger.dispose(); });
+  f.renderer.render(f.scene, f.camera);
+  const newScratch = pmrem._generator._pingPongRenderTarget;
+  assert.notEqual(newScratch, oldScratch);
+  newScratch.addEventListener('dispose', () => { liveDisposed++; });
+  pmrem.value = first;
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(updates, 3); assert.equal(disposed, 0);
+  await f.renderer.waitForGPU();
+  assert.equal(disposed, 1); assert.equal(liveDisposed, 0);
+  const atlases = pbrDraws(f.device).map(draw => targetTextures(draw)[0]);
+  assert.deepEqual(atlases.map(texture => texture.height), [64, 128, 64]);
+  assert.equal(atlases[0], atlases[2]);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 13 + 15);
+  assert.equal(updates, 3); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('a replacement scene PMREM loads and filters before the next full PBR binding refresh', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const material = f.scene.children[0].material = new THREE.MeshStandardMaterial();
+  const first = f.scene.environment, second = new THREE.CubeTexture();
+  const pmrem = f.scene.environmentNode = N.pmremTexture(first);
+  f.scene.environment = null;
+  t.after(() => { first.dispose(); second.dispose(); material.dispose(); });
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  pmrem.value = second; draw();
+  second.image = Array.from({length: 6}, () => new THREE.DataTexture(new Uint8Array(32 * 32 * 4).fill(93), 32, 32));
+  second.minFilter = THREE.LinearFilter; second.generateMipmaps = false; second.needsUpdate = true;
+  draw();
+  assert.equal(pmrem._pmrem.image.height, 128);
+  material.roughness = .375; draw();
+  pmrem.value = first; draw();
+  material.roughness = .625; draw();
+  await f.renderer.waitForGPU();
+  const atlases = f.device.snapshots.flat().filter(draw => draw.pipeline.fragment?.module?.code?.includes('iblIrradiance'))
+    .map(draw => targetTextures(draw)[0]);
+  assert.deepEqual(atlases.map(texture => texture.height), [64, 64, 64, 128, 128, 64]);
+  assert.equal(atlases[0], atlases[5]);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 13 + 15);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 

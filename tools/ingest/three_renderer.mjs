@@ -215,7 +215,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   if (THREE?.REVISION !== '186' || typeof THREE.Scene !== 'function' || typeof THREE.Color !== 'function' ||
       typeof THREE.Vector2 !== 'function') fail('SOURCE', 'Supply the pinned r186 three module namespace');
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
-  let firstAdapter = classOptions.firstAdapter;
+  let firstAdapter = classOptions.firstAdapter, NodePMREMGenerator;
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
     nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling = true, wasm: suppliedWasm = null,
@@ -3793,6 +3793,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._preparing = run;
       run.finally(() => { if (this._preparing === run) this._preparing = null; }).catch(() => {});
       return run;
+    }
+    // PMREMNode normally constructs the upstream helper privately. Give it
+    // the same deferred filter disposal as explicit PMREMGenerator calls.
+    _createNodePMREMGenerator() {
+      NodePMREMGenerator ??= createPMREMGeneratorClass(THREE);
+      return new NodePMREMGenerator(this);
     }
     async waitForGPU() {
       this._gpuWaiters = (this._gpuWaiters ?? 0) + 1;

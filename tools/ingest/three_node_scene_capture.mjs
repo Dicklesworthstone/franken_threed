@@ -1296,10 +1296,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // The source observer selects FULL for animated skins and changed
         // morph weights. Unchanged ordinary object uniforms remain retained
         // on SHARED refresh, including the small instance-matrix buffer.
-        // A scene image becoming ready runs PMREM but does not by itself
-        // invalidate an ordinary material's object-group texture bindings.
+        // Loading or replacing an image in a scene PMREM graph runs the
+        // filter but does not invalidate an ordinary material's bindings.
         ...(sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
-          environment && !environmentNode && nativeEnvironmentMaterial(draw.material) ||
+          (environment && !environmentNode || draw.binding.nodeProgram.usesPMREM) && nativeEnvironmentMaterial(draw.material) ||
           draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)
           ? {fogRenderContext: sourceRenderContext,
           renderContext: {width: destination?.width ?? renderer.domElement?.width ?? 1,
