@@ -21,7 +21,7 @@ const contexts = {
     export const withThreeNativeComputePrerequisites = unexpected;
     export const captureThreeNativeShadowGraphs = () => nodes => {
       if (nodes.length) unexpected();
-      return {roots: new Map(), children: new Map()};
+      return {roots: new Map(), children: new Map(), replacements: new Map()};
     };
     export const installThreeNativeShadowTargets = renderer => {
       if (typeof renderer._targets?.capture === 'function') unexpected();
