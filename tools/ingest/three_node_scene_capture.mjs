@@ -1401,6 +1401,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           textureUses.push(lease);
           return Object.freeze({group: binding.group, binding: binding.binding, lease});
         });
+        if (draw.nodeTextures.length) textureOwner.captureSamplerGroups?.(captured.textures, draw.nodeTextures);
         draw.nodeStorage = mapResources(captured.storage, binding => {
           const lease = storageOwner.capture(binding.attribute, {writable: binding.writable === true});
           storageUses.push(lease);

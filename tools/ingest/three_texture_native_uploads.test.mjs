@@ -232,25 +232,54 @@ test('new native sampler bindings see live controls without uploading unrequeste
   assert.deepEqual([...resolve({isSampledTexture: true}).texture.levels[0]], [55, 55, 55, 55]);
 });
 
-for (const singleMapSampler of [false, true]) test(`rejected sampler capture cannot publish a selection (single map: ${singleMapSampler})`, t => {
+function captureSampler(owner, binding) {
+  const lease = owner.captureBinding(binding);
+  owner.captureSamplerGroups([binding], [{lease}]);
+  return lease;
+}
+
+for (const grouped of [false, true]) test(`rejected sampler capture cannot publish a selection (single map: ${grouped})`, t => {
   const {gpu, pool} = nativePool(t);
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
   const texture = new T.DataTexture(new Uint8Array(4).fill(11), 1, 1);
   texture.needsUpdate = true;
   const initial = owner.captureBinding({texture, isSampledTexture: true});
   owner.resolve(initial); owner.release(initial);
-  const binding = {texture, isSampler: true, samplerIdentity: {}, singleMapSampler}, sentinel = new Error('reject');
+  const binding = {texture, isSampler: true, samplerIdentity: {}, samplerGroup: grouped ? [0] : null}, sentinel = new Error('reject');
   assert.throws(() => owner.captureDispatch(() => {
-    const attempt = owner.captureBinding(binding); owner.release(attempt);
+    const attempt = captureSampler(owner, binding); owner.release(attempt);
     throw sentinel;
   }), error => error === sentinel);
   texture.wrapS = T.RepeatWrapping;
-  const retry = owner.captureDispatch(() => owner.captureBinding(binding));
+  const retry = owner.captureDispatch(() => captureSampler(owner, binding));
   assert.equal(owner.resolve(retry).addressModeU, 'repeat'); owner.release(retry);
   texture.wrapS = T.ClampToEdgeWrapping;
-  const accepted = owner.captureBinding(binding);
+  const accepted = captureSampler(owner, binding);
   assert.equal(owner.resolve(accepted).addressModeU, 'repeat'); owner.release(accepted);
   assert.equal(gpu.writes.length, 1);
+});
+
+test('rejecting a two-map exchange cannot cache either sampler for the next draw', t => {
+  const {pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const a = new T.DataTexture(new Uint8Array(4), 1, 1);
+  a.needsUpdate = true;
+  const b = a.clone(), samplerGroup = [0, 1], ids = [{}, {}];
+  const capture = (textures, reject = false) => owner.captureDispatch(() => {
+    const bindings = textures.map((texture, i) => ({texture, isSampler: true, samplerIdentity: ids[i], samplerGroup}));
+    const captured = bindings.map(binding => ({lease: owner.captureBinding(binding)}));
+    try {
+      owner.captureSamplerGroups(bindings, captured);
+      if (reject) throw new Error('reject exchange');
+      return captured.map(({lease}) => owner.resolve(lease).addressModeU);
+    } finally { for (const {lease} of captured) owner.release(lease); }
+  });
+  assert.deepEqual(capture([a, b]), ['clamp-to-edge', 'clamp-to-edge']);
+  a.wrapS = T.RepeatWrapping;
+  assert.throws(() => capture([b, a], true), /reject exchange/);
+  a.wrapS = T.MirroredRepeatWrapping; b.wrapS = T.RepeatWrapping;
+  assert.deepEqual(capture([b, a]), ['repeat', 'mirror-repeat']);
+  assert.deepEqual(capture([a, b]), ['clamp-to-edge', 'clamp-to-edge']);
 });
 
 test('disposal clears previously visited bind groups without invalidating independent samplers', t => {
@@ -258,9 +287,10 @@ test('disposal clears previously visited bind groups without invalidating indepe
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
   const first = new T.DataTexture(new Uint8Array(4), 1, 1);
   first.needsUpdate = true;
-  const second = first.clone(), third = first.clone(), shared = {}, independent = {};
-  const mode = (texture, samplerIdentity) => {
-    const lease = owner.captureBinding({texture, isSampler: true, samplerIdentity, singleMapSampler: true});
+  const second = first.clone(), third = first.clone();
+  const shared = {samplerGroup: [0], samplerIdentity: {}}, independent = {samplerGroup: [0], samplerIdentity: {}};
+  const mode = (texture, binding) => {
+    const lease = captureSampler(owner, {texture, isSampler: true, ...binding});
     try { return owner.resolve(lease).addressModeU; } finally { owner.release(lease); }
   };
   for (const id of [shared, independent]) assert.equal(mode(first, id), 'clamp-to-edge');

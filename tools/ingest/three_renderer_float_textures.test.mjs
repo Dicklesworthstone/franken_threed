@@ -182,7 +182,7 @@ test('exchanging a sampled map separates live sampler selection from the install
 
 test('two sampled maps can trade equal-version textures without walking update properties again', async t => {
   const f = await fixture(t, 2, true), other = f.texture.clone(), reads = [];
-  other.source = new N.Source({data: f.data.slice().fill(.5), width: 2, height: 2});
+  other.source = new N.TextureSource({data: f.data.slice().fill(.5), width: 2, height: 2});
   t.after(() => other.dispose());
   const right = N.TSL.texture(other, N.TSL.vec2(.5));
   let join = false;
@@ -215,6 +215,30 @@ test('two sampled maps can trade equal-version textures without walking update p
   assert.equal(views[1][1], views[0][0]);
   assert.equal(views[2][0], views[2][1]);
   assert.deepEqual(draws(f).map(draw => layouts(draw).filter(entry => entry.texture).length), [2, 2, 2, 1]);
+});
+
+test('queued draws select both samplers together when either map requests a new group', async t => {
+  const f = await fixture(t, 2, true), replacement = f.texture.clone(), other = f.texture.clone();
+  t.after(() => { replacement.dispose(); other.dispose(); });
+  f.material.fragmentNode = f.sample.mul(N.TSL.texture(other, N.TSL.vec2(.5)));
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  f.sample.value = replacement; draw();
+  replacement.wrapS = N.RepeatWrapping; draw();
+  replacement.needsUpdate = true; draw();
+  // A companion sampler change installs both current selections, even
+  // though the first texture needs no further update.
+  other.wrapT = N.MirroredRepeatWrapping; other.needsUpdate = true; draw();
+  f.sample.value = f.texture; draw();
+  replacement.wrapS = N.MirroredRepeatWrapping;
+  f.sample.value = replacement; draw();
+  await f.renderer.waitForGPU();
+  const modes = draws(f).map(draw => [...draw.groups.values()].flatMap(({group}) =>
+    group.entries.map(entry => entry.resource).filter(resource => resource.addressModeU))
+    .map((sampler, i) => i ? sampler.addressModeV : sampler.addressModeU));
+  const clamp = 'clamp-to-edge', mirror = 'mirror-repeat';
+  assert.deepEqual(modes, [[clamp, clamp], [clamp, clamp], [clamp, clamp], [clamp, clamp],
+    ['repeat', mirror], [clamp, mirror], ['repeat', mirror]]);
 });
 
 test('a second sampled texture participates in the bind group version on return', async t => {

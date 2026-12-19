@@ -617,40 +617,71 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       pixels, acknowledge, refs: 0, alive: true, binding: null};
   }
   // A rejected dispatch must not make the next use of a sampler look warm.
-  const samplerHistory = identity => captureState?.samplers?.get(identity) ?? samplerHistories.get(identity);
+  const samplerHistory = identity => captureState?.samplers?.has(identity)
+    ? captureState.samplers.get(identity) : samplerHistories.get(identity);
+  function publishSampler(identity, history) {
+    const target = captureState ? (captureState.samplers ??= new Map()) : samplerHistories;
+    target.set(identity, history);
+  }
   function rememberSampler(binding, record, controls, previous, history) {
-    const identity = binding.samplerIdentity;
-    if (binding.singleMapSampler && record.nativeUpload && !record.nativeAllocation && !record.privateDestination && !record.nativeMedia) {
+    if (binding.samplerGroup && record.nativeUpload && !record.nativeAllocation && !record.privateDestination && !record.nativeMedia) {
       // NodeSampler resets its version on exchange or disposal, so it checks
       // the live controls again on the following draw. A changed sampler key
       // requests a group, but r186 can return the old group for this version.
       history.recheck = !!previous && previous.lifetime !== history.lifetime;
       history.key = [controls.minFilter, controls.magFilter, controls.wrapS, controls.wrapT,
         controls.wrapR || 0, controls.anisotropy].join('-');
-      history.groups = previous?.groups;
-      if (!history.recheck && previous?.key === history.key) {
-        history.descriptor = previous.descriptor;
-      } else {
-        // Textures.dispose clears every cached variant of each affected
-        // group. Keep only lifetime markers, never old images or listeners.
-        // Copy on publication so rejected captures cannot seed the cache.
-        const lifetime = history.lifetime.samplerLifetime ??= {disposed: false};
-        const groups = history.groups;
-        const cached = groups?.get(lifetime);
-        if (groups && [...groups.keys()].some(member => member.disposed)) {
-          history.groups = new Map();
-          for (const member of groups.keys()) if (!member.disposed) history.groups.set(member, null);
-        } else if (cached?.version === history.version) {
-          history.descriptor = cached.descriptor;
-        } else {
-          history.groups = new Map(groups);
-        }
-        if (history.groups !== groups)
-          history.groups.set(lifetime, {version: history.version, descriptor: history.descriptor});
-      }
+      history.member = history.lifetime.samplerLifetime ??= {disposed: false};
     }
-    const target = captureState ? (captureState.samplers ??= new Map()) : samplerHistories;
-    target.set(identity, history);
+    publishSampler(binding.samplerIdentity, history);
+  }
+  // Bindings._update requests one new group when a texture generation or
+  // sampler key changes. A pixel upload alone need not replace that group.
+  function captureSamplerGroups(bindings, captured) {
+    for (let i = 0; i < bindings.length; i++) {
+      const slots = bindings[i].samplerGroup;
+      if (slots?.[0] !== i) continue;
+      let group = samplerHistory(slots), changed = !group, cacheable = true;
+      for (let j = 0; j < slots.length; j++) {
+        const binding = bindings[slots[j]], selected = samplerHistory(binding.samplerIdentity);
+        if (!selected?.member || selected.texture !== binding.texture || captured[slots[j]].lease.record?.privateDestination) {
+          cacheable = false;
+          break;
+        }
+        const prior = group?.inputs[j];
+        if (prior?.member !== selected.member || prior.key !== selected.key) changed = true;
+      }
+      if (!cacheable) {
+        if (group) publishSampler(slots, null);
+        continue;
+      }
+      if (changed) {
+        const inputs = slots.map(index => samplerHistory(bindings[index].samplerIdentity));
+        // r186 WebGPUBindingUtils caches by the ordered texture identities
+        // and summed versions. A hit restores all installed samplers, even
+        // when one of their newly selected descriptors differs.
+        const key = inputs.map(input => input.texture.id).join(',');
+        const version = inputs.reduce((sum, input) => sum + input.version, 0);
+        const members = new Set(group?.members);
+        let variants = group?.variants;
+        for (const member of members) if (member.disposed) {
+          members.delete(member);
+          variants = undefined;
+        }
+        for (const input of inputs) members.add(input.member);
+        let installed = variants?.get(key);
+        if (installed?.version !== version) {
+          installed = {version, descriptors: inputs.map(input => input.descriptor)};
+          // Copy on write. Rejected capture must leave all prior variants intact.
+          variants = new Map(variants);
+          variants.set(key, installed);
+        }
+        group = {inputs, members, variants, installed};
+        publishSampler(slots, group);
+      }
+      for (let j = 0; j < slots.length; j++)
+        captured[slots[j]].lease.samplerDescriptor = group.installed.descriptors[j];
+    }
   }
   function captureBinding(binding, {copyDestination = false} = {}) {
     live();
@@ -869,7 +900,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     leases.add(lease); return lease;
   }
   return {
-    layoutOf, captureBinding, captureShared, captureCopyDestination,
+    layoutOf, captureBinding, captureSamplerGroups, captureShared, captureCopyDestination,
     /** Run read-only layout and sample queries that share texture descriptions.
      * The caller guarantees run() mutates no texture, image or capture state. */
     withInspection(run) {

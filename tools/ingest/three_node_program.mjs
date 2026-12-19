@@ -1975,7 +1975,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   // its descriptor without recomputing signatures. Any change takes the
   // complete path, which records a fresh token.
   const retainedDraws = new WeakMap(), staleDraws = new WeakSet();
-  const singleMapSamplers = new WeakSet();
+  const samplerGroups = new WeakMap();
   let retainedHit = false;
   // Numeric material fields that select code rather than feed uniforms; other
   // numbers participate only as zero/nonzero, as source version setters do.
@@ -2621,8 +2621,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!Number.isSafeInteger(alignment) || alignment < 1 || !Number.isInteger(Math.log2(alignment)))
       fail('LIMIT', 'Native uniform offsets require a valid device alignment');
     const sampledCounts = [0, 0], samplerCounts = [0, 0], storageCounts = [0, 0], storageTextureCounts = [0, 0], uniformCounts = [0, 0];
+    let textureIndex = 0;
     const groups = bindings.map((group, index) => {
-      let byteLength = 0, resources;
+      let byteLength = 0;
       const uniforms = [];
       const entries = group.bindings.map((binding, slot) => {
         const base = {binding: slot, visibility: binding.visibility};
@@ -2676,13 +2677,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           (sampledLayers ??= new Set()).add(binding.textureNode.value);
         if (!sampled && textureLayout.viewDimension === '2d' && textureLayout.sampleType === 'float') {
           const map = binding.textureNode.value;
-          if (!map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture) {
+          if (!map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture)
             (sampledMapNodes ??= new Map()).set(binding.textureNode, map);
-            // r186 keys these groups only by the sampled texture ID and version.
-            resources ??= group.bindings.filter(item => !item.isUniformBuffer);
-            if (resources.length === 2 && resources.some(item => item.isSampledTexture && !item.store &&
-                item.textureNode === binding.textureNode)) singleMapSamplers.add(binding);
-          }
         }
         if (!sampled && integerTextureType(binding.textureNode.value))
           fail('BINDING', 'Native integer texel loads must not acquire a sampler binding');
@@ -2693,6 +2689,20 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           {...base, sampler: Object.freeze({type: comparison(binding.textureNode) ? 'comparison' :
             textureLayout.sampleType === 'float' ? 'filtering' : 'non-filtering'})});
       });
+      // Indices address the flat readTextures packet, which omits buffers.
+      // Only paired 2D samplers and views (plus uniforms) have a cache key
+      // fully determined by these maps. Storage and unpaired reads do not.
+      const resources = group.bindings.filter(item => item.isSampler || item.isSampledTexture);
+      if (resources.length && resources.length + uniforms.length === group.bindings.length) {
+        const samplers = resources.filter(item => !item.isSampledTexture);
+        const views = new Set(resources.filter(item => item.isSampledTexture && !item.store).map(item => item.textureNode));
+        if (samplers.length * 2 === resources.length && views.size === samplers.length &&
+            samplers.every(item => sampledMapNodes?.has(item.textureNode) && views.delete(item.textureNode))) {
+          const indices = Object.freeze(samplers.map(item => textureIndex + resources.indexOf(item)));
+          for (const sampler of samplers) samplerGroups.set(sampler, indices);
+        }
+      }
+      textureIndex += resources.length;
       uniformBytes += byteLength;
       const sharedUniforms = uniforms.length > 0 && uniforms.every(member =>
         group.bindings[member.binding].groupNode.shared === true);
@@ -3136,7 +3146,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         textures.push(Object.freeze({group, binding, texture,
         isSampler: value.isSampler === true, isSampledTexture: value.isSampledTexture === true,
         samplerIdentity: value.isSampler && !value.isSampledTexture ? value : null,
-        singleMapSampler: singleMapSamplers.has(value),
+        samplerGroup: samplerGroups.get(value),
         comparison: comparison(value.textureNode, texture),
         store: value.store === true, access: value.store === true ? value.access : null,
         mipLevel: value.store === true ? value.mipLevel : 0}));
