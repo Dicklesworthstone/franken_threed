@@ -554,6 +554,29 @@ test('a central normal splits evenly across fractional footprints on either axis
   }
 });
 
+test('streamed normal rows integrate each destination footprint through the last 1D mip',()=>{
+  for(const [nw,nh,width,height] of [[16,4,16,4],[4,16,4,16],[7,9,7,9],[9,7,9,7],[3,2,8,12],[3,9,12,4]]){
+    const positive=(x,y)=>(x*3+y*7+x*y)%11<5;
+    const data=Uint8Array.from(Array.from({length:nw*nh},(_,i)=>
+      positive(i%nw,Math.floor(i/nw))?[204,128]:[51,127]).flat());
+    const rough={width,height,data:Uint8Array.from(Array(width*height).fill([21,40,83,255]).flat())};
+    const levels=foldToksvigNormalVarianceMips({width:nw,height:nh,channels:2,data},rough,{directional:true});
+    const slope2=(153**2+1)/255**2;
+    for(const {width:w,height:h,data:bytes} of levels.slice(1)){
+      for(let y=0;y<h;y++)for(let x=0;x<w;x++){
+        // Sample an integer subdivision containing every source texel
+        // boundary. Opposite slopes have common Z and one variance axis.
+        let count=0;
+        for(let j=0;j<nh;j++)for(let i=0;i<nw;i++)
+          if(positive(Math.floor((x*nw+i)/w),Math.floor((y*nh+j)/h)))count++;
+        const len=Math.sqrt(1-slope2+slope2*(2*count/(nw*nh)-1)**2);
+        const expected=Math.round(255*foldToksvigRoughnessScalar(40/255,len,.25));
+        assert.equal(bytes[4*(y*w+x)+1],expected,`${nw}x${nh} to ${w}x${h}, (${x},${y})`);
+      }
+    }
+  }
+});
+
 test('normal moments retain rectangular and odd footprints and distinguish grooves from isotropic noise', () => {
   const x = [160,128,250,255], y = [128,160,250,255];
   const mirror = ([u,v,z,a]) => [255-u,255-v,z,a];

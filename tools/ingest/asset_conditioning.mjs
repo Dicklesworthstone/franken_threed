@@ -207,14 +207,24 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
   wrapX = true, wrapY = true, directional = false, separateVariance = false,
 } = {}) {
   const levels = generateKaiserMipChain(roughnessBase, { isSrgb: false, wrapX, wrapY });
-  const nw = normalBase.width;
-  const nh = normalBase.height;
+  const {width, height} = normalBase;
   if (levels.length === 1) return levels;
   // Only nested footprints can reuse sums. Uneven partitions must keep
   // their original boundaries in mip zero, including the last row/column.
-  const nested = nw === roughnessBase.width && nh === roughnessBase.height &&
-    (nw & (nw - 1)) === 0 && (nh & (nh - 1)) === 0;
+  const nested = width === roughnessBase.width && height === roughnessBase.height &&
+    (width & (width - 1)) === 0 && (height & (height - 1)) === 0;
   const stride = directional ? 5 : 3;
+  // Sweep across the short dimension of thin strips. For mismatched
+  // shapes avoid visiting every roughness column for every normal row
+  // when the transposed grid is smaller. The tangent axes stay fixed.
+  const transpose = height * roughnessBase.width > width * roughnessBase.height ||
+    (height < 8 && width > height && roughnessBase.width >= roughnessBase.height);
+  const nw = transpose ? height : width, nh = transpose ? width : height;
+  const rows = levels.map((mip, i) => {
+    if (!i) return null;
+    const w = transpose ? mip.height : mip.width, h = transpose ? mip.width : mip.height;
+    return {w, h, sums: new Float64Array(stride * w * (nested ? Math.min(2, h) : 1))};
+  });
   const packedRG = normalBase.channels === 2;
   const lane = new Float32Array(3);
   function unpack(i) {
@@ -227,7 +237,7 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
     lane[1] = l > 1e-6 ? y / l : 0;
     lane[2] = l > 1e-6 ? z / l : 1;
   }
-  function fold(mip, pixel, sums, at, area) {
+  function fold(mip, x, y, sums, at, area) {
     const u = sums[at] / area, v = sums[at + 1] / area;
     const avgLen = Math.min(1, Math.hypot(u, v, sums[at + 2] / area));
     if (avgLen >= 1 - 1e-5) return;
@@ -238,7 +248,7 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
       const gap2 = (sums[at + 3] / area - u*u + v*v) ** 2 + (sums[at + 4] / area - 2*u*v) ** 2;
       spread -= 0.75 * Math.min(1, gap2 / (1 - avgLen * avgLen) ** 2);
     }
-    const idx = pixel * 4;
+    const idx = (transpose ? x * mip.width + y : y * mip.width + x) * 4;
     if (separateVariance) {
       mip.data[idx + 3] = 255 - roundU8(foldToksvigRoughnessScalar(0, avgLen, spread));
     } else {
@@ -252,11 +262,10 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
     // destination column is the difference between two area integrals.
     // Keep only the unfinished row at each level, even for tall images.
     const prefix = new Float64Array((nw + 1) * stride);
-    const rows = levels.map(({width}, i) => i ? new Float64Array(width * stride) : null);
     const left = new Float64Array(stride);
     for (let py = 0; py < nh; py++) {
       for (let px = 0; px < nw; px++) {
-        unpack(py * nw + px);
+        unpack(transpose ? px * width + py : py * width + px);
         const a = px * stride, b = a + stride, u = lane[0], v = lane[1];
         prefix[b] = prefix[a] + u;
         prefix[b+1] = prefix[a+1] + v;
@@ -267,7 +276,7 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
         }
       }
       for (let lvl = 1; lvl < levels.length; lvl++) {
-        const mip = levels[lvl], sums = rows[lvl], mw = mip.width, mh = mip.height;
+        const {w: mw, h: mh, sums} = rows[lvl];
         // In units of 1/mw by 1/mh every box has area nw*nh. A source
         // row crossing an output boundary contributes on both sides.
         const start = py * mh, end = start + mh;
@@ -284,7 +293,7 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
               sums[at+j] += (right - left[j]) * dy;
               left[j] = right;
             }
-            if (bottom <= end) fold(mip, y * mw + x, sums, at, nw * nh);
+            if (bottom <= end) fold(levels[lvl], x, y, sums, at, nw * nh);
           }
           if (bottom <= end) sums.fill(0);
         }
@@ -293,40 +302,39 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
     return levels;
   }
 
-  const sums = new Float64Array(levels[1].width * levels[1].height * stride);
-  for (let lvl = 1; lvl < levels.length; lvl++) {
-    const mip = levels[lvl];
-    const mw = mip.width;
-    const mh = mip.height;
-    const sw = levels[lvl - 1].width, sh = levels[lvl - 1].height;
-    const dx = sw / mw, dy = sh / mh, area = (nw / mw) * (nh / mh);
-    for (let y = 0; y < mh; y++) {
-      const y0 = y * dy, y1 = y0 + dy;
+  // Each completed pair of rows can feed its parent immediately. Carry
+  // the sums, even for flat children that need no roughness adjustment.
+  for (let row = 0; row < rows[1].h; row++) {
+    let y = row;
+    for (let lvl = 1; lvl < levels.length; lvl++) {
+      const {w: mw, h: mh, sums} = rows[lvl], child = rows[lvl - 1];
+      const sw = child ? child.w : nw, sh = child ? child.h : nh;
+      const dx = sw / mw, dy = sh / mh, area = (nw / mw) * (nh / mh);
+      const y0 = child ? 0 : y * dy, y1 = y0 + dy;
       for (let x = 0; x < mw; x++) {
         const x0 = x * dx, x1 = x0 + dx;
         let sx = 0, sy = 0, sz = 0, diff = 0, cross = 0;
         for (let py = y0; py < y1; py++) {
           for (let px = x0; px < x1; px++) {
-            const i = py * sw + px;
-            if (lvl > 1) {
-              const at = i * stride;
-              sx += sums[at]; sy += sums[at + 1]; sz += sums[at + 2];
-              if (directional) { diff += sums[at + 3]; cross += sums[at + 4]; }
+            if (child) {
+              const at = (py * sw + px) * stride, src = child.sums;
+              sx += src[at]; sy += src[at + 1]; sz += src[at + 2];
+              if (directional) { diff += src[at + 3]; cross += src[at + 4]; }
             } else {
-              unpack(i);
+              unpack(transpose ? px * width + py : py * width + px);
               const u = lane[0], v = lane[1];
               sx += u; sy += v; sz += lane[2];
               if (directional) { diff += u*u - v*v; cross += 2*u*v; }
             }
           }
         }
-        // Write behind the read cursor. Flat children still contribute
-        // unnormalized sums to the following level.
-        const pixel = y * mw + x, at = pixel * stride;
+        const at = ((y % 2) * mw + x) * stride;
         sums[at] = sx; sums[at + 1] = sy; sums[at + 2] = sz;
         if (directional) { sums[at + 3] = diff; sums[at + 4] = cross; }
-        fold(mip, pixel, sums, at, area);
+        fold(levels[lvl], x, y, sums, at, area);
       }
+      if (mh > 1 && y % 2 === 0) break;
+      y = Math.floor(y / 2);
     }
   }
   return levels;

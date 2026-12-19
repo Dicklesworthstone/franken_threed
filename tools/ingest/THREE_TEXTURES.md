@@ -178,9 +178,11 @@ when several materials share the map.
 
 - Two complete DataTexture uploads in one batch use the JavaScript
   Kaiser filter in either order. A single-level normal map is sufficient.
-  Power-of-two maps reuse sums across levels. Other sizes weight each
-  normal and its directional moments by the area it covers in the output
-  texel, measured directly in the original map.
+  Matching power-of-two maps pass each completed pair of rows to the next
+  level. Other sizes share a row of prefix sums across levels and weight
+  each normal and its directional moments by the area it covers in the
+  output texel, measured directly in the original map. Neither calculation
+  needs a full image of decoded normals.
 - For small typed pairs with a side longer than two texels, the owner
   keeps the accepted base pixels so updating one map can use the same
   filter as the first upload. Repeated identical uploads still notify the
