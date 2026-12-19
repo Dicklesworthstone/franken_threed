@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
+import {isRetiredBundleGeometry} from './three_node_bundle_geometry.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
@@ -179,6 +180,47 @@ test('a versioned shared bundle uniform publishes only requested words and leave
   assert.deepEqual([...new Float32Array(next.buffer)], [1, 1, 9, 1, 1, 1, 1, 1]);
   assert.deepEqual([...new Float32Array(first.buffer)], Array(8).fill(1));
   assert.equal(values.updateRanges.length, 0);
+});
+
+test('shared immutable geometry is retained once per queued frame and separately per source bundle', t => {
+  const f = fixture(t), geometry = new T.PlaneGeometry(), other = new T.BundleGroup();
+  f.scene.add(other);
+  for (const parent of [f.group, other]) {
+    f.mesh(undefined, parent, geometry);
+    f.mesh(undefined, parent, geometry);
+  }
+  const retained = group => f.bundles.select(group, f.camera, null, null, 0, false).entry.draws;
+  const cold = f.capture(), first = cold.bundleGeometries[0];
+  assert.equal(cold.draws.length, 4);
+  assert.equal(cold.bundleGeometries.length, 1);
+  for (const draw of cold.draws) assert.equal(draw.bundleGeometry, first);
+  for (const group of [f.group, other]) {
+    const [a, b] = retained(group);
+    assert.equal(a.bundleGeometry, b.bundleGeometry);
+    assert.notEqual(a.bundleGeometry, first);
+  }
+  assert.notEqual(retained(f.group)[0].bundleGeometry, retained(other)[0].bundleGeometry);
+  const warm = f.capture();
+  assert.equal(warm.bundleGeometries.length, 1);
+  assert.notEqual(warm.bundleGeometries[0], first);
+  assert.equal(warm.bundleGeometries[0].geometry, first.geometry);
+  f.group.static = other.static = false;
+  geometry.attributes.position.setX(0, 7);
+  geometry.attributes.position.needsUpdate = true;
+  const changed = f.capture();
+  assert.equal(changed.bundleGeometries.length, 1);
+  const latest = changed.bundleGeometries[0].geometry;
+  assert.equal(latest.attributes.position.getX(0), 7);
+  assert.equal(first.geometry.attributes.position.getX(0), -.5);
+  // Retire both source owners while two generations are still in flight.
+  f.bundles.dispose(); f.programs.dispose();
+  f.release(warm);
+  assert.equal(isRetiredBundleGeometry(first.geometry), false);
+  f.release(cold);
+  assert.equal(isRetiredBundleGeometry(first.geometry), true);
+  assert.equal(isRetiredBundleGeometry(latest), false);
+  f.release(changed);
+  assert.equal(isRetiredBundleGeometry(latest), true);
 });
 
 test('dynamic source bundles refresh vertex bytes while recorded commands remain fixed', t => {

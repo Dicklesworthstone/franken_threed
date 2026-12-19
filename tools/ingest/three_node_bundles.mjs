@@ -102,15 +102,21 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
     },
     commit(selection, draws, version = selection.group.version) {
       if (disposed) fail('DISPOSED', 'Source bundle owner is disposed');
-      const retained = [], leases = [];
+      const retained = [], leases = [], geometryLeases = new Map();
       const retain = (owner, lease) => {
         owner.retain(lease);
         leases.push(owner, lease);
       };
       try {
         for (const draw of draws) {
-          const lease = draw.bundleGeometry?.retain() ?? null;
-          if (lease) leases.push(null, lease);
+          // Several draws may share a frame lease. Each recorded group needs
+          // its own reference until replacement or retirement.
+          let lease = geometryLeases.get(draw.bundleGeometry) ?? null;
+          if (!lease && draw.bundleGeometry) {
+            lease = draw.bundleGeometry.retain();
+            leases.push(null, lease);
+            geometryLeases.set(draw.bundleGeometry, lease);
+          }
           for (const binding of draw.nodeTextures) retain(draw.bundleTextureOwner, binding.lease);
           for (const binding of draw.nodeStorage) retain(draw.bundleStorageOwner, binding.lease);
           for (const vertexLease of draw.nodeVertexStorage ?? []) retain(draw.bundleStorageOwner, vertexLease);

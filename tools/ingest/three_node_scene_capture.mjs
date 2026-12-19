@@ -1227,6 +1227,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       fail('CHANGED', 'Public node attributes cannot migrate an uncaptured fixed upload history');
   }};
   const textureUses = [], storageUses = [], vertexStorageUses = [], bundleGeometries = [], deferredHookBindings = [];
+  const frameGeometry = new Map();
   const vertexUploads = new Map();
   const captureVertexAttribute = (attribute, view, index = false) => {
     // A cold source selection runs after updateBefore, which can promote an
@@ -1314,10 +1315,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       draw.nodeSharedGeometry = !draw.nodeBundle && updateContext.fogRenderContext !== undefined &&
         captured.refreshType !== undefined && captured.refreshType !== three.RenderObjectRefreshType.FULL;
       if (captured.bundleGeometry) {
-        // Bundle and ordinary fog observer records own their packet's lease.
-        // Each accepted render needs an independent lifetime for that view.
-        draw.bundleGeometry = captured.refreshType !== undefined ? captured.bundleGeometry.retain() : captured.bundleGeometry;
-        bundleGeometries.push(draw.bundleGeometry);
+        // A frame owns one hold on each immutable bundle view, independent of
+        // the observers and other frames. Storage vertices refresh per draw.
+        const source = captured.bundleGeometry;
+        const shared = draw.nodeBundle && captured.refreshType !== undefined &&
+          vertexStorageUses.length === vertexStart && !draw.nodeVertexStorage?.length;
+        let lease = shared && frameGeometry.get(source.geometry);
+        if (!lease) {
+          lease = captured.refreshType !== undefined ? source.retain() : source;
+          bundleGeometries.push(lease);
+          if (shared) frameGeometry.set(source.geometry, lease);
+        }
+        draw.bundleGeometry = lease;
         // Resident generations are charged once, to the geometry history that
         // owns them. A capture is charged only for the bytes it uploaded, held
         // until its fence; overlapping captures never count them again.
