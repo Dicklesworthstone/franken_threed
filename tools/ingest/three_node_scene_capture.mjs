@@ -362,7 +362,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   for (const object of extraLights) projectedLights.add(object);
   // A fixed PBR draw has already selected the source shader without an
   // environment. A later envMap assignment alone does not rebuild it.
-  const fixedPBR = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
+  const ordinaryPBR = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
     !preferFixedVisualPipeline && bundles && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput;
   let fixedContext;
   const fixedPBRContext = () => fixedContext ??= [root.id, builderRenderContext, renderer.contextNode?.id,
@@ -397,9 +397,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // otherwise fixed material must reach that model when the pass supplies AO.
   const nativeContextMaterial = material => lightingContext !== null && material?.lights !== false &&
     (litMaterial(material) || material?.isMeshBasicMaterial === true || material?.isMeshBasicNodeMaterial === true);
-  // Use the source PBR graph for native scene environments.
-  // Material environments take precedence, while unused scene inputs stay inert.
-  const nativeEnvironmentMaterial = material => sceneEnvironmentNode &&
+  // Indirect-only PBR uses r186's filtered DFG and view-space roughness
+  // before a reflection map is assigned. Mixed lights keep their existing
+  // direct-light packet and shadow owner.
+  const indirectPBR = ordinaryPBR && !nativeLights.size && projectedLights.size > 0 &&
+    [...projectedLights].every(light => light.isAmbientLight || light.isHemisphereLight);
+  const nativeEnvironmentMaterial = material => (sceneEnvironmentNode || indirectPBR) &&
     material?.lights !== false && material?.fragmentNode == null &&
     !material?.envNode && !material?.envMap && ['MeshStandard', 'MeshPhysical'].some(name =>
       material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true);
@@ -767,7 +770,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const dispose = () => { materials.delete(material); material.removeEventListener('dispose', dispose); };
           material.addEventListener('dispose', dispose);
         }
-        if (fixedPBR && captured?.get(object) && object.material === material &&
+        if (ordinaryPBR && captured?.get(object) && object.material === material &&
             (material.isMeshStandardMaterial || material.isMeshStandardNodeMaterial)) {
           let draws = materials.get(material);
           if (!draws) materials.set(material, draws = new WeakMap());
@@ -988,8 +991,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
     // A null input keeps ordinary PBR construction through a later envMap
-    // assignment. Authored light and environment graphs own their own setup.
-    lightingEnabled, scenePMREM: environmentNode ? undefined : environment ?? (fixedPBR && !nativeAuthoredScene ? null : undefined),
+    // assignment. Authored lights, shadows and environments own their setup.
+    lightingEnabled, scenePMREM: environmentNode ? undefined :
+      environment ?? (ordinaryPBR && !nativeAuthoredScene && !nativeShadowScene ? null : undefined),
     compilation: !uniforms, sourceRenderContext: builderRenderContext};
   const selectBuilderEnvironment = () => {
     context.sceneEnvironment = {environment: root.environment, environmentNode: selectNode()};
@@ -1152,7 +1156,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       withBinding(binding, () => {
         context.sceneEnvironment = sceneSelection;
         binding.nodeProgram = programs.compile(binding.material, binding.object, context,
-          sceneSelection ? selectBuilderEnvironment : undefined, fixedPBR ? keepFixedEnvironment : undefined);
+          sceneSelection ? selectBuilderEnvironment : undefined, ordinaryPBR ? keepFixedEnvironment : undefined);
         if (sceneSelection) binding.sceneEnvironment = context.sceneEnvironment;
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;

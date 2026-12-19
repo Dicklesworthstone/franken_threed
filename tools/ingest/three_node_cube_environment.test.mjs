@@ -234,6 +234,29 @@ for (const [Material, invalidate] of [
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const Light of [THREE.AmbientLight, THREE.HemisphereLight])
+  test(`${Light.name} selects the source PBR lookup before the first reflection map`, async t => {
+    const f = fixture(t); await f.renderer.init();
+    const light = new Light();
+    f.scene.add(light);
+    const material = f.mesh.material = new THREE.MeshStandardMaterial({metalness: .37, roughness: .22});
+    const render = () => f.renderer.render(f.scene, f.camera);
+    render();
+    material.envMap = cube();
+    light.intensity = .5;
+    render();
+    material.needsUpdate = true;
+    render();
+    await f.renderer.waitForGPU();
+    const [first, next] = draws(f.device);
+    const lookup = draw => views(draw).find(view => view.texture.width === 16 && view.texture.height === 16 &&
+      view.texture.format === 'rg16float')?.texture;
+    assert.ok(lookup(first));
+    assert.equal(lookup(next), lookup(first));
+    assert.equal(draws(f.device).indexOf(conversions(f.device)[0]), 2);
+    assert.ok(atlas(draws(f.device).at(-1)));
+  });
+
 for (const shared of [true, false]) test(`late PBR mesh keeps its own first environment with ${shared ? 'shared' : 'different'} materials`, async t => {
   const f = fixture(t); await f.renderer.init();
   const material = f.mesh.material = new THREE.MeshStandardMaterial();

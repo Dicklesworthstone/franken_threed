@@ -944,7 +944,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // captures the actual cube or panorama when the shared builder runs.
     if (input === null) {
       // Only ordinary Standard and Physical graphs can start without an
-      // environment here. SSS and extensions have separate setup lifetimes.
+      // environment here. Transmission uses a pass-specific frame copy.
+      if (material.transmission > 0 || material.transmissionNode != null) return false;
       const prototype = Object.getPrototypeOf(material);
       return prototype === three.MeshStandardMaterial.prototype || prototype === three.MeshPhysicalMaterial.prototype ||
         prototype === three.MeshStandardNodeMaterial.prototype || prototype === three.MeshPhysicalNodeMaterial.prototype;
