@@ -453,6 +453,15 @@ export async function runThreeTextureSceneChecks(device,T){
           }
           n.needsUpdate=true;pool.update([r,n]);
           await check(r,3,[77,40,193,255],'flat normal removes only the variance '+separateVariance);
+          const paired=hints.get(r);
+          hints.set(r,null);hints.set(n,null);
+          n.image.data.set(xy);n.needsUpdate=true;
+          n.onUpdate=()=>n.image.data.fill(128);
+          pool.update([n,r]);
+          await check(r,3,[77,40,193,255],'paused pair stays ordinary '+separateVariance);
+          hints.set(n,{kind:'normal'});hints.set(r,paired);
+          pool.update([r,n]);
+          await check(r,3,expected,'paused normal edit precedes callback pixels '+separateVariance);
         }
         // Above 128² the resident approximation can turn a one-column
         // ridge into a solid final mip. Re-uploading the same bytes must
@@ -659,10 +668,15 @@ export async function runThreeTextureSceneChecks(device,T){
       m.normalScale.setScalar(1);
       n.image.data.fill(128); // This edit becomes visible only on the last frame.
       const resumed=await sample();
+      // Red is unused here. Updating it must not replace the exact
+      // directional spread in alpha with a coarser normal estimate.
+      for(let i=0;i<orm.image.data.length;i+=4)orm.image.data[i]=76;
+      orm.needsUpdate=true;
+      const redEdit=await sample();
       n.needsUpdate=true;
       const edited=await sample();
-      const samples={reference,reduced,restored,flat,resumed,edited};
-      if(restored!==reference||resumed!==reference||Math.min(reduced,flat,edited)<=reference)
+      const samples={reference,reduced,restored,flat,resumed,redEdit,edited};
+      if(restored!==reference||resumed!==reference||redEdit!==reference||Math.min(reduced,flat,edited)<=reference)
         throw Error('large normal activation '+JSON.stringify(samples));
       results.push({name:'large typed pair across normal strength edits',...samples});
       bridge.dispose();bridge=null;

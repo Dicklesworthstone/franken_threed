@@ -201,10 +201,15 @@ when several materials share the map.
   notifies the application. A matching normal upload still writes
   level zero but can keep its ordinary mips. The same applies to
   repeated ordinary uploads while a pair or cutout is inactive.
-  A partial upload or native write invalidates
-  the affected snapshot. For pairs up to 16,384 texels, a change to one
+  A changed full typed upload updates the saved base in place, even
+  while pairing is paused. Later comparisons use those accepted pixels.
+  A partial upload or native write invalidates the affected snapshot.
+  For pairs up to 16,384 texels, a change to one
   map can also reuse the saved companion for Kaiser filtering. Larger
-  single-map edits use the resident GPU filter. If both maps upload
+  single-map edits use the resident GPU filter. When only packed RGB
+  changes, the GPU can keep the existing independent variance in alpha
+  without sampling the normal again. This requires the same eligible
+  normal version and an opaque accepted base. If both maps upload
   identical bytes in one batch, either order can preserve the existing
   levels unless a callback needs to see the intermediate result.
 - For larger typed pairs, spare space in the same allowance can hold
@@ -212,7 +217,8 @@ when several materials share the map.
   UV alignment or shared use restores ordinary filtering. Once eligible
   again, the pair can recover the exact levels if the normal residency,
   accepted pixels and variance channel still match. Identical full
-  uploads during the interruption preserve that match. These optional
+  uploads during the interruption preserve that match. Editing or
+  retiring a normal releases its dependent chains. Remaining optional
   levels yield space to accepted bases and cutout chains first.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
   Each roughness level incorporates the spread between directions at

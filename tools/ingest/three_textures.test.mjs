@@ -379,6 +379,73 @@ test('large pair recovery respects the shared byte limit and yields to accepted 
   }
 });
 
+test('retiring a shared normal releases its derived levels before an unrelated live chain',()=>{
+  const side=129,tail=4*(4096+1024+256+64+16+4+1);
+  for(const retire of ['edit','dispose','native']){
+    const d=textureDevice(),hints=new Map();
+    const pair=(size,n=make(size,size,T.RGFormat))=>{
+      const r=make(size,size);
+      r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+      hints.set(n,{kind:'normal'});hints.set(r,{kind:'toksvig-roughness',normalTexture:n});
+      return [n,r];
+    };
+    const [a,b]=pair(side),[n,r]=pair(side),[,s]=pair(side,n);
+    // Two RG bases, three RGBA bases and all three derived chains fit.
+    // The next pair needs more than one chain's worth of space.
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:8*(16*side*side+3*tail)});
+    try{
+      p.prepare([a,b,n,r,s]);
+      n.needsUpdate=true;p.update([n,r,s]);
+      n.offset.x=.5;p.update([n,r,s]);n.offset.x=0;
+      const shared=p.diagnostics;
+      p.update([n,r,s]);
+      assert.equal(p.diagnostics.writeCalls-shared.writeCalls,14,'an identical normal retains both chains');
+      if(retire==='edit'){n.image.data.fill(128);n.needsUpdate=true;p.update([n,r,s]);}
+      else if(retire==='dispose')n.dispose();
+      else p.writeTexture(n,t=>d.queue.writeTexture({texture:t},n.image.data,{bytesPerRow:side*2},[side,side,1]));
+      p.prepare(pair(81));
+      a.offset.x=.5;p.update([a,b]);a.offset.x=0;
+      const before=p.diagnostics;
+      p.update([a,b]);
+      assert.equal(p.diagnostics.writeCalls-before.writeCalls,7,retire);
+      assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+    }finally{p.dispose();}
+  }
+});
+
+test('single-map edits refresh the saved comparison even while pairing is paused',()=>{
+  for(const side of [8,129])for(const paused of [false,true]){
+    const d=textureDevice(),n=make(side,side,T.RGFormat),r=make(side,side);
+    for(const t of [n,r]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+    r.image.data.fill(255);
+    const pair={kind:'toksvig-roughness',normalTexture:n,separateVariance:true};
+    const hints=new Map([[n,{kind:'normal'}],[r,pair]]);
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+    try{
+      p.prepare([n,r]);
+      const binding=p.binding(r);
+      for(const changed of [n,r]){
+        if(paused)hints.clear();
+        changed.image.data.fill(changed===n?128:37);
+        changed.needsUpdate=true;p.update([n,r]);
+        if(paused){
+          assert.equal(binding.roughnessMode,0);
+          hints.set(n,{kind:'normal'});hints.set(r,pair);p.update([r,n]);
+        }
+        assert.equal(binding.roughnessMode,changed===n?2:1);
+        if(side===8)assert.deepEqual([...p.nativeTexture(r).levels.at(-1)],Array(4).fill(changed===n?255:37));
+        const before=p.diagnostics;
+        let calls=0;
+        changed.onUpdate=()=>calls++;
+        changed.needsUpdate=true;p.update([r,n]);
+        assert.equal(calls,1);
+        assert.equal(p.diagnostics.writeCalls-before.writeCalls,1);
+        assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+      }
+    }finally{p.dispose();}
+  }
+});
+
 test('inactive uploads retain only matching typed pairs and never reuse another normal residency',()=>{
   for(const webglVersioning of [true,false])for(const side of [8,129]){
     const d=textureDevice(),n=make(side,side,T.RGFormat),r=make(side,side);
@@ -479,8 +546,23 @@ test('uneven normal means respect the remaining budget and preserve public level
     const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:bytes+spare});
     try{
       p.prepare([n,r]);
+      if(separateVariance){
+        r.image.data[1]=72;r.needsUpdate=true;p.update([r,n]);
+        assert.equal(p.binding(r).roughnessMode,2);
+        assert.equal(d.textures.length,2,'changing RGB needs no temporary normal chain');
+        assert.equal(d.mipPasses.length,8);
+        for(const pass of d.mipPasses.slice(4)){
+          assert.equal(pass.groups.get(0).entries.length,2,'no normal sampling');
+          assert.equal(pass.pipeline.fragment.targets[0].writeMask,7);
+          assert.equal(pass.desc.colorAttachments[0].loadOp,'load');
+        }
+        // A different accepted normal invalidates the stored variance.
+        // Upload it separately so the next reduction uses the GPU path.
+        n.image.data[0]^=31;n.needsUpdate=true;p.update([n]);
+      }
+      const beforeRefresh=d.mipPasses.length;
       r.needsUpdate=true;p.update([r,n]);
-      const passes=d.mipPasses.slice(4);
+      const passes=d.mipPasses.slice(beforeRefresh);
       assert.equal(passes.length,4);
       assert.equal(p.diagnostics.textureBytes,bytes);
       const start=separateVariance?3:2;
