@@ -282,8 +282,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (!variants.size) sources.delete(source);
     }
   }
-  const sharesHistory = record => !record.nativeAllocation && !record.nativeMedia &&
-    !record.nativeArray && !record.privateDestination;
+  const sharesHistory = record => !record.nativeAllocation && !record.nativeUpload && !record.privateDestination;
   function setHistory(source, key, pixels) {
     let group = histories.get(source);
     if (!group) histories.set(source, group = new Map());
@@ -353,6 +352,22 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (original.layerUpdates instanceof Set) texture.layerUpdates = new Set();
     return texture;
   }
+  // A clone can request its first upload after CPU edits that did not change
+  // Source.version. Only compare on a new capture with a matching payload,
+  // never on a warm binding. Browser images need their own call-time capture.
+  function matchingUpload(shape, sibling) {
+    if (!shape.nativeUpload) return true;
+    if (!shape.data || shape.nativeAllocation) return false;
+    const previous = sourcePool().inspect(sibling.texture, {initialize: true}).uploads;
+    return previous.length === shape.uploads.length && shape.uploads.every(({image, level, layer}, i) => {
+      const old = previous[i], a = old.image.data, b = image.data;
+      if (old.level !== level || old.layer !== layer || a.byteLength !== b.byteLength) return false;
+      const saved = new Uint8Array(a.buffer, a.byteOffset, a.byteLength);
+      const incoming = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      for (let j = 0; j < saved.length; j++) if (saved[j] !== incoming[j]) return false;
+      return true;
+    });
+  }
   function snapshot(original, shape, existingPixels, {privateDestination, seeded, arrayBase}) {
     const texture = privateDescriptor(original);
     const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
@@ -378,17 +393,17 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // Private submitted reads retain their pixels, not a future source upload
     // lifetime. Once all ordinary owners have been disposed, recapture current
     // source bytes even when a prior bake still holds that public version.
-    let pixels = existingPixels ?? (shared && [...records].some(record =>
-      !record.detached && record.source === source && record.pixels === shared) ? shared : null);
+    const sibling = !existingPixels && shared && [...records].find(record =>
+      !record.detached && record.source === source && record.pixels === shared);
+    let pixels = existingPixels ?? (sibling && matchingUpload(shape, sibling) ? shared : null);
     if (!pixels) {
       // Native array updates patch the accepted image even when its sampler
       // changes. The WebGL path uses its own per-descriptor Source history.
       const previousPixels = !updates ? null : shape.nativeUpload ? arrayBase : histories.get(source)?.get(shape.key);
       if (updates && shape.blockUploads && !shape.nativeUpload && !previousPixels)
         fail('RANGES', 'Upload a complete compressed mip chain before partial layer updates');
-      // Source aliases share one immutable upload version and one native
-      // resource, just as the source pool does. Copy only image/mip records;
-      // never traverse arbitrary application objects attached to textures.
+      // Copy only image/mip records. Never traverse arbitrary application
+      // objects attached to textures.
       const copies = new Map(), images = new Map(), bitmaps = new Set(), pendingImages = [], mediaDependencies = new Set();
       let bytes = 0, retired = false;
       const disposeImages = () => {
@@ -572,7 +587,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const acknowledge = callback => {
       // A source history can outlive the alias that first uploaded it. Recreate
       // native residency as needed without replaying that version's callback.
-      if (record.privateDestination ? record.uploaded : pixels.uploaded) return;
+      if (record.privateDestination || record.nativeUpload ? record.uploaded : pixels.uploaded) return;
       record.uploaded = true;
       pixels.uploaded = true;
       captureState?.uploaded.add(record);
@@ -784,7 +799,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (copiesOnly && !copyDestinations.has(snapshot.record.original)) return null;
     const previous = snapshot.record, accepted = previous.nativeMedia ? current.get(previous.original) : null;
     if (previous.nativeAllocation) return null;
-    if (previous.nativeArray || copyDestinations.has(previous.original)) {
+    if (previous.nativeUpload && !previous.nativeMedia || copyDestinations.has(previous.original)) {
       const resident = current.get(previous.original);
       if (!resident || resident === previous) return null;
       // Source updates write into this Texture's existing GPU image even when
@@ -1169,6 +1184,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         try {
           sourcePool().prepare([record.texture], record.copyBase
             ? {copyFrom: record.copyBase.texture, copyOnly: record.copyOnly === true} : undefined);
+          // The pool skips a redundant write for identical immutable bytes.
+          // r186 still acknowledges each Texture's own upload request once.
+          if (record.nativeUpload && !record.uploaded && record.pixels.uploaded && !record.copyOnly)
+            record.texture.onUpdate();
           validate(snapshot);
           record.binding = sourcePool().binding(record.texture);
           // A later detached descriptor can retain this accepted image before

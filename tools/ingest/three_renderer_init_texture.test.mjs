@@ -316,6 +316,34 @@ test('native no-data versions preserve earlier GPU pixels and queued texture gen
   assert.equal(view(f.renderer, input).texture.pixels, undefined, 'a new no-data residency starts at WebGPU zero initialization');
 });
 
+test('native clones acknowledge their own requested image and retain it across sibling uploads', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = sourceTextureOwner(t, f.device), calls = [], expected = [];
+  const a = data(t, 11), b = a.clone(), x = data(t, 11), y = x.clone();
+  t.after(() => { b.dispose(); y.dispose(); });
+  for (const [name, input, oracle] of [['a', a, x], ['b', b, y]]) {
+    input.onUpdate = function (received) { assert.equal(this, received); assert.equal(this, input); calls.push(name); };
+    oracle.onUpdate = () => expected.push(name);
+  }
+  const read = (input, oracle, value) => {
+    source.update(oracle); f.renderer.initTexture(input);
+    const native = view(f.renderer, input).texture;
+    assert.deepEqual([...native.pixels], Array(16).fill(value));
+    assert.deepEqual(calls, expected);
+    return native;
+  };
+  const first = read(a, x, 11);
+  a.image.data.fill(22); x.image.data.fill(22);
+  const second = read(b, y, 22);
+  assert.notEqual(first, second);
+  assert.equal(read(a, x, 11), first);
+  b.image.data.fill(33); y.image.data.fill(33); b.needsUpdate = y.needsUpdate = true;
+  read(b, y, 33); assert.equal(read(a, x, 11), first);
+  a.dispose(); x.dispose(); a.image.data.fill(44); x.image.data.fill(44);
+  read(a, x, 44); read(b, y, 33);
+  assert.deepEqual(calls, ['a', 'b', 'b', 'a']);
+});
+
 test('native default and no-data texture aliases keep independent acknowledgement and disposal', async t => {
   const f = fixture(t), first = new T.Texture(); await f.renderer.init();
   const alias = first.clone(); alias.version = 0;

@@ -169,6 +169,46 @@ test('native ImageBitmap copies preserve source orientation and alpha flags with
   }
 });
 
+test('identical native clones share frozen bytes but own upload callbacks and later refreshes', t => {
+  const {gpu, pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const a = new T.Data3DTexture(new Uint8Array(8).fill(11), 1, 1, 2); a.needsUpdate = true;
+  const b = a.clone(), calls = [], failure = new Error('upload callback');
+  a.onUpdate = () => calls.push('a');
+  b.onUpdate = () => { calls.push('b'); throw failure; };
+  const capture = texture => owner.captureBinding({texture, isSampledTexture: true});
+  const first = capture(a), alias = capture(b);
+  const original = owner.resolve(first);
+  assert.throws(() => owner.captureDispatch(() => owner.resolve(alias)), error => error === failure);
+  assert.equal(owner.resolve(alias).texture, original.texture);
+  assert.deepEqual(calls, ['a', 'b']); assert.equal(gpu.writes.length, 1);
+  assert.equal(owner.diagnostics.snapshotBytes, 8);
+  b.onUpdate = null; b.image.data.fill(33); b.needsUpdate = true;
+  const update = capture(b);
+  assert.equal(owner.captureShared(first), null);
+  const refreshed = owner.captureShared(alias);
+  assert.equal(owner.resolve(refreshed), owner.resolve(update));
+  assert.equal(owner.resolve(refreshed).texture.levels[0][0], 33);
+  assert.equal(owner.resolve(first).texture.levels[0][0], 11);
+  for (const use of [first, alias, update, refreshed]) owner.release(use);
+  a.dispose(); b.dispose(); assert.equal(owner.diagnostics.snapshotBytes, 0);
+});
+
+test('native clones check every authored mip before sharing an immutable upload', t => {
+  const {pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const a = new T.DataTexture(new Uint8Array(16).fill(11), 2, 2);
+  a.mipmaps = [a.image, {width: 1, height: 1, data: new Uint8Array(8).fill(22).subarray(3, 7)}];
+  a.needsUpdate = true;
+  const b = a.clone(), first = owner.captureBinding({texture: a, isSampledTexture: true});
+  b.mipmaps[1].data[3] = 33;
+  const second = owner.captureBinding({texture: b, isSampledTexture: true});
+  b.mipmaps[1].data.fill(99);
+  assert.deepEqual([...owner.resolve(first).texture.levels[1]], [22, 22, 22, 22]);
+  assert.deepEqual([...owner.resolve(second).texture.levels[1]], [22, 22, 22, 33]);
+  owner.release(first); owner.release(second);
+});
+
 test('new native sampler bindings see live controls without uploading unrequested pixels', t => {
   const {gpu, pool} = nativePool(t);
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
