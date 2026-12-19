@@ -147,6 +147,8 @@ keeps the ordinary bilinear alpha without an image readback.
 For small masks the owner keeps up to 64 KiB of accepted level-zero
 bytes per eligible residency. A cutoff change or the removal of a
 conflicting consumer can then restore coverage without a source upload.
+Small nonopaque DataTexture and ImageData color maps can also recover
+coverage when a material first enables alpha testing after upload.
 Other newly eligible masks use the GPU color filter on resident pixels.
 Partial updates and explicit GPU writes invalidate the saved bytes.
 
@@ -172,13 +174,18 @@ when several materials share the map.
   between directions at the preceding normal level. If roughness arrives
   first, the owner can wait for the normal and generate the chain once.
   Upload callbacks still see complete levels in the original order.
-- When only one map uploads, the GPU can reuse the other map's resident
-  levels. A normal-only refresh preserves packed channels that already
-  received Kaiser filtering. An explicit GPU write to a map prevents the
-  owner from treating it as a generated chain until a fresh upload.
+- When one map uploads or a material restores unit normal strength, the
+  GPU can reuse the resident levels. A normal-only refresh preserves
+  packed channels that already received Kaiser filtering. For a
+  single-level data normal the GPU
+  generates just the intermediate levels needed for this refresh and
+  releases them after submission. If they exceed the remaining texture
+  budget, roughness uses ordinary mips. An explicit GPU write to a map
+  prevents the owner from treating it as a generated chain until a fresh
+  upload.
 
 Decoded sources include HTML images, ImageBitmap and ImageData. Canvas,
-video, partial row updates, premultiplied inputs, nonmip samplers and
+video, partial row updates, premultiplied inputs, nonmip destinations and
 conflicting uses keep ordinary filtering. Cutouts also exclude blending,
 vertex colors, separate alpha maps, alpha hashing and alpha-to-coverage.
 If a use becomes incompatible, the owner restores the ordinary chain from

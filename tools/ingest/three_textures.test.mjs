@@ -208,6 +208,48 @@ test('typed pairs use the queued bytes in either order with callbacks and base-o
   }
 });
 
+test('single-level normals need only the intermediate levels during a roughness refresh',()=>{
+  for(const channels of [2,4])for(const spare of [0,6*channels]){
+    const d=textureDevice(),n=make(9,1,channels===2?T.RGFormat:T.RGBAFormat),r=make(9,1);
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
+    const resident=9*channels+(9+4+2+1)*4;
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:resident+spare});
+    try{
+      p.prepare([n,r]);
+      const binding=p.binding(r);
+      assert.equal(binding.roughnessMode,1);
+      assert.equal(d.textures.length,2,'no temporary GPU storage on the CPU path');
+      r.needsUpdate=true;p.update([r,n]);
+      assert.equal(binding.roughnessMode,spare?1:0);
+      assert.equal(p.diagnostics.textureBytes,resident);
+      assert.equal(d.textures.length,spare?3:2);
+      assert.equal(d.mipPasses.length,spare?5:3);
+      if(spare){
+        const [base,,tail]=d.textures;
+        assert.deepEqual(tail.size,[4,1,1]);
+        assert.equal(tail.mipLevelCount,2);
+        assert.equal(tail.format,base.format);
+        assert.equal(tail.destroyed,true);
+        for(const [i,texture,level] of [[0,base,0],[2,tail,0],[4,tail,1]]){
+          const view=d.mipPasses[i].groups.get(0).entries[2].resource;
+          assert.equal(view.texture,texture);
+          assert.equal(view.baseMipLevel,level);
+        }
+      }
+      const before=p.diagnostics;p.update([n,r]);
+      assert.deepEqual(p.diagnostics,before,'no repeat allocation or mip work');
+      if(spare){
+        d.viewError=new Error('failed view');
+        n.needsUpdate=true;
+        assert.throws(()=>p.update([n,r]),/failed view/);
+        assert.equal(d.textures.length,4);
+        assert.ok(d.textures.every(t=>t.destroyed));
+      }
+    }finally{p.dispose();}
+  }
+});
+
 test('partial source writes and interrupted batches cannot publish stale roughness levels',()=>{
   const d=textureDevice(),n=make(),r=make();
   const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
@@ -434,6 +476,23 @@ test('roughness mips follow normal strength without rereading either source',asy
     assert.equal(d.textureWrites.length,writes);
     m.normalScale.set(.25,1);normal.needsUpdate=true;rough.needsUpdate=true;await bridge.prepare();
     assert.equal(bridge.diagnostics.textures.conditionedUploads,1,'non-unit strength uses ordinary mips');
+  }finally{bridge.dispose();}
+});
+
+test('a single-level normal can become eligible after its upload',async()=>{
+  const d=textureDevice(),scene=new T.Scene(),normal=make(),rough=make();
+  rough.generateMipmaps=true;rough.minFilter=T.LinearMipmapLinearFilter;
+  const m=new T.MeshStandardMaterial({normalMap:normal,roughnessMap:rough,metalnessMap:rough,normalScale:new T.Vector2(0,0)});
+  scene.add(new T.Mesh(new T.PlaneGeometry(),m));
+  const bridge=await createGpuThreeScene(d,scene,{three:T,texture:{visualConditioning:true}});
+  try{
+    const writes=d.textureWrites.length;
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,0);
+    normal.image.data.fill(0);m.normalScale.set(1,1);
+    await bridge.prepare();await bridge.prepare();
+    assert.equal(bridge.diagnostics.textures.conditionedUploads,1);
+    assert.equal(d.textureWrites.length,writes);
+    assert.equal(d.textures.length,2,'2x2 only needs the normal base');
   }finally{bridge.dispose();}
 });
 

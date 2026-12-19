@@ -708,7 +708,7 @@ export async function createGpuThreeScene(device,scene,{
   // its strength. Record alpha eligibility at upload, independently of
   // whether the current consumers agree to use the derived mips.
   const roughnessSources=separateVariance?new Set():null;
-  const cutoutSources=conditioningHints&&new Set();
+  const cutoutSources=conditioningHints&&new Map();
   // One Source can back several public maps. Incompatible uses must agree
   // on ordinary mip generation, regardless of material traversal order.
   const conditioningSources=conditioningHints&&new Map();
@@ -731,7 +731,9 @@ export async function createGpuThreeScene(device,scene,{
       // alpha input. One material can be shared by RGB and RGBA geometries.
       const cutout=m.alphaTest>0&&m.alphaTest<=1&&!m.alphaMap&&!m.transparent&&m.opacity===1&&
         !m.vertexColors&&!m.alphaToCoverage&&!m.alphaHash;
-      if(cutout)cutoutSources.add(m.map.source);
+      // A later material edit can enable alpha testing without a new upload.
+      // Keep an active cutout request even if an ordinary alias follows it.
+      if(cutout||!cutoutSources.has(m.map.source))cutoutSources.set(m.map.source,cutout);
       registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
     }
     if(m.isMeshMatcapMaterial||m.isMeshMatcapNodeMaterial)registerConditioningUse(m.matcap,null);

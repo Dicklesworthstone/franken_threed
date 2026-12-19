@@ -178,6 +178,21 @@ export async function runThreeTextureSceneChecks(device,T){
     await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
     pixel(await image(),32,32,[255,0,0,255],'removing the opaque alias restores mask coverage');
     bridge.dispose();bridge=null;
+    // The first use may precede the material's alpha test. Only the
+    // originally submitted pixels may contribute when it becomes active.
+    for(const data of [true,false]){
+      const t=data?texture(small.image.data,2,2):decoded(i=>small.image.data.subarray(4*i,4*i+4));
+      t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+      t.wrapS=t.wrapT=T.RepeatWrapping;t.repeat.set(128,128);
+      leaf.material.map=t;leaf.material.alphaTest=0;
+      bridge=await createGpuThreeScene(device,leaves,{three:T,texture:{visualConditioning:true},renderer:{depthFormat:'depth32float'}});
+      bridge.render(camera,frame);await bridge.whenIdle();
+      t.image.data.fill(0);
+      leaf.material.alphaTest=.5;
+      await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+      pixel(await image(),32,32,[255,0,0,255],data?'late data cutout':'late ImageData cutout');
+      bridge.dispose();bridge=null;
+    }
     const hints=new Map([[small,{kind:'alpha-cutout',alphaTest:.5}],[large,{kind:'alpha-cutout',alphaTest:.5}],
       [rough,{kind:'toksvig-roughness',normalTexture:normal}],[normal,{kind:'normal'}]]);
     const batch=[small,large,rough,normal]; // roughness first, including on re-upload
@@ -281,6 +296,26 @@ export async function runThreeTextureSceneChecks(device,T){
         await check(orm,1,[76,40,193,255],'normal-only variance reset');
         rg.image.data.set(xy);rg.needsUpdate=true;pool.update([rg,orm]);
         await check(orm,1,[76,40,193,103],'resident RG variance');
+        // A non-mip normal has no level 1 for the second reduction pass.
+        // Changing either half must not publish pending edits in the other.
+        const baseOnly=new T.DataTexture(Uint8Array.from([...xy,...xy]),4,2,T.RGFormat);
+        const finish=texture(Array(8).fill([76,40,193,255]).flat(),4,2);
+        baseOnly.needsUpdate=true;
+        finish.generateMipmaps=true;finish.minFilter=T.LinearMipmapLinearFilter;
+        hints.set(baseOnly,{kind:'normal'});
+        hints.set(finish,{kind:'toksvig-roughness',normalTexture:baseOnly,separateVariance:true});
+        pool.prepare([finish,baseOnly]);
+        await check(finish,2,[76,40,193,103],'base-only cold variance');
+        baseOnly.image.data.fill(128);
+        for(let i=1;i<32;i+=4)finish.image.data[i]=84;
+        finish.needsUpdate=true;pool.update([finish,baseOnly]);await pool.whenIdle();
+        await check(finish,2,[76,84,193,103],'base-only roughness refresh');
+        finish.image.data.fill(0);
+        baseOnly.needsUpdate=true;pool.update([baseOnly,finish]);await pool.whenIdle();
+        await check(finish,2,[76,84,193,255],'base-only normal refresh');
+        baseOnly.image.data.set([...xy,...xy]);
+        baseOnly.needsUpdate=true;pool.update([finish,baseOnly]);await pool.whenIdle();
+        await check(finish,2,[76,84,193,103],'base-only variance restored');
         // Only one quadrant contains grooves. A quarter of its variance
         // reaches the last mip, even though all four means point up.
         const band=texture(Array.from({length:16},(_,i)=>i<8&&i%4<2?
