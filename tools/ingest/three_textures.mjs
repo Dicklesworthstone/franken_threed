@@ -110,7 +110,6 @@ fn axis(p:vec2i)->vec3f {
 @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
   let k=footprint(p.xy);
   var orm=textureSampleLevel(source,linearSampler,k.uv,0.0);
-  // The previous roughness level already incorporates finer detail.
   // Add only the spread between these four child directions.
   let a=axis(k.lo);
   let b=axis(vec2i(k.hi.x,k.lo.y));
@@ -118,6 +117,7 @@ fn axis(p:vec2i)->vec3f {
   let d=axis(k.hi);
   let mean=a*k.w.x+b*k.w.y+c*k.w.z+d*k.w.w;
   let len=length(mean);
+  var extra=0.0;
   if(len<0.99999){
     let x=vec4f(a.x,b.x,c.x,d.x)-mean.x;
     let y=vec4f(a.y,b.y,c.y,d.y)-mean.y;
@@ -125,11 +125,18 @@ fn axis(p:vec2i)->vec3f {
     let variance=1.0-len*len;
     let spread=1.0-0.75*saturate(dot(gap,gap)/(variance*variance));
     let sigma2=min(4.0,(1.0-len)/max(len,1e-4));
-    let r=${separate?'1.0-orm.a':'orm.g'};
-    let r2=r*r;
-    let widened=sqrt(sqrt(saturate(r2*r2+2.0*sigma2*spread)));
-    ${separate?'orm.a=1.0-widened;':'orm.g=widened;'}
-  }
+    extra=2.0*sigma2*spread;
+  }${separate?`
+  // Alpha encodes the fourth root of variance. Decode before averaging
+  // so one detailed quadrant retains a quarter of its variance. Match
+  // the gather order to k.w (top left, top right, bottom left, bottom right).
+  let widths=1.0-textureGather(3,source,linearSampler,k.uv).wzxy;
+  let squared=widths*widths;
+  orm.a=1.0-sqrt(sqrt(saturate(dot(squared*squared,k.w)+extra)));`:`
+  if(extra>0.0){
+    let r2=orm.g*orm.g;
+    orm.g=sqrt(sqrt(saturate(r2*r2+extra)));
+  }`}
   return orm;
 }`;
 
@@ -653,7 +660,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -1017,6 +1024,8 @@ export function createGpuThreeTextures(device,{
       a.filterShape=filterShape(t,d);
       const candidate=a.filterShape&&conditioningHints.get(t);
       const hint=a.filterShape?.packedRG&&candidate?.kind!=='normal'?null:candidate;
+      const inspectAlpha=a.filterShape?.linear&&!a.filterShape.packedRG&&
+        (hint?.separateVariance||roughnessSources?.has(d.source));
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
       else if(d.data){
         if(d.blockUploads){
@@ -1084,8 +1093,8 @@ export function createGpuThreeTextures(device,{
           else if(flipY){data=new Uint8Array(row*image.height);for(let y=0;y<image.height;y++)data.set(src.subarray((image.height-1-y)*pitch,(image.height-1-y)*pitch+row),y*row);}
           const size=[image.width,image.height,1];
           native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:flipY||d.premultiplyAlpha?row:pitch},size));stats.writeCalls++;
+          if(inspectAlpha&&level===0&&(flipY||pitch===row))a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
           if(hint&&level===0&&(flipY||pitch===row)){
-            if(hint.separateVariance)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
             conditioned=conditionMips(t,d,data);
             if(!conditioned&&hint.kind==='toksvig-roughness'&&hint.normalTexture.isDataTexture&&
                a.filterShape.linear&&data.byteLength===d.width*d.height*4&&
@@ -1099,7 +1108,7 @@ export function createGpuThreeTextures(device,{
             ...(d.cube?{origin:[0,0,layer]}:{})},
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }
-      if(!d.data&&hint?.separateVariance){
+      if(!d.data&&inspectAlpha){
         const image=d.uploads[0].image;
         const data=instance(image,'ImageData')?image.data:maskBytes(image,a.filterShape);
         a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);

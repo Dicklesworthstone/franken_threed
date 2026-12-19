@@ -704,11 +704,15 @@ export async function createGpuThreeScene(device,scene,{
   const conditioningHints=textureOptions.visualConditioning===true?new Map():null;
   const separateVariance=!!conditioningHints && renderOptions.visualQuality?.forwardStudio===true &&
     renderOptions.visualQuality.specularAA==='kaplanyan-hill' && !renderOptions.mrtGbuffer;
+  // A normal can arrive later, or two materials can start agreeing on
+  // its strength. Record alpha eligibility at upload, independently of
+  // whether the current consumers agree to use the derived mips.
+  const roughnessSources=separateVariance?new Set():null;
   // One Source can back several public maps. Incompatible uses must agree
   // on ordinary mip generation, regardless of material traversal order.
   const conditioningSources=conditioningHints&&new Map();
   function resetConditioningUses(){
-    conditioningHints?.clear();conditioningSources?.clear();
+    conditioningHints?.clear();conditioningSources?.clear();roughnessSources?.clear();
   }
   function registerConditioningUse(t,hint){
     if(!t?.isTexture||!t.source)return;
@@ -735,6 +739,7 @@ export async function createGpuThreeScene(device,scene,{
     // The upload owner checks the actual sampled orientations and mip chains.
     const paired=m.roughnessMap?.isTexture&&normal?.isTexture&&
       m.normalMapType===three.TangentSpaceNormalMap&&Math.abs(m.normalScale?.x)===1&&Math.abs(m.normalScale?.y)===1;
+    if(roughnessSources&&m.roughnessMap?.isTexture)roughnessSources.add(m.roughnessMap.source);
     registerConditioningUse(m.roughnessMap,paired?{kind:'toksvig-roughness',normalTexture:normal,separateVariance}:null);
     registerConditioningUse(normal,paired?{kind:'normal'}:null);
     if(m.metalnessMap!==m.roughnessMap)registerConditioningUse(m.metalnessMap,null);
@@ -745,7 +750,7 @@ export async function createGpuThreeScene(device,scene,{
       for(const [name] of PHYSICAL_SPECULAR_MAPS)registerConditioningUse(m[name],null);
     }
   }
-  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints}:{})});
+  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints,roughnessSources}:{})});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
     get textureScan(){return textureScan;},

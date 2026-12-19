@@ -269,6 +269,27 @@ export async function runThreeTextureSceneChecks(device,T){
         await check(orm,1,[76,40,193,255],'normal-only variance reset');
         rg.image.data.set(xy);rg.needsUpdate=true;pool.update([rg,orm]);
         await check(orm,1,[76,40,193,103],'resident RG variance');
+        // Only one quadrant contains grooves. A quarter of its variance
+        // reaches the last mip, even though all four means point up.
+        const band=texture(Array.from({length:16},(_,i)=>i<8&&i%4<2?
+          (i%2?[95,127,250,255]:[160,128,250,255]):[128,128,255,255]).flat(),4,4);
+        const uniform=texture(Array(16).fill([43,67,81,255]).flat(),4,4);
+        for(const t of [band,uniform]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+        hints.set(band,{kind:'normal'});
+        hints.set(uniform,{kind:'toksvig-roughness',normalTexture:band,separateVariance:true});
+        pool.prepare([uniform,band]);
+        await check(uniform,2,[43,67,81,190],'coarse Kaiser variance from one quadrant');
+        uniform.image.data.fill(0); // Only the normal has an upload request.
+        band.needsUpdate=true;pool.update([uniform,band]);
+        await check(uniform,2,[43,67,81,190],'coarse resident variance from one quadrant');
+        // A 5x1 parent samples its first two widths with weights 1/4 and
+        // 3/4. A swapped gather order would give the grooves triple weight.
+        const row=decoded(i=>i===0?[95,127,250,255]:i===1?[160,128,250,255]:[128,128,255,255],10,1);
+        const stripe=decoded(()=>[43,67,81,255],10,1);
+        hints.set(row,{kind:'normal'});
+        hints.set(stripe,{kind:'toksvig-roughness',normalTexture:row,separateVariance:true});
+        pool.prepare([row,stripe]);
+        await check(stripe,2,[43,67,81,190],'weighted variance along an odd 1D tail');
         hints.set(orm,null);pool.update([orm,rg]);
         if(paired.roughnessMode!==0)throw Error('stale independent variance');
         await check(orm,1,[76,40,193,255],'alias restores ordinary alpha');
@@ -344,7 +365,37 @@ export async function runThreeTextureSceneChecks(device,T){
       if(Math.abs(resumed-scaled)>1)throw Error('normal strength did not restore the paired filter');
       if(reference<=matte || flat<=reference || Math.abs(reference-scaled)>1)
         throw Error('material variance '+JSON.stringify({packed,reference,scaled,matte,flat}));
-      results.push({name:packed?'RG shared variance':'RGB shared variance',reference,scaled,matte,flat,resumed});
+      const enabled=[];
+      const accepted=orm.image.data.slice();
+      for(const start of ['disabled','missing','mixed','alias']){
+        m.normalScale.set(0,0);other.normalScale.setScalar(start==='mixed'?1:0);
+        if(start==='missing')m.normalMap=other.normalMap=null;
+        if(start==='alias'){
+          other.roughnessMap=orm.clone();
+          if(packed)other.metalnessMap=other.roughnessMap;
+        }
+        n.dispose();orm.dispose();
+        orm.image.data.set(accepted);orm.needsUpdate=true;
+        await bridge.prepare();
+        const [inactive]=await sample();
+        if(inactive<=scaled)throw Error('inactive pair changed the source roughness');
+        orm.image.data.fill(0); // Later material changes must use the queued bytes.
+        m.normalScale.set(1,1);other.normalScale.set(1,1);
+        if(start==='missing'){
+          m.normalMap=other.normalMap=n;
+          await bridge.prepare();
+        }
+        if(start==='alias'){
+          other.roughnessMap=orm;
+          if(packed)other.metalnessMap=orm;
+          await bridge.prepare();
+        }
+        const [gloss,dull]=await sample();
+        if(Math.abs(gloss-scaled)>1||Math.abs(dull-matte)>1)
+          throw Error('late normal activation '+JSON.stringify({start,packed,scaled,gloss,dull,matte}));
+        enabled.push(gloss);
+      }
+      results.push({name:packed?'RG shared variance':'RGB shared variance',reference,scaled,matte,flat,resumed,enabled});
       bridge.dispose();bridge=null;
     }
     if(errors.length)throw Error(errors.join('\n'));

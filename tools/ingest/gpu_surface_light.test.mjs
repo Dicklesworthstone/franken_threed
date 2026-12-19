@@ -320,6 +320,50 @@ test('mirror culling follows the selected slot when collection order reverses',t
   }
 });
 
+test('a stationary mirror ignores hidden edits but clears departures and captures re-entry',t=>{
+  const {device,encoder,calls,reflected}=roomCommands(),{floor}=interior(THREE);
+  const owner=createSurfaceLight(device,{singlePlane:true});
+  owner.allocate(x=>x);
+  const prop=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  const gpu=createGpuBufferGeometry(device,prop.geometry);
+  t.after(()=>gpu.dispose());
+  const camera=new THREE.PerspectiveCamera(60,1,.1,50);
+  camera.position.set(0,2,5);
+  let scans=0;
+  function frame(x,tint=1,known=true,away=false){
+    calls.length=reflected.length=0;
+    camera.lookAt(0,away?80:0,0);camera.updateMatrixWorld();
+    owner.update([floor],[],camera.position.toArray());
+    gpu.update();
+    const g=bufferGeometrySnapshot(gpu,device);
+    const bounds=known?(...args)=>{scans++;return g.positionBounds(...args);}:null;
+    owner.collect({...g,first:0,count:g.indexCount},prop,{...g,positionBounds:bounds},
+      new THREE.Matrix4().makeTranslation(x,1,0).elements,[1,tint,1,1]);
+    owner.encode(encoder,new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse).elements);
+    return [calls.includes('F3D mirrored props'),calls.filter(c=>c==='F3D mirror filter').length,reflected.length];
+  }
+  const idle=[false,0,0],visible=[true,3,1],clear=[true,3,0];
+  assert.deepEqual(frame(0,1,true,true),idle);
+  assert.equal(scans,0,'an invisible receiver needs no resident vertex scan');
+  assert.deepEqual(frame(0),visible);
+  assert.deepEqual(frame(50),clear);
+  assert.deepEqual(frame(55),idle);
+  assert.deepEqual(frame(55,.25),idle);
+  assert.deepEqual(frame(0,.25),visible);
+  assert.deepEqual(frame(0,.5),visible);
+  assert.deepEqual(frame(0,.5),idle);
+  assert.equal(scans,1);
+  assert.deepEqual(frame(50),clear);
+  assert.deepEqual(frame(50,1,false),visible,'lost bounds force a conservative capture');
+  assert.deepEqual(frame(50),clear);
+  const position=prop.geometry.attributes.position;
+  for(let i=0;i<position.count;i++)position.setX(i,position.getX(i)-50);
+  assert.deepEqual(frame(50),idle);
+  position.needsUpdate=true;
+  assert.deepEqual(frame(50),visible);
+  assert.equal(scans,2);
+});
+
 test('the forward draw bounds polish only for uniform uploaded normals without procedural grain',async t=>{
   const {device}=roomCommands(),{floor}=interior(THREE);
   const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial());
@@ -1118,7 +1162,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
             for(var k=0u;k<ROOM_LOBES;k+=6u){
               both=max(both,min(room.panelAxes[k+2u].r,room.panelAxes[k+3u].r));
             }
-            out[1]=vec4f(both,0,0,0);
+            let q=floor(probe_coord(vec3f(0,0.24,0)));
+            let slot=6u*probe_index(q);
+            out[1]=vec4f(both,room.panelAxes[slot+2u].r,room.panelAxes[slot+3u].r,0);
           }
           let k=probe_index(probe_coord(vec3f(0)));
           var n=vec3f(0);
@@ -1253,7 +1299,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const emitter=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({emissive:0xffffff,emissiveIntensity:20}));
       const barrier=new T.Mesh(new T.PlaneGeometry(4,2),floor.material);
       const heights=[];
-      for(const [y,flip,wall] of [[0,1],[0,-1],[1.5,1],[-1.5,1],[0,1,0],[0,1,-.875]]){
+      for(const [y,flip,wall,probe] of [[0,1],[0,-1],[1.5,1],[-1.5,1],[0,1,0],[0,1,-.875],
+        [0,1,undefined,true],[0,1,0,true],[0,1,-.375,true]]){
+        // Keep the grid fixed while testing a probe above the floor.
+        // At the original height the floor itself blocks the lower ray.
+        if(probe){
+          floor.position.y=-1;floor.updateMatrixWorld();
+          barrier.scale.set(.5,.5,1);
+        }
         emitter.position.set(0,y,-2);emitter.scale.x=flip;emitter.updateMatrixWorld();
         barrier.position.set(0,wall??0,-1);barrier.updateMatrixWorld();
         owner.update(wall===undefined?[floor,emitter]:[floor,emitter,barrier],[],[0,2,5]);
@@ -1264,7 +1317,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         enc.copyBufferToBuffer(sweep,0,results,32,48*4);device.queue.submit([enc.finish()]);
         await results.mapAsync(1);
         const data=new Float32Array(results.getMappedRange());
-        heights.push([data[0],data[4],Math.max(...data.subarray(8,32)),Math.max(...data.subarray(32,56))]);
+        heights.push([data[0],data[4],Math.max(...data.subarray(8,32)),Math.max(...data.subarray(32,56)),data[5],data[6]]);
         results.unmap();
       }
       results.destroy();sweep.destroy();
@@ -1280,6 +1333,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.ok(Math.abs(partial-flipped)<1e-5);
     assert.deepEqual([below,hidden],[0,0]);
     assert.ok(low>0,'the center can be occluded while the upper half is visible');
+    const [openProbe,covered,step]=result.result.heights.slice(-3);
+    assert.ok(openProbe[4]>0 && openProbe[5]>0,JSON.stringify(result.result.heights));
+    assert.deepEqual(covered.slice(4),[0,0]);
+    assert.deepEqual(step.slice(4),[openProbe[4],0],'the low wall blocks only the downward probe lobe');
     const [crossing,miss,penumbra,axis]=narrow;
     const [bounce,area]=result.result.oblique;
     assert.ok(area>0 && Math.abs(bounce-40*Math.SQRT2/Math.PI)<.01, JSON.stringify({bounce,area}));

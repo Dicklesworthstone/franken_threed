@@ -458,13 +458,15 @@ fn rectangle_flux(delta:vec3f,u:vec3f,v:vec3f) -> vec3f {
 // A strip straddling the tangent plane contributes from its positive
 // half-space only. Close the spherical polygon along the horizon and aim
 // the visibility ray inside the surviving portion of the physical panel.
-fn clipped_flux(p:vec3f,u:vec3f,v:vec3f,n:vec3f,aim:ptr<function,vec3f>) -> f32 {
+struct Horizon { flux:f32, aim:vec3f, other:vec3f }
+fn clipped_flux(p:vec3f,u:vec3f,v:vec3f,n:vec3f) -> Horizon {
   let corners=array<vec3f,4>(p-u-v,p+u-v,p+u+v,p-u+v);
   // A convex quad clips to at most five vertices. Allow a sixth for
   // alternating signs from roundoff on a nearly coplanar strip.
   var polygon:array<vec3f,6>;
   var count=0u;
   var sum=vec3f(0);
+  var back=vec4f(0);
   var a=corners[3];
   var da=dot(a,n);
   for(var i=0u;i<4u;i++){
@@ -474,6 +476,7 @@ fn clipped_flux(p:vec3f,u:vec3f,v:vec3f,n:vec3f,aim:ptr<function,vec3f>) -> f32 
       let contact=mix(a,b,da/(da-db));
       polygon[count]=normalize(contact);
       sum+=contact;
+      back+=vec4f(contact,1);
       count++;
     }
     if(db>=0.0){
@@ -481,18 +484,23 @@ fn clipped_flux(p:vec3f,u:vec3f,v:vec3f,n:vec3f,aim:ptr<function,vec3f>) -> f32 
       sum+=b;
       count++;
     }
+    if(db<=0.0){back+=vec4f(b,1);}
     a=b;
     da=db;
   }
-  if(count<3u){return 0.0;}
-  *aim=sum/f32(count);
+  if(count<3u){return Horizon(0.0,p,p);}
   a=polygon[count-1u];
   var vector=vec3f(0);
   for(var i=0u;i<count;i++){
     vector+=arc_flux(a,polygon[i]);
     a=polygon[i];
   }
-  return max(0.0,dot(n,vector)*(0.159154943*sign(dot(cross(u,v),p))));
+  let flux=max(0.0,dot(n,vector)*(0.159154943*sign(dot(cross(u,v),p))));
+  return Horizon(flux,sum/f32(count),back.xyz/max(back.w,1.0));
+}
+fn visible_emission(x:vec3f,aim:vec3f,rgb:vec3f) -> vec3f {
+  let d=length(aim);
+  return rgb*room_visibility(x,aim/d,d-room.state.z);
 }
 fn power(rgb:vec3f) -> f32 {
   return dot(rgb,vec3f(0.2126,0.7152,0.0722));
@@ -537,29 +545,31 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
         var aim=toLight;
         var facingN:f32;
         if(center>=span){facingN=dot(n,rectangle_flux(toLight,u,v));}
-        else{facingN=clipped_flux(toLight,u,v,n,&aim);}
+        else{
+          let clip=clipped_flux(toLight,u,v,n);
+          facingN=clip.flux;
+          aim=clip.aim;
+        }
         if(facingN<=0.0){continue;}
         let d=length(aim);
         let incoming=p.emission.rgb*room_visibility(x,aim/d,d-room.state.z);
         flux+=incoming*facingN;
         direction+=(aim/d)*(power(incoming)*facingN);
       }else{
-        let d=length(toLight);
-        let incoming=p.emission.rgb*room_visibility(x,toLight/d,d-room.state.z);
+        let incoming=visible_emission(x,toLight,p.emission.rgb);
         let energy=rectangle_flux(toLight,u,v);
         for(var a=0u;a<3u;a++){
           let k=2u*a+select(0u,1u,energy[a]<0.0);
-          axes[k]+=abs(energy[a])*incoming;
           // The signed integral is the difference between two hemispheres.
-          // Recover their common part with one clip, sharing strip visibility.
+          // One clip gives both weights, but a wall or tinted pane can
+          // affect only one side. Trace inside each contributing polygon.
           if(abs(toLight[a])<abs(u[a])+abs(v[a])){
             var opposite=vec3f(0);
             opposite[a]=select(-1.0,1.0,energy[a]<0.0);
-            var unused=toLight;
-            let sharedFlux=clipped_flux(toLight,u,v,opposite,&unused)*incoming;
-            axes[k]+=sharedFlux;
-            axes[k^1u]+=sharedFlux;
-          }
+            let clip=clipped_flux(toLight,u,v,opposite);
+            axes[k]+=(abs(energy[a])+clip.flux)*visible_emission(x,clip.other,p.emission.rgb);
+            if(clip.flux>0.0){axes[k^1u]+=clip.flux*visible_emission(x,clip.aim,p.emission.rgb);}
+          }else{axes[k]+=abs(energy[a])*incoming;}
         }
       }
     }
@@ -2948,7 +2958,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
   const candidates=[];
   const extents=new WeakMap();
   const localBoxes=new WeakMap();
-  function mirrorBounds(g,cmd,index){
+  function mirrorSource(g,cmd,index){
     // A complete resident bound also encloses any legal subrange. The
     // sampled span used for priority can miss even a large triangle.
     if(index!==0 || !g.positionBounds || g.primaryRevision==null ||
@@ -2956,6 +2966,9 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
        (g.indexBuffer && (!g.readIndex || cmd.indexFormat!==g.indexFormat || g.indexRevision==null)) ||
        !(cmd.first>=0 && cmd.first+cmd.count<=(g.indexBuffer?g.indexCount:g.vertexCount)) ||
        g.vertexCount>maxVertices || g.indexCount>maxVertices)return null;
+    return g;
+  }
+  function mirrorBounds(g){
     const key=g.vertexBuffers[0],old=localBoxes.get(key);
     if(old && old.av===g.primaryRevision && old.iv===g.indexRevision && old.index===g.indexBuffer &&
        old.format===g.indexFormat && old.signature===g.signature && old.vertices===g.vertexCount &&
@@ -3031,7 +3044,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     kept=end+1;
     const g=object.geometry;
     item.area=area;
-    item.box=initialIndex>0?mirrorBounds(geometry,cmd,index):null;
+    item.boundsSource=initialIndex>0?mirrorSource(geometry,cmd,index):null;
     // A recorded pass can use a fresh view of the same source object.
     // The id identifies the caster, never the contents of its buffers.
     item.id=object.id;
@@ -3066,20 +3079,23 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
       // Sorting can recycle a different candidate for an unchanged slot.
       // The culler must use the transform about to be uploaded, even then.
       row.data=item.data;
-      row.box=item.box;
       const start=VIEW_WORDS+draws*20;
       words.set(item.data,start);
       const tinted=words[start+16]!==prev[start+16] || words[start+17]!==prev[start+17] ||
         words[start+18]!==prev[start+18];
       tintChanged ||= tinted;
-      finishChanged ||= words[start+3]!==prev[start+3] || words[start+19]!==prev[start+19];
+      const finish=words[start+3]!==prev[start+3] || words[start+19]!==prev[start+19];
+      finishChanged ||= finish;
       draws++;
       vertices+=item.count;
       let moved=row.vertex!==item.vertex || row.indices!==item.indices || row.stride!==item.stride ||
         row.offset!==item.offset || row.first!==item.first || row.count!==item.count ||
-        row.av!==item.av || row.iv!==item.iv || row.format!==item.format;
+        row.av!==item.av || row.iv!==item.iv || row.format!==item.format ||
+        !!row.boundsSource!==!!item.boundsSource;
       // Finish changes update reflected color, never the depth silhouette.
       for(let i=start;!moved && i<start+16;i++)moved=i!==start+3 && words[i]!==prev[i];
+      row.edited=moved || tinted || finish || row.id!==item.id;
+      row.boundsSource=item.boundsSource;
       // Color can animate independently of shadow depth. Once a prop
       // changes, keep it out of the stationary field until slot turnover.
       if(volume && row.id===item.id && !row.dynamic && (moved || tinted)){
@@ -3136,10 +3152,24 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     // The grid stores incident light times base color. The sunlight pass
     // uses geometry alone.
     const sceneChanged=changed || lastCount!==draws || tintChanged;
-    let refresh=words[3]>0 && (sceneChanged || relight || finishChanged);
+    let refresh=words[3]>0 && (relight || lastCount!==draws);
     if(words[3]>0)for(let i=0;!refresh && i<4;i++)refresh=words[i]!==prev[i];
-    const refreshWet=refresh;
+    const refreshWet=words[3]>0 && (refresh || sceneChanged || finishChanged);
     if(words[3]>0)for(let i=4;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
+    if(refresh || refreshWet){
+      // Only the final selection of a projected mirror needs exact bounds.
+      // On a fixed view an edit can leave the atlas untouched only when
+      // both footprints are outside. A departure must erase the old image.
+      const all=refresh,projected=words[7] || words[11] || words[15];
+      for(let i=0;i<draws;i++){
+        const row=rows[i];
+        if(!all && !row.edited)continue;
+        const box=projected && row.boundsSource && mirrorBounds(row.boundsSource);
+        const hidden=!!box && outsideView(words,bufferPanels,32*words[3],box,row.data);
+        if(!row.hidden || !hidden)refresh=true;
+        row.hidden=hidden;
+      }
+    }
     rebuild ||= !wasCasting || daylight || lastCount!==draws;
     const redraw=casting && (changed || rebuild);
     const active=volume && Boolean(perspective);
@@ -3148,7 +3178,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     // Publish projection changes that enable or disable grid sampling
     // even when there is no mirror or directional light to redraw.
     const footprint=supportMap && (daylight || changed || lastCount!==draws);
-    if(refresh || redraw || fill || footprint || active!==volumeValid || words[3]!==prev[3]){
+    if(refresh || refreshWet || redraw || fill || footprint || active!==volumeValid || words[3]!==prev[3]){
       device.queue.writeBuffer(buffer,baseBytes,words,0,end);
       prev.set(words);
     }
@@ -3253,8 +3283,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     for(let i=0;i<draws;i++){
       const r=rows[i];
       if(dynamic!==undefined && r.dynamic!==dynamic)continue;
-      if(mode==='mirror' && r.box && (words[7] || words[11] || words[15]) &&
-         outsideView(words,bufferPanels,32*words[3],r.box,r.data))continue;
+      if(mode==='mirror' && r.hidden)continue;
       if((under && !r.under) || (mode==='fixed' && r.moving) || (mode==='moving' && !r.moving))continue;
       if(voxel){volumeDraws++;volumeVertices+=3*r.count;}
       if(shadow){shadowDraws++;shadowVertices+=r.count;}
