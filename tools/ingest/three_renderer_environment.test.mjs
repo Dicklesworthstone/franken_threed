@@ -116,6 +116,25 @@ test('native PBR reuses its atlas and prepares requested refresh before draw cal
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('equal PBR keys share the first projected panorama until a sampler change splits the builder', async t => {
+  const f = fixture(t); await f.renderer.init();
+  f.material.envMap = panorama(0x3400);
+  const second = new THREE.Mesh(f.scene.children[0].geometry, f.material.clone());
+  second.material.envMap = panorama(0x3000);
+  second.renderOrder = -1; f.scene.add(second);
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  second.renderOrder = 1; draw();
+  f.material.envMap.wrapS = THREE.RepeatWrapping; f.material.needsUpdate = true; draw();
+  await f.renderer.waitForGPU();
+  const atlases = pbrDraws(f.device).map(draw => targetTextures(draw)[0]);
+  assert.equal(atlases.length, 6); assert.ok(atlases[0]);
+  assert.ok([1, 2, 3, 5].every(index => atlases[index] === atlases[0]));
+  assert.ok(atlases[4] && atlases[4] !== atlases[0]);
+  assert.deepEqual(f.device.panoramaUploads.map(({bytes}) => new Uint16Array(bytes.buffer)[0]), [0x3000, 0x3400]);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 26); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('a pending PMREM refresh does not block another scene or its default output transform', async t => {
   const f = fixture(t, {linear: false}); await f.renderer.init();
   const draw = async scene => {

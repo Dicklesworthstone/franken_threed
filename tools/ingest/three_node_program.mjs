@@ -935,9 +935,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (map == null && material.envNode == null) return false;
     if (basicEnvironmentMaterial(material) || [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
       .some(Type => Object.getPrototypeOf(material) === Type.prototype)) return true;
-    // RenderObject keys a CubeCamera texture by mapping and sampler. The
-    // shared r186 PMREMNode keeps the first builder's actual probe input.
-    return material.envNode == null && map?.isCubeTexture === true && map.isRenderTargetTexture === true &&
+    // RenderObject keys the input by mapping and sampler. EnvironmentNode
+    // captures the actual cube or panorama when the shared builder runs.
+    return map != null && material.envNode == null && (map.isCubeTexture === true ||
+      map.mapping === three.EquirectangularReflectionMapping || map.mapping === three.EquirectangularRefractionMapping) &&
       (standardPrototypes.includes(materialPrototype(material)) || [three.MeshStandardMaterial, three.MeshPhysicalMaterial]
         .some(Type => Object.getPrototypeOf(material) === Type.prototype));
   };

@@ -189,17 +189,23 @@ test('cube PMREM refresh keeps each accepted face version before its consumer dr
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('replacing a cube environment with a different source size preserves earlier queued atlases', async t => {
-  const f = fixture(t); await f.renderer.init();
-  f.material.envMap = cube(); f.renderer.render(f.scene, f.camera);
-  f.material.envMap = cube(32, 0x3800); f.renderer.render(f.scene, f.camera);
+test('same-key cube replacement retains the constructed atlas until disposal, including queued draws', async t => {
+  const f = fixture(t); await f.renderer.init(); let updates = 0;
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });
+  f.material.envMap = cube(); draw();
+  f.material.envMap = cube(32, 0x3800); draw();
+  f.material.needsUpdate = true; draw();
+  f.material.dispose(); draw();
   await f.renderer.waitForGPU();
   const converted = conversions(f.device), consumers = surfaces(f.device);
-  assert.equal(converted.length, 2); assert.equal(consumers.length, 2);
+  assert.equal(converted.length, 2); assert.equal(consumers.length, 4); assert.equal(updates, 4);
   assertCubeUpload(f.device, converted[0], 16, 0x3400);
   assertCubeUpload(f.device, converted[1], 32, 0x3800);
-  assert.notEqual(atlas(consumers[0]), atlas(consumers[1]));
-  assert.equal(atlas(consumers[0]).height, 64); assert.equal(atlas(consumers[1]).height, 128);
+  assert.equal(atlas(consumers[0]), atlas(consumers[1]));
+  assert.equal(atlas(consumers[0]), atlas(consumers[2]));
+  assert.notEqual(atlas(consumers[0]), atlas(consumers[3]));
+  assert.equal(atlas(consumers[0]).height, 64); assert.equal(atlas(consumers[3]).height, 128);
   assert.equal(f.renderer.info.f3d.offscreenRenders, 28);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
