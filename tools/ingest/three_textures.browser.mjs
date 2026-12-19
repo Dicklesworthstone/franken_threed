@@ -425,7 +425,15 @@ export async function runThreeTextureSceneChecks(device,T){
           for(let i=0;i<64;i++)r.image.data[i*4]=77;
           r.needsUpdate=true;pool.update([n,r]);
           await check(r,3,expected,'crossed directions survive a roughness update '+separateVariance);
-          r.image.data.fill(0);n.needsUpdate=true;pool.update([r,n]);
+          r.image.data.fill(0);
+          if(!separateVariance){
+            const hint=hints.get(r);
+            hint.separateVariance=true;pool.update([r,n]);
+            await check(r,3,[77,40,193,65],'late variance uses accepted opaque pixels');
+            hint.separateVariance=false;pool.update([n,r]);
+            await check(r,3,expected,'restored folded roughness ignores pending edits');
+          }
+          n.needsUpdate=true;pool.update([r,n]);
           await check(r,3,[77,40,193,255],'flat normal removes only the variance '+separateVariance);
         }
         const flatBytes=new T.DataTexture(new Uint8Array(31*31*2).fill(128),31,31,T.RGFormat);

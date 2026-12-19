@@ -239,6 +239,12 @@ test('typed single-map updates keep the accepted Kaiser pair across callbacks an
       r.needsUpdate=true;p.update([r]);
       assert.deepEqual(tail(),[23,190,174,255]);
       hint.separateVariance=true;
+      p.update(batch);
+      assert.equal(binding.roughnessMode,2,'a new alpha request uses the accepted opaque pixels');
+      assert.deepEqual(tail(),[23,40,174,65]);
+      hint.separateVariance=false;p.update(batch);
+      assert.deepEqual(tail(),[23,190,174,255]);
+      hint.separateVariance=true;
       for(let i=0;i<64;i++)r.image.data.set([23,40,174,255],4*i);
       r.needsUpdate=true;p.update(batch);
       assert.equal(binding.roughnessMode,2);
@@ -251,6 +257,13 @@ test('typed single-map updates keep the accepted Kaiser pair across callbacks an
       assert.equal(binding.roughnessMode,2);
       assert.deepEqual(tail(),[23,40,174,255]);
       const stable=p.diagnostics;p.update(batch);assert.deepEqual(p.diagnostics,stable);
+      hint.separateVariance=false;
+      for(let i=0;i<64;i++)r.image.data.set([23,40,174,99],4*i);
+      r.needsUpdate=true;p.update(batch);
+      r.image.data.fill(255);
+      hint.separateVariance=true;p.update(batch);
+      assert.equal(binding.roughnessMode,1,'pending opaque pixels cannot replace accepted alpha');
+      assert.deepEqual(tail(),[23,40,174,99]);
       p.writeTexture(n,texture=>d.queue.writeTexture({texture},new Uint8Array(128),{bytesPerRow:16},[8,8,1]));
       p.update(batch);
       assert.equal(binding.roughnessMode,0,'a native write drops the saved normal');

@@ -1009,13 +1009,18 @@ export function createGpuThreeTextures(device,{
     for(let i=0;i<data.length;i++)if(saved[i]!==data[i])return false;
     return true;
   }
-  function residentPair(t,a,hint,fromBase=false){
-    const n=hint.normalTexture,normal=records.get(n),b=normal?.resource;
+  function residentPair(t,a,hint,normal,fromBase){
+    const n=hint.normalTexture,b=normal?.resource;
     const x=a.filterShape,y=b?.filterShape;
     if(!x?.mipped||!x.linear||!y?.linear||b===a||b.conditioned||normal.version!==n.version||(!webglVersioning&&b.source!==n.source)||
        conditioningHints.get(n)?.kind!=='normal'||x.width!==y.width||x.height!==y.height||
        x.flipY!==y.flipY||!matchingUV(t,n,x.sampler,y.sampler))return null;
     const old=a.conditioned;
+    // Direct texture owners may first request independent variance
+    // after upload. Inspect the accepted bytes once, including a negative
+    // result, even if the callback has since replaced the public image.
+    if(hint.separateVariance&&x.opaque===undefined&&x.roughness)
+      x.opaque=opaqueAlpha(x.roughness,x.width,x.height);
     const separateVariance=!!(hint.separateVariance&&x.opaque);
     const normalVersion=y.normalVersion??b.sourceVersion;
     if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===normalVersion&&
@@ -1058,9 +1063,9 @@ export function createGpuThreeTextures(device,{
     finally{pairUploads?.clear();busy=false;}
   }
   function refreshPair(t,d,a,hint,roughness,initial){
-    const x=a.filterShape,y=records.get(hint.normalTexture)?.resource.filterShape;
+    const x=a.filterShape,normal=records.get(hint.normalTexture),y=normal?.resource.filterShape;
     const normals=y&&(y.normals??pairUploads.get(y));
-    const next=residentPair(t,a,hint,!!(roughness&&normals));
+    const next=residentPair(t,a,hint,normal,!!(roughness&&normals));
     if(!initial&&(a.conditioned??null)===next)return;
     if(next&&roughness&&normals){
       const {width,height,sampler}=x;
