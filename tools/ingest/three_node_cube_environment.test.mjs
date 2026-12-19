@@ -7,13 +7,13 @@ import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const N = THREE.TSL, Renderer = createWebGPURendererClass(THREE, {maxDraws: 64, maxBindings: 64});
-function cube(size = 16, value = 0x3400) {
+function cube(size = 16, value = 0x3400, ready = true) {
   const faces = Array.from({length: 6}, (_, index) => new THREE.DataTexture(
     new Uint16Array(size * size * 4).fill(value + index), size, size, THREE.RGBAFormat, THREE.HalfFloatType));
   const texture = new THREE.CubeTexture(faces);
   texture.type = THREE.HalfFloatType; texture.colorSpace = THREE.LinearSRGBColorSpace;
   texture.generateMipmaps = false; texture.minFilter = texture.magFilter = THREE.LinearFilter;
-  texture.needsUpdate = true;
+  if (ready) texture.needsUpdate = true;
   return texture;
 }
 function fixture(t, Material = THREE.MeshStandardNodeMaterial) {
@@ -88,6 +88,82 @@ for (const [Material, location, mapping] of [
   assert.equal(atlas(consumers[0]).height, 64);
   assert.ok(draws(f.device).indexOf(conversions(f.device)[0]) < draws(f.device).indexOf(consumers[0]));
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('H2 shiny material renders during cube loading and switches to one filtered atlas when complete', async t => {
+  const f = fixture(t, THREE.MeshStandardMaterial); await f.renderer.init();
+  const source = cube(16, 0x3400, false), faces = source.image;
+  source.image = [];
+  t.after(() => source.dispose());
+  Object.assign(f.material, {colorNode: null, envMap: source, roughness: .1, metalness: 1});
+  f.material.color.setHex(0x9c0000);
+  let calls = 0;
+  f.mesh.onBeforeRender = () => calls++;
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  source.image[5] = faces[5];
+  draw();
+  source.image = faces; source.needsUpdate = true;
+  draw(); draw();
+  await f.renderer.waitForGPU();
+  assert.equal(calls, 4);
+  const all = draws(f.device), converted = conversions(f.device);
+  const consumers = all.filter(draw => draw.pipeline.fragment?.module?.code?.includes('iblIrradiance'));
+  assert.equal(consumers.length, 4);
+  assert.equal(converted.length, 1);
+  assertCubeUpload(f.device, converted[0], 16, 0x3400);
+  assert.ok(all.indexOf(consumers[1]) < all.indexOf(converted[0]));
+  assert.ok(all.indexOf(converted[0]) < all.indexOf(consumers[2]));
+  for (const consumer of consumers.slice(0, 2)) {
+    const pending = views(consumer).find(view => view.texture.width === 1 && view.texture.height === 1);
+    assert.ok(pending);
+    assert.equal(pending.texture.destroyed, true, 'the loading allocation retires after queued uses');
+    assert.equal(atlas(consumer), undefined);
+  }
+  assert.equal(atlas(consumers[2]).height, 64);
+  assert.equal(atlas(consumers[2]), atlas(consumers[3]));
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('refresh requests during loading leave the first atlas and later refresh in draw order', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = f.scene.environment = cube(16, 0x3400, false), faces = source.image;
+  t.after(() => source.dispose());
+  source.image = [];
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  source.image[5] = faces[5]; source.needsPMREMUpdate = true;
+  draw();
+  source.image = faces; source.needsUpdate = true;
+  draw();
+  faces.forEach((face, index) => face.image.data.fill(0x3800 + index));
+  source.needsUpdate = true; source.needsPMREMUpdate = true;
+  draw();
+  await f.renderer.waitForGPU();
+  const converted = conversions(f.device), consumers = surfaces(f.device);
+  assert.equal(consumers.length, 4); assert.equal(converted.length, 2);
+  assert.deepEqual(draws(f.device).flatMap(draw => converted.includes(draw) ? ['filter'] : consumers.includes(draw) ? ['draw'] : []),
+    ['draw', 'draw', 'filter', 'draw', 'filter', 'draw']);
+  assertCubeUpload(f.device, converted[0], 16, 0x3400);
+  assertCubeUpload(f.device, converted[1], 16, 0x3800);
+  assert.ok(atlas(consumers[2])); assert.equal(atlas(consumers[2]), atlas(consumers[3]));
+});
+
+test('disposing a material before its environment loads releases the private image only', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = f.scene.environment = new THREE.CubeTexture();
+  t.after(() => source.dispose());
+  let disposals = 0;
+  source.addEventListener('dispose', () => disposals++);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  const loading = views(surfaces(f.device)[0]).find(view => view.texture.width === 1).texture;
+  assert.notEqual(loading.destroyed, true);
+  f.material.dispose();
+  await f.renderer.waitForGPU();
+  assert.equal(loading.destroyed, true);
+  assert.equal(disposals, 0);
+  assert.deepEqual(source.image, []);
+  assert.equal(source.version, 0);
 });
 
 test('cube PMREM refresh keeps each accepted face version before its consumer draw', async t => {

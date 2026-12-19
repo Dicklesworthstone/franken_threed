@@ -62,7 +62,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (typeof targetFactory !== 'function') fail('SOURCE', 'Native render-target inputs require the renderer target owner');
     return targetInputs ??= targetFactory();
   };
-  const isDetachedColor = texture => texture?.isRenderTargetTexture === true && targets().isDetachedColorTexture?.(texture) === true;
+  const isDetachedColor = texture => texture?.isRenderTargetTexture === true &&
+    (nativeTargetDescriptors.has(texture) || targets().isDetachedColorTexture?.(texture) === true);
   const isTarget = binding => binding?.texture?.isRenderTargetTexture === true && !isDetachedColor(binding.texture) ||
     binding?.texture?.isDepthTexture === true && binding.texture.renderTarget != null;
   let pool = null, disposed = false, snapshotBytes = 0, resolving = false, poolDirty = false;
@@ -106,6 +107,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     let input = t;
     if (isDetachedColor(t)) {
       input = privateDescriptor(t); input.source = t.source; input.mipmaps = t.mipmaps;
+      // Textures.getSize uses one texel when the private PMREM input has
+      // no image. Keep the original Texture and its empty Source untouched.
+      if (nativeTargetDescriptors.has(t) && t.image === null)
+        input.source = {...t.source, data: {width: 1, height: 1}};
     }
     const accepted = current.get(t);
     if (t.isExternalTexture && t.isDepthTexture !== true && accepted?.alive && accepted.version !== t.version)
@@ -901,6 +906,18 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   return {
     layoutOf, captureBinding, captureSamplerGroups, captureShared, captureCopyDestination,
+    registerPMREMLoadingTexture(texture) {
+      live();
+      nativeTargetDescriptors.add(texture);
+      return () => {
+        // The first filtered atlas replaces this private image. Earlier
+        // draws may still hold it until their submission completes.
+        const record = current.get(texture);
+        if (!record) return;
+        current.delete(texture);
+        if (!record.refs && !captureState?.records.has(record)) { retire(record); syncPool(); }
+      };
+    },
     /** Run read-only layout and sample queries that share texture descriptions.
      * The caller guarantees run() mutates no texture, image or capture state. */
     withInspection(run) {

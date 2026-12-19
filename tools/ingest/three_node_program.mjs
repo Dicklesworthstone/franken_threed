@@ -990,6 +990,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     inspectTexture(texture);
     return texture;
   }
+  function rememberInitialPMREM(node) {
+    // A loading image has no atlas to refresh. Only start enforcing ordered
+    // regeneration once setup or updateBefore has produced the first one.
+    const texture = node.value;
+    if (node._pmrem && texture.mapping !== three.CubeUVReflectionMapping &&
+        !texture.isPMREMTexture && !environmentVersions.has(texture))
+      environmentVersions.set(texture, node._pmrem.renderTarget.pmremVersion);
+  }
   function assertEnvironmentVersion(texture) {
     if (texture && environmentVersions.has(texture) && environmentVersions.get(texture) !== texture.pmremVersion)
       fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration must precede authored draw updates at the first native draw preparation boundary');
@@ -1203,6 +1211,18 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return value;
   }
   const loadingCubes = new WeakMap();
+  const loadingAtlases = new WeakSet(), pendingPMREMs = new WeakMap();
+  function admitLoadingPMREM(node) {
+    // After setup, a pending PMREMNode owns an empty 2D texture flagged
+    // as a target. It is not a public render-target attachment.
+    const texture = node._texture?.value;
+    if (node._pmrem !== null || !node._generator || texture?.constructor !== three.Texture ||
+        !texture.isRenderTargetTexture || texture.renderTarget || texture.image !== null || texture.version !== 0) return;
+    const release = renderer._getSampledTextureInputs?.().registerPMREMLoadingTexture?.(texture);
+    if (!release) return;
+    pendingPMREMs.set(node, release);
+    loadingAtlases.add(texture);
+  }
   function admitLoadingCube(node, panorama, material) {
     const input = node.envNode, cube = node._defaultTexture;
     const selected = input?.isTextureNode ? input.value :
@@ -1256,7 +1276,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // resolves its current address modes at capture, including after updates.
       const wraps = (texture.is3DTexture === true || texture.isData3DTexture === true) && !layeredSamplers?.has(node)
         ? [texture.wrapS, texture.wrapT, texture.wrapR] : null;
-      return [aliases.get(texture.uuid), type, texture.format, sampling.colorSpace, texture.channel,
+      // An untagged loading texel and its eventual linear atlas both use
+      // the same sample instruction without any transfer conversion.
+      const colorSpace = loadingAtlases.has(texture) ? three.LinearSRGBColorSpace : sampling.colorSpace;
+      return [aliases.get(texture.uuid), type, texture.format, colorSpace, texture.channel,
         sampling.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
         texture.isDataArrayTexture === true, texture.isStorageTexture === true, texture.isArrayTexture === true,
         texture.isCompressedTexture === true, texture.isCompressedArrayTexture === true, texture.isCompressedCubeTexture === true,
@@ -1947,6 +1970,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function retire(entry) {
     if (!entries.delete(entry)) return;
     const state = nodeStates.get(entry.descriptor);
+    for (const node of state?.pmremNodes ?? []) pendingPMREMs.get(node)?.();
     for (const record of state?.bundleLeases ?? []) releaseBundleGeometry(record);
     for (const record of state?.fogRecords?.values() ?? []) releaseFogResources(record);
     releaseShaders(entry.shaders);
@@ -2479,6 +2503,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         // during TSL construction. Other scenes can have pending refreshes.
         if (this.buildStage === 'setup' && node.constructor === three.PMREMNode)
           assertEnvironmentVersion(node.value);
+        if (this.buildStage === 'analyze' && node.constructor === three.PMREMNode)
+          admitLoadingPMREM(node);
         if (loadingPanorama && node.constructor === three.CubeMapNode)
           admitLoadingCube(node, environment, preparedMaterial);
         (this.chaining.some(parent => parent.isComputeNode) ? computeChildren : graphicsNodes).add(node);
@@ -2557,14 +2583,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       lightKey = lightingSignature(currentPrepared, lights);
     else if (lightingSignature(currentPrepared, sourceLights(currentPrepared, context, sourceMaterialProfile)) !== lightKey)
       fail('CHANGED', 'Native light selection or registration changed during source graph construction');
-    // Initial source setup has generated its atlas. Later versions are
-    // prepared at a source-ordered boundary outside draw resource capture.
     const pmremNodes = [...builder.nodes].filter(node => node.constructor === three.PMREMNode);
     // A reused builder has not run setup again. Only preparePMREM may
     // acknowledge a newer version of a previously generated source.
-    for (const node of pmremNodes) if (node.value.mapping !== three.CubeUVReflectionMapping &&
-        !node.value.isPMREMTexture && !environmentVersions.has(node.value))
-      environmentVersions.set(node.value, node.value.pmremVersion);
+    for (const node of pmremNodes) rememberInitialPMREM(node);
     const pmremKey = pmremSignature(pmremNodes);
     if (builder.nodes.size > maxNodes) fail('LIMIT', 'Generated native node graph exceeds its node budget');
     // Source builder states share their reference nodes, but each render object
@@ -3404,6 +3426,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       } else if (effects.ownsReflector(node)) effects.updateReflector(node, frame);
       else if (effects.owns(node)) effects.update(node, frame);
       else frame.updateBeforeNode(node);
+      if (pendingPMREMs.has(node) && node._pmrem) {
+        rememberInitialPMREM(node);
+        pendingPMREMs.get(node)();
+        pendingPMREMs.delete(node);
+      }
       // PMREM refresh keeps its separate ordered-prefix contract. Shadow
       // recursion runs outside draw-resource capture at its source boundary.
       checkPMREM(state);
