@@ -247,6 +247,13 @@ test('4,000 static native draws retain their object packets when only the camera
   assert.equal(f.writes.at(-1).bytes.length, 128);
   assert.ok(packet(changed, 0).every(value => value === 255));
   assert.ok(packet(changed, 1).every(value => value === 2));
+  // Restore slot 1350 and change the very last object in the same frame.
+  const last = frame(2, count - 1);
+  assert.deepEqual(f.writes.slice(cold + 2).map(w => [w.offset, w.bytes.length]),
+    [[1350 * 256, 128], [(count - 1) * 256, 128]]);
+  assert.ok(packet(changed, 0).every(value => value === 1350 % 251));
+  assert.ok(packet(last, 0).every(value => value === 255));
+  assert.equal(f.owner.uniformDiagnostics.draws, count);
 });
 test('shared packets compare each accepted value, preserve float bits and charge every logical draw', async t => {
   const f = rig(t, {maxDraws: 4}), program = f.program([4]);

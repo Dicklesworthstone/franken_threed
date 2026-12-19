@@ -413,6 +413,37 @@ test('external allocator preserves abandoned-frame upload histories and exhausti
   assert.equal(second.resource.buffer.bytes[256], 9); assert.equal(arena.diagnostics.draws, 2);
 });
 
+test('sparse uniform writes skip only the largest proven gap and retry only the pending tail', async t => {
+  const f = fixture(t, {maxDraws: 1024}), offsets = [0, 66048, 230400];
+  const planner = externalAllocator(offsets.map(offset => [0, offset]));
+  const arena = f.arena({createUniformPageAllocator: planner.factory}), binding = await arena.register(16);
+  const stage = (...values) => {
+    arena.begin();
+    for (const value of values) arena.stage(binding, new Uint8Array(16).fill(value));
+  };
+  const writes = () => f.writes.splice(0).map(w => [w.offset, w.bytes.length]);
+  stage(1, 2, 3); arena.write();
+  assert.deepEqual(writes(), [[0, 230416]], 'cold padding has no prior upload');
+  const write = f.device.queue.writeBuffer;
+  f.device.queue.writeBuffer = (...args) => {
+    if (args[1] === offsets[2]) throw Error('tail interrupted');
+    write(...args);
+  };
+  stage(4, 5, 6);
+  assert.throws(() => arena.write(), /tail interrupted/);
+  assert.deepEqual(writes(), [[0, 66064]]);
+  assert.deepEqual(offsets.map(i => f.buffers[0].bytes[i]), [4, 5, 3]);
+  f.device.queue.writeBuffer = write;
+  arena.write(); arena.write();
+  assert.deepEqual(writes(), [[230400, 16]]);
+  assert.deepEqual(offsets.map(i => f.buffers[0].bytes[i]), [4, 5, 6]);
+  stage(7, 5, 8); // Abandon both spans before submission.
+  stage(7, 5, 8); arena.write();
+  assert.deepEqual(writes(), [[0, 230416]]);
+  stage(7, 5, 8); arena.write();
+  assert.deepEqual(writes(), []);
+});
+
 test('native multi-block packets retain borrowed bindings with external allocation', async t => {
   const f = fixture(t, {maxDraws: 2, maxBytes: 262144, maxBufferSize: 262144});
   const planner = externalAllocator([[0, 0], [0, 65792]]);

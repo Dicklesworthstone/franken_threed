@@ -127,7 +127,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
           const staged = new Uint8Array(bytes);
           const buffer = device.createBuffer({label: `${label}/program-uniforms`, size: bytes, usage: 64 | 8});
           const page = {buffer, size: bytes, staged, words: new Uint32Array(staged.buffer), used: 0,
-            uploadedEnd: 0, dirtyStart: bytes, dirtyEnd: 0};
+            uploadedEnd: 0, dirtyStart: bytes, dirtyEnd: 0, gapStart: 0, gapEnd: 0};
           added.push(page); resources.add(page); allocatedBytes += bytes;
         }
         if (!existing) activeBindings.push(binding);
@@ -260,7 +260,15 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
         page.staged.set(bytes, offset);
         // Extending the known prefix includes alignment padding. It can
         // become shader-visible if a later draw uses a different block size.
-        page.dirtyStart = Math.min(page.dirtyStart, offset, page.uploadedEnd);
+        const start = Math.min(offset, page.uploadedEnd);
+        // Staging is append-only per page. Remember just the largest clean
+        // interval in the uploaded prefix, spending at most one extra write.
+        const gap = start - page.dirtyEnd;
+        if (page.dirtyEnd && gap >= 65536 && gap > page.gapEnd - page.gapStart) {
+          page.gapStart = page.dirtyEnd;
+          page.gapEnd = start;
+        }
+        page.dirtyStart = Math.min(page.dirtyStart, start);
         page.dirtyEnd = end;
       }
       if (shared) lastShared = {binding, page, offset};
@@ -277,13 +285,22 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
         // write. Its staged suffix is no longer proof of queued GPU contents.
         page.uploadedEnd = Math.min(page.uploadedEnd, page.dirtyStart);
         page.used = 0; page.dirtyStart = page.size; page.dirtyEnd = 0;
+        page.gapStart = page.gapEnd = 0;
       }
     },
     write() {
       live();
       for (const page of pages) {
-        const start = page.dirtyStart, end = page.dirtyEnd;
-        if (end <= start) continue;
+        const end = page.dirtyEnd;
+        if (end <= page.dirtyStart) continue;
+        if (page.gapEnd) {
+          const first = page.dirtyStart;
+          device.queue.writeBuffer(page.buffer, first, page.staged, first, page.gapStart - first);
+          // The first queue effect survives a rejected second write.
+          page.dirtyStart = page.gapEnd;
+          page.gapStart = page.gapEnd = 0;
+        }
+        const start = page.dirtyStart;
         device.queue.writeBuffer(page.buffer, start, page.staged, start, end - start);
         page.uploadedEnd = Math.max(page.uploadedEnd, end);
         page.dirtyStart = page.size; page.dirtyEnd = 0;
