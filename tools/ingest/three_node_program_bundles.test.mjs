@@ -61,15 +61,43 @@ test('nested bundle callbacks restore the outer NodeFrame even when the inner up
   snapshot().forEach((value, i) => assert.equal(value, initial[i], fields[i]));
 });
 
+test('bundle updates read application accessors only in pinned NodeFrame order', t => {
+  const material = new T.MeshBasicNodeMaterial(), events = [];
+  const a = T.TSL.uniform(.2), b = T.TSL.uniform(.5);
+  a.onObjectUpdate(() => { events.push('object'); return .2; });
+  b.onRenderUpdate(() => { events.push('render'); return .5; });
+  material.colorNode = T.TSL.vec3(a, b, 0);
+  const f = fixture(t, {material}), reference = new T.NodeFrame();
+  for (const node of [a, b]) for (const key of ['getUpdateType', 'updateReference']) {
+    const method = node[key];
+    Object.defineProperty(node, key, {get() { events.push(key); return method; }});
+  }
+  // An authored color node selects FULL even on a static bundle. The second
+  // draw shares a render id, so only its object update should run again.
+  for (const renderId of [1, 1, 2]) {
+    reference.renderId = renderId;
+    reference.updateNode(a); reference.updateNode(b);
+    const expected = events.splice(0);
+    assert.equal(f.draw(renderId).refreshType, FULL);
+    assert.deepEqual(events.splice(0), expected);
+  }
+});
+
 test('static bundle local uniforms stay frozen while the camera group remains current', t => {
   const f = fixture(t), initial = f.draw(1);
   assert.equal(initial.refreshType, FULL);
   assert.equal(f.descriptor.groups.find(group => group.name === 'render').sharedUniforms, true);
   assert.equal(f.descriptor.groups.find(group => group.name === 'object').sharedUniforms, false);
   const oldLocal = f.bytes(initial, 'object').slice(), oldCamera = f.bytes(initial, 'render').slice();
+  const frame = f.renderer._nodes.nodeFrame, update = frame.updateNode;
+  let reads = 0, calls = 0;
+  const dispatch = node => { calls++; return update.call(frame, node); };
+  Object.defineProperty(frame, 'updateNode', {get() { reads++; return dispatch; }});
   f.object.position.x = 3; f.material.color.setRGB(.2, .4, .6); f.camera.position.x = 2;
   const warm = f.draw(2);
   assert.equal(warm.refreshType, SHARED);
+  assert.ok(calls > 1);
+  assert.equal(reads, calls, 'each shared refresh dispatch resolves its method once');
   assert.deepEqual(f.bytes(warm, 'object'), oldLocal);
   assert.notDeepEqual(f.bytes(warm, 'render'), oldCamera);
   assert.deepEqual(f.bytes(initial, 'render'), oldCamera, 'an earlier accepted render owns its bytes');

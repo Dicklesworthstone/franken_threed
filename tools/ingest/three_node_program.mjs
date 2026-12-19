@@ -210,25 +210,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   for (const [name, value] of Object.entries({maxPrograms, maxNodes, maxShaderBytes, maxUniformBytes, maxAttributeBytes, maxBindGroups}))
     if (!Number.isSafeInteger(value) || value < 1) fail('LIMIT', `Invalid ${name}`);
   const frame = renderer._nodes.nodeFrame, cache = new WeakMap(), entries = new Set();
-  // The pinned NodeFrame.updateNode runs no update for a RENDER or FRAME node
-  // already stamped with the current renderId or frameId. Only Node's own
-  // accessors qualify, so deciding this runs no application code.
-  const nodeFrameUpdate = three.NodeFrame?.prototype.updateNode, nodeFrameMaps = three.NodeFrame?.prototype._getMaps;
-  const settledUpdate = node => {
-    if (nodeFrameUpdate === undefined || frame.updateNode !== nodeFrameUpdate || frame._getMaps !== nodeFrameMaps ||
-        node.getUpdateType !== three.Node.prototype.getUpdateType || node.updateReference !== three.Node.prototype.updateReference) return false;
-    const type = node.updateType, maps = type === 'render' || type === 'frame' ? frame.updateMap.get(node) : undefined;
-    return maps !== undefined && (type === 'render' ? maps.renderId === frame.renderId : maps.frameId === frame.frameId);
-  };
-  // Run the draw's update nodes, checking PMREM inputs after each one that can
-  // run code. A settled node changes nothing, so the previous check still holds.
+  // NodeFrame owns frequency and reference selection. Even reading an update
+  // method can run a getter, including on a node already updated this render.
   const updateNodes = state => {
-    let checked = false;
+    const checkEnvironment = state.pmremNodes.length > 0 || (!state.sharedBuilder && state.environment != null);
     for (const node of state.builder.updateNodes) {
-      const settled = checked && settledUpdate(node);
       frame.updateNode(node);
-      if (!settled) checkPMREM(state);
-      checked = true;
+      if (checkEnvironment) checkPMREM(state);
     }
   };
   const effects = createThreeNodeEffects(three, renderer, {fail});
@@ -1226,7 +1214,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     cube.isRenderTargetTexture = false;
     loadingCubes.set(node._cubeTextureNode.getBase(), cube);
   }
-  function textureSignature(nodes, references = null, filtering = null, mappings = null, volumeSamplers = null, reselect = false) {
+  function textureSignature(nodes, references = null, filtering = null, mappings = null, volumeSamplers = null) {
     const aliases = new Map(), checked = new Map(), samples = new Map();
     // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
     // Its sample metadata is an idempotent owner query; ask once per texture.
@@ -1264,14 +1252,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // the built sampling code, but the new target must pass layout checks.
       const sampling = texture.isCubeTexture && texture.isRenderTargetTexture
         ? loadingCubes.get(node.getBase?.() ?? node) ?? texture : texture;
-      let wraps = null;
-      if (texture.is3DTexture === true || texture.isData3DTexture === true) {
-        // Loads embed coordinates in WGSL. A bound sampler can change during
-        // NodeFrame updates. Ordinary images still reselect on the next build,
-        // while storage images use the compute owner's independent sampler.
-        const recorded = volumeSamplers?.get(node);
-        wraps = recorded && (!reselect || texture.isStorageTexture) ? recorded : [texture.wrapS, texture.wrapT, texture.wrapR];
-      }
+      // Only the load path embeds wrap arithmetic in WGSL. A real sampler
+      // resolves its current address modes at capture, including after updates.
+      const wraps = (texture.is3DTexture === true || texture.isData3DTexture === true) && !volumeSamplers?.has(node)
+        ? [texture.wrapS, texture.wrapT, texture.wrapR] : null;
       return [aliases.get(texture.uuid), type, texture.format, sampling.colorSpace, texture.channel,
         sampling.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
         texture.isDataArrayTexture === true, texture.isStorageTexture === true, texture.isArrayTexture === true,
@@ -2008,12 +1992,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     get matches() { return this.same && this.at === this.prior.length; }
   }
   // Texture fields that select code, sampling layout or sampler state.
-  const putTexture = (token, texture) => {
+  const putTexture = (token, texture, liveSampler = false) => {
     token.put(texture ?? null);
     if (texture?.isTexture !== true) return;
-    for (const value of [texture.version, texture.mapping, texture.channel, texture.format, texture.type,
+    for (const value of [liveSampler ? null : texture.version, texture.mapping, texture.channel, texture.format, texture.type,
       texture.internalFormat, texture.colorSpace, texture.isRenderTargetTexture === true, texture.isPMREMTexture === true,
-      texture.wrapS, texture.wrapT, texture.wrapR, texture.magFilter, texture.minFilter, texture.anisotropy,
+      liveSampler ? null : texture.wrapS, liveSampler ? null : texture.wrapT, liveSampler ? null : texture.wrapR,
+      texture.magFilter, texture.minFilter, texture.anisotropy,
       texture.compareFunction, texture.flipY, texture.generateMipmaps, texture.pmremVersion]) token.put(value);
   };
   function retainedToken(material, object, context, entry, token) {
@@ -2073,7 +2058,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         }
       }
     }
-    for (const node of entry.textureNodes) putTexture(token, textureValue(node, entry.textureReferences));
+    for (const node of entry.textureNodes)
+      putTexture(token, textureValue(node, entry.textureReferences), entry.volumeSamplers?.has(node));
     for (const node of entry.pmremNodes) putTexture(token, node.value);
     return token;
   }
@@ -2084,7 +2070,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function retainedEntry(material, object, context, chain) {
     const record = retainedRecord(material, object, chain);
-    return record && retainedToken(material, object, context, record.entry, new RetainedToken(record.token)).matches ? record.entry : null;
+    if (!record || !retainedToken(material, object, context, record.entry, new RetainedToken(record.token)).matches) return null;
+    const entry = record.entry;
+    // Uploads and sampler changes can reuse the graph, but still validate the
+    // current image, layout and aliases before accepting this retained draw.
+    if (entry.volumeSamplers && textureSignature(entry.textureNodes, entry.textureReferences,
+        nodeStates.get(entry.descriptor).textureFiltering, null, entry.volumeSamplers) !== entry.textureSignature) return null;
+    return entry;
   }
   function retainDraw(material, object, context, chain, descriptor) {
     const passes = cache.get(object)?.get(material), entry = passes?.get(passes.has(chain) ? chain : context.passId ?? null);
@@ -2386,7 +2378,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ? keyOf(preparedMaterial, object, context, lights, environment,
         instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, version, contextKey, retainedAttributeLayout) : key;
     if (!previous?.sharedBuilder && previous?.key === reuseKey && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
-        textureSignature(previous.textureNodes, previous.textureReferences, filtering, null, previous.volumeSamplers, true) === previous.textureSignature &&
+        textureSignature(previous.textureNodes, previous.textureReferences, filtering, null, previous.volumeSamplers) === previous.textureSignature &&
         storageSignature(previous.storageNodes) === previous.storageSignature &&
         uniformSignature(previous.uniformNodes, previous.builder, object, previous.skinUniforms) === previous.uniformSignature &&
         attributeSignature(previous.attributeNodes, object) === previous.attributeSignature) {
@@ -2734,11 +2726,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const textureNodes = [...graphNodes].filter(node => node.isTextureNode && boundTextures.has(node.value));
     // Resolve deduplicated aliases now. Compatible replacements keep the same
     // node and binding even when a later draw supplies a different texture.
-    const volumeSamplers = sampledVolumes && new Map();
-    if (sampledVolumes) for (const node of textureNodes) {
-      const texture = node.value;
-      if (sampledVolumes.has(texture)) volumeSamplers.set(node, [texture.wrapS, texture.wrapT, texture.wrapR]);
-    }
+    const volumeSamplers = sampledVolumes && new Set(textureNodes.filter(node => sampledVolumes.has(node.value)));
     const signature = textureSignature(textureNodes, textureReferences, null, null, volumeSamplers);
     // Cube mappings only choose generated UV arithmetic. A shared source
     // builder retains that arithmetic until its actual cache key changes;
@@ -3016,6 +3004,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return key;
   };
   function checkPMREM(state, versions = true) {
+    if (!state.pmremNodes.length) {
+      if (versions && !state.sharedBuilder) assertEnvironmentVersion(state.environment);
+      return;
+    }
     const key = pmremInputKey(state.pmremNodes, frame.renderId), accepted = pmremInputs.get(state);
     if (!accepted || accepted.length !== key.length || key.some((value, i) => !Object.is(value, accepted[i]))) {
       if (pmremSignature(state.pmremNodes) !== state.pmremSignature)
@@ -3444,7 +3436,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         checkClipping(state, context);
         checkWireframe(state);
       }
-      const textures = readTextures(state, false, !retained);
+      const textures = readTextures(state, false, !retained || !!state.volumeSamplers);
       const storage = readStorage(state);
       const uniforms = state.bindings.map((group, index) =>
         uniformPacket(group, descriptor.groups[index], reuse));

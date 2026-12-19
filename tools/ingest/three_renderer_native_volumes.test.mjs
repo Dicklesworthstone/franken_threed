@@ -172,7 +172,8 @@ test('linear volume wrapR changes retain each queued sampler W mode', async t =>
   texture.wrapR = T.MirroredRepeatWrapping;
   await f.renderer.waitForGPU();
   assert.deepEqual(draws(f).map(draw => entries(draw).find(entry => entry.resource?.addressModeW).resource.addressModeW), ['clamp-to-edge', 'repeat']);
-  assert.notEqual(f.captures[0].draws[0].binding.nodeProgram, f.captures[1].draws[0].binding.nodeProgram);
+  assert.equal(f.captures[0].draws[0].binding.nodeProgram, f.captures[1].draws[0].binding.nodeProgram,
+    'address modes belong to the sampler, not the shader graph');
 });
 
 test('changing a live 2D texture node to Data3D invalidates the cached family before submission', async t => {

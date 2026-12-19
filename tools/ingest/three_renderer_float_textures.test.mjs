@@ -120,10 +120,16 @@ test('filterable volume wrap edits in a NodeFrame update use the current sampler
   const shader = sourceShader(f);
   assert.match(shader, /textureSample\s*\(/);
   f.renderer.render(f.scene, f.camera);
+  const reads = [];
+  for (const key of ['getUpdateType', 'updateReference']) {
+    const method = scale[key];
+    Object.defineProperty(scale, key, {get() { reads.push(key); return method; }});
+  }
   f.renderer.render(f.scene, f.camera);
   await f.renderer.waitForGPU();
   const rendered = draws(f);
   assert.equal(updates, 2);
+  assert.deepEqual(reads, ['getUpdateType', 'updateReference'], 'only NodeFrame should visit the live uniform');
   assert.equal(rendered.length, 2);
   for (const draw of rendered) assert.equal(draw.pipeline.fragment.module.code, shader);
   assert.deepEqual(rendered.map(draw => [...draw.groups.values()].flatMap(({group}) =>
