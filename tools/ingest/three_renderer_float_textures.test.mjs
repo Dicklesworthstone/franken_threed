@@ -108,6 +108,41 @@ test('native float32 explicit levels admit source 2D filtering and reject unsupp
   assert.equal(draws(volume).length, 0);
 });
 
+test('filterable volume wrap edits in a NodeFrame update use the current sampler without changing WGSL', async t => {
+  const f = await fixture(t, 3, true);
+  let updates = 0;
+  const scale = N.TSL.uniform(1).onObjectUpdate(() => {
+    f.texture.wrapR = ++updates === 1 ? N.RepeatWrapping : N.MirroredRepeatWrapping;
+    f.texture.needsUpdate = true;
+    return 1;
+  });
+  f.material.fragmentNode = f.sample.mul(scale);
+  const shader = sourceShader(f);
+  assert.match(shader, /textureSample\s*\(/);
+  f.renderer.render(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const rendered = draws(f);
+  assert.equal(updates, 2);
+  assert.equal(rendered.length, 2);
+  for (const draw of rendered) assert.equal(draw.pipeline.fragment.module.code, shader);
+  assert.deepEqual(rendered.map(draw => [...draw.groups.values()].flatMap(({group}) =>
+    group.entries.map(entry => entry.resource.addressModeW)).filter(Boolean)), [['repeat'], ['mirror-repeat']]);
+});
+
+test('volume loads without a sampler keep wrap coordinates in the generated shader', async t => {
+  const f = await fixture(t, 3);
+  const clamp = sourceShader(f);
+  f.renderer.render(f.scene, f.camera);
+  f.texture.wrapS = N.RepeatWrapping;
+  const repeat = sourceShader(f);
+  assert.match(repeat, /textureLoad\s*\(/);
+  assert.notEqual(repeat, clamp);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(draws(f).map(draw => draw.pipeline.fragment.module.code), [clamp, repeat]);
+});
+
 test('queued native float32 volumes retain each callback upload after later source edits', async t => {
   const f = await fixture(t, 3);
   await f.renderer.compileAsync(f.scene, f.camera); f.uploads.length = 0;
