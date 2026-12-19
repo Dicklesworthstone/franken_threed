@@ -177,11 +177,31 @@ test('native data preloads keep full two-dimensional uploads and accepted partia
   assert.deepEqual(ordinary.updateRanges, [{start: 0, count: 4}], 'native 2D upload does not consume WebGL row ranges');
   const array = new T.DataArrayTexture(new Uint8Array(32).fill(19), 2, 2, 2);
   array.needsUpdate = true; t.after(() => array.dispose()); f.renderer.initTexture(array);
+  array.addUpdateRange(0, 4);
+  const row = array.updateRanges[0];
+  Object.defineProperty(row, 'start', {get() { assert.fail('WebGPU must not inspect WebGL rows'); }});
   array.image.data.fill(83); array.addLayerUpdate(1); array.needsUpdate = true;
   f.renderer.initTexture(array);
   const bytes = view(f.renderer, array).texture.uploads[0].bytes;
   assert.deepEqual([...bytes], [...Array(16).fill(19), ...Array(16).fill(83)]);
   assert.equal(array.layerUpdates.size, 0, 'the acknowledged source layer request is consumed');
+  assert.equal(array.updateRanges[0], row);
+});
+
+test('native compressed layer updates preserve pending WebGL row requests', async t => {
+  const f = fixture(t);
+  f.device.features.add('texture-compression-bc');
+  await f.renderer.init();
+  const pixels = new Uint8Array(32).fill(11);
+  const texture = new T.CompressedArrayTexture([{width: 4, height: 4, data: pixels}], 4, 4, 2, T.RGBA_S3TC_DXT5_Format);
+  t.after(() => texture.dispose());
+  texture.addUpdateRange(0, 4); texture.needsUpdate = true;
+  f.renderer.initTexture(texture);
+  pixels.fill(37); texture.addLayerUpdate(1); texture.needsUpdate = true;
+  f.renderer.initTexture(texture);
+  assert.deepEqual([...view(f.renderer, texture).texture.uploads[0].bytes], [...Array(16).fill(11), ...Array(16).fill(37)]);
+  assert.deepEqual(texture.updateRanges, [{start: 0, count: 4}]);
+  assert.equal(texture.layerUpdates.size, 0);
 });
 
 test('pending mutable-image captures fail synchronously without publishing upload history', async t => {

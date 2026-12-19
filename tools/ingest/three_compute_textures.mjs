@@ -139,7 +139,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // cannot erase an already captured upload. Reuse its private source
       // while still validating the live texture's format and sampler fields.
       input = privateDescriptor(t); input.source = {...t.source, data: previous.pixels.source.data};
-      input.mipmaps = t.mipmaps; input.updateRanges = t.updateRanges;
+      input.mipmaps = t.mipmaps;
     }
     const shape = sourcePool().inspect(input, {initialize});
     if (t.isVideoTexture === true && shape.nativeMedia !== true) fail('SOURCE', 'Queued media requires the native WebGPU upload profile');
@@ -154,10 +154,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   // private image. Keeping the deltas on the CPU is necessary for queued older
   // versions; applying them to one mutable native texture would lose FIFO state.
   function updatePlan(texture, shape, seeded = false) {
-    // Pinned WebGPUTextureUtils uploads an entire DataTexture image on every
-    // requested version. Its row ranges are a WebGL upload contract only.
-    if (shape.native2DData || shape.nativeAllocation) return null;
-    const ranges = (texture.updateRanges ?? []).map(range => ({...range}));
+    // Native array uploads may select layers, even when the texture also
+    // carries pending pixel ranges for a WebGL renderer.
+    if (shape.nativeAllocation || shape.nativeUpload && !shape.array) return null;
+    const ranges = shape.nativeUpload ? [] : (texture.updateRanges ?? []).map(range => ({...range}));
     const layers = [...texture.layerUpdates ?? []];
     if (!ranges.length && !layers.length) return null;
     if (shape.blockUploads) {
@@ -362,7 +362,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   function snapshot(original, shape, existingPixels, {privateDestination, seeded}) {
     const texture = privateDescriptor(original);
     const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
-    const rangesAtCapture = original.updateRanges, rangeValues = (rangesAtCapture ?? []).map(r => ({ref: r, start: r.start, count: r.count}));
+    const rangesAtCapture = shape.nativeUpload ? null : original.updateRanges;
+    const rangeValues = (rangesAtCapture ?? []).map(r => ({ref: r, start: r.start, count: r.count}));
     const layersAtCapture = original.layerUpdates, layerValues = [...layersAtCapture ?? []];
     const dataAtCapture = imageAtCapture?.data, mipsAtCapture = original.mipmaps;
     // CompressedCubeTexture stores authored chains on its six faces and leaves
@@ -585,7 +586,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           (!mipValues || original.mipmaps === mipsAtCapture && original.mipmaps.length === mipValues.length &&
             mipValues.every((value, i) => original.mipmaps[i] === value.image && value.image.data === value.data))) {
         if (shape.manual && !shape.cube && !shape.native2D) original.generateMipmaps = false;
-        if (updates && original.updateRanges === rangesAtCapture && rangesAtCapture?.length === rangeValues.length &&
+        if (updates && rangesAtCapture && original.updateRanges === rangesAtCapture && rangesAtCapture.length === rangeValues.length &&
             rangeValues.every((r, i) => rangesAtCapture[i] === r.ref && r.ref.start === r.start && r.ref.count === r.count))
           original.clearUpdateRanges?.();
         if (updates && original.layerUpdates === layersAtCapture && layersAtCapture?.size === layerValues.length &&

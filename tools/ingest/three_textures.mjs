@@ -335,7 +335,7 @@ function textureInspector(T,{
       fail('FORMAT','Compressed uploads require authored mips, unchanged block orientation/alpha and no internal override');
     if(t.onUpdate!==null&&typeof t.onUpdate!=='function')fail('SOURCE','Invalid upload callback');
     if(![1,2,4,8].includes(t.unpackAlignment))fail('SOURCE','Invalid unpack alignment');
-    if(!Array.isArray(t.updateRanges)||t.updateRanges.length)fail('RANGE','Compressed textures do not use pixel updateRanges');
+    if(!nativeMedia&&(!Array.isArray(t.updateRanges)||t.updateRanges.length))fail('RANGE','Compressed textures do not use pixel updateRanges');
     const levels=chains[0].length,full=1+Math.floor(Math.log2(Math.max(width,height)));
     if(levels>full||chains.some(mips=>mips.length!==levels))fail('MIPS','Invalid or inconsistent compressed mip count');
     const filter=filters.get(t.minFilter),mag=filters.get(t.magFilter);
@@ -377,7 +377,7 @@ function textureInspector(T,{
     }
     const viewFormat=srgbColor&&srgb?format+'-srgb':format,viewDimension=cube?'cube':array?'2d-array':'2d';
     const key=JSON.stringify(['compressed',t.format,width,height,layers,levels,format,viewFormat,viewDimension,sampler,family?null:nativeMedia?1:t.unpackAlignment]);
-    return {source:t.source,width,height,layers,levels,cube,array,layered:array,volume:false,blockUploads:true,
+    return {source:t.source,width,height,layers,levels,cube,array,layered:array,volume:false,blockUploads:true,nativeUpload:nativeMedia,
       compressed:family!==null,bytes,format,viewFormat,viewDimension,sampler,key,data:true,manual:true,
       uploads,images:uploads.map(u=>u.image),layerUpdates,sampleType:'float',blockWidth,blockHeight,blockBytes};
   }
@@ -673,8 +673,10 @@ function textureInspector(T,{
       }
     }
     const images=uploads.map(entry=>entry.image);
-    if(!Array.isArray(t.updateRanges))fail('RANGE','Expected source update ranges');
-    if(!nativeAllocation&&t.updateRanges.length&&!(nativeMedia&&data&&!layered&&!cube)){
+    // WebGPUTextureUtils selects layers, never WebGL pixel ranges. Do not
+    // inspect or acknowledge those requests on behalf of another renderer.
+    if(!nativeMedia&&!Array.isArray(t.updateRanges))fail('RANGE','Expected source update ranges');
+    if(!nativeMedia&&t.updateRanges.length){
       if(cube||layered||!data||manual||channels!==4)fail('RANGE','Partial source uploads require RGBA base pixels');
       for(const r of t.updateRanges){
         integer(r.start,0,width*height*4,'range start');integer(r.count,0,width*height*4-r.start,'range count');
@@ -709,7 +711,8 @@ function textureInspector(T,{
     const premultiplyAlpha=nativeMedia&&data?false:t.premultiplyAlpha;
     const key=JSON.stringify([width,height,levels,format,viewFormat,sampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
     return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
-      native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
+      native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativeMedia,
+      imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
       nativeData:nativeMedia&&data,flipY:t.flipY,premultiplyAlpha,alignment};
   }
@@ -1010,7 +1013,7 @@ export function createGpuThreeTextures(device,{
     // after a normalScale change. Only the roughness destination needs mips.
     const {image,decodedBitmap}=d.uploads[0];
     if(d.data){
-      if(t.updateRanges.length&&!d.native2DData)return null;
+      if(!d.nativeUpload&&t.updateRanges.length)return null;
     }else if(!instance(image,'HTMLImageElement')&&!instance(image,'ImageBitmap')&&!instance(image,'ImageData'))return null;
     return {width:d.width,height:d.height,mipped,levels:d.levels,sampler:d.sampler,packedRG,linear:packedRG||d.viewFormat==='rgba8unorm',
       filterSingle:d.width*d.height<=SINGLE_MAP_FILTER_PIXELS,
@@ -1373,7 +1376,7 @@ export function createGpuThreeTextures(device,{
           }else{
             native(()=>device.queue.writeTexture({texture:a.texture},src,{bytesPerRow:pitch,rowsPerImage:d.height},[d.width,d.height,d.layers]));stats.writeCalls++;
           }
-        }else if(t.updateRanges.length&&!d.native2DData){
+        }else if(!d.nativeUpload&&t.updateRanges.length){
           // r186's ranges count RGBA components for every scalar type. GL's
           // row/skip pixel state addresses the padded source in bytes. flipY
           // acts inside each one-row rectangle, so both y offsets stay put. An

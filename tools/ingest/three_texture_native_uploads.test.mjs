@@ -95,6 +95,26 @@ test('native partial array upload uses tight layer offsets without flipping', t 
   assert.deepEqual(gpu.writes[0].size, [3, 2, 1]); assert.equal(gpu.writes[0].layout.bytesPerRow, 3);
 });
 
+test('native row requests stay inert on volume and cube uploads', t => {
+  const {pool} = nativePool(t);
+  const bytes = () => Uint8Array.from({length: 16}, (_, i) => i + 1);
+  const volume = new T.Data3DTexture(bytes(), 2, 1, 2);
+  const cube = new T.CubeTexture(Array.from({length: 6}, () => new T.DataTexture(bytes(), 2, 2)));
+  cube.generateMipmaps = false; cube.minFilter = T.NearestFilter;
+  for (const texture of [volume, cube]) {
+    texture.addUpdateRange(0, 4); texture.needsUpdate = true;
+    const oracle = source(texture); oracle.upload();
+    pool.prepare([texture]);
+    const image = pool.nativeTexture(texture).levels[0];
+    assert.equal(oracle.writes.length, texture === cube ? 6 : 2);
+    for (const {layer, bytes, layout} of oracle.writes) {
+      const stride = image.length / oracle.writes.length;
+      assert.deepEqual(image.slice(layer * stride, (layer + 1) * stride), bytes.slice(layout.offset, layout.offset + stride));
+    }
+    assert.deepEqual(texture.updateRanges, [{start: 0, count: 4}]);
+  }
+});
+
 for (const count of [2, 3]) test(`native authored ${count}-level data flips only the source base, with matching parity`, t => {
   const {gpu, pool} = nativePool(t), pixels = Uint8Array.from({length: 16}, (_, i) => i + 1);
   const texture = new T.DataTexture(pixels, 4, 4, T.RedFormat);
