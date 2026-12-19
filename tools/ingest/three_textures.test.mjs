@@ -7,7 +7,7 @@ import {createGpuThreeTextures,createThreeTextureBindings} from './three_texture
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
 import {textureDevice} from './fixtures/gpu_texture_device.mjs';
-import {foldToksvigNormalVarianceMips, foldToksvigRoughnessScalar, generateCoveragePreservingAlphaMips, generateKaiserMipChain} from './asset_conditioning.mjs';
+import {foldToksvigNormalVarianceMips, foldToksvigRoughnessScalar, generateCoveragePreservingAlphaMips, generateKaiserMipChain, measureAlphaCoverage} from './asset_conditioning.mjs';
 const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const make=(w=2,h=2,format=T.RGBAFormat)=>{
@@ -402,6 +402,28 @@ test('a fully visible low-cutoff mask retains its color even at negative Kaiser 
     for(const mip of mips.slice(1))for(let i=0;i<mip.data.length;i+=4){
       assert.deepEqual([...mip.data.subarray(i,i+3)],[96,151,203]);
       assert.ok(mip.data[i+3]>0);
+    }
+  }
+});
+
+test('offline and live alpha coverage agree on every normalized byte and its next float', () => {
+  const ramp={width:256,height:1,data:Uint8Array.from({length:1024},(_,i)=>i>>2)};
+  const alpha=new Float32Array(1),bits=new Uint32Array(alpha.buffer);
+  for(let i=0;i<=255;i++){
+    alpha[0]=i/255;
+    assert.equal(measureAlphaCoverage(ramp,alpha[0]),(256-i)/256);
+    if(i===255)break;
+    bits[0]++;
+    assert.equal(measureAlphaCoverage(ramp,alpha[0]),(255-i)/256);
+  }
+  for(const [alphaTest,below] of [[.75,191],[1,254],[.001,0]]){
+    const mask={width:5,height:1,data:Uint8Array.from({length:20},(_,i)=>i===3?0:below)};
+    for(const shaderCutoff of [false,true]){
+      const levels=generateCoveragePreservingAlphaMips(mask,{alphaTest,shaderCutoff,wrapX:false});
+      for(const level of levels){
+        assert.equal(measureAlphaCoverage(level,alphaTest),0);
+        for(let i=3;i<level.data.length;i+=4)assert.ok(level.data[i]<=below);
+      }
     }
   }
 });

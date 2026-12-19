@@ -292,10 +292,18 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
   return levels;
 }
 
+// A sampled UNORM8 byte is compared to a float32 uniform. In particular
+// 191/255 fails a cutoff of 0.75, while equality at any byte still passes.
+function firstPassingAlpha(alphaTest) {
+  const cutoff = Math.fround(Math.max(0, Math.min(1, alphaTest))) || 0;
+  const code = roundU8(cutoff);
+  return code + Number(Math.fround(code / 255) < cutoff);
+}
+
 export function measureAlphaCoverage(img, alphaTest = 0.5) {
   const n = img.width * img.height;
   if (n === 0) return 0;
-  const thresh = roundU8(alphaTest);
+  const thresh = firstPassingAlpha(alphaTest);
   let cov = 0;
   for (let i = 0; i < n; i++) {
     if (img.data[i * 4 + 3] >= thresh) cov++;
@@ -366,13 +374,11 @@ export function generateCoveragePreservingAlphaMips(base, {
   wrapX = true,
   wrapY = true,
 } = {}) {
-  // The live shader discards sampled alpha below its f32 cutoff. Use the
-  // first passing UNORM8 value, including exact ties and opaque-only masks.
+  // Both sampling modes use the same alpha comparison. They differ in
+  // whether coverage includes the area between adjacent texel centers.
   const cutoff = Math.fround(alphaTest);
-  const lower = Math.floor(cutoff * 255);
-  const thresh = shaderCutoff ? lower + Number(Math.fround(lower / 255) < cutoff)
-    : roundU8(Math.max(1 / 255, Math.min(254 / 255, alphaTest)));
-  const centerTarget = measureAlphaCoverage(base, thresh / 255);
+  const thresh = firstPassingAlpha(cutoff);
+  const centerTarget = measureAlphaCoverage(base, cutoff);
   // A fully passing mask has no background color to exclude. Filtering
   // its RGB directly also avoids dividing by a near-zero Kaiser sum
   // where the coverage clamp below will make the texel visible.
@@ -398,20 +404,19 @@ export function generateCoveragePreservingAlphaMips(base, {
     // there and for nearest sampling, including exact UNORM cutoff ties.
     const filtered = bilinear && n > 1;
     const targetCov = filtered ? target : centerTarget;
-    const present = new Uint8Array(256);
-    for (let i = 3; i < mip.data.length; i += 4) present[mip.data[i]] = 1;
+    const counts = new Uint32Array(256);
+    for (let i = 3; i < mip.data.length; i += 4) counts[mip.data[i]]++;
     let last;
     const evalCov = (s) => {
-      let changed = false;
-      for (let i = 0; i < 256; i++) if (present[i]) {
+      let changed = false, passing = 0;
+      for (let i = 0; i < 256; i++) if (counts[i]) {
         const q = roundU8(Math.fround(i / 255) * s);
         if (codes[i] !== q) { codes[i] = q; changed = true; }
+        if (!filtered && q >= thresh) passing += counts[i];
       }
       if (!changed && last !== undefined) return last;
       if (filtered) return last = filteredCoverage(mip, codes, cut, wrapX, wrapY);
-      let c = 0;
-      for (let i = 3; i < mip.data.length; i += 4) if (codes[mip.data[i]] >= thresh) c++;
-      return last = c / n;
+      return last = passing / n;
     };
     const initial = evalCov(1);
     if (initial === targetCov) continue;
@@ -432,6 +437,7 @@ export function generateCoveragePreservingAlphaMips(base, {
       if (err < bestErr) { bestErr = err; bestScale = mid; }
       if (cov < targetCov) lo = mid; else hi = mid;
     }
+    if (bestScale === 1) continue;
     for (let i = 0; i < n; i++) {
       const j = i * 4 + 3;
       mip.data[j] = roundU8(Math.fround(mip.data[j] / 255) * bestScale);

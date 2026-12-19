@@ -741,19 +741,10 @@ pub fn measure_alpha_coverage(img: &RgbaImage, alpha_test: f32) -> f32 {
     covered as f32 / (img.pixels.len() / 4).max(1) as f32
 }
 
-/// Evaluates alpha coverage of `alpha_raw` after scaling by `scale`, using the exact `u8` quantization
-/// that will be written to the GPU mip level.
-fn scaled_alpha_coverage(alpha_raw: &[f32], scale: f32, thresh_u8: u8) -> f32 {
-    if alpha_raw.is_empty() {
-        return 0.0;
-    }
-    let mut covered = 0usize;
-    for &a in alpha_raw {
-        if round_u8((a * scale).clamp(0.0, 1.0)) >= thresh_u8 {
-            covered += 1;
-        }
-    }
-    (covered as f32) / (alpha_raw.len() as f32)
+// Match the JS uploader: normalize to f32, then scale and round in f64.
+// A float-to-u8 cast saturates values above 255.
+fn scaled_alpha(code: u8, scale: f64) -> u8 {
+    (f64::from(f32::from(code) / 255.0) * scale * 255.0 + 0.5) as u8
 }
 
 /// Generates coverage-preserving alpha-test (`MASK`) mipmaps (`F3D-VQ2.19`) with
@@ -799,25 +790,53 @@ pub fn generate_coverage_preserving_alpha_mips(
         return chain;
     }
 
-    let target_cov = covered as f32 / total as f32;
-    for level in 1..chain.levels.len() {
-        let mip = &mut chain.levels[level];
-        let count = (mip.width as usize) * (mip.height as usize);
-        let mut raw_a = Vec::with_capacity(count);
-        for i in 0..count {
-            raw_a.push(f32::from(mip.pixels[i * 4 + 3]) / 255.0);
+    let target_cov = covered as f64 / total as f64;
+    for mip in chain.levels.iter_mut().skip(1) {
+        // Scaling is monotone in the input byte. A cumulative histogram
+        // answers each coverage query without rescanning the entire image.
+        let mut passing = [0_usize; 257];
+        for pixel in mip.pixels.chunks_exact(4) {
+            passing[usize::from(pixel[3])] += 1;
         }
-        let mut lo = 0.0625_f32;
-        let mut hi = 16.0_f32;
-        let mut best_scale = 1.0_f32;
-        let mut best_err = (scaled_alpha_coverage(&raw_a, 1.0, thresh_u8) - target_cov).abs();
-        for _ in 0..24 {
+        for i in (0..256).rev() {
+            passing[i] += passing[i + 1];
+        }
+        let coverage = |scale| {
+            let mut lo = 0_usize;
+            let mut hi = 256;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if scaled_alpha(mid as u8, scale) < thresh_u8 {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            passing[lo] as f64 / passing[0] as f64
+        };
+        let initial = coverage(1.0);
+        if initial == target_cov {
+            continue;
+        }
+        // At zero even the smallest cutoff rejects every byte. At 256
+        // every nonzero code has saturated, including a lone highlight.
+        let (mut lo, mut hi) = (0.0, 1.0);
+        while hi < 256.0 && coverage(hi) < target_cov {
+            lo = hi;
+            hi *= 2.0;
+        }
+        let mut best_scale = 1.0;
+        let mut best_err = (initial - target_cov).abs();
+        for _ in 0..34 {
             let mid = 0.5 * (lo + hi);
-            let cov = scaled_alpha_coverage(&raw_a, mid, thresh_u8);
+            let cov = coverage(mid);
             let err = (cov - target_cov).abs();
             if err < best_err {
                 best_err = err;
                 best_scale = mid;
+                if err == 0.0 {
+                    break;
+                }
             }
             if cov < target_cov {
                 lo = mid;
@@ -825,8 +844,10 @@ pub fn generate_coverage_preserving_alpha_mips(
                 hi = mid;
             }
         }
-        for i in 0..count {
-            mip.pixels[i * 4 + 3] = round_u8((raw_a[i] * best_scale).clamp(0.0, 1.0));
+        if best_scale != 1.0 {
+            for pixel in mip.pixels.chunks_exact_mut(4) {
+                pixel[3] = scaled_alpha(pixel[3], best_scale);
+            }
         }
     }
 
@@ -956,6 +977,23 @@ mod tests {
                 assert!(mip.pixels.chunks_exact(4).all(|p| p[3] <= below));
             }
         }
+    }
+
+    #[test]
+    fn sparse_mask_can_drop_below_the_first_nonzero_code() {
+        let mut pixels = [10, 20, 30, 0].repeat(8);
+        pixels[3] = 255;
+        let base = RgbaImage::new(8, 1, pixels).unwrap();
+        let chain = generate_coverage_preserving_alpha_mips(&base, 0.001, false, true, true);
+        assert_eq!(chain.levels[0], base);
+        assert_eq!(chain.levels.last().unwrap().pixels[3], 0);
+
+        // The first bisection step above one takes 105 to 158.
+        let mut pixels = [255, 0, 0, 140].repeat(4);
+        pixels[7] = 0;
+        let base = RgbaImage::new(2, 2, pixels).unwrap();
+        let chain = generate_coverage_preserving_alpha_mips(&base, 0.5, false, false, false);
+        assert_eq!(chain.levels[1].pixels, [255, 0, 0, 158]);
     }
 
     #[test]
