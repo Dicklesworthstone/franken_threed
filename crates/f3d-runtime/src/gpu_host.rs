@@ -4444,17 +4444,30 @@ pub fn build_affine_rows_batch_submission(
     width: u32,
     height: u32,
 ) -> Result<GpuSubmissionPacket, PacketEncodeError> {
+    let n_draws = u32::try_from(affine_rows.len() / 12).map_err(|_| {
+        PacketEncodeError::InvalidDimensions("transform count exceeds u32::MAX".to_string())
+    })?;
+    let mut packet = affine_rows_batch_resources(n_draws, width, height, Some(affine_rows))?;
+    push_affine_rows_batch_draw_and_readback_commands(&mut packet, n_draws, width, height);
+    Ok(packet)
+}
+
+fn affine_rows_batch_resources(
+    n_draws: u32,
+    width: u32,
+    height: u32,
+    initial_rows: Option<&[f32]>,
+) -> Result<GpuSubmissionPacket, PacketEncodeError> {
     if width == 0 || height == 0 {
         return Err(PacketEncodeError::InvalidDimensions(
             "width and height must be non-zero".to_string(),
         ));
     }
 
-    let uniform_bytes = pack_affine_rows_uniform_bytes(affine_rows)?;
-    let uniform_buffer_size = u32::try_from(uniform_bytes.len()).map_err(|_| {
-        PacketEncodeError::InvalidDimensions("uniform buffer size exceeds u32::MAX".to_string())
+    let initial_uniforms = initial_rows.map(pack_affine_rows_uniform_bytes).transpose()?;
+    let uniform_buffer_size = n_draws.checked_mul(256).ok_or_else(|| {
+        PacketEncodeError::InvalidDimensions("uniform buffer size overflow".to_string())
     })?;
-    let n_draws = (affine_rows.len() / 12) as u32;
 
     let unpadded_bytes_per_row = width.checked_mul(4).ok_or_else(|| {
         PacketEncodeError::InvalidDimensions("width * 4 overflow".to_string())
@@ -4483,11 +4496,13 @@ pub fn build_affine_rows_batch_submission(
         size: uniform_buffer_size,
         usage: BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST,
     });
-    packet.push(GpuCommand::WriteBuffer {
-        buffer_id: 1,
-        offset: 0,
-        data: uniform_bytes,
-    });
+    if let Some(data) = initial_uniforms {
+        packet.push(GpuCommand::WriteBuffer {
+            buffer_id: 1,
+            offset: 0,
+            data,
+        });
+    }
 
     let vertex_bytes = triangle_vertex_bytes();
     packet.push(GpuCommand::CreateBuffer {
@@ -4524,9 +4539,42 @@ pub fn build_affine_rows_batch_submission(
         vertex_stride: VERTEX_POS_UV_STRIDE as u32,
     });
 
-    push_affine_rows_batch_draw_and_readback_commands(&mut packet, n_draws, width, height);
-
     Ok(packet)
+}
+
+fn affine_bundle_record(prefix: u32) -> GpuCommand {
+    GpuCommand::RecordBundleBatch {
+        bundle_id: 200,
+        pipeline_id: 100,
+        vertex_buffer_id: 2,
+        vertex_count: 3,
+        uniform_dynamic_offset: 0,
+        uniform_buffer_id: 1,
+        target_format: TARGET_FORMAT_RGBA8UNORM,
+        draw_count: prefix,
+        dynamic_offset_stride: 256,
+    }
+}
+
+/// Set up persistent affine resources without uploading a pose or rendering a frame.
+/// A nonzero direct tail records the preceding draws into bundle 200 for replay.
+/// The first frame supplies the uniform contents, including for the recorded draws.
+#[cfg_attr(all(feature = "browser", target_arch = "wasm32"), wasm_bindgen)]
+pub fn f3d_build_affine_rows_batch_init_packet(
+    draws: u32,
+    width: u32,
+    height: u32,
+    tail_draws: u32,
+) -> Result<Vec<u8>, String> {
+    if tail_draws >= draws {
+        return Err("affine setup requires more draws than the direct tail".to_string());
+    }
+    let mut packet =
+        affine_rows_batch_resources(draws, width, height, None).map_err(|e| e.to_string())?;
+    if tail_draws != 0 {
+        packet.push(affine_bundle_record(draws - tail_draws));
+    }
+    packet.encode().map_err(|e| e.to_string())
 }
 
 #[inline]
@@ -4658,12 +4706,7 @@ pub fn build_affine_rows_bundle_submission(
     let mut packet = GpuSubmissionPacket::new();
     packet.push(GpuCommand::WriteBuffer { buffer_id: 1, offset: 0, data });
     if record_bundle {
-        packet.push(GpuCommand::RecordBundleBatch {
-            bundle_id: 200, pipeline_id: 100, vertex_buffer_id: 2, vertex_count: 3,
-            uniform_dynamic_offset: 0, uniform_buffer_id: 1,
-            target_format: TARGET_FORMAT_RGBA8UNORM,
-            draw_count: prefix, dynamic_offset_stride: 256,
-        });
+        packet.push(affine_bundle_record(prefix));
     }
     // Open and clear the actual target before replay; zero vertices issue no draw.
     packet.push(GpuCommand::RenderPass {
@@ -15469,6 +15512,38 @@ mod tests {
             let mut edge = GpuSubmissionPacket::new();
             edge.push(make(count, u32::MAX, u32::MAX));
             assert!(edge.encode().is_ok()); // No offset progression for zero/one draw.
+        }
+    }
+
+    #[test]
+    fn affine_rows_setup_records_resources_without_a_hidden_frame() {
+        let setup = |draws, w, h, tail| f3d_build_affine_rows_batch_init_packet(draws, w, h, tail);
+        let direct = setup(4000, 256, 256, 0).unwrap();
+        let decoded = decode_and_validate_packet_wire(&direct).unwrap();
+        assert_eq!(decoded.opcodes, [1, 1, 2, 6, 1, 3]);
+        // Only the triangle vertices and shader are uploaded at setup.
+        assert_eq!(
+            decoded.data_payload_len as usize,
+            triangle_vertex_bytes().len() + triangle_wgsl_source().len()
+        );
+        let bundle = setup(4000, 256, 256, 4).unwrap();
+        let recorded = decode_and_validate_packet_wire(&bundle).unwrap();
+        assert_eq!(recorded.opcodes, [1, 1, 2, 6, 1, 3, 19]);
+        assert_eq!(recorded.data_payload_len, decoded.data_payload_len);
+        let offset = 16 + recorded.command_bytes - 8;
+        assert_eq!(&bundle[offset..offset + 4], &3996u32.to_le_bytes());
+        assert_eq!(&bundle[offset + 4..offset + 8], &256u32.to_le_bytes());
+        for (draws, w, h, tail) in [
+            (0, 1, 1, 0),
+            (4, 1, 1, 4),
+            (4, 1, 1, 5),
+            (u32::MAX / 256 + 1, 1, 1, 0),
+            (4, 0, 1, 0),
+            (4, 1, 0, 1),
+            (4, u32::MAX, 1, 1),
+            (4, 1, u32::MAX, 1),
+        ] {
+            assert!(setup(draws, w, h, tail).is_err());
         }
     }
 

@@ -138,10 +138,18 @@ const settleAll = (promises) =>
     if (failure) throw failure.reason;
   });
 
-/**
- * Creates runner instance for Workload A.
- */
-function createWorkloadARunner(vKey, bridge, wasmExports, sharedRows, memory = null) {
+// The one-shot batch and bundle packets both render and copy a full frame.
+// Startup must include exactly one frame, supplied by the first submit().
+async function initAffineBatch(bridge, wasmExports, tailDraws = 0) {
+  const init = wasmExports.f3d_build_affine_rows_batch_init_packet;
+  if (typeof init !== "function") {
+    throw new Error("Missing f3d_build_affine_rows_batch_init_packet. Rebuild the browser runtime.");
+  }
+  const packet = init(BATCH_DRAW_COUNT, BATCH_WIDTH, BATCH_HEIGHT, tailDraws);
+  await bridge.executePacket(packet);
+}
+
+export function createWorkloadARunner(vKey, bridge, wasmExports, memory = null) {
   switch (vKey) {
     case "workload_a_direct": {
       let r = null;
@@ -181,16 +189,7 @@ function createWorkloadARunner(vKey, bridge, wasmExports, sharedRows, memory = n
       return {
         name: "workload_a_bulk",
         implementation_owner: "Rust/Wasm packet encoder; JS WebGPU decoder",
-        init: async () => {
-          const initFn = wasmExports.f3d_build_affine_rows_batch_packet;
-          if (typeof initFn !== "function")
-            throw new Error("Missing f3d_build_affine_rows_batch_packet");
-          const initBulkPacket = initFn(sharedRows, BATCH_WIDTH, BATCH_HEIGHT);
-          if (!(initBulkPacket instanceof Uint8Array) || initBulkPacket.byteLength === 0) {
-            throw new Error("Failed to generate initial bulk packet");
-          }
-          await bridge.executePacket(initBulkPacket);
-        },
+        init: () => initAffineBatch(bridge, wasmExports),
         submit: (rows) => {
           const framePacketFn = wasmExports.f3d_build_affine_rows_batch_frame_packet;
           if (typeof framePacketFn !== "function")
@@ -224,16 +223,7 @@ function createWorkloadARunner(vKey, bridge, wasmExports, sharedRows, memory = n
         name: "workload_a_bulk_borrowed",
         implementation_owner: "Rust/Wasm packet encoder (borrowed view); JS WebGPU decoder",
         getViewRebuilds: () => viewRebuilds,
-        init: async () => {
-          const initFn = wasmExports.f3d_build_affine_rows_batch_packet;
-          if (typeof initFn !== "function")
-            throw new Error("Missing f3d_build_affine_rows_batch_packet");
-          const initBulkPacket = initFn(sharedRows, BATCH_WIDTH, BATCH_HEIGHT);
-          if (!(initBulkPacket instanceof Uint8Array) || initBulkPacket.byteLength === 0) {
-            throw new Error("Failed to generate initial bulk packet");
-          }
-          await bridge.executePacket(initBulkPacket);
-        },
+        init: () => initAffineBatch(bridge, wasmExports),
         submit: (rows) => {
           const framePacketBorrowedFn =
             wasmExports.f3d_build_affine_rows_batch_frame_packet_borrowed;
@@ -401,7 +391,7 @@ function createWorkloadARunner(vKey, bridge, wasmExports, sharedRows, memory = n
 /**
  * Creates runner instance for Workload C (render bundles).
  */
-function createWorkloadCRunner(vKey, bridge, wasmExports, sharedRows) {
+export function createWorkloadCRunner(vKey, bridge, wasmExports) {
   const createBundleEncoder = (renderer, kind, tailMod) => {
     const recorder = bridge.device.createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] });
     recorder.setPipeline(renderer.pipeline);
@@ -489,27 +479,7 @@ function createWorkloadCRunner(vKey, bridge, wasmExports, sharedRows) {
         name: "workload_c_bulk_bundle",
         implementation_owner: "Rust/Wasm packet encoder; JS WebGPU decoder (render bundle)",
         init: async () => {
-          const initFn = wasmExports.f3d_build_affine_rows_batch_packet;
-          if (typeof initFn !== "function")
-            throw new Error("Missing f3d_build_affine_rows_batch_packet");
-          const initBulkPacket = initFn(sharedRows, BATCH_WIDTH, BATCH_HEIGHT);
-          if (!(initBulkPacket instanceof Uint8Array) || initBulkPacket.byteLength === 0) {
-            throw new Error("Failed to generate initial bulk packet");
-          }
-          await bridge.executePacket(initBulkPacket);
-
-          const bundlePacket = wasmExports.f3d_build_affine_rows_bundle_packet;
-          if (typeof bundlePacket !== "function")
-            throw new Error("Missing f3d_build_affine_rows_bundle_packet");
-          const bundleInitPacket = bundlePacket(
-            sharedRows,
-            BATCH_WIDTH,
-            BATCH_HEIGHT,
-            BATCH_DRAW_COUNT,
-            4,
-            true,
-          );
-          await bridge.executePacket(bundleInitPacket);
+          await initAffineBatch(bridge, wasmExports, BATCH_DRAW_COUNT - BATCH_PREFIX_COUNT);
           bulkBundle = bridge.bundles.get(200);
           if (!bulkBundle) throw new Error("Rust bundle packet did not record bundle 200");
         },
@@ -517,7 +487,8 @@ function createWorkloadCRunner(vKey, bridge, wasmExports, sharedRows) {
           if (bridge.bundles.get(200) !== bulkBundle)
             throw new Error("Bundle identity changed before replay");
           const bundlePacket = wasmExports.f3d_build_affine_rows_bundle_packet;
-          const packet = bundlePacket(rows, BATCH_WIDTH, BATCH_HEIGHT, BATCH_DRAW_COUNT, 4, false);
+          const packet = bundlePacket(rows, BATCH_WIDTH, BATCH_HEIGHT, BATCH_DRAW_COUNT,
+            BATCH_DRAW_COUNT - BATCH_PREFIX_COUNT, false);
           return settleAll([
             bridge.executePacket(packet),
             bridge.device.queue.onSubmittedWorkDone(),
@@ -1364,7 +1335,7 @@ export async function testWorkloadAMeasurementMode(bridge, wasmExports, external
     if (externalFactories && typeof externalFactories[vKey] === "function") {
       return externalFactories[vKey](b, w, s);
     }
-    return createWorkloadARunner(vKey, b, w, s);
+    return createWorkloadARunner(vKey, b, w);
   };
 
   return runWorkloadMeasurement({
@@ -1401,7 +1372,7 @@ export async function testWorkloadCMeasurementMode(bridge, wasmExports, external
     if (externalFactories && typeof externalFactories[vKey] === "function") {
       return externalFactories[vKey](b, w, s);
     }
-    return createWorkloadCRunner(vKey, b, w, s);
+    return createWorkloadCRunner(vKey, b, w);
   };
 
   return runWorkloadMeasurement({
@@ -1442,7 +1413,7 @@ export async function testBorrowedBulkMeasurementMode(
     if (externalFactories && typeof externalFactories[vKey] === "function") {
       return externalFactories[vKey](b, w, s, memory);
     }
-    return createWorkloadARunner(vKey, b, w, s, memory);
+    return createWorkloadARunner(vKey, b, w, memory);
   };
 
   return runWorkloadMeasurement({

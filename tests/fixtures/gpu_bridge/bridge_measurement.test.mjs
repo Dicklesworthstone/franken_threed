@@ -5,11 +5,37 @@ import { measureBridgeRound, startBridgeWasm } from "./bridge_measurement.js";
 import { WebGpuBridgeHost } from "./bridge_runtime.js";
 import {
   BATCH_HEIGHT, BATCH_PREFIX_COUNT, BATCH_READBACK_SIZE,
-  buildRepeatedFrames, buildSharedRows, testWorkloadAMeasurementMode,
+  buildRepeatedFrames, buildSharedRows, createWorkloadARunner, createWorkloadCRunner,
+  testWorkloadAMeasurementMode,
 } from "./workload_ac_measure.js";
 import {
   buildUploadFrames, scopedUpload, WORKLOAD_B_MEASURE_WARMUP, WORKLOAD_B_MEASURE_MEASURED,
 } from "./workload_b_test.js";
+
+test("bulk runner setup requests only persistent resources before the first frame", async () => {
+  // Check JS dispatch independently of the Rust wire-level setup test.
+  for (const [factory, name, tail] of [
+    [createWorkloadARunner, "workload_a_bulk", 0],
+    [createWorkloadARunner, "workload_a_bulk_borrowed", 0],
+    [createWorkloadCRunner, "workload_c_bulk_bundle", 4],
+  ]) {
+    const packets = [];
+    const host = {
+      bundles: new Map(),
+      async executePacket(packet) {
+        packets.push(packet);
+        if (tail) this.bundles.set(200, {});
+      },
+    };
+    const runner = factory(name, host, {
+      f3d_build_affine_rows_batch_init_packet: (...args) => args,
+    });
+    await runner.init();
+    assert.deepEqual(packets, [[4000, 256, 256, tail]], name);
+    await assert.rejects(factory(name, host, {}).init(), /batch_init_packet/);
+    assert.equal(packets.length, 1);
+  }
+});
 
 test("the final draw and bundle pose differs from every earlier frame by a visible pixel", () => {
   const frames = buildRepeatedFrames(buildSharedRows());

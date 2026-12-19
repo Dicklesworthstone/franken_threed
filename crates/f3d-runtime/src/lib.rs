@@ -120,6 +120,7 @@ pub use gpu_host::{
     decode_and_validate_packet_wire, DecodedPacketSummary, PacketDecodeError,
     f3d_borrowed_frame_packet_len, f3d_borrowed_frame_packet_ptr,
     f3d_build_affine_rows_batch_frame_packet,
+    f3d_build_affine_rows_batch_init_packet,
     f3d_build_affine_rows_batch_packet,
     f3d_build_affine_rows_batch_frame_packet_borrowed,
     f3d_build_affine_rows_bundle_packet,
