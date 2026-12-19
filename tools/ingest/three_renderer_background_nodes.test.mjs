@@ -79,6 +79,55 @@ function uniformValues(draw) {
   }));
 }
 
+test('screen background accepts loading, transformed UVs and queued pixel versions', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const scene = new THREE.Scene(), source = scene.background = new THREE.DataTexture(null, 0, 0);
+  t.after(() => source.dispose());
+  const draw = () => f.renderer.render(scene, f.camera);
+  draw(); await f.renderer.waitForGPU();
+  assert.equal(f.device.textureWrites.length, 0);
+  source.image = {width: 8, height: 4, data: new Uint8Array(8 * 4 * 4).fill(81)};
+  source.needsUpdate = true; draw();
+  source.offset.set(.125, .25); source.repeat.set(.75, .5);
+  scene.backgroundIntensity = .375;
+  draw();
+  source.image.data.fill(99); source.needsUpdate = true;
+  source.offset.set(.5, .75); draw();
+  source.image.data.fill(0);
+  await f.renderer.waitForGPU();
+  const frames = checkCanvasFrames(f, 4, 0);
+  assert.equal(frames.length, 4);
+  const textures = frames.map(([sky]) => [...sky.groups.values()].flatMap(({group}) => group.entries)
+    .find(entry => entry.resource?.texture).resource.texture);
+  assert.equal(textures[0].width, 1);
+  assert.equal(textures[1].width, 8);
+  assert.equal(textures[1], textures[2]);
+  assert.notEqual(textures[2], textures[3]);
+  assert.deepEqual(f.device.textureWrites.map(write => write.bytes[0]), [81, 99]);
+  const transformed = uniformValues(frames[2][0]);
+  assert.ok([.125, .25, .375, .75].every(value => transformed.includes(value)));
+  assert.equal(source.matrix.elements[6], .5);
+  assert.equal(scene.background, source); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('disposing and reusing a screen background releases its private program each time', async t => {
+  const f = fixture(t); await f.renderer.init();
+  f.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  const scene = new THREE.Scene(), source = scene.background = new THREE.DataTexture(new Uint8Array(64), 4, 4);
+  const disposals = [];
+  source.addEventListener('dispose', event => disposals.push(event.target));
+  for (const value of [37, 83, 129]) {
+    source.image.data.fill(value); source.needsUpdate = true;
+    f.renderer.render(scene, f.camera); await f.renderer.waitForGPU();
+    assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs, 1);
+    source.dispose();
+    assert.equal(f.renderer._nodeProgramSupport.diagnostics.programs, 0);
+    assert.equal(scene.background, source);
+  }
+  assert.deepEqual(f.device.textureWrites.map(write => write.bytes[0]), [37, 83, 129]);
+  assert.deepEqual(disposals, [source, source, source]);
+});
+
 test('blurred source background shares the PBR atlas and captures queued source controls', async t => {
   const f = fixture(t); await f.renderer.init();
   f.scene.background = f.scene.environment;
