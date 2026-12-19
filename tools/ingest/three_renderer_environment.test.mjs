@@ -270,6 +270,95 @@ test('queued in-place PMREM refresh stays between earlier and later draws with c
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('a sharp sky keeps its cube while a shared panorama refreshes PBR lighting in order', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = f.scene.background = f.scene.environment;
+  t.after(() => source.dispose());
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  source.image.data.fill(0x3400);
+  source.needsUpdate = true; source.needsPMREMUpdate = true; draw();
+  source.image.data.fill(0); draw();
+  await f.renderer.waitForGPU();
+  const frames = f.device.snapshots.filter(draws => draws.length === 2 &&
+    draws[1].pipeline.fragment.module.code.includes('environmentSurface'));
+  assert.equal(frames.length, 3);
+  const skies = frames.map(([sky]) => [...sky.groups.values()].flatMap(({group}) => group.entries)
+    .find(entry => entry.resource?.dimension === 'cube').resource.texture);
+  assert.equal(skies[0], skies[1]); assert.equal(skies[1], skies[2]);
+  const atlas = targetTextures(frames[0][1])[0];
+  assert.ok(atlas && frames.every(([, surface]) => targetTextures(surface)[0] === atlas));
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 6 + 2 * 13);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('independent blurred sky and lighting refresh once each and keep their own atlases', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const sky = f.scene.background = panorama(0x3400), light = f.scene.environment;
+  t.after(() => { sky.dispose(); light.dispose(); });
+  f.scene.backgroundBlurriness = .5;
+  f.renderer.render(f.scene, f.camera);
+  sky.needsPMREMUpdate = light.needsPMREMUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  light.needsPMREMUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const frames = f.device.snapshots.filter(draws => draws.length === 2 &&
+    draws[1].pipeline.fragment.module.code.includes('environmentSurface'));
+  assert.equal(frames.length, 3);
+  const [background, surface] = frames[0].map(draw => targetTextures(draw)[0]);
+  assert.ok(background && surface && background !== surface);
+  for (const [a, b] of frames) {
+    assert.equal(targetTextures(a)[0], background); assert.equal(targetTextures(b)[0], surface);
+  }
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 5 * 13);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('sky and unlit updates precede the first filtered draw, including when sorted ahead of it', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = f.scene.environment, order = [];
+  f.scene.backgroundNode = N.uniform(new THREE.Color()).onObjectUpdate(() => { order.push('sky'); });
+  const material = new THREE.MeshBasicNodeMaterial();
+  const unlit = new THREE.Mesh(new THREE.PlaneGeometry(), material);
+  t.after(() => { source.dispose(); material.dispose(); unlit.geometry.dispose(); });
+  material.colorNode = N.uniform(new THREE.Color()).onObjectUpdate(() => {
+    order.push('unlit'); source.image.data.fill(0x3400);
+  });
+  unlit.renderOrder = -1; f.scene.add(unlit);
+  f.material.colorNode.onObjectUpdate(() => { order.push('lit'); });
+  f.renderer.render(f.scene, f.camera);
+  source.image.data.fill(0x3000); source.needsUpdate = true; source.needsPMREMUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  source.image.data.fill(0);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(order, ['sky', 'unlit', 'lit', 'sky', 'unlit', 'lit']);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 26);
+  const uploads = f.device.panoramaUploads;
+  assert.equal(new Uint16Array(uploads.at(-1).bytes.buffer)[0], 0x3400);
+  assert.equal(pbrDraws(f.device).length, 2); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('an earlier sky reading the atlas blocks refresh before the generator changes targets', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = f.scene.environment, pmrem = N.pmremTexture(source);
+  f.scene.environmentNode = pmrem;
+  t.after(() => source.dispose());
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw(); await f.renderer.waitForGPU();
+  f.scene.backgroundNode = N.texture(pmrem._pmrem, N.screenUV);
+  draw(); await f.renderer.waitForGPU();
+  const target = f.renderer.getRenderTarget(), count = f.device.submissions.length;
+  source.needsPMREMUpdate = true;
+  pmrem.value = source; // Clears the node-local pointer, not the renderer's cached destination.
+  assert.equal(pmrem._pmrem, null);
+  assert.throws(draw, {code: 'THREE_NODE_PROGRAM_ENVIRONMENT_REFRESH', message: /overwrite an atlas/});
+  assert.equal(f.renderer.getRenderTarget(), target); assert.equal(f.device.submissions.length, count);
+  f.scene.backgroundNode = null; draw(); await f.renderer.waitForGPU();
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 26);
+  assert.equal(pbrDraws(f.device).length, 3); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('refresh refuses before an authored before-update that precedes its source PMREM node', async t => {
   const f = fixture(t); await f.renderer.init(); let beforeCalls = 0;
   const before = N.uniform(1).setName('environmentSurface');

@@ -35,7 +35,8 @@
  */
 import {createThreeNodeAttributes, inspectThreeNodeStorageAttribute, inspectThreeNodeSharedAttribute} from './three_node_attributes.mjs';
 import {inspectThreeNativeShadowFilter, inspectThreeNativeShadowGraph, captureThreeNativeShadowGraphs, installThreeNativeShadowTargets,
-  registerThreeNativeShadow, updateThreeNativeShadow, withThreeNativeComputePrerequisites} from './three_node_shadows.mjs';
+  registerThreeNativeShadow, updateThreeNativeShadow, withThreeNativeComputePrerequisites,
+  assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
 import {inspectThreePipelineContext, inspectThreeLightingContext, inspectThreeNativePass,
   updateThreeNativePass, inspectThreeMRT, inspectThreeNativeCamera} from './three_node_passes.mjs';
 import {inspectThreeNodeClipping, updateThreeNodeClipping, threeNodeClippingCacheKey,
@@ -239,7 +240,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   const spotLightClasses = new Set([three.SpotLight, three.IESSpotLight, three.ProjectorLight].filter(Boolean));
   const lightClassIds = new WeakMap();
   let lightClassSerial = 0;
-  const environmentNodes = new WeakMap(), sceneEnvironmentNodes = new WeakMap(), environmentVersions = new WeakMap(), uniformBuffers = new WeakMap(), fogNodes = new WeakMap();
+  const environmentNodes = new WeakMap(), sceneEnvironmentNodes = new WeakMap(), environmentAtlases = new WeakMap(), uniformBuffers = new WeakMap(), fogNodes = new WeakMap();
   const generatedAttributes = createThreeNodeAttributes(three, {maxBytes: maxAttributeBytes, fail});
   const wireframes = createThreeNodeWireframes(three, {maxBytes: maxAttributeBytes, fail});
   const bundleGeometryRecords = new Set();
@@ -990,16 +991,27 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     inspectTexture(texture);
     return texture;
   }
-  function rememberInitialPMREM(node) {
-    // A loading image has no atlas to refresh. Only start enforcing ordered
-    // regeneration once setup or updateBefore has produced the first one.
-    const texture = node.value;
-    if (node._pmrem && texture.mapping !== three.CubeUVReflectionMapping &&
-        !texture.isPMREMTexture && !environmentVersions.has(texture))
-      environmentVersions.set(texture, node._pmrem.renderTarget.pmremVersion);
+  function rememberPMREM(node) {
+    // A value assignment clears the node's _pmrem, but r186 still reuses
+    // the atlas cached for that source. Keep the accepted version and the
+    // actual destination together until the generator releases that atlas.
+    const texture = node.value, atlas = node._pmrem;
+    if (!atlas || texture.mapping === three.CubeUVReflectionMapping || texture.isPMREMTexture ||
+        environmentAtlases.get(texture)?.atlas === atlas) return;
+    const target = atlas.renderTarget;
+    environmentAtlases.set(texture, {atlas, version: target.pmremVersion});
+    const release = () => {
+      target.removeEventListener('dispose', release);
+      if (environmentAtlases.get(texture)?.atlas === atlas) environmentAtlases.delete(texture);
+    };
+    target.addEventListener('dispose', release);
+  }
+  function staleEnvironment(texture) {
+    const cached = environmentAtlases.get(texture);
+    return cached && cached.version !== texture.pmremVersion;
   }
   function assertEnvironmentVersion(texture) {
-    if (texture && environmentVersions.has(texture) && environmentVersions.get(texture) !== texture.pmremVersion)
+    if (staleEnvironment(texture))
       fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration must precede authored draw updates at the first native draw preparation boundary');
   }
   const nativeGenerators = new WeakSet();
@@ -1009,14 +1021,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // another size without touching the generator's last scratch target.
     // Only our deferred-disposal helper can safely resize that scratch space.
     const target = nativeGenerators.has(node._generator)
-      ? node._pmrem?.renderTarget : node._generator?._pingPongRenderTarget;
+      ? environmentAtlases.get(texture)?.atlas.renderTarget : node._generator?._pingPongRenderTarget;
     if (target && texture.mapping !== three.CubeUVReflectionMapping && texture.isPMREMTexture !== true) {
       // Reusing the same input still reuses its fixed-size output atlas.
       const inputSize = texture.isCubeTexture
-        ? texture.image[0].width || texture.image[0].image.width : texture.image.width / 4;
+        ? texture.image?.[0]?.width || texture.image?.[0]?.image?.width : texture.image?.width / 4;
       const size = 2 ** Math.floor(Math.log2(inputSize));
       if (target.width !== 3 * Math.max(size, 16 * 7) || target.height !== 4 * size)
-        fail('ENVIRONMENT_REFRESH', 'Changing a prepared PMREM source atlas size requires a new PMREMNode to preserve queued render work');
+        fail('ENVIRONMENT_REFRESH', 'Changing the size of a cached PMREM atlas requires a new source texture');
     }
     return texture;
   }
@@ -2602,7 +2614,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const pmremNodes = [...builder.nodes].filter(node => node.constructor === three.PMREMNode);
     // A reused builder has not run setup again. Only preparePMREM may
     // acknowledge a newer version of a previously generated source.
-    for (const node of pmremNodes) rememberInitialPMREM(node);
+    for (const node of pmremNodes) rememberPMREM(node);
     const pmremKey = pmremSignature(pmremNodes);
     if (builder.nodes.size > maxNodes) fail('LIMIT', 'Generated native node graph exceeds its node budget');
     // Source builder states share their reference nodes, but each render object
@@ -3124,18 +3136,18 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       for (const node of state.pmremNodes) assertEnvironmentVersion(node.value);
     }
   }
-  function preparePMREM(descriptors, context = {}, atSceneStart = false) {
+  function preparePMREM(descriptors, context = {}, canRefresh = false) {
     const states = descriptors.map(stateOf), stale = new Set();
     for (const state of states) {
       checkPMREM(state, false);
-      for (const node of state.pmremNodes)
-        if (environmentVersions.has(node.value) && environmentVersions.get(node.value) !== node.value.pmremVersion)
-          stale.add(node.value);
+      for (const node of state.pmremNodes) if (staleEnvironment(node.value)) stale.add(node.value);
     }
     if (!stale.size) return;
-    if (!atSceneStart)
+    if (!canRefresh)
       fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration cannot precede fixed scene draws without a native background prefix');
-    const first = states[0], prefix = [];
+    // Projection and sorting decide the first consumer, independently of
+    // the order in which the phase's programs were constructed.
+    const first = context.firstProgram ? stateOf(context.firstProgram) : states[0], prefix = [];
     for (const node of first.builder.updateBeforeNodes) {
       // Moving an application callback ahead of an earlier draw would change
       // its visible source pixels and effects. Only the exact source prefix
@@ -3149,17 +3161,27 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     const covered = new Set(prefix.map(node => node.value));
     if ([...stale].some(texture => !covered.has(texture)))
-      fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration requires the first native draw to begin with its source PMREM updates');
+      fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration requires the first environment draw to begin with its source PMREM updates');
+    // Reject an earlier reader before the source generator changes the
+    // renderer's active target, viewport, or clear state.
+    try {
+      for (const texture of stale) assertThreeNativeTextureWrite(renderer, environmentAtlases.get(texture).atlas);
+    } catch (cause) {
+      if (cause?.code !== 'THREE_NODE_PROGRAM_SHADOW') throw cause;
+      throw new ThreeNodeProgramError('ENVIRONMENT_REFRESH',
+        'In-place PMREM regeneration would overwrite an atlas sampled by earlier background or fixed scene draws', {cause});
+    }
     // These child filter renders enter the existing FIFO after earlier accepted
     // frames and before this frame. Their leases are never part of the outer
     // draw transaction, so a later authored callback refusal cannot undo them.
     withFrame(first, context, () => {
       for (const node of prefix) {
         frame.updateBeforeNode(node);
-        if (environmentVersions.has(node.value)) {
+        const cached = environmentAtlases.get(node.value);
+        if (cached) {
           if (node._pmrem?.renderTarget?.pmremVersion !== node.value.pmremVersion)
             fail('ENVIRONMENT_REFRESH', 'The source PMREM update did not prepare the requested environment version');
-          environmentVersions.set(node.value, node.value.pmremVersion);
+          cached.version = node.value.pmremVersion;
         }
       }
     });
@@ -3443,7 +3465,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       } else if (effects.ownsReflector(node)) effects.updateReflector(node, frame);
       else if (effects.owns(node)) effects.update(node, frame);
       else frame.updateBeforeNode(node);
-      if (node.constructor === three.PMREMNode) rememberInitialPMREM(node);
+      if (node.constructor === three.PMREMNode) rememberPMREM(node);
       const release = pendingEnvironments.get(node);
       if (release && (node.constructor === three.PMREMNode ? node._pmrem : node._cubeTexture !== node._defaultTexture)) {
         release();

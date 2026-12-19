@@ -1167,14 +1167,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!Number.isSafeInteger(bytes) || bytes > maxUniformBytes)
       fail('LIMIT', 'Native scene capture exceeds its pending uniform and attribute byte budget');
   };
-  const prepareEnvironment = (selectedBindings, first) => {
+  let environmentDrawn = false;
+  const prepareEnvironment = (selectedBindings, first, binding = selectedBindings[0]) => {
     if (!camera.isArrayCamera || !camera.cameras.length) {
       first.object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, first.object.matrixWorld);
       first.object.normalMatrix.getNormalMatrix(first.object.modelViewMatrix);
     }
+    // Earlier native reads are registered with the nested-target write
+    // guard. Fixed companions can still have unobserved atlas reads.
     programs.preparePMREM(selectedBindings.map(binding => binding.nodeProgram),
-      {...frameContext, object: first.object, material: first.material},
-      capturedDraws.length === 0 && (first.background || !fixedDrawCandidates));
+      {...frameContext, object: first.object, material: first.material, firstProgram: binding.nodeProgram},
+      !environmentDrawn && (capturedDraws.length === 0 || !customRenderObject && !capturedBundleDraws.length) &&
+        (first.background || !fixedDrawCandidates));
   };
   // Select a phase before constructing its programs. A disabled list must not
   // compile authored graphs, acquire resources or run node lifecycle updates.
@@ -1212,6 +1216,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!uniforms) return;
     const readyDraws = selected.filter(draw => !lifecycleDraw(draw) && !draw.object.isBatchedMesh);
     for (const draw of readyDraws) chargeBindings(draw.shadowBindings ?? draw.colorBindings);
+    if (!fixedDrawCandidates && !shadowPass && !bundled && !customRenderObject) {
+      // A private sky can have its own atlas. Refresh it first, then let
+      // the first lit draw filter its input after preceding sky/unlit updates.
+      const sky = readyDraws[0];
+      if (sky?.background && sky.binding.nodeProgram.usesPMREM) prepareEnvironment([sky.binding], sky);
+      return readyBindings;
+    }
     if (readyDraws.length) prepareEnvironment(readyBindings, readyDraws[0]);
   };
   // BatchedMesh.customSort runs inside the source object callback. It may
@@ -1579,6 +1590,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
       }
       programs.after(draw.binding.nodeProgram, updateContext);
+      if (!draw.background && draw.binding.nodeProgram.usesPMREM) environmentDrawn = true;
       draw.nodeFramebufferCopies = beforeCopies ? Object.freeze(beforeCopies) : NO_RESOURCES;
       draw.nodeFramebufferAfterCopies = copies ? Object.freeze(copies) : NO_RESOURCES;
       Object.freeze(draw.nodeUniforms); Object.freeze(draw);
@@ -1625,7 +1637,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // in draw order below, before a DoubleSide split.
     if (!uniforms && !nativeLifecycle) for (const draw of selected) if (draw.object.isBatchedMesh)
       draw.object.onBeforeRender(renderer, root, camera, draw.geometry, draw.sourceMaterial, draw.sourceGroup);
-    preparePhase(selected, phase, bundled);
+    let pendingEnvironment = preparePhase(selected, phase, bundled);
     if (!uniforms && !nativeLifecycle) return;
     const captureSource = (draw, transmissionBack = false) => {
       const previous = renderer._handleObjectFunction;
@@ -1678,7 +1690,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const sides = doubleSide ? [three.BackSide, three.FrontSide] : [draw.material.side];
           selectedBindings = prepareBatchBindings(draw, sides.map(colorSide => ({...draw.binding, colorSide,
             passId: doubleSide && colorSide === three.BackSide || transmissionBack ? 'backSide' : null})));
-        } else selectedBindings = draw.colorBindings.filter(binding => side === null || binding.colorSide === side);
+        } else {
+          selectedBindings = draw.colorBindings.filter(binding => side === null || binding.colorSide === side);
+          if (pendingEnvironment && !draw.background && selectedBindings[0]?.nodeProgram.usesPMREM) {
+            prepareEnvironment(pendingEnvironment, draw, selectedBindings[0]);
+            pendingEnvironment = null;
+          }
+        }
         // Renderer.renderObject executes both sides consecutively for ordinary
         // alpha transparency. Each physical draw receives source NodeFrame
         // updates; its FRAME/RENDER markers still deduplicate shared nodes.
