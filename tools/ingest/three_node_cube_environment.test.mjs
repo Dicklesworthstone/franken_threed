@@ -210,6 +210,30 @@ test('same-key cube replacement retains the constructed atlas until disposal, in
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const [Material, invalidate] of [
+  [THREE.MeshStandardMaterial, (f, m) => { m.needsUpdate = true; }],
+  [THREE.MeshPhysicalMaterial, (f, m) => m.dispose()],
+  [THREE.MeshStandardNodeMaterial, f => f.scene.add(new THREE.AmbientLight())],
+  [THREE.MeshPhysicalNodeMaterial, (f, m) => { m.needsUpdate = true; }],
+]) test(`${Material.name} retains the first shader without an environment until source invalidation`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const material = f.mesh.material = new Material(), input = cube();
+  if (Material === THREE.MeshPhysicalNodeMaterial) material.colorNode = f.material.colorNode;
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  material.envMap = input; draw();
+  assert.equal(material.envMap, input, 'the public material keeps the assigned image');
+  invalidate(f, material); draw();
+  await f.renderer.waitForGPU();
+  const converted = conversions(f.device);
+  assert.equal(converted.length, 1);
+  assert.equal(draws(f.device).indexOf(converted[0]), 2, 'both earlier draws precede the first conversion');
+  assertCubeUpload(f.device, converted[0], 16, 0x3400);
+  assert.ok(atlas(draws(f.device).at(-1)));
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 13);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('resizing an existing cube PMREM source refuses before callbacks or queued resource retirement', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
   f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });

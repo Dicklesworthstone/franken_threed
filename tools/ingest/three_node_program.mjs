@@ -932,7 +932,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   const basicEnvironmentMaterial = material => basicEnvironmentPrototypes.includes(materialPrototype(material));
   const sharedEnvironmentMaterial = (material, context) => {
     const map = material.envMap, node = material.envNode;
-    if (map == null && node == null && !context.scenePMREM) return false;
+    if (map == null && node == null && context.scenePMREM === undefined) return false;
     if ((map != null || node != null) && (basicEnvironmentMaterial(material) ||
         [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
           .some(Type => Object.getPrototypeOf(material) === Type.prototype))) return true;
@@ -942,8 +942,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const input = map ?? context.scenePMREM;
     // RenderObject keys the input by mapping and sampler. EnvironmentNode
     // captures the actual cube or panorama when the shared builder runs.
-    return input != null && (input.isCubeTexture === true ||
-      input.mapping === three.EquirectangularReflectionMapping || input.mapping === three.EquirectangularRefractionMapping) &&
+    if (input === null) {
+      // Only ordinary Standard and Physical graphs can start without an
+      // environment here. SSS and extensions have separate setup lifetimes.
+      const prototype = Object.getPrototypeOf(material);
+      return prototype === three.MeshStandardMaterial.prototype || prototype === three.MeshPhysicalMaterial.prototype ||
+        prototype === three.MeshStandardNodeMaterial.prototype || prototype === three.MeshPhysicalNodeMaterial.prototype;
+    }
+    return (input?.isCubeTexture === true ||
+      input?.mapping === three.EquirectangularReflectionMapping || input?.mapping === three.EquirectangularRefractionMapping) &&
       (standardPrototypes.includes(materialPrototype(material)) || [three.MeshStandardMaterial, three.MeshPhysicalMaterial]
         .some(Type => Object.getPrototypeOf(material) === Type.prototype));
   };
@@ -1067,8 +1074,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (renderer.lighting?.enabled === false) return null;
     // NodeManager gives an authored scene graph precedence over its texture.
     // Keep the same node identity for source construction and its call key.
-    if (scene?.environmentNode?.isNode === true) return scene.environmentNode;
     const texture = scene?.environment;
+    if (scene?.environmentNode && scene.environmentNode.isNode) return scene.environmentNode;
     if (!texture) return null;
     let node = sceneEnvironmentNodes.get(texture);
     if (!node) {

@@ -389,6 +389,8 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
     if (material === null || typeof material !== 'object' || materials.has(material)) return;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
     const descriptors = Object.getOwnPropertyDescriptors(material);
+    if (nodeFrame?.inactiveEnvironments?.has(material) && descriptors.envMap && Object.hasOwn(descriptors.envMap, 'value'))
+      descriptors.envMap.value = null;
     claim(Object.keys(descriptors).length);
     const state = Object.create(Object.getPrototypeOf(material));
     materials.set(material, state);
