@@ -131,6 +131,7 @@ test('nested native ClippingGroups match source camera projection, union/interse
   excluded.layers.set(1); f.scene.add(outer); outer.add(inner); inner.add(excluded);
   outer.position.set(20, 30, 40); inner.scale.set(2, 3, 4); // groups do not transform their world-space planes
   const material = new THREE.MeshBasicMaterial(), a = f.mesh(material, outer), b = f.mesh(material, excluded);
+  a.frustumCulled = b.frustumCulled = false; // keep the translated meshes in the clipping test
   f.camera.position.set(2, 3, 5); f.camera.lookAt(0, 0, 0);
   const captured = f.capture(), source = new ClippingContext(); source.updateGlobal(f.scene, f.camera);
   const sourceOuter = source.getGroupContext(outer), sourceInner = sourceOuter.getGroupContext(inner);
@@ -381,13 +382,14 @@ test('source selection excludes inherited hidden bindings and captures changing 
   const lod = new THREE.LOD(); f.scene.add(lod);
   const near = f.mesh(undefined, lod), far = f.mesh(undefined, lod); lod.addLevel(near, 0); lod.addLevel(far, 4);
   const result = f.capture();
-  assert.equal(result.bindings.length, 4); assert.ok(result.objects.has(hiddenChild));
+  assert.deepEqual(result.bindings.map(binding => binding.object), [visibleChild, far]);
+  assert.ok(result.objects.has(hiddenChild));
   assert.deepEqual(result.excludedObjects, new Set([hidden, hiddenChild, near]));
   assert.deepEqual(new Set(result.draws.map(draw => draw.object)), new Set([visibleChild, far]));
   assert.equal(near.visible, false); assert.equal(far.visible, true);
   f.camera.position.z = 2;
   const next = f.capture();
-  assert.equal(next.bindings.length, 4);
+  assert.deepEqual(next.bindings.map(binding => binding.object), [visibleChild, near]);
   assert.deepEqual(new Set(next.draws.map(draw => draw.object)), new Set([visibleChild, near]));
   assert.deepEqual(next.excludedObjects, new Set([hidden, hiddenChild, far]));
   assert.equal(result.visibility.get(far), true); assert.equal(result.visibility.get(near), false);
@@ -558,6 +560,19 @@ test('material groups capture their intersections and update once per logical dr
   assert.deepEqual(result.draws.map(draw => [draw.first, draw.count]), [[1, 2], [3, 2], [1, 3]]);
   assert.equal(result.draws[0].group.start, 0); assert.equal(result.draws[0].binding, result.draws[2].binding);
 });
+test('unused and invisible material slots defer graph admission until their group is selected', t => {
+  const f = rig(t), active = f.material(), pending = f.material();
+  pending.colorNode = N.texture(new THREE.Texture());
+  const {geometry} = f.mesh([active, pending]);
+  geometry.clearGroups(); geometry.addGroup(0, 3, 0);
+  assert.deepEqual(f.capture().bindings.map(binding => binding.material), [active]);
+  pending.visible = false; geometry.addGroup(3, 3, 1);
+  assert.deepEqual(f.capture().bindings.map(binding => binding.material), [active]);
+  pending.visible = true;
+  assert.throws(() => f.capture(), error => error.code?.startsWith('THREE_NODE_PROGRAM_'));
+  pending.colorNode = N.vec3(1);
+  assert.deepEqual(f.capture().bindings.map(binding => binding.material), [active, pending]);
+});
 test('mixed built-in and authored material groups share native geometry and retain identities', t => {
   const f = rig(t), authored = f.material(), ordinary = new THREE.MeshBasicMaterial({color: 0x4488cc});
   const object = f.mesh([authored, ordinary]);
@@ -571,7 +586,7 @@ test('mixed built-in and authored material groups share native geometry and reta
 test('active invalid graphs, unsupported material groups and object hooks refuse before updates', t => {
   const cases = [
     f => { const m = f.material(); m.colorNode = N.texture(new THREE.Texture()); f.mesh(m); },
-    f => { f.mesh([f.material(), new THREE.ShaderMaterial()]); },
+    f => { f.mesh([f.material(), new THREE.ShaderMaterial()]).geometry.addGroup(0, 3, 1); },
     f => { f.mesh().onBeforeRender = null; },
     f => { f.mesh().intersectsFrustum = () => true; },
   ];

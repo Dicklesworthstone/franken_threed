@@ -279,7 +279,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const sourceRenderContext = bundles ? builderRenderContext : undefined;
   const hierarchy = new Map(), objects = new Set(), bindings = [], pairs = new Map(), stack = [renderRoot], hookedObjects = new Set();
   let nativeOverrides = false;
-  const phaseBindings = {opaque: new Set(), transparent: new Set()}, compiledBindings = new Set();
+  const compiledBindings = new Set();
   // The source inserts a private background object into the render list. Admit
   // and prepare it without adding it to, or updating through, the user's root.
   if (backgroundMesh) stack.push(backgroundMesh);
@@ -713,12 +713,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (bundle) for (const variants of byMaterial.values()) for (const binding of variants) {
       binding.bundle = bundle.group;
       binding.bundleToken = bundles.token(bundle.entry, object, binding.material, binding.passId);
-    }
-    for (let i = 0; i < originals.length; i++) {
-      const original = originals[i], material = effective[i];
-      if (!original || !material) continue;
-      const phase = object !== backgroundMesh && transparent(original) ? 'transparent' : 'opaque';
-      for (const binding of byMaterial.get(shadowPass ? original : material)) phaseBindings[phase].add(binding);
     }
     pairs.set(object, {originals, effective, byMaterial, array: Array.isArray(object.material), geometry});
     objects.add(object);
@@ -1183,19 +1177,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Select a phase before constructing its programs. A disabled list must not
   // compile authored graphs, acquire resources or run node lifecycle updates.
   // Transparent selection follows opaque updates, as in Renderer._renderScene.
-  const preparePhase = (selected, phase, bundled = false) => {
-    // Public native compilation uses the same projected objects as source
-    // rendering. Culled bindings can contain intentionally incomplete graphs.
-    const selectedBindings = bundled || customRenderObject || !uniforms ? [...new Set(selected.flatMap(draw => draw.shadowBindings ?? draw.colorBindings))]
-      : [...phaseBindings[phase]].filter(binding => !binding.bundle);
-    if (!selectedBindings.length) return;
-    programs ??= getPrograms();
-    const deferred = new Set();
+  const preparePhase = (selected, bundled) => {
+    // Only projected slots can build graphs. A hidden reflector may still
+    // be rendering its own cube faces or waiting for a second CubeCamera.
+    const selectedBindings = new Set(), deferred = new Set();
     for (const draw of selected)
       for (const binding of draw.shadowBindings ?? draw.colorBindings) {
+        selectedBindings.add(binding);
         if (!lifecycleDraw(draw)) preparationBindings.add(binding);
         if (lifecycleDraw(draw) || uniforms && draw.object.isBatchedMesh) deferred.add(binding);
       }
+    if (!selectedBindings.size) return;
+    programs ??= getPrograms();
     if (deferredCompilation) return;
     // r186 keys the scene once per call. Preflight and retained lookups
     // use that selection. Keep live inputs across hooks and later phases.
@@ -1211,7 +1204,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           programs.inspect(binding.material, binding.object, context);
         }
       });
-    const readyBindings = selectedBindings.filter(binding => !deferred.has(binding));
+    const readyBindings = [...selectedBindings].filter(binding => !deferred.has(binding));
     compileBindings(readyBindings, sceneSelection);
     if (!uniforms) return;
     const readyDraws = selected.filter(draw => !lifecycleDraw(draw) && !draw.object.isBatchedMesh);
@@ -1631,13 +1624,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (withFramebufferCopies) withFramebufferCopies(recordCopy, run);
     else run();
   };
-  const capturePhase = (selected, phase, bundled = false) => {
+  const capturePhase = (selected, bundled = false) => {
     // Source compileAsync selects object callbacks first; geometry-node updates
     // run later at its pipeline preparation boundary. Render capture runs them
     // in draw order below, before a DoubleSide split.
     if (!uniforms && !nativeLifecycle) for (const draw of selected) if (draw.object.isBatchedMesh)
       draw.object.onBeforeRender(renderer, root, camera, draw.geometry, draw.sourceMaterial, draw.sourceGroup);
-    let pendingEnvironment = preparePhase(selected, phase, bundled);
+    let pendingEnvironment = preparePhase(selected, bundled);
     if (!uniforms && !nativeLifecycle) return;
     const captureSource = (draw, transmissionBack = false) => {
       const previous = renderer._handleObjectFunction;
@@ -1762,8 +1755,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           captureDraw({...recorded, bundleSelection: selection, bundleWarm: true});
         }
       } else {
-        if (listEnabled('opaque')) capturePhase(selection.opaque, 'opaque', true);
-        if (listEnabled('transparent')) capturePhase(selection.transparent, 'transparent', true);
+        if (listEnabled('opaque')) capturePhase(selection.opaque, true);
+        if (listEnabled('transparent')) capturePhase(selection.transparent, true);
       }
       // A later ordinary draw may invalidate this group. Record the source
       // version at the end of this bundle, not at the end of the scene.
@@ -1771,9 +1764,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         version: selection.warm ? selection.entry.version : selection.group.version});
     }
     phases.opaque = listEnabled('opaque');
-    if (phases.opaque) capturePhase(draws.filter(draw => draw.background || !draw.listMaterial.transparent), 'opaque');
+    if (phases.opaque) capturePhase(draws.filter(draw => draw.background || !draw.listMaterial.transparent));
     phases.transparent = listEnabled('transparent');
-    if (phases.transparent) capturePhase(draws.filter(draw => !draw.background && draw.listMaterial.transparent), 'transparent');
+    if (phases.transparent) capturePhase(draws.filter(draw => !draw.background && draw.listMaterial.transparent));
     // The source output transform renders an opaque quad after scene updates.
     // Capture this later decision separately from the accepted scene list.
     phases.output = listEnabled('opaque');

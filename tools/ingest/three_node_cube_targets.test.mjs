@@ -255,6 +255,30 @@ test('native cube environments filter rendered faces through retained PMREM befo
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('hidden reflectors wait for both CubeCamera captures before filtering their own faces', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const probes = [0, 1].map(() => new THREE.CubeCamera(.1, 10, new THREE.CubeRenderTarget(16)));
+  const reflectors = [f.mesh, new THREE.Mesh(f.mesh.geometry)];
+  f.scene.add(reflectors[1]);
+  for (const [i, mesh] of reflectors.entries()) {
+    mesh.material = new THREE.MeshStandardNodeMaterial({envMap: probes[i].renderTarget.texture, visible: false});
+    mesh.material.colorNode = N.uniform(new THREE.Color()).setName('reflector' + i);
+  }
+  probes[1].update(f.renderer, f.scene);
+  probes[0].update(f.renderer, f.scene);
+  await f.renderer.waitForGPU();
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 12, 'only the six faces per probe');
+  assert.equal(tagged(f.device, 'texture_cube<f32>').length, 0);
+  for (const mesh of reflectors) mesh.material.visible = true;
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  const conversions = tagged(f.device, 'texture_cube<f32>');
+  assert.equal(conversions.length, 2);
+  assert.notEqual(cubeView(conversions[0]).texture, cubeView(conversions[1]).texture);
+  for (const i of [0, 1]) assert.equal(tagged(f.device, 'reflector' + i).length, 1);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 39, 'two filters and a canvas scene after both captures');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('public native cube sampling rejects destination feedback before a consumer enters the queue', async t => {
   const f = fixture(t); await f.renderer.init();
   const target = new THREE.CubeRenderTarget(8); f.renderer.setRenderTarget(target, 0);
