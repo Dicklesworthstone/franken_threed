@@ -110,17 +110,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const accepted = current.get(t);
     if (t.isExternalTexture && t.isDepthTexture !== true && accepted?.alive && accepted.version !== t.version)
       fail('INITIALIZED', 'ExternalTexture must be disposed before requesting reinitialization');
-    // The source checks Texture.version before image readiness. Loading an
-    // image or toggling dataReady without needsUpdate cannot replace either a
-    // default or an explicitly acknowledged no-data allocation.
-    if (accepted?.alive && accepted.nativeAllocation && accepted.version === t.version)
-      return sourcePool().inspect(accepted.texture, {initialize: true});
-    // Native Textures.updateTexture checks the Texture version before its
-    // Source. Replacing a loaded ordinary map's Source without needsUpdate
-    // must retain its accepted storage, just like a still-loading default.
-    // Other texture families retain their dedicated readiness/version rules.
-    if (accepted?.alive && accepted.native2D && !accepted.nativeMedia &&
-        accepted.version === t.version && accepted.source !== t.source)
+    // Textures.updateTexture checks Texture.version before reading the image.
+    // A sampler edit alone must never expose newer CPU pixels or recopy a
+    // pending video frame.
+    if (accepted?.alive && accepted.version === t.version && (accepted.nativeAllocation || accepted.nativeUpload))
       return sourcePool().inspect(accepted.texture, {initialize: true});
     if (accepted?.alive && !isDetachedColor(t) && accepted.nativeAllocation !== 'default' &&
         t.source?.dataReady === false && t.version > 0 && !t.isVideoTexture && !t.isCompressedTexture) {
@@ -132,12 +125,11 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       input.mipmaps = accepted.texture.mipmaps;
     }
     const previous = t.isVideoTexture === true ? current.get(t) : null;
-    if (previous?.alive && previous.source === t.source && (previous.version === t.version ||
+    if (previous?.alive && previous.source === t.source && (
         instance(t.image, 'VideoFrame') && !(t.image.displayWidth > 0 && t.image.displayHeight > 0) ||
         instance(t.image, 'HTMLVideoElement') && t.image.readyState < 2)) {
-      // Closing a caller-owned frame or advancing an unrequested video frame
-      // cannot erase an already captured upload. Reuse its private source
-      // while still validating the live texture's format and sampler fields.
+      // Even on a requested upload, a closed or starved frame cannot erase
+      // the previous image. Validate the new sampler against that image.
       input = privateDescriptor(t); input.source = {...t.source, data: previous.pixels.source.data};
       input.mipmaps = t.mipmaps;
     }
@@ -596,12 +588,18 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     };
     texture.onUpdate = () => acknowledge(original.onUpdate);
     return record = {original, texture, key: shape.key, source, version, sourceVersion, nativeMedia: shape.nativeMedia === true,
-      nativeAllocation: shape.nativeAllocation, native2D: shape.native2D === true, width: shape.width, height: shape.height,
+      nativeAllocation: shape.nativeAllocation, nativeUpload: shape.nativeUpload === true, width: shape.width, height: shape.height,
       layers: shape.layers, levels: shape.levels, viewDimension: shape.viewDimension, format: shape.format,
       cube: shape.cube, layered: shape.layered,
       partialRanges: updates && rangeValues.length ? rangeValues.map(({start, count}) => ({start, count})) : null,
       partialLayers: updates && layerValues.length ? layerValues : null,
       pixels, acknowledge, refs: 0, alive: true, binding: null};
+  }
+  // A rejected dispatch must not make the next use of a sampler look warm.
+  const samplerHistory = identity => captureState?.samplers?.get(identity) ?? samplerHistories.get(identity);
+  function rememberSampler(identity, history) {
+    const target = captureState ? (captureState.samplers ??= new Map()) : samplerHistories;
+    target.set(identity, history);
   }
   function captureBinding(binding, {copyDestination = false} = {}) {
     live();
@@ -610,11 +608,12 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (isTarget(binding)) return targets().captureBinding(binding, {sharedBinding: true});
     if (isFramebuffer(binding)) return framebuffers().captureBinding(binding);
     if (isDetachedDepth(binding)) return depths().captureBinding(binding);
-    if (binding.isSampler && !binding.isSampledTexture && (copyDestinations.has(binding.texture) || binding.texture?.isExternalTexture)) {
+    if (binding.isSampler && !binding.isSampledTexture && (copyDestinations.has(binding.texture) ||
+        binding.texture?.isExternalTexture || current.get(binding.texture)?.nativeUpload)) {
       const lease = captureBinding({texture: binding.texture, isSampledTexture: true});
       try {
         const texture = binding.texture, identity = binding.samplerIdentity, lifetime = watches.get(texture);
-        let history = identity && samplerHistories.get(identity);
+        let history = identity && samplerHistory(identity);
         if (!history || history.texture !== texture || history.version !== texture.version || history.lifetime !== lifetime) {
           // Native sampler bindings select the live parameters when created or
           // when their texture version changes. They do not own pixel storage.
@@ -626,7 +625,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           const sampler = shape.sampleType === 'depth' && binding.comparison === true ? shape.comparisonSampler : shape.sampler;
           history = {texture, version: texture.version, lifetime,
             descriptor: Object.freeze({...sampler}), layout: inputLayout(binding, shape)};
-          if (identity) samplerHistories.set(identity, history);
+          if (identity) rememberSampler(identity, history);
         }
         lease.sampler = true; lease.samplerDescriptor = history.descriptor; lease.layout = history.layout;
         return lease;
@@ -637,7 +636,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     let record = current.get(original);
     const privateDestination = copyDestination || copyDestinations.has(original) || shape.nativeAllocation === 'target';
     const unchanged = record && record.key === shape.key && (privateDestination || record.source === original.source ||
-      record.nativeAllocation || record.native2D && !record.nativeMedia) &&
+      record.nativeAllocation || record.nativeUpload) &&
       record.version === original.version;
     // An unused alias can increment Source.version without requesting an upload
     // through this texture. Only an already captured alias payload changes the
@@ -645,11 +644,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const sharedPixels = unchanged && !shape.nativeMedia && !shape.nativeAllocation && !privateDestination ? histories.get(record.source)?.get(shape.key) : null;
     if (!unchanged || sharedPixels && sharedPixels !== record.pixels) {
       if (records.size >= maxTextures) fail('BUDGET', 'Captured compute texture versions exceed maxTextures');
-      // A sampler change must not reread an advancing video or wait for an
-      // earlier bitmap capture to finish. Its accepted frame remains immutable.
-      const mediaPixels = shape.nativeMedia && record?.source === original.source && record.version === original.version ? record.pixels : null;
       const seeded = privateDestination && record?.privateDestination && record.key === shape.key && record.source === original.source;
-      const replacement = snapshot(original, shape, sharedPixels ?? mediaPixels, {privateDestination, seeded});
+      const replacement = snapshot(original, shape, sharedPixels, {privateDestination, seeded});
       const pixels = replacement.pixels;
       try { watch(original); }
       catch (error) { if (pixels.refs === 0) pixels.disposeImages?.(); throw error; }
@@ -687,9 +683,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // A sampler can predate the first write into this texture. Remember its
       // accepted identity now so that detaching GPU storage cannot retune an
       // existing binding from unrequested live sampler edits.
-      const identity = binding.samplerIdentity, lifetime = watches.get(original), history = samplerHistories.get(identity);
+      const identity = binding.samplerIdentity, lifetime = watches.get(original), history = samplerHistory(identity);
       if (!history || history.texture !== original || history.version !== original.version || history.lifetime !== lifetime)
-        samplerHistories.set(identity, {texture: original, version: original.version, lifetime,
+        rememberSampler(identity, {texture: original, version: original.version, lifetime,
           descriptor: Object.freeze({...shape.sampler}), layout: lease.layout});
     }
     leases.add(lease); return lease;
@@ -1086,6 +1082,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           Promise.resolve(result).catch(() => {});
           fail('ASYNC_USE', 'Compute texture capture cannot cross an await');
         }
+        if (before.samplers) for (const [identity, history] of before.samplers) samplerHistories.set(identity, history);
         return result;
       } catch (error) {
         // Admission is reversible; a completed native upload is not. In

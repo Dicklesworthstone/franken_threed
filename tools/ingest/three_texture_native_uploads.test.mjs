@@ -169,6 +169,50 @@ test('native ImageBitmap copies preserve source orientation and alpha flags with
   }
 });
 
+test('new native sampler bindings see live controls without uploading unrequested pixels', t => {
+  const {gpu, pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const texture = new T.DataTexture(new Uint8Array(4).fill(11), 1, 1);
+  texture.needsUpdate = true;
+  const resolve = binding => {
+    const lease = owner.captureBinding({texture, ...binding});
+    try { return owner.resolve(lease); } finally { owner.release(lease); }
+  };
+  const sampler = samplerIdentity => resolve({isSampler: true, samplerIdentity});
+  const id = {}, first = sampler(id), pixels = resolve({isSampledTexture: true});
+  texture.wrapS = T.RepeatWrapping;
+  texture.image.data.fill(55);
+  assert.equal(sampler(id), first);
+  assert.equal(sampler({}).addressModeU, 'repeat');
+  assert.equal(resolve({isSampledTexture: true}), pixels);
+  assert.equal(gpu.writes.length, 1);
+  assert.deepEqual([...pixels.texture.levels[0]], [11, 11, 11, 11]);
+  texture.dispose();
+  assert.equal(sampler(id).addressModeU, 'repeat');
+  assert.deepEqual([...resolve({isSampledTexture: true}).texture.levels[0]], [55, 55, 55, 55]);
+});
+
+test('rejected sampler capture does not publish a selection on an existing texture', t => {
+  const {gpu, pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const texture = new T.DataTexture(new Uint8Array(4).fill(11), 1, 1);
+  texture.needsUpdate = true;
+  const initial = owner.captureBinding({texture, isSampledTexture: true});
+  owner.resolve(initial); owner.release(initial);
+  const binding = {texture, isSampler: true, samplerIdentity: {}}, sentinel = new Error('reject');
+  assert.throws(() => owner.captureDispatch(() => {
+    const attempt = owner.captureBinding(binding); owner.release(attempt);
+    throw sentinel;
+  }), error => error === sentinel);
+  texture.wrapS = T.RepeatWrapping;
+  const retry = owner.captureDispatch(() => owner.captureBinding(binding));
+  assert.equal(owner.resolve(retry).addressModeU, 'repeat'); owner.release(retry);
+  texture.wrapS = T.ClampToEdgeWrapping;
+  const accepted = owner.captureBinding(binding);
+  assert.equal(owner.resolve(accepted).addressModeU, 'repeat'); owner.release(accepted);
+  assert.equal(gpu.writes.length, 1);
+});
+
 test('queued native sampled captures retain tight bytes, version history and selected array layers', t => {
   const {gpu, pool} = nativePool(t);
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());

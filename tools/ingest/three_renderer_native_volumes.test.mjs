@@ -164,16 +164,25 @@ test('compatible volume replacements retain each queued texture while sharing th
   assert.equal(f.captures[0].draws[0].binding.nodeProgram, f.captures[1].draws[0].binding.nodeProgram);
 });
 
-test('linear volume wrapR changes retain each queued sampler W mode', async t => {
+test('linear volume wrapR changes only reach queued samplers on a requested upload', async t => {
   const f = fixture(t), texture = volume(t, {filter: T.LinearFilter});
+  let uploads = 0;
+  texture.onUpdate = () => { uploads++; };
+  texture.image.data.fill(17);
   f.material.colorNode = N.texture3D(texture, N.vec3(.5, .5, 1.5)).rgb;
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
+  texture.image.data.fill(53);
   texture.wrapR = T.RepeatWrapping; f.renderer.render(f.scene, f.camera);
-  texture.wrapR = T.MirroredRepeatWrapping;
+  texture.image.data.fill(91); texture.needsUpdate = true; f.renderer.render(f.scene, f.camera);
+  texture.wrapR = T.MirroredRepeatWrapping; f.renderer.render(f.scene, f.camera);
   await f.renderer.waitForGPU();
-  assert.deepEqual(draws(f).map(draw => entries(draw).find(entry => entry.resource?.addressModeW).resource.addressModeW), ['clamp-to-edge', 'repeat']);
-  assert.equal(f.captures[0].draws[0].binding.nodeProgram, f.captures[1].draws[0].binding.nodeProgram,
-    'address modes belong to the sampler, not the shader graph');
+  const rendered = draws(f), views = rendered.map(draw => volumeView(draw).texture);
+  assert.deepEqual(rendered.map(draw => entries(draw).find(entry => entry.resource?.addressModeW).resource.addressModeW),
+    ['clamp-to-edge', 'clamp-to-edge', 'repeat', 'repeat']);
+  assert.equal(views[0], views[1]); assert.equal(views[2], views[3]);
+  assert.deepEqual(views.map(view => uploaded(f, view)[0].bytes[0]), [17, 17, 91, 91]);
+  assert.equal(uploads, 2);
+  assert.ok(f.captures.every(frame => frame.draws[0].binding.nodeProgram === f.captures[0].draws[0].binding.nodeProgram));
 });
 
 test('changing a live 2D texture node to Data3D invalidates the cached family before submission', async t => {

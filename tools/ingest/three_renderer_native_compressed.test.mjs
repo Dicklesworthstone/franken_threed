@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import SourceSampler from '../../upstream/three.js/src/renderers/common/nodes/NodeSampler.js';
 import {KTX2Loader} from '../../upstream/three.js/examples/jsm/loaders/KTX2Loader.js';
 import {DisplayP3ColorSpace, DisplayP3ColorSpaceImpl, LinearDisplayP3ColorSpace,
   LinearDisplayP3ColorSpaceImpl, LinearRec2020ColorSpace, LinearRec2020ColorSpaceImpl,
@@ -168,22 +169,27 @@ test('registered compressed map spaces retain the source material graph without 
 test('queued compressed mip and sampler captures preserve acknowledged bytes and source identity', async t => {
   const f = fixture(t), texture = compressed(t), updates = [], image = texture.image, source = texture.source, mips = texture.mipmaps;
   texture.onUpdate = value => updates.push(value); sample(f, texture); await f.renderer.init();
+  const sampler = new SourceSampler('compressed', {value: texture});
+  assert.equal(sampler.update(), true);
   f.renderer.render(f.scene, f.camera);
   for (const mip of mips) mip.data.fill(53);
   f.renderer.render(f.scene, f.camera);
   texture.wrapS = T.RepeatWrapping;
+  assert.equal(sampler.update(), false, 'r186 retains the sampled mip chain and sampler until needsUpdate');
   f.renderer.render(f.scene, f.camera);
   for (const mip of mips) mip.data.fill(91); texture.needsUpdate = true; texture.wrapS = T.MirroredRepeatWrapping;
+  assert.equal(sampler.update(), true);
   f.renderer.render(f.scene, f.camera);
   for (const mip of mips) mip.data.fill(127); texture.wrapS = T.ClampToEdgeWrapping;
   await f.renderer.waitForGPU();
   const rendered = draws(f), natives = rendered.map(draw => sampledView(draw).texture);
-  assert.equal(rendered.length, 4); assert.equal(natives[0], natives[1]); assert.notEqual(natives[1], natives[2]);
+  assert.equal(rendered.length, 4); assert.equal(natives[0], natives[1]); assert.equal(natives[1], natives[2]);
+  assert.notEqual(natives[2], natives[3]);
   for (let i = 0; i < 4; i++) for (const write of uploaded(f, natives[i]))
-    assert.ok(write.bytes.every(value => value === (i === 3 ? 91 : i === 2 ? 53 : 10 + write.destination.mipLevel)));
+    assert.ok(write.bytes.every(value => value === (i === 3 ? 91 : 10 + write.destination.mipLevel)));
   assert.deepEqual(rendered.map(draw => entries(draw).find(entry => entry.resource?.addressModeU).resource.addressModeU),
-    ['clamp-to-edge', 'clamp-to-edge', 'repeat', 'mirror-repeat']);
-  assert.deepEqual(updates, [texture, texture, texture]);
+    ['clamp-to-edge', 'clamp-to-edge', 'clamp-to-edge', 'mirror-repeat']);
+  assert.deepEqual(updates, [texture, texture]);
   assert.equal(texture.source, source); assert.equal(texture.image, image); assert.equal(texture.mipmaps, mips);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });

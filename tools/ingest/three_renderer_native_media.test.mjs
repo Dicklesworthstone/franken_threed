@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import SourceSampler from '../../upstream/three.js/src/renderers/common/nodes/NodeSampler.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {hasThreeNodeProgram} from './three_node_program.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
@@ -240,13 +241,19 @@ test('a temporarily starved native video retains its captured image across ackno
 
 test('HTML video without WebCodecs snapshots at call time and waits only for bitmap readiness', async t => {
   const f = fixture(t, {frames: false, defer: true}), texture = video(t, f); sample(f, texture); await f.renderer.init();
+  const sampler = new SourceSampler('video', {value: texture});
+  assert.equal(sampler.update(), true);
   f.renderer.render(f.scene, f.camera); texture.image.pixels.fill(53); texture.wrapS = T.RepeatWrapping;
-  f.renderer.render(f.scene, f.camera); texture.image.frame(91); f.renderer.render(f.scene, f.camera);
+  assert.equal(sampler.update(), false);
+  f.renderer.render(f.scene, f.camera); texture.image.frame(91);
+  assert.equal(sampler.update(), true);
+  f.renderer.render(f.scene, f.camera);
   texture.image.pixels.fill(127); assert.equal(f.host.pending.length, 2); assert.equal(f.copies.length, 0);
   f.host.settle(); await f.renderer.waitForGPU();
   assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17, 91]);
+  assert.equal(f.copies.length, 2, 'a sampler edit cannot upload another video frame');
   assert.deepEqual(draws(f).map(draw => entries(draw).find(entry => entry.resource?.addressModeU).resource.addressModeU),
-    ['clamp-to-edge', 'repeat', 'repeat']);
+    ['clamp-to-edge', 'clamp-to-edge', 'repeat']);
   f.renderer.dispose(); assert.ok(f.host.bitmaps.every(image => image.closeCalls === 1));
 });
 
