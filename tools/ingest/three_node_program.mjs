@@ -930,9 +930,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return lights.slice().sort((a, b) => a.id - b.id);
   }
   const basicEnvironmentMaterial = material => basicEnvironmentPrototypes.includes(materialPrototype(material));
-  const sharedBasicEnvironmentMaterial = material => (material.envMap != null || material.envNode != null) &&
-    (basicEnvironmentMaterial(material) || [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
-      .some(Type => Object.getPrototypeOf(material) === Type.prototype));
+  const sharedEnvironmentMaterial = material => {
+    const map = material.envMap;
+    if (map == null && material.envNode == null) return false;
+    if (basicEnvironmentMaterial(material) || [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
+      .some(Type => Object.getPrototypeOf(material) === Type.prototype)) return true;
+    // RenderObject keys a CubeCamera texture by mapping and sampler. The
+    // shared r186 PMREMNode keeps the first builder's actual probe input.
+    return material.envNode == null && map?.isCubeTexture === true && map.isRenderTargetTexture === true &&
+      (standardPrototypes.includes(materialPrototype(material)) || [three.MeshStandardMaterial, three.MeshPhysicalMaterial]
+        .some(Type => Object.getPrototypeOf(material) === Type.prototype));
+  };
   const environmentEnabled = material => (standardPrototypes.includes(materialPrototype(material)) || basicEnvironmentMaterial(material)) &&
     material.lights === true && material.fragmentNode == null && renderer.lighting?.enabled !== false;
   const environmentGraph = (material, {scene, sceneEnvironment = scene} = {}) => environmentEnabled(material)
@@ -1809,7 +1817,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // constructing their source graph. RenderObject's key intentionally keeps
     // some later enum/mapping changes on that existing NodeBuilderState.
     const extension = registeredExtension || !geometrySetup &&
-      (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedBasicEnvironmentMaterial(material));
+      (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedEnvironmentMaterial(material));
     // Geometry setup and material shading have one source RenderObject owner.
     // Its dynamic key and NodeManager scene entrances must survive together;
     // a texture/light/fog change must not fall back to an unshared constructor.
@@ -2182,7 +2190,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
     if (!record && !hasThreeCustomProgramCacheKey(three, material) &&
         !materialExtension(material) && !customGeometrySetup(material)) {
-      if (!lazyGeometrySetup(material) && !sharedBasicEnvironmentMaterial(material)) {
+      if (!lazyGeometrySetup(material) && !sharedEnvironmentMaterial(material)) {
         // The per-object reuse path's only effect is the clipping update.
         const retained = retainedEntry(material, object, context, chain);
         if (retained) {
@@ -3629,7 +3637,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
      * compares its token, and admits and re-keys the draw when it changed. */
     retained(material, object, context = {}) {
       if (hasThreeCustomProgramCacheKey(three, material) || materialExtension(material) || customGeometrySetup(material) ||
-          lazyGeometrySetup(material) || sharedBasicEnvironmentMaterial(material)) return false;
+          lazyGeometrySetup(material) || sharedEnvironmentMaterial(material)) return false;
       const chain = builderScope(context).chain;
       return !customKeyCache.get(object)?.get(material)?.get(chain) && retainedRecord(material, object, chain) !== null;
     },

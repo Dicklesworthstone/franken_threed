@@ -308,6 +308,40 @@ test('queued CubeCamera updates filter once per changed probe at its first consu
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const Material of [THREE.MeshStandardNodeMaterial, THREE.MeshPhysicalMaterial])
+test(`${Material.name} shares the first sorted probe until the final matching builder is released`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const second = new THREE.Mesh(f.mesh.geometry);
+  second.renderOrder = -1; f.scene.add(second);
+  for (const mesh of [f.mesh, second]) {
+    const target = new THREE.CubeRenderTarget(16), p = producer(target);
+    p.camera.update(f.renderer, p.scene);
+    mesh.material = new Material({envMap: target.texture, metalness: 1});
+  }
+  await f.renderer.waitForGPU();
+  const faces = f.device.passes.filter(pass => pass.desc.colorAttachments[0].view.baseArrayLayer === 0)
+    .map(pass => pass.desc.colorAttachments[0].view.texture);
+  const draw = async () => {
+    f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+    return tagged(f.device, 'iblIrradiance').slice(-2).map(draw =>
+      views(draw).find(view => view.texture.format === 'rgba16float' && view.texture.width === 336).texture);
+  };
+  const [first, shared] = await draw();
+  assert.ok(first); assert.equal(first, shared);
+  const conversions = () => tagged(f.device, 'texture_cube<f32>').map(draw => cubeView(draw).texture);
+  assert.equal(conversions().length, 1); assert.equal(conversions()[0], faces[1]);
+  second.visible = false; second.material.dispose();
+  assert.equal((await draw()).at(-1), shared, 'the surviving consumer retains the original PMREM node');
+  f.mesh.material.dispose();
+  const fresh = (await draw()).at(-1);
+  assert.notEqual(fresh, shared);
+  assert.equal(conversions().length, 2); assert.equal(conversions()[1], faces[0]);
+  second.material.envMap.wrapS = THREE.RepeatWrapping; second.visible = true;
+  const [separate, original] = await draw();
+  assert.equal(separate, shared); assert.equal(original, fresh, 'a different sampler selects a separate builder');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('public native cube sampling rejects destination feedback before a consumer enters the queue', async t => {
   const f = fixture(t); await f.renderer.init();
   const target = new THREE.CubeRenderTarget(8); f.renderer.setRenderTarget(target, 0);
