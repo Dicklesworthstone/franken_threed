@@ -227,10 +227,19 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   }
   function prepare() {
     live();
+    // Uniform-only groups differ by layout, fixed member ranges and arena
+    // page. Consecutive draws often change only the command's dynamic offsets.
+    const lastUniform = [];
     for (const pending of pendingGroups) {
       const {record, index, packet, resources, output} = pending, layout = record.bindGroupLayouts[index];
       const group = record.groups[index];
-      let key = group.resourcePrefix + (packet ? identity(packet.resource.buffer) : 0);
+      const page = packet?.resource.buffer;
+      const prior = lastUniform[index];
+      if (!resources.length && prior && prior.prefix === group.resourcePrefix && prior.page === page) {
+        output.group = prior.group;
+        continue;
+      }
+      let key = group.resourcePrefix + (packet ? identity(page) : 0);
       // snapshotResources returns resources in descriptor order.
       for (let i = 0; i < resources.length; i++) {
         const resource = resources[i].resource;
@@ -250,6 +259,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       resourceGroups.set(key, cached);
       if (resourceGroups.size > maxResourceGroups) resourceGroups.delete(resourceGroups.keys().next().value);
       output.group = cached.group;
+      if (!resources.length) lastUniform[index] = {prefix: group.resourcePrefix, page, group: cached.group};
     }
     pendingGroups = [];
   }

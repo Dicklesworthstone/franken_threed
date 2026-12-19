@@ -651,6 +651,22 @@ function uniformBytes(command, binding) {
   return resource.buffer.bytes.slice(packet.offset + resource.offset, packet.offset + resource.offset + resource.size);
 }
 
+test('uniform-only preparation follows arena pages even when dynamic offsets repeat', async t => {
+  const f = rig(t, {maxDraws: 130, initialDraws: 128});
+  const record = await f.add([], {nodeProgram: multiUniformProgram(f)});
+  await f.owner.reserveDraws(130);
+  const draws = Array.from({length: 130}, (_, i) => f.stage(record, [i]));
+  f.owner.prepare(); f.owner.write();
+  const groups = draws.map(draw => draw.nodeProgram.groups[0]);
+  assert.equal(groups[0].group, groups[127].group);
+  assert.equal(groups[128].group, groups[129].group);
+  assert.notEqual(groups[0].group, groups[128].group);
+  assert.deepEqual(groups[0].offsets, groups[128].offsets);
+  assert.deepEqual(groups[129].offsets, [512, 512]);
+  for (const i of [0, 127, 128, 129]) for (const binding of [1, 5])
+    assert.ok(uniformBytes(draws[i], binding).every(value => value === i));
+});
+
 test('uniform-only draws reuse binding ranges without aliasing a different packing of the same layout', async t => {
   const f = rig(t), first = multiUniformProgram(f), padded = multiUniformProgram(f);
   padded.groups[0].uniforms[0].offset = 512;
