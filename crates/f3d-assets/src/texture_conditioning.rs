@@ -671,35 +671,41 @@ pub fn fold_toksvig_normal_variance_mips(
         unit_normals[i] = decode_tangent_normal_u8([p[0], p[1], p[2]]);
     }
 
+    // Measure overlap in integer units of 1/m source texel. A five-to-two
+    // reduction gives weights [2, 2, 1] and [1, 2, 2]. The products of
+    // two axis lengths can exceed usize on wasm32 even for a thin image.
+    let footprint = |i: usize, n: usize, m: usize| {
+        let scale = m as u64;
+        let lo = i as u64 * n as u64;
+        let hi = lo + n as u64;
+        let range = (lo / scale) as usize..hi.div_ceil(scale) as usize;
+        (range, move |s: usize| {
+            let start = s as u64 * scale;
+            ((start + scale).min(hi) - start.max(lo)) as f64
+        })
+    };
+    let inv = 1.0 / (nw as f64 * nh as f64);
     for level in 1..chain.levels.len() {
         let mip = &mut chain.levels[level];
         let mw = mip.width as usize;
         let mh = mip.height as usize;
         for y in 0..mh {
-            let y0 = (y * nh) / mh;
-            let y1 = (((y + 1) * nh) / mh).max(y0 + 1).min(nh);
+            let (rows, wy) = footprint(y, nh, mh);
             for x in 0..mw {
-                let x0 = (x * nw) / mw;
-                let x1 = (((x + 1) * nw) / mw).max(x0 + 1).min(nw);
-                let mut sum = [0.0_f32; 3];
-                let mut count = 0u32;
-                for sy in y0..y1 {
+                let (cols, wx) = footprint(x, nw, mw);
+                let mut sum = [0.0_f64; 3];
+                for sy in rows.clone() {
                     let row = sy * nw;
-                    for sx in x0..x1 {
+                    let dy = wy(sy);
+                    for sx in cols.clone() {
                         let n = unit_normals[row + sx];
-                        sum[0] += n[0];
-                        sum[1] += n[1];
-                        sum[2] += n[2];
-                        count += 1;
+                        let weight = dy * wx(sx);
+                        sum[0] += weight * f64::from(n[0]);
+                        sum[1] += weight * f64::from(n[1]);
+                        sum[2] += weight * f64::from(n[2]);
                     }
                 }
-                if count == 0 {
-                    continue;
-                }
-                let inv = 1.0 / (count as f32);
-                let ax = sum[0] * inv;
-                let ay = sum[1] * inv;
-                let az = sum[2] * inv;
+                let [ax, ay, az] = sum.map(|v| (v * inv) as f32);
                 let avg_len = sqrt_f32(ax * ax + ay * ay + az * az).min(1.0);
                 // Flat normal footprint -> zero variance -> keep bit-identical!
                 if avg_len >= 1.0 - 1e-5 {
@@ -1024,6 +1030,21 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn centered_normal_contributes_equally_to_both_odd_footprints() {
+        for (w, h) in [(5, 1), (1, 5), (5, 5)] {
+            let len = (w * h) as usize;
+            let mut normal = RgbaImage::new(w, h, [95, 127, 250, 255].repeat(len)).unwrap();
+            let center = len / 2 * 4;
+            normal.pixels[center..center + 2].copy_from_slice(&[160, 128]);
+            let rough = RgbaImage::new(w, h, [17, 40, 193, 255].repeat(len)).unwrap();
+            let chain = fold_toksvig_normal_variance_mips(&normal, &rough, false, false);
+            let tail = &chain.levels[2].pixels;
+            assert!(tail[1] > 40);
+            assert!(chain.levels[1].pixels.chunks_exact(4).all(|p| p == tail));
         }
     }
 

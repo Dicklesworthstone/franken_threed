@@ -400,9 +400,44 @@ export async function runThreeTextureSceneChecks(device,T){
           const expected=separateVariance?[76,40,193,255-width]:[76,width,193,255];
           const name=w+'x'+h+(separateVariance?' independent':' folded');
           await check(packed,level,expected,name+' initial');
+          if(span===5)await check(packed,1,expected,name+' shared center texel');
           slopes.needsUpdate=true;pool.update([packed,slopes]);
           await check(packed,level,expected,name+' resident');
+          // An independently prepared replacement has no saved CPU pair.
+          // Exercise the GPU reduction too, including its uneven tail.
+          slopes.dispose();pool.prepare([slopes]);
+          const before=pool.diagnostics.mipPasses;
+          pool.update([packed,slopes]);
+          if(pool.diagnostics.mipPasses!==before+level)throw Error(name+' missing GPU reduction');
+          await check(packed,level,expected,name+' GPU');
         }
+        for(const separateVariance of [false,true]){
+          const xy=Array.from({length:64},(_,i)=>i<32?
+            (i%2?[191,128]:[64,127]):(i%2?[128,191]:[127,64])).flat();
+          const n=new T.DataTexture(Uint8Array.from(xy),8,8,T.RGFormat);
+          const r=texture(Array(64).fill([76,40,193,255]).flat(),8,8);
+          n.needsUpdate=true;r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+          hints.set(n,{kind:'normal'});
+          hints.set(r,{kind:'toksvig-roughness',normalTexture:n,separateVariance});
+          pool.prepare([r,n]);
+          const expected=separateVariance?[77,40,193,65]:[77,190,193,255];
+          n.image.data.fill(128);
+          for(let i=0;i<64;i++)r.image.data[i*4]=77;
+          r.needsUpdate=true;pool.update([n,r]);
+          await check(r,3,expected,'crossed directions survive a roughness update '+separateVariance);
+          r.image.data.fill(0);n.needsUpdate=true;pool.update([r,n]);
+          await check(r,3,[77,40,193,255],'flat normal removes only the variance '+separateVariance);
+        }
+        const flatBytes=new T.DataTexture(new Uint8Array(31*31*2).fill(128),31,31,T.RGFormat);
+        const ridge=texture(Array.from({length:31*31},(_,i)=>[76,i%31===15?255:0,193,255]).flat(),31,31);
+        flatBytes.needsUpdate=true;ridge.generateMipmaps=true;ridge.minFilter=T.LinearMipmapLinearFilter;
+        hints.set(flatBytes,{kind:'normal'});
+        hints.set(ridge,{kind:'toksvig-roughness',normalTexture:flatBytes});
+        pool.prepare([flatBytes,ridge]);
+        await check(ridge,4,[76,8,193,255],'one rough column in 31');
+        ridge.image.data.fill(0);flatBytes.image.data.fill(129);
+        flatBytes.needsUpdate=true;pool.update([ridge,flatBytes]);
+        await check(ridge,4,[76,8,193,255],'a different flat normal keeps the authored column');
         // The first pair has grooves. All three child means point up,
         // so only the stored variance carries this detail to the last mip.
         const border=decoded(i=>i<2?(i?[95,127,250,255]:[160,128,250,255]):[128,128,255,255],6,1);

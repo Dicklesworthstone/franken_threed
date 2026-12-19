@@ -176,10 +176,20 @@ unused alpha channel can carry the normal variance separately. This lets
 each material scale its own roughness before adding the variance, even
 when several materials share the map.
 
-- Two complete DataTexture uploads in one batch use the
-  JavaScript Kaiser filter in either order. It snapshots the queued bytes
-  for that batch and reuses sums for nested power-of-two footprints.
-  A single-level data normal can supply these sums from its base.
+- Two complete DataTexture uploads in one batch use the JavaScript
+  Kaiser filter in either order. A single-level normal map is sufficient.
+  Power-of-two maps reuse sums across levels. Other sizes weight each
+  normal and its directional moments by the area it covers in the output
+  texel, measured directly in the original map.
+- For small typed pairs with a side longer than two texels, the owner
+  keeps the accepted base pixels so updating one map can use the same
+  filter as the first upload. Repeated identical uploads still notify the
+  application. If the pairing and pixels stay unchanged, a single-map
+  upload leaves the derived roughness levels in place. Each snapshot
+  covers at most 16,384 texels (64 KiB for RGBA8). The limit scales down
+  to keep the combined snapshots within one eighth of the configured
+  texture budget. A partial upload or native write invalidates the
+  affected snapshot.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
   Each roughness level incorporates the spread between directions at
   the preceding normal level. Odd dimensions use area weights for normal
@@ -190,9 +200,10 @@ when several materials share the map.
   calculation, particularly for uneven footprints. If roughness arrives
   first, the owner can wait for the normal and generate the chain once.
   Upload callbacks still see complete levels in the original order.
-- When one map uploads or a material restores unit normal strength, the
-  GPU can reuse the resident levels. A normal-only refresh preserves
-  packed channels that already received Kaiser filtering.
+- When the owner lacks a full pair of saved pixels, a single-map update
+  or a change back to unit normal strength uses the resident GPU levels.
+  A normal-only refresh preserves packed channels outside the derived
+  channel. The GPU estimate can differ from the original Kaiser result.
 - For a single-level normal or an uneven reduction, the roughness pass
   can write its mean direction to a second attachment. The next pass
   samples that temporary level. An RGBA8 attachment can also keep the

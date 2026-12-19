@@ -731,6 +731,9 @@ export function createGpuThreeTextures(device,{
   const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0,conditionedUploads:0};
   const pairUploads=visualConditioning&&conditioningHints?new Map():null;
   const waiting=pairUploads&&new Map();
+  // Limit retained typed pixels to 64 KiB per map and, across a full
+  // pool, at most one eighth of its texture budget. Both maps must fit.
+  const pairPixelLimit=Math.min(128*128,Math.floor(maxTextureBytes/(32*maxTextures)));
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
     if(accepted?.externalTexture){
@@ -774,6 +777,7 @@ export function createGpuThreeTextures(device,{
       }
     }
     if(--r.resource.refs===0){const a=r.resource;if(!a.external)a.texture.destroy();textureBytes-=a.bytes;sources.get(a.source)?.delete(a.key);
+      a.filterShape=null;a.conditioned=null;
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
   function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const t of [...records.keys()])drop(t);
     for(const variants of sources.values())for(const r of variants.values())if(!r.external)r.texture.destroy();
@@ -820,8 +824,7 @@ export function createGpuThreeTextures(device,{
     live();const list=[];for(const t of input){if(list.length>=maxTextures)fail('LIMIT','Requested texture count exceeds capacity');list.push(t);}
     return [...new Set(list)].map(t=>({t,d:inspect(t,{initialize:initialize||records.has(t)})}));
   }
-  // Only a fresh data roughness upload can consume a CPU normal snapshot.
-  // Mark its input during the existing preflight, before either map uploads.
+  // Mark normals needed for a new typed pair before either map uploads.
   function planPair(t,d){
     if(!pairUploads||!d.data||d.levels<2||match(t,d)?.version===t.version)return;
     const hint=conditioningHints.get(t);
@@ -999,6 +1002,13 @@ export function createGpuThreeTextures(device,{
     for(let i=3;i<data.length;i+=4)if(data[i]!==255)return false;
     return true;
   }
+  // Only compare tightly packed bytes during a requested upload. An
+  // identical write still advances the source and invokes onUpdate.
+  function samePixels(saved,data){
+    if(!saved||saved.length!==data.length)return false;
+    for(let i=0;i<data.length;i++)if(saved[i]!==data[i])return false;
+    return true;
+  }
   function residentPair(t,a,hint,fromBase=false){
     const n=hint.normalTexture,normal=records.get(n),b=normal?.resource;
     const x=a.filterShape,y=b?.filterShape;
@@ -1007,7 +1017,8 @@ export function createGpuThreeTextures(device,{
        x.flipY!==y.flipY||!matchingUV(t,n,x.sampler,y.sampler))return null;
     const old=a.conditioned;
     const separateVariance=!!(hint.separateVariance&&x.opaque);
-    if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===b.sourceVersion&&
+    const normalVersion=y.normalVersion??b.sourceVersion;
+    if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===normalVersion&&
        !!old.separateVariance===separateVariance)return old;
     let tailStart=0,tailFormat;
     if(!fromBase){
@@ -1032,7 +1043,7 @@ export function createGpuThreeTextures(device,{
         else tailStart=0;
       }
     }
-    return {...hint,separateVariance,normalResource:b,normalVersion:b.sourceVersion,tailStart,tailFormat};
+    return {...hint,separateVariance,normalResource:b,normalVersion,tailStart,tailFormat};
   }
   // A cold roughness upload can wait for its normal instead of generating
   // two pyramids. Publish ordinary levels before any upload callback can
@@ -1046,6 +1057,28 @@ export function createGpuThreeTextures(device,{
     try{flushWaiting();}
     finally{pairUploads?.clear();busy=false;}
   }
+  function refreshPair(t,d,a,hint,roughness,initial){
+    const x=a.filterShape,y=records.get(hint.normalTexture)?.resource.filterShape;
+    const normals=y&&(y.normals??pairUploads.get(y));
+    const next=residentPair(t,a,hint,!!(roughness&&normals));
+    if(!initial&&(a.conditioned??null)===next)return;
+    if(next&&roughness&&normals){
+      const {width,height,sampler}=x;
+      const mips=foldToksvigNormalVarianceMips(
+        {width,height,channels:y.packedRG?2:4,data:normals},{width,height,data:roughness},
+        {wrapX:sampler.addressModeU,wrapY:sampler.addressModeV,directional:true,separateVariance:next.separateVariance});
+      writeMips(a,mips);
+      // A single even 2x2 reduction already has the full footprint on
+      // the GPU. Longer or uneven chains can lose both Kaiser weights
+      // and directional moments when only one map is uploaded again.
+      if(Math.max(width,height)>2&&width*height<=pairPixelLimit){
+        x.roughness??=mips[0].data;
+        y.normals=normals;
+      }
+    }else downsample(a,d,false,next);
+    a.conditioned=next;
+    if(next)stats.conditionedUploads++;
+  }
   // Uniform order can put roughness first, and a later normal-only upload
   // can change its mips. Resolve against resident versions after the whole
   // batch without moving callbacks or reading newer public image contents.
@@ -1056,16 +1089,8 @@ export function createGpuThreeTextures(device,{
       if(hint?.kind!=='toksvig-roughness')continue;
       const a=records.get(t)?.resource;
       if(!a?.filterShape||a.filterShape.packedRG)continue;
-      // In reverse order both complete data uploads can still use the
-      // same Kaiser chain as a normal-first pair, even across onUpdate.
-      const pending=pairUploads.get(t);
-      const mips=pending&&conditionMips(t,d,pending.data);
-      const next=residentPair(t,a,hint,!!mips);
-      if(!waiting.delete(t)&&(a.conditioned??null)===next)continue;
-      if(next&&mips)writeMips(a,mips);
-      else downsample(a,d,false,next);
-      a.conditioned=next;
-      if(next)stats.conditionedUploads++;
+      const x=a.filterShape;
+      refreshPair(t,d,a,hint,x.roughness??pairUploads.get(x),waiting.delete(t));
     }
   }
   // A new use can invalidate a previous filter without a texture upload.
@@ -1076,7 +1101,7 @@ export function createGpuThreeTextures(device,{
       if(old===GPU_CUTOUT||old?.kind===hint.kind&&old.alphaTest===hint.alphaTest)return;
       // Never read the live image here. A cutoff is a material change,
       // not permission to upload the application's pending edits.
-      const mips=a.filterShape.mask && conditionMips(t,d,a.filterShape.mask);
+      const mips=a.filterShape.mask && cutoutMips(hint,d,a.filterShape.mask);
       if(mips)writeMips(a,mips);
       else downsample(a,d,false,GPU_CUTOUT);
       a.conditioned=mips?hint:GPU_CUTOUT;stats.conditionedUploads++;
@@ -1090,28 +1115,13 @@ export function createGpuThreeTextures(device,{
   // Work from exactly the full, tightly packed bytes just handed to the
   // queue. In particular a partial update clears its public ranges before
   // downsampling, so the absence of ranges there cannot prove a full upload.
-  function conditionMips(t,d,data){
-    const hint=conditioningHints.get(t);
-    // filterShape admits only RGBA8 destinations and RGBA8 or RG8 normals.
-    if(!hint||data.byteLength!==d.width*d.height*d.channels)return null;
+  function cutoutMips(hint,d,data){
+    if(data.byteLength!==d.width*d.height*4)return null;
     const base={width:d.width,height:d.height,data};
     const srgb=d.viewFormat==='rgba8unorm-srgb';
-    if(hint.kind==='normal'){
-      // An onUpdate hook may replace or mutate the normal pixels before the
-      // roughness map uploads. Keep this snapshot only for this upload batch.
-      if(!srgb&&pairUploads.has(t))pairUploads.set(t,{...base,channels:d.channels,data:data.slice(),flipY:d.flipY,sampler:d.sampler});
-      return null;
-    }
-    if(d.levels===1||d.sampler.lodMaxClamp===0)return null;
     const wrap={wrapX:d.sampler.addressModeU,wrapY:d.sampler.addressModeV};
-    if(hint.kind==='alpha-cutout')
-      return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,
-        bilinear:d.sampler.minFilter==='linear',isSrgb:srgb});
-    const n=hint.normalTexture,normal=pairUploads.get(n);
-    if(!normal||srgb||normal.width!==d.width||normal.height!==d.height||normal.flipY!==d.flipY||
-       !matchingUV(t,n,d.sampler,normal.sampler))return null;
-    const separateVariance=hint.separateVariance&&records.get(t).resource.filterShape.opaque;
-    return foldToksvigNormalVarianceMips(normal,base,{...wrap,directional:true,separateVariance});
+    return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,
+      bilinear:d.sampler.minFilter==='linear',isSrgb:srgb});
   }
   function writeMips(a,levels){
     a.filterShape.kaiser=true;
@@ -1140,7 +1150,8 @@ export function createGpuThreeTextures(device,{
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     if(a.sourceVersion!==t.source.version){
-      let conditioned=null;
+      let conditioned=null,roughness=null;
+      const previous=a.filterShape,old=a.conditioned;
       a.conditioned=null;
       a.filterShape=filterShape(t,d);
       const candidate=a.filterShape&&conditioningHints.get(t);
@@ -1216,9 +1227,8 @@ export function createGpuThreeTextures(device,{
           // r186's typed-data helper flips the base after every authored mip
           // upload, for 2D and cube data. Higher mip rows remain unchanged.
           const flipY=(d.nativeData||nativeCube&&d.cube)&&d.manual?d.flipY&&level===0&&d.levels%2===1:d.flipY;
-          // Conditioning uses just the visible texels. Skip normal data
-          // unless a roughness upload can consume it in this batch.
-          const conditionPixels=inspectAlpha||keepMask||hint&&(hint.kind!=='normal'||pairUploads.has(t));
+          // Only tightly packed, visible texels belong to a snapshot.
+          const conditionPixels=inspectAlpha||keepMask||hint&&(hint.kind!=='normal'||previous?.normals||pairUploads.has(t));
           if(d.premultiplyAlpha)data=premultiplyRGBA8(src,row,pitch,image.height,flipY);
           else if(flipY||conditionPixels&&pitch!==row){
             data=new Uint8Array(row*image.height);
@@ -1233,12 +1243,18 @@ export function createGpuThreeTextures(device,{
           if(data.byteLength>row*d.height)data=data.subarray(0,row*d.height);
           if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
           if(keepMask&&!hint&&!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=data.slice();
-          if(hint){
-            conditioned=conditionMips(t,d,data);
-            if(!conditioned&&hint.kind==='toksvig-roughness'&&hint.normalTexture.isDataTexture&&
-               a.filterShape.linear&&data.byteLength===d.width*d.height*4&&
-               records.get(hint.normalTexture)?.version!==hint.normalTexture.version)
-              pairUploads.set(t,{data:data.slice()});
+          if(hint?.kind==='alpha-cutout')conditioned=cutoutMips(hint,d,data);
+          else if(hint&&a.filterShape.linear&&data.byteLength===row*d.height){
+            if(hint.kind==='toksvig-roughness')roughness=data;
+            else if(hint.kind==='normal'&&(previous?.normals||pairUploads.has(t))){
+              // Key by this exact upload, so aliases, partial writes and
+              // native copies cannot revive bytes from a prior residency.
+              if(samePixels(previous?.normals,data)){
+                a.filterShape.normals=previous.normals;
+                a.filterShape.normalVersion=previous.normalVersion??a.sourceVersion;
+              }else if(previous?.normals)a.filterShape.normals=data.slice();
+              else pairUploads.set(a.filterShape,data.slice());
+            }
           }
         }
       }else if(!d.video||d.videoReady)for(const {image,level,layer,decodedBitmap} of d.uploads){
@@ -1252,7 +1268,7 @@ export function createGpuThreeTextures(device,{
         const data=!keepMask&&instance(image,'ImageData')?image.data:maskBytes(image,a.filterShape);
         if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
         if(data&&keepMask){
-          if(hint?.kind==='alpha-cutout')conditioned=conditionMips(t,d,data);
+          if(hint?.kind==='alpha-cutout')conditioned=cutoutMips(hint,d,data);
           else if(!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=new Uint8Array(data);
         }
       }
@@ -1261,18 +1277,28 @@ export function createGpuThreeTextures(device,{
         // the next upload or native write also invalidates this snapshot.
         if(keepMask)a.filterShape.mask=conditioned[0].data;
         writeMips(a,conditioned);
-        const normalResource=records.get(hint.normalTexture)?.resource;
-        a.conditioned=normalResource?{...hint,separateVariance:!!(hint.separateVariance&&a.filterShape.opaque),
-          normalResource,normalVersion:normalResource.sourceVersion}:hint;
+        a.conditioned=hint;
         stats.conditionedUploads++;
-      }else{
-        const filter=hint?.kind==='alpha-cutout'?GPU_CUTOUT:
-          hint?.kind==='toksvig-roughness'?residentPair(t,a,hint):null;
-        if(!filter&&hint?.kind==='toksvig-roughness'&&a.filterShape.linear&&
+      }else if(hint?.kind==='toksvig-roughness'){
+        if(a.filterShape.linear&&
             conditioningHints.get(hint.normalTexture)?.kind==='normal'&&
-            records.get(hint.normalTexture)?.version!==hint.normalTexture.version)
+            records.get(hint.normalTexture)?.version!==hint.normalTexture.version){
+          if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,roughness.slice());
           waiting.set(t,{a,d});
-        else downsample(a,d,false,filter);
+        }else{
+          // Same residency implies the same sampler, orientation and size.
+          // Still check the normal, live UVs and storage mode in refreshPair.
+          const reuse=old?.kind===hint.kind&&roughness&&samePixels(previous?.roughness,roughness);
+          if(reuse){
+            a.filterShape.roughness=previous.roughness;
+            a.filterShape.kaiser=previous.kaiser;
+            a.conditioned=old;
+          }
+          refreshPair(t,d,a,hint,roughness,!reuse);
+        }
+      }else{
+        const filter=hint?.kind==='alpha-cutout'?GPU_CUTOUT:null;
+        downsample(a,d,false,filter);
         a.conditioned=filter;
         if(filter)stats.conditionedUploads++;
       }

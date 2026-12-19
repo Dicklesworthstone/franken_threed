@@ -208,6 +208,58 @@ test('typed pairs use the queued bytes in either order with callbacks and base-o
   }
 });
 
+test('typed single-map updates keep the accepted Kaiser pair across callbacks and material edits',()=>{
+  for(const webglVersioning of [false,true])for(const reverse of [false,true]){
+    const d=textureDevice(),n=make(8,8,T.RGFormat),r=make(8,8);
+    const batch=reverse?[r,n]:[n,r];
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    for(let i=0;i<64;i++){
+      n.image.data.set(i<32?(i%2?[191,128]:[64,127]):(i%2?[128,191]:[127,64]),i*2);
+      r.image.data.set([76,40,193,255],i*4);
+    }
+    const hint={kind:'toksvig-roughness',normalTexture:n};
+    const hints=new Map([[n,{kind:'normal'}],[r,hint]]);
+    const p=pool(d,{webglVersioning,visualConditioning:true,conditioningHints:hints});
+    try{
+      p.prepare(batch);
+      const binding=p.binding(r),tail=()=>[...p.nativeTexture(r).levels[3]];
+      assert.deepEqual(tail(),[76,190,193,255]);
+      const events=[];
+      n.onUpdate=()=>{events.push(n);n.image.data.fill(128);};
+      r.onUpdate=()=>{events.push(r);r.image.data.fill(0);};
+      const before=p.diagnostics;
+      for(const t of [n,r]){t.needsUpdate=true;p.update(batch);}
+      assert.deepEqual(events,[n,r]);
+      assert.equal(p.diagnostics.writeCalls,before.writeCalls+2,'only the two requested bases');
+      assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+      assert.deepEqual(tail(),[76,190,193,255]);
+      // The latest normal is still crossed. The callback's flat pixels
+      // cannot affect a new roughness upload, even in a separate batch.
+      for(let i=0;i<64;i++)r.image.data.set([23,40,174,255],4*i);
+      r.needsUpdate=true;p.update([r]);
+      assert.deepEqual(tail(),[23,190,174,255]);
+      hint.separateVariance=true;
+      for(let i=0;i<64;i++)r.image.data.set([23,40,174,255],4*i);
+      r.needsUpdate=true;p.update(batch);
+      assert.equal(binding.roughnessMode,2);
+      assert.deepEqual(tail(),[23,40,174,65]);
+      n.needsUpdate=true;p.update([n]);p.update([r]);
+      assert.deepEqual(tail(),[23,40,174,255],'only the accepted normal changed');
+      n.offset.x=.25;p.update(batch);
+      assert.equal(binding.roughnessMode,0);
+      n.offset.x=0;p.update(batch);
+      assert.equal(binding.roughnessMode,2);
+      assert.deepEqual(tail(),[23,40,174,255]);
+      const stable=p.diagnostics;p.update(batch);assert.deepEqual(p.diagnostics,stable);
+      p.writeTexture(n,texture=>d.queue.writeTexture({texture},new Uint8Array(128),{bytesPerRow:16},[8,8,1]));
+      p.update(batch);
+      assert.equal(binding.roughnessMode,0,'a native write drops the saved normal');
+      r.needsUpdate=true;p.update(batch);
+      assert.equal(binding.roughnessMode,0);
+    }finally{p.dispose();}
+  }
+});
+
 test('single-level normals need only the intermediate levels during a roughness refresh',()=>{
   for(const channels of [2,4])for(const spare of [0,6*channels]){
     const d=textureDevice(),n=make(9,1,channels===2?T.RGFormat:T.RGBAFormat),r=make(9,1);
@@ -485,6 +537,21 @@ test('rotating a stripe preserves its bilinear silhouette through the 2x2 mip', 
   };
   const x=coverage(false),y=coverage(true);
   assert.ok(Math.abs(x-33/128)<.001 && Math.abs(y-33/128)<.001, JSON.stringify({x,y}));
+});
+
+test('a central normal splits evenly across fractional footprints on either axis',()=>{
+  for(const [width,height] of [[5,1],[1,5],[5,5],[5,3],[3,5]]){
+    const size=width*height;
+    const normal={width,height,channels:2,data:Uint8Array.from(Array(size).fill([51,127]).flat())};
+    normal.data.set([204,128],size-1);
+    const rough={width,height,data:Uint8Array.from(Array(size).fill([76,40,193,255]).flat())};
+    for(const separateVariance of [false,true]){
+      const mips=foldToksvigNormalVarianceMips(normal,rough,{directional:true,separateVariance});
+      const tail=mips.at(-1).data;
+      if(size===5)assert.deepEqual([...tail],separateVariance?[76,40,193,124]:[76,131,193,255]);
+      for(let i=0;i<mips[1].data.length;i+=4)assert.deepEqual(mips[1].data.slice(i,i+4),tail);
+    }
+  }
 });
 
 test('normal moments retain rectangular and odd footprints and distinguish grooves from isotropic noise', () => {

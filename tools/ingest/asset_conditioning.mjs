@@ -237,14 +237,18 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
     const mh = mip.height;
     const sw = nested ? levels[lvl - 1].width : nw;
     const sh = nested ? levels[lvl - 1].height : nh;
+    // For uneven boxes measure overlap in integer units of 1/mw and
+    // 1/mh. Each box then has area nw*nh, including the edge boxes.
+    const cnt = nested ? (nw / mw) * (nh / mh) : nw * nh;
     for (let y = 0; y < mh; y++) {
       const y0 = Math.floor((y * sh) / mh);
-      const y1 = Math.min(sh, Math.max(y0 + 1, Math.floor(((y + 1) * sh) / mh)));
+      const y1 = Math.ceil(((y + 1) * sh) / mh);
       for (let x = 0; x < mw; x++) {
         const x0 = Math.floor((x * sw) / mw);
-        const x1 = Math.min(sw, Math.max(x0 + 1, Math.floor(((x + 1) * sw) / mw)));
+        const x1 = Math.ceil(((x + 1) * sw) / mw);
         let sx = 0, sy = 0, sz = 0, diff = 0, cross = 0;
         for (let py = y0; py < y1; py++) {
+          const dy = nested ? 1 : Math.min((py+1)*mh, (y+1)*sh) - Math.max(py*mh, y*sh);
           for (let px = x0; px < x1; px++) {
             const i = py * sw + px;
             if (nested && lvl > 1) {
@@ -255,8 +259,9 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
               if (nested) unpack(i, lane, 0);
               const src = unitN ?? lane, at = nested ? 0 : i * 3;
               const u = src[at], v = src[at + 1];
-              sx += u; sy += v; sz += src[at + 2];
-              if (directional) { diff += u*u - v*v; cross += 2*u*v; }
+              const weight = nested ? 1 : dy * (Math.min((px+1)*mw, (x+1)*sw) - Math.max(px*mw, x*sw));
+              sx += weight*u; sy += weight*v; sz += weight*src[at + 2];
+              if (directional) { diff += weight*(u*u - v*v); cross += weight*(2*u*v); }
             }
           }
         }
@@ -267,7 +272,6 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
           sums[at] = sx; sums[at + 1] = sy; sums[at + 2] = sz;
           if (directional) { sums[at + 3] = diff; sums[at + 4] = cross; }
         }
-        const cnt = nested ? (nw / mw) * (nh / mh) : (x1 - x0) * (y1 - y0);
         const avgLen = Math.min(1, Math.hypot(sx / cnt, sy / cnt, sz / cnt));
         if (avgLen >= 1 - 1e-5) continue;
         // A scalar roughness widens both axes. Taper that correction for
