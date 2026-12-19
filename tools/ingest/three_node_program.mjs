@@ -1210,28 +1210,31 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const property of reference.properties) value = value?.[property];
     return value;
   }
-  const loadingCubes = new WeakMap();
-  const loadingAtlases = new WeakSet(), pendingPMREMs = new WeakMap();
+  const loadingCubes = new WeakMap(), loadingAtlases = new WeakSet(), pendingEnvironments = new WeakMap();
+  function trackLoadingTexture(node, texture) {
+    const release = renderer._getSampledTextureInputs?.().registerEnvironmentLoadingTexture?.(texture);
+    if (release) pendingEnvironments.set(node, release);
+  }
   function admitLoadingPMREM(node) {
     // After setup, a pending PMREMNode owns an empty 2D texture flagged
     // as a target. It is not a public render-target attachment.
     const texture = node._texture?.value;
     if (node._pmrem !== null || !node._generator || texture?.constructor !== three.Texture ||
         !texture.isRenderTargetTexture || texture.renderTarget || texture.image !== null || texture.version !== 0) return;
-    const release = renderer._getSampledTextureInputs?.().registerPMREMLoadingTexture?.(texture);
-    if (!release) return;
-    pendingPMREMs.set(node, release);
+    trackLoadingTexture(node, texture);
     loadingAtlases.add(texture);
   }
-  function admitLoadingCube(node, panorama, material) {
+  function admitLoadingCube(node, material) {
     const input = node.envNode, cube = node._defaultTexture;
     const selected = input?.isTextureNode ? input.value :
       input?.isMaterialReferenceNode && input.property === 'envMap' ? material.envMap : null;
-    if (selected !== panorama || !(cube instanceof three.CubeTexture) || node._cubeTextureNode.value !== cube ||
+    if (!(cube instanceof three.CubeTexture) || node._cubeTexture !== cube ||
+        node._cubeTextureNode.value !== cube || !pendingPanorama(selected) ||
         !cube.isRenderTargetTexture || cube.renderTarget || cube.version !== 0 || cube.image.length !== 0) return;
     // The generated CubeMapNode owns this private cube. There is no
     // render target. The ordinary loading pool provides six real faces.
     cube.isRenderTargetTexture = false;
+    trackLoadingTexture(node, cube);
     loadingCubes.set(node._cubeTextureNode.getBase(), cube);
   }
   function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null) {
@@ -1970,7 +1973,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function retire(entry) {
     if (!entries.delete(entry)) return;
     const state = nodeStates.get(entry.descriptor);
-    for (const node of state?.pmremNodes ?? []) pendingPMREMs.get(node)?.();
+    for (const node of state?.builder.updateBeforeNodes ?? []) pendingEnvironments.get(node)?.();
     for (const record of state?.bundleLeases ?? []) releaseBundleGeometry(record);
     for (const record of state?.fogRecords?.values() ?? []) releaseFogResources(record);
     releaseShaders(entry.shaders);
@@ -2496,7 +2499,6 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         : fogGraph(preparedMaterial, context) || fogNodeFor(sourceFog(preparedMaterial, context));
       // Compute setup writes do not become graphics bindings.
       const computeChildren = new Set(), graphicsNodes = new Set(), generatedNodes = new Set(), addChain = builder.addChain;
-      const loadingPanorama = basicEnvironmentMaterial(preparedMaterial) && pendingPanorama(environment);
       builder.addChain = function (node) {
         // r186 enters the chain before PMREMNode.setup can rewrite an atlas.
         // Check only sources reached by this graph, including those created
@@ -2505,8 +2507,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           assertEnvironmentVersion(node.value);
         if (this.buildStage === 'analyze' && node.constructor === three.PMREMNode)
           admitLoadingPMREM(node);
-        if (loadingPanorama && node.constructor === three.CubeMapNode)
-          admitLoadingCube(node, environment, preparedMaterial);
+        if (this.buildStage === 'analyze' && node.constructor === three.CubeMapNode)
+          admitLoadingCube(node, preparedMaterial);
         (this.chaining.some(parent => parent.isComputeNode) ? computeChildren : graphicsNodes).add(node);
         if (this.buildStage === 'generate') generatedNodes.add(node);
         return addChain.call(this, node);
@@ -3426,10 +3428,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       } else if (effects.ownsReflector(node)) effects.updateReflector(node, frame);
       else if (effects.owns(node)) effects.update(node, frame);
       else frame.updateBeforeNode(node);
-      if (pendingPMREMs.has(node) && node._pmrem) {
-        rememberInitialPMREM(node);
-        pendingPMREMs.get(node)();
-        pendingPMREMs.delete(node);
+      const release = pendingEnvironments.get(node);
+      if (release && (node.constructor === three.PMREMNode ? node._pmrem : node._cubeTexture !== node._defaultTexture)) {
+        if (node.constructor === three.PMREMNode) rememberInitialPMREM(node);
+        release();
+        pendingEnvironments.delete(node);
       }
       // PMREM refresh keeps its separate ordered-prefix contract. Shadow
       // recursion runs outside draw-resource capture at its source boundary.

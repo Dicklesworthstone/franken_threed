@@ -906,12 +906,13 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   return {
     layoutOf, captureBinding, captureSamplerGroups, captureShared, captureCopyDestination,
-    registerPMREMLoadingTexture(texture) {
+    registerEnvironmentLoadingTexture(texture) {
       live();
-      nativeTargetDescriptors.add(texture);
+      // PMREM uses a detached 2D target. CubeMapNode uses the ordinary
+      // six-face loading allocation. Both need the same queued retirement.
+      if (texture.isRenderTargetTexture) nativeTargetDescriptors.add(texture);
       return () => {
-        // The first filtered atlas replaces this private image. Earlier
-        // draws may still hold it until their submission completes.
+        // Earlier draws may still hold this private image until submission.
         const record = current.get(texture);
         if (!record) return;
         current.delete(texture);

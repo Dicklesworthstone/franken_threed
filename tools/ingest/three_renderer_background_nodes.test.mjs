@@ -31,7 +31,8 @@ function fixture(t) {
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.textures = []; device.textureWrites = [];
   device.createTexture = descriptor => {
-    const texture = {dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
+    const texture = {dimension: '2d', sampleCount: 1, ...descriptor,
+      depthOrArrayLayers: descriptor.size.depthOrArrayLayers ?? descriptor.size[2] ?? 1,
       width: descriptor.size.width ?? descriptor.size[0], height: descriptor.size.height ?? descriptor.size[1],
       createView(options = {}) { return {texture, ...options}; }, destroy() { this.destroyed = true; }};
     device.textures.push(texture); return texture;
@@ -138,6 +139,41 @@ test('queued background swaps retain differently sized atlases and reuse earlier
   assert.ok(atlases.every(Boolean)); assert.notEqual(atlases[0], atlases[1]); assert.equal(atlases[0], atlases[2]);
   assert.notEqual(atlases[0].height, atlases[1].height);
   assert.equal(f.scene.children.length, 1); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+for (const mapping of [THREE.EquirectangularReflectionMapping, THREE.EquirectangularRefractionMapping])
+test(`sharp panorama ${mapping} loads alongside PBR and reuses its converted cube after blur`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const source = f.scene.background = f.scene.environment = new THREE.DataTexture(null, 0, 0);
+  source.mapping = mapping;
+  const children = f.scene.children.slice(), filter = source.minFilter, mipmaps = source.generateMipmaps;
+  t.after(() => source.dispose());
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  assert.equal(source.image.data, null);
+  source.image = {width: 64, height: 32, data: new Uint8Array(64 * 32 * 4).fill(110)};
+  source.needsUpdate = true;
+  draw();
+  assert.equal(source.minFilter, filter); assert.equal(source.generateMipmaps, mipmaps);
+  f.scene.backgroundBlurriness = .5; draw();
+  f.scene.backgroundBlurriness = 0; f.scene.backgroundRotation.y = .5; draw();
+  await f.renderer.waitForGPU();
+  const frames = f.device.snapshots.filter(draws => draws.some(draw =>
+    draw.pipeline.fragment?.module?.code?.includes('environmentSurface')));
+  assert.equal(frames.length, 4);
+  const skyCube = draw => [...draw.groups.values()].flatMap(({group}) => group.entries)
+    .map(entry => entry.resource).find(view => view?.dimension === 'cube')?.texture;
+  const loading = skyCube(frames[0][0]), ready = skyCube(frames[1][0]);
+  assert.equal(loading.width, 1); assert.equal(loading.depthOrArrayLayers, 6);
+  assert.equal(loading.destroyed, true, 'the temporary cube retires after the pending draw completes');
+  assert.equal(ready.width, 32); assert.equal(ready.depthOrArrayLayers, 6);
+  assert.equal(skyCube(frames[3][0]), ready);
+  const atlas = targetTextures(frames[2][0])[0];
+  assert.equal(atlas.width, 336); assert.equal(targetTextures(frames[2][1])[0], atlas);
+  assert.ok(uniformValues(frames[3][0]).some(value => Math.abs(value - Math.cos(.5)) < 1e-6));
+  checkCanvasFrames(f, 4, 6 + 13);
+  assert.deepEqual(f.scene.children, children); assert.equal(f.scene.background, source);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('ordinary cube skies use the source sphere with orthographic cameras and captured face uploads', async t => {

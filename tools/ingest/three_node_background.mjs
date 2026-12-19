@@ -3,7 +3,7 @@
  */
 import {ThreeNodeProgramError} from './three_node_program.mjs';
 
-export function createThreeNodeBackgrounds(three) {
+export function createThreeNodeBackgrounds(three, renderer) {
   const N = three.TSL, scenes = new WeakMap(), records = new Set();
   let disposed = false;
   function get(scene) {
@@ -14,7 +14,12 @@ export function createThreeNodeBackgrounds(three) {
     const panoramic = texture instanceof three.Texture &&
       [three.EquirectangularReflectionMapping, three.EquirectangularRefractionMapping,
         three.CubeUVReflectionMapping].includes(texture.mapping);
-    if (!authored && !cube && (!panoramic || texture.mapping !== three.CubeUVReflectionMapping && scene.backgroundBlurriness === 0)) return null;
+    if (!authored && !cube && !panoramic) return null;
+    // CubeRenderTarget forces mip generation even for a nearest-filtered
+    // input. Keep the direct HDR path where float32 mips cannot be filtered.
+    if (!authored && !cube && texture.mapping === three.EquirectangularReflectionMapping &&
+        scene.backgroundBlurriness === 0 && texture.type === three.FloatType &&
+        !renderer.hasFeature('float32-filterable')) return null;
     if (!Number.isFinite(scene.backgroundBlurriness) || scene.backgroundBlurriness < 0 || scene.backgroundBlurriness > 1 ||
         !Number.isFinite(scene.backgroundIntensity) || scene.backgroundIntensity < 0)
       throw new ThreeNodeProgramError('BACKGROUND', 'Native PMREM backgrounds require finite blur in [0,1] and nonnegative intensity');
@@ -24,19 +29,19 @@ export function createThreeNodeBackgrounds(three) {
     // Crossing zero blur switches the source graph between direct cube sampling
     // and PMREM. Keep both graphs alive: earlier accepted draws still own their
     // selected program and textures while later frames select another mode.
-    const mode = authored ? 'authored' : cube && texture.mapping !== three.CubeUVReflectionMapping &&
-      scene.backgroundBlurriness === 0 ? 'cube' : 'pmrem';
+    const mode = authored ? 'authored' : scene.backgroundBlurriness > 0 ||
+      texture.mapping === three.CubeUVReflectionMapping ? 'pmrem' : 'cube';
     let byInput = scenes.get(scene);
     if (!byInput) { byInput = new WeakMap(); scenes.set(scene, byInput); }
     let modes = byInput.get(input);
     if (!modes) { modes = new Map(); byInput.set(input, modes); }
     let record = modes.get(mode);
     if (!record) {
-      const pmrem = mode === 'pmrem' ? N.pmremTexture(texture) : null;
-      // The pinned CubeMapNode samples an already-cubic input as vec3, making
-      // background alpha independent of stored cube alpha. CubeTextureNode
-      // retains its source face orientation and color decoding.
-      const color = N.vec4(authored ?? pmrem ?? N.cubeTexture(texture).rgb).mul(N.backgroundIntensity).context({
+      // A sharp panorama goes through the same six cube faces and renderer
+      // cache as a material using CubeMapNode. Direct cubes need only RGB.
+      const node = mode === 'pmrem' ? N.pmremTexture(texture) :
+        mode === 'cube' && !cube ? new three.CubeMapNode(N.texture(texture)) : null;
+      const color = N.vec4(authored ?? node ?? N.cubeTexture(texture).rgb).mul(N.backgroundIntensity).context({
         getUV: () => N.backgroundRotation.mul(N.normalWorldGeometry),
         getTextureLevel: () => N.backgroundBlurriness,
       });
@@ -55,14 +60,14 @@ export function createThreeNodeBackgrounds(three) {
       material.vertexNode = clip.setZ(clip.w); material.colorNode = color;
       const mesh = new three.Mesh(new three.SphereGeometry(1, 32, 32), material);
       mesh.name = 'Background.mesh'; mesh.frustumCulled = false;
-      record = {mesh, pmrem, texture}; modes.set(mode, record); records.add(record);
+      record = {mesh, node}; modes.set(mode, record); records.add(record);
     }
     return record.mesh;
   }
   return Object.freeze({get, dispose() {
     if (disposed) return; disposed = true;
-    for (const {mesh, pmrem} of records) {
-      mesh.material.dispose(); mesh.geometry.dispose(); pmrem?.dispose();
+    for (const {mesh, node} of records) {
+      mesh.material.dispose(); mesh.geometry.dispose(); node?.dispose();
     }
     records.clear();
   }});

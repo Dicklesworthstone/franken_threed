@@ -7,8 +7,6 @@ import {RoomEnvironment} from '../../upstream/three.js/examples/jsm/environments
 import {createPMREMGeneratorClass, createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {nativeTSLScenarios} from '../../tests/e2e/webgpu_renderer/scenarios_native_tsl.js';
-import {threeBackgroundFrame} from './three_background.mjs';
-import {packAnimationBackgroundFrame} from './animation_background.mjs';
 
 const Renderer = createWebGPURendererClass(THREE, {maxDraws: 64, maxBindings: 64});
 const PMREMGenerator = createPMREMGeneratorClass(THREE), N = THREE.TSL;
@@ -22,7 +20,7 @@ function panorama(width = 64) {
 }
 function fixture(t) {
   const device = geometryDevice();
-  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
+  Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureArrayLayers: 256, maxBindingsPerBindGroup: 1000});
   device.textures = [];
   device.createTexture = descriptor => {
     const texture = {dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...descriptor,
@@ -38,7 +36,7 @@ function fixture(t) {
   let configuration;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({
     configure(value) { configuration = value; }, unconfigure() {},
-    getCurrentTexture() { return device.createTexture({size: [32, 32], format: configuration.format, usage: 16}); }
+    getCurrentTexture() { return device.createTexture({size: [32, 32], format: configuration.format, usage: 16, presentation: true}); }
   })};
   const renderer = new Renderer({canvas, device});
   // Inspect the linear scene passes independently of canvas color conversion.
@@ -192,21 +190,26 @@ test('native queued background state survives sharp to blurred to sharp transiti
   const scene = new THREE.Scene(), camera = new THREE.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
   scene.add(new THREE.Mesh(new THREE.PlaneGeometry(), new THREE.MeshBasicMaterial({color: 0xff0000})));
   scene.background = panorama(); scene.backgroundIntensity = .375; scene.backgroundRotation.y = .25;
+  const backgroundUniforms = () => new Float32Array([scene.backgroundBlurriness, scene.backgroundIntensity, 0, 0,
+    ...new THREE.Matrix4().makeRotationFromEuler(scene.backgroundRotation).transpose().elements,
+    ...camera.projectionMatrix.elements, ...camera.matrixWorldInverse.elements]);
   renderer.render(scene, camera);
-  const first = packAnimationBackgroundFrame(threeBackgroundFrame(scene, camera, THREE));
+  const first = backgroundUniforms();
   scene.backgroundBlurriness = .5; scene.backgroundIntensity = .625; scene.backgroundRotation.y = .5;
   renderer.render(scene, camera);
+  const second = backgroundUniforms();
   scene.backgroundBlurriness = 0; scene.backgroundIntensity = .875; scene.backgroundRotation.y = .75;
   renderer.render(scene, camera);
-  const third = packAnimationBackgroundFrame(threeBackgroundFrame(scene, camera, THREE));
+  const third = backgroundUniforms();
   scene.background = new THREE.Color(0x0000ff); scene.backgroundIntensity = 9;
   scene.backgroundBlurriness = .9; scene.backgroundRotation.y = 2; camera.rotation.y = 1;
   await renderer.waitForGPU();
-  const sharp = device.snapshots.flat().filter(draw => draw.pipeline.fragment?.module?.code?.includes('struct BackgroundInfo'));
-  assert.equal(sharp.length, 2); assert.deepEqual(packet(sharp[0]), first); assert.deepEqual(packet(sharp[1]), third);
-  const blurred = device.snapshots.filter(draws => draws.length === 2 && draws[0].pipeline.vertex.entryPoint === 'main');
-  assert.equal(blurred.length, 1); assert.equal(renderer.info.f3d.presentedRenders, 3);
-  assert.equal(renderer.info.f3d.offscreenRenders, 13); assert.equal(renderer._nodeCaptureBytes, 0);
+  const skies = device.snapshots.filter(draws => draws.length === 2).map(draws => draws[0]);
+  assert.deepEqual(skies.map(packet), [first, second, third]);
+  assert.deepEqual(skies.map(draw => draw.pipeline.fragment.module.code.includes('texture_cube<f32>')), [true, false, true]);
+  assert.ok(skies[1].pipeline.fragment.module.code.includes('fn roughnessToMip'));
+  assert.equal(renderer.info.f3d.presentedRenders, 3);
+  assert.equal(renderer.info.f3d.offscreenRenders, 6 + 13); assert.equal(renderer._nodeCaptureBytes, 0);
 });
 
 test('native queued Color clears retain each accepted value', async t => {
@@ -230,10 +233,13 @@ test('pre-init native rendering captures background selection with deferred node
   await rendering;
   assert.equal(removedUpdates, 0); assert.equal(request.backgroundState.background, texture);
   assert.equal(request.backgroundState.backgroundNode, null); assert.equal(request.key[2], '1');
-  const draws = device.snapshots.flat(); assert.equal(draws.length, 1);
-  assert.ok(draws[0].pipeline.fragment.module.code.includes('struct BackgroundInfo'));
-  assert.equal(packet(draws[0])[28], .375);
-  assert.ok(device.passes.every(pass => pass.desc.colorAttachments[0].loadOp === 'load'));
+  const draws = device.snapshots.flat().filter(draw => draw.presentation);
+  assert.equal(draws.length, 1); assert.equal(renderer.info.f3d.offscreenRenders, 6);
+  assert.ok(draws[0].pipeline.fragment.module.code.includes('texture_cube<f32>'));
+  assert.equal(packet(draws[0])[1], .375);
+  // The private conversion clears its own targets. The canvas honors autoClear.
+  const attachments = device.passes.map(pass => pass.desc.colorAttachments[0]);
+  assert.deepEqual(attachments.filter(a => a.view.texture.presentation).map(a => a.loadOp), ['load']);
 });
 
 test('failed queued submission still disposes captured private PMREM resources', async () => {

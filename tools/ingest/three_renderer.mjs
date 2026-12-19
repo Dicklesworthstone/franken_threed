@@ -2841,7 +2841,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (!sourceRaster) { sourceRaster = createThreeSceneRaster(THREE, {stencilAttachment, fail}).program; this._nodeRaster.set(stencilAttachment, sourceRaster); }
       const reversedDepthBuffer = this.reversedDepthBuffer === true;
       const raster = (material, options) => sourceRaster(material, {...options, reversedDepthBuffer});
-      const backgroundMesh = (this._nodeBackgrounds ??= createThreeNodeBackgrounds(THREE)).get(sceneLifecycle?.backgroundScene ?? scene);
+      const backgroundMesh = (this._nodeBackgrounds ??= createThreeNodeBackgrounds(THREE, this)).get(sceneLifecycle?.backgroundScene ?? scene);
       // Pre-init requests can be captured after a PassNode restored the public
       // renderer state. Build and update against that request's source context.
       const previousTarget = this._renderTarget, previousMRT = this._mrt, previousCanvas = this.getCanvasTarget();
