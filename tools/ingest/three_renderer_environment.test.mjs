@@ -392,24 +392,32 @@ test('a callback cannot regenerate PMREM inside capture or invalidate an earlier
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('a later draw cannot move its independent source refresh ahead of earlier draw updates', async t => {
-  const f = fixture(t); await f.renderer.init(); f.renderer.sortObjects = false; let updates = 0;
+test('a later draw filters its independent source after the earlier draw changes its pixels', async t => {
+  const f = fixture(t); await f.renderer.init(); f.renderer.sortObjects = false; const updates = [];
   const secondSource = panorama(0x3400);
   const makeMaterial = texture => {
     const material = new THREE.NodeMaterial(); material.lights = false;
     material.colorNode = N.vec4(N.pmremTexture(texture, N.vec3(0, 0, 1), N.float(.375))).mul(
-      N.uniform(1).setName('environmentSurface').onObjectUpdate(() => { updates++; return 1; }));
+      N.uniform(1).setName('environmentSurface').onObjectUpdate(() => {
+        updates.push(texture === secondSource ? 'second' : 'first');
+        if (updates.length === 3) {
+          secondSource.image.data.fill(0x3000); secondSource.needsUpdate = true;
+        }
+        return 1;
+      }));
     return material;
   };
   f.scene.children[0].material = makeMaterial(f.scene.environment);
   f.scene.add(new THREE.Mesh(new THREE.PlaneGeometry(), makeMaterial(secondSource))); f.scene.environment = null;
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  assert.equal(updates, 2);
-  const submissions = f.device.submissions.length;
+  assert.deepEqual(updates, ['first', 'second']);
   secondSource.needsPMREMUpdate = true;
-  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_ENVIRONMENT_REFRESH'});
-  assert.equal(updates, 2); assert.equal(f.device.submissions.length, submissions);
-  assert.equal(f.renderer.info.f3d.offscreenRenders, 26); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.deepEqual(updates, ['first', 'second', 'first', 'second']);
+  assert.deepEqual(f.device.panoramaUploads.map(({bytes}) => new Uint16Array(bytes.buffer)[0]), [0x3800, 0x3400, 0x3000]);
+  const [first, second, nextFirst, nextSecond] = pbrDraws(f.device).map(draw => targetTextures(draw)[0]);
+  assert.notEqual(first, second); assert.equal(first, nextFirst); assert.equal(second, nextSecond);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 39); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('a stale PMREM graph recompile refuses before source setup can enqueue filter draws', async t => {

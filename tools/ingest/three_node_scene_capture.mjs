@@ -1161,8 +1161,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!Number.isSafeInteger(bytes) || bytes > maxUniformBytes)
       fail('LIMIT', 'Native scene capture exceeds its pending uniform and attribute byte budget');
   };
-  let environmentDrawn = false;
-  const prepareEnvironment = (selectedBindings, first, binding = selectedBindings[0]) => {
+  const orderedEnvironment = !fixedDrawCandidates && !shadowPass && !customRenderObject;
+  const prepareEnvironment = (selectedBindings, first) => {
     if (!camera.isArrayCamera || !camera.cameras.length) {
       first.object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, first.object.matrixWorld);
       first.object.normalMatrix.getNormalMatrix(first.object.modelViewMatrix);
@@ -1170,8 +1170,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // Earlier native reads are registered with the nested-target write
     // guard. Fixed companions can still have unobserved atlas reads.
     programs.preparePMREM(selectedBindings.map(binding => binding.nodeProgram),
-      {...frameContext, object: first.object, material: first.material, firstProgram: binding.nodeProgram},
-      !environmentDrawn && (capturedDraws.length === 0 || !customRenderObject && !capturedBundleDraws.length) &&
+      {...frameContext, object: first.object, material: first.material},
+      (capturedDraws.length === 0 || !customRenderObject && !capturedBundleDraws.length) &&
         (first.background || !fixedDrawCandidates));
   };
   // Select a phase before constructing its programs. A disabled list must not
@@ -1209,14 +1209,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!uniforms) return;
     const readyDraws = selected.filter(draw => !lifecycleDraw(draw) && !draw.object.isBatchedMesh);
     for (const draw of readyDraws) chargeBindings(draw.shadowBindings ?? draw.colorBindings);
-    if (!fixedDrawCandidates && !shadowPass && !bundled && !customRenderObject) {
-      // A private sky can have its own atlas. Refresh it first, then let
-      // the first lit draw filter its input after preceding sky/unlit updates.
-      const sky = readyDraws[0];
-      if (sky?.background && sky.binding.nodeProgram.usesPMREM) prepareEnvironment([sky.binding], sky);
-      return readyBindings;
-    }
-    if (readyDraws.length) prepareEnvironment(readyBindings, readyDraws[0]);
+    if (readyDraws.length && (!orderedEnvironment || bundled)) prepareEnvironment(readyBindings, readyDraws[0]);
   };
   // BatchedMesh.customSort runs inside the source object callback. It may
   // allocate the first colors texture or change material sides before source
@@ -1230,7 +1223,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       withBinding(binding, () => programs.inspect(binding.material, binding.object, context));
     compileBindings(prepared);
     chargeBindings(prepared);
-    prepareEnvironment(prepared, draw);
+    if (!orderedEnvironment || draw.nodeBundle) prepareEnvironment(prepared, draw);
     return prepared;
   };
   const frameContext = {...context, ...frameStamp, validateAttributeOwners: owners => {
@@ -1312,6 +1305,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           renderContext: {width: destination?.width ?? renderer.domElement?.width ?? 1,
             height: destination?.height ?? renderer.domElement?.height ?? 1}} : {}),
         ...(bundles ? {captureGeometry: (view, attributes, inputs) => bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute)} : {})};
+      // A preceding draw can change a different probe's pixels. Filter only
+      // this draw's inputs, after earlier callbacks and before its own updates.
+      if (orderedEnvironment && !draw.nodeBundle && draw.binding.nodeProgram.usesPMREM)
+        programs.preparePMREM([draw.binding.nodeProgram], updateContext, !capturedBundleDraws.length);
       if (draw.nodeBundle || updateContext.fogRenderContext !== undefined)
         updateContext.refreshType = programs.refresh(draw.binding.nodeProgram, updateContext);
       // ShadowNode recursively renders here. Keep the complete source before
@@ -1583,7 +1580,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
       }
       programs.after(draw.binding.nodeProgram, updateContext);
-      if (!draw.background && draw.binding.nodeProgram.usesPMREM) environmentDrawn = true;
       draw.nodeFramebufferCopies = beforeCopies ? Object.freeze(beforeCopies) : NO_RESOURCES;
       draw.nodeFramebufferAfterCopies = copies ? Object.freeze(copies) : NO_RESOURCES;
       Object.freeze(draw.nodeUniforms); Object.freeze(draw);
@@ -1630,7 +1626,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // in draw order below, before a DoubleSide split.
     if (!uniforms && !nativeLifecycle) for (const draw of selected) if (draw.object.isBatchedMesh)
       draw.object.onBeforeRender(renderer, root, camera, draw.geometry, draw.sourceMaterial, draw.sourceGroup);
-    let pendingEnvironment = preparePhase(selected, bundled);
+    preparePhase(selected, bundled);
     if (!uniforms && !nativeLifecycle) return;
     const captureSource = (draw, transmissionBack = false) => {
       const previous = renderer._handleObjectFunction;
@@ -1685,10 +1681,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             passId: doubleSide && colorSide === three.BackSide || transmissionBack ? 'backSide' : null})));
         } else {
           selectedBindings = draw.colorBindings.filter(binding => side === null || binding.colorSide === side);
-          if (pendingEnvironment && !draw.background && selectedBindings[0]?.nodeProgram.usesPMREM) {
-            prepareEnvironment(pendingEnvironment, draw, selectedBindings[0]);
-            pendingEnvironment = null;
-          }
         }
         // Renderer.renderObject executes both sides consecutively for ordinary
         // alpha transparency. Each physical draw receives source NodeFrame

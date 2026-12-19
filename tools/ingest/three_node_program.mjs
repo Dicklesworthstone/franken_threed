@@ -1012,7 +1012,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function assertEnvironmentVersion(texture) {
     if (staleEnvironment(texture))
-      fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration must precede authored draw updates at the first native draw preparation boundary');
+      fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration must precede authored updates on the consuming draw');
   }
   const nativeGenerators = new WeakSet();
   function inspectPMREMNode(node) {
@@ -3145,9 +3145,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!stale.size) return;
     if (!canRefresh)
       fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration cannot precede fixed scene draws without a native background prefix');
-    // Projection and sorting decide the first consumer, independently of
-    // the order in which the phase's programs were constructed.
-    const first = context.firstProgram ? stateOf(context.firstProgram) : states[0], prefix = [];
+    const first = states[0], prefix = [];
     for (const node of first.builder.updateBeforeNodes) {
       // Moving an application callback ahead of an earlier draw would change
       // its visible source pixels and effects. Only the exact source prefix
@@ -3161,7 +3159,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     const covered = new Set(prefix.map(node => node.value));
     if ([...stale].some(texture => !covered.has(texture)))
-      fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration requires the first environment draw to begin with its source PMREM updates');
+      fail('ENVIRONMENT_REFRESH', 'In-place PMREM regeneration requires the consuming draw to begin with its source PMREM updates');
     // Reject an earlier reader before the source generator changes the
     // renderer's active target, viewport, or clear state.
     try {
@@ -3169,7 +3167,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     } catch (cause) {
       if (cause?.code !== 'THREE_NODE_PROGRAM_SHADOW') throw cause;
       throw new ThreeNodeProgramError('ENVIRONMENT_REFRESH',
-        'In-place PMREM regeneration would overwrite an atlas sampled by earlier background or fixed scene draws', {cause});
+        'In-place PMREM regeneration would overwrite an atlas sampled by earlier native, background or fixed scene draws', {cause});
     }
     // These child filter renders enter the existing FIFO after earlier accepted
     // frames and before this frame. Their leases are never part of the outer

@@ -279,6 +279,35 @@ test('hidden reflectors wait for both CubeCamera captures before filtering their
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('queued CubeCamera updates filter once per changed probe at its first consuming draw', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const probes = [0, 1].map(() => producer(new THREE.CubeRenderTarget(16)));
+  for (const [i, source] of [0, 1, 1].entries()) {
+    const mesh = i ? new THREE.Mesh(f.mesh.geometry) : f.mesh;
+    mesh.renderOrder = i;
+    mesh.material = new THREE.MeshStandardNodeMaterial({envMap: probes[source].camera.renderTarget.texture});
+    mesh.material.colorNode = N.uniform(new THREE.Color()).setName('probeConsumer' + i);
+    if (i) f.scene.add(mesh);
+  }
+  for (const pending of [[0, 1], [1], [1, 0], []]) {
+    for (const i of pending) probes[i].camera.update(f.renderer, probes[i].scene);
+    f.renderer.render(f.scene, f.camera);
+  }
+  await f.renderer.waitForGPU();
+  const sources = tagged(f.device, 'texture_cube<f32>').map(draw => cubeView(draw).texture);
+  assert.equal(sources.length, 5); assert.notEqual(sources[0], sources[1]);
+  assert.deepEqual(sources.map(source => sources.indexOf(source)), [0, 1, 1, 0, 1]);
+  const atlases = [0, 1, 2].map(i => tagged(f.device, 'probeConsumer' + i).map(draw =>
+    views(draw).find(view => view.texture.format === 'rgba16float' && view.texture.width === 336).texture));
+  assert.notEqual(atlases[0][0], atlases[1][0]);
+  for (const [i, frames] of atlases.entries()) {
+    assert.equal(frames.length, 4);
+    assert.ok(frames.every(texture => texture === atlases[i ? 1 : 0][0]));
+  }
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 5 * (6 + 13) + 4);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('public native cube sampling rejects destination feedback before a consumer enters the queue', async t => {
   const f = fixture(t); await f.renderer.init();
   const target = new THREE.CubeRenderTarget(8); f.renderer.setRenderTarget(target, 0);
