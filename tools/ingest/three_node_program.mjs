@@ -2197,7 +2197,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!chains) materials.set(material, chains = new Map());
     chains.set(chain, {entry, token: retainedToken(material, object, context, entry, new RetainedToken()).values});
   }
-  function compile(material, object, context = {}, selectBuilderEnvironment) {
+  function compile(material, object, context = {}, selectBuilderEnvironment, keepFixedEnvironment) {
     retainedHit = false;
     const chain = builderScope(context).chain;
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
@@ -2252,9 +2252,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const state = nodeStates.get(previous.descriptor);
       record = remember(previous.sharedBuilder.key, state.materialVersion, state.sharedDynamic, previous, state.sharedClippingKey);
     }
+    // A newly visible companion can move a fixed draw to the shared builder.
+    // Reconstruct only that object's original environment selection. The
+    // public material still owns uniforms, version checks and disposal.
+    let setupMaterial = material;
+    if (!record && !previous && keepFixedEnvironment?.(object, material) &&
+        !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material)) {
+      const fields = Object.getOwnPropertyDescriptors(material);
+      fields.envMap.value = null;
+      setupMaterial = Object.create(Object.getPrototypeOf(material), fields);
+    }
     const readKey = (clippingKey = construction.clippingKey) => {
       const geometry = object.geometry;
-      const key = threeNodeBuilderMaterialKey(three, renderer, object, material, construction.contextId, clippingKey);
+      const key = threeNodeBuilderMaterialKey(three, renderer, object, setupMaterial, construction.contextId, clippingKey);
       // Callback effects are real and are not rolled back on rejection. Never
       // publish a GPU descriptor for a newly unsupported graph or owner.
       construction = profile();
@@ -2307,7 +2317,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const key = readKey(); // Changed keys call again, after old-owner disposal.
       record = remember(key, version, dynamic, null, clippingKey);
     }
-    const descriptor = compileProgram(material, object, context, record);
+    const descriptor = compileProgram(material, object, context, record, setupMaterial);
     const entry = cache.get(object)?.get(material)?.get(chain) ?? null;
     if (customKeyRecords.has(record)) record.entry = entry;
     else if (entry) retire(entry);
@@ -2332,7 +2342,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       return next;
     }
   }
-  function compileProgram(material, object, context = {}, sourceKey = null) {
+  function compileProgram(material, object, context = {}, sourceKey = null, setupMaterial = material) {
     const extension = materialExtension(material);
     const retainedBuilder = sourceKey && (sourceKey.entry?.sharedBuilder ?? sharedBuilders.get(sourceKey.key));
     const sourceMaterialProfile = !!extension || sourceKey?.materialProfile === true;
@@ -2525,7 +2535,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const constructionGeometry = object.geometry;
       effects.installBuilder(builder);
       installThreeNativeShadowTargets(renderer, builder);
-      builder.material = material; builder.context.material = material;
+      builder.material = setupMaterial; builder.context.material = setupMaterial;
       builder.scene = context.scene ?? null; builder.camera = context.camera ?? null;
       const sourceClipping = construction ? threeNodeClippingSource(context) : null;
       builder.clippingContext = Object.fromEntries(['unionPlanes', 'intersectionPlanes'].map(key =>

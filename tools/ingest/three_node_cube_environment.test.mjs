@@ -234,6 +234,35 @@ for (const [Material, invalidate] of [
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const shared of [true, false]) test(`late PBR mesh keeps its own first environment with ${shared ? 'shared' : 'different'} materials`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const material = f.mesh.material = new THREE.MeshStandardMaterial();
+  const second = new THREE.Mesh(f.mesh.geometry, shared ? material : material.clone());
+  second.visible = false; f.scene.add(second);
+  const render = () => f.renderer.render(f.scene, f.camera);
+  render();
+  const first = cube(), other = shared ? first : cube(16, 0x3800);
+  material.envMap = first;
+  second.material.envMap = other;
+  second.visible = true;
+  render();
+  second.renderOrder = -1;
+  render();
+  material.needsUpdate = true;
+  render();
+  await f.renderer.waitForGPU();
+  assert.equal(material.envMap, first);
+  const converted = conversions(f.device);
+  assert.equal(converted.length, 1);
+  assertCubeUpload(f.device, converted[0], 16, shared ? 0x3400 : 0x3800);
+  const consumers = draws(f.device).slice(-6).map(atlas);
+  const filtered = consumers[1];
+  assert.ok(filtered);
+  assert.deepEqual(consumers.map(Boolean), [false, true, true, false, true, true]);
+  for (const input of consumers.filter(Boolean)) assert.equal(input, filtered);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('resizing an existing cube PMREM source refuses before callbacks or queued resource retirement', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
   f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });

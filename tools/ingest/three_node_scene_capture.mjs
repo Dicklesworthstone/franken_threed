@@ -48,7 +48,7 @@ const dataProperty = (object, key) => {
 // Additional source material features use the retained native shader builder.
 // Users must not add a dummy TSL slot to reach an existing implementation.
 // Keep admission separate: every selected material is checked before updates.
-const nativeFeatures = (material, object, keepFixedEnvironment) => hasThreeNodeProgram(material) || hasThreeNativeMedia(material) || material?.isMaterial === true && (
+const nativeFeatures = material => hasThreeNodeProgram(material) || hasThreeNativeMedia(material) || material?.isMaterial === true && (
   material.alphaHash === true || material.alphaToCoverage === true ||
   material.isVolumeNodeMaterial === true ||
   material.isPointsNodeMaterial === true || material.isLineBasicNodeMaterial === true ||
@@ -59,8 +59,7 @@ const nativeFeatures = (material, object, keepFixedEnvironment) => hasThreeNodeP
       material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) ||
   material.bumpMap != null || material.displacementMap != null || material.lightMap != null ||
   (['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
-    material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) &&
-    material.envMap != null && !keepFixedEnvironment(object, material)) ||
+    material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) && material.envMap != null) ||
   (material.isMeshPhysicalMaterial === true || material.isMeshPhysicalNodeMaterial === true) && (
     ['sheen', 'iridescence', 'anisotropy', 'retroreflectivity', 'transmission', 'dispersion'].some(key => material[key] > 0) ||
     ['sheenColorMap', 'sheenRoughnessMap', 'iridescenceMap', 'iridescenceThicknessMap',
@@ -226,7 +225,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     retained.add(material); return true;
   };
-  const nativeMaterialFeatures = (material, object) => nativeFeatures(material, object, keepFixedEnvironment) || nativeMaterialExtension(material) ||
+  const nativeMaterialFeatures = material => nativeFeatures(material) || nativeMaterialExtension(material) ||
     environmentMaterialHistory.get(renderer)?.has(material) || sampledMaterialFeatures(material);
   // The facade supplies its source controls. Standalone capture callers retain
   // the complete-list default; each control is observed at its source phase.
@@ -365,18 +364,15 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // environment. A later envMap assignment alone does not rebuild it.
   const fixedPBR = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
     !preferFixedVisualPipeline && bundles && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput;
-  let fixedContext, inactiveEnvironments;
+  let fixedContext;
   const fixedPBRContext = () => fixedContext ??= [root.id, builderRenderContext, renderer.contextNode?.id,
     renderer.contextNode?.version, renderer.shadowMap?.enabled, renderer.shadowMap?.type,
     ...Array.from(projectedLights, light => light.id)];
   const keepFixedEnvironment = (object, material) => {
-    if (!fixedPBR || !object) return false;
     const prior = fixedMaterialHistory.get(renderer)?.get(material)?.get(object);
-    if (!prior || object.material !== material || !dataProperty(material, 'envMap') ||
-        prior.version !== material.version || prior.receiveShadow !== object.receiveShadow ||
-        prior.context.length !== fixedPBRContext().length || prior.context.some((value, i) => value !== fixedContext[i])) return false;
-    (inactiveEnvironments ??= new Set()).add(material);
-    return true;
+    return prior && object.material === material && Object.getOwnPropertyDescriptor(material, 'envMap')?.value &&
+      prior.version === material.version && prior.receiveShadow === object.receiveShadow &&
+      prior.context.length === fixedPBRContext().length && prior.context.every((value, i) => value === fixedContext[i]);
   };
   // The selected shader's packet capacity is not a source-light cutoff.
   // Select one native owner for the complete material list beyond that size,
@@ -520,8 +516,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   };
   // Once queried, an object's callbacks may keep observing its last completed
   // result after the application disables queries. Retain that capture route.
-  const nativeMaterial = (object, material) => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
-    ? material != null : nativeMaterialFeatures(material, object) || nativeLightMaterial(material) || nativeContextMaterial(material) || nativeEnvironmentMaterial(material) || nativeFogMaterial(material);
+  const nativeMaterial = material => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
+    ? material != null : nativeMaterialFeatures(material) || nativeLightMaterial(material) || nativeContextMaterial(material) || nativeEnvironmentMaterial(material) || nativeFogMaterial(material);
   const renderable = object => object.isMesh || object.isSprite || object.isPoints || object.isLine;
   // The enhanced canvas has its own previous-position streams. Only select
   // them for ordinary draws the fixed owner can admit from their first use.
@@ -599,7 +595,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       attribute.isFloat16BufferAttribute === true && attribute.normalized === false && [2, 4].includes(attribute.itemSize) &&
       [Uint16Array, Uint32Array].includes(attribute.array?.constructor)) &&
       !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
-    effective.some(material => nativeMaterial(object, material));
+    effective.some(nativeMaterial);
   // Native node updates can change ordinary companions before or after their
   // source draw. Capture the whole list through the existing ordered owner;
   // taking fixed snapshots before/after all node callbacks would move effects.
@@ -976,7 +972,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       scenes.set(renderRoot, {context: renderer.contextNode, version: renderer.contextNode.version});
     }
     return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy, sortObjects, sceneEnvironmentNode, sceneFogNode, phases: Object.freeze(phases), bindings: Object.freeze([]), draws: Object.freeze([]),
-      ...fixed, inactiveEnvironments, visualSelection: finishVisualSelection(), background: false, prepareAttributes() {}, installAttributes() {},
+      ...fixed, visualSelection: finishVisualSelection(), background: false, prepareAttributes() {}, installAttributes() {},
       textureOwner: null, textureUses: Object.freeze([]), storageOwner: null, storageUses: Object.freeze([])});
   }
   rememberFixedAttributes(null, null, true);
@@ -1156,7 +1152,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       withBinding(binding, () => {
         context.sceneEnvironment = sceneSelection;
         binding.nodeProgram = programs.compile(binding.material, binding.object, context,
-          sceneSelection ? selectBuilderEnvironment : undefined);
+          sceneSelection ? selectBuilderEnvironment : undefined, fixedPBR ? keepFixedEnvironment : undefined);
         if (sceneSelection) binding.sceneEnvironment = context.sceneEnvironment;
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;
