@@ -16,6 +16,9 @@ import {BufferGeometryGpuError, inspectInstanceAttributes} from './gpu_buffer_ge
 import {inspectThreeDeformation, ThreeDeformationError} from './three_deformation_binding.mjs';
 
 const fail = (code, message) => { throw new ThreeNodeProgramError(code, message); };
+// Only an empty list owns no leases and can be shared across draws and frames.
+const NO_RESOURCES = Object.freeze([]);
+const mapResources = (list, capture) => list.length ? Object.freeze(list.map(capture)) : NO_RESOURCES;
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 const transmissive = material => material.transmission > 0 || material.transmissionNode?.isNode === true;
 const transparent = material => material.transparent === true || transmissive(material) || material.backdropNode?.isNode === true;
@@ -1268,14 +1271,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // RenderObject receives the geometry's current range before this physical
     // pass's node lifecycle. A preceding pass may replace the range object.
     if (!draw.bundleWarm) draw.sourceRange = draw.geometry.drawRange;
-    const beforeCopies = [], afterCopies = [];
-    let copies = beforeCopies;
+    let copies = null;
     const recordCopy = marker => {
       if (!textureOwner) {
         if (typeof getTextures !== 'function') fail('SOURCE', 'Framebuffer copies require the renderer texture owner');
         textureOwner = textureInputs();
       }
-      textureUses.push(marker.lease); copies.push(marker);
+      textureUses.push(marker.lease); (copies ??= []).push(marker);
     };
     const run = () => {
       if (!draw.bundleWarm && (!camera.isArrayCamera || !camera.cameras.length)) {
@@ -1386,24 +1388,24 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // when a static bundle skips ordinary resource updates. Immutable
         // copied versions retain that accepted residency without rereading CPU
         // requests, replacement nodes or the bundle's frozen sampler state.
-        draw.nodeTextures = Object.freeze(draw.nodeTextures.map(binding => {
+        draw.nodeTextures = mapResources(draw.nodeTextures, binding => {
           const lease = textureOwner.captureShared?.(binding.lease, {copiesOnly: true}) ??
             textureOwner.retain(binding.lease);
           textureUses.push(lease);
           return lease === binding.lease ? binding : Object.freeze({...binding, lease});
-        }));
+        });
       } else {
-      draw.nodeVertexStorage = Object.freeze(vertexStorageUses.slice(vertexStart));
-      draw.nodeTextures = Object.freeze(captured.textures.map(binding => {
-        const lease = textureOwner.captureBinding(binding);
-        textureUses.push(lease);
-        return Object.freeze({group: binding.group, binding: binding.binding, lease});
-      }));
-      draw.nodeStorage = Object.freeze(captured.storage.map(binding => {
-        const lease = storageOwner.capture(binding.attribute, {writable: binding.writable === true});
-        storageUses.push(lease);
-        return Object.freeze({group: binding.group, binding: binding.binding, lease});
-      }));
+        draw.nodeVertexStorage = vertexStorageUses.length === vertexStart ? NO_RESOURCES : Object.freeze(vertexStorageUses.slice(vertexStart));
+        draw.nodeTextures = mapResources(captured.textures, binding => {
+          const lease = textureOwner.captureBinding(binding);
+          textureUses.push(lease);
+          return Object.freeze({group: binding.group, binding: binding.binding, lease});
+        });
+        draw.nodeStorage = mapResources(captured.storage, binding => {
+          const lease = storageOwner.capture(binding.attribute, {writable: binding.writable === true});
+          storageUses.push(lease);
+          return Object.freeze({group: binding.group, binding: binding.binding, lease});
+        });
       }
       // Record the actual retained residency, including warm bundle bindings.
       // A public Texture flag alone cannot prove that a later geometry compute
@@ -1479,11 +1481,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const retained = alias ?? storageOwner.refreshStorage(lease) ?? storageOwner.retain(lease);
           storageUses.push(retained); return retained;
         };
-        draw.nodeStorage = Object.freeze(draw.nodeStorage.map(binding =>
-          Object.freeze({...binding, lease: retainStorage(binding.lease)})));
-        draw.nodeVertexStorage = Object.freeze((draw.nodeVertexStorage ?? []).map(lease => {
+        draw.nodeStorage = mapResources(draw.nodeStorage, binding =>
+          Object.freeze({...binding, lease: retainStorage(binding.lease)}));
+        draw.nodeVertexStorage = mapResources(draw.nodeVertexStorage ?? NO_RESOURCES, lease => {
           const retained = retainStorage(lease); vertexStorageUses.push(retained); return retained;
-        }));
+        });
       }
       if (draw.nodeBundle) draw.bundleStorageOwner = storageOwner;
       // Record real graphics leases rather than the source's mutable version.
@@ -1549,7 +1551,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           return [viewPacket(index, viewport)];
         }));
       }
-      copies = afterCopies;
+      const beforeCopies = copies;
+      copies = null;
       draw.occlusionTest = draw.object.occlusionTest === true;
       if (draw.nodeBundle && !draw.bundleWarm && draw.occlusionTest && !(camera.isArrayCamera && camera.cameras.length))
         three.warnOnce('WebGPUBackend: Occlusion queries can not be recorded into render bundles.');
@@ -1568,8 +1571,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
       }
       programs.after(draw.binding.nodeProgram, updateContext);
-      draw.nodeFramebufferCopies = Object.freeze(beforeCopies);
-      draw.nodeFramebufferAfterCopies = Object.freeze(afterCopies);
+      draw.nodeFramebufferCopies = beforeCopies ? Object.freeze(beforeCopies) : NO_RESOURCES;
+      draw.nodeFramebufferAfterCopies = copies ? Object.freeze(copies) : NO_RESOURCES;
       Object.freeze(draw.nodeUniforms); Object.freeze(draw);
       // Source renderObjects contains one entry per material-side invocation,
       // not one per generated view or BatchedMesh subdraw. Warm refresh must
@@ -1595,8 +1598,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         let index = 0;
         for (const nodeViews of views) for (const range of parts) {
           capturedDraws.push(Object.freeze({...draw, ...range, nodeViews,
-            nodeFramebufferCopies: index === 0 ? draw.nodeFramebufferCopies : Object.freeze([]),
-            nodeFramebufferAfterCopies: index === expanded - 1 ? draw.nodeFramebufferAfterCopies : Object.freeze([])}));
+            nodeFramebufferCopies: index === 0 ? draw.nodeFramebufferCopies : NO_RESOURCES,
+            nodeFramebufferAfterCopies: index === expanded - 1 ? draw.nodeFramebufferAfterCopies : NO_RESOURCES}));
           index++;
         }
       }
@@ -1753,7 +1756,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const replacements = new Map();
         for (const {resources, descriptor, context} of sharedFogResources) {
           let textures = replacements.get(resources.textures);
-          if (!textures) {
+          if (!resources.textures.length) textures = NO_RESOURCES;
+          else if (!textures) {
             textures = Object.freeze(resources.textures.map(binding => {
               const lease = resources.textureOwner.captureShared?.(binding.lease);
               if (!lease) return binding;

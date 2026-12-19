@@ -93,6 +93,22 @@ test('ArrayCamera static bundle camera updates retain object values and cold emp
   assert.notDeepEqual(uniform(rebuilt, 'object'), uniform(cold, 'object'));
 });
 
+test('bundle draws reuse frozen empty resource lists across cold, static and dynamic capture', t => {
+  const f = fixture(t);
+  f.mesh(); f.mesh();
+  const cold = f.capture(), warm = f.capture();
+  f.group.static = false;
+  const empty = cold.draws[0].nodeTextures;
+  assert.deepEqual(empty, []);
+  assert.ok(Object.isFrozen(empty));
+  for (const frame of [cold, warm, f.capture()]) {
+    assert.equal(frame.draws.length, 2);
+    for (const draw of frame.draws) for (const key of [
+      'nodeTextures', 'nodeStorage', 'nodeVertexStorage', 'nodeFramebufferCopies', 'nodeFramebufferAfterCopies'
+    ]) assert.equal(draw[key], empty, key);
+  }
+});
+
 test('source bundles keep recorded selection, ranges and geometry through warm source edits', t => {
   const f = fixture(t), object = f.mesh(), geometry = object.geometry, material = object.material;
   const first = f.capture(), initial = first.draws[0], positions = initial.bundleGeometry.geometry.attributes.position.array.slice();
