@@ -735,9 +735,33 @@ export function createGpuThreeTextures(device,{
   // Charge private pixels to actual residencies, including shared normals
   // only once. A sparse pool can keep a full-size pair under the same cap.
   const snapshotBudget=Math.floor(maxTextureBytes/8);
-  let snapshotBytes=0;
+  let snapshotBytes=0,tailBytes=0;
+  // Derived levels are optional. They must yield space to the accepted
+  // bases and cutout chains that would have fit without them.
+  const tails=pairUploads&&new Set();
+  function retainTail(shape,tail){
+    shape.tail=tail;
+    tails.add(shape);
+    tailBytes+=tail.bytes;
+  }
+  function releaseTail(shape){
+    tails.delete(shape);
+    tailBytes-=shape.tail.bytes;
+    shape.tail=null;
+  }
+  function makeRoom(bytes){
+    if(bytes>snapshotBudget-snapshotBytes)return false;
+    if(bytes+tailBytes>snapshotBudget-snapshotBytes){
+      for(const shape of tails){
+        releaseTail(shape);
+        if(bytes+tailBytes<=snapshotBudget-snapshotBytes)break;
+      }
+    }
+    return true;
+  }
   function replaceShape(a,shape){
     const old=a.filterShape;
+    if(old?.tail)releaseTail(old);
     snapshotBytes-=old?.roughness?.byteLength??0;
     snapshotBytes-=old?.normals?.byteLength??0;
     if(old?.maskChain)snapshotBytes-=a.bytes;
@@ -1020,6 +1044,9 @@ export function createGpuThreeTextures(device,{
     for(let i=0;i<data.length;i++)if(saved[i]!==data[i])return false;
     return true;
   }
+  function matchesTail(x,y,separateVariance){
+    return x.tail&&x.tail.normalKey===y.normalKey&&x.tail.separateVariance===separateVariance;
+  }
   function residentPair(t,a,hint,normal,fromBase){
     const n=hint.normalTexture,b=normal?.resource;
     const x=a.filterShape,y=b?.filterShape;
@@ -1037,7 +1064,7 @@ export function createGpuThreeTextures(device,{
     if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===normalVersion&&
        !!old.separateVariance===separateVariance)return old;
     let tailStart=0,tailFormat;
-    if(!fromBase){
+    if(!fromBase&&!matchesTail(x,y,separateVariance)){
       // Reuse resident normal levels up to the first uneven reduction.
       // Beyond it the ordinary bilinear chain may omit entire directions.
       let pixels=0;
@@ -1083,7 +1110,9 @@ export function createGpuThreeTextures(device,{
     const normals=y&&(pairUploads.get(y)??(y.filterSingle?y.normals:null));
     const next=residentPair(t,a,hint,normal,!!(roughness&&normals));
     if(!initial&&(a.conditioned??null)===next)return;
-    if(next&&roughness&&normals){
+    if(next&&matchesTail(x,y,next.separateVariance)){
+      writeMips(a,x.tail.levels);
+    }else if(next&&roughness&&normals){
       const {width,height,sampler}=x;
       const mips=foldToksvigNormalVarianceMips(
         {width,height,channels:y.packedRG?2:4,data:normals},{width,height,data:roughness},
@@ -1093,10 +1122,22 @@ export function createGpuThreeTextures(device,{
       // the GPU. Longer or uneven chains can lose both Kaiser weights
       // and directional moments when only one map is uploaded again.
       const added=(x.roughness?0:mips[0].data.byteLength)+(y.normals?0:normals.byteLength);
-      if(Math.max(width,height)>2&&added<=snapshotBudget-snapshotBytes){
+      if(Math.max(width,height)>2&&makeRoom(added)){
         snapshotBytes+=added;
         x.roughness??=mips[0].data;
         y.normals=normals;
+        // A material can temporarily disable this pairing. Replaying
+        // large, unchanged maps through the resident GPU estimate would
+        // lose directional moments and the original Kaiser footprint.
+        if(!x.filterSingle){
+          if(x.tail)releaseTail(x);
+          const bytes=a.bytes-x.roughness.byteLength;
+          if(makeRoom(bytes)){
+            mips[0].data=x.roughness;
+            const normalKey=y.normalKey??=Symbol();
+            retainTail(x,{bytes,normalKey,separateVariance:next.separateVariance,levels:mips});
+          }
+        }
       }
     }else downsample(a,d,false,next);
     a.conditioned=next;
@@ -1153,7 +1194,7 @@ export function createGpuThreeTextures(device,{
         wrapX:sampler.addressModeU,wrapY:sampler.addressModeV,alphaTest,shaderCutoff:true,
         bilinear:sampler.minFilter==='linear',isSrgb:d.viewFormat==='rgba8unorm-srgb'});
       if(width*height<=MASK_PIXELS)shape.mask=levels[0].data;
-      else if(a.bytes<=snapshotBudget-snapshotBytes){
+      else if(makeRoom(a.bytes)){
         // Eligible masks are tightly packed RGBA8 with a complete chain.
         shape.maskChain={alphaTest,levels};
         snapshotBytes+=a.bytes;
@@ -1198,11 +1239,15 @@ export function createGpuThreeTextures(device,{
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     if(a.sourceVersion!==t.source.version){
       let mask=null,roughness=null;
+      const previousTail=a.filterShape?.tail;
       const previous=replaceShape(a,filterShape(t,d)),old=a.conditioned;
       a.conditioned=null;
       const candidate=a.filterShape&&conditioningHints.get(t);
       const colorMips=a.filterShape?.mipped&&!a.filterShape.packedRG;
       const hint=colorMips||candidate?.kind==='normal'?candidate:null;
+      // A conflict or a temporary material edit can suppress both hints.
+      // Keep matching private pixels, but publish ordinary mips in that case.
+      const inactive=!hint&&a.filterShape&&previous;
       const inspectAlpha=colorMips&&a.filterShape.linear&&
         (hint?.separateVariance||roughnessSources?.has(d.source));
       // Keep accepted color pixels for a later alpha test, including shared
@@ -1274,7 +1319,8 @@ export function createGpuThreeTextures(device,{
           // upload, for 2D and cube data. Higher mip rows remain unchanged.
           const flipY=(d.nativeData||nativeCube&&d.cube)&&d.manual?d.flipY&&level===0&&d.levels%2===1:d.flipY;
           // Only tightly packed, visible texels belong to a snapshot.
-          const conditionPixels=inspectAlpha||keepMask||hint&&(hint.kind!=='normal'||previous?.normals||pairUploads.has(t));
+          const conditionPixels=inspectAlpha||keepMask||inactive?.roughness||inactive?.normals||
+            inactive?.maskChain||inactive?.mask||hint&&(hint.kind!=='normal'||previous?.normals||pairUploads.has(t));
           if(d.premultiplyAlpha)data=premultiplyRGBA8(src,row,pitch,image.height,flipY);
           else if(flipY||conditionPixels&&pitch!==row){
             data=new Uint8Array(row*image.height);
@@ -1288,22 +1334,34 @@ export function createGpuThreeTextures(device,{
           if(!conditionPixels||level!==0)continue;
           if(data.byteLength>row*d.height)data=data.subarray(0,row*d.height);
           if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
-          if(keepMask&&!hint&&!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=data.slice();
+          if(inactive?.maskChain&&samePixels(inactive.maskChain.levels[0].data,data)){
+            a.filterShape.maskChain=inactive.maskChain;
+            snapshotBytes+=a.bytes;
+          }else if(samePixels(inactive?.mask,data))a.filterShape.mask=inactive.mask;
+          else if(keepMask&&!hint&&!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=data.slice();
           if(hint?.kind==='alpha-cutout')mask=data;
-          else if(hint&&a.filterShape.linear&&data.byteLength===row*d.height){
-            if(hint.kind==='toksvig-roughness')roughness=data;
-            else if(hint.kind==='normal'&&(previous?.normals||pairUploads.has(t))){
+          else if(a.filterShape.linear&&data.byteLength===row*d.height){
+            if(hint?.kind==='toksvig-roughness'||inactive?.roughness){
+              roughness=data;
+              if(samePixels(previous?.roughness,data)){
+                snapshotBytes+=previous.roughness.byteLength;
+                a.filterShape.roughness=previous.roughness;
+                if(previousTail)retainTail(a.filterShape,previousTail);
+              }
+            }
+            if(inactive?.normals||hint?.kind==='normal'&&(previous?.normals||pairUploads.has(t))){
               // Key by this exact upload, so aliases, partial writes and
               // native copies cannot revive bytes from a prior residency.
               if(samePixels(previous?.normals,data)){
                 snapshotBytes+=previous.normals.byteLength;
                 a.filterShape.normals=previous.normals;
                 a.filterShape.normalVersion=previous.normalVersion??a.sourceVersion;
-              }else if(previous?.normals&&a.filterShape.filterSingle){
+                a.filterShape.normalKey=previous.normalKey;
+              }else if(hint&&previous?.normals&&a.filterShape.filterSingle){
                 snapshotBytes+=data.byteLength;
                 a.filterShape.normals=data.slice();
               }
-              if(pairUploads.has(t))pairUploads.set(a.filterShape,a.filterShape.normals??data.slice());
+              if(hint&&pairUploads.has(t))pairUploads.set(a.filterShape,a.filterShape.normals??data.slice());
             }
           }
         }
@@ -1328,10 +1386,8 @@ export function createGpuThreeTextures(device,{
         // Keep an identical chain until we can check the actual normal,
         // UVs and storage mode. A callback flush replaces it with ordinary
         // levels and clears the old pairing before it becomes observable.
-        const reuse=old?.kind===hint.kind&&roughness&&samePixels(previous?.roughness,roughness);
+        const reuse=old?.kind===hint.kind&&a.filterShape.roughness;
         if(reuse){
-          snapshotBytes+=previous.roughness.byteLength;
-          a.filterShape.roughness=previous.roughness;
           a.filterShape.kaiser=previous.kaiser;
           a.conditioned=old;
         }
