@@ -1214,7 +1214,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     cube.isRenderTargetTexture = false;
     loadingCubes.set(node._cubeTextureNode.getBase(), cube);
   }
-  function textureSignature(nodes, references = null, filtering = null, mappings = null, volumeSamplers = null) {
+  function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null) {
     const aliases = new Map(), checked = new Map(), samples = new Map();
     // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
     // Its sample metadata is an idempotent owner query; ask once per texture.
@@ -1254,7 +1254,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         ? loadingCubes.get(node.getBase?.() ?? node) ?? texture : texture;
       // Only the load path embeds wrap arithmetic in WGSL. A real sampler
       // resolves its current address modes at capture, including after updates.
-      const wraps = (texture.is3DTexture === true || texture.isData3DTexture === true) && !volumeSamplers?.has(node)
+      const wraps = (texture.is3DTexture === true || texture.isData3DTexture === true) && !layeredSamplers?.has(node)
         ? [texture.wrapS, texture.wrapT, texture.wrapR] : null;
       return [aliases.get(texture.uuid), type, texture.format, sampling.colorSpace, texture.channel,
         sampling.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
@@ -2059,7 +2059,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
     }
     for (const node of entry.textureNodes)
-      putTexture(token, textureValue(node, entry.textureReferences), entry.volumeSamplers?.has(node));
+      putTexture(token, textureValue(node, entry.textureReferences), entry.layeredSamplers?.has(node));
     for (const node of entry.pmremNodes) putTexture(token, node.value);
     return token;
   }
@@ -2074,8 +2074,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const entry = record.entry;
     // Uploads and sampler changes can reuse the graph, but still validate the
     // current image, layout and aliases before accepting this retained draw.
-    if (entry.volumeSamplers && textureSignature(entry.textureNodes, entry.textureReferences,
-        nodeStates.get(entry.descriptor).textureFiltering, null, entry.volumeSamplers) !== entry.textureSignature) return null;
+    if (entry.layeredSamplers && textureSignature(entry.textureNodes, entry.textureReferences,
+        nodeStates.get(entry.descriptor).textureFiltering, null, entry.layeredSamplers) !== entry.textureSignature) return null;
     return entry;
   }
   function retainDraw(material, object, context, chain, descriptor) {
@@ -2378,7 +2378,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ? keyOf(preparedMaterial, object, context, lights, environment,
         instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, version, contextKey, retainedAttributeLayout) : key;
     if (!previous?.sharedBuilder && previous?.key === reuseKey && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
-        textureSignature(previous.textureNodes, previous.textureReferences, filtering, null, previous.volumeSamplers) === previous.textureSignature &&
+        textureSignature(previous.textureNodes, previous.textureReferences, filtering, null, previous.layeredSamplers) === previous.textureSignature &&
         storageSignature(previous.storageNodes) === previous.storageSignature &&
         uniformSignature(previous.uniformNodes, previous.builder, object, previous.skinUniforms) === previous.uniformSignature &&
         attributeSignature(previous.attributeNodes, object) === previous.attributeSignature) {
@@ -2588,7 +2588,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('CHANGED', 'Native material context changed during source graph construction');
     if (bindings.length > Math.min(maxBindGroups, renderer._device?.limits?.maxBindGroups ?? 4))
       fail('LIMIT', 'Native node graph exceeds its bind group budget');
-    let uniformBytes = 0, uniformCount = 0, sampledVolumes = null;
+    let uniformBytes = 0, uniformCount = 0, sampledLayers = null;
     const alignment = renderer._device?.limits?.minUniformBufferOffsetAlignment ?? 256;
     if (!Number.isSafeInteger(alignment) || alignment < 1 || !Number.isInteger(Math.log2(alignment)))
       fail('LIMIT', 'Native uniform offsets require a valid device alignment');
@@ -2643,8 +2643,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           fail('BINDING', 'Native graphics groups require uniform blocks or ordinary sampled 2D, array, cube or 3D texture bindings');
         const textureLayout = inspectTexture(binding.textureNode.value);
         const sampled = binding.isSampledTexture === true, counts = sampled ? sampledCounts : samplerCounts;
-        if (!sampled && textureLayout.viewDimension === '3d')
-          (sampledVolumes ??= new Set()).add(binding.textureNode.value);
+        if (!sampled && (textureLayout.viewDimension === '3d' || textureLayout.viewDimension === '2d-array' &&
+            (binding.textureNode.value.isDataArrayTexture || binding.textureNode.value.isCompressedArrayTexture)))
+          (sampledLayers ??= new Set()).add(binding.textureNode.value);
         if (!sampled && integerTextureType(binding.textureNode.value))
           fail('BINDING', 'Native integer texel loads must not acquire a sampler binding');
         const limit = renderer._device?.limits?.[sampled ? 'maxSampledTexturesPerShaderStage' : 'maxSamplersPerShaderStage'] ?? 16;
@@ -2726,8 +2727,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const textureNodes = [...graphNodes].filter(node => node.isTextureNode && boundTextures.has(node.value));
     // Resolve deduplicated aliases now. Compatible replacements keep the same
     // node and binding even when a later draw supplies a different texture.
-    const volumeSamplers = sampledVolumes && new Set(textureNodes.filter(node => sampledVolumes.has(node.value)));
-    const signature = textureSignature(textureNodes, textureReferences, null, null, volumeSamplers);
+    const layeredSamplers = sampledLayers && new Set(textureNodes.filter(node => sampledLayers.has(node.value)));
+    const signature = textureSignature(textureNodes, textureReferences, null, null, layeredSamplers);
     // Cube mappings only choose generated UV arithmetic. A shared source
     // builder retains that arithmetic until its actual cache key changes;
     // compatible texture bindings and uniform values continue to update.
@@ -2771,7 +2772,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       clippingSamples: material.alphaToCoverage && renderer.currentSamples > 1, pmremNodes, pmremSignature: pmremKey,
       integerTextures: textureNodes.some(node => integerTextureType(node.value)),
       storageTextures: textureNodes.some(node => node.isStorageTextureNode),
-      textureNodes, textureReferences, textureFiltering, textureMappings, volumeSamplers, materialVersion: material.version,
+      textureNodes, textureReferences, textureFiltering, textureMappings, layeredSamplers, materialVersion: material.version,
       sourceMaterialKey: constructionMaterialKey,
       sourceGeometryLayout: constructionGeometryLayout, sourceNamedAttributes: constructionGeometryLayout === null ? null : named,
       materialSide: preparedMaterial.side, sidePass: context.sidePass === true,
@@ -2789,7 +2790,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       instanceSignature, skinSignature, morphSignature, fogKey, clippingKey);
     const entry = {key, passId, descriptor, builder, sharedBuilder, material, sourceMaterial: renderer._currentSourceMaterial ?? null,
       object, geometry: object.geometry, shaders, pmremNodes, pmremSignature: pmremKey,
-      textureNodes, textureReferences, textureSignature: signature, volumeSamplers,
+      textureNodes, textureReferences, textureSignature: signature, layeredSamplers,
       storageNodes, storageSignature: storageKey, uniformNodes, skinUniforms, uniformSignature: uniformKey,
       attributeNodes, attributeSignature: attributeKey};
     entry.onDispose = () => retire(entry);
@@ -3096,7 +3097,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
     if (validate) {
       const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
-      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings, state.volumeSamplers) !== state.textureSignature)
+      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings, state.layeredSamplers) !== state.textureSignature)
         fail('CHANGED', 'Native node texture layout, UV channel or binding aliases changed; compile the graph again');
     }
     return Object.freeze(textures);
@@ -3436,7 +3437,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         checkClipping(state, context);
         checkWireframe(state);
       }
-      const textures = readTextures(state, false, !retained || !!state.volumeSamplers);
+      const textures = readTextures(state, false, !retained || !!state.layeredSamplers);
       const storage = readStorage(state);
       const uniforms = state.bindings.map((group, index) =>
         uniformPacket(group, descriptor.groups[index], reuse));

@@ -282,6 +282,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (!variants.size) sources.delete(source);
     }
   }
+  const sharesHistory = record => !record.nativeAllocation && !record.nativeMedia &&
+    !record.nativeArray && !record.privateDestination;
   function setHistory(source, key, pixels) {
     let group = histories.get(source);
     if (!group) histories.set(source, group = new Map());
@@ -351,7 +353,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (original.layerUpdates instanceof Set) texture.layerUpdates = new Set();
     return texture;
   }
-  function snapshot(original, shape, existingPixels, {privateDestination, seeded}) {
+  function snapshot(original, shape, existingPixels, {privateDestination, seeded, arrayBase}) {
     const texture = privateDescriptor(original);
     const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
     const rangesAtCapture = shape.nativeUpload ? null : original.updateRanges;
@@ -367,7 +369,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // A copied texture owns its uploads independently of Source aliases. After
     // disposal, the same public version must capture current CPU pixels instead
     // of reviving an alias's older payload. Warm captures reuse their record.
-    const key = privateDestination ? {} : JSON.stringify(shape.nativeMedia || shape.nativeAllocation
+    // Array aliases may select different layers of the same Source version.
+    // Only a full upload can share its immutable payload with another array.
+    const nativeArray = shape.nativeUpload && shape.array;
+    const key = privateDestination || nativeArray && updates ? {} : JSON.stringify(shape.nativeMedia || shape.nativeAllocation
       ? [sourceVersion, shape.key, original.id, version] : [sourceVersion, shape.key]);
     const shared = sources.get(source)?.get(key);
     // Private submitted reads retain their pixels, not a future source upload
@@ -376,10 +381,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     let pixels = existingPixels ?? (shared && [...records].some(record =>
       !record.detached && record.source === source && record.pixels === shared) ? shared : null);
     if (!pixels) {
-      // Residency is keyed by the same complete descriptor as the native pool.
-      // A new source/shape/sampler starts from zero, just like a fresh GPUTexture.
-      const previousPixels = updates ? histories.get(source)?.get(shape.key) : null;
-      if (updates && shape.blockUploads && !previousPixels)
+      // Native array updates patch the accepted image even when its sampler
+      // changes. The WebGL path uses its own per-descriptor Source history.
+      const previousPixels = !updates ? null : shape.nativeUpload ? arrayBase : histories.get(source)?.get(shape.key);
+      if (updates && shape.blockUploads && !shape.nativeUpload && !previousPixels)
         fail('RANGES', 'Upload a complete compressed mip chain before partial layer updates');
       // Source aliases share one immutable upload version and one native
       // resource, just as the source pool does. Copy only image/mip records;
@@ -587,7 +592,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       callback?.call(original, original);
     };
     texture.onUpdate = () => acknowledge(original.onUpdate);
-    return record = {original, texture, key: shape.key, source, version, sourceVersion, nativeMedia: shape.nativeMedia === true,
+    return record = {original, texture, key: shape.key, source, version, sourceVersion, nativeArray, nativeMedia: shape.nativeMedia === true,
       nativeAllocation: shape.nativeAllocation, nativeUpload: shape.nativeUpload === true, width: shape.width, height: shape.height,
       layers: shape.layers, levels: shape.levels, viewDimension: shape.viewDimension, format: shape.format,
       cube: shape.cube, layered: shape.layered,
@@ -641,38 +646,40 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // An unused alias can increment Source.version without requesting an upload
     // through this texture. Only an already captured alias payload changes the
     // shared residency; a later uncaptured version must not hide that payload.
-    const sharedPixels = unchanged && !shape.nativeMedia && !shape.nativeAllocation && !privateDestination ? histories.get(record.source)?.get(shape.key) : null;
+    const sharedPixels = unchanged && !privateDestination && sharesHistory(record) ? histories.get(record.source)?.get(shape.key) : null;
     if (!unchanged || sharedPixels && sharedPixels !== record.pixels) {
       if (records.size >= maxTextures) fail('BUDGET', 'Captured compute texture versions exceed maxTextures');
+      const sameStorage = record && (shape.array || shape.reservedMips > 1) &&
+        ['width', 'height', 'layers', 'levels', 'viewDimension', 'format'].every(key => shape[key] === record[key]);
+      const arrayBase = shape.nativeUpload && shape.array && sameStorage && !record.nativeAllocation && !record.gpuLayers &&
+        record.source === original.source && (shape.blockUploads || record.texture.flipY === shape.flipY) ? record.pixels : null;
       const seeded = privateDestination && record?.privateDestination && record.key === shape.key && record.source === original.source;
-      const replacement = snapshot(original, shape, sharedPixels, {privateDestination, seeded});
+      const replacement = snapshot(original, shape, sharedPixels, {privateDestination, seeded, arrayBase});
       const pixels = replacement.pixels;
       try { watch(original); }
       catch (error) { if (pixels.refs === 0) pixels.disposeImages?.(); throw error; }
       retainPixels(replacement.source, pixels);
-      if (shape.nativeAllocation === 'unready' && record?.alive && record.nativeAllocation !== 'default') {
-        // The source retains previous GPU content when dataReady is false.
-        // Reuse the existing immutable-version seed operation so a queued old
-        // draw and this acknowledged no-data version cannot overwrite each other.
-        replacement.copyBase = record; record.refs++;
-      }
       if (privateDestination) {
         replacement.privateDestination = true;
         replacement.texture.source = {...replacement.texture.source};
-        const partial = seeded && (replacement.partialRanges || replacement.partialLayers);
-        // Even a full host upload of a layered mip allocation only writes level
-        // zero. Keep higher GPU-produced levels across compatible sampler and
-        // base-pixel updates, including pending copies earlier in the FIFO.
-        const preserveMips = shape.nativeAllocation !== 'target' && shape.reservedMips > 1 && record &&
-          ['width', 'height', 'layers', 'levels', 'viewDimension', 'format'].every(key => shape[key] === record[key]);
-        if (!replacement.copyBase && record?.privateDestination && (partial || preserveMips)) {
-          replacement.copyBase = record; record.refs++;
-          if (replacement.partialRanges) replacement.texture.updateRanges = replacement.partialRanges.map(range => ({...range}));
-          if (replacement.partialLayers) replacement.texture.layerUpdates = new Set(replacement.partialLayers);
-        }
+      }
+      // After a no-data version or GPU copy the CPU shadow cannot supply the
+      // other layers. Seed each partial update from the last accepted GPU image
+      // until a full upload makes the CPU shadow complete again.
+      const unready = shape.nativeAllocation === 'unready' && record?.alive && record.nativeAllocation !== 'default';
+      const gpuLayers = replacement.nativeArray && replacement.partialLayers && sameStorage &&
+        record.nativeAllocation !== 'default' && (!arrayBase || record.privateDestination);
+      // A full layered upload only writes level zero. Keep GPU-authored mips.
+      const preserveMips = shape.nativeAllocation !== 'target' && shape.reservedMips > 1 && sameStorage;
+      const partial = seeded && (replacement.partialRanges || replacement.partialLayers);
+      if (unready || gpuLayers || privateDestination && record?.privateDestination && (partial || preserveMips)) {
+        replacement.copyBase = record; record.refs++;
+        if (gpuLayers) replacement.gpuLayers = true;
+        if (replacement.partialRanges) replacement.texture.updateRanges = replacement.partialRanges.map(range => ({...range}));
+        if (replacement.partialLayers) replacement.texture.layerUpdates = new Set(replacement.partialLayers);
       }
       records.add(replacement);
-      if (!replacement.nativeMedia && !replacement.nativeAllocation && !privateDestination) setHistory(replacement.source, replacement.key, pixels);
+      if (sharesHistory(replacement)) setHistory(replacement.source, replacement.key, pixels);
       current.set(original, replacement);
       if (record && record.refs === 0 && !captureState?.records.has(record)) { retire(record); syncPool(); }
       record = replacement;
@@ -777,7 +784,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (copiesOnly && !copyDestinations.has(snapshot.record.original)) return null;
     const previous = snapshot.record, accepted = previous.nativeMedia ? current.get(previous.original) : null;
     if (previous.nativeAllocation) return null;
-    if (copyDestinations.has(previous.original)) {
+    if (previous.nativeArray || copyDestinations.has(previous.original)) {
       const resident = current.get(previous.original);
       if (!resident || resident === previous) return null;
       // Source updates write into this Texture's existing GPU image even when
@@ -1099,7 +1106,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         histories.clear();
         for (const [source, group] of before.histories) for (const [key, pixels] of group)
           if ([...records].some(record => !record.privateDestination && record.source === source && record.key === key)) setHistory(source, key, pixels);
-        for (const record of uploaded) if (!record.nativeMedia && !record.nativeAllocation && !record.privateDestination) setHistory(record.source, record.key, record.pixels);
+        for (const record of uploaded) if (sharesHistory(record)) setHistory(record.source, record.key, record.pixels);
         throw error;
       } finally {
         captureState = null;

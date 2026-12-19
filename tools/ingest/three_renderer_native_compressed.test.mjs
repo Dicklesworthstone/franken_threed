@@ -277,15 +277,52 @@ test('retained HDR KTX2 output still requires the enabled BC feature before allo
   assert.equal(f.textures.length, allocated); assert.equal(f.writes.length, 0);
 });
 
+test('first compressed array uploads keep layer selection independent across shared mips', async t => {
+  const f = fixture(t), a = compressed(t, {kind: 'array'}), b = a.clone();
+  t.after(() => b.dispose());
+  const node = sample(f, a), updates = [];
+  a.onUpdate = b.onUpdate = value => updates.push(value);
+  a.addLayerUpdate(0); b.addLayerUpdate(1); await f.renderer.init();
+  for (const texture of [a, b, a]) {
+    node.value = texture; f.renderer.render(f.scene, f.camera);
+  }
+  await f.renderer.waitForGPU();
+  const views = draws(f).map(draw => sampledView(draw).texture);
+  assert.equal(views[0], views[2]); assert.notEqual(views[0], views[1]);
+  for (const [layer, view] of views.slice(0, 2).entries()) {
+    const writes = uploaded(f, view); assert.equal(writes.length, a.mipmaps.length);
+    for (const {bytes, destination} of writes) {
+      const size = bytes.length / 3, expected = new Uint8Array(bytes.length);
+      expected.fill(10 + destination.mipLevel, layer * size, (layer + 1) * size);
+      assert.deepEqual(bytes, expected);
+    }
+  }
+  assert.deepEqual(updates, [a, b]);
+  assert.equal(a.layerUpdates.size + b.layerUpdates.size, 0);
+});
+
 test('queued compressed array updates replace marked layers in every mip without exposing stale CPU edits', async t => {
-  const f = fixture(t), texture = compressed(t, {kind: 'array'}); sample(f, texture); await f.renderer.init();
+  const f = fixture(t), texture = compressed(t, {kind: 'array'}), reads = [];
+  let updates = 0;
+  const scale = N.uniform(1).onObjectUpdate(() => { updates++; return 1; });
+  f.material.colorNode = sample(f, texture).rgb.mul(scale); await f.renderer.init();
   f.renderer.render(f.scene, f.camera);
+  for (const key of ['getUpdateType', 'updateReference']) {
+    const method = scale[key];
+    Object.defineProperty(scale, key, {get() { reads.push(key); return method; }});
+  }
+  texture.wrapS = T.RepeatWrapping;
   for (const mip of texture.mipmaps) mip.data.fill(71);
   texture.addLayerUpdate(1); texture.needsUpdate = true; f.renderer.render(f.scene, f.camera);
   for (const mip of texture.mipmaps) mip.data.fill(99);
   await f.renderer.waitForGPU();
   const rendered = draws(f), first = sampledView(rendered[0]).texture, second = sampledView(rendered[1]).texture;
   assert.notEqual(first, second);
+  assert.equal(updates, 2);
+  assert.deepEqual(reads, ['getUpdateType', 'updateReference']);
+  assert.deepEqual(rendered.map(draw => entries(draw).find(entry => entry.resource?.addressModeU).resource.addressModeU),
+    ['clamp-to-edge', 'repeat']);
+  assert.equal(uploaded(f, second).length, texture.mipmaps.length);
   for (const write of uploaded(f, second)) {
     const slice = write.bytes.length / 3, old = 10 + write.destination.mipLevel;
     assert.deepEqual([...write.bytes], [...Array(slice).fill(old), ...Array(slice).fill(71), ...Array(slice).fill(old)]);

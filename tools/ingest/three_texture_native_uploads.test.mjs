@@ -220,6 +220,7 @@ test('queued native sampled captures retain tight bytes, version history and sel
   Object.assign(texture, {format: T.RedFormat, flipY: true, unpackAlignment: 8, premultiplyAlpha: true}); texture.needsUpdate = true;
   const binding = {texture, isSampledTexture: true}, first = owner.captureBinding(binding);
   const firstView = owner.resolve(first), before = firstView.texture.levels[0].slice();
+  texture.wrapT = T.RepeatWrapping;
   texture.image.data.fill(67); texture.addLayerUpdate(1); texture.needsUpdate = true;
   const second = owner.captureBinding(binding); texture.image.data.fill(99);
   const secondView = owner.resolve(second);

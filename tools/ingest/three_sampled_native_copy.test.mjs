@@ -870,6 +870,21 @@ test('ordinary array destinations retain every mip and layer when copying a volu
   await f.renderer.waitForGPU();
 });
 
+test('partial array uploads retain GPU layers through a no-data version and later patches', t => {
+  const f = cubeSetup(t), texture = new f.T.DataArrayTexture(rgba([11, 22, 33]), 1, 1, 3);
+  const read = () => sampledNative(f, texture).levels[0].data;
+  assert.deepEqual(read(), rgba([11, 22, 33]));
+  texture.source.dataReady = false; texture.wrapS = f.T.RepeatWrapping; texture.needsUpdate = true;
+  texture.image.data.set(rgba([54, 54, 54])); texture.layerUpdates.add(0);
+  assert.deepEqual(read(), rgba([11, 22, 33]));
+  assert.deepEqual([...texture.layerUpdates], [0]);
+  texture.source.dataReady = true; texture.needsUpdate = true;
+  assert.deepEqual(read(), rgba([54, 22, 33]));
+  texture.image.data.set(rgba([79, 79, 79])); texture.layerUpdates.add(2); texture.needsUpdate = true;
+  assert.deepEqual(read(), rgba([54, 22, 79]));
+  assert.equal(texture.layerUpdates.size, 0);
+});
+
 test('partial array uploads seed earlier GPU patches and replace only the requested layer', async t => {
   const f = cubeSetup(t), source = new f.T.DataTexture(new Uint8Array(4).fill(41), 1, 1);
   const destination = new f.T.DataArrayTexture(new Uint8Array(2 * 2 * 3 * 4).fill(7), 2, 2, 3);
@@ -878,6 +893,7 @@ test('partial array uploads seed earlier GPU patches and replace only the reques
   f.renderer.copyTextureToTexture(source, destination, null, point(1, 1, 1));
   const lease = f.inputs.captureBinding({texture: destination, isSampledTexture: true});
   const previous = f.inputs.withTexture(lease, value => value), before = previous.levels[0].data.slice();
+  destination.wrapS = f.T.RepeatWrapping;
   destination.image.data.fill(99); destination.layerUpdates.add(2); destination.needsUpdate = true;
   const next = sampledNative(f, destination), expected = before.slice(); expected.fill(99, 32, 48);
   assert.notEqual(next, previous); assert.deepEqual(next.levels[0].data, expected);
