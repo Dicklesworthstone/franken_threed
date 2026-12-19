@@ -3117,12 +3117,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (state.generated) generatedAttributes.validate(state.attributeOwner);
     if (state.sharedAttributes.length) context?.validateAttributeOwners?.(state.sharedAttributes);
   }
-  function readUniformBuffer(binding, byteLength) {
+  function updateUniformBuffer(binding, byteLength) {
     let history = uniformBuffers.get(binding);
     if (!history) {
       // Source createUniformBuffer allocates zeroed storage without an initial
       // upload. Even the first update may write only selected component ranges.
-      history = {bytes: new Uint8Array(byteLength), version: undefined};
+      history = {bytes: new Uint8Array(byteLength), version: undefined, snapshot: null};
       uniformBuffers.set(binding, history);
     }
     if (history.bytes.byteLength !== byteLength) fail('CHANGED', 'Native uniform buffer allocation changed');
@@ -3135,12 +3135,36 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       if (binding.updateRanges.length === 0) history.bytes.set(bytes);
       else for (const {start, count} of binding.updateRanges)
         history.bytes.set(bytes.subarray(start * 4, (start + count) * 4), start * 4);
+      // Another owner can update a shared binding first. Compare this
+      // owner's accepted bytes once per update, including partial ranges.
+      if (history.snapshot) for (let i = 0; i < byteLength; i++) {
+        if (history.bytes[i] !== history.snapshot[i]) { history.snapshot = null; break; }
+      }
       history.version = group.version;
       // Separate source bindings can refer to the same node. Consume its ranges
       // in binding order, just as Bindings._update does for the pinned backend.
       binding.clearUpdateRanges();
     }
-    return history.bytes;
+    return history;
+  }
+  function uniformPacket(group, layout, reuse, previous, refresh = true) {
+    // Only internal bundle draws borrow immutable snapshots. Direct capture
+    // callers still own their arrays, and array-camera index patching copies.
+    let packet = null;
+    for (const member of layout.uniforms) {
+      const binding = group.bindings[member.binding];
+      const shared = (previous || reuse) && binding.groupNode.shared === true;
+      if (previous && !shared) continue;
+      const history = refresh ? updateUniformBuffer(binding, member.byteLength) : uniformBuffers.get(binding);
+      if (!history) continue;
+      if (reuse && shared && layout.uniforms.length === 1 && member.offset === 0 && member.byteLength === layout.byteLength)
+        return history.snapshot ??= history.bytes.slice();
+      packet ??= previous ? previous.slice() : new Uint8Array(layout.byteLength);
+      packet.set(history.bytes, member.offset);
+    }
+    if (packet) return packet;
+    if (previous) return reuse ? previous : previous.slice();
+    return new Uint8Array(layout.byteLength);
   }
   function checkPipelineContext(state, object = state.object) {
     const changed = inspectRendererContext('CHANGED') !== state.rendererContextSignature;
@@ -3323,6 +3347,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function captureDraw(descriptor, context = {}) {
     const state = stateOf(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
+    const reuse = record && !record.fog && Object.hasOwn(context, 'reuseBundleUniforms') && context.reuseBundleUniforms === true;
     if (kind !== three.RenderObjectRefreshType.FULL) return withFrame(state, context, () => {
       // SHARED runs the complete node lifecycle, but only shared uniform
       // bindings reach the GPU. NONE consumes any shared bytes another source
@@ -3333,17 +3358,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         acceptRendererContext(state);
       }
       const previous = record.packet;
-      const uniforms = state.bindings.map((group, index) => {
-        const packet = previous.uniforms[index].slice();
-        for (const member of descriptor.groups[index].uniforms) {
-          const binding = group.bindings[member.binding];
-          if (binding.groupNode.shared !== true) continue;
-          const bytes = kind === three.RenderObjectRefreshType.SHARED
-            ? readUniformBuffer(binding, member.byteLength) : uniformBuffers.get(binding)?.bytes;
-          if (bytes) packet.set(bytes, member.offset);
-        }
-        return packet;
-      });
+      const uniforms = state.bindings.map((group, index) => uniformPacket(group, descriptor.groups[index],
+        reuse, previous.uniforms[index], kind === three.RenderObjectRefreshType.SHARED));
       // Ordinary draws bind the current shared attribute allocation even when
       // their object uniforms remain cached. Never upload newer CPU edits here.
       const geometry = record.fog ? previous.bundleGeometry?.refreshUploaded() : null;
@@ -3413,17 +3429,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
       const textures = readTextures(state, false, !retained);
       const storage = readStorage(state);
-      const uniforms = state.bindings.map((group, index) => {
-        const layout = descriptor.groups[index], packet = new Uint8Array(layout.byteLength);
-        for (const member of layout.uniforms) {
-          const binding = group.bindings[member.binding];
-          // Both source arrays and scalar/vector groups obey their group
-          // version. Fog shares the camera's render group, which must keep its
-          // accepted bytes until the source render update advances that group.
-          packet.set(readUniformBuffer(binding, member.byteLength), member.offset);
-        }
-        return packet;
-      });
+      const uniforms = state.bindings.map((group, index) =>
+        uniformPacket(group, descriptor.groups[index], reuse));
       const packet = {uniforms, textures, storage, attributes, indirect,
         ...(record ? {refreshType: kind} : {}),
         ...(context.captureGeometry ? {bundleGeometry} : {}),

@@ -130,13 +130,55 @@ test('bundle raster snapshots follow recorded bindings through replay and rebuil
 test('static source bundles retain local uniforms while shared camera state advances', t => {
   const f = fixture(t), object = f.mesh();
   const first = f.capture().draws[0], local = uniform(first, 'object').slice(), camera = uniform(first, 'render').slice();
+  const still = f.capture().draws[0];
+  assert.equal(uniform(still, 'object'), uniform(first, 'object'));
+  assert.equal(uniform(still, 'render'), uniform(first, 'render'));
   object.position.x = 2; object.material.color.setRGB(.25, .5, .75); f.camera.position.x = 1;
   const shared = f.capture().draws[0];
+  assert.equal(uniform(shared, 'object'), uniform(first, 'object'));
+  assert.deepEqual(uniform(first, 'render'), camera, 'moving the camera preserves queued draws');
   assert.deepEqual(uniform(shared, 'object'), local); assert.notDeepEqual(uniform(shared, 'render'), camera);
   f.group.static = false;
   const full = f.capture().draws[0];
   assert.notDeepEqual(uniform(full, 'object'), local);
   assert.deepEqual(uniform(first, 'object'), local, 'earlier accepted frames retain their bytes');
+});
+
+test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
+  const f = fixture(t), geometry = new T.BoxGeometry();
+  f.scene.add(new T.DirectionalLight());
+  for (const color of [0xff0000, 0x00ff00]) f.mesh(new T.MeshToonNodeMaterial({color}), f.group, geometry);
+  const first = f.capture().draws, camera = uniform(first[0], 'render').slice();
+  assert.equal(uniform(first[0], 'render'), uniform(first[1], 'render'));
+  assert.notDeepEqual(uniform(first[0], 'object'), uniform(first[1], 'object'));
+  f.camera.position.y = 1;
+  const moved = f.capture().draws;
+  assert.equal(uniform(moved[0], 'render'), uniform(moved[1], 'render'));
+  assert.notDeepEqual(uniform(moved[0], 'render'), camera);
+  assert.deepEqual(uniform(first[1], 'render'), camera);
+  f.group.static = false; f.group.children[0].position.x = 2;
+  const dynamic = f.capture().draws;
+  assert.notDeepEqual(uniform(dynamic[0], 'object'), uniform(first[0], 'object'));
+  assert.deepEqual(uniform(dynamic[1], 'object'), uniform(first[1], 'object'));
+});
+
+test('a versioned shared bundle uniform publishes only requested words and leaves earlier frames intact', t => {
+  const f = fixture(t), material = new T.MeshBasicNodeMaterial();
+  const group = T.TSL.sharedUniformGroup('palette');
+  const data = new Float32Array(8).fill(1);
+  const values = T.TSL.buffer(data, 'vec4', 2).setGroup(group);
+  material.fragmentNode = values.element(0);
+  f.mesh(material);
+  const capture = () => uniform(f.capture().draws[0], 'palette');
+  const first = capture();
+  data.fill(9); values.addUpdateRange(2, 1);
+  assert.equal(capture(), first);
+  assert.equal(values.updateRanges.length, 1);
+  group.needsUpdate = true;
+  const next = capture();
+  assert.deepEqual([...new Float32Array(next.buffer)], [1, 1, 9, 1, 1, 1, 1, 1]);
+  assert.deepEqual([...new Float32Array(first.buffer)], Array(8).fill(1));
+  assert.equal(values.updateRanges.length, 0);
 });
 
 test('dynamic source bundles refresh vertex bytes while recorded commands remain fixed', t => {
