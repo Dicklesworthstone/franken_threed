@@ -1156,7 +1156,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (sceneSelection) binding.sceneEnvironment = context.sceneEnvironment;
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;
-        if ((binding.material.envMap || binding.material.envNode) && ['MeshBasic', 'MeshLambert', 'MeshPhong'].some(name =>
+        // Removing the last map leaves its cached RenderObject in charge
+        // until the source checks the material key again.
+        if ((binding.material.envMap || binding.material.envNode) && ['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
           binding.material[`is${name}Material`] === true || binding.material[`is${name}NodeMaterial`] === true)) {
           let retained = environmentMaterialHistory.get(renderer);
           if (!retained) environmentMaterialHistory.set(renderer, retained = new WeakSet());

@@ -263,6 +263,27 @@ for (const shared of [true, false]) test(`late PBR mesh keeps its own first envi
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const [Material, dispose] of [[THREE.MeshStandardMaterial, false], [THREE.MeshPhysicalNodeMaterial, true]])
+  test(`${Material.name} keeps the last environment after removal until ${dispose ? 'disposal' : 'needsUpdate'}`, async t => {
+    const f = fixture(t); await f.renderer.init();
+    const material = f.mesh.material = new Material({envMap: cube()});
+    const render = () => f.renderer.render(f.scene, f.camera);
+    render();
+    material.envMap = null;
+    render();
+    if (dispose) material.dispose();
+    else material.needsUpdate = true;
+    render();
+    await f.renderer.waitForGPU();
+    assert.equal(material.envMap, null);
+    assert.equal(conversions(f.device).length, 1);
+    const [initial, retained, cleared] = draws(f.device).slice(-3).map(atlas);
+    assert.ok(initial);
+    assert.equal(retained, initial);
+    assert.equal(cleared, undefined);
+    assert.equal(f.renderer._nodeCaptureBytes, 0);
+  });
+
 test('resizing an existing cube PMREM source refuses before callbacks or queued resource retirement', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
   f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });
