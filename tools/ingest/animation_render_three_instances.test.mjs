@@ -146,6 +146,38 @@ test('double-sided transparent native draws keep source order and upload matrice
   assert.equal(b.diagnostics.sourceDraws,1);assert.equal(b.diagnostics.logicalDraws,2);await b.whenIdle();b.dispose();
 });
 
+test('Hi-Z follows resident position, index and active instance uploads, not pending CPU edits',async t=>{
+  const f=fixture(2),ordinary=new T.Mesh(f.g,f.material);
+  f.g.setIndex([0,1,2]);f.mesh.frustumCulled=true;f.scene.add(ordinary);
+  const b=await create(f);t.after(()=>b.dispose());
+  let objects;
+  const options={depthbuffer:{width:64,height:64,sampleCount:1,usage:4},hizCuller:{
+    hasIndirectFirstInstance:true,
+    encodePass1(_,pass){objects=pass.objects;return {indirectBuffer:{},stride:20,needsPass2:false};},
+    encodeFinishOpaque(){},
+  }};
+  const render=()=>{
+    objects=null;b.render(f.camera,frame(),options);
+    return objects?.map(o=>[o.instanceCount,o.boundSphere[0],o.aabbHalfExtents[0]])??null;
+  };
+  const initial=[[2,0,.26],[1,0,.26]];
+  assert.deepEqual(render(),initial);
+  const pos=f.g.attributes.position,mat=f.mesh.instanceMatrix;
+  pos.setX(0,-4.25);pos.setX(1,50);mat.array[12]=-20;mat.array[28]=6;
+  assert.deepEqual(render(),initial);
+  f.g.computeBoundingBox(); // public box includes an edit never sent to the GPU
+  pos.addUpdateRange(0,1);pos.needsUpdate=true;
+  mat.addUpdateRange(28,1);mat.needsUpdate=true;
+  assert.deepEqual(render(),[[2,1,5.26],[1,-2,2.26]]);
+  f.mesh.count=1;
+  assert.deepEqual(render(),[[1,-2,2.26],[1,-2,2.26]]);
+  f.g.index.setX(0,1);f.g.index.needsUpdate=true;
+  assert.deepEqual(render(),[[1,.125,.135],[1,.125,.135]]);
+  mat.array[3]=1;mat.addUpdateRange(3,1);mat.needsUpdate=true;
+  assert.equal(render(),null,'projective instance cannot use an affine bound');
+  assert.equal(f.d.snapshots.at(-1).length,2,'both draws still execute directly');
+});
+
 test('source instance bounds, visibility and layers govern culling without implicit recomputation',async()=>{
   const f=fixture(1),ordinary=new T.Mesh(f.g,f.material);f.mesh.frustumCulled=true;f.scene.add(ordinary);
   f.mesh.setMatrixAt(0,new T.Matrix4().makeTranslation(100,0,0));const b=await create(f,{sortObjects:true});

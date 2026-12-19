@@ -692,6 +692,23 @@ export async function createGpuThreeScene(device,scene,{
       ['MeshMatcapMaterial','matcap'],['MeshMatcapNodeMaterial','matcap']].filter(([name])=>typeof three[name]==='function').map(([name,model])=>[three[name].prototype,model]),
   ]);
   const geometries=new Map(),instances=new Map(),materials=new Map(),deformations=new Map();
+  const hizBoxes=new WeakMap();
+  let hizMatrices;
+  function hizLocalBox(shape){
+    if(shape?.primaryRevision===undefined||!shape.positionBounds)return null;
+    const {primaryRevision,indexRevision,indexBuffer,signature:layout,vertexCount,indexCount}=shape;
+    const vertex=shape.vertexBuffers[0],cached=hizBoxes.get(vertex);
+    if(cached&&cached.primaryRevision===primaryRevision&&cached.indexRevision===indexRevision&&
+        cached.indexBuffer===indexBuffer&&cached.layout===layout&&
+        cached.vertexCount===vertexCount&&cached.indexCount===indexCount)return cached;
+    // Keep just the box, not the per-block scratch for projected heights.
+    const local=shape.positionBounds(0,1,0);
+    if(!local)return null;
+    const {x,y,z,dx,dy,dz}=local;
+    const box={x,y,z,dx,dy,dz,primaryRevision,indexRevision,indexBuffer,layout,vertexCount,indexCount};
+    hizBoxes.set(vertex,box);
+    return box;
+  }
   const pendingDeformations=new Set(),deformationLifetime=new AbortController();
   let textureOwner=null,textureScan=null,frameTextures=null,retainedTextures=new Set();
   const batchHistoryBuffers=new Map();
@@ -3911,6 +3928,7 @@ export async function createGpuThreeScene(device,scene,{
           const gpu=geometries.get(item.geometry);
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           shape=bufferGeometrySnapshot(gpu,device);
+          if(options.hizCuller&&!item.shadowPass)item.hizShape=shape;
           if(item.rigid){
             if(item.rigid.signature!==surfaceSignature(shape,item.rigid.topology))
               fail('PREPARE','Geometry layout changed; call prepare() before drawing it');
@@ -3929,6 +3947,7 @@ export async function createGpuThreeScene(device,scene,{
           const native=instances.get(instanceSource);
           if(!updated.has(native)){native.update({maxAdditionalBytes:Math.max(0,maxInstanceBytes-instanceBytes())});updated.add(native);}
           const snapshot=instanceAttributesSnapshot(native,device);
+          if(options.hizCuller&&!item.shadowPass)item.hizInstances=snapshot;
           if(item.desc[0].paving||item.desc[0].repeated||item.desc[0].backlit)item.studioInstance=snapshot;
           if(item.bindings.some(e=>e.instanceSignature!==snapshot.signature))
             fail('PREPARE','Instance layout changed; call prepare() before drawing it');
@@ -4267,59 +4286,43 @@ export async function createGpuThreeScene(device,scene,{
             !batchHistory?.latest.size&&draws.length>=2&&camera.matrixWorldInverse?.elements){
           const objectBounds=new Array(draws.length).fill(null);
           let eligibleCount=0;
-          const tmpM=new three.Matrix4(),instM=new three.Matrix4();
+          const tmpM=new three.Matrix4(),instM=new three.Matrix4(),worldM=new three.Matrix4();
           for(let ci=0;ci<draws.length;ci++){
             const d=draws[ci],obj=drawObjects[ci]?.object,dMat=drawObjects[ci]?.material;
             if(!obj||obj.frustumCulled===false||obj.isSkinnedMesh||obj.isBatchedMesh||obj.isSprite||
                 obj.isLine||obj.isPoints||obj.morphTargetInfluences?.length>0||
                 (dMat?.displacementMap&&((dMat.displacementScale??1)!==0||(dMat.displacementBias??0)!==0))||
                 d.source?.program||d.source?.nodeProgram||d.source?.bindings?.some(b=>b?.deformation))continue;
-            const g=sourceGeometry(obj),pos=g?.attributes?.position;
-            if(!pos||pos.count<=0)continue;
-            let lx0,ly0,lz0,lx1,ly1,lz1;
-            if(g.boundingBox&&Number.isFinite(g.boundingBox.min.x)&&Number.isFinite(g.boundingBox.max.x)){
-              lx0=g.boundingBox.min.x;ly0=g.boundingBox.min.y;lz0=g.boundingBox.min.z;
-              lx1=g.boundingBox.max.x;ly1=g.boundingBox.max.y;lz1=g.boundingBox.max.z;
-            }else if(!pos.isInterleavedBufferAttribute&&pos.array instanceof Float32Array){
-              lx0=ly0=lz0=Infinity;lx1=ly1=lz1=-Infinity;
-              const arr=pos.array,st=pos.itemSize||3;
-              for(let vi=0;vi<pos.count;vi++){
-                const x=arr[vi*st],y=arr[vi*st+1],z=arr[vi*st+2];
-                if(x<lx0)lx0=x;if(x>lx1)lx1=x;if(y<ly0)ly0=y;if(y>ly1)ly1=y;if(z<lz0)lz0=z;if(z>lz1)lz1=z;
-              }
-            }else if(typeof pos.getX==='function'){
-              lx0=ly0=lz0=Infinity;lx1=ly1=lz1=-Infinity;
-              for(let vi=0;vi<pos.count;vi++){
-                const x=pos.getX(vi),y=pos.getY(vi),z=pos.getZ(vi);
-                if(x<lx0)lx0=x;if(x>lx1)lx1=x;if(y<ly0)ly0=y;if(y>ly1)ly1=y;if(z<lz0)lz0=z;if(z>lz1)lz1=z;
-              }
-            }else continue;
-            if(!Number.isFinite(lx0)||!Number.isFinite(lx1))continue;
+            // Public boxes, positions and matrices may all describe a different
+            // upload. Only the snapshots used by this draw can justify rejection.
+            const inst=d.source?.hizInstances,cnt=inst?.instanceCount;
+            if((obj.isInstancedMesh&&!inst)||(inst&&(!cnt||cnt>512)))continue;
+            const local=hizLocalBox(d.source?.hizShape);
+            if(!local)continue;
+            const {x,y,z,dx,dy,dz}=local;
             let wMinX=Infinity,wMinY=Infinity,wMinZ=Infinity,wMaxX=-Infinity,wMaxY=-Infinity,wMaxZ=-Infinity;
             const expandMat=e=>{
-              const xs=[lx0,lx1],ys=[ly0,ly1],zs=[lz0,lz1];
-              for(let xi=0;xi<2;xi++)for(let yi=0;yi<2;yi++)for(let zi=0;zi<2;zi++){
-                const vx=xs[xi],vy=ys[yi],vz=zs[zi];
-                const wx=e[0]*vx+e[4]*vy+e[8]*vz+e[12];
-                const wy=e[1]*vx+e[5]*vy+e[9]*vz+e[13];
-                const wz=e[2]*vx+e[6]*vy+e[10]*vz+e[14];
-                if(wx<wMinX)wMinX=wx;if(wx>wMaxX)wMaxX=wx;
-                if(wy<wMinY)wMinY=wy;if(wy>wMaxY)wMaxY=wy;
-                if(wz<wMinZ)wMinZ=wz;if(wz>wMaxZ)wMaxZ=wz;
-              }
+              if(e[3]!==0||e[7]!==0||e[11]!==0||e[15]!==1)return false;
+              const cx=e[0]*x+e[4]*y+e[8]*z+e[12],ex=Math.abs(e[0])*dx+Math.abs(e[4])*dy+Math.abs(e[8])*dz;
+              const cy=e[1]*x+e[5]*y+e[9]*z+e[13],ey=Math.abs(e[1])*dx+Math.abs(e[5])*dy+Math.abs(e[9])*dz;
+              const cz=e[2]*x+e[6]*y+e[10]*z+e[14],ez=Math.abs(e[2])*dx+Math.abs(e[6])*dy+Math.abs(e[10])*dz;
+              wMinX=Math.min(wMinX,cx-ex);wMaxX=Math.max(wMaxX,cx+ex);
+              wMinY=Math.min(wMinY,cy-ey);wMaxY=Math.max(wMaxY,cy+ey);
+              wMinZ=Math.min(wMinZ,cz-ez);wMaxZ=Math.max(wMaxZ,cz+ez);
+              return true;
             };
-            if(obj.isInstancedMesh){
-              const cnt=obj.count|0;
-              if(!obj.instanceMatrix?.array||cnt<=0||cnt>512)continue;
-              for(let ii=0;ii<cnt;ii++){
-                instM.fromArray(obj.instanceMatrix.array,ii*16);
-                tmpM.multiplyMatrices(obj.matrixWorld,instM);
-                expandMat(tmpM.elements);
+            if(inst){
+              if(!hizMatrices||hizMatrices.length<cnt*16)hizMatrices=new Float32Array(cnt*16);
+              if(!inst.copyPrimaryFloats?.(hizMatrices.subarray(0,cnt*16)))continue;
+              worldM.fromArray(d.worldMatrix);
+              let ii=0;
+              for(;ii<cnt;ii++){
+                instM.fromArray(hizMatrices,ii*16);
+                if(!expandMat(tmpM.multiplyMatrices(worldM,instM).elements))break;
               }
-            }else{
-              expandMat(obj.matrixWorld.elements);
-            }
-            if(!Number.isFinite(wMinX)||!Number.isFinite(wMaxX))continue;
+              if(ii!==cnt)continue;
+            }else if(!expandMat(d.worldMatrix))continue;
+            if(!Number.isFinite(wMinX+wMaxX+wMinY+wMaxY+wMinZ+wMaxZ))continue;
             const cx=0.5*(wMinX+wMaxX),cy=0.5*(wMinY+wMaxY),cz=0.5*(wMinZ+wMaxZ);
             const ex=Math.max(0.5*(wMaxX-wMinX),1e-4)+0.01;
             const ey=Math.max(0.5*(wMaxY-wMinY),1e-4)+0.01;
