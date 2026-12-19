@@ -457,20 +457,26 @@ test('single-map edits refresh the saved comparison even while pairing is paused
 
 test('large packed edits touch only changed channels and consume normals only for folded green',()=>{
   const side=129;
-  for(const separateVariance of [false,true]){
+  for(const separateVariance of [false,true])for(const repeatNormal of [false,true]){
     const d=textureDevice(),n=make(side,side),r=make(side,side);
     const data=r.image.data=new Uint8Array(side*side*4+1).subarray(1);
     data.fill(255);
     r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
     const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n,separateVariance}]]);
-    const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+    // With only enough room for the bases, a deferred upload cannot
+    // repair lost channels by writing a cached mip chain.
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints,
+      ...(repeatNormal?{maxTextureBytes:8*side*side*8}:{})});
     try{
       p.prepare([n,r]);
       const binding=p.binding(r);
       for(let mask=1;mask<=(separateVariance?7:15);mask++){
         for(let c=0;c<4;c++)if(mask&(1<<c))data[data.length-4+c]^=31;
         const before=d.mipPasses.length;
+        const writes=p.diagnostics.writeCalls;
+        if(repeatNormal)n.needsUpdate=true;
         r.needsUpdate=true;p.update([r,n]);
+        assert.equal(p.diagnostics.writeCalls-writes,repeatNormal?2:1);
         assert.equal(binding.roughnessMode,separateVariance?2:1);
         assert.equal(d.mipPasses.length-before,7);
         for(const pass of d.mipPasses.slice(before)){
@@ -489,6 +495,44 @@ test('large packed edits touch only changed channels and consume normals only fo
           assert.equal(binding.roughnessMode,alpha===255?2:1);
           assert.equal(d.mipPasses.at(-1).pipeline.fragment.targets[0].writeMask,10,'refresh green and alpha');
         }
+      }
+    }finally{p.dispose();}
+  }
+});
+
+test('replaying edited packed levels rebuilds cumulative channels and samples normals only for folded green',()=>{
+  const side=129,levels=7;
+  for(const separateVariance of [false,true])for(const green of [false,true]){
+    const d=textureDevice(),n=make(side,side,T.RGFormat),r=make(side,side);
+    r.image.data.fill(255);r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n,separateVariance}]]);
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+    try{
+      p.prepare([n,r]);
+      const binding=p.binding(r),mode=separateVariance?2:1;
+      r.image.data[0]=0;r.needsUpdate=true;p.update([r,n]);
+      n.offset.x=1;p.update([n,r]);
+      r.image.data[green?1:2]=0;r.needsUpdate=true;p.update([n,r]);
+      assert.equal(binding.roughnessMode,0);
+      for(const order of [[n,r],[r,n]]){
+        const events=[];
+        n.onUpdate=()=>events.push(n);
+        // The normal can already be current when roughness is uploaded.
+        r.onUpdate=()=>{events.push(r);assert.equal(binding.roughnessMode,order[0]===n?mode:0);};
+        n.offset.x=0;
+        const before=p.diagnostics;
+        r.needsUpdate=n.needsUpdate=true;p.update(order);
+        assert.deepEqual(events,order);
+        assert.equal(binding.roughnessMode,mode);
+        assert.equal(p.diagnostics.mipPasses-before.mipPasses,levels);
+        assert.equal(p.diagnostics.writeCalls-before.writeCalls,levels+2);
+        for(const pass of d.mipPasses.slice(-levels)){
+          assert.equal(pass.pipeline.fragment.targets[0].writeMask,green?3:5);
+          assert.equal(pass.groups.get(0).entries.length,green&&!separateVariance?3:2);
+          assert.equal(pass.desc.colorAttachments[0].loadOp,'load');
+        }
+        const stable=p.diagnostics;p.update(order);assert.deepEqual(p.diagnostics,stable);
+        n.offset.x=1;p.update(order);
       }
     }finally{p.dispose();}
   }
@@ -536,6 +580,36 @@ test('inactive uploads retain only matching typed pairs and never reuse another 
       assert.equal(p.diagnostics.mipPasses-before.mipPasses,levels.length);
     }finally{p.dispose();}
   }
+});
+
+test('full GPU pool can fold an edited green from accepted bases until a partial write',()=>{
+  const side=129,tail=4*(4096+1024+256+64+16+4+1);
+  const d=textureDevice(),n=make(side,side,T.RGFormat),r=make(side,side),fill=make(512,512);
+  n.image.data.fill(128);r.image.data.fill(0);
+  r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+  const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
+  const maxTextureBytes=fill.image.data.byteLength+6*side*side+tail;
+  const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes});
+  try{
+    p.prepare([n,r,fill]);
+    const binding=p.binding(r),before=p.diagnostics;
+    assert.equal(before.textureBytes,maxTextureBytes);
+    // The pending alternating slopes would broaden roughness. Only the
+    // green edit is uploaded, so the accepted directions are still flat.
+    const pending=n.image.data,packed=r.image.data;
+    for(let i=0;i<pending.length;i+=2)pending[i]=i&2?51:204;
+    for(let i=1;i<packed.length;i+=4)packed[i]=40;
+    r.needsUpdate=true;p.update([r,n]);
+    assert.equal(binding.roughnessMode,1);
+    assert.deepEqual([...p.nativeTexture(r).levels.at(-1)],[0,40,0,0]);
+    assert.equal(p.diagnostics.allocations,before.allocations);
+    assert.equal(p.diagnostics.mipPasses,before.mipPasses);
+    packed.fill(255);
+    r.addUpdateRange(0,4);r.needsUpdate=true;p.update([r,n]);
+    assert.equal(binding.roughnessMode,0);
+    assert.equal(p.diagnostics.mipPasses-before.mipPasses,7);
+    assert.equal(p.diagnostics.writeCalls-before.writeCalls,9,'only the partial write follows the complete chain');
+  }finally{p.dispose();}
 });
 
 test('single-level normals need only the intermediate levels during a roughness refresh',()=>{

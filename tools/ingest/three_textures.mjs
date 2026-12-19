@@ -1074,6 +1074,21 @@ export function createGpuThreeTextures(device,{
   function matchesTail(x,y,separateVariance){
     return x.tail&&x.tail.dependents===y.dependents&&x.tail.separateVariance===separateVariance;
   }
+  function needsFold(tail){
+    return !tail.separateVariance&&(tail.changed&GREEN)!==0;
+  }
+  function samePair(old,n,b,normalVersion,separateVariance){
+    return old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===normalVersion&&
+      !!old.separateVariance===separateVariance;
+  }
+  function canReplay(x,y,previous,next){
+    if(!next||!matchesTail(x,y,next.separateVariance))return false;
+    if(!x.tail.changed)return true;
+    // A partial replay is useful only when returning to a previous pair.
+    // Live edits can use the current GPU levels without uploading them.
+    return !next.fromBase&&!samePair(previous,next.normalTexture,next.normalResource,
+      next.normalVersion,next.separateVariance);
+  }
   function residentPair(t,a,hint,normal,fromBase,old){
     const n=hint.normalTexture,b=normal?.resource;
     const x=a.filterShape,y=b?.filterShape;
@@ -1087,10 +1102,9 @@ export function createGpuThreeTextures(device,{
       x.opaque=opaqueAlpha(x.roughness,x.width,x.height);
     const separateVariance=!!(hint.separateVariance&&x.opaque);
     const normalVersion=y.normalVersion??b.sourceVersion;
-    if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===normalVersion&&
-       !!old.separateVariance===separateVariance)return old;
+    if(samePair(old,n,b,normalVersion,separateVariance))return old;
     let tailStart=0,tailFormat;
-    if(!fromBase&&!matchesTail(x,y,separateVariance)){
+    if(!fromBase&&(!matchesTail(x,y,separateVariance)||needsFold(x.tail))){
       // Reuse resident normal levels up to the first uneven reduction.
       // Beyond it the ordinary bilinear chain may omit entire directions.
       let pixels=0;
@@ -1108,11 +1122,18 @@ export function createGpuThreeTextures(device,{
         const spare=maxTextureBytes-textureBytes;
         if(y.packedRG&&pixels*2<=spare&&(separateVariance||pixels*4>spare))tailFormat='rg8unorm';
         else if(pixels*4<=spare)tailFormat='rgba8unorm';
-        else if(y.levels<x.levels-1)return null;
-        else tailStart=0;
+        else{
+          // A base-only normal cannot supply the remaining reductions.
+          // Reuse the two accepted snapshots if GPU scratch is exhausted.
+          if(y.levels<x.levels-1){
+            if(!x.roughness||!y.normals)return null;
+            fromBase=true;
+          }
+          tailStart=0;
+        }
       }
     }
-    return {...hint,separateVariance,normalResource:b,normalVersion,tailStart,tailFormat};
+    return {...hint,separateVariance,normalResource:b,normalVersion,tailStart,tailFormat,fromBase};
   }
   // A cold roughness upload can wait for its normal instead of generating
   // two pyramids. Publish ordinary levels before any upload callback can
@@ -1131,35 +1152,45 @@ export function createGpuThreeTextures(device,{
   }
   function refreshPair(t,d,a,hint,roughness,initial,previous=a.conditioned,changed=initial?RGBA:0){
     const x=a.filterShape,normal=records.get(hint.normalTexture),y=normal?.resource.filterShape;
-    // Large saved maps are for channel comparisons. Keep genuine large
-    // single-map edits on the GPU instead of re-filtering both maps in JS.
+    // Prefer the GPU for large single-map edits.
     const normals=y&&(pairUploads.get(y)??(y.filterSingle?y.normals:null));
-    const fromBase=!!(roughness&&normals);
-    // A level-zero write leaves the old mips intact. Only the immediate
-    // upload path can rely on that, since a callback can flush waiting maps.
-    const retained=!fromBase&&(previous?.separateVariance||!(changed&GREEN))?previous:null;
-    const next=residentPair(t,a,hint,normal,fromBase,a.conditioned??retained);
+    // A redundant normal upload does not turn a large single-map edit
+    // into a two-map change. Keep the resident filter even across a
+    // callback that temporarily required ordinary mips.
+    const freshPair=!!(roughness&&normals&&!(x.gpuFiltered&&y.normalVersion!==undefined));
+    // A level-zero write leaves the old mips intact. A callback flush
+    // clears both the active pairing and any pending channel mask.
+    const retained=!freshPair&&(previous?.separateVariance||!(changed&GREEN))?previous:null;
+    const next=residentPair(t,a,hint,normal,freshPair,a.conditioned??retained);
     if(!initial&&(a.conditioned??null)===next)return;
+    let gpuFiltered=true;
     if(next&&next===retained){
       // The normal is unchanged. Keep its variance and every untouched
       // channel at the original footprint, including folded green.
       downsample(a,d,false,null,next.separateVariance?changed&RGB:changed);
-    }else if(next&&matchesTail(x,y,next.separateVariance)){
+    }else if(canReplay(x,y,previous,next)){
+      // On reactivation restore the original footprints, then replace only
+      // the edited components from GPU level zero. The CPU levels stay
+      // unchanged, so every replay must apply the same cumulative mask.
       writeMips(a,x.tail.levels);
-    }else if(next&&roughness&&normals){
+      gpuFiltered=x.tail.changed!==0;
+      if(gpuFiltered)downsample(a,d,false,needsFold(x.tail)?next:null,x.tail.changed);
+    }else if(next?.fromBase){
+      gpuFiltered=false;
       const {width,height,sampler}=x;
+      const acceptedNormals=normals??y.normals;
       const mips=foldToksvigNormalVarianceMips(
-        {width,height,channels:y.packedRG?2:4,data:normals},{width,height,data:roughness},
+        {width,height,channels:y.packedRG?2:4,data:acceptedNormals},{width,height,data:roughness??x.roughness},
         {wrapX:sampler.addressModeU,wrapY:sampler.addressModeV,directional:true,separateVariance:next.separateVariance});
       writeMips(a,mips);
       // A single even 2x2 reduction already has the full footprint on
       // the GPU. Longer or uneven chains can lose both Kaiser weights
       // and directional moments when only one map is uploaded again.
-      const added=(x.roughness?0:mips[0].data.byteLength)+(y.normals?0:normals.byteLength);
+      const added=(x.roughness?0:mips[0].data.byteLength)+(y.normals?0:acceptedNormals.byteLength);
       if(Math.max(width,height)>2&&makeRoom(added)){
         snapshotBytes+=added;
         x.roughness??=mips[0].data;
-        y.normals=normals;
+        y.normals=acceptedNormals;
         // A material can temporarily disable this pairing. Replaying
         // large, unchanged maps through the resident GPU estimate would
         // lose directional moments and the original Kaiser footprint.
@@ -1169,7 +1200,7 @@ export function createGpuThreeTextures(device,{
           if(makeRoom(bytes)){
             mips[0].data=x.roughness;
             const dependents=y.dependents??=new Set();
-            retainTail(x,{bytes,dependents,separateVariance:next.separateVariance,levels:mips});
+            retainTail(x,{bytes,dependents,separateVariance:next.separateVariance,levels:mips,changed:0});
           }
         }
       }
@@ -1183,7 +1214,10 @@ export function createGpuThreeTextures(device,{
       downsample(a,d,false,next,writeMask);
     }
     a.conditioned=next;
-    if(next)stats.conditionedUploads++;
+    if(next){
+      if(!x.filterSingle)x.gpuFiltered=gpuFiltered;
+      stats.conditionedUploads++;
+    }
   }
   // Uniform order can put roughness first, and a later normal-only upload
   // can change its mips. Resolve against resident versions after the whole
@@ -1196,8 +1230,13 @@ export function createGpuThreeTextures(device,{
       const a=records.get(t)?.resource;
       if(!a?.filterShape||a.filterShape.packedRG)continue;
       const x=a.filterShape;
+      const pending=waiting.get(t);
       const needsLevels=waiting.delete(t)&&!a.conditioned;
-      refreshPair(t,d,a,hint,pairUploads.get(x)??(x.filterSingle?x.roughness:null),needsLevels);
+      // Only the upload that owns this exact base can reuse the live
+      // channels. Aliases may have replaced it earlier in the batch.
+      const live=needsLevels&&pending.shape===x?pending:null;
+      refreshPair(t,d,a,hint,pairUploads.get(x)??(x.filterSingle?x.roughness:null),needsLevels,
+        live?.old,live?.changed);
     }
   }
   // A new use can invalidate a previous filter without a texture upload.
@@ -1388,9 +1427,15 @@ export function createGpuThreeTextures(device,{
               if(previous?.roughness){
                 a.filterShape.roughness=previous.roughness;
                 const active=hint?.kind==='toksvig-roughness'&&old?.kind===hint.kind;
-                changed=refreshBase(previous.roughness,data,active?RGBA:0);
+                changed=refreshBase(previous.roughness,data,active||previousTail?RGBA:0);
                 matchedBase=changed===0;
-                if(matchedBase&&previousTail)retainTail(a.filterShape,previousTail);
+                if(!a.filterShape.filterSingle)a.filterShape.gpuFiltered=!matchedBase||previous.gpuFiltered;
+                if(previousTail){
+                  // Independent variance depends only on the normal. The
+                  // opaque-base check still controls whether it may be used.
+                  previousTail.changed|=previousTail.separateVariance?changed&RGB:changed;
+                  if(previousTail.changed!==RGBA)retainTail(a.filterShape,previousTail);
+                }
               }
             }
             if(inactive?.normals||hint?.kind==='normal'&&(previous?.normals||pairUploads.has(t))){
@@ -1438,13 +1483,16 @@ export function createGpuThreeTextures(device,{
         // UVs and storage mode. A callback flush replaces it with ordinary
         // levels and clears the old pairing before it becomes observable.
         const reuse=old?.kind===hint.kind&&matchedBase;
+        const ordinary=!old&&matchedBase;
         if(reuse)a.conditioned=old;
         if(a.filterShape.linear&&
             conditioningHints.get(hint.normalTexture)?.kind==='normal'&&
             records.get(hint.normalTexture)?.version!==hint.normalTexture.version){
           if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,a.filterShape.roughness??roughness.slice());
-          waiting.set(t,{a,d});
-        }else refreshPair(t,d,a,hint,roughness,!reuse,old,changed);
+          // If ordinary levels already match, callbacks can use them
+          // directly. finishPairs still checks the pairing after upload.
+          if(!ordinary)waiting.set(t,{a,d,shape:a.filterShape,old,changed});
+        }else refreshPair(t,d,a,hint,roughness,!reuse&&!ordinary,old,changed);
       }else if(old||!matchedBase){
         // An identical full write leaves ordinary levels valid on this
         // residency. Leaving a conditioned role still needs a fresh chain.

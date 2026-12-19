@@ -218,11 +218,16 @@ when several materials share the map.
 - For larger typed pairs, spare space in the same allowance can hold
   the derived roughness levels. A temporary change in normal strength,
   UV alignment or shared use restores ordinary filtering. Once eligible
-  again, the pair can recover the exact levels if the normal residency,
-  accepted pixels and variance channel still match. Identical full
-  uploads during the interruption preserve that match. Changing normal
-  directions or retiring a normal releases its dependent chains. Remaining
-  optional levels yield space to accepted bases and cutout chains first.
+  again, the pair can recover the original channels if the normal residency
+  and variance channel still match. For a partially edited map, recovery
+  writes the saved levels and rebuilds only the edited channels from GPU
+  level zero. This costs one write per saved level in addition to the
+  masked mip passes. Only a change to folded roughness needs the normal
+  again. Re-uploading both maps unchanged preserves this mix of footprints
+  even when an upload callback requires ordinary levels in between.
+  Changing normal directions or retiring a normal releases its dependent
+  chains. Remaining optional levels yield space to accepted bases and
+  cutout chains first.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
   Each roughness level incorporates the spread between directions at
   the preceding normal level. Odd dimensions use area weights for normal
@@ -245,8 +250,10 @@ when several materials share the map.
   is tight or the variance already lives in a separate channel.
   These levels are released after submission. The public normal map
   retains its ordinary levels. If temporary levels exceed the remaining
-  texture budget, the GPU uses the public normal chain when available
-  and ordinary roughness mips otherwise.
+  texture budget, the GPU uses the public normal chain when available.
+  A base-only normal can instead use the CPU Kaiser filter when both
+  accepted typed bases are still available. Otherwise the texture keeps
+  ordinary roughness mips.
   An explicit GPU write to a map prevents the owner from
   treating it as a generated chain until a fresh upload.
 

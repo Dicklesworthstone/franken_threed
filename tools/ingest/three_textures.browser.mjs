@@ -483,6 +483,26 @@ export async function runThreeTextureSceneChecks(device,T){
         for(let i=0;i<line.image.data.length;i+=4)line.image.data[i]=109;
         line.needsUpdate=true;pool.update([line,smooth]);
         await check(line,7,[109,1,193,255],'occlusion edit keeps the folded roughness ridge');
+        smooth.offset.x=.25;pool.update([line,smooth]);
+        for(let i=2;i<line.image.data.length;i+=4)line.image.data[i]=71;
+        line.needsUpdate=true;pool.update([smooth,line]);
+        line.image.data.fill(0); // No upload request for these pixels.
+        for(const batch of [[line,smooth],[smooth,line]]){
+          smooth.offset.x=.25;pool.update(batch);
+          smooth.offset.x=0;pool.update(batch);
+          await check(line,7,[109,1,71,255],'recover ridge and both accepted edits after UV mismatch');
+        }
+        // The same ridge has different footprints in the GPU-edited red
+        // and original green. A callback observes complete ordinary levels
+        // while the normal is pending, then both footprints must return.
+        line.image.data.set(bytes);
+        for(let i=0;i<bytes.length;i+=4)line.image.data[i]=bytes[i+1];
+        line.needsUpdate=true;pool.update([line,smooth]);
+        await check(line,7,[255,1,193,255],'edited red and original green use distinct footprints');
+        line.onUpdate=()=>line.image.data.fill(0);
+        line.needsUpdate=smooth.needsUpdate=true;pool.update([line,smooth]);
+        line.onUpdate=null;
+        await check(line,7,[255,1,193,255],'identical pair after callback restores both footprints');
         line.image.data.fill(255);
         line.needsUpdate=true;pool.update([smooth,line]);
         await check(line,7,[255,255,255,255],'changed large map replaces the old levels');
@@ -689,10 +709,15 @@ export async function runThreeTextureSceneChecks(device,T){
       for(let i=0;i<orm.image.data.length;i+=4)orm.image.data[i]=76;
       orm.needsUpdate=true;
       const redEdit=await sample();
+      m.normalScale.setScalar(.5);
+      const paused=await sample();
+      m.normalScale.setScalar(1);
+      const recovered=await sample();
       n.needsUpdate=true;
       const edited=await sample();
-      const samples={reference,reduced,restored,flat,resumed,redEdit,edited};
-      if(restored!==reference||resumed!==reference||redEdit!==reference||Math.min(reduced,flat,edited)<=reference)
+      const samples={reference,reduced,restored,flat,resumed,redEdit,paused,recovered,edited};
+      if(restored!==reference||resumed!==reference||redEdit!==reference||recovered!==reference||
+          Math.min(reduced,flat,paused,edited)<=reference)
         throw Error('large normal activation '+JSON.stringify(samples));
       results.push({name:'large typed pair across normal strength edits',...samples});
       bridge.dispose();bridge=null;
