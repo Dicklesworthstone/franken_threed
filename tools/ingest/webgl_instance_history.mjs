@@ -196,6 +196,24 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       (next[start + 6] ^ prior[start + 6]) | (next[start + 7] ^ prior[start + 7])) === 0) start += 8;
     while (start < end && next[start] === prior[start]) start++;
     if (start === end) return image;
+    // Two distant edits can bracket an entire unchanged mesh. Probe only
+    // the middle gap and require at least 64 KiB of identical raw words
+    // before spending a second write. Dense edits keep the single span.
+    const minGap = 16 * 1024;
+    if (end - start >= minGap + 2) {
+      const mid = start + ((end - start) >>> 1);
+      if (next[mid] === prior[mid]) {
+        let left = mid, right = mid + 1;
+        while (left > start && next[left - 1] === prior[left - 1]) left--;
+        while (right < end && next[right] === prior[right]) right++;
+        if (right - left >= minGap) {
+          const accepted = updateRangesFloat32(source, image, [
+            {start, count: left - start}, {start: right, count: end - right},
+          ], writeSpan);
+          if (accepted) return accepted;
+        }
+      }
+    }
     if (end - start > next.length / 2) {
       const full = copy(source);
       writeSpan(start, new Uint32Array(full.buffer, start * 4, end - start));

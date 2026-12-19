@@ -267,24 +267,65 @@ test('resident uploads snapshot only the merged words before any device call', (
   history.dispose();
 });
 
-test('failed sparse submission keeps the previous image available to other residents', () => {
+test('full resident updates skip a large identical middle and snapshot both ends before writing', () => {
+  const d = geometryDevice(), history = createWebGLInstanceHistory({geometry: true}), gl = oracle();
+  const n = 90000, a = new T.BufferAttribute(new Float32Array(n + 1).subarray(1), 3);
+  const words = new Uint32Array(a.array.buffer, a.array.byteOffset, n);
+  words.fill(0x7fc00011, 100, n - 100);
+  const b = a.clone(), expected = new Uint32Array(b.array.buffer);
+  const g = new T.BufferGeometry().setAttribute('position', a);
+  const gpu = createGpuBufferGeometry(d, g, {sceneOwnedBuffers: true, instanceHistory: history});
+  const buffer = gpu.vertexBuffer;
+  gl.update(b, 0);
+  let callbacks = 0;
+  a.onUpload(() => callbacks++);
+  const update = () => {
+    const begin = d.writes.length;
+    a.needsUpdate = b.needsUpdate = true;
+    gl.update(b, 0); gpu.update();
+    assert.equal(gpu.vertexBuffer, buffer);
+    assert.deepEqual(new Uint8Array(buffer.data), gl.get(b).buffer.bytes);
+    return d.writes.slice(begin).map(w => [w.offset, w.input.byteLength]);
+  };
+  words[1] = expected[1] = 0x80000000;
+  words[n-1] = expected[n-1] = 0x7fc00456;
+  const send = d.queue.writeBuffer;
+  d.queue.writeBuffer = (...args) => {
+    send(...args);
+    words[n-1] = 12; // too late for the second write of this request
+  };
+  assert.deepEqual(update(), [[4, 4], [(n-1)*4, 4]]);
+  d.queue.writeBuffer = send;
+  expected[n-1] = 12;
+  assert.deepEqual(update(), [[(n-1)*4, 4]]);
+  assert.deepEqual(update(), []);
+  words.fill(1); expected.fill(1);
+  assert.deepEqual(update(), [[0, n*4]]);
+  assert.equal(callbacks, 4);
+  gpu.dispose(); history.dispose();
+});
+
+for (const full of [false, true]) test(`failed sparse submission keeps the previous image available to other residents (full=${full})`, () => {
   const d = geometryDevice(), history = createWebGLInstanceHistory({geometry: true});
   const a = new T.BufferAttribute(new Float32Array(30000), 3);
   const g = new T.BufferGeometry().setAttribute('position', a);
   const options = {sceneOwnedBuffers: true, instanceHistory: history};
   const first = createGpuBufferGeometry(d, g, options), second = createGpuBufferGeometry(d, g, options);
-  a.array[2] = 2; a.array[900] = 9; a.addUpdateRange(2, 1); a.addUpdateRange(900, 1); a.needsUpdate = true;
+  const tail = full ? 29999 : 900;
+  a.array[2] = 2; a.array[tail] = 9;
+  if (!full) { a.addUpdateRange(2, 1); a.addUpdateRange(tail, 1); }
+  a.needsUpdate = true;
   const send = d.queue.writeBuffer;
   d.queue.writeBuffer = (...args) => {
-    if (args[1] === 900 * 4) throw Error('second range failed');
+    if (args[1] === tail * 4) throw Error('second range failed');
     send(...args);
   };
   assert.throws(() => first.update(), /second range failed/);
-  assert.equal(a.updateRanges.length, 2);
+  assert.equal(a.updateRanges.length, full ? 0 : 2);
   d.queue.writeBuffer = send;
-  a.clearUpdateRanges(); a.addUpdateRange(900, 1);
+  a.clearUpdateRanges(); a.addUpdateRange(tail, 1);
   second.update();
-  const expected = new Float32Array(30000); expected[900] = 9;
+  const expected = new Float32Array(30000); expected[tail] = 9;
   assert.deepEqual(new Float32Array(second.vertexBuffer.data), expected);
   assert.deepEqual(history.capture(a), expected);
   first.dispose(); second.dispose(); history.dispose();
