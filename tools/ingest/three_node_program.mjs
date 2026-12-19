@@ -2040,7 +2040,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // property change other than a uniform value re-keys, as capture would.
     for (const key in material) {
       const value = material[key];
-      if (value !== null && typeof value === 'object') { token.put(key); putTexture(token, value, false, entry.sampledMaps); }
+      if (value !== null && typeof value === 'object') {
+        token.put(key);
+        const slot = entry.sampledSlots?.get(key);
+        if (slot && entry.sampledMapNodes.get(slot) !== value) token.checkSlots = true;
+        putTexture(token, value, false, entry.sampledMaps, slot);
+      }
       else if (typeof value === 'number' && !RETAINED_ENUMS.has(key)) { token.put(key); token.put(value > 0); }
       else if (typeof value !== 'function') { token.put(key); token.put(value); }
     }
@@ -2088,6 +2093,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const entry = record.entry;
     const token = retainedToken(material, object, context, entry, new RetainedToken(record.token));
     if (!token.matches) return null;
+    if (token.checkSlots) {
+      const state = nodeStates.get(entry.descriptor);
+      if (materialMapSignature(material, state.textureFiltering) !== state.materialMapSignature) return null;
+    }
     // Uploads and sampler changes can reuse the graph, but still validate the
     // current image, layout and aliases before accepting this retained draw.
     if ((entry.layeredSamplers || token.checkMaps) && textureSignature(entry.textureNodes, entry.textureReferences,
@@ -2836,9 +2845,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // instead of rebuilding that constructor and repeating onInit next frame.
     if (geometryKey !== null) key = keyOf(preparedMaterial, object, context, lights, environment,
       instanceSignature, skinSignature, morphSignature, fogKey, clippingKey);
+    // MaterialColor and other built-in nodes read a live material property.
+    // Track only direct references known to feed a sampled 2D binding.
+    let sampledSlots = null;
+    if (sampledMapNodes && textureReferences.size) for (const node of sampledMapNodes.keys()) {
+      const reference = textureReferences.get(node.getBase());
+      if (reference?.material === material && reference.properties.length === 1 && MATERIAL_MAPS.has(reference.properties[0]))
+        (sampledSlots ??= new Map()).set(reference.properties[0], node);
+    }
     const entry = {key, passId, descriptor, builder, sharedBuilder, material, sourceMaterial: renderer._currentSourceMaterial ?? null,
       object, geometry: object.geometry, shaders, pmremNodes, pmremSignature: pmremKey,
-      textureNodes, textureReferences, textureSignature: signature, layeredSamplers, sampledMapNodes,
+      textureNodes, textureReferences, textureSignature: signature, layeredSamplers, sampledMapNodes, sampledSlots,
       storageNodes, storageSignature: storageKey, uniformNodes, skinUniforms, uniformSignature: uniformKey,
       attributeNodes, attributeSignature: attributeKey};
     entry.onDispose = () => retire(entry);

@@ -180,6 +180,35 @@ test('exchanging a sampled map separates live sampler selection from the install
   assert.deepEqual(reads, Array(5).fill(['getUpdateType', 'updateReference']).flat());
 });
 
+test('materialColor keeps material.map exchanges at NodeFrame frequency and validates the new image', async t => {
+  const f = await fixture(t, 2, true), other = f.texture.clone(), reads = [];
+  other.source = new N.TextureSource({data: f.data.slice().fill(.75), width: 2, height: 2});
+  t.after(() => other.dispose());
+  let updates = 0;
+  const scale = N.TSL.uniform(1).onObjectUpdate(() => { updates++; return 1; });
+  f.material.map = f.texture;
+  f.material.fragmentNode = N.TSL.materialColor.mul(scale);
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  for (const key of ['getUpdateType', 'updateReference']) {
+    const method = scale[key];
+    Object.defineProperty(scale, key, {get() { reads.push(key); return method; }});
+  }
+  f.material.map = other; draw();
+  f.material.map = f.texture; draw();
+  await f.renderer.waitForGPU();
+  assert.deepEqual(reads, ['getUpdateType', 'updateReference', 'getUpdateType', 'updateReference']);
+  assert.equal(updates, 3);
+  const views = draws(f).map(draw => [...draw.groups.values()].flatMap(({group}) =>
+    group.entries.map(entry => entry.resource.texture).filter(Boolean))[0]);
+  assert.notEqual(views[0], views[1]);
+  assert.equal(views[0], views[2]);
+  other.image.data = new Float32Array(1); other.needsUpdate = true;
+  f.material.map = other;
+  assert.throws(draw, /byte|data|storage/i);
+  assert.equal(updates, 3);
+});
+
 test('two sampled maps can trade equal-version textures without walking update properties again', async t => {
   const f = await fixture(t, 2, true), other = f.texture.clone(), reads = [];
   other.source = new N.TextureSource({data: f.data.slice().fill(.5), width: 2, height: 2});
