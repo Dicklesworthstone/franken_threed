@@ -198,7 +198,10 @@ when several materials share the map.
   fit. A resident normal counts once across all roughness maps that
   share it. When the pairing and saved bytes match,
   a single-map upload leaves the derived levels in place and still
-  notifies the application. A partial upload or native write invalidates
+  notifies the application. A matching normal upload still writes
+  level zero but can keep its ordinary mips. The same applies to
+  repeated ordinary uploads while a pair or cutout is inactive.
+  A partial upload or native write invalidates
   the affected snapshot. For pairs up to 16,384 texels, a change to one
   map can also reuse the saved companion for Kaiser filtering. Larger
   single-map edits use the resident GPU filter. If both maps upload

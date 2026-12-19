@@ -208,6 +208,36 @@ test('typed pairs use the queued bytes in either order with callbacks and base-o
   }
 });
 
+test('verified identical normal uploads retain ordinary mips but still write the base and notify',()=>{
+  for(const webglVersioning of [false,true])for(const rg of [true,false])for(const enhanced of [false,true]){
+    const d=textureDevice(),n=make(5,4,rg?T.RGFormat:T.RGBAFormat),r=make(5,4);
+    const row=rg?10:20,pitch=rg?16:24;
+    n.unpackAlignment=8;n.flipY=r.flipY=true;
+    n.image.data=new Uint8Array(pitch*4).fill(128);
+    for(const t of [n,r]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
+    const p=pool(d,{webglVersioning,visualConditioning:enhanced,conditioningHints:hints});
+    try{
+      p.prepare([n,r]);
+      let calls=0;
+      n.onUpdate=()=>calls++;
+      const before=p.diagnostics;
+      n.image.data[row]=7; // Row padding is outside the sampled texture.
+      n.needsUpdate=true;p.update([r,n]);
+      assert.equal(p.diagnostics.mipPasses-before.mipPasses,enhanced?0:2);
+      assert.equal(p.diagnostics.writeCalls-before.writeCalls,1);
+      assert.equal(p.binding(n).sourceVersion,n.source.version);
+      assert.equal(calls,1);
+      const same=p.diagnostics;
+      n.image.data[3*pitch+row-1]=7;
+      n.needsUpdate=true;p.update([n,r]);
+      assert.equal(p.diagnostics.mipPasses-same.mipPasses,2,'a visible edit must reduce the normal again');
+      assert.equal(p.diagnostics.writeCalls-same.writeCalls,enhanced?3:1);
+      assert.equal(calls,2);
+    }finally{p.dispose();}
+  }
+});
+
 test('typed single-map updates keep the accepted Kaiser pair across callbacks and material edits',()=>{
   for(const webglVersioning of [false,true])for(const reverse of [false,true]){
     const d=textureDevice(),n=make(8,8,T.RGFormat),r=make(8,8);
@@ -363,9 +393,15 @@ test('inactive uploads retain only matching typed pairs and never reuse another 
       const calls=[];
       for(const t of [n,r])t.onUpdate=()=>calls.push(t);
       for(const batch of [[r,n],[n,r]]){
+        const active=p.diagnostics;
         hints.clear();n.needsUpdate=r.needsUpdate=true;p.update(batch);
         assert.equal(binding.roughnessMode,0);
+        assert.equal(p.diagnostics.mipPasses-active.mipPasses,levels.length,'leave the paired chain once');
         assert.deepEqual(calls.splice(0),batch);
+        const paused=p.diagnostics;
+        r.needsUpdate=true;p.update(batch);
+        assert.equal(p.diagnostics.mipPasses,paused.mipPasses);
+        assert.deepEqual(calls.splice(0),[r]);
         hints.set(n,{kind:'normal'});hints.set(r,hint);
         const before=p.diagnostics;
         p.update(batch);
@@ -839,7 +875,11 @@ test('identical mask reuploads honor callbacks and retire large chains within th
     p.prepare([a,b]);
     refresh(a,1);refresh(a,1);assert.equal(calls,3);
     const cut=hints.get(a);
+    const active=p.diagnostics;
     hints.delete(a);refresh(a,1);
+    assert.equal(p.diagnostics.mipPasses-active.mipPasses,7,'ordinary levels replace the cutout');
+    refresh(a,1);
+    assert.equal(p.diagnostics.mipPasses-active.mipPasses,7,'ordinary levels are already current');
     const before=p.diagnostics;
     hints.set(a,cut);p.update([a]);
     assert.equal(p.diagnostics.writeCalls-before.writeCalls,7,'restore the original cutout after an ordinary upload');

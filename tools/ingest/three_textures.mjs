@@ -1238,7 +1238,7 @@ export function createGpuThreeTextures(device,{
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     if(a.sourceVersion!==t.source.version){
-      let mask=null,roughness=null;
+      let mask=null,roughness=null,matchedBase=false;
       const previousTail=a.filterShape?.tail;
       const previous=replaceShape(a,filterShape(t,d)),old=a.conditioned;
       a.conditioned=null;
@@ -1337,8 +1337,11 @@ export function createGpuThreeTextures(device,{
           if(inactive?.maskChain&&samePixels(inactive.maskChain.levels[0].data,data)){
             a.filterShape.maskChain=inactive.maskChain;
             snapshotBytes+=a.bytes;
-          }else if(samePixels(inactive?.mask,data))a.filterShape.mask=inactive.mask;
-          else if(keepMask&&!hint&&!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=data.slice();
+            matchedBase=true;
+          }else if(samePixels(inactive?.mask,data)){
+            a.filterShape.mask=inactive.mask;
+            matchedBase=true;
+          }else if(keepMask&&!hint&&!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=data.slice();
           if(hint?.kind==='alpha-cutout')mask=data;
           else if(a.filterShape.linear&&data.byteLength===row*d.height){
             if(hint?.kind==='toksvig-roughness'||inactive?.roughness){
@@ -1346,6 +1349,7 @@ export function createGpuThreeTextures(device,{
               if(samePixels(previous?.roughness,data)){
                 snapshotBytes+=previous.roughness.byteLength;
                 a.filterShape.roughness=previous.roughness;
+                matchedBase=true;
                 if(previousTail)retainTail(a.filterShape,previousTail);
               }
             }
@@ -1357,6 +1361,7 @@ export function createGpuThreeTextures(device,{
                 a.filterShape.normals=previous.normals;
                 a.filterShape.normalVersion=previous.normalVersion??a.sourceVersion;
                 a.filterShape.normalKey=previous.normalKey;
+                matchedBase=true;
               }else if(hint&&previous?.normals&&a.filterShape.filterSingle){
                 snapshotBytes+=data.byteLength;
                 a.filterShape.normals=data.slice();
@@ -1397,7 +1402,9 @@ export function createGpuThreeTextures(device,{
           if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,a.filterShape.roughness??roughness.slice());
           waiting.set(t,{a,d});
         }else refreshPair(t,d,a,hint,roughness,!reuse);
-      }else{
+      }else if(old||!matchedBase){
+        // An identical full write leaves ordinary levels valid on this
+        // residency. Leaving a conditioned role still needs a fresh chain.
         downsample(a,d);
       }
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
