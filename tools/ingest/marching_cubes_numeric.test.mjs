@@ -313,6 +313,37 @@ test('copying own field values into a private snapshot cannot invoke an inherite
   expected.update();sameEffect(actual,expected);
 });
 
+test('late WeakMap hooks cannot observe or interrupt private update bookkeeping',()=>{
+  for(const key of ['get','set']){
+    const [actual,expected]=pair(12,0,1000),run=polygonize(actual);
+    for(const effect of [actual,expected])effect.addBall(.5,.5,.5,1,12);
+    const original=Object.getOwnPropertyDescriptor(WeakMap.prototype,key);
+    let calls=0,accepted;
+    try {
+      Object.defineProperty(WeakMap.prototype,key,{configurable:true,get(){calls++;throw Error('private map');}});
+      expected.update();
+      accepted=run();
+    } finally {Object.defineProperty(WeakMap.prototype,key,original);}
+    assert.equal(calls,0);assert.equal(accepted,true);
+    sameEffect(actual,expected);
+  }
+});
+
+test('private color endpoints cannot reuse an inherited application buffer',()=>{
+  const [actual,expected]=pair(12,0,1000),run=polygonize(actual);
+  for(const effect of [actual,expected])effect.addBall(.5,.5,.5,1,12);
+  assert.equal(Object.hasOwn(Object.prototype,'colorEndpoints'),false);
+  let accepted;
+  try {
+    Object.defineProperty(Object.prototype,'colorEndpoints',{configurable:true,value:actual.field});
+    accepted=run();
+    if(!accepted)actual.update();
+  } finally {delete Object.prototype.colorEndpoints;}
+  expected.update();
+  sameEffect(actual,expected);
+  assert.equal(accepted,true);
+});
+
 test('bounded surface batches preserve triangle order, edge history and untouched tails',()=>{
   const pages=3,{wasm}=compileMarchingCubesKernel({maxMemoryPages:pages});
   for(const flags of [0,7]){

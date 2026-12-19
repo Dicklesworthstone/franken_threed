@@ -50,8 +50,14 @@ function platformIntact() {
   }
   return true;
 }
-const objects={has:isNumericObject},dispatches=new WeakMap(),updates=new WeakMap(),fieldUpdates=new WeakMap();
-const ballOwners=new WeakMap(),ballColors=new WeakMap(),ballManagements=new WeakMap(),ballRecipes=new WeakMap(),ballArrays=new WeakSet(),ballUpdates=new WeakMap();
+// Bind once at bootstrap. A later prototype hook must not see private records
+// or run application code before a guard can return to the source method.
+function privateMap() {
+  const map=new WeakMap();
+  return {get:map.get.bind(map),set:map.set.bind(map)};
+}
+const objects={has:isNumericObject},dispatches=privateMap(),updates=privateMap(),fieldUpdates=privateMap();
+const ballOwners=privateMap(),ballColors=privateMap(),ballManagements=privateMap(),ballRecipes=privateMap(),ballArrays=new WeakSet(),ballUpdates=privateMap();
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
@@ -94,12 +100,18 @@ function flatShading(material) {
   return {flat:0};
 }
 
+// Lazy scratch buffers and optional kernels must never come from application prototypes.
+const assign=Object.assign;
+function kernelRecord(properties) {
+  return assign(create(null),{attempted:false,kernel:null,initializationFailure:null},properties);
+}
+
 /** No binary decoding or Wasm allocation until the first admitted update. */
 export function createMarchingCubesDispatch(base64,edgeTable,triTable,maxMemoryPages=0) {
   if (typeof base64!=='string' || base64.length>1024*1024) throw new TypeError('Expected bounded compiled Wasm');
   const token=Object.freeze({});
-  dispatches.set(token,{base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,surface:null,touches:null,
-    resultPrefixWidths:vertexWidths,attempted:false,kernel:null,initializationFailure:null});
+  dispatches.set(token,kernelRecord({base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,
+    surface:null,touches:null,resultPrefixWidths:vertexWidths}));
   return token;
 }
 function kernelFor(record) {
@@ -495,8 +507,7 @@ export function registerMarchingCubesBallColorClass(Class,resolveManagement) {
 }
 export function attachMarchingCubesBallBatch(token,base64,resolveMath,maxMemoryPages=2048,maxIterations=100000000) {
   const record=dispatches.get(token);
-  if(record)record.balls={base64,resolveMath,byteBudget:maxMemoryPages*65536,maxIterations,
-    attempted:false,kernel:null,initializationFailure:null};
+  if(record)record.balls=kernelRecord({base64,resolveMath,byteBudget:maxMemoryPages*65536,maxIterations});
 }
 /** Compiler-private connection to the already initialized application runtime.
  * Importing CPU-only applications does not start or duplicate that runtime. */
@@ -775,9 +786,9 @@ export function attachMarchingCubesFields(token,specifications,resolveMath) {
       return Object.freeze({...parameter,index});
     });
     const slots=Object.fromEntries(bindings.map((p,i)=>[p.property,i]));
-    fields.set(name,{base64,parameters:Object.freeze(bindings),slots,localCount:locals.length,resultPrefixWidths:specification.resultPrefixWidths,
-      color:bindings.some(p=>p.kind==='color'),resolveMath,resetIterationLimit:specification.resetIterationLimit,
-      attempted:false,kernel:null,initializationFailure:null});
+    fields.set(name,kernelRecord({base64,parameters:Object.freeze(bindings),slots,localCount:locals.length,
+      resultPrefixWidths:specification.resultPrefixWidths,color:bindings.some(p=>p.kind==='color'),
+      resolveMath,resetIterationLimit:specification.resetIterationLimit}));
   }
   dispatch.fields=fields;
 }
