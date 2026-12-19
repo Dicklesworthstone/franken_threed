@@ -2067,11 +2067,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
     }
     for (const node of entry.textureNodes) {
-      // A lone sampled node cannot change the graph's alias partition.
-      // Compare its layout on exchange without revisiting update accessors.
-      const loneMap = entry.textureNodes.length === 1 && entry.sampledMapNodes?.[0] === node;
-      putTexture(token, textureValue(node, entry.textureReferences), entry.layeredSamplers?.has(node),
-        entry.sampledMaps, loneMap ? node : null);
+      const texture = textureValue(node, entry.textureReferences);
+      // A previously seen texture can now alias another slot at exactly
+      // the same version. Recheck the partition before reusing the graph.
+      const sampled = entry.sampledMapNodes?.has(node);
+      if (sampled && entry.sampledMapNodes.get(node) !== texture) token.checkMaps = true;
+      putTexture(token, texture, entry.layeredSamplers?.has(node), entry.sampledMaps, sampled ? node : null);
     }
     for (const node of entry.pmremNodes) putTexture(token, node.value);
     return token;
@@ -2098,8 +2099,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Only the current maps have passed the layout check. A texture that
     // returns after an exchange must be validated even at the same version.
     entry.sampledMaps = state.sampledMaps = new WeakMap();
-    for (const node of entry.sampledMapNodes) {
+    for (const node of entry.sampledMapNodes.keys()) {
       const texture = textureValue(node, entry.textureReferences);
+      entry.sampledMapNodes.set(node, texture);
       entry.sampledMaps.set(texture, texture.version);
     }
   }
@@ -2675,7 +2677,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         if (!sampled && textureLayout.viewDimension === '2d' && textureLayout.sampleType === 'float') {
           const map = binding.textureNode.value;
           if (!map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture) {
-            (sampledMapNodes ??= []).push(binding.textureNode);
+            (sampledMapNodes ??= new Map()).set(binding.textureNode, map);
             // r186 keys these groups only by the sampled texture ID and version.
             resources ??= group.bindings.filter(item => !item.isUniformBuffer);
             if (resources.length === 2 && resources.some(item => item.isSampledTexture && !item.store &&
