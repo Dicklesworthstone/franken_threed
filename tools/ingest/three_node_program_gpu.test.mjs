@@ -580,6 +580,32 @@ test('native draws share one buffer usage scope and begin resets it after reject
   assert.equal(f.owner.uniformDiagnostics.draws, 1);
 });
 
+test('geometry and indirect reads reject writable storage without publishing failed draws', async t => {
+  const f = rig(t), plain = await f.add([16]);
+  const writer = await f.add([], {nodeProgram: storageProgram(f, {writable: true, minBindingSize: 4})});
+  const command = f.stage(plain);
+  const indirect = {size: 64, usage: 128 | 256};
+  const nodeIndirect = {buffer: indirect, offsets: [0]};
+  const write = (buffer, options) => f.stage(writer, [1], {nodeResources: storageResource(buffer, 0, 4), ...options});
+  const conflict = /cannot mix writable storage/;
+  for (const buffer of [...command.vertexBuffers, command.indexBuffer]) {
+    buffer.usage |= 128;
+    f.owner.begin();
+    assert.throws(() => write(buffer, {nodeIndirect}), conflict);
+    // The failed draw did not reserve the indirect buffer for reading.
+    write(indirect);
+    assert.throws(() => f.stage(plain, [2], {nodeIndirect}), conflict);
+    assert.throws(() => f.owner.validateCommands([{vertexBuffers: [indirect]}], 1), conflict);
+    assert.throws(() => f.owner.validateCommands([{indexBuffer: indirect}], 1), conflict);
+    assert.equal(f.owner.uniformDiagnostics.draws, 1);
+  }
+  f.owner.begin();
+  assert.throws(() => write(indirect, {nodeIndirect}), conflict);
+  f.stage(plain, [3], {nodeIndirect});
+  assert.throws(() => write(indirect), conflict);
+  assert.equal(f.owner.uniformDiagnostics.draws, 1);
+});
+
 test('storage layout and per-stage limits are separate from uniform limits', async t => {
   const f = rig(t), before = f.buffers.length;
   for (const buffer of [{type: 'storage'}, {type: 'read-only-storage', hasDynamicOffset: true},

@@ -24,6 +24,7 @@ import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 // Keep pending work, cancellation, resource groups and uniform pages local.
 const validatedByDevice = new WeakMap(), maxSharedPipelines = 256;
 const NO_RESOURCES = Object.freeze([]);
+const EMPTY_SNAPSHOT = Object.freeze({resources: null, buffers: null});
 
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
   label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4, createUniformPageAllocator}) {
@@ -168,9 +169,9 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     const resources = input.nodeResources ?? NO_RESOURCES;
     if (!Array.isArray(resources) || resources.length !== record.resourceCount)
       fail('ANIMATION_RENDER_VALUE', 'Native node draws need one borrowed resource per sampler/texture/storage binding');
-    // Geometry and indirect usage checks still populate this draw's map.
-    if (!resources.length) return {resources: null, buffers: new Map()};
-    const captured = record.groups.map(() => new Map()), bufferUses = new Map();
+    if (!resources.length) return EMPTY_SNAPSHOT;
+    const captured = record.groups.map(() => new Map());
+    let bufferUses = null;
     for (const binding of resources) {
       const group = record.groups[binding?.group];
       if (!Number.isSafeInteger(binding?.group) || !group || !Number.isSafeInteger(binding.binding) ||
@@ -189,6 +190,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           fail('ANIMATION_RENDER_VALUE', 'Native node storage resources require an aligned, in-bounds STORAGE buffer range');
         if (size > (device.limits.maxStorageBufferBindingSize ?? 128 * 1024 * 1024))
           limit('Native node storage resource exceeds the device binding size limit');
+        bufferUses ??= new Map();
         const uses = bufferUses.get(buffer) ?? [], writable = layout.buffer.type === 'storage';
         if (uses.some(use => use.writable !== writable))
           fail('ANIMATION_RENDER_VALUE', 'A render pass cannot mix writable storage and read-only uses of one buffer');
@@ -203,10 +205,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     }
     return {resources: record.groups.map((group, index) => group.resources.map(entry =>
       ({binding: entry.binding, resource: captured[index].get(entry.binding)}))),
-      buffers: new Map([...bufferUses].map(([buffer, uses]) => [buffer, uses[0].writable]))};
+      buffers: bufferUses};
   }
-  function checkBufferUsage(buffer, writable, usages = bufferUsages) {
-    if (usages.has(buffer) && usages.get(buffer) !== writable)
+  function checkBufferUsage(buffer, writable, storage = null) {
+    const prior = bufferUsages.get(buffer), local = storage?.get(buffer);
+    if (prior !== undefined && prior !== writable || local && local[0].writable !== writable)
       fail('ANIMATION_RENDER_VALUE', 'A render pass cannot mix writable storage and read-only or vertex/index uses of one buffer');
   }
   function validateCommands(commands, count) {
@@ -462,13 +465,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           offsets.some(offset => !Number.isSafeInteger(offset) || offset < 0 || offset % 4 ||
             !Number.isSafeInteger(offset + bytes) || offset + bytes > buffer.size))
         fail('ANIMATION_RENDER_VALUE', 'Native indirect draws require an INDIRECT buffer and aligned in-bounds argument records');
-      checkBufferUsage(buffer, false, buffers); buffers.set(buffer, false);
+      checkBufferUsage(buffer, false, buffers);
       indirect = Object.freeze({buffer, offsets: Object.freeze(offsets.slice()), skip});
     }
-    for (const buffer of [...geometry.vertexBuffers, ...(geometry.indexBuffer ? [geometry.indexBuffer] : [])]) {
-      checkBufferUsage(buffer, false, buffers); buffers.set(buffer, false);
-    }
-    for (const [buffer, writable] of buffers) checkBufferUsage(buffer, writable);
+    // Vertex, index and indirect uses are all reads. Check them directly
+    // against this draw's storage ranges and the previously accepted draws.
+    for (const buffer of geometry.vertexBuffers) checkBufferUsage(buffer, false, buffers);
+    if (geometry.indexBuffer) checkBufferUsage(geometry.indexBuffer, false, buffers);
+    if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const groups = record.groups.map((group, index) => {
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms) : null;
       const offsets = Object.freeze(group.uniforms.map(() => packet.offset));
@@ -477,7 +481,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});
       return output;
     });
-    for (const [buffer, writable] of buffers) bufferUsages.set(buffer, writable);
+    // Publish only after the entire draw has staged successfully.
+    if (buffers) for (const [buffer, uses] of buffers) bufferUsages.set(buffer, uses[0].writable);
+    for (const buffer of geometry.vertexBuffers) bufferUsages.set(buffer, false);
+    if (geometry.indexBuffer) bufferUsages.set(geometry.indexBuffer, false);
+    if (indirect) bufferUsages.set(indirect.buffer, false);
     stagedDraws++;
     Object.assign(command, {record, first, count: Math.max(0, end - first),
       pipeline: input.frontFaceCW ? record.pipelines.flipped : record.pipelines.normal,
