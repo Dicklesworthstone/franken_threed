@@ -416,7 +416,9 @@ pub fn downsample_kaiser_once(src: &RgbaImage, cfg: KaiserMipConfig) -> RgbaImag
                 w_sum += w;
             }
             let inv = if w_sum.abs() > 1e-6 { 1.0 / w_sum } else { 0.0 };
-            let a = (acc[3] * inv).clamp(0.0, 1.0);
+            // Kaiser lobes can overshoot one. Normalize RGB by the full
+            // weight and clamp only when encoding the alpha byte below.
+            let a = acc[3] * inv;
             let (mut r, mut g, mut b) = (acc[0] * inv, acc[1] * inv, acc[2] * inv);
             if cfg.alpha_weighted_rgb {
                 if a > 1e-4 {
@@ -878,6 +880,31 @@ mod tests {
             (180..=194).contains(&avg_r),
             "sRGB Kaiser mip must preserve 0.5 linear light (~188 sRGB), got {avg_r}"
         );
+    }
+
+    #[test]
+    fn kaiser_alpha_overshoot_keeps_the_foreground_color() {
+        let mut pixels = Vec::new();
+        for y in 0..9 {
+            for x in 0..7 {
+                pixels.extend_from_slice(if x % 6 < 4 && y % 7 < 5 {
+                    &[96, 151, 203, 255]
+                } else {
+                    &[255, 0, 0, 0]
+                });
+            }
+        }
+        let img = RgbaImage::new(7, 9, pixels).unwrap();
+        for is_srgb in [true, false] {
+            let cfg = KaiserMipConfig {
+                is_srgb,
+                wrap_y: false,
+                alpha_weighted_rgb: true,
+                ..KaiserMipConfig::default()
+            };
+            let mip = downsample_kaiser_once(&img, cfg);
+            assert_eq!(&mip.pixels[12..16], &[96, 151, 203, 255]);
+        }
     }
 
     #[test]

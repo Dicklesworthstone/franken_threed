@@ -108,9 +108,53 @@ fn axis(p:vec2i)->vec3f {
   n.z=sqrt(saturate(1.0-dot(n.xy,n.xy)));`:''}
   return n*inverseSqrt(max(dot(n,n),1e-10));
 }
+fn broadening(len:f32,gap:vec2f)->f32 {
+  let variance=1.0-len*len;
+  let spread=1.0-0.75*saturate(dot(gap,gap)/(variance*variance));
+  return 2.0*min(4.0,(1.0-len)/max(len,1e-4))*spread;
+}
+fn moments(n:vec2f)->vec2f {
+  return vec2f(n.x*n.x-n.y*n.y,2.0*n.x*n.y);
+}
 @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
   let k=footprint(p.xy);
   var orm=textureSampleLevel(source,linearSampler,k.uv,0.0);
+  // A bilinear sample at the center of three texels drops both outer
+  // directions. Integrate that axis in thirds, including any independently
+  // stored variance. Green can carry authored roughness, so it always
+  // retains the ordinary sampler footprint, even in a 3x1 or 1x3 tail.
+  let size=vec2i(textureDimensions(source));
+  let triple=size==vec2i(3);
+  if(any(triple)){
+    let start=select(k.lo,vec2i(0),triple);
+    let taps=min(size,select(vec2i(2),vec2i(3),triple));
+    let f=fract(k.uv*vec2f(size)-0.5);
+    var sum=vec3f(0);
+    var second=vec2f(0);${separate?`
+    var prior=0.0;`:''}
+    for(var y=0;y<taps.y;y++){
+      for(var x=0;x<taps.x;x++){
+        let pos=start+vec2i(x,y);
+        let weights=select(select(1.0-f,f,vec2i(x,y)>vec2i(0)),vec2f(1.0/3.0),triple);
+        let w=weights.x*weights.y;
+        let n=axis(pos);
+        sum+=w*n;
+        second+=w*moments(n.xy);${separate?`
+        let width=1.0-textureLoad(source,pos,0).a;
+        let square=width*width;
+        prior+=w*square*square;`:''}
+      }
+    }
+    let len=length(sum);
+    var extra=0.0;
+    if(len<0.99999){extra=broadening(len,second-moments(sum.xy));}${separate?`
+    orm.a=1.0-sqrt(sqrt(saturate(prior+extra)));`:`
+    if(extra>0.0){
+      let r2=orm.g*orm.g;
+      orm.g=sqrt(sqrt(saturate(r2*r2+extra)));
+    }`}
+    return orm;
+  }
   // Add only the spread between these four child directions.
   let a=axis(k.lo);
   let b=axis(vec2i(k.hi.x,k.lo.y));
@@ -122,11 +166,7 @@ fn axis(p:vec2i)->vec3f {
   if(len<0.99999){
     let x=vec4f(a.x,b.x,c.x,d.x)-mean.x;
     let y=vec4f(a.y,b.y,c.y,d.y)-mean.y;
-    let gap=vec2f(dot(x*x-y*y,k.w),2.0*dot(x*y,k.w));
-    let variance=1.0-len*len;
-    let spread=1.0-0.75*saturate(dot(gap,gap)/(variance*variance));
-    let sigma2=min(4.0,(1.0-len)/max(len,1e-4));
-    extra=2.0*sigma2*spread;
+    extra=broadening(len,vec2f(dot(x*x-y*y,k.w),2.0*dot(x*y,k.w)));
   }${separate?`
   // Alpha encodes the fourth root of variance. Decode before averaging
   // so one detailed quadrant retains a quarter of its variance. Match

@@ -137,6 +137,9 @@ an alpha-tested color map. With clamp, repeat or mirrored repeat, the JavaScript
 Kaiser filter handles full DataTexture uploads and readable decoded
 masks of up to 16,384 pixels. For typed data, the filter excludes
 padding between rows and any bytes beyond the last texel.
+The filter divides the weighted color by the full filtered alpha before
+clamping it to a byte. This keeps a solid foreground color consistent
+at edges where the Kaiser weights would otherwise brighten it.
 A search adjusts quantized alpha toward the base level's
 coverage at the shader's float32 cutoff. Linear sampling estimates the
 area between texels. Nearest sampling and single-texel levels use discrete
@@ -145,6 +148,10 @@ Mirrored seams reflect the filter taps around the texel boundary on each
 mirrored axis. A GPU pass handles larger decoded images or those unreadable
 as 2D pixels. It weights RGB by alpha and
 keeps the ordinary bilinear alpha without an image readback.
+
+Texture clones using the same hard cutoff can share filtered levels
+even with different UV transforms. A different cutoff or ordinary use
+of the source restores ordinary filtering for the whole group.
 
 For small masks the owner keeps up to 64 KiB of accepted level-zero
 bytes per eligible residency. A cutoff change or the removal of a
@@ -173,7 +180,11 @@ when several materials share the map.
   A single-level data normal can supply these sums from its base.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
   Each roughness level incorporates the spread
-  between directions at the preceding normal level. If roughness arrives
+  between directions at the preceding normal level. When three texels
+  reduce to one along either axis, all three contribute equal weight to
+  the normal statistics and any independently stored variation. Green
+  retains its bilinear footprint. This estimate can differ from the full-resolution
+  calculation, particularly for uneven footprints. If roughness arrives
   first, the owner can wait for the normal and generate the chain once.
   Upload callbacks still see complete levels in the original order.
 - When one map uploads or a material restores unit normal strength, the

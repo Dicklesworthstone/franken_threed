@@ -174,6 +174,13 @@ export async function runThreeTextureSceneChecks(device,T){
     alias.position.x=1.5;leaves.add(alias);
     await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
     pixel(await image(),32,32,[0,0,0,0],'opaque source alias disables cutout filtering');
+    alias.material.map.offset.x=.25;
+    alias.material.alphaTest=.5;
+    await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+    pixel(await image(),32,32,[255,0,0,255],'compatible clone shares cutout coverage');
+    alias.material.alphaTest=.3;
+    await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+    pixel(await image(),32,32,[0,0,0,0],'conflicting clone cutoff restores ordinary pixels');
     leaves.remove(alias);
     await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
     pixel(await image(),32,32,[255,0,0,255],'removing the opaque alias restores mask coverage');
@@ -367,6 +374,39 @@ export async function runThreeTextureSceneChecks(device,T){
         hints.set(stripe,{kind:'toksvig-roughness',normalTexture:row,separateVariance:true});
         pool.prepare([row,stripe]);
         await check(stripe,2,[43,67,81,190],'weighted variance along an odd 1D tail');
+        // One third of the directions point right and two thirds left.
+        // Mean length sqrt(.8^2 + .2^2) gives a width of 146/255.
+        // A center-only reduction would see a perfectly flat surface.
+        for(const [w,h] of [[3,1],[1,3],[3,3],[6,6]])for(const separateVariance of [false,true]){
+          const xy=Array.from({length:w*h},(_,i)=>(w===1?i:i%w)<Math.max(1,w/3)?[204,128]:[51,127]);
+          const slopes=new T.DataTexture(Uint8Array.from(xy.flat()),w,h,T.RGFormat);
+          const packed=texture(Array(w*h).fill([76,40,193,255]).flat(),w,h);
+          slopes.needsUpdate=true;packed.generateMipmaps=true;packed.minFilter=T.LinearMipmapLinearFilter;
+          hints.set(slopes,{kind:'normal'});
+          hints.set(packed,{kind:'toksvig-roughness',normalTexture:slopes,separateVariance});
+          pool.prepare([slopes,packed]);
+          const level=w===6?2:1,expected=separateVariance?[76,40,193,109]:[76,146,193,255];
+          const name=w+'x'+h+(separateVariance?' independent':' folded');
+          await check(packed,level,expected,name+' initial');
+          slopes.needsUpdate=true;pool.update([packed,slopes]);
+          await check(packed,level,expected,name+' resident');
+        }
+        // The first pair has grooves. All three child means point up,
+        // so only the stored variance carries this detail to the last mip.
+        const border=decoded(i=>i<2?(i?[95,127,250,255]:[160,128,250,255]):[128,128,255,255],6,1);
+        const strip=decoded(()=>[76,40,193,255],6,1);
+        hints.set(border,{kind:'normal'});
+        hints.set(strip,{kind:'toksvig-roughness',normalTexture:border,separateVariance:true});
+        pool.prepare([strip,border]);
+        await check(strip,2,[76,40,193,185],'one third of the stored edge variance');
+        // Widen the normal footprint only. Flat normals must not cause
+        // the neighboring roughness values to replace the middle stripe.
+        const flat=decoded(()=>[128,128,255,255],3,1);
+        const center=decoded(i=>i===1?[51,40,72,255]:[251,223,242,255],3,1);
+        hints.set(flat,{kind:'normal'});
+        hints.set(center,{kind:'toksvig-roughness',normalTexture:flat});
+        pool.prepare([flat,center]);
+        await check(center,1,[51,40,72,255],'flat normal retains the authored roughness footprint');
         // A decoded image can contribute its resident base even when
         // the application requests no mip storage for the normal itself.
         const imageNormal=decoded(i=>i%2?[95,127,250,255]:[160,128,250,255],4,2);

@@ -334,6 +334,23 @@ test('mirrored Kaiser taps and cutout coverage match a reflected repeat tile',()
   }
 });
 
+test('Kaiser overshoot preserves the foreground color along cutout edges',()=>{
+  const width=7,height=9,foreground=[96,151,203];
+  const data=Uint8Array.from(Array.from({length:width*height},(_,i)=>
+    i%width%6<4&&Math.floor(i/width)%7<5?[...foreground,255]:[255,0,0,0]).flat());
+  for(const wrapX of ['repeat','mirror-repeat','clamp-to-edge'])for(const isSrgb of [true,false]){
+    const levels=generateCoveragePreservingAlphaMips({width,height,data},{
+      wrapX,wrapY:'clamp-to-edge',isSrgb,shaderCutoff:true,
+    });
+    let visible=0;
+    for(const mip of levels.slice(1))for(let i=0;i<mip.data.length;i+=4)if(mip.data[i+3]>=128){
+      assert.deepEqual([...mip.data.subarray(i,i+3)],foreground);
+      visible++;
+    }
+    assert.ok(visible>0);
+  }
+});
+
 test('Kaiser ringing cannot cut holes or add islands to a uniform cutout decision', () => {
   for (const wrapX of [false,true]) for (const visible of [false,true]) {
     const data = new Uint8Array(16*4);
@@ -464,6 +481,33 @@ test('live masks use accepted pixels across conflicts and retire them on partial
     assert.equal(d.textureWrites.length,writes+1,'only the partial base update is permitted');
     assert.equal(d.mipPasses.length,2);
   }finally{p.dispose();}
+});
+
+test('cloned cutouts share one filtered chain until any consumer disagrees',async()=>{
+  for(const reverse of [false,true])for(const webgl of [false,true]){
+    const d=textureDevice(),scene=new T.Scene(),geometry=new T.PlaneGeometry(),map=make();
+    map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
+    map.image.data.set([255,0,0,140,0,255,0,0,255,0,0,140,255,0,0,140]);
+    const maps=[map,map.clone(),map.clone()];
+    maps[1].offset.x=.25;maps[2].repeat.y=4;
+    const leaves=[...maps,maps[1]].map(map=>new T.Mesh(geometry,new T.MeshBasicMaterial({map,alphaTest:.5})));
+    const other=leaves.at(-1).material;
+    scene.add(...(reverse?leaves.reverse():leaves));
+    const bridge=await createGpuThreeScene(d,scene,{three:T,texture:{visualConditioning:true},
+      program:webgl?{setLights(){},shaderLibMaterial:()=>false}:null});
+    try{
+      const counts=()=>[bridge.diagnostics.textures.resources,d.textureWrites.length,d.mipPasses.length];
+      assert.deepEqual(counts(),[1,2,0]);
+      map.image.data.fill(0);
+      for(const cutoff of [.3,0,.3]){
+        other.alphaTest=cutoff;await bridge.prepare();
+        assert.deepEqual(counts(),[1,2,1]);
+      }
+      other.alphaTest=.5;await bridge.prepare();await bridge.prepare();
+      assert.deepEqual(counts(),[1,3,1]);
+      assert.deepEqual([...d.textures[0].levels[1]],[255,0,0,158]);
+    }finally{bridge.dispose();}
+  }
 });
 
 test('WebGL keeps conflicting consumers on the same accepted source until upload',async()=>{

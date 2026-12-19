@@ -719,13 +719,31 @@ export async function createGpuThreeScene(device,scene,{
     if(!t?.isTexture)return;
     const source=programSupport&&textureOwner?textureOwner.conditioningSource(t):t.source;
     if(!source)return;
-    const alias=conditioningSources.get(source);
-    if(alias&&alias!==t){conditioningHints.set(alias,null);hint=null;}
-    else conditioningSources.set(source,t);
     const old=conditioningHints.get(t);
-    if(old===undefined)conditioningHints.set(t,hint);
-    else if(old&&(!hint||old.kind!==hint.kind||old.alphaTest!==hint.alphaTest||old.normalTexture!==hint.normalTexture))
-      conditioningHints.set(t,null);
+    if(old!==undefined){
+      if(!old||hint&&old.kind===hint.kind&&old.alphaTest===hint.alphaTest&&old.normalTexture===hint.normalTexture)
+        return source;
+      hint=null;
+    }
+    // UV transforms do not affect a cutout's stored texels. A clone with
+    // the same cutoff can use the same chain. Track the group only once a
+    // clone appears so a later conflicting use can revoke every member.
+    const owners=conditioningSources.get(source);
+    if(owners===undefined)conditioningSources.set(source,t);
+    else if(owners===null)hint=null;
+    else if(owners!==t){
+      const group=Array.isArray(owners);
+      const first=conditioningHints.get(group?owners[0]:owners);
+      if(hint?.kind==='alpha-cutout'&&first?.kind===hint.kind&&first.alphaTest===hint.alphaTest){
+        if(group)owners.push(t);else conditioningSources.set(source,[owners,t]);
+      }else{
+        if(group)for(const owner of owners)conditioningHints.set(owner,null);
+        else conditioningHints.set(owners,null);
+        conditioningSources.set(source,null);
+        hint=null;
+      }
+    }
+    conditioningHints.set(t,hint);
     return source;
   }
   function registerConditioningHints(m){

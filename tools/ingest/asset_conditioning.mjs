@@ -158,17 +158,19 @@ export function downsampleKaiserOnce(src, {
         b += horiz[o + 2] * w;
         a += horiz[o + 3] * w;
       }
-      const aClamped = Math.max(0, Math.min(1, a * inv));
+      const filteredAlpha = a * inv;
       let rf = r * inv, gf = g * inv, bf = b * inv;
       if (alphaWeightedRgb) {
-        if (aClamped > 1e-4) { rf /= aClamped; gf /= aClamped; bf /= aClamped; }
+        // Kaiser lobes can push the sum above one. Divide by the actual
+        // weight so a constant foreground stays constant along the edge.
+        if (filteredAlpha > 1e-4) { rf /= filteredAlpha; gf /= filteredAlpha; bf /= filteredAlpha; }
         else { rf = gf = bf = 0; }
       }
       const doff = (dy * dw + dx) * 4;
       out[doff] = isSrgb ? linearToSrgbU8(rf) : roundU8(rf);
       out[doff + 1] = isSrgb ? linearToSrgbU8(gf) : roundU8(gf);
       out[doff + 2] = isSrgb ? linearToSrgbU8(bf) : roundU8(bf);
-      out[doff + 3] = roundU8(aClamped);
+      out[doff + 3] = roundU8(filteredAlpha);
     }
   }
   return { width: dw, height: dh, data: out };
