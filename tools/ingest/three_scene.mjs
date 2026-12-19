@@ -817,6 +817,7 @@ export async function createGpuThreeScene(device,scene,{
   // Native node draws the last preparation left out, kept for later passes: entry -> preparations since drawn.
   let retired=new Map();
   let entries=[],lookup=new Map(),renderer,meshOwner,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0,lastRenderMetadata=null,lastOpaqueShadowFrame=null;
+  let nativeBundleBindings=new WeakMap();
   // End the owner's wait without claiming to cancel already-issued GPU work.
   // Renderer registration still retires its private resources if it resolves late.
   let rejectStopped;
@@ -881,6 +882,7 @@ export async function createGpuThreeScene(device,scene,{
     autoIblOwner?.dispose();pendingAutoIbl?.dispose();autoIblOwner=null;pendingAutoIbl=null;autoIblBgSignature=null;lastFoldedAmbient=null;
     pmremOwner?.dispose();pmremOwner=null;programShadowOwner?.dispose();programShadowOwner=null;transmissionOwner?.dispose();transmissionOwner=null;shadowOwner?.dispose();pendingShadow?.dispose();shadowOwner=null;pendingShadow=null;casters.clear();
     for(const entry of [...entries,...retired.keys()])entry.mesh.dispose();entries=[];retired.clear();lookup.clear();
+    nativeBundleBindings=new WeakMap();
     for(const gpu of [...deformations.values(),...pendingDeformations])gpu.dispose();deformations.clear();pendingDeformations.clear();
     for(const [m,state] of materials)m.removeEventListener('dispose',state.listener);materials.clear();
     for(const gpu of geometries.values())gpu.dispose();geometries.clear();
@@ -2152,14 +2154,26 @@ export async function createGpuThreeScene(device,scene,{
     for(const entry of retired.keys())if(entry.programGeometry===gpu)entry.programSource=targetSource;
   }
   function nativeDrawBinding(packet,planned=null){
-    const desc=nodeDescription(packet.binding),records=lookup.get(packet.object)?.get(packet.material);
-    const targetSource=packet.binding.programGeometry??packet.binding.geometry;
-    let binding=records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
+    // A recorded bundle preserves its frozen program and raster selection.
+    // Match it once per published lookup. The mesh can still be disposed or
+    // move to a newer geometry generation between preflight and submission.
+    const source=packet.binding,targetSource=source.programGeometry??source.geometry;
+    const cached=packet.nodeBundle&&nativeBundleBindings.get(source),entry=cached?.binding;
+    const current=entry&&entry.key===packet.object&&entry.material===packet.material&&
+      !entry.mesh.disposed&&entry.programSource===targetSource&&materials.get(entry.material)?.epoch===entry.structural[0];
+    const desc=current?cached.desc:nodeDescription(source);
+    const records=current?null:lookup.get(packet.object)?.get(packet.material);
+    let binding=current?entry:records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
       e.programSource===targetSource&&same(e.structural,desc.structural));
     if(binding){
       if(planned?.has(binding.programGeometry)&&planned.get(binding.programGeometry).targetSource!==targetSource)
         fail('PREPARE','Prepare the captured native node program before drawing it');
-      return {desc,binding};
+      if(current)return cached;
+      const match={desc,binding};
+      if(packet.nodeBundle&&source.bundle&&source.bundleRasterKey!==undefined&&
+          source.material===packet.material&&source.object===packet.object&&Object.isFrozen(source)&&Object.isFrozen(source.nodeProgram))
+        nativeBundleBindings.set(source,match);
+      return match;
     }
     if(planned){
       binding=records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&e.programGeometry&&same(e.structural,desc.structural)&&
@@ -2333,7 +2347,7 @@ export async function createGpuThreeScene(device,scene,{
     for(const entry of entries)if(!drawn.has(entry)&&!nextRetired.has(entry))entry.mesh.dispose();
     for(const entry of retired.keys())if(!drawn.has(entry)&&!nextRetired.has(entry))entry.mesh.dispose();
     retired=nextRetired;
-    entries=next;lookup=new Map();const usedMaterials=new Set();
+    entries=next;lookup=new Map();nativeBundleBindings=new WeakMap();const usedMaterials=new Set();
     for(const entry of [...next,...retired.keys()]){
       let byMaterial=lookup.get(entry.key);if(!byMaterial)lookup.set(entry.key,byMaterial=new Map());
       let records=byMaterial.get(entry.material);if(!records)byMaterial.set(entry.material,records=[]);records.push(entry);usedMaterials.add(entry.material);

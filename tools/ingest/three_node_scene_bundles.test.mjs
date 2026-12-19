@@ -604,6 +604,34 @@ test('queued bundle preparation ignores newly added invalid children and live re
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('warm native preflight still checks draw owners, material disposal and re-recorded geometry', async t => {
+  const f = await gpuFixture(t), material = new T.MeshBasicNodeMaterial();
+  material.colorNode = T.TSL.color(0x4488cc);
+  const mesh = new T.Mesh(new T.PlaneGeometry(), material);
+  f.group.add(mesh);
+  const render = async () => {
+    f.renderer.render(f.scene, f.camera);
+    await f.renderer.waitForGPU();
+    return f.renderer._dispatcher.entry(f.scene).bridge;
+  };
+  const bridge = await render(), version = bridge.diagnostics.prepareVersion;
+  await render();
+  assert.equal(bridge.diagnostics.prepareVersion, version);
+  const packet = f.renderer._nodeBundles.select(f.group, f.camera, null, null, 0, false).entry.draws[0];
+  const preflight = draw => bridge.assertNativePrepared({draws: [draw]});
+  preflight(packet);
+  for (const change of [{object: new T.Object3D()}, {material: new T.MeshBasicMaterial()}])
+    assert.throws(() => preflight({...packet, ...change}), error => error.code?.endsWith('_PREPARE'));
+  material.dispose();
+  assert.throws(() => preflight(packet), error => error.code?.endsWith('_PREPARE'));
+  mesh.geometry = new T.BoxGeometry();
+  f.group.needsUpdate = true;
+  await render(); await render();
+  assert.ok(bridge.diagnostics.prepareVersion > version);
+  assert.deepEqual(gpuDraws(f.device).map(draw => draw.args[0]), [6, 6, 36, 36]);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('4000 Toon bundle objects render through shared native pipelines across static and dynamic frames', async t => {
   const f = await gpuFixture(t), geometries = [new T.BoxGeometry(), new T.PlaneGeometry(), new T.SphereGeometry(1, 8, 6)];
   const light = new T.DirectionalLight(0xffffff, 3); light.position.set(1, 2, 3); f.scene.add(light);
