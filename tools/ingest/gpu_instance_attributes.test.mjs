@@ -4,6 +4,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createGpuBufferGeometry,bufferGeometrySnapshot,createGpuInstanceAttributes,instanceAttributesSnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const {WebGLAttributes}=await import(pathToFileURL(path.join(root,'src/renderers/webgl/WebGLAttributes.js')));
@@ -58,6 +59,22 @@ test('instance block bounds follow resident matrix and position bytes, including
   s.dispose();assert.equal(owner.shadowBytes,0);
   assert.throws(range,{code:'GEOMETRY_GPU_RELEASED'});
   owner.dispose();gpu.dispose();
+});
+
+test('instance culling follows large resident position changes without exposing pending edits',t=>{
+  const d=geometryDevice(),s=source(513),history=createWebGLInstanceHistory({geometry:true});
+  const pos=new T.BufferAttribute(new Float32Array(6000*3),3);
+  s.geometry.setAttribute('position',pos).setIndex([0,1,2]);
+  for(let i=128;i<513;i++)s.instanceMatrix.array[i*16+12]=5;
+  const gpu=createGpuBufferGeometry(d,s.geometry,{sceneOwnedBuffers:true,instanceHistory:history});
+  const owner=createGpuInstanceAttributes(d,s),clip=new T.Matrix4().elements;
+  t.after(()=>{owner.dispose();gpu.dispose();history.dispose();});
+  const range=()=>instanceAttributesSnapshot(owner,d).visibleInstances(bufferGeometrySnapshot(gpu,d),clip,0,s.count);
+  assert.deepEqual(range(),{first:0,count:128});
+  for(let i=0;i<3;i++)pos.setX(i,-5);
+  gpu.update();assert.deepEqual(range(),{first:0,count:128});
+  pos.needsUpdate=true;gpu.update();
+  assert.deepEqual(range(),{first:128,count:385});
 });
 
 test('late instance color storage takes precedence over cached range bounds',()=>{

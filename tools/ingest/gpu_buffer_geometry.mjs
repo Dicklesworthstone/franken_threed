@@ -712,12 +712,12 @@ function createResidency(device, geometry, {
     native(() => device.queue.writeBuffer(record.buffer, offset, record.shadow, offset, limit - offset));
     uploaded(record, limit - offset);
   }
-  function writeAlignedWords(record, start, words) {
+  function writeAlignedWords(record, start, words, position) {
     const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
-    // Program draws can expand indexed corners from the resident bytes,
-    // even if the index is attached after this upload. Mirror just the
-    // accepted span, leaving unrequested source edits out of the shadow.
-    if (registry === programStates || registry === instanceStates && record.stride===16)
+    // Fixed positions feed instance culling and secondary views. Like program
+    // corners and instance matrices, mirror only the accepted words, even
+    // when an upload callback throws before the version is acknowledged.
+    if (position || registry === programStates || registry === instanceStates && record.stride===16)
       return writeBytes(record, start * 4, bytes);
     record.shadowStale = true;
     native(() => device.queue.writeBuffer(record.buffer, start * 4, bytes, 0, bytes.byteLength));
@@ -869,9 +869,10 @@ function createResidency(device, geometry, {
           record.version = sky.version;
         }
         if (!sky && sourceAttributeCallbacks && instanceHistory?.eligible(entry)) {
+          const position = registry === states && shape.streams[0] === entry;
           const writeSpan = sceneOwnedBuffers && !record.conversion && record.divisor === 1 &&
             array instanceof Float32Array && array.byteLength >= 64 * 1024
-            ? (start, words) => writeAlignedWords(record, start, words)
+            ? (start, words) => writeAlignedWords(record, start, words, position)
             : undefined;
           const state = instanceHistory.upload(owner, (accepted, ranges) => {
             if (!ranges) {

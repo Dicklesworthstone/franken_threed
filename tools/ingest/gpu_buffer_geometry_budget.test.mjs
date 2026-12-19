@@ -35,6 +35,45 @@ test('secondary-view spans read only the selected resident interleaved positions
   assert.equal(sample().samplePositionSpan(0,3),null);
 });
 
+for(const stride of [3,4])test(`large stride-${stride} positions keep resident queries through private span uploads`,t=>{
+  const d=geometryDevice(),g=new T.BufferGeometry(),history=createWebGLInstanceHistory({geometry:true});
+  const array=new Float32Array(6000*stride+1).subarray(1),offset=stride-3;
+  const data=offset?new T.InterleavedBuffer(array,stride):new T.BufferAttribute(array,3);
+  g.setAttribute('position',offset?new T.InterleavedBufferAttribute(data,3,offset):data);
+  g.setIndex([0,1,2]);
+  array[offset+stride]=1;array[offset+2*stride+1]=2;
+  const options={sceneOwnedBuffers:true,instanceHistory:history};
+  const a=createGpuBufferGeometry(d,g,options),b=createGpuBufferGeometry(d,g,options);
+  t.after(()=>{a.dispose();b.dispose();history.dispose();});
+  const before=bufferGeometrySnapshot(a,d),bytes=a.diagnostics.uploadedBytes,allocations=a.diagnostics.allocations;
+  array[offset+stride]=7;
+  array[offset+2*stride+1]=99; // outside the requested range
+  data.addUpdateRange(offset+stride,1);data.needsUpdate=true;
+  data.onUpload(()=>{throw Error('after position write');});
+  assert.throws(()=>a.update(),/after position write/);
+  const moved=bufferGeometrySnapshot(a,d);
+  assert.deepEqual(moved.samplePositionSpan(0,3),[7,2,0]);
+  assert.ok(moved.primaryRevision>before.primaryRevision);
+  assert.equal(moved.positionBounds(0,1,0).top,2);
+  assert.equal(a.diagnostics.uploadedBytes-bytes,4);
+  assert.deepEqual(bufferGeometrySnapshot(b,d).samplePositionSpan(0,3),[1,2,0]);
+  data.onUpload(()=>{});
+  a.update();b.update();
+  for(const gpu of [a,b]){
+    const current=bufferGeometrySnapshot(gpu,d);
+    assert.deepEqual(current.samplePositionSpan(0,3),[7,99,0]);
+    if(!offset){
+      const copy=new Float32Array(9);
+      assert.equal(current.copyPrimaryFloats(copy),true);
+      assert.deepEqual(copy,array.slice(0,9));
+    }
+    assert.equal(gpu.diagnostics.allocations,allocations);
+  }
+  const settled=a.diagnostics.uploadedBytes;
+  data.needsUpdate=true;a.update();
+  assert.equal(a.diagnostics.uploadedBytes,settled);
+});
+
 test('dense unindexed size estimate includes the last complete triangle and ignores the tail',t=>{
   const d=geometryDevice(),g=new T.BufferGeometry();
   const array=new Float32Array(3*(60000+1));
@@ -198,16 +237,24 @@ test('an installed but unsubmitted index image cannot stand in for resident byte
   gpu.dispose();views.dispose();history.dispose();
 });
 
-for(const stale of [false,true])test(`queued material reuses only idle live buffers with a current shadow (stale=${stale})`,()=>{
+for(const edit of [null,'position','normal'])test(`queued material reuses only idle live buffers with a current shadow (edit=${edit})`,()=>{
   const d=geometryDevice(),g=geometry(),history=createWebGLInstanceHistory({geometry:true});
   const views=createThreePassGeometry(T,history),a=new T.BufferAttribute(new Float32Array(30000),3);
   g.setAttribute('position',a);
-  const capture=()=>views.capture(views.inspect(g,20),new Map([[a,history.capture(a)]]));
+  const stale=edit==='normal';
+  if(stale)g.setAttribute('normal',a.clone());
+  const attributes=Object.values(g.attributes);
+  const capture=()=>views.capture(views.inspect(g,20*attributes.length),new Map(attributes.map(attr=>[attr,history.capture(attr)])));
   capture().release();
-  const gpu=createGpuBufferGeometry(d,views.live(g),{sceneOwnedBuffers:true,instanceHistory:history,maxAttributes:1});
+  const gpu=createGpuBufferGeometry(d,views.live(g),{sceneOwnedBuffers:true,instanceHistory:history,maxAttributes:attributes.length});
   const buffer=gpu.vertexBuffer;
-  a.array[0]=2;a.needsUpdate=true;gpu.update();
-  if(stale){a.array[1]=3;a.needsUpdate=true;gpu.update();} // Direct word write bypasses the fixed shadow.
+  for(const attr of attributes){attr.array[0]=2;attr.needsUpdate=true;}
+  gpu.update();
+  if(edit){
+    const attr=g.attributes[edit];
+    attr.array[1]=3;attr.needsUpdate=true;gpu.update();
+  }
+  const writes=d.writes.length;
   const packet=capture();packet.install();
   a.array[0]=7; // Neither the queued draw nor a later live draw may see this.
   const update=()=>gpu.update({maxAdditionalBytes:0}),finish=history.beginPrivateSubmission();
@@ -216,7 +263,9 @@ for(const stale of [false,true])test(`queued material reuses only idle live buff
   if(stale)assert.throws(update,{code:'GEOMETRY_GPU_LIMIT'});
   else update();
   packet.release();views.live(g);update();
-  assert.equal(d.buffers.length,1);assert.equal(gpu.vertexBuffer,buffer);
+  assert.equal(d.buffers.length,attributes.length);assert.equal(gpu.vertexBuffer,buffer);
+  assert.equal(d.writes.length,writes);
+  assert.equal(new Float32Array(buffer.data)[1],edit==='position'?3:0);
   assert.equal(new Float32Array(buffer.data)[0],2);assert.equal(a.array[0],7);
   gpu.dispose();views.dispose();history.dispose();
 });
