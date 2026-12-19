@@ -366,26 +366,38 @@ export async function runThreeTextureSceneChecks(device,T){
         uniform.image.data.fill(0); // Only the normal has an upload request.
         band.needsUpdate=true;pool.update([uniform,band]);
         await check(uniform,2,[43,67,81,190],'coarse resident variance from one quadrant');
-        // A 5x1 parent samples its first two widths with weights 1/4 and
-        // 3/4. A swapped gather order would give the grooves triple weight.
+        // The first output covers five original pixels, two grooved.
+        // The first child carries 2/5 of this footprint, the second
+        // another 2/5 and the middle child contributes its left half.
         const row=decoded(i=>i===0?[95,127,250,255]:i===1?[160,128,250,255]:[128,128,255,255],10,1);
         const stripe=decoded(()=>[43,67,81,255],10,1);
         hints.set(row,{kind:'normal'});
         hints.set(stripe,{kind:'toksvig-roughness',normalTexture:row,separateVariance:true});
         pool.prepare([row,stripe]);
-        await check(stripe,2,[43,67,81,190],'weighted variance along an odd 1D tail');
+        const grooveVariance=.5*(Math.hypot(65,1,245)/245-1);
+        const widthAlpha=share=>Math.round(255*(1-(grooveVariance*share)**.25));
+        await check(stripe,2,[43,67,81,widthAlpha(2/5)],'weighted variance along an odd 1D tail');
+        await check(stripe,3,[43,67,81,widthAlpha(1/5)],'two grooved texels in ten');
         // One third of the directions point right and two thirds left.
         // Mean length sqrt(.8^2 + .2^2) gives a width of 146/255.
         // A center-only reduction would see a perfectly flat surface.
-        for(const [w,h] of [[3,1],[1,3],[3,3],[6,6]])for(const separateVariance of [false,true]){
-          const xy=Array.from({length:w*h},(_,i)=>(w===1?i:i%w)<Math.max(1,w/3)?[204,128]:[51,127]);
+        for(const [w,h] of [[3,1],[1,3],[3,3],[6,6],[5,1],[1,5],[5,5],[5,2],[7,7]])for(const separateVariance of [false,true]){
+          const span=Math.max(w,h);
+          const xy=Array.from({length:w*h},(_,i)=>{
+            const x=w===1?i:i%w;
+            // For 5 -> 2 the center texel has half its area in each
+            // destination. Neither bilinear sample would include it.
+            return (span===5?x===2:x<span/3)?[204,128]:[51,127];
+          });
           const slopes=new T.DataTexture(Uint8Array.from(xy.flat()),w,h,T.RGFormat);
           const packed=texture(Array(w*h).fill([76,40,193,255]).flat(),w,h);
           slopes.needsUpdate=true;packed.generateMipmaps=true;packed.minFilter=T.LinearMipmapLinearFilter;
           hints.set(slopes,{kind:'normal'});
           hints.set(packed,{kind:'toksvig-roughness',normalTexture:slopes,separateVariance});
           pool.prepare([slopes,packed]);
-          const level=w===6?2:1,expected=separateVariance?[76,40,193,109]:[76,146,193,255];
+          const level=Math.floor(Math.log2(span));
+          const width=span===5?131:span===7?151:146;
+          const expected=separateVariance?[76,40,193,255-width]:[76,width,193,255];
           const name=w+'x'+h+(separateVariance?' independent':' folded');
           await check(packed,level,expected,name+' initial');
           slopes.needsUpdate=true;pool.update([packed,slopes]);
@@ -398,7 +410,7 @@ export async function runThreeTextureSceneChecks(device,T){
         hints.set(border,{kind:'normal'});
         hints.set(strip,{kind:'toksvig-roughness',normalTexture:border,separateVariance:true});
         pool.prepare([strip,border]);
-        await check(strip,2,[76,40,193,185],'one third of the stored edge variance');
+        await check(strip,2,[76,40,193,widthAlpha(1/3)],'one third of the stored edge variance');
         // Widen the normal footprint only. Flat normals must not cause
         // the neighboring roughness values to replace the middle stripe.
         const flat=decoded(()=>[128,128,255,255],3,1);
@@ -414,7 +426,9 @@ export async function runThreeTextureSceneChecks(device,T){
         const imageRough=decoded(()=>[48,40,23,255],4,2);
         hints.set(imageNormal,{kind:'normal'});
         hints.set(imageRough,{kind:'toksvig-roughness',normalTexture:imageNormal});
+        const beforePair=pool.diagnostics.mipPasses;
         pool.prepare([imageRough,imageNormal]);await pool.whenIdle();
+        if(pool.diagnostics.mipPasses!==beforePair+2)throw Error('Expected two combined roughness and normal passes');
         if(pool.nativeTexture(imageNormal).mipLevelCount!==1)throw Error('unexpected normal mip allocation');
         await check(imageRough,2,[48,93,23,255],'decoded base normal reaches the last roughness level');
         for(let i=0;i<8;i++)imageNormal.image.data.set([128,128,255,255],4*i);

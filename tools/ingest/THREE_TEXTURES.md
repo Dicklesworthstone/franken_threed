@@ -139,7 +139,9 @@ masks of up to 16,384 pixels. For typed data, the filter excludes
 padding between rows and any bytes beyond the last texel.
 The filter divides the weighted color by the full filtered alpha before
 clamping it to a byte. This keeps a solid foreground color consistent
-at edges where the Kaiser weights would otherwise brighten it.
+at edges where the Kaiser weights would otherwise brighten it. When every
+texel passes, the filter averages RGB directly so negative filter weights
+cannot turn a visible foreground pixel black at a low cutoff.
 A search adjusts quantized alpha toward the base level's
 coverage at the shader's float32 cutoff. Linear sampling estimates the
 area between texels. Nearest sampling and single-texel levels use discrete
@@ -179,22 +181,29 @@ when several materials share the map.
   for that batch and reuses sums for nested power-of-two footprints.
   A single-level data normal can supply these sums from its base.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
-  Each roughness level incorporates the spread
-  between directions at the preceding normal level. When three texels
-  reduce to one along either axis, all three contribute equal weight to
-  the normal statistics and any independently stored variation. Green
-  retains its bilinear footprint. This estimate can differ from the full-resolution
+  Each roughness level incorporates the spread between directions at
+  the preceding normal level. Odd dimensions use area weights for normal
+  statistics and independently stored variation. For example, reducing
+  five texels to two gives the first output weights of 2/5, 2/5 and 1/5.
+  Both outputs include half the middle texel. Authored channels keep
+  their bilinear footprint. This estimate can differ from the full-resolution
   calculation, particularly for uneven footprints. If roughness arrives
   first, the owner can wait for the normal and generate the chain once.
   Upload callbacks still see complete levels in the original order.
 - When one map uploads or a material restores unit normal strength, the
   GPU can reuse the resident levels. A normal-only refresh preserves
   packed channels that already received Kaiser filtering.
-- For a single-level normal, including a decoded image, the GPU generates
-  only the intermediate levels needed for roughness and releases them
-  after submission. The public normal texture keeps its original layout.
-  If these levels exceed the remaining texture budget, roughness uses
-  ordinary mips. An explicit GPU write to a map prevents the owner from
+- For a single-level normal or an uneven reduction, the roughness pass
+  can write its mean direction to a second attachment. The next pass
+  samples that temporary level. An RGBA8 attachment can also keep the
+  original green so subsequent levels can separate authored roughness
+  from added variance. RG8 normals can use two-byte storage when space
+  is tight or the variance already lives in a separate channel.
+  These levels are released after submission. The public normal map
+  retains its ordinary levels. If temporary levels exceed the remaining
+  texture budget, the GPU uses the public normal chain when available
+  and ordinary roughness mips otherwise.
+  An explicit GPU write to a map prevents the owner from
   treating it as a generated chain until a fresh upload.
 
 Decoded sources include HTML images, ImageBitmap and ImageData. Canvas,

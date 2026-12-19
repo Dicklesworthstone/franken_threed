@@ -224,17 +224,21 @@ test('single-level normals need only the intermediate levels during a roughness 
       assert.equal(binding.roughnessMode,spare?1:0);
       assert.equal(p.diagnostics.textureBytes,resident);
       assert.equal(d.textures.length,spare?3:2);
-      assert.equal(d.mipPasses.length,spare?5:3);
+      assert.equal(d.mipPasses.length,3,'one pass per destination, including the temporary normals');
       if(spare){
         const [base,,tail]=d.textures;
         assert.deepEqual(tail.size,[4,1,1]);
         assert.equal(tail.mipLevelCount,2);
         assert.equal(tail.format,base.format);
         assert.equal(tail.destroyed,true);
-        for(const [i,texture,level] of [[0,base,0],[2,tail,0],[4,tail,1]]){
+        for(const [i,texture,level] of [[0,base,0],[1,tail,0],[2,tail,1]]){
           const view=d.mipPasses[i].groups.get(0).entries[2].resource;
           assert.equal(view.texture,texture);
           assert.equal(view.baseMipLevel,level);
+          const pass=d.mipPasses[i];
+          assert.equal(pass.desc.colorAttachments.length,i===2?1:2);
+          assert.equal(pass.pipeline.fragment.targets.length,pass.desc.colorAttachments.length);
+          if(i>0)assert.equal(view,d.mipPasses[i-1].desc.colorAttachments[1].view);
         }
       }
       const before=p.diagnostics;p.update([n,r]);
@@ -246,6 +250,43 @@ test('single-level normals need only the intermediate levels during a roughness 
         assert.equal(d.textures.length,4);
         assert.ok(d.textures.every(t=>t.destroyed));
       }
+    }finally{p.dispose();}
+  }
+});
+
+test('uneven normal means respect the remaining budget and preserve public levels',()=>{
+  for(const separateVariance of [false,true])for(const spare of [0,12,24,64]){
+    const d=textureDevice(),n=make(20,1,T.RGFormat),r=make(20,1);
+    for(const t of [n,r]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}
+    r.image.data.fill(255);
+    const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n,separateVariance}]]);
+    const bytes=(20+10+5+2+1)*6;
+    const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:bytes+spare});
+    try{
+      p.prepare([n,r]);
+      r.needsUpdate=true;p.update([r,n]);
+      const passes=d.mipPasses.slice(4);
+      assert.equal(passes.length,4);
+      assert.equal(p.diagnostics.textureBytes,bytes);
+      const start=separateVariance?3:2;
+      const count=separateVariance?2:7;
+      const temp=spare>=count*2;
+      assert.equal(d.textures.length,temp?3:2);
+      if(temp){
+        const tail=d.textures[2];
+        assert.equal(tail.destroyed,true);
+        assert.equal(tail.mipLevelCount,4-start);
+        assert.equal(tail.format,!separateVariance&&spare>=count*4?'rgba8unorm':'rg8unorm');
+        assert.ok(tail.levels.reduce((s,data)=>s+data.byteLength,0)<=spare);
+      }
+      for(const [i,pass] of passes.entries()){
+        const input=pass.groups.get(0).entries[2].resource;
+        const fromTail=temp&&i>=start;
+        assert.equal(input.texture,d.textures[fromTail?2:0]);
+        assert.equal(input.baseMipLevel,fromTail?i-start:i);
+        assert.equal(pass.desc.colorAttachments.length,temp&&i+1>=start&&i<3?2:1);
+      }
+      const before=p.diagnostics;p.update([r,n]);assert.deepEqual(p.diagnostics,before);
     }finally{p.dispose();}
   }
 });
@@ -348,6 +389,20 @@ test('Kaiser overshoot preserves the foreground color along cutout edges',()=>{
       visible++;
     }
     assert.ok(visible>0);
+  }
+});
+
+test('a fully visible low-cutoff mask retains its color even at negative Kaiser lobes',()=>{
+  const data=Uint8Array.from(Array.from({length:5},(_,x)=>[96,151,203,x?1:255]).flat());
+  for(const isSrgb of [true,false])for(const wrapX of ['clamp-to-edge','repeat','mirror-repeat']){
+    const mips=generateCoveragePreservingAlphaMips({width:5,height:1,data},{
+      isSrgb,wrapX,alphaTest:1/255,shaderCutoff:true,
+    });
+    assert.deepEqual(mips[0].data,data);
+    for(const mip of mips.slice(1))for(let i=0;i<mip.data.length;i+=4){
+      assert.deepEqual([...mip.data.subarray(i,i+3)],[96,151,203]);
+      assert.ok(mip.data[i+3]>0);
+    }
   }
 });
 

@@ -719,21 +719,26 @@ pub fn fold_toksvig_normal_variance_mips(
     chain
 }
 
+// A shader compares the normalized byte to the original f32 threshold.
+// Rounding to nearest alone would let 191/255 pass a cutoff of 0.75.
+fn first_passing_alpha(alpha_test: f32) -> u8 {
+    let cut = alpha_test.clamp(0.0, 1.0);
+    let code = round_u8(cut);
+    code.saturating_add(u8::from(f32::from(code) / 255.0 < cut))
+}
+
+fn covered_texels(img: &RgbaImage, threshold: u8) -> usize {
+    img.pixels
+        .chunks_exact(4)
+        .filter(|pixel| pixel[3] >= threshold)
+        .count()
+}
+
 /// Measures the fraction of texels in `img` whose normalized alpha meets or exceeds `alpha_test`.
 #[must_use]
 pub fn measure_alpha_coverage(img: &RgbaImage, alpha_test: f32) -> f32 {
-    let total = (img.width as usize) * (img.height as usize);
-    if total == 0 {
-        return 0.0;
-    }
-    let thresh = round_u8(alpha_test.clamp(0.0, 1.0));
-    let mut covered = 0usize;
-    for i in 0..total {
-        if img.pixels[i * 4 + 3] >= thresh {
-            covered += 1;
-        }
-    }
-    (covered as f32) / (total as f32)
+    let covered = covered_texels(img, first_passing_alpha(alpha_test));
+    covered as f32 / (img.pixels.len() / 4).max(1) as f32
 }
 
 /// Evaluates alpha coverage of `alpha_raw` after scaling by `scale`, using the exact `u8` quantization
@@ -762,23 +767,39 @@ pub fn generate_coverage_preserving_alpha_mips(
     wrap_x: bool,
     wrap_y: bool,
 ) -> MipChain {
+    let thresh_u8 = first_passing_alpha(alpha_test);
+    let covered = covered_texels(base, thresh_u8);
+    // A large mask with one hole can round to 100% in f32.
+    let total = base.pixels.len() / 4;
+    let full = covered == total;
     let mut chain = generate_kaiser_srgb_mips(
         base,
         KaiserMipConfig {
             is_srgb,
             wrap_x,
             wrap_y,
-            alpha_weighted_rgb: true,
+            // Fully covered masks have no background to exclude. Kaiser
+            // undershoot could otherwise zero the RGB of a visible pixel.
+            alpha_weighted_rgb: !full,
             ..KaiserMipConfig::default()
         },
     );
-    let alpha_cut = alpha_test.clamp(1.0 / 255.0, 254.0 / 255.0);
-    let thresh_u8 = round_u8(alpha_cut);
-    let target_cov = measure_alpha_coverage(base, alpha_cut);
-    if target_cov <= 0.0 || target_cov >= 1.0 {
+    if covered == 0 || full {
+        // Negative lobes can cross the cutoff even when all input texels
+        // agree. Preserve that decision on generated levels only.
+        for mip in chain.levels.iter_mut().skip(1) {
+            for pixel in mip.pixels.chunks_exact_mut(4) {
+                pixel[3] = if full {
+                    pixel[3].max(thresh_u8)
+                } else {
+                    pixel[3].min(thresh_u8.saturating_sub(1))
+                };
+            }
+        }
         return chain;
     }
 
+    let target_cov = covered as f32 / total as f32;
     for level in 1..chain.levels.len() {
         let mip = &mut chain.levels[level];
         let count = (mip.width as usize) * (mip.height as usize);
@@ -904,6 +925,67 @@ mod tests {
             };
             let mip = downsample_kaiser_once(&img, cfg);
             assert_eq!(&mip.pixels[12..16], &[96, 151, 203, 255]);
+        }
+    }
+
+    #[test]
+    fn cutout_threshold_matches_normalized_bytes_and_adjacent_floats() {
+        let mut pixels = Vec::new();
+        for code in 0..=255_u8 {
+            pixels.extend_from_slice(&[1, 2, 3, code]);
+        }
+        let ramp = RgbaImage::new(256, 1, pixels).unwrap();
+        for code in 0..=255_u8 {
+            let alpha = f32::from(code) / 255.0;
+            let passing = 256.0 - f32::from(code);
+            assert_eq!(measure_alpha_coverage(&ramp, alpha), passing / 256.0);
+            if code < 255 {
+                let above = f32::from_bits(alpha.to_bits() + 1);
+                assert_eq!(
+                    measure_alpha_coverage(&ramp, above),
+                    (passing - 1.0) / 256.0
+                );
+            }
+        }
+        assert_eq!(measure_alpha_coverage(&ramp, 0.75), 0.25);
+        for (cut, below) in [(0.75, 191), (1.0, 254)] {
+            let mut mask = RgbaImage::new(5, 1, [1, 2, 3, below].repeat(5)).unwrap();
+            mask.pixels[3] = 0;
+            let chain = generate_coverage_preserving_alpha_mips(&mask, cut, false, false, false);
+            for mip in chain.levels.iter().skip(1) {
+                assert!(mip.pixels.chunks_exact(4).all(|p| p[3] <= below));
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_mask_decisions_preserve_color_and_coverage() {
+        for visible in [true, false] {
+            let mut pixels = Vec::new();
+            for x in 0..5 {
+                let alpha = match (visible, x == 0) {
+                    (true, true) => 255,
+                    (true, false) => 1,
+                    (false, true) => 0,
+                    (false, false) => 253,
+                };
+                pixels.extend_from_slice(&[96, 151, 203, alpha]);
+            }
+            let base = RgbaImage::new(5, 1, pixels).unwrap();
+            let threshold = if visible { 1 } else { 254 };
+            for srgb in [true, false] {
+                let cut = f32::from(threshold) / 255.0;
+                let chain = generate_coverage_preserving_alpha_mips(&base, cut, srgb, false, false);
+                assert_eq!(chain.levels[0].pixels, base.pixels);
+                for mip in chain.levels.iter().skip(1) {
+                    for pixel in mip.pixels.chunks_exact(4) {
+                        assert_eq!(pixel[3] >= threshold, visible);
+                        if visible {
+                            assert_eq!(&pixel[..3], &[96, 151, 203]);
+                        }
+                    }
+                }
+            }
         }
     }
 

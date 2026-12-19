@@ -366,7 +366,6 @@ export function generateCoveragePreservingAlphaMips(base, {
   wrapX = true,
   wrapY = true,
 } = {}) {
-  const levels = generateKaiserMipChain(base, { isSrgb, wrapX, wrapY, alphaWeightedRgb: true });
   // The live shader discards sampled alpha below its f32 cutoff. Use the
   // first passing UNORM8 value, including exact ties and opaque-only masks.
   const cutoff = Math.fround(alphaTest);
@@ -374,6 +373,10 @@ export function generateCoveragePreservingAlphaMips(base, {
   const thresh = shaderCutoff ? lower + Number(Math.fround(lower / 255) < cutoff)
     : roundU8(Math.max(1 / 255, Math.min(254 / 255, alphaTest)));
   const centerTarget = measureAlphaCoverage(base, thresh / 255);
+  // A fully passing mask has no background color to exclude. Filtering
+  // its RGB directly also avoids dividing by a near-zero Kaiser sum
+  // where the coverage clamp below will make the texel visible.
+  const levels = generateKaiserMipChain(base, { isSrgb, wrapX, wrapY, alphaWeightedRgb: centerTarget !== 1 });
   if (centerTarget === 0 || centerTarget === 1) {
     // Negative Kaiser lobes can cross the cutoff even if every source
     // texel was on the same side. Limit only the overshooting alpha bytes.

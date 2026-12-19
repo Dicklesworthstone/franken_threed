@@ -101,7 +101,7 @@ const CUTOUT_MIP=IMAGE_MIP+`
   return vec4f(color,textureSampleLevel(source,linearSampler,k.uv,0.0).a);
 }`;
 
-const roughnessMip=(packedRG,separate)=>IMAGE_MIP+`
+const roughnessMip=(packedRG,separate,saveMean,readGreen)=>IMAGE_MIP+`
 @group(0) @binding(2) var normals: texture_2d<f32>;
 fn axis(p:vec2i)->vec3f {
   var n=textureLoad(normals,p,0).xyz*2.0-1.0;${packedRG?`
@@ -116,69 +116,84 @@ fn broadening(len:f32,gap:vec2f)->f32 {
 fn moments(n:vec2f)->vec2f {
   return vec2f(n.x*n.x-n.y*n.y,2.0*n.x*n.y);
 }
-@fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
+${readGreen?`// The published green contains roughness^4 plus variance, raised to
+// the fourth root. Recover the increment using the private original.
+fn fourth(x:f32)->f32 {let y=x*x; return y*y;}
+fn increment(p:vec2i)->f32 {
+  return max(0.0,fourth(textureLoad(source,p,0).g)-fourth(textureLoad(normals,p,0).a));
+}`:''}
+// For n = 2m+1, output i covers [2i+i/m, 2i+2+(i+1)/m).
+// Split that interval at source texel boundaries and normalize by n/m.
+fn axis_weights(n:i32,i:i32)->vec3f {
+  if(n==1){return vec3f(1,0,0);}
+  if(n%2==0){return vec3f(0.5,0.5,0);}
+  let m=n/2;
+  return vec3f(vec3i(m-i,m,i+1))/f32(n);
+}
+${saveMean?`struct MipPair { @location(0) orm:vec4f, @location(1) normal:vec4f }`:''}
+@fragment fn fs(@builtin(position) p:vec4f)->${saveMean?'MipPair':'@location(0) vec4f'} {
   let k=footprint(p.xy);
-  var orm=textureSampleLevel(source,linearSampler,k.uv,0.0);
-  // A bilinear sample at the center of three texels drops both outer
-  // directions. Integrate that axis in thirds, including any independently
-  // stored variance. Green can carry authored roughness, so it always
-  // retains the ordinary sampler footprint, even in a 3x1 or 1x3 tail.
+  var orm=textureSampleLevel(source,linearSampler,k.uv,0.0);${readGreen?`
+  orm.g=textureSampleLevel(normals,linearSampler,k.uv,0.0).a;`:''}${saveMean?`
+  let authored=orm.g;`:''}
+  // Bilinear filtering can skip whole rows of normals on odd levels.
+  // Integrate only directions and independent variance over the full
+  // footprint. Authored channels keep the ordinary bilinear sample.
   let size=vec2i(textureDimensions(source));
-  let triple=size==vec2i(3);
-  if(any(triple)){
-    let start=select(k.lo,vec2i(0),triple);
-    let taps=min(size,select(vec2i(2),vec2i(3),triple));
-    let f=fract(k.uv*vec2f(size)-0.5);
-    var sum=vec3f(0);
-    var second=vec2f(0);${separate?`
-    var prior=0.0;`:''}
+  let uneven=((size & vec2i(1))==vec2i(1)) & (size>vec2i(1));
+  var mean=vec3f(0);
+  var extra=0.0;${separate||readGreen?`
+  var prior=0.0;`:''}
+  if(any(uneven)){
+    let dst=vec2i(p.xy);
+    let start=2*dst;
+    let taps=min(size,select(vec2i(2),vec2i(3),uneven));
+    let wx=axis_weights(size.x,dst.x);
+    let wy=axis_weights(size.y,dst.y);
+    var second=vec2f(0);
     for(var y=0;y<taps.y;y++){
       for(var x=0;x<taps.x;x++){
         let pos=start+vec2i(x,y);
-        let weights=select(select(1.0-f,f,vec2i(x,y)>vec2i(0)),vec2f(1.0/3.0),triple);
-        let w=weights.x*weights.y;
+        let w=wx[x]*wy[y];
         let n=axis(pos);
-        sum+=w*n;
+        mean+=w*n;
         second+=w*moments(n.xy);${separate?`
         let width=1.0-textureLoad(source,pos,0).a;
         let square=width*width;
-        prior+=w*square*square;`:''}
+        prior+=w*square*square;`:readGreen?`
+        prior+=w*increment(pos);`:''}
       }
     }
-    let len=length(sum);
-    var extra=0.0;
-    if(len<0.99999){extra=broadening(len,second-moments(sum.xy));}${separate?`
-    orm.a=1.0-sqrt(sqrt(saturate(prior+extra)));`:`
-    if(extra>0.0){
-      let r2=orm.g*orm.g;
-      orm.g=sqrt(sqrt(saturate(r2*r2+extra)));
-    }`}
-    return orm;
-  }
-  // Add only the spread between these four child directions.
-  let a=axis(k.lo);
-  let b=axis(vec2i(k.hi.x,k.lo.y));
-  let c=axis(vec2i(k.lo.x,k.hi.y));
-  let d=axis(k.hi);
-  let mean=a*k.w.x+b*k.w.y+c*k.w.z+d*k.w.w;
-  let len=length(mean);
-  var extra=0.0;
-  if(len<0.99999){
-    let x=vec4f(a.x,b.x,c.x,d.x)-mean.x;
-    let y=vec4f(a.y,b.y,c.y,d.y)-mean.y;
-    extra=broadening(len,vec2f(dot(x*x-y*y,k.w),2.0*dot(x*y,k.w)));
-  }${separate?`
-  // Alpha encodes the fourth root of variance. Decode before averaging
-  // so one detailed quadrant retains a quarter of its variance. Match
-  // the gather order to k.w (top left, top right, bottom left, bottom right).
-  let widths=1.0-textureGather(3,source,linearSampler,k.uv).wzxy;
-  let squared=widths*widths;
-  orm.a=1.0-sqrt(sqrt(saturate(dot(squared*squared,k.w)+extra)));`:`
+    let len=length(mean);
+    if(len<0.99999){extra=broadening(len,second-moments(mean.xy));}
+  }else{
+    let a=axis(k.lo);
+    let b=axis(vec2i(k.hi.x,k.lo.y));
+    let c=axis(vec2i(k.lo.x,k.hi.y));
+    let d=axis(k.hi);
+    mean=a*k.w.x+b*k.w.y+c*k.w.z+d*k.w.w;
+    let len=length(mean);
+    if(len<0.99999){
+      let x=vec4f(a.x,b.x,c.x,d.x)-mean.x;
+      let y=vec4f(a.y,b.y,c.y,d.y)-mean.y;
+      extra=broadening(len,vec2f(dot(x*x-y*y,k.w),2.0*dot(x*y,k.w)));
+    }${separate?`
+    // Gather in k.w order (top left, top right, bottom left, bottom right).
+    let widths=1.0-textureGather(3,source,linearSampler,k.uv).wzxy;
+    let squared=widths*widths;
+    prior=dot(squared*squared,k.w);`:readGreen?`
+    prior=dot(vec4f(increment(k.lo),increment(vec2i(k.hi.x,k.lo.y)),
+      increment(vec2i(k.lo.x,k.hi.y)),increment(k.hi)),k.w);`:''}
+  }${readGreen?`
+  extra+=prior;`:''}${separate?`
+  orm.a=1.0-sqrt(sqrt(saturate(prior+extra)));`:`
   if(extra>0.0){
     let r2=orm.g*orm.g;
     orm.g=sqrt(sqrt(saturate(r2*r2+extra)));
   }`}
-  return orm;
+  ${saveMean?`// RG8 stores XY, so normalize before dropping Z.
+  let dir=mean*inverseSqrt(max(dot(mean,mean),1e-10));
+  return MipPair(orm,vec4f(dir*0.5+0.5,authored));`:'return orm;'}
 }`;
 
 // A 3D mip reduces all three axes. Each destination slice is a distinct color
@@ -854,18 +869,24 @@ export function createGpuThreeTextures(device,{
     }
     return out;
   }
-  function mipPipeline(format,volume,filter,partial){
+  function mipPipeline(format,volume,filter,partial,meanFormat,readGreen){
     const normal=filter?.normalResource;
     const separate=filter?.separateVariance;
-    const packedRG=normal?.filterShape.packedRG;
-    const key=(filter?.kind??(volume?'3d':'2d'))+'/'+format+(partial?'/partial':'')+(packedRG?'/rg':'')+(separate?'/variance':'');
+    const packedRG=normal?.filterShape.packedRG&&!readGreen;
+    const key=(filter?.kind??(volume?'3d':'2d'))+'/'+format+(partial?'/partial':'')+(packedRG?'/rg':'')+
+      (separate?'/variance':'')+(meanFormat?'/'+meanFormat:'')+(readGreen?'/green':'');
     let pipeline=pipelines.get(key);
     if(!pipeline){
-      const code=normal?roughnessMip(packedRG,separate):filter?CUTOUT_MIP:volume?VOLUME_MIP_SHADER:MIP_SHADER;
-      pipeline=native(()=>device.createRenderPipeline({label:label+'/mips',layout:'auto',
-      vertex:{module:device.createShaderModule({code}),entryPoint:'vs'},
-      fragment:{module:device.createShaderModule({code}),entryPoint:'fs',targets:[{format,...(partial?{writeMask:separate?8:2}:{})}]},primitive:{topology:'triangle-list'}}));
-      pipelines.set(key,pipeline);}
+      const code=normal?roughnessMip(packedRG,separate,meanFormat,readGreen):filter?CUTOUT_MIP:volume?VOLUME_MIP_SHADER:MIP_SHADER;
+      const targets=[{format,...(partial?{writeMask:separate?8:2}:{})}];
+      if(meanFormat)targets.push({format:meanFormat});
+      pipeline=native(()=>{
+        const module=device.createShaderModule({code});
+        return device.createRenderPipeline({label:label+'/mips',layout:'auto',
+          vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets},primitive:{topology:'triangle-list'}});
+      });
+      pipelines.set(key,pipeline);
+    }
     return pipeline;
   }
   function downsample(resource,d,force=false,filter=null){
@@ -874,22 +895,27 @@ export function createGpuThreeTextures(device,{
     // Refresh only the derived channel when the Kaiser chain is current.
     const partial=normal && resource.filterShape.kaiser &&
       !!resource.conditioned?.separateVariance===!!filter.separateVariance;
-    const pipeline=mipPipeline(d.viewFormat,d.volume,filter,partial);
     mipSampler??=native(()=>device.createSampler({minFilter:'linear',magFilter:'linear'}));
     const encoder=native(()=>device.createCommandEncoder({label:label+'/mips'}));
-    // A base-only normal can supply the first pass directly. The last
-    // roughness pass needs normal level L-1, never the final 1x1 normal.
-    const missing=normal&&normal.filterShape.levels<d.levels-1;
-    const format=missing&&(normal.filterShape.packedRG?'rg8unorm':'rgba8unorm');
-    const reduce=missing&&mipPipeline(format,false,null,false);
-    const tail=missing?native(()=>device.createTexture({label:label+'/normal-mips',format,
-      size:[Math.max(1,d.width>>1),Math.max(1,d.height>>1),1],mipLevelCount:d.levels-2,usage:4|16})):null;
+    // Store the mean alongside the roughness that used it. The next pass
+    // reads that exact view. No normal is needed after the final reduction.
+    const start=filter?.tailStart;
+    const format=filter?.tailFormat;
+    const green=start&&!filter.separateVariance&&format==='rgba8unorm';
+    const pipeline=(!start||start>1||!green)&&mipPipeline(d.viewFormat,d.volume,filter,partial);
+    const first=start&&mipPipeline(d.viewFormat,false,filter,partial,format);
+    const middle=green&&start<d.levels-2?mipPipeline(d.viewFormat,false,filter,partial,format,true):first;
+    const last=green?mipPipeline(d.viewFormat,false,filter,partial,null,true):pipeline;
+    const tail=start?native(()=>device.createTexture({label:label+'/normal-mips',format,
+      size:[Math.max(1,d.width>>start),Math.max(1,d.height>>start),1],mipLevelCount:d.levels-1-start,usage:4|16})):null;
     if(tail)stats.allocations++;
-    const draw=(pipe,source,target,layer,normals,load)=>{
+    const draw=(pipe,source,target,layer,normals,load,next)=>{
       const entries=[{binding:0,resource:source},{binding:1,resource:mipSampler}];
       if(normals)entries.push({binding:2,resource:normals});
       const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries});
-      const pass=encoder.beginRenderPass({colorAttachments:[{view:target,...(d.volume?{depthSlice:layer}:{}),loadOp:load?'load':'clear',storeOp:'store',clearValue:[0,0,0,0]}]});
+      const colorAttachments=[{view:target,...(d.volume?{depthSlice:layer}:{}),loadOp:load?'load':'clear',storeOp:'store',clearValue:[0,0,0,0]}];
+      if(next)colorAttachments.push({view:next,loadOp:'clear',storeOp:'store',clearValue:[0,0,0,0]});
+      const pass=encoder.beginRenderPass({colorAttachments});
       pass.setPipeline(pipe);pass.setBindGroup(0,group);
       if(d.volume)pass.draw(3,1,0,layer);else pass.draw(3);
       pass.end();stats.mipPasses++;
@@ -898,12 +924,11 @@ export function createGpuThreeTextures(device,{
     const drawMip=(level,layer)=>native(()=>{
       const view=i=>resource.texture.createView({format:d.viewFormat,baseMipLevel:i,mipLevelCount:1,
         ...(d.volume?{dimension:'3d'}:d.cube||d.array?{dimension:'2d',baseArrayLayer:layer,arrayLayerCount:1}:{})});
-      if(tail&&level>1){
-        const next=tail.createView({baseMipLevel:level-2,mipLevelCount:1});
-        draw(reduce,normals,next,0);
-        normals=next;
-      }else if(normal)normals=normal.texture.createView({baseMipLevel:level-1,mipLevelCount:1});
-      draw(pipeline,view(level-1),view(level),layer,normals,partial);
+      if(normal&&!normals)normals=normal.texture.createView({baseMipLevel:level-1,mipLevelCount:1});
+      const next=tail&&level>=start&&level<d.levels-1?tail.createView({baseMipLevel:level-start,mipLevelCount:1}):null;
+      const pipe=!tail||level<start?pipeline:level===start?first:next?middle:last;
+      draw(pipe,view(level-1),view(level),layer,normals,partial,next);
+      normals=next;
     });
     try{
       if(d.volume){
@@ -984,12 +1009,30 @@ export function createGpuThreeTextures(device,{
     const separateVariance=!!(hint.separateVariance&&x.opaque);
     if(old?.normalTexture===n&&old.normalResource===b&&old.normalVersion===b.sourceVersion&&
        !!old.separateVariance===separateVariance)return old;
-    if(!fromBase&&y.levels<x.levels-1){
+    let tailStart=0,tailFormat;
+    if(!fromBase){
+      // Reuse resident normal levels up to the first uneven reduction.
+      // Beyond it the ordinary bilinear chain may omit entire directions.
       let pixels=0;
-      for(let i=1;i<x.levels-1;i++)pixels+=Math.max(1,x.width>>i)*Math.max(1,x.height>>i);
-      if(pixels*(y.packedRG?2:4)>maxTextureBytes-textureBytes)return null;
+      for(let i=1;i<x.levels-1;i++){
+        const w=x.width>>(i-1),h=x.height>>(i-1);
+        if(!tailStart&&(i>=y.levels||(w>1&&w%2)||(h>1&&h%2))){
+          // Green can already contain broadening by the time the odd
+          // level is reached. Save its input before that reduction.
+          tailStart=separateVariance?i:Math.max(1,i-1);
+          if(tailStart<i)pixels=Math.max(1,w)*Math.max(1,h);
+        }
+        if(tailStart)pixels+=Math.max(1,x.width>>i)*Math.max(1,x.height>>i);
+      }
+      if(tailStart){
+        const spare=maxTextureBytes-textureBytes;
+        if(y.packedRG&&pixels*2<=spare&&(separateVariance||pixels*4>spare))tailFormat='rg8unorm';
+        else if(pixels*4<=spare)tailFormat='rgba8unorm';
+        else if(y.levels<x.levels-1)return null;
+        else tailStart=0;
+      }
     }
-    return {...hint,separateVariance,normalResource:b,normalVersion:b.sourceVersion};
+    return {...hint,separateVariance,normalResource:b,normalVersion:b.sourceVersion,tailStart,tailFormat};
   }
   // A cold roughness upload can wait for its normal instead of generating
   // two pyramids. Publish ordinary levels before any upload callback can
