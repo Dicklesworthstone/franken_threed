@@ -1154,17 +1154,29 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
           sweep[i]=1.0+lamp_tilt(vec4f(1,0,0,packed),n,vec3f(0,0,1),1).r;
         }
         @compute @workgroup_size(24) fn horizon(@builtin(local_invocation_index) j:u32){
+          if(room.sunlight.b>0.0){
+            let k=probe_index(vec3f(f32(j%12u),probe_size.y-1.0,f32(j/12u)));
+            sweep[j]=axis_sample(k,2u,1.0).b*room.sampling.w;
+            sweep[j+24u]=room.gridMin.w+f32(k);
+            return;
+          }
           if(j==0u){
             let c=room.charts[0];
             let i=chart_index(c,c.xy/2u);
             out[0]=room.panelFlux[i];
             var both=0.0;
+            var missing=0.0;
             for(var k=0u;k<ROOM_LOBES;k+=6u){
               both=max(both,min(room.panelAxes[k+2u].r,room.panelAxes[k+3u].r));
+              // Indirect light is nonnegative. Even the first batch of
+              // rays must return at least the analytical panel contribution.
+              for(var a=0u;a<6u;a++){
+                missing=max(missing,room.panelAxes[k+a].r-axis_sample(k/6u,a,1.0).r);
+              }
             }
             let q=floor(probe_coord(vec3f(0,0.24,0)));
             let slot=6u*probe_index(q);
-            out[1]=vec4f(both,room.panelAxes[slot+2u].r,room.panelAxes[slot+3u].r,0);
+            out[1]=vec4f(both,room.panelAxes[slot+2u].r,room.panelAxes[slot+3u].r,missing);
           }
           let k=probe_index(probe_coord(vec3f(0)));
           var n=vec3f(0);
@@ -1298,7 +1310,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       floor.rotation.x=-Math.PI/2;floor.updateMatrixWorld();
       const emitter=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({emissive:0xffffff,emissiveIntensity:20}));
       const barrier=new T.Mesh(new T.PlaneGeometry(4,2),floor.material);
-      const heights=[];
+      const heights=[],deficits=[];
       for(const [y,flip,wall,probe] of [[0,1],[0,-1],[1.5,1],[-1.5,1],[0,1,0],[0,1,-.875],
         [0,1,undefined,true],[0,1,0,true],[0,1,-.375,true]]){
         // Keep the grid fixed while testing a probe above the floor.
@@ -1318,16 +1330,51 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         await results.mapAsync(1);
         const data=new Float32Array(results.getMappedRange());
         heights.push([data[0],data[4],Math.max(...data.subarray(8,32)),Math.max(...data.subarray(32,56)),data[5],data[6]]);
+        deficits.push(data[7]);
+        results.unmap();
+      }
+      // With two floor tiles every upward ray from the top row sees sky.
+      // Double daylight during convergence, then halve it after convergence.
+      const daylight=[],sun={type:'directional',direction:[0,-1,0],color:[1,1,1]};
+      const tile=floor.clone();tile.position.x+=2;tile.updateMatrixWorld();
+      for(const [frames,intensity] of [[1,1],[1,2],[94,2],[1,1]]){
+        sun.intensity=intensity;
+        for(let i=0;i<frames;i++){
+          owner.update([floor,tile],[sun]);
+          const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
+        }
+        const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
+        pass.setPipeline(horizon);pass.setBindGroup(0,bind);pass.dispatchWorkgroups(1);pass.end();
+        enc.copyBufferToBuffer(sweep,0,results,0,48*4);device.queue.submit([enc.finish()]);
+        await results.mapAsync(1);
+        daylight.push({intensity,samples:owner.diagnostics.samples,axes:[...new Float32Array(results.getMappedRange(),0,48)]});
         results.unmap();
       }
       results.destroy();sweep.destroy();
       output.destroy();read.destroy();binding.resource.buffer.destroy();
-      return {pairs,values,changed,bad,times,narrow,oblique,heights};
+      return {pairs,values,changed,bad,times,narrow,oblique,heights,deficits,daylight};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
     const [[partial,both],[flipped],[above],[below],[hidden],[low]]=result.result.heights;
     assert.ok(result.result.heights.some(row=>row[3]>0));
+    assert.ok(Math.max(...result.result.deficits)<1e-5,'missing panel light '+JSON.stringify(result.result.deficits));
+    assert.deepEqual(result.result.daylight.map(s=>s.samples),[8,16,768,768]);
+    for(const {intensity,samples,axes} of result.result.daylight)for(let i=0;i<24;i++){
+      // Integrate the original ray sequence in one sum, independent of
+      // the number of batches and intermediate exposure changes.
+      let sum=0,weight=0;
+      for(let j=0;j<samples;j++){
+        const seed=axes[i+24]*15731+j*19260817;
+        let v=(Math.imul(seed,747796405)+2891336453)>>>0;
+        v=Math.imul((v>>>((v>>>28)+4))^v,277803737);
+        const y=Math.max(0,2*(((v>>>22)^v)>>>0)/2**32-1);
+        sum+=(.38+.62*y)*y**4;
+        weight+=y**4;
+      }
+      const expected=.31*intensity*sum/Math.max(.02*samples,weight);
+      assert.ok(Math.abs(axes[i]-expected)<1e-5,JSON.stringify({i,samples,expected,actual:axes[i]}));
+    }
     assert.ok(result.result.heights.every(row=>row[2]<1e-6),'axis and oblique probe samples match the full filter '+JSON.stringify(result.result.heights));
     assert.ok(partial>0 && above>partial && both>0,JSON.stringify(result.result.heights));
     assert.ok(Math.abs(partial-flipped)<1e-5);

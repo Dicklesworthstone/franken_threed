@@ -87,6 +87,7 @@ fn footprint(p:vec2f)->Footprint {
 `;
 // Color weighting alone has no dependency on the material's cutoff.
 const GPU_CUTOUT=Object.freeze({kind:'alpha-cutout'});
+const MASK_PIXELS=128*128;
 const CUTOUT_MIP=IMAGE_MIP+`
 @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
   let k=footprint(p.xy);
@@ -660,7 +661,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,roughnessSources=null,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -880,7 +881,7 @@ export function createGpuThreeTextures(device,{
   // copyExternalImageToTexture for level zero and use its flip convention.
   function maskBytes(image,shape){
     const {width,height,flipY}=shape;
-    if(width*height>128*128)return null;
+    if(width*height>MASK_PIXELS)return null;
     try{
       let data;
       if(instance(image,'ImageData'))data=image.data;
@@ -954,12 +955,14 @@ export function createGpuThreeTextures(device,{
   // Regenerate from GPU level zero, which may differ from the public array.
   function checkConditionedMips(t,d,a){
     const old=a.conditioned,hint=conditioningHints.get(t);
-    if(!d.data&&a.filterShape&&hint?.kind==='alpha-cutout'){
+    if(a.filterShape?.mipped&&!a.filterShape.packedRG&&hint?.kind==='alpha-cutout'){
       if(old===GPU_CUTOUT||old?.kind===hint.kind&&old.alphaTest===hint.alphaTest)return;
-      // A new cutoff invalidates CPU coverage correction. Only the resident
-      // base is authoritative until another source upload is requested.
-      downsample(a,d,false,GPU_CUTOUT);
-      a.conditioned=GPU_CUTOUT;stats.conditionedUploads++;
+      // Never read the live image here. A cutoff is a material change,
+      // not permission to upload the application's pending edits.
+      const mips=a.filterShape.mask && conditionMips(t,d,a.filterShape.mask);
+      if(mips)writeMips(a,mips);
+      else downsample(a,d,false,GPU_CUTOUT);
+      a.conditioned=mips?hint:GPU_CUTOUT;stats.conditionedUploads++;
       return;
     }
     if(!old)return;
@@ -1026,6 +1029,11 @@ export function createGpuThreeTextures(device,{
       const hint=a.filterShape?.packedRG&&candidate?.kind!=='normal'?null:candidate;
       const inspectAlpha=a.filterShape?.linear&&!a.filterShape.packedRG&&
         (hint?.separateVariance||roughnessSources?.has(d.source));
+      // A source alias can request a new upload while ordinary and masked
+      // consumers coexist. Keep the latest accepted mask for when they part.
+      const keepMask=a.filterShape?.mipped&&!a.filterShape.packedRG&&d.width*d.height<=MASK_PIXELS&&
+        d.sampler.addressModeU!=='mirror-repeat'&&d.sampler.addressModeV!=='mirror-repeat'&&
+        (hint?.kind==='alpha-cutout'||cutoutSources?.has(d.source));
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
       else if(d.data){
         if(d.blockUploads){
@@ -1094,6 +1102,7 @@ export function createGpuThreeTextures(device,{
           const size=[image.width,image.height,1];
           native(()=>device.queue.writeTexture({texture:a.texture,mipLevel:level,...(d.cube?{origin:[0,0,layer]}:{})},data,{bytesPerRow:flipY||d.premultiplyAlpha?row:pitch},size));stats.writeCalls++;
           if(inspectAlpha&&level===0&&(flipY||pitch===row))a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
+          if(keepMask&&!hint&&(flipY||pitch===row)&&data.byteLength===row*d.height)a.filterShape.mask=data.slice();
           if(hint&&level===0&&(flipY||pitch===row)){
             conditioned=conditionMips(t,d,data);
             if(!conditioned&&hint.kind==='toksvig-roughness'&&hint.normalTexture.isDataTexture&&
@@ -1108,23 +1117,26 @@ export function createGpuThreeTextures(device,{
             ...(d.cube?{origin:[0,0,layer]}:{})},
           [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
       }
-      if(!d.data&&inspectAlpha){
+      if(!d.data&&(inspectAlpha||keepMask)){
         const image=d.uploads[0].image;
-        const data=instance(image,'ImageData')?image.data:maskBytes(image,a.filterShape);
-        a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
-      }
-      if(!d.data&&hint?.kind==='alpha-cutout'){
-        const data=maskBytes(d.uploads[0].image,a.filterShape);
-        if(data)conditioned=conditionMips(t,d,data);
+        const data=!keepMask&&instance(image,'ImageData')?image.data:maskBytes(image,a.filterShape);
+        if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
+        if(data&&keepMask){
+          if(hint?.kind==='alpha-cutout')conditioned=conditionMips(t,d,data);
+          else a.filterShape.mask=new Uint8Array(data);
+        }
       }
       if(conditioned){
+        // Reuse Kaiser's private level zero. Replacing the filter shape on
+        // the next upload or native write also invalidates this snapshot.
+        if(keepMask)a.filterShape.mask=conditioned[0].data;
         writeMips(a,conditioned);
         const normalResource=records.get(hint.normalTexture)?.resource;
         a.conditioned=normalResource?{...hint,separateVariance:!!(hint.separateVariance&&a.filterShape.opaque),
           normalResource,normalVersion:normalResource.sourceVersion}:hint;
         stats.conditionedUploads++;
       }else{
-        const filter=!d.data&&hint?.kind==='alpha-cutout'?GPU_CUTOUT:
+        const filter=hint?.kind==='alpha-cutout'?GPU_CUTOUT:
           hint?.kind==='toksvig-roughness'?residentPair(t,a,hint):null;
         if(!filter&&hint?.kind==='toksvig-roughness'&&a.filterShape.linear&&
             conditioningHints.get(hint.normalTexture)?.kind==='normal'&&

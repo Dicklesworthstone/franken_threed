@@ -136,7 +136,10 @@ export async function runThreeTextureSceneChecks(device,T){
         const original=cutout.image.data.slice();cutout.image.data.fill(255);
         material.alphaTest=0;await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
         pixel(await image(),32,32,[128,128,0,255],'opaque mip restored from resident pixels');
-        material.alphaTest=.5;cutout.image.data.set(original);cutout.needsUpdate=true;
+        material.alphaTest=.5;
+        await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+        pixel(await image(),32,32,[255,0,0,255],'reactivated cutout ignores unqueued white pixels');
+        cutout.image.data.set(original);cutout.needsUpdate=true;
         await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
         pixel(await image(),32,32,[255,0,0,255],'cutout mip after a fresh upload');
         const other=new T.Mesh(mesh.geometry,new T.MeshMatcapMaterial({matcap:cutout}));
@@ -171,6 +174,9 @@ export async function runThreeTextureSceneChecks(device,T){
     alias.position.x=1.5;leaves.add(alias);
     await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
     pixel(await image(),32,32,[0,0,0,0],'opaque source alias disables cutout filtering');
+    leaves.remove(alias);
+    await bridge.prepare();bridge.render(camera,frame);await bridge.whenIdle();
+    pixel(await image(),32,32,[255,0,0,255],'removing the opaque alias restores mask coverage');
     bridge.dispose();bridge=null;
     const hints=new Map([[small,{kind:'alpha-cutout',alphaTest:.5}],[large,{kind:'alpha-cutout',alphaTest:.5}],
       [rough,{kind:'toksvig-roughness',normalTexture:normal}],[normal,{kind:'normal'}]]);
@@ -213,6 +219,12 @@ export async function runThreeTextureSceneChecks(device,T){
         const passes=pool.diagnostics.mipPasses;
         hints.set(small,{kind:'alpha-cutout',alphaTest:.4});pool.update(batch);
         if(pool.diagnostics.mipPasses!==passes)throw Error('Cutoff-only change regenerated GPU color mips');
+        hints.set(small,{kind:'alpha-cutout',alphaTest:.5});pool.update(batch);
+        await check(small,1,[255,0,0,158],'coverage recovers without exposing pending image edits');
+        pool.writeTexture(small,dst=>device.queue.writeTexture({texture:dst,mipLevel:1},
+          Uint8Array.of(9,31,85,127),{bytesPerRow:4},[1,1]));
+        hints.set(small,{kind:'alpha-cutout',alphaTest:.2});pool.update(batch);
+        await check(small,1,[9,31,85,127],'explicit mask mip survives a cutoff change');
         pool.writeTexture(rough,dst=>device.queue.writeTexture({texture:dst,mipLevel:1},
           Uint8Array.of(9,31,85,127),{bytesPerRow:4},[1,1]));
         normal.needsUpdate=true;pool.update(batch);

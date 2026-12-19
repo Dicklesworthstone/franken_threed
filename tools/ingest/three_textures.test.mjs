@@ -376,6 +376,45 @@ test('live alpha coverage follows the first visible UNORM8 texel across cutoff c
   }finally{bridge.dispose();}
 });
 
+test('live masks use accepted pixels across conflicts and retire them on partial writes',()=>{
+  const d=textureDevice(),map=make(),hints=new Map(),cut={kind:'alpha-cutout',alphaTest:.5};
+  const p=pool(d,{visualConditioning:true,conditioningHints:hints,cutoutSources:new Set([map.source])});
+  map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
+  map.image.data.set([255,0,0,140,0,255,0,0,255,0,0,140,255,0,0,140]);
+  let calls=0;
+  map.onUpdate=()=>{calls++;map.image.data.fill(255);};
+  try{
+    p.prepare([map]);
+    hints.set(map,cut);p.update([map]);
+    assert.deepEqual([...d.textureWrites.at(-1).pixels],[255,0,0,158]);
+    hints.set(map,{...cut,alphaTest:.3});p.update([map]);
+    assert.deepEqual([...d.textureWrites.at(-1).pixels],[255,0,0,105]);
+    const writes=d.textureWrites.length;
+    p.update([map]);
+    assert.equal(d.textureWrites.length,writes);
+    assert.equal(calls,1);
+    map.addUpdateRange(0,4);map.needsUpdate=true;p.update([map]);
+    hints.set(map,cut);p.update([map]);
+    assert.equal(calls,2);
+    assert.equal(d.textureWrites.length,writes+1,'only the partial base update is permitted');
+    assert.equal(d.mipPasses.length,2);
+  }finally{p.dispose();}
+});
+
+test('padded cutouts use the resident color filter on the first upload',()=>{
+  const d=textureDevice(),map=make(1,2),cut={kind:'alpha-cutout',alphaTest:.5};
+  map.unpackAlignment=8;map.image.data=Uint8Array.of(255,0,0,255,9,9,9,9,0,255,0,0);
+  map.generateMipmaps=true;map.minFilter=T.LinearMipmapLinearFilter;
+  const p=pool(d,{visualConditioning:true,conditioningHints:new Map([[map,cut]])});
+  try{
+    p.prepare([map]);
+    assert.equal(p.diagnostics.conditionedUploads,1);
+    p.update([map]);
+    assert.equal(d.mipPasses.length,1);
+    assert.equal(d.textureWrites.length,1);
+  }finally{p.dispose();}
+});
+
 test('roughness mips follow normal strength without rereading either source',async()=>{
   const d=textureDevice(),scene=new T.Scene(),normal=make(),rough=make();
   for(const t of [normal,rough]){t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;}

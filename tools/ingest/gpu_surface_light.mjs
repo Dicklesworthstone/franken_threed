@@ -41,7 +41,7 @@ struct Room {
   eye: vec4f, mirrorClip: mat4x4f, prop: array<Prop, 32>,
   images: array<u32,ROOM_IMAGE_WORDS>,
   emitters: array<Emitter,${PATCHES}>,
-  lobes: array<vec4f,ROOM_LOBES>,
+  lobes: array<vec4f,ROOM_LOBES>, // resolved directional RGB, accumulated path weight
   panelFlux: array<vec4f,ROOM_CELLS>,
   chartMoment: array<vec4f,ROOM_CELLS>, // probe tail holds cell separators
   panelAxes: array<vec4f,ROOM_LOBES>,
@@ -819,8 +819,19 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       room.moment[idx-end]=(room.moment[idx-end]*prior+moment)*denom;
       for(var k=0u;k<6u;k++){
         let slot=6u*(idx-end)+k;
-        if(areaActive){lobes[k]+=room.panelAxes[slot]*lobes[k].w;}
-        room.lobes[slot]=(room.lobes[slot]*prior+lobes[k])*denom;
+        // Normalize once per bake. The confidence floor belongs only to
+        // sampled paths. The panel integral is known even with zero hits.
+        var panel=vec3f(0);
+        if(areaActive){panel=room.panelAxes[slot].rgb;}
+        var paths=lobes[k];
+        if(prior>0.0){
+          // A panel edit restarts the bake, so the prior direct term is
+          // identical. Recover just the weighted path sum before merging.
+          let old=room.lobes[slot];
+          paths+=vec4f((old.rgb-panel)*max(old.w,0.02*prior),old.w);
+        }
+        let confidence=max(paths.w,0.02*(prior+f32(rays)));
+        room.lobes[slot]=vec4f(panel+paths.rgb/confidence,paths.w);
       }
     }
   }
@@ -1925,20 +1936,16 @@ fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
   let fill=room.sky.rgb*smoothstep(0.0,0.015,strength)*directionality;
   return flux*clamp(1.0+2.0*directionality*facing,0.08,3.0)+fill*(0.39*wrap*wrap+0.68*rim);
 }
+fn axis_sample(i:u32,dir:u32,w:f32) -> vec3f {
+  return room.lobes[i*6u+dir].rgb*w;
+}
 fn probe_gloss(i:u32,dirs:vec3u,w:vec3f) -> vec3f {
-  let a=room.lobes[i*6u+dirs.x];
-  let b=room.lobes[i*6u+dirs.y];
-  let c=room.lobes[i*6u+dirs.z];
-  return a.rgb*(w.x/max(a.w,0.02))+b.rgb*(w.y/max(b.w,0.02))+c.rgb*(w.z/max(c.w,0.02));
+  return axis_sample(i,dirs.x,w.x)+axis_sample(i,dirs.y,w.y)+axis_sample(i,dirs.z,w.z);
 }
 // Flat faces can use one of the six lobes at each corner. Keep the
 // generic path for varying normals and glossy rays. Even a tiny nonzero
 // component can pick up a bright source on a different axis.
 var<private> perturbed_normal:bool;
-fn axis_sample(i:u32,dir:u32,w:f32) -> vec3f {
-  let lobe=room.lobes[i*6u+dir];
-  return lobe.rgb*(w/max(lobe.w,0.02));
-}
 fn probe_diffuse(i:u32,f:vec3f,n:vec3f) -> vec3f {
   let used=vec3u(n!=vec3f(0));
   if(perturbed_normal || normal_spread!=0.0 || used.x+used.y+used.z!=1u){

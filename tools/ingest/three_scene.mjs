@@ -708,11 +708,12 @@ export async function createGpuThreeScene(device,scene,{
   // its strength. Record alpha eligibility at upload, independently of
   // whether the current consumers agree to use the derived mips.
   const roughnessSources=separateVariance?new Set():null;
+  const cutoutSources=conditioningHints&&new Set();
   // One Source can back several public maps. Incompatible uses must agree
   // on ordinary mip generation, regardless of material traversal order.
   const conditioningSources=conditioningHints&&new Map();
   function resetConditioningUses(){
-    conditioningHints?.clear();conditioningSources?.clear();roughnessSources?.clear();
+    conditioningHints?.clear();conditioningSources?.clear();roughnessSources?.clear();cutoutSources?.clear();
   }
   function registerConditioningUse(t,hint){
     if(!t?.isTexture||!t.source)return;
@@ -730,6 +731,7 @@ export async function createGpuThreeScene(device,scene,{
       // alpha input. One material can be shared by RGB and RGBA geometries.
       const cutout=m.alphaTest>0&&m.alphaTest<=1&&!m.alphaMap&&!m.transparent&&m.opacity===1&&
         !m.vertexColors&&!m.alphaToCoverage&&!m.alphaHash;
+      if(cutout)cutoutSources.add(m.map.source);
       registerConditioningUse(m.map,cutout?{kind:'alpha-cutout',alphaTest:m.alphaTest}:null);
     }
     if(m.isMeshMatcapMaterial||m.isMeshMatcapNodeMaterial)registerConditioningUse(m.matcap,null);
@@ -750,7 +752,7 @@ export async function createGpuThreeScene(device,scene,{
       for(const [name] of PHYSICAL_SPECULAR_MAPS)registerConditioningUse(m[name],null);
     }
   }
-  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints,roughnessSources}:{})});
+  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints,roughnessSources,cutoutSources}:{})});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
     get textureScan(){return textureScan;},

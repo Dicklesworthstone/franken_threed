@@ -133,18 +133,22 @@ The application image, level zero and authored mipmaps keep their ordinary
 upload semantics.
 
 **Hard cutouts.** Transparent texels contribute less RGB when filtering
-an alpha-tested color map. Full DataTexture uploads and readable decoded
-masks of up to 16,384 pixels with clamp or repeat wrapping use JavaScript
-Kaiser filtering. A search adjusts quantized alpha toward the base level's
+an alpha-tested color map. With clamp or repeat wrapping, the JavaScript
+Kaiser filter handles full, tightly packed DataTexture uploads and
+readable decoded masks of up to 16,384 pixels.
+A search adjusts quantized alpha toward the base level's
 coverage at the shader's float32 cutoff. Linear sampling estimates the
 area between texels. Nearest sampling and single-texel levels use discrete
 coverage. Coarse levels can only approximate the original shape.
-Larger images, mirror-wrapped images and images without readable 2D
-pixels use a GPU pass that weights RGB by alpha and keeps the ordinary
-bilinear alpha. The GPU path requires no image readback.
-When a material becomes a cutout or the cutoff changes without a new
-image upload, the GPU uses this same color filter on resident pixels.
-Another full upload can apply the small-mask coverage correction again.
+A GPU pass handles padded data rows and decoded images that are larger,
+mirror-wrapped or unreadable as 2D pixels. It weights RGB by alpha and
+keeps the ordinary bilinear alpha without an image readback.
+
+For small masks the owner keeps up to 64 KiB of accepted level-zero
+bytes per eligible residency. A cutoff change or the removal of a
+conflicting consumer can then restore coverage without a source upload.
+Other newly eligible masks use the GPU color filter on resident pixels.
+Partial updates and explicit GPU writes invalidate the saved bytes.
 
 **Roughness.** A linear roughness map can fold tangent-space normal
 variation into green. Linear RGBA8 normals supply XYZ directly. For
@@ -154,7 +158,10 @@ Both maps need matching dimensions, UV channel,
 transform, wrapping and orientation. Each normal scale component must have
 unit magnitude. Directional variation contributes less than isotropic
 variation. Packed occlusion and metalness channels retain their usual
-filtering.
+filtering. On the Forward Studio core path, a verified opaque and
+unused alpha channel can carry the normal variance separately. This lets
+each material scale its own roughness before adding the variance, even
+when several materials share the map.
 
 - Two complete, tightly packed DataTexture uploads in one batch use the
   JavaScript Kaiser filter in either order. It snapshots the queued bytes
