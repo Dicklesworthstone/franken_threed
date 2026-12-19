@@ -227,13 +227,31 @@ export async function runThreeTextureSceneChecks(device,T){
           const mask=data?texture(small.image.data,2,2):decoded(i=>small.image.data.subarray(4*i,4*i+4));
           mask.generateMipmaps=true;mask.minFilter=T.LinearMipmapLinearFilter;
           mask.wrapS=T.MirroredRepeatWrapping;mask.wrapT=T.RepeatWrapping;
-          hints.set(mask,{kind:'alpha-cutout',alphaTest:.5});
+          const cutoff={kind:'alpha-cutout',alphaTest:.5};
+          hints.set(mask,cutoff);
           pool.prepare([mask]);
           await check(mask,1,[255,0,0,158],data?'mirrored typed cutout':'mirrored decoded cutout');
+          const before=pool.diagnostics.conditionedUploads;
+          mask.needsUpdate=true;pool.update([mask]);
+          if(pool.diagnostics.conditionedUploads!==before)throw Error('rebuilt an identical cutout');
           mask.image.data.fill(0);
-          hints.set(mask,{kind:'alpha-cutout',alphaTest:.3});pool.update([mask]);
+          cutoff.alphaTest=.3;pool.update([mask]);
           await check(mask,1,[255,0,0,105],'mirrored cutoff uses accepted pixels');
         }
+        const leaves=texture(Uint8Array.from({length:256*256*4},(_,i)=>
+          i%4===3?(i%16===7?0:140):i%4===0?255:0),256,256);
+        leaves.generateMipmaps=true;leaves.minFilter=T.LinearMipmapLinearFilter;
+        const leafHint={kind:'alpha-cutout',alphaTest:.5};
+        hints.set(leaves,leafHint);
+        pool.prepare([leaves]);
+        await check(leaves,8,[255,0,0,159],'large typed mask at original cutoff');
+        leaves.image.data.fill(0);
+        leafHint.alphaTest=.3;pool.update([leaves]);
+        await check(leaves,8,[255,0,0,105],'large typed mask during fade');
+        leafHint.alphaTest=.5;pool.update([leaves]);
+        await check(leaves,8,[255,0,0,159],'large typed mask after fade');
+        leaves.needsUpdate=true;pool.update([leaves]);
+        await check(leaves,8,[0,0,0,0],'fresh mask supersedes the entire saved chain');
         // The center sample alone loses this mask. Extra bytes between
         // rows or after the final texel must not change its coverage.
         for(const alignment of [4,8]){
@@ -436,6 +454,25 @@ export async function runThreeTextureSceneChecks(device,T){
           n.needsUpdate=true;pool.update([r,n]);
           await check(r,3,[77,40,193,255],'flat normal removes only the variance '+separateVariance);
         }
+        // Above 128² the resident approximation can turn a one-column
+        // ridge into a solid final mip. Re-uploading the same bytes must
+        // not change that footprint or expose an unrequested edit.
+        const side=255,bytes=new Uint8Array(side*side*4);
+        for(let i=0;i<side*side;i++)bytes.set([76,i%side===127?255:0,193,255],4*i);
+        const line=texture(bytes,side,side);
+        const smooth=new T.DataTexture(new Uint8Array(side*side*2).fill(128),side,side,T.RGFormat);
+        smooth.needsUpdate=true;line.generateMipmaps=true;line.minFilter=T.LinearMipmapLinearFilter;
+        hints.set(smooth,{kind:'normal'});
+        hints.set(line,{kind:'toksvig-roughness',normalTexture:smooth});
+        pool.prepare([line,smooth]);
+        await check(line,7,[76,1,193,255],'thin ridge at 255 square');
+        line.needsUpdate=true;pool.update([smooth,line]);
+        await check(line,7,[76,1,193,255],'same large roughness upload');
+        line.image.data.fill(0);smooth.needsUpdate=true;pool.update([line,smooth]);
+        await check(line,7,[76,1,193,255],'same large normal upload');
+        line.image.data.fill(255);
+        line.needsUpdate=true;pool.update([smooth,line]);
+        await check(line,7,[255,255,255,255],'changed large map replaces the old levels');
         const flatBytes=new T.DataTexture(new Uint8Array(31*31*2).fill(128),31,31,T.RGFormat);
         const ridge=texture(Array.from({length:31*31},(_,i)=>[76,i%31===15?255:0,193,255]).flat(),31,31);
         flatBytes.needsUpdate=true;ridge.generateMipmaps=true;ridge.minFilter=T.LinearMipmapLinearFilter;

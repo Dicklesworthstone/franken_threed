@@ -117,8 +117,7 @@ export function downsampleKaiserOnce(src, {
   // before the f32 store, including the transfer curve's toe.
   if (isSrgb) srgbTable ??= Float64Array.from({length: 256}, (_, i) => srgbU8ToLinear(i));
   const lin = new Float32Array(sw * 4);
-  const horiz = new Float32Array(dw * sh * 4);
-  for (let y = 0; y < sh; y++) {
+  function filterRow(y, horiz) {
     for (let j = 0; j < lin.length; j += 4) {
       const o = y * lin.length + j, a = data[o + 3] / 255;
       const weight = alphaWeightedRgb ? a : 1;
@@ -127,7 +126,6 @@ export function downsampleKaiserOnce(src, {
       lin[j + 2] = (isSrgb ? srgbTable[data[o + 2]] : data[o + 2] / 255) * weight;
       lin[j + 3] = a;
     }
-    const rowDst = y * dw;
     for (let dx = 0; dx < dw; dx++) {
       let r = 0, g = 0, b = 0, a = 0;
       for (let k = x.starts[dx]; k < x.starts[dx + 1]; k++) {
@@ -138,7 +136,7 @@ export function downsampleKaiserOnce(src, {
         a += lin[o + 3] * w;
       }
       const inv = x.inverse[dx];
-      const doff = (rowDst + dx) * 4;
+      const doff = dx * 4;
       horiz[doff] = r * inv;
       horiz[doff + 1] = g * inv;
       horiz[doff + 2] = b * inv;
@@ -146,13 +144,27 @@ export function downsampleKaiserOnce(src, {
     }
   }
 
+  // A wrapped border can use the same row at both ends of the image.
+  // Recycle after its last tap, even when several taps hit one edge.
+  const lastTap = new Uint32Array(sh);
+  for (let k = 0; k < vertical.indices.length; k++) lastTap[vertical.indices[k]] = k;
+  const rows = new Array(sh), spare = [];
   const out = new Uint8Array(dw * dh * 4);
   for (let dy = 0; dy < dh; dy++) {
+    const begin = vertical.starts[dy], end = vertical.starts[dy + 1];
+    for (let k = begin; k < end; k++) {
+      const sy = vertical.indices[k];
+      if (rows[sy]) continue;
+      const row = spare.pop() ?? new Float32Array(dw * 4);
+      filterRow(sy, row);
+      rows[sy] = row;
+    }
     const inv = vertical.inverse[dy];
     for (let dx = 0; dx < dw; dx++) {
       let r = 0, g = 0, b = 0, a = 0;
-      for (let k = vertical.starts[dy]; k < vertical.starts[dy + 1]; k++) {
-        const w = vertical.weights[k], o = (vertical.indices[k] * dw + dx) * 4;
+      const o = dx * 4;
+      for (let k = begin; k < end; k++) {
+        const w = vertical.weights[k], horiz = rows[vertical.indices[k]];
         r += horiz[o] * w;
         g += horiz[o + 1] * w;
         b += horiz[o + 2] * w;
@@ -171,6 +183,12 @@ export function downsampleKaiserOnce(src, {
       out[doff + 1] = isSrgb ? linearToSrgbU8(gf) : roundU8(gf);
       out[doff + 2] = isSrgb ? linearToSrgbU8(bf) : roundU8(bf);
       out[doff + 3] = roundU8(filteredAlpha);
+    }
+    for (let k = begin; k < end; k++) {
+      const sy = vertical.indices[k];
+      if (lastTap[sy] !== k) continue;
+      spare.push(rows[sy]);
+      rows[sy] = null;
     }
   }
   return { width: dw, height: dh, data: out };

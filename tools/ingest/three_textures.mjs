@@ -88,6 +88,7 @@ fn footprint(p:vec2f)->Footprint {
 // Color weighting alone has no dependency on the material's cutoff.
 const GPU_CUTOUT=Object.freeze({kind:'alpha-cutout'});
 const MASK_PIXELS=128*128;
+const SINGLE_MAP_FILTER_PIXELS=128*128;
 const CUTOUT_MIP=IMAGE_MIP+`
 @fragment fn fs(@builtin(position) p:vec4f)->@location(0) vec4f {
   let k=footprint(p.xy);
@@ -731,9 +732,18 @@ export function createGpuThreeTextures(device,{
   const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0,conditionedUploads:0};
   const pairUploads=visualConditioning&&conditioningHints?new Map():null;
   const waiting=pairUploads&&new Map();
-  // Limit retained typed pixels to 64 KiB per map and, across a full
-  // pool, at most one eighth of its texture budget. Both maps must fit.
-  const pairPixelLimit=Math.min(128*128,Math.floor(maxTextureBytes/(32*maxTextures)));
+  // Charge private pixels to actual residencies, including shared normals
+  // only once. A sparse pool can keep a full-size pair under the same cap.
+  const snapshotBudget=Math.floor(maxTextureBytes/8);
+  let snapshotBytes=0;
+  function replaceShape(a,shape){
+    const old=a.filterShape;
+    snapshotBytes-=old?.roughness?.byteLength??0;
+    snapshotBytes-=old?.normals?.byteLength??0;
+    if(old?.maskChain)snapshotBytes-=a.bytes;
+    a.filterShape=shape;
+    return old;
+  }
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
     if(accepted?.externalTexture){
@@ -777,7 +787,7 @@ export function createGpuThreeTextures(device,{
       }
     }
     if(--r.resource.refs===0){const a=r.resource;if(!a.external)a.texture.destroy();textureBytes-=a.bytes;sources.get(a.source)?.delete(a.key);
-      a.filterShape=null;a.conditioned=null;
+      replaceShape(a,null);a.conditioned=null;
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
   function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const t of [...records.keys()])drop(t);
     for(const variants of sources.values())for(const r of variants.values())if(!r.external)r.texture.destroy();
@@ -973,6 +983,7 @@ export function createGpuThreeTextures(device,{
       if(t.updateRanges.length&&!d.native2DData)return null;
     }else if(!instance(image,'HTMLImageElement')&&!instance(image,'ImageBitmap')&&!instance(image,'ImageData'))return null;
     return {width:d.width,height:d.height,mipped,levels:d.levels,sampler:d.sampler,packedRG,linear:packedRG||d.viewFormat==='rgba8unorm',
+      filterSingle:d.width*d.height<=SINGLE_MAP_FILTER_PIXELS,
       flipY:!decodedBitmap&&d.flipY};
   }
   // Bilinear coverage search is bounded to small decoded masks. Retain
@@ -1055,7 +1066,10 @@ export function createGpuThreeTextures(device,{
   // observe the texture, or if a batch stops before its normal arrives.
   function flushWaiting(){
     if(!waiting?.size)return;
-    if(!terminal)for(const {a,d} of waiting.values())downsample(a,d);
+    if(!terminal)for(const {a,d} of waiting.values()){
+      a.conditioned=null;
+      downsample(a,d);
+    }
     waiting.clear();
   }
   function endBatch(){
@@ -1064,7 +1078,9 @@ export function createGpuThreeTextures(device,{
   }
   function refreshPair(t,d,a,hint,roughness,initial){
     const x=a.filterShape,normal=records.get(hint.normalTexture),y=normal?.resource.filterShape;
-    const normals=y&&(y.normals??pairUploads.get(y));
+    // Large saved maps are for exact equality checks. Keep genuine large
+    // single-map edits on the GPU instead of re-filtering both maps in JS.
+    const normals=y&&(pairUploads.get(y)??(y.filterSingle?y.normals:null));
     const next=residentPair(t,a,hint,normal,!!(roughness&&normals));
     if(!initial&&(a.conditioned??null)===next)return;
     if(next&&roughness&&normals){
@@ -1076,7 +1092,9 @@ export function createGpuThreeTextures(device,{
       // A single even 2x2 reduction already has the full footprint on
       // the GPU. Longer or uneven chains can lose both Kaiser weights
       // and directional moments when only one map is uploaded again.
-      if(Math.max(width,height)>2&&width*height<=pairPixelLimit){
+      const added=(x.roughness?0:mips[0].data.byteLength)+(y.normals?0:normals.byteLength);
+      if(Math.max(width,height)>2&&added<=snapshotBudget-snapshotBytes){
+        snapshotBytes+=added;
         x.roughness??=mips[0].data;
         y.normals=normals;
       }
@@ -1095,7 +1113,8 @@ export function createGpuThreeTextures(device,{
       const a=records.get(t)?.resource;
       if(!a?.filterShape||a.filterShape.packedRG)continue;
       const x=a.filterShape;
-      refreshPair(t,d,a,hint,x.roughness??pairUploads.get(x),waiting.delete(t));
+      const needsLevels=waiting.delete(t)&&!a.conditioned;
+      refreshPair(t,d,a,hint,pairUploads.get(x)??(x.filterSingle?x.roughness:null),needsLevels);
     }
   }
   // A new use can invalidate a previous filter without a texture upload.
@@ -1103,30 +1122,53 @@ export function createGpuThreeTextures(device,{
   function checkConditionedMips(t,d,a){
     const old=a.conditioned,hint=conditioningHints.get(t);
     if(a.filterShape?.mipped&&!a.filterShape.packedRG&&hint?.kind==='alpha-cutout'){
-      if(old===GPU_CUTOUT||old?.kind===hint.kind&&old.alphaTest===hint.alphaTest)return;
-      // Never read the live image here. A cutoff is a material change,
-      // not permission to upload the application's pending edits.
-      const mips=a.filterShape.mask && cutoutMips(hint,d,a.filterShape.mask);
-      if(mips)writeMips(a,mips);
-      else downsample(a,d,false,GPU_CUTOUT);
-      a.conditioned=mips?hint:GPU_CUTOUT;stats.conditionedUploads++;
+      if(old===GPU_CUTOUT){
+        if(a.filterShape.maskChain?.alphaTest!==hint.alphaTest)return;
+      }else if(old?.kind===hint.kind&&old.alphaTest===hint.alphaTest)return;
+      // A cutoff change can use only pixels the owner already accepted.
+      applyCutout(a,d,hint.alphaTest,a.filterShape.mask);
       return;
     }
     if(!old)return;
     if(a.filterShape&&old.kind==='toksvig-roughness'&&hint?.kind===old.kind)return; // finishPairs
-    if(old.kind==='alpha-cutout'&&hint?.kind===old.kind&&hint.alphaTest===old.alphaTest)return;
     downsample(a,d);a.conditioned=null;
   }
   // Work from exactly the full, tightly packed bytes just handed to the
   // queue. In particular a partial update clears its public ranges before
   // downsampling, so the absence of ranges there cannot prove a full upload.
-  function cutoutMips(hint,d,data){
-    if(data.byteLength!==d.width*d.height*4)return null;
-    const base={width:d.width,height:d.height,data};
-    const srgb=d.viewFormat==='rgba8unorm-srgb';
-    const wrap={wrapX:d.sampler.addressModeU,wrapY:d.sampler.addressModeV};
-    return generateCoveragePreservingAlphaMips(base,{...wrap,alphaTest:hint.alphaTest,shaderCutoff:true,
-      bilinear:d.sampler.minFilter==='linear',isSrgb:srgb});
+  function applyCutout(a,d,alphaTest,data,old,previous){
+    const {width,height,sampler}=d;
+    const shape=a.filterShape;
+    const cached=previous?.maskChain??shape.maskChain;
+    const unchanged=old?.kind==='alpha-cutout'&&old.alphaTest===alphaTest;
+    if(cached&&cached.alphaTest===alphaTest&&(!previous||data&&samePixels(cached.levels[0].data,data))){
+      // A large typed mask can return to its original cutoff after a
+      // fade. Restore its exact chain without filtering on every frame.
+      if(!shape.maskChain){shape.maskChain=cached;snapshotBytes+=a.bytes;}
+      if(!unchanged){writeMips(a,cached.levels);stats.conditionedUploads++;}
+    }else if(data&&unchanged&&samePixels(previous?.mask,data)){
+      shape.mask=previous.mask;
+    }else if(data?.byteLength===width*height*4){
+      const levels=generateCoveragePreservingAlphaMips({width,height,data},{
+        wrapX:sampler.addressModeU,wrapY:sampler.addressModeV,alphaTest,shaderCutoff:true,
+        bilinear:sampler.minFilter==='linear',isSrgb:d.viewFormat==='rgba8unorm-srgb'});
+      if(width*height<=MASK_PIXELS)shape.mask=levels[0].data;
+      else if(a.bytes<=snapshotBudget-snapshotBytes){
+        // Eligible masks are tightly packed RGBA8 with a complete chain.
+        shape.maskChain={alphaTest,levels};
+        snapshotBytes+=a.bytes;
+      }
+      writeMips(a,levels);
+      stats.conditionedUploads++;
+    }else{
+      downsample(a,d,false,GPU_CUTOUT);
+      a.conditioned=GPU_CUTOUT;
+      stats.conditionedUploads++;
+      return;
+    }
+    // A caller can edit the same hint object between frames.
+    shape.kaiser=true;
+    a.conditioned={kind:'alpha-cutout',alphaTest};
   }
   function writeMips(a,levels){
     a.filterShape.kaiser=true;
@@ -1155,10 +1197,9 @@ export function createGpuThreeTextures(device,{
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
     if(a.sourceVersion!==t.source.version){
-      let conditioned=null,roughness=null;
-      const previous=a.filterShape,old=a.conditioned;
+      let mask=null,roughness=null;
+      const previous=replaceShape(a,filterShape(t,d)),old=a.conditioned;
       a.conditioned=null;
-      a.filterShape=filterShape(t,d);
       const candidate=a.filterShape&&conditioningHints.get(t);
       const colorMips=a.filterShape?.mipped&&!a.filterShape.packedRG;
       const hint=colorMips||candidate?.kind==='normal'?candidate:null;
@@ -1248,17 +1289,21 @@ export function createGpuThreeTextures(device,{
           if(data.byteLength>row*d.height)data=data.subarray(0,row*d.height);
           if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
           if(keepMask&&!hint&&!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=data.slice();
-          if(hint?.kind==='alpha-cutout')conditioned=cutoutMips(hint,d,data);
+          if(hint?.kind==='alpha-cutout')mask=data;
           else if(hint&&a.filterShape.linear&&data.byteLength===row*d.height){
             if(hint.kind==='toksvig-roughness')roughness=data;
             else if(hint.kind==='normal'&&(previous?.normals||pairUploads.has(t))){
               // Key by this exact upload, so aliases, partial writes and
               // native copies cannot revive bytes from a prior residency.
               if(samePixels(previous?.normals,data)){
+                snapshotBytes+=previous.normals.byteLength;
                 a.filterShape.normals=previous.normals;
                 a.filterShape.normalVersion=previous.normalVersion??a.sourceVersion;
-              }else if(previous?.normals)a.filterShape.normals=data.slice();
-              else pairUploads.set(a.filterShape,data.slice());
+              }else if(previous?.normals&&a.filterShape.filterSingle){
+                snapshotBytes+=data.byteLength;
+                a.filterShape.normals=data.slice();
+              }
+              if(pairUploads.has(t))pairUploads.set(a.filterShape,a.filterShape.normals??data.slice());
             }
           }
         }
@@ -1273,39 +1318,31 @@ export function createGpuThreeTextures(device,{
         const data=!keepMask&&instance(image,'ImageData')?image.data:maskBytes(image,a.filterShape);
         if(inspectAlpha)a.filterShape.opaque=opaqueAlpha(data,d.width,d.height);
         if(data&&keepMask){
-          if(hint?.kind==='alpha-cutout')conditioned=cutoutMips(hint,d,data);
+          if(hint?.kind==='alpha-cutout')mask=data;
           else if(!opaqueAlpha(data,d.width,d.height))a.filterShape.mask=new Uint8Array(data);
         }
       }
-      if(conditioned){
-        // Reuse Kaiser's private level zero. Replacing the filter shape on
-        // the next upload or native write also invalidates this snapshot.
-        if(keepMask)a.filterShape.mask=conditioned[0].data;
-        writeMips(a,conditioned);
-        a.conditioned=hint;
-        stats.conditionedUploads++;
+      if(hint?.kind==='alpha-cutout'){
+        applyCutout(a,d,hint.alphaTest,mask,old,previous);
       }else if(hint?.kind==='toksvig-roughness'){
+        // Keep an identical chain until we can check the actual normal,
+        // UVs and storage mode. A callback flush replaces it with ordinary
+        // levels and clears the old pairing before it becomes observable.
+        const reuse=old?.kind===hint.kind&&roughness&&samePixels(previous?.roughness,roughness);
+        if(reuse){
+          snapshotBytes+=previous.roughness.byteLength;
+          a.filterShape.roughness=previous.roughness;
+          a.filterShape.kaiser=previous.kaiser;
+          a.conditioned=old;
+        }
         if(a.filterShape.linear&&
             conditioningHints.get(hint.normalTexture)?.kind==='normal'&&
             records.get(hint.normalTexture)?.version!==hint.normalTexture.version){
-          if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,roughness.slice());
+          if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,a.filterShape.roughness??roughness.slice());
           waiting.set(t,{a,d});
-        }else{
-          // Same residency implies the same sampler, orientation and size.
-          // Still check the normal, live UVs and storage mode in refreshPair.
-          const reuse=old?.kind===hint.kind&&roughness&&samePixels(previous?.roughness,roughness);
-          if(reuse){
-            a.filterShape.roughness=previous.roughness;
-            a.filterShape.kaiser=previous.kaiser;
-            a.conditioned=old;
-          }
-          refreshPair(t,d,a,hint,roughness,!reuse);
-        }
+        }else refreshPair(t,d,a,hint,roughness,!reuse);
       }else{
-        const filter=hint?.kind==='alpha-cutout'?GPU_CUTOUT:null;
-        downsample(a,d,false,filter);
-        a.conditioned=filter;
-        if(filter)stats.conditionedUploads++;
+        downsample(a,d);
       }
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
@@ -1441,13 +1478,13 @@ export function createGpuThreeTextures(device,{
         fail('COPY','Generated sampled mips require filterable floating-point samples');
       busy=true;
       try{return checked(()=>{
-        const value=run(r.resource.texture);
+        // A throw or invalid return cannot undo writes already issued by
+        // the borrower. Retire saved pixels even on a nonterminal error.
+        let value;
+        try{value=run(r.resource.texture);}
+        finally{replaceShape(r.resource,null);r.resource.conditioned=null;}
         if(value?.then){Promise.resolve(value).catch(()=>{});fail('OPTIONS','Native sampled writes cannot cross an await');}
         live();
-        // Native copies can replace individual mips without advancing the
-        // source version. Never re-filter those levels from older metadata.
-        r.resource.filterShape=null;
-        r.resource.conditioned=null;
         if(generateMipmaps)downsample(r.resource,d,true);
         return value;
       });}finally{

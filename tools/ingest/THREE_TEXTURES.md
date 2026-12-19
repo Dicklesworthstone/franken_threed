@@ -161,7 +161,13 @@ conflicting consumer can then restore coverage without a source upload.
 Small nonopaque DataTexture and ImageData color maps can also recover
 coverage when a material first enables alpha testing after upload.
 Other newly eligible masks use the GPU color filter on resident pixels.
-Partial updates and explicit GPU writes invalidate the saved bytes.
+Larger typed masks can retain the original filtered chain under the
+shared allowance described below. During a cutoff change they use the
+GPU color filter. Returning to the original cutoff restores the saved
+levels, even if the application has unsubmitted edits. For either size,
+an identical upload with the same cutoff and saved pixels can keep the
+mips and still invoke the upload callback. Partial updates and explicit
+GPU writes invalidate the saved bytes.
 
 **Roughness.** A linear roughness map can fold tangent-space normal
 variation into green. Linear RGBA8 normals supply XYZ directly. For
@@ -182,16 +188,21 @@ when several materials share the map.
   level. Other sizes share a row of prefix sums across levels and weight
   each normal and its directional moments by the area it covers in the
   output texel, measured directly in the original map. Neither calculation
-  needs a full image of decoded normals.
-- For small typed pairs with a side longer than two texels, the owner
-  keeps the accepted base pixels so updating one map can use the same
-  filter as the first upload. Repeated identical uploads still notify the
-  application. If the pairing and pixels stay unchanged, a single-map
-  upload leaves the derived roughness levels in place. Each snapshot
-  covers at most 16,384 texels (64 KiB for RGBA8). The limit scales down
-  to keep the combined snapshots within one eighth of the configured
-  texture budget. A partial upload or native write invalidates the
-  affected snapshot.
+  needs a full image of decoded normals. The JavaScript Kaiser pass for
+  both roughness and cutouts also recycles horizontal rows after their
+  final vertical sample, including samples across a repeating edge.
+- The owner reserves up to one eighth of the texture budget for typed
+  pairs and large typed cutout chains combined. For pairs with a side
+  longer than two texels, it keeps the accepted base pixels when both
+  fit. A resident normal counts once across all roughness maps that
+  share it. When the pairing and saved bytes match,
+  a single-map upload leaves the derived levels in place and still
+  notifies the application. A partial upload or native write invalidates
+  the affected snapshot. For pairs up to 16,384 texels, a change to one
+  map can also reuse the saved companion for Kaiser filtering. Larger
+  single-map edits use the resident GPU filter. If both maps upload
+  identical bytes in one batch, either order can preserve the existing
+  levels unless a callback needs to see the intermediate result.
 - Decoded images and mixed image/DataTexture pairs use the GPU.
   Each roughness level incorporates the spread between directions at
   the preceding normal level. Odd dimensions use area weights for normal

@@ -224,6 +224,17 @@ test('typed single-map updates keep the accepted Kaiser pair across callbacks an
       p.prepare(batch);
       const binding=p.binding(r),tail=()=>[...p.nativeTexture(r).levels[3]];
       assert.deepEqual(tail(),[76,190,193,255]);
+      const cold=p.diagnostics;
+      r.needsUpdate=n.needsUpdate=true;p.update(batch);
+      assert.equal(p.diagnostics.writeCalls,cold.writeCalls+2,'identical pair rewrites only its bases in either order');
+      assert.equal(p.diagnostics.mipPasses,cold.mipPasses);
+      assert.deepEqual(tail(),[76,190,193,255]);
+      if(reverse){
+        r.onUpdate=()=>assert.equal(binding.roughnessMode,0,'intermediate levels are ordinary before callbacks');
+        r.needsUpdate=n.needsUpdate=true;p.update(batch);
+        assert.equal(binding.roughnessMode,1);
+        assert.deepEqual(tail(),[76,190,193,255]);
+      }
       const events=[];
       n.onUpdate=()=>{events.push(n);n.image.data.fill(128);};
       r.onUpdate=()=>{events.push(r);r.image.data.fill(0);};
@@ -271,6 +282,35 @@ test('typed single-map updates keep the accepted Kaiser pair across callbacks an
       assert.equal(binding.roughnessMode,0);
     }finally{p.dispose();}
   }
+});
+
+test('accepted typed pixels share one budget per owner and retire with their residency',()=>{
+  const d=textureDevice(),hints=new Map(),normal=()=>make(8,8,T.RGFormat);
+  function packed(n){
+    const r=make(8,8);
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    hints.set(n,{kind:'normal'});hints.set(r,{kind:'toksvig-roughness',normalTexture:n});
+    return r;
+  }
+  const n=normal(),a=packed(n),b=packed(n),m=normal(),c=packed(m);
+  // Two roughness bases plus one shared RG normal fit exactly.
+  const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:8*(4+4+2)*64});
+  const refresh=(r,n,passes)=>{
+    const before=p.diagnostics.mipPasses;
+    r.needsUpdate=true;p.update([r,n]);
+    assert.equal(p.diagnostics.mipPasses-before,passes);
+  };
+  try{
+    p.prepare([a,n,b]);
+    for(const r of [a,b,a,b])refresh(r,n,0);
+    p.prepare([m,c]);refresh(c,m,3);
+    a.dispose();
+    // A shared normal still has to stay charged while b uses it.
+    m.needsUpdate=c.needsUpdate=true;p.update([m,c]);refresh(c,m,3);
+    p.writeTexture(n,t=>d.queue.writeTexture({texture:t},new Uint8Array(128),{bytesPerRow:16},[8,8,1]));
+    m.needsUpdate=c.needsUpdate=true;p.update([c,m]);refresh(c,m,0);
+    p.update([n,b]);assert.equal(p.binding(b).roughnessMode,0);
+  }finally{p.dispose();}
 });
 
 test('single-level normals need only the intermediate levels during a roughness refresh',()=>{
@@ -356,6 +396,31 @@ test('uneven normal means respect the remaining budget and preserve public level
   }
 });
 
+test('a rejected native write still invalidates pixels that may already have been submitted',()=>{
+  const d=textureDevice(),n=make(8,8,T.RGFormat),r=make(8,8);
+  r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+  const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
+  const p=pool(d,{visualConditioning:true,conditioningHints:hints});
+  try{
+    p.prepare([n,r]);
+    const binding=p.binding(r),sentinel=new Error('after write');
+    for(const t of [n,r]){
+      assert.equal(binding.roughnessMode,1);
+      assert.throws(()=>p.writeTexture(t,texture=>{
+        const data=new Uint8Array(t.image.data.length);
+        d.queue.writeTexture({texture},data,{bytesPerRow:data.length/8},[8,8,1]);
+        if(t===n)throw sentinel;
+        return Promise.resolve();
+      }),error=>t===n?error===sentinel:error.code==='THREE_TEXTURE_OPTIONS');
+      assert.equal(p.failed,false);
+      assert.equal(p.nativeTexture(t).levels[0][0],0);
+      p.update([n,r]);assert.equal(binding.roughnessMode,0);
+      n.needsUpdate=r.needsUpdate=true;p.update([n,r]);
+      assert.equal(binding.roughnessMode,1);
+    }
+  }finally{p.dispose();}
+});
+
 test('partial source writes and interrupted batches cannot publish stale roughness levels',()=>{
   const d=textureDevice(),n=make(),r=make();
   const hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
@@ -397,6 +462,20 @@ test('separable Kaiser rows keep the scalar filter bytes on odd, mixed-wrap and 
   assert.deepEqual(bytes(false,true,false),[
     [3,1,128,162,105,140,150,127,125,109,68,132,158,113],[1,1,116,142,128,121],
   ]);
+});
+
+test('recycled Kaiser rows retain the first and last taps across a tall odd image',()=>{
+  const base={width:3,height:47,data:Uint8Array.from({length:564},(_,i)=>i*59+i*i)};
+  // Full horizontal intermediate at 938cea0e, top, middle, bottom and final texel.
+  for(const [wrapY,expected] of [
+    [true,[163,107,160,127,120,203,149,123,121,196,118,167,146,158,153,129]],
+    [false,[165,122,155,132,120,203,149,123,111,201,122,168,146,158,153,129]],
+    ['mirror-repeat',[170,113,152,131,120,203,149,123,111,195,125,163,146,158,153,130]],
+  ]){
+    const mips=generateKaiserMipChain(base,{wrapX:false,wrapY,alphaWeightedRgb:true});
+    const row=mips[1].data;
+    assert.deepEqual([...row.slice(0,4),...row.slice(44,48),...row.slice(-4),...mips.at(-1).data],expected);
+  }
 });
 
 test('bilinear cutout coverage includes repeat seams and clamped half texels', () => {
@@ -660,6 +739,36 @@ test('live masks use accepted pixels across conflicts and retire them on partial
     assert.equal(calls,2);
     assert.equal(d.textureWrites.length,writes+1,'only the partial base update is permitted');
     assert.equal(d.mipPasses.length,2);
+  }finally{p.dispose();}
+});
+
+test('identical mask reuploads honor callbacks and retire large chains within the owner allowance',()=>{
+  const d=textureDevice(),hints=new Map(),side=129;
+  const create=()=>{
+    const t=make(side,side);
+    t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+    hints.set(t,{kind:'alpha-cutout',alphaTest:.5});
+    return t;
+  };
+  const a=create(),b=create();
+  let bytes=0;
+  for(let w=side;w;w>>=1)bytes+=4*w*w;
+  const p=pool(d,{visualConditioning:true,conditioningHints:hints,maxTextureBytes:bytes*8});
+  let calls=0;
+  a.onUpdate=()=>calls++;
+  const refresh=(t,expected)=>{
+    const before=p.diagnostics.writeCalls;
+    t.needsUpdate=true;p.update([t]);
+    assert.equal(p.diagnostics.writeCalls-before,expected);
+  };
+  try{
+    p.prepare([a,b]);
+    refresh(a,1);refresh(a,1);assert.equal(calls,3);
+    refresh(b,8);
+    a.image.data[a.image.data.length-1]^=1;refresh(a,8);
+    refresh(a,1);refresh(b,8);
+    a.addUpdateRange(0,4);refresh(a,1);
+    refresh(b,8);refresh(b,1);
   }finally{p.dispose();}
 });
 
