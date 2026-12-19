@@ -12,16 +12,20 @@ import {hasAnimationStencil} from './animation_raster.mjs';
 const blended = record => record.alphaMode === 'BLEND' || record.blended === true;
 const nodeOffsets = binding => binding.offsets ?? (binding.offset === null ? [] : [binding.offset]);
 const fixedOffset = (command, index, stride) => command.uniformOffset ?? index * stride;
-function encodeAnimationNodeDraw(encoder, command) {
-  encoder.setPipeline(command.pipeline);
+function encodeAnimationNodeDraw(encoder, command, prior) {
+  if (!prior) encoder.setPipeline(command.pipeline);
   for (let group = 0; group < command.nodeProgram.groups.length; group++) {
-    const binding = command.nodeProgram.groups[group];
-    encoder.setBindGroup(group, binding.group, nodeOffsets(binding));
+    const binding = command.nodeProgram.groups[group], offsets = nodeOffsets(binding);
+    const previous = prior?.nodeProgram.groups[group];
+    if (!previous || binding.group !== previous.group || !sameSequence(offsets, nodeOffsets(previous)))
+      encoder.setBindGroup(group, binding.group, offsets);
   }
-  for (let slot = 0; slot < command.vertexBuffers.length; slot++) encoder.setVertexBuffer(slot, command.vertexBuffers[slot]);
+  for (let slot = 0; slot < command.vertexBuffers.length; slot++)
+    if (!prior || command.vertexBuffers[slot] !== prior.vertexBuffers[slot]) encoder.setVertexBuffer(slot, command.vertexBuffers[slot]);
   const indirect = command.nodeIndirect;
   if (command.indexBuffer) {
-    encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
+    if (!prior || command.indexBuffer !== prior.indexBuffer || command.indexFormat !== prior.indexFormat)
+      encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
     if (indirect) for (const offset of indirect.offsets) encoder.drawIndexedIndirect(indirect.buffer, offset);
     else encoder.drawIndexed(command.count, command.instanceCount, command.first, 0, command.firstInstance ?? 0);
   } else if (indirect) {
@@ -45,7 +49,8 @@ function compatible(a, b) {
 /** Execute one already-selected physical command/run. Used by the backend's
  * observable draw operation and the direct path, with identical GPU bindings. */
 export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGroup, stride, instancing}, index, instances = 1, previous = null) {
-  if (command.nodeProgram) return encodeAnimationNodeDraw(encoder, command);
+  if (command.nodeProgram) return encodeAnimationNodeDraw(encoder, command,
+    previous?.nodeProgram && previous.pipeline === command.pipeline ? previous : null);
   const {record, first, count, pipeline} = command;
   if (command.program) {
     encoder.setPipeline(pipeline);
@@ -64,7 +69,7 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
     return 1;
   }
   const native = command.instanceCount != null, offset = fixedOffset(command, index, stride);
-  const prior = previous && previous.pipeline === pipeline ? previous.record : null;
+  const prior = previous && !previous.nodeProgram && previous.pipeline === pipeline ? previous.record : null;
   if (!prior) encoder.setPipeline(pipeline);
   // Only the storage arena selects its row through firstInstance. Dynamic
   // uniform offsets and native instance bindings must follow each command.
@@ -104,7 +109,7 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
 }
 
 /** State never crosses a span, executeBundles, or an observed draw. Only
- * adjacent fixed commands share bindings from the same arena and light group. */
+ * adjacent commands of the same kind and pipeline can share bindings. */
 export function encodeAnimationDraws(encoder, commands, length, parameters) {
   const {instancing, stride, start = 0, operations = null, onlyCullIndirect = false} = parameters;
   let calls = 0, previous = null;
@@ -129,7 +134,7 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
       previous = null;
     } else {
       calls += encodeAnimationDrawCommand(encoder, command, parameters, i, instances, previous);
-      previous = command.nodeProgram || command.program ? null : command;
+      previous = command.program ? null : command;
     }
     i += instances;
   }
@@ -153,12 +158,15 @@ function snapshot(command, lightGroup) {
     nodeGroups: command.nodeProgram?.groups.map(binding => ({group: binding.group, offsets: [...nodeOffsets(binding)]})) ?? null,
     programGroup: command.program?.group ?? null, programOffset: command.program?.offset ?? null, firstInstance: command.firstInstance ?? 0};
 }
-function samePointRuns(a, b) {
-  return a === b || (a != null && b != null && a.length === b.length && a.every((value, i) => value === b[i]));
+function sameSequence(a, b) {
+  if (a === b) return true;
+  if (a == null || b == null || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 function sameNodeGroups(a, b) {
   return a == null ? b == null : b != null && a.length === b.length &&
-    a.every((binding, index) => binding.group === b[index].group && samePointRuns(binding.offsets, nodeOffsets(b[index])));
+    a.every((binding, index) => binding.group === b[index].group && sameSequence(binding.offsets, nodeOffsets(b[index])));
 }
 function matches(recorded, commands, length, lightGroup, start) {
   if (recorded.length !== length) return false;
@@ -173,12 +181,12 @@ function matches(recorded, commands, length, lightGroup, start) {
         a.blend !== blended(r) || a.vertexBuffers.length !== b.vertexBuffers.length ||
         a.programGroup !== (b.program?.group ?? null) || a.programOffset !== (b.program?.offset ?? null) ||
         a.firstInstance !== (b.firstInstance ?? 0) ||
-        !samePointRuns(a.instanceSpans,b.instanceSpans??null) ||
+        !sameSequence(a.instanceSpans,b.instanceSpans??null) ||
         a.indirectBuffer !== (b.nodeIndirect?.buffer ?? null) ||
         a.indirectSkip !== (b.nodeIndirect?.skip ?? false) ||
-        !samePointRuns(a.indirectOffsets, b.nodeIndirect?.offsets ?? null) ||
+        !sameSequence(a.indirectOffsets, b.nodeIndirect?.offsets ?? null) ||
         !sameNodeGroups(a.nodeGroups, b.nodeProgram?.groups) ||
-        !samePointRuns(a.pointRuns, b.program?.pointRuns ?? null))
+        !sameSequence(a.pointRuns, b.program?.pointRuns ?? null))
       return false;
     for (let slot = 0; slot < a.vertexBuffers.length; slot++)
       if (a.vertexBuffers[slot] !== b.vertexBuffers[slot]) return false;

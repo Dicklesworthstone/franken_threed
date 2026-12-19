@@ -6,7 +6,7 @@ import {createThreeBackendOperations} from './three_backend_operations.mjs';
 // Models bundle isolation and records actual host encoding calls. It is NOT a
 // native GPU implementation or shader/pixel oracle.
 export function bundleDevice() {
-  const device = {encoders: [], calls: 0, pipelines: 0, bindings: []};
+  const device = {encoders: [], calls: 0, pipelines: 0, bindings: [], vertexBinds: 0, indexBinds: 0};
   function encoder(target) {
     let pipeline, index = null;
     const groups = new Map(), vertices = new Map();
@@ -22,8 +22,8 @@ export function bundleDevice() {
         device.bindings.push(slot);
         groups.set(slot, {group, offsets: [...offsets]});
       },
-      setVertexBuffer(slot, buffer) { vertices.set(slot, buffer); },
-      setIndexBuffer(buffer, format) { index = {buffer, format}; },
+      setVertexBuffer(slot, buffer) { device.vertexBinds++; vertices.set(slot, buffer); },
+      setIndexBuffer(buffer, format) { device.indexBinds++; index = {buffer, format}; },
       draw(...args) { draw(false, args); }, drawIndexed(...args) { draw(true, args); },
       executeBundles(bundles) {
         if (device.executeError) throw device.executeError;
@@ -160,6 +160,58 @@ test('ordering, list length and arena offsets are part of the recorded schedule'
   // Reused objects are copied: later mutations do not silently alter an old key.
   a.count=6;cache.execute(pass, [a], 1);a.count=3;cache.execute(pass, [a], 1);
   assert.equal(cache.diagnostics.reuses, 1);
+});
+
+test('adjacent native draws retain only identical bindings in direct passes and bundles', () => {
+  const pipeline = {}, camera = {}, objects = {}, position = {}, indexBuffer = {};
+  const node = (group, offset, normal, changes = {}) => draw({pipeline, instanceCount: 1,
+    nodeProgram: {groups: [{group, offsets: [0]}, {group: objects, offsets: [256, offset]}]},
+    vertexBuffers: [position, normal], indexBuffer, indexFormat: 'uint16', ...changes});
+  const other = {}, a = {}, b = {};
+  const commands = [node(camera, 0, a), node(camera, 256, a),
+    node(other, 256, b, {indexFormat: 'uint32'}), node(other, 256, b, {indexBuffer: {}}),
+    node(other, 256, b, {pipeline: {}})];
+  for (const bundled of [false, true]) {
+    const device = bundleDevice(), pass = device.pass(), config = parameters();
+    const calls = bundled ? createAnimationRenderBundleCache(device, config).execute(pass, commands, commands.length)
+      : encodeAnimationDraws(pass, commands, commands.length, config);
+    assert.equal(calls, 5);
+    assert.equal(device.pipelines, 2);
+    assert.deepEqual(device.bindings, [0, 1, 1, 0, 0, 1]);
+    assert.equal(device.vertexBinds, 5);
+    assert.equal(device.indexBinds, 4);
+    for (const [i, command] of commands.entries()) {
+      const actual = pass.record.draws[i];
+      assert.equal(actual.pipeline, command.pipeline);
+      assert.equal(actual.index.buffer, command.indexBuffer);
+      assert.equal(actual.index.format, command.indexFormat);
+      assert.equal(actual.vertices.get(1), command.vertexBuffers[1]);
+      assert.equal(actual.groups.get(0).group, command.nodeProgram.groups[0].group);
+      assert.deepEqual(actual.groups.get(1).offsets, command.nodeProgram.groups[1].offsets);
+    }
+    // A new direct span must rebind even after executing an empty bundle list.
+    pass.executeBundles([]);
+    encodeAnimationDraws(pass, commands, 1, config);
+    assert.equal(device.pipelines, 3);
+  }
+});
+
+test('native state never crosses observed draws or fixed draws sharing a pipeline', () => {
+  const device = bundleDevice(), pass = device.pass(), pipeline = {};
+  const backend = createThreeBackendOperations({info: {frame: 1}, inspector: {}});
+  const config = {...parameters(), operations: backend._capture({})};
+  const node = draw({pipeline, instanceCount: 1, nodeProgram: {groups: [{group: {}, offset: 256}]}});
+  const original = backend.draw;
+  backend.draw = function (...args) {
+    const calls = original.apply(this, args);
+    pass.executeBundles([]);
+    return calls;
+  };
+  const commands = [node, {...node, source: {object: 1}}, node, node, draw({pipeline}), node];
+  assert.equal(encodeAnimationDraws(pass, commands, commands.length, config), commands.length);
+  assert.equal(device.pipelines, 5);
+  assert.equal(pass.record.draws[4].groups.get(0).group, config.bindGroup);
+  assert.equal(pass.record.draws[5].groups.get(0).group, node.nodeProgram.groups[0].group);
 });
 
 test('direct and bundled native draws encode every dynamic offset and own their cache snapshots', () => {
