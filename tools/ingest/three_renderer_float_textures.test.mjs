@@ -108,6 +108,78 @@ test('native float32 explicit levels admit source 2D filtering and reject unsupp
   assert.equal(draws(volume).length, 0);
 });
 
+test('2D wrap edits keep application uniform accessors at NodeFrame frequency', async t => {
+  const f = await fixture(t, 2, true), reads = [], gains = [];
+  const scale = N.TSL.uniform(1).onObjectUpdate(() => {
+    const gain = reads.length % 4 ? .5 : 1;
+    gains.push(gain);
+    return gain;
+  });
+  f.material.fragmentNode = f.sample.mul(scale);
+  const shader = sourceShader(f);
+  f.renderer.render(f.scene, f.camera);
+  for (const key of ['getUpdateType', 'updateReference']) {
+    const method = scale[key];
+    Object.defineProperty(scale, key, {get() { reads.push(key); return method; }});
+  }
+  f.texture.wrapS = N.RepeatWrapping; f.data.fill(.25);
+  f.renderer.render(f.scene, f.camera);
+  f.texture.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  f.texture.wrapS = N.ClampToEdgeWrapping;
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(gains, [1, .5, 1, .5]);
+  assert.deepEqual(reads, Array(3).fill(['getUpdateType', 'updateReference']).flat());
+  const rendered = draws(f);
+  assert.equal(sourceUploads(f).length, 2);
+  for (const draw of rendered) assert.equal(draw.pipeline.fragment.module.code, shader);
+  assert.deepEqual(rendered.map(draw => [...draw.groups.values()].flatMap(({group}) =>
+    group.entries.map(entry => entry.resource.addressModeU)).filter(Boolean)),
+    [['clamp-to-edge'], ['clamp-to-edge'], ['repeat'], ['repeat']]);
+});
+
+test('compatible map replacements keep the new texture on the retained sampler path', async t => {
+  const f = await fixture(t, 2, true), replacement = f.texture.clone(), reads = [];
+  t.after(() => replacement.dispose());
+  const scale = N.TSL.uniform(1).onObjectUpdate(() => 1);
+  f.material.fragmentNode = f.sample.mul(scale);
+  f.renderer.render(f.scene, f.camera);
+  f.sample.value = replacement; f.renderer.render(f.scene, f.camera);
+  for (const key of ['getUpdateType', 'updateReference']) {
+    const method = scale[key];
+    Object.defineProperty(scale, key, {get() { reads.push(key); return method; }});
+  }
+  replacement.wrapS = N.RepeatWrapping; replacement.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  assert.deepEqual(reads, ['getUpdateType', 'updateReference']);
+  assert.equal(draws(f).length, 3);
+  assert.equal(draws(f)[0].pipeline, draws(f)[2].pipeline);
+});
+
+test('2D sampler reuse validates new uploads before hooks and changes made inside NodeFrame', async t => {
+  const f = await fixture(t, 2, true);
+  let updates = 0;
+  const scale = N.TSL.uniform(1).onObjectUpdate(() => {
+    if (++updates === 2) {
+      f.texture.wrapT = N.RepeatWrapping; f.data.fill(.75); f.texture.needsUpdate = true;
+    }
+    return 1;
+  });
+  f.material.fragmentNode = f.sample.mul(scale);
+  f.renderer.render(f.scene, f.camera);
+  f.texture.wrapT = N.MirroredRepeatWrapping;
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.equal(updates, 2);
+  assert.deepEqual(draws(f).map(draw => [...draw.groups.values()].flatMap(({group}) =>
+    group.entries.map(entry => entry.resource.addressModeV)).filter(Boolean)), [['clamp-to-edge'], ['repeat']]);
+  assert.deepEqual(pixels(sourceUploads(f).at(-1), f.count), Array(f.data.length).fill(.75));
+  f.texture.image.data = new Float32Array(1); f.texture.needsUpdate = true;
+  assert.throws(() => f.renderer.render(f.scene, f.camera), /byte|data|storage/i);
+  assert.equal(updates, 2, 'the invalid image is rejected before the next update');
+});
+
 test('filterable volume wrap edits in a NodeFrame update use the current sampler without changing WGSL', async t => {
   const f = await fixture(t, 3, true);
   let updates = 0;

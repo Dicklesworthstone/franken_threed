@@ -1992,9 +1992,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     get matches() { return this.same && this.at === this.prior.length; }
   }
   // Texture fields that select code, sampling layout or sampler state.
-  const putTexture = (token, texture, liveSampler = false) => {
+  const putTexture = (token, texture, liveSampler = false, sampledMaps = null) => {
     token.put(texture ?? null);
     if (texture?.isTexture !== true) return;
+    // In a sampled 2D graph an upload changes the binding, not the shader.
+    // Validate changed images before callbacks without walking update nodes.
+    const version = sampledMaps?.get(texture);
+    if (version !== undefined) {
+      liveSampler = true;
+      if (token.prior && version !== texture.version) token.checkMaps = true;
+    }
     for (const value of [liveSampler ? null : texture.version, texture.mapping, texture.channel, texture.format, texture.type,
       texture.internalFormat, texture.colorSpace, texture.isRenderTargetTexture === true, texture.isPMREMTexture === true,
       liveSampler ? null : texture.wrapS, liveSampler ? null : texture.wrapT, liveSampler ? null : texture.wrapR,
@@ -2032,7 +2039,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // property change other than a uniform value re-keys, as capture would.
     for (const key in material) {
       const value = material[key];
-      if (value !== null && typeof value === 'object') { token.put(key); putTexture(token, value); }
+      if (value !== null && typeof value === 'object') { token.put(key); putTexture(token, value, false, entry.sampledMaps); }
       else if (typeof value === 'number' && !RETAINED_ENUMS.has(key)) { token.put(key); token.put(value > 0); }
       else if (typeof value !== 'function') { token.put(key); token.put(value); }
     }
@@ -2059,7 +2066,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
     }
     for (const node of entry.textureNodes)
-      putTexture(token, textureValue(node, entry.textureReferences), entry.layeredSamplers?.has(node));
+      putTexture(token, textureValue(node, entry.textureReferences), entry.layeredSamplers?.has(node), entry.sampledMaps);
     for (const node of entry.pmremNodes) putTexture(token, node.value);
     return token;
   }
@@ -2070,12 +2077,18 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function retainedEntry(material, object, context, chain) {
     const record = retainedRecord(material, object, chain);
-    if (!record || !retainedToken(material, object, context, record.entry, new RetainedToken(record.token)).matches) return null;
+    if (!record) return null;
     const entry = record.entry;
+    const token = retainedToken(material, object, context, entry, new RetainedToken(record.token));
+    if (!token.matches) return null;
     // Uploads and sampler changes can reuse the graph, but still validate the
     // current image, layout and aliases before accepting this retained draw.
-    if (entry.layeredSamplers && textureSignature(entry.textureNodes, entry.textureReferences,
+    if ((entry.layeredSamplers || token.checkMaps) && textureSignature(entry.textureNodes, entry.textureReferences,
         nodeStates.get(entry.descriptor).textureFiltering, null, entry.layeredSamplers) !== entry.textureSignature) return null;
+    if (token.checkMaps) for (const node of entry.sampledMapNodes) {
+      const texture = textureValue(node, entry.textureReferences);
+      entry.sampledMaps.set(texture, texture.version);
+    }
     return entry;
   }
   function retainDraw(material, object, context, chain, descriptor) {
@@ -2088,6 +2101,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       return;
     }
     staleDraws.delete(descriptor);
+    // A compatible replacement reuses the descriptor. Track the maps bound
+    // now, even when the builder originally saw different texture objects.
+    if (entry.sampledMapNodes) {
+      entry.sampledMaps = state.sampledMaps = new WeakMap();
+      for (const node of entry.sampledMapNodes) {
+        const texture = textureValue(node, entry.textureReferences);
+        entry.sampledMaps.set(texture, texture.version);
+      }
+    }
     if (!materials) retainedDraws.set(object, materials = new WeakMap());
     if (!chains) materials.set(material, chains = new Map());
     chains.set(chain, {entry, token: retainedToken(material, object, context, entry, new RetainedToken()).values});
@@ -2588,7 +2610,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('CHANGED', 'Native material context changed during source graph construction');
     if (bindings.length > Math.min(maxBindGroups, renderer._device?.limits?.maxBindGroups ?? 4))
       fail('LIMIT', 'Native node graph exceeds its bind group budget');
-    let uniformBytes = 0, uniformCount = 0, sampledLayers = null;
+    let uniformBytes = 0, uniformCount = 0, sampledLayers = null, sampledMapNodes = null;
     const alignment = renderer._device?.limits?.minUniformBufferOffsetAlignment ?? 256;
     if (!Number.isSafeInteger(alignment) || alignment < 1 || !Number.isInteger(Math.log2(alignment)))
       fail('LIMIT', 'Native uniform offsets require a valid device alignment');
@@ -2646,6 +2668,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         if (!sampled && (textureLayout.viewDimension === '3d' || textureLayout.viewDimension === '2d-array' &&
             (binding.textureNode.value.isDataArrayTexture || binding.textureNode.value.isCompressedArrayTexture)))
           (sampledLayers ??= new Set()).add(binding.textureNode.value);
+        if (!sampled && textureLayout.viewDimension === '2d' && textureLayout.sampleType === 'float') {
+          const map = binding.textureNode.value;
+          if (!map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture)
+            (sampledMapNodes ??= []).push(binding.textureNode);
+        }
         if (!sampled && integerTextureType(binding.textureNode.value))
           fail('BINDING', 'Native integer texel loads must not acquire a sampler binding');
         const limit = renderer._device?.limits?.[sampled ? 'maxSampledTexturesPerShaderStage' : 'maxSamplersPerShaderStage'] ?? 16;
@@ -2790,7 +2817,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       instanceSignature, skinSignature, morphSignature, fogKey, clippingKey);
     const entry = {key, passId, descriptor, builder, sharedBuilder, material, sourceMaterial: renderer._currentSourceMaterial ?? null,
       object, geometry: object.geometry, shaders, pmremNodes, pmremSignature: pmremKey,
-      textureNodes, textureReferences, textureSignature: signature, layeredSamplers,
+      textureNodes, textureReferences, textureSignature: signature, layeredSamplers, sampledMapNodes,
       storageNodes, storageSignature: storageKey, uniformNodes, skinUniforms, uniformSignature: uniformKey,
       attributeNodes, attributeSignature: attributeKey};
     entry.onDispose = () => retire(entry);
@@ -3087,6 +3114,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     for (const [group, source] of state.bindings.entries()) for (const [binding, value] of source.bindings.entries())
       if (value.isSampledTexture || value.isSampler) {
         const texture = liveReferences ? textureValue(value.textureNode, references) : value.textureNode.value;
+        // NodeFrame can request another upload or swap the binding after
+        // preflight. Recheck the layout before publishing this draw.
+        if (!validate && state.sampledMaps && value.isSampledTexture && !value.store &&
+            state.sampledMaps.get(texture) !== texture?.version) {
+          checkMaterialMaps(state);
+          validate = true;
+        }
         if (value.store) storageTextureLayout(value.textureNode, texture, value.mipLevel);
         textures.push(Object.freeze({group, binding, texture,
         isSampler: value.isSampler === true, isSampledTexture: value.isSampledTexture === true,
