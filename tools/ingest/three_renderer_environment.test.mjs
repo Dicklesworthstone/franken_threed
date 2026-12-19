@@ -108,6 +108,7 @@ test('native PBR reuses its atlas and prepares requested refresh before draw cal
   f.scene.environment.needsPMREMUpdate = true;
   assert.throws(() => programs.captureDraw(descriptor), {code: 'THREE_NODE_PROGRAM_ENVIRONMENT_REFRESH'});
   assert.equal(updates, 2, 'standalone draw capture requires the ordered preparation boundary');
+  f.material.needsUpdate = true; // unchanged key keeps the existing graph for ordered refresh
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   assert.equal(updates, 3);
   assert.equal(f.renderer.info.f3d.offscreenRenders, 2 * initialPasses);
@@ -133,6 +134,24 @@ test('equal PBR keys share the first projected panorama until a sampler change s
   assert.ok(atlases[4] && atlases[4] !== atlases[0]);
   assert.deepEqual(f.device.panoramaUploads.map(({bytes}) => new Uint16Array(bytes.buffer)[0]), [0x3000, 0x3400]);
   assert.equal(f.renderer.info.f3d.offscreenRenders, 26); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('scene and material PBR inputs switch at source key changes across queued renders', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const local = panorama(0x3400), draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  f.material.envMap = local; draw();
+  f.material.needsUpdate = true; draw();
+  f.material.envMap = null; draw();
+  f.scene.environment = panorama(0x3000); draw();
+  f.material.envMap = local; f.material.dispose(); draw();
+  await f.renderer.waitForGPU();
+  const atlases = pbrDraws(f.device).map(draw => targetTextures(draw)[0]);
+  assert.equal(atlases.length, 6);
+  assert.ok(atlases.every(Boolean));
+  assert.deepEqual(atlases.map(value => atlases.indexOf(value)), [0, 0, 2, 2, 4, 2]);
+  assert.deepEqual(f.device.panoramaUploads.map(({bytes}) => new Uint16Array(bytes.buffer)[0]), [0x3800, 0x3400, 0x3000]);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 39); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('a pending PMREM refresh does not block another scene or its default output transform', async t => {
@@ -439,8 +458,11 @@ test('a later draw filters its independent source after the earlier draw changes
   assert.equal(f.renderer.info.f3d.offscreenRenders, 39); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('a stale PMREM graph recompile refuses before source setup can enqueue filter draws', async t => {
+test('a stale PMREM graph recompile with authored lights refuses before source setup can enqueue filter draws', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
+  // Explicit lights keep a per-object graph. A shared PBR builder instead
+  // survives a same-key version bump and refreshes at the consuming draw.
+  f.material.lightsNode = N.lights([]);
   f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   const submissions = f.device.submissions.length, programs = f.renderer._nodeProgramSupport.diagnostics.programs;

@@ -961,7 +961,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderId};
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
-    lightingEnabled, compilation: !uniforms, sourceRenderContext: builderRenderContext};
+    lightingEnabled, scenePMREM: environmentNode ? null : environment, compilation: !uniforms, sourceRenderContext: builderRenderContext};
   const selectBuilderEnvironment = () => {
     context.sceneEnvironment = {environment: root.environment, environmentNode: selectNode()};
   };

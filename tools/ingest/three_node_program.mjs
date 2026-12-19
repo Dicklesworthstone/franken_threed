@@ -930,15 +930,20 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return lights.slice().sort((a, b) => a.id - b.id);
   }
   const basicEnvironmentMaterial = material => basicEnvironmentPrototypes.includes(materialPrototype(material));
-  const sharedEnvironmentMaterial = material => {
-    const map = material.envMap;
-    if (map == null && material.envNode == null) return false;
-    if (basicEnvironmentMaterial(material) || [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
-      .some(Type => Object.getPrototypeOf(material) === Type.prototype)) return true;
+  const sharedEnvironmentMaterial = (material, context) => {
+    const map = material.envMap, node = material.envNode;
+    if (map == null && node == null && !context.scenePMREM) return false;
+    if ((map != null || node != null) && (basicEnvironmentMaterial(material) ||
+        [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
+          .some(Type => Object.getPrototypeOf(material) === Type.prototype))) return true;
+    if (node != null || !(material.isMeshStandardMaterial || material.isMeshStandardNodeMaterial)) return false;
+    // Start with the same RenderObject even when the first input belongs to
+    // the scene. Assigning material.envMap alone cannot replace that graph.
+    const input = map ?? context.scenePMREM;
     // RenderObject keys the input by mapping and sampler. EnvironmentNode
     // captures the actual cube or panorama when the shared builder runs.
-    return map != null && material.envNode == null && (map.isCubeTexture === true ||
-      map.mapping === three.EquirectangularReflectionMapping || map.mapping === three.EquirectangularRefractionMapping) &&
+    return input != null && (input.isCubeTexture === true ||
+      input.mapping === three.EquirectangularReflectionMapping || input.mapping === three.EquirectangularRefractionMapping) &&
       (standardPrototypes.includes(materialPrototype(material)) || [three.MeshStandardMaterial, three.MeshPhysicalMaterial]
         .some(Type => Object.getPrototypeOf(material) === Type.prototype));
   };
@@ -1818,7 +1823,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // constructing their source graph. RenderObject's key intentionally keeps
     // some later enum/mapping changes on that existing NodeBuilderState.
     const extension = registeredExtension || !geometrySetup &&
-      (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedEnvironmentMaterial(material));
+      (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedEnvironmentMaterial(material, context));
     // Geometry setup and material shading have one source RenderObject owner.
     // Its dynamic key and NodeManager scene entrances must survive together;
     // a texture/light/fog change must not fall back to an unshared constructor.
@@ -1943,7 +1948,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const enabled = renderer.lighting?.enabled !== false, values = [0, enabled ? 1 : 0];
       if (enabled) {
         values.push(lightsNode.getCacheKey(true), renderer.shadowMap?.enabled ? 1 : 0, renderer.shadowMap?.type);
-        const environmentNode = materialProfile ? sceneEnvironmentNode(context.scene) : null;
+        const environmentNode = materialProfile ? sceneEnvironmentNode(environmentScene) : null;
         if (environmentNode) values.push(environmentNode.getCacheKey());
       }
       const fogNode = materialProfile ? sceneFogNode(context) : null;
@@ -2191,7 +2196,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
     if (!record && !hasThreeCustomProgramCacheKey(three, material) &&
         !materialExtension(material) && !customGeometrySetup(material)) {
-      if (!lazyGeometrySetup(material) && !sharedEnvironmentMaterial(material)) {
+      if (!lazyGeometrySetup(material) && !sharedEnvironmentMaterial(material, context)) {
         // The per-object reuse path's only effect is the clipping update.
         const retained = retainedEntry(material, object, context, chain);
         if (retained) {
@@ -3638,7 +3643,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
      * compares its token, and admits and re-keys the draw when it changed. */
     retained(material, object, context = {}) {
       if (hasThreeCustomProgramCacheKey(three, material) || materialExtension(material) || customGeometrySetup(material) ||
-          lazyGeometrySetup(material) || sharedEnvironmentMaterial(material)) return false;
+          lazyGeometrySetup(material) || sharedEnvironmentMaterial(material, context)) return false;
       const chain = builderScope(context).chain;
       return !customKeyCache.get(object)?.get(material)?.get(chain) && retainedRecord(material, object, chain) !== null;
     },
