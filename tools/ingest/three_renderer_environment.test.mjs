@@ -58,6 +58,39 @@ function uniformValues(draw) {
     return [...new Float32Array(bytes.buffer, bytes.byteOffset + offset, resource.size / 4)];
   }));
 }
+for (const [Material, mapping] of [
+  [THREE.MeshStandardMaterial, THREE.EquirectangularReflectionMapping],
+  [THREE.MeshPhysicalMaterial, THREE.EquirectangularRefractionMapping],
+]) test(`${Material.name} renders while a scene panorama loads and filters it once on arrival`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const mesh = f.scene.children[0], material = mesh.material = new Material();
+  const source = f.scene.environment = new THREE.DataTexture(null, 0, 0);
+  source.mapping = mapping; source.minFilter = source.magFilter = THREE.LinearFilter;
+  t.after(() => { material.dispose(); source.dispose(); });
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw(); await f.renderer.waitForGPU();
+  draw(); await f.renderer.waitForGPU();
+  assert.equal(f.device.panoramaUploads.length, 0);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 0);
+  source.image = {width: 64, height: 32, data: new Uint8Array(64 * 32 * 4).fill(80)};
+  source.needsUpdate = true;
+  draw();
+  // The first ready frame runs PMREM, but only shared bindings refresh.
+  // A scene intensity change makes the observer refresh object bindings.
+  f.scene.environmentIntensity = .375;
+  draw();
+  draw();
+  await f.renderer.waitForGPU();
+  const draws = f.device.snapshots.flat().filter(draw => draw.pipeline.fragment?.module?.code?.includes('iblIrradiance'));
+  assert.equal(draws.length, 5);
+  for (const draw of draws.slice(0, 3)) assert.equal(targetTextures(draw).length, 0);
+  const atlas = targetTextures(draws[3])[0];
+  assert.equal(atlas.width, 336); assert.equal(targetTextures(draws[4])[0], atlas);
+  assert.ok(uniformValues(draws[3]).includes(.375));
+  assert.equal(f.device.panoramaUploads.length, 1);
+  assert.equal(f.renderer.info.f3d.offscreenRenders, 13);
+});
+
 test('native PBR reuses its atlas and prepares requested refresh before draw callbacks', async t => {
   const f = fixture(t); await f.renderer.init(); let updates = 0;
   f.material.colorNode.onObjectUpdate(() => { updates++; return new THREE.Color(.5, .25, .125); });

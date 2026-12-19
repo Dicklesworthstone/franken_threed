@@ -231,7 +231,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // the complete-list default; each control is observed at its source phase.
   const listEnabled = key => renderLists === null || renderLists[key] === true;
   const phases = {opaque: false, transparent: false, output: false};
-  // Native PBR owns node, cube, and PMREM CubeUV environments. Fixed companions
+  // Native PBR owns node, cube, panorama and PMREM CubeUV environments. Fixed companions
   // and inactive lighting must not acquire the legacy panorama owner for them.
   // NodeManager.updateEnvironment reads the selector once. An accessor may
   // return a different texture on a subsequent selection.
@@ -245,7 +245,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const sceneEnvironmentNode = environmentNode?.isNode === true ||
     environment?.isCubeTexture === true ||
     (three.CubeUVReflectionMapping !== undefined && environment?.mapping === three.CubeUVReflectionMapping) ||
-    environment?.isPMREMTexture === true;
+    environment?.isPMREMTexture === true ||
+    (renderer?.isWebGPURenderer === true && renderer._shaderEncodedOutput !== true &&
+      environment?.isTexture === true && !environment.isF3DSceneEnvironment && !environment.isF3DPMREMSource &&
+      (environment.mapping === three.EquirectangularReflectionMapping ||
+       environment.mapping === three.EquirectangularRefractionMapping));
   // Keep the accepted source selection even when queued preparation observes a
   // later graph replacement. The fixed adapter must not apply scene.fog again.
   const sceneFogNode = !!root?.fogNode;
@@ -379,7 +383,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // otherwise fixed material must reach that model when the pass supplies AO.
   const nativeContextMaterial = material => lightingContext !== null && material?.lights !== false &&
     (litMaterial(material) || material?.isMeshBasicMaterial === true || material?.isMeshBasicNodeMaterial === true);
-  // Authored scene nodes, cube, and PMREM CubeUV environments use the source PBR graph.
+  // Use the source PBR graph for native scene environments.
   // Material environments take precedence, while unused scene inputs stay inert.
   const nativeEnvironmentMaterial = material => sceneEnvironmentNode &&
     material?.lights !== false && material?.fragmentNode == null &&
@@ -1292,7 +1296,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // The source observer selects FULL for animated skins and changed
         // morph weights. Unchanged ordinary object uniforms remain retained
         // on SHARED refresh, including the small instance-matrix buffer.
+        // A scene image becoming ready runs PMREM but does not by itself
+        // invalidate an ordinary material's object-group texture bindings.
         ...(sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
+          environment && !environmentNode && nativeEnvironmentMaterial(draw.material) ||
           draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)
           ? {fogRenderContext: sourceRenderContext,
           renderContext: {width: destination?.width ?? renderer.domElement?.width ?? 1,
