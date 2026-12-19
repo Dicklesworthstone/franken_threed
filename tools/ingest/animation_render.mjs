@@ -2061,7 +2061,7 @@ ${(() => {
     let variance_alpha=width*width;
     extra_variance=select(0.0,variance_alpha*variance_alpha,draw_info.normal_from_local.pad1==2.0);
   }` : ""}
-  let mip_roughness = sqrt(sqrt(min(1.0,source_alpha*source_alpha+extra_variance)));` : ""}
+  let mip_roughness = select(source_roughness, sqrt(sqrt(min(1.0,source_alpha*source_alpha+extra_variance))), extra_variance>0.0);` : ""}
   let roughness = select(source_roughness, max(f3d_kaplanyan_hill_roughness(max(${mipVariance || pairedVariance?"mip_roughness":"source_roughness"}, 0.045), normal, ${specAAVariance}, ${specAAThreshold}), 0.045), draw_info.options.z == 2.0);` : threeLights && !phong && !toon ? `
   // r186 getRoughness: max(roughness, 0.0525) + geometry roughness, clamped to
   // one. Geometry roughness uses world-space (not view-space) normal

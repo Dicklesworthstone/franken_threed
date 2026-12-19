@@ -1209,12 +1209,21 @@ export function createGpuThreeTextures(device,{
     }finally{endBatch();}
   }
   function check(t){live();const d=inspect(t,{initialize:records.has(t)}),r=match(t,d);if(!r)fail('PREPARE','Prepare the current texture storage and sampler before drawing');return {r,d};}
-  function binding(t){const {r,d}=check(t),a=r.resource;return Object.freeze({view:a.view,sampler:a.sampler,samplerDescriptor:Object.freeze({...d.sampler}),version:r.version,sourceVersion:a.sourceVersion,
-    // Bindings precede the frame's upload batch. Consult the actual residency
-    // at draw packing time, after normal-only updates and alias invalidation.
-    get roughnessMode(){return a.conditioned?.kind==='toksvig-roughness'?(a.conditioned.separateVariance?2:1):0;},
-    ...(r.resource.cubeArrayView?{cubeArrayView:r.resource.cubeArrayView}:{}),
-    ...(d.layered?{viewDimension:d.viewDimension}:{}),sampleType:d?.sampleType??'float',filtering:(d?.sampleType??'float')==='float'});}
+  function binding(t){
+    const {r,d}=check(t),a=r.resource;
+    const result={view:a.view,sampler:a.sampler,samplerDescriptor:Object.freeze({...d.sampler}),version:r.version,sourceVersion:a.sourceVersion,
+      ...(a.cubeArrayView?{cubeArrayView:a.cubeArrayView}:{}),
+      ...(d.layered?{viewDimension:d.viewDimension}:{}),sampleType:d?.sampleType??'float',filtering:(d?.sampleType??'float')==='float'};
+    // Bindings precede the frame's upload batch. Read the actual residency
+    // after normal-only updates and alias invalidation. Only paired maps
+    // need this accessor, shared across all bindings for the same residency.
+    if(pairUploads&&conditioningHints.get(t)?.kind==='toksvig-roughness'){
+      Object.defineProperty(result,'roughnessMode',a.modeDescriptor??={
+        get(){return a.conditioned?.kind==='toksvig-roughness'?(a.conditioned.separateVariance?2:1):0;},
+      });
+    }
+    return Object.freeze(result);
+  }
   function update(input){
     const list=plans(input);if(busy)fail('REENTRANT','Cannot update during a texture operation');
     busy=true;

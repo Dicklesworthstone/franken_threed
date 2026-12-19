@@ -1643,8 +1643,8 @@ export async function createGpuThreeScene(device,scene,{
   function programDescription(m,topology,object,direct=null){
     // Source programs expect conventional mip channels, even when a core
     // draw in the same scene would understand independent normal variance.
-    if(separateVariance && m.roughnessMap){
-      const hint=conditioningHints.get(m.roughnessMap);
+    if(separateVariance){
+      const hint=conditioningHints.get(materialState(m)?.roughnessMap);
       if(hint)hint.separateVariance=false;
     }
     if(!programRoute())fail('MATERIAL',`Unsupported source material: ${m?.type}`);

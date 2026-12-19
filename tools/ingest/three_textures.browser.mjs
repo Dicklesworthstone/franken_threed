@@ -318,24 +318,33 @@ export async function runThreeTextureSceneChecks(device,T){
       const lit=new T.Scene(),light=new T.DirectionalLight(0xffffff,6);
       light.position.z=1;light.position.y=0;
       const m=new T.MeshStandardMaterial({color:0x111111,normalMap:n,roughnessMap:orm,metalnessMap:packed?orm:null});
-      lit.add(light,new T.Mesh(mesh.geometry,m));
+      const other=m.clone(),left=new T.Mesh(mesh.geometry,m),right=new T.Mesh(mesh.geometry,other);
+      left.scale.x=right.scale.x=.5;
+      left.position.x=-.5;right.position.x=.5;
+      lit.add(light,left,right);
       bridge=await createGpuThreeScene(device,lit,{three:T,texture:{visualConditioning:true},
         renderer:{depthFormat:'depth32float',visualQuality:{forwardStudio:true,specularAA:'kaplanyan-hill'}}});
       const sample=async()=>{
         bridge.render(camera,frame);await bridge.whenIdle();
-        return (await image())[(32*64+32)*4];
+        const bytes=await image();
+        return [16,48].map(x=>bytes[(32*64+x)*4]);
       };
-      const reference=await sample();
+      const [reference]=await sample();
       for(let i=1;i<16;i+=4)orm.image.data[i]=255;
       orm.needsUpdate=true;m.roughness=64/255;
-      const scaled=await sample();
-      m.roughness=1;
-      const matte=await sample();
-      m.roughness=64/255;m.normalScale.set(0,0);
-      const flat=await sample();
+      const [scaled,matte]=await sample();
+      n.dispose();orm.dispose();
+      await bridge.prepare();
+      const [restored,restoredMatte]=await sample();
+      if(restored!==scaled||restoredMatte!==matte)throw Error('recreated texture pair changed highlights');
+      m.normalScale.set(0,0);
+      const [flat]=await sample();
+      m.normalScale.set(1,-1);
+      const [resumed]=await sample();
+      if(Math.abs(resumed-scaled)>1)throw Error('normal strength did not restore the paired filter');
       if(reference<=matte || flat<=reference || Math.abs(reference-scaled)>1)
         throw Error('material variance '+JSON.stringify({packed,reference,scaled,matte,flat}));
-      results.push({name:packed?'RG shared variance':'RGB shared variance',reference,scaled,matte,flat});
+      results.push({name:packed?'RG shared variance':'RGB shared variance',reference,scaled,matte,flat,resumed});
       bridge.dispose();bridge=null;
     }
     if(errors.length)throw Error(errors.join('\n'));

@@ -297,6 +297,29 @@ test('virtual camera uses uploaded bounds while underwater capture follows the p
   assert.equal(view(),true);
 });
 
+test('mirror culling follows the selected slot when collection order reverses',t=>{
+  const {device,encoder,reflected}=roomCommands(),{floor}=interior(THREE);
+  const owner=createSurfaceLight(device,{singlePlane:true});
+  owner.allocate(x=>x);
+  const near=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  const far=near.clone();
+  near.position.y=far.position.y=1;far.position.x=50;
+  near.updateMatrixWorld();far.updateMatrixWorld();
+  const gpu=createGpuBufferGeometry(device,near.geometry);
+  t.after(()=>gpu.dispose());
+  const g=bufferGeometrySnapshot(gpu,device);
+  const camera=new THREE.PerspectiveCamera(60,1,.1,50);
+  for(const objects of [[near,far],[far,near]]){
+    reflected.length=0;
+    camera.position.set(0,2,objects[0]===near?5:6);
+    camera.lookAt(0,0,0);camera.updateMatrixWorld();
+    owner.update([floor],[],camera.position.toArray());
+    for(const o of objects)owner.collect({...g,first:0,count:g.indexCount},o,g,o.matrixWorld.elements,[1,1,1,1]);
+    owner.encode(encoder,new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix,camera.matrixWorldInverse).elements);
+    assert.deepEqual(reflected,[0]);
+  }
+});
+
 test('the forward draw bounds polish only for uniform uploaded normals without procedural grain',async t=>{
   const {device}=roomCommands(),{floor}=interior(THREE);
   const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial());
