@@ -3712,8 +3712,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     for (const field of ["depthTest", "depthWrite", "colorWrite"])
       if (options[field] !== undefined && typeof options[field] !== "boolean")
         fail("ANIMATION_RENDER_OPTIONS", `${field} must be boolean`);
+    const depthWrite = options.depthWrite;
     const state = Number(depthTest) | (Number(colorWrite) << 1) |
-      (options.depthWrite === undefined ? 0 : options.depthWrite ? 8 : 4);
+      (depthWrite === undefined ? 0 : depthWrite ? 8 : 4);
     const comparison = options.depthCompare === undefined ? 0 : DEPTH_COMPARE.indexOf(options.depthCompare);
     if (comparison < 0) fail("ANIMATION_RENDER_OPTIONS", "Unsupported depth comparison");
     const rgba = Float64Array.from(color(baseColor)),
@@ -4186,6 +4187,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         alphaCutoff,
         alphaTest,
         raster,
+        hizCompare: depthTest && depthWrite !== false && colorWrite && alphaMode !== "BLEND" &&
+          !raster.blend && !raster.stencil && !raster.bias.depthBias && !raster.bias.depthBiasSlopeScale
+          ? DEPTH_COMPARE[comparison] : null,
         blended: raster.blend === undefined ? alphaMode === "BLEND" : raster.blend !== null,
         extent,
         indexBuffer,
@@ -4956,6 +4960,19 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           const allowFirstInst = culler.hasIndirectFirstInstance;
           const cullObjects = [];
           const cullDrawIndices = [];
+          // Recovery draws run after the entire first pass. Never move one
+          // across an overlay, blend, stencil effect or nonstandard depth
+          // operation, even when that later draw has no culling bounds.
+          let occlusionStart = draws.length;
+          while (occlusionStart > 0) {
+            const cmd = commands[occlusionStart - 1];
+            if (cmd.program || cmd.nodeProgram) break;
+            const compare = cmd.record?.hizCompare;
+            if (hizCullSpec.reversedZ
+              ? compare !== "greater" && compare !== "greater-equal"
+              : compare !== "less" && compare !== "less-equal") break;
+            occlusionStart--;
+          }
           for (let ci = 0; ci < draws.length; ci++) {
             const cmd = commands[ci];
             const b = hizCullSpec.objectBounds[ci];
@@ -4968,7 +4985,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             const instCnt = native ? cmd.instanceCount : 1;
             if (!(instCnt > 0)) continue;
             // CULL_FLAG_VISIBLE (1) | CULL_FLAG_OCCLUSION_TEST (2) | CULL_FLAG_NON_INDEXED (16)
-            const flags = 1 | 2 | (cmd.indexBuffer ? 0 : 16);
+            const flags = 1 | (ci >= occlusionStart ? 2 : 0) | (cmd.indexBuffer ? 0 : 16);
             cullObjects.push({
               boundSphere: b.boundSphere,
               aabbHalfExtents: b.aabbHalfExtents,
@@ -4999,7 +5016,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             for (let s = 0; s < cullDrawIndices.length; s++) {
               commands[cullDrawIndices[s]].cullIndirect = { buffer: p1.indirectBuffer, offset: s * p1.stride };
             }
-            hizCullPlan = { culler, spec: hizCullSpec, cullDrawIndices, p1 };
+            // A frustum-only pass has no deferred draws to recover.
+            const recover = p1.needsPass2 && cullDrawIndices.at(-1) >= occlusionStart;
+            hizCullPlan = { culler, spec: hizCullSpec, cullDrawIndices, recover };
           }
         }
         // GL clears honor the scissor test; native WebGPU load-op clears cover
@@ -5127,8 +5146,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, pass);
         else pass.end();
         if (hizCullPlan) {
-          const { culler, spec, cullDrawIndices, p1 } = hizCullPlan;
-          if (p1.needsPass2) {
+          const { culler, spec, cullDrawIndices, recover } = hizCullPlan;
+          if (recover) {
             const p2 = culler.encodePass2Disocclusion(encoder, {
               depthTexture: spec.depthTexture,
               objectCount: cullDrawIndices.length,

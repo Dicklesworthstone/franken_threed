@@ -146,20 +146,22 @@ test('double-sided transparent native draws keep source order and upload matrice
   assert.equal(b.diagnostics.sourceDraws,1);assert.equal(b.diagnostics.logicalDraws,2);await b.whenIdle();b.dispose();
 });
 
-test('Hi-Z follows resident position, index and active instance uploads, not pending CPU edits',async t=>{
-  const f=fixture(2),ordinary=new T.Mesh(f.g,f.material);
-  f.g.setIndex([0,1,2]);f.mesh.frustumCulled=true;f.scene.add(ordinary);
-  const b=await create(f);t.after(()=>b.dispose());
+function cullObjects(b,camera){
   let objects;
   const options={depthbuffer:{width:64,height:64,sampleCount:1,usage:4},hizCuller:{
     hasIndirectFirstInstance:true,
     encodePass1(_,pass){objects=pass.objects;return {indirectBuffer:{},stride:20,needsPass2:false};},
     encodeFinishOpaque(){},
   }};
-  const render=()=>{
-    objects=null;b.render(f.camera,frame(),options);
-    return objects?.map(o=>[o.instanceCount,o.boundSphere[0],o.aabbHalfExtents[0]])??null;
-  };
+  b.render(camera,frame(),options);
+  return objects;
+}
+
+test('Hi-Z follows resident position, index and active instance uploads, not pending CPU edits',async t=>{
+  const f=fixture(2),ordinary=new T.Mesh(f.g,f.material);
+  f.g.setIndex([0,1,2]);f.mesh.frustumCulled=true;f.scene.add(ordinary);
+  const b=await create(f);t.after(()=>b.dispose());
+  const render=()=>cullObjects(b,f.camera)?.map(o=>[o.instanceCount,o.boundSphere[0],o.aabbHalfExtents[0]])??null;
   const initial=[[2,0,.26],[1,0,.26]];
   assert.deepEqual(render(),initial);
   const pos=f.g.attributes.position,mat=f.mesh.instanceMatrix;
@@ -176,6 +178,23 @@ test('Hi-Z follows resident position, index and active instance uploads, not pen
   mat.array[3]=1;mat.addUpdateRange(3,1);mat.needsUpdate=true;
   assert.equal(render(),null,'projective instance cannot use an affine bound');
   assert.equal(f.d.snapshots.at(-1).length,2,'both draws still execute directly');
+});
+
+test('Hi-Z recovery cannot move a draw past a depth-independent overlay, even a direct one',async t=>{
+  for(const [state,direct] of [
+    [{depthTest:false},false],[{depthTest:false},true],[{depthWrite:false},false],
+    [{depthFunc:T.AlwaysDepth},false],[{depthFunc:T.GreaterDepth},false],
+    [{polygonOffset:true,polygonOffsetUnits:-1},false],
+  ]){
+    const f=fixture(1),overlay=new T.Mesh(f.g,new T.MeshBasicMaterial(state));
+    f.mesh.frustumCulled=true;overlay.frustumCulled=!direct;
+    f.scene.add(overlay,new T.Mesh(f.g,f.material));
+    const b=await create(f);t.after(()=>b.dispose());
+    const flags=cullObjects(b,f.camera).map(o=>o.flags);
+    // Keep indirect frustum tests (17). Only the final regular depth
+    // writer can move to the recovery pass (19).
+    assert.deepEqual(flags,direct?[17,19]:[17,17,19],JSON.stringify(state));
+  }
 });
 
 test('source instance bounds, visibility and layers govern culling without implicit recomputation',async()=>{
