@@ -215,81 +215,117 @@ export function foldToksvigNormalVarianceMips(normalBase, roughnessBase, {
   const nested = nw === roughnessBase.width && nh === roughnessBase.height &&
     (nw & (nw - 1)) === 0 && (nh & (nh - 1)) === 0;
   const stride = directional ? 5 : 3;
-  const sums = nested ? new Float64Array(levels[1].width * levels[1].height * stride) : null;
-  const unitN = nested ? null : new Float32Array(nw * nh * 3);
   const packedRG = normalBase.channels === 2;
-  function unpack(i, dst, at) {
+  const lane = new Float32Array(3);
+  function unpack(i) {
     const o = i * (packedRG ? 2 : 4);
     const x = (normalBase.data[o] / 255) * 2 - 1;
     const y = (normalBase.data[o + 1] / 255) * 2 - 1;
     const z = packedRG ? Math.sqrt(Math.max(0, 1 - (x*x + y*y))) : (normalBase.data[o + 2] / 255) * 2 - 1;
     const l = Math.hypot(x, y, z);
-    dst[at] = l > 1e-6 ? x / l : 0;
-    dst[at + 1] = l > 1e-6 ? y / l : 0;
-    dst[at + 2] = l > 1e-6 ? z / l : 1;
+    lane[0] = l > 1e-6 ? x / l : 0;
+    lane[1] = l > 1e-6 ? y / l : 0;
+    lane[2] = l > 1e-6 ? z / l : 1;
   }
-  if (unitN) for (let i = 0; i < nw * nh; i++) unpack(i, unitN, i * 3);
-  const lane = new Float32Array(3);
+  function fold(mip, pixel, sums, at, area) {
+    const u = sums[at] / area, v = sums[at + 1] / area;
+    const avgLen = Math.min(1, Math.hypot(u, v, sums[at + 2] / area));
+    if (avgLen >= 1 - 1e-5) return;
+    // A scalar roughness widens both axes. Taper that correction for
+    // grooves using the rotationally invariant covariance eigenvalue gap.
+    let spread = 1;
+    if (directional) {
+      const gap2 = (sums[at + 3] / area - u*u + v*v) ** 2 + (sums[at + 4] / area - 2*u*v) ** 2;
+      spread -= 0.75 * Math.min(1, gap2 / (1 - avgLen * avgLen) ** 2);
+    }
+    const idx = pixel * 4;
+    if (separateVariance) {
+      mip.data[idx + 3] = 255 - roundU8(foldToksvigRoughnessScalar(0, avgLen, spread));
+    } else {
+      const r = mip.data[idx + 1];
+      mip.data[idx + 1] = Math.max(r, roundU8(foldToksvigRoughnessScalar(r / 255, avgLen, spread)));
+    }
+  }
 
+  if (!nested) {
+    // Share one row of horizontal prefix sums among all levels. Each
+    // destination column is the difference between two area integrals.
+    // Keep only the unfinished row at each level, even for tall images.
+    const prefix = new Float64Array((nw + 1) * stride);
+    const rows = levels.map(({width}, i) => i ? new Float64Array(width * stride) : null);
+    const left = new Float64Array(stride);
+    for (let py = 0; py < nh; py++) {
+      for (let px = 0; px < nw; px++) {
+        unpack(py * nw + px);
+        const a = px * stride, b = a + stride, u = lane[0], v = lane[1];
+        prefix[b] = prefix[a] + u;
+        prefix[b+1] = prefix[a+1] + v;
+        prefix[b+2] = prefix[a+2] + lane[2];
+        if (directional) {
+          prefix[b+3] = prefix[a+3] + (u*u - v*v);
+          prefix[b+4] = prefix[a+4] + 2*u*v;
+        }
+      }
+      for (let lvl = 1; lvl < levels.length; lvl++) {
+        const mip = levels[lvl], sums = rows[lvl], mw = mip.width, mh = mip.height;
+        // In units of 1/mw by 1/mh every box has area nw*nh. A source
+        // row crossing an output boundary contributes on both sides.
+        const start = py * mh, end = start + mh;
+        for (let y = Math.floor(start / nh); y * nh < end; y++) {
+          const bottom = (y + 1) * nh;
+          const dy = Math.min(end, bottom) - Math.max(start, y * nh);
+          left.fill(0);
+          for (let x = 0; x < mw; x++) {
+            const edge = (x + 1) * nw, col = Math.floor(edge / mw), rem = edge - col * mw;
+            const at = x * stride;
+            for (let j = 0; j < stride; j++) {
+              const k = col * stride + j;
+              const right = prefix[k] * (mw - rem) + (rem ? prefix[k + stride] * rem : 0);
+              sums[at+j] += (right - left[j]) * dy;
+              left[j] = right;
+            }
+            if (bottom <= end) fold(mip, y * mw + x, sums, at, nw * nh);
+          }
+          if (bottom <= end) sums.fill(0);
+        }
+      }
+    }
+    return levels;
+  }
+
+  const sums = new Float64Array(levels[1].width * levels[1].height * stride);
   for (let lvl = 1; lvl < levels.length; lvl++) {
     const mip = levels[lvl];
     const mw = mip.width;
     const mh = mip.height;
-    const sw = nested ? levels[lvl - 1].width : nw;
-    const sh = nested ? levels[lvl - 1].height : nh;
-    // For uneven boxes measure overlap in integer units of 1/mw and
-    // 1/mh. Each box then has area nw*nh, including the edge boxes.
-    const cnt = nested ? (nw / mw) * (nh / mh) : nw * nh;
+    const sw = levels[lvl - 1].width, sh = levels[lvl - 1].height;
+    const dx = sw / mw, dy = sh / mh, area = (nw / mw) * (nh / mh);
     for (let y = 0; y < mh; y++) {
-      const y0 = Math.floor((y * sh) / mh);
-      const y1 = Math.ceil(((y + 1) * sh) / mh);
+      const y0 = y * dy, y1 = y0 + dy;
       for (let x = 0; x < mw; x++) {
-        const x0 = Math.floor((x * sw) / mw);
-        const x1 = Math.ceil(((x + 1) * sw) / mw);
+        const x0 = x * dx, x1 = x0 + dx;
         let sx = 0, sy = 0, sz = 0, diff = 0, cross = 0;
         for (let py = y0; py < y1; py++) {
-          const dy = nested ? 1 : Math.min((py+1)*mh, (y+1)*sh) - Math.max(py*mh, y*sh);
           for (let px = x0; px < x1; px++) {
             const i = py * sw + px;
-            if (nested && lvl > 1) {
+            if (lvl > 1) {
               const at = i * stride;
               sx += sums[at]; sy += sums[at + 1]; sz += sums[at + 2];
               if (directional) { diff += sums[at + 3]; cross += sums[at + 4]; }
             } else {
-              if (nested) unpack(i, lane, 0);
-              const src = unitN ?? lane, at = nested ? 0 : i * 3;
-              const u = src[at], v = src[at + 1];
-              const weight = nested ? 1 : dy * (Math.min((px+1)*mw, (x+1)*sw) - Math.max(px*mw, x*sw));
-              sx += weight*u; sy += weight*v; sz += weight*src[at + 2];
-              if (directional) { diff += weight*(u*u - v*v); cross += weight*(2*u*v); }
+              unpack(i);
+              const u = lane[0], v = lane[1];
+              sx += u; sy += v; sz += lane[2];
+              if (directional) { diff += u*u - v*v; cross += 2*u*v; }
             }
           }
         }
-        if (nested) {
-          // Write behind the read cursor, keeping unnormalized sums even
-          // for flat children that need no adjustment at their own level.
-          const at = (y * mw + x) * stride;
-          sums[at] = sx; sums[at + 1] = sy; sums[at + 2] = sz;
-          if (directional) { sums[at + 3] = diff; sums[at + 4] = cross; }
-        }
-        const avgLen = Math.min(1, Math.hypot(sx / cnt, sy / cnt, sz / cnt));
-        if (avgLen >= 1 - 1e-5) continue;
-        // A scalar roughness widens both axes. Taper that correction for
-        // grooves using the rotationally invariant covariance eigenvalue gap.
-        let spread = 1;
-        if (directional) {
-          const u = sx / cnt, v = sy / cnt;
-          const gap2 = (diff / cnt - u*u + v*v) ** 2 + (cross / cnt - 2*u*v) ** 2;
-          spread -= 0.75 * Math.min(1, gap2 / (1 - avgLen * avgLen) ** 2);
-        }
-        const idx = (y * mw + x) * 4;
-        if (separateVariance) {
-          mip.data[idx + 3] = 255 - roundU8(foldToksvigRoughnessScalar(0, avgLen, spread));
-          continue;
-        }
-        const rU8 = mip.data[idx + 1];
-        const folded = roundU8(foldToksvigRoughnessScalar(rU8 / 255, avgLen, spread));
-        mip.data[idx + 1] = Math.max(rU8, folded);
+        // Write behind the read cursor. Flat children still contribute
+        // unnormalized sums to the following level.
+        const pixel = y * mw + x, at = pixel * stride;
+        sums[at] = sx; sums[at + 1] = sy; sums[at + 2] = sz;
+        if (directional) { sums[at + 3] = diff; sums[at + 4] = cross; }
+        fold(mip, pixel, sums, at, area);
       }
     }
   }
