@@ -324,6 +324,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   function watch(original) {
     if (watches.has(original)) return;
     const listener = () => {
+      if (listener.samplerLifetime) listener.samplerLifetime.disposed = true;
       if (nativeRetirements.has(original)) {
         // Source effect restarts replace private history images synchronously,
         // after older frames have already accepted them. Detach only future
@@ -617,7 +618,37 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   // A rejected dispatch must not make the next use of a sampler look warm.
   const samplerHistory = identity => captureState?.samplers?.get(identity) ?? samplerHistories.get(identity);
-  function rememberSampler(identity, history) {
+  function rememberSampler(binding, record, controls, previous, history) {
+    const identity = binding.samplerIdentity;
+    if (binding.singleMapSampler && record.nativeUpload && !record.nativeAllocation && !record.privateDestination && !record.nativeMedia) {
+      // NodeSampler resets its version on exchange or disposal, so it checks
+      // the live controls again on the following draw. A changed sampler key
+      // requests a group, but r186 can return the old group for this version.
+      history.recheck = !!previous && previous.lifetime !== history.lifetime;
+      history.key = [controls.minFilter, controls.magFilter, controls.wrapS, controls.wrapT,
+        controls.wrapR || 0, controls.anisotropy].join('-');
+      history.groups = previous?.groups;
+      if (!history.recheck && previous?.key === history.key) {
+        history.descriptor = previous.descriptor;
+      } else {
+        // Textures.dispose clears every cached variant of each affected
+        // group. Keep only lifetime markers, never old images or listeners.
+        // Copy on publication so rejected captures cannot seed the cache.
+        const lifetime = history.lifetime.samplerLifetime ??= {disposed: false};
+        const groups = history.groups;
+        const cached = groups?.get(lifetime);
+        if (groups && [...groups.keys()].some(member => member.disposed)) {
+          history.groups = new Map();
+          for (const member of groups.keys()) if (!member.disposed) history.groups.set(member, null);
+        } else if (cached?.version === history.version) {
+          history.descriptor = cached.descriptor;
+        } else {
+          history.groups = new Map(groups);
+        }
+        if (history.groups !== groups)
+          history.groups.set(lifetime, {version: history.version, descriptor: history.descriptor});
+      }
+    }
     const target = captureState ? (captureState.samplers ??= new Map()) : samplerHistories;
     target.set(identity, history);
   }
@@ -634,7 +665,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       try {
         const texture = binding.texture, identity = binding.samplerIdentity, lifetime = watches.get(texture);
         let history = identity && samplerHistory(identity);
-        if (!history || history.texture !== texture || history.version !== texture.version || history.lifetime !== lifetime) {
+        if (!history || history.recheck || history.texture !== texture || history.version !== texture.version || history.lifetime !== lifetime) {
           // Native sampler bindings select the live parameters when created or
           // when their texture version changes. They do not own pixel storage.
           const descriptor = privateDescriptor(lease.record.texture);
@@ -643,9 +674,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
             descriptor[key] = texture[key];
           const shape = sourcePool().inspect(descriptor, {initialize: true});
           const sampler = shape.sampleType === 'depth' && binding.comparison === true ? shape.comparisonSampler : shape.sampler;
-          history = {texture, version: texture.version, lifetime,
+          const selected = {texture, version: texture.version, lifetime,
             descriptor: Object.freeze({...sampler}), layout: inputLayout(binding, shape)};
-          if (identity) rememberSampler(identity, history);
+          if (identity) rememberSampler(binding, lease.record, descriptor, history, selected);
+          history = selected;
         }
         lease.sampler = true; lease.samplerDescriptor = history.descriptor; lease.layout = history.layout;
         return lease;
@@ -707,7 +739,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // existing binding from unrequested live sampler edits.
       const identity = binding.samplerIdentity, lifetime = watches.get(original), history = samplerHistory(identity);
       if (!history || history.texture !== original || history.version !== original.version || history.lifetime !== lifetime)
-        rememberSampler(identity, {texture: original, version: original.version, lifetime,
+        rememberSampler(binding, record, record.texture, history, {texture: original, version: original.version, lifetime,
           descriptor: Object.freeze({...shape.sampler}), layout: lease.layout});
     }
     leases.add(lease); return lease;

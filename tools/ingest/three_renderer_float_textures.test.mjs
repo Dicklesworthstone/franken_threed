@@ -157,6 +157,45 @@ test('compatible map replacements keep the new texture on the retained sampler p
   assert.equal(draws(f)[0].pipeline, draws(f)[2].pipeline);
 });
 
+test('exchanging a sampled map separates live sampler selection from the installed bind group', async t => {
+  const f = await fixture(t, 2, true), replacement = f.texture.clone(), reads = [];
+  t.after(() => replacement.dispose());
+  const scale = N.TSL.uniform(1).onObjectUpdate(() => 1);
+  f.material.fragmentNode = f.sample.mul(scale);
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  for (const key of ['getUpdateType', 'updateReference']) {
+    const method = scale[key];
+    Object.defineProperty(scale, key, {get() { reads.push(key); return method; }});
+  }
+  f.sample.value = replacement; draw();
+  replacement.wrapS = N.RepeatWrapping; draw();
+  replacement.needsUpdate = true; draw();
+  replacement.wrapS = N.MirroredRepeatWrapping; replacement.needsUpdate = true; draw();
+  f.texture.wrapS = N.RepeatWrapping; f.sample.value = f.texture; draw();
+  await f.renderer.waitForGPU();
+  assert.deepEqual(draws(f).map(draw => [...draw.groups.values()].flatMap(({group}) =>
+    group.entries.map(entry => entry.resource.addressModeU)).filter(Boolean)),
+    [['clamp-to-edge'], ['clamp-to-edge'], ['clamp-to-edge'], ['clamp-to-edge'], ['mirror-repeat'], ['clamp-to-edge']]);
+  assert.deepEqual(reads, Array(5).fill(['getUpdateType', 'updateReference']).flat());
+});
+
+test('a second sampled texture participates in the bind group version on return', async t => {
+  const f = await fixture(t, 2, true), replacement = f.texture.clone(), other = f.texture.clone();
+  t.after(() => { replacement.dispose(); other.dispose(); });
+  f.material.fragmentNode = f.sample.mul(N.TSL.texture(other, N.TSL.vec2(.5)));
+  f.renderer.render(f.scene, f.camera);
+  f.sample.value = replacement;
+  f.renderer.render(f.scene, f.camera);
+  other.needsUpdate = true;
+  f.texture.wrapS = N.RepeatWrapping; f.sample.value = f.texture;
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const group = [...draws(f).at(-1).groups.values()].find(({group}) =>
+    group.entries.filter(entry => entry.resource.addressModeU).length === 2);
+  assert.deepEqual(group.group.entries.map(entry => entry.resource.addressModeU).filter(Boolean), ['repeat', 'clamp-to-edge']);
+});
+
 test('2D sampler reuse validates new uploads before hooks and changes made inside NodeFrame', async t => {
   const f = await fixture(t, 2, true);
   let updates = 0;

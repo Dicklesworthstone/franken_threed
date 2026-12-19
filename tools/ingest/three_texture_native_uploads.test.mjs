@@ -232,14 +232,14 @@ test('new native sampler bindings see live controls without uploading unrequeste
   assert.deepEqual([...resolve({isSampledTexture: true}).texture.levels[0]], [55, 55, 55, 55]);
 });
 
-test('rejected sampler capture does not publish a selection on an existing texture', t => {
+for (const singleMapSampler of [false, true]) test(`rejected sampler capture cannot publish a selection (single map: ${singleMapSampler})`, t => {
   const {gpu, pool} = nativePool(t);
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
   const texture = new T.DataTexture(new Uint8Array(4).fill(11), 1, 1);
   texture.needsUpdate = true;
   const initial = owner.captureBinding({texture, isSampledTexture: true});
   owner.resolve(initial); owner.release(initial);
-  const binding = {texture, isSampler: true, samplerIdentity: {}}, sentinel = new Error('reject');
+  const binding = {texture, isSampler: true, samplerIdentity: {}, singleMapSampler}, sentinel = new Error('reject');
   assert.throws(() => owner.captureDispatch(() => {
     const attempt = owner.captureBinding(binding); owner.release(attempt);
     throw sentinel;
@@ -251,6 +251,30 @@ test('rejected sampler capture does not publish a selection on an existing textu
   const accepted = owner.captureBinding(binding);
   assert.equal(owner.resolve(accepted).addressModeU, 'repeat'); owner.release(accepted);
   assert.equal(gpu.writes.length, 1);
+});
+
+test('disposal clears previously visited bind groups without invalidating independent samplers', t => {
+  const {pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const first = new T.DataTexture(new Uint8Array(4), 1, 1);
+  first.needsUpdate = true;
+  const second = first.clone(), third = first.clone(), shared = {}, independent = {};
+  const mode = (texture, samplerIdentity) => {
+    const lease = owner.captureBinding({texture, isSampler: true, samplerIdentity, singleMapSampler: true});
+    try { return owner.resolve(lease).addressModeU; } finally { owner.release(lease); }
+  };
+  for (const id of [shared, independent]) assert.equal(mode(first, id), 'clamp-to-edge');
+  mode(second, shared); mode(third, shared); mode(third, independent);
+  second.dispose();
+  first.wrapS = T.RepeatWrapping;
+  assert.equal(mode(first, shared), 'repeat');
+  assert.equal(mode(first, independent), 'clamp-to-edge');
+  first.dispose();
+  assert.equal(mode(first, independent), 'repeat');
+  first.wrapS = T.ClampToEdgeWrapping;
+  assert.equal(mode(first, independent), 'repeat');
+  first.needsUpdate = true;
+  assert.equal(mode(first, independent), 'repeat', 'reuse after dispose resets the sampler version like an exchange');
 });
 
 test('queued native sampled captures retain tight bytes, version history and selected array layers', t => {
