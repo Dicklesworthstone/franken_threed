@@ -5467,10 +5467,8 @@ function poolShelter(words,at,count) {
 
 // Publish one lighting copy per texture version. The history belongs to
 // the renderer so a cold queue can capture it before a bridge exists.
-function roomMap(maps,tex,allowRanges){
-  if(!tex?.matrix || tex.isRenderTargetTexture)return null;
-  let record=maps.get(tex);
-  if(tex.source?.dataReady===false)return record?.pixels?record:null;
+function readRoomMap(record,tex,allowRanges){
+  if(tex.source?.dataReady===false)return record;
   if(!record || record.version!==tex.version){
     const {width,height}=tex.image??{};
     const same=record && record.width===width && record.height===height;
@@ -5479,20 +5477,30 @@ function roomMap(maps,tex,allowRanges){
     // rasterized its image at the target resolution.
     const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
     const hdr=pixels instanceof Uint32Array;
-    record={version:tex.version,width,height,pixels,small,hdr,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels)};
-    maps.set(tex,record);
+    return {version:tex.version,width,height,pixels,small,hdr,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels),pending:0};
   }else if(!allowRanges && mapMode(tex)!==record.mode){
     // Native WebGPU sampler edits are live. Never mutate an older
     // queued frame's interpretation of the same pixels.
-    record={...record,mode:mapMode(tex),constant:undefined};
-    maps.set(tex,record);
+    return {...record,mode:mapMode(tex),constant:undefined,pending:0};
   }
-  return record.pixels?record:null;
+  return record;
 }
 
+function roomMap(maps,tex,allowRanges){
+  if(!tex?.matrix || tex.isRenderTargetTexture)return null;
+  const previous=maps.get(tex),record=readRoomMap(previous,tex,allowRanges);
+  if(record!==previous)maps.set(tex,record);
+  return record?.pixels?record:null;
+}
+
+// RGB9E5 stores no alpha. Opaque basic panels emit the map color directly.
+const roomColorMap=(tex,m)=>tex && (tex.type===1009 ||
+  m.isMeshBasicMaterial && !m.transparent && (tex.type===1015 || tex.type===1016));
+
 // Queued materials preserve public texture identity. Keep only the bounded
-// light transport input here, without consuming any camera upload ranges.
-export function captureRoomMasks(frame,nodeFrame,maps,webgl){
+// light transport inputs here, without consuming camera upload ranges.
+// Stage new records until the entire frame fits, including its sky.
+export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining){
   const instances=frame.instanceFrame;
   let masks;
   for(const [object,source] of frame.objects){
@@ -5500,20 +5508,31 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl){
     if(instances && !view)continue;
     const selected=view?instances.roomOnly?.get(view)??frame.objects.get(view):source;
     const m=frame.materials.get(selected);
-    const tex=m && Object.getOwnPropertyDescriptor(m,'emissiveMap')?.value;
-    if(!tex?.isTexture || !tex.matrix || tex.isRenderTargetTexture ||
-        tex.isVideoTexture || tex.isCompressedTexture || tex.isCubeTexture || !standardMesh(object,m) ||
-        !m.emissiveIntensity || !(m.emissive?.r || m.emissive?.g || m.emissive?.b) ||
+    if(!m)continue;
+    const base=Object.getOwnPropertyDescriptor(m,'map')?.value;
+    const mask=Object.getOwnPropertyDescriptor(m,'emissiveMap')?.value;
+    if(!(base || mask) || !standardMesh(object,m) ||
         nodeFrame?.fixedGeometries?.get(object)===null && !nodeFrame.roomPanels?.has(object) ||
         !rects(object.geometry))continue;
-    // A prop sharing the texture still needs its own mirror geometry.
-    if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
-    if(masks?.has(tex))continue;
-    const record=tex.version>0?roomMap(maps,tex,webgl):null;
-    (masks??=new Map()).set(tex,{record,channel:tex.channel,matrix:{elements:mapTransform(tex).slice()}});
-    if(masks.size===LIT_LIMIT)break;
+    if(!masks){
+      const profile=room();
+      if(!profile || profile.singlePlane)return;
+    }
+    const emits=m.emissiveIntensity && (m.emissive?.r || m.emissive?.g || m.emissive?.b);
+    for(const tex of [emits && mask,roomColorMap(base,m) && base]){
+      if(!tex?.isTexture || !tex.matrix || tex.isRenderTargetTexture ||
+         tex.isVideoTexture || tex.isCompressedTexture || tex.isCubeTexture)continue;
+      // A prop sharing the texture still needs its own mirror geometry.
+      if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
+      if(masks?.has(tex))continue;
+      const record=tex.version>0?readRoomMap(maps.get(tex),tex,webgl):null;
+      if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
+      (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,
+        repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});
+      if(masks.size===2*LIT_LIMIT)return {masks,remaining};
+    }
   }
-  return masks;
+  if(masks)return {masks,remaining};
 }
 
 // One resident buffer per participating scene. A settled, camera-only frame
@@ -6113,12 +6132,13 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         const area=faces[0].w*faces[0].h;
         if(area>waterArea){waterId=count;waterArea=area;surface=o.id??o;pool=o;medium=m;}
       }
-      const tex=singlePlane?null:m.map,base=masks?.get(tex);
-      const channel=base?base.channel:tex?.channel,uv=tex && g.attributes[channel?'uv'+channel:'uv'];
-      // RGB9E5 has no opacity channel. Reserve it for emission.
-      const slot=uv && tex.type===1009?mapSlot(base?base.record:roomMap(maps,tex,useRanges)):0;
+      const tex=singlePlane?null:m.map,base=masks?.get(tex),map=base??tex;
+      const channel=map?.channel,uv=tex && g.attributes[channel?'uv'+channel:'uv'];
+      const slot=uv && roomColorMap(map,m)?mapSlot(base?base.record:
+        (!m.isMeshBasicMaterial || tex.version>0) && roomMap(maps,tex,useRanges)):0;
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
+      if(m.isMeshBasicMaterial && tex && !slot)em.fill(0);
       const captured=masks?.get(m.emissiveMap);
       const mask=captured??m.emissiveMap;
       const coords=mask && g.attributes[mask.channel?'uv'+mask.channel:'uv'];
@@ -6149,7 +6169,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         }else if(rgb.some(v=>v!==0))otherEmission=true;
         const at=32+32*count++;
         next.set([...p.center,faces.length,...p.u,p.w,...p.v,p.h,...p.n,
-          Number(Math.abs(m.map?.repeat?.x??1)>1 || Math.abs(m.map?.repeat?.y??1)>1),
+          Number(Math.abs(map?.repeat?.x??1)>1 || Math.abs(map?.repeat?.y??1)>1),
           ...albedo,trans,...rgb,radiance?(m.side===2?3:2):m.isMeshBasicMaterial?1:m.metalness>0.6?-1:0],at);
         if(singlePlane && mirrorId===count-1){
           // No texture chart or box bounds for this one face. Store F90
@@ -6168,12 +6188,13 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           }
           next[at+31]=m.roughness*m.roughness;
         }else if(slot){
-          chartUV(base??tex,uv,p.corners,next,at+24,slot,uvHistory,slots[slot-1]);
+          const record=slots[slot-1];
+          chartUV(map,uv,p.corners,next,at+24,record.hdr?-slot:slot,uvHistory,record);
           // Many authored planes bake their repeats into vertex UVs and
           // leave Texture.repeat at (1,1). Inspect the composed transform.
           if(next[at+15]===0 && (Math.hypot(next[at+24],next[at+25])>1.001 ||
             Math.hypot(next[at+28],next[at+29])>1.001))next[at+15]=1;
-          if(next[at+15] && tex.wrapS===1000 && tex.wrapT===1000 && slots[slot-1].grid)next[at+15]=slots[slot-1].grid;
+          if(next[at+15] && map.wrapS===1000 && map.wrapT===1000 && slots[slot-1].grid)next[at+15]=slots[slot-1].grid;
         }
       }
       if(emitting){areaCount++;lastPanel=ids.get(source)+1;}

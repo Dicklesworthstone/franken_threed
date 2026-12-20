@@ -1248,7 +1248,7 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
 }, async t => {
   const a=app(`
     import * as T from '${webgl?'three/legacy':'three/webgpu'}';
-    export async function draw() {
+    export async function draw(basic) {
       const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}({antialias:true});
       ${webgl?'':'await renderer.init();'}
       renderer.setSize(64,64);renderer.toneMappingExposure=1.01;
@@ -1259,12 +1259,16 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
       let uploads=0;
       ${webgl?'mask.onUpdate=()=>uploads++;':''}
       const floor=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({roughness:1}));
-      const panel=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({
-        color:0,emissive:0xffffff,emissiveIntensity:16,emissiveMap:mask}));
+      const material=basic?new T.MeshBasicMaterial({color:new T.Color(12,12,12),map:mask}):
+        new T.MeshStandardMaterial({color:0,emissive:0xffffff,emissiveIntensity:16,emissiveMap:mask});
+      const panel=new T.Mesh(new T.PlaneGeometry(2,2),material);
+      const slot=basic?'map':'emissiveMap';
       floor.rotation.x=-Math.PI/2;panel.rotation.x=Math.PI/2;panel.position.y=3;
-      scene.add(floor,panel,new T.AmbientLight(0xffffff,.02));
+      scene.add(floor,new T.AmbientLight(0xffffff,.02));
       const render=x=>{mask.offset.x=x;renderer.render(scene,camera);};
       try{
+        if(basic){renderer.render(scene,camera);await renderer.waitForGPU();}
+        scene.add(panel);
         render(.25);
         mask.image.data.set([255,0,0,255,0,255,0,255]);render(.25);
         mask.needsUpdate=true;render(.25);render(.75);
@@ -1273,15 +1277,18 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
         mask.needsUpdate=true;render(.75);render(.25);mask.offset.x=.75;
         const ctx=new OffscreenCanvas(8,8).getContext('2d');
         ctx.fillRect(0,0,8,8);
-        const image=panel.material.emissiveMap=new T.CanvasTexture(ctx.canvas);
+        const image=material[slot]=new T.CanvasTexture(ctx.canvas);
         renderer.render(scene,camera);
         ctx.fillStyle='white';ctx.fillRect(0,0,8,8);renderer.render(scene,camera);
         image.needsUpdate=true;renderer.render(scene,camera);
-        panel.material.emissiveMap=mask;
+        material[slot]=mask;
         await renderer.waitForGPU();
         const ranges=mask.updateRanges.length;
         render(.75);await renderer.waitForGPU();
         mask.clearUpdateRanges();mask.needsUpdate=true;render(.75);await renderer.waitForGPU();
+        const hdr=material[slot]=new T.DataTexture(Uint16Array.of(0,0,0x3c00,0x3c00),1,1,T.RGBAFormat,T.HalfFloatType);
+        renderer.render(scene,camera);
+        hdr.needsUpdate=true;renderer.render(scene,camera);await renderer.waitForGPU();
         const f=renderer.info.f3d;
         return [f.route,f.presentedRenders,f.visualPreset.surfaceLight.charts,uploads,ranges];
       }finally{renderer.dispose();}
@@ -1290,15 +1297,16 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   const result=await buildApplication(a.entry,a.out);
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
-  const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),null);
-  assert.deepEqual(presented,[['general-webgpu',11,2,0,Number(webgl)]]);
+  const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
+  assert.deepEqual(presented,[13,14].map(n=>['general-webgpu',n,2,0,Number(webgl)]));
   const colors=frames.map(([r,g,b])=>{
     if(Math.max(r,g,b)<50)return 'dark';
     if(Math.min(r,g,b)>180 && Math.max(r,g,b)-Math.min(r,g,b)<10)return 'white';
     return r>Math.max(g,b)+40?'red':g>Math.max(r,b)+40?'green':b>Math.max(r,g)+40?'blue':'other';
   });
   const right=webgl?'green':'white';
-  assert.deepEqual(colors,['dark','dark','red','green',right,'blue','dark','dark','white',right,'white'],JSON.stringify(frames));
+  const expected=['dark','dark','red','green',right,'blue','dark','dark','white',right,'white','dark','blue'];
+  assert.deepEqual(colors,[...expected,'dark',...expected],JSON.stringify(frames));
 });
 
 for(const webgl of [true,false])

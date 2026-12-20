@@ -337,8 +337,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         (renderer._shaderEncodedOutput ? renderer._webglVisualReason(renderer._toneMapping()) : renderer._toneMapping() === 'source') ||
         renderer._device?.limits?.maxStorageBuffersPerShaderStage < 3 ||
         renderer.lighting?.enabled === false) return background;
-    let count = 0, bounded = false, supported = true, spots = 0, masked = false, directional = false;
+    const entry = forwardStudio && renderer._dispatcher?.entry(scene);
+    const checkRoom = entry && entry.room === null;
+    let meshes = 0, count = 0, bounded = false, supported = true, spots = 0, masked = false, directional = false;
     scene.traverseVisible(object => {
+      if (checkRoom && object.isMesh) meshes++;
       if (!object.isLight) return;
       if (!(object.layers.mask & camera.layers.mask)) {
         if (object.isSpotLight || object.isDirectionalLight) masked = true;
@@ -352,6 +355,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if ((object.isPointLight || object.isSpotLight) && object.distance > 0) bounded = true;
       if (object.isSpotLight && object.intensity > 1e-4 && !object.shadow?.biasNode) spots++;
     });
+    // A newly loaded, fully off-camera panel needs no camera binding, so
+    // it cannot signal a prepare boundary on its own. Check a negative
+    // profile again only when the visible mesh count changes.
+    if (checkRoom && entry.checkedMeshes !== meshes) {
+      const room = meshes >= 2 && roomCandidate(scene, background?.background, renderer._device.limits);
+      if (room) background = Object.freeze({...(background ?? captureThreeBackground(THREE, scene)), newRoom: room});
+      else entry.checkedMeshes = meshes;
+    }
     const clustered = bounded && count > 8;
     // A masked sun or spot must not win preparation and then be rejected
     // by the camera on every attempt to draw the same frame.
@@ -2235,7 +2246,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     // retain the same off-camera inputs as a cold capture.
     _captureLightingOptions(scene, destination, overrideMaterial, passCameraRequired) {
       if (destination !== this || overrideMaterial || passCameraRequired || !scene.isScene) return {};
-      let profile = destination._dispatcher?.entry(scene)?.room, propCount = 0, propVertices = 0;
+      let profile = destination._dispatcher?.entry(scene)?.room ?? undefined, propCount = 0, propVertices = 0;
       return {
         stageCasters: resolvedVisualStaging !== 'none',
         // A queued frame can precede device acquisition. Use the requested
@@ -2919,7 +2930,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           sceneRef = dispatchScenes.get(THREE.Renderer);
           if (!sceneRef) dispatchScenes.set(THREE.Renderer, sceneRef = new THREE.Scene());
         }
-        let roomProfile = destination._dispatcher?.entry(scene)?.room;
+        let roomProfile = backgroundState?.newRoom ?? destination._dispatcher?.entry(scene)?.room;
         const studioRoom = forwardStudio && destination === this && !overrideMaterial && scene.isScene && !mrt;
         const room = () => {
           if (roomProfile === undefined) roomProfile = roomCandidate(scene, backgroundState?.background, this._device?.limits);
@@ -2998,6 +3009,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (request.materialFrame) {
         const sky = request.materialFrame.roomSky;
         if (sky && --sky.pending === 0) this._nodeCaptureBytes -= sky.pixels.byteLength;
+        const masks = request.materialFrame.roomMasks;
+        if (masks) for (const {record} of masks.values()) {
+          if (record?.pixels && --record.pending === 0) this._nodeCaptureBytes -= record.pixels.byteLength;
+        }
         request.materialFrame.instanceFrame?.release();
         request.materialFrame.shadowFrame?.release();
         this._materialCaptureValues -= request.materialFrame.values; request.materialFrame = null;
@@ -3028,7 +3043,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             request.hdr !== this._hdr || !request.hdr && request.srgbView !== this._srgbView ||
             request.sourceCanvasOutput !== this._sourceCanvasOutput ||
             (request.outputProfile?.key ?? null) !== this._outputProfileKey)) || !entry || entry.key !== request.key ||
-          entry.internalReversedZ !== useReversedZ(this, destination, request.nodeFrame) ||
+          request.backgroundState?.newRoom || entry.internalReversedZ !== useReversedZ(this, destination, request.nodeFrame) ||
           entry.glRows !== (destination === this && this._glHistoryRows(request.hdr, request.canvasFrameToken)) ||
           (!entry.clipping && request.overrideMaterial?.clippingPlanes?.length))
         return this._defer(request);
@@ -3449,19 +3464,36 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (this._shaderEncodedOutput ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
         : !this._usesVisualPipelineCanvas()) return;
       const background = request.backgroundState, sky = background?.background;
+      let profile = background?.newRoom ?? this._dispatcher?.entry(request.scene)?.room ?? undefined;
+      const room = () => {
+        if (profile === undefined) profile = roomCandidate(request.scene, sky, this._device?.limits);
+        return profile;
+      };
+      const remaining = MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes;
+      const captured = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput, room, remaining);
+      if (captured === false) fail('LIMIT', 'Pending room maps exceed the capture byte budget');
       if (sky?.mapping === THREE.EquirectangularReflectionMapping && !background.backgroundNode &&
           (!request.nodeFrame || request.nodeFrame.fixedGeometries?.size)) {
-        const room = this._dispatcher?.entry(request.scene)?.room ?? roomCandidate(request.scene, sky, this._device?.limits);
+        const selected = room();
         const environment = Object.hasOwn(background, 'environment') ? background.environment : request.scene.environment;
-        if (room && !room.singlePlane && (room.water || !environment || environment === sky)) {
+        if (selected && !selected.singlePlane && (selected.water || !environment || environment === sky)) {
           // Repeated cameras on one published version share its reservation.
-          const record = captureRoomSky(this._roomSkies, sky, undefined, MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes);
+          const record = captureRoomSky(this._roomSkies, sky, undefined, captured?.remaining ?? remaining);
           if (record === false) fail('LIMIT', 'Pending room panoramas exceed the capture byte budget');
           frame.roomSky = record?.pixels ? record : null;
           if (frame.roomSky && record.pending++ === 0) this._nodeCaptureBytes += record.pixels.byteLength;
         }
       }
-      frame.roomMasks = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput);
+      if (captured) {
+        frame.roomMasks = captured.masks;
+        for (const [texture, binding] of captured.masks) {
+          const {record} = binding;
+          if (record) this._roomMaps.set(texture, record);
+          if (record?.pixels) record.pending++;
+          else binding.record = null;
+        }
+        this._nodeCaptureBytes += remaining - captured.remaining;
+      }
     }
     _defer(request) {
       request.deferred = true; this.info.f3d.deferredRenders++;

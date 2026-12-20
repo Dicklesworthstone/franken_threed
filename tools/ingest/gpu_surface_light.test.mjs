@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createGpuAnimationRenderer,INDIRECT_HORIZON_WGSL} from './animation_render.mjs';
 import {environmentLightingWgsl} from './animation_environment_receiver.mjs';
-import {createSurfaceLight,captureRoomSky,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight,captureRoomMasks,captureRoomSky,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
 import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot,
   createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
@@ -547,6 +547,38 @@ test('a lone panel and floor skip both link passes and ignore a former blocker',
     owner.update(objects,[]);owner.encode(encoder);
     assert.deepEqual(calls,objects.length===2?['area_main','bake_main']:['link_main','area_main','pair_main','bake_main']);
   }
+});
+
+test('queued color and emission maps share one reservation per version and retain separate coordinates',()=>{
+  const {scene,wall,floor}=interior(THREE),maps=new WeakMap();
+  const texture=()=>{
+    const t=new THREE.DataTexture(Uint8Array.of(255,0,0,255),1,1);
+    t.needsUpdate=true;return t;
+  };
+  const base=wall.material.map=texture(),lamp=wall.material.emissiveMap=floor.material.map=texture();
+  wall.material.emissive.setRGB(1,1,1);
+  lamp.offset.x=.25;base.offset.x=.75;
+  base.wrapS=THREE.RepeatWrapping;base.repeat.x=3;
+  const bytes=4*(128*128+16*16);
+  const capture=limit=>captureRoomMasks(captureThreeMaterialState(THREE,scene),null,maps,false,()=>roomCandidate(scene),limit);
+  assert.equal(capture(2*bytes-1),false);
+  assert.equal(maps.has(lamp),false);
+  const {masks,remaining}=capture(2*bytes);
+  assert.equal(masks.size,2);assert.equal(remaining,0);
+  for(const [tex,{record}] of masks){maps.set(tex,record);record.pending++;}
+  lamp.image.data.fill(0);base.repeat.x=1;
+  lamp.offset.x=base.offset.x=0;
+  const next=capture(0);
+  assert.equal(next.masks.get(lamp).record,masks.get(lamp).record);
+  assert.equal(masks.get(lamp).record.pixels[0],255);
+  assert.equal(masks.get(lamp).matrix.elements[6],.25);
+  assert.equal(masks.get(base).matrix.elements[6],.75);
+  assert.equal(masks.get(base).repeat.x,3);
+  assert.equal(next.masks.get(base).repeat.x,1);
+  lamp.needsUpdate=true;
+  assert.equal(capture(bytes-1),false);
+  assert.equal(capture(bytes).masks.get(lamp).record.pixels[0],0);
+  assert.equal(maps.get(lamp).pixels[0],255);
 });
 
 test('emission shares published map slots but has independent coordinates and invalidation',()=>{

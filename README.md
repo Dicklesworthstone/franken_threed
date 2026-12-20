@@ -361,12 +361,12 @@ use the uniform area integral while reflections retain the pattern.
 Small data maps keep their pixel spacing for nearest and linear
 sampling. Submerged light return uses the panel mean.
 Thin features and non-affine UVs remain approximate.
-Queued Studio frames retain each published emission map and its UV
-transform. An off-camera light can use that copy without consuming
+Queued Studio frames retain published color and emission maps with
+their UV transforms. An off-camera light can use that copy without consuming
 the camera's pending texture updates. WebGL row edits use the atlas
 texel centers. The room solver reads RGBA8 data and canvas-readable
 images. Linear RGBA float and half-float emission maps use the sky’s
-RGB9E5 encoding.
+RGB9E5 encoding, as do color maps on opaque `MeshBasicMaterial` panels.
 Each texel shares one exponent across RGB, with values capped at 65,408.
 An unreadable emission map contributes no extra room light. The visible
 material keeps its own texture binding.
