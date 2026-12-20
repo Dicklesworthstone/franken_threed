@@ -87,13 +87,14 @@ fn mirror_uv(q:vec4f) -> vec2f {
   if(q.w<=0.0){return vec2f(-1);}
   return vec2f(0.5)+vec2f(0.5,-0.5)*${MIRROR_SCALE}*q.xy/q.w;
 }
+// RGB9E5 has one exponent per texel. Decode before interpolation.
+fn unpack_radiance(bits:u32) -> vec3f {
+  let m=vec3u(bits,bits>>9u,bits>>18u)&vec3u(511u);
+  return vec3f(m)*exp2(f32(bits>>27u)-24.0);
+}
 fn sky_texel(i:u32) -> vec3f {
   let bits=room.panorama[i];
-  if(room.exterior[0].w==2.0){
-    // RGB9E5 has one exponent per texel. Decode before interpolation.
-    let m=vec3u(bits,bits>>9u,bits>>18u)&vec3u(511u);
-    return vec3f(m)*exp2(f32(bits>>27u)-24.0);
-  }
+  if(room.exterior[0].w==2.0){return unpack_radiance(bits);}
   return unpack4x8unorm(bits).rgb;
 }
 fn sky_sample(c:vec3f,robust:bool) -> vec4f {
@@ -259,9 +260,11 @@ fn address(t:f32,mode:u32) -> f32 {
   if(mode==2u){return 1.0-abs(fract(t*0.5)*2.0-1.0);}
   return clamp(t,0.0,1.0);
 }
-fn map_texel(i:u32,srgb:bool) -> vec4f {
-  let pixel=unpack4x8unorm(room.images[i]);
-  if(!srgb){return pixel;}
+fn map_texel(i:u32,encoding:u32) -> vec4f {
+  let bits=room.images[i];
+  if(encoding==2u){return vec4f(unpack_radiance(bits),1);}
+  let pixel=unpack4x8unorm(bits);
+  if(encoding==0u){return pixel;}
   let c=pixel.rgb;
   return vec4f(select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<vec3f(0.04045)),pixel.a);
 }
@@ -272,8 +275,9 @@ fn map_level(u:vec4f,v:vec4f,uv:vec2f,wide:bool) -> vec4f {
   let wrap=vec2u(mode%3u,mode/3u%3u);
   let t=vec2f(address(dot(u.xyz,q),wrap.x),address(dot(v.xyz,q),wrap.y));
   let width=select(128u,16u,wide);
-  let start=(u32(u.w)-1u)*${MAP_WORDS}u+select(0u,16384u,wide);
-  let srgb=!wide && mode%18u>=9u;
+  // A negative slot selects RGB9E5 for both levels of an HDR mask.
+  let start=(u32(abs(u.w))-1u)*${MAP_WORDS}u+select(0u,16384u,wide);
+  let encoding=select(u32(!wide && mode%18u>=9u),2u,u.w<0.0);
   // A small source is replicated into the high level. Sample using
   // its native pixel centers, including across a repeating seam.
   let small=!wide && mode>=36u;
@@ -285,7 +289,7 @@ fn map_level(u:vec4f,v:vec4f,uv:vec2f,wide:bool) -> vec4f {
   if(!wide && mode%36u>=18u){
     var p=min(vec2u(t*vec2f(size)),vec2u(size-1));
     if(small){p=vec2u((vec2f(p)+0.5)*(128.0/vec2f(size)));}
-    return map_texel(start+p.y*width+p.x,srgb);
+    return map_texel(start+p.y*width+p.x,encoding);
   }
   // Decode each tap before filtering. Mirrored repeats share an edge.
   let texel=t*vec2f(size)-0.5;
@@ -302,8 +306,8 @@ fn map_level(u:vec4f,v:vec4f,uv:vec2f,wide:bool) -> vec4f {
   let f=fract(texel);
   let a=start+lo.y*width;
   let b=start+hi.y*width;
-  return mix(mix(map_texel(a+lo.x,srgb),map_texel(a+hi.x,srgb),f.x),
-    mix(map_texel(b+lo.x,srgb),map_texel(b+hi.x,srgb),f.x),f.y);
+  return mix(mix(map_texel(a+lo.x,encoding),map_texel(a+hi.x,encoding),f.x),
+    mix(map_texel(b+lo.x,encoding),map_texel(b+hi.x,encoding),f.x),f.y);
 }
 fn panel_level(p:Panel, uv:vec2f, wide:bool) -> vec4f {
   return map_level(p.tex_u,p.tex_v,uv,wide);
@@ -4390,11 +4394,15 @@ function panoramaSource(tex) {
       tex.isVideoTexture || tex.isCubeTexture || tex.isCompressedTexture)return null;
   const image=tex.image;
   if(tex.type===1009)return image;
-  if(!tex.isDataTexture || !image || (tex.colorSpace!=='' && tex.colorSpace!=='srgb-linear') ||
-      !Number.isSafeInteger(image.height) || image.height<1 || image.width!==image.height*2 ||
-      image.data?.length!==image.width*image.height*4)return null;
-  return (tex.type===1015 && image.data instanceof Float32Array) ||
-    (tex.type===1016 && image.data instanceof Uint16Array)?image:null;
+  return linearHdr(tex) && image.width===image.height*2?image:null;
+}
+
+function linearHdr(tex){
+  const image=tex.image;
+  return tex.isDataTexture && tex.format===1023 && (tex.colorSpace==='' || tex.colorSpace==='srgb-linear') &&
+    Number.isSafeInteger(image?.width) && image.width>0 && Number.isSafeInteger(image.height) && image.height>0 &&
+    image.data?.length===image.width*image.height*4 &&
+    ((tex.type===1015 && image.data instanceof Float32Array) || (tex.type===1016 && image.data instanceof Uint16Array));
 }
 
 // Linear RGB9E5 covers HDR glass and sun highlights in the same four
@@ -4408,67 +4416,91 @@ function packRadiance(r,g,b) {
   return (e<<27)|(Math.round(b*scale)<<18)|(Math.round(g*scale)<<9)|Math.round(r*scale);
 }
 
+function addRadiance(out,start,bits,weight) {
+  const scale=weight*2**((bits>>>27)-24);
+  for(let k=0;k<3;k++)out[start+k]+=((bits>>>(9*k))&511)*scale;
+}
+
 // One prefiltered level for glossy rays. Average linear radiance before
 // packing and leave sharp rays, diffuse transport and the backdrop alone.
-function finishSky(pixels,w,low,hdr) {
-  const scale=(SKY_ROUGH/w)**2;
-  for(let i=0,j=w*w/2;i<low.length;i+=3,j++){
+function finishRadiance(pixels,start,low,scale,hdr) {
+  for(let i=0,j=start;i<low.length;i+=3,j++){
     const r=low[i]*scale,g=low[i+1]*scale,b=low[i+2]*scale;
     pixels[j]=hdr?packRadiance(r,g,b):Math.round(r)|(Math.round(g)<<8)|(Math.round(b)<<16);
   }
 }
 
-function hdrPanorama(texture,w,h) {
+function hdrPixels(texture,w,h,sky,previous,ranged) {
   const {data:source,width,height}=texture.image;
   // Half-float input is a Uint16Array, including on engines without
   // Float16Array. Decode its actual subview, never the entire backing store.
   const data=texture.type===1016 && typeof Float16Array==='function'?
     new Float16Array(source.buffer,source.byteOffset,source.length):source;
   const half=data instanceof Uint16Array;
-  const pixels=new Uint32Array(skySize(w));
-  const low=new Float32Array(SKY_ROUGH*SKY_ROUGH/2*3);
-  const block=w/SKY_ROUGH;
+  const level=sky?SKY_ROUGH:16;
+  const block=w/level;
+  const pixels=new Uint32Array(sky?skySize(w):MAP_WORDS);
+  const low=new Float32Array(level*(h/block)*3);
   const mean=[0,0,0];
   const nx=Math.max(1,Math.min(4,Math.floor(width/w)));
   const ny=Math.max(1,Math.min(4,Math.floor(height/h)));
   const weight=1/(nx*ny);
   const rgb=[0,0,0];
+  function add(src,amount){
+    for(let k=0;k<3;k++){
+      let a=data[src+k];
+      if(half){
+        const exp=(a>>10)&31;
+        if(exp===31)return false;
+        a=(a&32768)?0:exp===0?a*2**-24:(1024+(a&1023))*2**(exp-25);
+      }else if(!Number.isFinite(a)){return false;}
+      rgb[k]+=Math.max(0,Math.min(65408,a))*amount;
+    }
+    return true;
+  }
+  if(ranged){
+    if(previous instanceof Uint32Array)pixels.set(previous);
+    if(!visitMapRows(texture,(src,dst)=>{
+      rgb.fill(0);
+      if(!add(src,1))return false;
+      pixels[dst/4]=packRadiance(rgb[0],rgb[1],rgb[2]);
+      return true;
+    }))return null;
+  }
   let total=0;
   for(let y=0;y<h;y++){
     const row=texture.flipY?h-y-1:y;
-    const area=Math.sin(Math.PI*(y+0.5)/h);
+    const area=sky?Math.sin(Math.PI*(y+0.5)/h):0;
     total+=area*w;
     for(let x=0;x<w;x++){
-      rgb.fill(0);
-      for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
-        const u=Math.floor((x+(i+0.5)/nx)*width/w);
-        const v=Math.floor((row+(j+0.5)/ny)*height/h);
-        const src=4*(v*width+u);
-        for(let k=0;k<3;k++){
-          let a=data[src+k];
-          if(half){
-            const exp=(a>>10)&31;
-            if(exp===31)return null;
-            a=(a&32768)?0:exp===0?a*2**-24:(1024+(a&1023))*2**(exp-25);
-          }else if(!Number.isFinite(a)){return null;}
-          rgb[k]+=Math.max(0,Math.min(65408,a))*weight;
+      if(ranged){
+        rgb.fill(0);
+        addRadiance(rgb,0,pixels[y*w+x],1);
+      }else{
+        rgb.fill(0);
+        const fx=width>4*w?((13*x+37*row&127)+.5)/128:.5;
+        const fy=height>4*h?((43*x+19*row&127)+.5)/128:.5;
+        for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
+          const u=Math.floor((x+(i+(i&1?1-fx:fx))/nx)*width/w);
+          const v=Math.floor((row+(j+(j&1?1-fy:fy))/ny)*height/h);
+          if(!add(4*(v*width+u),weight))return null;
         }
+        pixels[y*w+x]=packRadiance(rgb[0],rgb[1],rgb[2]);
       }
-      pixels[y*w+x]=packRadiance(rgb[0],rgb[1],rgb[2]);
-      const dst=3*(Math.floor(y/block)*SKY_ROUGH+Math.floor(x/block));
+      const dst=3*(Math.floor(y/block)*level+Math.floor(x/block));
       for(let k=0;k<3;k++){
         mean[k]+=area*rgb[k];
         low[dst+k]+=rgb[k];
       }
     }
   }
-  finishSky(pixels,w,low,true);
-  return {pixels,mean:mean.map(c=>c/total),hdr:true};
+  finishRadiance(pixels,w*h,low,1/(block*block),true);
+  return sky?{pixels,mean:mean.map(c=>c/total),hdr:true}:pixels;
 }
 
 function panoramaPixels(texture,w) {
   const h=w/2;
-  if(texture.type!==1009)return hdrPanorama(texture,w,h);
+  if(texture.type!==1009)return hdrPixels(texture,w,h,true);
   const source=imageSource(texture,w,h);
   if(!source)return null;
   const {data,width,height}=source;
@@ -4500,7 +4532,7 @@ function panoramaPixels(texture,w) {
       weight+=area;
     }
   }
-  finishSky(new Uint32Array(out.buffer),w,low,false);
+  finishRadiance(new Uint32Array(out.buffer),w*h,low,(SKY_ROUGH/w)**2,false);
   return {pixels:out,mean:mean.map(c=>c/(255*weight))};
 }
 
@@ -4508,11 +4540,8 @@ function panoramaPixels(texture,w) {
 // of the live array. As in r186 each request addresses a single row, so
 // flipY has no effect on its destination. Large images use the atlas
 // texel centers for these incremental edits.
-function updateMapRows(texture,previous){
-  const {data,width,height}=texture.image??{};
-  if(!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
-     !(width>0 && height>0) || data.length!==4*width*height)return null;
-  const pixels=previous?.slice(0,65536)??new Uint8Array(65536);
+function visitMapRows(texture,copy){
+  const {width,height}=texture.image;
   const edge=(x,n)=>Math.ceil(x*128/n-.5);
   const ranges=texture.updateRanges.slice().sort((a,b)=>a.start-b.start);
   for(let i=0;i<ranges.length;i++){
@@ -4524,19 +4553,32 @@ function updateMapRows(texture,previous){
       end=Math.max(end,next.start+next.count);
     }
     const left=Math.floor(start/4)-row*width,right=left+Math.ceil((end-start)/4);
-    if(row<0 || row>=height || left<0 || right>width)return null;
+    if(row<0 || row>=height || left<0 || right>width)return false;
     for(let y=edge(row,height);y<edge(row+1,height);y++){
       for(let x=edge(left,width);x<edge(right,width);x++){
         const src=4*(row*width+Math.floor((x+.5)*width/128));
         const dst=4*(y*128+x);
-        for(let c=0;c<4;c++)pixels[dst+c]=data[src+c];
+        if(!copy(src,dst))return false;
       }
     }
   }
+  return true;
+}
+
+function updateMapRows(texture,previous){
+  const {data,width,height}=texture.image??{};
+  if(!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
+     !(width>0 && height>0) || data.length!==4*width*height)return null;
+  const pixels=previous instanceof Uint8Array?previous.slice(0,65536):new Uint8Array(65536);
+  if(!visitMapRows(texture,(src,dst)=>{
+    for(let c=0;c<4;c++)pixels[dst+c]=data[src+c];
+    return true;
+  }))return null;
   return {data:pixels,width:128,height:128};
 }
 
 function mapPixels(texture,previous,ranged) {
+  if(linearHdr(texture))return hdrPixels(texture,128,128,false,previous,ranged);
   const source=ranged?updateMapRows(texture,previous):imageSource(texture,128,128);
   if(!source)return null;
   const {data,width,height}=source;
@@ -4559,6 +4601,13 @@ function mapPixels(texture,previous,ranged) {
 // Fold a spatially constant mask into the existing analytic emitter. Alpha
 // never multiplies r186 emissive radiance, even when the color map is shared.
 function constantEmission(pixels,srgb){
+  if(pixels instanceof Uint32Array){
+    const bits=pixels[0];
+    for(let i=1;i<16384;i++)if(pixels[i]!==bits)return null;
+    const color=[0,0,0];
+    addRadiance(color,0,bits,1);
+    return color;
+  }
   for(let i=4;i<65536;i+=4){
     if(pixels[i]!==pixels[0] || pixels[i+1]!==pixels[1] || pixels[i+2]!==pixels[2])return null;
   }
@@ -4584,8 +4633,9 @@ function emissionTiles(pixels,uv,out){
     if(i>=n)i=mode===1?0:n-1;
     return Math.floor((i+.5)*128/n);
   };
-  const sums=new Float64Array(64);
+  const sums=new Float64Array(64),hdr=pixels instanceof Uint32Array;
   const tap=(dst,x,y,weight)=>{
+    if(hdr)return addRadiance(sums,dst,pixels[128*y+x],weight);
     const src=4*(128*y+x);
     for(let c=0;c<3;c++){
       const value=pixels[src+c];
@@ -4611,7 +4661,7 @@ function emissionTiles(pixels,uv,out){
   }
   const mean=[0,0,0];
   for(let i=0;i<64;i+=4)for(let c=0;c<3;c++){
-    out[i+c]=sums[i+c]/(1024*255);
+    out[i+c]=sums[i+c]/(hdr?1024:1024*255);
     mean[c]+=out[i+c]/16;
   }
   return mean;
@@ -5628,7 +5678,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       // Only byte arrays were expanded by nearest replication. The
       // canvas path already rasterized images at the target resolution.
       const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
-      record={version:tex.version,width,height,pixels,small,mode:mapMode(tex),grid:tileGrid(tex,pixels)};
+      const hdr=pixels instanceof Uint32Array;
+      record={version:tex.version,width,height,pixels,small,hdr,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels)};
       maps.set(tex,record);
     }else if(!allowRanges){
       // Only WebGL gates sampler changes on the upload version. The
@@ -5651,14 +5702,14 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   }
   function emissionField(id,tex,uv,p,slot){
     const flag=4*id+3;
-    if(slot)chartUV(tex,uv,p.corners,uvRows,0,slot,uvHistory,slots[slot-1]);
+    const record=slot && slots[slot-1];
+    if(slot)chartUV(tex,uv,p.corners,uvRows,0,record.hdr?-slot:slot,uvHistory,record);
     if(!slot || !uvRows.every(Number.isFinite)){
       if(sizes[flag]){sizes[flag]=0;dirty=true;}
       return null;
     }
     const start=emissionStart+id*EMISSION_WORDS;
     emissionEnd=start+EMISSION_WORDS;
-    const record=slots[slot-1];
     if(!sizes[flag] || mappedFaces[id]?.record!==record || !uvRows.every((v,i)=>chartData[start+i]===v)){
       chartData.set(uvRows,start);
       const tiles=chartData.subarray(start+8,emissionEnd);
@@ -5832,7 +5883,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         if(area>waterArea){waterId=count;waterArea=area;surface=o.id??o;pool=o;medium=m;}
       }
       const tex=singlePlane?null:m.map, uv=tex && g.attributes[tex.channel?'uv'+tex.channel:'uv'];
-      const slot=uv?mapSlot(mapRecord(tex)):0;
+      // RGB9E5 has no opacity channel. Reserve it for emission.
+      const slot=uv && tex.type===1009?mapSlot(mapRecord(tex)):0;
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
       const mask=m.emissiveMap;

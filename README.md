@@ -362,9 +362,11 @@ Small RGBA8 data maps keep their pixel spacing for nearest and linear
 sampling. Submerged light return uses the panel mean.
 Thin features and non-affine UVs remain
 approximate. WebGL row edits use the atlas texel centers. The room
-solver can read RGBA8 data and canvas-readable images. An unreadable
-emission map contributes no extra room light. The visible material
-keeps its own texture binding.
+solver reads RGBA8 data and canvas-readable images. Linear RGBA
+float and half-float emission maps use the sky’s RGB9E5 encoding.
+Each texel shares one exponent across RGB, with values capped at 65,408.
+An unreadable emission map contributes no extra room light. The visible
+material keeps its own texture binding.
 Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches

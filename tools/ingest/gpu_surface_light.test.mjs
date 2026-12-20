@@ -1396,10 +1396,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       scene.add(panel);scene.updateMatrixWorld();
       const owner=createSurfaceLight(device,roomCandidate(scene));
       const entry=owner.allocate(x=>x)[0];
-      const output=device.createBuffer({size:96,usage:132});
-      const read=device.createBuffer({size:96,usage:9});
+      const output=device.createBuffer({size:112,usage:132});
+      const read=device.createBuffer({size:112,usage:9});
       const module=device.createShaderModule({code:owner.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,6>;
+        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,7>;
         @compute @workgroup_size(1) fn sample_light(){
           let c=room.charts[0];
           let i=chart_index(c,c.xy/2u);
@@ -1414,6 +1414,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
           out[4]=trace_panels(vec3f(-1,1,0),d,10,0.04,0).light;
           let center=vec3f(0,1,0);
           out[5]=vec4f(reflected_light(center,d,room_hit(center,d,10),0,vec2f(0)),f32(room.charts[1].w));
+          out[6]=vec4f(panel_emission(1u,room.panels[1],vec2f(0),false,vec2f(.25),vec3f(1)),1);
         }\`});
       const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'sample_light'}});
       const bind=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[entry,{binding:0,resource:{buffer:output}}]});
@@ -1423,7 +1424,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
           const enc=device.createCommandEncoder();owner.encode(enc);
           if(j===frames-1){
             const pass=enc.beginComputePass();pass.setPipeline(pipe);pass.setBindGroup(0,bind);pass.dispatchWorkgroups(1);pass.end();
-            enc.copyBufferToBuffer(output,0,read,0,96);
+            enc.copyBufferToBuffer(output,0,read,0,output.size);
           }
           device.queue.submit([enc.finish()]);
         }
@@ -1487,9 +1488,26 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
         texture.colorSpace=T.SRGBColorSpace;texture.needsUpdate=true;
         fine.push(await sample());
       }
+      mat.emissiveIntensity=2;
+      const data=Float32Array.of(8,0,0,0,0,0,2,1);
+      const hdr=mat.emissiveMap=new T.DataTexture(data,2,1,T.RGBAFormat,T.FloatType);
+      hdr.needsUpdate=true;
+      const bright=await sample();
+      data[0]=0;data[6]=32;hdr.addUpdateRange(0,4);hdr.needsUpdate=true;
+      const partial=await sample();
+      hdr.clearUpdateRanges();hdr.needsUpdate=true;
+      const full=await sample();
+      const subview=Uint16Array.of(0x7c00,0x4800,0,0,0,0,0,0x4000,0x3c00,0x7c00).subarray(1,9);
+      const fp16=mat.emissiveMap=new T.DataTexture(subview,2,1,T.RGBAFormat,T.HalfFloatType);
+      fp16.needsUpdate=true;
+      const halfFloat=await sample();
+      subview[0]=0x7c00;fp16.needsUpdate=true;
+      const invalid=await sample(1,dark);
+      subview.fill(0x4800);fp16.needsUpdate=true;
+      const restored=await sample(1,dark);
       entry.resource.buffer.destroy();read.destroy();output.destroy();
       return {black,half,outstanding,white,plain,hard,split,midpoint,quarter,pending,nearest,seam,flipped,
-        gradient,shaded,left,right,back,both,repeated,shifted,fine};
+        gradient,shaded,left,right,back,both,repeated,shifted,fine,bright,partial,full,halfFloat,invalid,restored};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
     const {black,white,plain,split,flipped,shaded,back,both}=result.result;
@@ -1546,6 +1564,22 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
         assert.ok(Math.abs(light[k]/white[k]-.5)<.004,'equal stripe energy in linear light');
       }
     }
+    const {bright,partial,full,halfFloat,invalid,restored}=result.result;
+    assert.deepEqual(halfFloat,bright,'the actual half-float subview agrees with linear float pixels');
+    for(const k of [0,4]){
+      assert.ok(Math.abs(bright[k]-hard[k])<1e-5 && Math.abs(bright[k]+4*bright[k+2]-white[k])<1e-5);
+      assert.equal(partial[k],0);
+      assert.equal(partial[k+2],bright[k+2]);
+      assert.equal(full[k+2],16*partial[k+2]);
+    }
+    assert.deepEqual(bright.slice(8,15),[16,0,0,1,0,0,4]);
+    assert.deepEqual(partial.slice(8,15),[0,0,0,1,0,0,4]);
+    assert.equal(full[14],64);
+    assert.deepEqual(bright.slice(24),[8,0,2,1],'filter HDR radiance at the wide reflection level');
+    assert.deepEqual(partial.slice(24),[0,0,2,1]);
+    assert.deepEqual(full.slice(24),[0,0,32,1]);
+    assert.deepEqual(invalid.slice(0,7),black.slice(0,7));
+    assert.deepEqual(restored.slice(0,7),white.slice(0,7));
   }finally{await chrome.close();}
 });
 
