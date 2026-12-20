@@ -804,15 +804,34 @@ test('scene-before position edits do not add an automatic matrix update after th
   assert.deepEqual(uniforms.map(values => values.find(words => words.length === 32)[30]), [-4, -8]);
 });
 
+test('WebGPU compares target rectangles with the drawing buffer before a scene callback resizes it', async t => {
+  const f = fixture(t), target = new T.RenderTarget(128, 96);
+  t.after(() => target.dispose());
+  await f.renderer.init();
+  f.renderer.setRenderTarget(target); f.renderer.setScissorTest(true);
+  target.viewport.set(0, 0, 64, 64); target.scissor.copy(target.viewport);
+  f.scene.onBeforeRender = renderer => renderer.setSize(48, 40, false);
+  f.renderer.render(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
+  const [a, b] = f.renderer._pending.map(request => request.frame);
+  assert.equal(a.viewport, undefined);
+  assert.equal(a.scissor, undefined);
+  assert.deepEqual(b.viewport, [0, 0, 64, 64, 0, 1]);
+  assert.deepEqual(b.scissor, [0, 0, 64, 64]);
+  await f.renderer.waitForGPU();
+});
+
 test('scene callbacks preserve selected targets and viewport while retaining public selector edits', async t => {
   const f = fixture(t), a = new T.RenderTarget(32, 24), b = new T.RenderTarget(12, 10);
   t.after(() => { a.dispose(); b.dispose(); });
   a.viewport.set(2, 3, 12, 10); a.scissor.set(3, 4, 8, 6); a.scissorTest = true;
+  f.renderer.setScissorTest(true);
   const events = [];
   await f.renderer.init(); f.renderer.setRenderTarget(a);
   f.scene.onBeforeRender = (renderer, scene, camera, target) => {
     events.push(['before', target, renderer.getRenderTarget()]);
     a.viewport.set(0, 0, 32, 24); a.scissor.set(0, 0, 32, 24);
+    renderer.setScissorTest(false);
     renderer.setRenderTarget(b);
   };
   f.scene.onAfterRender = (renderer, scene, camera, target) => events.push(['after', target, renderer.getRenderTarget()]);

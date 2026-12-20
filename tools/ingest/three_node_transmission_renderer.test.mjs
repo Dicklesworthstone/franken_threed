@@ -570,15 +570,16 @@ for (const samples of [0, 4]) test(`framebuffer boundaries preserve ${samples ||
   assert.equal(color.length, 3);
   for (const [index, pass] of color.entries()) {
     assert.deepEqual(pass.viewport, [2, 1, 12, 13, 0, 1]); assert.deepEqual(pass.scissor, [3, 2, 9, 10]);
-    assert.equal(pass.desc.colorAttachments[0].loadOp, 'load');
-    assert.equal(pass.desc.depthStencilAttachment.depthLoadOp, 'load');
-    assert.equal(pass.desc.depthStencilAttachment.stencilLoadOp, 'load');
+    const loadOp = index === 0 ? 'clear' : 'load';
+    assert.equal(pass.desc.colorAttachments[0].loadOp, loadOp);
+    assert.equal(pass.desc.depthStencilAttachment.depthLoadOp, loadOp);
+    assert.equal(pass.desc.depthStencilAttachment.stencilLoadOp, loadOp);
     assert.equal(pass.desc.depthStencilAttachment.view, color[0].desc.depthStencilAttachment.view);
     assert.equal(pass.desc.colorAttachments[0].view.texture.sampleCount, samples || 1);
     if (samples) assert.ok(pass.desc.colorAttachments[0].resolveTarget);
   }
-  assert.equal(f.events.filter(event => event.desc?.label?.includes('/scissor-clear')).length, 1,
-    'only the first span clears the scissored color/depth/stencil region');
+  assert.equal(f.events.filter(event => event.desc?.label?.includes('/scissor-clear')).length, 0,
+    'r186 clears whole attachments before setting the draw scissor');
   assert.ok(copies(f.events).every(copy => copy.source.texture.sampleCount === 1));
 });
 

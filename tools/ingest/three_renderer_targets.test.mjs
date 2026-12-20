@@ -29,12 +29,30 @@ test('target coordinates are physical pixels, separate from canvas pixel ratio',
   for (const gl of [false, true]) {
     const f = await make(gl), t = new T.RenderTarget(100, 80), s = scene('viewport');
     f.r.setPixelRatio(2); f.r.setViewport(1, 2, 3, 4);
+    if (!gl) f.r.setScissorTest(true);
     t.viewport.set(10, 5, 40, 20); t.scissor.set(12, 8, 24, 10); t.scissorTest = true;
     f.r.setRenderTarget(t); await f.r.compileAsync(s, new Camera()); f.r.render(s, new Camera());
     assert.deepEqual(f.draws[0].frame.viewport, [10, gl ? 55 : 5, 40, 20, 0, 1]);
     assert.deepEqual(f.draws[0].frame.scissor, [12, gl ? 62 : 8, 24, 10]);
     assert.deepEqual(f.r.getViewport(new T.Vector4()).toArray(), [1, 2, 3, 4]); f.r.dispose();
   }
+});
+
+for (const gl of [false, true]) test(`queued ${gl ? 'WebGL' : 'WebGPU'} draws distinguish the canvas and target scissor switches`, async () => {
+  const f = await make(gl), t = new T.RenderTarget(32, 24), s = scene('switch'), camera = new Camera();
+  f.r.setRenderTarget(t); f.r.setScissor(2, 3, 12, 8);
+  t.scissor.set(5, 6, 7, 8);
+  for (const enabled of [false, true]) {
+    f.r.setScissorTest(enabled);
+    t.scissorTest = !enabled;
+    f.r.render(s, camera);
+  }
+  f.r.setScissorTest(true); t.scissorTest = true;
+  f.r.clear(); await flush(f.r);
+  const box = [5, gl ? 10 : 6, 7, 8];
+  assert.deepEqual(f.draws.map(draw => draw.frame.scissor), gl ? [box, undefined, box] : [undefined, box, undefined]);
+  assert.equal(f.draws[2].frame.loadOp, 'clear');
+  f.r.dispose();
 });
 
 test('deferred target/canvas/target clears keep every request and captured destination', async () => {
@@ -213,6 +231,7 @@ test('queued native mip draws capture selectors, viewport/scissor and independen
   const f = await make(), t = new T.RenderTarget(64, 32), gate = deferred();
   t.texture.mipmaps = [{}, {}, {}, {}];
   const first = scene('mip-one', 11); first.gate = gate.promise;
+  f.r.setScissorTest(true);
   t.viewport.set(2, 3, 48, 24); t.scissor.set(3, 4, 32, 16); t.scissorTest = true;
   const viewport = t.viewport.toArray(), scissor = t.scissor.toArray();
   f.r.setRenderTarget(t, 0, 1); f.r.render(first, new Camera());
@@ -220,6 +239,7 @@ test('queued native mip draws capture selectors, viewport/scissor and independen
   f.r.setRenderTarget(t, 0, 2); f.r.render(scene('mip-two', 22), new Camera());
   assert.deepEqual(t.viewport.toArray(), viewport); assert.deepEqual(t.scissor.toArray(), scissor);
   t.viewport.set(0, 0, 64, 32); t.scissorTest = false;
+  f.r.setScissorTest(false);
   f.r.setRenderTarget(t, 0, 0); f.r.render(scene('base', 33), new Camera());
   const one = f.r.readRenderTargetMipPixelsAsync(t, 1), two = f.r.readRenderTargetMipPixelsAsync(t, 2);
   const base = f.r.readRenderTargetPixelsAsync(t, 0, 0, 64, 32);

@@ -78,7 +78,9 @@ function fixture(t, createPass) {
 
 for (const createPass of [stereoPass, anaglyphPass, parallaxBarrierPass])
 test(`${createPass.name} retains source eye cameras and native scene/composite targets`, async t => {
-  const f = fixture(t, createPass); await f.renderer.init(); f.pipeline.render(); await drain(f.renderer);
+  const f = fixture(t, createPass); await f.renderer.init();
+  if (createPass === stereoPass) f.renderer.setScissorTest(true);
+  f.pipeline.render(); await drain(f.renderer);
   assert.deepEqual(f.cameras, [f.pass.stereo.cameraL, f.pass.stereo.cameraR]);
   assert.ok(f.cameras.every(camera => camera.coordinateSystem === T.WebGPUCoordinateSystem));
   assert.notEqual(f.cameras[0].matrixWorld.elements[12], f.cameras[1].matrixWorld.elements[12]);

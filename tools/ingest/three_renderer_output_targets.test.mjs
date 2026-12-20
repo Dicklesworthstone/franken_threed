@@ -655,6 +655,7 @@ test('pre-init output requests retain their accepted transform uniforms through 
 test('both output passes capture physical viewport and scissor independent of canvas pixel ratio', async t => {
   const f = fixture(t); f.renderer.setPixelRatio(2); f.renderer.setOutputRenderTarget(f.target);
   f.target.viewport.set(2, 1, 10, 8); f.target.scissor.set(3, 2, 6, 4); f.target.scissorTest = true;
+  f.renderer.setScissorTest(true);
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
   assert.equal(f.renderer._pending.length, 2);
   for (const request of f.renderer._pending) {

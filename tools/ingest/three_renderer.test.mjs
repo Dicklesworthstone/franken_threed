@@ -1294,21 +1294,19 @@ for (const method of ['clearStencil', 'clearStencilAsync']) test(`queued ${metho
   } finally { a.dispose(); b.dispose(); renderer.dispose(); }
 });
 
-test('scissored stencil clears use a bounded native clear draw and retain other aspects', async () => {
+test('native stencil clear covers the attachment and only the output draw is scissored', async () => {
   const {renderer, device} = await create({stencil: true}); await renderer.init();
   try {
     renderer.setScissor(4, 5, 20, 10); renderer.setScissorTest(true); renderer.setClearStencil(17);
     renderer.clearStencil(); await flush(renderer);
-    const clear = privatePasses(device).at(-2), main = privatePasses(device).at(-1);
-    assert.deepEqual(clear.scissor, [4, 5, 20, 10]);
+    const clear = privatePasses(device).at(-1);
+    assert.equal(clear.scissor, undefined);
+    assert.equal(clear.draws.length, 0);
     assert.equal(clear.desc.colorAttachments[0].loadOp, 'load');
     assert.equal(clear.desc.depthStencilAttachment.depthLoadOp, 'load');
-    assert.equal(clear.desc.depthStencilAttachment.stencilLoadOp, 'load');
-    assert.equal(clear.draws[0].pipeline.fragment.targets[0].writeMask, 0);
-    assert.equal(clear.draws[0].pipeline.depthStencil.depthWriteEnabled, false);
-    assert.equal(clear.draws[0].pipeline.depthStencil.stencilFront.passOp, 'replace');
-    assert.equal(clear.draws[0].stencilReference, 17);
-    assert.equal(main.desc.depthStencilAttachment.stencilLoadOp, 'load');
+    assert.equal(clear.desc.depthStencilAttachment.stencilLoadOp, 'clear');
+    assert.equal(clear.desc.depthStencilAttachment.stencilClearValue, 17);
+    assert.deepEqual(device.passes.at(-1).scissor, [4, 5, 20, 10]);
   } finally { renderer.dispose(); }
 });
 

@@ -1576,8 +1576,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     getMaxAnisotropy() { return 16; }
     getActiveCubeFace() { return this._activeCubeFace; }
     getActiveMipmapLevel() { return this._activeMipmapLevel; }
-    /** Source Renderer.clear(): a clear-only pass on the canvas with the current
-     * clear color/depth, honoring viewport/scissor state like other passes. */
+    /** WebGPU clears whole attachments. WebGL clears honor the active scissor. */
     clear(color = true, depth = true, stencil = true) {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
@@ -2070,6 +2069,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       }
       const pr = rasterState?.pixelRatio ?? (target ? 1 : this._pixelRatio);
       const [bufferWidth, bufferHeight] = rasterState?.bufferSize ?? (target ? [mipShape.width, mipShape.height] : this._bufferSize());
+      // r186 compares target rectangles to the canvas drawing buffer when
+      // deciding whether to issue viewport/scissor commands. The GPU defaults
+      // cover the full attachment, even if it is larger than that canvas.
+      const screen = target && !this._shaderEncodedOutput ? rasterState?.screen ?? this._bufferSize() : null;
       const v = rasterState?.viewport ?? (target ? target.viewport : this._viewport);
       // Upstream WebGLRenderer.setRenderTarget passes target.viewport/scissor directly
       // to WebGL (GLint/GLsizei truncates toward zero) without Math.round, matching
@@ -2105,9 +2108,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         fail('UNSUPPORTED', 'WebGL mip rendering requires a viewport inside the selected mip extent');
       const [minDepth, maxDepth] = rasterState?.depth ?? (!target ? this._viewportDepth :
         this._shaderEncodedOutput ? [0, 1] : targetViewportDepth(v));
-      if (vx !== 0 || vy !== 0 || vw !== bufferWidth || vh !== bufferHeight || minDepth !== 0 || maxDepth !== 1)
+      if (!(screen && vx === 0 && vy === 0 && vw === screen[0] && vh === screen[1]) &&
+          (vx !== 0 || vy !== 0 || vw !== bufferWidth || vh !== bufferHeight || minDepth !== 0 || maxDepth !== 1))
         frame.viewport = [vx, vy, vw, vh, minDepth, maxDepth];
-      if (rasterState?.scissorTest ?? (target ? target.scissorTest : this._scissorTest)) {
+      // WebGPU takes the switch from CanvasTarget and the rectangle from
+      // the selected target. WebGL binds both from the selected target.
+      const scissorTest = this._shaderEncodedOutput ? (target ? target.scissorTest : this._scissorTest)
+        : !clearOnly && (rasterState?.scissorTest ?? this._scissorTest);
+      if (scissorTest) {
         // Source clamping: non-negative and inside the drawing buffer.
         const sc = rasterState?.scissor ?? (target ? target.scissor : this._scissor), rawH = Math.floor(px(sc.w * pr) / divisor);
         const rawY = this._bottomLeftOrigin ? bufferHeight - px(sc.y * pr) - rawH : px(sc.y * pr);
@@ -2118,7 +2126,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         const clip = this._bottomLeftOrigin;
         const sw = Math.max(0, Math.min(Math.floor(px(sc.z * pr) / divisor) + (clip ? Math.min(0, px(sc.x * pr)) : 0), bufferWidth - sx)),
           sh = Math.max(0, Math.min(rawH + (clip ? Math.min(0, rawY) : 0), bufferHeight - sy));
-        if (sx !== 0 || sy !== 0 || sw !== bufferWidth || sh !== bufferHeight)
+        // The source tests scissor equality before scaling its mip extent.
+        if (!(screen && px(sc.x) === 0 && px(sc.y) === 0 && px(sc.z) === screen[0] && px(sc.w) === screen[1]) &&
+            (sx !== 0 || sy !== 0 || sw !== bufferWidth || sh !== bufferHeight))
           frame.scissor = [webglMip ? Math.min(sx, bufferWidth) : sx, webglMip ? Math.min(sy, bufferHeight) : sy, sw, sh];
       }
       if (hdr) {
@@ -2605,7 +2615,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         lifecycle.rasterState = {
           viewport: viewport.clone(),
           scissor: (callbackTarget?.scissor ?? this._scissor).clone(),
-          scissorTest: callbackTarget?.scissorTest ?? this._scissorTest,
+          scissorTest: this._scissorTest,
+          screen: callbackTarget ? this._bufferSize() : null,
           pixelRatio: callbackTarget ? 1 : this._pixelRatio,
           depth: callbackTarget ? targetViewportDepth(viewport) : this._viewportDepth.slice(),
           // Default render-context extents precede the callback, but target
