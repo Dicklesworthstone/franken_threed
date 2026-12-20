@@ -892,7 +892,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         // A uniform patch isolates depth, reactivity and motion. Inject a
         // flash in one history texel whose clipped color matches exactly.
         const histories=[0,1].map(()=>device.createTexture({size:[W,H],format:'rg32float',usage:15}));
-        const ages=[];
+        const ages=[], progressive=[];
         tu[11]=1;tu[15]=1;tf[9]=0;tf[19]=0;
         const flat=new Uint16Array(W*H*4).fill(f32ToF16(.5));
         for(const texture of [curTex,histTex])device.queue.writeTexture({texture},flat,{bytesPerRow:W*8},[W,H]);
@@ -903,6 +903,8 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
           for(let frame=0;frame<6;frame++){
             tu[5]=Number(frame===0 || frame===5);
             guide[4*W+8]=frame===3?8:4;
+            device.queue.writeTexture({texture:curTex,origin:[12,2]},
+              frame===2?new Uint16Array([0x7c00,0x3800,0x3800,0x3800]):flat.subarray(0,4),{},[1,1]);
             device.queue.writeTexture({texture:histTex,origin:[12,12]},
               frame===3?new Uint16Array([0x5000,0x5000,0x5000,0x3800]):flat.subarray(0,4),{},[1,1]);
             device.queue.writeTexture({texture:histTex,origin:[2,12]},
@@ -918,10 +920,29 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
             enc.copyTextureToBuffer({texture:dest},{buffer:readTsr,bytesPerRow:256},[W,H]);
             device.queue.submit([enc.finish()]);await readTsr.mapAsync(1);
             const age=new Float32Array(readTsr.getMappedRange());
-            sequence.push([[7,7],[8,8],[8,4],[7,8],[12,12],[2,12]].map(([x,y])=>age[y*64+x*2+1]));
+            sequence.push([[7,7],[8,8],[8,4],[7,8],[12,12],[2,12],[12,2]].map(([x,y])=>age[y*64+x*2+1]));
             readTsr.unmap();
           }
           ages.push(sequence);
+        }
+        // Progressive frames take a separate shortcut before reprojection.
+        // A bad prior texel or a sanitized invalid sample must not drag
+        // the running mean toward black. Zero is valid without depth or
+        // on the near plane of an orthographic projection.
+        tu[5]=0;tu[14]=7;
+        device.queue.writeTexture({texture:histTex,origin:[1,1]},
+          new Uint16Array([0x7c00,0x7e00,0x3400,0x3c00,0x3400,0x3400,0x3400,0x3c00,0,0,0,0x3c00]),{},[3,1]);
+        for(const variant of variants)for(const flags of [0,1,3]){
+          tu[15]=flags;
+          device.queue.writeBuffer(uTsr,0,tb);
+          device.queue.writeTexture({texture:prevZ,origin:[1,1]},
+            new Float32Array([4,flags===1?4:0,-1]),{},[3,1]);
+          enc=device.createCommandEncoder();cp=enc.beginComputePass();
+          cp.setPipeline(variant);cp.setBindGroup(0,bindTsr(variant,prevZ,nextZ));cp.dispatchWorkgroups(2,2);cp.end();
+          enc.copyTextureToBuffer({texture:resTex,origin:[1,1]},{buffer:readTsr},[3,1]);
+          device.queue.submit([enc.finish()]);await readTsr.mapAsync(1);
+          progressive.push(Array.from(new Uint16Array(readTsr.getMappedRange(),0,12),f16ToF32));
+          readTsr.unmap();
         }
         for (const r of [curTex, histTex, maskTex, velTex, resTex, uTsr, readTsr, depthDilTex, prevZ, nextZ,...histories]) r.destroy();
 
@@ -1097,7 +1118,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         pipe.dispose();
         for (const r of [s32.cTex, s32.dTex, s32.outT, s48.cTex, s48.dTex, s48.outT, readVel]) r.destroy();
         return {
-          resolvedX8, expectedX8, reactive, retained, trail, edge, recorded, alpha, highlights, ages,
+          resolvedX8, expectedX8, reactive, retained, trail, edge, recorded, alpha, highlights, ages, progressive,
           ldrCol7, ldrCol8, hdrCol7, hdrCol8,
           maxAbsVel,
           zLogWebGpu, zLogWebGl,
@@ -1126,12 +1147,15 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
     // 1. Exact unjitter cancellation (error < 0.01; old inverted bug was off by 0.125!)
     assert.equal(r.reactive, r.resolvedX8);
     assert.equal(r.ages.length,session.features.includes('shader-f16')?2:1);
+    assert.equal(r.progressive.length,3*r.ages.length);
+    for(const samples of r.progressive)assert.deepEqual(samples,[.5,.5,.5,.5,.28125,.28125,.28125,.5,.5,.5,.5,.5]);
     for(const seq of r.ages){
       assert.deepEqual(seq.map(row=>row[0]),[1,2,3,4,5,1]);
       assert.ok(seq.every(row=>row[1]===1),'reactive history never accumulates');
       assert.deepEqual(seq.map(row=>row[2]),[1,2,3,1,1,1]);
       assert.deepEqual(seq.map(row=>row[4]),[1,2,3,1,2,1],'flash resets only its own pixel');
       assert.deepEqual(seq.map(row=>row[5]),[1,2,1,2,3,1],'non-finite history cannot accumulate');
+      assert.deepEqual(seq.map(row=>row[6]),[1,2,1,1,2,1],'an invalid current pixel cannot become valid history');
       assert.ok(seq[4][3]>3.4 && seq[4][3]<3.5,'halfway between ages four and one, attenuated for motion');
     }
     assert.equal(r.edge.length, session.features.includes('shader-f16') ? 8 : 4);

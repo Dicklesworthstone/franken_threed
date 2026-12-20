@@ -1430,6 +1430,41 @@ test('waitForGPU captures owner high-water marks synchronously so pipelined fram
   } finally { renderer.dispose(); }
 });
 
+test('Studio retires pool and filtered room bindings when a scene becomes dry or loses its enclosure',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice();
+  device.limits.maxStorageTexturesPerShaderStage=4;
+  device.createComputePipeline=desc=>({...desc,getBindGroupLayout:()=>({})});
+  const renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(60,2,.1,100);
+  camera.position.z=4;
+  const wall=new TC.Mesh(new TC.PlaneGeometry(6,6),new TC.MeshStandardMaterial());
+  const pool=new TC.Mesh(new TC.PlaneGeometry(6,6),new TC.MeshStandardMaterial({transparent:true,opacity:.6}));
+  pool.name='Pool Water';
+  pool.rotation.x=-Math.PI/2;
+  const prop=new TC.Mesh(new TC.SphereGeometry(),new TC.MeshStandardMaterial({roughness:.2,metalness:1}));
+  scene.add(wall,pool,prop,new TC.DirectionalLight());
+  const prepare=async()=>{
+    await renderer.compileAsync(scene,camera);
+    return renderer._dispatcher.entry(scene);
+  };
+  try{
+    await renderer.init();
+    const wet=await prepare();
+    assert.ok(wet.room.water && wet.room.filteredContacts && wet.room.filteredProbes);
+    pool.material=new TC.MeshStandardMaterial();
+    const dry=await prepare();
+    assert.ok(!dry.room.water && dry.room.filteredContacts && dry.room.filteredProbes);
+    assert.ok(wet.bridge.disposed);
+    assert.equal((await prepare()).bridge,dry.bridge);
+    scene.remove(pool);
+    const open=await prepare();
+    assert.ok(!open.room);
+    assert.ok(dry.bridge.disposed);
+  }finally{renderer.dispose();}
+});
+
 test('forward studio reports target transitions and keeps display lighting across data passes', async () => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const Renderer = createWebGLRendererClass(TC, {visualPreset: 'studio', forwardStudio: true});

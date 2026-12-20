@@ -1599,7 +1599,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       var filter_rgb:vec3f;
       if(light.radiance.w==0.0){${roomLighting.filteredContacts ? `
         var cap=1.0;
-        if(draw_info.world_from_local[0].w>=0.0 && normal.y>0.7){cap=floor_sun(position);}
+        if(floor_receiver(i32(draw_info.world_from_local[0].w),normal)){cap=floor_sun(position);}
         filter_rgb=room_sun_visibility(origin${roomLighting.water ? ",pool_beam" : ""},cap);`
         : `filter_rgb=room_sun_filter(origin${roomLighting.water ? ",pool_beam" : ""});`}}
       else{filter_rgb=room_visibility(origin,incoming,length(light.vector.xyz-position));}

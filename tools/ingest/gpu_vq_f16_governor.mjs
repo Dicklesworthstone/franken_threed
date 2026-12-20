@@ -196,8 +196,8 @@ override extract_scale: f32 = 1.0;
 export const ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL = dualKawaseF16Wgsl();
 
 // Shared by both resolve precisions. Depth and motion stay in f32.
-export const tsrDepthShader = age => /* wgsl */ `
-const TRACK_AGE = ${age};
+export const tsrDepthShader = (age = false) => /* wgsl */ `
+const TRACK_AGE = ${Boolean(age)};
 struct TsrParams {
   in_width: u32,
   in_height: u32,
@@ -263,9 +263,36 @@ fn current_depth(coord: vec2i) -> f32 {
   return z;
 }
 
+// Both resolve precisions take these paths before reprojection. A sanitized
+// current pixel may be displayed, but must fail next frame's history test.
+// Reserve negative depth for it. Depth-free frames write zero.
+fn resolve_immediate(coord:vec2i,pixel:vec2i,z:f32,raw:vec4f,cur:vec3f) -> bool {
+  let valid=all(finite_hdr(raw.rgb));
+  if (!valid || tp.reset_history!=0u ||
+      (tp.has_reactive!=0u && textureLoad(reactive_flags,coord,0).r>0.5)) {
+    publish_history(pixel,select(-1.0,z,valid),vec4f(cur,raw.a));
+    return true;
+  }
+  if (tp.progressive_n==0u) { return false; }
+  // Idle accumulation is an unclipped f32 running mean. A malformed
+  // previous sample cannot contribute any of its channels to that mean.
+  let prior=textureLoad(history_hdr,pixel,0).rgb;
+  var settled=cur;
+  if (all(finite_hdr(prior)) && textureLoad(history_depth,pixel,0).x>=0.0) {
+    settled=mix(clamp(prior,vec3f(0),vec3f(65504)),cur,1.0/(f32(tp.progressive_n)+1.0));
+  }
+  publish_history(pixel,z,vec4f(clean_hdr(settled),raw.a));
+  return true;
+}
+
 fn depth_tolerance(z: f32) -> f32 {
   // An absolute floor in world units merges distinct surfaces in small scenes.
   return 0.015 * z;
+}
+
+fn history_matches(old:f32,expected:f32,tolerance:f32) -> bool {
+  if ((tp.flags & 1u)==0u) { return old>=0.0; }
+  return old>0.0 && abs(old-expected)<=tolerance;
 }
 
 fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec3f {
@@ -305,18 +332,17 @@ fn reproject_uv(uv: vec2f, coord: vec2i, hi: vec2i, z: f32) -> vec3f {
 fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,vec4f>) -> u32 {
   let prev = projected.xy;
   if (!all(prev >= vec2f(0)) || !all(prev <= vec2f(1))) { return 0u; }
-  if ((tp.flags & 1u) == 0u) { return 2u; }
   let scale = select(z, 1.0, (tp.flags & 2u) != 0u);
   let camera_z = dot(tp.previous_z, vec4f((uv*2.0 - 1.0)*scale, z, 1.0));
   let expected = select(camera_z, projected.z, projected.z > 0.0);
-  if (!(z > 0.0 && expected > 0.0)) { return 0u; }
+  if ((tp.flags & 1u)!=0u && !(z > 0.0 && expected > 0.0)) { return 0u; }
   let tolerance = depth_tolerance(expected);
   let extent = vec2i(i32(tp.out_width), i32(tp.out_height));
   if (all(uv == prev)) {
     let prior = textureLoad(history_depth, vec2i(uv * vec2f(extent)), 0);
     let old = prior.x;
     if (TRACK_AGE) { accepted_age=prior.y; }
-    return select(0u, 2u, old > 0.0 && abs(old - expected) <= tolerance);
+    return select(0u, 2u, history_matches(old,expected,tolerance));
   }
   let at = prev * vec2f(extent) - 0.5;
   let origin = vec2i(floor(at));
@@ -334,7 +360,7 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,ve
       if (outside && vertical) { continue; }
       let prior = textureLoad(history_depth, clamp(vec2i(x,y),vec2i(0),extent-1), 0);
       let old = prior.x;
-      if (!(old > 0.0 && abs(old - expected) <= tolerance)) {
+      if (!history_matches(old,expected,tolerance)) {
         if (!outside && !vertical) {
           let corner = vec2i(x,y) - first;
           let w = select(1.0-fract(at), fract(at), corner != vec2i(0));
@@ -469,20 +495,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
   let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
   let surface_z = current_depth(in_coord);
-  if (tp.reset_history != 0u || !all(finite_hdr(cur_rgba.rgb)) ||
-      (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5)) {
-    publish_history(out_coord,surface_z,vec4f(cur_f32,cur_rgba.a));
-    return;
-  }
-
-  // Exact unbiased 1/(N+1) progressive running mean stays f32 for clean 64-spp convergence
-  if (tp.progressive_n > 0u) {
-    let hist_exact = clean_hdr(textureLoad(history_hdr, out_coord, 0).rgb);
-    let w_cur = 1.0 / f32(tp.progressive_n + 1u);
-    let settled = mix(hist_exact, cur_f32, w_cur);
-    publish_history(out_coord,surface_z,vec4f(clean_hdr(settled),cur_rgba.a));
-    return;
-  }
+  if (resolve_immediate(in_coord,out_coord,surface_z,cur_rgba,cur_f32)) { return; }
 
   let projected = reproject_uv(uv, in_coord, in_max, surface_z);
   let prev_uv = projected.xy;

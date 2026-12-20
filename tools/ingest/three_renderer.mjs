@@ -531,16 +531,19 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
               device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground, device.limits);
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
-                (!room || previous.room && (!room.glossy || previous.room.glossy) &&
+                // Water changes the light transport and sky route. An open
+                // scene needs its background lighting back as well.
+                (!room ? !previous.room : previous.room && (!room.glossy || previous.room.glossy) &&
+                  room.water === previous.room.water &&
                   room.singlePlane === previous.room.singlePlane && room.volume === previous.room.volume &&
                   room.filteredContacts === previous.room.filteredContacts &&
                   room.filteredProbes === previous.room.filteredProbes &&
                   (!room.mixedDaylight || previous.room.mixedDaylight) &&
                   (!room.large || previous.room.large) &&
-                  (!room.panorama || previous.room.panorama || previous.room.water) &&
+                  (!room.panorama || previous.room.panorama) &&
                   (room.mapCount ?? 4) <= (previous.room.mapCount ?? 4) &&
                   (!room.detailedSky || previous.room.detailedSky) &&
-                  (!room.glazing || previous.room.glazing) && (!room.water || previous.room.water) &&
+                  (!room.glazing || previous.room.glazing) &&
                   (!room.propShadows || previous.room.propShadows)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);

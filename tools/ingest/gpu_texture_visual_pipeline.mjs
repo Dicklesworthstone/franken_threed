@@ -1295,20 +1295,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
   let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
   let surface_z = current_depth(in_coord);
-  if (tp.reset_history != 0u || !all(finite_hdr(cur_rgba.rgb)) ||
-      (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5)) {
-    publish_history(out_coord,surface_z,vec4f(cur,cur_rgba.a));
-    return;
-  }
-
-  // F3D-VQ2.14 Idle Progressive Accumulation: exact unbiased 1/(N+1) running mean without variance clipping!
-  if (tp.progressive_n > 0u) {
-    let hist_exact = clean_hdr(textureLoad(history_hdr, out_coord, 0).rgb);
-    let w_cur = 1.0 / f32(tp.progressive_n + 1u);
-    let settled = mix(hist_exact, cur, w_cur);
-    publish_history(out_coord,surface_z,vec4f(clean_hdr(settled),cur_rgba.a));
-    return;
-  }
+  if (resolve_immediate(in_coord,out_coord,surface_z,cur_rgba,cur)) { return; }
 
   let projected = reproject_uv(uv, in_coord, in_max, surface_z);
   let prev_uv = projected.xy;

@@ -1327,7 +1327,7 @@ fn deck_film(p:Panel,uv:vec2f,x:vec3f,rough:f32) -> vec3f {
   if(edge.y>=0.0){water=max(water,rim_water(select(2u,3u,q.y>0.0),q.x));}
   var joint=0.0;
   if(p.n.w>=2.0 && p.tex_u.w>0.0){
-    let tile=tile_detail(p,uv,width/scale);
+    let tile=tile_detail(p,uv,water_pixel);
     joint=tile.grout;
   }
   let patches=foam_patch(st*2.1,width*2.1);
@@ -1546,26 +1546,33 @@ fn window_return(id:u32,uv:vec2f,x:vec3f) -> vec3f {
 // Keep its phase locked to the source UVs, including rotated charts.
 struct Glaze { color:vec3f, normal:vec3f, roughness:f32 }
 struct TileDetail { st:vec2f, edge:vec2f, width:vec2f, grout:f32, fade:vec2f }
-fn tile_detail(p:Panel,uv:vec2f,span:f32) -> TileDetail {
+// Intersect the neighboring water rays with the receiver's tangent plane,
+// holding the local refracted direction fixed. The hit normal faces the ray.
+// A horizontal water footprint can span many vertical rows on a pool wall.
+fn refracted_pixel(ray:vec3f,n:vec3f) -> mat2x3f {
+  let direction=ray/max(1e-5,-dot(ray,n));
+  let dx=water_pixel[0];
+  let dy=water_pixel[1];
+  return mat2x3f(dx+direction*dot(dx,n),dy+direction*dot(dy,n));
+}
+fn tile_detail(p:Panel,uv:vec2f,pixel:mat2x3f) -> TileDetail {
   let grid=vec2f(p.n.w%32.0,floor(p.n.w/32.0));
   let q=vec3f(0.5+uv*0.5,1);
   let st=grid*vec2f(dot(p.tex_u.xyz,q),dot(p.tex_v.xyz,q));
   let invSize=0.5/vec2f(p.u.w,p.v.w);
   let basis=mat2x3f(p.u.xyz,p.v.xyz);
   let grad=basis*mat2x2f(grid.x*p.tex_u.xy*invSize,grid.y*p.tex_v.xy*invSize);
-  let pixel=max(length(water_pixel[0]),length(water_pixel[1]));
-  let dx=water_pixel[0]*grad;
-  let dy=water_pixel[1]*grad;
-  let rate=select(vec2f(length(grad[0]),length(grad[1])),sqrt(dx*dx+dy*dy)/max(pixel,1e-8),pixel>1e-8);
-  let width=max(vec2f(0.002),span*rate*0.5);
+  let dx=pixel[0]*grad;
+  let dy=pixel[1]*grad;
+  let width=max(vec2f(0.002),sqrt(dx*dx+dy*dy)*0.5);
   let edge=0.5-abs(fract(st)-0.5);
   let overlap=min(edge+width,vec2f(0.018))-max(edge-width,vec2f(-0.018));
   let cover=mix(saturate(overlap/(2.0*width)),vec2f(0.036),smoothstep(vec2f(0.19),vec2f(0.48),width));
   let fade=1.0-smoothstep(vec2f(0.045),vec2f(0.32),2.0*width);
   return TileDetail(st,edge,width,(cover.x+cover.y-cover.x*cover.y)*max(fade.x,fade.y),fade);
 }
-fn wet_glaze(p:Panel,uv:vec2f,span:f32,n:vec3f) -> Glaze {
-  let tile=tile_detail(p,uv,span);
+fn wet_glaze(p:Panel,uv:vec2f,ray:vec3f,n:vec3f) -> Glaze {
+  let tile=tile_detail(p,uv,refracted_pixel(ray,n));
   let grid=vec2f(p.n.w%32.0,floor(p.n.w/32.0));
   let st=tile.st;
   let edge=tile.edge;
@@ -2165,6 +2172,11 @@ fn beam(x:vec3f,v:vec3f,depth:f32) -> vec3f {
   }
   return haze*room.lampColor.rgb*(0.00085*stepAngle/r);
 }
+// A pool surface or a pane can sit flush with the deck. Only opaque
+// receivers should pick up the floor's direct and indirect contact terms.
+fn floor_receiver(id:i32,n:vec3f) -> bool {
+  return id>=0 && n.y>0.7 && room.panels[id].color.w==0.0;
+}
 // The lightmap is too coarse for a narrow gap between a prop and a wall.
 // Evaluate the gap in the box frame so silhouettes stay attached in motion.
 // Diffuse visibility includes the instanced boxes. Only the compact
@@ -2495,7 +2507,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     visibility=contact_visibility(x,n);
     indirect*=visibility.x;
   }
-  if(id>=0 && n.y>0.7 && room.panels[id].color.w==0.0){
+  if(floor_receiver(id,n)){
     let ao=floor_contact(x);
     ${profile.filteredContacts?`let combined=min(visibility.x,ao);
     indirect*=combined/max(visibility.x,1e-6);
@@ -2606,9 +2618,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       var ambient=chart_light(u32(h.id),h.uv);
       var glaze=0.0;
       if(!immersed){
-        let footprint=max(length(water_pixel[0]),length(water_pixel[1]))/max(0.15,abs(dot(ray,hn)));
         if(bottom.n.w>=2.0 && bottom.tex_u.w!=0.0){
-          let tile=wet_glaze(bottom,h.uv,footprint,hn);
+          let tile=wet_glaze(bottom,h.uv,ray,hn);
           diffuse*=tile.color;
           hn=tile.normal;
           glaze=tile.roughness;
@@ -4159,8 +4170,11 @@ function areaSource(m){
 }
 
 // Leave room for three environment textures, the source shadow, the mirror,
-// prop depth and the volume. Only physical materials can use all these maps.
-const physicalMaps=['map','normalMap','emissiveMap','aoMap','roughnessMap','metalnessMap','alphaMap',
+// prop depth and the volume. With both pool textures and both filters,
+// even the sixth Phong or Toon map would exceed a 16-texture limit.
+const litMaps=['map','normalMap','emissiveMap','aoMap','alphaMap'];
+const classicMaps=[...litMaps,'specularMap','gradientMap'];
+const physicalMaps=[...litMaps,'roughnessMap','metalnessMap',
   'clearcoatMap','clearcoatNormalMap','clearcoatRoughnessMap','specularIntensityMap','specularColorMap'];
 export function roomCandidate(root,background=root.background,limits) {
   let polished=false, singlePlane=false, rigid=false;
@@ -4169,9 +4183,10 @@ export function roomCandidate(root,background=root.background,limits) {
     (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes && (limits?.maxBufferSize??volumeBytes)>=volumeBytes;
   let slotsUsed=7;
   function crowded(m){
-    if(!m?.isMeshStandardMaterial)return false;
+    const physical=m?.isMeshStandardMaterial;
+    if(!physical && !m?.isMeshPhongMaterial && !m?.isMeshToonMaterial && !m?.isMeshLambertMaterial)return false;
     let slots=7;
-    for(const key of physicalMaps)if(m[key] && ++slots>textures)return true;
+    for(const key of physical?physicalMaps:classicMaps)if(m[key] && ++slots>textures)return true;
     slotsUsed=Math.max(slotsUsed,slots);
     return false;
   }
@@ -4411,18 +4426,34 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const baseBytes=WORDS*4+cells*48+probes*16;
   const IMAGE_OFFSET=baseBytes+(VIEW_WORDS+32*20)*4;
   const wetCells=water?2*texels:1;
-  mixedDaylight &&= !singlePlane && !water;
-  const solarCells=mixedDaylight?cells:1,solarAxes=mixedDaylight?probes*6:1;
-  const chartOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16+
-    solarCells*64+solarAxes*16;
+  const solarOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16;
   const chartHeader=28;
   const chartData=new Float32Array(chartHeader+4*capacity+texels/64);
   const sizes=new Uint32Array(chartData.buffer,4*chartHeader,4*capacity);
   const owners=new Uint32Array(chartData.buffer,4*chartHeader+16*capacity);
-  const supportOffset=(water || propShadows) && !singlePlane?chartOffset+chartData.byteLength:0;
-  filteredContacts=!!supportOffset && filteredContacts;
-  const supportWords=supportOffset && !filteredContacts?CONTACT*CONTACT/2:4;
+  const hasSupport=(water || propShadows) && !singlePlane;
+  filteredContacts=hasSupport && filteredContacts;
+  const supportWords=hasSupport && !filteredContacts?CONTACT*CONTACT/2:4;
+  const skyWidth=detailedSky?SKY_DETAIL:SKY_BASE;
+  const skyWords=water || panorama?skySize(skyWidth):4;
+  const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
+  const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
+  const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
+  const exterior=new Float32Array(12);
+  // The optional sun field shares one binding with the charts, contacts and
+  // sky. Decide before generating WGSL or sizing a second filtered probe field.
+  const tailBytes=chartData.byteLength+4*supportWords+optics.byteLength+rimWater.byteLength+
+    boxes.byteLength+exterior.byteLength+4*skyWords+(glazing?SUN_BYTES:16);
+  const limit=Math.min(device.limits?.maxStorageBufferBindingSize??Infinity,device.limits?.maxBufferSize??Infinity);
+  mixedDaylight &&= !singlePlane && !water && solarOffset+cells*64+probes*6*16+tailBytes<=limit;
+  const solarCells=mixedDaylight?cells:1,solarAxes=mixedDaylight?probes*6:1;
+  const chartOffset=solarOffset+solarCells*64+solarAxes*16;
+  const supportOffset=hasSupport?chartOffset+chartData.byteLength:0;
   const BYTES=chartOffset+chartData.byteLength+4*supportWords;
+  const rimOffset=BYTES+optics.byteLength;
+  const boxOffset=rimOffset+rimWater.byteLength;
+  const skyOffset=boxOffset+boxes.byteLength;
+  const bufferBytes=chartOffset+tailBytes;
   let activeTexels=0, rays=RAYS;
   // Project the actual panes onto the same basis as sun_main. Pad for
   // texel-centre quantization and float rounding. Ambiguous frames use
@@ -4508,8 +4539,6 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
       if(size>area){area=size;chartData[8]=next[i+1];}
     }
   }
-  const skyWidth=detailedSky?SKY_DETAIL:SKY_BASE;
-  const skyWords=water || panorama?skySize(skyWidth):4;
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u; const ROOM_SKY_WORDS=${skyWords}u;
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const ROOM_WET_CELLS=${wetCells}u;
@@ -4525,15 +4554,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   let probeView;
   const profile={glossy,glazing,water,propShadows,volume,singlePlane,supportOffset,filteredContacts,filteredProbes};
   const mirror=glossy||volume||propShadows?createPropViews(device,layoutCode,baseBytes,profile):null;
-  const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
-  const rimOffset=BYTES+optics.byteLength;
-  const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
   let rimDirty=false;
-  const boxOffset=rimOffset+rimWater.byteLength;
-  const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
-  const skyOffset=boxOffset+boxes.byteLength;
-  const exterior=new Float32Array(12);
-  const bufferBytes=skyOffset+exterior.byteLength+4*skyWords+(glazing?SUN_BYTES:16);
   const positions=new Float32Array(72), matrices=[];
   let boxUploads=0, waterLevel=null, waterDrawn=false;
   const supports=new WeakMap();

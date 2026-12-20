@@ -236,8 +236,9 @@ smooths the glaze and darkens the pores. The effect fades with distance
 and leaves authored normal, bump, roughness and metalness maps in control.
 At a grazing angle, Studio filters the two directions of the grid
 separately. Joints running toward the camera can stay sharp even when
-several rows fit in a pixel. Detected dark joints in the color map
-keep their authored shading.
+several rows fit in a pixel. On directly viewed tiles, detected dark
+joints retain their authored color. Through water, Studio projects the
+pixel footprint onto the submerged floor or wall along the refracted ray.
 
 Inspired by [Afterlight’s Buanderie](https://afterlight-piscine-des-ormes.openai.chatgpt.site/?start=buanderie),
 Studio integrates light over each emitting rectangle. Strips longer than
@@ -282,8 +283,11 @@ light and its inferred sky, changing the light’s intensity preserves the
 accumulated paths. In eligible dry rooms with ambient light, emissive
 panels or a panorama, Studio stores the sun contribution separately.
 This costs about 4.18 MiB and lets the sun dim without changing the
-other sources or restarting the bake. In dry rooms, a fixed
-spotlight or point light can reuse its bounce as its intensity changes.
+other sources or restarting the bake. If the full room buffer would
+exceed the device's buffer or binding limit, Studio keeps the combined
+lighting layout and rebakes mixed lighting when the sun changes.
+In dry rooms, a fixed spotlight or point light can reuse its bounce
+as its intensity changes.
 Emissive panels keep their own illumination. Moving a partition rebuilds
 the affected lighting.
 Within a probe cell, an axis-aligned opaque panel spanning the entire
@@ -345,20 +349,20 @@ around the vertical axis and scale changes. Touching round plinth layers
 can share one footprint. The eight existing contact slots go to instanced
 boxes first, then to the largest eligible footprints.
 
-In rooms with sunlight or water, eligible rigid props also cast a
-floor shadow. With a spare texture binding, Studio filters the two
-outer rings when the footprint changes and keeps the sharp center
-separate. Both layers together use 9 MiB. Camera motion and lighting
-changes reuse them. The soft part shades indirect light, leaving
-reflections intact. The center limits light leaking under a sunlit
-prop. Tight binding budgets keep the original packed floor samples.
-
-This approximation requires a complete indexed draw with packed XYZ
+The ellipse fit requires a complete indexed draw with packed XYZ
 positions, at most 16,384 vertices and at most 98,304 indices. Tilted
 meshes, open rings with an empty center and materials with baked lighting
 or occlusion maps skip the fit. Polished metal props also sample across
 reflected panel edges with one extra ray where the reflection overlaps
 a seam. Neither effect adds a render pass.
+
+In rooms with sunlight or water, eligible rigid props also cast a
+floor shadow. With a spare texture binding, Studio keeps the sharp
+center in one layer and filters the two outer rings in a separate pass
+when the footprint changes. Both layers together use 9 MiB. Camera
+motion and lighting changes reuse them. The soft part shades indirect
+light, leaving reflections intact. The center limits light leaking under
+a sunlit prop. Tight binding budgets keep the original packed floor samples.
 
 In dry rooms with a polished metal prop, Studio captures nearby objects
 in a 128×64×128 grid. A curved metal surface can reflect its own folds,

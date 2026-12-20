@@ -899,6 +899,52 @@ test('ordinary windows stay glass and only water requests a caustic target',()=>
   assert.equal(roomCandidate(scene).propShadows,undefined);
 });
 
+test('pool filters share the texture limit with Phong and Toon maps, including material arrays',()=>{
+  const {scene,floor}=interior(THREE);
+  floor.material.transparent=true;
+  floor.material.opacity=.5;
+  floor.name='Water';
+  const prop=new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial());
+  scene.add(prop,new THREE.DirectionalLight());
+  const limits={maxSampledTexturesPerShaderStage:16,maxSamplersPerShaderStage:16,maxStorageTexturesPerShaderStage:4};
+  for(const m of [new THREE.MeshPhongMaterial(),new THREE.MeshToonMaterial()]){
+    for(const key of ['map','normalMap','emissiveMap','aoMap',m.isMeshToonMaterial?'gradientMap':'specularMap'])
+      m[key]=new THREE.Texture();
+    const mesh=new THREE.Mesh(new THREE.BoxGeometry(),[prop.material,m]);
+    scene.add(mesh);
+    assert.equal(roomCandidate(scene,null,limits).filteredProbes,true);
+    m.alphaMap=new THREE.Texture();
+    const profile=roomCandidate(scene,null,limits);
+    assert.ok(profile.water && profile.volume && profile.propShadows && profile.filteredContacts);
+    assert.equal(profile.filteredProbes,undefined);
+    const sampled=createSurfaceLight({},profile).layouts.filter(e=>e.texture).length;
+    assert.equal(sampled+6+3+1,limits.maxSampledTexturesPerShaderStage);
+    scene.remove(mesh);
+  }
+});
+
+test('mixed sunlight must fit the whole room binding including the solar field',()=>{
+  const {scene}=interior(THREE);
+  scene.add(new THREE.DirectionalLight(),new THREE.AmbientLight(),
+    new THREE.Mesh(new THREE.SphereGeometry(),new THREE.MeshStandardMaterial()));
+  const limits={maxSampledTexturesPerShaderStage:16,maxSamplersPerShaderStage:16,maxStorageTexturesPerShaderStage:4};
+  const profile=roomCandidate(scene,null,limits);
+  assert.ok(profile.mixedDaylight && profile.filteredProbes && profile.filteredContacts);
+  const size=surface=>surface.layouts.find(e=>e.binding===12).buffer.minBindingSize;
+  for(const options of [profile,{...profile,filteredContacts:false,filteredProbes:false,glazing:true,mapCount:6}]){
+    const compact=createSurfaceLight({},{...options,mixedDaylight:false});
+    const full=createSurfaceLight({},options);
+    assert.ok(size(compact)<size(full));
+    for(const key of ['maxStorageBufferBindingSize','maxBufferSize']){
+      const make=bytes=>createSurfaceLight({limits:{...limits,[key]:bytes}},options);
+      assert.equal(size(make(size(full))),size(full));
+      const limited=make(size(full)-1);
+      assert.equal(size(limited),size(compact));
+      assert.equal(limited.bytes,compact.bytes);
+    }
+  }
+});
+
 test('contact rejection follows the finite drawn pool in camera space',()=>{
   const {scene,floor}=interior(THREE);
   floor.material.transparent=true;
@@ -2258,14 +2304,28 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
               tile.n.w=66.0;
               tile.tex_u=vec4f(1,0,0,1);
               tile.tex_v=vec4f(0,1,0,0);
-              let glazed=wet_glaze(tile,vec2f(-0.5),0.0001,p.n.xyz);
-              let seam=wet_glaze(tile,vec2f(0,-0.5),0.0001,p.n.xyz);
+              water_pixel=mat2x3f(p.u.xyz*.0001,p.v.xyz*.0001);
+              let glazed=wet_glaze(tile,vec2f(-0.5),-p.n.xyz,p.n.xyz);
+              let seam=wet_glaze(tile,vec2f(0,-0.5),-p.n.xyz,p.n.xyz);
               samples[1]=vec4f(glazed.roughness,seam.roughness,length(glazed.normal-p.n.xyz),seam.color.g);
               tile.tex_u.x=1.0;
               tile.tex_v.y=64.0;
-              let row=tile_detail(tile,vec2f(0,-0.5),0.1);
-              let face=tile_detail(tile,vec2f(-0.5),0.1);
+              let pixels=mat2x3f(p.u.xyz*.1,p.v.xyz*.1);
+              let row=tile_detail(tile,vec2f(0,-0.5),pixels);
+              let face=tile_detail(tile,vec2f(-0.5),pixels);
               samples[2]=vec4f(row.grout,face.grout,row.fade);
+              // Refracted view of a vertical wall. Horizontal water pixels
+              // span many rows on the wall even though their world Y is zero.
+              tile.n=vec4f(0,0,-1,66);
+              tile.u=vec4f(1,0,0,1);
+              tile.v=vec4f(0,1,0,1);
+              water_pixel=mat2x3f(vec3f(.01,0,0),vec3f(0,0,.1));
+              let wallRay=vec3f(0,-.8,.6);
+              let wallTile=tile_detail(tile,vec2f(-.5,0),refracted_pixel(wallRay,tile.n.xyz));
+              samples[3]=vec4f(wallTile.grout,wallTile.fade,wallTile.width.y);
+              let up=vec3f(0,1,0);
+              samples[4]=vec4f(f32(floor_receiver(id,up)),f32(floor_receiver(roof.id,up)),
+                f32(floor_receiver(roof.id,-up)),f32(floor_receiver(-1,up)));
               return;
             }
           }
@@ -2473,7 +2533,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       uplight.position.set(-1,.45,0);uplight.rotation.y=Math.PI/2;
       scene.add(uplight);scene.updateMatrixWorld();
       sun.intensity=0;
-      area.uplight=(await underwater()).slice(0,12);
+      area.uplight=(await underwater()).slice(0,20);
       const cover=new T.Mesh(new T.PlaneGeometry(5,5),floor.material);
       cover.rotation.x=-Math.PI/2;cover.position.y=.84;
       scene.add(cover);scene.updateMatrixWorld();
@@ -2712,6 +2772,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       'sky through tinted glass lights the vault without a directional sun');
     assert.deepEqual(a.closedReturn,[0,0,0,0],'an opaque shutter blocks the second path');
     assert.ok(a.uplight[1]>0 && a.uplight[0]===0 && a.uplight[2]===0,'the submerged lamp lights the roof without a sky');
+    assert.ok(Math.abs(a.uplight[12]-.036)<.001 && a.uplight[13]===1 && a.uplight[14]===0,
+      'refracted wall rows must converge to mean coverage '+a.uplight.slice(12));
+    assert.ok(Math.abs(a.uplight[15]-.1*.8/.6*64/2)<.001,'wall footprint follows the refracted ray');
+    assert.deepEqual(a.uplight.slice(16),[0,1,0,0],'floor contact excludes water, downward faces and uncharted props');
     assert.ok(a.uplight[4]<0.25 && a.uplight[5]>0.8 && a.uplight[6]>0 && a.uplight[7]<0.4,
       'submerged ceramics have a tilted glossy face and dark matte joint');
     assert.deepEqual(a.coveredLamp,[0,0,0],'the opaque shelf stops the underwater segment');
