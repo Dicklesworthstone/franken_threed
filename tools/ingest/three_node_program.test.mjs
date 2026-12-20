@@ -944,8 +944,14 @@ test('uniform limits apply per binding and per pipeline while packed groups may 
   assert.ok(group); assert.ok(group.uniforms.every(member => member.byteLength <= 65536));
   assert.equal(f.owner.capture(d, f.context)[group.index].byteLength, group.byteLength);
   f.renderer._device = {limits: {maxDynamicUniformBuffersPerPipelineLayout: 2}};
-  f.material.needsUpdate = true; assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_LIMIT'});
+  f.material.needsUpdate = true;
+  const mixed = f.compile(), uniforms = mixed.groups.flatMap(g => g.entries)
+    .filter(entry => entry.buffer?.type === 'uniform');
+  assert.equal(uniforms.filter(entry => entry.buffer.hasDynamicOffset).length, 2);
+  assert.ok(uniforms.some(entry => entry.buffer.hasDynamicOffset === false));
+  assert.deepEqual(mixed.groups.map(g => g.uniforms), d.groups.map(g => g.uniforms));
   f.renderer._device = {limits: {maxUniformBuffersPerShaderStage: 1}};
+  f.material.needsUpdate = true;
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_LIMIT'});
   f.renderer._device = {limits: {maxUniformBufferBindingSize: 65520}};
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_LIMIT'});

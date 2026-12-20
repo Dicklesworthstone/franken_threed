@@ -105,12 +105,13 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           return {...base, buffer: {type: entry.buffer.type, hasDynamicOffset: false, minBindingSize}};
         }
         const size = entry.buffer.minBindingSize;
-        if (entry.buffer.type !== 'uniform' || entry.buffer.hasDynamicOffset !== true ||
+        const {hasDynamicOffset} = entry.buffer;
+        if (entry.buffer.type !== 'uniform' || typeof hasDynamicOffset !== 'boolean' ||
             !Number.isSafeInteger(size) || size < 4 || size % 4)
-          fail('ANIMATION_RENDER_OPTIONS', 'Native node uniform bindings require exact dynamic buffer ranges');
+          fail('ANIMATION_RENDER_OPTIONS', 'Native node uniform bindings require explicit offset modes and exact buffer ranges');
         if (size > (device.limits.maxUniformBufferBindingSize ?? 65536))
           limit('Native node uniform binding exceeds the device binding size limit');
-        const uniform = {...base, buffer: {type: 'uniform', hasDynamicOffset: true, minBindingSize: size}};
+        const uniform = {...base, buffer: {type: 'uniform', hasDynamicOffset, minBindingSize: size}};
         uniformEntries.push(uniform); return uniform;
       }
       if (entry.sampler) {
@@ -149,7 +150,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           !Number.isSafeInteger(member.offset + member.byteLength) || member.offset + member.byteLength > byteLength)
         fail('ANIMATION_RENDER_OPTIONS', 'Native node uniform members require aligned, non-overlapping packet ranges');
       uniformBindings.add(member.binding);
-      return Object.freeze({binding: member.binding, offset: member.offset, byteLength: member.byteLength});
+      return Object.freeze({binding: member.binding, offset: member.offset, byteLength: member.byteLength,
+        dynamic: entry.buffer.hasDynamicOffset});
     });
     let end = 0;
     for (const member of [...uniforms].sort((a, b) => a.offset - b.offset)) {
@@ -161,9 +163,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     entries.sort((a, b) => a.binding - b.binding);
     const arena = uniforms.length ? arenaAt(index) : null;
     arena?.checkPacketSize(byteLength);
-    return {index, byteLength, arena, sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
+    const dynamicCount = uniforms.filter(member => member.dynamic).length;
+    return {index, byteLength, arena, dynamicCount, sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
       resources: entries.filter(entry => entry.buffer?.type !== 'uniform'),
-      arenaLayout: entries.length === 1 && uniforms[0]?.binding === 0 && uniforms[0].offset === 0 && entries[0].visibility === 3};
+      arenaLayout: dynamicCount === 1 && entries.length === 1 && uniforms[0].binding === 0 &&
+        uniforms[0].offset === 0 && entries[0].visibility === 3};
   }
   function snapshotResources(record, input) {
     const resources = input.nodeResources ?? NO_RESOURCES;
@@ -234,12 +238,15 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       const {record, index, packet, resources, output} = pending, layout = record.bindGroupLayouts[index];
       const group = record.groups[index];
       const page = packet?.resource.buffer;
+      // Static ranges embed the packet base in the bind group. Only fully
+      // dynamic groups can share one group across different offsets on a page.
+      const base = group.dynamicCount < group.uniforms.length ? packet.offset : 0;
       const prior = lastUniform[index];
-      if (!resources.length && prior && prior.prefix === group.resourcePrefix && prior.page === page) {
+      if (!resources.length && prior && prior.prefix === group.resourcePrefix && prior.page === page && prior.base === base) {
         output.group = prior.group;
         continue;
       }
-      let key = group.resourcePrefix + (packet ? identity(page) : 0);
+      let key = group.resourcePrefix + (packet ? identity(page) : 0) + ':' + base;
       // snapshotResources returns resources in descriptor order.
       for (let i = 0; i < resources.length; i++) {
         const resource = resources[i].resource;
@@ -252,14 +259,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
         const entries = [...resources];
         if (packet) for (const uniform of record.groups[index].uniforms)
           entries.push({binding: uniform.binding, resource: {buffer: packet.resource.buffer,
-            offset: uniform.offset, size: uniform.byteLength}});
+            offset: uniform.offset + (uniform.dynamic ? 0 : base), size: uniform.byteLength}});
         entries.sort((a, b) => a.binding - b.binding);
         cached = {pipelineEntry: record.pipelineEntry, group: device.createBindGroup({label: `${label}/node-resources`, layout, entries})};
       }
       resourceGroups.set(key, cached);
       if (resourceGroups.size > maxResourceGroups) resourceGroups.delete(resourceGroups.keys().next().value);
       output.group = cached.group;
-      if (!resources.length) lastUniform[index] = {prefix: group.resourcePrefix, page, group: cached.group};
+      if (!resources.length) lastUniform[index] = {prefix: group.resourcePrefix, page, base, group: cached.group};
     }
     pendingGroups = [];
   }
@@ -296,7 +303,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
         (topology !== 'line-strip' || !['uint16', 'uint32'].includes(stripIndexFormat)))
       fail('ANIMATION_RENDER_OPTIONS', 'Native node graphics require a supported primitive topology and matching strip index format');
     const groups = nodeProgram.groups.map(groupDescriptor);
-    if (groups.reduce((count, group) => count + group.uniforms.length, 0) >
+    if (groups.reduce((count, group) => count + group.dynamicCount, 0) >
         (device.limits.maxDynamicUniformBuffersPerPipelineLayout ?? 8))
       limit('Native node bindings exceed maxDynamicUniformBuffersPerPipelineLayout');
     for (const stage of [1, 2, 4]) for (const [matches, name, fallback] of [
@@ -485,7 +492,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const groups = record.groups.map((group, index) => {
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms) : null;
-      const offsets = Object.freeze(group.uniforms.map(() => packet.offset));
+      const offsets = Object.freeze(Array(group.dynamicCount).fill(packet?.offset));
       if (group.arenaLayout) return {...packet, offsets};
       const output = {group: null, offset: packet?.offset ?? null, offsets};
       pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});

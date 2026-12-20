@@ -746,6 +746,32 @@ test('malformed multi-UBO packet plans fail before allocating pages', async t =>
   assert.equal(f.buffers.length, before); assert.equal(f.bindGroups.length, 0);
 });
 
+test('mixed and static uniform groups bind the accepted packet even across page changes', async t => {
+  const f = rig(t, {maxDraws: 130, initialDraws: 128});
+  f.device.limits.maxDynamicUniformBuffersPerPipelineLayout = 1;
+  const program = multiUniformProgram(f);
+  program.groups[0].entries[0].buffer.hasDynamicOffset = false;
+  program.groups.push({index: 1, byteLength: 16, entries: [{binding: 0, visibility: 3,
+    buffer: {type: 'uniform', hasDynamicOffset: false, minBindingSize: 16}}]});
+  const record = await f.add([], {nodeProgram: program});
+  await f.owner.reserveDraws(130);
+  const draws = Array.from({length: 130}, (_, i) => f.stage(record, [i, i + 1]));
+  f.owner.prepare(); f.owner.write();
+  for (const i of [0, 1, 127, 128, 129]) {
+    const [mixed, fixed] = draws[i].nodeProgram.groups;
+    assert.deepEqual(mixed.offsets, [mixed.offset]);
+    assert.deepEqual(fixed.offsets, []);
+    assert.equal(mixed.group.entries[1].resource.offset, mixed.offset + 256);
+    assert.equal(fixed.group.entries[0].resource.offset, fixed.offset);
+    for (const [packet, value] of [[mixed, i], [fixed, i + 1]]) {
+      for (const {resource, binding} of packet.group.entries) {
+        const offset = resource.offset + (binding === 1 ? mixed.offsets[0] : 0);
+        assert.ok(resource.buffer.bytes.slice(offset, offset + resource.size).every(byte => byte === value));
+      }
+    }
+  }
+});
+
 test('the pipeline dynamic UBO limit counts bindings across source groups and shader stages', async t => {
   const f = rig(t), before = f.buffers.length;
   f.device.limits.maxDynamicUniformBuffersPerPipelineLayout = 1;

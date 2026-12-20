@@ -2743,8 +2743,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           if (!Number.isSafeInteger(size) || size < 4 || size % 4 ||
               size > (renderer._device?.limits?.maxUniformBufferBindingSize ?? 65536))
             fail('LIMIT', 'Native node uniform buffer exceeds device binding limits');
-          if (++uniformCount > (renderer._device?.limits?.maxDynamicUniformBuffersPerPipelineLayout ?? 8))
-            fail('LIMIT', 'Native node uniform bindings exceed the dynamic buffer pipeline limit');
+          // The dynamic-offset limit is separate from the shader-stage limit.
+          // Bind overflow members to the same per-draw packet at group creation.
+          const hasDynamicOffset = ++uniformCount <= (renderer._device?.limits?.maxDynamicUniformBuffersPerPipelineLayout ?? 8);
           for (let stage = 0; stage < 2; stage++) if (binding.visibility & (1 << stage))
             if (++uniformCounts[stage] > (renderer._device?.limits?.maxUniformBuffersPerShaderStage ?? 12))
               fail('LIMIT', 'Native node uniform bindings exceed per-stage device limits');
@@ -2753,7 +2754,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           if (!Number.isSafeInteger(byteLength) || byteLength > maxUniformBytes - uniformBytes)
             fail('LIMIT', 'Native node draw exceeds its uniform byte budget');
           uniforms.push(Object.freeze({binding: slot, offset, byteLength: size}));
-          return Object.freeze({...base, buffer: Object.freeze({type: 'uniform', hasDynamicOffset: true, minBindingSize: size})});
+          return Object.freeze({...base, buffer: Object.freeze({type: 'uniform', hasDynamicOffset, minBindingSize: size})});
         }
         if (binding.isStorageBuffer && binding.nodeUniform?.isStorageBufferNode) {
           const minBindingSize = inspectStorage(binding.nodeUniform);
