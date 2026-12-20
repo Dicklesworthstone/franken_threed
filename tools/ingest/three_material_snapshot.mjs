@@ -374,7 +374,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   return selection;
 }
 
-function cameraImage(three, texture, typed, remaining) {
+function cameraImage(three, texture, typed, remaining, webgl) {
   const {version, dataReady, data: image} = texture.source;
   if (!texture.version || !dataReady || image == null)
     return {bytes: 0, input: {version, dataReady, data: null}, loading: image == null};
@@ -400,10 +400,14 @@ function cameraImage(three, texture, typed, remaining) {
   const Type = texture.type === three.UnsignedByteType ? (pixels instanceof Uint8ClampedArray ? Uint8ClampedArray : Uint8Array) :
     texture.type === three.HalfFloatType ? Uint16Array : texture.type === three.FloatType ? Float32Array : null;
   if (typed && (!Type || !pixels || Object.getPrototypeOf(pixels) !== Type.prototype ||
-      !(pixels.buffer instanceof ArrayBuffer) || pixels.buffer.resizable || pixels.length !== 4 * width * height)) return;
-  const bytes = pixels ? pixels.byteLength : width * height * 4;
+      !(pixels.buffer instanceof ArrayBuffer) || pixels.buffer.resizable)) return;
+  const row = width * 4 * (typed ? Type.BYTES_PER_ELEMENT : 1);
+  const pitch = typed && webgl && texture.unpackAlignment === 8 ? Math.ceil(row / 8) * 8 : row;
+  const bytes = kind === 'pixels' ? pixels.byteLength : pitch * (height - 1) + row;
+  if (typed && pixels.byteLength < bytes) return;
   if (bytes > remaining) fail('LIMIT', 'Pending camera maps exceed the texture capture budget');
-  const captured = typed ? {width, height, data: new Type(pixels)} : image;
+  const captured = typed ? {width, height,
+    data: new Type(new Type(pixels.buffer, pixels.byteOffset, bytes / Type.BYTES_PER_ELEMENT))} : image;
   return {bytes, external: kind ? {width, height, kind} : null, input: {version, dataReady, data: captured}};
 }
 
@@ -435,7 +439,7 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
         publication.input.dataReady !== source.dataReady) {
       const ranges = webgl ? selectorArray(texture.updateRanges, 1048576) : [];
       if (!ranges || ranges.some(r => !r || !dataOnly(r))) return;
-      const image = cameraImage(three, texture, typed, remaining);
+      const image = cameraImage(three, texture, typed, remaining, webgl);
       if (!image) return;
       remaining -= image.bytes;
       // An earlier queued upload can still own part of the public range

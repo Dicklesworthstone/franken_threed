@@ -581,6 +581,45 @@ test('queued color and emission maps share one reservation per version and retai
   assert.equal(maps.get(lamp).pixels[0],255);
 });
 
+test('room emission uses the uploaded bytes before sRGB filtering and preserves untouched rows',()=>{
+  const {scene,wall}=interior(THREE),maps=new WeakMap();
+  wall.material.emissive.setRGB(1,1,1);
+  const read=(tex,webgl)=>{
+    wall.material.emissiveMap=tex;
+    const owner=webgl?maps:new WeakMap();
+    const frame=captureThreeMaterialState(THREE,scene);
+    const {masks}=captureRoomMasks(frame,null,owner,webgl,()=>roomCandidate(scene),1<<20);
+    const {record}=masks.get(tex);
+    owner.set(tex,record);
+    return record.pixels;
+  };
+  const data=new Uint8Array(16).subarray(2,14);
+  data.set([253,3,128,128,0,255,0,255,0,0,255,0]);
+  const mask=new THREE.DataTexture(data,1,2);
+  mask.premultiplyAlpha=true;mask.unpackAlignment=8;mask.needsUpdate=true;
+  const bottom=4*128*127;
+  const gl=read(mask,true),native=read(mask,false);
+  assert.deepEqual([...gl.slice(0,4)],[126,1,64,128]);
+  assert.deepEqual([...gl.slice(bottom,bottom+4)],[0,0,0,0]);
+  assert.deepEqual([...native.slice(0,4)],[253,3,128,128]);
+  assert.deepEqual([...native.slice(bottom,bottom+4)],[0,255,0,255]);
+  data.fill(0);data.set([0,0,255,128],8);
+  mask.addUpdateRange(4,4);mask.needsUpdate=true;
+  const partial=read(mask,true);
+  assert.deepEqual(partial.slice(0,4*128*64),gl.slice(0,4*128*64));
+  assert.deepEqual([...partial.slice(bottom,bottom+4)],[0,0,128,128]);
+  assert.deepEqual(mask.updateRanges,[{start:4,count:4}]);
+  mask.premultiplyAlpha=false;mask.needsUpdate=true;
+  const fresh=read(mask,true);
+  assert.deepEqual([...fresh.slice(0,4)],[0,0,0,0],'unwritten row of new storage');
+  assert.deepEqual([...fresh.slice(bottom,bottom+4)],[0,0,255,128]);
+  const stripe=new THREE.DataTexture(new Uint8Array(256*4),256,1);
+  for(let i=0;i<256;i++)stripe.image.data.set([255,0,0,i%2?255:0],4*i);
+  stripe.colorSpace=THREE.SRGBColorSpace;stripe.premultiplyAlpha=true;stripe.needsUpdate=true;
+  assert.equal(read(stripe,true)[0],188,'half linear intensity after premultiplication');
+  assert.equal(read(stripe,false)[0],255);
+});
+
 test('emission shares published map slots but has independent coordinates and invalidation',()=>{
   const {device,encoder,calls}=roomCommands(),{scene,wall,floor}=interior(THREE);
   const texture=()=>new THREE.DataTexture(new Uint8Array([255,0,0,255,0,0,255,255]),2,1);

@@ -1350,6 +1350,13 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
         const ctx=new OffscreenCanvas(8,8).getContext('2d');
         const fill=(color,y=0,h=8)=>{ctx.fillStyle=color;ctx.fillRect(0,y,8,h);};
         const render=()=>renderer.render(scene,camera);
+        const data=new Uint8Array(16).subarray(2,14);
+        data.set([255,0,0,255,0,255,0,255,0,0,255,0]);
+        const padded=material[slot]=new T.DataTexture(data,1,2);
+        padded.repeat.set(0,0);padded.offset.set(.25,.75);padded.unpackAlignment=8;
+        padded.needsUpdate=true;render();
+        padded.premultiplyAlpha=true;padded.needsUpdate=true;render();
+        data.fill(0);
         const paint=material[slot]=new T.CanvasTexture(ctx.canvas);
         paint.repeat.set(0,0);paint.offset.set(.125,.125);
         paint.magFilter=T.NearestFilter;
@@ -1378,11 +1385,14 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  for(const state of presented)assert.deepEqual(state,['general-webgpu',17,3,Number(webgl),.75,.25]);
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',19,3,Number(webgl),.75,.25]);
   // Each bit is one bright channel. Each GL edit only publishes one pixel.
-  const colors=frames.map(([r,g,b])=>(r>160?4:0)+(g>160?2:0)+(b>160?1:0));
+  const names=['dark','blue','green','cyan','red','magenta','yellow','white'];
+  const colors=frames.map(([r,g,b])=>names[(r>160?4:0)+(g>160?2:0)+(b>160?1:0)]);
   // WebGL uses the decoded top row. Native WebGPU applies flipY.
-  const left=webgl?1:4,bitmap=webgl?4:2,expected=[4,2,1,webgl?2:7,left,5,left,2,2,1,2,2,7,bitmap,bitmap,0,2];
+  const left=webgl?'blue':'red',bitmap=webgl?'red':'green';
+  const expected=['red','green','blue',webgl?'green':'white',left,'magenta',left,
+    webgl?'blue':'green',webgl?'dark':'green','green','green','blue','green','green','white',bitmap,bitmap,'dark','green'];
   assert.deepEqual(colors,[...expected,...expected],JSON.stringify(frames));
 });
 

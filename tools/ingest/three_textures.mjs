@@ -460,7 +460,7 @@ function textureInspector(T,{
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
       data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }
-  function describe(t,{initialize=false,externalTexture}={},applyBitmapFlags=false){
+  function describe(t,{initialize=false,externalTexture}={},capturedImage=false,webgpuMaps=false){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     if(t?.isExternalTexture)return describeExternal(t,externalTexture===undefined?t.sourceTexture:externalTexture);
     const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
@@ -543,7 +543,10 @@ function textureInspector(T,{
     if(![1,2,4,8].includes(t.unpackAlignment))fail('SOURCE','Invalid unpack alignment');
     // WebGPUTextureUtils uses width * bytesPerTexel, independently of the
     // WebGL UNPACK_ALIGNMENT setting, including selected array layers.
-    const alignment=nativeMedia?1:t.unpackAlignment;
+    // Fixed Studio meshes use the source WebGPU 2D upload rules even
+    // though their general scene owner does not allocate native media.
+    const nativePixels=nativeMedia||webgpuMaps&&!video&&!cube&&!layered&&!t.mipmaps?.length;
+    const alignment=nativePixels?1:t.unpackAlignment;
     const anisotropy=integer(t.anisotropy,1,16,'anisotropy');
     // Native WebGPU enables anisotropy only when all filters are linear.
     // The WebGL profile cannot change anisotropic nearest minification.
@@ -638,7 +641,7 @@ function textureInspector(T,{
     for(let level=0;level<levels;level++)bytes+=Math.max(1,width>>level)*Math.max(1,height>>level)*channels*bpc*(volume?Math.max(1,layers>>level):layers);
     if(cube&&nativeAllocation==='default')bytes=24;
     if(bytes>maxTextureBytes)fail('LIMIT','Texture exceeds byte budget');
-    if(!nativeAllocation&&data&&t.premultiplyAlpha&&!nativeMedia&&
+    if(!nativeAllocation&&data&&t.premultiplyAlpha&&!nativePixels&&
         (t.format!==T.RGBAFormat||t.type!==T.UnsignedByteType||nativeCube&&cube))
       fail('FORMAT','WebGL data premultiplication requires unsigned-byte RGBA storage');
     for(const upload of uploads){
@@ -650,7 +653,7 @@ function textureInspector(T,{
         // WebGL consumes ImageBitmapLoader's straight-alpha decode as-is.
         // Only the actual bitmap level ignores the public flags. A private
         // bitmap of a canvas still needs the canvas's upload transforms.
-        if(bitmap&&!capturedImages.has(image)&&!nativeMedia&&!applyBitmapFlags){
+        if(bitmap&&!capturedImages.has(image)&&!nativePixels&&!capturedImage){
           if(!cube)upload.decodedBitmap=true;
           else if(!nativeCube&&(t.flipY||t.premultiplyAlpha))
             fail('SOURCE','ImageBitmap cube faces require flipY=false and premultiplyAlpha=false');
@@ -675,8 +678,8 @@ function textureInspector(T,{
     const images=uploads.map(entry=>entry.image);
     // WebGPUTextureUtils selects layers, never WebGL pixel ranges. Do not
     // inspect or acknowledge those requests on behalf of another renderer.
-    if(!nativeMedia&&!Array.isArray(t.updateRanges))fail('RANGE','Expected source update ranges');
-    if(!nativeMedia&&t.updateRanges.length){
+    if(!nativePixels&&!Array.isArray(t.updateRanges))fail('RANGE','Expected source update ranges');
+    if(!nativePixels&&t.updateRanges.length){
       if(cube||layered||!data||manual||channels!==4)fail('RANGE','Partial source uploads require RGBA base pixels');
       for(const r of t.updateRanges){
         integer(r.start,0,width*height*4,'range start');integer(r.count,0,width*height*4-r.start,'range count');
@@ -708,10 +711,10 @@ function textureInspector(T,{
     const viewDimension=volume?'3d':array?'2d-array':cube?'cube':'2d';
     // Typed native uploads ignore alpha premultiplication. Ignored source
     // metadata must not change the upload bytes or split compatible residency.
-    const premultiplyAlpha=nativeMedia&&data?false:t.premultiplyAlpha;
+    const premultiplyAlpha=nativePixels&&data?false:t.premultiplyAlpha;
     const key=JSON.stringify([width,height,levels,format,viewFormat,sampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
     return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
-      native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativeMedia,
+      native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,
       imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
       nativeData:nativeMedia&&data,flipY:t.flipY,premultiplyAlpha,alignment};
@@ -722,7 +725,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,nativeBitmapFlags=false,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,webgpuMaps=false,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -807,7 +810,7 @@ export function createGpuThreeTextures(device,{
     // disposal stay keyed by the actual accepted Source and Texture.
     // WebGPUTextureUtils applies both upload flags to bitmaps. WebGL
     // applies them only to a private capture of an image or canvas.
-    const d=describe(input?.view??t,options,nativeBitmapFlags||!!input?.publication.ready);
+    const d=describe(input?.view??t,options,!!input?.publication.ready,webgpuMaps);
     if(input)d.source=input.publication.source;
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.

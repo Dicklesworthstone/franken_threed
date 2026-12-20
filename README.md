@@ -374,7 +374,9 @@ custom upload hooks or authored mipmaps, queued Studio camera draws also
 retain full-resolution pixels from data textures, canvases, loaded HTML
 images, `ImageData` and `ImageBitmap`. Cameras sharing a pending texture
 version reuse its pixels with their own UVs. Set `needsUpdate` after
-changing the image.
+changing the image. An emission map uses the uploaded RGB. WebGL applies
+requested alpha premultiplication to RGBA8 data before sRGB decoding.
+WebGPU reads tightly packed data rows and leaves their RGB unchanged.
 Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches

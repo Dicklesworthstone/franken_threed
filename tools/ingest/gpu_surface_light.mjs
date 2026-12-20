@@ -4433,12 +4433,13 @@ const linearByte=Float32Array.from({length:256},(_,i)=>{
   const c=i/255;
   return 255*(c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);
 });
-function imageSource(texture,targetWidth,targetHeight) {
+function imageSource(texture,targetWidth,targetHeight,pitch=0,premultiply=null) {
   const image=texture.image, w=image?.width, h=image?.height;
   if(!w || !h || texture.isVideoTexture || texture.isCompressedTexture)return null;
   let data=image.data;
   if(data){
-    if(!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) || data.length!==4*w*h)return null;
+    if(!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
+       (pitch?data.length<pitch*(h-1)+4*w:data.length!==4*w*h))return null;
   }else{
     if(typeof OffscreenCanvas==='undefined')return null;
     try{
@@ -4448,11 +4449,11 @@ function imageSource(texture,targetWidth,targetHeight) {
       data=ctx.getImageData(0,0,targetWidth,targetHeight).data;
     }catch{return null;}
   }
-  if(!image.data)return {data,width:targetWidth,height:targetHeight};
+  if(!image.data)return {data,width:targetWidth,height:targetHeight,premultiply};
   // Point sampling a 512px tile at every fourth texel can erase *all*
   // grout lines. Integrate the footprint in linear light, up to 4x4 taps.
   const nx=Math.min(4,Math.floor(w/targetWidth)),ny=Math.min(4,Math.floor(h/targetHeight));
-  if(nx<2 && ny<2)return {data,width:w,height:h};
+  if(nx<2 && ny<2)return {data,width:w,height:h,pitch,premultiply};
   const width=Math.min(w,targetWidth),height=Math.min(h,targetHeight);
   const out=new Uint8Array(width*height*4),sum=new Float32Array(4);
   const dx=Math.max(1,nx),dy=Math.max(1,ny),srgb=texture.colorSpace==='srgb';
@@ -4466,9 +4467,9 @@ function imageSource(texture,targetWidth,targetHeight) {
     for(let j=0;j<dy;j++)for(let i=0;i<dx;i++){
       const u=Math.floor((x+(i+(i&1?1-fx:fx))/dx)*w/width);
       const v=Math.floor((y+(j+(j&1?1-fy:fy))/dy)*h/height);
-      const src=4*(v*w+u);
+      const src=v*(pitch||4*w)+4*u;
       for(let c=0;c<4;c++){
-        const t=data[src+c];
+        const t=premultiply && c<3?premultiply(data[src+c]*data[src+3]/255):data[src+c];
         sum[c]+=srgb && c<3?linearByte[t]:t;
       }
     }
@@ -4761,13 +4762,14 @@ function visitMapRows(texture,copy){
   return true;
 }
 
-function updateMapRows(texture,previous){
+function updateMapRows(texture,previous,pitch,premultiply){
   const {data,width,height}=texture.image??{};
   if(!(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
-     !(width>0 && height>0) || data.length!==4*width*height)return null;
+     !(width>0 && height>0) || data.length<pitch*(height-1)+4*width)return null;
   const pixels=previous instanceof Uint8Array?previous.slice(0,65536):new Uint8Array(65536);
   if(!visitMapRows(texture,(src,dst)=>{
-    for(let c=0;c<4;c++)pixels[dst+c]=data[src+c];
+    src+=Math.floor(src/(4*width))*(pitch-4*width);
+    for(let c=0;c<4;c++)pixels[dst+c]=premultiply && c<3?premultiply(data[src+c]*data[src+3]/255):data[src+c];
     return true;
   }))return null;
   return {data:pixels,width:128,height:128};
@@ -4775,22 +4777,29 @@ function updateMapRows(texture,previous){
 
 function mapPixels(texture,previous,ranged,webgl) {
   if(linearHdr(texture))return hdrPixels(texture,128,128,false,previous,ranged);
-  const source=ranged?updateMapRows(texture,previous):imageSource(texture,128,128);
+  const decoded=webgl && typeof ImageBitmap==='function' && texture.image instanceof ImageBitmap;
+  const typed=texture.isDataTexture;
+  // Apply requested upload conversion in encoded bytes, before sRGB
+  // decoding and footprint filtering. Partial writes leave old texels alone.
+  const multiply=texture.premultiplyAlpha && !decoded && (!typed || webgl);
+  const premultiply=multiply?(typed?Math.trunc:Math.round):null;
+  const row=4*texture.image?.width;
+  const pitch=typed && webgl && texture.unpackAlignment===8?Math.ceil(row/8)*8:row;
+  const source=ranged?updateMapRows(texture,previous,pitch,premultiply):imageSource(texture,128,128,pitch,premultiply);
   if(!source)return null;
-  const {data,width,height}=source;
+  const {data,width,height,premultiply:convert}=source;
   // WebGL receives a decoded bitmap in its authored orientation. A WebGPU
   // upload still uses the public flip, as do canvas and ordinary image maps.
-  const flip=texture.flipY && !ranged &&
-    !(webgl && typeof ImageBitmap==='function' && texture.image instanceof ImageBitmap);
+  const flip=texture.flipY && !ranged && !decoded;
   const out=new Uint8Array(MAP_BYTES);
   const reduced=new Float32Array(16*16*4), srgb=texture.colorSpace==='srgb';
   for(let y=0;y<128;y++)for(let x=0;x<128;x++){
     const j=Math.floor((flip?127.5-y:y+0.5)*height/128);
-    const src=(j*width+Math.floor((x+0.5)*width/128))*4;
+    const src=j*(source.pitch||4*width)+Math.floor((x+0.5)*width/128)*4;
     const dst=(y*128+x)*4;
     const block=((y>>3)*16+(x>>3))*4;
     for(let i=0;i<4;i++){
-      const value=out[dst+i]=data[src+i];
+      const value=out[dst+i]=convert && i<3?convert(data[src+i]*data[src+3]/255):data[src+i];
       reduced[block+i]+=srgb && i<3?linearByte[value]:value;
     }
   }
@@ -4870,14 +4879,14 @@ function emissionTiles(pixels,uv,out){
 // Measure the published map once. A sheet can hold several rows of tiles
 // per repetition. Require a continuous dark joint between lighter cells
 // on BOTH sides at every division to reject stripes and checkerboards.
-function tileGrid(texture,pixels) {
+function tileGrid(texture,pixels,inspectSource=true) {
   if(!pixels)return 0;
   // The lighting map samples cell centers. Even high-quality drawImage
   // can erase every narrow joint in a 1K sheet downsampled to 128px.
   // Probe the boundaries separately, without darkening the lighting map.
   const image=texture.image;
   let data=pixels, stride=128, sx=1, sy=1;
-  if(image.width>128 || image.height>128){
+  if(inspectSource && (image.width>128 || image.height>128)){
     sx=image.width/128;
     sy=image.height/128;
     if(image.data){
@@ -5471,18 +5480,28 @@ function poolShelter(words,at,count) {
 
 // Publish one lighting copy per texture version. The history belongs to
 // the renderer so a cold queue can capture it before a bridge exists.
-function readRoomMap(record,tex,allowRanges,capturedImage=false){
+function readRoomMap(record,texture,webgl,input){
+  const tex=input?.view??texture;
   if(tex.source?.dataReady===false)return record;
   if(!record || record.version!==tex.version){
     const {width,height}=tex.image??{};
-    const same=record && record.width===width && record.height===height;
-    const pixels=mapPixels(tex,same?record.pixels:null,allowRanges && tex.updateRanges?.length,allowRanges && !capturedImage);
+    // r186 WebGLTextures.getTextureCacheKey selects fresh storage after
+    // sampler or unpack changes. Unwritten rows then start at zero.
+    const storage=webgl && tex.isDataTexture?[texture.source,tex.wrapS,tex.wrapT,tex.wrapR,tex.magFilter,tex.minFilter,
+      tex.anisotropy,tex.internalFormat,tex.format,tex.type,tex.generateMipmaps,tex.premultiplyAlpha,
+      tex.flipY,tex.unpackAlignment,tex.colorSpace]:null;
+    const ranged=webgl && tex.updateRanges?.length;
+    const same=ranged && record?.storage && record.width===width && record.height===height &&
+      storage?.every((value,i)=>value===record.storage[i]);
+    const pixels=mapPixels(tex,same?record.pixels:null,ranged,webgl && !input?.publication.ready);
     // Data textures retain source centers. The canvas path already
     // rasterized its image at the target resolution.
     const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
     const hdr=pixels instanceof Uint32Array;
-    return {version:tex.version,width,height,pixels,small,hdr,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels),pending:0};
-  }else if(!allowRanges && mapMode(tex)!==record.mode){
+    // A grid inferred from the live array would reveal unpublished edits.
+    const raw=!ranged && !tex.premultiplyAlpha && !(storage && tex.unpackAlignment===8 && width%2);
+    return {version:tex.version,width,height,pixels,small,hdr,storage,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels,raw),pending:0};
+  }else if(!webgl && mapMode(tex)!==record.mode){
     // Native WebGPU sampler edits are live. Never mutate an older
     // queued frame's interpretation of the same pixels.
     return {...record,mode:mapMode(tex),constant:undefined,pending:0};
@@ -5529,8 +5548,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
       // A prop sharing the texture still needs its own mirror geometry.
       if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
       if(masks?.has(tex))continue;
-      const input=dataMaps?.get(tex);
-      const record=tex.version>0?readRoomMap(maps.get(tex),input?.view??tex,webgl,!!input?.publication.ready):null;
+      const record=tex.version>0?readRoomMap(maps.get(tex),tex,webgl,dataMaps?.get(tex)):null;
       if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
       (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,
         repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});
