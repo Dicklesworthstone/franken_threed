@@ -65,7 +65,7 @@ struct Room {
   ambient: vec4f, // w > 0 is the second emitter's first face id + 1
   panelScale: vec4f, // RGB and luminance relative to the last geometric bake
   medium: vec4f, // extinction per world unit, w = authored pool absorption
-  charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, spatial emission
+  charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, emission map (1 tiled, 2 equal tile means)
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
   emissionMaps: array<EmissionMap,ROOM_PANELS>,
   supportMap: array<u32,ROOM_SUPPORT_WORDS>, // two half-float heights per word
@@ -274,17 +274,31 @@ fn map_level(u:vec4f,v:vec4f,uv:vec2f,wide:bool) -> vec4f {
   let width=select(128u,16u,wide);
   let start=(u32(u.w)-1u)*${MAP_WORDS}u+select(0u,16384u,wide);
   let srgb=!wide && mode%18u>=9u;
-  if(!wide && mode>=18u){
-    let p=min(vec2u(t*f32(width)),vec2u(width-1u));
+  // A small source is replicated into the high level. Sample using
+  // its native pixel centers, including across a repeating seam.
+  let small=!wide && mode>=36u;
+  var size=vec2i(i32(width));
+  if(small){
+    let packed=mode/36u-1u;
+    size=vec2i(1+vec2u(packed%128u,packed/128u));
+  }
+  if(!wide && mode%36u>=18u){
+    var p=min(vec2u(t*vec2f(size)),vec2u(size-1));
+    if(small){p=vec2u((vec2f(p)+0.5)*(128.0/vec2f(size)));}
     return map_texel(start+p.y*width+p.x,srgb);
   }
-  // Decode each tap before filtering. At a repeat seam the two taps
-  // live at opposite ends of the level. Mirrored repeats share an edge.
-  let texel=t*f32(width)-0.5;
-  let end=vec2i(i32(width)-1);
+  // Decode each tap before filtering. Mirrored repeats share an edge.
+  let texel=t*vec2f(size)-0.5;
+  let end=size-1;
   let p=vec2i(floor(texel));
-  let lo=vec2u(select(max(p,vec2i(0)),p & end,wrap==vec2u(1)));
-  let hi=vec2u(select(min(p+1,end),(p+1) & end,wrap==vec2u(1)));
+  let repeat=wrap==vec2u(1);
+  var lo=vec2u(select(max(p,vec2i(0)),end,repeat & (p<vec2i(0))));
+  var hi=vec2u(select(min(p+1,end),vec2i(0),repeat & (p>=end)));
+  if(small){
+    let scale=128.0/vec2f(size);
+    lo=vec2u((vec2f(lo)+0.5)*scale);
+    hi=vec2u((vec2f(hi)+0.5)*scale);
+  }
   let f=fract(texel);
   let a=start+lo.y*width;
   let b=start+hi.y*width;
@@ -908,7 +922,10 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
     if(abs(facing)<=room.state.z || (facing<0.0 && p.emission.w!=3.0)){continue;}
     // Chart construction sorts the axes by length. Resolve visibility
     // along a fluorescent strip so a post cannot extinguish both ends.
-    let mapped=room.charts[i].w!=0u;
+    let pattern=room.charts[i].w;
+    let mapped=pattern==1u;
+    var emission=p.emission.rgb;
+    if(pattern==2u){emission*=room.emissionMaps[i].tiles[0].rgb;}
     let count=select(1u,4u,!mapped && p.v.w>3.0*p.u.w);
     let u=p.u.xyz*p.u.w;
     let v=p.v.xyz*(p.v.w/f32(count));
@@ -926,7 +943,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
     for(var j=0u;j<count;j++){
       let toLight=delta+v*(2.0*f32(j)+1.0-f32(count));
       if(idx<end && dot(n,toLight)<= -(abs(dot(n,u))+abs(dot(n,v)))){continue;}
-      let radiance=p.emission.rgb*wet_filter(x,toLight);
+      let radiance=emission*wet_filter(x,toLight);
       if(!mapped && idx<end && all(mask==vec2u(0))){
         let full=incident_patch(toLight,u,v,n);
         let rgb=radiance*full.flux;
@@ -968,7 +985,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
           axes[k]+=source*mix(vec3f(full[k]),vec3f(clear),cover.loss);
         }
       }else{
-        let m=select(2u,4u,mapped || (idx<end && room.sampling.y>=8.0 && count==1u));
+        let m=select(2u,4u,pattern!=0u || (idx<end && room.sampling.y>=8.0 && count==1u));
         let xs=patch_grid(m,cover.box.xz,cover.extra.xz);
         let ys=patch_grid(m,cover.box.yw,cover.extra.yw);
         for(var q=0u;q<xs.count*ys.count;q++){
@@ -1063,7 +1080,9 @@ fn submerged_return(pool:Panel,id:u32,lamp:Panel,x:vec3f,n:vec3f,height:f32) -> 
   var trans=vec3f(1);
   if(room.medium.w==0.0){trans=exp(-vec3f(0.36,0.08,0.06)*length(wet)*5.0/max(pool.u.w,pool.v.w));}
   var emission=lamp.emission.rgb;
-  if(room.charts[id].w!=0u){
+  if(room.charts[id].w==2u){
+    emission*=room.emissionMaps[id].tiles[0].rgb;
+  }else if(room.charts[id].w==1u){
     var mean=vec3f(0);
     for(var j=0u;j<16u;j++){mean+=room.emissionMaps[id].tiles[j].rgb;}
     emission*=mean*0.0625;
@@ -4341,9 +4360,14 @@ function imageSource(texture,targetWidth,targetHeight) {
   const dx=Math.max(1,nx),dy=Math.max(1,ny),srgb=texture.colorSpace==='srgb';
   for(let y=0;y<height;y++)for(let x=0;x<width;x++){
     sum.fill(0);
+    // When a stratum covers several source texels, a fixed center can
+    // select one stripe everywhere. Pair complementary phases and vary
+    // them across the output so the four taps still span the footprint.
+    const fx=w>4*width?((13*x+37*y&127)+.5)/128:.5;
+    const fy=h>4*height?((43*x+19*y&127)+.5)/128:.5;
     for(let j=0;j<dy;j++)for(let i=0;i<dx;i++){
-      const u=Math.floor((x+(i+0.5)/dx)*w/width);
-      const v=Math.floor((y+(j+0.5)/dy)*h/height);
+      const u=Math.floor((x+(i+(i&1?1-fx:fx))/dx)*w/width);
+      const v=Math.floor((y+(j+(j&1?1-fy:fy))/dy)*h/height);
       const src=4*(v*w+u);
       for(let c=0;c<4;c++){
         const t=data[src+c];
@@ -4545,25 +4569,45 @@ function constantEmission(pixels,srgb){
 // patch can miss every lit stripe. Use the published 128² copy and cache
 // these weights independently of lamp intensity and camera position.
 function emissionTiles(pixels,uv,out){
-  const flags=uv[7],srgb=flags%18>=9;
+  // Use the same source centers, boundary modes and linear-light taps
+  // as map_level. A constant UV on a color boundary can light a room.
+  const flags=uv[7],srgb=flags%18>=9,nearest=flags%36>=18;
+  const s=flags%3,t=Math.floor(flags/3)%3,packed=Math.floor(flags/36)-1;
+  const w=packed<0?128:packed%128+1,h=packed<0?128:Math.floor(packed/128)+1;
   const address=(x,mode)=>{
-    if(mode===1)x-=Math.floor(x);
-    if(mode===2)x=1-Math.abs(x-2*Math.floor(x/2)-1);
-    return Math.max(0,Math.min(127,Math.floor(128*x)));
+    if(mode===1)return x-Math.floor(x);
+    if(mode===2)return 1-Math.abs(x-2*Math.floor(x/2)-1);
+    return Math.max(0,Math.min(1,x));
+  };
+  const index=(i,n,mode)=>{
+    if(i<0)i=mode===1?n-1:0;
+    if(i>=n)i=mode===1?0:n-1;
+    return Math.floor((i+.5)*128/n);
   };
   const sums=new Float64Array(64);
+  const tap=(dst,x,y,weight)=>{
+    const src=4*(128*y+x);
+    for(let c=0;c<3;c++){
+      const value=pixels[src+c];
+      sums[dst+c]+=weight*(srgb?linearByte[value]:value);
+    }
+  };
   // One sample per chart texel, with 32 different phases per tile on
   // each axis. A fixed half-texel phase aliases a twice-repeated stripe
   // into an entirely black (or entirely white) source.
   for(let y=0;y<128;y++)for(let x=0;x<128;x++){
     const a=(x+((13*y&31)+.5)/32)/128,b=(y+((19*x&31)+.5)/32)/128;
-    const u=address(uv[0]*a+uv[1]*b+uv[2],flags%3);
-    const v=address(uv[4]*a+uv[5]*b+uv[6],Math.floor(flags/3)%3);
-    const src=4*(128*v+u),dst=4*(4*(y>>5)+(x>>5));
-    for(let c=0;c<3;c++){
-      const value=pixels[src+c];
-      sums[dst+c]+=srgb?linearByte[value]:value;
+    const u=w*address(uv[0]*a+uv[1]*b+uv[2],s);
+    const v=h*address(uv[4]*a+uv[5]*b+uv[6],t);
+    const dst=4*(4*(y>>5)+(x>>5));
+    if(nearest){
+      tap(dst,index(Math.floor(u),w,s),index(Math.floor(v),h,t),1);
+      continue;
     }
+    const i=Math.floor(u-.5),j=Math.floor(v-.5),fx=u-.5-i,fy=v-.5-j;
+    const left=index(i,w,s),right=index(i+1,w,s),top=index(j,h,t),bottom=index(j+1,h,t);
+    tap(dst,left,top,(1-fx)*(1-fy));tap(dst,right,top,fx*(1-fy));
+    tap(dst,left,bottom,(1-fx)*fy);tap(dst,right,bottom,fx*fy);
   }
   const mean=[0,0,0];
   for(let i=0;i<64;i+=4)for(let c=0;c<3;c++){
@@ -4623,9 +4667,14 @@ function tileGrid(texture,pixels) {
   return v?u+32*v:0;
 }
 
+// RepeatWrapping, MirroredRepeatWrapping, otherwise ClampToEdgeWrapping.
+const wrapMode=x=>x===1000?1:x===1002?2:0;
+// 3 × 3 boundary choices, two color spaces and two filters. Store the
+// optional native dimensions above those 36 modes in the same exact f32.
+const mapMode=tex=>wrapMode(tex.wrapS)+3*wrapMode(tex.wrapT)+(tex.colorSpace==='srgb'?9:0)+(tex.magFilter===1003?18:0);
 // Compose the chart basis with the authored UV matrix without modifying
 // the texture. An auto-updated matrix may still hold last frame's values.
-function chartUV(tex,uv,corners,out,at,slot,history) {
+function chartUV(tex,uv,corners,out,at,slot,history,record) {
   const [a,b,c]=corners;
   // Keep published corners independent of chart orientation, texture
   // transforms and pose changes. A subdivided grid still needs only three.
@@ -4652,9 +4701,7 @@ function chartUV(tex,uv,corners,out,at,slot,history) {
     tx=tex.offset.x+tex.center.x-xx*tex.center.x-xy*tex.center.y;
     ty=tex.offset.y+tex.center.y-yx*tex.center.x-yy*tex.center.y;
   }
-  // RepeatWrapping, MirroredRepeatWrapping, otherwise ClampToEdgeWrapping.
-  const wrap=x=>x===1000?1:x===1002?2:0;
-  const flags=wrap(tex.wrapS)+3*wrap(tex.wrapT)+(tex.colorSpace==='srgb'?9:0)+(tex.magFilter===1003?18:0);
+  const flags=record.mode+36*record.small;
   out.set([xx*ux+xy*uy,xx*vx+xy*vy,xx*ox+xy*oy+tx,slot,
     yx*ux+yy*uy,yx*vx+yy*vy,yx*ox+yy*oy+ty,flags],at);
 }
@@ -5578,8 +5625,16 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       const {width,height}=tex.image??{};
       const same=record && record.width===width && record.height===height;
       const pixels=mapPixels(tex,same?record.pixels:null,allowRanges && tex.updateRanges?.length);
-      record={version:tex.version,width,height,pixels,grid:tileGrid(tex,pixels)};
+      // Only byte arrays were expanded by nearest replication. The
+      // canvas path already rasterized images at the target resolution.
+      const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
+      record={version:tex.version,width,height,pixels,small,mode:mapMode(tex),grid:tileGrid(tex,pixels)};
       maps.set(tex,record);
+    }else if(!allowRanges){
+      // Only WebGL gates sampler changes on the upload version. The
+      // texture matrix is separate and remains live in both routes.
+      const mode=mapMode(tex);
+      if(mode!==record.mode){record.mode=mode;record.constant=undefined;}
     }
     return record.pixels?record:null;
   }
@@ -5596,7 +5651,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   }
   function emissionField(id,tex,uv,p,slot){
     const flag=4*id+3;
-    if(slot)chartUV(tex,uv,p.corners,uvRows,0,slot,uvHistory);
+    if(slot)chartUV(tex,uv,p.corners,uvRows,0,slot,uvHistory,slots[slot-1]);
     if(!slot || !uvRows.every(Number.isFinite)){
       if(sizes[flag]){sizes[flag]=0;dirty=true;}
       return null;
@@ -5606,9 +5661,12 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     const record=slots[slot-1];
     if(!sizes[flag] || mappedFaces[id]?.record!==record || !uvRows.every((v,i)=>chartData[start+i]===v)){
       chartData.set(uvRows,start);
-      const mean=emissionTiles(record.pixels,uvRows,chartData.subarray(start+8,emissionEnd));
+      const tiles=chartData.subarray(start+8,emissionEnd);
+      const mean=emissionTiles(record.pixels,uvRows,tiles);
       mappedFaces[id]={record,mean};
-      sizes[flag]=1;
+      // Equal patch radiance admits the ordinary rectangle integral.
+      // Keep the texture for visible reflections and localized glints.
+      sizes[flag]=tiles.every((v,k)=>v===tiles[k&3])?2:1;
       dirty=true;
     }
     return mappedFaces[id].mean;
@@ -5782,7 +5840,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       let emissionSlot=0;
       if(mask && !m.isMeshBasicMaterial && em.some(v=>v!==0)){
         const record=coords && mask.version>0 && mapRecord(mask);
-        if(record && record.constant===undefined)record.constant=constantEmission(record.pixels,mask.colorSpace==='srgb');
+        if(record && record.constant===undefined)record.constant=constantEmission(record.pixels,record.mode%18>=9);
         if(record?.constant){
           for(let c=0;c<3;c++)em[c]*=record.constant[c];
         }else{
@@ -5825,7 +5883,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           }
           next[at+31]=m.roughness*m.roughness;
         }else if(slot){
-          chartUV(tex,uv,p.corners,next,at+24,slot,uvHistory);
+          chartUV(tex,uv,p.corners,next,at+24,slot,uvHistory,slots[slot-1]);
           // Many authored planes bake their repeats into vertex UVs and
           // leave Texture.repeat at (1,1). Inspect the composed transform.
           if(next[at+15]===0 && (Math.hypot(next[at+24],next[at+25])>1.001 ||

@@ -356,8 +356,11 @@ for each additional distinct map on a room face at preparation time.
 Surfaces that share a texture use one slot. Emission records take 288
 bytes per available face. A uniform mask scales the whole light.
 For a pattern, Studio integrates a 4×4 grid of linear RGB averages for
-direct lighting and samples the map at reflected hits. Submerged light
-return uses the panel mean. Thin features and non-affine UVs remain
+direct lighting and samples the map at reflected hits. Equal averages
+use the uniform area integral while reflections retain the pattern.
+Small RGBA8 data maps keep their pixel spacing for nearest and linear
+sampling. Submerged light return uses the panel mean.
+Thin features and non-affine UVs remain
 approximate. WebGL row edits use the atlas texel centers. The room
 solver can read RGBA8 data and canvas-readable images. An unreadable
 emission map contributes no extra room light. The visible material
