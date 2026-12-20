@@ -3038,6 +3038,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         if (--publication.pending === 0) {
           if (this._pendingDataMaps.get(texture) === publication) this._pendingDataMaps.delete(texture);
           this._dataMapBytes -= publication.bytes;
+          publication.bitmap?.close();
         }
       }
       delete materialFrame.dataMaps;
@@ -3511,7 +3512,32 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         }
         // Publish the ordinary source transform at admission. Later draws
         // update their private matrices without rewinding this public value.
-        for (const texture of inputs.keys()) if (texture.matrixAutoUpdate === true) texture.updateMatrix();
+        for (const [texture, {publication}] of inputs) {
+          if (texture.matrixAutoUpdate === true) texture.updateMatrix();
+          if (!publication.external || publication.pending !== 1) continue;
+          const {width, height, kind} = publication.external;
+          // Keep the decoded bitmap upload convention when the public input
+          // was itself a bitmap. Never transfer or close application pixels.
+          if (kind === 'pixels' || kind === 'bitmap') {
+            const copy = globalThis.structuredClone(publication.input.data);
+            if (copy === publication.input.data) fail('SOURCE', 'Expected an independent image snapshot');
+            publication.input.data = copy;
+            if (kind === 'bitmap') publication.bitmap = copy;
+            continue;
+          }
+          // The browser takes the snapshot at invocation. Preserve the
+          // canvas's premultiplication and gamut. Capture an HTML image with
+          // straight alpha so low-alpha RGB survives the upload.
+          publication.ready = globalThis.createImageBitmap(publication.input.data,
+            {premultiplyAlpha: kind === 'image' ? 'none' : 'default', colorSpaceConversion: 'default'}).then(bitmap => {
+            if (!publication.pending) { bitmap.close(); return; }
+            if (bitmap.width !== width || bitmap.height !== height) {
+              bitmap.close(); fail('SOURCE', 'Unexpected image snapshot dimensions');
+            }
+            publication.input.data = publication.bitmap = bitmap;
+          });
+          publication.ready.catch(() => {}); // The renderer can retire before delivery.
+        }
       }
       if (captured) {
         frame.roomMasks = captured.masks;
@@ -3817,6 +3843,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         }
         const textureReady = captured?.textureOwner?.preparation(captured.textureUses);
         if (textureReady) await textureReady;
+        const inputs = request?.materialFrame?.dataMaps;
+        if (inputs) for (const {publication} of inputs.values()) {
+          if (publication.ready && !publication.bitmap) await publication.ready;
+        }
         if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
         // Selection captures keep live source material objects. Hooks installed
         // after acceptance must retain their global shader reads and writes.

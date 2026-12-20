@@ -460,7 +460,7 @@ function textureInspector(T,{
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
       data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }
-  function describe(t,{initialize=false,externalTexture}={}){
+  function describe(t,{initialize=false,externalTexture}={},applyBitmapFlags=false){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     if(t?.isExternalTexture)return describeExternal(t,externalTexture===undefined?t.sourceTexture:externalTexture);
     const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
@@ -650,7 +650,7 @@ function textureInspector(T,{
         // WebGL consumes ImageBitmapLoader's straight-alpha decode as-is.
         // Only the actual bitmap level ignores the public flags. A private
         // bitmap of a canvas still needs the canvas's upload transforms.
-        if(bitmap&&!capturedImages.has(image)&&!nativeMedia){
+        if(bitmap&&!capturedImages.has(image)&&!nativeMedia&&!applyBitmapFlags){
           if(!cube)upload.decodedBitmap=true;
           else if(!nativeCube&&(t.flipY||t.premultiplyAlpha))
             fail('SOURCE','ImageBitmap cube faces require flipY=false and premultiplyAlpha=false');
@@ -722,7 +722,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,nativeBitmapFlags=false,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -805,7 +805,9 @@ export function createGpuThreeTextures(device,{
       fail('NOT_READY','Cube texture has not requested its first upload');
     // Only upload data and parameters are private. Allocation sharing and
     // disposal stay keyed by the actual accepted Source and Texture.
-    const d=describe(input?.view??t,options);
+    // WebGPUTextureUtils applies both upload flags to bitmaps. WebGL
+    // applies them only to a private capture of an image or canvas.
+    const d=describe(input?.view??t,options,nativeBitmapFlags||!!input?.publication.ready);
     if(input)d.source=input.publication.source;
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.

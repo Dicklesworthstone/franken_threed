@@ -1346,6 +1346,29 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
         await renderer.waitForGPU();
         const offset=tex.matrix.elements[6];
         renderer.render(scene,camera);await renderer.waitForGPU();
+        const slot=basic?'map':'emissiveMap';
+        const ctx=new OffscreenCanvas(8,8).getContext('2d');
+        const fill=(color,y=0,h=8)=>{ctx.fillStyle=color;ctx.fillRect(0,y,8,h);};
+        const render=()=>renderer.render(scene,camera);
+        const paint=material[slot]=new T.CanvasTexture(ctx.canvas);
+        paint.repeat.set(0,0);paint.offset.set(.125,.125);
+        paint.magFilter=T.NearestFilter;
+        fill('red');fill('lime',4,4);render();
+        fill('blue');render();
+        paint.flipY=false;paint.needsUpdate=true;render();
+        fill('red');fill('lime',4,4);
+        const image=ctx.getImageData(0,0,8,8);
+        const external=material[slot]=new T.Texture(image);
+        external.repeat.set(0,0);external.offset.set(.125,.125);
+        external.needsUpdate=true;render();
+        image.data.fill(255);render();
+        external.needsUpdate=true;render();
+        const bitmap=external.image=ctx.canvas.transferToImageBitmap();
+        external.needsUpdate=true;render();
+        bitmap.close();render();
+        const loading=material[slot]=new T.Texture();render();
+        fill('lime');loading.image=ctx.canvas;loading.needsUpdate=true;render();
+        await renderer.waitForGPU();
         const f=renderer.info.f3d;
         return [f.route,f.presentedRenders,tex.version,tex.updateRanges.length,offset,tex.matrix.elements[6]];
       }finally{renderer.dispose();}
@@ -1355,10 +1378,11 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  for(const state of presented)assert.deepEqual(state,['general-webgpu',7,3,Number(webgl),.75,.25]);
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',17,3,Number(webgl),.75,.25]);
   // Each bit is one bright channel. Each GL edit only publishes one pixel.
   const colors=frames.map(([r,g,b])=>(r>160?4:0)+(g>160?2:0)+(b>160?1:0));
-  const left=webgl?1:4,expected=[4,2,1,webgl?2:7,left,5,left];
+  // WebGL uses the decoded top row. Native WebGPU applies flipY.
+  const left=webgl?1:4,bitmap=webgl?4:2,expected=[4,2,1,webgl?2:7,left,5,left,2,2,1,2,2,7,bitmap,bitmap,0,2];
   assert.deepEqual(colors,[...expected,...expected],JSON.stringify(frames));
 });
 

@@ -4773,15 +4773,19 @@ function updateMapRows(texture,previous){
   return {data:pixels,width:128,height:128};
 }
 
-function mapPixels(texture,previous,ranged) {
+function mapPixels(texture,previous,ranged,webgl) {
   if(linearHdr(texture))return hdrPixels(texture,128,128,false,previous,ranged);
   const source=ranged?updateMapRows(texture,previous):imageSource(texture,128,128);
   if(!source)return null;
   const {data,width,height}=source;
+  // WebGL receives a decoded bitmap in its authored orientation. A WebGPU
+  // upload still uses the public flip, as do canvas and ordinary image maps.
+  const flip=texture.flipY && !ranged &&
+    !(webgl && typeof ImageBitmap==='function' && texture.image instanceof ImageBitmap);
   const out=new Uint8Array(MAP_BYTES);
   const reduced=new Float32Array(16*16*4), srgb=texture.colorSpace==='srgb';
   for(let y=0;y<128;y++)for(let x=0;x<128;x++){
-    const j=Math.floor((!ranged && texture.flipY?127.5-y:y+0.5)*height/128);
+    const j=Math.floor((flip?127.5-y:y+0.5)*height/128);
     const src=(j*width+Math.floor((x+0.5)*width/128))*4;
     const dst=(y*128+x)*4;
     const block=((y>>3)*16+(x>>3))*4;
@@ -5467,12 +5471,12 @@ function poolShelter(words,at,count) {
 
 // Publish one lighting copy per texture version. The history belongs to
 // the renderer so a cold queue can capture it before a bridge exists.
-function readRoomMap(record,tex,allowRanges){
+function readRoomMap(record,tex,allowRanges,capturedImage=false){
   if(tex.source?.dataReady===false)return record;
   if(!record || record.version!==tex.version){
     const {width,height}=tex.image??{};
     const same=record && record.width===width && record.height===height;
-    const pixels=mapPixels(tex,same?record.pixels:null,allowRanges && tex.updateRanges?.length);
+    const pixels=mapPixels(tex,same?record.pixels:null,allowRanges && tex.updateRanges?.length,allowRanges && !capturedImage);
     // Data textures retain source centers. The canvas path already
     // rasterized its image at the target resolution.
     const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
@@ -5525,7 +5529,8 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
       // A prop sharing the texture still needs its own mirror geometry.
       if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
       if(masks?.has(tex))continue;
-      const record=tex.version>0?readRoomMap(maps.get(tex),dataMaps?.get(tex)?.view??tex,webgl):null;
+      const input=dataMaps?.get(tex);
+      const record=tex.version>0?readRoomMap(maps.get(tex),input?.view??tex,webgl,!!input?.publication.ready):null;
       if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
       (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,
         repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});
