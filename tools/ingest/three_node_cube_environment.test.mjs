@@ -234,6 +234,34 @@ for (const [Material, invalidate] of [
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const intervening of ['canvas', 'scene', 'format'])
+  test(`PBR retains its render context across an intervening change of ${intervening}`, async t => {
+    const f = fixture(t); await f.renderer.init();
+    const material = f.mesh.material = new THREE.MeshStandardMaterial();
+    const first = new THREE.RenderTarget(16, 16), sameLayout = new THREE.RenderTarget(8, 8);
+    const other = new THREE.RenderTarget(16, 16, {type: THREE.HalfFloatType});
+    t.after(() => { first.dispose(); sameLayout.dispose(); other.dispose(); material.dispose(); });
+    const draw = target => {
+      f.renderer.setRenderTarget(target);
+      f.renderer.render(f.mesh.parent, f.camera);
+    };
+    draw(first);
+    if (intervening === 'scene') new THREE.Scene().add(f.mesh);
+    draw(intervening === 'canvas' ? null : intervening === 'scene' ? first : other);
+    if (intervening === 'scene') f.scene.add(f.mesh);
+    f.mesh.position.x = .25;
+    material.envMap = cube();
+    draw(sameLayout);
+    material.dispose();
+    draw(first);
+    await f.renderer.waitForGPU();
+    const converted = conversions(f.device);
+    assert.equal(converted.length, 1);
+    assert.equal(draws(f.device).indexOf(converted[0]), 3);
+    assert.ok(atlas(draws(f.device).at(-1)));
+    assert.equal(f.renderer._nodeCaptureBytes, 0);
+  });
+
 for (const Light of [THREE.AmbientLight, THREE.HemisphereLight])
   test(`${Light.name} selects the source PBR lookup before the first reflection map`, async t => {
     const f = fixture(t); await f.renderer.init();

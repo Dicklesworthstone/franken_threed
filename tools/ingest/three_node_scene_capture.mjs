@@ -365,12 +365,16 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // environment. A later envMap assignment alone does not rebuild it.
   const ordinaryLighting = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
     !preferFixedVisualPipeline && bundles && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput;
+  // RenderObjects separates the lighting root and the attachment layout.
+  // Two equal targets share a selection, while a canvas or another scene
+  // must not replace it. Keep roots weak like the source Lighting owner.
+  const lightingRoot = uniforms ? renderRoot : root;
   let fixedContext;
-  const fixedLightingContext = () => fixedContext ??= [root.id, builderRenderContext, renderer.contextNode?.id,
+  const fixedLightingContext = () => fixedContext ??= [renderer.contextNode?.id,
     renderer.contextNode?.version, renderer.shadowMap?.enabled, renderer.shadowMap?.type,
     ...Array.from(projectedLights, light => light.id)];
   const keepFixedEnvironment = (object, material) => {
-    const prior = fixedMaterialHistory.get(renderer)?.get(material)?.get(object);
+    const prior = fixedMaterialHistory.get(renderer)?.get(material)?.get(lightingRoot)?.get(builderRenderContext)?.get(object);
     return prior && object.material === material && Object.getOwnPropertyDescriptor(material, 'envMap')?.value &&
       prior.version === material.version && prior.receiveShadow === object.receiveShadow &&
       prior.context.length === fixedLightingContext().length && prior.context.every((value, i) => value === fixedContext[i]);
@@ -772,8 +776,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           material.addEventListener('dispose', dispose);
         }
         if (ordinaryLighting && captured?.get(object) && object.material === material && supportsEnvironment(material)) {
-          let draws = materials.get(material);
-          if (!draws) materials.set(material, draws = new WeakMap());
+          let roots = materials.get(material);
+          if (!roots) materials.set(material, roots = new WeakMap());
+          let contexts = roots.get(lightingRoot);
+          if (!contexts) roots.set(lightingRoot, contexts = new Map());
+          let draws = contexts.get(builderRenderContext);
+          if (!draws) contexts.set(builderRenderContext, draws = new WeakMap());
           let draw = draws.get(object);
           if (!draw) draws.set(object, draw = {});
           draw.version = material.version;
@@ -1136,7 +1144,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // its shared LightsNode/NodeFrame own light uniforms and update frequencies.
   context.lights = Object.freeze(lights);
   // r186 keys the render list by the rendered object, but compileAsync uses sceneRef.
-  const lighting = renderer.lighting, lightsNode = lighting?.getNode?.(uniforms ? renderRoot : root) ?? null;
+  const lighting = renderer.lighting, lightsNode = lighting?.getNode?.(lightingRoot) ?? null;
   if (lightsNode instanceof three.LightsNode) context.sourceLightsNode = lightsNode;
   if (customRenderObject && !(lightsNode instanceof three.LightsNode))
     fail('LIGHTS', 'Custom object dispatch requires the source Lighting owner');
