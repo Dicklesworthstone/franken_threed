@@ -258,19 +258,23 @@ test('texture backgrounds draw through each child viewport after the single scis
   scene.background = new T.DataTexture(new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]), 2, 1); scene.background.needsUpdate = true;
   h.renderer.setScissor(5, 4, 45, 30); h.renderer.setScissorTest(true);
   await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
-  const backgrounds = h.device.passes.filter(p => p.draws.length && !p.desc.depthStencilAttachment);
+  const backgrounds = drawPasses(h.device);
   assert.equal(backgrounds.length, 2);
   assert.deepEqual(backgrounds.map(p => p.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
   assert.ok(backgrounds.every(p => p.desc.colorAttachments[0].loadOp === 'load'));
   assert.ok(h.device.passes.every(p => p.scissor?.join(',') === '5,4,45,30'));
   assert.equal(h.device.passes.filter(p => p.desc.label?.endsWith('/scissor-clear')).length, 1);
-  const packets = h.device.snapshots.flat().flatMap(s => [...s.contents].filter(([b]) => b.label === 'f3d-source-background/uniforms')
-    .map(([, bytes]) => new Float32Array(bytes.buffer, bytes.byteOffset)));
-  assert.equal(packets.length, 2);
-  assert.deepEqual(packets.map(p => [p[16], p[21], p[24], p[25]]), [[.5, 1, 0, 0], [.5, 1, .5, 0]],
-    '2D background UVs span the whole target rather than restarting in each child view');
-  camera.cameras[0].layers.set(2); const before = h.device.passes.length; h.renderer.render(scene, camera);
-  const filtered = h.device.passes.slice(before).filter(p => p.draws.length && !p.desc.depthStencilAttachment);
+  // The source background node normalizes absolute fragment coordinates by
+  // the whole target size. Each child must see the same screen dimensions.
+  const draws = snapshots(h.device);
+  assert.equal(draws.length, 2);
+  for (const draw of draws) {
+    assert.equal(draw.pipeline.depthStencil.depthWriteEnabled, false);
+    assert.match(draw.pipeline.fragment.module.code, /fragCoord\.xy \/ render\./);
+    assert.deepEqual(Array.from(packet(draw).slice(2, 4)), [60, 40]);
+  }
+  camera.cameras[0].layers.set(2); h.renderer.render(scene, camera); await flush(h.renderer);
+  const filtered = drawPasses(h.device).slice(backgrounds.length);
   assert.deepEqual(filtered.map(p => p.viewport), [[30, 0, 30, 40, 0, 1]], 'the source background mesh stays on layer zero');
 });
 
@@ -281,10 +285,12 @@ test('background-only multisample arrays resolve the final child image to canvas
     scene.background = new T.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1); scene.background.needsUpdate = true;
     await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
     const passes = h.device.passes, final = passes.at(-1), color = final.desc.colorAttachments[0];
-    assert.equal(passes.filter(p => p.draws.length && !p.desc.depthStencilAttachment).length, 2);
+    const backgrounds = drawPasses(h.device);
+    assert.deepEqual(backgrounds.map(p => p.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
     assert.equal(color.view.texture.sampleCount, 4); assert.equal(color.resolveTarget.texture.sampleCount, 1);
     assert.equal(color.resolveTarget, passes[0].desc.colorAttachments[0].resolveTarget);
-    assert.equal(final.draws.length, 0, 'resolve follows both background view draws');
+    assert.equal(final, backgrounds[1], 'the second view resolves the combined image');
+    assert.equal(backgrounds[0].desc.colorAttachments[0].view.texture, color.view.texture);
     assert.equal(color.loadOp, 'load'); assert.equal(final.desc.depthStencilAttachment.depthLoadOp, 'load');
     assert.equal(passes.filter(p => p.desc.colorAttachments[0].loadOp === 'clear').length, 1);
   }
