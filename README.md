@@ -514,8 +514,11 @@ for lighting in dry rooms. The window view keeps the authored blur.
 
 Use a readable RGBA byte panorama or a 2:1 linear half-float or float
 `DataTexture` with `EquirectangularReflectionMapping`. Set
-`texture.needsUpdate = true` after editing pixels. Camera motion and
-exposure changes reuse the copy. Studio stores HDR radiance in RGB9E5
+`texture.needsUpdate = true` after editing pixels or resizing the image.
+Queued views of ordinary rooms keep the sky lighting published for each
+render. Camera motion and exposure changes reuse the same copy. On WebGPU,
+a sharp data panorama can keep its native background draw while ordinary
+room surfaces receive Studio lighting. Studio stores HDR radiance in RGB9E5
 (0 to 65,408). The room buffer reserves 8 MiB for a 2048×1024 copy when
 the source is at least that large, or 512 KiB for 512×256 otherwise.
 A 32 KiB filtered level softens rough reflections. Dry rooms without a
@@ -528,10 +531,10 @@ or one in two in dense rooms. Samples favor the bright centers and still
 cover the edges. At each diffuse bounce, a ray has a one in four chance of
 aiming at a patch that lies fully above the local horizon. That helps a wall
 pick up daylight reflected off the floor. The remaining rays cover the
-whole hemisphere at a surface or the whole sphere at a probe. Studio weights both sets by
-their combined sampling density. The rays still test walls and windows
-and use the original sky radiance. Changing the sky rotation moves the
-sampled patches with it.
+whole hemisphere at a surface or the whole sphere at a probe. Studio
+weights both sets by their combined sampling density. The rays still test
+walls and windows and use the original sky radiance. Changing the sky
+rotation moves the sampled patches with it.
 
 From above the pool, Studio bends the view of submerged props as well as
 the tiled floor. A 512×512 RGBA16F view adds 2 MiB in water scenes and

@@ -4491,6 +4491,19 @@ function panoramaSource(tex) {
   return linearHdr(tex) && image.width===image.height*2?image:null;
 }
 
+function skyResolution(image){
+  return image.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2?SKY_DETAIL:SKY_BASE;
+}
+
+// Only ordinary data panoramas can accompany a native sky draw without
+// taking a node, texture callback or partial-upload history away from it.
+export function independentRoomSky(tex){
+  if(!tex?.isDataTexture || tex.onUpdate!=null || tex.updateRanges?.length || tex.premultiplyAlpha)return false;
+  const image=panoramaSource(tex);
+  return !!image && (tex.type!==1009 || image.data instanceof Uint8Array &&
+    image.width>0 && image.height>0 && image.data.length===image.width*image.height*4);
+}
+
 function linearHdr(tex){
   const image=tex.image;
   return tex.isDataTexture && tex.format===1023 && (tex.colorSpace==='' || tex.colorSpace==='srgb-linear') &&
@@ -4693,6 +4706,30 @@ function panoramaPixels(texture,w) {
   }
   finishRadiance(new Uint32Array(out.buffer),w*h,low,(SKY_ROUGH/w)**2,false);
   return {pixels:out,mean:mean.map(c=>c/(255*weight))};
+}
+
+function publishedSky(skies,tex){
+  const record=skies.get(tex);
+  return record && record.version===tex.version && record.sourceVersion===tex.source?.version?record:null;
+}
+
+// The size belongs to the publication too. Replacing texture.image alone
+// must not switch the shader stride or expose the new CPU pixels.
+export function captureRoomSky(skies,tex,width,remaining=Infinity){
+  const image=panoramaSource(tex);
+  if(!image || !(tex.version>0) || tex.source?.dataReady===false ||
+     tex.updateRanges?.length || tex.premultiplyAlpha)return null;
+  const record=publishedSky(skies,tex);
+  width??=record?.width??skyResolution(image);
+  if(record?.width===width){
+    if(!record.pending && record.pixels?.byteLength>remaining)return false;
+    return record;
+  }
+  if(4*skySize(width)>remaining)return false;
+  const version=tex.version,sourceVersion=tex.source?.version;
+  const current={width,height:width/2,version,sourceVersion,pending:0,...panoramaPixels(tex,width)};
+  skies.set(tex,current);
+  return current;
 }
 
 // Apply WebGL row writes to the published atlas, never to a fresh copy
@@ -5191,7 +5228,7 @@ const litMaps=['map','normalMap','emissiveMap','aoMap','alphaMap'];
 const classicMaps=[...litMaps,'specularMap','gradientMap'];
 const physicalMaps=[...litMaps,'roughnessMap','metalnessMap',
   'clearcoatMap','clearcoatNormalMap','clearcoatRoughnessMap','specularIntensityMap','specularColorMap'];
-export function roomCandidate(root,background=root.background,limits) {
+export function roomCandidate(root,background=root.background,limits,acceptedSky) {
   let polished=false, singlePlane=false, rigid=false;
   const textures=limits?.maxSampledTexturesPerShaderStage??16;
   let fits=textures>=16 && (limits?.maxTextureDimension3D??128)>=128 &&
@@ -5242,12 +5279,12 @@ export function roomCandidate(root,background=root.background,limits) {
     if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
     if(charts.length===1 && waterMaterial(obj))water=true;
   });
-  const image=panoramaSource(background);
+  const image=acceptedSky===undefined?panoramaSource(background):acceptedSky;
   // A showroom floor is a reflector, not an enclosure. Keep the source
   // environment and forward lighting, including on the receiver itself.
   if(count===1 && singlePlane && rigid && fits && !water)
-    return {singlePlane:true,glossy:true,...(image?{panorama:true}:{})};
-  const detail=image?.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2;
+    return {singlePlane:true,glossy:true,...(image?{panorama:true}:{}),...(acceptedSky?.width===SKY_DETAIL?{detailedSky:true}:{})};
+  const detail=image && skyResolution(image)===SKY_DETAIL;
   // A dense field of boxes alone isn't evidence of a room. For an actual
   // enclosure keep the same bounded atlas even as more objects arrive.
   const architecture=water || planes>=2 || shell;
@@ -5482,7 +5519,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl){
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
 export function createSurfaceLight(device,{glossy=false,glazing=false,layered=false,water=false,panorama=false,propShadows=false,
-  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={},maps=new WeakMap()) {
+  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={},maps=new WeakMap(),skies=new WeakMap()) {
   glossy ||= water || singlePlane;
   glazing ||= water;
   // Use the larger layout only for rooms with many faces. Shader
@@ -5944,9 +5981,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   // The panorama is shared by the diffuse solver, water and reflected props.
   // Rotating it or changing exposure only uploads the transform. Retain the
   // last published pixels across camera cuts and texture switches.
-  const skies=new WeakMap();
+  // The optional showroom reflector uses its own fixed low-resolution copy.
+  if(singlePlane)skies=new WeakMap();
   let skyRecord=null,skyUpload=false,transformUpload=false;
-  function updateExterior(background,matrix,environment) {
+  function updateExterior(background,matrix,environment,acceptedSky) {
     const tex=background?.background;
     const map=environment?.map;
     const shared=!!tex && (map?.source===tex || map?.autoIblSource==='scene.background');
@@ -5955,13 +5993,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // A separately authored IBL remains in charge of a dry room. When
     // both use the same sky, its lighting controls may differ from the
     // visible backdrop (e.g. a dim backdrop behind a bright window).
-    if((!authored || shared || water) && panoramaSource(tex) && tex.version>0 &&
-        tex.source?.dataReady!==false && !tex.updateRanges?.length && !tex.premultiplyAlpha){
-      record=skies.get(tex);
-      if(!record || record.version!==tex.version || record.sourceVersion!==tex.source?.version){
-        record={version:tex.version,sourceVersion:tex.source?.version,...panoramaPixels(tex,skyWidth)};
-        skies.set(tex,record);
-      }
+    if(!authored || shared || water){
+      record=acceptedSky===undefined?captureRoomSky(skies,tex,skyWidth):acceptedSky;
     }
     if(!record?.pixels)record=null;
     if(record!==skyRecord){
@@ -6047,10 +6080,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     return picked.sort((a,b)=>a.order-b.order);
   }
   const reflectors=[];
-  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor,masks) {
+  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor,masks,acceptedSky) {
     reflectors.length=0;
     poolBaked=false;
-    if(water || panorama)updateExterior(background,matrix,environment);
+    if(water || panorama)updateExterior(background,matrix,environment,acceptedSky);
     waterDrawn=false;
     boxes[0]=boxes[1]=boxes[2]=0;
     supportCount=0;
@@ -6559,6 +6592,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     get panelLighting(){return hasEmission && panelWeight===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]>=2,
     tileGrid:o=>ids.has(o)?previous[32+32*ids.get(o)+15]:0,
+    fitsSky(texture){
+      if(singlePlane)return true;
+      const image=panoramaSource(texture);
+      return !image || (water || panorama) && (publishedSky(skies,texture)?.width??skyResolution(image))===skyWidth;
+    },
     fragment:(group,horizon=false)=>layoutCode+fragment(group,profile,horizon), chart:object=>ids.get(object)??-1,
     acceptsHidden:mirror?o=>count>0 && !ids.has(o) && isRoomProp(o) && (!singlePlane || o.material.colorWrite!==false):null,
     get patches(){return patchCount?patches:null;},

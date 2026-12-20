@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createGpuAnimationRenderer,INDIRECT_HORIZON_WGSL} from './animation_render.mjs';
 import {environmentLightingWgsl} from './animation_environment_receiver.mjs';
-import {createSurfaceLight,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight,captureRoomSky,createFixtureCapture,createStudioFootprint,selectFixtures,isRoomProp,roomCandidate} from './gpu_surface_light.mjs';
 import {createThreePassInstances} from './three_pass_instances.mjs';
 import {createGpuBufferGeometry,createGpuInstanceAttributes,bufferGeometrySnapshot,instanceAttributesSnapshot,
   createGpuProgramGeometry,programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
@@ -959,6 +959,30 @@ test('finite emitters track published shapes, world transforms and the current m
     m[key]=old;
   }
   assert.deepEqual(strip.slice(4,7),[8,0,0]);
+});
+
+test('room sky pixels and dimensions share a publication and a pending byte reservation',()=>{
+  const skies=new WeakMap(),sky=new THREE.DataTexture(new Uint8Array(8).fill(255),2,1);
+  sky.mapping=THREE.EquirectangularReflectionMapping;
+  assert.equal(captureRoomSky(skies,sky),null);
+  sky.needsUpdate=true;
+  const first=captureRoomSky(skies,sky),room=createSurfaceLight({},{panorama:true},new WeakMap(),skies);
+  assert.equal(first.width,512);
+  assert.equal(captureRoomSky(skies,sky,undefined,first.pixels.byteLength-1),false);
+  first.pending++;
+  sky.image={data:new Uint8Array(4*2048*1024),width:2048,height:1024};
+  assert.equal(captureRoomSky(skies,sky,undefined,0),first);
+  assert.equal(room.fitsSky(sky),true);
+  sky.needsUpdate=true;
+  assert.equal(room.fitsSky(sky),false);
+  assert.equal(captureRoomSky(skies,sky,undefined,first.pixels.byteLength),false);
+  assert.equal(skies.get(sky),first);
+  const next=captureRoomSky(skies,sky);
+  assert.equal(next.width,2048);
+  assert.equal(next.pixels[0],0);
+  assert.equal(first.pixels[0],255);
+  assert.equal(first.pending,1);
+  assert.equal(sky.version,2);
 });
 
 test('ordinary windows stay glass and only water requests a caustic target',()=>{

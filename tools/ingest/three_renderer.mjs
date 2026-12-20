@@ -33,7 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
-import {createSurfaceLight, captureRoomMasks, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight, captureRoomMasks, captureRoomSky, independentRoomSky, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGridUs} from './three_timestamp_queries.mjs';
@@ -447,6 +447,13 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
   // opt-in; there are no renderer-global clipping planes on this path.
   const clippingControls = Object.freeze({planes: Object.freeze([]), localClippingEnabled: true});
 
+  // compileAsync has no draw packets yet. A selected native background
+  // still fixes the depth convention of the pass shared with the room.
+  function useReversedZ(owner, destination, nodes) {
+    return owner._internalReversedZ === true && destination === owner &&
+      !nodes?.sceneHierarchy && !nodes?.background && !(nodes?.draws?.length > 0);
+  }
+
   /** Multi-scene renderer handed to the owned canvas session. */
   function createDispatcher(owner, destination = owner) {
     return (device, attachments, {signal}) => {
@@ -529,9 +536,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // An asynchronously loaded room may first qualify on a later
             // prepare. Avoid a second traversal on ordinary render calls.
             const selectedBackground = passOptions?.backgroundState ? passOptions.backgroundState.background : scene.background;
+            const acceptedSky = passOptions?.materialFrame?.roomSky;
+            const internalReversedZ = useReversedZ(owner, destination, passOptions?.nodeFrame);
             const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
-              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground, device.limits);
-            if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
+              device.limits?.maxStorageBuffersPerShaderStage >= 2 && roomCandidate(scene, selectedBackground, device.limits, acceptedSky);
+            if (previous && previous.key === key && previous.internalReversedZ === internalReversedZ &&
+                previous.glRows === glRows && (previous.clipping || !clipping) &&
                 // Water changes the light transport and sky route. An open
                 // scene needs its background lighting back as well.
                 (!room ? !previous.room : previous.room && (!room.glossy || previous.room.glossy) &&
@@ -543,7 +553,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   (!room.large || previous.room.large) &&
                   (!room.panorama || previous.room.panorama) &&
                   (room.mapCount ?? 4) <= (previous.room.mapCount ?? 4) &&
-                  (!room.detailedSky || previous.room.detailedSky) &&
+                  !!room.detailedSky === !!previous.room.detailedSky &&
                   (!room.glazing || previous.room.glazing) &&
                   (!room.layered || previous.room.layered) &&
                   (!room.propShadows || previous.room.propShadows)) && !previous.bridge.failed) {
@@ -559,7 +569,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
             const env = sourceScene ? environmentProfile(scene, passOptions?.backgroundState) : 0;
             const backgroundLighting = env === skyLighting && enhance && (!room || room.singlePlane);
-            const surfaceLight = room ? createSurfaceLight(device,room,owner._roomMaps) : null;
+            const surfaceLight = room ? createSurfaceLight(device,room,owner._roomMaps,owner._roomSkies) : null;
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -599,7 +609,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                     ? {daylightSky: !room?.water, ...(!room ? {studioFootprint:createStudioFootprint()} : {})} : {}),
                   ...(surfaceLight ? {surfaceLight} : {}),
                   pennerSss: !forwardStudio,
-                  internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),
+                  internalReversedZ,
                   bulbHighlights: true,
                   spotLayers: passOptions?.backgroundState?.spotLayers === true,
                   ...(passOptions?.backgroundState?.clustered ? {clusters: await import('./gpu_clustered_lighting.mjs')} : {}),
@@ -672,7 +682,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               throw error;
             }
             if (disposed) { bridge.dispose(); return; }
-            entries.set(scene, {bridge, key: liveKey, room, surfaceLight, glRows, clipping: clipping || !!previous?.clipping, lastDiagnostics: null});
+            entries.set(scene, {bridge, key: liveKey, room, surfaceLight, internalReversedZ, glRows, clipping: clipping || !!previous?.clipping, lastDiagnostics: null});
             previous?.bridge.dispose();
           }
         },
@@ -911,7 +921,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._occlusionObjects = new WeakSet();
       this._nodeCaptureBytes = 0;
       this._materialCaptureValues = 0;
-      if (forwardStudio) this._roomMaps = new WeakMap();
+      if (forwardStudio) {
+        this._roomMaps = new WeakMap();
+        this._roomSkies = new WeakMap();
+      }
       this._nodeRaster = new Map();
       this._renderObjectFunction = null;
       this._currentRenderObjectFunction = null;
@@ -1309,6 +1322,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       dispose(() => this._rustUniformOwner?.dispose());
       this._wanted.clear();
       this._roomMaps = null;
+      this._roomSkies = null;
       dispose(() => this._passSnapshots.dispose());
       dispose(() => this._passInstances.dispose());
       dispose(() => this._passShadows.dispose());
@@ -2906,11 +2920,17 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           if (!sceneRef) dispatchScenes.set(THREE.Renderer, sceneRef = new THREE.Scene());
         }
         let roomProfile = destination._dispatcher?.entry(scene)?.room;
+        const studioRoom = forwardStudio && destination === this && !overrideMaterial && scene.isScene && !mrt;
+        const room = () => {
+          if (roomProfile === undefined) roomProfile = roomCandidate(scene, backgroundState?.background, this._device?.limits);
+          return roomProfile;
+        };
         captured = captureThreeNodeScene(THREE, sceneRef, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
-          selectRoomPanel: forwardStudio && destination === this && !overrideMaterial && scene.isScene && !mrt ? object => {
-            if (roomProfile === null || !isRoomPanel(object)) return false;
-            if (roomProfile === undefined) roomProfile = roomCandidate(scene);
-            return Boolean(roomProfile);
+          selectRoomPanel: studioRoom ? object => roomProfile !== null && isRoomPanel(object) && Boolean(room()) : null,
+          selectRoomSky: studioRoom && backgroundMesh ? sky => {
+            if (!independentRoomSky(sky)) return false;
+            const profile = room();
+            return Boolean(profile && !profile.singlePlane);
           } : null,
           environmentState: sceneRef === scene ? backgroundState : undefined,
           fixedLightCapacity: backgroundState?.clustered ? 64 : 8,
@@ -2976,6 +2996,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       request.uniformSnapshots?.release(); request.uniformSnapshots = null;
       if (request.programFrame) delete request.programFrame.uniformSnapshots;
       if (request.materialFrame) {
+        const sky = request.materialFrame.roomSky;
+        if (sky && --sky.pending === 0) this._nodeCaptureBytes -= sky.pixels.byteLength;
         request.materialFrame.instanceFrame?.release();
         request.materialFrame.shadowFrame?.release();
         this._materialCaptureValues -= request.materialFrame.values; request.materialFrame = null;
@@ -3006,11 +3028,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             request.hdr !== this._hdr || !request.hdr && request.srgbView !== this._srgbView ||
             request.sourceCanvasOutput !== this._sourceCanvasOutput ||
             (request.outputProfile?.key ?? null) !== this._outputProfileKey)) || !entry || entry.key !== request.key ||
+          entry.internalReversedZ !== useReversedZ(this, destination, request.nodeFrame) ||
           entry.glRows !== (destination === this && this._glHistoryRows(request.hdr, request.canvasFrameToken)) ||
           (!entry.clipping && request.overrideMaterial?.clippingPlanes?.length))
         return this._defer(request);
       try {
         const captured = request.nodeFrame;
+        // A panorama resize can keep the same public texture, scene key
+        // and camera program, but the room shader uses a fixed row stride.
+        if (entry.surfaceLight && !entry.surfaceLight.fitsSky(request.backgroundState ? request.backgroundState.background : scene.background))
+          return this._defer(request);
         if (request.pmremInput?.owner.preparation([request.pmremInput.lease])) return this._defer(request);
         if (request.snapshot?.preparation?.()) return this._defer(request);
         if (request.materialFrame?.shadowFrame?.preparation()) return this._defer(request);
@@ -3160,7 +3187,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   proj[10] = 0.5 * (proj[10] + proj[11]);
                   proj[14] = 0.5 * (proj[14] + proj[15]);
                 }
-                if (this.reversedDepthBuffer === true || (this._internalReversedZ === true && !(nodeFrame?.draws?.length > 0))) {
+                if (this.reversedDepthBuffer === true || useReversedZ(this, destination, nodeFrame)) {
                   proj[2] = proj[3] - proj[2];
                   proj[6] = proj[7] - proj[6];
                   proj[10] = proj[11] - proj[10];
@@ -3198,7 +3225,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               this._lastStudioGroundTelemetry = null;
             }
             const frameReversedZ = this.reversedDepthBuffer === true ||
-              (this._internalReversedZ === true && !(nodeFrame?.draws?.length > 0) && !camera?.isArrayCamera);
+              (useReversedZ(this, destination, nodeFrame) && !camera?.isArrayCamera);
             let idleState = null;
             this._lastIdleSnapshot = null;
             if (this._idleTracker && this._hdr && !this._shaderEncodedOutput && !clearOnly && !materialFrame?.shadowOnly && nodeFrame?.phases?.output !== false) {
@@ -3415,12 +3442,25 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (destination === this) this.info.f3d.presentedRenders++;
       else this.info.f3d.offscreenRenders++;
     }
-    _captureRoomMasks(request) {
+    _captureRoomLighting(request) {
       const frame = request.materialFrame;
       if (!this._roomMaps || !frame || request.destination !== this || request.overrideMaterial ||
           !request.scene.isScene || !frame.instanceFrame && !request.nodeFrame) return;
       if (this._shaderEncodedOutput ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
         : !this._usesVisualPipelineCanvas()) return;
+      const background = request.backgroundState, sky = background?.background;
+      if (sky?.mapping === THREE.EquirectangularReflectionMapping && !background.backgroundNode &&
+          (!request.nodeFrame || request.nodeFrame.fixedGeometries?.size)) {
+        const room = this._dispatcher?.entry(request.scene)?.room ?? roomCandidate(request.scene, sky, this._device?.limits);
+        const environment = Object.hasOwn(background, 'environment') ? background.environment : request.scene.environment;
+        if (room && !room.singlePlane && (room.water || !environment || environment === sky)) {
+          // Repeated cameras on one published version share its reservation.
+          const record = captureRoomSky(this._roomSkies, sky, undefined, MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes);
+          if (record === false) fail('LIMIT', 'Pending room panoramas exceed the capture byte budget');
+          frame.roomSky = record?.pixels ? record : null;
+          if (frame.roomSky && record.pending++ === 0) this._nodeCaptureBytes += record.pixels.byteLength;
+        }
+      }
       frame.roomMasks = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput);
     }
     _defer(request) {
@@ -3464,7 +3504,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // source callback or readback. All destinations share this submission FIFO.
       if (this._pending.length >= maxPendingRenders) fail('LIMIT', 'Too many render operations are waiting for preparation');
       // A rejected frame cannot publish a new lighting texture version.
-      this._captureRoomMasks(request);
+      this._captureRoomLighting(request);
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
       request.materialFrame?.shadowFrame?.publish();
@@ -3665,7 +3705,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               request.matricesUpdated = true;
             }
             request.materialFrame = this._captureMaterialFrame(request);
-            this._captureRoomMasks(request);
+            this._captureRoomLighting(request);
             this._restoreSceneLifecycle(request.sceneLifecycle);
             this._nativeRenderDepth = previousNativeRenderDepth;
             pendingAfterCapture = this._pending.length;

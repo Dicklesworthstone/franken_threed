@@ -3234,7 +3234,7 @@ export async function createGpuThreeScene(device,scene,{
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
           passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame,!!programSupport,
-          passMaterialFrame?roomMaterial:null,passMaterialFrame?.roomMasks);
+          passMaterialFrame?roomMaterial:null,passMaterialFrame?.roomMasks,passMaterialFrame?.roomSky);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(roomLighting && selected.length){

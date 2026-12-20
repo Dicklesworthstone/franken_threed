@@ -157,7 +157,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
-  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, selectRoomPanel = null} = {}) {
+  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, selectRoomPanel = null, selectRoomSky = null} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
     fail('LIMIT', 'Invalid native scene capture capacity');
   const sortObjects = sortState ? sortState.sortObjects : renderer?.sortObjects === true;
@@ -623,20 +623,32 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const nativeWorkingColorSpace = renderer?.isWebGPURenderer === true && renderer._shaderEncodedOutput !== true &&
     three.ColorManagement?.workingColorSpace !== undefined &&
     three.ColorManagement.workingColorSpace !== three.LinearSRGBColorSpace;
-  let nativeCompanionScene = false;
+  let nativeCompanionScene = false, roomBackground = false;
   if (bundles && renderer && !shadowPass) {
     nativeCompanionScene = nativeSceneHistory.get(renderer)?.has(renderRoot) === true ||
       nativeWorkingColorSpace ||
       freshOrdinaryShadowScene(three, renderRoot, camera, renderer, hierarchy, visibility, preferFixedVisualPipeline);
     let native = bundleSelections.some(selection => selection.warm && selection.entry.draws.length > 0), fixed = false;
+    // The renderer's own sharp panorama draws before the room. It has no
+    // authored node update that can change a companion. Keep this one draw
+    // native without moving otherwise fixed Studio materials off their
+    // lighting path. Any other native participant still owns the full list.
+    const independentSky = backgroundMesh && preferFixedVisualPipeline && selectRoomSky && lightingEnabled &&
+      !nativeHookScene && !renderer.shadowMap?.enabled && !overrideMaterial && !environment && !environmentNode &&
+      !environmentState?.backgroundNode && environmentState?.backgroundBlurriness === 0;
     for (const object of hierarchy.keys()) {
       if (nativeCompanionScene) break;
+      if (independentSky && object === backgroundMesh) continue;
       if (!visibility.get(object) || excludedObjects.has(object) || object.isLineLoop || !renderable(object) || !object.material) continue;
       const effective = (Array.isArray(object.material) ? object.material : [object.material]).map(material =>
         object !== backgroundMesh && material?.allowOverride === true && overrideMaterial !== null ? overrideMaterial : material);
       if (nativeSelection(object, effective)) native = true;
       else fixed = true;
       nativeCompanionScene = native && fixed;
+    }
+    if (independentSky && fixed && !native && !nativeCompanionScene) {
+      roomBackground = selectRoomSky(environmentState.background);
+      nativeCompanionScene = !roomBackground;
     }
   }
   // Source node callbacks and later application code can replace geometry or
@@ -931,7 +943,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // standard light values without taking over native, shadow or deformed
       // owners. Source objects remain the public and cache identities.
       let fixedScene = null;
-      if (objects.size === 0 && candidates.every(candidate => candidate.eligible)) {
+      if ((objects.size === 0 || roomBackground) && candidates.every(candidate => candidate.eligible)) {
         const states = new Map(), lights = new Map();
         for (const object of hierarchy.keys()) {
           charge(2 * 8);
@@ -994,7 +1006,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       ...fixed, visualSelection: finishVisualSelection(), background: false, prepareAttributes() {}, installAttributes() {},
       textureOwner: null, textureUses: Object.freeze([]), storageOwner: null, storageUses: Object.freeze([])});
   }
-  rememberFixedAttributes(null, null, true);
+  if (!roomBackground) rememberFixedAttributes(null, null, true);
   inspectThreeNativeCamera(three, camera);
   if (typeof getPrograms !== 'function' || typeof raster !== 'function' || !renderer?._nodes?.nodeFrame)
     fail('SOURCE', 'Native scene capture needs its source compiler, renderer NodeFrame and raster adapter');
@@ -1855,7 +1867,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (uniforms) lighting.beginRender(renderRoot);
     lightsNode.setLights(context.lightingEnabled ? lights.slice() : []);
   }
-  let captureCompleted = false;
+  let captureCompleted = false, fixedRoom;
   try {
     withThreeNativeCapture(renderer, (record, buffer) => {
       recordTexture = record; recordBuffer = buffer;
@@ -1919,7 +1931,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       for (let i = 0; i < capturedDraws.length; i++) capturedDraws[i] = refreshDraw(capturedDraws[i]);
       for (const bundle of capturedBundles) bundle.draws = bundle.draws.map(refreshDraw);
     }
-    rememberFixedAttributes(phases, null, true);
+    if (roomBackground) {
+      fixedRoom = captureFixedGeometry();
+      for (const lease of fixedRoom.bundleGeometries) bundleGeometries.push(lease);
+      bytes += fixedRoom.bytes;
+      if (bytes > maxUniformBytes) fail('LIMIT', 'Room and background exceed the pending capture byte budget');
+    } else rememberFixedAttributes(phases, null, true);
     for (const {selection, draws: packets, version} of capturedBundles)
       bundles.commit(selection, packets, version);
     captureCompleted = true;
@@ -2005,7 +2022,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   }
   const nodeCompilation = !uniforms && (deferredCompilation ||
     [...preparationBindings].some(binding => programs.hasCompilationUpdates?.(binding.nodeProgram)));
-  rememberFixedAttributes(phases);
+  rememberFixedAttributes(phases, fixedRoom?.fixedGeometries);
   // A failed admission must leave the former fixed route usable. Commit this
   // ownership only once the accepted draw captures and their histories exist.
   if (nativePrecisionScene && renderer) {
@@ -2018,7 +2035,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!scenes) nativeSceneHistory.set(renderer, scenes = new WeakSet());
     scenes.add(renderRoot);
   }
-  return Object.freeze({objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
+  return Object.freeze({...fixedRoom, objects, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
     get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,

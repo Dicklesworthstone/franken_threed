@@ -1302,6 +1302,53 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
 });
 
 for(const webgl of [true,false])
+test(`automatic Studio preserves queued daylight in packaged ${webgl?'WebGL':'WebGPU'} frames`, {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from '${webgl?'three/legacy':'three/webgpu'}';
+    export async function draw(queued){
+      const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}({antialias:true});
+      ${webgl?'':'await renderer.init();'}
+      renderer.setSize(64,64);renderer.toneMappingExposure=1.01;
+      const scene=new T.Scene(),camera=new T.PerspectiveCamera(50,1,.1,20);
+      camera.position.set(0,1.5,.1);camera.lookAt(0,0,0);
+      const floor=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({roughness:1}));
+      const wall=new T.Mesh(new T.PlaneGeometry(6,3),new T.MeshStandardMaterial({color:0}));
+      floor.rotation.x=-Math.PI/2;wall.position.set(0,1.5,-3);
+      scene.add(floor,wall,new T.AmbientLight(0xffffff,.02));
+      const src=new Uint16Array(64*32*4);
+      const sky=scene.background=new T.DataTexture(src,64,32,T.RGBAFormat,T.HalfFloatType);
+      sky.mapping=T.EquirectangularReflectionMapping;
+      try{
+        for(const [channel,publish] of [[0,true],[1,false],[1,true],[2,true],[0,false],[0,true]]){
+          src.fill(0);
+          for(let i=0;i<src.length;i+=4)src[i+channel]=src[i+3]=0x3c00;
+          if(publish)sky.needsUpdate=true;
+          if(!queued&&channel===0&&sky.version===1)await renderer.compileAsync(scene,camera);
+          renderer.render(scene,camera);
+          if(!queued)await renderer.waitForGPU();
+        }
+        await renderer.waitForGPU();
+        const f=renderer.info.f3d;
+        return [f.route,f.presentedRenders,f.visualPreset.surfaceLight.charts,sky.version,scene.background===sky];
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
+  t.diagnostic(JSON.stringify({frames,presented}));
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',6,2,4,true]);
+  const expected=[0,0,1,2,2,0];
+  assert.equal(frames.length,12);
+  for(const [i,pixel] of frames.entries()){
+    const c=expected[i%6];
+    assert.ok(pixel[c]>Math.max(pixel[(c+1)%3],pixel[(c+2)%3])+40,JSON.stringify(frames));
+  }
+});
+
+for(const webgl of [true,false])
 test(`automatic Studio lights RG and RGB Phong normals alike in packaged ${webgl?'WebGL':'WebGPU'}`, {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {
