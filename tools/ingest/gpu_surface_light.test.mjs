@@ -190,10 +190,24 @@ function interior(T){
   return {scene,wall,floor};
 }
 
-function transportRandom(seed){
+function transportBits(seed){
   let v=(Math.imul(seed,747796405)+2891336453)>>>0;
   v=Math.imul((v>>>((v>>>28)+4))^v,277803737);
-  return Math.fround(((v>>>22)^v)>>>0)/2**32;
+  return ((v>>>22)^v)>>>0;
+}
+function transportRandom(seed){
+  return Math.fround(transportBits(seed))/2**32;
+}
+// Reconstruct one primary ray with the Sobol direction recurrence,
+// independently of the shader's block transform and lookup table.
+function chartSample(cell,index){
+  let x=0,y=0,direction=0x80000000;
+  for(let i=0;index;i++,index>>>=1){
+    if(index&1){x^=0x80000000>>>i;y^=direction;}
+    direction^=direction>>>1;
+  }
+  const value=(bits,seed)=>((bits^(bits>>>3)^transportBits(seed))>>>8)/2**24;
+  return [value(x,cell*15731),value(y,cell*15731+3217)];
 }
 
 test('only bounded room geometry participates, without mutating public transforms',()=>{
@@ -1286,6 +1300,78 @@ test('translated point-shadow materials receive bounded patches and drop them ou
   wall.material.opacity=0;
   lighting.update(scene.children,[],null,bulb);
   assert.equal(lighting.diagnostics.charts,0);
+});
+
+if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against cosine integrals across split batches',async t=>{
+  const {launchChromeWebGpuSession}=await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
+  const chrome=await launchChromeWebGpuSession({requireHardware:true});
+  const url=file=>'data:text/javascript;base64,'+readFileSync(new URL(file,import.meta.url)).toString('base64');
+  try{
+    const result=await chrome.runGpuScript(`async ({device})=>{
+      const T=await import("${url('../../upstream/three.js/build/three.core.js')}");
+      const {createSurfaceLight}=await import("${url('./gpu_surface_light.mjs')}");
+      const {scene,floor,wall}= (${interior})(T);
+      wall.geometry=new T.PlaneGeometry(2.4,2.4);
+      wall.material.color.set(0);
+      const white=new T.DataTexture(new Float32Array(8).fill(1),2,1,T.RGBAFormat,T.FloatType);
+      white.mapping=T.EquirectangularReflectionMapping;white.needsUpdate=true;
+      const fill=[{type:'ambient',intensity:Math.PI,color:[1,1,1]}],rot=new T.Matrix4();
+      const owner=createSurfaceLight(device,{panorama:true});
+      const b=owner.allocate(x=>x)[0].resource.buffer;
+      const read=device.createBuffer({size:65536*48,usage:9});
+      // Integral of cos(theta)^2 / (pi * distance^2) over a parallel
+      // rectangle, with both lengths expressed in units of its height.
+      function corner(x,y){
+        const a=Math.sqrt(1+x*x),b=Math.sqrt(1+y*y);
+        return (x/a*Math.atan(y/a)+y/b*Math.atan(x/b))/(2*Math.PI);
+      }
+      const errors=[],full=[];
+      let scheduleError=0;
+      for(const mode of ['floor','blocked','wall','split']){
+        const up=mode!=='wall',blocked=mode==='blocked'||mode==='split';
+        floor.rotation.x=up?-Math.PI/2:0;
+        wall.rotation.x=up?Math.PI/2:0;
+        wall.position.set(0,blocked?1.3:up?-1.3:0,up?0:-1.3);
+        scene.updateMatrixWorld();scene.background=blocked?white:null;
+        owner.setFramePressure(mode==='split');
+        for(let j=0;j<(mode==='split'?15:8);j++){
+          owner.update(scene.children,blocked?[]:fill,[0,1,2],null,0,null,scene,rot);
+          const enc=device.createCommandEncoder();owner.encode(enc);
+          const [w,h]=owner.chartSize(0),n=w*h,rays=owner.diagnostics.samples;
+          const measure=rays===8||rays===64;
+          if(measure)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);
+          device.queue.submit([enc.finish()]);
+          if(!measure)continue;
+          await read.mapAsync(1,0,n*48);
+          const data=new Float32Array(read.getMappedRange(0,n*48));
+          let sum=0,square=0;
+          for(let i=0;i<n;i++){
+            const x=((i%w+.5)/w-.5)*6,z=((Math.floor(i/w)+.5)/h-.5)*6;
+            const height=1.3-.0003; // account for the emitting ray's normal offset
+            const a=(1.2-x)/height,b=(1.2-z)/height,c=(1.2+x)/height,d=(1.2+z)/height;
+            const expected=blocked?1-corner(a,b)-corner(a,d)-corner(c,b)-corner(c,d)
+              :.38+.62*(up?2/3:2/(3*Math.PI));
+            const value=data[12*i],error=value-expected;
+            sum+=error;square+=error*error;
+            if(mode==='blocked' && rays===64)full.push(value);
+            if(mode==='split' && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
+          }
+          read.unmap();errors.push({mode,n,rays,bias:sum/n,rms:Math.sqrt(square/n)});
+        }
+      }
+      read.destroy();b.destroy();return {errors,scheduleError};
+    }`);
+    assert.ok(result.ok,JSON.stringify(result));
+    const {errors,scheduleError}=result.result;
+    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,errors,scheduleError}));
+    assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
+    const limits={floor:[.015,.002],wall:[.035,.004],blocked:[.09,.025],split:[.09,.025]};
+    for(const {n,rays,mode,bias,rms} of errors){
+      assert.equal(n,192**2);
+      assert.ok(Math.abs(bias)<.001 && rms<limits[mode][Number(rays===64)],JSON.stringify({mode,rays,bias,rms}));
+    }
+    assert.ok(scheduleError<1e-6);
+  }finally{await chrome.close();}
 });
 
 if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across floor, probe, shadow and reflected hits',async t=>{
@@ -3311,8 +3397,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(obstructed.slice(0,4),[0,0,0,0]);
     let hits=0;
     for(let j=0;j<16;j++){
-      const seed=(pairWidth**2/2+pairWidth/2)*15731+j*19260817;
-      const r=transportRandom(seed),angle=2*Math.PI*transportRandom(seed+3217);
+      const [r,turn]=chartSample(pairWidth**2/2+pairWidth/2,j),angle=2*Math.PI*turn;
       const span=(2-bias)*Math.sqrt(r/(1-r));
       if(Math.abs(1/pairWidth+span*Math.cos(angle))<.5 && Math.abs(1/pairWidth-span*Math.sin(angle))<.5)hits++;
     }

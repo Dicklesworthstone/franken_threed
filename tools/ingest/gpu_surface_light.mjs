@@ -428,14 +428,41 @@ fn sun_main(@builtin(global_invocation_id) gid:vec3u){
     t+=hit.t;
   }
 }
-fn scramble(seed:u32) -> f32 {
+fn random_bits(seed:u32) -> u32 {
   var v=seed*747796405u+2891336453u;
   v=((v>>((v>>28u)+4u))^v)*277803737u;
-  return f32((v>>22u)^v)*2.3283064e-10;
+  return (v>>22u)^v;
 }
-fn cosine_ray(n:vec3f, seed:u32) -> vec3f {
-  let r=scramble(seed);
-  let a=scramble(seed+3217u)*6.2831853;
+fn scramble(seed:u32) -> f32 {
+  return f32(random_bits(seed))*2.3283064e-10;
+}
+// First two Sobol dimensions, digitally shifted per chart texel. The
+// second coordinate uses the binary Pascal transform of the index.
+// Compute the common part once per dispatch, even for a split block.
+fn chart_block(seed:u32,first:u32) -> vec2u {
+  let x=first & ~7u;
+  var y=x;
+  y^=(y>>1u)&0x55555555u;
+  y^=(y>>2u)&0x33333333u;
+  y^=(y>>4u)&0x0f0f0f0fu;
+  y^=(y>>8u)&0x00ff00ffu;
+  y^=y>>16u;
+  let bits=reverseBits(vec2u(x,y));
+  // Vary the phase inside each eighth while preserving nested strata.
+  let shift=vec2u(random_bits(seed),random_bits(seed+3217u));
+  return (bits ^ (bits>>vec2u(3)) ^ shift)>>vec2u(8);
+}
+fn chart_sample(block:vec2u,k:u32) -> vec2f {
+  // Low three index bits contribute these eighths by XOR. The shift
+  // above also echoes them three places lower. Keep exactly 24 bits
+  // so conversion to f32 cannot round a sample to the horizon at 1.
+  let eighths=array<vec2u,8>(vec2u(0,0),vec2u(4,4),vec2u(2,6),vec2u(6,2),
+                             vec2u(1,5),vec2u(5,1),vec2u(3,3),vec2u(7,7));
+  return vec2f(block ^ (eighths[k]*((1u<<21u)+(1u<<18u))))*(1.0/16777216.0);
+}
+fn cosine_ray(n:vec3f, pair:vec2f) -> vec3f {
+  let r=pair.x;
+  let a=pair.y*6.2831853;
   let z=sqrt(1.0-r);
   let axis=select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);
   let u=normalize(cross(n,axis));
@@ -1156,13 +1183,16 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
     var frame:mat3x3f;
+    var block:vec2u;
     if(probe){frame=probe_frame(idx*15731u+(u32(prior)&~7u)*19260817u);}
+    else{block=chart_block(idx*15731u,u32(prior));}
     for(var j=0u;j<rays;j++){
       let seed=idx*15731u+(u32(prior)+j)*19260817u;
+      let k=(u32(prior)+j)&7u;
       var origin=x;
       var d:vec3f;
-      if(probe){d=probe_ray(frame,(u32(prior)+j)&7u);}
-      else{d=cosine_ray(n,seed);}
+      if(probe){d=probe_ray(frame,k);}
+      else{d=cosine_ray(n,chart_sample(block,k));}
       let initial=d;
       let before=sky+indirect;
       let sunBefore=solar+solarSky;
@@ -1218,6 +1248,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
             d=exit;
           }
           throughput*=pane_transmission(p,h.uv);
+          if(all(throughput==vec3f(0))){break;}
           origin+=d*room.state.z;
           continue;
         }
@@ -1233,6 +1264,9 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
           indirect+=throughput*panel_emission(u32(h.id),p,h.uv,false,vec2f(0),texel);
         }
         throughput*=min(albedo,vec3f(0.88));
+        // Emission has already been collected. An absorbing hit cannot
+        // contribute either a direct shadow ray or a later bounce.
+        if(all(throughput==vec3f(0))){break;}
         if(areaActive && dot(normal,p.n.xyz)>0.0){
           let chart=room.charts[h.id];
           let cell=vec2u(chart_coord(chart,h.uv)+0.5);
@@ -1258,7 +1292,8 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         if(ROOM_MIXED){solar+=direct;}else{indirect+=direct;}
         b++;
         if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015){break;}
-        d=cosine_ray(normal,seed+1471u*b);
+        let bounceSeed=seed+1471u*b;
+        d=cosine_ray(normal,vec2f(scramble(bounceSeed),scramble(bounceSeed+3217u)));
       }
       // Preserve the sampled angular moment, including the component
       // integrated analytically for scalar irradiance.

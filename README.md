@@ -297,6 +297,9 @@ An axis-aligned footprint inside one bilinear cell needs one color
 sample. Rotated footprints and those crossing a cell keep four.
 Charts share 65,536 texels according to surface area
 and accumulate 128 to 768 samples per texel across rendered frames.
+Each texel uses a digitally shifted Sobol sequence to spread its
+first diffuse rays over the cosine hemisphere. Later bounces keep
+independent random draws. Rays stop when no color channel carries light.
 Under sustained frame pressure, Studio can split subsequent eight-ray
 batches across two frames. Dense rooms already trace two rays at a
 time. Both schedules keep the same ray sequence and final sample budget.
