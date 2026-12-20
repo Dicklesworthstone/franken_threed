@@ -1326,7 +1326,7 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
       tex.repeat.x=0;
       const material=basic?new T.MeshBasicMaterial({map:tex}):
         new T.MeshStandardMaterial({color:0,emissive:0xffffff,emissiveMap:tex});
-      scene.add(new T.Mesh(new T.PlaneGeometry(6,6),material));
+      const mesh=new T.Mesh(new T.PlaneGeometry(6,6),material);scene.add(mesh);
       const pair=()=>{
         tex.needsUpdate=true;
         tex.offset.x=.25;renderer.render(scene,camera);
@@ -1373,6 +1373,26 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
         const bitmap=external.image=ctx.canvas.transferToImageBitmap();
         external.needsUpdate=true;render();
         bitmap.close();render();
+        await renderer.waitForGPU();
+        render();await renderer.waitForGPU();
+        const bytes=Uint8Array.of(255,0,0,255,0,255,0,255);
+        const current=material[slot]=new T.DataTexture(bytes,2,1);
+        current.repeat.x=0;current.offset.x=1.25;current.needsUpdate=true;
+        render();await renderer.waitForGPU();
+        bytes.fill(255);current.wrapS=T.RepeatWrapping;
+        render();await renderer.waitForGPU();
+        mesh.material=material.clone();
+        render();await renderer.waitForGPU();
+        current.offset.x=.25;bytes.set([255,0,0,255]);current.needsUpdate=true;
+        const copy=current.clone(),second=mesh.clone();
+        second.material=material.clone();second.material[slot]=copy;scene.add(second);
+        for(let n=0;n<7;n++){
+          mesh.position.x=n%2?10:0;second.position.x=n%2?0:10;
+          if(n===3){bytes.set([0,0,255,255]);copy.needsUpdate=true;}
+          if(n===6)current.needsUpdate=true;
+          render();await renderer.waitForGPU();
+        }
+        mesh.material=material;
         const loading=material[slot]=new T.Texture();render();
         fill('lime');loading.image=ctx.canvas;loading.needsUpdate=true;render();
         await renderer.waitForGPU();
@@ -1385,14 +1405,16 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  for(const state of presented)assert.deepEqual(state,['general-webgpu',19,3,Number(webgl),.75,.25]);
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',30,3,Number(webgl),.75,.25]);
   // Each bit is one bright channel. Each GL edit only publishes one pixel.
   const names=['dark','blue','green','cyan','red','magenta','yellow','white'];
   const colors=frames.map(([r,g,b])=>names[(r>160?4:0)+(g>160?2:0)+(b>160?1:0)]);
-  // WebGL uses the decoded top row. Native WebGPU applies flipY.
+  // WebGL uses the decoded top row and shared Source storage. WebGPU
+  // applies flipY and publishes each clone independently.
   const left=webgl?'blue':'red',bitmap=webgl?'red':'green';
   const expected=['red','green','blue',webgl?'green':'white',left,'magenta',left,
-    webgl?'blue':'green',webgl?'dark':'green','green','green','blue','green','green','white',bitmap,bitmap,'dark','green'];
+    webgl?'blue':'green',webgl?'dark':'green','green','green','blue','green','green','white',bitmap,bitmap,bitmap,
+    'green','green',webgl?'green':'red','red','red','red','blue',webgl?'blue':'red','blue','blue','dark','green'];
   assert.deepEqual(colors,[...expected,...expected],JSON.stringify(frames));
 });
 

@@ -368,6 +368,8 @@ const MAPS=[['map','baseColorTexture'],['normalMap','normalTexture'],['emissiveM
 const COAT_MAPS=[['clearcoatMap','clearcoatTexture'],['clearcoatRoughnessMap','clearcoatRoughnessTexture'],
   ['clearcoatNormalMap','clearcoatNormalTexture']];
 const PHYSICAL_SPECULAR_MAPS=[['specularIntensityMap','specularIntensityTexture'],['specularColorMap','specularColorTexture']];
+const FIXED_MAP_NAMES=[...MAPS,...COAT_MAPS,...PHYSICAL_SPECULAR_MAPS].map(([name])=>name)
+  .concat('matcap','metalnessMap','roughnessMap');
 // Only opacity-bearing maps belong in depth materials. Never forward unrelated
 // color-map channel/transform keys into a masked shadow binding.
 const opacityFields=values=>Object.fromEntries(['baseColorTexture','alphaTexture']
@@ -737,7 +739,7 @@ export async function createGpuThreeScene(device,scene,{
   }
   function registerConditioningUse(t,hint){
     if(!t?.isTexture)return;
-    const source=programSupport&&textureOwner?textureOwner.conditioningSource(t):t.source;
+    const source=textureOwner?textureOwner.conditioningSource(t):t.source;
     if(!source)return;
     const old=conditioningHints.get(t);
     if(old!==undefined){
@@ -802,9 +804,10 @@ export async function createGpuThreeScene(device,scene,{
       for(const [name] of PHYSICAL_SPECULAR_MAPS)registerConditioningUse(m[name],null);
     }
   }
+  const webgpuMaps=renderOptions.visualQuality?.forwardStudio===true&&!programSupport;
   const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,
     queuedDataMap:t=>passMaterialFrame?.dataMaps?.get(t),
-    webgpuMaps:renderOptions.visualQuality?.forwardStudio===true && !programSupport,
+    webgpuMaps,
     ...(conditioningHints?{conditioningHints,roughnessSources,cutoutSources}:{})});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
@@ -1266,13 +1269,13 @@ export async function createGpuThreeScene(device,scene,{
    * the owned residency, or a dimension-matched zero default while it loads.
    * Program volume and morph arrays follow the same scan/update/retain lifetime
    * as ordinary maps; they must not allocate or upload during description. */
-  function textureBinding(t,reflection=null,initialize=false){
+  function textureBinding(t,reflection=null,initialize=false,slot){
     const generated=pmremOwner?.binding(t)??programShadowOwner?.binding(t)??programSupport?.shadowBinding?.(t)??transmissionOwner?.binding(t);
     if(generated)return generated;
     // A scan needs the reflected depth/comparison type before the target or
     // program shadow owner prepares its actual sampled attachment.
     if(t?.isDepthTexture&&textureScan)return placeholderBinding(t,reflection);
-    return textureBindings.binding(t,reflection,{initialize});
+    return textureBindings.binding(t,reflection,{initialize,slot});
   }
   // BatchedMesh requests the first ID upload in its per-view callback.
   // Reserve the same version-zero storage for both passes, even when a
@@ -2007,7 +2010,7 @@ export async function createGpuThreeScene(device,scene,{
     function texture(t,field){
       const generated=field==='matcapTexture',input=passMaterialFrame?.dataMaps?.get(t)?.view??t;
       if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&input.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
-      const binding=textureBinding(t);
+      const binding=textureBinding(t,null,false,webgpuMaps&&!textureScan?{object,material:m,field}:undefined);
       if(separateVariance && t===m.roughnessMap && !textures.has(t))roughnessBinding=binding;
       if(binding.sampleType&&binding.sampleType!=='float')fail('TEXTURE','Unfilterable float textures need the program route');
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
@@ -2793,6 +2796,16 @@ export async function createGpuThreeScene(device,scene,{
       autoIblOwner=nextAutoIbl;pendingAutoIbl=null;autoIblBgSignature=nextAutoIblBgSignature;
       if(backgroundOwner!==nextBackground)backgroundOwner?.dispose();
       backgroundOwner=nextBackground;pendingBackground=null;
+      // A camera turn can cull a mesh for several preparations. Evicting
+      // its published map would reveal unrequested CPU edits on return.
+      // Keep existing bindings only, without uploading or invoking getters.
+      if(webgpuMaps&&passMaterialFrame&&retainedTextures.size&&
+          (retainedTextures.size>owned.size||[...retainedTextures].some(t=>!owned.has(t)))){
+        for(const m of passMaterialFrame.materials.values())for(const field of FIXED_MAP_NAMES){
+          const t=Object.getOwnPropertyDescriptor(m,field)?.value;
+          if(t&&retainedTextures.has(t))owned.add(t);
+        }
+      }
       publish(next,nextRetired,usedGeometry,usedInstances);retainedTextures=owned;textureOwner?.retain(owned);preparedShadowOnly=false;prepareVersion++;return bridge;
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;

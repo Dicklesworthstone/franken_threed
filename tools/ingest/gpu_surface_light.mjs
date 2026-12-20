@@ -4930,7 +4930,20 @@ function tileGrid(texture,pixels,inspectSource=true) {
 const wrapMode=x=>x===1000?1:x===1002?2:0;
 // 3 × 3 boundary choices, two color spaces and two filters. Store the
 // optional native dimensions above those 36 modes in the same exact f32.
-const mapMode=tex=>wrapMode(tex.wrapS)+3*wrapMode(tex.wrapT)+(tex.colorSpace==='srgb'?9:0)+(tex.magFilter===1003?18:0);
+const mapMode=(tex,srgb=tex.colorSpace==='srgb')=>wrapMode(tex.wrapS)+3*wrapMode(tex.wrapT)+(srgb?9:0)+(tex.magFilter===1003?18:0);
+// One pixel publication can be sampled by different material bindings.
+// WebGPU selects a sampler at binding creation and texture version changes.
+// The transfer function belongs to the published texture view in both cases.
+function roomMode(record,tex,source,m,webgl){
+  if(webgl)return record.mode;
+  const bindings=record.bindings??=new WeakMap();
+  let selected=bindings.get(source);
+  if(!selected||selected.id!==m.id||selected.revision!==m.version){
+    selected={id:m.id,revision:m.version,mode:mapMode(tex,record.mode%18>=9)};
+    bindings.set(source,selected);
+  }
+  return selected.mode;
+}
 // The public auto-updated matrix can still hold last frame's values.
 function mapTransform(tex){
   if(!tex.matrixAutoUpdate)return tex.matrix.elements;
@@ -4941,7 +4954,7 @@ function mapTransform(tex){
   return [xx,yx,0,xy,yy,0,tx,ty,1];
 }
 // Compose the chart basis with the authored UV matrix without modifying it.
-function chartUV(tex,uv,corners,out,at,slot,history,record) {
+function chartUV(tex,uv,corners,out,at,slot,history,record,mode) {
   const [a,b,c]=corners;
   // Keep published corners independent of chart orientation, texture
   // transforms and pose changes. A subdivided grid still needs only three.
@@ -4961,7 +4974,7 @@ function chartUV(tex,uv,corners,out,at,slot,history,record) {
   const {x:ox,y:oy}=point(a),u=point(b),v=point(c);
   const ux=u.x-ox,uy=u.y-oy,vx=v.x-ox,vy=v.y-oy;
   const [xx,yx,,xy,yy,,tx,ty]=mapTransform(tex);
-  const flags=record.mode+36*record.small;
+  const flags=mode+36*record.small;
   out.set([xx*ux+xy*uy,xx*vx+xy*vy,xx*ox+xy*oy+tx,slot,
     yx*ux+yy*uy,yx*vx+yy*vy,yx*ox+yy*oy+ty,flags],at);
 }
@@ -5501,10 +5514,6 @@ function readRoomMap(record,texture,webgl,input){
     // A grid inferred from the live array would reveal unpublished edits.
     const raw=!ranged && !tex.premultiplyAlpha && !(storage && tex.unpackAlignment===8 && width%2);
     return {version:tex.version,width,height,pixels,small,hdr,storage,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels,raw),pending:0};
-  }else if(!webgl && mapMode(tex)!==record.mode){
-    // Native WebGPU sampler edits are live. Never mutate an older
-    // queued frame's interpretation of the same pixels.
-    return {...record,mode:mapMode(tex),constant:undefined,pending:0};
   }
   return record;
 }
@@ -5550,7 +5559,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
       if(masks?.has(tex))continue;
       const record=tex.version>0?readRoomMap(maps.get(tex),tex,webgl,dataMaps?.get(tex)):null;
       if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
-      (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,
+      (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,magFilter:tex.magFilter,
         repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});
       if(masks.size===2*LIT_LIMIT)return {masks,remaining};
     }
@@ -5968,10 +5977,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     return slot+1;
   }
-  function emissionField(id,tex,uv,p,slot){
+  function emissionField(id,tex,uv,p,slot,mode){
     const flag=4*id+3;
     const record=slot && slots[slot-1];
-    if(slot)chartUV(tex,uv,p.corners,uvRows,0,record.hdr?-slot:slot,uvHistory,record);
+    if(slot)chartUV(tex,uv,p.corners,uvRows,0,record.hdr?-slot:slot,uvHistory,record,mode);
     if(!slot || !uvRows.every(Number.isFinite)){
       if(sizes[flag]){sizes[flag]=0;dirty=true;}
       return null;
@@ -6178,11 +6187,13 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           if(!emissionSlot)em.fill(0);
         }
       }
+      const mode=slot&&roomMode(slots[slot-1],map,source,m,useRanges);
+      const emissionMode=emissionSlot&&roomMode(slots[emissionSlot-1],mask,source,m,useRanges);
       const area=areaSource(m);
       const head=32+32*count;
       let emitting=false;
       for(const p of faces){
-        const mean=emissionField(count,mask,coords,p,emissionSlot);
+        const mean=emissionField(count,mask,coords,p,emissionSlot,emissionMode);
         const rgb=emissionSlot && !mean?[0,0,0]:em;
         const radiance=area && Math.max(...rgb)>0;
         if(radiance){
@@ -6212,12 +6223,12 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           next[at+31]=m.roughness*m.roughness;
         }else if(slot){
           const record=slots[slot-1];
-          chartUV(map,uv,p.corners,next,at+24,record.hdr?-slot:slot,uvHistory,record);
+          chartUV(map,uv,p.corners,next,at+24,record.hdr?-slot:slot,uvHistory,record,mode);
           // Many authored planes bake their repeats into vertex UVs and
           // leave Texture.repeat at (1,1). Inspect the composed transform.
           if(next[at+15]===0 && (Math.hypot(next[at+24],next[at+25])>1.001 ||
             Math.hypot(next[at+28],next[at+29])>1.001))next[at+15]=1;
-          if(next[at+15] && map.wrapS===1000 && map.wrapT===1000 && slots[slot-1].grid)next[at+15]=slots[slot-1].grid;
+          if(next[at+15] && map.wrapS===1000 && map.wrapT===1000 && record.grid)next[at+15]=record.grid;
         }
       }
       if(emitting){areaCount++;lastPanel=ids.get(source)+1;}

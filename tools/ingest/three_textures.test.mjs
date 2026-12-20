@@ -1394,6 +1394,34 @@ test('queued data maps use one upload per generation and keep public source alia
   }finally{p.dispose();}
 });
 
+test('fixed WebGPU maps keep per-texture pixels and per-material samplers across shared Source updates',()=>{
+  const d=textureDevice(),p=pool(d,{webgpuMaps:true}),a=make(2,1),b=a.clone();
+  const mesh=new T.Mesh(),slot={object:mesh,material:mesh.material,field:'baseColorTexture'};
+  try{
+    p.prepare([a,b]);
+    const original=p.binding(a,slot),other=p.binding(b);
+    assert.notEqual(original.view,other.view);
+    a.image.data.fill(99);
+    a.wrapS=T.RepeatWrapping;
+    b.needsUpdate=true;
+    p.update([a,b]);
+    assert.equal(p.binding(a,slot).sampler,original.sampler);
+    assert.deepEqual([...original.view.texture.levels[0]],[1,2,3,4,5,6,7,8]);
+    assert.deepEqual([...other.view.texture.levels[0]],Array(8).fill(99));
+    const next={...slot,object:new T.Mesh(),material:new T.MeshBasicMaterial()};
+    const replacement=p.binding(a,next);
+    assert.equal(replacement.view,original.view);
+    assert.equal(replacement.samplerDescriptor.addressModeU,'repeat');
+    assert.equal(p.binding(a,slot).samplerDescriptor.addressModeU,'clamp-to-edge');
+    slot.material.needsUpdate=true;
+    assert.equal(p.binding(a,slot).sampler,replacement.sampler);
+    assert.equal(d.textureWrites.length,3);
+    a.dispose();assert.equal(original.view.texture.destroyed,true);
+    assert.equal(other.view.texture.destroyed,false);
+    p.prepare([a]);assert.deepEqual([...p.binding(a,slot).view.texture.levels[0]],Array(8).fill(99));
+  }finally{p.dispose();}
+});
+
 test('queued data maps skip off-camera owners and hooks without advancing accessors',()=>{
   const mesh=new T.Mesh(),tex=make(),m=new T.MeshBasicMaterial({map:tex});
   const frame={objects:new Map([[mesh,m]]),materials:new Map([[m,m]])};

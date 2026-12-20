@@ -567,9 +567,12 @@ test('queued color and emission maps share one reservation per version and retai
   assert.equal(masks.size,2);assert.equal(remaining,0);
   for(const [tex,{record}] of masks){maps.set(tex,record);record.pending++;}
   lamp.image.data.fill(0);base.repeat.x=1;
+  lamp.wrapS=THREE.RepeatWrapping;lamp.magFilter=THREE.LinearFilter;
   lamp.offset.x=base.offset.x=0;
   const next=capture(0);
   assert.equal(next.masks.get(lamp).record,masks.get(lamp).record);
+  assert.equal(masks.get(lamp).magFilter,THREE.NearestFilter);
+  assert.equal(next.masks.get(lamp).magFilter,THREE.LinearFilter);
   assert.equal(masks.get(lamp).record.pixels[0],255);
   assert.equal(masks.get(lamp).matrix.elements[6],.25);
   assert.equal(masks.get(base).matrix.elements[6],.75);
@@ -579,6 +582,27 @@ test('queued color and emission maps share one reservation per version and retai
   assert.equal(capture(bytes-1),false);
   assert.equal(capture(bytes).masks.get(lamp).record.pixels[0],0);
   assert.equal(maps.get(lamp).pixels[0],255);
+});
+
+test('WebGPU room maps keep the bound sampler until texture publication or a new material',()=>{
+  const {device,encoder}=roomCommands(),{scene,wall}=interior(THREE);
+  const mask=wall.material.emissiveMap=new THREE.DataTexture(Uint8Array.of(255,0,0,255,0,255,0,255),2,1);
+  wall.material.emissive.setRGB(4,4,4);
+  mask.offset.x=1.25;mask.needsUpdate=true;
+  const owner=createSurfaceLight(device);owner.allocate(x=>x);
+  const frame=()=>{
+    owner.update(scene.children,[],null,null,0,null,null,null,null,false);
+    owner.encode(encoder);
+    return owner.diagnostics.samples;
+  };
+  assert.equal(frame(),8);
+  mask.image.data.fill(0);mask.wrapS=THREE.RepeatWrapping;
+  assert.equal(frame(),16);
+  wall.material=wall.material.clone();
+  assert.equal(frame(),8);
+  mask.magFilter=THREE.LinearFilter;
+  assert.equal(frame(),16);
+  mask.needsUpdate=true;assert.equal(frame(),0);
 });
 
 test('room emission uses the uploaded bytes before sRGB filtering and preserves untouched rows',()=>{

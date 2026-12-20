@@ -855,7 +855,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // have no camera draw, upload acknowledgement or render callbacks.
         if (selectRoomPanel?.(object)) {
           const m = object.material;
-          const material = {color: m.color.clone(), emissive: m.emissive?.clone(),
+          const material = {id: m.id, version: m.version, color: m.color.clone(), emissive: m.emissive?.clone(),
             isMeshBasicMaterial: m.isMeshBasicMaterial, isMeshStandardMaterial: m.isMeshStandardMaterial,
             isMeshLambertMaterial: m.isMeshLambertMaterial, isMeshPhongMaterial: m.isMeshPhongMaterial,
             colorWrite: m.colorWrite, map: m.map, emissiveMap: m.emissiveMap, name: m.name, ior: m.ior,

@@ -243,6 +243,16 @@ function textureInspector(T,{
   const filters=new Map([[T.NearestFilter,['nearest','nearest',false]],[T.LinearFilter,['linear','nearest',false]],
     [T.NearestMipmapNearestFilter,['nearest','nearest',true]],[T.NearestMipmapLinearFilter,['nearest','linear',true]],
     [T.LinearMipmapNearestFilter,['linear','nearest',true]],[T.LinearMipmapLinearFilter,['linear','linear',true]]]);
+  function samplerFilters(t){
+    const filter=filters.get(t.minFilter),mag=filters.get(t.magFilter);
+    if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT))fail('SAMPLER','Unsupported texture sampling');
+    return {filter,mag};
+  }
+  function mapSampler(t,levels,{filter,mag}=samplerFilters(t),anisotropy=integer(t.anisotropy,1,16,'anisotropy'),filterable=true){
+    return {addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),magFilter:mag[0],minFilter:filter[0],
+      mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,
+      maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?Math.max(anisotropy,filterable?minAnisotropy:1):1};
+  }
   function srgbTransfer(colorSpace) {
     if(!nativeMedia||!T.ColorManagement){
       if(![T.NoColorSpace,T.LinearSRGBColorSpace,T.SRGBColorSpace].includes(colorSpace))
@@ -533,8 +543,7 @@ function textureInspector(T,{
         !nativeAllocation&&t.source.dataReady!==true)
       fail('NOT_READY','Set needsUpdate after providing ready source data');
     if(t.onUpdate!==null&&typeof t.onUpdate!=='function')fail('SOURCE','Invalid upload callback');
-    const filter=filters.get(t.minFilter),mag=filters.get(t.magFilter);
-    if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT))fail('SAMPLER','Unsupported texture sampling');
+    const controls=samplerFilters(t),{filter,mag}=controls;
     const wrapR=nativeArray&&t.wrapR===undefined?T.ClampToEdgeWrapping:t.wrapR;
     if(layered&&!wraps.has(wrapR))fail('SAMPLER','Unsupported depth-axis wrapping');
     for(const name of ['flipY','premultiplyAlpha','generateMipmaps'])if(typeof t[name]!=='boolean')fail('SOURCE',`Expected boolean ${name}`);
@@ -545,14 +554,14 @@ function textureInspector(T,{
     // WebGL UNPACK_ALIGNMENT setting, including selected array layers.
     // Fixed Studio meshes use the source WebGPU 2D upload rules even
     // though their general scene owner does not allocate native media.
-    const nativePixels=nativeMedia||webgpuMaps&&!video&&!cube&&!layered&&!t.mipmaps?.length;
+    const fixedMap=webgpuMaps&&!nativeMedia&&!video&&!cube&&!layered&&!t.mipmaps?.length;
+    const nativePixels=nativeMedia||fixedMap;
     const alignment=nativePixels?1:t.unpackAlignment;
     const anisotropy=integer(t.anisotropy,1,16,'anisotropy');
     // Native WebGPU enables anisotropy only when all filters are linear.
     // The WebGL profile cannot change anisotropic nearest minification.
     if(!nativeMedia&&anisotropy>1&&mag[0]==='linear'&&t.minFilter===T.NearestMipmapLinearFilter)
       fail('SAMPLER','Anisotropic nearest minification requires an explicit sampler profile');
-    const maxAnisotropy=mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?Math.max(anisotropy,minAnisotropy):1;
     const data=layered||(cube?!nativeAllocation&&t.image[0]?.isDataTexture===true:t.isDataTexture===true);
     if(!nativeAllocation&&(integral||norm||bpc!==1)&&(!data||video))fail('FORMAT','Integer, signed normalized, half-float and float storage require data textures');
     if(integral&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'||anisotropy!==1))
@@ -705,20 +714,20 @@ function textureInspector(T,{
     const cubeDefault=cube&&nativeAllocation==='default';
     const viewFormat=cubeDefault?'rgba8unorm':srgbColor&&srgbView?'rgba8unorm-srgb':baseFormat,
       format=nativeAllocation==='default'?viewFormat:baseFormat;
-    const sampler={addressModeU:wraps.get(t.wrapS),addressModeV:wraps.get(t.wrapT),magFilter:mag[0],minFilter:filter[0],
-      mipmapFilter:filter[1],lodMinClamp:0,lodMaxClamp:nativeMedia?32:filter[2]?levels-1:0,
-      maxAnisotropy:filterable?maxAnisotropy:(mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?anisotropy:1),...(layered?{addressModeW:wraps.get(wrapR)}:{})};
+    const sampler=mapSampler(t,levels,controls,anisotropy,filterable);
+    if(layered)sampler.addressModeW=wraps.get(wrapR);
     const viewDimension=volume?'3d':array?'2d-array':cube?'cube':'2d';
     // Typed native uploads ignore alpha premultiplication. Ignored source
     // metadata must not change the upload bytes or split compatible residency.
     const premultiplyAlpha=nativePixels&&data?false:t.premultiplyAlpha;
     const key=JSON.stringify([width,height,levels,format,viewFormat,sampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
     return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
-      native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,
+      native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,fixedMap,
       imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
       nativeData:nativeMedia&&data,flipY:t.flipY,premultiplyAlpha,alignment};
   }
+  describe.mapSampler=mapSampler;
   return describe;
 }
 
@@ -794,10 +803,11 @@ export function createGpuThreeTextures(device,{
       if(r.version===t.version)return describe(t,{...options,externalTexture:accepted.externalTexture});
       if(t.isDepthTexture!==true)fail('INITIALIZED','ExternalTexture must be disposed before requesting reinitialization');
     }
-    // WebGL checks Texture.version before reading upload/sampler parameters.
+    // Both rendering paths check Texture.version before reading image data.
+    // Fixed WebGPU maps select sampler state separately at binding time.
     // Video's fallback hook can request a version from the current image, so
     // only a built-in rVFC no-op may reuse accepted video metadata unchanged.
-    if(webglVersioning&&accepted&&r.version===(input?.view??t).version&&
+    if(accepted&&(webglVersioning||accepted.fixedMap)&&r.version===(input?.view??t).version&&
         (!accepted.video||accepted.nativeMedia||
           t.update===T.VideoTexture.prototype.update&&instance(t.image,'HTMLVideoElement')&&
           'requestVideoFrameCallback' in t.image))return accepted;
@@ -812,6 +822,9 @@ export function createGpuThreeTextures(device,{
     // applies them only to a private capture of an image or canvas.
     const d=describe(input?.view??t,options,!!input?.publication.ready,webgpuMaps);
     if(input)d.source=input.publication.source;
+    // WebGPU Textures.updateTexture versions each Texture independently.
+    // Clones sharing a CPU Source may have different published pixels.
+    if(d.fixedMap)d.key+='/'+t.id;
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.
     if(webglVersioning&&d.video&&!d.nativeMedia&&t.version===0&&
@@ -819,7 +832,7 @@ export function createGpuThreeTextures(device,{
     return d;
   }
   function remember(r,d){
-    if(!webglVersioning&&!d.externalTexture||r.description===d)return;
+    if(!webglVersioning&&!d.fixedMap&&!d.externalTexture||r.description===d)return;
     // Warm inspection needs metadata only. Do not keep replaced image/mipmap
     // payloads alive; Source and GPU residency already have their existing owner.
     const {images,uploads,layerUpdates,...description}=d;
@@ -997,12 +1010,12 @@ export function createGpuThreeTextures(device,{
       native(()=>device.queue.submit([encoder.finish()]));
     }finally{tail?.destroy();}
   }
-  // WebGL keeps the last accepted source and sampler until needsUpdate.
+  // Keep the accepted source until the next requested upload.
   // UV transforms and channel selection are live draw state.
   function conditioningSource(t){
-    const r=webglVersioning&&records.get(t);
+    const r=records.get(t);
     const input=queuedDataMap?.(t);
-    return r&&r.version===(input?.view??t).version?r.resource.source:input?.publication.source??t.source;
+    return r&&(webglVersioning||r.description?.fixedMap)&&r.version===(input?.view??t).version?r.resource.source:input?.publication.source??t.source;
   }
   function matchingUV(t,n,roughSampler,normalSampler){
     if(normalSampler.addressModeU!==roughSampler.addressModeU||normalSampler.addressModeV!==roughSampler.addressModeV||
@@ -1607,9 +1620,24 @@ export function createGpuThreeTextures(device,{
     }finally{endBatch();}
   }
   function check(t){live();const d=inspect(t,{initialize:records.has(t)}),r=match(t,d);if(!r)fail('PREPARE','Prepare the current texture storage and sampler before drawing');return {r,d};}
-  function binding(t){
+  function binding(t,slot){
     const {r,d}=check(t),a=r.resource;
-    const result={view:a.view,sampler:a.sampler,samplerDescriptor:Object.freeze({...d.sampler}),version:r.version,sourceVersion:a.sourceVersion,
+    let sampler=a.sampler,samplerDescriptor;
+    if(d.fixedMap&&slot&&d.sampleType==='float'){
+      // Sampler.update observes Texture.version. A newly built material
+      // binding can select different wrapping over the same resident pixels.
+      const {object,material,field}=slot,input=queuedDataMap?.(t)?.view??t;
+      const cache=r.bindings??=new WeakMap(),owner=object??material;
+      let fields=cache.get(owner);
+      if(!fields)cache.set(owner,fields=Object.create(null));
+      let selected=fields[field];
+      if(!selected||selected.version!==input.version||selected.id!==material.id||selected.revision!==material.version){
+        const descriptor=Object.freeze(describe.mapSampler(input,d.levels));
+        selected=fields[field]={version:input.version,id:material.id,revision:material.version,descriptor,sampler:samplerFor(descriptor)};
+      }
+      sampler=selected.sampler;samplerDescriptor=selected.descriptor;
+    }
+    const result={view:a.view,sampler,samplerDescriptor:samplerDescriptor??Object.freeze({...d.sampler}),version:r.version,sourceVersion:a.sourceVersion,
       ...(a.cubeArrayView?{cubeArrayView:a.cubeArrayView}:{}),
       ...(d.layered?{viewDimension:d.viewDimension}:{}),sampleType:d?.sampleType??'float',filtering:(d?.sampleType??'float')==='float'};
     // Bindings precede the frame's upload batch. Read the actual residency
@@ -1723,7 +1751,7 @@ export function createThreeTextureBindings(device,state) {
     }
     return result;
   }
-  function binding(t,reflection=null,{initialize=false}={}){
+  function binding(t,reflection=null,{initialize=false,slot}={}){
     live();
     const checked=b=>{
       const actual=b.sampleType??'float',expected=reflection?.sampleType;
@@ -1763,7 +1791,7 @@ export function createThreeTextureBindings(device,state) {
         ...(shape.cube&&shape.integral?{cubeArrayView:t}:{})});
     }
     let result;
-    try{result=owner.binding(t);}
+    try{result=owner.binding(t,slot);}
     catch(error){
       // The renderer's deferred-preparation boundary recognizes scene errors,
       // not the shared owner's lower-level error namespace.
