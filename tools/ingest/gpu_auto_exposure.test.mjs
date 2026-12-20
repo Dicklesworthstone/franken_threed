@@ -717,7 +717,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
         {binding:3,resource:meter.glareAtlas.view},{binding:4,resource:meter.glareAtlas.sampler},
         pipeline===forward?{binding:7,resource:depth.createView()}:{binding:2,resource:{buffer:meter.stateBuffer}}]});
       const withDepth=bind(forward),withoutDepth=bind(colorOnly);
-      async function sample(active,alpha,centers=null,pipeline=forward,radius=3,projection=null){
+      async function sample(active,alpha,centers=null,pipeline=forward,radius=3,projection=null,invalid=0){
         const data=new Uint16Array(512*288*4);
         for(let i=0;i<512*288;i++){
           const x=i%512,y=Math.floor(i/512);
@@ -726,6 +726,7 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
           if(lit){data[4*i]=centers?0x5c00:0x5000;data[4*i+1]=centers?0x5800:0x4800;}
           data[4*i+3]=lit?alpha:x===253?0x3800:0x3c00;
         }
+        if(invalid)data[4*(144*512+254)]=invalid;
         device.queue.writeTexture({texture:input},data,{bytesPerRow:4096},size);
         const packet=new Float32Array([1,0,0,0,...(projection??[0,0]),Number(active),0,.5,0,.4,0]);
         new Uint32Array(packet.buffer).set([projection?7:0,1,1],1);
@@ -751,6 +752,9 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const left=await sample(true,0x3c00,[160]);
       const right=await sample(true,0x3c00,[352]);
       const closed=await sample(true,0x3c00,[]);
+      const malformed=[];
+      for(const bits of [0x7c00,0x7e00])
+        malformed.push(await sample(true,0x3c00,[],forward,3,null,bits));
       const twin=await sample(true,0x3c00,[160,352]);
       const transparent=await sample(true,0,[160]);
       const noDepth=await sample(true,0x3c00,[160],colorOnly);
@@ -761,10 +765,11 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       for(const projection of [[-.5,.001],[0,.5],[0,0]])
         shifted.push((await sample(true,0x3c00,null,colorOnly,3,projection)).shoulder);
       meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
-      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,shifted,uncapturedErrors};
+      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,shifted,malformed,uncapturedErrors};
     })()`);
     assert.deepEqual(result.uncapturedErrors,[]);
     const {on,off,hidden}=result;
+    for(const bad of result.malformed)assert.deepEqual(bad,result.closed,'invalid radiance cannot light its neighbors');
     assert.equal(on.exposure,off.exposure);
     assert.equal(result.half.exposure,on.exposure);
     for(const [i,v] of on.shoulder.entries()) assert.ok(Math.abs(result.half.shoulder[i]*2-v)<=1);

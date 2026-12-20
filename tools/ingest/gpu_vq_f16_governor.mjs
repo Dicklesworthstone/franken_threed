@@ -196,7 +196,8 @@ override extract_scale: f32 = 1.0;
 export const ANIMATION_BLOOM_DUAL_KAWASE_F16_WGSL = dualKawaseF16Wgsl();
 
 // Shared by both resolve precisions. Depth and motion stay in f32.
-export const TSR_DEPTH_WGSL = /* wgsl */ `
+export const tsrDepthShader = age => /* wgsl */ `
+const TRACK_AGE = ${age};
 struct TsrParams {
   in_width: u32,
   in_height: u32,
@@ -226,12 +227,39 @@ struct TsrParams {
 @group(0) @binding(6) var reactive_flags: texture_2d<f32>;
 @group(0) @binding(7) var linear_depth: texture_2d<f32>;
 @group(0) @binding(8) var history_depth: texture_2d<f32>;
-@group(0) @binding(9) var depth_out: texture_storage_2d<r32float, write>;
+@group(0) @binding(9) var depth_out: texture_storage_2d<${age?'rg32float':'r32float'}, write>;
 
-fn record_depth(coord: vec2i, pixel: vec2i) -> f32 {
+// Each invocation starts with one current sample. Add only history that
+// survived the same depth and coverage tests as the reconstructed color.
+var<private> accepted_age: f32;
+var<private> retained_age: f32;
+fn temporal_weight(speed:f32,alpha:f32,reject:f32) -> f32 {
+  if(!TRACK_AGE || (tp.flags & 1u)==0u){return alpha;}
+  retained_age=min(31.0,accepted_age)*(1.0-smoothstep(0.0,8.0,speed)*0.75)*(1.0-reject);
+  return max(alpha,1.0/(1.0+retained_age));
+}
+fn publish_history(pixel:vec2i,z:f32,color:vec4f) {
+  textureStore(depth_out,pixel,vec4f(z,1.0+retained_age,0,0));
+  textureStore(resolved_out,pixel,color);
+}
+
+fn finite_hdr(rgb:vec3f) -> vec3<bool> {
+  return bitcast<vec3u>(abs(rgb))<vec3u(0x7f800000u);
+}
+fn clean_hdr(rgb:vec3f) -> vec3f {
+  return select(vec3f(0),clamp(rgb,vec3f(0),vec3f(65504)),finite_hdr(rgb));
+}
+
+// In a flat region clipping alone makes a flash look like a perfect match.
+// Compare the original history to the local distribution before crediting it.
+fn history_change(previous:vec3f,mean:vec3f,sigma:vec3f) -> f32 {
+  let delta=abs(previous-mean)/(vec3f(0.003+0.115*mean.x)+2.0*sigma);
+  return smoothstep(1.2,2.3,max(delta.x,max(delta.y,delta.z)));
+}
+
+fn current_depth(coord: vec2i) -> f32 {
   var z = 0.0;
   if ((tp.flags & 1u) != 0u) { z = textureLoad(linear_depth, coord, 0).x; }
-  textureStore(depth_out, pixel, vec4f(z, 0, 0, 0));
   return z;
 }
 
@@ -285,7 +313,9 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,ve
   let tolerance = depth_tolerance(expected);
   let extent = vec2i(i32(tp.out_width), i32(tp.out_height));
   if (all(uv == prev)) {
-    let old = textureLoad(history_depth, vec2i(uv * vec2f(extent)), 0).x;
+    let prior = textureLoad(history_depth, vec2i(uv * vec2f(extent)), 0);
+    let old = prior.x;
+    if (TRACK_AGE) { accepted_age=prior.y; }
     return select(0u, 2u, old > 0.0 && abs(old - expected) <= tolerance);
   }
   let at = prev * vec2f(extent) - 0.5;
@@ -302,7 +332,8 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,ve
       let outside = (x < first.x || x > last.x);
       let vertical = (y < first.y || y > last.y);
       if (outside && vertical) { continue; }
-      let old = textureLoad(history_depth, clamp(vec2i(x,y),vec2i(0),extent-1), 0).x;
+      let prior = textureLoad(history_depth, clamp(vec2i(x,y),vec2i(0),extent-1), 0);
+      let old = prior.x;
       if (!(old > 0.0 && abs(old - expected) <= tolerance)) {
         if (!outside && !vertical) {
           let corner = vec2i(x,y) - first;
@@ -312,10 +343,14 @@ fn history_support(uv: vec2f, projected: vec3f, z: f32, partial: ptr<function,ve
           invalid |= 1u << u32(corner.x + 2*corner.y);
         }
         support = 1u;
+      } else if (TRACK_AGE && !outside && !vertical) {
+        let w = select(1.0-fract(at), fract(at), vec2i(x,y)!=first);
+        accepted_age+=prior.y*w.x*w.y;
       }
     }
   }
   if (invalid == 0u) { return support; }
+  if (TRACK_AGE) { accepted_age/=1.0-missing; }
   // Hardware bilinear sampling would mix the occluder into the surviving
   // color. Fetch only the valid taps, using the same clamp-to-edge rule.
   var color = vec3f(0);
@@ -381,14 +416,15 @@ fn sample_history(support: u32, partial: vec4f, uv: vec2f, prev: vec2f, pixel: v
   else if (all(prev == uv)) { rgb = textureLoad(history_hdr, pixel, 0).rgb; }
   else if (support == 1u) { rgb = textureSampleLevel(history_hdr, linear_sampler, prev, 0.0).rgb; }
   else { rgb = sample_history_catmull_rom(prev); }
-  return clamp(rgb, vec3f(0), vec3f(65504));
+  return rgb;
 }
 `;
+export const TSR_DEPTH_WGSL = tsrDepthShader(false);
 
 /** TsrParams occupies 80 bytes. Variance clipping and blending run in f16. */
-export const TEX_TSR_TAA_RESOLVE_F16_WGSL = /* wgsl */ `
+export const tsrResolveF16 = age => /* wgsl */ `
 enable f16;
-${TSR_DEPTH_WGSL}
+${tsrDepthShader(age)}
 
 fn rgb_to_ycocg_h(c: vec3<f16>) -> vec3<f16> {
   let y = dot(c, vec3<f16>(0.25h, 0.5h, 0.25h));
@@ -428,27 +464,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let unjitter_px = uv * in_dim + vec2<f32>(tp.jitter_x, tp.jitter_y);
   let unjitter_uv = clamp(unjitter_px / tex_dim, active_min, active_max);
   let cur_rgba = textureSampleLevel(current_hdr, linear_sampler, unjitter_uv, 0.0);
-  let cur_f32 = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+  let cur_f32 = clean_hdr(cur_rgba.rgb);
 
   let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
   let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
-  let surface_z = record_depth(in_coord, out_coord);
-  if (tp.reset_history != 0u) {
-    textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
-    return;
-  }
-
-  if (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5) {
-    textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
+  let surface_z = current_depth(in_coord);
+  if (tp.reset_history != 0u || !all(finite_hdr(cur_rgba.rgb)) ||
+      (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5)) {
+    publish_history(out_coord,surface_z,vec4f(cur_f32,cur_rgba.a));
     return;
   }
 
   // Exact unbiased 1/(N+1) progressive running mean stays f32 for clean 64-spp convergence
   if (tp.progressive_n > 0u) {
-    let hist_exact = clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let hist_exact = clean_hdr(textureLoad(history_hdr, out_coord, 0).rgb);
     let w_cur = 1.0 / f32(tp.progressive_n + 1u);
     let settled = mix(hist_exact, cur_f32, w_cur);
-    textureStore(resolved_out, out_coord, vec4<f32>(clamp(settled, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
+    publish_history(out_coord,surface_z,vec4f(clean_hdr(settled),cur_rgba.a));
     return;
   }
 
@@ -458,13 +490,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var partial = vec4f(0,0,0,1);
   let support = history_support(uv, projected, surface_z, &partial);
   if (support == 0u) {
-    textureStore(resolved_out, out_coord, vec4<f32>(cur_f32, cur_rgba.a));
+    publish_history(out_coord,surface_z,vec4f(cur_f32,cur_rgba.a));
     return;
   }
 
-  let hist_raw = sample_history(support, partial, uv, prev_uv, out_coord);
+  let sample = sample_history(support, partial, uv, prev_uv, out_coord);
+  if (!all(finite_hdr(sample))) {
+    publish_history(out_coord,surface_z,vec4f(cur_f32,cur_rgba.a));
+    return;
+  }
+  let hist_raw = clamp(sample,vec3f(0),vec3f(65504));
   if (all(hist_raw == cur_f32)) {
-    textureStore(resolved_out, out_coord, vec4f(cur_f32, cur_rgba.a));
+    _ = temporal_weight(length(vel*out_dim),0.0,1.0-partial.a);
+    publish_history(out_coord,surface_z,vec4f(cur_f32,cur_rgba.a));
     return;
   }
   // 3x3 YCoCg variance box in f16 after compression to [0, 1].
@@ -474,7 +512,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
       let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
-      let c_s = clamp(textureLoad(current_hdr, sc, 0).rgb, vec3f(0), vec3f(65504));
+      let c_s = clean_hdr(textureLoad(current_hdr, sc, 0).rgb);
       let s = rgb_to_ycocg_h(tonemap_weight_h(vec3h(c_s * exposure)));
       m1 += s;
       m2 += s * s;
@@ -487,7 +525,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_min = mean - sigma * gamma_h;
   let box_max = mean + sigma * gamma_h;
 
-  let hist_y = clamp(rgb_to_ycocg_h(tonemap_weight_h(vec3h(hist_raw * exposure))), box_min, box_max);
+  let previous = rgb_to_ycocg_h(tonemap_weight_h(vec3h(hist_raw * exposure)));
+  let hist_y = clamp(previous, box_min, box_max);
   let hist_clamped = ycocg_to_rgb_h(hist_y);
 
   let cur_tm = tonemap_weight_h(vec3h(cur_f32 * exposure));
@@ -498,11 +537,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let scale = max(0.002h, max(peak.r, max(peak.g, peak.b)));
   let delta = abs(hist_clamped - cur_tm);
   var reject = smoothstep(0.4h * scale, 0.8h * scale, max(delta.r, max(delta.g, delta.b)));
+  if (TRACK_AGE && (tp.flags & 1u)!=0u) {
+    reject=max(reject,f16(history_change(vec3f(previous),vec3f(mean),vec3f(sigma))));
+  }
   if (support == 3u) { reject = mix(1.0h, reject, f16(partial.a)); }
-  let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, mix(alpha, 1.0h, reject)));
-  textureStore(resolved_out, out_coord, vec4<f32>(clamp(vec3f(blended) / exposure, vec3f(0), vec3f(65504)), cur_rgba.a));
+  let weight=temporal_weight(speed,f32(alpha),f32(reject));
+  let blended = untonemap_weight_h(mix(hist_clamped, cur_tm, mix(f16(weight), 1.0h, reject)));
+  publish_history(out_coord,surface_z,vec4f(clean_hdr(vec3f(blended)/exposure),cur_rgba.a));
 }
 `;
+export const TEX_TSR_TAA_RESOLVE_F16_WGSL = tsrResolveF16(false);
 
 /**
  * Feature-gated `enable f16;` Half-Res SSGI / Bent-Normal Temporal Accumulation shader.

@@ -1055,6 +1055,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           // on the zero-storage-ingress texture-native visual pipeline.
           const vpReady = createGpuTextureVisualPipeline(device, {
             visualPreset: activePreset.name,
+            temporalAge: requested.maxBytes === undefined,
             sampleCount: hdr.sampleCount,
             outputFormat: 'rgba16float',
             enableAutoExposure: false,

@@ -46,8 +46,8 @@ import {createGpuSsgiBitmaskPass, BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL, SSGI_T
 import {
   BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL,
   SSGI_TEMPORAL_ACCUM_F16_WGSL,
-  TEX_TSR_TAA_RESOLVE_F16_WGSL,
-  TSR_DEPTH_WGSL,
+  tsrResolveF16,
+  tsrDepthShader,
   resolveShaderF16Enabled,
 } from './gpu_vq_f16_governor.mjs';
 import {
@@ -1244,8 +1244,8 @@ fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
  * Uses depth-validated 5-tap Catmull-Rom history with a bilinear fallback,
  * 3x3 YCoCg variance clipping anti-ghosting, and Reinhard-luma HDR weighting.
  */
-export const TEX_TSR_TAA_RESOLVE_WGSL = /* wgsl */ `
-${TSR_DEPTH_WGSL}
+export const tsrResolveF32 = age => /* wgsl */ `
+${tsrDepthShader(age)}
 
 fn rgb_to_ycocg(c: vec3<f32>) -> vec3<f32> {
   return vec3<f32>(
@@ -1290,27 +1290,23 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let unjitter_px = uv * in_dim + vec2<f32>(tp.jitter_x, tp.jitter_y);
   let unjitter_uv = clamp(unjitter_px / tex_dim, active_min, active_max);
   let cur_rgba = textureSampleLevel(current_hdr, linear_sampler, unjitter_uv, 0.0);
-  let cur = clamp(cur_rgba.rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+  let cur = clean_hdr(cur_rgba.rgb);
 
   let in_max = vec2<i32>(i32(tp.in_width) - 1, i32(tp.in_height) - 1);
   let in_coord = clamp(vec2<i32>(unjitter_px), vec2<i32>(0), in_max);
-  let surface_z = record_depth(in_coord, out_coord);
-  if (tp.reset_history != 0u) {
-    textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
-    return;
-  }
-
-  if (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5) {
-    textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
+  let surface_z = current_depth(in_coord);
+  if (tp.reset_history != 0u || !all(finite_hdr(cur_rgba.rgb)) ||
+      (tp.has_reactive != 0u && textureLoad(reactive_flags, in_coord, 0).r > 0.5)) {
+    publish_history(out_coord,surface_z,vec4f(cur,cur_rgba.a));
     return;
   }
 
   // F3D-VQ2.14 Idle Progressive Accumulation: exact unbiased 1/(N+1) running mean without variance clipping!
   if (tp.progressive_n > 0u) {
-    let hist_exact = clamp(textureLoad(history_hdr, out_coord, 0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+    let hist_exact = clean_hdr(textureLoad(history_hdr, out_coord, 0).rgb);
     let w_cur = 1.0 / f32(tp.progressive_n + 1u);
     let settled = mix(hist_exact, cur, w_cur);
-    textureStore(resolved_out, out_coord, vec4<f32>(clamp(settled, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
+    publish_history(out_coord,surface_z,vec4f(clean_hdr(settled),cur_rgba.a));
     return;
   }
 
@@ -1320,15 +1316,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var partial = vec4f(0,0,0,1);
   let support = history_support(uv, projected, surface_z, &partial);
   if (support == 0u) {
-    textureStore(resolved_out, out_coord, vec4<f32>(cur, cur_rgba.a));
+    publish_history(out_coord,surface_z,vec4f(cur,cur_rgba.a));
     return;
   }
 
-  let hist_raw = sample_history(support, partial, uv, prev_uv, out_coord);
+  let sample = sample_history(support, partial, uv, prev_uv, out_coord);
+  if (!all(finite_hdr(sample))) {
+    publish_history(out_coord,surface_z,vec4f(cur,cur_rgba.a));
+    return;
+  }
+  let hist_raw = clamp(sample,vec3f(0),vec3f(65504));
   // Identical samples need neither neighbourhood clipping nor a lossy
   // round trip through the HDR weighting function.
   if (all(hist_raw == cur)) {
-    textureStore(resolved_out, out_coord, vec4f(cur, cur_rgba.a));
+    _ = temporal_weight(length(vel*out_dim),0.0,1.0-partial.a);
+    publish_history(out_coord,surface_z,vec4f(cur,cur_rgba.a));
     return;
   }
   // 3x3 YCoCg neighborhood variance bounding box (in active internal resolution)
@@ -1338,7 +1340,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
       let sc = clamp(in_coord + vec2<i32>(dx, dy), vec2<i32>(0), in_max);
-      let c_s = clamp(textureLoad(current_hdr, sc, 0).rgb, vec3f(0), vec3f(65504));
+      let c_s = clean_hdr(textureLoad(current_hdr, sc, 0).rgb);
       let s = rgb_to_ycocg(tonemap_weight(c_s * exposure));
       m1 += s;
       m2 += s * s;
@@ -1349,7 +1351,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let box_min = mean - sigma * tp.variance_gamma;
   let box_max = mean + sigma * tp.variance_gamma;
 
-  let hist_y = clamp(rgb_to_ycocg(tonemap_weight(hist_raw * exposure)), box_min, box_max);
+  let previous = rgb_to_ycocg(tonemap_weight(hist_raw * exposure));
+  let hist_y = clamp(previous, box_min, box_max);
   let hist_clamped = ycocg_to_rgb(hist_y);
 
   let cur_tm = tonemap_weight(cur * exposure);
@@ -1362,12 +1365,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let scale = max(0.002, max(peak.r, max(peak.g, peak.b)));
   let delta = abs(hist_clamped - cur_tm);
   var reject = smoothstep(0.4 * scale, 0.8 * scale, max(delta.r, max(delta.g, delta.b)));
+  if (TRACK_AGE && (tp.flags & 1u)!=0u) {
+    reject=max(reject,history_change(previous,mean,sigma));
+  }
   if (support == 3u) { reject = mix(1.0, reject, partial.a); }
-  let blended = untonemap_weight(mix(hist_clamped, cur_tm, mix(alpha, 1.0, reject))) / exposure;
-  textureStore(resolved_out, out_coord, vec4<f32>(clamp(blended, vec3<f32>(0.0), vec3<f32>(65504.0)), cur_rgba.a));
+  let weight=temporal_weight(speed,alpha,reject);
+  let blended = untonemap_weight(mix(hist_clamped, cur_tm, mix(weight, 1.0, reject))) / exposure;
+  publish_history(out_coord,surface_z,vec4f(clean_hdr(blended),cur_rgba.a));
 }
 `;
 
+export const TEX_TSR_TAA_RESOLVE_WGSL = tsrResolveF32(false);
 export const FUSED_OUTPUT_UNIFORM_BYTES = 96;
 
 export function packFusedOutputUniforms({
@@ -1605,6 +1613,7 @@ fn fo_tonemap(input_color: vec3<f32>, exposure: f32, uv: vec2<f32>) -> vec3<f32>
  */
 export async function createGpuTextureVisualPipeline(device, {
   visualPreset = 'studio',
+  temporalAge = true,
   outputFormat = 'rgba8unorm',
   enableAutoExposure = true,
   enableAtmosphere = false,
@@ -1623,7 +1632,11 @@ export async function createGpuTextureVisualPipeline(device, {
 
   const usingShaderF16 = resolveShaderF16Enabled(device, shaderF16, {isParity: preset.isParity});
   const activeBilateralWgsl = usingShaderF16 ? BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL : BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL;
-  const activeTsrWgsl = usingShaderF16 ? TEX_TSR_TAA_RESOLVE_F16_WGSL : TEX_TSR_TAA_RESOLVE_WGSL;
+  // Keep full precision depth and sample age in one read. An explicit
+  // memory cap retains the existing depth-only attachment and resolve.
+  const trackAge = temporalAge && preset.taa.enabled;
+  const depthHistoryFormat = trackAge ? 'rg32float' : 'r32float';
+  const activeTsrWgsl = (usingShaderF16 ? tsrResolveF16 : tsrResolveF32)(trackAge);
   const activeSsgiTemporalWgsl = usingShaderF16 ? SSGI_TEMPORAL_ACCUM_F16_WGSL : SSGI_TEMPORAL_ACCUM_WGSL;
 
   const inlineDepth = sampleCount === 1 && !ssgiPassBuilder;
@@ -1869,8 +1882,8 @@ export async function createGpuTextureVisualPipeline(device, {
         trackT('f3d-tv-tsr-hist1', outW, outH, 'rgba16float', COPY_DST),
       ],
       tsrDepth: [
-        trackT('f3d-tv-tsr-z0', outW, outH, 'r32float'),
-        trackT('f3d-tv-tsr-z1', outW, outH, 'r32float'),
+        trackT('f3d-tv-tsr-z0', outW, outH, depthHistoryFormat),
+        trackT('f3d-tv-tsr-z1', outW, outH, depthHistoryFormat),
       ],
       motionBlurOut: (() => {
         let texture = shareBlur ? blurSlot : null;

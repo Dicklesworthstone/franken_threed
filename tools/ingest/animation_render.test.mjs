@@ -1406,6 +1406,73 @@ test("a glazed room can mix unlit and shaded draws without a dangling sun shader
   } finally { r.dispose(); }
 });
 
+if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw shaders with the dry and water room bindings", async () => {
+  const { launchChromeWebGpuSession } = await import("../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs");
+  const chrome = await launchChromeWebGpuSession({requireHardware:true});
+  try {
+    const modules = [];
+    for (const water of [false, true]) {
+      const d = deviceSpy();
+      d.createTexture = desc => ({...desc, createView:view=>({view}), destroy(){}});
+      d.createSampler = desc => desc;
+      const surfaceLight = createSurfaceLight(d, { water, glossy:true, glazing:true, propShadows:true,
+        mixedDaylight:!water, filteredContacts:true, filteredProbes:true });
+      const r = await createGpuAnimationRenderer(d, {threeLights:true, visualQuality:{forwardStudio:true, surfaceLight}});
+      try {
+        const mesh = await r.addMesh(normalGpu(), {
+          shading:"metallic-roughness", baseColorTexture:texture(), texCoords:uvTriangle(),
+        });
+        r.render(frame([mesh], {lighting:lighting()}));
+        const {code} = d.passes.flatMap(p=>p.draws).at(-1).pipeline.fragment.module;
+        assert.match(code, /fn surface_finish/);
+        assert.match(code, /fn filtered_axis/);
+        modules.push({name:water?"pool":"dry",code});
+      } finally { r.dispose(); }
+    }
+    const result = await chrome.verifyWgslModules(modules);
+    assert.ok(result.ok, result.error);
+    for (const mod of result.result) assert.ok(mod.ok, JSON.stringify(mod));
+    // A grazing pan sees two tile rows per pixel but resolves the other
+    // axis. Reversing and rotating its UVs must preserve the joint.
+    const sample = await chrome.runGpuScript(`async ({device}, code) => {
+      const module=device.createShaderModule({code});
+      const pipeline=await device.createRenderPipelineAsync({layout:'auto',
+        vertex:{module,entryPoint:'strip'},fragment:{module,entryPoint:'tile',targets:[{format:'rgba16float'}]}});
+      const texture=device.createTexture({size:[32,2],format:'rgba16float',usage:17});
+      const read=device.createBuffer({size:512,usage:9});
+      const enc=device.createCommandEncoder();
+      const pass=enc.beginRenderPass({colorAttachments:[{view:texture.createView(),loadOp:'clear',storeOp:'store'}]});
+      pass.setPipeline(pipeline);pass.draw(3);pass.end();
+      enc.copyTextureToBuffer({texture},{buffer:read,bytesPerRow:256},[32,2]);
+      device.queue.submit([enc.finish()]);await read.mapAsync(1);
+      const row=Array.from(new Float16Array(read.getMappedRange()));
+      read.unmap();read.destroy();texture.destroy();return row;
+    }`, modules[0].code+`
+      @vertex fn strip(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
+        return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1);
+      }
+      @fragment fn tile(@builtin(position) p:vec4f)->@location(0) vec4f {
+        let uv=vec2f((p.x-0.5)/32.0,p.y*2.0);
+        let n=vec3f(0,1,0);
+        let w=vec3f(p.x,0,p.y);
+        let a=surface_finish(n,w,uv,vec3f(1),0.4,2);
+        let b=surface_finish(n,w,-uv.yx,vec3f(1),0.4,33);
+        let axis=vec2f(0.25/512.0,0);
+        let offset=vec2f((p.x-0.5)/(32.0*512.0),0);
+        let fit=compact_mirror(vec2f(0.5)+offset,select(axis,axis+axis.yx,p.y>1.0),axis.yx);
+        return vec4f(a.w,b.w,glaze_albedo,f32(fit));
+      }`);
+    assert.ok(sample.ok, sample.error);
+    const row=sample.result;
+    assert.ok(row[0]>.7 && Math.abs(row[64]-.41)<.002);
+    for (let i=0;i<64;i++) {
+      assert.equal(row[4*i],row[4*i+1]);
+      assert.equal(row[4*i+2],1,"authored joints keep their original albedo");
+      assert.equal(row[4*i+3],Number(i<8 || (i>24 && i<32)),"rotated and boundary taps keep four samples");
+    }
+  } finally { await chrome.close(); }
+});
+
 test("studio relief follows each accepted draw and leaves authored normal maps alone", async () => {
   for (const forwardStudio of [true, false]) {
     const d = deviceSpy();

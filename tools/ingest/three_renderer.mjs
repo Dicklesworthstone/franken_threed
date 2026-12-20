@@ -533,6 +533,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             if (previous && previous.key === key && previous.glRows === glRows && (previous.clipping || !clipping) &&
                 (!room || previous.room && (!room.glossy || previous.room.glossy) &&
                   room.singlePlane === previous.room.singlePlane && room.volume === previous.room.volume &&
+                  room.filteredContacts === previous.room.filteredContacts &&
+                  room.filteredProbes === previous.room.filteredProbes &&
+                  (!room.mixedDaylight || previous.room.mixedDaylight) &&
                   (!room.large || previous.room.large) &&
                   (!room.panorama || previous.room.panorama || previous.room.water) &&
                   (room.mapCount ?? 4) <= (previous.room.mapCount ?? 4) &&

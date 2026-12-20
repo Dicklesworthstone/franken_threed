@@ -159,7 +159,16 @@ export function packAutoExposureUniforms({
   return buf;
 }
 
+const METER_COLOR_WGSL = /* wgsl */ `
+// Test before clamping. An infinite component would otherwise become
+// a peak highlight and can drive the whole frame's iris.
+fn meter_color(rgb:vec3f) -> vec3f {
+  let finite=bitcast<vec3u>(abs(rgb))<vec3u(0x7f800000u);
+  return select(vec3f(0),clamp(rgb,vec3f(0),vec3f(65504)),finite);
+}
+`;
 const AUTO_EXPOSURE_PARAMS_WGSL = /* wgsl */ `
+${METER_COLOR_WGSL}
 struct AutoExposureParams {
   width: u32,
   height: u32,
@@ -176,7 +185,7 @@ struct AutoExposureParams {
 }
 
 fn f3d_luma_to_bin(rgb: vec3<f32>, min_log_lum: f32, inv_log_range: f32) -> u32 {
-  let clean = clamp(rgb, vec3<f32>(0.0), vec3<f32>(65504.0));
+  let clean = meter_color(rgb);
   let lum = dot(clean, vec3<f32>(0.2126, 0.7152, 0.0722));
   if (!(lum > 1e-4)) {
     return 0u;
@@ -219,7 +228,7 @@ fn bright_sample(p:vec2f) -> vec4f {
   let uv=p/vec2f(256,144);
   let size=textureDimensions(hdr_color);
   let s=textureSampleLevel(hdr_color,glare_filter,select(uv,uv.yx,size.y>size.x),0.0);
-  let c=clamp(s.rgb,vec3f(0),vec3f(65504));
+  let c=meter_color(s.rgb);
   let peak=max(c.r,max(c.g,c.b));
   // Clamp outliers as a single radiance vector to retain the hue of a glint.
   let luma=dot(c,vec3f(0.2126,0.7152,0.0722));
@@ -337,7 +346,7 @@ fn main(
     if (bin != 0u) {
       atomicAdd(&local_hist[bin], weight);
       if ((params.flags & 16u) != 0u && params.max_exposure > 1.0) {
-        let c = clamp(rgb, vec3f(0), vec3f(65504));
+        let c = meter_color(rgb);
         let chroma = max(c.r,max(c.g,c.b)) - min(c.r,min(c.g,c.b));
         // Ramp over the last stop of channel separation before linear white.
         // Leave dim colors alone even when most of the frame is saturated.
@@ -522,6 +531,7 @@ export const AUTO_EXPOSURE_ADAPT_WGSL = adaptationShader(false);
 
 // Quarter-Res 64x36x32 Homogeneous Bilateral-Grid Splat (zero atomics, 40 workgroups total!)
 const BILATERAL_GRID_SPLAT_WGSL = /* wgsl */ `
+${METER_COLOR_WGSL}
 struct BilateralSplatParams {
   width: u32,
   height: u32,
@@ -558,7 +568,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let py = clamp(i32(floor(y0 + ((f32(j) + 0.5) * 0.25) * sy)), 0, max_px.y);
     for (var i: u32 = 0u; i < 4u; i = i + 1u) {
       let px = clamp(i32(floor(x0 + ((f32(i) + 0.5) * 0.25) * sx)), 0, max_px.x);
-      let rgb = clamp(textureLoad(hdr_color, vec2<i32>(px, py), 0).rgb, vec3<f32>(0.0), vec3<f32>(65504.0)) * exp_mult;
+      let rgb = meter_color(textureLoad(hdr_color, vec2<i32>(px, py), 0).rgb) * exp_mult;
       let lum = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
       if (!(lum > 1e-5)) { continue; }
       let log_l = clamp(log2(lum), bp.min_log, bp.min_log + 1.0 / max(bp.inv_log_range, 1e-5));
