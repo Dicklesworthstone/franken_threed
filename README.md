@@ -151,6 +151,8 @@ the app returns to one, then meters the current view again. In this
 manual mode a single point light inside an emissive mesh can still show
 a small halo. The center of the lamp must be bright at the selected
 exposure and match the visible depth.
+The meter and glare extraction ignore non-finite color components so a
+malformed highlight cannot drive exposure for the entire frame.
 
 For a neutral, untextured Phong floor that receives a directional shadow
 with depth writes disabled, Forward Studio shapes the light across the
@@ -232,6 +234,10 @@ when dark joints line up with both texture edges. On glossy, upward-facing
 tiles with roughness below 0.32, Studio simulates a thin patchy film that
 smooths the glaze and darkens the pores. The effect fades with distance
 and leaves authored normal, bump, roughness and metalness maps in control.
+At a grazing angle, Studio filters the two directions of the grid
+separately. Joints running toward the camera can stay sharp even when
+several rows fit in a pixel. Detected dark joints in the color map
+keep their authored shading.
 
 Inspired by [Afterlight’s Buanderie](https://afterlight-piscine-des-ormes.openai.chatgpt.site/?start=buanderie),
 Studio integrates light over each emitting rectangle. Strips longer than
@@ -266,18 +272,27 @@ rough reflections. Fully metallic uncharted props skip diffuse lookups.
 Where a dry mirror completely covers a sharp reflection, the shader can
 skip the hidden room ray. Partial coverage, broad reflections and water
 that needs the ray distance retain their respective lighting paths.
+Studio checks the corrected reflection position before reading color.
+An axis-aligned footprint inside one bilinear cell needs one color
+sample. Rotated footprints and those crossing a cell keep four.
 Charts share 65,536 texels according to surface area
 and accumulate 128 to 768 samples per texel across rendered frames.
 Camera movement preserves the bake. In dry rooms lit by a directional
 light and its inferred sky, changing the light’s intensity preserves the
-accumulated paths. Independent ambient light, emissive panels and panorama
-lighting require a fresh bake when the sun changes. In dry rooms, a fixed
+accumulated paths. In eligible dry rooms with ambient light, emissive
+panels or a panorama, Studio stores the sun contribution separately.
+This costs about 4.18 MiB and lets the sun dim without changing the
+other sources or restarting the bake. In dry rooms, a fixed
 spotlight or point light can reuse its bounce as its intensity changes.
 Emissive panels keep their own illumination. Moving a partition rebuilds
 the affected lighting.
 Within a probe cell, an axis-aligned opaque panel spanning the entire
 cross-section limits interpolation to the same side of the wall. Partial
 panels, panes of glass and ambiguous splits keep the ordinary blend.
+With opaque props and spare texture bindings, Studio also writes a
+filterable copy of the six directional colors during the bake. It adds
+54 KiB, or 108 KiB with separate sunlight. Values outside the normal
+half-float range use the original full-precision samples.
 
 The strongest spotlight (or the strongest
 point light when no spotlight is present) samples 12 directions for one
@@ -329,6 +344,14 @@ the lowest 6.5% of the uploaded mesh and reuses it across moves, turns
 around the vertical axis and scale changes. Touching round plinth layers
 can share one footprint. The eight existing contact slots go to instanced
 boxes first, then to the largest eligible footprints.
+
+In rooms with sunlight or water, eligible rigid props also cast a
+floor shadow. With a spare texture binding, Studio filters the two
+outer rings when the footprint changes and keeps the sharp center
+separate. Both layers together use 9 MiB. Camera motion and lighting
+changes reuse them. The soft part shades indirect light, leaving
+reflections intact. The center limits light leaking under a sunlit
+prop. Tight binding budgets keep the original packed floor samples.
 
 This approximation requires a complete indexed draw with packed XYZ
 positions, at most 16,384 vertices and at most 98,304 indices. Tilted
@@ -643,6 +666,13 @@ If the rejected central samples carry less than one eighth of the
 bilinear weight, the filter rebalances the remaining samples and reduces
 their influence. At one eighth or more it uses the current frame alone.
 The current frame always supplies alpha.
+With temporal reconstruction enabled, the same depth checks determine
+how many previous samples still belong to the pixel. Motion and light
+changes shorten that history. A cut, a newly exposed surface or an
+invalid sample resets it. The two depth histories use eight additional
+bytes per output pixel in total (15.82 MiB at 1080p). An explicit HDR
+target budget keeps the compact depth histories. Forward Studio
+allocates neither history.
 
 With an explicit Studio or Cinematic preset, `--visual-adaptive-governor`
 allows the renderer to adjust internal resolution and effects on eligible
