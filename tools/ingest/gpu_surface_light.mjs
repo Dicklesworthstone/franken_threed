@@ -43,7 +43,10 @@ struct Room {
   images: array<u32,ROOM_IMAGE_WORDS>,
   emitters: array<Emitter,${PATCHES}>,
   lobes: array<vec4f,ROOM_LOBES>, // resolved directional RGB, accumulated path weight
-  panelFlux: array<vec4f,ROOM_CELLS>,
+  panelFlux: array<vec4f,ROOM_CELLS-ROOM_PROBES>,
+  // Probes use panelAxes. Reuse their former direct slots for unordered
+  // face links (48*48 masks fit exactly in 1152 vec4s).
+  links: array<vec2u,2u*ROOM_PROBES>,
   chartMoment: array<vec4f,ROOM_CELLS>, // probe tail holds cell separators
   panelAxes: array<vec4f,ROOM_LOBES>,
   radiance: array<vec4f,ROOM_CELLS>,
@@ -337,7 +340,9 @@ ${common}
 @compute @workgroup_size(8,8)
 fn sun_main(@builtin(global_invocation_id) gid:vec3u){
   let i=gid.x+gid.y*${SUN_GRID}u;
-  room.columns[i]=vec2u(0);
+  let last=ROOM_SUN_BASE+i;
+  room.columns[last]=vec2u(0);
+  if(ROOM_SUN_BASE>0u && room.sunlight.w>1.0){room.columns[i]=vec2u(0);}
   let uv=(vec2f(gid.xy)+0.5)/${SUN_GRID}.0-0.5;
   let span=room.bounds.w*7.0;
   let center=room.bounds.xyz+2.0*room.bounds.w;
@@ -345,7 +350,8 @@ fn sun_main(@builtin(global_invocation_id) gid:vec3u){
   let d=-room.sun.xyz;
   var t=0.0;
   var tint=vec3f(1);
-  for(var layer=0;layer<8;layer++){
+  var overflow=0u;
+  for(var layer=0;layer<=i32(room.state.x);layer++){
     let hit=room_hit(entry+t*d,d,span-t);
     if(hit.id>=0 && room.panels[hit.id].n.w<0.0){
       // Preserve the illumination reaching the water even in open air.
@@ -358,14 +364,22 @@ fn sun_main(@builtin(global_invocation_id) gid:vec3u){
       let reach=room_hit(entry+d*end,below,span);
       let depth=saturate(below.y*reach.t/room.panels[hit.id].n.w);
       let code=(1.0+round(depth*253.0))/255.0;
-      room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,code)),pack2x16float(vec2f(start,end)/span));
+      room.columns[last]=vec2u(pack4x8unorm(vec4f(tint,code)),pack2x16float(vec2f(start,end)/span)|overflow);
       break;
     }
     if(hit.id<0 || room.panels[hit.id].color.w==0.0){
       if(t>0.0 && any(tint>vec3f(0.5/255.0))){
-        room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span));
-      }
+        room.columns[last]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span)|overflow);
+      }else{room.columns[last]=vec2u(0,overflow);}
       break;
+    }
+    if(layer>0){
+      // Preserve the gap even if the next pane absorbs all remaining
+      // light. The unused sign bit of nonnegative start depth marks a
+      // column that needs a longer traversal than the cached pair.
+      if(layer==1 && ROOM_SUN_BASE>0u){
+        room.columns[i]=vec2u(pack4x8unorm(vec4f(tint,1)),pack2x16float(vec2f(t,t+hit.t)/span));
+      }else{overflow=0x8000u;}
     }
     tint*=pane_transmission(room.panels[hit.id],hit.uv);
     t+=hit.t;
@@ -376,13 +390,30 @@ fn scramble(seed:u32) -> f32 {
   v=((v>>((v>>28u)+4u))^v)*277803737u;
   return f32((v>>22u)^v)*2.3283064e-10;
 }
-fn cosine_ray(n:vec3f, seed:u32, probe:bool) -> vec3f {
+fn cosine_ray(n:vec3f, seed:u32) -> vec3f {
   let r=scramble(seed);
   let a=scramble(seed+3217u)*6.2831853;
-  let z=select(sqrt(1.0-r),2.0*r-1.0,probe);
+  let z=sqrt(1.0-r);
   let axis=select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);
   let u=normalize(cross(n,axis));
   return n*z+sqrt(max(0.0,1.0-z*z))*(u*cos(a)+cross(n,u)*sin(a));
+}
+// Rotate a cube uniformly once per eight paths. Opposite corners come in
+// pairs, including when dense rooms schedule just two paths per dispatch.
+// Each complete set has zero mean and isotropic second moment.
+fn probe_frame(seed:u32) -> mat3x3f {
+  let y=2.0*scramble(seed)-1.0;
+  let r=sqrt(max(0.0,1.0-y*y));
+  let a=scramble(seed+3217u)*6.2831853;
+  let z=vec3f(r*cos(a),y,-r*sin(a));
+  let tangent=vec3f(-sin(a),0,-cos(a));
+  let twist=scramble(seed+592137u)*6.2831853;
+  let u=tangent*cos(twist)+cross(z,tangent)*sin(twist);
+  return mat3x3f(u,cross(z,u),z)*0.577350269;
+}
+fn probe_ray(frame:mat3x3f,j:u32) -> vec3f {
+  let corner=select(j>>1u,7u-(j>>1u),(j&1u)!=0u);
+  return frame*select(vec3f(-1),vec3f(1),(vec3u(corner)&vec3u(1,2,4))!=vec3u(0));
 }
 // Store runoff from nearby glazing and fittings in the unused chart lanes.
 // Only evaluate this when geometry changes, never per displayed fragment.
@@ -514,12 +545,127 @@ fn clipped_flux(p:vec3f,u:vec3f,v:vec3f,n:vec3f) -> Horizon {
   let flux=max(0.0,dot(n,vector)*(0.159154943*sign(dot(cross(u,v),p))));
   return Horizon(flux,sum/f32(count),back.xyz/max(back.w,1.0));
 }
+fn panel_radius(p:Panel,axis:vec3f) -> f32 {
+  return abs(dot(axis,p.u.xyz))*p.u.w+abs(dot(axis,p.v.xyz))*p.v.w;
+}
+// A separating plane for both endpoints excludes the entire bundle of
+// segments between two charts. Include the receiver bias and roundoff.
+fn separated(a:Panel,b:Panel,p:Panel,axis:vec3f,extent:f32) -> bool {
+  let x=dot(a.center.xyz-p.center.xyz,axis);
+  let y=dot(b.center.xyz-p.center.xyz,axis);
+  let r=panel_radius(a,axis);
+  let s=panel_radius(b,axis);
+  let pad=2.0*room.state.z+1e-6*dot(abs(a.center.xyz)+abs(b.center.xyz)+abs(p.center.xyz),abs(axis));
+  return min(x-r,y-s)>extent+pad || max(x+r,y+s)< -extent-pad;
+}
+fn link_index(a:u32,b:u32)->u32 {return min(a,b)*ROOM_PANELS+max(a,b);}
+@compute @workgroup_size(8,8)
+fn link_main(@builtin(global_invocation_id) gid:vec3u){
+  if(gid.x>=gid.y || gid.y>=u32(room.state.x)){return;}
+  let a=room.panels[gid.x];
+  let b=room.panels[gid.y];
+  var mask=vec2u(0);
+  for(var j=0u;j<u32(room.state.x);j++){
+    if(j==gid.x || j==gid.y){continue;}
+    let p=room.panels[j];
+    if(separated(a,b,p,p.n.xyz,0.0) || separated(a,b,p,p.u.xyz,p.u.w) ||
+       separated(a,b,p,p.v.xyz,p.v.w)){continue;}
+    mask[j/32u]|=1u<<(j%32u);
+  }
+  room.links[link_index(gid.x,gid.y)]=mask;
+}
+fn link_visibility(x:vec3f,aim:vec3f,mask:vec2u) -> vec3f {
+  let dist=length(aim);
+  let d=aim/dist;
+  var tint=vec3f(1);
+  for(var word=0u;word<2u;word++){
+    for(var bits=mask[word];bits!=0u;bits&=bits-1u){
+      let p=room.panels[32u*word+firstTrailingBit(bits)];
+      let denom=dot(d,p.n.xyz);
+      if(abs(denom)<0.00001){continue;}
+      let t=dot(p.center.xyz-x,p.n.xyz)/denom;
+      if(t<=room.state.z || t>=dist-room.state.z){continue;}
+      let uv=panel_uv(p,x+d*t);
+      if(all(abs(uv)<=vec2f(1))){
+        if(p.color.w==0.0){return vec3f(0);}
+        tint*=pane_transmission(p,uv);
+      }
+    }
+  }
+  return tint;
+}
 fn visible_emission(x:vec3f,aim:vec3f,rgb:vec3f) -> vec3f {
   let d=length(aim);
   return rgb*room_visibility(x,aim/d,d-room.state.z);
 }
 fn power(rgb:vec3f) -> f32 {
   return dot(rgb,vec3f(0.2126,0.7152,0.0722));
+}
+// Classify a whole receiver-to-light pyramid. Project its four edges to
+// each candidate plane. Bounds can prove clear or covered for any convex
+// projection. Only aligned rectangles use the bounds as an exact shadow.
+struct Cover { tint:vec3f, loss:vec3f, box:vec4f, refine:bool }
+fn coverage(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u) -> Cover {
+  var result=Cover(vec3f(1),vec3f(0),vec4f(0),false);
+  for(var word=0u;word<2u;word++){
+    for(var bits=mask[word];bits!=0u;bits&=bits-1u){
+      let b=room.panels[32u*word+firstTrailingBit(bits)];
+      let extent=abs(b.u.xyz)*b.u.w+abs(b.v.xyz)*b.v.w+room.state.z;
+      let halfLight=abs(u)+abs(v);
+      let relative=b.center.xyz-x;
+      if(any(relative+extent<min(vec3f(0),p-halfLight)) ||
+         any(relative-extent>max(vec3f(0),p+halfLight))){continue;}
+      let depth=dot(b.center.xyz-x,b.n.xyz);
+      let n=b.n.xyz*sign(depth);
+      let h=dot(n,p);
+      let slope=abs(dot(n,u))+abs(dot(n,v));
+      if(h+slope<abs(depth)-room.state.z){continue;}
+      if(h-slope<=abs(depth)+room.state.z || abs(depth)<=room.state.z){
+        result.refine=true;
+        continue;
+      }
+      let a=p-u-v;let c=p+u-v;let e=p+u+v;let f=p-u+v;
+      let q0=panel_uv(b,x+a*(abs(depth)/dot(n,a)));
+      let q1=panel_uv(b,x+c*(abs(depth)/dot(n,c)));
+      let q2=panel_uv(b,x+e*(abs(depth)/dot(n,e)));
+      let q3=panel_uv(b,x+f*(abs(depth)/dot(n,f)));
+      let lo=min(min(q0,q1),min(q2,q3));
+      let hi=max(max(q0,q1),max(q2,q3));
+      if(any(lo>vec2f(1)) || any(hi<vec2f(-1))){continue;}
+      if(b.color.w>0.0 && b.tex_u.w>0.0){result.refine=true;continue;}
+      var filterColor=vec3f(0);
+      if(b.color.w>0.0){filterColor=pane_transmission(b,vec2f(0));}
+      if(all(lo>=vec2f(-1)) && all(hi<=vec2f(1))){
+        result.tint*=filterColor;
+        if(all(result.tint==vec3f(0))){return result;}
+        continue;
+      }
+      let du=(q1-q0)*0.5;
+      let dv=(q3-q0)*0.5;
+      let diagonal=abs(du.y)+abs(dv.x)<1e-6;
+      let swapped=abs(du.x)+abs(dv.y)<1e-6;
+      if(slope>1e-6*h || !(diagonal || swapped) || any(result.loss!=vec3f(0))){
+        result.refine=true;
+        continue;
+      }
+      let origin=(q0+q2)*0.5;
+      let offset=select(origin.yx,origin,diagonal);
+      let scale=select(vec2f(du.y,dv.x),vec2f(du.x,dv.y),diagonal);
+      if(any(abs(scale)<vec2f(1e-7))){result.refine=true;continue;}
+      let l=(-1.0-offset)/scale;
+      let r=(1.0-offset)/scale;
+      result.box=clamp(vec4f(min(l,r),max(l,r)),vec4f(-1),vec4f(1));
+      result.loss=1.0-filterColor;
+    }
+  }
+  return result;
+}
+fn incident_patch(p:vec3f,u:vec3f,v:vec3f,n:vec3f) -> Horizon {
+  let center=dot(n,p);
+  let span=abs(dot(n,u))+abs(dot(n,v));
+  if(center<= -span){return Horizon(0.0,p,p);}
+  if(center<span){return clipped_flux(p,u,v,n);}
+  return Horizon(max(0.0,dot(n,rectangle_flux(p,u,v))),p,p);
 }
 // Cache direct irradiance before tracing any paths. All bounces can then
 // sample a small bright fixture without waiting for a random ray to hit it.
@@ -558,19 +704,39 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
         let center=dot(n,toLight);
         let span=abs(dot(n,u))+abs(dot(n,v));
         if(center<= -span){continue;}
-        var aim=toLight;
-        var facingN:f32;
-        if(center>=span){facingN=dot(n,rectangle_flux(toLight,u,v));}
-        else{
-          let clip=clipped_flux(toLight,u,v,n);
-          facingN=clip.flux;
-          aim=clip.aim;
+        let mask=room.links[link_index(face,i)];
+        let cover=coverage(x,toLight,u,v,mask);
+        if(all(cover.tint==vec3f(0))){continue;}
+        if(cover.refine){
+          // Spend extra samples only on uncertain projections. Keep the
+          // original strip subdivision even in a dense two-ray room.
+          let m=select(2u,4u,room.sampling.y>=8.0 && count==1u);
+          let du=u/f32(m);let dv=v/f32(m);
+          for(var k=0u;k<m*m;k++){
+            let offset=vec2f(f32(k%m),f32(k/m))*2.0+1.0-f32(m);
+            let tile=incident_patch(toLight+du*offset.x+dv*offset.y,du,dv,n);
+            if(tile.flux<=0.0){continue;}
+            let rgb=p.emission.rgb*link_visibility(x,tile.aim,mask)*tile.flux;
+            flux+=rgb;
+            direction+=normalize(tile.aim)*power(rgb);
+          }
+        }else{
+          let full=incident_patch(toLight,u,v,n);
+          if(full.flux<=0.0){continue;}
+          let source=p.emission.rgb*cover.tint;
+          var received=source*full.flux;
+          var axis=normalize(full.aim)*power(received);
+          let halfSize=(cover.box.zw-cover.box.xy)*0.5;
+          if(all(halfSize>vec2f(0))){
+            let mid=(cover.box.xy+cover.box.zw)*0.5;
+            let shadow=incident_patch(toLight+u*mid.x+v*mid.y,u*halfSize.x,v*halfSize.y,n);
+            let lost=source*cover.loss*min(full.flux,shadow.flux);
+            received-=lost;
+            axis-=normalize(shadow.aim)*power(lost);
+          }
+          flux+=received;
+          direction+=axis*min(1.0,power(received)/max(length(axis),1e-12));
         }
-        if(facingN<=0.0){continue;}
-        let d=length(aim);
-        let incoming=p.emission.rgb*room_visibility(x,aim/d,d-room.state.z);
-        flux+=incoming*facingN;
-        direction+=(aim/d)*(power(incoming)*facingN);
       }else{
         let incoming=visible_emission(x,toLight,p.emission.rgb);
         let energy=rectangle_flux(toLight,u,v);
@@ -592,7 +758,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
   }
   // The three signed bytes fit exactly in a float. No NaN bit patterns.
   let axis=direction/max(power(flux),1e-7);
-  room.panelFlux[idx]=vec4f(flux,f32(pack4x8snorm(vec4f(axis,0))));
+  if(idx<end){room.panelFlux[idx]=vec4f(flux,f32(pack4x8snorm(vec4f(axis,0))));}
   if(idx>=end){
     for(var k=0u;k<6u;k++){room.panelAxes[(idx-end)*6u+k]=vec4f(axes[k],0);}
   }
@@ -754,10 +920,14 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     var solarMoment=vec4f(0);
     var solarAxes:array<vec3f,6>;
     let rays=u32(room.sampling.y);
+    var frame:mat3x3f;
+    if(probe){frame=probe_frame(idx*15731u+(u32(prior)&~7u)*19260817u);}
     for(var j=0u;j<rays;j++){
       let seed=idx*15731u+(u32(prior)+j)*19260817u;
       var origin=x;
-      var d=cosine_ray(n,seed,probe);
+      var d:vec3f;
+      if(probe){d=probe_ray(frame,(u32(prior)+j)&7u);}
+      else{d=cosine_ray(n,seed);}
       let initial=d;
       let before=sky+indirect;
       let sunBefore=solar+solarSky;
@@ -834,7 +1004,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         if(ROOM_MIXED){solar+=direct;}else{indirect+=direct;}
         b++;
         if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015){break;}
-        d=cosine_ray(normal,seed+1471u*b,false);
+        d=cosine_ray(normal,seed+1471u*b);
       }
       let light=max(vec3f(0),sky+indirect-before);
       let sunPath=max(vec3f(0),solar+solarSky-sunBefore)/room.sampling.w;
@@ -909,7 +1079,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
   var incident=vec4f(0);
   // A panel-only room can use the direct slot without a second fetch.
   // In a mixed room it must hold just the scalable beam response.
-  if(areaActive && room.lamp.w<=0.0){lamp=room.panelFlux[idx].rgb;}
+  if(areaActive && room.lamp.w<=0.0 && !probe){lamp=room.panelFlux[idx].rgb;}
   if(room.lamp.w>0.0){
     for(var i=0u;i<${PATCHES}u;i++){
       let e=room.emitters[i];
@@ -996,6 +1166,35 @@ fn air_segment(interval:vec2f,step_z:f32,center:f32,stride:f32)->vec4f {
   let tau=air_density*distance;
   return vec4f(1.0-tau*(1.0-0.5*tau),1.0)*width;
 }
+fn column_light(c:vec2u,d:f32,dz:f32,center:f32,stride:f32) -> vec4f {
+  let z=unpack2x16float(c.y&0xffff7fffu);
+  if(dz==0.0 && d==z.y){return vec4f(0);}
+  return air_segment(z-d,dz,center,stride)*vec4f(unpack4x8unorm(c.x).rgb,1);
+}
+// Rare overflow, or a tight binding limit. Revisit only the affected
+// column and stop at the far edge of this integration step.
+fn layered_air(ij:vec2u,d:f32,dz:f32,center:f32,stride:f32) -> vec4f {
+  let uv=(vec2f(ij)+0.5)/${SUN_GRID}.0-0.5;
+  let span=7.0*room.bounds.w;
+  let origin=room.bounds.xyz+2.0*room.bounds.w+sun_frame()*vec3f(uv,0.5)*span;
+  let ray=-room.sun.xyz;
+  var t=0.0;
+  var tint=vec3f(1);
+  var sum=vec4f(0);
+  for(var j=0;j<=i32(room.state.x);j++){
+    let hit=room_hit(origin+t*ray,ray,span-t);
+    let end=t+hit.t;
+    if(t>0.0 && (dz!=0.0 || d<end/span) && any(tint>vec3f(0.5/255.0))){
+      sum+=air_segment(vec2f(t,end)/span-d,dz,center,stride)*vec4f(tint,1);
+    }
+    if(end/span>d+0.5*abs(dz) || hit.id<0){break;}
+    let pane=room.panels[hit.id];
+    if(pane.color.w==0.0 || pane.n.w<0.0){break;}
+    tint*=pane_transmission(pane,hit.uv);
+    t=end;
+  }
+  return sum;
+}
 fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
   if(room.sunlight.w<=0.0 || eye.w>0.0){return vec4f(0);}
   if(room.optics.x>0.0){
@@ -1031,13 +1230,19 @@ fn sun_integral(x:vec3f, eye:vec4f, pixel:vec2f) -> vec4f {
     let q=a+stepRay*(f32(k)+0.5);
     let uv=q.xy+stepRay.xy*(fract(jitter+0.618034*f32(k))-0.5);
     let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
-    let c=room.columns[ij.y*${SUN_GRID}u+ij.x];
-    let z=unpack2x16float(c.y);
+    let index=ij.y*${SUN_GRID}u+ij.x;
+    let c=room.columns[ROOM_SUN_BASE+index];
     let d=1.0-q.z;
-    let segment=air_segment(z-d,stepRay.z,(15.5-f32(k))*stride,stride);
+    let center=(15.5-f32(k))*stride;
+    var segment=column_light(c,d,stepRay.z,center,stride);
+    if((c.y&0x8000u)!=0u){
+      segment=layered_air(ij,d,stepRay.z,center,stride);
+    }else if(ROOM_SUN_BASE>0u && room.sunlight.w>1.0){
+      segment+=column_light(room.columns[index],d,stepRay.z,center,stride);
+    }
     if(segment.w>0.0){
       let visibility=prop_visibility(uv,d);
-      fog+=unpack4x8unorm(c.x).rgb*segment.rgb*visibility;
+      fog+=segment.rgb*visibility;
       litSteps+=segment.w*visibility;
     }
   }
@@ -1482,7 +1687,7 @@ fn water_gloss(n:vec3f,v:vec3f,l:vec3f,variance:f32) -> f32 {
 }
 fn pool_column(uv:vec2f) -> vec4f {
   let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
-  return unpack4x8unorm(room.columns[ij.x+ij.y*${SUN_GRID}u].x);
+  return unpack4x8unorm(room.columns[ROOM_SUN_BASE+ij.x+ij.y*${SUN_GRID}u].x);
 }
 fn pool_reach(code:f32) -> f32 {
   return (code*255.0-1.0)/253.0;
@@ -4565,9 +4770,11 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const exterior=new Float32Array(12);
   // The optional sun field shares one binding with the charts, contacts and
   // sky. Decide before generating WGSL or sizing a second filtered probe field.
-  const tailBytes=chartData.byteLength+4*supportWords+optics.byteLength+rimWater.byteLength+
+  let tailBytes=chartData.byteLength+4*supportWords+optics.byteLength+rimWater.byteLength+
     boxes.byteLength+exterior.byteLength+4*skyWords+(glazing?SUN_BYTES:16);
   const limit=Math.min(device.limits?.maxStorageBufferBindingSize??Infinity,device.limits?.maxBufferSize??Infinity);
+  const pairedColumns=glazing && solarOffset+80+tailBytes+SUN_BYTES<=limit;
+  if(pairedColumns)tailBytes+=SUN_BYTES;
   mixedDaylight &&= !singlePlane && !water && solarOffset+cells*64+probes*6*16+tailBytes<=limit;
   const solarCells=mixedDaylight?cells:1,solarAxes=mixedDaylight?probes*6:1;
   const chartOffset=solarOffset+solarCells*64+solarAxes*16;
@@ -4666,6 +4873,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const ROOM_WET_CELLS=${wetCells}u;
 const ROOM_MIXED=${mixedDaylight};
+const ROOM_SUN_BASE=${pairedColumns?SUN_GRID*SUN_GRID:0}u;
 const ROOM_SOLAR_CELLS=${solarCells}u; const ROOM_SOLAR_AXES=${solarAxes}u;
 const ROOM_RIM=${water?4*(RIM_BINS+1):2}u;
 const ROOM_SUPPORT_WORDS=${supportWords}u;
@@ -4859,7 +5067,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   let flux,skyFlux,inlineFocus,sharedFocus,waveGrid,waterFrames=0;
   let sunPipeline,sunGroup,sunUpdates=0;
   let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
-  let resolvePipeline,resolveGroup;
+  let resolvePipeline,resolveGroup,linkPipeline,linkGroup;
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
   let gainDirty=false,sunGainDirty=false,columnsDirty=true;
   // Compare with the power at the last bake, never the last frame.
@@ -5407,9 +5615,14 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       if(dirty && hasEmission){
         if(!areaPipeline){
+          linkPipeline=device.createComputePipeline({label:'F3D panel visibility',layout:'auto',compute:{module,entryPoint:'link_main'}});
+          linkGroup=device.createBindGroup({layout:linkPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
           areaPipeline=device.createComputePipeline({label:'F3D panel lighting',layout:'auto',compute:{module,entryPoint:'area_main'}});
           areaGroup=device.createBindGroup({layout:areaPipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
         }
+        pass.setPipeline(linkPipeline);
+        pass.setBindGroup(0,linkGroup);
+        pass.dispatchWorkgroups(Math.ceil(count/8),Math.ceil(count/8));
         pass.setPipeline(areaPipeline);
         pass.setBindGroup(0,areaGroup);
         pass.dispatchWorkgroups((activeTexels+probes)/64);
