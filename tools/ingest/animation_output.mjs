@@ -435,17 +435,39 @@ ${contactSurfacesWgsl(studioShadows,samples,cachedSky)}`;
 function contactGatherWgsl(samples, composition = false) {
   const depthType=samples===4?'texture_depth_multisampled_2d':'texture_depth_2d';
   return /* wgsl */ `
-fn f3d_slope(zbuf:${depthType}, p:vec2i, axis:vec2i, last:vec2i, z:f32) -> f32 {
+// A nonzero side points to the preferred neighbour when both sides fit.
+struct F3dContactSlope { value:f32, alternate:f32, side:i32 }
+fn f3d_slope(zbuf:${depthType}, p:vec2i, axis:vec2i, last:vec2i, z:f32, scale:f32) -> F3dContactSlope {
   let a=textureLoad(zbuf,max(p-axis,vec2i(0)),0);
   let b=textureLoad(zbuf,min(p+axis,last),0);
   let left=all(p>=axis) && a>0.0 && a<1.0;
   let right=all(p+axis<=last) && b>0.0 && b<1.0;
-  if(!left && !right){return 0.0;}
+  if(!left && !right){return F3dContactSlope();}
   // On a distant plane the two one-sided slopes can disagree by a
   // depth step. Always picking the flatter one turns terraces into
   // occluders. Use both samples unless the curvature exceeds two steps.
-  if(left && right && abs((a-z)-(z-b))<=2.0/16777216.0){return (a-b)*0.5;}
-  return select(z-b,a-z,left && (!right || abs(a-z)<abs(b-z)));
+  let da=a-z;
+  let db=z-b;
+  let tolerance=2.0/16777216.0;
+  if(left && right && abs(da-db)<=tolerance){return F3dContactSlope((a-b)*0.5,0.0,0);}
+  let take_a=left && (!right || abs(da)<abs(db));
+  let preferred=F3dContactSlope(select(db,da,take_a),0.0,0);
+  // At a diagonal crease the flatter differences can come from different
+  // faces. Only check a bend larger than a quarter projected pixel. Trust
+  // the steeper side if it extends through the center and the other fails.
+  if(!left || !right || abs((da-db)*scale)<=0.25 || any(p<2*axis) || any(p+2*axis>last)){
+    return preferred;
+  }
+  let toward_steep=select(-axis,axis,take_a);
+  let steep=select(a,b,take_a);
+  let next=textureLoad(zbuf,p+2*toward_steep,0);
+  if(next<=0.0 || next>=1.0 || abs((next-steep)-(steep-z))>tolerance){return preferred;}
+  let shallow=select(b,a,take_a);
+  let prev=textureLoad(zbuf,p-2*toward_steep,0);
+  if(prev<=0.0 || prev>=1.0){return preferred;}
+  let alternate=select(da,db,take_a);
+  if(abs((prev-shallow)-(shallow-z))>tolerance){return F3dContactSlope(alternate,0.0,0);}
+  return F3dContactSlope(preferred.value,alternate,select(1,-1,take_a));
 }
 // For two unit normals the squared difference is 2*(1-cos(theta)).
 // Keep smooth slopes, isolate hard folds and invalid (zero normal) lanes.
@@ -481,7 +503,20 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
   let inv=select(1.0-z,z,contact.x<0.0)+contact.y;
   let scale=h*contact.x/max(inv,1e-7);
   let last=extent-vec2i(1);
-  let g=scale*vec2f(f3d_slope(zbuf,p,vec2i(1,0),last,z),f3d_slope(zbuf,p,vec2i(0,1),last,z));
+  let sx=f3d_slope(zbuf,p,vec2i(1,0),last,z,scale);
+  let sy=f3d_slope(zbuf,p,vec2i(0,1),last,z,scale);
+  var slopes=vec2f(sx.value,sy.value);
+  // Exactly on a crease both planes extend through the center. If the
+  // two preferred neighbours disagree at their shared corner, keep the
+  // horizontal neighbour and take the vertical slope of the other side.
+  if(sx.side!=0 && sy.side!=0){
+    let side=vec2i(sx.side,sy.side);
+    let d=textureLoad(zbuf,p+side,0);
+    if(d>0.0 && d<1.0 && abs(z-d-dot(slopes,vec2f(side)))>4.0/16777216.0){
+      slopes.y=sy.alternate;
+    }
+  }
+  let g=scale*slopes;
   let axis=vec2f(aspect,1.0);
   let ray=(vec2f(p)+0.5-(0.5+lens.yz)*vec2f(extent))/(focal*axis);
   let normal=normalize(vec3f(-g*axis,1.0-dot(g*axis,ray)));

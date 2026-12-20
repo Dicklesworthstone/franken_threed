@@ -201,7 +201,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const values=[],edges=[],pairs=[],shadows=[],skies=[],roads=[],strips=[],donors=[],lamps=[],contacts=[],floors=[];
       const mask=device.createTexture({size:[1,1],format:'rgba8unorm',usage:6});
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
-      const keyValues=[],authored=[],folds=[],pans=[];
+      const keyValues=[],authored=[],folds=[],pans=[],joins=[];
       const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
       const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[],faded=[],transfers=[],steps=[];
       const stone=pixels.slice();
@@ -236,6 +236,13 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             '@fragment fn strip(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
             'let z=select(select(.5,.484375,p.x>=96 && p.x<128),.2,p.x>=92 && p.x<96);'+
             (sign===1?'return z;}':'return 1.0-z;}')+
+            // Two planes meet at a 2:1 slope, at pixel centers and
+            // displaced a quarter pixel horizontally.
+            [0,1].map(k=>
+              '@fragment fn diagonal'+k+'(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+              'let u=(128.-floor(p.x))/128.;let v=(floor(p.y)-64.+'+(k?'.125':'0.')+')/64.;'+
+              'let z=clamp(.75-max(u,v),.05,.98);'+
+              (sign===1?'return z;}':'return 1.0-z;}')).join('')+
             // At (176,64) the polished plane reflects to the left, towards
             // the red object at (112,64). Only clear depth below the pair.
             '@fragment fn pair(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
@@ -287,6 +294,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const cases=[[0,0,0],[0,0,0,null,null,'fade'],[1,.6,0],[1,.4,0],[1,.6,2]];
           const strip=await depthPass('strip');
           cases.push([0,0,0,null,fill,'transfer'],[0,0,0,null,strip,'transfer'],[0,0,0,null,strip,'translucent']);
+          for(const k of [0,1])cases.push([0,0,0,null,await depthPass('diagonal'+k),'diagonal']);
           if(composed && sign===1)cases.push([6,0,0]);
           for(let k=0;k<6;k++){
             const fold=await depthPass('fold'+k);
@@ -336,6 +344,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             const y=b===0?84:(b<0?127:0)+Math.round(b*(84+dy));
             const lensX=(x+0.5-16.5*b+20.5*a)/256-0.5, lensY=(y+0.5-16.5*a-20.5*b)/128-0.5;
             const crease=(offset%2?64:128)+(offset<2?1:0);
+            if(axis==='diagonal')device.queue.writeTexture({texture:input},stone,{bytesPerRow:1024},size);
             if(axis==='translucent'){
               const colors=pixels.slice();
               for(let y=0;y<128;y++)for(let x=92;x<96;x++)colors[4*(256*y+x)+3]=128;
@@ -413,7 +422,17 @@ test('forward contact light rejects depth breaks and transparent donors and trac
                 steps.push({count,sign,active,x,mean:(even+odd)/96,band:(even-odd)/48});
               }
             }
-            if(axis==='transfer'||axis==='translucent'){
+            if(axis==='diagonal'){
+              // Compare the same untextured surface on successive pixels
+              // along the join. A fabricated third normal draws a dark line.
+              let first=0,second=0;
+              for(let y=50;y<78;y++){
+                const i=4*(256*y+128-2*(y-64));
+                first+=data[i];second+=data[i+4];
+              }
+              joins.push([first/28,second/28]);
+              device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
+            }else if(axis==='transfer'||axis==='translucent'){
               const rgb=[0,0,0];
               for(let y=16;y<112;y++)for(let c=0;c<3;c++)rgb[c]+=data[4*(256*y+90)+c]/96;
               transfers.push(rgb);
@@ -476,10 +495,14 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit,transfers,steps};
+      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit,transfers,steps,joins};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
+    assert.equal(gpu.result.joins.length,8);
+    for(const [a,b] of gpu.result.joins){
+      assert.ok(a>124 && a<140 && Math.abs(a-b)<5,JSON.stringify({a,b}));
+    }
     assert.equal(gpu.result.steps.length,20);
     // Independent polar integration of the step at dz=4 with 1024
     // angles and 256 radial strata. The red donor returns no green.
