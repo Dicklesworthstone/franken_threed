@@ -5500,7 +5500,7 @@ const roomColorMap=(tex,m)=>tex && (tex.type===1009 ||
 // Queued materials preserve public texture identity. Keep only the bounded
 // light transport inputs here, without consuming camera upload ranges.
 // Stage new records until the entire frame fits, including its sky.
-export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining){
+export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataMaps){
   const instances=frame.instanceFrame;
   let masks;
   for(const [object,source] of frame.objects){
@@ -5525,7 +5525,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining){
       // A prop sharing the texture still needs its own mirror geometry.
       if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
       if(masks?.has(tex))continue;
-      const record=tex.version>0?readRoomMap(maps.get(tex),tex,webgl):null;
+      const record=tex.version>0?readRoomMap(maps.get(tex),dataMaps?.get(tex)?.view??tex,webgl):null;
       if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
       (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,
         repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});

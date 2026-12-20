@@ -1310,6 +1310,59 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
 });
 
 for(const webgl of [true,false])
+test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':'WebGPU'} frames`, {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from '${webgl?'three/legacy':'three/webgpu'}';
+    export async function draw(basic){
+      const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}({antialias:true});
+      ${webgl?'':'await renderer.init();'}
+      renderer.setSize(64,64);renderer.toneMappingExposure=1.01;
+      const scene=new T.Scene(),camera=new T.PerspectiveCamera(50,1,.1,20);
+      camera.position.z=2;
+      const other=camera.clone(),pixels=new Uint8Array(16).subarray(4,12);
+      const tex=new T.DataTexture(pixels,2,1);
+      tex.repeat.x=0;
+      const material=basic?new T.MeshBasicMaterial({map:tex}):
+        new T.MeshStandardMaterial({color:0,emissive:0xffffff,emissiveMap:tex});
+      scene.add(new T.Mesh(new T.PlaneGeometry(6,6),material));
+      const pair=()=>{
+        tex.needsUpdate=true;
+        tex.offset.x=.25;renderer.render(scene,camera);
+        pixels.fill(0);
+        tex.offset.x=.75;renderer.render(scene,other);
+      };
+      try{
+        pixels.set([255,0,0,255,0,255,0,255]);pair();
+        pixels.set([0,0,255,255,255,255,255,255]);
+        ${webgl?'tex.addUpdateRange(0,4);':''}
+        pair();
+        pixels.set([255,0,0,255,255,0,255,255]);
+        ${webgl?'tex.addUpdateRange(4,4);':''}
+        pair();
+        ${webgl?'tex.addUpdateRange(4,4);':''}
+        tex.offset.x=.25;
+        await renderer.waitForGPU();
+        const offset=tex.matrix.elements[6];
+        renderer.render(scene,camera);await renderer.waitForGPU();
+        const f=renderer.info.f3d;
+        return [f.route,f.presentedRenders,tex.version,tex.updateRanges.length,offset,tex.matrix.elements[6]];
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',7,3,Number(webgl),.75,.25]);
+  // Each bit is one bright channel. Each GL edit only publishes one pixel.
+  const colors=frames.map(([r,g,b])=>(r>160?4:0)+(g>160?2:0)+(b>160?1:0));
+  const left=webgl?1:4,expected=[4,2,1,webgl?2:7,left,5,left];
+  assert.deepEqual(colors,[...expected,...expected],JSON.stringify(frames));
+});
+
+for(const webgl of [true,false])
 test(`automatic Studio preserves queued daylight in packaged ${webgl?'WebGL':'WebGPU'} frames`, {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {

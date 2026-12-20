@@ -722,7 +722,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -783,6 +783,7 @@ export function createGpuThreeTextures(device,{
   }
   function inspect(t,options){
     const r=records.get(t),accepted=r?.description;
+    const input=queuedDataMap?.(t);
     if(accepted?.externalTexture){
       // r186 retains unchanged imports. Depth updates discard the backend
       // record (without destroying external storage) before importing again;
@@ -793,7 +794,7 @@ export function createGpuThreeTextures(device,{
     // WebGL checks Texture.version before reading upload/sampler parameters.
     // Video's fallback hook can request a version from the current image, so
     // only a built-in rVFC no-op may reuse accepted video metadata unchanged.
-    if(webglVersioning&&accepted&&r.version===t.version&&
+    if(webglVersioning&&accepted&&r.version===(input?.view??t).version&&
         (!accepted.video||accepted.nativeMedia||
           t.update===T.VideoTexture.prototype.update&&instance(t.image,'HTMLVideoElement')&&
           'requestVideoFrameCallback' in t.image))return accepted;
@@ -802,7 +803,10 @@ export function createGpuThreeTextures(device,{
     if(webglVersioning&&!nativeMedia&&!options?.initialize&&t?.isCubeTexture&&
         t instanceof T.CubeTexture&&!t.isRenderTargetTexture&&!t.isDepthTexture&&t.version===0)
       fail('NOT_READY','Cube texture has not requested its first upload');
-    const d=describe(t,options);
+    // Only upload data and parameters are private. Allocation sharing and
+    // disposal stay keyed by the actual accepted Source and Texture.
+    const d=describe(input?.view??t,options);
+    if(input)d.source=input.publication.source;
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.
     if(webglVersioning&&d.video&&!d.nativeMedia&&t.version===0&&
@@ -873,7 +877,7 @@ export function createGpuThreeTextures(device,{
   }
   // Mark normals needed for a new typed pair before either map uploads.
   function planPair(t,d){
-    if(!pairUploads||!d.data||d.levels<2||match(t,d)?.version===t.version)return;
+    if(!pairUploads||!d.data||d.levels<2||match(t,d)?.version===(queuedDataMap?.(t)?.view??t).version)return;
     const hint=conditioningHints.get(t);
     if(hint?.kind==='toksvig-roughness'&&hint.normalTexture.isDataTexture)
       pairUploads.set(hint.normalTexture,null);
@@ -992,7 +996,8 @@ export function createGpuThreeTextures(device,{
   // UV transforms and channel selection are live draw state.
   function conditioningSource(t){
     const r=webglVersioning&&records.get(t);
-    return r&&r.version===t.version?r.resource.source:t.source;
+    const input=queuedDataMap?.(t);
+    return r&&r.version===(input?.view??t).version?r.resource.source:input?.publication.source??t.source;
   }
   function matchingUV(t,n,roughSampler,normalSampler){
     if(normalSampler.addressModeU!==roughSampler.addressModeU||normalSampler.addressModeV!==roughSampler.addressModeV||
@@ -1303,8 +1308,9 @@ export function createGpuThreeTextures(device,{
     }
   }
   function upload(t,r,d){
+    const captured=queuedDataMap?.(t),input=captured?.view??t;
     if(d.externalTexture){r.version=t.version;r.resource.sourceVersion=t.source.version;return;}
-    if((!d.video||d.nativeMedia)&&t.version===0){r.version=0;return;}
+    if((!d.video||d.nativeMedia)&&input.version===0){r.version=0;return;}
     if(d.video&&!d.nativeMedia){
       if(!d.videoReady)return;
       // The pinned hook is a no-op with requestVideoFrameCallback. On older
@@ -1313,16 +1319,16 @@ export function createGpuThreeTextures(device,{
       t.update();
     }
     const a=r.resource;
-    if((a.conditioned||a.filterShape)&&(r.version===t.version||a.sourceVersion===t.source.version))checkConditionedMips(t,d,a);
-    if(r.version===t.version)return;
+    if((a.conditioned||a.filterShape)&&(r.version===input.version||a.sourceVersion===input.source.version))checkConditionedMips(t,d,a);
+    if(r.version===input.version)return;
     // Target clones receive independent zero-initialized storage. Like the
     // source Textures.updateTexture target branch, allocation never uploads an
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
-    if(a.sourceVersion!==t.source.version){
+    if(a.sourceVersion!==input.source.version){
       let mask=null,roughness=null,matchedBase=false,changed=RGBA;
       const previousTail=a.filterShape?.tail;
-      const previous=replaceShape(a,filterShape(t,d)),old=a.conditioned;
+      const previous=replaceShape(a,filterShape(input,d)),old=a.conditioned;
       a.conditioned=null;
       const candidate=a.filterShape&&conditioningHints.get(t);
       const colorMips=a.filterShape?.mipped&&!a.filterShape.packedRG;
@@ -1376,22 +1382,33 @@ export function createGpuThreeTextures(device,{
           }else{
             native(()=>device.queue.writeTexture({texture:a.texture},src,{bytesPerRow:pitch,rowsPerImage:d.height},[d.width,d.height,d.layers]));stats.writeCalls++;
           }
-        }else if(!d.nativeUpload&&t.updateRanges.length){
+        }else if(!d.nativeUpload&&input.updateRanges.length){
           // r186's ranges count RGBA components for every scalar type. GL's
           // row/skip pixel state addresses the padded source in bytes. flipY
           // acts inside each one-row rectangle, so both y offsets stay put. An
           // intrinsic byte view also avoids invoking application subarray or
           // species hooks that the pinned GL upload never calls.
           const rowBytes=d.width*4*d.bpc,pitch=Math.ceil(rowBytes/d.alignment)*d.alignment;
-          for(const range of ranges(t,d.width)){
+          for(const range of ranges(input,d.width)){
             const pixel=Math.floor(range.start/4),x=pixel%d.width,y=Math.floor(pixel/d.width),width=Math.ceil(range.count/4);
-            if(width){const source=t.image.data,offset=y*pitch+x*4*d.bpc;
+            if(width){const source=input.image.data,offset=y*pitch+x*4*d.bpc;
               const src=new Uint8Array(source.buffer,source.byteOffset+offset,source.byteLength-offset);
               const data=d.premultiplyAlpha?premultiplyRGBA8(src,width*4,pitch,1,false):src;
               native(()=>device.queue.writeTexture({texture:a.texture,origin:[x,y,0]},data,{bytesPerRow:pitch},[width,1,1]));}
             if(width)stats.writeCalls++;
           }
-          t.clearUpdateRanges();
+          if(!captured)t.clearUpdateRanges();
+          else{
+            // A later render may already have added or replaced a request.
+            // Only acknowledge the unchanged rows actually uploaded here.
+            const {rows,writes}=captured.publication,done=new Set(writes);
+            let keep=0;
+            for(const entry of t.updateRanges){
+              const row=done.has(entry)&&rows.get(entry);
+              if(!row||row.start!==entry.start||row.count!==entry.count)t.updateRanges[keep++]=entry;
+            }
+            t.updateRanges.length=keep;
+          }
         }else for(const {level,layer,image} of d.uploads){
           // Rows in bytes: GL UNPACK_ALIGNMENT pads each source row to the alignment.
           const row=image.width*d.channels*d.bpc,pitch=Math.ceil(row/d.alignment)*d.alignment;
@@ -1501,14 +1518,14 @@ export function createGpuThreeTextures(device,{
         // residency. Leaving a conditioned role still needs a fresh chain.
         downsample(a,d);
       }
-      if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=t.source.version;
+      if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=input.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
       if(d.manual&&!d.cube&&!d.native2D)t.generateMipmaps=false;
       // Upstream acknowledges the source BEFORE onUpdate, and the texture AFTER.
       // A callback exception is not a driver error and is not replayed on retry.
-      if(t.onUpdate){flushWaiting();t.onUpdate(t);}
+      if(input.onUpdate){flushWaiting();t.onUpdate(t);}
     }
-    r.version=t.version;
+    r.version=input.version;
   }
   // initialize:true reserves ready storage for a version-zero source without
   // uploading its CPU bytes or mutating source versions. Built-in BatchedMesh

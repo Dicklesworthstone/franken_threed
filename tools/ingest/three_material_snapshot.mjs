@@ -2,7 +2,8 @@ import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
 
 /** Per-request values for ordinary fixed-path materials.
  * Source identities remain cache/disposal keys; only callback-free value data is
- * copied. Geometry, texture objects and their upload histories remain live.
+ * copied. Queued color maps keep a separate upload input under the public
+ * texture identity. Native bindings continue to own their own histories.
  */
 export class ThreeMaterialSnapshotError extends Error {
   constructor(code, message) {
@@ -371,6 +372,79 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
     lods: allowLod ? lods : null, lodUpdate: lodSource?.update} : null;
   return selection;
+}
+
+// A queued camera may reach its first automatic texture upload after the
+// application has already drawn another frame. Copy each pending data
+// generation once, but keep the UV transform local to the accepted draw.
+// This is a CPU input for the existing texture owner, never a GPU binding.
+export function captureThreeDataMaps(three, frame, nodes, history, remaining, webgl) {
+  const instances = frame.instanceFrame;
+  let inputs;
+  function capture(texture) {
+    if (!texture || inputs?.has(texture) || Object.getPrototypeOf(texture) !== three.DataTexture?.prototype ||
+        !dataOnly(texture) || texture.onUpdate !== null || texture.isRenderTargetTexture ||
+        !Array.isArray(texture.mipmaps) || texture.mipmaps.length || texture.format !== three.RGBAFormat ||
+        data(texture, 'updateMatrix') !== three.Texture.prototype.updateMatrix ||
+        data(texture, 'clearUpdateRanges') !== three.Texture.prototype.clearUpdateRanges) return;
+    const source = texture.source;
+    if (!source || !dataOnly(source) || !source.data || !dataOnly(source.data)) return;
+    const {width, height, data: pixels} = source.data;
+    const Type = texture.type === three.UnsignedByteType ? (pixels instanceof Uint8ClampedArray ? Uint8ClampedArray : Uint8Array) :
+      texture.type === three.HalfFloatType ? Uint16Array : texture.type === three.FloatType ? Float32Array : null;
+    const ready = texture.version > 0 && source.dataReady === true;
+    if (!Type || ready && (!pixels || Object.getPrototypeOf(pixels) !== Type.prototype ||
+        !(pixels.buffer instanceof ArrayBuffer) || pixels.buffer.resizable || !Number.isInteger(width) ||
+        !Number.isInteger(height) || !(width > 0 && height > 0) || pixels.length !== 4 * width * height)) return;
+    const ranges = webgl ? selectorArray(texture.updateRanges, 1048576) : [];
+    if (!ranges || ranges.some(r => !r || !dataOnly(r))) return;
+    for (const v of [texture.offset, texture.repeat, texture.center])
+      if (!v || Object.getPrototypeOf(v) !== three.Vector2.prototype || !dataOnly(v) ||
+          !Number.isFinite(v.x) || !Number.isFinite(v.y)) return;
+    if (!Number.isFinite(texture.rotation) || !texture.matrix || Object.getPrototypeOf(texture.matrix) !== three.Matrix3.prototype ||
+        !dataOnly(texture.matrix) || data(texture.matrix, 'setUvTransform') !== three.Matrix3.prototype.setUvTransform ||
+        !Array.isArray(texture.matrix.elements) || texture.matrix.elements.length !== 9 || !dataOnly(texture.matrix.elements)) return;
+    let publication = history.get(texture);
+    if (!publication || publication.version !== texture.version || publication.source !== source ||
+        publication.input.dataReady !== source.dataReady) {
+      const bytes = ready ? pixels.byteLength : 0;
+      if (bytes > remaining) fail('LIMIT', 'Pending data maps exceed the texture capture budget');
+      remaining -= bytes;
+      // An earlier queued upload can still own part of the public range
+      // array. Only new or edited requests belong to this publication.
+      const rows = new Map(), writes = [];
+      if (ready) for (const r of ranges) {
+        const old = publication?.rows.get(r);
+        rows.set(r, {start: r.start, count: r.count});
+        if (!old || old.start !== r.start || old.count !== r.count) writes.push(r);
+      }
+      publication = {source, version: texture.version, bytes, pending: 0, rows, writes,
+        input: {version: source.version, dataReady: source.dataReady, data: {width, height, data: bytes ? new Type(pixels) : pixels}}};
+    }
+    // No Texture.clone(), UUID allocation or listener registration. Preserve
+    // the public Source as the residency key even while inspecting private data.
+    const descriptors = Object.getOwnPropertyDescriptors(texture);
+    const values = {source: publication.input, mipmaps: [],
+      updateRanges: publication.writes.map(r => ({...publication.rows.get(r)})),
+      offset: new three.Vector2().copy(texture.offset), repeat: new three.Vector2().copy(texture.repeat),
+      center: new three.Vector2().copy(texture.center), matrix: new three.Matrix3().copy(texture.matrix)};
+    for (const [key, value] of Object.entries(values)) descriptors[key] = {value, enumerable: true};
+    const view = Object.create(three.DataTexture.prototype, descriptors);
+    (inputs ??= new Map()).set(texture, {view, publication});
+  }
+  for (const [object, material] of frame.objects) {
+    const instance = instances?.objects.get(object);
+    if (instances ? !instance || instances.roomOnly?.has(instance) : !nodes?.fixedGeometries?.get(object)) continue;
+    const selected = instance ? frame.objects.get(instance) : material;
+    for (const item of Array.isArray(selected) ? selected : [selected]) {
+      const m = frame.materials.get(item);
+      if (!m || data(m, 'visible') !== true || !(data(m, 'isMeshBasicMaterial') === true || data(m, 'isMeshStandardMaterial') === true ||
+          data(m, 'isMeshLambertMaterial') === true || data(m, 'isMeshPhongMaterial') === true)) continue;
+      capture(data(m, 'map'));
+      capture(data(m, 'emissiveMap'));
+    }
+  }
+  return inputs;
 }
 
 export function captureThreeMaterialState(three, root, {overrideMaterial = null, nodeFrame = null,

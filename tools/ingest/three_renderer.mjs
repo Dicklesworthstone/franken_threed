@@ -39,7 +39,7 @@ import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGridUs} from './three_timestamp_queries.mjs';
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
 import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
-import {captureThreeMaterialState, captureThreeLodSource} from './three_material_snapshot.mjs';
+import {captureThreeMaterialState, captureThreeLodSource, captureThreeDataMaps} from './three_material_snapshot.mjs';
 import {captureThreePassLight, createThreePassInstances} from './three_pass_instances.mjs';
 import {createThreePassShadows} from './three_pass_shadows.mjs';
 import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
@@ -935,6 +935,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (forwardStudio) {
         this._roomMaps = new WeakMap();
         this._roomSkies = new WeakMap();
+        this._pendingDataMaps = new WeakMap();
+        this._dataMapBytes = 0;
       }
       this._nodeRaster = new Map();
       this._renderObjectFunction = null;
@@ -3007,6 +3009,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       request.uniformSnapshots?.release(); request.uniformSnapshots = null;
       if (request.programFrame) delete request.programFrame.uniformSnapshots;
       if (request.materialFrame) {
+        this._releaseDataMaps(request.materialFrame, request.programFrame);
         const sky = request.materialFrame.roomSky;
         if (sky && --sky.pending === 0) this._nodeCaptureBytes -= sky.pixels.byteLength;
         const masks = request.materialFrame.roomMasks;
@@ -3028,9 +3031,22 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       request.releaseCanvas?.(); request.releaseCanvas = null;
       request.releaseOutputQuad?.(); request.releaseOutputQuad = null;
     }
-    _dropInstanceFrame(materialFrame) {
+    _releaseDataMaps(materialFrame, programFrame) {
+      const inputs = materialFrame.dataMaps;
+      if (!inputs) return;
+      for (const [texture, {publication}] of inputs) {
+        if (--publication.pending === 0) {
+          if (this._pendingDataMaps.get(texture) === publication) this._pendingDataMaps.delete(texture);
+          this._dataMapBytes -= publication.bytes;
+        }
+      }
+      delete materialFrame.dataMaps;
+      if (programFrame) delete programFrame.dataMaps;
+    }
+    _dropInstanceFrame(materialFrame, programFrame) {
       const frame = materialFrame?.instanceFrame;
       if (!frame) return;
+      this._releaseDataMaps(materialFrame, programFrame);
       frame.release(); materialFrame.instanceFrame = null;
       materialFrame.values -= frame.values; this._materialCaptureValues -= frame.values;
     }
@@ -3083,7 +3099,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         // An application may install hooks while preparation is pending. Keep
         // those callbacks on their original camera and live mutation path.
         camera = webglSourceCamera;
-        this._dropInstanceFrame(materialFrame);
+        this._dropInstanceFrame(materialFrame, programFrame);
       }
       if (initializeOutputDepth) {
         this._targets.assertCurrent(initializeOutputDepth);
@@ -3457,12 +3473,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (destination === this) this.info.f3d.presentedRenders++;
       else this.info.f3d.offscreenRenders++;
     }
-    _captureRoomLighting(request) {
+    _captureStudioTextures(request) {
       const frame = request.materialFrame;
       if (!this._roomMaps || !frame || request.destination !== this || request.overrideMaterial ||
           !request.scene.isScene || !frame.instanceFrame && !request.nodeFrame) return;
       if (this._shaderEncodedOutput ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
         : !this._usesVisualPipelineCanvas()) return;
+      const inputs = captureThreeDataMaps(THREE, frame, request.nodeFrame, this._pendingDataMaps,
+        (sceneLimits.texture?.maxTextureBytes ?? 1024 * 1024 * 1024) - this._dataMapBytes, this._shaderEncodedOutput);
       const background = request.backgroundState, sky = background?.background;
       let profile = background?.newRoom ?? this._dispatcher?.entry(request.scene)?.room ?? undefined;
       const room = () => {
@@ -3470,7 +3488,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         return profile;
       };
       const remaining = MAX_NODE_CAPTURE_BYTES - this._nodeCaptureBytes;
-      const captured = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput, room, remaining);
+      const captured = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput, room, remaining, inputs);
       if (captured === false) fail('LIMIT', 'Pending room maps exceed the capture byte budget');
       if (sky?.mapping === THREE.EquirectangularReflectionMapping && !background.backgroundNode &&
           (!request.nodeFrame || request.nodeFrame.fixedGeometries?.size)) {
@@ -3483,6 +3501,17 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           frame.roomSky = record?.pixels ? record : null;
           if (frame.roomSky && record.pending++ === 0) this._nodeCaptureBytes += record.pixels.byteLength;
         }
+      }
+      if (inputs) {
+        frame.dataMaps = inputs;
+        if (request.programFrame) request.programFrame.dataMaps = inputs;
+        for (const [texture, {publication}] of inputs) {
+          if (publication.pending++ === 0) this._dataMapBytes += publication.bytes;
+          this._pendingDataMaps.set(texture, publication);
+        }
+        // Publish the ordinary source transform at admission. Later draws
+        // update their private matrices without rewinding this public value.
+        for (const texture of inputs.keys()) if (texture.matrixAutoUpdate === true) texture.updateMatrix();
       }
       if (captured) {
         frame.roomMasks = captured.masks;
@@ -3536,7 +3565,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // source callback or readback. All destinations share this submission FIFO.
       if (this._pending.length >= maxPendingRenders) fail('LIMIT', 'Too many render operations are waiting for preparation');
       // A rejected frame cannot publish a new lighting texture version.
-      this._captureRoomLighting(request);
+      this._captureStudioTextures(request);
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
       request.materialFrame?.shadowFrame?.publish();
@@ -3737,7 +3766,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               request.matricesUpdated = true;
             }
             request.materialFrame = this._captureMaterialFrame(request);
-            this._captureRoomLighting(request);
+            this._captureStudioTextures(request);
             this._restoreSceneLifecycle(request.sceneLifecycle);
             this._nativeRenderDepth = previousNativeRenderDepth;
             pendingAfterCapture = this._pending.length;
@@ -3799,7 +3828,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         }
         if (request?.materialFrame?.instanceFrame && !request.materialFrame.cameraSafe()) {
           if (request.passCameraRequired) fail('UNSUPPORTED', 'Pinned pass scene or camera gained callbacks before preparation');
-          this._dropInstanceFrame(request.materialFrame);
+          this._dropInstanceFrame(request.materialFrame, request.programFrame);
         }
         const previous = this._programFrame, previousRoot = destination._preparationRoot;
         const previousFramebufferFrame = this._programFramebufferFrame;

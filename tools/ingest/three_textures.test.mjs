@@ -5,6 +5,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
 import {createThreeComputeTextures} from './three_compute_textures.mjs';
+import {captureThreeDataMaps} from './three_material_snapshot.mjs';
 import {createGpuThreeScene} from './three_scene.mjs';
 import {textureDevice} from './fixtures/gpu_texture_device.mjs';
 import {foldToksvigNormalVarianceMips, foldToksvigRoughnessScalar, generateCoveragePreservingAlphaMips, generateKaiserMipChain, measureAlphaCoverage} from './asset_conditioning.mjs';
@@ -1357,6 +1358,52 @@ test('clamped byte admission retains storage and component checks',()=>{
   }
   t.type=T.FloatType;t.image.data=new Uint8ClampedArray(64);
   assert.throws(()=>p.prepare([t]),{code:'THREE_TEXTURE_STORAGE'});assert.equal(d.textures.length,0);p.dispose();
+});
+
+test('queued data maps use one upload per generation and keep public source aliases and disposal',()=>{
+  const d=textureDevice(),a=make(2,1),b=a.clone(),history=new WeakMap();
+  const basic=new T.MeshBasicMaterial({map:a}),lit=new T.MeshStandardMaterial({emissiveMap:b});
+  const mesh=new T.Mesh(),frame={objects:new Map([[mesh,[basic,lit]]]),materials:new Map([[basic,basic],[lit,lit]])};
+  const nodes={fixedGeometries:new Map([[mesh,{}]])};
+  const capture=bytes=>captureThreeDataMaps(T,frame,nodes,history,bytes,true);
+  let active;
+  const p=pool(d,{webglVersioning:true,queuedDataMap:t=>active.get(t)});
+  try{
+    assert.throws(()=>capture(7),{code:'THREE_MATERIAL_SNAPSHOT_LIMIT'});
+    const first=capture(16);
+    for(const [tex,{publication}] of first)history.set(tex,publication);
+    a.offset.x=.5;
+    a.image.data.fill(99);
+    const other=capture(0);
+    assert.equal(other.get(a).publication,first.get(a).publication);
+    assert.equal(first.get(a).view.offset.x,0);
+    assert.equal(other.get(a).view.offset.x,.5);
+    b.needsUpdate=true;
+    const next=capture(8);
+    a.image.data.fill(77);
+    active=first;p.prepare([a,b]);
+    const resident=p.binding(a).view.texture;
+    assert.equal(p.binding(b).view.texture,resident);
+    assert.deepEqual([...resident.levels[0]],[1,2,3,4,5,6,7,8]);
+    active=other;p.update([a,b]);assert.equal(d.textureWrites.length,1);
+    active=next;p.update([a,b]);assert.equal(d.textureWrites.length,2);
+    assert.deepEqual([...resident.levels[0]],Array(8).fill(99));
+    a.dispose();assert.equal(resident.destroyed,false);
+    b.dispose();assert.equal(resident.destroyed,true);
+    assert.equal(p.diagnostics.textureBytes,0);
+  }finally{p.dispose();}
+});
+
+test('queued data maps skip off-camera owners and hooks without advancing accessors',()=>{
+  const mesh=new T.Mesh(),tex=make(),m=new T.MeshBasicMaterial({map:tex});
+  const frame={objects:new Map([[mesh,m]]),materials:new Map([[m,m]])};
+  const capture=visible=>captureThreeDataMaps(T,frame,{fixedGeometries:new Map([[mesh,visible?{}:null]])},new WeakMap(),0,true);
+  assert.equal(capture(false),undefined);
+  tex.onUpdate=()=>assert.fail('user callback ran at capture');
+  assert.equal(capture(true),undefined);
+  tex.onUpdate=null;
+  Object.defineProperty(tex,'offset',{get(){assert.fail('UV accessor ran at capture');}});
+  assert.equal(capture(true),undefined);
 });
 
 test('RGBA partial ranges preserve source rounding/coalescing and unrequested pixels',()=>{

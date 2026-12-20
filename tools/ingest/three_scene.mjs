@@ -802,7 +802,9 @@ export async function createGpuThreeScene(device,scene,{
       for(const [name] of PHYSICAL_SPECULAR_MAPS)registerConditioningUse(m[name],null);
     }
   }
-  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,...(conditioningHints?{conditioningHints,roughnessSources,cutoutSources}:{})});
+  const ownedTextures=()=>textureOwner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,
+    queuedDataMap:t=>passMaterialFrame?.dataMaps?.get(t),
+    ...(conditioningHints?{conditioningHints,roughnessSources,cutoutSources}:{})});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
     get textureScan(){return textureScan;},
@@ -2002,18 +2004,18 @@ export async function createGpuThreeScene(device,scene,{
     }
     let transform=null,mapChannels,mapTransforms,roughnessBinding;const textureKey=[];
     function texture(t,field){
-      const generated=field==='matcapTexture';
-      if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&t.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
+      const generated=field==='matcapTexture',input=passMaterialFrame?.dataMaps?.get(t)?.view??t;
+      if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&input.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
       const binding=textureBinding(t);
       if(separateVariance && t===m.roughnessMap && !textures.has(t))roughnessBinding=binding;
       if(binding.sampleType&&binding.sampleType!=='float')fail('TEXTURE','Unfilterable float textures need the program route');
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
       if(textureTransforms&&field!=='gradientTexture'){
-        const coordinate=uvApi.threeTextureCoordinates(t,three,{generated});
+        const coordinate=uvApi.threeTextureCoordinates(input,three,{generated});
         if(!generated){(mapChannels??={})[field]=coordinate.channel;textureKey.push(coordinate.channel);}
         (mapTransforms??={})[field]=coordinate.transform;
       }else if(field!=='gradientTexture'){
-        if(t.matrixAutoUpdate)t.updateMatrix();const e=t.matrix.elements,next=[e[0],e[1],e[3],e[4],e[6],e[7]];
+        if(input.matrixAutoUpdate)input.updateMatrix();const e=input.matrix.elements,next=[e[0],e[1],e[3],e[4],e[6],e[7]];
         if(transform&&!same(transform,next))fail('TEXTURE','Independent mutable map transforms require an extended geometry profile');
         transform=next;
       }

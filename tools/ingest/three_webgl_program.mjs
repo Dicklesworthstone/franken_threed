@@ -87,10 +87,10 @@ export function webglParameters(T, material, object, ctx) {
     transmission: HAS_TRANSMISSION, transmissionMap: HAS_TRANSMISSIONMAP, thicknessMap: HAS_THICKNESSMAP, gradientMap: HAS_GRADIENTMAP,
     opaque: material.transparent === false && material.blending === T.NormalBlending && material.alphaToCoverage === false,
     alphaMap: HAS_ALPHAMAP, alphaTest: HAS_ALPHATEST, alphaHash: HAS_ALPHAHASH, combine: material.combine,
-    mapUv: HAS_MAP && getChannel(material.map.channel), aoMapUv: HAS_AOMAP && getChannel(material.aoMap.channel),
+    mapUv: HAS_MAP && getChannel((ctx.dataMaps?.get(material.map)?.view ?? material.map).channel), aoMapUv: HAS_AOMAP && getChannel(material.aoMap.channel),
     lightMapUv: HAS_LIGHTMAP && getChannel(material.lightMap.channel), bumpMapUv: HAS_BUMPMAP && getChannel(material.bumpMap.channel),
     normalMapUv: HAS_NORMALMAP && getChannel(material.normalMap.channel), displacementMapUv: HAS_DISPLACEMENTMAP && getChannel(material.displacementMap.channel),
-    emissiveMapUv: HAS_EMISSIVEMAP && getChannel(material.emissiveMap.channel), metalnessMapUv: HAS_METALNESSMAP && getChannel(material.metalnessMap.channel),
+    emissiveMapUv: HAS_EMISSIVEMAP && getChannel((ctx.dataMaps?.get(material.emissiveMap)?.view ?? material.emissiveMap).channel), metalnessMapUv: HAS_METALNESSMAP && getChannel(material.metalnessMap.channel),
     roughnessMapUv: HAS_ROUGHNESSMAP && getChannel(material.roughnessMap.channel), anisotropyMapUv: HAS_ANISOTROPYMAP && getChannel(material.anisotropyMap.channel),
     clearcoatMapUv: HAS_CLEARCOATMAP && getChannel(material.clearcoatMap.channel), clearcoatNormalMapUv: HAS_CLEARCOAT_NORMALMAP && getChannel(material.clearcoatNormalMap.channel),
     clearcoatRoughnessMapUv: HAS_CLEARCOAT_ROUGHNESSMAP && getChannel(material.clearcoatRoughnessMap.channel),
@@ -709,7 +709,11 @@ export function refreshWebGLMaterialUniforms(T, uniforms, material, ctx) {
     scratch = {m1: new T.Matrix4(), flip};
     _m1Cache.set(T, scratch);
   }
-  const refreshTransform = (map, uniform) => { if (map.matrixAutoUpdate === true) map.updateMatrix(); uniform.value.copy(map.matrix); };
+  const refreshTransform = (map, uniform) => {
+    const input = ctx.dataMaps?.get(map)?.view ?? map;
+    if (input.matrixAutoUpdate === true) input.updateMatrix();
+    uniform.value.copy(input.matrix);
+  };
   if (materialNeedsLights(material) && uniforms.ambientLightColor) {
     const s = ctx.lights;
     uniforms.ambientLightColor.value = s.ambient; uniforms.lightProbe.value = s.probe; uniforms.sunLights.value = s.sun;

@@ -493,7 +493,7 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
   function compile(material, object, {fog = null, side = material.side, envMap = null, shadows = false, renderTarget = false, glRows = false, clipping = null, vertexAo = false} = {}) {
     const s = state();
     let publishHook;
-    const sources = threeProgramSources(T, material, object, {fog, side, envMap, lights: lights.state, clipping,
+    const sources = threeProgramSources(T, material, object, {fog, side, envMap, lights: lights.state, clipping, dataMaps: s.dataMaps,
       beforeCompile: (p, sourceOptions, initialSources) => {
         const res = beforeCompile(material, p, sourceOptions, initialSources);
         publishHook = res.publish;
@@ -619,7 +619,7 @@ void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
   function refresh(material, {fog = null, envMap = null, envMapRotation, environmentIntensity, distanceLight = null, transmissionRenderTarget = null} = {}) {
     const uniforms = uniformsFor(material), s = state();
     refreshWebGLMaterialUniforms(T, uniforms, material, {fog, lights: lights.state, envMap, envMapRotation, environmentIntensity, distanceLight, transmissionRenderTarget,
-      pixelRatio: s.pixelRatio ?? 1, height: s.height ?? 1, unlitColorSpace: s.outputColorSpace});
+      pixelRatio: s.pixelRatio ?? 1, height: s.height ?? 1, unlitColorSpace: s.outputColorSpace, dataMaps: s.dataMaps});
     if (uniforms.dfgLUT !== undefined) uniforms.dfgLUT.value = getDFGLUT();
     return uniforms;
   }
