@@ -1939,9 +1939,11 @@ test(`ordinary built-in ${slot} reaches source native shaders and captures queue
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
-test('unprepared fixed-native-fixed material transitions preserve each accepted state and source disposal',async t=>{
+for(const direct of [false,true])
+test(`unprepared ${direct?'direct-lit':'fixed-native-fixed'} material transitions preserve each accepted state and source disposal`,async t=>{
   const f=fixture(t),material=new T.MeshPhysicalMaterial({color:new T.Color(.125,.375,.625),roughness:.4});
-  f.mesh.material=material;f.scene.add(new T.DirectionalLight(0xffffff,2));
+  f.mesh.material=material;
+  if(direct)f.scene.add(new T.DirectionalLight(0xffffff,2));
   await f.renderer.init();f.renderer.render(f.scene,f.camera);
   material.sheen=.5;material.color.setRGB(.875,.625,.375);f.renderer.render(f.scene,f.camera);
   material.sheen=0;material.color.setRGB(.25,.5,.75);f.renderer.render(f.scene,f.camera);
@@ -1949,7 +1951,8 @@ test('unprepared fixed-native-fixed material transitions preserve each accepted 
   await drain(f.renderer);
   const draws=sceneDraws(f.device).filter(draw=>draw.streams.has(0));
   assert.equal(draws.length,3);
-  assert.deepEqual(draws.map(draw=>draw.pipeline.vertex.entryPoint),['vertex_main','main','vertex_main']);
+  assert.deepEqual(draws.map(draw=>draw.pipeline.vertex.entryPoint),direct?['main','main','main']:['vertex_main','main','vertex_main']);
+  if(direct)assert.deepEqual(draws.map(draw=>/sheen/i.test(draw.pipeline.fragment.module.code)),[false,true,false]);
   for(const [index,color] of [[.125,.375,.625],[.875,.625,.375],[.25,.5,.75]].entries())
     assert.ok(containsColor(draws[index],color),'accepted material color '+index+' must survive later edits');
   assert.equal(f.mesh.material,material);assert.equal(material.sheen,0);

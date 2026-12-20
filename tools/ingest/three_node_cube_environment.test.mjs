@@ -262,11 +262,12 @@ for (const intervening of ['canvas', 'scene', 'format'])
     assert.equal(f.renderer._nodeCaptureBytes, 0);
   });
 
-for (const Light of [THREE.AmbientLight, THREE.HemisphereLight])
+for (const Light of [THREE.AmbientLight, THREE.HemisphereLight, THREE.DirectionalLight, THREE.PointLight, THREE.SpotLight])
   test(`${Light.name} selects the source PBR lookup before the first reflection map`, async t => {
     const f = fixture(t); await f.renderer.init();
     const light = new Light();
     f.scene.add(light);
+    if (light.isPointLight) f.scene.add(new THREE.DirectionalLight(), new THREE.AmbientLight());
     const material = f.mesh.material = new THREE.MeshStandardMaterial({metalness: .37, roughness: .22});
     const render = () => f.renderer.render(f.scene, f.camera);
     render();
@@ -284,6 +285,23 @@ for (const Light of [THREE.AmbientLight, THREE.HemisphereLight])
     assert.equal(draws(f.device).indexOf(conversions(f.device)[0]), 2);
     assert.ok(atlas(draws(f.device).at(-1)));
   });
+
+test('direct lights with a custom LightsNode still draw without requiring the standard builder', async t => {
+  class SceneLights extends THREE.LightsNode {}
+  class SceneLighting extends THREE.Lighting {
+    createNode(lights = []) { return new SceneLights().setLights(lights); }
+  }
+  const f = fixture(t);
+  f.renderer.lighting = new SceneLighting();
+  f.mesh.material = new THREE.MeshStandardMaterial();
+  f.scene.add(new THREE.PointLight(), new THREE.AmbientLight());
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.ok(f.renderer.lighting.getNode(f.scene) instanceof SceneLights);
+  assert.equal(draws(f.device).length, 1);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
 
 for (const shared of [true, false]) test(`late PBR mesh keeps its own first environment with ${shared ? 'shared' : 'different'} materials`, async t => {
   const f = fixture(t); await f.renderer.init();

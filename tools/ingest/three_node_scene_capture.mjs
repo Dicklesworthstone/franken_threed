@@ -236,7 +236,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // and inactive lighting must not acquire the legacy panorama owner for them.
   // NodeManager.updateEnvironment reads the selector once. An accessor may
   // return a different texture on a subsequent selection.
-  const lightingEnabled = renderer?.lighting?.enabled !== false;
+  const lightManager = renderer?.lighting;
+  const lightingEnabled = lightManager?.enabled !== false;
   const environment = !lightingEnabled ? null : environmentState && Object.hasOwn(environmentState, 'environment')
     ? environmentState.environment : root?.environment;
   // Match NodeManager.getEnvironmentNode's short circuit. Its presence
@@ -402,12 +403,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // otherwise fixed material must reach that model when the pass supplies AO.
   const nativeContextMaterial = material => lightingContext !== null && material?.lights !== false &&
     (litMaterial(material) || material?.isMeshBasicMaterial === true || material?.isMeshBasicNodeMaterial === true);
-  // Indirect-only PBR uses r186's filtered DFG and view-space roughness
-  // before a reflection map is assigned. Mixed lights keep their existing
-  // direct-light packet and shadow owner.
-  const indirectPBR = ordinaryLighting && !nativeLights.size && projectedLights.size > 0 &&
-    [...projectedLights].every(light => light.isAmbientLight || light.isHemisphereLight);
-  const nativeEnvironmentMaterial = material => (sceneEnvironmentNode || indirectPBR) &&
+  // Direct specular compensation and indirect diffuse both need r186's
+  // filtered DFG and view-space roughness before the first reflection.
+  // Custom managers can supply a different LightsNode (e.g. DynamicLighting).
+  // Keep their current path and existing fixed and shadow owners intact.
+  const ordinaryLights = ordinaryLighting && !nativeLights.size && projectedLights.size > 0 &&
+    lightManager && three.Lighting && dataProperty(lightManager, 'getNode') === three.Lighting.prototype.getNode &&
+    dataProperty(lightManager, 'createNode') === three.Lighting.prototype.createNode ? [...projectedLights] : null;
+  const indirectPBR = ordinaryLights?.every(light => light.isAmbientLight || light.isHemisphereLight);
+  const directPBR = ordinaryLights && !indirectPBR && !renderer.shadowMap?.enabled && ordinaryLights.every(light =>
+    light.isAmbientLight || light.isHemisphereLight || light.isDirectionalLight || light.isPointLight || light.isSpotLight);
+  const nativeEnvironmentMaterial = material => (sceneEnvironmentNode || indirectPBR ||
+      directPBR && !fixedMaterialHistory.get(renderer)?.has(material)) &&
     material?.lights !== false && material?.fragmentNode == null &&
     !material?.envNode && !material?.envMap && ['MeshStandard', 'MeshPhysical'].some(name =>
       material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true);
