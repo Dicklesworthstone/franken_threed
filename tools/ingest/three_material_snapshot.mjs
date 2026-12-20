@@ -435,7 +435,8 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
         !dataOnly(texture.matrix) || data(texture.matrix, 'setUvTransform') !== three.Matrix3.prototype.setUvTransform ||
         !Array.isArray(texture.matrix.elements) || texture.matrix.elements.length !== 9 || !dataOnly(texture.matrix.elements)) return;
     let publication = history.get(texture);
-    if (!publication || publication.loading || publication.version !== texture.version || publication.source !== source ||
+    if (!publication || publication.lifetime?.retired || publication.loading ||
+        publication.version !== texture.version || publication.source !== source ||
         publication.input.dataReady !== source.dataReady) {
       const ranges = webgl ? selectorArray(texture.updateRanges, 1048576) : [];
       if (!ranges || ranges.some(r => !r || !dataOnly(r))) return;

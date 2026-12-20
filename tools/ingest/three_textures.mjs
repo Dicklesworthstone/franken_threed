@@ -839,7 +839,10 @@ export function createGpuThreeTextures(device,{
     r.description=Object.freeze({...description,sampler:Object.freeze({...d.sampler})});
   }
   function live(){if(disposed)fail('DISPOSED','Texture owner is disposed');if(terminal)throw terminal;}
-  function drop(t){const r=records.get(t);if(!r)return;t.removeEventListener('dispose',r.listener);records.delete(t);
+  function drop(t){const r=records.get(t);if(!r)return;
+    if(r.lifetime)r.lifetime.releases.delete(r.listener);
+    else t.removeEventListener('dispose',r.listener);
+    records.delete(t);
     if(webglVersioning){
       for(const [registry,key] of [[webglResidencies,t],[webglSourceResidencies,r.resource.source]]){
         const owners=registry.get(device),count=owners.get(key)-1;if(count)owners.set(key,count);else owners.delete(key);
@@ -1596,7 +1599,12 @@ export function createGpuThreeTextures(device,{
           }
           resource.refs++;drop(t);
           r={resource,version:-1,listener:()=>{if(busy)fail('REENTRANT','Cannot dispose source during upload');drop(t);}};
-          records.set(t,r);t.addEventListener('dispose',r.listener);
+          // A deferred draw can install this residency after the public
+          // texture has already been disposed and reused for another frame.
+          r.lifetime=queuedDataMap?.(t)?.publication.lifetime;
+          records.set(t,r);
+          if(r.lifetime)r.lifetime.releases.add(r.listener);
+          else t.addEventListener('dispose',r.listener);
           if(webglVersioning)for(const [registry,key] of [[webglResidencies,t],[webglSourceResidencies,resource.source]]){
             let owners=registry.get(device);if(!owners)registry.set(device,owners=new WeakMap());owners.set(key,(owners.get(key)??0)+1);
           }

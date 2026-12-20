@@ -1430,6 +1430,46 @@ test('waitForGPU captures owner high-water marks synchronously so pipelined fram
   } finally { renderer.dispose(); }
 });
 
+for(const webgl of [true,false])
+test(`Studio keeps queued ${webgl?'WebGL':'WebGPU'} texture lifetimes separate when dispose precedes upload`,async t=>{
+  const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  t.after(()=>renderer.dispose());
+  const camera=new TC.PerspectiveCamera(50,1,.1,20),scene=new TC.Scene();
+  camera.position.z=2;
+  const data=Uint8Array.of(255,0,0,255),map=new TC.DataTexture(data,1,1);
+  scene.add(new TC.Mesh(new TC.PlaneGeometry(3,3),new TC.MeshBasicMaterial({map})));
+  const writes=[];
+  device.queue.writeTexture=({texture,origin},bytes)=>{
+    if(texture.label==='f3d-three-textures')writes.push({texture,origin,rgba:[...bytes]});
+  };
+  await renderer.init();
+  if(webgl)map.addUpdateRange(0,4);
+  map.needsUpdate=true;
+  const draw=()=>renderer.render(scene,camera);
+  draw();draw();
+  data.set([0,255,0,255]);map.dispose();draw();
+  data.set([0,0,255,255]);map.dispose();draw();draw();
+  assert.equal(renderer._dataMapBytes,12);
+  await renderer.waitForGPU();
+  assert.equal(renderer._dataMapBytes,0);
+  assert.equal(map.version,1);
+  assert.deepEqual(writes.map(w=>w.rgba),[[255,0,0,255],[0,255,0,255],[0,0,255,255]]);
+  assert.deepEqual(writes.map(w=>w.origin),[webgl?[0,0,0]:undefined,undefined,undefined]);
+  assert.equal(map.updateRanges.length,0);
+  assert.deepEqual(writes.map(w=>w.texture.destroyed),[true,true,false]);
+  map.dispose();assert.equal(writes[2].texture.destroyed,true);
+  data.fill(255);draw();await renderer.waitForGPU();
+  assert.deepEqual(writes[3].rgba,[255,255,255,255]);
+  map.dispose();draw();map.dispose();draw();
+  assert.equal(renderer._dataMapBytes,8);
+  await renderer.dispose();
+  await hostTurn();
+  assert.equal(renderer._dataMapBytes,0);
+  assert.equal(map._listeners.dispose.length,0);
+});
+
 test('Studio retires pool and filtered room bindings when a scene becomes dry or loses its enclosure',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

@@ -1286,6 +1286,8 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
         const ranges=mask.updateRanges.length;
         render(.75);await renderer.waitForGPU();
         mask.clearUpdateRanges();mask.needsUpdate=true;render(.75);await renderer.waitForGPU();
+        mask.image.data.set([0,255,0,255],4);
+        mask.dispose();render(.75);await renderer.waitForGPU();
         const hdr=material[slot]=new T.DataTexture(Uint16Array.of(0,0,0x3c00,0x3c00),1,1,T.RGBAFormat,T.HalfFloatType);
         renderer.render(scene,camera);
         hdr.needsUpdate=true;renderer.render(scene,camera);await renderer.waitForGPU();
@@ -1298,14 +1300,14 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  assert.deepEqual(presented,[13,14].map(n=>['general-webgpu',n,2,0,Number(webgl)]));
+  assert.deepEqual(presented,[14,15].map(n=>['general-webgpu',n,2,0,Number(webgl)]));
   const colors=frames.map(([r,g,b])=>{
     if(Math.max(r,g,b)<50)return 'dark';
     if(Math.min(r,g,b)>180 && Math.max(r,g,b)-Math.min(r,g,b)<10)return 'white';
     return r>Math.max(g,b)+40?'red':g>Math.max(r,b)+40?'green':b>Math.max(r,g)+40?'blue':'other';
   });
   const right=webgl?'green':'white';
-  const expected=['dark','dark','red','green',right,'blue','dark','dark','white',right,'white','dark','blue'];
+  const expected=['dark','dark','red','green',right,'blue','dark','dark','white',right,'white','green','dark','blue'];
   assert.deepEqual(colors,[...expected,'dark',...expected],JSON.stringify(frames));
 });
 

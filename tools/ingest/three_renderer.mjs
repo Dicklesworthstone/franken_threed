@@ -196,6 +196,47 @@ function inspectorStub() {
     beginRender() {}, finishRender() {}, beginCompute() {}, finishCompute() {}, dispose() {}};
 }
 
+// Texture.dispose() ends a residency without incrementing Texture.version.
+// A queued draw can predate both disposal and its first GPU allocation.
+// Forget its pixels immediately for new requests, but keep the accepted
+// upload alive until the last draw of that lifetime has been submitted.
+function studioTextureHistory() {
+  const watches = new WeakMap(), refs = new Set(), pending = new WeakMap();
+  const collected = new FinalizationRegistry(ref => refs.delete(ref));
+  function retire() {
+    const lifetime = watches.get(this);
+    if (!lifetime) return;
+    watches.delete(this); refs.delete(lifetime.ref); collected.unregister(lifetime.ref);
+    this.removeEventListener('dispose', retire);
+    maps.delete(this); skies.delete(this);
+    // Keep pending row identities until their upload acknowledges them.
+    // A retired entry may supply that history, never its pixels.
+    lifetime.retired = true;
+    if (!lifetime.pending) for (const release of lifetime.releases) release();
+  }
+  function watch(texture) {
+    let lifetime = watches.get(texture);
+    if (!lifetime) {
+      const ref = new WeakRef(texture);
+      lifetime = {ref, pending: 0, retired: false, releases: new Set()};
+      texture.addEventListener('dispose', retire);
+      watches.set(texture, lifetime); refs.add(ref); collected.register(texture, ref, ref);
+    }
+    return lifetime;
+  }
+  class LightingHistory extends WeakMap {
+    set(texture, record) { watch(texture); return super.set(texture, record); }
+  }
+  const maps = new LightingHistory(), skies = new LightingHistory();
+  return {maps, skies, pending, watch, dispose() {
+    for (const ref of refs) {
+      ref.deref()?.removeEventListener('dispose', retire);
+      collected.unregister(ref);
+    }
+    refs.clear();
+  }};
+}
+
 // Different renderer facades can import the same wasm-bindgen module. Serialize
 // initialization by module identity before it publishes its first instance.
 let visualRuntimes;
@@ -933,9 +974,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._nodeCaptureBytes = 0;
       this._materialCaptureValues = 0;
       if (forwardStudio) {
-        this._roomMaps = new WeakMap();
-        this._roomSkies = new WeakMap();
-        this._pendingDataMaps = new WeakMap();
+        const history = this._studioTextures = studioTextureHistory();
+        this._roomMaps = history.maps;
+        this._roomSkies = history.skies;
+        this._pendingDataMaps = history.pending;
         this._dataMapBytes = 0;
       }
       this._nodeRaster = new Map();
@@ -1334,6 +1376,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       dispose(() => this._canvases.dispose());
       dispose(() => this._rustUniformOwner?.dispose());
       this._wanted.clear();
+      dispose(() => this._studioTextures?.dispose());
+      this._studioTextures = null;
       this._roomMaps = null;
       this._roomSkies = null;
       dispose(() => this._passSnapshots.dispose());
@@ -3035,6 +3079,9 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const inputs = materialFrame.dataMaps;
       if (!inputs) return;
       for (const [texture, {publication}] of inputs) {
+        const lifetime = publication.lifetime;
+        if (lifetime && --lifetime.pending === 0 && lifetime.retired)
+          for (const release of lifetime.releases) release();
         if (--publication.pending === 0) {
           if (this._pendingDataMaps.get(texture) === publication) this._pendingDataMaps.delete(texture);
           this._dataMapBytes -= publication.bytes;
@@ -3504,9 +3551,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         }
       }
       if (inputs) {
+        for (const [texture, {publication}] of inputs)
+          publication.lifetime ??= this._studioTextures.watch(texture);
         frame.dataMaps = inputs;
         if (request.programFrame) request.programFrame.dataMaps = inputs;
         for (const [texture, {publication}] of inputs) {
+          publication.lifetime.pending++;
           if (publication.pending++ === 0) this._dataMapBytes += publication.bytes;
           this._pendingDataMaps.set(texture, publication);
         }
@@ -3540,11 +3590,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         }
       }
       if (captured) {
-        frame.roomMasks = captured.masks;
-        for (const [texture, binding] of captured.masks) {
-          const {record} = binding;
+        for (const [texture, {record}] of captured.masks)
           if (record) this._roomMaps.set(texture, record);
-          if (record?.pixels) record.pending++;
+        frame.roomMasks = captured.masks;
+        for (const binding of captured.masks.values()) {
+          if (binding.record?.pixels) binding.record.pending++;
           else binding.record = null;
         }
         this._nodeCaptureBytes += remaining - captured.remaining;
