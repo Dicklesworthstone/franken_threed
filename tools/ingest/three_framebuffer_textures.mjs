@@ -161,6 +161,18 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       format: entry.shape.format, depthFormat: null, sampleCount: 1, copyDestination: true,
       mipLevelCount: entry.shape.mipLevelCount, maxBytes: entry.shape.bytes, label: 'f3d-framebuffer-texture'});
   }
+  function borrow(entry, run, validation) {
+    if (entry.borrowed) fail('REENTRY', 'Framebuffer texture is already in use');
+    ensure(entry); entry.borrowed = true;
+    try {
+      let result;
+      entry.storage.withColorDestination((native, encodeMips) => {
+        result = run(native, encodeMips); return result;
+      }, {validation});
+      return result;
+    }
+    finally { entry.borrowed = false; if (!entry.alive) retire(entry); }
+  }
   function initializeWebGL(texture, entry = entryOf(texture)) {
     ensure(entry);
     if (entry.uploadedSourceVersion >= 0 && entry.version === texture.version) return entry;
@@ -268,6 +280,29 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       // fresh viewport without dimensions changes version on its first draw.
       if (initialize && texture.image?.width != null && texture.image.height != null) ensure(entryOf(texture));
     },
+    // Raw copyTextureToTexture endpoints share the exact image written by
+    // copyFramebufferToTexture. No sampler or CPU upload participates.
+    captureTransfer(texture, type = three.UnsignedByteType, generateMipmaps = false) {
+      if (webgl) fail('SOURCE', 'Native framebuffer transfers require WebGPU');
+      api.prepareFramebuffer(texture, type);
+      const entry = entryOf(texture), token = lease(entry, {copy: true});
+      const check = () => { validate(token); };
+      return {
+        shape: {...entry.shape, viewDimension: '2d', depth: 1},
+        check, preflight: check,
+        withTexture(run, validation) {
+          check();
+          return borrow(entry, (native, encodeMips) => run(native, generateMipmaps ? encodeMips : undefined), validation);
+        },
+        validation: () => entry.storage.validation,
+        watch(cancel) {
+          const disposed = () => cancel(new ThreeFramebufferTextureError('STALE', 'Framebuffer texture was disposed'));
+          texture.addEventListener('dispose', disposed);
+          return () => texture.removeEventListener('dispose', disposed);
+        },
+        release: () => api.release(token),
+      };
+    },
     captureProgramBindings() {
       live(); if (!webgl) fail('BINDING', 'Program bindings require the WebGL framebuffer profile');
       const bindings = new Map();
@@ -315,14 +350,10 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
           if (result?.then) { Promise.resolve(result).catch(() => {}); fail('ASYNC_USE', 'Submit framebuffer work before releasing its textures'); }
           return result;
         }
-        const entry = unique[index]; ensure(entry); entry.borrowed = true;
-        try {
-          let result;
-          entry.storage.withColorDestination((texture, encodeMipmaps) => {
-            active.set(entry, {texture, encodeMipmaps}); result = visit(index + 1);
-          });
-          return result;
-        } finally { entry.borrowed = false; if (!entry.alive) retire(entry); }
+        const entry = unique[index];
+        return borrow(entry, (texture, encodeMipmaps) => {
+          active.set(entry, {texture, encodeMipmaps}); return visit(index + 1);
+        });
       };
       try { return visit(0); }
       finally { active = null; }

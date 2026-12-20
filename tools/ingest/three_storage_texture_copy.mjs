@@ -85,7 +85,7 @@ export function withStorageTextureCopies(Base) {
         const copy = owner.captureCopy(source, destination, sourceRegion(), position, sourceLevel, destinationLevel);
         request = {issue: () => { owner.copy(copy); }};
       } else if ((source?.isStorageTexture || sourceTarget) && destination?.isTexture &&
-          !destination.isStorageTexture && (!destination.isRenderTargetTexture || detachedDestination) && !destination.isDepthTexture && !destination.isFramebufferTexture) {
+          !destination.isStorageTexture && (!destination.isRenderTargetTexture || detachedDestination) && !destination.isDepthTexture) {
         copySampledTexture(this, source, destination, sourceRegion(), position, sourceLevel, destinationLevel, rejected);
         this.inspector?.copyTextureToTexture?.(source, destination);
         return;

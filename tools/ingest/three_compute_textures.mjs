@@ -1142,6 +1142,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (!isDetachedDepth({texture})) return framebuffers().prepareFramebuffer(texture, type, options);
     },
     framebufferBinding(texture, options) { live(); return framebuffers().binding(texture, options); },
+    captureFramebufferTransfer(texture, type, generateMipmaps) {
+      live(); return framebuffers().captureTransfer(texture, type, generateMipmaps);
+    },
     captureFramebufferBindings() { live(); return framebufferInputs?.captureProgramBindings() ?? null; },
     captureFramebuffer(texture, options) {
       live(); return (isDetachedDepth({texture}) ? depths() : framebuffers()).captureFramebuffer(texture, options);

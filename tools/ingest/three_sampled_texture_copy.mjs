@@ -11,6 +11,8 @@ const EMPTY = Symbol('empty sampled copy');
  * copying float32 color must not require a filtering feature or a UV replica. */
 function captureDestination(renderer, texture, level, inputs) {
   const device = renderer._device;
+  if (texture?.isFramebufferTexture)
+    return inputs.captureFramebufferTransfer(texture, renderer.getRenderTarget()?.texture.type, level === 0 && texture.generateMipmaps);
   if (texture?.isStorageTexture === true) {
     const storage = renderer._storageTextures;
     if (!storage) fail('DEVICE', 'Initialize the storage texture owner before copying');
@@ -23,7 +25,7 @@ function captureDestination(renderer, texture, level, inputs) {
       withTexture: (run, validation) => storage.withTexture(entry, run, write, {validation})};
   }
   if (texture?.isTexture === true && (!texture.isRenderTargetTexture || renderer._targets?.isDetachedColorTexture?.(texture)) &&
-      !texture.isDepthTexture && !texture.isFramebufferTexture) {
+      !texture.isDepthTexture) {
     if (renderer.isWebGPURenderer !== true || renderer._shaderEncodedOutput === true)
       fail('ROUTE', 'Ordinary sampled copy destinations require the native WebGPU renderer surface');
     const lease = inputs.captureCopyDestination(texture, level);
@@ -93,7 +95,9 @@ function captureDestination(renderer, texture, level, inputs) {
 
 /** Reuse raw producer ownership: copying a float target or a selected array
  * slice must not allocate a sampled view, UV replica or another upload pool. */
-function captureProducedSource(renderer, texture) {
+function captureProducedSource(renderer, texture, inputs) {
+  if (texture?.isFramebufferTexture)
+    return inputs.captureFramebufferTransfer(texture, renderer.getRenderTarget()?.texture.type);
   if (texture?.isStorageTexture) {
     const storage = renderer._storageTextures;
     if (!storage) fail('DEVICE', 'Initialize the storage texture owner before copying');
@@ -131,7 +135,7 @@ export function copySampledTexture(renderer, sourceTexture, destinationTexture,
   if (!device || typeof renderer._getSampledTextureInputs !== 'function')
     fail('DEVICE', 'Initialize the renderer and its texture owners before copying');
   const inputs = renderer._getSampledTextureInputs(), signal = renderer._targetLifetime?.signal;
-  let lease, destination, producer, unwatchProducer, released = false, cancelWait = null;
+  let lease, destination, producer, unwatchProducer, unwatchDestination, released = false, cancelWait = null;
   const cancelled = () => signal?.reason instanceof Error ? signal.reason
     : new ThreeStorageCopyError('DISPOSED', 'Renderer is disposed');
   const release = () => {
@@ -139,6 +143,7 @@ export function copySampledTexture(renderer, sourceTexture, destinationTexture,
     released = true;
     signal?.removeEventListener('abort', abort);
     unwatchProducer?.(); unwatchProducer = null;
+    unwatchDestination?.(); unwatchDestination = null;
     try { if (lease) inputs.release(lease); }
     finally {
       try { producer?.release?.(); }
@@ -165,8 +170,9 @@ export function copySampledTexture(renderer, sourceTexture, destinationTexture,
     inputs.captureDispatch(() => {
       check();
       destination = captureDestination(renderer, destinationTexture, destinationLevel, inputs);
-      producer = captureProducedSource(renderer, sourceTexture);
-      if (producer && !destination.lease) fail('SOURCE', 'Raw producers on this path require an ordinary sampled destination');
+      producer = captureProducedSource(renderer, sourceTexture, inputs);
+      if (producer && !destination.lease && !sourceTexture.isFramebufferTexture && !destinationTexture.isFramebufferTexture)
+        fail('SOURCE', 'Raw producers on this path require an ordinary sampled destination');
       if (!producer) lease = inputs.captureBinding({texture: sourceTexture, isSampledTexture: true});
       const sourceShape = producer?.shape ?? inputs.copyShape(lease);
       if ([sourceShape, destination.shape].some(shape => (shape.blockWidth ?? 1) > 1 || (shape.blockHeight ?? 1) > 1) &&
@@ -183,12 +189,13 @@ export function copySampledTexture(renderer, sourceTexture, destinationTexture,
       const compatible = shape => producer ? {...shape, format: shape.format.replace(/-srgb$/, '')} : shape;
       const plan = inspectStorageTextureCopy(compatible(sourceShape), compatible(destination.shape),
         sourceRegion, position, sourceLevel, destinationLevel,
-        destination.lease && lease ? inputs.sameTexture(lease, destination.lease) : false);
+        destination.lease && lease ? inputs.sameTexture(lease, destination.lease) : sourceTexture === destinationTexture);
       // Roll back a no-op too: its never-uploaded pixels are not a new history.
       if (plan.empty) throw EMPTY;
       const sampled = [lease, destination.lease].filter(Boolean);
       const ready = inputs.preparation(sampled);
       unwatchProducer = producer?.watch(rejected);
+      if (destinationTexture !== sourceTexture) unwatchDestination = destination.watch?.(rejected);
       signal?.addEventListener('abort', abort, {once: true});
       check();
       const submit = () => {
@@ -197,25 +204,34 @@ export function copySampledTexture(renderer, sourceTexture, destinationTexture,
           // Check destination budgets before a source upload can issue effects.
           destination.preflight(lease);
           producer?.preflight();
-          const encode = (nativeSource, nativeDestination) => {
+          const encode = (nativeSource, nativeDestination, encodeMips) => {
             const encoder = device.createCommandEncoder({label: 'f3d-sampled-texture-copy'});
             encoder.copyTextureToTexture({texture: nativeSource, mipLevel: plan.sourceLevel, origin: plan.sourceOrigin},
               {texture: nativeDestination, mipLevel: plan.destinationLevel, origin: plan.destinationOrigin}, plan.size);
+            encodeMips?.(encoder);
             const commands = encoder.finish();
             check(); destination.check(); producer?.check(); if (lease) inputs.validateDispatch([lease]);
             device.queue.submit([commands]);
           };
+          if (producer && sourceTexture === destinationTexture) {
+            // Disjoint mips of one framebuffer share a single native borrow.
+            destination.withTexture((texture, mips) => encode(texture, texture, mips));
+            return;
+          }
           if (producer) {
             // User upload callbacks run before either raw GPU borrow. A source
             // owner closes its validation scopes after the synchronous borrow;
             // link those already-issued results without waiting for the queue.
-            inputs.resolve(destination.lease);
+            if (destination.lease) inputs.resolve(destination.lease);
             let resolve, reject;
             const validation = new Promise((yes, no) => { resolve = yes; reject = no; });
             validation.catch(() => {});
             try {
-              producer.withTexture(nativeSource => inputs.writeCopyDestination(destination.lease,
-                nativeDestination => encode(nativeSource, nativeDestination), {validation}));
+              producer.withTexture(nativeSource => {
+                const write = (target, mips) => encode(nativeSource, target, mips);
+                if (destination.lease) inputs.writeCopyDestination(destination.lease, write, {validation});
+                else destination.withTexture(write, validation);
+              });
               resolve(producer.validation());
             } catch (error) { reject(error); throw error; }
             return;
@@ -230,8 +246,8 @@ export function copySampledTexture(renderer, sourceTexture, destinationTexture,
             // A later inputs.whenIdle() would include this write through storage
             // and make the destination's validation depend on itself.
             const validation = inputs.whenIdle(); validation.catch(() => {});
-            destination.withTexture(nativeDestination => {
-              encode(nativeSource, nativeDestination);
+            destination.withTexture((nativeDestination, mips) => {
+              encode(nativeSource, nativeDestination, mips);
             }, validation);
           });
         } finally { release(); }

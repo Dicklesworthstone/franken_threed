@@ -218,6 +218,95 @@ test('queued public copies retain destination generations through framebuffer re
   assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
 });
 
+test('native texture copies retain queued framebuffer generations, regions and Inspector calls', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  const target = new THREE.RenderTarget(16, 16), image = new THREE.FramebufferTexture(16, 16);
+  const other = new THREE.FramebufferTexture(16, 16), calls = [];
+  renderer.inspector.copyTextureToTexture = (...args) => calls.push(args);
+  f.mesh(new THREE.MeshBasicMaterial()); renderer.setRenderTarget(target); renderer.render(scene, camera);
+  renderer.copyFramebufferToTexture(image); renderer.copyFramebufferToTexture(other);
+  const box = new THREE.Box2(new THREE.Vector2(1, 2), new THREE.Vector2(7, 10)), offset = new THREE.Vector2(3, 4);
+  assert.equal(renderer.copyTextureToTexture(image, other, box, offset), undefined);
+  box.max.x = 400; offset.y = 400;
+  renderer.copyTextureToTexture(other, target.texture);
+  renderer.copyTextureToTexture(target.texture, image);
+  assert.deepEqual(calls, [[image, other], [other, target.texture], [target.texture, image]]);
+  image.image.width = image.image.height = 8; image.needsUpdate = true;
+  renderer.copyFramebufferToTexture(image);
+  assert.equal(copies(f.events).length, 0);
+  await renderer.waitForGPU();
+  const recorded = copies(f.events);
+  assert.equal(recorded.length, 6);
+  const [first, second, partial, out, back, resized] = recorded;
+  assert.equal(partial.source.texture, first.destination.texture);
+  assert.equal(partial.destination.texture, second.destination.texture);
+  assert.deepEqual(partial.source.origin, [1, 2, 0]); assert.deepEqual(partial.destination.origin, [3, 4, 0]);
+  assert.deepEqual(partial.size, [6, 8, 1]);
+  assert.equal(out.source.texture, partial.destination.texture); assert.equal(out.destination.texture, first.source.texture);
+  assert.equal(back.source.texture, out.destination.texture); assert.equal(back.destination.texture, partial.source.texture);
+  assert.notEqual(resized.destination.texture, first.destination.texture);
+  assert.equal(resized.destination.texture.width, 8);
+  assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
+for (const storage of [false, true])
+test(`framebuffer round trips through the same ${storage ? 'storage' : 'sampled'} allocation`, async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const image = new THREE.FramebufferTexture(16, 16), target = new THREE.RenderTarget(16, 16);
+  const texture = storage ? new THREE.StorageTexture(16, 16) : new THREE.DataTexture(new Uint8Array(1024), 16, 16);
+  if (!storage) texture.needsUpdate = true;
+  f.mesh(new THREE.MeshBasicMaterial()); renderer.setRenderTarget(target);
+  await renderer.renderAsync(scene, camera);
+  renderer.copyFramebufferToTexture(image);
+  renderer.copyTextureToTexture(image, texture);
+  renderer.copyTextureToTexture(texture, image);
+  await renderer.waitForGPU();
+  const [seed, write, read] = copies(f.events);
+  assert.equal(write.source.texture, seed.destination.texture);
+  assert.equal(read.source.texture, write.destination.texture);
+  assert.equal(read.destination.texture, seed.destination.texture);
+  assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
+test('native framebuffer transfers preserve subresource hazards and generate only level-zero writes', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const image = new THREE.FramebufferTexture(16, 16); image.generateMipmaps = true;
+  const target = new THREE.RenderTarget(16, 16);
+  f.mesh(new THREE.MeshBasicMaterial()); renderer.setRenderTarget(target);
+  await renderer.renderAsync(scene, camera); renderer.copyFramebufferToTexture(image);
+  const box = new THREE.Box2(new THREE.Vector2(), new THREE.Vector2(8, 8));
+  const before = f.device.submissions.length;
+  assert.throws(() => renderer.copyTextureToTexture(image, image, box), {code: 'THREE_STORAGE_COPY_FEEDBACK'});
+  assert.throws(() => renderer.copyTextureToTexture(image, image, box, null, 0, 2), {code: 'THREE_STORAGE_COPY_BOUNDS'});
+  assert.equal(f.device.submissions.length, before);
+  renderer.copyTextureToTexture(image, image, box, null, 0, 1);
+  const [higher] = f.device.submissions.at(-1);
+  assert.equal(higher.length, 1);
+  assert.equal(higher[0].source.texture, higher[0].destination.texture);
+  assert.equal(higher[0].destination.mipLevel, 1);
+  renderer.copyTextureToTexture(target.texture, image);
+  const [base] = f.device.submissions.at(-1);
+  assert.equal(base.length, 5); assert.equal(base[0].copy, true);
+  assert.equal(base[0].destination.texture, higher[0].destination.texture);
+  await renderer.waitForGPU();
+  assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
+for (const endpoint of ['source', 'destination'])
+test(`disposing a queued framebuffer ${endpoint} releases both texture copy leases`, async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const a = new THREE.FramebufferTexture(16, 16), b = new THREE.FramebufferTexture(16, 16);
+  f.mesh(new THREE.MeshBasicMaterial()); renderer.render(scene, camera);
+  renderer.copyTextureToTexture(a, b);
+  const inputs = renderer._getSampledTextureInputs();
+  assert.equal(inputs.diagnostics.framebuffers.bindings, 2);
+  (endpoint === 'source' ? a : b).dispose();
+  assert.equal(inputs.diagnostics.framebuffers.bindings, 0);
+  await assert.rejects(renderer.waitForGPU(), {code: 'THREE_FRAMEBUFFER_TEXTURE_STALE'});
+  assert.equal(copies(f.events).length, 0);
+});
+
 test('public copy and destination mip generation share one encoder', async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;
   f.mesh(new THREE.MeshBasicMaterial()); await renderer.renderAsync(scene, camera);

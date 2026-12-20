@@ -63,8 +63,9 @@ test('target destination mipmaps are refreshed after the write and not before it
   const f = fixture(), source = storageTexture(), destination = target({generateMipmaps: true}); seed(f, source, payload('rgba8unorm'));
   const entry = f.targets.ensure(f.targets.capture(destination));
   capture(f, source, destination.texture).issue();
-  assert.equal(entry.storage.diagnostics.mipGenerations, 0); assert.equal(f.calls.passes.length, 0);
-  entry.storage.withTexture(() => {}); assert.equal(entry.storage.diagnostics.mipGenerations, 1);
+  // r186 generates the base write's mips before the next public operation.
+  assert.equal(entry.storage.diagnostics.mipGenerations, 1);
+  assert.ok(f.calls.passes.length > 0);
   assert.equal(f.calls.submissions[0][0].label, 'f3d-storage-to-target-copy');
   assert.match(f.calls.submissions[1][0].label, /mip chain/);
   entry.storage.withTexture(() => {}); assert.equal(entry.storage.diagnostics.mipGenerations, 1);
