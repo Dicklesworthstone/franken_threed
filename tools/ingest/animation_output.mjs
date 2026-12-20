@@ -494,10 +494,12 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
   // Project that diagonal uncertainty once per receiver, keeping the
   // original grazing-angle cutoff when the depth buffer resolves it.
   let horizon=clamp(abs(scale)*(0.70710678/16777216.0),0.075,0.35);
-  // Interleave neighbouring arcs. A small, frame-stable phase offset
-  // breaks up repeated silhouettes at the outer samples of the spiral.
+  // Rotate each raster quad as a unit by the fractional parts of sqrt(2)
+  // and sqrt(3) along the two axes. Each lane starts in a different
+  // quadrant without locking a direction to every other scanline.
   let j=fract(52.9829189*fract(dot(vec2f(p),vec2f(0.06711056,0.00583715))));
-  let angle=f32((p.x & 1)+2*(p.y & 1))*1.57079633+${composition ? "0.31" : "0.68"}*j;
+  let phase=dot(floor(vec2f(p)*0.5),vec2f(0.41421356,0.73205081));
+  let angle=6.2831853*fract(phase+0.5*f32(p.x & 1)+0.25*f32(p.y & 1));
   var dir=vec2f(cos(angle),sin(angle));
   let basis=f3d_contact_basis(ray);
   let level=f3d_bounce_level(receiver);
@@ -507,7 +509,9 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
     let t=(f32(i)+0.25+0.5*j)/12.0;
     let sector=normalize(basis*dir);
     let offset=round(sector*(1.5+radius*t*t)*axis);
-    dir=mat2x2f(-0.737369,0.675490,-0.675490,-0.737369)*dir;
+    // A stride of 19/48 turn visits each of the 48 sectors exactly
+    // once across four lanes and twelve radii before lens correction.
+    dir=mat2x2f(-0.7933533,0.6087614,-0.6087614,-0.7933533)*dir;
     let q=p+vec2i(offset);
     if(any(q<vec2i(0)) || any(q>last)){continue;}
     let depth=textureLoad(zbuf,q,0);

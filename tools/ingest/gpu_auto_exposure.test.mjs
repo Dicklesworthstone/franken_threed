@@ -203,7 +203,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
       const keyValues=[],authored=[],folds=[],pans=[];
       const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
-      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[],faded=[],transfers=[];
+      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[],faded=[],transfers=[],steps=[];
       const stone=pixels.slice();
       new Uint32Array(stone.buffer).fill(0xffa0a0a0);
       const rolls=[[0,1],[0,-1],[1,0],[-1,0],[-Math.SQRT1_2,Math.SQRT1_2]];
@@ -401,6 +401,18 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
+            if((active===0 || active===6) && !axis){
+              // Two flat receivers either side of the red strip. A fixed
+              // angle per lane makes every other scanline too dark.
+              for(const x of [94,95,128,129]){
+                let even=0,odd=0;
+                for(let y=16;y<112;y+=2){
+                  even+=data[4*(256*y+x)+1];
+                  odd+=data[4*(256*(y+1)+x)+1];
+                }
+                steps.push({count,sign,active,x,mean:(even+odd)/96,band:(even-odd)/48});
+              }
+            }
             if(axis==='transfer'||axis==='translucent'){
               const rgb=[0,0,0];
               for(let y=16;y<112;y++)for(let c=0;c<3;c++)rgb[c]+=data[4*(256*y+90)+c]/96;
@@ -464,10 +476,20 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit,transfers};
+      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit,transfers,steps};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
+    assert.equal(gpu.result.steps.length,20);
+    // Independent polar integration of the step at dz=4 with 1024
+    // angles and 256 radial strata. The red donor returns no green.
+    const forward={94:92.85,95:83.41,128:59.91,129:68.53};
+    const composed={94:115.25,95:106.94,128:96.38,129:104.74};
+    for(const step of gpu.result.steps){
+      const reference=step.active===6?composed:forward;
+      assert.ok(Math.abs(step.band)<2,JSON.stringify(step));
+      assert.ok(Math.abs(step.mean-reference[step.x])<3,JSON.stringify(step));
+    }
     assert.equal(gpu.result.transfers.length,12);
     for(let i=0;i<12;i+=3){
       const [open,blocked,translucent]=gpu.result.transfers.slice(i,i+3);
