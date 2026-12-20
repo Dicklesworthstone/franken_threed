@@ -247,6 +247,34 @@ test('invalid public source rectangles fail before queueing copy leases', async 
   assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers?.bindings ?? 0, 0);
 });
 
+for (const preload of [false, true])
+test(`${preload ? 'initTexture' : 'sampling'} uses the preferred format and a new version can copy a different attachment`, async t => {
+  const f = await fixture(t, {outputType: THREE.UnsignedByteType}), {renderer, scene, camera} = f;
+  const target = new THREE.RenderTarget(16, 16, {type: THREE.HalfFloatType});
+  const image = new THREE.FramebufferTexture(16, 16);
+  t.after(() => { target.dispose(); image.dispose(); });
+  const previous = THREE.getConsoleFunction(), messages = [];
+  THREE.setConsoleFunction((...args) => messages.push(args));
+  t.after(() => THREE.setConsoleFunction(previous));
+  renderer.setRenderTarget(target);
+  if (preload) renderer.initTexture(image);
+  const material = new THREE.MeshBasicNodeMaterial();
+  material.colorNode = N.texture(image).rgb;
+  f.mesh(material); renderer.render(scene, camera);
+  assert.equal(image.type, THREE.HalfFloatType);
+  renderer.copyFramebufferToTexture(image);
+  assert.deepEqual(messages, [['error', 'THREE.WebGPUBackend: copyFramebufferToTexture: Source and destination formats do not match.',
+    'rgba16float', 'bgra8unorm']]);
+  image.needsUpdate = true;
+  renderer.copyFramebufferToTexture(image);
+  await renderer.waitForGPU();
+  const recorded = copies(f.events);
+  assert.equal(recorded.length, 1);
+  assert.ok(sampled(meshDraws(f.events)[0]).some(texture => texture.format === 'bgra8unorm'));
+  assert.equal(recorded[0].destination.texture.format, 'rgba16float');
+  assert.equal(renderer._getSampledTextureInputs().diagnostics.framebuffers.bindings, 0);
+});
+
 test('same-version framebuffer copies preserve source type until reallocation', async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;
   f.mesh(new THREE.MeshBasicMaterial());

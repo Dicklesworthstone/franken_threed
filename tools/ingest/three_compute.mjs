@@ -903,7 +903,9 @@ export function withThreeCompute(Base, THREE, textureLimits) {
         targetFactory: () => createThreeComputeTargets({targets: this._targets, device: this._device,
           signal: this._targetLifetime.signal}),
         framebufferFactory: () => createThreeFramebufferTextures({three: THREE, device: this._device,
-          getFormat: () => this._framebufferFormat(), signal: this._targetLifetime.signal, webgl: this._shaderEncodedOutput === true,
+          // Only a copy supplies a source attachment format. Ordinary
+          // binding, initTexture and compileAsync use the canvas preference.
+          getFormat: () => this._preferredFormat ?? 'bgra8unorm', signal: this._targetLifetime.signal, webgl: this._shaderEncodedOutput === true,
           submitInitialization: request => {
             if (this._programDrawContext) {
               this._programDrawContext.flush();

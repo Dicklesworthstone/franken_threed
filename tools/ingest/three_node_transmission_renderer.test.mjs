@@ -196,7 +196,10 @@ function sourceTransmission(t, f, object) {
 
 for (const lazy of [false, true]) for (const precompile of [false, true])
 test(`${lazy ? 'lazy' : 'custom'} geometry transmission preserves source shaders, copies and queued storage, precompile=${precompile}`, async t => {
-  const f = await fixture(t), reference = await fixture(t), state = generatedTransmission(t, f, lazy);
+  // The source oracle records public copy calls. Match the preferred format
+  // to both half-float targets so every such call also issues a GPU copy.
+  const options = {outputType: THREE.HalfFloatType};
+  const f = await fixture(t, options), reference = await fixture(t, options), state = generatedTransmission(t, f, lazy);
   const source = generatedTransmission(t, reference, lazy);
   const {renderer, scene, camera} = f, {material, object, attribute, step} = state;
   f.mesh(new THREE.MeshBasicMaterial({color: 0x804020}));
@@ -220,12 +223,14 @@ test(`${lazy ? 'lazy' : 'custom'} geometry transmission preserves source shaders
     assert.ok(command.buffers.includes(buffer), 'the kernel must bind its generated storage allocation');
     new Float32Array(buffer.data).fill(++dispatch * .25);
   };
-  reference.renderer._nodes.nodeFrame.update(); expected.push(...oracle.phase());
+  // Viewport clones share their Source.image. Let the actual renderer see
+  // the resize before the in-process shader oracle mutates those dimensions.
   renderer._nodes.nodeFrame.update(); renderer.render(scene, camera);
+  reference.renderer._nodes.nodeFrame.update(); expected.push(...oracle.phase());
   material.thickness = .5625; material.dispersion = .75; step.value = .625;
   material.colorNode.value.setRGB(.6875, .8125, .9375);
-  reference.renderer.setRenderTarget(sourceSecond); reference.renderer._nodes.nodeFrame.update(); expected.push(...oracle.phase());
   renderer.setRenderTarget(second); renderer._nodes.nodeFrame.update(); renderer.render(scene, camera);
+  reference.renderer.setRenderTarget(sourceSecond); reference.renderer._nodes.nodeFrame.update(); expected.push(...oracle.phase());
   material.thickness = 99; step.value = 99; material.colorNode.value.setRGB(99, 99, 99);
   renderer.setRenderTarget(null); await renderer.waitForGPU();
   const computed = f.events.filter(event => event.compute && event.pipeline.compute.module.label === 'transmission-geometry');
@@ -396,8 +401,10 @@ for (const samples of [0, 4]) test(`depth-based backdrop blur retains color and 
   }
 });
 
-for (const cancelRenderer of [false, true]) test(`backdrop preparation releases copy leases on ${cancelRenderer ? 'renderer' : 'texture'} disposal without late submission`, async t => {
+for (const [cancelRenderer, direct] of [[false, false], [true, false], [true, true]])
+test(`backdrop preparation releases copy leases on ${cancelRenderer ? 'renderer' : 'texture'} disposal without late submission, direct=${direct}`, async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;
+  if (direct) renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
   const viewport = N.viewportSharedTexture(), material = new THREE.MeshBasicNodeMaterial();
   material.backdropNode = viewport.rgb.mul(N.uniform(.625).setName('heldBackdrop')); f.mesh(material);
   let release, issued;
@@ -414,7 +421,7 @@ for (const cancelRenderer of [false, true]) test(`backdrop preparation releases 
   assert.ok(inputs.diagnostics.framebuffers.bindings > 0); assert.equal(copies(f.events).length, 0);
   if (cancelRenderer) {
     await renderer.dispose();
-    await assert.rejects(pending, {code: 'GPU_CANVAS_ABORTED'});
+    await assert.rejects(pending, {code: direct ? 'GPU_CANVAS_ABORTED' : 'THREE_SCENE_ABORTED'});
   } else {
     viewport.value.dispose(); release();
     await assert.rejects(pending, {code: 'THREE_FRAMEBUFFER_TEXTURE_STALE'});
@@ -636,6 +643,34 @@ test('linear canvas output samples its direct framebuffer without a second outpu
   renderer.render(scene, camera); await renderer.waitForGPU();
   assert.equal(renderer._hdr, false); assert.equal(copies(f.events)[0].source.texture.format, 'bgra8unorm');
   assert.equal(meshDraws(f.events).length, 1);
+});
+
+test('precompiled viewport keeps its original format until resize advances the texture version', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  const target = new THREE.RenderTarget(16, 16);
+  renderer.setRenderTarget(target);
+  const view = N.viewportTexture(N.screenUV, null, new THREE.FramebufferTexture(16, 16));
+  const material = new THREE.MeshBasicNodeMaterial();
+  material.colorNode = view.rgb; f.mesh(material);
+  const previous = THREE.getConsoleFunction(), messages = [];
+  THREE.setConsoleFunction((...args) => messages.push(args));
+  t.after(() => THREE.setConsoleFunction(previous));
+  await renderer.compileAsync(scene, camera);
+  assert.equal(copies(f.events).length, 0);
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  assert.deepEqual(messages, [['error', 'THREE.WebGPUBackend: copyFramebufferToTexture: Source and destination formats do not match.',
+    'rgba8unorm', 'bgra8unorm']]);
+  assert.equal(copies(f.events).length, 0);
+  assert.ok(sampled(meshDraws(f.events)[0]).some(texture => texture.format === 'bgra8unorm'));
+  target.setSize(8, 8);
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  assert.equal(messages.length, 1);
+  const recorded = copies(f.events);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].destination.texture.format, 'rgba8unorm');
+  assert.equal(recorded[0].size.width, 8);
+  assert.ok(sampled(meshDraws(f.events).at(-1)).includes(recorded[0].destination.texture));
 });
 
 test('compileAsync prepares viewport programs without copies and later renders preserve linear loads', async t => {

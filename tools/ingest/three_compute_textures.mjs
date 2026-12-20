@@ -1137,7 +1137,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         return result;
       } finally { resolving = false; if (poolDirty) syncPool(); }
     },
-    prepareFramebuffer(texture, type) { live(); if (!isDetachedDepth({texture})) framebuffers().prepareFramebuffer(texture, type); },
+    prepareFramebuffer(texture, type, options) {
+      live();
+      if (!isDetachedDepth({texture})) return framebuffers().prepareFramebuffer(texture, type, options);
+    },
     framebufferBinding(texture, options) { live(); return framebuffers().binding(texture, options); },
     captureFramebufferBindings() { live(); return framebufferInputs?.captureProgramBindings() ?? null; },
     captureFramebuffer(texture, options) {

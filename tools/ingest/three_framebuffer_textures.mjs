@@ -256,12 +256,17 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       const shape = shapeOf(binding.texture), layout = bindingLayout(binding, shape), sampler = samplerOf(binding.texture, shape);
       return lease(entryOf(binding.texture, shape.format), {layout, sampler: binding.isSampler && !binding.isSampledTexture ? sampler : null});
     },
-    prepareFramebuffer(texture, type) {
+    prepareFramebuffer(texture, type, {initialize = false} = {}) {
       live();
       if (webgl) { initializeWebGL(texture); return; }
       // Source Textures.updateTexture returns early for an allocated version.
       // The public type can differ from the backend framebuffer's actual format.
-      if (current.get(texture)?.version !== texture.version) texture.type = type;
+      const entry = current.get(texture);
+      if (entry?.version === texture.version) return entry.shape.format;
+      texture.type = type;
+      // A sampled binding can initialize storage before the first copy. A
+      // fresh viewport without dimensions changes version on its first draw.
+      if (initialize && texture.image?.width != null && texture.image.height != null) ensure(entryOf(texture));
     },
     captureProgramBindings() {
       live(); if (!webgl) fail('BINDING', 'Program bindings require the WebGL framebuffer profile');

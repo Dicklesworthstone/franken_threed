@@ -1621,19 +1621,6 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       this._canvases.select(target);
     }
-    _framebufferFormat() {
-      // In-scene copies read the active render context. Direct output can
-      // have a color attachment even while getRenderTarget() returns null.
-      const context = this._nodeFramebufferCopyRecorder;
-      if (context) {
-        if (context.format) return context.format;
-      } else {
-        const target = this._renderTarget || (!this._shaderEncodedOutput && !this._usesVisualPipelineCanvas()
-          ? this._getNativeFrameBufferTarget() : null);
-        if (target) return this._targets.capture(target).shape.format;
-      }
-      return this._wantsHdr(this._toneMapping()) ? this._outputBufferFormat() : this._preferredFormat ?? 'bgra8unorm';
-    }
     _registerInstanceMorphTexture(texture) {
       // Private accepted views already have a detached lease. Live instance
       // weights use this same owner from their first ordinary draw so a later
@@ -1841,7 +1828,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         return;
       }
       const textures = this._getSampledTextureInputs();
-      textures.prepareFramebuffer(texture, this._renderTarget?.texture.type ?? THREE.UnsignedByteType);
+      const allocatedFormat = textures.prepareFramebuffer(texture, this._renderTarget?.texture.type ?? THREE.UnsignedByteType);
       drawContext?.check();
       // WebGL initializes the destination before choosing its read framebuffer:
       // onUpdate can throw or change the current target. Keep the earlier extent.
@@ -1850,7 +1837,18 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       const sourceTarget = !this._nodeFramebufferCopyRecorder
         ? this._renderTarget || (!webgl && !this._usesVisualPipelineCanvas() ? this._getNativeFrameBufferTarget() : null) : null;
       const source = sourceTarget ? this._targets.capture(sourceTarget) : null;
-      const format = depth ? undefined : source?.shape.format ?? this._framebufferFormat();
+      // Direct output can have an active attachment even when the public
+      // selector is null. In-scene copies use the captured render context.
+      const format = depth ? undefined : source?.shape.format ?? this._nodeFramebufferCopyRecorder?.format ??
+        (this._wantsHdr(this._toneMapping()) ? this._outputBufferFormat() : this._preferredFormat ?? 'bgra8unorm');
+      if (allocatedFormat && allocatedFormat !== format) {
+        // WebGPUBackend refuses this copy before ending the active pass.
+        // Keep the original binding (and any previously written pixels).
+        (THREE.error ?? console.error)('WebGPUBackend: copyFramebufferToTexture: Source and destination formats do not match.',
+          format, allocatedFormat);
+        this._inspector.copyFramebufferToTexture?.(texture);
+        return;
+      }
       const sourceLevel = webgl || depth ? this._activeMipmapLevel : 0, sourceFace = webgl ? this._activeCubeFace : 0;
       const [width, height] = source ? [Math.max(1, source.shape.width >> sourceLevel), Math.max(1, source.shape.height >> sourceLevel)] : this._bufferSize();
       const canvasTarget = this.getCanvasTarget(), canvas = canvasTarget.domElement;

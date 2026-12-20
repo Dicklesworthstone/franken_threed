@@ -1972,6 +1972,15 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // raw graph/pipeline preparation remains inert. Keep the immutable
           // geometry upload before current callbacks can mutate its CPU arrays.
           const captured = updateNodes ? precompile(() => programs.captureDraw(binding.nodeProgram, updateContext)) : null;
+          // r186 updates sampled bindings during compileAsync without a
+          // framebuffer copy. WebGPUTextureUtils uses the preferred canvas
+          // format when no copy supplied a render context for that version.
+          if (textureOwner?.prepareFramebuffer && !renderer._shaderEncodedOutput) {
+            for (const input of captured?.textures ?? programs.textures(binding.nodeProgram)) {
+              if (input.isSampledTexture && input.texture?.isFramebufferTexture)
+                textureOwner.prepareFramebuffer(input.texture, input.texture.type, {initialize: true});
+            }
+          }
           const attributes = updateNodes ? captured.attributes : programs.captureAttributes?.(binding.nodeProgram, updateContext);
           if (attributes) { preparedAttributes.push(attributes); attributes.install(); }
           const indirect = updateNodes ? captured.indirect : captureIndirectUpload(binding.object, binding.geometry);
