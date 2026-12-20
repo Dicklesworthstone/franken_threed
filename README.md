@@ -285,7 +285,10 @@ progressive WebGPU lightmaps. The renderer traces up to five diffuse bounces,
 keeps skylight separate and lights uncharted objects from a 12×8×12 grid.
 The outer probes sit closer to walls, floors and ceilings, with tighter
 spacing in narrow recesses. Six directional colors at each probe provide
-rough reflections. Fully metallic uncharted props skip diffuse lookups.
+rough reflections. Each group of eight rays samples the corners of a
+randomly rotated cube in opposite pairs. All six directions receive
+samples from the first complete group. Fully metallic uncharted props
+skip diffuse lookups.
 Where a dry mirror completely covers a sharp reflection, the shader can
 skip the hidden room ray. Partial coverage, broad reflections and water
 that needs the ray distance retain their respective lighting paths.
@@ -294,18 +297,37 @@ An axis-aligned footprint inside one bilinear cell needs one color
 sample. Rotated footprints and those crossing a cell keep four.
 Charts share 65,536 texels according to surface area
 and accumulate 128 to 768 samples per texel across rendered frames.
+Under sustained frame pressure, Studio can split subsequent eight-ray
+batches across two frames. Dense rooms already trace two rays at a
+time. Both schedules keep the same ray sequence and final sample budget.
 Camera movement preserves the bake. In dry rooms lit by a directional
 light and its inferred sky, changing the light’s intensity preserves the
 accumulated paths. In eligible dry rooms with ambient light, emissive
 panels or a panorama, Studio stores the sun contribution separately.
-This costs about 4.18 MiB and lets the sun dim without changing the
+This costs about 4.28 MiB and lets the sun dim without changing the
 other sources or restarting the bake. If the full room buffer would
 exceed the device's buffer or binding limit, Studio keeps the combined
 lighting layout and rebakes mixed lighting when the sun changes.
 In dry rooms, a fixed spotlight or point light can reuse its bounce
 as its intensity changes.
-Emissive panels keep their own illumination. Moving a partition rebuilds
-the affected lighting.
+When the panel contribution can be isolated, a common change in
+emissive intensity also preserves the bake. In a dry room with two
+rectangular emitters and no sun or sky, the second field can instead
+carry one panel so the two can dim independently. A single panel can
+change tint through neutral, unmapped surfaces while the same color
+channels remain lit. Crossing zero or moving a partition rebuilds the
+affected lighting.
+
+Studio tests whole pairs of room faces for possible blockers before
+testing individual paths. For a single aligned rectangular shadow it
+integrates the blocked solid angle, including the tint of a transparent
+screen. Each probe hemisphere gets its own overlap. Oblique, overlapping
+and mapped shadows can require subdivision and remain approximate.
+For mutually selected, unobstructed diffuse faces, Studio integrates
+the common minimum of the first bounce over the visible rectangle.
+The rays carry the remaining variation, so this contribution is counted
+once. Textured faces keep their sampled bounce.
+
 Within a probe cell, an axis-aligned opaque panel spanning the entire
 cross-section limits interpolation to the same side of the wall. For
 partial, overlapping or tilted partitions, Studio caches the candidate
@@ -331,6 +353,9 @@ Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches
 where sunlight passes through the panes and stops at solid room surfaces.
+With multiple glass faces and sufficient buffer space, another 512 KiB
+stores the illuminated gap between panes. Deeper stacks and devices
+without space for the extra field retrace the affected columns as needed.
 The shader samples it along the line of sight to form tinted light shafts.
 It skips steps outside the projected window bounds and keeps the original
 sample positions, jitter and blocker tests inside them.

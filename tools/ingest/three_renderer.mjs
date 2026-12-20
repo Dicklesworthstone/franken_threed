@@ -467,6 +467,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, excludedObjects, sortState, onDrawCallbacks}, frame, framebuffer, depthbuffer, taaJitter = null, phase = 'all', temporalShadow = null) {
           const entry = entries.get(scene);
           if (!entry) fail('PREPARE', 'Scene has not been prepared');
+          entry.surfaceLight?.setFramePressure(temporalShadow?.roomPressure === true);
           if (entry.glRows && (frame.viewport || frame.scissor)) {
             // The captured rectangles are top-down and already clipped. Reflect
             // them at submission so retries and source-visible values stay intact.
@@ -544,6 +545,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   (room.mapCount ?? 4) <= (previous.room.mapCount ?? 4) &&
                   (!room.detailedSky || previous.room.detailedSky) &&
                   (!room.glazing || previous.room.glazing) &&
+                  (!room.layered || previous.room.layered) &&
                   (!room.propShadows || previous.room.propShadows)) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);
@@ -557,6 +559,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
             const env = sourceScene ? environmentProfile(scene, passOptions?.backgroundState) : 0;
             const backgroundLighting = env === skyLighting && enhance && (!room || room.singlePlane);
+            const surfaceLight = room ? createSurfaceLight(device,room) : null;
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -594,7 +597,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
                   // displays. Respect the app's alpha request and the live clear.
                   ...(forwardStudio && resolvedVisualStaging === 'full' && !owner.alpha
                     ? {daylightSky: !room?.water, ...(!room ? {studioFootprint:createStudioFootprint()} : {})} : {}),
-                  ...(room ? {surfaceLight: createSurfaceLight(device,room)} : {}),
+                  ...(surfaceLight ? {surfaceLight} : {}),
                   pennerSss: !forwardStudio,
                   internalReversedZ: owner._internalReversedZ === true && destination === owner && !passOptions?.backgroundState?.nativeSceneProfile && !(passOptions?.nodeFrame?.draws?.length > 0),
                   bulbHighlights: true,
@@ -669,7 +672,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               throw error;
             }
             if (disposed) { bridge.dispose(); return; }
-            entries.set(scene, {bridge, key: liveKey, room, glRows, clipping: clipping || !!previous?.clipping, lastDiagnostics: null});
+            entries.set(scene, {bridge, key: liveKey, room, surfaceLight, glRows, clipping: clipping || !!previous?.clipping, lastDiagnostics: null});
             previous?.bridge.dispose();
           }
         },

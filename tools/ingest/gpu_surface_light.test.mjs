@@ -190,6 +190,12 @@ function interior(T){
   return {scene,wall,floor};
 }
 
+function transportRandom(seed){
+  let v=(Math.imul(seed,747796405)+2891336453)>>>0;
+  v=Math.imul((v>>>((v>>>28)+4))^v,277803737);
+  return Math.fround(((v>>>22)^v)>>>0)/2**32;
+}
+
 test('only bounded room geometry participates, without mutating public transforms',()=>{
   const {scene,floor,wall}=interior(THREE);
   const snapshot=floor.matrixWorld.clone();
@@ -515,6 +521,20 @@ test('fixed sun and beam gains preserve paths, independent lights and edits inva
   assert.ok(calls.includes('sun_main'));
 });
 
+test('a lone panel and floor skip both link passes and ignore a former blocker',()=>{
+  const {device,encoder,calls}=roomCommands(),{floor,wall}=interior(THREE);
+  const light=wall.clone();
+  light.material=new THREE.MeshStandardMaterial({emissive:0xffffff,emissiveIntensity:8});
+  light.position.z=-2;light.updateMatrixWorld();
+  const owner=createSurfaceLight(device);
+  owner.allocate(x=>x);
+  for(const objects of [[floor,light],[floor,light,wall],[floor,light]]){
+    calls.length=0;
+    owner.update(objects,[]);owner.encode(encoder);
+    assert.deepEqual(calls,objects.length===2?['area_main','bake_main']:['link_main','area_main','pair_main','bake_main']);
+  }
+});
+
 test('a fixed lamp reuses bounce beside a panel and refreshes for changes beyond scalar gain',()=>{
   for(const type of ['spot','point']){
     const {device,encoder,calls}=roomCommands(),{scene,floor}=interior(THREE);
@@ -545,7 +565,9 @@ test('a fixed lamp reuses bounce beside a panel and refreshes for changes beyond
     }
     lamp.intensity=0;frame();assert.ok(!calls.includes('beam_main'));
     lamp.intensity=30;frame();assert.deepEqual(calls,['beam_main','bake_main']);
-    panel.material.emissiveIntensity=.5;assert.equal(frame(),8);
+    panel.material.emissiveIntensity=.5;assert.equal(frame(),768);
+    assert.deepEqual(calls,[],'a panel fade beside the beam reuses both fields');
+    panel.material.emissive.g=.3;assert.equal(frame(),8,'a colored wall changes the directional response to tint');
     assert.ok(calls.includes('area_main')&&calls.includes('beam_main'));
   }
 });
@@ -908,6 +930,15 @@ test('ordinary windows stay glass and only water requests a caustic target',()=>
   assert.equal(roomCandidate(scene,null,{...limits,maxBufferSize:1024}).mixedDaylight,undefined);
   ball.visible=false;
   assert.equal(roomCandidate(scene).propShadows,undefined);
+  const single=roomCandidate(scene);
+  scene.add(wall.clone());
+  const paired=roomCandidate(scene);
+  assert.equal(paired.layered,true);
+  const compact=createSurfaceLight({},{...single,mixedDaylight:false});
+  const dual=createSurfaceLight({},{...paired,mixedDaylight:false});
+  assert.equal(dual.bytes-compact.bytes,256*256*8);
+  const tight={limits:{maxStorageBufferBindingSize:compact.layouts.find(e=>e.binding===12).buffer.minBindingSize}};
+  assert.equal(createSurfaceLight(tight,paired).bytes,compact.bytes);
 });
 
 test('pool filters share the texture limit with Phong and Toon maps, including material arrays',()=>{
@@ -1266,6 +1297,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
             }
             let q=floor(probe_coord(vec3f(0,0.24,0)));
             let slot=6u*probe_index(q);
+            out[0]=vec4f(out[0].r,probe_position(q));
             out[1]=vec4f(both,room.panelAxes[slot+2u].r,room.panelAxes[slot+3u].r,missing);
           }
           let k=probe_index(probe_coord(vec3f(0)));
@@ -1411,14 +1443,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       floor.rotation.x=-Math.PI/2;floor.updateMatrixWorld();
       const emitter=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({emissive:0xffffff,emissiveIntensity:20}));
       const barrier=new T.Mesh(new T.PlaneGeometry(4,2),floor.material);
-      const heights=[],deficits=[];
-      for(const [y,flip,wall,probe] of [[0,1],[0,-1],[1.5,1],[-1.5,1],[0,1,0],[0,1,-.875],
-        [0,1,undefined,true],[0,1,0,true],[0,1,-.375,true]]){
+      const heights=[],deficits=[],positions=[];
+      for(const [y,flip,wall,probe,height=.5] of [[0,1],[0,-1],[1.5,1],[-1.5,1],[0,1,0],[0,1,-.875],
+        [0,1,undefined,true],[0,1,0,true],[0,1,-.375,true],[0,1,0,true,.75],[0,1,-.35625,true]]){
         // Keep the grid fixed while testing a probe above the floor.
         // At the original height the floor itself blocks the lower ray.
         if(probe){
           floor.position.y=-1;floor.updateMatrixWorld();
-          barrier.scale.set(.5,.5,1);
+          barrier.scale.set(.5,height,1);
         }
         emitter.position.set(0,y,-2);emitter.scale.x=flip;emitter.updateMatrixWorld();
         barrier.position.set(0,wall??0,-1);barrier.updateMatrixWorld();
@@ -1432,17 +1464,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         const data=new Float32Array(results.getMappedRange());
         heights.push([data[0],data[4],Math.max(...data.subarray(8,32)),Math.max(...data.subarray(32,56)),data[5],data[6]]);
         deficits.push(data[7]);
+        positions.push([...data.slice(1,4)]);
         results.unmap();
       }
       // With two floor tiles every upward ray from the top row sees sky.
       // Double daylight during convergence, then halve it after convergence.
       const daylight=[],sun={type:'directional',direction:[0,-1,0],color:[1,1,1]};
       const tile=floor.clone();tile.position.x+=2;tile.updateMatrixWorld();
-      for(const [frames,intensity] of [[1,1],[1,2],[94,2],[1,1]]){
+      const pressureSamples=[];
+      for(const [frames,intensity] of [[1,1],[2,2],[94,2],[1,1]]){
         sun.intensity=intensity;
         for(let i=0;i<frames;i++){
+          owner.setFramePressure(frames===2 && i===0);
           owner.update([floor,tile],[sun]);
           const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
+          if(frames===2)pressureSamples.push(owner.diagnostics.samples);
         }
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(horizon);pass.setBindGroup(0,bind);pass.dispatchWorkgroups(1);pass.end();
@@ -1480,9 +1516,29 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         filtered.push([Math.max(...data.subarray(0,48)),Math.max(...data.subarray(48,72)),Math.max(...data.subarray(72,96))]);
         results.unmap();
       }
+      lights.length=0;
+      const other=panel.clone();
+      other.material=panel.material.clone();other.material.emissive.set(0xff0000);
+      other.position.x=2.1;scene.add(other);scene.updateMatrixWorld();
+      const fades=[];
+      for(const [blue,red] of [[4,4],[4,8],[2,8],[4,4]]){
+        panel.material.emissiveIntensity=blue;other.material.emissiveIntensity=red;
+        fades.push({rgb:await sample(0),samples:owner.diagnostics.samples});
+      }
+      // Rebuild at the final powers of the third frame, then compare at
+      // identical path counts. Include both a chart and a filtered probe.
+      scene.remove(other);frame(0);scene.add(other);
+      panel.material.emissiveIntensity=2;other.material.emissiveIntensity=8;
+      frame(0);frame(0);
+      const freshFade=await sample(0);
+      scene.remove(other);
+      scene.children[1].material.color.set(0xffffff);
+      panel.material.emissive.setRGB(1,1,1);frame(0);
+      panel.material.emissive.setRGB(1,.75,.5);
+      const warm=await sample(0),warmSamples=owner.diagnostics.samples;
       results.destroy();sweep.destroy();
       output.destroy();read.destroy();for(const resource of resources)resource.destroy();
-      return {pairs,values,changed,bad,times,narrow,oblique,heights,deficits,daylight,mixed,restarted,filtered};
+      return {pairs,values,changed,bad,times,narrow,oblique,heights,positions,deficits,daylight,pressureSamples,mixed,restarted,filtered,fades,freshFade,warm,warmSamples};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
@@ -1490,10 +1546,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.ok(result.result.heights.some(row=>row[3]>0));
     assert.ok(Math.max(...result.result.deficits)<1e-5,'missing panel light '+JSON.stringify(result.result.deficits));
     assert.deepEqual(result.result.daylight.map(s=>s.samples),[8,16,768,768]);
+    assert.deepEqual(result.result.pressureSamples,[12,16]);
     const [dim,bright,restored]=result.result.mixed;
     assert.deepEqual(restored,dim);
     assert.equal(bright.frames,dim.frames);
     assert.equal(result.result.restarted,8);
+    const {fades,freshFade,warm,warmSamples}=result.result;
+    assert.deepEqual(fades.map(f=>f.samples),[8,16,24,32]);
+    assert.equal(warmSamples,16);
+    for(const i of [0,4]){
+      assert.ok(fades[2].rgb[i]>0 && fades[2].rgb[i+2]>0 && warm[i]>0);
+      for(let j=i;j<i+3;j++)assert.ok(Math.abs(fades[2].rgb[j]-freshFade[j])<.001,JSON.stringify({freshFade,fades}));
+      assert.ok(Math.abs(warm[i+1]/warm[i]-.75)<.001 && Math.abs(warm[i+2]/warm[i]-.5)<.001,JSON.stringify(warm));
+    }
     const [normal,hot]=result.result.filtered;
     assert.ok(normal[0]<.003 && normal[1]===0 && normal[2]>0,JSON.stringify(normal));
     assert.ok(hot[0]===0 && hot[1]===1 && hot[2]>65504,JSON.stringify(hot));
@@ -1502,11 +1567,6 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       assert.equal(bright.rgb[i+2],dim.rgb[i+2]);
       assert.ok(dim.rgb[i+1]>0 && Math.abs(bright.rgb[i+1]-2*dim.rgb[i+1])<1e-5,JSON.stringify({dim,bright}));
     }
-    function random(seed){
-      let v=(Math.imul(seed,747796405)+2891336453)>>>0;
-      v=Math.imul((v>>>((v>>>28)+4))^v,277803737);
-      return Math.fround(((v>>>22)^v)>>>0)/2**32;
-    }
     for(const {intensity,samples,axes} of result.result.daylight)for(let i=0;i<24;i++){
       assert.ok(axes[i+48]>=.02*samples,'all six lobes have support at every probe');
       // Integrate the original ray sequence in one sum, independent of
@@ -1514,7 +1574,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       let sum=0,weight=0;
       for(let j=0;j<samples;j+=8){
         const seed=axes[i+24]*15731+j*19260817;
-        const h=2*random(seed)-1,r=Math.sqrt(1-h*h),angle=random(seed+592137)*2*Math.PI;
+        const h=2*transportRandom(seed)-1,r=Math.sqrt(1-h*h),angle=transportRandom(seed+592137)*2*Math.PI;
         for(const a of [-1,1])for(const b of [-1,1])for(const c of [-1,1]){
           const y=Math.max(0,(a*r*Math.sin(angle)+b*r*Math.cos(angle)+c*h)/Math.sqrt(3));
           sum+=(.38+.62*y)*y**4;
@@ -1529,7 +1589,23 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.ok(Math.abs(partial-flipped)<1e-5);
     assert.deepEqual([below,hidden],[0,0]);
     assert.ok(low>0,'the center can be occluded while the upper half is visible');
-    const [openProbe,covered,step]=result.result.heights.slice(-3);
+    const [openProbe,sliver,gap,covered,step]=result.result.heights.slice(-5);
+    // A half-height screen leaves some of the emitter above this probe
+    // visible. Integrate each hemisphere over the actual projected edge.
+    for(const [row,top,index] of [[sliver,.5,7],[gap,.125,8]]){
+      const [x,y,z]=result.result.positions[index],depth=2+z;
+      const edge=y+(top-y)*depth/(1+z);
+      for(const sign of [1,-1]){
+        const lo=sign>0?Math.max(y,edge):edge,hi=sign>0?1:Math.max(y,edge);
+        let sum=0;
+        for(let i=0;i<128;i++)for(let j=0;j<128;j++){
+          const a=-1+2*(i+.5)/128-x,b=lo+(hi-lo)*(j+.5)/128-y;
+          sum+=sign*b*depth/(a*a+b*b+depth*depth)**2;
+        }
+        const expected=sum*40*(hi-lo)/(Math.PI*128**2),actual=row[sign>0?4:5];
+        assert.ok(Math.abs(expected-actual)<2e-5,JSON.stringify({expected,actual,x,y,z,edge}));
+      }
+    }
     assert.ok(openProbe[4]>0 && openProbe[5]>0,JSON.stringify(result.result.heights));
     assert.deepEqual(covered.slice(4),[0,0]);
     assert.deepEqual(step.slice(4),[openProbe[4],0],'the low wall blocks only the downward probe lobe');
@@ -1608,7 +1684,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const {createGpuBufferGeometry,bufferGeometrySnapshot}=await import("data:text/javascript;base64,${Buffer.from(geometrySource).toString('base64')}");
       const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
       const {floor,wall,scene}=(${interior})(T);
-      const owner=createSurfaceLight(device,{glazing:true,panorama:true});
+      const owner=createSurfaceLight(device,{glazing:true,layered:true,panorama:true});
       const buffer=owner.allocate(x=>x)[0].resource.buffer;
       const sun={type:'directional',direction:[0,0,-1],color:[1,1,1],intensity:5};
       const lamp={type:'spot',direction:[0,0,-1],position:[0,1.5,-1.5],range:12,decay:2,
@@ -1636,12 +1712,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const moved=owner.diagnostics;
       const sampleModule=device.createShaderModule({code:owner.fragment(0,true)+
         ${JSON.stringify(INDIRECT_HORIZON_WGSL+environmentLightingWgsl(1,true,true,true))}+\`
-        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,11>;
+        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,13>;
         @compute @workgroup_size(1) fn sample_room(){
           let c=room.charts[0];
           result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
           result[9]=sun_integral(vec3f(.1,2,-2.25),vec4f(-.1,2,-2.25,0),vec2f(0));
           result[10]=sun_integral(vec3f(.1,2,-2.75),vec4f(-.1,2,-2.75,0),vec2f(0));
+          let i0=chart_index(c,c.xy/2u);
+          result[11]=vec4f(bitcast<vec2f>(room.links[ROOM_PANELS]),room.pairs[1].minimum.r,room.radiance[i0].w);
+          result[12]=vec4f(room.cells[i0].bounce.r,f32(c.x),room.state.z,f32(room.pairs[0].partner));
           for(var i=0u;i<4u;i++){
             let x=vec3f(select(0.0,.22,i>=2u),1.5,select(-0.01,0.01,(i&1u)!=0u));
             let region=probe_region(x);
@@ -1678,7 +1757,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             indirect_visibility(-n,-almost,-grazing,0),indirect_visibility(n,normalize(vec3f(-0.2,0,1)),grazing,0));
         }\`});
       const samplePipe=device.createComputePipeline({layout:'auto',compute:{module:sampleModule,entryPoint:'sample_room'}});
-      const output=device.createBuffer({size:176,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
+      const output=device.createBuffer({size:208,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
       const staging=device.createBuffer({size:output.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const selection=device.createBindGroup({layout:samplePipe.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:output}},{binding:12,resource:{buffer}}]});
@@ -1759,7 +1838,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         return [owner.diagnostics.sunUpdates,...values];
       }
       const shafts=[await column()];
-      const intervals=[(await response()).slice(36)];
+      const intervals=[(await response()).slice(36,44)];
       lamp.intensity=21;
       frame([1,1,2]);
       shafts.push(await column());
@@ -1771,8 +1850,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       glass.material.map.needsUpdate=true;
       frame();
       shafts.push(await column());
+      intervals.push((await response()).slice(36,44));
       // One dark grout texel in every four. A point sample would let
-      intervals.push((await response()).slice(36));
       // 100% of the green channel through this pattern at every repeat.
       const oldMap=glass.material.map;
       const stripes=new Uint8Array(512*4).fill(255);
@@ -1786,12 +1865,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const panes=Array.from({length:9},(_,k)=>{
         const pane=glass.clone();
         pane.material=new T.MeshStandardMaterial({transparent:true,opacity:.1});
-        pane.position.z=-.25*k;pane.updateMatrixWorld();
+        pane.position.z=-.3125*k;pane.updateMatrixWorld();
         return pane;
       });
       owner.update([floor,wall,...panes],[sun]);
       const stack=device.createCommandEncoder();owner.encode(stack);device.queue.submit([stack.finish()]);
-      intervals.push((await response()).slice(36),await column());
+      intervals.push((await response()).slice(36,44),await column());
       const divider=barrier.clone();
       divider.material=wall.material.clone();divider.position.z=0;
       const splits=[];
@@ -1833,7 +1912,6 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         const masks=(await response())[35];
         edgeMasks.push([masks&255,masks>>8]);
       }
-      output.destroy();staging.destroy();
       // The same floor must see the underside of a panel without a
       // Three.js light. Neither its back nor an intervening wall emits.
       const panel=new T.Mesh(new T.PlaneGeometry(2,2),
@@ -1853,6 +1931,26 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         return sample();
       }
       const panels=[floor,panel];
+      const exchange=[];
+      {
+        const lower=new T.Mesh(new T.PlaneGeometry(2,2),screen.material);
+        lower.rotation.x=-Math.PI/2;lower.updateMatrixWorld();
+        const upper=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshStandardMaterial({color:0xffffff}));
+        upper.rotation.x=Math.PI/2;upper.position.y=2;upper.updateMatrixWorld();
+        const side=panel.clone();side.rotation.set(0,-Math.PI/2,0);side.position.set(2,1,0);side.updateMatrixWorld();
+        const pair=[lower,upper,side];
+        for(const objects of [pair,pair,[...pair,screen]]){
+          await illuminate(objects);exchange.push((await response()).slice(44));
+        }
+        // An identity map routes the same geometry through ordinary
+        // sampled bounce. It must differ only by the replaced hit term.
+        lower.material=screen.material.clone();
+        lower.material.map=new T.DataTexture(new Uint8Array([255,255,255,255]),1,1);
+        lower.material.map.needsUpdate=true;
+        await illuminate(pair);await illuminate(pair);
+        exchange.push((await response()).slice(44));
+      }
+      output.destroy();staging.destroy();
       const away=await illuminate(panels);
       panel.material.side=T.BackSide;
       const toward=await illuminate(panels);
@@ -1897,7 +1995,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       await illuminate(panels);
       const afterStop=owner.diagnostics.frames;
       const extinguished=await illuminate(panels,[{type:'ambient',intensity:0}]);
-      const area={away,toward,continued,screened,penumbra,barTint,whole,ends,coveredStrip,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
+      const area={away,toward,continued,screened,exchange,penumbra,barTint,whole,ends,coveredStrip,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
       // No water, no lamps. The only light comes through the open sides.
       const data=new Float32Array(32);
       for(let i=0;i<data.length;i+=4)data.set([4,2,1,1],i);
@@ -2942,6 +3040,26 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.equal(toward[4],0,'direct panel hit is not counted as an indirect bounce');
     assert.deepEqual(continued.slice(8),toward.slice(8));
     assert.equal(screened[8],0);
+    const [pair0,pair1,obstructed,sampled]=result.area.exchange;
+    const [ab,ba,low,form,bounce,pairWidth,bias,partner]=pair0;
+    assert.ok(ab>0 && ba===4*ab && low>0 && partner===1,JSON.stringify(result.area.exchange));
+    let projected=0;
+    for(let i=0;i<128;i++)for(let j=0;j<128;j++){
+      const x=(i+.5)/128-.5-1/pairWidth,z=(j+.5)/128-.5-1/pairWidth;
+      projected+=(2-bias)**2/(Math.PI*(x*x+z*z+(2-bias)**2)**2*128**2);
+    }
+    assert.ok(Math.abs(form-projected)<1e-6 && pair1[3]===form);
+    assert.ok(bounce>=low*form*.88*.82-1e-6);
+    assert.deepEqual(obstructed.slice(0,4),[0,0,0,0]);
+    let hits=0;
+    for(let j=0;j<16;j++){
+      const seed=(pairWidth**2/2+pairWidth/2)*15731+j*19260817;
+      const r=transportRandom(seed),angle=2*Math.PI*transportRandom(seed+3217);
+      const span=(2-bias)*Math.sqrt(r/(1-r));
+      if(Math.abs(1/pairWidth+span*Math.cos(angle))<.5 && Math.abs(1/pairWidth-span*Math.sin(angle))<.5)hits++;
+    }
+    assert.ok(hits>0 && sampled[3]===0 && sampled[4]>0);
+    assert.ok(Math.abs(pair1[4]-sampled[4]-.82*.88*low*(form-hits/16))<1e-6,JSON.stringify(result.area.exchange));
     // Independent midpoint quadrature over the visible portions of the
     // 2x2 source. The sampled floor texel is half a cell off the origin.
     const origin=3/192,height=3-.0003,t=(1.5-.0003)/height;
@@ -3006,7 +3124,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(crossed[0]>0 && crossed[1]===0 && crossed[2]===0);
     assert.deepEqual(crossed.slice(4),[0,0,0,0]);
     assert.equal(deep[1],Math.round(255*.9**9));
-    assert.ok(nine[0]>0 && Math.abs(nine[0]/two[0]-.9**9/(191/255))<.001,JSON.stringify(nine));
+    assert.ok(nine[0]>0 && Math.abs(nine[0]/two[0]-.9**8/(191/255))<.001,JSON.stringify(nine));
+    assert.ok(Math.abs(nine[4]/nine[0]-.9)<.001);
     assert.ok(Math.abs(result.filtered[2]-0.75*open[2])<2,'minified grout filters linear light');
     assert.deepEqual(result.mirror.map(([a,f])=>[a>0,f]),[[true,1],[true,1],[true,2],[true,3],[false,4]]);
     assert.deepEqual(result.mirror.slice(0,4).map(r=>r[2]),[1,1,1,1],'eye motion reuses the sun view');

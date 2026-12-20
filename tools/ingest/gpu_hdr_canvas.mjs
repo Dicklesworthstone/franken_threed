@@ -509,6 +509,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   temporalFrameIndex: taaActiveForShadow ? (visualFrameIndex % 64) : 0,
                   taaEnabled: taaActiveForShadow,
                   taaResetFrame: visualFrameIndex === 0,
+                  roomPressure: joinForward && (pressure || fallbackAdapter),
                   hillaireSkyView: activeVisualPipeline?.hillaireSkyView ?? null,
                   isCompositedAlpha: transparent === true,
                   mipLodBias: effectiveMipLodBias,
