@@ -1622,12 +1622,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._canvases.select(target);
     }
     _framebufferFormat() {
-      // Native public copies read the same working framebuffer as the scene,
-      // not the converted canvas. Recorded in-scene copies already have their
-      // source render context and must not select a second framebuffer here.
-      const target = this._renderTarget || (!this._shaderEncodedOutput && !this._usesVisualPipelineCanvas() && !this._nodeFramebufferCopyRecorder
-        ? this._getNativeFrameBufferTarget() : null);
-      if (target) return this._targets.capture(target).shape.format;
+      // In-scene copies read the active render context. Direct output can
+      // have a color attachment even while getRenderTarget() returns null.
+      const context = this._nodeFramebufferCopyRecorder;
+      if (context) {
+        if (context.format) return context.format;
+      } else {
+        const target = this._renderTarget || (!this._shaderEncodedOutput && !this._usesVisualPipelineCanvas()
+          ? this._getNativeFrameBufferTarget() : null);
+        if (target) return this._targets.capture(target).shape.format;
+      }
       return this._wantsHdr(this._toneMapping()) ? this._outputBufferFormat() : this._preferredFormat ?? 'bgra8unorm';
     }
     _registerInstanceMorphTexture(texture) {
@@ -1870,7 +1874,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         try { drawContext.copy(textures, lease); }
         finally { textures.release(lease); }
       } else if (this._nodeFramebufferCopyRecorder) {
-        try { this._nodeFramebufferCopyRecorder(Object.freeze({lease})); }
+        try { this._nodeFramebufferCopyRecorder.record(Object.freeze({lease})); }
         catch (error) { textures.release(lease); throw error; }
       } else {
         let releaseSource = null, releaseCanvas = null, released = false;
@@ -2912,7 +2916,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
           withFramebufferCopies: (record, run) => {
             const previous = this._nodeFramebufferCopyRecorder;
-            this._nodeFramebufferCopyRecorder = record;
+            this._nodeFramebufferCopyRecorder = {record, format: target ? destination.shape.format : null};
             try { return run(); } finally { this._nodeFramebufferCopyRecorder = previous; }
           },
           maxNodes: sceneLimits.maxNodes ?? 16384, maxDraws, uniforms: captureCameras,

@@ -593,8 +593,41 @@ for (const [type, format] of [[THREE.UnsignedByteType, 'rgba8unorm'], [THREE.Hal
     assert.ok(context instanceof THREE.RenderTarget); assert.equal(context.texture.type, type);
     assert.equal(context.texture.colorSpace, THREE.LinearSRGBColorSpace);
     assert.equal(context.isPostProcessingRenderTarget, true); assert.equal(renderer.getRenderTarget(), null);
-    assert.ok(copies(f.events).every(copy => copy.source.texture.format === format && copy.destination.texture.format === format));
-    assert.equal(renderer._hdr, true); assert.equal(renderer.toneMapping, THREE.NoToneMapping);
+    const [copy] = copies(f.events);
+    assert.equal(copies(f.events).length, 1);
+    assert.equal(copy.source.texture.format, format); assert.equal(copy.destination.texture.format, format);
+    // The output quad reads the private linear attachment. The final canvas
+    // session itself no longer owns the intermediate.
+    const output = f.events.at(-1);
+    assert.ok(sampled(output.draws[0]).includes(copy.source.texture));
+    assert.equal(output.desc.colorAttachments[0].view.texture.format, 'bgra8unorm');
+    assert.equal(renderer.toneMapping, THREE.NoToneMapping);
+  });
+
+for (const [type, format] of [[THREE.UnsignedByteType, 'rgba8unorm'], [THREE.HalfFloatType, 'rgba16float']])
+  test(`direct output transmission copies the active ${format} attachment with a null public selector`, async t => {
+    const f = await fixture(t), {renderer, scene, camera} = f;
+    renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+    const target = new THREE.RenderTarget(16, 16, {type});
+    renderer.setOutputRenderTarget(target);
+    const glass = f.mesh(physical('directGlass', {side: THREE.DoubleSide}));
+    const selectors = [];
+    glass.onBeforeRender = r => selectors.push(r.getRenderTarget());
+    renderer.render(scene, camera);
+    assert.equal(renderer.getRenderTarget(), null);
+    renderer.setOutputRenderTarget(null);
+    await renderer.waitForGPU();
+    assert.deepEqual(selectors, [null, null]);
+    const recorded = copies(f.events), draws = meshDraws(f.events);
+    assert.equal(recorded.length, 2); assert.equal(draws.length, 2);
+    const attachment = f.events.find(event => event.desc?.colorAttachments).desc.colorAttachments[0].view.texture;
+    assert.equal(attachment.format, format);
+    for (const [index, copy] of recorded.entries()) {
+      assert.equal(copy.source.texture, attachment);
+      assert.equal(copy.destination.texture.format, format);
+      assert.ok(sampled(draws[index]).includes(copy.destination.texture));
+    }
+    assert.equal(renderer.getRenderTarget(), null); assert.equal(renderer.getOutputRenderTarget(), null);
   });
 
 test('linear canvas output samples its direct framebuffer without a second output conversion', async t => {
