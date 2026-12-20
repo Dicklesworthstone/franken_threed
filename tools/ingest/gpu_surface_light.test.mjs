@@ -1347,7 +1347,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         const blocked=await sample(60);
         scene.remove(barrier);
         const clear=await sample(60);
-        pairs.push({half,base,gain,off,fresh,blocked,clear});
+        // Relighting from a dim bake must retain the same direction as
+        // baking at the final power. A zero crossing forces a new bake.
+        frame(0);frame(1e-6);
+        const raised=await sample(.009);
+        frame(0);
+        const direct=await sample(.009);
+        pairs.push({half,base,gain,off,fresh,blocked,clear,raised,direct});
         frame(0);
       }
       // Sample a rippled diffuse finish with an identical fixed lighting cache.
@@ -1547,7 +1553,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.equal(pairs.length,2);
     const spot=pairs[0];
     assert.ok(spot.base[8]>spot.base[9] && spot.base[9]>=0,JSON.stringify(spot));
+    assert.ok(spot.direct[8]>spot.direct[9] && spot.direct[9]>=0,'a dim spotlight still has a direction');
     assert.deepEqual(spot.base.slice(10),[1,1],'cancelled and broad returns keep their mean');
+    for(const {raised,direct} of pairs)for(const i of [3,4,7,8,9]){
+      assert.ok(Math.abs(raised[i]-direct[i])<1e-8,JSON.stringify({i,raised:raised[i],direct:direct[i]}));
+    }
     for(const i of [8,9]){
       assert.equal(spot.blocked[i],0);
       assert.equal(spot.off[i],0);
@@ -1616,7 +1626,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const moved=owner.diagnostics;
       const sampleModule=device.createShaderModule({code:owner.fragment(0,true)+
         ${JSON.stringify(INDIRECT_HORIZON_WGSL+environmentLightingWgsl(1,true,true,true))}+\`
-        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,8>;
+        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,9>;
         @compute @workgroup_size(1) fn sample_room(){
           let c=room.charts[0];
           result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
@@ -1631,6 +1641,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             if(i==0u){
               let up=vec3f(0,1,0);
               result[0].a=length(grid_light(region,up,up,.5))+length(rough_reflection(region,up));
+              let cell=floor(probe_coord(x));
+              let first=probe_region(vec3f(0,1.5,-2.98));
+              let last=probe_region(vec3f(0,1.5,2.98));
+              result[8]=vec4f(probe_position(cell).z,probe_position(cell+1.0).z,
+                f32(region.visible),f32(first.visible | (last.visible<<8u)));
             }
           }
           result[2]=air_segment(vec2f(0,0.8),1,0.75,0.05);
@@ -1651,14 +1666,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             indirect_visibility(-n,-almost,-grazing,0),indirect_visibility(n,normalize(vec3f(-0.2,0,1)),grazing,0));
         }\`});
       const samplePipe=device.createComputePipeline({layout:'auto',compute:{module:sampleModule,entryPoint:'sample_room'}});
-      const output=device.createBuffer({size:128,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
-      const staging=device.createBuffer({size:128,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const output=device.createBuffer({size:144,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
+      const staging=device.createBuffer({size:output.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const selection=device.createBindGroup({layout:samplePipe.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:output}},{binding:12,resource:{buffer}}]});
       async function response(){
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(samplePipe);pass.setBindGroup(0,selection);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(output,0,staging,0,128);device.queue.submit([enc.finish()]);
+        enc.copyBufferToBuffer(output,0,staging,0,output.size);device.queue.submit([enc.finish()]);
         await staging.mapAsync(GPUMapMode.READ);
         const values=[...new Float32Array(staging.getMappedRange())];
         staging.unmap();return values;
@@ -1773,7 +1788,28 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const secondWall=divider.clone();secondWall.position.z=.04;secondWall.updateMatrixWorld();
       owner.update([floor,wall,divider,secondWall],[sun]);
       const cavity=device.createCommandEncoder();owner.encode(cavity);device.queue.submit([cavity.finish()]);
-      splits.push((await response()).slice(3,6));
+      const pocket=await response();
+      splits.push(pocket.slice(3,6));
+      // A ray starting on a divider can pick up light from either side.
+      // Neither winding may use those probes, even on the exact grid plane.
+      for(const z of pocket.slice(32,34))for(const angle of [0,Math.PI]){
+        divider.position.z=z;divider.rotation.y=angle;divider.updateMatrixWorld();
+        owner.update([floor,wall,divider],[sun]);
+        const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
+        const taps=await response();
+        splits.push([taps[34],taps[4],taps[5]]);
+      }
+      // Both receiver and partition can lie beyond the outermost probe.
+      // Move the partition to either end, then leave both ends open.
+      const edgeMasks=[];
+      divider.rotation.y=0;divider.scale.x=.25;
+      for(const [x,z] of [[0,-2.96],[0,2.96],[2,2.96]]){
+        divider.position.set(x,2,z);divider.updateMatrixWorld();
+        owner.update([floor,wall,divider],[sun]);
+        const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
+        const masks=(await response())[35];
+        edgeMasks.push([masks&255,masks>>8]);
+      }
       output.destroy();staging.destroy();
       // The same floor must see the underside of a panel without a
       // Three.js light. Neither its back nor an intervening wall emits.
@@ -2751,7 +2787,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       area.unshared=(await underwater())[35];
       out.destroy();
       for(const r of [...resources,read,vbo])r.destroy();
-      return {gains,splits,lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
+      return {gains,splits,edgeMasks,lit,off,blocked,settled,moved,turn,edit,split,red,blue,stale,green,dark,transmitted,mirror,shafts,filtered,cohort,area,refraction,
         waves,clearPool,shelfPool,coveredPool,bentPane,straightPane,oblique,blockers,trails,nearMirror,farMirror,blackBed,noBed,uncapturedErrors,
         skyRays,rotated,published,removed,fill,bright,turns,submergedTurns,sheltered,partial,skylight,indoorTrail};
     })()`);
@@ -2763,6 +2799,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(opening.slice(0,2),[0,1],'thin pier blocks light directly behind it');
     assert.deepEqual(tiltedWall.slice(0,2),[0,1],'oblique wall blocks opposite corners');
     assert.deepEqual(result.splits[5],[0,0,0],'enclosed samples reject unreachable probe light');
+    assert.deepEqual(result.edgeMasks,[[0,255],[255,0],[255,255]],'check both clamped ends of the probe grid');
+    assert.deepEqual(result.splits.slice(6).map(t=>t[0]),[240,240,15,15],'exclude the coplanar probes for both windings');
+    for(const [mask,...upper] of result.splits.slice(6)){
+      for(const weight of upper)assert.ok(Math.abs(weight-(mask===240?1:0))<1e-6);
+    }
     const segments=result.gains[0];
     assert.equal(segments[11],.5);assert.equal(segments[15],.5);
     for(const [i,density] of [.035,.039,.045].entries()){
@@ -2775,7 +2816,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.equal(segments[24],0);
     assert.ok(segments[25]>0 && segments[25]<1);
     assert.deepEqual(segments.slice(24,26),segments.slice(26,28));
-    assert.deepEqual(segments.slice(28),[1,1,1,0],'a tiny perturbation must not black out a silhouette');
+    assert.deepEqual(segments.slice(28,32),[1,1,1,0],'a tiny perturbation must not black out a silhouette');
     for(const pair of [movedWall,opening.slice(2),glassWall]){
       assert.ok(pair[0]>0.45 && pair[1]<0.55 && pair[0]<pair[1],JSON.stringify(result.splits));
     }

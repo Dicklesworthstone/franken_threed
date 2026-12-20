@@ -532,12 +532,17 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
         // Project the view-space midpoint, including under reversed Z.
         let donor_inv=select(1.0-depth,depth,contact.x<0.0)+contact.y;
         let f=inv/max(inv+donor_inv,1e-7);
-        let middle=textureLoad(zbuf,p+vec2i(round(f*offset)),0);
+        let midpoint=p+vec2i(round(f*offset));
+        let middle=textureLoad(zbuf,midpoint,0);
         // Require a break in front of both endpoints. This preserves
         // continuous slopes and the donor's own silhouette.
         let gap=(select(z,depth,dz>0.0)-middle)*scale;
         let covered=smoothstep(0.75+bias,2.0+bias,gap);
-        bounce*=1.0-covered*smoothstep(0.01,0.03,peak);
+        // A translucent surface can write depth too. Check its opacity
+        // only when it would otherwise block the return.
+        if(covered>0.0 && textureLoad(image,midpoint,0).a>=0.999){
+          bounce*=1.0-covered*smoothstep(0.01,0.03,peak);
+        }
       }
       returned+=bounce;
     }

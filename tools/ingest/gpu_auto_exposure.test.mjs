@@ -285,7 +285,8 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const panGroup=device.createBindGroup({layout:pan.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:info}}]});
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[0,0,0,null,null,'fade'],[1,.6,0],[1,.4,0],[1,.6,2]];
-          cases.push([0,0,0,null,fill,'transfer'],[0,0,0,null,await depthPass('strip'),'transfer']);
+          const strip=await depthPass('strip');
+          cases.push([0,0,0,null,fill,'transfer'],[0,0,0,null,strip,'transfer'],[0,0,0,null,strip,'translucent']);
           if(composed && sign===1)cases.push([6,0,0]);
           for(let k=0;k<6;k++){
             const fold=await depthPass('fold'+k);
@@ -335,6 +336,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             const y=b===0?84:(b<0?127:0)+Math.round(b*(84+dy));
             const lensX=(x+0.5-16.5*b+20.5*a)/256-0.5, lensY=(y+0.5-16.5*a-20.5*b)/128-0.5;
             const crease=(offset%2?64:128)+(offset<2?1:0);
+            if(axis==='translucent'){
+              const colors=pixels.slice();
+              for(let y=0;y<128;y++)for(let x=92;x<96;x++)colors[4*(256*y+x)+3]=128;
+              device.queue.writeTexture({texture:input},colors,{bytesPerRow:1024},size);
+            }
             if(axis==='crease'){
               const colors=pixels.slice();
               for(let i=0;i<256*128;i++){
@@ -395,10 +401,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(axis==='transfer'){
+            if(axis==='transfer'||axis==='translucent'){
               const rgb=[0,0,0];
               for(let y=16;y<112;y++)for(let c=0;c<3;c++)rgb[c]+=data[4*(256*y+90)+c]/96;
               transfers.push(rgb);
+              if(axis==='translucent')device.queue.writeTexture({texture:input},pixels,{bytesPerRow:1024},size);
             }else if(axis==='crease'){
               const row=[];
               for(const pos of [crease-1,crease])for(const c of [0,1]){
@@ -461,11 +468,12 @@ test('forward contact light rejects depth breaks and transparent donors and trac
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
-    assert.equal(gpu.result.transfers.length,8);
-    for(let i=0;i<8;i+=2){
-      const [open,blocked]=gpu.result.transfers.slice(i,i+2);
+    assert.equal(gpu.result.transfers.length,12);
+    for(let i=0;i<12;i+=3){
+      const [open,blocked,translucent]=gpu.result.transfers.slice(i,i+3);
       assert.ok(open[0]>blocked[0]+.1,JSON.stringify({open,blocked}));
       assert.deepEqual(open.slice(1),blocked.slice(1),'intervening strip preserves geometric occlusion');
+      assert.deepEqual(translucent,open,'translucent middle samples do not block color transfer');
     }
     assert.equal(gpu.result.folds.length,30);
     for(const {offset,row} of gpu.result.folds){

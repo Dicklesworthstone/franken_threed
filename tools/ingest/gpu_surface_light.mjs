@@ -314,6 +314,12 @@ fn lamp_flux(x: vec3f,n: vec3f) -> vec3f {
   let dist=max(length(delta),room.state.z);
   return lamp_ray_flux(x,n,delta/dist,dist);
 }
+// The cache can be reused at a different brightness. An absolute power
+// floor would turn a dim, focused return into an omnidirectional one.
+fn lamp_axis(moment:vec4f) -> vec3f {
+  if(moment.w<=0.0){return vec3f(0);}
+  return moment.xyz/moment.w;
+}
 `;
 
 const bake = filteredProbes => /* wgsl */ `
@@ -684,8 +690,13 @@ fn cell_separators(k:u32,low:vec3f) -> vec4f {
   let ijk=vec3u(k%${NX}u,(k/${NX}u)%${NY}u,k/${SLICE}u);
   if(any(ijk+1u>=vec3u(probe_size))){return vec4f(0);}
   let high=probe_position(vec3f(ijk+1u));
-  let half_size=(high-low)*0.5;
-  let mid=low+half_size;
+  // Clamped receivers can lie between the last probe and the room wall.
+  // Include that strip in the candidate search on each outer face. Only
+  // cuts strictly between probe centres can still use the axis shortcut.
+  let start=select(low,room.gridMin.xyz,ijk==vec3u(0));
+  let end=select(high,room.gridMin.xyz+probe_size*room.gridStep.xyz,ijk+2u==vec3u(probe_size));
+  let half_size=(end-start)*0.5;
+  let mid=start+half_size;
   var cut=vec3f(0);
   var mask=0u;
   var candidates=vec2u(0);
@@ -918,7 +929,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
   }
-  let axis=incident.xyz/max(incident.w,1e-7);
+  let axis=lamp_axis(incident);
   room.cells[idx].lamp=vec4f(lamp,f32(pack4x8snorm(vec4f(axis,0))));
 }
 // Resolve across workgroup boundaries from immutable accumulators. Clamp
@@ -2006,7 +2017,7 @@ fn axis_moment(i:u32) -> vec4f {
 // Probe RGB contains one quarter of incident power, the spherical mean
 // of a clamped cosine. Restore the cosine only for a focused return.
 fn lamp_response(moment:vec4f,n:vec3f)->f32 {
-  let axis=moment.xyz/max(moment.w,1e-7);
+  let axis=lamp_axis(moment);
   let focus=length(axis);
   return mix(1.0,4.0*max(0.0,dot(axis,n))/max(focus,1e-6),smoothstep(0.90,0.98,focus));
 }
@@ -2041,9 +2052,19 @@ fn probe_region(x:vec3f)->ProbeRegion {
       let p=room.panels[24u*word+firstTrailingBit(bits)];
       bits&=bits-1u;
       let side=dot(x-p.center.xyz,p.n.xyz);
+      // Common at an exterior wall: the entire cell is on our side.
+      let toward=p.n.xyz*sign(side);
+      let nearest=select(low,high,toward<vec3f(0));
+      if(dot(nearest-p.center.xyz,toward)>room.state.z){continue;}
       for(var j=0u;j<8u;j++){
+        if((visible&(1u<<j))==0u){continue;}
         let q=select(low,high,corner_offset(j)!=vec3u(0));
         let other=dot(q-p.center.xyz,p.n.xyz);
+        // The bake ignores hits inside its ray bias. A probe on the
+        // panel can therefore see both rooms, regardless of winding.
+        if(abs(other)<=room.state.z && all(abs(panel_uv(p,q))<=vec2f(1))){
+          visible&=~(1u<<j);continue;
+        }
         if((other>=0.0)==(side>=0.0)){continue;}
         let hit=x+(q-x)*(side/(side-other));
         if(all(abs(panel_uv(p,hit))<=vec2f(1))){visible&=~(1u<<j);}
