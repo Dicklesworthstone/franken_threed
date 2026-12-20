@@ -1174,6 +1174,74 @@ test(`automatic Studio filters loaded cutouts and paired material images in a pa
   assert.deepEqual(rg.after,rg.versions);
 });
 
+// Observe the presented image without requiring GL access in the application.
+async function studioCenterPixels(browser,...inputs) {
+  return browser.evaluate(`(async()=>{
+    const {draw}=await import('./main.js');
+    const ctx=new OffscreenCanvas(64,64).getContext('2d'),frames=[];
+    const acquire=GPUCanvasContext.prototype.getCurrentTexture,submit=GPUQueue.prototype.submit;
+    let canvas;
+    try{
+      GPUCanvasContext.prototype.getCurrentTexture=function(){canvas=this.canvas;return acquire.call(this);};
+      GPUQueue.prototype.submit=function(commands){
+        submit.call(this,commands);
+        if(!canvas)return;
+        ctx.drawImage(canvas,0,0);canvas=null;
+        frames.push(Array.from(ctx.getImageData(32,32,1,1).data));
+      };
+      const presented=[];
+      for(const input of ${JSON.stringify(inputs)})presented.push(await draw(input));
+      return {frames,presented};
+    }finally{GPUCanvasContext.prototype.getCurrentTexture=acquire;GPUQueue.prototype.submit=submit;}
+  })()`);
+}
+
+test('automatic Studio keeps queued water and off-camera emitter colors in a packaged WebGL application', {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from 'three/legacy';
+    export async function draw(water) {
+      const renderer=new T.WebGLRenderer({antialias:true});
+      renderer.setSize(64,64);renderer.toneMappingExposure=1.01;
+      const scene=new T.Scene(),camera=new T.PerspectiveCamera(45,1,.1,20);
+      camera.position.set(0,water?2.9:1.5,.15);camera.lookAt(0,0,0);
+      const floor=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({
+        color:water?0x101010:0xffffff,emissive:water?0xffffff:0,roughness:1}));
+      const mask=new T.DataTexture(Uint8Array.of(255,0,0,255),1,1);mask.needsUpdate=true;
+      const m=water?new T.MeshPhysicalMaterial({transmission:1,ior:1.333,thickness:1,roughness:.02,attenuationDistance:1}):
+        new T.MeshStandardMaterial({color:0,emissiveMap:mask,emissiveIntensity:16});
+      const panel=new T.Mesh(new T.PlaneGeometry(water?5:2,water?5:2),m);
+      floor.rotation.x=-Math.PI/2;panel.rotation.x=water?-Math.PI/2:Math.PI/2;panel.position.y=water?1:3;
+      scene.add(floor,panel,new T.AmbientLight(0xffffff,.02));
+      const tint=water?m.attenuationColor:m.emissive;
+      const samples=[];
+      try{
+        for(const color of [0xffffff,0xffffff,0x00ff00]){
+          tint.setHex(color);
+          renderer.render(scene,camera);
+          tint.setHex(0x0000ff);
+          await renderer.waitForGPU();
+          samples.push(renderer.info.f3d.visualPreset.surfaceLight.samples);
+        }
+        return [renderer.info.f3d.route,renderer.info.f3d.presentedRenders,...samples];
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const browser=await openStudioApp(t,a.out);
+  const {frames,presented}=await studioCenterPixels(browser,true,false);
+  for(const p of presented)assert.deepEqual(p,['general-webgpu',3,8,16,8]);
+  assert.equal(frames.length,6);
+  for(const [r,g,b] of frames.slice(0,2))assert.ok(r>120 && Math.max(r,g,b)-Math.min(r,g,b)<10,JSON.stringify(frames));
+  const [r,g,b]=frames[2];
+  assert.ok(g>r+40 && g>b+40,JSON.stringify(frames));
+  for(const [r,g,b] of frames.slice(3,5))assert.ok(r>g+60 && r>b+60,JSON.stringify(frames));
+  assert.ok(Math.max(...frames[5].slice(0,3))<50,JSON.stringify(frames));
+});
+
 for(const webgl of [true,false])
 test(`automatic Studio lights RG and RGB Phong normals alike in packaged ${webgl?'WebGL':'WebGPU'}`, {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
@@ -1208,23 +1276,8 @@ test(`automatic Studio lights RG and RGB Phong normals alike in packaged ${webgl
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const browser=await openStudioApp(t,a.out);
-  const {frames,presented}=await browser.evaluate(`(async()=>{
-    const {draw}=await import('./main.js');
-    const ctx=new OffscreenCanvas(64,64).getContext('2d'),frames=[];
-    const acquire=GPUCanvasContext.prototype.getCurrentTexture,submit=GPUQueue.prototype.submit;
-    let canvas;
-    try{
-      GPUCanvasContext.prototype.getCurrentTexture=function(){canvas=this.canvas;return acquire.call(this);};
-      GPUQueue.prototype.submit=function(commands){
-        submit.call(this,commands);
-        if(!canvas)return;
-        ctx.drawImage(canvas,0,0);canvas=null;
-        frames.push(Array.from(ctx.getImageData(32,32,1,1).data));
-      };
-      // Hold world position, exposure and temporal history fixed.
-      return {frames,presented:[await draw(true),await draw(false)]};
-    }finally{GPUCanvasContext.prototype.getCurrentTexture=acquire;GPUQueue.prototype.submit=submit;}
-  })()`);
+  // Hold world position, exposure and temporal history fixed.
+  const {frames,presented}=await studioCenterPixels(browser,true,false);
   assert.deepEqual(presented,[2,2]);
   assert.equal(frames.length,4);
   for(let i=0;i<2;i++){

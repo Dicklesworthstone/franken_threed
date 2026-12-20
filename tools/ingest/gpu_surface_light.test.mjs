@@ -2954,6 +2954,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           samples[2]=vec4f(water_column(vec3f(1),vec3f(4,0.5,0),vec3f(4,0.5,1),0.5),1);
           samples[3]=vec4f(wet_interval(p,vec3f(0,2,0),vec3f(0,-2,0)),
                            wet_interval(p,vec3f(-6,0.5,0),vec3f(6,0.5,0)));
+          if(room.medium.w>0.0){
+            samples[4]=vec4f(wet_filter(vec3f(0,2,0),vec3f(0,-4,0)),1);
+            samples[5]=vec4f(room_visibility(a,vec3f(0,1,0),1.0),1);
+            samples[6]=vec4f(wet_filter(a,vec3f(0)),1);
+            let c=room.charts[0];
+            samples[7]=room.cells[chart_index(c,c.xy/2u)].sky;
+            samples[8]=textureLoad(mirror_map,vec2i(256),0);
+            return;
+          }
           let n=-water_surface(p,vec2f(0)).xyz;
           let tangent=normalize(cross(n,vec3f(1,0,0)));
           var color=surface_light(id,p.center.xyz,-p.n.xyz,n,vec3f(1),0,0.1,vec3f(0.02),vec3f(0),1);
@@ -3038,6 +3047,25 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       }
       const clearPool=await underwater();
       area.probes=detail.slice(8,12);
+      const originalPool=pool.material;
+      const physical=pool.material=new T.MeshPhysicalMaterial({transmission:1,ior:1.333,thickness:1,
+        attenuationColor:new T.Color(.25,.5,0),attenuationDistance:1});
+      area.absorption=[];
+      for(const [thickness,distance] of [[1,1],[1,1],[1,2],[2,2],[0,1],[1,Infinity]]){
+        physical.thickness=thickness;physical.attenuationDistance=distance;
+        const values=await underwater();
+        area.absorption.push([wet.diagnostics.samples,...values.slice(0,32)]);
+      }
+      // A vertical diffuse prop sees no overhead sun. With the same sky,
+      // its mirror texel is the incident color before the wet view leg.
+      area.wetMirror=[];
+      for(const distance of [Infinity,1]){
+        physical.attenuationDistance=distance;
+        const values=await underwater(-0.5,undefined,undefined,3,undefined,[1,1,1,0]);
+        area.wetMirror.push(values.slice(32,36));
+      }
+      pool.material=originalPool;
+      area.resetPool=(await underwater()).slice(0,12);
       // The virtual eye is 0.5 above the water at z=2. A ray through
       // the centre travels 0.125 and 0.5 below water at z=-0.5 and -2.
       const nearMirror=(await underwater(-0.5)).slice(32);
@@ -3609,6 +3637,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual(pool.slice(77),[0,0,0],'the film excludes elevated surfaces, the water and distant ground');
     assert.ok(pool[2]>roof[2]+0.001,'a solid roof blocks the underwater sun shaft '+[pool[2],roof[2]]);
     assert.ok(pool[4]-pool[0]<pool[6]-pool[2],'red attenuates more than blue');
+    assert.ok(a.wetMirror[0].every(v=>v>0));
+    assert.deepEqual(a.wetMirror[1],a.wetMirror[0],'the reflected wet segment is filtered only by water_column');
+    assert.deepEqual(a.absorption.map(v=>v[0]),[8,16,8,8,8,16]);
+    for(const [j,[, ...v]] of a.absorption.entries()){
+      const ratio=[1,1,.5,1,0,0][j];
+      for(const [c,tint] of [.25,.5,0].entries()){
+        const trans=tint**ratio;
+        assert.ok(Math.abs(v[4+c]-v[c]-trans**2)<2e-6,'two wet units between the eye and object');
+        assert.ok(Math.abs(v[16+c]-trans)<2e-6,'only one of four units is submerged');
+        assert.ok(Math.abs(v[20+c]-.96*Math.sqrt(trans))<2e-6,'one crossing and half a wet unit');
+        assert.equal(v[8+c],1);
+        assert.equal(v[24+c],1);
+      }
+      if(ratio)assert.ok(v[28]>0 && v[30]===0,'underwater chart paths honor complete absorption');
+      if(ratio)assert.equal(v[2],0,'fully absorbed blue cannot reappear in the sun shaft');
+      else assert.deepEqual(v.slice(0,3),[0,0,0],'a clear volume adds no procedural haze');
+    }
+    assert.deepEqual(a.resetPool,pool.slice(0,12),'the default pool regains its original tint');
     assert.deepEqual(pool.slice(8,11),[1,1,1],'a ray alongside the pool remains dry');
     assert.deepEqual(pool.slice(12,16),[0.25,0.5,0.25,0.75],'both bottom and side walls limit the water path');
     assert.ok(Math.abs(pool[16]-((1.333-1)/(1.333+1))**2)<1e-6);

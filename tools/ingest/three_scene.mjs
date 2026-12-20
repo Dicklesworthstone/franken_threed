@@ -484,6 +484,9 @@ export async function createGpuThreeScene(device,scene,{
   const materialState=m=>passMaterialFrame?.materials.get(m)??m;
   const wireframeMaterial=m=>passMaterialFrame?.instanceFrame?.wireframes?.get(m)??materialState(m)?.wireframe===true;
   const sourceMaterial=o=>passMaterialFrame?.objects.has(o)?passMaterialFrame.objects.get(o):o.material;
+  // Queued private meshes inherit live .material. Lighting must see the
+  // accepted values too, including panels outside the camera frustum.
+  const roomMaterial=o=>materialState(passMaterialFrame?.instanceFrame?.roomOnly?.get(o)??sourceMaterial(o));
   const sourceMaterials=o=>{const m=sourceMaterial(o);return Array.isArray(m)?m:[m];};
   const colorMaterial=m=>m&&materialState(m).allowOverride===true&&passOverride!==null?passOverride:m;
   const colorPhaseEnabled=original=>{
@@ -1097,8 +1100,8 @@ export async function createGpuThreeScene(device,scene,{
           m.onBeforeRender===three.Material.prototype.onBeforeRender &&
           m.customProgramCacheKey===three.Material.prototype.customProgramCacheKey &&
           !programHooked.has(o) && !programDeformed.has(o) && m.blending===three.NormalBlending &&
-          surfaceLight.waterPlane(o) &&
-          !activeNodes.some(other=>other!==o && surfaceLight.waterPlane(other))){
+          surfaceLight.waterPlane(o,materialState(m)) &&
+          !activeNodes.some(other=>other!==o && surfaceLight.waterPlane(other,roomMaterial(other)))){
         waterTransmission=o;
         programTransmissionMode=false;
         if(materialDescription(m,clippingState(),'triangles',o).some(d=>d.program)){
@@ -3188,8 +3191,7 @@ export async function createGpuThreeScene(device,scene,{
             if(shadowOwner&&object.isMesh&&(frameStagingPlan?.synthesized?frameStagingPlan.casters.has(object):object.castShadow))casterObjects.push(object);
             if((renderOptions.mrtGbuffer||surfaceLight)&&phase!=='transparent'&&object.isMesh&&!object.isBatchedMesh)probeGiObjects.push(object);
             if(fixtures && object.isMesh && !object.isBatchedMesh){
-              const material=passMaterialFrame?.instanceFrame?.roomOnly?.get(object)??sourceMaterial(object);
-              const state=materialState(material);
+              const state=roomMaterial(object);
               const glow=state?.emissive;
               if(glow && Math.max(glow.r,glow.g,glow.b)*state.emissiveIntensity>1){
                 const emitter=fixtures.capture(fixedObject(object),state,executionGeometry(sourceGeometry(object)));
@@ -3227,7 +3229,8 @@ export async function createGpuThreeScene(device,scene,{
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
-          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame,!!programSupport);
+          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame,!!programSupport,
+          passMaterialFrame?roomMaterial:null);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(roomLighting && selected.length){

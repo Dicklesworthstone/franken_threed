@@ -452,6 +452,14 @@ In these rooms, name a transparent `MeshStandardMaterial` or its mesh
 front-sided transmissive `MeshPhysicalMaterial` with a water-like index of
 refraction (about 1.333) can also qualify. Mixed transmissive materials and
 custom shader hooks keep the general transmission path.
+
+For physical water with a finite `attenuationDistance` or positive
+`thickness`, Studio uses the material’s `attenuationColor`. A vertical
+crossing of the basin represents the full scaled thickness. Partial and
+slanted paths use the distance inside the water. Zero thickness or
+infinite attenuation distance gives clear transmission in this mode.
+Water with both properties at their defaults keeps the built-in pool tint.
+
 The default studio path gives the largest qualifying plane the mirrored
 view. It bends reflected and transmitted rays with the same travelling
 waves and projects sunlight onto a 512×512 caustic texture. Opaque overhead
