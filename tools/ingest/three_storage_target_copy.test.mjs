@@ -69,6 +69,12 @@ test('target destination mipmaps are refreshed after the write and not before it
   assert.equal(f.calls.submissions[0][0].label, 'f3d-storage-to-target-copy');
   assert.match(f.calls.submissions[1][0].label, /mip chain/);
   entry.storage.withTexture(() => {}); assert.equal(entry.storage.diagnostics.mipGenerations, 1);
+  const small = storageTexture('rgba8unorm', 2, 2), data = new Uint8Array(16).fill(113);
+  seed(f, small, data); capture(f, small, destination.texture, null, null, 0, 1).issue();
+  entry.storage.withTexture(native => assert.deepEqual(native.levels[1].bytes, data));
+  assert.equal(entry.storage.diagnostics.mipGenerations, 1);
+  capture(f, source, destination.texture).issue();
+  assert.equal(entry.storage.diagnostics.mipGenerations, 2);
   await f.targets.whenIdle(); f.dispose();
 });
 
@@ -176,10 +182,11 @@ for (const budget of ['target', 'storage']) test(`${budget} budget fails before 
   assert.throws(() => request.issue(), /BUDGET/); assert.equal(f.calls.textures.length, 0); f.dispose();
 });
 
-test('MSAA destinations, higher generated target levels, format conversions and out-of-range slices remain explicit refusals', () => {
+test('MSAA, oversized and unallocated mip writes, format conversions and out-of-range slices reject', () => {
   const f = fixture(), source = storageTexture(), destination = target();
   assert.throws(() => capture(f, source, target({samples: 4}).texture), /SAMPLES/);
-  assert.throws(() => capture(f, source, target({generateMipmaps: true}).texture, null, null, 0, 1), /LEVEL/);
+  assert.throws(() => capture(f, source, target({generateMipmaps: true}).texture, null, null, 0, 1), /BOUNDS/);
+  assert.throws(() => capture(f, source, target({generateMipmaps: true}).texture, null, null, 0, 3), /LEVEL/);
   assert.throws(() => capture(f, source, target({colors: ['rgba16float']}).texture), /FORMAT/);
   const volume = storageTexture(); volume.is3DTexture = true;
   assert.doesNotThrow(() => capture(f, volume, destination.texture));

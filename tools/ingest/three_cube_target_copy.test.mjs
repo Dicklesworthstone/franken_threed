@@ -57,23 +57,25 @@ test('queued cube writes capture regions and generation policy but read submissi
   assert.equal(destination.entry.references, 0); await f.targets.whenIdle(); f.targets.dispose();
 });
 
-test('cube policy is captured per call rather than inherited from an earlier allocation observation', async () => {
+test('changing cube generation policy leaves allocated higher mips writable', async () => {
   const f = cubeCopyFixture(), destination = f.target({generateMipmaps: true}), source = f.storageTexture();
   f.targets.capture(destination.target, {initialize: true}); destination.texture.generateMipmaps = false;
   pattern(source.entry.native); f.copy(source, destination, null, null, 1, 1);
   checkRegion(source.entry.native, f.native(destination), {sourceLevel: 1, destinationLevel: 1});
   destination.texture.generateMipmaps = true;
-  assert.throws(() => f.copy(source, destination, null, null, 1, 1), {code: 'THREE_STORAGE_COPY_LEVEL'});
-  assert.equal(f.submissions, 1); assert.equal(destination.entry.references, 0);
+  pattern(source.entry.native, 19); f.copy(source, destination, null, null, 1, 1);
+  checkRegion(source.entry.native, f.native(destination), {sourceLevel: 1, destinationLevel: 1});
+  assert.equal(destination.entry.storage.diagnostics.mipGenerations, 0);
+  assert.equal(f.submissions, 2); assert.equal(destination.entry.references, 0);
   await f.targets.whenIdle(); f.targets.dispose();
 });
 
-test('generated higher cube mips reject before allocation and release both endpoints', () => {
+test('unallocated cube mips reject before allocation and release both endpoints', () => {
   for (const storage of [true, false]) {
     const f = cubeCopyFixture(), destination = f.target({generateMipmaps: true});
     const source = storage ? f.storageTexture() : f.target();
     const allocations = f.textures.length;
-    assert.throws(() => f.copy(source, destination, null, null, 1, 1), {code: 'THREE_STORAGE_COPY_LEVEL'});
+    assert.throws(() => f.copy(source, destination, null, null, 1, 3), {code: 'THREE_STORAGE_COPY_LEVEL'});
     assert.equal(f.textures.length, allocations); assert.equal(f.commands.length, 0);
     assert.equal(destination.entry.references, 0); if (!storage) assert.equal(source.entry.references, 0);
     f.targets.dispose();
@@ -173,11 +175,15 @@ test('raw cube destinations remain nonreentrant and defer disposal until the bor
   f.targets.dispose();
 });
 
-test('cube color mip copies leave every private depth face unchanged', async () => {
+for (const layers of [1, 6]) test(`cube color mip copies leave all ${layers} private depth layers unchanged`, async () => {
   const f = cubeCopyFixture(), destination = f.target({depthBuffer: true}), source = f.storageTexture();
+  if (layers === 6) {
+    destination.target.useArrayDepthTexture = true;
+    destination.entry = f.targets.capture(destination.target);
+  }
   pattern(source.entry.native); f.copy(source, destination, null, null, 1, 1);
   const depth = f.textures.find(texture => texture.descriptor.format.startsWith('depth'));
-  assert.ok(depth); assert.equal(depth.descriptor.size.depthOrArrayLayers, 6);
+  assert.ok(depth); assert.equal(depth.descriptor.size.depthOrArrayLayers, layers);
   assert.ok(depth.levels[0].data.every(byte => byte === 213));
   assert.equal(f.textures.length, 3); checkRegion(source.entry.native, f.native(destination), {sourceLevel: 1, destinationLevel: 1});
   await f.targets.whenIdle(); f.targets.dispose();

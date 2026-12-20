@@ -333,6 +333,15 @@ test('array and 3D target writes retain selected slices and raw float32 formats'
   }
 });
 
+test('sampled copy addresses the selected higher MRT mip even when base copies generate mips', async () => {
+  const f = targetFixture({mipLevelCount: 2});
+  f.destination.generateMipmaps = true;
+  f.copy(box(0, 0, 0, 1, 1, 1), null, 0, 1);
+  assert.equal(f.commands[0].to.texture.colorIndex, 1);
+  assert.equal(f.commands[0].to.mipLevel, 1); assert.equal(f.targetReferences, 0);
+  await Promise.all(f.pending);
+});
+
 test('unsupported target destinations fail before source capture or GPU work', () => {
   for (const [options, code, level] of [[{cube: true}, 'LEVEL', 1], [{sampleCount: 4}, 'SAMPLES', 0]]) {
     const f = targetFixture(options);

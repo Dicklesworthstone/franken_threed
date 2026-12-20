@@ -287,6 +287,20 @@ test(`${type} base copies regenerate the allocated cube pyramid after the comple
   await f.renderer.waitForGPU();
 });
 
+for (const producer of ['target', 'storage']) test(`${producer} base copy regenerates once after all selected cube faces`, async t => {
+  const f = cubeSetup(t), passes = recordMipPasses(f), destination = f.target({generateMipmaps: true});
+  const source = producer === 'target' ? f.target() : f.storageTexture();
+  const native = producer === 'target' ? f.native(source) : source.entry.native;
+  pattern(native);
+  const copiesBeforeSubmit = [];
+  f.device.onSubmit = () => copiesBeforeSubmit.push(f.commands.length);
+  f.copy(source, destination, box(0, 0, 1, 4, 4, 3), point(0, 0, 3));
+  assert.equal(passes.length, 12); assert.equal(destination.entry.storage.diagnostics.mipGenerations, 1);
+  assert.equal(copiesBeforeSubmit.at(-1), f.commands.length);
+  checkRegion(native, f.native(destination), {sourceOrigin: [0, 0, 1], destinationOrigin: [0, 0, 3], size: [4, 4, 3]});
+  await f.renderer.waitForGPU();
+});
+
 for (const [width, mips] of [[1, 1], [8, 1], [8, 2]])
 test(`generated cube copies retain their ${width}-texel allocation with ${mips} mip levels`, async t => {
   const f = cubeSetup(t), passes = recordMipPasses(f);

@@ -3,7 +3,7 @@
  * This layer neither uploads pixels nor changes the source texture/CPU array.
  */
 import {ThreeStorageCopyError, inspectStorageTextureCopy} from './three_texture_copy_plan.mjs';
-import {captureTargetColor} from './three_target_texture_copy.mjs';
+import {captureTargetColor, checkTargetCopyLevel} from './three_target_texture_copy.mjs';
 const fail = (code, message) => { throw new ThreeStorageCopyError(code, message); };
 const EMPTY = Symbol('empty sampled copy');
 
@@ -53,11 +53,7 @@ function captureDestination(renderer, texture, level, inputs) {
     ? texture.generateMipmaps : color.generateMipmaps;
   if (entry.shape.cube && !explicitMipmaps && generateMipmaps !== false)
     fail('LEVEL', 'Generated cube destinations require the native WebGPU renderer');
-  // Authored chains already belong to the target's native allocation. The
-  // shared planner validates the selected mip and its independent XYZ extent.
-  // Do not write a derived level: the owner's next mip refresh would replace it.
-  if (level !== 0 && generateMipmaps !== false)
-    fail('LEVEL', 'Nonzero target destination mips require an authored, non-generated chain');
+  checkTargetCopyLevel(level, color.mipLevelCount, generateMipmaps, explicitMipmaps);
   const source = Object.freeze({entry, texture, device, depth: false, colorIndex});
   return {shape: {...color, depth: entry.shape.layers ?? 1,
       viewDimension: entry.shape.cube ? '2d-array' : entry.shape.viewDimension},

@@ -7,6 +7,15 @@ import {inspectGpuTargetCopy} from './gpu_target_transfer.mjs';
 import {captureTextureCopy} from './three_texture_copy_lifetime.mjs';
 const fail = (code, message) => { throw new ThreeStorageCopyError(code, message); };
 
+// r186 regenerates only after level-zero copies. A target that filters
+// implicitly on sampling would overwrite an explicit higher-level write.
+export function checkTargetCopyLevel(level, mipLevelCount, generateMipmaps, explicitMipmaps) {
+  if (!Number.isSafeInteger(level) || level < 0 || level >= mipLevelCount)
+    fail('LEVEL', 'Copy mip level is not allocated');
+  if (level !== 0 && generateMipmaps !== false && !(explicitMipmaps && generateMipmaps === true))
+    fail('LEVEL', 'A higher mip requires a known, explicit generation policy');
+}
+
 export function captureTargetColor(renderer, texture, retain) {
   const targets = renderer._targets, device = renderer._device;
   const target = targets.getTextureTarget(texture);
@@ -19,8 +28,8 @@ export function captureTargetColor(renderer, texture, retain) {
   retain(entry);
   // Both renderer routes capture MRT copy generation independently of the
   // initialized allocation; WebGL may grow this color after the base write.
-  const explicitMipmaps = entry.shape.textures.length > 1 || !renderer._shaderEncodedOutput && (entry.historyGroup ||
-    !entry.shape.cube && !entry.shape.array && !entry.shape.volume);
+  const explicitMipmaps = entry.shape.textures.length > 1 || !renderer._shaderEncodedOutput &&
+    (entry.shape.cube || entry.historyGroup || !entry.shape.array && !entry.shape.volume);
   // A raw copy addresses cube faces as native array layers. Never introduce
   // a cube sampler, source-face permutation, CPU upload or UV-flipped replica.
   const shape = {...entry.shape.colors[colorIndex], depth: entry.shape.layers ?? 1,
@@ -91,7 +100,7 @@ export function captureTargetToStorageCopy(renderer, texture, destinationTexture
   });
 }
 
-/** Copy storage mips, array layers or volume slices into an authored target mip.
+/** Copy storage mips, array layers or volume slices into an allocated target mip.
  * The selected color must be single-sample; its native allocation stays shared.
  * Keep GPU contents at the submission point, while the source-shaped box,
  * destination position, formats and attachment identities are captured now.
@@ -104,10 +113,7 @@ export function captureStorageToTargetCopy(renderer, texture, destinationTexture
     if (!texture?.isStorageTexture) fail('SOURCE', 'Expected a storage texture source');
     const destination = captureTargetColor(renderer, destinationTexture, retain);
     if (destination.entry.shape.sampleCount !== 1) fail('SAMPLES', 'Storage copies require a single-sample target destination');
-    // Explicitly authored levels already share this native allocation. Never
-    // write a derived level: the next automatic mip refresh would overwrite it.
-    if (destinationLevel !== 0 && destination.shape.generateMipmaps !== false)
-      fail('LEVEL', 'Nonzero target destination mips require an authored, non-generated chain');
+    checkTargetCopyLevel(destinationLevel, destination.shape.mipLevelCount, destination.shape.generateMipmaps, destination.explicitMipmaps);
     const source = storage.capture(texture);
     const plan = inspectStorageTextureCopy(source.shape, destination.shape, region, position, sourceLevel, destinationLevel);
     return {empty: plan.empty, issue() {
@@ -149,8 +155,7 @@ export function captureTargetColorCopy(renderer, texture, destinationTexture,
     const source = captureTargetColor(renderer, texture, retain), destination = captureTargetColor(renderer, destinationTexture, retain);
     const sameOwner = source.entry === destination.entry ||
       !!source.entry.historyGroup && source.entry.historyGroup === destination.entry.historyGroup;
-    if (destinationLevel !== 0 && destination.shape.generateMipmaps !== false)
-      fail('LEVEL', 'Nonzero target destination mips require an authored, non-generated chain');
+    checkTargetCopyLevel(destinationLevel, destination.shape.mipLevelCount, destination.shape.generateMipmaps, destination.explicitMipmaps);
     if (destination.entry.shape.sampleCount !== 1) fail('SAMPLES', 'Target color copies require a single-sample destination');
     // Native copies preserve bits across sRGB view-compatible formats. The
     // target transfer planner below still validates the original formats.
@@ -186,13 +191,13 @@ export function captureTargetColorCopy(renderer, texture, destinationTexture,
         // would create a validation cycle; copyColor already owns both checks.
         return targets.copyColor(source.entry, destination.entry, {...step(0), depthOrArrayLayers: count,
           destinationMipLevel: destinationLevel},
-          {generateMipmaps: destination.shape.generateMipmaps === true});
+          {generateMipmaps: destinationLevel === 0 && destination.shape.generateMipmaps === true});
       }
       if (!destination.entry.shape.cube || destinationLevel !== 0) {
         // One native copy covers every contiguous layer/slice. The destination
         // borrow marks the same level-zero mip chain and sampling replica dirty
         // as copyColor, without one submission/source borrow per array layer.
-        // Authored higher mips share that ownership but never auto-regenerate.
+        // A write above level zero leaves the other allocated levels intact.
         let resolve, reject;
         const validation = new Promise((yes, no) => { resolve = yes; reject = no; });
         validation.catch(() => {});
@@ -215,7 +220,9 @@ export function captureTargetColorCopy(renderer, texture, destinationTexture,
       }
       for (let index = 0; index < count; index++) {
         checkRenderer(renderer, device); source.check(); destination.check();
-        targets.copyColor(source.entry, destination.entry, step(index));
+        // One public base write refreshes the whole cube once, after the last face.
+        targets.copyColor(source.entry, destination.entry, step(index),
+          {generateMipmaps: index + 1 === count && destination.explicitMipmaps && destination.shape.generateMipmaps === true});
       }
       return true;
     }};

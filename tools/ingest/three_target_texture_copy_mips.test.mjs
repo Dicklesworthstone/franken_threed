@@ -195,10 +195,19 @@ test('captured coordinates and levels are frozen but source GPU bytes are read a
   assert.ok(f.colors[0].levels[2].bytes.subarray(0, 4).every(n => n === 123)); await f.idle();
 });
 
-test('generated target levels stay protected; mip zero still uses the existing owner', async () => {
+test('a generated target accepts a higher mip write without replacing its siblings', async () => {
   const f = fixture({generateMipmaps: true});
-  assert.throws(() => f.capture(box(0, 0, 0, 1, 1, 1), null, 0, 1), {code: 'THREE_STORAGE_COPY_LEVEL'});
-  assert.deepEqual(f.events, []); assert.equal(f.capture().issue(), true); await f.idle();
+  const before = snapshot(f.colors[0]), request = f.capture(null, null, 1, 1);
+  assert.deepEqual(f.events, []); assert.equal(request.issue(), true);
+  assert.deepEqual(f.colors[0].levels[1].bytes, f.sourceEntry.native.levels[1].bytes);
+  for (const level of [0, 2, 3]) assert.deepEqual(f.colors[0].levels[level].bytes, before[level]);
+  assert.equal(f.capture().issue(), true); await f.idle();
+});
+
+test('a target with implicit filtering still rejects higher mip writes before allocation', () => {
+  const f = fixture({generateMipmaps: true}); f.entry.shape.array = true;
+  assert.throws(() => f.capture(null, null, 1, 1), {code: 'THREE_STORAGE_COPY_LEVEL'});
+  assert.deepEqual(f.events, []); assert.equal(f.references, 0);
 });
 
 test('invalid levels and mip-local extents reject before native ownership or allocation', () => {

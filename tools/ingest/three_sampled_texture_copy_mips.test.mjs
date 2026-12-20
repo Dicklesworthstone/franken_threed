@@ -187,11 +187,12 @@ test('cube policy follows the current public flag and remains captured through t
   f.copy(null, point(0, 0, 5)); // Public false overrides the earlier descriptor's true.
   f.destination.generateMipmaps = true;
   f.copy(null, point(0, 0, 2), 0, 0);
-  assert.throws(() => f.copy(null, null, 0, 2), {code: 'THREE_STORAGE_COPY_LEVEL'});
+  f.copy(null, null, 0, 2);
   f.destination.generateMipmaps = false;
-  await f.flush(); assert.equal(f.commands.length, 2); assert.deepEqual(f.errors, []);
-  assert.deepEqual(f.commands.map(command => command.to.mipLevel), [2, 0]);
-  assert.deepEqual(f.generations, [false, true]);
+  await f.flush(); assert.equal(f.commands.length, 3); assert.deepEqual(f.errors, []);
+  assert.deepEqual(f.commands.map(command => command.to.mipLevel), [2, 0, 2]);
+  assert.deepEqual(f.generations, [false, true, false]);
+  assert.equal(f.releases, 3); assert.equal(f.sourceReleases, 3);
   assert.equal(f.refs, 0); assert.equal(f.active.size, 0);
 });
 
@@ -211,9 +212,9 @@ test('multi-slice source copies select an authored volume mip without changing s
   assert.deepEqual(f.commands[0].size, [2, 2, 2]); assert.deepEqual(f.source.bytes, before); released(f);
 });
 
-test('higher automatically generated mips stay rejected without borrowing or uploading', () => {
-  for (const generateMipmaps of [true, undefined]) {
-    const f = fixture({generateMipmaps});
+test('implicit filtering and unknown policies reject higher mips before borrowing or uploading', () => {
+  for (const options of [{array: true, layers: 2, viewDimension: '2d-array', generateMipmaps: true}, {generateMipmaps: undefined}]) {
+    const f = fixture(options);
     assert.throws(() => f.copy(), {code: 'THREE_STORAGE_COPY_LEVEL'});
     assert.deepEqual(f.events, []); assert.equal(f.refs, 0); assert.equal(f.history.size, 0);
   }
@@ -227,8 +228,9 @@ test('level-zero automatic-mipmap targets retain their existing raw destination 
 test('unallocated and invalid destination levels fail without source uploads', () => {
   for (const level of [-1, 4, 1.5, NaN, Infinity]) {
     const f = fixture(); assert.throws(() => f.copy(null, null, 0, level), {code: 'THREE_STORAGE_COPY_LEVEL'});
-    assert.ok(!f.events.includes('upload')); assert.equal(f.commands.length, 0);
-    assert.equal(f.history.size, 0); released(f);
+    assert.deepEqual(f.events, []); assert.equal(f.commands.length, 0);
+    assert.equal(f.history.size, 0); assert.equal(f.refs, 0); assert.equal(f.active.size, 0);
+    assert.equal(f.releases, 0); assert.equal(f.sourceReleases, 0);
   }
 });
 

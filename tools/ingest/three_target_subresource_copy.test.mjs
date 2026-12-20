@@ -193,6 +193,23 @@ test('initialized WebGPU copies the captured Box2 between queued writes to an or
   assert.equal(f.copies.length, 1); assert.equal(r._transfers.pendingRequests, 0);
 });
 
+test('a generated target preserves a same-image copy to a distinct mip until a base update', async t => {
+  const f = await fixture(t), r = f.renderer;
+  const image = new T.RenderTarget(4, 4, {depthBuffer: false, generateMipmaps: true});
+  t.after(() => image.dispose());
+  const pixels = imageBytes(4, 23);
+  await r.writeRenderTargetPixelsAsync(image, pixels);
+  const region = new T.Box2(new T.Vector2(1, 1), new T.Vector2(3, 3));
+  assert.equal(r.copyTextureToTexture(image.texture, image.texture, region, null, 0, 1), undefined);
+  const expected = new Uint8Array(16); expected.set(pixels.subarray(20, 28)); expected.set(pixels.subarray(36, 44), 8);
+  assert.deepEqual(await r.readRenderTargetMipPixelsAsync(image, 1), expected);
+  assert.deepEqual(await r.readRenderTargetMipPixelsAsync(image, 0), pixels);
+  assert.equal(r._targets.capture(image).storage.diagnostics.mipGenerations, 0);
+  assert.throws(() => r.copyTextureToTexture(image.texture, image.texture, region, null, 0, 0),
+    {code: 'THREE_STORAGE_COPY_FEEDBACK'});
+  assert.equal(f.copies.length, 1); await r.waitForGPU();
+});
+
 test('queued public range copies snapshot options and precede a later overwrite', async t => {
   const f = await fixture(t), r = f.renderer, source = target(t, {kind: 'array'});
   const first = imageBytes(8, 13), second = imageBytes(8, 97);
