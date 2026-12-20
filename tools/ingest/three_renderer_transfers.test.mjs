@@ -6,24 +6,14 @@ import {createWebGPURendererClass, createWebGLRendererClass} from './three_rende
 import {inspectGpuTargetWrite, gpuTargetWriteData, inspectGpuTargetCopy} from './gpu_target_transfer.mjs';
 import {textureDevice} from './fixtures/gpu_texture_device.mjs';
 import {withThreeNativeCapture} from './three_node_shadows.mjs';
-import {PerspectiveCamera, Matrix4, Layers, Texture} from '../../upstream/three.js/build/three.core.js';
+import * as T from '../../upstream/three.js/build/three.webgpu.js';
+const {Scene, PerspectiveCamera: Camera} = T;
 
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return {promise, resolve, reject};
 }
-class Vector {
-  constructor(x = 0, y = 0, z = 0, w = 0) { this.set(x, y, z, w); }
-  set(x, y, z = 0, w = 0) { Object.assign(this, {x, y, z, w}); return this; }
-  copy(v) { return this.set(v.x, v.y, v.z, v.w); }
-}
-class Color { constructor(r = 0, g = 0, b = 0) { Object.assign(this, {r, g, b}); } }
-class Object3D { children = []; traverse(callback) { callback(this); } }
-class Scene extends Object3D { isScene = true; }
-class Camera extends PerspectiveCamera {}
-const T = {REVISION: '186', Scene, Object3D, Camera, Color, Texture, Matrix4, Layers, Vector2: Vector, Vector4: Vector,
-  NoToneMapping: 0, SRGBColorSpace: 'srgb'};
 const layout = new Map([
   ['rgba8unorm', [Uint8Array, 4]], ['rgba8unorm-srgb', [Uint8Array, 4]],
   ['rgba16float', [Uint16Array, 4]], ['r32float', [Float32Array, 1]],
@@ -93,11 +83,13 @@ function fixture({gl = false, three = T, device = null, ...limits} = {}) {
     async _init() { await init.promise; if (this._disposed) throw Error('disposed during init'); this._initialized = true; return this; }
     async _prepare(destination) {
       if (controls.prepare) await controls.prepare.promise;
+      this._session = {resize: (...size) => assert.deepEqual(size, [8, 8])};
       destination._dispatcher = {entry: () => ({key: '00000'})};
     }
     _submit(request) { calls.push({kind: 'draw'}); request.scene.onSubmit?.(); }
   }
-  const renderer = new Harness({canvas: {width: 8, height: 8}});
+  const renderer = new Harness({canvas: {width: 8, height: 8, getContext() { throw Error('Unexpected native canvas access'); }}});
+  if (!gl) renderer.outputColorSpace = T.LinearSRGBColorSpace;
   if (device) renderer._device = device;
   renderer._targets.dispose(); renderer._targets = owner;
   return {renderer, init, owner, entries, calls, controls,
@@ -306,7 +298,7 @@ test('pending captured images privatize buffers even when the native upload imag
 
 test('renderer disposal rejects unresolved image compute before delivery and closes late private pixels', async t => {
   const f = await computeFixture(t), r = f.renderer; await f.ready();
-  const original = f.attribute.array, pending = r.compute(f.kernel('disposed', [f.sampled, ...f.buffers]));
+  const original = f.attribute.array, pending = r.computeAsync(f.kernel('disposed', [f.sampled, ...f.buffers]));
   const rejected = assert.rejects(pending, {code: 'F3D_RENDERER_DISPOSED'});
   await flush(); assert.equal(f.deliveries.length, 1); assert.equal(f.calls.length, 0);
   r.dispose(); await rejected;
@@ -461,7 +453,7 @@ test('invalid options and unsupported transfers fail before GPU work or queue ad
     await assert.rejects(r.writeRenderTargetPixelsAsync(t, new Uint8Array(24), options));
   assert.equal(invoked, false);
   await assert.rejects(r.writeRenderTargetPixelsAsync(t, new Float32Array(24)), /matching typed array/);
-  await assert.rejects(r.copyRenderTargetPixelsAsync(t, t), /In-place/);
+  await assert.rejects(r.copyRenderTargetPixelsAsync(t, t), /overlapping color subresources/);
   await assert.rejects(r.copyRenderTargetPixelsAsync(t, target('rgba32float')), /copy-compatible/);
   const multisample = target(); multisample.sampleCount = 4;
   await assert.rejects(r.copyRenderTargetPixelsAsync(t, multisample), /single-sample/);
@@ -494,10 +486,12 @@ test('many transfers share one lifetime/caller listener and remove it after comp
   counts(r, 0, 0); r.dispose();
 });
 
-for (const gl of [false, true]) test(`${gl ? 'WebGL' : 'WebGPU'} public target texture copies compose with the storage facade and retain FIFO capture`, async () => {
+for (const gl of [false, true]) test(`${gl ? 'WebGL' : 'pre-init WebGPU'} public target texture copies compose with the storage facade and retain FIFO capture`, async () => {
   const f = fixture({gl}), r = f.renderer, a = target('rgba8unorm', 4, 4), b = target('rgba8unorm', 4, 4);
   for (const t of [a, b]) t.texture = {isTexture: true, isRenderTargetTexture: true, renderTarget: t};
-  await f.ready();
+  // Initialized WebGPU uses native subresources, covered with the real
+  // target owner in three_target_subresource_copy.test.mjs.
+  if (gl) await f.ready();
   const gate = deferred(); f.controls.prepare = gate;
   const draw = r.renderAsync(new Scene(), new Camera());
   const before = r.writeRenderTargetPixelsAsync(a, new Uint8Array(a.bytes.length).fill(9));
@@ -506,6 +500,8 @@ for (const gl of [false, true]) test(`${gl ? 'WebGL' : 'WebGPU'} public target t
   region.max.x = 999; position.x = 999;
   const after = r.writeRenderTargetPixelsAsync(a, new Uint8Array(a.bytes.length).fill(17));
   assert.equal(f.calls.length, 0);
+  assert.throws(() => r.copyTextureToTexture(a.texture, b.texture, null, null, 0, 1), {code: 'GPU_TRANSFER_REGION'});
+  if (!gl) await f.ready();
   gate.resolve(); await Promise.all([draw, before, after]); await r.waitForGPU();
   assert.deepEqual(f.calls.map(call => call.kind), ['draw', 'upload', 'copy', 'upload']);
   const call = f.calls.find(call => call.kind === 'copy');
@@ -515,6 +511,5 @@ for (const gl of [false, true]) test(`${gl ? 'WebGL' : 'WebGPU'} public target t
   const originY = gl ? 2 : 0;
   for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++)
     assert.equal(b.bytes[(y * 4 + x) * 4], x < 2 && y >= originY && y < originY + 2 ? 9 : 0);
-  assert.throws(() => r.copyTextureToTexture(a.texture, b.texture, null, null, 0, 1), {code: 'F3D_RENDERER_UNSUPPORTED'});
   counts(r, 0, 0); r.dispose();
 });

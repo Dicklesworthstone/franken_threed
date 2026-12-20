@@ -172,6 +172,27 @@ for (const profile of [
   assert.equal(f.calls.textures.length, before);
 });
 
+test('initialized WebGPU copies the captured Box2 between queued writes to an ordinary target', async t => {
+  const f = await fixture(t), r = f.renderer;
+  const source = target(t, {size: 4, mips: 1}), destination = target(t, {size: 4, mips: 1});
+  const region = new T.Box2(new T.Vector2(1, 1), new T.Vector2(3, 3)), position = new T.Vector2();
+  const first = imageBytes(4, 9), second = imageBytes(4, 17);
+  r._preparing = Promise.resolve();
+  const before = r.writeRenderTargetPixelsAsync(source, first);
+  assert.equal(r.copyTextureToTexture(source.texture, destination.texture, region, position), undefined);
+  region.max.x = position.x = 999;
+  const after = r.writeRenderTargetPixelsAsync(source, second);
+  assert.equal(f.copies.length, 0); r._preparing = null;
+  await Promise.all([before, after]); await r.waitForGPU();
+  const expected = new Uint8Array(64);
+  expected.set(first.subarray(20, 28)); expected.set(first.subarray(36, 44), 16);
+  assert.deepEqual(await r.readRenderTargetMipPixelsAsync(destination, 0), expected);
+  assert.deepEqual(await r.readRenderTargetMipPixelsAsync(source, 0), second);
+  assert.throws(() => r.copyTextureToTexture(source.texture, destination.texture, null, null, 0, 1),
+    {code: 'THREE_STORAGE_COPY_LEVEL'});
+  assert.equal(f.copies.length, 1); assert.equal(r._transfers.pendingRequests, 0);
+});
+
 test('queued public range copies snapshot options and precede a later overwrite', async t => {
   const f = await fixture(t), r = f.renderer, source = target(t, {kind: 'array'});
   const first = imageBytes(8, 13), second = imageBytes(8, 97);

@@ -87,7 +87,7 @@ test('queued upload/copy/read snapshots faces, byte views and extents before ini
   input.fill(0); supplied.face = 0; supplied.x = 0; copyOptions.sourceFace = copyOptions.face = 0;
   readOptions.face = 0; readOptions.width = 1; r._activeCubeFace = 3;
   assert.equal(f.textures.length, 0);
-  counts(f, 3, 16); assert.equal(r._pending.length, 3);
+  counts(f, 3, 16 + 16); assert.equal(r._pending.length, 3);
   f.drain();
   await Promise.all([upload, copy]);
   assert.deepEqual([...await read], [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18]);
@@ -160,7 +160,7 @@ test('mapping and work fences do not stall later FIFO writes; read observes earl
   const read = readColor(f, b, {face: 3});
   writes.push(f.renderer.writeRenderTargetPixelsAsync(b, pixels(5), {face: 3}));
   f.drain(); assert.equal(f.uploads.length, 2); assert.equal(f.copies.length, 1); assert.equal(f.reads.length, 1);
-  assert.equal(f.renderer._pending.length, 0); counts(f, 4, 128);
+  assert.equal(f.renderer._pending.length, 0); counts(f, 4, 128 + 64);
   let settled = false; read.then(() => { settled = true; }); await flush(); assert.equal(settled, false);
   mapping.resolve(); await flush(); assert.equal(settled, false, 'completion still includes submitted-work fence');
   fence.resolve(); await Promise.all(writes); assert.deepEqual(await read, pixels(1));
@@ -243,12 +243,16 @@ test('cube and 2D operations share the same renderer request and snapshot budget
   const abort = new AbortController();
   const write = f.renderer.writeRenderTargetPixelsAsync(a, pixels(1), {face: 1, signal: abort.signal});
   await assert.rejects(f.renderer.writeRenderTargetPixelsAsync(flat, new Uint8Array(4), {width: 1, height: 1}), {code: 'F3D_RENDERER_LIMIT'});
-  const read = readColor(f, flat); counts(f, 2, 64);
+  await assert.rejects(readColor(f, flat), {code: 'F3D_RENDERER_LIMIT'});
+  const copy = f.renderer.copyRenderTargetPixelsAsync(a, flat, {sourceFace: 0});
+  counts(f, 2, 64);
+  await assert.rejects(f.renderer.copyRenderTargetPixelsAsync(a, flat, {sourceFace: 1}), {code: 'F3D_RENDERER_LIMIT'});
   await assert.rejects(readDepth(f, a, {face: 2}), {code: 'F3D_RENDERER_LIMIT'});
   const reason = new Error('cancel snapshot'); abort.abort(reason); await assert.rejects(write, error => error === reason);
   counts(f, 1);
   const next = f.renderer.writeRenderTargetPixelsAsync(a, pixels(2), {face: 2}); f.drain();
-  await Promise.all([read, next]); assert.equal(f.uploads.length, 1); assert.equal(f.uploads[0].destination.origin.z, 2); counts(f, 0);
+  await Promise.all([copy, next]); assert.equal(f.uploads.length, 1); assert.equal(f.uploads[0].destination.origin.z, 2);
+  assert.deepEqual(await readColor(f, a, {face: 2}), pixels(2)); counts(f, 0);
 });
 
 test('native readback budgets are shared between cube color and 2D depth and are reusable after cancellation', async t => {
@@ -287,7 +291,7 @@ test('target disposal and direct shape changes reject pending cube work before s
   const copy = f.renderer.copyRenderTargetPixelsAsync(a, b, {sourceFace: 0, face: 5});
   a.dispose(); await assert.rejects(write, {code: 'THREE_TARGET_STALE'}); await assert.rejects(copy, {code: 'THREE_TARGET_STALE'});
   const next = target(), read = readColor(f, next, {face: 2}); next.texture.type = T.HalfFloatType;
-  f.drain(); await assert.rejects(read, {code: 'THREE_TARGET_UNSUPPORTED'});
+  f.drain(); await assert.rejects(read, {code: 'THREE_TARGET_STALE'});
   assert.equal(f.textures.length, 0); assert.equal(f.uploads.length, 0); counts(f, 0);
 });
 
@@ -351,7 +355,10 @@ test('source depth conversion requires consent and private cube depth cannot be 
   await assert.rejects(f.renderer.copyRenderTargetDepthPixelsAsync(a, b, {sourceFace: 0, face: 1}), {code: 'GPU_DEPTH_TRANSFER_FORMAT'});
   await f.renderer.copyRenderTargetDepthPixelsAsync(a, b, {sourceFace: 0, face: 1, allowFormatConversion: true});
   await assert.rejects(f.renderer.copyRenderTargetDepthPixelsAsync(privateDepth, a, {sourceFace: 0, face: 1}), {code: 'GPU_DEPTH_TRANSFER_USAGE'});
-  await assert.rejects(readDepth(f, privateDepth, {face: 2}), {code: 'F3D_RENDERER_UNSUPPORTED'}); counts(f, 0);
+  for (let face = 0; face < 6; face++)
+    await assert.rejects(readDepth(f, privateDepth, {face}), {code: 'F3D_RENDERER_UNSUPPORTED'});
+  await assert.rejects(readDepth(f, privateDepth, {face: 6}), {code: 'F3D_RENDERER_FACE'});
+  counts(f, 0);
 });
 
 for (const depth of [false, true]) test(`${depth ? 'depth' : 'color'} readback validation failure preserves caller output`, async t => {

@@ -18,7 +18,8 @@ for (const format of formats) for (const gl of [false, true])
     const read = r.readRenderTargetMipPixelsAsync(destination, 0, reading);
     writing.colorIndex = copying.colorIndex = reading.colorIndex = copying.sourceColorIndex = 0;
     input.fill(0);
-    assert.equal(f.controller.allocatedBytes, expected.length); assert.equal(f.controller.pendingRequests, 3);
+    // The upload snapshot and the packed read result both stay charged.
+    assert.equal(f.controller.allocatedBytes, 2 * expected.length); assert.equal(f.controller.pendingRequests, 3);
     assert.equal(f.calls.textures.length, 0); f.ready();
     assert.deepEqual(bytes(await read), expected); await Promise.all([write, copy]);
     assert.deepEqual(f.events, ['upload', 'copy', 'read']);
@@ -249,7 +250,11 @@ test('source owner storage budget jointly preflights both MRT endpoints and rema
 test('shared staging budget covers mixed-format attachment reads; cancellation leaves caller output untouched', async () => {
   const f = fixture({initialized: true}), r = f.renderer, source = target(), abort = new AbortController(), output = new Uint16Array(48).fill(91);
   f.controls.mapping = deferred();
-  const pending = r.readRenderTargetMipPixelsAsync(source, 0, {colorIndex: 1, output, signal: abort.signal, maxInFlightBytes: 768});
+  // Three padded rows plus the private result retained until publication.
+  const budget = 3 * 256 + output.byteLength;
+  await assert.rejects(r.readRenderTargetMipPixelsAsync(source, 0,
+    {colorIndex: 1, output, maxInFlightBytes: budget - 1}), {code: 'GPU_READBACK_BUDGET'});
+  const pending = r.readRenderTargetMipPixelsAsync(source, 0, {colorIndex: 1, output, signal: abort.signal, maxInFlightBytes: budget});
   const cancelled = assert.rejects(pending, /cancel MRT/);
   await assert.rejects(r.readRenderTargetMipPixelsAsync(source, 0, {colorIndex: 2}), {code: 'GPU_READBACK_BUDGET'});
   abort.abort(Error('cancel MRT')); await cancelled; await flush();

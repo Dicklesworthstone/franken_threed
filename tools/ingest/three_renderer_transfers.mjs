@@ -326,7 +326,10 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     // Never infer a cube layer from mutable renderer state, even for an empty
     // read. Validate before queueing or allocating native storage/staging.
     const face = value.face === undefined && !entry.shape.cube ? 0 : value.face;
-    const baseLayers = depth ? entry.shape.depthLayers ?? (entry.shape.cube ? 6 : 1) : entry.shape.layers ?? (entry.shape.cube ? 6 : 1);
+    // A private depth buffer may be shared by all six cube faces. Validate
+    // against the public target until an attached depth image owns the layers.
+    const baseLayers = (depth && entry.shape.depthTexture ? entry.shape.depthLayers : entry.shape.layers) ??
+      (entry.shape.cube ? 6 : 1);
     const layers = !depth && entry.shape.volume ? Math.max(1, Math.floor(baseLayers / 2 ** mipLevel)) : baseLayers;
     if (!Number.isSafeInteger(face) || face < 0 || face >= layers)
       fail('FACE', entry.shape.cube ? 'Cube readback requires an explicit face from zero to five'
