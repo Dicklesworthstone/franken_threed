@@ -26,7 +26,7 @@ struct Panel {
   tex_u: vec4f, tex_v: vec4f, // unmapped group head uses tex_v for center, radius squared
 }
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
-struct DiffusePair { minimum:vec3f, partner:u32 }
+struct DiffusePair { minimum:vec3f, partner:u32, second:vec3f }
 struct SolarCell { sky: vec3f, axis:f32, bounce: vec3f, moment: vec4f, resolved: vec3f }
 // Only xyz of the affine transform is consumed. world[0].w stores
 // roughness for secondary lighting, color.w stores metalness.
@@ -60,7 +60,7 @@ struct Room {
   sampling: vec4f, // floor Y, paths per batch, submerged emitters, daylight gain
   sunRect: vec4f, // conservative min/max UV of transmitting panes
   probeLo: vec4f, probeHi: vec4f, // second and penultimate centres, probeLo.w = lamp gain
-  ambient: vec4f, // w > 0 reserves the sunlight field for panel id + 1
+  ambient: vec4f, // w > 0 is the second emitter's first face id + 1
   panelScale: vec4f, // RGB and luminance relative to the last geometric bake
   charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, reserved
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
@@ -597,6 +597,7 @@ fn link_main(@builtin(global_invocation_id) gid:vec3u){
   room.links[gid.y*ROOM_PANELS+gid.x]=bitcast<vec2u>(factors);
 }
 var<workgroup> minima:array<vec3f,64>;
+var<workgroup> secondMinima:array<vec3f,64>;
 @compute @workgroup_size(64)
 fn pair_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
   let i=group.x;
@@ -612,17 +613,28 @@ fn pair_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index)
   // The smallest direct RGB across a chart is a nonnegative constant
   // part of every hit. Never subtract a center sample from a dark edge.
   var low=vec3f(1e30);
+  let split=ROOM_MIXED && room.ambient.w>0.0;
+  var second=vec3f(0);
   if(partner!=ROOM_PANELS){
-    for(var k=lane;k<chart.x*chart.y;k+=64u){low=min(low,room.panelFlux[chart.z+k].rgb);}
+    if(split){second=low;}
+    for(var k=lane;k<chart.x*chart.y;k+=64u){
+      low=min(low,room.panelFlux[chart.z+k].rgb);
+      if(split){second=min(second,room.solar[chart.z+k].sky);}
+    }
   }else{low=vec3f(0);}
   minima[lane]=low;
+  secondMinima[lane]=second;
   for(var stride=32u;stride!=0u;stride>>=1u){
     workgroupBarrier();
-    if(lane<stride){minima[lane]=min(minima[lane],minima[lane+stride]);}
+    if(lane<stride){
+      minima[lane]=min(minima[lane],minima[lane+stride]);
+      if(split){secondMinima[lane]=min(secondMinima[lane],secondMinima[lane+stride]);}
+    }
   }
-  if(lane==0u){room.pairs[i]=DiffusePair(minima[0],partner);}
+  if(lane==0u){room.pairs[i]=DiffusePair(minima[0],partner,secondMinima[0]);}
 }
 fn link_visibility(x:vec3f,aim:vec3f,mask:vec2u) -> vec3f {
+  if(all(mask==vec2u(0))){return vec3f(1);}
   let dist=length(aim);
   let d=aim/dist;
   var tint=vec3f(1);
@@ -648,11 +660,13 @@ fn power(rgb:vec3f) -> f32 {
 // Classify a whole receiver-to-light pyramid. Project its four edges to
 // each candidate plane. Bounds can prove clear or covered for any convex
 // projection. Only aligned rectangles use the bounds as an exact shadow.
-struct Cover { tint:vec3f, loss:vec3f, box:vec4f, refine:bool }
+struct Cover { tint:vec3f, loss:vec3f, box:vec4f, extra:vec4f, extraLoss:vec3f, refine:vec2u }
 fn coverage(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u) -> Cover {
-  var result=Cover(vec3f(1),vec3f(0),vec4f(0),false);
+  var result:Cover;
+  result.tint=vec3f(1);
   for(var word=0u;word<2u;word++){
     for(var bits=mask[word];bits!=0u;bits&=bits-1u){
+      let bit=1u<<firstTrailingBit(bits);
       let b=room.panels[32u*word+firstTrailingBit(bits)];
       let extent=abs(b.u.xyz)*b.u.w+abs(b.v.xyz)*b.v.w+room.state.z;
       let halfLight=abs(u)+abs(v);
@@ -665,7 +679,7 @@ fn coverage(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u) -> Cover {
       let slope=abs(dot(n,u))+abs(dot(n,v));
       if(h+slope<=abs(depth)){continue;}
       if(h-slope<=abs(depth)+room.state.z || abs(depth)<=room.state.z){
-        result.refine=true;
+        result.refine[word]|=bit;
         continue;
       }
       let a=p-u-v;let c=p+u-v;let e=p+u+v;let f=p-u+v;
@@ -676,7 +690,7 @@ fn coverage(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u) -> Cover {
       let lo=min(min(q0,q1),min(q2,q3));
       let hi=max(max(q0,q1),max(q2,q3));
       if(any(lo>vec2f(1)) || any(hi<vec2f(-1))){continue;}
-      if(b.color.w>0.0 && b.tex_u.w>0.0){result.refine=true;continue;}
+      if(b.color.w>0.0 && b.tex_u.w>0.0){result.refine[word]|=bit;continue;}
       var filterColor=vec3f(0);
       if(b.color.w>0.0){filterColor=pane_transmission(b,vec2f(0));}
       if(all(lo>=vec2f(-1)) && all(hi<=vec2f(1))){
@@ -688,21 +702,55 @@ fn coverage(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u) -> Cover {
       let dv=(q3-q0)*0.5;
       let diagonal=abs(du.y)+abs(dv.x)<1e-6;
       let swapped=abs(du.x)+abs(dv.y)<1e-6;
-      if(slope>1e-6*h || !(diagonal || swapped) || any(result.loss!=vec3f(0))){
-        result.refine=true;
+      if(slope>1e-6*h || !(diagonal || swapped)){
+        result.refine[word]|=bit;
         continue;
       }
       let origin=(q0+q2)*0.5;
       let offset=select(origin.yx,origin,diagonal);
       let scale=select(vec2f(du.y,dv.x),vec2f(du.x,dv.y),diagonal);
-      if(any(abs(scale)<vec2f(1e-7))){result.refine=true;continue;}
+      if(any(abs(scale)<vec2f(1e-7))){result.refine[word]|=bit;continue;}
       let l=(-1.0-offset)/scale;
       let r=(1.0-offset)/scale;
-      result.box=clamp(vec4f(min(l,r),max(l,r)),vec4f(-1),vec4f(1));
+      let box=clamp(vec4f(min(l,r),max(l,r)),vec4f(-1),vec4f(1));
+      if(any(box.xy>=box.zw) || all(filterColor==vec3f(1))){continue;}
+      if(any(result.loss!=vec3f(0))){
+        // Cut along both rectangles and apply their filters per patch.
+        // Beyond that bound use the original grid for the entire mask,
+        // so traversal order never decides which edges get priority.
+        if(any(result.extra!=vec4f(0))){
+          return Cover(vec3f(1),vec3f(0),vec4f(0),vec4f(0),vec3f(0),mask);
+        }
+        result.extra=box;
+        result.extraLoss=1.0-filterColor;
+        continue;
+      }
+      result.box=box;
       result.loss=1.0-filterColor;
     }
   }
   return result;
+}
+// Preserve the regular two- or four-way subdivision and merge both
+// sorted pairs of projected edges. Shared edges enter the grid once.
+struct PatchGrid { edge:array<f32,9>, count:u32 }
+fn patch_grid(m:u32,a:vec2f,b:vec2f) -> PatchGrid {
+  let lo=min(a,b);let hi=max(a,b);
+  let cuts=vec4f(lo.x,min(hi.x,lo.y),max(hi.x,lo.y),hi.y);
+  var grid:PatchGrid;
+  grid.edge[0]=-1.0;
+  for(var i=1u;i<=m;i++){
+    let end=2.0*f32(i)/f32(m)-1.0;
+    for(var j=0u;j<4u;j++){
+      if(cuts[j]>grid.edge[grid.count] && cuts[j]<end){
+        grid.count++;
+        grid.edge[grid.count]=cuts[j];
+      }
+    }
+    grid.count++;
+    grid.edge[grid.count]=end;
+  }
+  return grid;
 }
 fn incident_patch(p:vec3f,u:vec3f,v:vec3f,n:vec3f) -> Horizon {
   let center=dot(n,p);
@@ -747,7 +795,9 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
   for(var i=0u;i<u32(room.state.x);i++){
     let p=room.panels[i];
     if(p.emission.w<2.0 || i==face){continue;}
-    if(second!=(room.ambient.w==f32(i+1u))){continue;}
+    // Only two emitting meshes can split. Their faces are contiguous,
+    // including every side of an emissive box.
+    if(second!=(room.ambient.w>0.0 && f32(i+1u)>=room.ambient.w)){continue;}
     // The submerged connection to an above-water chart is evaluated
     // through the interface. Don't count the straight segment as well.
     if(room.gridStep.w>0.0 && room.sampling.z>0.0 && face!=ROOM_PANELS && n.y<0.85){
@@ -790,35 +840,21 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
       let mid=(cover.box.xy+cover.box.zw)*0.5;
       let shadowCenter=toLight+u*mid.x+v*mid.y;
       let source=p.emission.rgb*cover.tint;
-      if(idx<end){
-        if(cover.refine){
-          // Spend extra samples only on uncertain projections. Keep the
-          // original strip subdivision even in a dense two-ray room.
-          let m=select(2u,4u,room.sampling.y>=8.0 && count==1u);
-          let du=u/f32(m);let dv=v/f32(m);
-          for(var k=0u;k<m*m;k++){
-            let offset=vec2f(f32(k%m),f32(k/m))*2.0+1.0-f32(m);
-            let tile=incident_patch(toLight+du*offset.x+dv*offset.y,du,dv,n);
-            if(tile.flux<=0.0){continue;}
-            let rgb=p.emission.rgb*link_visibility(x,tile.aim,mask)*tile.flux;
-            flux+=rgb;
-            direction+=normalize(tile.aim)*power(rgb);
-          }
-        }else{
-          let full=incident_patch(toLight,u,v,n);
-          if(full.flux<=0.0){continue;}
-          var received=source*full.flux;
-          var axis=normalize(full.aim)*power(received);
-          if(all(halfSize>vec2f(0))){
-            let shadow=incident_patch(shadowCenter,u*halfSize.x,v*halfSize.y,n);
-            let lost=source*cover.loss*min(full.flux,shadow.flux);
-            received-=lost;
-            axis-=normalize(shadow.aim)*power(lost);
-          }
-          flux+=received;
-          direction+=axis*min(1.0,power(received)/max(length(axis),1e-12));
+      let refine=any(cover.refine!=vec2u(0)) || any(cover.extra!=vec4f(0));
+      if(!refine && idx<end){
+        let full=incident_patch(toLight,u,v,n);
+        if(full.flux<=0.0){continue;}
+        var received=source*full.flux;
+        var axis=normalize(full.aim)*power(received);
+        if(all(halfSize>vec2f(0))){
+          let shadow=incident_patch(shadowCenter,u*halfSize.x,v*halfSize.y,n);
+          let lost=source*cover.loss*min(full.flux,shadow.flux);
+          received-=lost;
+          axis-=normalize(shadow.aim)*power(lost);
         }
-      }else if(!cover.refine){
+        flux+=received;
+        direction+=axis*min(1.0,power(received)/max(length(axis),1e-12));
+      }else if(!refine){
         let full=angular_flux(toLight,u,v);
         var lost:array<f32,6>;
         if(all(halfSize>vec2f(0))){
@@ -832,12 +868,33 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
           axes[k]+=source*mix(vec3f(full[k]),vec3f(clear),cover.loss);
         }
       }else{
-        // Clip *inside* each quadrant before testing the ray so that
-        // light above a partition cannot bleed into the lower lobe.
-        for(var q=0u;q<4u;q++){
-          let aim=toLight+u*(f32(q&1u)-0.5)+v*(f32(q>>1u)-0.5);
-          let du=u*0.5;let dv=v*0.5;
-          let incoming=p.emission.rgb*link_visibility(x,aim,mask);
+        let m=select(2u,4u,idx<end && room.sampling.y>=8.0 && count==1u);
+        let xs=patch_grid(m,cover.box.xz,cover.extra.xz);
+        let ys=patch_grid(m,cover.box.yw,cover.extra.yw);
+        for(var q=0u;q<xs.count*ys.count;q++){
+          let ix=q%xs.count;let iy=q/xs.count;
+          let lo=vec2f(xs.edge[ix],ys.edge[iy]);
+          let hi=vec2f(xs.edge[ix+1u],ys.edge[iy+1u]);
+          let inside=all(lo>=cover.box.xy) && all(hi<=cover.box.zw);
+          let overlap=all(lo>=cover.extra.xy) && all(hi<=cover.extra.zw);
+          let loss=select(vec3f(0),cover.loss,inside);
+          let extraLoss=select(vec3f(0),cover.extraLoss,overlap);
+          let light=source*((1.0-loss)*(1.0-extraLoss));
+          if(all(light==vec3f(0))){continue;}
+          let center=(lo+hi)*0.5;let size=(hi-lo)*0.5;
+          let aim=toLight+u*center.x+v*center.y;
+          let du=u*size.x;let dv=v*size.y;
+          if(idx<end){
+            let tile=incident_patch(aim,du,dv,n);
+            if(tile.flux<=0.0){continue;}
+            let rgb=light*link_visibility(x,tile.aim,cover.refine)*tile.flux;
+            flux+=rgb;
+            direction+=normalize(tile.aim)*power(rgb);
+            continue;
+          }
+          // Clip inside each patch before testing the ray so light
+          // above a partition cannot bleed into the lower probe lobe.
+          let incoming=light*link_visibility(x,aim,cover.refine);
           let energy=rectangle_flux(aim,du,dv);
           for(var a=0u;a<3u;a++){
             let k=2u*a+u32(energy[a]<0.0);
@@ -845,8 +902,8 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
               var opposite=vec3f(0);
               opposite[a]=select(-1.0,1.0,energy[a]<0.0);
               let clip=clipped_flux(aim,du,dv,opposite);
-              axes[k]+=(abs(energy[a])+clip.flux)*p.emission.rgb*link_visibility(x,clip.other,mask);
-              if(clip.flux>0.0){axes[k^1u]+=clip.flux*p.emission.rgb*link_visibility(x,clip.aim,mask);}
+              axes[k]+=(abs(energy[a])+clip.flux)*light*link_visibility(x,clip.other,cover.refine);
+              if(clip.flux>0.0){axes[k^1u]+=clip.flux*light*link_visibility(x,clip.aim,cover.refine);}
             }else{axes[k]+=abs(energy[a])*incoming;}
           }
         }
@@ -1028,18 +1085,23 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     let rays=u32(room.sampling.y);
     var partner=ROOM_PANELS;
     var baseline=vec3f(0);
+    var secondBaseline=vec3f(0);
     var form=0.0;
     if(areaActive && !probe && room.state.x>2.0){
       let id=room.owners[idx/64u];
       let other=room.pairs[id].partner;
-      if(other<ROOM_PANELS && room.pairs[other].partner==id && any(room.pairs[other].minimum>vec3f(0))){
+      if(other<ROOM_PANELS && room.pairs[other].partner==id &&
+         (any(room.pairs[other].minimum>vec3f(0)) || any(room.pairs[other].second>vec3f(0)))){
         partner=other;
         baseline=room.pairs[other].minimum;
+        secondBaseline=room.pairs[other].second;
         let p=room.panels[other];
         if(prior==0.0){
           form=saturate(dot(n,rectangle_flux(p.center.xyz-x,p.u.xyz*p.u.w,p.v.xyz*p.v.w)));
         }else{form=room.radiance[idx].w;}
-        indirect=baseline*min(p.color.rgb,vec3f(0.88))*(0.82*form*f32(rays));
+        let reflectance=min(p.color.rgb,vec3f(0.88));
+        indirect=baseline*reflectance*(0.82*form*f32(rays));
+        if(split){solar=secondBaseline*reflectance*(0.82*form*f32(rays));}
       }
     }
     var frame:mat3x3f;
@@ -1058,6 +1120,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       var throughput=vec3f(1);
       var areaGain=1.0;
       var removed=vec3f(0);
+      var secondRemoved=vec3f(0);
       var b=0u;
       // Crossing a pane is transmission, not a diffuse bounce. Bound the
       // path separately to avoid infinite loops through coincident glass.
@@ -1072,10 +1135,13 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
             var sun=scatter;
             if(room.exterior[0].w==0.0){
               let factor=0.38+0.62*max(0.0,d.y);
-              incoming=room.ambient.rgb*factor*throughput;
+              incoming=room.ambient.rgb*factor;
               sun+=room.sunlight.rgb*vec3f(0.085,0.15,0.31)*factor;
-            }else{incoming=outdoor_light(d)*throughput;}
+            }else{incoming=outdoor_light(d);}
+            // Route the unattenuated source first. Both fields share the
+            // same path and must apply its glass and diffuse losses once.
             if(room.ambient.w<0.0){sun+=incoming;incoming=vec3f(0);}
+            incoming*=throughput;
             if(throughGlass){solarSky+=sun*throughput;}else{solar+=sun*throughput;}
           }else{incoming=(outdoor_light(d)+scatter)*throughput;}
           if(throughGlass){sky+=incoming;}else{indirect+=incoming;}
@@ -1124,12 +1190,18 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
           areaGain*=0.82;
           let targetCell=chart_index(chart,cell);
           var received=room.panelFlux[targetCell].rgb;
+          var otherReceived=vec3f(0);
+          if(split){otherReceived=room.solar[targetCell].sky;}
           if(segment==0u && u32(h.id)==partner){
             received-=baseline;
             removed=throughput*areaGain*baseline;
+            if(split){
+              otherReceived-=secondBaseline;
+              secondRemoved=throughput*areaGain*secondBaseline;
+            }
           }
           indirect+=throughput*areaGain*received;
-          if(split){solar+=throughput*areaGain*room.solar[targetCell].sky;}
+          if(split){solar+=throughput*areaGain*otherReceived;}
         }
         let direct=throughput*direct_sun(origin,normal)*0.31830989;
         if(ROOM_MIXED){solar+=direct;}else{indirect+=direct;}
@@ -1140,7 +1212,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       // Preserve the sampled angular moment, including the component
       // integrated analytically for scalar irradiance.
       let light=max(vec3f(0),sky+indirect-before+removed);
-      let sunPath=max(vec3f(0),solar+solarSky-sunBefore)/exposure;
+      let sunPath=max(vec3f(0),solar+solarSky-sunBefore+secondRemoved)/exposure;
       if(ROOM_MIXED){solarMoment+=vec4f(initial,1.0)*power(sunPath);}
       moment+=vec4f(initial,1.0)*power(light);
       if(probe){
@@ -4912,7 +4984,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   const baseBytes=WORDS*4+cells*48+probes*16;
   const IMAGE_OFFSET=baseBytes+(VIEW_WORDS+32*20)*4;
   const wetCells=water?2*texels:1;
-  const solarOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16+capacity*16;
+  // DiffusePair has two 16-byte rows per face, including vec3 alignment.
+  const solarOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16+capacity*32;
   const chartHeader=32;
   const chartData=new Float32Array(chartHeader+4*capacity+texels/64);
   const sizes=new Uint32Array(chartData.buffer,4*chartHeader,4*capacity);
@@ -5256,7 +5329,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       if(next[i+23]<2)continue;
       if(panelBase[i+23]<2)return false;
       const k=i+20;
-      const other=i===split*32;
+      const other=split>0 && i>=split*32;
       let ratio=0;
       let uniform=true;
       for(let j=k;j<k+3;j++){

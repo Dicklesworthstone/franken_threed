@@ -312,21 +312,23 @@ In dry rooms, a fixed spotlight or point light can reuse its bounce
 as its intensity changes.
 When the panel contribution can be isolated, a common change in
 emissive intensity also preserves the bake. In a dry room with two
-rectangular emitters and no sun or sky, the second field can instead
-carry one panel so the two can dim independently. A single panel can
-change tint through neutral, unmapped surfaces while the same color
-channels remain lit. Crossing zero or moving a partition rebuilds the
-affected lighting.
+emitting planes or boxes and no sun or sky, the second field can
+carry all faces of one emitter so the two can dim independently.
+A single panel can change tint through neutral, unmapped surfaces while
+the same color channels remain lit. Crossing zero or moving a partition
+rebuilds the affected lighting.
 
 Studio tests whole pairs of room faces for possible blockers before
 testing individual paths. For a single aligned rectangular shadow it
 integrates the blocked solid angle, including the tint of a transparent
-screen. Each probe hemisphere gets its own overlap. Oblique, overlapping
-and mapped shadows can require subdivision and remain approximate.
+screen. Each probe hemisphere gets its own overlap. When subdividing
+the light, Studio keeps the edges of up to two aligned rectangular
+shadows. More complex overlaps, angled screens and texture maps use
+sampled visibility and remain approximate.
 For mutually selected, unobstructed diffuse faces, Studio integrates
-the common minimum of the first bounce over the visible rectangle.
-The rays carry the remaining variation, so this contribution is counted
-once. Textured faces keep their sampled bounce.
+each field’s minimum first-bounce contribution over the visible
+rectangle. The rays carry the remaining variation, so this contribution
+is counted once. Textured faces keep their sampled bounce.
 
 Within a probe cell, an axis-aligned opaque panel spanning the entire
 cross-section limits interpolation to the same side of the wall. For

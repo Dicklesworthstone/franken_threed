@@ -1346,12 +1346,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const read=device.createBuffer({size:48,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[...entries,{binding:0,resource:{buffer:output}}]});
       const lights=[lamp];
-      function frame(power){
-        lamp.intensity=power;owner.update(scene.children,lights);
+      function frame(power,objects=scene.children){
+        lamp.intensity=power;owner.update(objects,lights);
         const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
       }
-      async function sample(power){
-        frame(power);
+      async function sample(power,objects){
+        frame(power,objects);
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);pass.end();
         enc.copyBufferToBuffer(output,0,read,0,48);device.queue.submit([enc.finish()]);
@@ -1532,13 +1532,43 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       frame(0);frame(0);
       const freshFade=await sample(0);
       scene.remove(other);
+      // The blue emitter and ambient green occupy separate fields. A
+      // black directional light changes the field assignment only.
+      const pane=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({transparent:true,opacity:.5}));
+      pane.rotation.x=-Math.PI/2;pane.position.y=1.2;
+      scene.add(pane);scene.updateMatrixWorld();
+      lights.push({type:'ambient',color:[0,1,0],intensity:Math.PI});
+      const isolated=await sample(0);
+      lights.push({type:'directional',color:[0,0,0],intensity:1,direction:[0,-1,0]});
+      const combined=await sample(0);
+      scene.remove(pane);lights.length=0;
       scene.children[1].material.color.set(0xffffff);
       panel.material.emissive.setRGB(1,1,1);frame(0);
       panel.material.emissive.setRGB(1,.75,.5);
       const warm=await sample(0),warmSamples=owner.diagnostics.samples;
+      // Exchanging the two emitter slots must preserve the analytic
+      // bounce between a black floor and a white ceiling at first light.
+      const lower=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({color:0}));
+      lower.rotation.x=-Math.PI/2;
+      const upper=new T.Mesh(new T.PlaneGeometry(1,1),new T.MeshStandardMaterial());
+      upper.rotation.x=Math.PI/2;upper.position.y=2;
+      panel.material.emissive.set(0x0000ff);
+      panel.rotation.set(0,-Math.PI/2,0);panel.position.set(2,1,0);
+      other.rotation.set(0,Math.PI/2,0);other.position.set(-2,1,0);
+      for(const mesh of [lower,upper,panel,other])mesh.updateMatrixWorld();
+      const ordered=(await sample(0,[lower,upper,panel,other])).slice(0,3);
+      const reversed=(await sample(0,[lower,upper,other,panel])).slice(0,3);
+      const box=new T.Mesh(new T.BoxGeometry(.2,1,1),other.material);
+      // The receiver sees the bottom and two sides of this box.
+      box.position.set(-2,1,-1.8);box.updateMatrixWorld();
+      const two=[lower,panel,box];
+      const beforeBox=await sample(0,two);
+      box.material.emissiveIntensity*=.5;
+      const afterBox=await sample(0,two),boxSamples=owner.diagnostics.samples;
       results.destroy();sweep.destroy();
       output.destroy();read.destroy();for(const resource of resources)resource.destroy();
-      return {pairs,values,changed,bad,times,narrow,oblique,heights,positions,deficits,daylight,pressureSamples,mixed,restarted,filtered,fades,freshFade,warm,warmSamples};
+      return {pairs,values,changed,bad,times,narrow,oblique,heights,positions,deficits,daylight,pressureSamples,
+        mixed,restarted,filtered,fades,freshFade,warm,warmSamples,isolated,combined,ordered,reversed,beforeBox,afterBox,boxSamples};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
@@ -1552,6 +1582,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.equal(bright.frames,dim.frames);
     assert.equal(result.result.restarted,8);
     const {fades,freshFade,warm,warmSamples}=result.result;
+    const {beforeBox,afterBox,boxSamples}=result.result;
+    assert.equal(boxSamples,16,'dimming the second mesh keeps all six emitting faces together');
+    assert.ok(beforeBox[0]>0 && beforeBox[2]>0);
+    assert.equal(afterBox[0],beforeBox[0]*.5);
+    assert.equal(afterBox[2],beforeBox[2]);
+    const {ordered,reversed}=result.result;
+    for(const i of [0,2]){
+      assert.ok(ordered[i]>0 && Math.abs(ordered[i]-reversed[i])<1e-6,JSON.stringify({i,ordered,reversed}));
+    }
+    const {isolated,combined}=result.result;
+    for(const i of [1,5]){
+      assert.ok(combined[i]>0 && Math.abs(isolated[i]-combined[i])<1e-5,JSON.stringify({i,isolated,combined}));
+    }
     assert.deepEqual(fades.map(f=>f.samples),[8,16,24,32]);
     assert.equal(warmSamples,16);
     for(const i of [0,4]){
@@ -1712,7 +1755,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const moved=owner.diagnostics;
       const sampleModule=device.createShaderModule({code:owner.fragment(0,true)+
         ${JSON.stringify(INDIRECT_HORIZON_WGSL+environmentLightingWgsl(1,true,true,true))}+\`
-        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,13>;
+        @group(0) @binding(0) var<storage,read_write> result:array<vec4f,14>;
         @compute @workgroup_size(1) fn sample_room(){
           let c=room.charts[0];
           result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
@@ -1721,6 +1764,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           let i0=chart_index(c,c.xy/2u);
           result[11]=vec4f(bitcast<vec2f>(room.links[ROOM_PANELS]),room.pairs[1].minimum.r,room.radiance[i0].w);
           result[12]=vec4f(room.cells[i0].bounce.r,f32(c.x),room.state.z,f32(room.pairs[0].partner));
+          let slot=6u*probe_index(floor(probe_coord(vec3f(0,.5,0))));
+          result[13]=vec4f(room.panelAxes[slot].r,room.panelAxes[slot+1u].r,
+            room.panelAxes[slot+2u].r,room.panelAxes[slot+4u].r);
           for(var i=0u;i<4u;i++){
             let x=vec3f(select(0.0,.22,i>=2u),1.5,select(-0.01,0.01,(i&1u)!=0u));
             let region=probe_region(x);
@@ -1757,7 +1803,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
             indirect_visibility(-n,-almost,-grazing,0),indirect_visibility(n,normalize(vec3f(-0.2,0,1)),grazing,0));
         }\`});
       const samplePipe=device.createComputePipeline({layout:'auto',compute:{module:sampleModule,entryPoint:'sample_room'}});
-      const output=device.createBuffer({size:208,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
+      const output=device.createBuffer({size:224,usage:GPUBufferUsage.COPY_SRC|GPUBufferUsage.STORAGE});
       const staging=device.createBuffer({size:output.size,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
       const selection=device.createBindGroup({layout:samplePipe.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:output}},{binding:12,resource:{buffer}}]});
@@ -1940,7 +1986,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         const side=panel.clone();side.rotation.set(0,-Math.PI/2,0);side.position.set(2,1,0);side.updateMatrixWorld();
         const pair=[lower,upper,side];
         for(const objects of [pair,pair,[...pair,screen]]){
-          await illuminate(objects);exchange.push((await response()).slice(44));
+          await illuminate(objects);exchange.push((await response()).slice(44,52));
         }
         // An identity map routes the same geometry through ordinary
         // sampled bounce. It must differ only by the replaced hit term.
@@ -1948,9 +1994,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         lower.material.map=new T.DataTexture(new Uint8Array([255,255,255,255]),1,1);
         lower.material.map.needsUpdate=true;
         await illuminate(pair);await illuminate(pair);
-        exchange.push((await response()).slice(44));
+        exchange.push((await response()).slice(44,52));
       }
-      output.destroy();staging.destroy();
       const away=await illuminate(panels);
       panel.material.side=T.BackSide;
       const toward=await illuminate(panels);
@@ -1965,6 +2010,27 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       bar.material=new T.MeshStandardMaterial({color:0xffffff,transparent:true,opacity:.5});
       bar.position.x=0;bar.updateMatrixWorld();
       const barTint=(await illuminate([...panels,bar]))[8];
+      // A uniform map must not erase a thin post when glass forces
+      // the visibility estimate to use multiple patches.
+      const windowPane=screen.clone();
+      windowPane.material=bar.material;
+      windowPane.position.y=2.25;windowPane.updateMatrixWorld();
+      bar.material=screen.material;
+      const layeredBar=[];
+      for(const texture of [null,new T.DataTexture(new Uint8Array([255,255,255,255]),1,1)]){
+        if(texture)texture.needsUpdate=true;
+        windowPane.material.map=texture;
+        const cell=await illuminate([...panels,bar,windowPane]);
+        layeredBar.push([cell[8],...(await response()).slice(52)]);
+      }
+      const crossbar=bar.clone();
+      crossbar.scale.set(.5,.025,1);
+      crossbar.updateMatrixWorld();
+      const crossing=[];
+      for(const blockers of [[bar,crossbar],[crossbar,bar]]){
+        crossing.push((await illuminate([...panels,...blockers]))[8]);
+      }
+      output.destroy();staging.destroy();
       const ceilingStrip=new T.Mesh(new T.PlaneGeometry(6,0.15),panel.material);
       ceilingStrip.rotation.copy(panel.rotation);
       ceilingStrip.position.copy(panel.position);
@@ -1995,7 +2061,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       await illuminate(panels);
       const afterStop=owner.diagnostics.frames;
       const extinguished=await illuminate(panels,[{type:'ambient',intensity:0}]);
-      const area={away,toward,continued,screened,exchange,penumbra,barTint,whole,ends,coveredStrip,clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
+      const area={away,toward,continued,screened,exchange,penumbra,barTint,layeredBar,crossing,whole,ends,coveredStrip,
+        clear,shaded,mapped,recolored,beforeStop,afterStop,extinguished};
       // No water, no lamps. The only light comes through the open sides.
       const data=new Float32Array(32);
       for(let i=0;i<data.length;i+=4)data.set([4,2,1,1],i);
@@ -3063,14 +3130,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     // Independent midpoint quadrature over the visible portions of the
     // 2x2 source. The sampled floor texel is half a cell off the origin.
     const origin=3/192,height=3-.0003,t=(1.5-.0003)/height;
-    function integral(lo,hi){
+    function integral(lo,hi,bottom=-1,top=1){
       let sum=0;
       const n=128;
       for(let i=0;i<n;i++)for(let j=0;j<n;j++){
-        const x=lo+(hi-lo)*(i+.5)/n-origin,z=-1+2*(j+.5)/n-origin;
+        const x=lo+(hi-lo)*(i+.5)/n-origin,z=bottom+(top-bottom)*(j+.5)/n-origin;
         sum+=height**2/(x*x+z*z+height**2)**2;
       }
-      return 16*sum*(hi-lo)/(Math.PI*n*n);
+      return 8*sum*(hi-lo)*(top-bottom)/(Math.PI*n*n);
     }
     for(const [x,actual] of result.area.penumbra){
       const left=origin+(x-.1-origin)/t,right=origin+(x+.1-origin)/t;
@@ -3078,6 +3145,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       assert.ok(Math.abs(expected-actual)<2e-5,JSON.stringify({x,actual,expected}));
     }
     assert.ok(Math.abs(result.area.barTint-(result.area.penumbra[0][1]+toward[8])/2)<1e-5);
+    const [plainPane,whiteMap]=a.layeredBar;
+    assert.ok(Math.abs(plainPane[0]-a.penumbra[0][1]*.5)<1e-5 && plainPane[3]>0);
+    assert.ok(plainPane.every((v,i)=>Math.abs(v-whiteMap[i])<1e-5),JSON.stringify(a.layeredBar));
+    const clearSides=r=>[[-1,origin+(-r-origin)/t],[origin+(r-origin)/t,1]];
+    let corners=0;
+    for(const [x0,x1] of clearSides(.1))for(const [z0,z1] of clearSides(.05)){
+      corners+=integral(x0,x1,z0,z1);
+    }
+    assert.ok(a.crossing.every(v=>Math.abs(v-corners)<2e-5),JSON.stringify({corners,crossing:a.crossing}));
     const {whole,ends,coveredStrip}=result.area;
     const [towardStrip,flat,awayFromStrip,glossyDelta]=result.area.tilt;
     assert.ok(towardStrip>flat && flat===1 && flat>awayFromStrip,JSON.stringify(result.area.tilt));
