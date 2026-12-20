@@ -254,11 +254,29 @@ test('selected history color handles preserve upload, readback and copy endpoint
   owner.writePixels(other, a); owner.copyColor(other, previous);
   assert.deepEqual(await previous.storage.readPixels(), a); assert.deepEqual(await current.storage.readPixels(), a);
   owner.copyDepth(previous, other);
-  assert.throws(() => previous.storage.copyFrom(current.storage), {code: 'GPU_TARGET_FEEDBACK'});
+  assert.throws(() => previous.storage.copyFrom(previous.storage), {code: 'GPU_TARGET_FEEDBACK'});
+  owner.writePixels(current, b);
+  assert.equal(previous.storage.copyFrom(current.storage), true);
+  assert.deepEqual(await previous.storage.readPixels(), b);
   pass.toggleTexture('output'); owner.registerNativePass(pass);
   assert.equal(owner.capture(pass.renderTarget), previous);
   await owner.whenIdle(); owner.dispose(); f.dispose();
   f.textures.forEach(texture => assert.equal(texture.destroyed, true));
+});
+
+for (const borrowed of [false, true]) test(`history teardown releases both colors on dispatcher failure, borrowed=${borrowed}`, () => {
+  const f = fixture(), pass = source();
+  f.owner.registerNativePass(pass);
+  const current = f.owner.captureNativeTexture(pass.renderTarget.texture);
+  const previous = f.owner.captureNativeTexture(pass._previousTextures.output);
+  f.owner.ensure(current.entry); f.owner.ensure(previous.entry);
+  current.entry._dispatcher = {dispose() { throw Error('history teardown'); }};
+  const dispose = () => pass.renderTarget.dispose();
+  assert.throws(() => borrowed ? f.owner.withNativeTexture(current, () => {
+    dispose(); assert.ok(f.calls.textures.every(texture => texture.destroyed === 0));
+  }) : dispose(), /history teardown/);
+  assert.equal(previous.entry.released, true); assert.equal(f.owner.size, 0);
+  assert.equal(f.owner.allocatedBytes, 0); f.owner.dispose(); destroyed(f.calls.textures);
 });
 
 test('history allocation failure retires each partially allocated resolved/MSAA image once', () => {

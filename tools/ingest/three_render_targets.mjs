@@ -477,6 +477,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       entry.releaseDepthOwner?.(); entry.releaseDepthOwner = null;
     }
   }
+  // Retired generations may already be absent from allEntries(). A throwing
+  // dispatcher must not strand the other owners of a completed operation.
+  function finishAll(members, finish) {
+    let failed = false, first;
+    for (const member of members) {
+      try { finish(member); }
+      catch (error) { if (!failed) { failed = true; first = error; } }
+    }
+    if (failed) throw first;
+  }
+  function endBorrow(entry) {
+    if (entry.alive) collect(entry); else release(entry);
+  }
   function retire(entry) {
     if (!entry.alive) return;
     entry.alive = false;
@@ -489,8 +502,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     preserved.delete(entry); historyEntries.delete(entry);
     // Color disposal and direct owner configuration changes also invalidate
     // its depth, even when no public RenderTarget dispose event was emitted.
-    for (const borrower of allEntries()) if (borrower.depthEntry === entry) retire(borrower);
-    release(entry);
+    try {
+      if (entry.depthReferences) finishAll([...allEntries()].filter(other => other.depthEntry === entry), retire);
+    } finally { release(entry); }
   }
   function collect(entry) {
     if (!entry.alive || !preserved.has(entry) || entry.references || entry.busy || entry.historyGroup?.busy || entry.historyGroup?.frame || entry.retirement) return;
@@ -519,7 +533,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       group.mipProfiles.set(texture, {...profile, sourceVersion: texture.version});
     group.mipInitialized = true;
   }
-  function retireHistory(group) { for (const entry of [...group.entries]) retire(entry); }
+  function retireHistory(group) { finishAll([...group.entries], retire); }
   function sourceDisposed(entry, event) {
     if (event?.target === entry.target) depthInitialized.delete(entry.target);
     const resize = nativeResizes.get(entry.target);
@@ -548,7 +562,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
             member.sourceShape = shape; preserved.add(member); historyEntries.delete(member);
             if (entries.get(entry.target) === member) entries.delete(entry.target);
           }
-          for (const member of group.entries) collect(member);
+          finishAll(group.entries, collect);
         } else {
           entry.sourceShape = shape; preserved.add(entry);
           if (entries.get(entry.target) === entry) entries.delete(entry.target);
@@ -1404,9 +1418,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       allocatedBytes += delta;
       source.busy = destination.busy = false;
       if (group) group.busy = false;
-      for (const entry of group?.entries ?? new Set([source, destination])) {
-        if (!entry.alive) release(entry); else collect(entry);
-      }
+      finishAll(group?.entries ?? new Set([source, destination]), endBorrow);
     }
   }
   function withNativeResize(target, width, height, run) {
@@ -1626,7 +1638,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           if (group) { group.charged += delta; group.mipDepthBytes += delta; } else entry.charged += delta;
           allocatedBytes += delta;
           entry.busy = false; if (group) group.busy = false;
-          for (const member of group?.entries ?? [entry]) { if (!member.alive) release(member); else collect(member); }
+          if (group) finishAll(group.entries, endBorrow); else endBorrow(entry);
         }
       }
       const texture = entry.shape.textures[0];
@@ -1669,7 +1681,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         }); }
         finally {
           group.readBorrow = null; group.busy = false;
-          for (const member of group.entries) { if (!member.alive) release(member); else collect(member); }
+          finishAll(group.entries, endBorrow);
         }
       }
       entry.busy = true; entry.nativeReads = new Set(sources.map(source => source.texture));
@@ -1798,8 +1810,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         const delta = entry.storage.allocatedBytes - allocatedBefore;
         if (group) { group.charged += delta; group.mipDepthBytes += delta; } else entry.charged += delta;
         allocatedBytes += delta;
-        entry.busy = false; if (!entry.alive) release(entry); else collect(entry);
-        if (group) for (const member of group.entries) { if (!member.alive) release(member); else collect(member); }
+        entry.busy = false;
+        if (group) finishAll(group.entries, endBorrow); else endBorrow(entry);
       }
     },
     async whenIdle(fence) {
@@ -1812,8 +1824,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     dispose() {
       if (disposed) return;
       disposed = true;
-      for (const entry of allEntries()) retire(entry);
-      pipelines.clear();
+      try { finishAll(allEntries(), retire); }
+      finally { pipelines.clear(); }
     },
   };
 }

@@ -207,13 +207,25 @@ test('faces, unknown/accessor options, budgets, bounds and usage fail before GPU
 test('single-sample, device identity, alias and nonreentrancy rules still apply', () => {
   const f = fixture(), source = make(f), destination = make(f), other = make(fixture());
   assert.throws(() => destination.copyFrom(other, {sourceFace: 0, face: 0}), {code: 'GPU_TARGET_DEVICE'});
-  assert.throws(() => destination.copyFrom(destination, {sourceFace: 0, face: 1}), {code: 'GPU_TARGET_FEEDBACK'});
+  assert.throws(() => destination.copyFrom(destination, {sourceFace: 0, face: 0}), {code: 'GPU_TARGET_FEEDBACK'});
   source.withTexture(() => assert.throws(() => destination.copyFrom(source, {sourceFace: 0, face: 1}), {code: 'GPU_TARGET_REENTRANT'}));
   destination.withFrame(() => assert.throws(() => destination.writePixels(new Uint8Array(64), {face: 0}), {code: 'GPU_TARGET_REENTRANT'}));
   const msaa = make(f, {cube: false, sampleCount: 4});
   assert.throws(() => msaa.copyFrom(source, {sourceFace: 0}), {code: 'GPU_TRANSFER_SAMPLES'});
   assert.equal(f.calls.submissions.length, 0);
   for (const target of [source, destination, other, msaa]) target.dispose();
+});
+
+test('a cube can copy between distinct faces of the same native texture', async () => {
+  const f = fixture(), cube = make(f), data = new Uint8Array(64).fill(37);
+  cube.writePixels(data, {face: 0});
+  assert.equal(cube.copyFrom(cube, {sourceFace: 0, face: 1}), true);
+  const {source, destination} = f.copies.at(-1);
+  assert.equal(source.texture, destination.texture);
+  assert.equal(source.origin.z, 0); assert.equal(destination.origin.z, 1);
+  assert.deepEqual(await cube.readPixels({face: 1}), data);
+  assert.ok((await cube.readPixels({face: 2})).every(v => v === 0));
+  await cube.whenIdle(); cube.dispose();
 });
 
 test('empty and suspended transfers still validate faces but allocate and submit nothing', () => {

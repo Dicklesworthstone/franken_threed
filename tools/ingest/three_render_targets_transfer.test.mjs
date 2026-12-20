@@ -116,12 +116,28 @@ test('source disposal during a copy cannot free either borrowed target early', (
   f.owner.dispose(); gone(f);
 });
 
-test('both copied owners release even when one dispatcher disposal throws', () => {
+for (const throws of ['source', 'destination', 'both'])
+  test(`copy releases both targets after ${throws} dispatcher failure`, () => {
+    const f = fixture(), a = f.owner.capture(make()), b = f.owner.capture(make());
+    const first = Error('source teardown'), second = Error('destination teardown'), calls = [];
+    f.owner.writePixels(a, new Uint8Array(80));
+    a._dispatcher = {dispose() { calls.push('a'); if (throws !== 'destination') throw first; }};
+    b._dispatcher = {dispose() { calls.push('b'); if (throws !== 'source') throw second; }};
+    f.controls.onEncodeCopy = () => {
+      a.target.dispose(); b.target.dispose();
+      assert.deepEqual(calls, []); assert.ok(f.calls.textures.every(t => t.destroyed === 0));
+    };
+    assert.throws(() => f.owner.copyColor(a, b), e => e === (throws === 'destination' ? second : first));
+    assert.equal(f.owner.size, 0); gone(f);
+    f.owner.dispose(); assert.deepEqual(calls, ['a', 'b']); gone(f);
+  });
+
+test('owner disposal retires later targets even if the first dispatcher throws', () => {
   const f = fixture(), a = f.owner.capture(make()), b = f.owner.capture(make());
-  f.owner.writePixels(a, new Uint8Array(80));
+  f.owner.writePixels(a, new Uint8Array(80)); f.owner.copyColor(a, b);
   a._dispatcher = {dispose() { throw Error('dispatcher teardown'); }};
-  f.controls.onEncodeCopy = () => { a.target.dispose(); b.target.dispose(); };
-  assert.throws(() => f.owner.copyColor(a, b), /dispatcher teardown/);
+  assert.throws(() => f.owner.dispose(), /dispatcher teardown/);
+  assert.equal(f.owner.size, 0); gone(f);
   f.owner.dispose(); gone(f);
 });
 

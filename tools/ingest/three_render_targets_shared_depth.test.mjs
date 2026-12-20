@@ -33,6 +33,18 @@ for (const samples of [0, 4]) test(`shared depth uses one native image and one b
   await owner.whenIdle(); owner.dispose(); assert.ok(f.textures.every(texture => texture.destroyed));
 });
 
+test('depth owner disposal releases sibling borrowers after a dispatcher throws', () => {
+  const {owner, a, b, depth, textures} = fixture();
+  const c = new T.RenderTarget(4, 3, {depthTexture: depth});
+  const source = owner.ensure(owner.capture(a)), first = owner.ensure(owner.capture(b));
+  const second = owner.ensure(owner.capture(c));
+  first._dispatcher = {dispose() { throw Error('borrower teardown'); }};
+  assert.throws(() => a.dispose(), /borrower teardown/);
+  assert.equal(second.alive, false); assert.equal(source.depthReferences, 0);
+  assert.equal(owner.size, 0); assert.equal(owner.allocatedBytes, 0);
+  assert.ok(textures.every(texture => texture.destroyed)); owner.dispose();
+});
+
 test('borrower depth writes invalidate the shared WebGL depth replica, not owner color', () => {
   const f = fixture(), {owner, a, b, depth} = f;
   const ea = owner.ensure(owner.capture(a)), eb = owner.ensure(owner.capture(b));
