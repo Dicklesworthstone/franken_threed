@@ -281,6 +281,31 @@ test('ordinary reflective meshes route natively and retain queued environments a
   assert.equal(f.renderer.info.f3d.presentedRenders, 2); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const Material of [T.MeshBasicMaterial, T.MeshLambertMaterial, T.MeshPhongMaterial,
+  T.MeshBasicNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial])
+test(`${Material.name} keeps the first draw unreflected until the source checks its material key`, async t => {
+  const f = fixture(t, Material); await f.renderer.init();
+  const texture = f.material.envMap, source = sourceCache(t, f);
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  f.material.envMap = null;
+  const first = source();
+  draw();
+  f.material.envMap = texture;
+  assert.equal(source().state, first.state);
+  draw();
+  assert.equal(f.material.envMap, texture);
+  f.material.needsUpdate = true;
+  const reflected = source();
+  assert.notEqual(reflected.state, first.state);
+  draw(); await drain(f.renderer);
+  const [retained, rebuilt] = meshPackets(f).slice(-2);
+  assertSourceProgram(retained.binding.nodeProgram, first);
+  assertSourceProgram(rebuilt.binding.nodeProgram, reflected);
+  assert.deepEqual(rawPackets(f).slice(-2).map(sampled), [[], [texture]]);
+  assert.equal(f.renderer.info.f3d.presentedRenders, 3);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('removing and restoring an ordinary environment retains source-native material shading', async t => {
   for (const Material of [T.MeshBasicMaterial, T.MeshLambertMaterial, T.MeshPhongMaterial]) {
     const f = fixture(t, Material); await f.renderer.init();

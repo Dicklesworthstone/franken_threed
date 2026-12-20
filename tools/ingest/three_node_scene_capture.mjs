@@ -48,6 +48,8 @@ const dataProperty = (object, key) => {
 // Additional source material features use the retained native shader builder.
 // Users must not add a dummy TSL slot to reach an existing implementation.
 // Keep admission separate: every selected material is checked before updates.
+const supportsEnvironment = material => ['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
+  material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true);
 const nativeFeatures = material => hasThreeNodeProgram(material) || hasThreeNativeMedia(material) || material?.isMaterial === true && (
   material.alphaHash === true || material.alphaToCoverage === true ||
   material.isVolumeNodeMaterial === true ||
@@ -58,8 +60,7 @@ const nativeFeatures = material => hasThreeNodeProgram(material) || hasThreeNati
     ['MeshBasic', 'MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical', 'MeshNormal', 'MeshMatcap'].some(name =>
       material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) ||
   material.bumpMap != null || material.displacementMap != null || material.lightMap != null ||
-  (['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
-    material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) && material.envMap != null) ||
+  supportsEnvironment(material) && material.envMap != null ||
   (material.isMeshPhysicalMaterial === true || material.isMeshPhysicalNodeMaterial === true) && (
     ['sheen', 'iridescence', 'anisotropy', 'retroreflectivity', 'transmission', 'dispersion'].some(key => material[key] > 0) ||
     ['sheenColorMap', 'sheenRoughnessMap', 'iridescenceMap', 'iridescenceThicknessMap',
@@ -360,19 +361,19 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const projectedLights = new Set([...hierarchy.keys()].filter(object => object.isLight === true &&
     visibility.get(object) && !bundleMembers.has(object) && object.layers.test(camera.layers)));
   for (const object of extraLights) projectedLights.add(object);
-  // A fixed PBR draw has already selected the source shader without an
+  // A fixed draw has already selected the source shader without an
   // environment. A later envMap assignment alone does not rebuild it.
-  const ordinaryPBR = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
+  const ordinaryLighting = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
     !preferFixedVisualPipeline && bundles && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput;
   let fixedContext;
-  const fixedPBRContext = () => fixedContext ??= [root.id, builderRenderContext, renderer.contextNode?.id,
+  const fixedLightingContext = () => fixedContext ??= [root.id, builderRenderContext, renderer.contextNode?.id,
     renderer.contextNode?.version, renderer.shadowMap?.enabled, renderer.shadowMap?.type,
     ...Array.from(projectedLights, light => light.id)];
   const keepFixedEnvironment = (object, material) => {
     const prior = fixedMaterialHistory.get(renderer)?.get(material)?.get(object);
     return prior && object.material === material && Object.getOwnPropertyDescriptor(material, 'envMap')?.value &&
       prior.version === material.version && prior.receiveShadow === object.receiveShadow &&
-      prior.context.length === fixedPBRContext().length && prior.context.every((value, i) => value === fixedContext[i]);
+      prior.context.length === fixedLightingContext().length && prior.context.every((value, i) => value === fixedContext[i]);
   };
   // The selected shader's packet capacity is not a source-light cutoff.
   // Select one native owner for the complete material list beyond that size,
@@ -400,7 +401,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Indirect-only PBR uses r186's filtered DFG and view-space roughness
   // before a reflection map is assigned. Mixed lights keep their existing
   // direct-light packet and shadow owner.
-  const indirectPBR = ordinaryPBR && !nativeLights.size && projectedLights.size > 0 &&
+  const indirectPBR = ordinaryLighting && !nativeLights.size && projectedLights.size > 0 &&
     [...projectedLights].every(light => light.isAmbientLight || light.isHemisphereLight);
   const nativeEnvironmentMaterial = material => (sceneEnvironmentNode || indirectPBR) &&
     material?.lights !== false && material?.fragmentNode == null &&
@@ -770,15 +771,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const dispose = () => { materials.delete(material); material.removeEventListener('dispose', dispose); };
           material.addEventListener('dispose', dispose);
         }
-        if (ordinaryPBR && captured?.get(object) && object.material === material &&
-            (material.isMeshStandardMaterial || material.isMeshStandardNodeMaterial)) {
+        if (ordinaryLighting && captured?.get(object) && object.material === material && supportsEnvironment(material)) {
           let draws = materials.get(material);
           if (!draws) materials.set(material, draws = new WeakMap());
           let draw = draws.get(object);
           if (!draw) draws.set(object, draw = {});
           draw.version = material.version;
           draw.receiveShadow = object.receiveShadow;
-          draw.context = fixedPBRContext();
+          draw.context = fixedLightingContext();
         }
       }
     }
@@ -993,7 +993,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // A null input keeps ordinary PBR construction through a later envMap
     // assignment. Authored lights, shadows and environments own their setup.
     lightingEnabled, scenePMREM: environmentNode ? undefined :
-      environment ?? (ordinaryPBR && !nativeAuthoredScene && !nativeShadowScene ? null : undefined),
+      environment ?? (ordinaryLighting && !nativeAuthoredScene && !nativeShadowScene ? null : undefined),
     compilation: !uniforms, sourceRenderContext: builderRenderContext};
   const selectBuilderEnvironment = () => {
     context.sceneEnvironment = {environment: root.environment, environmentNode: selectNode()};
@@ -1156,14 +1156,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       withBinding(binding, () => {
         context.sceneEnvironment = sceneSelection;
         binding.nodeProgram = programs.compile(binding.material, binding.object, context,
-          sceneSelection ? selectBuilderEnvironment : undefined, ordinaryPBR ? keepFixedEnvironment : undefined);
+          sceneSelection ? selectBuilderEnvironment : undefined, ordinaryLighting ? keepFixedEnvironment : undefined);
         if (sceneSelection) binding.sceneEnvironment = context.sceneEnvironment;
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;
         // Removing the last map leaves its cached RenderObject in charge
         // until the source checks the material key again.
-        if ((binding.material.envMap || binding.material.envNode) && ['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
-          binding.material[`is${name}Material`] === true || binding.material[`is${name}NodeMaterial`] === true)) {
+        if ((binding.material.envMap || binding.material.envNode) && supportsEnvironment(binding.material)) {
           let retained = environmentMaterialHistory.get(renderer);
           if (!retained) environmentMaterialHistory.set(renderer, retained = new WeakSet());
           retained.add(binding.material);
