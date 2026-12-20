@@ -764,6 +764,12 @@ export async function createGpuThreeScene(device,scene,{
     return source;
   }
   function registerConditioningHints(m){
+    // The upload owner consumes WebGL ranges before room capture. Preserve
+    // the requested rows without acknowledging any upload on its behalf.
+    if(surfaceLight && programSupport){
+      if(m.map?.updateRanges?.length)surfaceLight.captureMapRows(m.map);
+      if(m.emissiveMap?.updateRanges?.length)surfaceLight.captureMapRows(m.emissiveMap);
+    }
     if(m.map?.isTexture){
       // A single texture cutoff only describes a hard mask with no other
       // alpha input. One material can be shared by RGB and RGBA geometries.
@@ -3221,7 +3227,7 @@ export async function createGpuThreeScene(device,scene,{
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
-          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame);
+          passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame,!!programSupport);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(roomLighting && selected.length){

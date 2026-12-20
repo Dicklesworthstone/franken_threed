@@ -562,14 +562,30 @@ test('emission shares published map slots but has independent coordinates and in
   assert.equal(frame(),8);
   assert.equal(mask.matrix.elements[6],0,'preparation leaves the public matrix untouched');
   assert.equal(frame(),16);
+  const uv=wall.geometry.attributes.uv;
+  uv.setX(0,.125);
+  assert.equal(frame(),24,'an unpublished vertex edit cannot move the light');
+  uv.needsUpdate=true;
+  assert.equal(frame(),8);
+  mask.offset.x=NaN;
+  assert.equal(frame(),0,'an invalid mapping cannot turn into full-power emission');
+  mask.offset.x=.25;
+  assert.equal(frame(),8);
   wall.material.emissive.setRGB(5,6,6);
   assert.equal(frame(),8,'patterned sources cannot scale a single directional moment by tint');
+  mask.source.dataReady=false;
   mask.needsUpdate=true;
+  assert.equal(frame(),16,'an unready source retains its last published version');
+  mask.source.dataReady=true;
   assert.equal(frame(),0);
   assert.equal(owner.panelLighting,false);
   assert.deepEqual(calls,[]);
   wall.material.emissiveMap=new THREE.WebGLRenderTarget(4,4).texture;
   assert.equal(frame(),0,'a GPU-only mask cannot turn into a solid white source');
+  const fresh=wall.material.emissiveMap=texture();
+  assert.equal(frame(),0,'an uninitialized texture is not a published light');
+  fresh.needsUpdate=true;
+  assert.equal(frame(),8);
   wall.material.emissiveMap=wall.material.map;
   floor.material.map=texture();
   for(let j=0;j<2;j++){
@@ -1294,10 +1310,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       scene.add(panel);scene.updateMatrixWorld();
       const owner=createSurfaceLight(device,roomCandidate(scene));
       const entry=owner.allocate(x=>x)[0];
-      const output=device.createBuffer({size:80,usage:132});
-      const read=device.createBuffer({size:80,usage:9});
+      const output=device.createBuffer({size:96,usage:132});
+      const read=device.createBuffer({size:96,usage:9});
       const module=device.createShaderModule({code:owner.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,5>;
+        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,6>;
         @compute @workgroup_size(1) fn sample_light(){
           let c=room.charts[0];
           let i=chart_index(c,c.xy/2u);
@@ -1310,6 +1326,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
             out[2u+j]=vec4f(reflected_light(x,d,room_hit(x,d,10),0,vec2f(0)),1);
           }
           out[4]=trace_panels(vec3f(-1,1,0),d,10,0.04,0).light;
+          let center=vec3f(0,1,0);
+          out[5]=vec4f(reflected_light(center,d,room_hit(center,d,10),0,vec2f(0)),1);
         }\`});
       const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'sample_light'}});
       const bind=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[entry,{binding:0,resource:{buffer:output}}]});
@@ -1319,7 +1337,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
           const enc=device.createCommandEncoder();owner.encode(enc);
           if(j===frames-1){
             const pass=enc.beginComputePass();pass.setPipeline(pipe);pass.setBindGroup(0,bind);pass.dispatchWorkgroups(1);pass.end();
-            enc.copyBufferToBuffer(output,0,read,0,80);
+            enc.copyBufferToBuffer(output,0,read,0,96);
           }
           device.queue.submit([enc.finish()]);
         }
@@ -1329,13 +1347,20 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       }
       const dark=[{type:'ambient',intensity:1,color:[0,0,0]}];
       const black=await sample(8,dark);
-      mask.image.data.fill(255);mask.needsUpdate=true;
+      mask.image.data.fill(255);mask.addUpdateRange(0,4);mask.needsUpdate=true;
+      const half=await sample(1,dark);
+      const outstanding=mask.updateRanges.length;
+      mask.clearUpdateRanges();mask.needsUpdate=true;
       const white=await sample(8,dark);
       mat.emissiveMap=null;
       const plain=await sample(8,dark);
       mat.emissiveMap=mask;
       mask.image.data.set([255,0,0,0,0,0,128,255]);mask.needsUpdate=true;
+      mask.magFilter=T.LinearFilter;
       const split=await sample();
+      mask.wrapS=T.RepeatWrapping;mask.offset.x=.5;mask.needsUpdate=true;
+      const seam=await sample();
+      mask.wrapS=T.ClampToEdgeWrapping;mask.needsUpdate=true;
       mask.repeat.x=-1;mask.offset.x=1;
       const flipped=await sample();
       mask.repeat.x=1;mask.offset.x=0;
@@ -1345,13 +1370,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       scene.remove(stop);
       mat.side=T.BackSide;const back=await sample();
       mat.side=T.DoubleSide;const both=await sample();
+      const stripes=new T.DataTexture(new Uint8Array(4*128),128,1);
+      for(let i=0;i<128;i+=2)stripes.image.data[4*i]=255;
+      stripes.wrapS=T.RepeatWrapping;stripes.repeat.x=2;stripes.needsUpdate=true;
+      mat.emissiveMap=stripes;
+      const repeated=await sample();
+      stripes.offset.x=1/128;
+      const shifted=await sample();
       entry.resource.buffer.destroy();read.destroy();output.destroy();
-      return {black,white,plain,split,flipped,shaded,back,both};
+      return {black,half,outstanding,white,plain,split,seam,flipped,shaded,back,both,repeated,shifted};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
     const {black,white,plain,split,flipped,shaded,back,both}=result.result;
     t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,black:black[0],white:white[0],plain:plain[0],split,shaded}));
     assert.deepEqual(black.slice(0,7),[0,0,0,0,0,0,0]);
+    assert.equal(result.result.outstanding,1,'room lighting does not acknowledge a camera upload');
+    assert.deepEqual(result.result.half.slice(8,11),[16,16,16]);
+    assert.deepEqual(result.result.half.slice(12,15),[0,0,0]);
+    assert.ok(Math.abs(result.result.half[0]-split[0])<1e-5);
     assert.ok(white[0]>1.9 && white[4]>0);
     assert.deepEqual(white.slice(0,7),plain.slice(0,7));
     assert.ok(plain[7]>white[7],'the probe retains its accumulated path weight across an equivalent white mask');
@@ -1362,6 +1398,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
     assert.ok(Math.abs(split[4]+split[6]/blue-white[4])<1e-5 && split[5]===0);
     assert.deepEqual(split.slice(8,11),[16,0,0],'emissiveMap alpha does not attenuate radiance');
     assert.ok(Math.abs(split[14]-16*blue)<1e-5 && split[12]===0);
+    for(const hit of [split,result.result.seam]){
+      assert.ok(Math.abs(hit[20]-8)<1e-5 && Math.abs(hit[22]-8*blue)<1e-5,
+        'blend adjacent emission in linear light, including at a repeated edge');
+    }
     assert.ok(split[16]>15 && split[18]===0 && Math.abs(split[19]-.5)<.001);
     assert.deepEqual(flipped.slice(8,12),split.slice(12,16));
     assert.ok(Math.abs(flipped[2]/blue-split[0])<1e-5);
@@ -1369,6 +1409,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
     assert.deepEqual(back.slice(0,7),[0,0,0,0,0,0,0]);
     assert.equal(back[8],0);
     assert.deepEqual(both.slice(0,7),split.slice(0,7));
+    for(const stripe of [result.result.repeated,result.result.shifted]){
+      assert.ok(Math.abs(2*stripe[0]-white[0])<1e-5,'repeated one-texel stripes preserve mean power');
+      assert.ok(Math.abs(2*stripe[4]-white[4])<1e-5);
+    }
   }finally{await chrome.close();}
 });
 

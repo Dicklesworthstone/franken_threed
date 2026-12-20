@@ -347,10 +347,18 @@ is present) samples 12 directions for one bounce. A probe stores the
 average incoming lamp direction with its color. A prop facing a focused
 return receives more of that light. Broad or opposing returns keep their
 average brightness. The visible part of the spotlight cone also scatters light.
-Transport stores 128×128 copies of color maps and uses each surface’s UV
-transform. Studio reserves four slots and adds 65 KiB for each additional
-distinct map on a room face at preparation time. Surfaces that share a
-texture use one slot.
+Transport stores 128×128 copies of color and emission maps, each with its
+own UV channel and transform. Studio reserves four slots and adds 65 KiB
+for each additional distinct map on a room face at preparation time.
+Surfaces that share a texture use one slot. Emission records take 288
+bytes per available face. A uniform mask scales the whole light.
+For a pattern, Studio integrates a 4×4 grid of linear RGB averages for
+direct lighting and samples the map at reflected hits. Submerged light
+return uses the panel mean. Thin features and non-affine UVs remain
+approximate. WebGL row edits use the atlas texel centers. The room
+solver can read RGBA8 data and canvas-readable images. An unreadable
+emission map contributes no extra room light. The visible material
+keeps its own texture binding.
 Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches
