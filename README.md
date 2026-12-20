@@ -316,7 +316,10 @@ other sources or restarting the bake. If the full room buffer would
 exceed the device's buffer or binding limit, Studio keeps the combined
 lighting layout and rebakes mixed lighting when the sun changes.
 In dry rooms, a fixed spotlight or point light can reuse its bounce
-as its intensity changes.
+as its intensity changes. When these lights are the only sources,
+Studio calculates the beam and its bounce without tracing paths for
+the sky or emitting panels. The diffuse sample count and budget both
+read zero until a source needs those paths.
 When the panel contribution can be isolated, a common change in
 emissive intensity also preserves the bake. In a dry room with two
 emitting planes or boxes and no sun or sky, the second field can

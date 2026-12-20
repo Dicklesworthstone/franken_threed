@@ -1496,7 +1496,10 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         for(var k=0u;k<6u;k++){lobes[k]=vec4f(lobes[k].rgb/room.sampling.w,lobes[k].w);}
       }
     }
-    let denom=1.0/(prior+f32(rays));
+    // With only a local beam the stochastic sums are exactly zero.
+    // Still initialize the charts and clear any old probe lighting.
+    let count=max(1.0,prior+f32(rays));
+    let denom=1.0/count;
     // The resolve dispatch writes filtered RGB for these charts. Leave
     // the raw sums and reciprocal form factor available for continuation.
     let resolve=!probe && (room.exterior[0].w>0.0 || (areaActive && room.state.x>2.0));
@@ -1534,7 +1537,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
           let old=room.lobes[slot];
           paths+=vec4f((old.rgb-panel)*max(old.w,0.02*prior),old.w);
         }
-        let confidence=max(paths.w,0.02*(prior+f32(rays)));
+        let confidence=max(paths.w,0.02*count);
         if(ROOM_MIXED){
           let old=room.lobes[slot].w;
           let weight=select(0.0,max(old,0.02*prior),prior>0.0);
@@ -6122,7 +6125,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     return mappedFaces[id].mean;
   }
-  let budget=0,hasEmission=false,panelWeight=0;
+  let budget=0,beamOnly=false,hasEmission=false,panelWeight=0;
   const patches=new Float32Array(48);
   let patchCount=0;
   function groupFor(o,source,m) {
@@ -6482,6 +6485,12 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     hasEmission=!singlePlane && count>0 && emitted>0;
     const dry=count && !singlePlane && !water;
+    // Point and spot light transfer uses the separate beam footprint.
+    // A dry room with no sky, sun or emitting surface has no other
+    // incident radiance to sample. Keep the initial bake for geometry.
+    const wasBeamOnly=beamOnly;
+    beamOnly=!!(dry && next[3] && !fill && !sun && !areaCount && !otherEmission);
+    if(beamOnly!==wasBeamOnly)dirty=true;
     const sunSource=dry && (mixedDaylight || (!independentSky && !skyRecord)) && sun && Math.hypot(...sun.direction)>0 ? sun:null;
     const beamSource=dry?lamp:null;
     const daylight=gain(sunBase,sunSource),beam=gain(lampBase,beamSource);
@@ -6531,7 +6540,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     // Each path can test every chart on every bounce. Bound the total
     // intersections instead of guessing GPU speed from a texture limit.
-    budget=singlePlane || !next[3]?0:count<=10?768:count<=16?384:128;
+    budget=singlePlane || !next[3] || beamOnly?0:count<=10?768:count<=16?384:128;
     patchCount=point && !singlePlane?pointPatches(next,count,point,patches):0;
     waterLevel=count && waterId>=0 && waterId===mirrorId && eye?.[1]>next[33+32*waterId]?next[33+32*waterId]:null;
     mirror?.begin(count?eye:null,mirrorId,Boolean(next[8] || next[9] || next[10]),reflectors,next);
@@ -6677,10 +6686,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // Always start at the normal density. Split subsequent eight-ray
     // batches under pressure, then finish the current cube on recovery.
     // The exact same samples reach the final resolve in the same order.
-    const rays=batch===RAYS && samples>0 && (framePressure || samples%RAYS!==0)?4:batch;
+    const rays=beamOnly?0:batch===RAYS && samples>0 && (framePressure || samples%RAYS!==0)?4:batch;
     const batchChanged=chartData[9]!==rays;
     chartData[9]=rays;
-    previous[1]=accumulate?samples:-1;
+    previous[1]=accumulate || (dirty && beamOnly)?samples:-1;
     previous[15]=Number(relight)+(hasEmission?2:0);
     if(transformUpload)device.queue.writeBuffer(buffer,skyOffset,exterior);
     if(skyUpload)device.queue.writeBuffer(buffer,skyOffset+exterior.byteLength,skyRecord.pixels);
@@ -6693,7 +6702,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       emissionEnd || chartHeader+4*capacity+activeTexels/64);
     else if(gainDirty || lampDirty || batchChanged)device.queue.writeBuffer(buffer,chartOffset,chartData,0,chartHeader);
     uploads++;
-    if(budget && (relight || accumulate)){
+    if((budget || beamOnly) && (relight || accumulate)){
       if(!pipeline){
         module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake(filteredProbes)});
         pipeline=device.createComputePipeline({label:'F3D diffuse surface transport',layout:'auto',

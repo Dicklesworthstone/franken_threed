@@ -707,6 +707,36 @@ test('emission shares published map slots but has independent coordinates and in
   assert.equal(roomCandidate(scene).mapCount,6,'a shared texture uses one atlas slot');
 });
 
+test('a lamp alone updates the beam without scheduling empty diffuse batches',()=>{
+  for(const type of ['spot','point']){
+    const {device,encoder,calls}=roomCommands(),{scene,wall}=interior(THREE);
+    const lamp={type,position:[0,2,1],direction:[0,0,-1],color:[1,1,1],intensity:40,outerConeAngle:.45};
+    const owner=createSurfaceLight(device,{filteredProbes:true,mixedDaylight:true});
+    owner.allocate(x=>x);
+    function frame(...lights){
+      calls.length=0;scene.updateMatrixWorld();
+      owner.update(scene.children,[lamp,...lights]);owner.encode(encoder);
+      const {budget,samples}=owner.diagnostics;
+      return [budget,samples,...calls];
+    }
+    const beam=[0,0,'beam_main','bake_main'];
+    assert.deepEqual(frame(),beam);
+    for(let j=1;j<96;j++)assert.deepEqual(frame(),[0,0]);
+    assert.equal(owner.diagnostics.uploads,1);
+    lamp.intensity=10;assert.deepEqual(frame(),[0,0]);
+    lamp.position[1]=3;assert.deepEqual(frame(),beam);
+    wall.position.z=-1;assert.deepEqual(frame(),beam);
+    const fill={type:'ambient',color:[1,1,1],intensity:.01};
+    assert.deepEqual(frame(fill),[768,8,'beam_main','bake_main']);
+    assert.deepEqual(frame(fill),[768,16,'bake_main']);
+    assert.deepEqual(frame(),beam);
+    wall.material.emissive.setRGB(4,0,0);
+    assert.deepEqual(frame(),[768,8,'beam_main','area_main','bake_main']);
+    wall.material.emissive.setRGB(0,0,0);
+    assert.deepEqual(frame(),beam);
+  }
+});
+
 test('a fixed lamp reuses bounce beside a panel and refreshes for changes beyond scalar gain',()=>{
   for(const type of ['spot','point']){
     const {device,encoder,calls}=roomCommands(),{scene,floor}=interior(THREE);
@@ -2114,7 +2144,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         const raised=await sample(.009);
         frame(0);
         const direct=await sample(.009);
-        pairs.push({half,base,gain,off,fresh,blocked,clear,raised,direct});
+        panel.material.emissiveIntensity=0;
+        // Turning the emitter into a receiver changes the chart layout.
+        // Compare equal geometry with a blue ambient source on and off.
+        lights.push({type:'ambient',color:[0,0,1],intensity:2});
+        const filled=await sample(40);
+        lights.pop();
+        const alone=await sample(40),dimmed=await sample(20);
+        panel.material.emissiveIntensity=4;
+        pairs.push({half,base,gain,off,fresh,blocked,clear,raised,direct,filled,alone,dimmed});
         frame(0);
       }
       // Sample a rippled diffuse finish with an identical fixed lighting cache.
@@ -2427,8 +2465,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       assert.ok(Math.abs(spot.gain[i]-1.5*spot.base[i])<1e-5);
       assert.ok(Math.abs(spot.fresh[i]-spot.gain[i])<1e-5);
     }
-    for(const {half,base,gain,off,fresh} of pairs)for(const i of [0,4]){
+    for(const {half,base,gain,off,fresh,filled,alone,dimmed} of pairs)for(const i of [0,4]){
       assert.ok(base[i]>0 && base[i+2]>0,JSON.stringify({base,i}));
+      assert.ok(filled[i]>0 && filled[i+2]>0);
+      assert.deepEqual(alone.slice(i,i+3),[filled[i],0,0],'clear the blue light from the chart and probe');
+      assert.equal(dimmed[i],alone[i]*.5);
       assert.ok(Math.abs(2*half[i]-base[i])<1e-5);
       assert.ok(Math.abs(gain[i]-1.5*base[i])<1e-5);
       assert.equal(off[i],0);
