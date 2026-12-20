@@ -545,7 +545,7 @@ test('a lone panel and floor skip both link passes and ignore a former blocker',
   for(const objects of [[floor,light],[floor,light,wall],[floor,light]]){
     calls.length=0;
     owner.update(objects,[]);owner.encode(encoder);
-    assert.deepEqual(calls,objects.length===2?['area_main','bake_main']:['link_main','area_main','pair_main','bake_main']);
+    assert.deepEqual(calls,objects.length===2?['area_main','bake_main']:['link_main','area_main','pair_main','bake_main','resolve_main']);
   }
 });
 
@@ -723,7 +723,7 @@ test('a fixed lamp reuses bounce beside a panel and refreshes for changes beyond
     }
     assert.equal(frame(),8);
     lamp.intensity=20;assert.equal(frame(),16);
-    assert.deepEqual(calls,['bake_main']);
+    assert.deepEqual(calls,['bake_main','resolve_main']);
     lamp.intensity=40;
     for(let i=2;i<120;i++)frame();
     for(let i=0;i<60;i++){
@@ -1460,6 +1460,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       const owner=createSurfaceLight(device,{panorama:true});
       const b=owner.allocate(x=>x)[0].resource.buffer;
       const read=device.createBuffer({size:65536*48,usage:9});
+      const resolved=device.createBuffer({size:65536*4,usage:132});
+      const module=device.createShaderModule({code:owner.fragment(0)+\`
+        @group(0) @binding(0) var<storage,read_write> pixels:array<f32>;
+        @compute @workgroup_size(64) fn chart(@builtin(global_invocation_id) id:vec3u){
+          pixels[id.x]=room.radiance[id.x].r;
+        }\`});
+      const sample=device.createComputePipeline({layout:'auto',compute:{module,entryPoint:'chart'}});
+      const group=device.createBindGroup({layout:sample.getBindGroupLayout(0),entries:[
+        {binding:0,resource:{buffer:resolved}},{binding:12,resource:{buffer:b}}]});
       // Integral of cos(theta)^2 / (pi * distance^2) over a parallel
       // rectangle, with both lengths expressed in units of its height.
       function corner(x,y){
@@ -1481,11 +1490,17 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           const [w,h]=owner.chartSize(0),n=w*h,rays=owner.diagnostics.samples;
           const measure=rays===8||rays===64;
           if(measure)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);
+          if(measure && blocked){
+            const pass=enc.beginComputePass();
+            pass.setPipeline(sample);pass.setBindGroup(0,group);pass.dispatchWorkgroups(n/64);pass.end();
+            enc.copyBufferToBuffer(resolved,0,read,n*48,n*4);
+          }
           device.queue.submit([enc.finish()]);
           if(!measure)continue;
-          await read.mapAsync(1,0,n*48);
-          const data=new Float32Array(read.getMappedRange(0,n*48));
-          let sum=0,square=0;
+          const bytes=n*(blocked?52:48);
+          await read.mapAsync(1,0,bytes);
+          const data=new Float32Array(read.getMappedRange(0,bytes));
+          let sum=0,square=0,smoothed=0,disagreement=0;
           for(let i=0;i<n;i++){
             const x=((i%w+.5)/w-.5)*6,z=((Math.floor(i/w)+.5)/h-.5)*6;
             const height=1.3-.0003; // account for the emitting ray's normal offset
@@ -1494,12 +1509,26 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
               :.38+.62*(up?2/3:2/(3*Math.PI));
             const value=data[12*i],error=value-expected;
             sum+=error;square+=error*error;
+            if(blocked){
+              // Reconstruct from raw paths across every tile and chart edge.
+              // The black blocker contributes no secondary radiance.
+              let reference=0;
+              for(let y=-1;y<=1;y++)for(let x=-1;x<=1;x++){
+                const u=Math.min(w-1,Math.max(0,i%w+x)),v=Math.min(h-1,Math.max(0,Math.floor(i/w)+y));
+                reference+=data[12*(v*w+u)]*(x?1:2)*(y?1:2)/16;
+              }
+              const pixel=data[n*12+i];
+              disagreement=Math.max(disagreement,Math.abs(pixel-reference));
+              smoothed+=(pixel-expected)**2;
+            }
             if(mode==='blocked' && rays===64)full.push(value);
             if(mode==='split' && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
           }
-          read.unmap();errors.push({mode,n,rays,bias:sum/n,rms:Math.sqrt(square/n)});
+          read.unmap();errors.push({mode,n,rays,bias:sum/n,rms:Math.sqrt(square/n),
+            ...(blocked?{disagreement,filtered:Math.sqrt(smoothed/n)}:{})});
         }
       }
+      resolved.destroy();
       // A small HDR source on a dim red sky. Integrate each bilinear
       // tent against the floor cosine and the uniform sphere separately.
       // Green contains only the source, so a missed or blocked ray is dark.
@@ -1633,9 +1662,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
     t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,...result.result}));
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
     const limits={floor:[.015,.002],wall:[.035,.004],blocked:[.09,.025],split:[.09,.025]};
-    for(const {n,rays,mode,bias,rms} of errors){
+    for(const {n,rays,mode,bias,rms,disagreement,filtered} of errors){
       assert.equal(n,192**2);
       assert.ok(Math.abs(bias)<.001 && rms<limits[mode][Number(rays===64)],JSON.stringify({mode,rays,bias,rms}));
+      if(mode==='blocked'||mode==='split'){
+        assert.ok(disagreement<1e-6 && filtered<.5*rms,JSON.stringify({mode,rays,rms,filtered,disagreement}));
+      }
     }
     assert.ok(scheduleError<1e-6);
     assert.deepEqual(hdr.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','turn','single'].flatMap(m=>[[m,8],[m,64]])

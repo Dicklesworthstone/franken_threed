@@ -1477,6 +1477,9 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
     let denom=1.0/(prior+f32(rays));
+    // The resolve dispatch writes filtered RGB for these charts. Leave
+    // the raw sums and reciprocal form factor available for continuation.
+    let resolve=!probe && (room.exterior[0].w>0.0 || (areaActive && room.state.x>2.0));
     if(ROOM_MIXED){
       // In a split bake sky and axis are immutable source data read by
       // other invocations. Never replace the entire struct here.
@@ -1488,11 +1491,12 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       let b=(room.solar[idx].bounce*prior+solar/exposure)*denom;
       room.solar[idx].bounce=b;
       room.solar[idx].moment=(room.solar[idx].moment*prior+solarMoment)*denom;
-      room.solar[idx].resolved=a+b;
+      if(!resolve){room.solar[idx].resolved=a+b;}
     }
     room.cells[idx].sky=vec4f((room.cells[idx].sky.rgb*prior+sky)*denom,wear.x);
     room.cells[idx].bounce=vec4f((room.cells[idx].bounce.rgb*prior+indirect)*denom,wear.y);
-    room.radiance[idx]=vec4f(room.cells[idx].sky.rgb+room.cells[idx].bounce.rgb,form);
+    if(!resolve){room.radiance[idx]=vec4f(room.cells[idx].sky.rgb+room.cells[idx].bounce.rgb,form);}
+    else if(prior==0.0){room.radiance[idx].w=form;}
     if(!probe){
       room.chartMoment[idx]=(room.chartMoment[idx]*prior+moment)*denom;
     }else{
@@ -1559,28 +1563,42 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
   let axis=lamp_axis(incident);
   room.cells[idx].lamp=vec4f(lamp,f32(pack4x8snorm(vec4f(axis,0))));
 }
-// Resolve across workgroup boundaries from immutable accumulators. Clamp
-// taps to the actual face, keeping lamp visibility and wear unfiltered.
+// Resolve from immutable accumulators. Chart dimensions are multiples of
+// eight. Each group shares a one-texel border. The 64 overlapping filters
+// load 100 cells and clamp coordinates at the edges of the face.
+var<workgroup> tile_bounce:array<vec3f,100>;
+var<workgroup> tile_sky:array<vec3f,100>;
+var<workgroup> tile_sun:array<vec3f,100>;
 @compute @workgroup_size(64)
-fn resolve_main(@builtin(global_invocation_id) gid:vec3u) {
-  let idx=gid.x;
-  let c=room.charts[room.owners[idx/64u]];
-  let local=idx-c.z;
+fn resolve_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
+  let c=room.charts[room.owners[group.x]];
+  let tile=group.x-c.z/64u;
+  let across=c.x/8u;
+  let origin=8u*vec2u(tile%across,tile/across);
   let panorama=room.exterior[0].w>0.0;
-  let xy=vec2i(i32(local%c.x),i32(local/c.x));
+  for(var j=lane;j<100u;j+=64u){
+    let q=vec2i(origin+vec2u(j%10u,j/10u))-1;
+    let k=chart_index(c,vec2u(clamp(q,vec2i(0),vec2i(c.xy)-1)));
+    tile_bounce[j]=room.cells[k].bounce.rgb;
+    if(panorama){tile_sky[j]=room.cells[k].sky.rgb;}
+    if(ROOM_MIXED){
+      tile_sun[j]=room.solar[k].bounce+select(vec3f(0),room.solar[k].sky,panorama);
+    }
+  }
+  workgroupBarrier();
+  let xy=vec2u(lane%8u,lane/8u);
+  let idx=chart_index(c,origin+xy);
+  let first=xy.y*10u+xy.x;
   var sum=vec3f(0);
   var daylight=vec3f(0);
   var sunSum=vec3f(0);
-  for(var y=-1;y<=1;y++){
-    for(var x=-1;x<=1;x++){
-      let q=clamp(xy+vec2i(x,y),vec2i(0),vec2i(c.xy)-1);
-      let k=chart_index(c,vec2u(q));
-      let weight=f32((2-abs(x))*(2-abs(y)));
-      sum+=room.cells[k].bounce.rgb*weight;
-      if(ROOM_MIXED){
-        sunSum+=(room.solar[k].bounce+select(vec3f(0),room.solar[k].sky,panorama))*weight;
-      }
-      if(panorama){daylight+=room.cells[k].sky.rgb*weight;}
+  for(var y=0u;y<3u;y++){
+    for(var x=0u;x<3u;x++){
+      let k=first+10u*y+x;
+      let weight=select(1.0,2.0,x==1u)*select(1.0,2.0,y==1u);
+      sum+=tile_bounce[k]*weight;
+      if(ROOM_MIXED){sunSum+=tile_sun[k]*weight;}
+      if(panorama){daylight+=tile_sky[k]*weight;}
     }
   }
   room.radiance[idx]=vec4f(sum/16.0+select(room.cells[idx].sky.rgb,daylight/16.0,panorama),room.radiance[idx].w);
@@ -6675,7 +6693,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,group);
       pass.dispatchWorkgroups((activeTexels+probes)/64);
-      if((hasEmission || skyRecord) && accumulate && (samples+rays===budget || batch<RAYS)){
+      // A panorama or a room with diffuse exchange needs the same
+      // reconstruction while converging as on its last frame. A lone
+      // analytical panel and receiver keep their final-only resolve.
+      if(accumulate && (skyRecord || hasEmission && (count>2 || samples+rays===budget))){
         if(!resolvePipeline){
           resolvePipeline=device.createComputePipeline({label:'F3D diffuse resolve',layout:'auto',compute:{module,entryPoint:'resolve_main'}});
           resolveGroup=device.createBindGroup({layout:resolvePipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
