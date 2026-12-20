@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import {DynamicLighting} from '../../upstream/three.js/examples/jsm/lighting/DynamicLighting.js';
 import SourceWebGPUAttributeUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUAttributeUtils.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
@@ -1936,6 +1937,48 @@ test(`ordinary built-in ${slot} reaches source native shaders and captures queue
   assert.ok(uploads.some(write=>write.bytes.every(value=>value===64)));
   assert.ok(uploads.some(write=>write.bytes.every(value=>value===192)));
   assert.equal(material.colorNode,undefined);assert.equal(material[slot],map);
+  assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
+test('DynamicLighting keeps one batched shader and snapshots counts across the fixed light limit',async t=>{
+  const f=fixture(t);
+  f.renderer.lighting=new DynamicLighting({maxPointLights:12});
+  f.mesh.material=new T.MeshStandardMaterial();
+  const lights=Array.from({length:10},(_,i)=>new T.PointLight(0xff0000,1.25+i));
+  await f.renderer.init();
+  const node=f.renderer.lighting.getNode(f.scene);
+  const render=()=>f.renderer.render(f.scene,f.camera);
+  f.scene.add(lights[0]);render();
+  f.scene.add(...lights.slice(1));render();
+  f.scene.remove(...lights);render();
+  f.scene.add(lights[9]);render();
+  lights[9].intensity=99;
+  await f.renderer.waitForGPU();
+  const frames=nativeDraws(f.device);
+  assert.equal(frames.length,4);
+  assert.deepEqual(node.getLights(),[]);
+  assert.match(frames[0].pipeline.fragment.module.code,/dynPointSpecular/);
+  assert.equal(new Set(frames.map(draw=>draw.pipeline)).size,1);
+  const blocks=frames.map(uniformBlocks);
+  // The render group packs the i32 light count after the projection and view matrices.
+  assert.deepEqual(blocks.map(([group])=>new Int32Array(new Float32Array(group).buffer)[32]),[1,10,0,1]);
+  assert.deepEqual(blocks.map(groups=>groups[2][0]),[1.25,1.25,1.25,10.25]);
+  assert.equal(blocks[1][2][9*4],10.25);
+  assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
+test('DynamicLighting does not admit replacement light-list readers or instance setup hooks',async t=>{
+  const f=fixture(t);
+  f.mesh.material=new T.MeshStandardMaterial();
+  f.scene.add(new T.PointLight());
+  await f.renderer.init();
+  for(const key of ['getBuiltinLights','setupLightsNode']){
+    f.renderer.lighting=new DynamicLighting();
+    const node=f.renderer.lighting.getNode(f.scene);
+    node[key]=()=>assert.fail('unadmitted lighting hook ran');
+    assert.throws(()=>f.renderer.render(f.scene,f.camera),{code:'THREE_NODE_PROGRAM_LIGHTS'});
+  }
+  assert.equal(f.device.submissions.length,0);
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 

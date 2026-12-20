@@ -902,7 +902,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       node.getBuiltinLights().map(input => input.isNode === true
         ? [sourceId(input), input.getCacheKey()] : input.id)] : null]);
   }
-  function sourceLights(material, {lights = [], lightsNode = null, sourceLightsNode = null,
+  function sourceLights(material, {lights = [], lightsNode = null, sourceLightsNode = null, sceneLighting = null,
     lightingEnabled = renderer.lighting?.enabled !== false} = {}, forceScene = false) {
     const authored = authoredLightsNode(material);
     if (!forceScene && !authored && ((!litMaterial(material) && !(lightsNode && lightingMaterial(material))) ||
@@ -915,7 +915,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ? [input] : input.isAnalyticLightNode === true ? [input.light] : []);
     else if (!lightingEnabled && !lightsNode) return [];
     else if (forceScene && sourceLightsNode) {
-      inspectSceneLightsNode(sourceLightsNode);
+      inspectSceneLightsNode(sourceLightsNode, sceneLighting);
       lights = sourceLightsNode.getLights();
     }
     if (!Array.isArray(lights)) fail('LIGHTS', 'Supply the selected source scene lights');
@@ -1807,10 +1807,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       [target.textures.length, target.texture.format, target.texture.type, target.samples, target.depthBuffer, target.stencilBuffer].join(':')}-${renderer.getMRT?.()?.id ?? 'default'}-0`;
     return {attachment, chain: JSON.stringify([context.passId ?? null, attachment, sourceId(context.scene ?? null)])};
   }
-  function inspectSceneLightsNode(node) {
-    if (!(node instanceof three.LightsNode) || Object.getPrototypeOf(node) !== three.LightsNode.prototype ||
-        ['getLights', 'getBuiltinLights', 'getCacheKey', 'customCacheKey', 'setup', 'setupLightsNode']
-          .some(name => materialDataProperty(node, name) !== three.LightsNode.prototype[name]))
+  function inspectSceneLightsNode(node, manager) {
+    // A scene Lighting implementation can batch its lights in setupLightsNode
+    // and key those batches in customCacheKey. Keep the source list access,
+    // cache dispatch and graph setup under the same pinned owner.
+    const source = three.LightsNode.prototype;
+    const custom = node instanceof three.LightsNode && Object.getPrototypeOf(node) !== source;
+    if (!(node instanceof three.LightsNode) ||
+        custom && (!manager || manager !== materialDataProperty(renderer, 'lighting') || !(manager instanceof three.Lighting)) ||
+        ['getLights', 'getBuiltinLights', 'getCacheKey', 'setup', 'getHash', 'getLightNodes', 'setupLights']
+          .some(name => materialDataProperty(node, name) !== source[name]) ||
+        ['customCacheKey', 'setupLightsNode'].some(name => custom
+          ? Object.hasOwn(node, name) || typeof materialDataProperty(node, name) !== 'function'
+          : materialDataProperty(node, name) !== source[name]))
       fail('LIGHTS', 'Shared native material construction requires the selected source LightsNode');
   }
   function sharedConstruction(material, prepared, object, context, lights, rendererContextSignature, validationOnly = false, retainGeometry = false, retainMaterial = false) {
@@ -1939,7 +1948,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (contextId === undefined) builderContexts.set(attachment, contextId = builderContexts.size);
     const {hash, hashArray} = three.NodeUtils;
     let lightsNode = context.sourceLightsNode;
-    if (lightsNode) inspectSceneLightsNode(lightsNode);
+    if (lightsNode) inspectSceneLightsNode(lightsNode, context.sceneLighting);
     else {
       lightsNode = context.scene ? builderLightNodes.get(context.scene) : defaultBuilderLights;
       if (!lightsNode) builderLightNodes.set(context.scene, lightsNode = three.TSL.lights([]));

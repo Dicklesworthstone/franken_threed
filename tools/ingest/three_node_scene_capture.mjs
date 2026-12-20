@@ -405,11 +405,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     (litMaterial(material) || material?.isMeshBasicMaterial === true || material?.isMeshBasicNodeMaterial === true);
   // Direct specular compensation and indirect diffuse both need r186's
   // filtered DFG and view-space roughness before the first reflection.
-  // Custom managers can supply a different LightsNode (e.g. DynamicLighting).
-  // Keep their current path and existing fixed and shadow owners intact.
-  const ordinaryLights = ordinaryLighting && !nativeLights.size && projectedLights.size > 0 &&
-    lightManager && three.Lighting && dataProperty(lightManager, 'getNode') === three.Lighting.prototype.getNode &&
-    dataProperty(lightManager, 'createNode') === three.Lighting.prototype.createNode ? [...projectedLights] : null;
+  // DynamicLighting keeps its batches even when the last light disappears.
+  // The selected scene node must still update its counts in that case.
+  const sourceLighting = three.Lighting && lightManager instanceof three.Lighting;
+  const customLighting = sourceLighting && dataProperty(lightManager, 'createNode') !== three.Lighting.prototype.createNode;
+  const ordinaryLights = ordinaryLighting && sourceLighting && !nativeLights.size && (projectedLights.size || customLighting)
+    ? [...projectedLights] : null;
   const indirectPBR = ordinaryLights?.every(light => light.isAmbientLight || light.isHemisphereLight);
   const directPBR = ordinaryLights && !indirectPBR && !renderer.shadowMap?.enabled && ordinaryLights.every(light =>
     light.isAmbientLight || light.isHemisphereLight || light.isDirectionalLight || light.isPointLight || light.isSpotLight);
@@ -1152,7 +1153,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   context.lights = Object.freeze(lights);
   // r186 keys the render list by the rendered object, but compileAsync uses sceneRef.
   const lighting = renderer.lighting, lightsNode = lighting?.getNode?.(lightingRoot) ?? null;
-  if (lightsNode instanceof three.LightsNode) context.sourceLightsNode = lightsNode;
+  if (lightsNode instanceof three.LightsNode) {
+    context.sourceLightsNode = lightsNode;
+    if (customLighting && lighting === lightManager) context.sceneLighting = lighting;
+  }
   if (customRenderObject && !(lightsNode instanceof three.LightsNode))
     fail('LIGHTS', 'Custom object dispatch requires the source Lighting owner');
   // A custom dispatcher can change this live list between its material passes.
