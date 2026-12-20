@@ -506,6 +506,17 @@ test('forward budget waits for sustained completion pressure and recovers withou
     assert.equal(await sample(16),'standard');
     assert.equal(owner.diagnostics.renderer.sensorGlare,true);
     assert.equal(owner.diagnostics.renderer.contactActive,true);
+    // Failed upgrades double the earliest retry interval, capped at
+    // 24 valid samples. Every transition must still follow the fade above.
+    for (const recovery of [12,24,24]) {
+      for (let i=0;i<3;i++) assert.equal(await sample(25),'standard');
+      for (let i=0;i<recovery;i++) assert.equal(await sample(8),'frame-pressure');
+      assert.equal(await sample(16),'standard');
+    }
+    for (let i=0;i<9;i++) assert.equal(await sample(16),'standard');
+    for (let i=0;i<3;i++) assert.equal(await sample(25),'standard');
+    for (let i=0;i<6;i++) assert.equal(await sample(8),'frame-pressure');
+    assert.equal(await sample(16),'standard','stable recovery resets the retry interval');
     for (const {frame} of f.sceneFrames) {
       const {width,height,sampleCount} = frame.colorView.texture;
       assert.deepEqual([width,height,sampleCount],[16,8,4]);

@@ -147,13 +147,20 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     // Reuse the scene fence when possible. Never wait for it in render().
     const fallbackAdapter = forwardExposure && device.adapterInfo?.isFallbackAdapter === true;
     let framesUntilProbe = 24, probePending = false, pressure = false, streak = 0;
+    // After a recovery, watch three slow-streak windows. Repeatedly
+    // losing the restored optics spaces out retries without requiring an
+    // increasingly long *unbroken* run of fast frames.
+    let probation = 0, cooldown = 0, retryDelay = 0;
     let forwardBudget = 'standard', budgetSamples = 0, effectLevel = 1;
     let streakVersion;
     function sampleCompletion(start, fence, width, height) {
       if (start === undefined || probePending) return;
       framesUntilProbe = 24;
       const version = canvasVersion();
-      if (version !== streakVersion) { streakVersion = version; streak = 0; }
+      if (version !== streakVersion) {
+        streakVersion = version;
+        streak = probation = cooldown = retryDelay = 0;
+      }
       let completion;
       try { completion = fence ?? device.queue.onSubmittedWorkDone(); }
       catch { streak = 0; return; } // A diagnostic failure cannot replay a submitted draw.
@@ -171,8 +178,20 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         budgetSamples++;
         // Sustained misses of a 60 Hz target reduce optional optics. Require
         // more headroom and a longer dwell before bringing them back.
+        if (cooldown > 0) { cooldown--; return; }
         streak = (pressure ? elapsed < 12 : elapsed > 20) ? streak + 1 : 0;
-        if (streak >= (pressure ? 6 : 3)) { pressure = !pressure; streak = 0; }
+        if (pressure && streak >= 6) {
+          pressure = false;
+          probation = 9;
+          streak = 0;
+        } else if (!pressure && streak >= 3) {
+          pressure = true;
+          if (probation > 0) retryDelay = Math.min(18, 6 + 2 * retryDelay);
+          cooldown = retryDelay;
+          probation = streak = 0;
+        } else if (probation > 0 && --probation === 0) {
+          retryDelay = 0;
+        }
       }, () => { probePending = false; streak = 0; });
     }
     const wait = promise => waitForGpuWork(promise, stopped);

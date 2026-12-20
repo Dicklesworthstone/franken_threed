@@ -523,8 +523,23 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
     if(weight>0.0){
       let donor=textureLoad(image,q,0);
       if(donor.a<0.999){continue;}
-      returned+=weight*f3d_contact_return(donor.rgb,level);
       blocked+=weight;
+      var bounce=weight*f3d_contact_return(donor.rgb,level);
+      // Only long, appreciable returns justify another depth fetch. A
+      // foreground break suppresses color transfer, never geometric AO.
+      let peak=max(bounce.r,max(bounce.g,bounce.b));
+      if(dot(offset,offset)>=16.0 && peak>0.01){
+        // Project the view-space midpoint, including under reversed Z.
+        let donor_inv=select(1.0-depth,depth,contact.x<0.0)+contact.y;
+        let f=inv/max(inv+donor_inv,1e-7);
+        let middle=textureLoad(zbuf,p+vec2i(round(f*offset)),0);
+        // Require a break in front of both endpoints. This preserves
+        // continuous slopes and the donor's own silhouette.
+        let gap=(select(z,depth,dz>0.0)-middle)*scale;
+        let covered=smoothstep(0.75+bias,2.0+bias,gap);
+        bounce*=1.0-covered*smoothstep(0.01,0.03,peak);
+      }
+      returned+=bounce;
     }
   }
   // Return some intercepted radiance in the neighbour's hue.

@@ -13,6 +13,7 @@ import {
 } from './three_shadows.mjs';
 import {
   HASHED_ALPHA_3D_WGSL,
+  SOLAR_DISC_WGSL,
   SHADOW_TERMINATOR_OFFSET_WGSL,
   hashedAlphaEffectiveCoverage,
   computeShadowTerminatorOffset,
@@ -516,18 +517,73 @@ ${projectedCsm3PcssWgsl(0)}
   }
 });
 
-test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and depth redraws',async()=>{
+test('Studio sun follows both axes of a uniformly sampled spherical emitter',async t=>{
+  const session=await launchChromeWebGpuSession({requireHardware:true});
+  try{
+    const check=await session.runGpuScript(`async ({device},code)=>{
+      const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{
+        module:device.createShaderModule({code}),entryPoint:'evaluate'}});
+      const out=device.createBuffer({size:128*4,usage:132}),read=device.createBuffer({size:128*4,usage:9});
+      const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0,device.createBindGroup({layout:pipeline.getBindGroupLayout(0),
+        entries:[{binding:0,resource:{buffer:out}}]}));
+      pass.dispatchWorkgroups(2);pass.end();enc.copyBufferToBuffer(out,0,read,0,128*4);
+      device.queue.submit([enc.finish()]);await read.mapAsync(1);
+      const values=Array.from(new Float32Array(read.getMappedRange()));
+      read.unmap();read.destroy();out.destroy();return values;
+    }`,SOLAR_DISC_WGSL+`
+      @group(0) @binding(0) var<storage,read_write> out:array<f32>;
+      @compute @workgroup_size(64) fn evaluate(@builtin(global_invocation_id) id:vec3u){
+        let i=id.x;
+        let z=array<f32,4>(0.1,0.25,0.5,1.0)[i/32u];
+        let x=sqrt(1.0-z*z);
+        let v=vec3f(x,0,z);
+        let a2=pow(array<f32,4>(.0525,.08,.125,.15)[(i/8u)%4u],4.0);
+        let angle=array<f32,4>(0,.0045,-.009,.45)[i%4u];
+        let side=select(vec3f(z,0,x),vec3f(0,1,0),(i&4u)!=0);
+        let h=normalize(v+cos(angle)*vec3f(-x,0,z)+sin(angle)*side);
+        out[i]=f3d_sun_ggx(vec3f(0,0,1),v,h,dot(v,h),a2,.0045,-1);
+      }`);
+    assert.equal(check.ok,true,JSON.stringify(check));
+    // Integrate directions on the sphere, independently of the shader's
+    // projected ellipse. Compare in units of each central peak.
+    const {cos,sin,sqrt,PI}=Math;
+    let peak,maxError=0,skipped=0;
+    for(const [i,value] of check.result.entries()){
+      const z=[.1,.25,.5,1][i>>5], x=sqrt(1-z*z), a2=[.0525,.08,.125,.15][(i>>3)&3]**4;
+      const angle=[0,.0045,-.009,.45][i%4], c=cos(angle),s=sin(angle);
+      if(value===-1){assert.equal(angle,.45);skipped++;continue;}
+      let sum=0;
+      for(let j=0;j<32768;j++){
+        const w=1-(1-cos(.0045))*(j+.5)/32768, r=sqrt(1-w*w), p=j*2.399963229728653;
+        const u=w*c+r*sin(p)*s, v=w*s-r*sin(p)*c, b=r*cos(p);
+        const hx=x-x*u+z*(i&4?b:v), hy=i&4?v:b, hz=z+z*u+x*(i&4?b:v);
+        const d2=(hx*hx+hy*hy)/(hx*hx+hy*hy+hz*hz);
+        sum+=a2/(PI*(a2+(1-a2)*d2)**2);
+      }
+      if(angle===0)peak=sum/32768;
+      maxError=Math.max(maxError,Math.abs(sum/32768-value)/peak);
+      assert.ok(value>=0 && maxError<.006,JSON.stringify({i,value,maxError}));
+    }
+    assert.ok(skipped>0);
+    t.diagnostic(JSON.stringify({maxError,skipped}));
+  }finally{await session.close();}
+});
+
+for(const tileSize of [64,128])
+test(`reused Studio sun tiles (${tileSize}) agree with full PCSS across boundaries, slopes and depth redraws`,async()=>{
   const src=readFileSync(new URL('./animation_shadow_receiver.mjs',import.meta.url));
   const session=await launchChromeWebGpuSession({requireHardware:true});
   try{
     const check=await session.runGpuScript(`async ({device},url)=>{
       const {createShadowTiles,TILED_SHADOW_BYTES,projectedShadowWgsl}=await import(url);
-      const summarize=createShadowTiles(device);
+      const summarize=createShadowTiles(device,${tileSize});
       const depth=device.createTexture({format:'depth32float',size:[1024,1024],usage:20});
       const view=depth.createView(),sampler=device.createSampler({compare:'less-equal',minFilter:'linear',magFilter:'linear'});
-      const buffer=device.createBuffer({size:TILED_SHADOW_BYTES,usage:200});
+      const buffer=device.createBuffer({size:${tileSize}===64?TILED_SHADOW_BYTES:224,usage:200});
       const result=device.createBuffer({size:65536,usage:132}),read=device.createBuffer({size:65536,usage:9});
-      const shader=device.createShaderModule({code:projectedShadowWgsl(0,true,false,false,true)+\`
+      const shader=device.createShaderModule({code:projectedShadowWgsl(0,true,false,false,${tileSize})+\`
         struct Light {view_z:vec4f}
         var<private> lighting:Light;
         @group(0) @binding(0) var<storage,read_write> values:array<f32>;
@@ -548,7 +604,7 @@ test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and
         {binding:0,resource:{buffer:result}},{binding:1,resource:{buffer}},
         {binding:2,resource:view},{binding:3,resource:sampler}]});
       const flags=[],changes=[],ranges=[];
-      for(const edge of [513,769]){
+      for(const edge of [513,769,575]){
         const snapshot=Object.freeze({view,width:1024,height:1024});
         let original;
         for(let iteration=0;iteration<3;iteration++){
@@ -559,6 +615,7 @@ test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and
             p.setPipeline(caster);p.setScissorRect(0,0,edge,1024);p.draw(3);p.end();
           }
           words.set([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1,0,.0001,.002,.75,1/1024,1/1024,3,6]);
+          if(edge===575)words[22]=5;
           const tiled=summarize(enc,buffer,snapshot,words);flags.push(Number(words[23]===10));
           device.queue.writeBuffer(buffer,0,words,0,tiled?24:words.length);
           const pass=enc.beginComputePass();
@@ -575,9 +632,9 @@ test('reused Studio sun tiles agree with full PCSS across boundaries, slopes and
       return {flags,changes,ranges};
     }`,'data:text/javascript;base64,'+src.toString('base64'));
     assert.equal(check.ok,true,JSON.stringify(check));
-    assert.deepEqual(check.result.flags,[0,1,1,0,1,1]);
-    assert.deepEqual(check.result.ranges,[[.25,1,1],[.25,1,.25]]);
-    assert.deepEqual(check.result.changes,[0,0,0,0]);
+    assert.deepEqual(check.result.flags,[0,1,1,0,1,1,0,1,1]);
+    assert.deepEqual(check.result.ranges,[[.25,1,1],[.25,1,.25],[.25,1,1]]);
+    assert.deepEqual(check.result.changes,[0,0,0,0,0,0]);
   }finally{await session.close();}
 });
 

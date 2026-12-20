@@ -677,8 +677,9 @@ fn window_bounce(idx:u32,x:vec3f,n:vec3f) -> vec4f {
   let pos=vec2u(0.5+4095.0*saturate(center*(0.5/max(power(sum),1e-6))+0.5));
   return vec4f(sum,f32(pos.x+4096u*pos.y));
 }
-// Only a solid rectangle covering the entire cross-section proves that
-// taps on the far side cannot be reached. Leave doors and glass open.
+// A complete axis cut only needs one coordinate. For partial, oblique or
+// overlapping cuts keep all candidate faces in two exact 24-bit integers
+// in the same slot. The maximum room has 48 panels, including glass.
 fn cell_separators(k:u32,low:vec3f) -> vec4f {
   let ijk=vec3u(k%${NX}u,(k/${NX}u)%${NY}u,k/${SLICE}u);
   if(any(ijk+1u>=vec3u(probe_size))){return vec4f(0);}
@@ -687,23 +688,31 @@ fn cell_separators(k:u32,low:vec3f) -> vec4f {
   let mid=low+half_size;
   var cut=vec3f(0);
   var mask=0u;
-  var ambiguous=0u;
+  var candidates=vec2u(0);
+  var partial=false;
   for(var j=0u;j<u32(room.state.x);j++){
     let p=room.panels[j];
     if(p.color.w>0.0){continue;}
-    let axis=select(select(2u,1u,abs(p.n.y)>0.99999),0u,abs(p.n.x)>0.99999);
     let normal=abs(p.n.xyz);
-    if(normal[axis]<0.99999 || normal[(axis+1u)%3u]+normal[(axis+2u)%3u]>1e-6){continue;}
-    let d=p.center[axis];
-    if(d<=low[axis]+room.state.z || d>=high[axis]-room.state.z){continue;}
     let delta=mid-p.center.xyz;
-    if(abs(dot(delta,p.u.xyz))+dot(half_size,abs(p.u.xyz))>p.u.w ||
-       abs(dot(delta,p.v.xyz))+dot(half_size,abs(p.v.xyz))>p.v.w){continue;}
+    if(abs(dot(delta,p.n.xyz))>dot(half_size,normal)+room.state.z){continue;}
+    let extent=vec2f(dot(half_size,abs(p.u.xyz)),dot(half_size,abs(p.v.xyz)));
+    let offset=abs(vec2f(dot(delta,p.u.xyz),dot(delta,p.v.xyz)));
+    let size=vec2f(p.u.w,p.v.w);
+    if(any(offset>size+extent+room.state.z)){continue;}
+    candidates[j/24u]|=1u<<(j%24u);
+    let axis=select(select(2u,1u,normal.y>0.99999),0u,normal.x>0.99999);
+    let d=p.center[axis];
+    if(normal[axis]<0.99999 || normal[(axis+1u)%3u]+normal[(axis+2u)%3u]>1e-6 ||
+       d<=low[axis]+room.state.z || d>=high[axis]-room.state.z || any(offset+extent>size)){
+      partial=true;continue;
+    }
     let bit=1u<<axis;
-    if((mask&bit)!=0u && cut[axis]!=d){ambiguous|=bit;}
+    if((mask&bit)!=0u && cut[axis]!=d){partial=true;}
     cut[axis]=d;mask|=bit;
   }
-  return vec4f(cut,f32(mask & ~ambiguous));
+  if(partial){return vec4f(vec2f(candidates),0,-1);}
+  return vec4f(cut,f32(mask));
 }
 @compute @workgroup_size(64)
 fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
@@ -905,7 +914,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         lamp+=incoming*facing;
         // Measure spread before the receiver cosine so a grazing patch
         // cannot make two broad sources look like one focused beam.
-        if(!probe){incident+=vec4f(l,1)*power(incoming);}
+        incident+=vec4f(l,1)*power(incoming);
       }
     }
   }
@@ -1909,9 +1918,12 @@ fn surface_sun(x:vec3f,n:vec3f) -> vec3f {
   return room.sunlight.rgb*nl*room_sun_filter(x${water?",ray":""});
 }
 ${glazing?daylightScatter:""}
+fn baked_light(i:u32) -> vec3f {
+  if(ROOM_MIXED){return room.radiance[i].rgb+room.solar[i].resolved*room.sampling.w;}
+  return room.radiance[i].rgb*room.sampling.w;
+}
 fn cached_light(i:u32) -> vec3f {
-  var light=room.radiance[i].rgb*room.sampling.w;
-  if(ROOM_MIXED){light=room.radiance[i].rgb+room.solar[i].resolved*room.sampling.w;}
+  let light=baked_light(i);
   if(room.lamp.w<=0.0 && room.sky.w<2.0){return light;}
   var direct=room.cells[i].lamp.rgb*room.probeLo.w;
   if(room.sky.w>=2.0 && room.lamp.w>0.0){direct+=room.panelFlux[i].rgb;}
@@ -1991,35 +2003,99 @@ fn axis_moment(i:u32) -> vec4f {
   if(ROOM_MIXED){return room.moment[i]+room.solar[u32(room.gridMin.w)+i].moment*room.sampling.w;}
   return room.moment[i]*room.sampling.w;
 }
-fn probe_moment(i:u32,f:vec2f) -> vec4f {
-  return mix(mix(axis_moment(i),axis_moment(i+1u),f.x),
-    mix(axis_moment(i+${NX}u),axis_moment(i+${NX+1}u),f.x),f.y);
+// Probe RGB contains one quarter of incident power, the spherical mean
+// of a clamped cosine. Restore the cosine only for a focused return.
+fn lamp_response(moment:vec4f,n:vec3f)->f32 {
+  let axis=moment.xyz/max(moment.w,1e-7);
+  let focus=length(axis);
+  return mix(1.0,4.0*max(0.0,dot(axis,n))/max(focus,1e-6),smoothstep(0.90,0.98,focus));
 }
-fn probe_lamp(i:u32,f:vec2f) -> vec3f {
-  return mix(mix(room.cells[i].lamp.rgb,room.cells[i+1u].lamp.rgb,f.x),
-    mix(room.cells[i+${NX}u].lamp.rgb,room.cells[i+${NX+1}u].lamp.rgb,f.x),f.y);
+fn corner_offset(j:u32)->vec3u {
+  return (vec3u(j)>>vec3u(0,1,2))&vec3u(1);
 }
-// Keep the original lower corner even when the near-side weight is
-// exactly one. Re-indexing could walk past the last probe in a row.
-fn probe_fraction(x:vec3f,t:vec3f,k:u32) -> vec3f {
-  let cut=room.chartMoment[u32(room.gridMin.w)+k];
-  let split=(vec3u(u32(cut.w))&vec3u(1,2,4))!=vec3u(0);
-  return select(fract(t),select(vec3f(0),vec3f(1),x>=cut.xyz),split);
+fn corner_weight(f:vec3f,offset:vec3u)->f32 {
+  let w=select(1.0-f,f,offset!=vec3u(0));
+  return w.x*w.y*w.z;
 }
-fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
+fn corner_index(offset:vec3u)->u32 {
+  return offset.x+${NX}u*offset.y+${SLICE}u*offset.z;
+}
+struct ProbeRegion { f:vec3f, visible:u32, scale:f32, index:u32 }
+fn probe_region(x:vec3f)->ProbeRegion {
   let t=probe_coord(x);
   let k=probe_index(t);
-  let f=probe_fraction(x,t,k);
+  let cut=room.chartMoment[u32(room.gridMin.w)+k];
+  let f=fract(t);
+  if(cut.w>=0.0){
+    // Keep the original lower corner even for an exact upper weight.
+    let split=(vec3u(u32(cut.w))&vec3u(1,2,4))!=vec3u(0);
+    return ProbeRegion(select(f,select(vec3f(0),vec3f(1),x>=cut.xyz),split),255u,1,k);
+  }
+  // Test finite segments rather than closing a whole cell at a doorway.
+  let low=probe_position(floor(t));
+  let high=probe_position(floor(t)+1.0);
+  var visible=255u;
+  for(var word=0u;word<2u;word++){
+    var bits=u32(cut[word]);
+    while(bits!=0u){
+      let p=room.panels[24u*word+firstTrailingBit(bits)];
+      bits&=bits-1u;
+      let side=dot(x-p.center.xyz,p.n.xyz);
+      for(var j=0u;j<8u;j++){
+        let q=select(low,high,corner_offset(j)!=vec3u(0));
+        let other=dot(q-p.center.xyz,p.n.xyz);
+        if((other>=0.0)==(side>=0.0)){continue;}
+        let hit=x+(q-x)*(side/(side-other));
+        if(all(abs(panel_uv(p,hit))<=vec2f(1))){visible&=~(1u<<j);}
+      }
+    }
+  }
+  if(visible==255u){return ProbeRegion(f,visible,1,k);}
+  var support=0.0;
+  for(var j=0u;j<8u;j++){
+    if((visible&(1u<<j))!=0u){support+=corner_weight(f,corner_offset(j));}
+  }
+  // No reachable tap means no inferred contribution inside the enclosure.
+  if(support<=0.0){return ProbeRegion(f,0u,0,k);}
+  return ProbeRegion(f,visible,1.0/support,k);
+}
+fn probe_lamp(i:u32,region:ProbeRegion,n:vec3f)->vec3f {
+  var flux=vec3f(0);
+  var moment=vec4f(0);
+  for(var j=0u;j<8u;j++){
+    if((region.visible&(1u<<j))==0u){continue;}
+    let offset=corner_offset(j);
+    let lamp=room.cells[i+corner_index(offset)].lamp;
+    let rgb=lamp.rgb*(region.scale*corner_weight(region.f,offset));
+    flux+=rgb;
+    // Decode before interpolation. Opposing returns cancel direction
+    // without losing their energy or steering the other room lights.
+    moment+=vec4f(unpack4x8snorm(u32(lamp.w)).xyz,1)*dot(rgb,vec3f(.2126,.7152,.0722));
+  }
+  return flux*(room.probeLo.w*lamp_response(moment,n));
+}
+fn grid_light(region:ProbeRegion,n:vec3f,v:vec3f,rough:f32) -> vec3f {
+  let k=region.index;
+  if(region.visible==0u){return vec3f(0);}
   let i=u32(room.gridMin.w)+k;
+  var lamp=vec3f(0);
+  if(room.lamp.w>0.0){lamp=probe_lamp(i,region,n);}
   if(room.sky.w>=2.0){
     // The baked directional colors include the panels. The moving lamp
     // updates independently and must never enter the accumulation.
-    var rgb=probe_diffuse(k,f,n);
-    if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,f.xy),probe_lamp(i+${SLICE}u,f.xy),f.z)*room.probeLo.w;}
-    return rgb;
+    if(region.visible!=255u){return masked_lobes(region,n)+lamp;}
+    return probe_diffuse(k,region.f,n)+lamp;
   }
-  let a=mix(probe_moment(k,f.xy),probe_moment(k+${SLICE}u,f.xy),f.z);
-  let flux=mix(bilerp_light(i,${NX}u,f.xy),bilerp_light(i+${SLICE}u,${NX}u,f.xy),f.z);
+  var a=vec4f(0);
+  var flux=vec3f(0);
+  for(var j=0u;j<8u;j++){
+    if((region.visible&(1u<<j))==0u){continue;}
+    let offset=corner_offset(j);
+    let weight=region.scale*corner_weight(region.f,offset);
+    let index=corner_index(offset);
+    a+=axis_moment(k+index)*weight;
+    flux+=baked_light(i+index)*weight;
+  }
   let strength=length(a.xyz);
   let key=a.xyz/max(strength,1e-6);
   let facing=dot(key,n);
@@ -2030,7 +2106,7 @@ fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
   let fresnel=pow(1.0-clamp(dot(n,v),0.0,1.0),3.0);
   let rim=fresnel*wrap*(1.0-rough*0.5);
   let fill=room.sky.rgb*smoothstep(0.0,0.015,strength)*directionality;
-  return flux*clamp(1.0+2.0*directionality*facing,0.08,3.0)+fill*(0.39*wrap*wrap+0.68*rim);
+  return lamp+flux*clamp(1.0+2.0*directionality*facing,0.08,3.0)+fill*(0.39*wrap*wrap+0.68*rim);
 }
 fn axis_sample(i:u32,dir:u32,w:f32) -> vec3f {
   let slot=i*6u+dir;
@@ -2079,10 +2155,20 @@ fn probe_diffuse(i:u32,f:vec3f,n:vec3f) -> vec3f {
   let e=mix(axis_sample(i+${SLICE+NX}u,dir,w),axis_sample(i+${SLICE+NX+1}u,dir,w),f.x);
   return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*select(room.sampling.w,1.0,ROOM_MIXED);
 }
-fn rough_reflection(x:vec3f,d:vec3f) -> vec3f {
-  let t=probe_coord(x);
-  let i=probe_index(t);
-  return probe_reflection(i,probe_fraction(x,t,i),d);
+fn masked_lobes(region:ProbeRegion,d:vec3f)->vec3f {
+  let dirs=select(vec3u(0,2,4),vec3u(1,3,5),d<vec3f(0));
+  var rgb=vec3f(0);
+  for(var j=0u;j<8u;j++){
+    if((region.visible&(1u<<j))==0u){continue;}
+    let offset=corner_offset(j);
+    let weight=region.scale*corner_weight(region.f,offset);
+    rgb+=probe_gloss(region.index+corner_index(offset),dirs,d*d)*weight;
+  }
+  return rgb*select(room.sampling.w,1.0,ROOM_MIXED);
+}
+fn rough_reflection(region:ProbeRegion,d:vec3f) -> vec3f {
+  if(region.visible!=255u){return masked_lobes(region,d);}
+  return probe_reflection(region.index,region.f,d);
 }
 fn probe_reflection(i:u32,f:vec3f,d:vec3f) -> vec3f {
   let dirs=select(vec3u(0,2,4),vec3u(1,3,5),d<vec3f(0));
@@ -2259,7 +2345,7 @@ fn reflected_light(origin:vec3f,d:vec3f,h:RoomHit,cone:f32,extent:vec2f) -> vec3
   let q=origin+h.t*d+hn*room.state.z;
   ${water?`if(p.n.w<0.0){
     // A polished object sees the pool below, not a backlit window.
-    return mix(rough_reflection(q,d),outdoor_light(reflect(d,vec3f(0,1,0))),water_fresnel(abs(d.y),0.75019));
+    return mix(rough_reflection(probe_region(q),d),outdoor_light(reflect(d,vec3f(0,1,0))),water_fresnel(abs(d.y),0.75019));
   }`:""}
   let footprint=64.0*max(length(p.tex_u.xy*extent),length(p.tex_v.xy*extent));
   var texel=panel_level(p,h.uv,footprint>=6.0);
@@ -2270,7 +2356,7 @@ fn reflected_light(origin:vec3f,d:vec3f,h:RoomHit,cone:f32,extent:vec2f) -> vec3
   // bench cannot reflect the illumination of its sunlit top.
   let back=dot(hn,p.n.xyz)<0.0 && p.color.w==0.0;
   var bounce=chart_light(u32(h.id),h.uv);
-  if(back){bounce=grid_light(q,hn,-d,1.0);}
+  if(back){bounce=grid_light(probe_region(q),hn,-d,1.0);}
   let emission=select(p.emission.rgb,vec3f(0),back && p.emission.w==2.0);
   let radiance=emission*select(vec3f(1),texel.rgb,p.emission.w==1.0)+p.color.rgb*texel.rgb*(bounce
     +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
@@ -2314,8 +2400,12 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var reflectedN=n;
   ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var froth=0.0; var film=0.0;":""}
   var contact=1.0;
+  var region:ProbeRegion;
   if(id<0){
-    if(needsDiffuse){indirect=grid_light(origin,n,v,rough);}
+    if(needsDiffuse){
+      region=probe_region(origin);
+      indirect=grid_light(region,n,v,rough);
+    }
   }else{
     var face=id;
     var best=-1.0;
@@ -2584,7 +2674,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       // Surface variation can cross the matte cutoff within one tile.
       // Fade the broad lobe into irradiance before dropping its lookup.
       let weight=select(1.0-smoothstep(0.36,0.52,finish),1.0,metal>0.0);
-      wide=mix(wide,rough_reflection(origin,d),weight);
+      // Reuse the exact same visible corners for both lobes of a prop.
+      if(id>=0 || !needsDiffuse){region=probe_region(origin);}
+      wide=mix(wide,rough_reflection(region,d),weight);
     }
     reflected=mix(reflected,wide+glint,blur);
   }
@@ -2995,7 +3087,7 @@ function mirrorFootprint(){
 // Reject only if every corner lies beyond the same homogeneous side
 // plane. The prop shader replaces clip Z, so the camera's depth planes
 // cannot reject a reflection. Include cancellation in the f32 margin.
-function outsideView(view,p,at,box,m){
+function outsideView(view,p,at,box,m,clip){
   const cx=p[at],cy=p[at+1],cz=p[at+2];
   const nx=p[at+12],ny=p[at+13],nz=p[at+14];
   const side=(view[0]-cx)*nx+(view[1]-cy)*ny+(view[2]-cz)*nz;
@@ -3026,12 +3118,15 @@ function outsideView(view,p,at,box,m){
     }
     const u=scale*(view[4]*x+view[8]*y+view[12]*z+view[16]);
     const v=scale*(view[5]*x+view[9]*y+view[13]*z+view[17]);
-    let w=view[7]*x+view[11]*y+view[15]*z+view[19];
+    const w=view[7]*x+view[11]*y+view[15]*z+view[19];
     const margin=error*(Math.abs(view[4])+Math.abs(view[5])+Math.abs(view[7])+
-      Math.abs(view[8])+Math.abs(view[9])+Math.abs(view[11])+Math.abs(view[12])+Math.abs(view[13])+Math.abs(view[15]));
-    w+=margin+1e-5*(1+Math.abs(view[16])+Math.abs(view[17])+Math.abs(view[19]));
-    if(!Number.isFinite(u+v+w) || !(Math.abs(u)+Math.abs(v)+Math.abs(w)<1e35))return false;
-    mask&=16|(u< -w?1:0)|(u>w?2:0)|(v< -w?4:0)|(v>w?8:0);
+      Math.abs(view[8])+Math.abs(view[9])+Math.abs(view[11])+Math.abs(view[12])+Math.abs(view[13])+Math.abs(view[15]))+
+      1e-5*(1+Math.abs(view[16])+Math.abs(view[17])+Math.abs(view[19]));
+    if(!(Math.abs(u)+Math.abs(v)+Math.abs(w)+margin<1e35))return false;
+    // Expand each plane independently: multiplying a padded W by a
+    // negative or near-zero scissor edge would shrink the visible region.
+    mask&=16|(u<(clip?clip[0]*w:-w)-margin?1:0)|(u>(clip?clip[2]*w:w)+margin?2:0)|
+              (v<(clip?clip[1]*w:-w)-margin?4:0)|(v>(clip?clip[3]*w:w)+margin?8:0);
     if(!mask)return false;
   }
   return true;
@@ -3209,6 +3304,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
   }
   let kept=0;
   const footprintOf=mirrorFootprint(),rect=new Float64Array(4),crop=new Int32Array(4);
+  const clip=new Float64Array(4);
   let planes,bufferPanels,initialIndex,cropped=false;
   function begin(eye,index,sun,receivers,panels) {
     maxRoughness=null;
@@ -3349,6 +3445,12 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
         }
       }
     }
+    // Use the final padded scissor, with framebuffer Y down. Full captures
+    // (including waves and perturbed tiles) retain the whole mirror frustum.
+    const left=cropped?2*crop[0]/size-1:-1, right=cropped?2*(crop[0]+crop[2])/size-1:1;
+    const bottom=cropped?1-2*(crop[1]+crop[3])/size:-1, top=cropped?1-2*crop[1]/size:1;
+    const cropChanged=clip[0]!==left || clip[1]!==bottom || clip[2]!==right || clip[3]!==top;
+    clip[0]=left;clip[1]=bottom;clip[2]=right;clip[3]=top;
     const perspective=words[3] && projection && (projection[3] || projection[7] || projection[11]);
     if(singlePlane && !perspective)words[3]=0;
     if(perspective)words.set(projection,4);
@@ -3360,7 +3462,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     // The grid stores incident light times base color. The sunlight pass
     // uses geometry alone.
     const sceneChanged=changed || lastCount!==draws || tintChanged;
-    let refresh=words[3]>0 && (relight || lastCount!==draws);
+    let refresh=words[3]>0 && (relight || cropChanged || lastCount!==draws);
     if(words[3]>0)for(let i=0;!refresh && i<4;i++)refresh=words[i]!==prev[i];
     const refreshWet=words[3]>0 && (refresh || sceneChanged || finishChanged);
     if(words[3]>0)for(let i=4;!refresh && i<VIEW_WORDS;i++)refresh=words[i]!==prev[i];
@@ -3373,7 +3475,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
         const row=rows[i];
         if(!all && !row.edited)continue;
         const box=projected && row.boundsSource && mirrorBounds(row.boundsSource);
-        const hidden=!!box && outsideView(words,bufferPanels,32*words[3],box,row.data);
+        const hidden=!!box && outsideView(words,bufferPanels,32*words[3],box,row.data,clip);
         if(!row.hidden || !hidden)refresh=true;
         row.hidden=hidden;
       }

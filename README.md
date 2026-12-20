@@ -139,7 +139,11 @@ forward meter adapts in photographic stops, so a bright-to-dark move
 starts without a large jump in gain. A camera cut takes the new reading
 immediately. On full-frame perspective views with ordinary depth, the
 output shader samples nearby depth to shade creases and contact points.
-It skips translucent pixels and keeps the original 1× or 4× scene samples.
+For a substantial color return at least four pixels away, it also checks
+depth at the projected midpoint. A foreground surface can suppress color
+bleeding without erasing contact darkening. Thin blockers can still fall
+between samples. Studio skips translucent pixels and keeps the original
+1× or 4× scene samples.
 
 On an ordinary SDR canvas with no authored tone mapping, the automatic
 AgX curve fades in as the scene gets darker. In a bright view it leaves
@@ -168,9 +172,13 @@ sky, water, floor reflection or lamp treatment. Authored shadows and
 scene samples stay intact.
 Studio samples the delay from encoding through queue completion about
 once every 24 displayed frames. Three consecutive samples above 20 ms
-trigger the reduction and six below 12 ms restore the effects. Failed
-samples and canvas resizes break the streak. Studio ignores a pending
-sample even if a resize returns the canvas to its original dimensions.
+trigger the reduction and six below 12 ms restore the effects. If the
+restored effects trigger pressure again within nine valid samples,
+Studio waits six samples before testing for recovery. Repeated failures
+extend that wait to 18 samples. Nine stable samples or a change of target
+reset the wait. Failed samples and canvas resizes break the streak.
+Studio ignores a pending sample even if a resize returns the canvas to
+its original dimensions.
 The delay includes queue backlog and browser scheduling. On pressure
 changes, optional contact shading, glare and lens detail fade over
 eight frames. For the seven intermediate frames, Studio still samples
@@ -180,15 +188,20 @@ Inspect `renderer.info.f3d.visualPreset` for `forwardBudget`,
 `budgetSamples`, `sensorGlare` and `exposureLocked`.
 
 Several forward Studio refinements draw on [Kinmel the Unquiet](https://kinmel-the-unquiet.norace.chatgpt.site/).
-On polished materials, Studio gives synthesized sunlight a finite disc
-to spread the brightest highlights. The effect fades out by roughness
-0.3. With a reused 1024×1024 directional shadow map and a light radius
-up to five texels, Studio can store conservative depth bounds for
-128×128 tiles in the unused cascade portion of the 224-byte shadow
-uniform. It skips soft-shadow filtering
-only where the whole footprint is uniformly lit or shaded. Wet paving
-uses the reflected hit depth to keep foreground colors out of distant
-reflections and fades isolated hits back to the underlying stone.
+On polished materials, Studio projects the disc of synthesized sunlight
+as an ellipse in half-vector space. This preserves the shape of the
+highlight at grazing angles. It uses the point result when the disc is
+negligible compared with the local GGX lobe. The effect fades out by
+roughness 0.3. For a reused 1024×1024 directional shadow map with a
+light radius up to five texels, Studio can store conservative depth
+bounds for 64×64 tiles. The 608-byte shadow uniform shares the first
+128 bytes of its 512-byte tile table with the two-cascade parameters.
+An explicit renderer byte budget keeps the original 224-byte uniform and
+128×128 tiles so the table cannot displace geometry.
+Studio skips soft-shadow filtering only where the whole footprint is
+uniformly lit or shaded. Wet paving uses the reflected hit depth to keep
+foreground colors out of distant reflections and fades isolated hits
+back to the underlying stone.
 
 Several Studio changes draw on [CDMX Eagle](https://github.com/nim442/cdmx-eagle/tree/fc648fd3307e3a8e2e44286209ea4e9998e01248).
 On wide perspective views, the contact shader accounts for the local
@@ -255,6 +268,9 @@ specular environment. The scene keeps its direct lights, diffuse environment,
 shadows and model shading. No room lightmaps or probes run for this case.
 Studio filters the 512×512 reflection into up to three smaller levels.
 Each filter covers the visible region plus the pixels its neighbours need.
+The mirror pass skips a rigid object when its reflected bounds lie entirely
+outside this padded region. Moving out clears its previous reflection.
+Missing bounds retain the draw.
 On small, rigid floors with uniform uploaded normals and a predictable
 finish, Studio builds only the levels the material can sample. A draw can
 request another level from the same capture. Changing the floor material
@@ -291,16 +307,22 @@ as its intensity changes.
 Emissive panels keep their own illumination. Moving a partition rebuilds
 the affected lighting.
 Within a probe cell, an axis-aligned opaque panel spanning the entire
-cross-section limits interpolation to the same side of the wall. Partial
-panels, panes of glass and ambiguous splits keep the ordinary blend.
+cross-section limits interpolation to the same side of the wall. For
+partial, overlapping or tilted partitions, Studio caches the candidate
+faces in the same cell record. Diffuse and glossy lighting use only
+corners reachable by a straight segment through the opening, with weights
+normalized over the remaining corners. A closed pocket with no reachable
+probe receives no probe light. Glass leaves those connections open.
 With opaque props and spare texture bindings, Studio also writes a
 filterable copy of the six directional colors during the bake. It adds
 54 KiB, or 108 KiB with separate sunlight. Values outside the normal
 half-float range use the original full-precision samples.
 
-The strongest spotlight (or the strongest
-point light when no spotlight is present) samples 12 directions for one
-bounce. The visible part of the spotlight cone also scatters light.
+The strongest spotlight (or the strongest point light when no spotlight
+is present) samples 12 directions for one bounce. A probe stores the
+average incoming lamp direction with its color. A prop facing a focused
+return receives more of that light. Broad or opposing returns keep their
+average brightness. The visible part of the spotlight cone also scatters light.
 Transport stores 128×128 copies of color maps and uses each surface’s UV
 transform. Studio reserves four slots and adds 65 KiB for each additional
 distinct map on a room face at preparation time. Surfaces that share a

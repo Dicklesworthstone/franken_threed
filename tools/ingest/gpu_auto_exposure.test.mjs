@@ -203,7 +203,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       const heights=device.createTexture({size:[32,32],format:'r16float',usage:6});
       const keyValues=[],authored=[],folds=[],pans=[];
       const shifts=[-37,-40,-42,-43,-44,-46,-49],wallShifts=[0,-51,-53,-55,-56,-57,-58,-59,-60,-61,-62];
-      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[],faded=[];
+      const walls=[],blockedSky=[],partial=[],sunlit=[],grazing=[],faded=[],transfers=[];
       const stone=pixels.slice();
       new Uint32Array(stone.buffer).fill(0xffa0a0a0);
       const rolls=[[0,1],[0,-1],[1,0],[-1,0],[-Math.SQRT1_2,Math.SQRT1_2]];
@@ -230,6 +230,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             // each axis. A one-sided slope repeatedly sees flat terraces.
             'if(x>=36 && x<68){z=1.0-(256.0-floor((x+floor(p.y))*0.375))/16777216.0;} '+
             'if((x>=96 && x<128) || x>=224){z-=0.015625;} if(x>=160 && x<192){z-=0.375;} '+
+            (sign===1?'return z;}':'return 1.0-z;}')+
+            // A thin foreground strip is too far away in view space to
+            // occlude the receiver locally, yet cuts the red return.
+            '@fragment fn strip(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
+            'let z=select(select(.5,.484375,p.x>=96 && p.x<128),.2,p.x>=92 && p.x<96);'+
             (sign===1?'return z;}':'return 1.0-z;}')+
             // At (176,64) the polished plane reflects to the left, towards
             // the red object at (112,64). Only clear depth below the pair.
@@ -280,6 +285,7 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const panGroup=device.createBindGroup({layout:pan.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:info}}]});
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[0,0,0,null,null,'fade'],[1,.6,0],[1,.4,0],[1,.6,2]];
+          cases.push([0,0,0,null,fill,'transfer'],[0,0,0,null,await depthPass('strip'),'transfer']);
           if(composed && sign===1)cases.push([6,0,0]);
           for(let k=0;k<6;k++){
             const fold=await depthPass('fold'+k);
@@ -389,7 +395,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             enc.copyTextureToBuffer({texture:target},{buffer:read,bytesPerRow:1024},size);
             device.queue.submit([enc.finish()]);await read.mapAsync(1);
             const data=new Uint8Array(read.getMappedRange());
-            if(axis==='crease'){
+            if(axis==='transfer'){
+              const rgb=[0,0,0];
+              for(let y=16;y<112;y++)for(let c=0;c<3;c++)rgb[c]+=data[4*(256*y+90)+c]/96;
+              transfers.push(rgb);
+            }else if(axis==='crease'){
               const row=[];
               for(const pos of [crease-1,crease])for(const c of [0,1]){
                 let sum=0;
@@ -447,10 +457,16 @@ test('forward contact light rejects depth breaks and transparent donors and trac
         depth.destroy();
       }
       for(const resource of [input,target,info,read,mask,heights])resource.destroy();
-      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit};
+      return {values,edges,pairs,shadows,skies,roads,strips,grazing,faded,donors,lamps,contacts,floors,keyValues,authored,folds,pans,pathLength:shifts.length*rolls.length,walls,wallShifts,partial,blockedSky,sunlit,transfers};
     }`,codes);
     assert.equal(gpu.ok,true,JSON.stringify(gpu));
     const {values,edges,pairs,shadows,skies,roads,strips}=gpu.result;
+    assert.equal(gpu.result.transfers.length,8);
+    for(let i=0;i<8;i+=2){
+      const [open,blocked]=gpu.result.transfers.slice(i,i+2);
+      assert.ok(open[0]>blocked[0]+.1,JSON.stringify({open,blocked}));
+      assert.deepEqual(open.slice(1),blocked.slice(1),'intervening strip preserves geometric occlusion');
+    }
     assert.equal(gpu.result.folds.length,30);
     for(const {offset,row} of gpu.result.folds){
       const [red,green,otherRed,otherGreen]=row;

@@ -450,6 +450,44 @@ fn f3d_bulb(center: vec3<f32>, ray: vec3<f32>, angular_radius: f32, alpha: f32) 
 }
 `;
 
+// Average the GGX distribution over the sun's projected footprint. The
+// half-vector stretches perpendicular to the plane of incidence by 1/V.H.
+// Evaluate the distance in the tangent plane to avoid subtracting near-ones
+// at the peak. Only the staged sun has a known angular radius.
+export const SOLAR_DISC_WGSL = /* wgsl */ `
+fn f3d_sun_ggx(n:vec3f,v:vec3f,h:vec3f,vh:f32,a2:f32,radius:f32,point:f32)->f32 {
+  let minor=0.25*radius*radius*(1.0-a2);
+  let axes=vec2f(minor/max(vh*vh,0.0004),minor);
+  let tangent=h-n*max(dot(n,h),0.0);
+  let d2=dot(tangent,tangent)*(1.0-a2);
+  if(axes.x<0.0003*(a2+d2)){return point;}
+  let side=cross(n,v);
+  let offset=dot(tangent,side);
+  let x=min(d2,(1.0-a2)*offset*offset/max(dot(side,side),1e-10));
+  let pos=vec2f(x,d2-x);
+  // Seed with the circular solution in the direction of the offset.
+  // At the center t=1 for any footprint. Rationalize the positive root.
+  let weights=pos*(a2+axes.yx);
+  let r2=dot(weights,axes)/max(weights.x+weights.y,1e-24);
+  let q=a2+d2-r2;
+  let root=sqrt(q*q+4.0*a2*r2);
+  var t=1.0;
+  if(q<0.0){t=(root-q)/(2.0*r2);}
+  else{t=2.0*a2/(root+q);}
+  // Solve t * (1 + sum(pos / (a2 + t*axes))) = 1 on [0,1].
+  // A circular footprint already has the exact solution.
+  if(axes.x>minor*1.0001){
+    for(var j=0;j<3;j++){
+      let inv=1.0/(a2+t*axes);
+      let u=pos*inv;
+      t+=(1.0-t*(1.0+u.x+u.y))/(1.0+a2*dot(u,inv));
+    }
+  }
+  let inv=1.0/(a2+t*axes);
+  return t*sqrt(inv.x*inv.y)/(3.14159265359*(1.0+a2*dot(pos*inv,inv)));
+}
+`;
+
 // A luminous tube has two different representative points. Diffuse follows
 // the closest point on its spine, gloss follows the reflected eye ray.
 function fixtureWgsl(room) {
@@ -1347,6 +1385,7 @@ ${solidFinish ? SOLID_FINISH_WGSL : ""}
 ${exterior ? DAYLIGHT_SKY_WGSL + EXTERIOR_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
+${solarDisc ? SOLAR_DISC_WGSL : ""}
 ${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows, visualQuality?.shadowTiles)) : ""}${environmentCode ? "\n" + environmentCode : ""}
 ${mrtDeferredEligible ? "var<private> f3d_contact_owner: u32;\n" : ""}${contactPairs ? `var<private> f3d_contact_second: u32;
 var<private> f3d_first_rgb: vec3f;
@@ -1519,18 +1558,10 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
       let nh2 = nh * nh;
       let denominator = nh2 * (a2 - 1.0) + 1.0;
       ${solarDisc ? "var" : "let"} distribution = a2 / (3.141592653589793 * denominator * denominator)${bulbs ? " * bulb.w" : ""};${solarDisc ? `
-      // Only the staged sun has a known angular footprint. Integrate
-      // the GGX peak over a disk in half-vector space, using a circle
-      // of equal projected area at oblique incidence. Leave Lambert,
-      // Fresnel and the shadow test at the true center of the source.
+      // Leave Lambert, Fresnel and the shadow test at the source center.
       if (roughness < 0.3 && i == u32(shadow_info.options.x) && shadow_info.texel.w >= 4.0) {
         let radius = 0.0015 * clamp(shadow_info.texel.z, 0.5, 16.0);
-        let r2 = 0.25 * radius * radius * (1.0 - a2) / max(vh, 0.1);
-        let t = a2 + (1.0 - nh2) * (1.0 - a2) - r2;
-        let root = sqrt(t*t + 4.0*a2*r2);
-        // Rationalize the difference for small sources off the peak.
-        var disk = (1.0 - t/root) / (6.28318530718*r2);
-        if (t >= 0.0) { disk = 2.0*a2 / (3.141592653589793 * root * (root + t)); }
+        let disk = f3d_sun_ggx(normal,view,half_vector,vh,a2,radius,distribution);
         distribution = mix(disk,distribution,smoothstep(0.15,0.3,roughness));
       }` : ""}
       let gv = nl * sqrt(a2 + (1.0 - a2) * nv * nv);
@@ -2537,7 +2568,7 @@ export async function createGpuAnimationRenderer(
     maxRenderBundles = 4,
     maxDraws = 1024,
     maxMeshes = 1024,
-    maxBytes = 64 * 1024 * 1024,
+    maxBytes: byteLimit,
     label = "f3d-animation-draw",
     outputTransfer = "linear",
     glRows = false,
@@ -2546,6 +2577,7 @@ export async function createGpuAnimationRenderer(
     createUniformPageAllocator,
   } = {},
 ) {
+  const maxBytes = byteLimit === undefined ? 64 * 1024 * 1024 : byteLimit;
   if (mrtGbuffer !== null) {
     if (!mrtGbuffer || typeof mrtGbuffer !== "object" || Array.isArray(mrtGbuffer) ||
         !["core", "extended"].includes(mrtGbuffer.mode) || typeof mrtGbuffer.deferredIndirect !== "boolean")
@@ -2683,15 +2715,20 @@ export async function createGpuAnimationRenderer(
   limit("maxVertexAttributes", 1);
   limit("maxVertexBufferArrayStride", 40);
   if (arenaBytes > maxBytes) fail("ANIMATION_RENDER_LIMIT", "Uniform arena exceeds byte budget");
+  // An explicit cap can already be spoken for by meshes added later.
+  // Preserve the original allocation in that case by sharing the cascade
+  // payload with an 8x8 table instead of reserving another 384 bytes.
+  const tileLimit = Math.min(limits.maxStorageBufferBindingSize, limits.maxUniformBufferBindingSize, limits.maxBufferSize);
+  const tileSize = byteLimit !== undefined || tileLimit < TILED_SHADOW_BYTES ||
+    maxBytes < arenaBytes + lightBytes + TILED_SHADOW_BYTES ? 128 : 64;
   const shadowTiles = shadows && threeLights && shadowMode === "standard" && visualQuality?.forwardStudio &&
     typeof device.createComputePipeline === "function" && limits.maxComputeInvocationsPerWorkgroup >= 256 &&
     limits.maxComputeWorkgroupSizeX >= 16 && limits.maxComputeWorkgroupSizeY >= 16 &&
-    limits.maxComputeWorkgroupStorageSize >= 4096 &&
-    limits.maxStorageBufferBindingSize >= TILED_SHADOW_BYTES && limits.maxUniformBufferBindingSize >= TILED_SHADOW_BYTES &&
-    limits.maxBufferSize >= TILED_SHADOW_BYTES ? createShadowTiles(device) : null;
-  const shadowBytes = shadowHeaderBytes;
+    limits.maxComputeWorkgroupStorageSize >= 4096 && tileLimit >= shadowHeaderBytes
+      ? createShadowTiles(device, tileSize) : null;
+  const shadowBytes = shadowTiles && tileSize === 64 ? TILED_SHADOW_BYTES : shadowHeaderBytes;
   const effectiveVisualQuality = visualQuality ?
-    {...visualQuality, pennerSss:pennerSssEnabled, shadowTiles:!!shadowTiles} : null;
+    {...visualQuality, pennerSss:pennerSssEnabled, shadowTiles:shadowTiles ? tileSize : 0} : null;
   if (instancing) {
     limit("maxStorageBuffersPerShaderStage", 1);
     limit("maxStorageBufferBindingSize", arenaBytes);

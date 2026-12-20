@@ -3,23 +3,24 @@ export const SHADOW_UNIFORM_BYTES = 96;
 // The Three.js light profile appends a second cascade matrix plus two
 // (tile, cascade) vec4 pairs for cascaded SunLight shadows.
 export const SUN_SHADOW_EXTRA_BYTES = 128;
-// Single-map Studio shadows leave the 128-byte cascade payload free.
-// Two conservative 8-bit intervals per word cover an 8x8 grid. Packing
-// pairs in one workgroup gives every output word exactly one writer.
-export const TILED_SHADOW_BYTES = SHADOW_UNIFORM_BYTES + SUN_SHADOW_EXTRA_BYTES;
-const tileReduction = /* wgsl */ `
+// A 16x16 grid of outward-rounded depth intervals. The first 128 bytes of
+// this payload double as cascade parameters when the map changes modes.
+export const TILED_SHADOW_BYTES = SHADOW_UNIFORM_BYTES + 16 * 16 * 2;
+function tileReduction(size) {
+  return /* wgsl */ `
 @group(0) @binding(0) var depths:texture_depth_2d;
-@group(0) @binding(1) var<storage,read_write> words:array<u32,56>;
+@group(0) @binding(1) var<storage,read_write> words:array<u32,${SHADOW_UNIFORM_BYTES/4+(1024/size)**2/2}>;
 var<workgroup> ranges:array<vec4f,256>;
 @compute @workgroup_size(16,16)
 fn summarize(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_id) lane:vec3u,
              @builtin(local_invocation_index) i:u32){
-  let origin=block.xy*vec2u(256,128)+lane.xy;
+  // Each group owns two adjacent tiles and writes one complete word.
+  let origin=block.xy*vec2u(${2*size},${size})+lane.xy;
   var bounds=vec4f(1,1,0,0);
-  for(var y=0u;y<128u;y+=16u){
-    for(var x=0u;x<128u;x+=16u){
+  for(var y=0u;y<${size}u;y+=16u){
+    for(var x=0u;x<${size}u;x+=16u){
       let p=vec2i(origin+vec2u(x,y));
-      let z=vec2f(textureLoad(depths,p,0),textureLoad(depths,p+vec2i(128,0),0));
+      let z=vec2f(textureLoad(depths,p,0),textureLoad(depths,p+vec2i(${size},0),0));
       bounds=vec4f(min(bounds.xy,z),max(bounds.zw,z));
     }
   }
@@ -35,11 +36,13 @@ fn summarize(@builtin(workgroup_id) block:vec3u,@builtin(local_invocation_id) la
   if(i==0u){
     let lo=vec2u(floor(bounds.xy*255.0));
     let hi=vec2u(ceil(bounds.zw*255.0));
-    words[24u+block.x+4u*block.y]=lo.x|(hi.x<<8u)|(lo.y<<16u)|(hi.y<<24u);
+    words[24u+block.x+${512/size}u*block.y]=lo.x|(hi.x<<8u)|(lo.y<<16u)|(hi.y<<24u);
   }
 }`;
+}
 
-export function createShadowTiles(device) {
+export function createShadowTiles(device, tileSize=64) {
+  if(tileSize!==64 && tileSize!==128)throw new RangeError("Unsupported shadow tile size");
   let last, ready, pipeline;
   return (encoder, buffer, snapshot, words) => {
     // Only synthesized directional PCSS with a bounded footprint. A new
@@ -57,11 +60,12 @@ export function createShadowTiles(device) {
     }
     if (ready !== buffer) {
       pipeline ??= device.createComputePipeline({layout:"auto", compute:{
-        module:device.createShaderModule({label:"F3D shadow depth bounds",code:tileReduction}),entryPoint:"summarize"}});
+        module:device.createShaderModule({label:"F3D shadow depth bounds",code:tileReduction(tileSize)}),entryPoint:"summarize"}});
       const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[
         {binding:0,resource:snapshot.view},{binding:1,resource:{buffer}}]});
       const pass=encoder.beginComputePass({label:"F3D shadow depth bounds"});
-      pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(4,8);pass.end();
+      const rows=1024/tileSize;
+      pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(rows/2,rows);pass.end();
       ready=buffer;
     }
     // Modes 8..10 select the tiled form of modes 4..6. Publish only
@@ -227,18 +231,20 @@ fn projected_shadow(position: vec3<f32>, normal: vec3<f32>) -> f32 {
 // be nonuniform. See https://www.w3.org/TR/WGSL/#texturesamplecomparelevel.
 export function projectedShadowWgsl(group, sun = false, glRows = false, spots = false, tiles = false) {
   const layer = spots ? "layer, " : "";
+  const tileSize=tiles===128?128:64;
+  const rows=1024/tileSize;
   // The atlas stays top-down even when the receiver is already in GL rows.
   // Its Vogel offsets need the GL sign independently of the noise coordinate.
   const tapSign = glRows ? '-1.0' : 'select(1.0, -1.0, gl_h > 0.0)';
   return /* wgsl */ `
-struct ProjectedShadow { clip_from_world: mat4x4<f32>, options: vec4<f32>, texel: vec4<f32>${tiles ? ", payload: array<vec4u,8>" : sun ? ", clip_from_world_1: mat4x4<f32>, tile_0: vec4<f32>, tile_1: vec4<f32>, cascade_0: vec4<f32>, cascade_1: vec4<f32>" : ""} }
+struct ProjectedShadow { clip_from_world: mat4x4<f32>, options: vec4<f32>, texel: vec4<f32>${tiles ? `, payload: array<vec4u,${rows*rows/8}>` : sun ? ", clip_from_world_1: mat4x4<f32>, tile_0: vec4<f32>, tile_1: vec4<f32>, cascade_0: vec4<f32>, cascade_1: vec4<f32>" : ""} }
 // Fragment framebuffer coordinate (screenCoordinate), set by fragment_main.
 var<private> f3d_frag_coord: vec2<f32>;
 @group(${group}) @binding(1) var<uniform> ${spots ? "spot_layers: array<ProjectedShadow, 3>" : "shadow_info: ProjectedShadow"};
 @group(${group}) @binding(2) var shadow_depth: texture_depth_2d${spots ? "_array" : ""};
 @group(${group}) @binding(3) var shadow_sampler: sampler_comparison;
 ${tiles ? `fn depth_range(tile:vec2u)->vec2f {
-  let pair=shadow_info.payload[tile.y][tile.x/2u];
+  let pair=shadow_info.payload[${rows/8}u*tile.y+tile.x/8u][(tile.x/2u)&3u];
   let interval=pair>>((tile.x&1u)*16u);
   return vec2f(f32(interval&255u),f32((interval>>8u)&255u))/255.0;
 }` : ""}
@@ -342,8 +348,8 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
       // The blocker disk reaches 4 radii, PCF reaches 6 plus its bilinear
       // neighbors. With radius <=5 the full span is under 64 texels.
       let reach=6.0*light_size+1.5;
-      let lo=vec2u(max(vec2f(0),uv*dims-reach))/128u;
-      let hi=vec2u(min(dims-1.0,uv*dims+reach))/128u;
+      let lo=vec2u(max(vec2f(0),uv*dims-reach))/${tileSize}u;
+      let hi=vec2u(min(dims-1.0,uv*dims+reach))/${tileSize}u;
       let a=depth_range(lo);
       let b=depth_range(hi);
       let c=depth_range(vec2u(lo.x,hi.y));

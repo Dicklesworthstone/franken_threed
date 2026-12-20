@@ -362,6 +362,17 @@ test('a stationary mirror ignores hidden edits but clears departures and capture
   position.needsUpdate=true;
   assert.deepEqual(frame(50),visible);
   assert.equal(scans,2);
+  // Shrink the receiver. The uploaded box is centered at x-50. At x=53
+  // it's inside the virtual camera, but beyond the padded reflection.
+  floor.scale.x=.1;floor.updateMatrixWorld();
+  assert.deepEqual(frame(50),visible);
+  assert.deepEqual(frame(51),visible,'box overlaps the filter guard band');
+  assert.deepEqual(frame(53),clear,'the old footprint must be erased');
+  assert.deepEqual(frame(52.9),idle);
+  assert.deepEqual(frame(53,.25),idle,'edits outside the scissor stay invisible');
+  assert.deepEqual(frame(50,.25),visible,'a prop can re-enter the crop');
+  floor.scale.x=1;floor.updateMatrixWorld();
+  assert.deepEqual(frame(53,.25),visible,'the widened capture sees the same box');
 });
 
 test('the forward draw bounds polish only for uniform uploaded normals without procedural grain',async t=>{
@@ -1199,7 +1210,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const resources=[];
       const entries=owner.allocate(x=>{resources.push(x);return x;});
       const module=device.createShaderModule({code:owner.fragment(0)+\`
-        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,2>;
+        @group(0) @binding(0) var<storage,read_write> out:array<vec4f,3>;
         @group(0) @binding(15) var<storage,read_write> sweep:array<f32>;
         @compute @workgroup_size(64) fn angles(@builtin(global_invocation_id) gid:vec3u){
           let i=gid.x;
@@ -1278,7 +1289,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
           let toward=lamp_relief(0u,vec2f(0),normalize(vec3f(0,1,-.25)),up,1);
           let away=lamp_relief(0u,vec2f(0),normalize(vec3f(0,1,.25)),up,1);
           out[0]=vec4f(chart_light(0u,vec2f(0)),toward.r);
-          out[1]=vec4f(grid_light(vec3f(0,1,0),up,vec3f(0,0,1),.5),away.r);
+          let eye=vec3f(0,0,1);
+          let region=probe_region(vec3f(0,1,0));
+          out[1]=vec4f(grid_light(region,up,eye,.5),away.r);
+          out[2]=vec4f(grid_light(region,-eye,eye,.5).r,grid_light(region,eye,eye,.5).r,
+            lamp_response(vec4f(0,0,0,2),eye),lamp_response(vec4f(0,0,.5,1),eye));
         }\`});
       const angles=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'angles'}});
       const size=17388*4;
@@ -1292,8 +1307,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       await results.mapAsync(1);
       const values=Array.from(new Float32Array(results.getMappedRange()));results.unmap();
       const pipe=await device.createComputePipelineAsync({layout:'auto',compute:{module,entryPoint:'sample_room'}});
-      const output=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
-      const read=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      const output=device.createBuffer({size:48,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+      const read=device.createBuffer({size:48,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[...entries,{binding:0,resource:{buffer:output}}]});
       const lights=[lamp];
       function frame(power){
@@ -1304,7 +1319,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         frame(power);
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(pipe);pass.setBindGroup(0,group);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(output,0,read,0,32);device.queue.submit([enc.finish()]);
+        enc.copyBufferToBuffer(output,0,read,0,48);device.queue.submit([enc.finish()]);
         await read.mapAsync(1);const values=[...new Float32Array(read.getMappedRange())];read.unmap();return values;
       }
       lamp.outerConeAngle=.0001;
@@ -1531,6 +1546,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     }
     assert.equal(pairs.length,2);
     const spot=pairs[0];
+    assert.ok(spot.base[8]>spot.base[9] && spot.base[9]>=0,JSON.stringify(spot));
+    assert.deepEqual(spot.base.slice(10),[1,1],'cancelled and broad returns keep their mean');
+    for(const i of [8,9]){
+      assert.equal(spot.blocked[i],0);
+      assert.equal(spot.off[i],0);
+      assert.ok(Math.abs(spot.gain[i]-1.5*spot.base[i])<1e-5);
+      assert.ok(Math.abs(spot.gain[i]-spot.fresh[i])<1e-5);
+    }
     assert.ok(spot.base[3]>0 && spot.base[7]<0,JSON.stringify(spot));
     for(const i of [3,7]){
       assert.equal(spot.off[i],0);
@@ -1597,10 +1620,18 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         @compute @workgroup_size(1) fn sample_room(){
           let c=room.charts[0];
           result[0]=vec4f(cached_light(c.x*(c.y/2u)+c.x/2u),1);
-          for(var i=0u;i<2u;i++){
-            let x=vec3f(0,1.5,select(-0.01,0.01,i==1u));
-            let t=probe_coord(x);
-            result[1][i]=probe_fraction(x,t,probe_index(t)).z;
+          for(var i=0u;i<4u;i++){
+            let x=vec3f(select(0.0,.22,i>=2u),1.5,select(-0.01,0.01,(i&1u)!=0u));
+            let region=probe_region(x);
+            var upper=0.0;
+            for(var j=4u;j<8u;j++){
+              if((region.visible&(1u<<j))!=0u){upper+=region.scale*corner_weight(region.f,corner_offset(j));}
+            }
+            result[1][i]=upper;
+            if(i==0u){
+              let up=vec3f(0,1,0);
+              result[0].a=length(grid_light(region,up,up,.5))+length(rough_reflection(region,up));
+            }
           }
           result[2]=air_segment(vec2f(0,0.8),1,0.75,0.05);
           result[3]=air_segment(vec2f(0,0.8),-1,0.75,0.05);
@@ -1726,15 +1757,23 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       const divider=barrier.clone();
       divider.material=wall.material.clone();divider.position.z=0;
       const splits=[];
-      for(const mode of ['solid','moved','opening','glass']){
+      for(const mode of ['solid','moved','opening','glass','tilted']){
         divider.position.z=mode==='moved'?1:0;
+        divider.rotation.y=mode==='tilted' ? .25 : 0;
         divider.scale.x=mode==='opening'?0.04:1;
         divider.material.transparent=mode==='glass';divider.material.opacity=0.35;
         divider.updateMatrixWorld();
         owner.update([floor,wall,divider],[sun]);
         const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
-        splits.push((await response()).slice(4,6));
+        splits.push((await response()).slice(4,8));
       }
+      // A narrow cavity has no reachable probe on either side. Neither
+      // the diffuse nor the glossy path may normalize an empty set.
+      divider.rotation.y=0;divider.position.z=-.04;divider.updateMatrixWorld();
+      const secondWall=divider.clone();secondWall.position.z=.04;secondWall.updateMatrixWorld();
+      owner.update([floor,wall,divider,secondWall],[sun]);
+      const cavity=device.createCommandEncoder();owner.encode(cavity);device.queue.submit([cavity.finish()]);
+      splits.push((await response()).slice(3,6));
       output.destroy();staging.destroy();
       // The same floor must see the underside of a panel without a
       // Three.js light. Neither its back nor an intervening wall emits.
@@ -2719,7 +2758,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     console.log(JSON.stringify({adapter:chrome.adapterInfo,...result}));
     const {lit,off,blocked,settled,moved,turn,edit}=result;
     assert.deepEqual(result.uncapturedErrors,[]);
-    assert.deepEqual(result.splits[0],[0,1]);
+    const [solid,movedWall,opening,glassWall,tiltedWall]=result.splits;
+    assert.deepEqual(solid,[0,1,0,1]);
+    assert.deepEqual(opening.slice(0,2),[0,1],'thin pier blocks light directly behind it');
+    assert.deepEqual(tiltedWall.slice(0,2),[0,1],'oblique wall blocks opposite corners');
+    assert.deepEqual(result.splits[5],[0,0,0],'enclosed samples reject unreachable probe light');
     const segments=result.gains[0];
     assert.equal(segments[11],.5);assert.equal(segments[15],.5);
     for(const [i,density] of [.035,.039,.045].entries()){
@@ -2733,7 +2776,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(segments[25]>0 && segments[25]<1);
     assert.deepEqual(segments.slice(24,26),segments.slice(26,28));
     assert.deepEqual(segments.slice(28),[1,1,1,0],'a tiny perturbation must not black out a silhouette');
-    for(const pair of result.splits.slice(1))assert.ok(pair[0]>0.45 && pair[1]<0.55 && pair[0]<pair[1]);
+    for(const pair of [movedWall,opening.slice(2),glassWall]){
+      assert.ok(pair[0]>0.45 && pair[1]<0.55 && pair[0]<pair[1],JSON.stringify(result.splits));
+    }
     for(let i=0;i<3;i++){
       const [original,sunOnly,both]=result.gains.map(g=>g[i]);
       assert.ok(Math.abs(sunOnly-original-lit[i]-lit[4+i])<1e-5);

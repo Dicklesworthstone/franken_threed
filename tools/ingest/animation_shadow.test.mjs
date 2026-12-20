@@ -519,7 +519,7 @@ test("Studio keeps a directional shadow local to its share of the soft key", asy
   } finally { r.dispose(); map.dispose(); }
 });
 test("Studio shadow bounds keep indexed meshes within budget and respect compute limits",async()=>{
-  for(const supported of [false,true]){
+  for(const [supported,cap] of [[false,8192],[true,7328],[true,undefined]]){
     const d=deviceSpy(),dispatches=[];
     Object.assign(d.limits,{maxStorageBufferBindingSize:65536,maxUniformBufferBindingSize:1024,
       maxComputeInvocationsPerWorkgroup:supported?256:128,maxComputeWorkgroupSizeX:256,
@@ -530,17 +530,17 @@ test("Studio shadow bounds keep indexed meshes within budget and respect compute
       setPipeline(){},setBindGroup(){},dispatchWorkgroups(...size){dispatches.push(size);},end(){},
     })});
     const map=await createGpuAnimationShadowMap(d,{width:1024,maxDraws:1});
-    const renderer=await createGpuAnimationRenderer(d,{maxDraws:1,maxBytes:8192,shadows:true,threeLights:true,
+    const renderer=await createGpuAnimationRenderer(d,{maxDraws:1,maxBytes:cap,shadows:true,threeLights:true,
       visualQuality:{forwardStudio:true,bulbHighlights:true}});
     try{
       const mesh=await renderer.addMesh(gpu(),{shading:'metallic-roughness',indices:new Array(3000).fill(0)});
-      assert.equal(renderer.allocatedBytes,7328);
+      assert.equal(renderer.allocatedBytes,cap?7328:7712);
       const frame=colorFrame([mesh],{map,filter:'pcss',radius:3,receiverPlane:true});
       const draw=()=>{
         renderer.render(frame);
         const group=d.passes.at(-1).draws[0].groups.get(1).group;
         const uniform=group.entries.find(e=>e.binding===1).resource.buffer;
-        assert.equal(uniform.size,224);
+        assert.equal(uniform.size,cap?224:608);
         const tiled=new Float32Array(uniform.data)[23]>=8;
         assert.equal(d.writes.findLast(w=>w.buffer===uniform).data.byteLength,tiled?96:224);
         return Number(tiled);
@@ -555,7 +555,7 @@ test("Studio shadow bounds keep indexed meshes within budget and respect compute
       assert.equal(draw(),0);
       frame.shadow={map,filter:'pcss',radius:3,receiverPlane:true};
       assert.deepEqual([draw(),draw()],[0,+supported]);
-      assert.deepEqual(dispatches,supported?[[4,8],[4,8],[4,8]]:[]);
+      assert.deepEqual(dispatches,supported?Array(3).fill(cap?[4,8]:[8,16]):[]);
     }finally{renderer.dispose();map.dispose();}
   }
 });
