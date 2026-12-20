@@ -4,6 +4,7 @@
 const LIMIT = 32, LIT_LIMIT = 48, RAYS = 8;
 const MAX_TEXELS=65536, NX=12, NY=8, NZ=12, SLICE=NX*NY, PROBES=SLICE*NZ;
 const MAP_WORDS=128*128+16*16, MAP_BYTES=4*MAP_WORDS;
+const EMISSION_WORDS=8+16*4; // independent UV rows and sixteen linear patch averages
 const PATCHES=12;
 const SUN_GRID=256, SUN_BYTES=SUN_GRID*SUN_GRID*8;
 const SKY_BASE=512, SKY_DETAIL=2048, SKY_ROUGH=128;
@@ -26,6 +27,7 @@ struct Panel {
   tex_u: vec4f, tex_v: vec4f, // unmapped group head uses tex_v for center, radius squared
 }
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
+struct EmissionMap { u:vec4f, v:vec4f, tiles:array<vec4f,16> }
 struct DiffusePair { minimum:vec3f, partner:u32, second:vec3f }
 struct SolarCell { sky: vec3f, axis:f32, bounce: vec3f, moment: vec4f, resolved: vec3f }
 // Only xyz of the affine transform is consumed. world[0].w stores
@@ -62,8 +64,9 @@ struct Room {
   probeLo: vec4f, probeHi: vec4f, // second and penultimate centres, probeLo.w = lamp gain
   ambient: vec4f, // w > 0 is the second emitter's first face id + 1
   panelScale: vec4f, // RGB and luminance relative to the last geometric bake
-  charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, reserved
+  charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, spatial emission
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
+  emissionMaps: array<EmissionMap,ROOM_PANELS>,
   supportMap: array<u32,ROOM_SUPPORT_WORDS>, // two half-float heights per word
   optics: vec4f, // water chart + 1, time, moving shadow enabled, focal depth
   waves: array<vec4f,${WAKES}>, // water impulses, or inverse prop volume extent in dry rooms
@@ -234,8 +237,10 @@ fn trace_panels(x: vec3f, d: vec3f, limit: f32, cone:f32, gloss:f32) -> Reflecti
       if(weight<0.999 || gloss>=0.12){
         // A grazing tail from a nearby strip must not suppress a
         // brighter reflection farther down the same bank of lights.
-        if(weight>0.0 && dot(p.emission.rgb,vec3f(weight))>dot(light.rgb,vec3f(light.w))){
-          light=vec4f(p.emission.rgb,weight);
+        let center=0.5*(clamp(uv+radius,vec2f(-1),vec2f(1))+clamp(uv-radius,vec2f(-1),vec2f(1)));
+        let rgb=panel_emission(u32(i),p,center,false,radius,vec3f(1));
+        if(weight>0.0 && dot(rgb,vec3f(weight))>dot(light.rgb,vec3f(light.w))){
+          light=vec4f(rgb,weight);
           lightDepth=t;
         }
         continue;
@@ -253,20 +258,37 @@ fn address(t:f32,mode:u32) -> f32 {
   if(mode==2u){return 1.0-abs(fract(t*0.5)*2.0-1.0);}
   return clamp(t,0.0,1.0);
 }
-fn panel_level(p:Panel, uv:vec2f, wide:bool) -> vec4f {
-  if(p.tex_u.w==0.0){return vec4f(1);}
+fn map_level(u:vec4f,v:vec4f,uv:vec2f,wide:bool) -> vec4f {
+  if(u.w==0.0){return vec4f(1);}
   let q=vec3f(0.5+0.5*uv,1);
-  let mode=u32(p.tex_v.w);
-  let t=vec2f(address(dot(p.tex_u.xyz,q),mode%3u),address(dot(p.tex_v.xyz,q),mode/3u%3u));
+  let mode=u32(v.w);
+  let t=vec2f(address(dot(u.xyz,q),mode%3u),address(dot(v.xyz,q),mode/3u%3u));
   let width=select(128u,16u,wide);
   let texel=clamp(t*f32(width)-0.5,vec2f(0),vec2f(f32(width)-1.00001));
-  let i=(u32(p.tex_u.w)-1u)*${MAP_WORDS}u+select(0u,16384u,wide)+u32(texel.y)*width+u32(texel.x);
+  let i=(u32(u.w)-1u)*${MAP_WORDS}u+select(0u,16384u,wide)+u32(texel.y)*width+u32(texel.x);
   let f=fract(texel);
   let pixel=mix(mix(unpack4x8unorm(room.images[i]),unpack4x8unorm(room.images[i+1u]),f.x),
     mix(unpack4x8unorm(room.images[i+width]),unpack4x8unorm(room.images[i+width+1u]),f.x),f.y);
   var c=pixel.rgb;
   if(!wide && mode>=9u){c=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<vec3f(0.04045));}
   return vec4f(c,pixel.a);
+}
+fn panel_level(p:Panel, uv:vec2f, wide:bool) -> vec4f {
+  return map_level(p.tex_u,p.tex_v,uv,wide);
+}
+fn filtered_map(u:vec4f,v:vec4f,uv:vec2f,extent:vec2f) -> vec4f {
+  let footprint=64.0*max(length(u.xy*extent),length(v.xy*extent));
+  var texel=map_level(u,v,uv,footprint>=6.0);
+  if(footprint>0.75 && footprint<6.0 && u.w!=0.0){
+    texel=mix(texel,map_level(u,v,uv,true),smoothstep(0.75,6.0,footprint));
+  }
+  return texel;
+}
+fn panel_emission(id:u32,p:Panel,uv:vec2f,back:bool,extent:vec2f,base:vec3f) -> vec3f {
+  if(back && p.emission.w==2.0){return vec3f(0);}
+  if(p.emission.w==1.0){return p.emission.rgb*base;}
+  if(room.charts[id].w==0u){return p.emission.rgb;}
+  return p.emission.rgb*filtered_map(room.emissionMaps[id].u,room.emissionMaps[id].v,uv,extent).rgb;
 }
 fn panel_map(p:Panel, uv:vec2f) -> vec4f {
   return panel_level(p,uv,false);
@@ -810,7 +832,8 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
     if(abs(facing)<=room.state.z || (facing<0.0 && p.emission.w!=3.0)){continue;}
     // Chart construction sorts the axes by length. Resolve visibility
     // along a fluorescent strip so a post cannot extinguish both ends.
-    let count=select(1u,4u,p.v.w>3.0*p.u.w);
+    let mapped=room.charts[i].w!=0u;
+    let count=select(1u,4u,!mapped && p.v.w>3.0*p.u.w);
     let u=p.u.xyz*p.u.w;
     let v=p.v.xyz*(p.v.w/f32(count));
     var mask=vec2u(0);
@@ -827,7 +850,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
     for(var j=0u;j<count;j++){
       let toLight=delta+v*(2.0*f32(j)+1.0-f32(count));
       if(idx<end && dot(n,toLight)<= -(abs(dot(n,u))+abs(dot(n,v)))){continue;}
-      if(idx<end && all(mask==vec2u(0))){
+      if(!mapped && idx<end && all(mask==vec2u(0))){
         let full=incident_patch(toLight,u,v,n);
         let rgb=p.emission.rgb*full.flux;
         flux+=rgb;
@@ -840,7 +863,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
       let mid=(cover.box.xy+cover.box.zw)*0.5;
       let shadowCenter=toLight+u*mid.x+v*mid.y;
       let source=p.emission.rgb*cover.tint;
-      let refine=any(cover.refine!=vec2u(0)) || any(cover.extra!=vec4f(0));
+      let refine=mapped || any(cover.refine!=vec2u(0)) || any(cover.extra!=vec4f(0));
       if(!refine && idx<end){
         let full=incident_patch(toLight,u,v,n);
         if(full.flux<=0.0){continue;}
@@ -868,7 +891,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
           axes[k]+=source*mix(vec3f(full[k]),vec3f(clear),cover.loss);
         }
       }else{
-        let m=select(2u,4u,idx<end && room.sampling.y>=8.0 && count==1u);
+        let m=select(2u,4u,mapped || (idx<end && room.sampling.y>=8.0 && count==1u));
         let xs=patch_grid(m,cover.box.xz,cover.extra.xz);
         let ys=patch_grid(m,cover.box.yw,cover.extra.yw);
         for(var q=0u;q<xs.count*ys.count;q++){
@@ -879,9 +902,14 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
           let overlap=all(lo>=cover.extra.xy) && all(hi<=cover.extra.zw);
           let loss=select(vec3f(0),cover.loss,inside);
           let extraLoss=select(vec3f(0),cover.extraLoss,overlap);
-          let light=source*((1.0-loss)*(1.0-extraLoss));
-          if(all(light==vec3f(0))){continue;}
           let center=(lo+hi)*0.5;let size=(hi-lo)*0.5;
+          var light=source*((1.0-loss)*(1.0-extraLoss));
+          if(mapped){
+            // The shadow cuts subdivide, but never straddle, the 4x4 cells.
+            let cell=min(vec2u((center+1.0)*2.0),vec2u(3));
+            light*=room.emissionMaps[i].tiles[4u*cell.y+cell.x].rgb;
+          }
+          if(all(light==vec3f(0))){continue;}
           let aim=toLight+u*center.x+v*center.y;
           let du=u*size.x;let dv=v*size.y;
           if(idx<end){
@@ -927,7 +955,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
 // Find the exit point on calm water by equating the optical tangents
 // on both sides of the interface. Cache visibility and the finite source
 // solid angle on the receiving chart. Waves redistribute this light later.
-fn submerged_return(pool:Panel,lamp:Panel,x:vec3f,n:vec3f,height:f32) -> vec3f {
+fn submerged_return(pool:Panel,id:u32,lamp:Panel,x:vec3f,n:vec3f,height:f32) -> vec3f {
   let depth=pool.center.y-lamp.center.y;
   if(depth<=room.state.z || depth> -pool.n.w || any(abs(panel_uv(pool,lamp.center.xyz))>vec2f(1))){return vec3f(0);}
   let delta=x.xz-lamp.center.xz;
@@ -955,7 +983,13 @@ fn submerged_return(pool:Panel,lamp:Panel,x:vec3f,n:vec3f,height:f32) -> vec3f {
   let area=4.0*lamp.u.w*lamp.v.w;
   let span=length(wet)+1.333*length(air);
   let trans=exp(-vec3f(0.36,0.08,0.06)*length(wet)*5.0/max(pool.u.w,pool.v.w));
-  return lamp.emission.rgb*trans*visibility*(facing*area/(area+span*span)*smoothstep(0.0,0.24,-outgoing.y));
+  var emission=lamp.emission.rgb;
+  if(room.charts[id].w!=0u){
+    var mean=vec3f(0);
+    for(var j=0u;j<16u;j++){mean+=room.emissionMaps[id].tiles[j].rgb;}
+    emission*=mean*0.0625;
+  }
+  return emission*trans*visibility*(facing*area/(area+span*span)*smoothstep(0.0,0.24,-outgoing.y));
 }
 // Integrate the upper parts of the visible windows in the virtual room
 // reflected below the pool. Store both incoming color and the centroid of
@@ -973,7 +1007,7 @@ fn window_bounce(idx:u32,x:vec3f,n:vec3f) -> vec4f {
   for(var i=0u;i<u32(room.state.x);i++){
     let pane=room.panels[i];
     if(room.sampling.z>0.0 && pane.emission.w>=2.0){
-      transmitted+=submerged_return(pool,pane,x,n,height);
+      transmitted+=submerged_return(pool,i,pane,x,n,height);
     }
     if(pane.color.w<=0.0 || pane.n.w<0.0){continue;}
     let above=vec3f(0,1,0)-pane.n.xyz*pane.n.y;
@@ -1179,7 +1213,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         // A direct hit on an area source is accounted for by the explicit
         // connection above. Never add its full radiance a second time.
         if(p.emission.w<2.0){
-          indirect+=throughput*p.emission.rgb*select(vec3f(1),texel,p.emission.w==1.0);
+          indirect+=throughput*panel_emission(u32(h.id),p,h.uv,false,vec2f(0),texel);
         }
         throughput*=min(albedo,vec3f(0.88));
         if(areaActive && dot(normal,p.n.xyz)>0.0){
@@ -2800,18 +2834,14 @@ fn reflected_light(origin:vec3f,d:vec3f,h:RoomHit,cone:f32,extent:vec2f) -> vec3
     // A polished object sees the pool below, not a backlit window.
     return mix(rough_reflection(probe_region(q),d),outdoor_light(reflect(d,vec3f(0,1,0))),water_fresnel(abs(d.y),0.75019));
   }`:""}
-  let footprint=64.0*max(length(p.tex_u.xy*extent),length(p.tex_v.xy*extent));
-  var texel=panel_level(p,h.uv,footprint>=6.0);
-  if(footprint>0.75 && footprint<6.0 && p.tex_u.w!=0.0){
-    texel=mix(texel,panel_level(p,h.uv,true),smoothstep(0.75,6.0,footprint));
-  }
+  let texel=filtered_map(p.tex_u,p.tex_v,h.uv,extent);
   // Charts are baked for the outward normal. The underside of a
   // bench cannot reflect the illumination of its sunlit top.
   let back=dot(hn,p.n.xyz)<0.0 && p.color.w==0.0;
   var bounce=chart_light(u32(h.id),h.uv);
   if(back){bounce=grid_light(probe_region(q),hn,-d,1.0);}
-  let emission=select(p.emission.rgb,vec3f(0),back && p.emission.w==2.0);
-  let radiance=emission*select(vec3f(1),texel.rgb,p.emission.w==1.0)+p.color.rgb*texel.rgb*(bounce
+  let emission=panel_emission(u32(h.id),p,h.uv,back,extent,texel.rgb);
+  let radiance=emission+p.color.rgb*texel.rgb*(bounce
     +(surface_sun(q,hn)+lamp_flux(q,hn))*0.31830989);
   if(p.color.w<=0.0){return radiance;}
   let sky=sky_reflection(d,cone);
@@ -3159,7 +3189,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let bottom=room.panels[h.id];
       var hn=faceForward(bottom.n.xyz,ray,bottom.n.xyz);
       let q=x+ray*h.t+hn*room.state.z;
-      var diffuse=bottom.color.rgb*panel_map(bottom,h.uv).rgb;
+      let base=panel_map(bottom,h.uv).rgb;
+      var diffuse=bottom.color.rgb*base;
       var ambient=chart_light(u32(h.id),h.uv);
       var glaze=0.0;
       if(!immersed){
@@ -3186,7 +3217,8 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
         }
       }
       let sun=surface_sun(q,hn);
-      through=bottom.emission.rgb+diffuse*(ambient+(sun+lamp_flux(q,hn))*0.31830989);
+      let emission=panel_emission(u32(h.id),bottom,h.uv,dot(ray,bottom.n.xyz)>0.0,vec2f(0),base);
+      through=emission+diffuse*(ambient+(sun+lamp_flux(q,hn))*0.31830989);
       if(glaze>0.0 && any(sun>vec3f(0))){
         let light=pool_ray(q).xyz;
         let h=normalize(light-ray);
@@ -3294,7 +3326,8 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
     let flux=0.14*room.sky.rgb+0.31830989*room.sunlight.rgb*max(0.0,dot(normal,room.sun.xyz));
     let rim=pow(1.0-saturate(dot(-d,normal)),5.0);
     reflected=mix(panel.tex_v.rgb,vec3f(panel.tex_u.x),rim);
-    surface=panel.emission.rgb+panel.color.rgb*flux*(1.0-saturate(reflected));
+    surface=panel_emission(u32(h.id),panel,h.uv,dot(normal,panel.n.xyz)<0.0,vec2f(cone),vec3f(1))
+      +panel.color.rgb*flux*(1.0-saturate(reflected));
     direction=reflect(d,normal);
     cone=length(vec2f(cone,panel.tex_v.w));
   }
@@ -3308,10 +3341,9 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
       let point=in.x+d*h.t;
       let normal=faceForward(panel.n.xyz,d,panel.n.xyz);
       let flux=0.14*room.sky.rgb+0.31830989*direct_sun(point,normal);
-      let base=panel.color.rgb*panel_level(panel,h.uv,true).rgb;
-      let back=dot(normal,panel.n.xyz)<0.0 && panel.emission.w==2.0;
-      let emission=select(panel.emission.rgb,vec3f(0),back);
-      gloss=emission+base*mix(flux,gloss,panel.color.w);
+      let texel=panel_level(panel,h.uv,true).rgb;
+      let emission=panel_emission(u32(h.id),panel,h.uv,dot(normal,panel.n.xyz)<0.0,vec2f(in.rough*in.rough),texel);
+      gloss=emission+panel.color.rgb*texel*mix(flux,gloss,panel.color.w);
     }
   }`}
   return in.color.rgb*mix(diffuse,gloss,in.color.w);
@@ -4383,6 +4415,44 @@ function mapPixels(texture) {
   return out;
 }
 
+// Fold a spatially constant mask into the existing analytic emitter. Alpha
+// never multiplies r186 emissive radiance, even when the color map is shared.
+function constantEmission(pixels,srgb){
+  for(let i=4;i<65536;i+=4){
+    if(pixels[i]!==pixels[0] || pixels[i+1]!==pixels[1] || pixels[i+2]!==pixels[2])return null;
+  }
+  return [0,1,2].map(i=>(srgb?linearByte[pixels[i]]:pixels[i])/255);
+}
+
+// Integrate each quarter of the chart along both axes. One point per
+// patch can miss every lit stripe. Use the published 128² copy and cache
+// these weights independently of lamp intensity and camera position.
+function emissionTiles(pixels,uv,out){
+  const flags=uv[7],srgb=flags>=9;
+  const address=(x,mode)=>{
+    if(mode===1)x-=Math.floor(x);
+    if(mode===2)x=1-Math.abs(x-2*Math.floor(x/2)-1);
+    return Math.max(0,Math.min(127,Math.floor(128*x)));
+  };
+  const sums=new Float64Array(64);
+  for(let y=0;y<128;y++)for(let x=0;x<128;x++){
+    const a=(x+.5)/128,b=(y+.5)/128;
+    const u=address(uv[0]*a+uv[1]*b+uv[2],flags%3);
+    const v=address(uv[4]*a+uv[5]*b+uv[6],Math.floor(flags/3)%3);
+    const src=4*(128*v+u),dst=4*(4*(y>>5)+(x>>5));
+    for(let c=0;c<3;c++){
+      const value=pixels[src+c];
+      sums[dst+c]+=srgb?linearByte[value]:value;
+    }
+  }
+  const mean=[0,0,0];
+  for(let i=0;i<64;i+=4)for(let c=0;c<3;c++){
+    out[i+c]=sums[i+c]/(1024*255);
+    mean[c]+=out[i+c]/16;
+  }
+  return mean;
+}
+
 // Measure the published map once. A sheet can hold several rows of tiles
 // per repetition. Require a continuous dark joint between lighter cells
 // on BOTH sides at every division to reject stripes and checkerboards.
@@ -4720,7 +4790,7 @@ function polishedPlane(m){
 }
 
 function areaSource(m){
-  return m.emissive && !m.isMeshBasicMaterial && !m.emissiveMap && m.colorWrite!==false &&
+  return m.emissive && !m.isMeshBasicMaterial && m.colorWrite!==false &&
     !m.transparent && !m.transmission && Math.max(m.emissive.r,m.emissive.g,m.emissive.b)>0;
 }
 
@@ -4771,8 +4841,9 @@ export function roomCandidate(root,background=root.background,limits) {
     if(charts.length===1)planes++;
     else if(obj.material.side===1)shell=true;
     if(count===1 && charts.length===1 && polishedPlane(obj.material))singlePlane=true;
-    const tex=obj.material.map;
-    if(tex && !tex.isRenderTargetTexture && obj.geometry.attributes[tex.channel?'uv'+tex.channel:'uv'])maps.add(tex);
+    for(const tex of [obj.material.map,obj.material.emissiveMap]){
+      if(tex && !tex.isRenderTargetTexture && obj.geometry.attributes[tex.channel?'uv'+tex.channel:'uv'])maps.add(tex);
+    }
     if(!areaSource(obj.material))ordinary+=charts.length;
     else emitters++;
     if(obj.material.transmission>0 || (obj.material.transparent && obj.material.opacity>0 && obj.material.opacity<1)){
@@ -4977,8 +5048,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   // strides, CPU uploads and the view passes all share one capacity.
   const capacity=singlePlane?1:large?LIT_LIMIT:LIMIT;
   // Share repeated maps across faces. Keep the original four slots for
-  // small rooms and never reserve more than one map per admitted face.
-  const mapCapacity=Math.min(capacity,Math.max(4,Math.floor(mapCount)));
+  // small rooms. A face can have independent color and emission maps.
+  const mapCapacity=Math.min(singlePlane?1:2*capacity,Math.max(4,Math.floor(mapCount)));
   const probes=singlePlane?1:PROBES, texels=singlePlane?256:MAX_TEXELS;
   const WORDS=8*4+capacity*32, cells=texels+probes;
   const baseBytes=WORDS*4+cells*48+probes*16;
@@ -4987,7 +5058,8 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   // DiffusePair has two 16-byte rows per face, including vec3 alignment.
   const solarOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16+capacity*32;
   const chartHeader=32;
-  const chartData=new Float32Array(chartHeader+4*capacity+texels/64);
+  const emissionStart=chartHeader+4*capacity+texels/64;
+  const chartData=new Float32Array(emissionStart+capacity*EMISSION_WORDS);
   const sizes=new Uint32Array(chartData.buffer,4*chartHeader,4*capacity);
   const owners=new Uint32Array(chartData.buffer,4*chartHeader+16*capacity);
   const hasSupport=(water || propShadows) && !singlePlane;
@@ -5325,7 +5397,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   function panelGains(split){
     let common=0,second=1,first=0,neutral=true,tinted=false;
     for(let i=32;i<32+32*count;i+=32){
-      if(next[i+27] || next[i+16]!==next[i+17] || next[i+16]!==next[i+18])neutral=false;
+      if(next[i+27] || sizes[(i-32)/8+3] || next[i+16]!==next[i+17] || next[i+16]!==next[i+18])neutral=false;
       if(next[i+23]<2)continue;
       if(panelBase[i+23]<2)return false;
       const k=i+20;
@@ -5363,6 +5435,49 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   }
   const ids=new Map(), cache=new WeakMap();
   const maps=new WeakMap(), slots=[], pending=new Set();
+  let used=0,emissionEnd=0;
+  const mappedFaces=[],uvRows=new Float32Array(8);
+  function mapRecord(tex){
+    if(!tex?.matrix || tex.isRenderTargetTexture)return null;
+    let record=maps.get(tex);
+    if(!record || record.version!==tex.version){
+      const pixels=mapPixels(tex);
+      record={version:tex.version,pixels,grid:tileGrid(tex,pixels)};
+      maps.set(tex,record);
+    }
+    return record.pixels?record:null;
+  }
+  function mapSlot(record){
+    if(!record)return 0;
+    let slot=0;
+    while(slot<used && slots[slot]!==record)slot++;
+    if(slot===used){
+      if(used>=mapCapacity)return 0;
+      if(slots[slot]!==record){slots[slot]=record;pending.add(slot);dirty=true;}
+      used++;
+    }
+    return slot+1;
+  }
+  function emissionField(id,tex,uv,p,slot){
+    const flag=4*id+3;
+    if(!slot){
+      if(sizes[flag]){sizes[flag]=0;dirty=true;}
+      return null;
+    }
+    chartUV(tex,uv,p.corners,uvRows,0,slot);
+    if(!uvRows.every(Number.isFinite))return emissionField(id,null,null,p,0);
+    const start=emissionStart+id*EMISSION_WORDS;
+    emissionEnd=start+EMISSION_WORDS;
+    const record=slots[slot-1];
+    if(!sizes[flag] || mappedFaces[id]?.record!==record || !uvRows.every((v,i)=>chartData[start+i]===v)){
+      chartData.set(uvRows,start);
+      const mean=emissionTiles(record.pixels,uvRows,chartData.subarray(start+8,emissionEnd));
+      mappedFaces[id]={record,mean};
+      sizes[flag]=1;
+      dirty=true;
+    }
+    return mappedFaces[id].mean;
+  }
   let budget=0,hasEmission=false,panelWeight=0;
   const patches=new Float32Array(48);
   let patchCount=0;
@@ -5502,7 +5617,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     count=0;
     panelWeight=0;
     const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
-    let glass=0, mirrorId=-1, largest=0, used=0, waterId=-1, waterArea=0, surface=null;
+    used=emissionEnd=0;
+    let glass=0, mirrorId=-1, largest=0, waterId=-1, waterArea=0, surface=null;
     let emitted=0,independentSky=false,otherEmission=false,lastPanel=0,areaCount=0;
     for(const {source,o,group,trans} of receivers(meshes,roomPanels)){
       const {faces}=group;
@@ -5522,32 +5638,33 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         if(area>waterArea){waterId=count;waterArea=area;surface=o.id??o;}
       }
       const tex=singlePlane?null:m.map, uv=tex && g.attributes[tex.channel?'uv'+tex.channel:'uv'];
-      let slot=0;
-      if(uv && tex.matrix && !tex.isRenderTargetTexture){
-        let record=maps.get(tex);
-        if(used<mapCapacity && (!record || record.version!==tex.version)){
-          const pixels=mapPixels(tex);
-          record={version:tex.version,pixels,grid:tileGrid(tex,pixels)};
-          maps.set(tex,record);
-        }
-        if(record?.pixels && record.version===tex.version){
-          while(slot<used && slots[slot]!==record)slot++;
-          if(slot===used && used<mapCapacity){
-            if(slots[slot]!==record){slots[slot]=record;pending.add(slot);dirty=true;}
-            used++;
-          }
-          slot=slot<used?slot+1:0;
-        }
-      }
+      const slot=uv?mapSlot(mapRecord(tex)):0;
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
+      const mask=m.emissiveMap;
+      const coords=mask && g.attributes[mask.channel?'uv'+mask.channel:'uv'];
+      let emissionSlot=0;
+      if(mask && !m.isMeshBasicMaterial && em.some(v=>v!==0)){
+        const record=coords && mapRecord(mask);
+        if(record && record.constant===undefined)record.constant=constantEmission(record.pixels,mask.colorSpace==='srgb');
+        if(record?.constant){
+          for(let c=0;c<3;c++)em[c]*=record.constant[c];
+        }else{
+          emissionSlot=mapSlot(record);
+          // An unreadable mask must not become a solid light. The authored
+          // surface shader still samples its own full-resolution binding.
+          if(!emissionSlot)em.fill(0);
+        }
+      }
       if(em.some(v=>v!==0))independentSky=true;
       const radiance=areaSource(m)?Math.max(0,...em):0;
       if(radiance>0){areaCount++;lastPanel=count+1;}
       else if(em.some(v=>v!==0))otherEmission=true;
       const head=32+32*count;
       for(const p of faces){
-        emitted+=p.w*p.h*radiance;
+        const mean=emissionField(count,mask,coords,p,emissionSlot);
+        const strength=mean && radiance?Math.max(0,em[0]*mean[0],em[1]*mean[1],em[2]*mean[2]):radiance;
+        emitted+=p.w*p.h*strength;
         const at=32+32*count++;
         next.set([...p.center,faces.length,...p.u,p.w,...p.v,p.h,...p.n,
           Number(Math.abs(m.map?.repeat?.x??1)>1 || Math.abs(m.map?.repeat?.y??1)>1),
@@ -5879,7 +5996,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     pending.clear();
     // Continuation only changes the sample cursor and the lamp flag.
     device.queue.writeBuffer(buffer,0,previous,0,dirty||panelDirty?32+count*32:lampDirty||gainDirty?28:16);
-    if(dirty && activeTexels)device.queue.writeBuffer(buffer,chartOffset,chartData,0,chartHeader+4*capacity+activeTexels/64);
+    if(dirty && (activeTexels || singlePlane))device.queue.writeBuffer(buffer,chartOffset,chartData,0,
+      emissionEnd || chartHeader+4*capacity+activeTexels/64);
     else if(gainDirty || lampDirty || batchChanged)device.queue.writeBuffer(buffer,chartOffset,chartData,0,chartHeader);
     uploads++;
     if(budget && (relight || accumulate)){
