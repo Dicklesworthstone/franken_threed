@@ -1084,6 +1084,32 @@ test('room sky pixels and dimensions share a publication and a pending byte rese
   assert.equal(sky.version,2);
 });
 
+test('HDR sampling follows a bright core without losing a second light across the seam',()=>{
+  const pixels=new Float32Array(512*256*4),skies=new WeakMap();
+  const sky=new THREE.DataTexture(pixels,512,256,THREE.RGBAFormat,THREE.FloatType);
+  sky.mapping=THREE.EquirectangularReflectionMapping;
+  function publish(...lights){
+    pixels.fill(0);
+    for(const [x,y,power] of lights)pixels.fill(power,4*(y*512+x),4*(y*512+x)+3);
+    sky.needsUpdate=true;
+    return captureRoomSky(skies,sky).caps;
+  }
+  const core=[0,191,8192],halo=[11,191,64];
+  const [fit]=publish(core,halo);
+  assert.ok(fit[4]>1);
+  const angle=Math.atan2(fit[2],fit[0]);
+  assert.ok(Math.abs(angle+Math.PI-Math.PI/512)<1e-4);
+  // The fitted cap reaches past the other peak. Both remain disjoint
+  // with the original bounds for just the first light.
+  const caps=publish(core,halo,[503,191,4096]);
+  assert.equal(caps.length,2);
+  assert.equal(caps[0][4],0);
+  assert.ok(caps[1][4]>1);
+  const [pole]=publish([511,255,8192]);
+  assert.ok(pole.every(Number.isFinite) && pole[3]>0);
+  assert.equal(pole[4],0);
+});
+
 test('ordinary windows stay glass and only water requests a caustic target',()=>{
   const {scene,wall}=interior(THREE);
   wall.material.transparent=true;
@@ -1538,12 +1564,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       floor.material.color.set(0);wall.position.y=0;
       const hdr=[],pairs=[];
       let expected,sphere,leak=0,replaced=0;
-      function patch(size,col,base){
+      function patch(size,col,base,firstRow=191){
         const hot=8192/(size*size);
         for(let i=0;i<src.length;i+=4){src[i]=base;src[i+1]=0;}
         expected=base;sphere=0;
         for(let y=0;y<size;y++)for(let x=0;x<size;x++){
-          const row=191+y,lat=a*(row+.5-H/2);
+          const row=firstRow+y,lat=a*(row+.5-H/2);
           const i=4*(W*row+(col+x)%W);
           src[i]=src[i+1]=hot;
           expected+=(hot-base)*Math.PI/(W*H)*Math.sin(2*lat)*(Math.sin(a)/a)**2;
@@ -1552,7 +1578,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
         map.needsUpdate=true;
       }
       full.length=0;
-      for(const mode of [1,2,4,8,'split','turn','pair','rotatePair','coverPair','single','roof','replace']){
+      for(const mode of [1,2,4,8,'split','turn','pair','rotatePair','coverPair','single','below','roof','replace']){
         const split=mode==='split',roof=mode==='roof'||mode==='coverPair',replace=mode==='replace';
         const pair=mode==='pair'||mode==='rotatePair'||mode==='coverPair';
         if(typeof mode==='number')patch(mode,mode===2?W-1:201,.125); // straddle the wrap seam
@@ -1567,6 +1593,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
         }
         if(mode==='rotatePair')scene.backgroundRotation.y=-1.05;
         if(mode==='single')patch(1,77,.125);
+        if(mode==='below'){
+          // The brightest patch is broad, red and below the floor.
+          // The smaller one keeps its own fitted density when promoted.
+          for(let y=60;y<68;y++)for(let x=300;x<308;x++)src[4*(W*y+x)]=4096;
+          map.needsUpdate=true;
+        }
         if(replace)scene.background=white;
         wall.position.y=roof?1.3:0;wall.scale.setScalar(roof?5:1);
         scene.updateMatrixWorld();owner.setFramePressure(split);
@@ -1618,11 +1650,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       floor.material.color.setRGB(.75,.75,.75);
       scene.background=map;scene.backgroundRotation.y=0;
       full.length=0;
-      for(const mode of [1,2,4,8,'split','broad','roof']){
+      for(const mode of [1,2,4,8,'split','dawn','broad','roof']){
         const split=mode==='split',roof=mode==='roof';
         if(mode==='broad'){
           for(let j=0;j<W*H;j++)src[4*j]=src[4*j+1]=Number(j%W>=W/2);
           expected=.5;map.needsUpdate=true;
+        }else if(mode==='dawn'){
+          // All four tents are above the horizon but the cap reaches
+          // below it. The wall still needs well-sampled reflected light.
+          patch(2,310,0,H/2+1);
         }else if(split)map.needsUpdate=true;
         else patch(roof?1:mode,310,0);
         if(roof){
@@ -1652,7 +1688,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
             if(mode===8 && rays===64)full.push(value);
             if(split && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
           }
-          read.unmap();bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n)});
+          read.unmap();bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),expected});
         }
       }
       read.destroy();b.destroy();return {errors,scheduleError,hdr,pairs,bounce,leak,replaced};
@@ -1670,13 +1706,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       }
     }
     assert.ok(scheduleError<1e-6);
-    assert.deepEqual(hdr.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','turn','single'].flatMap(m=>[[m,8],[m,64]])
+    assert.deepEqual(hdr.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','turn','single','below'].flatMap(m=>[[m,8],[m,64]])
       .concat([['roof',8],['replace',8]]));
     for(const e of hdr.slice(0,-2)){
       assert.equal(e.n,192**2);
       assert.equal(e.count,576);
       assert.ok(Math.abs(e.bias)<.003 && e.rms<(e.rays===8?.20:.035),JSON.stringify(e));
       assert.ok(Math.abs(e.probeBias)<.003 && e.probeRms<(e.rays===8?.07:.012),JSON.stringify(e));
+      if([1,2,'single','below'].includes(e.mode))assert.ok(e.rms<(e.rays===8?.082:.0065),JSON.stringify(e));
       if(e.rays===64)assert.equal(e.missed,0,JSON.stringify(e));
     }
     assert.equal(leak,0);
@@ -1685,18 +1722,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
     for(const e of pairs.slice(0,-1)){
       assert.equal(e.n,192**2);
       assert.ok(Math.max(Math.abs(e.bias),Math.abs(e.greenBias))<.004,JSON.stringify(e));
-      assert.ok(Math.max(e.rms,e.greenRms)<(e.rays===8?.22:.05),JSON.stringify(e));
+      assert.ok(Math.max(e.rms,e.greenRms)<(e.rays===8?.16:.024),JSON.stringify(e));
       assert.equal(e.count,576);
       assert.ok(Math.abs(e.probeBias)<.004 && e.probeRms<(e.rays===8?.08:.015),JSON.stringify(e));
       if(e.rays===64){assert.equal(e.dark,0);assert.equal(e.missed,0);}
     }
-    assert.deepEqual(bounce.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','broad','roof'].flatMap(m=>[[m,8],[m,64]]));
+    assert.deepEqual(bounce.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','dawn','broad','roof'].flatMap(m=>[[m,8],[m,64]]));
     for(const e of bounce){
       if(e.mode==='roof'){
         assert.ok(e.n>0);assert.equal(e.rms,0);
       }else{
         assert.equal(e.n,96*192);
         assert.ok(Math.abs(e.bias)<.002 && e.rms<(e.rays===8?.10:.04),JSON.stringify(e));
+        if(e.mode==='dawn'){
+          assert.ok(Math.abs(e.bias)<e.expected*.01 && e.rms<e.expected*(e.rays===8?.5:.2),JSON.stringify(e));
+        }
       }
     }
   }finally{await chrome.close();}
