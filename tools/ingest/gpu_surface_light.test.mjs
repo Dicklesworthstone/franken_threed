@@ -1068,8 +1068,12 @@ test('room sky pixels and dimensions share a publication and a pending byte rese
   sky.image={data:new Uint8Array(4*2048*1024),width:2048,height:1024};
   assert.equal(captureRoomSky(skies,sky,undefined,0),first);
   assert.equal(room.fitsSky(sky),true);
+  const {scene}=interior(THREE);
+  const profile=()=>roomCandidate(scene,sky,undefined,undefined,{skies});
+  assert.equal(profile().detailedSky,undefined);
   sky.needsUpdate=true;
   assert.equal(room.fitsSky(sky),false);
+  assert.equal(profile().detailedSky,true);
   assert.equal(captureRoomSky(skies,sky,undefined,first.pixels.byteLength),false);
   assert.equal(skies.get(sky),first);
   const next=captureRoomSky(skies,sky);
@@ -1214,16 +1218,22 @@ test('a regular subdivided pool is one chart until positions, indices or draw co
   const pool=new THREE.Mesh(g,new THREE.MeshStandardMaterial({transparent:true,opacity:0.7}));
   pool.name='Pool Water'; pool.rotation.x=-Math.PI/2;
   pool.position.y=1; scene.add(pool);scene.updateMatrixWorld();
-  const options=roomCandidate(scene);
+  const shapes=new WeakMap(),getIndex=g.index.getX.bind(g.index);
+  let reads=0;
+  g.index.getX=i=>{reads++;return getIndex(i);};
+  const profile=()=>roomCandidate(scene,null,undefined,undefined,{shapes});
+  const options=profile();
   assert.equal(options.water,true);
-  const owner=createSurfaceLight({},options);
+  const owner=createSurfaceLight({},options,undefined,undefined,shapes);
   const check=n=>{
     owner.update(scene.children,[]);
     assert.equal(owner.diagnostics.charts,n);
     assert.equal(owner.waterPlane(pool),n===3);
-    assert.equal(Boolean(roomCandidate(scene).water),n===3);
+    assert.equal(Boolean(profile().water),n===3);
   };
   check(3);
+  check(3);
+  assert.equal(reads,g.index.count,'one grid validation across selection, lighting and repeated draws');
   g.attributes.position.setZ(17,0.06);g.attributes.position.needsUpdate=true;check(2);
   g.attributes.position.setZ(17,0);g.attributes.position.needsUpdate=true;check(3);
   const id=g.index.getX(51);
@@ -1239,6 +1249,18 @@ test('a regular subdivided pool is one chart until positions, indices or draw co
   pool.rotation.x=-Math.PI/2;scene.updateMatrixWorld();
   pool.material.ior=1.5;
   assert.equal(owner.waterPlane(pool),false);
+});
+
+test('box draw groups invalidate cached room corners even without a position edit',()=>{
+  const {scene}=interior(THREE);
+  const box=new THREE.Mesh(new THREE.BoxGeometry(),new THREE.MeshStandardMaterial());
+  scene.add(box);scene.updateMatrixWorld();
+  const owner=createSurfaceLight({},roomCandidate(scene));
+  for(const count of [6,3,6]){
+    box.geometry.groups[0].count=count;
+    owner.update(scene.children,[]);
+    assert.equal(owner.diagnostics.charts,count===6?8:2);
+  }
 });
 
 test('a prop outside the camera retains its accepted lighting pose without a camera draw',t=>{

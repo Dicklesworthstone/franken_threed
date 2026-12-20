@@ -1470,6 +1470,64 @@ test(`Studio keeps queued ${webgl?'WebGL':'WebGPU'} texture lifetimes separate w
   assert.equal(map._listeners.dispose.length,0);
 });
 
+for(const webgl of [true,false])
+test(`Studio retains published ${webgl?'WebGL':'WebGPU'} pixels across a room pipeline change`,async t=>{
+  const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  t.after(()=>renderer.dispose());
+  device.createComputePipeline=desc=>({...desc,getBindGroupLayout:()=>({})});
+  const writes=[];
+  device.queue.writeTexture=({texture},bytes)=>{
+    if(texture.label==='f3d-three-textures')writes.push({texture,rgba:[...bytes]});
+  };
+  const camera=new TC.PerspectiveCamera(50,1,.1,20),scene=new TC.Scene();
+  camera.position.z=2;
+  const data=Uint8Array.of(255,0,0,255),map=new TC.DataTexture(data,1,1);
+  map.needsUpdate=true;
+  const wall=new TC.Mesh(new TC.PlaneGeometry(3,3),new TC.MeshBasicMaterial({map}));
+  const ceiling=new TC.Mesh(wall.geometry,new TC.MeshStandardMaterial());
+  scene.add(wall);
+  const compile=async root=>{
+    await renderer.compileAsync(root,camera);
+    return renderer._dispatcher.entry(root);
+  };
+  await renderer.init();
+  const open=await compile(scene);
+  data.set([0,0,255,255]);
+  scene.add(ceiling);
+  const invalid=ceiling.material.map=new TC.DataTexture(new Uint8Array(3),1,1);
+  invalid.needsUpdate=true;
+  await assert.rejects(compile(scene),{code:'THREE_TEXTURE_STORAGE'});
+  assert.equal(renderer._dispatcher.entry(scene),open);
+  assert.equal(writes[0].texture.destroyed,false);
+  ceiling.material.map=null;
+  const room=await compile(scene);
+  assert.ok(room.room && open.bridge.disposed);
+  assert.equal((await compile(scene)).bridge,room.bridge);
+  scene.remove(ceiling);
+  assert.ok(!(await compile(scene)).room && room.bridge.disposed);
+  assert.deepEqual(writes.map(w=>w.rgba),[[255,0,0,255]]);
+  assert.equal(writes[0].texture.destroyed,false);
+  map.needsUpdate=true;
+  await compile(scene);
+  assert.deepEqual(writes[1].rgba,[0,0,255,255]);
+  assert.equal(writes[0].texture,writes[1].texture);
+  map.dispose();
+  assert.equal(writes[0].texture.destroyed,true);
+  await compile(scene);
+  assert.notEqual(writes[2].texture,writes[0].texture);
+  const other=new TC.Scene();
+  other.add(wall.clone());
+  await compile(other);
+  assert.notEqual(writes[3].texture,writes[2].texture);
+  renderer._dispatcher.retire(other);
+  assert.equal(writes[3].texture.destroyed,true);
+  assert.equal(writes[2].texture.destroyed,false);
+  await renderer.dispose();
+  assert.equal(writes[2].texture.destroyed,true);
+});
+
 test('Studio retires pool and filtered room bindings when a scene becomes dry or loses its enclosure',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

@@ -5233,8 +5233,29 @@ function waterMaterial(o,m=o.material){
     || (m.transmission>0 && Math.abs(m.ior-1.333)<0.006);
 }
 
-export function isRoomPanel(obj){
-  return standardMesh(obj) && Boolean(rects(obj.geometry));
+// Validating a subdivided plane can visit hundreds of thousands of
+// triangles. Share its verified corners across selection, capture and
+// lighting until the source replaces or publishes the geometry.
+function panelRects(g,shapes){
+  const a=g?.attributes?.position,ix=g?.index,n=ix?.count??a?.count;
+  if(!a || (n!==6 && g.type!=='PlaneGeometry' && !(n===36 && g.type==='BoxGeometry')))return null;
+  if(!shapes)return rects(g);
+  const row=shapes.get(g),start=g.drawRange?.start,count=g.drawRange?.count;
+  const nx=g.parameters?.widthSegments,ny=g.parameters?.heightSegments;
+  const groups=g.type==='BoxGeometry'?g.groups:null;
+  if(groups?.length>6)return null;
+  if(row && row.a===a && row.av===a.version && row.ix===ix && row.iv===ix?.version &&
+     row.n===n && row.vertices===a.count && row.type===g.type && row.start===start && row.count===count &&
+     row.nx===nx && row.ny===ny && (!groups || groups.length===row.groups?.length &&
+       groups.every((group,i)=>group.start===row.groups[i].start && group.count===row.groups[i].count)))return row.points;
+  const points=rects(g);
+  shapes.set(g,{a,av:a.version,ix,iv:ix?.version,n,vertices:a.count,type:g.type,start,count,nx,ny,points,
+    groups:groups?.map(({start,count})=>({start,count}))});
+  return points;
+}
+
+export function isRoomPanel(obj,shapes){
+  return standardMesh(obj) && Boolean(panelRects(obj.geometry,shapes));
 }
 
 function polishedPlane(m){
@@ -5254,29 +5275,35 @@ const litMaps=['map','normalMap','emissiveMap','aoMap','alphaMap'];
 const classicMaps=[...litMaps,'specularMap','gradientMap'];
 const physicalMaps=[...litMaps,'roughnessMap','metalnessMap',
   'clearcoatMap','clearcoatNormalMap','clearcoatRoughnessMap','specularIntensityMap','specularColorMap'];
-export function roomCandidate(root,background=root.background,limits,acceptedSky) {
+export function roomCandidate(root,background=root.background,limits,acceptedSky,options) {
+  return captureRoomLayout(root,background,options)(limits,acceptedSky);
+}
+
+// WebGL can queue several different rooms before a device exists. Capture
+// geometry and material decisions now and apply the real binding limits later.
+export function captureRoomLayout(root,background=root.background,{shapes,skies,visit}={}) {
   let polished=false, singlePlane=false, rigid=false;
-  const textures=limits?.maxSampledTexturesPerShaderStage??16;
-  let fits=textures>=16 && (limits?.maxTextureDimension3D??128)>=128 &&
-    (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes && (limits?.maxBufferSize??volumeBytes)>=volumeBytes;
-  let slotsUsed=7;
-  function crowded(m){
-    const physical=m?.isMeshStandardMaterial;
-    if(!physical && !m?.isMeshPhongMaterial && !m?.isMeshToonMaterial && !m?.isMeshLambertMaterial)return false;
+  let slotsUsed=7,lastMaterial;
+  function countSlots(m){
+    if(!m || m===lastMaterial)return;
+    lastMaterial=m;
+    const physical=m.isMeshStandardMaterial;
+    if(!physical && !m.isMeshPhongMaterial && !m.isMeshToonMaterial && !m.isMeshLambertMaterial)return;
     let slots=7;
-    for(const key of physical?physicalMaps:classicMaps)if(m[key] && ++slots>textures)return true;
+    for(const key of physical?physicalMaps:classicMaps)if(m[key])slots++;
     slotsUsed=Math.max(slotsUsed,slots);
-    return false;
   }
   let count=0, glossy=false, faces=0, ordinary=0, glazing=false, water=false, sun=false, props=false;
   let planes=0, shell=false, steady=false,emitters=0,fill=false,panes=0;
-  const maps=new Set();
+  let maps;
   root.traverseVisible?.(obj=>{
+    visit?.(obj);
     if(obj.isDirectionalLight)sun=true;
     if(obj.isAmbientLight || obj.isHemisphereLight)steady=fill=true;
-    if(Array.isArray(obj.material)?obj.material.some(crowded):crowded(obj.material))fits=false;
+    if(Array.isArray(obj.material))obj.material.forEach(countSlots);
+    else countSlots(obj.material);
     if(!standardMesh(obj))return;
-    const charts=rects(obj.geometry);
+    const charts=panelRects(obj.geometry,shapes)?.length;
     if(!charts){
       if(!obj.material.transparent && !obj.material.transmission){
         props=true;
@@ -5288,46 +5315,52 @@ export function roomCandidate(root,background=root.background,limits,acceptedSky
       return;
     }
     count++;
-    faces+=charts.length;
+    faces+=charts;
     const emission=obj.material.emissive;
     if(obj.material.isMeshBasicMaterial || (emission && Math.max(emission.r,emission.g,emission.b)>0))steady=true;
-    if(charts.length===1)planes++;
+    if(charts===1)planes++;
     else if(obj.material.side===1)shell=true;
-    if(count===1 && charts.length===1 && polishedPlane(obj.material))singlePlane=true;
+    if(count===1 && charts===1 && polishedPlane(obj.material))singlePlane=true;
     for(const tex of [obj.material.map,obj.material.emissiveMap]){
-      if(tex && !tex.isRenderTargetTexture && obj.geometry.attributes[tex.channel?'uv'+tex.channel:'uv'])maps.add(tex);
+      if(tex && !tex.isRenderTargetTexture && obj.geometry.attributes[tex.channel?'uv'+tex.channel:'uv'])(maps??=new Set()).add(tex);
     }
-    if(!areaSource(obj.material))ordinary+=charts.length;
+    if(!areaSource(obj.material))ordinary+=charts;
     else emitters++;
     if(obj.material.transmission>0 || (obj.material.transparent && obj.material.opacity>0 && obj.material.opacity<1)){
-      glazing=true;panes+=charts.length;
+      glazing=true;panes+=charts;
     }
-    if(charts.length===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
-    if(charts.length===1 && waterMaterial(obj))water=true;
+    if(charts===1 && !obj.material.transparent && obj.material.roughness<0.4)glossy=true;
+    if(charts===1 && waterMaterial(obj))water=true;
   });
-  const image=acceptedSky===undefined?panoramaSource(background):acceptedSky;
-  // A showroom floor is a reflector, not an enclosure. Keep the source
-  // environment and forward lighting, including on the receiver itself.
-  if(count===1 && singlePlane && rigid && fits && !water)
-    return {singlePlane:true,glossy:true,...(image?{panorama:true}:{}),...(acceptedSky?.width===SKY_DETAIL?{detailedSky:true}:{})};
-  const detail=image && skyResolution(image)===SKY_DETAIL;
+  const mapCount=Math.min(maps?.size??0,2*(faces>LIMIT?LIT_LIMIT:LIMIT));
+  const image=panoramaSource(background);
+  const width=image?(skies && publishedSky(skies,background))?.width??skyResolution(image):0;
   // A dense field of boxes alone isn't evidence of a room. For an actual
   // enclosure keep the same bounded atlas even as more objects arrive.
   const architecture=water || planes>=2 || shell;
-  // Only add filter bindings where the existing material paths all fit.
-  // The seven reserved slots already include a mirror, depth and volume.
-  const extra=fits && limits?.maxSamplersPerShaderStage>=16?textures-slotsUsed-(water?2:0):0;
-  const filteredContacts=extra>=1 && rigid && (water || sun);
-  return count>=2 && (architecture || (ordinary<=LIMIT && faces<=LIT_LIMIT)) ? {glossy:glossy||water,
-    ...(extra>Number(filteredContacts) && props && limits?.maxStorageTexturesPerShaderStage>=1?{filteredProbes:true}:{}),
-    ...(!water && fits && ((sun && (steady || image)) || emitters>1 || (emitters && (fill || image)))?{mixedDaylight:true}:{}),
-    ...(filteredContacts?{filteredContacts:true}:{}),
-    ...(fits && (water?rigid && slotsUsed+2<=textures:polished)?{volume:true}:{}),
-    ...(image && !water?{panorama:true}:{}),
-    ...(maps.size>4?{mapCount:maps.size}:{}),
-    ...(detail?{detailedSky:true}:{}),
-    ...(faces>LIMIT?{large:true}:{}),...(glazing?{glazing}: {}),...(panes>1 && sun?{layered:true}:{}),
-    ...(water?{water}:{}),...(sun&&props?{propShadows:true}:{})} : null;
+  return (limits,acceptedSky)=>{
+    const sky=acceptedSky===undefined?width:acceptedSky?.width??0;
+    const textures=limits?.maxSampledTexturesPerShaderStage??16;
+    const fits=textures>=Math.max(16,slotsUsed) && (limits?.maxTextureDimension3D??128)>=128 &&
+      (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes && (limits?.maxBufferSize??volumeBytes)>=volumeBytes;
+    // A showroom floor is a reflector, not an enclosure. Keep the source
+    // environment and forward lighting, including on the receiver itself.
+    if(count===1 && singlePlane && rigid && fits && !water)
+      return {singlePlane:true,glossy:true,...(sky?{panorama:true}:{}),...(acceptedSky?.width===SKY_DETAIL?{detailedSky:true}:{})};
+    // The seven reserved slots already include a mirror, depth and volume.
+    const extra=fits && limits?.maxSamplersPerShaderStage>=16?textures-slotsUsed-(water?2:0):0;
+    const filteredContacts=extra>=1 && rigid && (water || sun);
+    return count>=2 && (architecture || (ordinary<=LIMIT && faces<=LIT_LIMIT)) ? {glossy:glossy||water,
+      ...(extra>Number(filteredContacts) && props && limits?.maxStorageTexturesPerShaderStage>=1?{filteredProbes:true}:{}),
+      ...(!water && fits && ((sun && (steady || sky)) || emitters>1 || (emitters && (fill || sky)))?{mixedDaylight:true}:{}),
+      ...(filteredContacts?{filteredContacts:true}:{}),
+      ...(fits && (water?rigid && slotsUsed+2<=textures:polished)?{volume:true}:{}),
+      ...(sky && !water?{panorama:true}:{}),
+      ...(mapCount>4?{mapCount}:{}),
+      ...(sky===SKY_DETAIL?{detailedSky:true}:{}),
+      ...(faces>LIMIT?{large:true}:{}),...(glazing?{glazing}: {}),...(panes>1 && sun?{layered:true}:{}),
+      ...(water?{water}:{}),...(sun&&props?{propShadows:true}:{})} : null;
+  };
 }
 
 
@@ -5529,12 +5562,21 @@ function roomMap(maps,tex,allowRanges){
 const roomColorMap=(tex,m)=>tex && (tex.type===1009 ||
   m.isMeshBasicMaterial && !m.transparent && (tex.type===1015 || tex.type===1016));
 
+// A visible light can be loaded before the rest of a room. Remember its
+// camera publication before a later CPU edit or WebGL range consumption.
+export function rememberPanelEmission(maps,shapes,webgl,object,m){
+  const tex=m.isMeshBasicMaterial?m.map:m.emissiveMap;
+  if(tex?.version>0 && maps.get(tex)?.version!==tex.version && !tex.isVideoTexture &&
+     !tex.isCubeTexture && !tex.isCompressedTexture && object && standardMesh(object,m) &&
+     panelRects(object.geometry,shapes))roomMap(maps,tex,webgl);
+}
+
 // Queued materials preserve public texture identity. Keep only the bounded
 // light transport inputs here, without consuming camera upload ranges.
 // Stage new records until the entire frame fits, including its sky.
-export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataMaps){
+export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataMaps,shapes){
   const instances=frame.instanceFrame;
-  let masks;
+  let masks,lighting;
   for(const [object,source] of frame.objects){
     const view=instances?.objects.get(object);
     if(instances && !view)continue;
@@ -5545,15 +5587,17 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
     const mask=Object.getOwnPropertyDescriptor(m,'emissiveMap')?.value;
     if(!(base || mask) || !standardMesh(object,m) ||
         nodeFrame?.fixedGeometries?.get(object)===null && !nodeFrame.roomPanels?.has(object) ||
-        !rects(object.geometry))continue;
-    if(!masks){
+        !panelRects(object.geometry,shapes))continue;
+    if(lighting===undefined){
       const profile=room();
-      if(!profile || profile.singlePlane)return;
+      lighting=!!profile && !profile.singlePlane;
+      if(!lighting && !dataMaps)return;
     }
     const emits=m.emissiveIntensity && (m.emissive?.r || m.emissive?.g || m.emissive?.b);
-    for(const tex of [emits && mask,roomColorMap(base,m) && base]){
+    for(const tex of [(emits || dataMaps?.has(mask)) && mask,roomColorMap(base,m) && base]){
       if(!tex?.isTexture || !tex.matrix || tex.isRenderTargetTexture ||
          tex.isVideoTexture || tex.isCompressedTexture || tex.isCubeTexture)continue;
+      if(!lighting && (!dataMaps.has(tex) || tex!==mask && !m.isMeshBasicMaterial))continue;
       // A prop sharing the texture still needs its own mirror geometry.
       if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
       if(masks?.has(tex))continue;
@@ -5570,7 +5614,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
 export function createSurfaceLight(device,{glossy=false,glazing=false,layered=false,water=false,panorama=false,propShadows=false,
-  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={},maps=new WeakMap(),skies=new WeakMap()) {
+  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={},maps=new WeakMap(),skies=new WeakMap(),shapes=new WeakMap()) {
   glossy ||= water || singlePlane;
   glazing ||= water;
   // Use the larger layout only for rooms with many faces. Shader
@@ -6003,18 +6047,17 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   const patches=new Float32Array(48);
   let patchCount=0;
   function groupFor(o,source,m) {
-    const g=o.geometry, a=g.attributes.position, ix=g.index, e=o.matrixWorld.elements;
-    if(!a || ((ix?.count??a.count)>36 && g.type!=='PlaneGeometry'))return null;
+    const points=panelRects(o.geometry,shapes);
+    if(!points)return null;
+    const e=o.matrixWorld.elements;
     let rec=cache.get(source);
-    if(!rec || rec.a!==a || rec.ix!==ix || rec.av!==a.version || rec.iv!==ix?.version ||
-      rec.start!==g.drawRange?.start || rec.count!==g.drawRange?.count){
-      rec={a,ix,av:a.version,iv:ix?.version,points:rects(g),start:g.drawRange?.start,count:g.drawRange?.count};
+    if(rec?.points!==points){
+      rec={points};
       cache.set(source,rec);
     }
-    if(!rec.points)return null;
     const back=m.side===1;
     if(!rec.e || rec.back!==back || !rec.e.every((x,i)=>e[i]===x)){
-      const world=rec.points.map(p=>panel(p,e));
+      const world=points.map(p=>panel(p,e));
       // BackSide boxes are common room shells. Sample the visible
       // hemisphere and select the receiving wall with the same normal.
       if(back)for(const face of world)if(face)face.n=face.n.map(x=>-x);
@@ -6642,7 +6685,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     setFramePressure(value){framePressure=value;},
     // Keep the shader route stable as roughness changes. The chart ID
     // and the virtual view control whether this frame receives a hit.
-    planeReceiver:singlePlane?isRoomPanel:null,
+    planeReceiver:singlePlane?o=>isRoomPanel(o,shapes):null,
     planeRoughness:singlePlane?mirror.planeRoughness:null,
     get panelLighting(){return hasEmission && panelWeight===1;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]>=2,

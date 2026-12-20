@@ -1269,6 +1269,13 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
       try{
         if(basic){renderer.render(scene,camera);await renderer.waitForGPU();}
         scene.add(panel);
+        if(basic){
+          // A placeholder can finish loading without changing the mesh count.
+          const plane=panel.geometry;
+          panel.geometry=new T.SphereGeometry(.35,10,6);
+          for(let i=0;i<2;i++){renderer.render(scene,camera);await renderer.waitForGPU();}
+          panel.geometry=plane;
+        }
         render(.25);
         mask.image.data.set([255,0,0,255,0,255,0,255]);render(.25);
         mask.needsUpdate=true;render(.25);render(.75);
@@ -1282,7 +1289,11 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
         ctx.fillStyle='white';ctx.fillRect(0,0,8,8);renderer.render(scene,camera);
         image.needsUpdate=true;renderer.render(scene,camera);
         material[slot]=mask;
+        // The device may still be initializing. Hiding the light now must
+        // leave the layout and pixels of every earlier frame intact.
+        if(!basic){material.visible=false;renderer.render(scene,camera);}
         await renderer.waitForGPU();
+        material.visible=true;
         const ranges=mask.updateRanges.length;
         render(.75);await renderer.waitForGPU();
         mask.clearUpdateRanges();mask.needsUpdate=true;render(.75);await renderer.waitForGPU();
@@ -1291,8 +1302,42 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
         const hdr=material[slot]=new T.DataTexture(Uint16Array.of(0,0,0x3c00,0x3c00),1,1,T.RGBAFormat,T.HalfFloatType);
         renderer.render(scene,camera);
         hdr.needsUpdate=true;renderer.render(scene,camera);await renderer.waitForGPU();
-        const f=renderer.info.f3d;
-        return [f.route,f.presentedRenders,f.visualPreset.surfaceLight.charts,uploads,ranges];
+        const f=renderer.info.f3d,charts=f.visualPreset.surfaceLight.charts;
+        let growth=0;
+        if(!basic){
+          // Fill all four default slots, then add and remove a fifth mask
+          // off camera. Keep the larger allocation when the mask goes away.
+          material.emissiveMap=null;
+          for(let i=0;i<4;i++){
+            const map=new T.DataTexture(Uint8Array.of(255,255,255,255),1,1);
+            map.needsUpdate=true;
+            const p=new T.Mesh(new T.PlaneGeometry(.8,.8),new T.MeshStandardMaterial({map}));
+            p.position.set(-2.7+1.55*i,1.25,-2.95);scene.add(p);
+          }
+          render(.25);await renderer.waitForGPU();
+          const base=f.visualPreset.surfaceLight.bytes;
+          material.emissiveMap=mask;render(.25);render(.75);
+          material.emissiveMap=null;render(.75);
+          await renderer.waitForGPU();
+          growth=f.visualPreset.surfaceLight.bytes-base;
+          material.emissiveMap=mask;render(.75);await renderer.waitForGPU();
+        }
+        const after=f.visualPreset.surfaceLight.charts;
+        if(!basic){
+          // The lamp loads first. Adding a receiver cannot publish an
+          // unrequested blue edit to either the light or its camera image.
+          const studio=new T.Scene();
+          studio.add(panel);
+          const lamp=material.emissiveMap=new T.DataTexture(Uint8Array.of(255,0,0,255),1,1);
+          lamp.needsUpdate=true;
+          camera.lookAt(0,panel.position.y,0);renderer.render(studio,camera);
+          lamp.image.data.set([0,0,255,255]);
+          studio.add(floor,new T.AmbientLight(0xffffff,.02));
+          camera.lookAt(0,0,0);renderer.render(studio,camera);await renderer.waitForGPU();
+          floor.visible=false;camera.lookAt(0,panel.position.y,0);renderer.render(studio,camera);await renderer.waitForGPU();
+          floor.visible=true;camera.lookAt(0,0,0);lamp.needsUpdate=true;renderer.render(studio,camera);await renderer.waitForGPU();
+        }
+        return [f.route,f.presentedRenders,charts,uploads,ranges,growth,after];
       }finally{renderer.dispose();}
     }
   `);
@@ -1300,15 +1345,18 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  assert.deepEqual(presented,[14,15].map(n=>['general-webgpu',n,2,0,Number(webgl)]));
+  assert.deepEqual(presented,[['general-webgpu',24,2,0,Number(webgl),4*(128**2+16**2),6],
+    ['general-webgpu',17,2,0,Number(webgl),0,2]]);
   const colors=frames.map(([r,g,b])=>{
     if(Math.max(r,g,b)<50)return 'dark';
     if(Math.min(r,g,b)>180 && Math.max(r,g,b)-Math.min(r,g,b)<10)return 'white';
     return r>Math.max(g,b)+40?'red':g>Math.max(r,b)+40?'green':b>Math.max(r,g)+40?'blue':'other';
   });
   const right=webgl?'green':'white';
-  const expected=['dark','dark','red','green',right,'blue','dark','dark','white',right,'white','green','dark','blue'];
-  assert.deepEqual(colors,[...expected,'dark',...expected],JSON.stringify(frames));
+  const queued=['dark','dark','red','green',right,'blue','dark','dark','white'];
+  const reused=[right,'white','green','dark','blue'];
+  assert.deepEqual(colors,[...queued,'dark',...reused,'white','blue','green','white','green','red','red','red','blue',
+    'dark','dark','dark',...queued,...reused],JSON.stringify(frames));
 });
 
 for(const webgl of [true,false])
