@@ -202,7 +202,10 @@ function inspectorStub() {
 // upload alive until the last draw of that lifetime has been submitted.
 function studioTextureHistory() {
   const watches = new WeakMap(), refs = new Set(), pending = new WeakMap();
-  const collected = new FinalizationRegistry(ref => refs.delete(ref));
+  const collected = new FinalizationRegistry(lifetime => {
+    refs.delete(lifetime.ref);
+    for (const release of lifetime.releases) release();
+  });
   function retire() {
     const lifetime = watches.get(this);
     if (!lifetime) return;
@@ -220,14 +223,47 @@ function studioTextureHistory() {
       const ref = new WeakRef(texture);
       lifetime = {ref, pending: 0, retired: false, releases: new Set()};
       texture.addEventListener('dispose', retire);
-      watches.set(texture, lifetime); refs.add(ref); collected.register(texture, ref, ref);
+      watches.set(texture, lifetime); refs.add(ref); collected.register(texture, lifetime, ref);
     }
     return lifetime;
   }
   class LightingHistory extends WeakMap {
     set(texture, record) { watch(texture); return super.set(texture, record); }
   }
-  const maps = new LightingHistory(), skies = new LightingHistory(), shapes = new WeakMap();
+  class PanelHistory extends WeakMap {
+    // WebGL clones have individual Texture.version gates but compatible
+    // Source storage. Replace the record, leaving queued draws untouched.
+    sources = new WeakMap();
+    version(texture) { return watches.get(texture)?.mapVersion; }
+    shared(storage, publish) {
+      const [source, key] = storage;
+      const peers = this.sources.get(source);
+      if (!peers) return;
+      for (const ref of peers) {
+        const texture = ref.deref(), record = this.get(texture);
+        if (!record || watches.get(texture)?.ref !== ref || record.storage?.[0] !== source) {
+          peers.delete(ref);
+        } else if (record.storage[1] === key) {
+          if (!publish) return record;
+          super.set(texture, publish);
+        }
+      }
+    }
+    set(texture, record) {
+      const lifetime = watch(texture);
+      if (record.storage) {
+        if (lifetime.mapVersion === texture.version || texture.source.dataReady === false) return this;
+        lifetime.mapVersion = texture.version;
+        const [source] = record.storage;
+        let peers = this.sources.get(source);
+        if (!peers) this.sources.set(source, peers = new Set());
+        this.shared(record.storage, record);
+        peers.add(lifetime.ref);
+      }
+      return super.set(texture, record);
+    }
+  }
+  const maps = new PanelHistory(), skies = new LightingHistory(), shapes = new WeakMap();
   return {maps, skies, shapes, pending, watch, dispose() {
     for (const ref of refs) {
       ref.deref()?.removeEventListener('dispose', retire);
@@ -626,6 +662,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             // Canvas preparations are serialized. Carry the published textures
             // across a pipeline change only within this device and scene.
             const textureState = enhance && forwardStudio && sourceScene ? previous?.textureState ?? {
+              watchMap: owner._studioTextures.watch,
               rememberEmitter: rememberPanelEmission.bind(null, owner._roomMaps, owner._roomShapes, owner._shaderEncodedOutput),
             } : undefined;
             let bridge;
@@ -3606,11 +3643,12 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         for (const [texture, {record}] of captured.masks)
           if (record) this._roomMaps.set(texture, record);
         frame.roomMasks = captured.masks;
-        for (const binding of captured.masks.values()) {
-          if (binding.record?.pixels) binding.record.pending++;
-          else binding.record = null;
+        for (const [texture, binding] of captured.masks) {
+          if (binding.record?.storage) binding.record = this._roomMaps.get(texture);
+          if (binding.record?.pixels) {
+            if (binding.record.pending++ === 0) this._nodeCaptureBytes += binding.record.pixels.byteLength;
+          } else binding.record = null;
         }
-        this._nodeCaptureBytes += remaining - captured.remaining;
       }
     }
     _defer(request) {

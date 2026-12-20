@@ -1528,6 +1528,62 @@ test(`Studio retains published ${webgl?'WebGL':'WebGPU'} pixels across a room pi
   assert.equal(writes[2].texture.destroyed,true);
 });
 
+for(const webgl of [true,false])
+test(`Studio switches ${webgl?'WebGL':'WebGPU'} panels without republishing CPU edits or losing cloned storage`,async t=>{
+  const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{
+    visualPreset:'studio',forwardStudio:true,scene:{texture:{maxTextures:2,maxTextureBytes:16}},
+  });
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  t.after(()=>renderer.dispose());
+  const writes=[];
+  device.queue.writeTexture=({texture},bytes)=>{
+    if(texture.label==='f3d-three-textures')writes.push({texture,rgba:[...bytes]});
+  };
+  const camera=new TC.PerspectiveCamera(50,1,.1,20),scene=new TC.Scene();
+  camera.position.z=2;
+  const red=[255,0,0,255],green=[0,255,0,255],blue=[0,0,255,255];
+  const data=Uint8Array.of(...red,...green),map=new TC.DataTexture(data,2,1);
+  map.needsUpdate=true;
+  const clone=map.clone(),material=new TC.MeshBasicMaterial({map});
+  scene.add(new TC.Mesh(new TC.PlaneGeometry(3,3),material));
+  await renderer.init();
+  const prepare=tex=>{material.map=tex;return renderer.compileAsync(scene,camera);};
+  const pixels=tex=>renderer._roomMaps.get(tex).pixels;
+  const first=tex=>[...pixels(tex).slice(0,4)];
+  await prepare(map);
+  const original=pixels(map);
+  await prepare(clone);
+  data.set(blue);data.set(red,4);
+  if(webgl)clone.addUpdateRange(0,4);
+  clone.needsUpdate=true;
+  await prepare(clone);
+  assert.deepEqual(first(clone),blue);
+  assert.deepEqual([...pixels(clone).slice(508,512)],webgl?green:red);
+  assert.deepEqual([...original.slice(0,4)],red);
+  data.fill(0);
+  await prepare(map);
+  assert.deepEqual(first(map),webgl?blue:red);
+  assert.equal(writes.length,webgl?2:3);
+  assert.equal(writes.at(-1).texture===writes[0].texture,webgl);
+  const owner=renderer._dispatcher.entry(scene).textureState.owner;
+  assert.equal(owner.diagnostics.textureBytes,webgl?8:16);
+  const separate=map.clone();
+  separate.wrapR=TC.RepeatWrapping;
+  await assert.rejects(prepare(separate),{code:'THREE_TEXTURE_LIMIT'});
+  assert.equal(owner.diagnostics.textures,2);
+  clone.dispose();
+  assert.equal(writes.at(-1).texture.destroyed,!webgl);
+  await prepare(separate);
+  assert.notEqual(writes.at(-1).texture,writes[0].texture);
+  assert.deepEqual(first(separate),[0,0,0,0]);
+  await prepare(map);
+  assert.deepEqual(first(map),webgl?blue:red);
+  map.dispose();separate.dispose();
+  assert.equal(owner.diagnostics.textureBytes,0);
+  assert.ok(writes.every(w=>w.texture.destroyed));
+});
+
 test('Studio retires pool and filtered room bindings when a scene becomes dry or loses its enclosure',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

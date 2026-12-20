@@ -734,7 +734,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,webgpuMaps=false,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,webgpuMaps=false,watchMap=null,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -743,7 +743,7 @@ export function createGpuThreeTextures(device,{
   integer(minAnisotropy,1,16,'minimum anisotropy');
   const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,webglVersioning,minAnisotropy,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
     maxDimension:device?.limits?.maxTextureDimension2D??32768,maxDimension3D:device?.limits?.maxTextureDimension3D??1,maxLayers:device?.limits?.maxTextureArrayLayers??1});
-  const records=new Map(),sources=new Map(),pipelines=new Map(),samplers=new Map();
+  const records=new WeakMap(),residents=new Set(),sources=new Map(),pipelines=new Map(),samplers=new Map();
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;
   const stopped=new Promise((_,reject)=>{rejectStop=reject;});stopped.catch(()=>{});
   const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0,conditionedUploads:0};
@@ -825,6 +825,13 @@ export function createGpuThreeTextures(device,{
     // WebGPU Textures.updateTexture versions each Texture independently.
     // Clones sharing a CPU Source may have different published pixels.
     if(d.fixedMap)d.key+='/'+t.id;
+    // WebGLTextures.getTextureCacheKey distinguishes source options even
+    // when they lower to the same sampler (e.g. wrapR on a 2D texture).
+    if(webglVersioning && d.viewDimension==='2d' && !d.video){
+      const tex=input?.view??t;
+      d.key+='/'+[tex.wrapS,tex.wrapT,tex.wrapR||0,tex.magFilter,tex.minFilter,tex.anisotropy,tex.internalFormat,
+        tex.format,tex.type,tex.generateMipmaps,tex.premultiplyAlpha,tex.flipY,tex.unpackAlignment,tex.colorSpace].join();
+    }
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.
     if(webglVersioning&&d.video&&!d.nativeMedia&&t.version===0&&
@@ -839,19 +846,28 @@ export function createGpuThreeTextures(device,{
     r.description=Object.freeze({...description,sampler:Object.freeze({...d.sampler})});
   }
   function live(){if(disposed)fail('DISPOSED','Texture owner is disposed');if(terminal)throw terminal;}
-  function drop(t){const r=records.get(t);if(!r)return;
+  // Studio's lifetime holds only a WeakRef. A material can switch away
+  // and then back without publishing new pixels. Charge the resident
+  // allocation until the last source owner releases it.
+  const target=r=>r.texture??r.lifetime.ref.deref();
+  const listener=r=>()=>{
+    if(busy)fail('REENTRANT','Cannot dispose source during upload');
+    drop(target(r),r);
+  };
+  function drop(t,r=records.get(t)){if(!r||!residents.delete(r))return;
     if(r.lifetime)r.lifetime.releases.delete(r.listener);
     else t.removeEventListener('dispose',r.listener);
-    records.delete(t);
+    if(t)records.delete(t);
     if(webglVersioning){
       for(const [registry,key] of [[webglResidencies,t],[webglSourceResidencies,r.resource.source]]){
+        if(!key)continue;
         const owners=registry.get(device),count=owners.get(key)-1;if(count)owners.set(key,count);else owners.delete(key);
       }
     }
     if(--r.resource.refs===0){const a=r.resource;if(!a.external)a.texture.destroy();textureBytes-=a.bytes;sources.get(a.source)?.delete(a.key);
       replaceShape(a,null);a.conditioned=null;
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
-  function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const t of [...records.keys()])drop(t);
+  function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const r of residents)drop(target(r),r);
     for(const variants of sources.values())for(const r of variants.values())if(!r.external)r.texture.destroy();
     sources.clear();textureBytes=0;pipelines.clear();samplers.clear();mipSampler=null;}
   function stop(error){if(!terminal){terminal=error;release();rejectStop(error);}return terminal;}
@@ -904,6 +920,12 @@ export function createGpuThreeTextures(device,{
       pairUploads.set(hint.normalTexture,null);
   }
   function validatePlans(list,uploading=false){
+    // A finalizer may still be queued. Reclaim dead entries before a
+    // capacity check could reject an otherwise admissible upload.
+    if(watchMap && (residents.size+list.length>maxTextures ||
+        textureBytes+list.reduce((sum,{d})=>sum+d.bytes,0)>maxTextureBytes)){
+      for(const r of residents)if(!target(r))drop(undefined,r);
+    }
     let addedBytes=0,addedCount=0;const newKeys=new Map();
     for(const {t,d} of list){
       if(d.imagesPending)fail('NOT_READY','Captured source image is still preparing');
@@ -917,7 +939,7 @@ export function createGpuThreeTextures(device,{
         if(!keys.has(d.key)){keys.add(d.key);addedBytes+=d.bytes;}
       }
     }
-    if(records.size+addedCount>maxTextures||textureBytes+addedBytes>maxTextureBytes)fail('LIMIT','Aggregate texture residency budget exceeded');
+    if(residents.size+addedCount>maxTextures||textureBytes+addedBytes>maxTextureBytes)fail('LIMIT','Aggregate texture residency budget exceeded');
   }
   function match(t,d){const r=records.get(t);return r&&r.resource.source===d.source&&r.resource.key===d.key?r:null;}
   function ranges(t,width){
@@ -1598,11 +1620,15 @@ export function createGpuThreeTextures(device,{
             created=true;
           }
           resource.refs++;drop(t);
-          r={resource,version:-1,listener:()=>{if(busy)fail('REENTRANT','Cannot dispose source during upload');drop(t);}};
+          r={resource,version:-1};
           // A deferred draw can install this residency after the public
           // texture has already been disposed and reused for another frame.
           r.lifetime=queuedDataMap?.(t)?.publication.lifetime;
-          records.set(t,r);
+          if(watchMap && !r.lifetime && d.viewDimension==='2d' && !d.video && !d.externalTexture &&
+             !d.manual && !d.blockUploads && !d.nativeAllocation && d.channels===4)r.lifetime=watchMap(t);
+          if(!r.lifetime?.ref)r.texture=t;
+          r.listener=listener(r);
+          records.set(t,r);residents.add(r);
           if(r.lifetime)r.lifetime.releases.add(r.listener);
           else t.addEventListener('dispose',r.listener);
           if(webglVersioning)for(const [registry,key] of [[webglResidencies,t],[webglSourceResidencies,resource.source]]){
@@ -1707,9 +1733,17 @@ export function createGpuThreeTextures(device,{
         if(validation){pending=Promise.all([pending,validation]).then(()=>{}).catch(error=>{throw stop(error);});pending.catch(()=>{});}
       }
     },
-    retain(input){live();if(busy)fail('REENTRANT','Cannot evict during upload');const keep=new Set(input);for(const t of [...records.keys()])if(!keep.has(t))drop(t);},
+    retain(input){
+      live();if(busy)fail('REENTRANT','Cannot evict during upload');
+      const keep=new Set(input);
+      for(const r of residents){
+        if(watchMap && r.lifetime && r.version>0)continue;
+        const t=target(r);
+        if(!keep.has(t))drop(t,r);
+      }
+    },
     get disposed(){return disposed;},get failed(){return terminal!==null;},
-    get diagnostics(){return Object.freeze({...stats,textureBytes,textures:records.size,resources:[...sources.values()].reduce((n,m)=>n+m.size,0)});},
+    get diagnostics(){return Object.freeze({...stats,textureBytes,textures:residents.size,resources:[...sources.values()].reduce((n,m)=>n+m.size,0)});},
     get validation(){live();return Promise.race([pending,stopped]).then(()=>{live();});},
     async whenIdle(fence){live();try{const done=fence?.device===device?fence.done:device.queue.onSubmittedWorkDone();await Promise.race([Promise.all([pending,done]),stopped]);live();return api;}catch(e){if(!disposed)stop(e);throw e;}},
     dispose(){if(busy)fail('REENTRANT','Cannot dispose during upload');if(!disposed){disposed=true;release();rejectStop(new ThreeTextureError('DISPOSED','Texture owner is disposed'));}},

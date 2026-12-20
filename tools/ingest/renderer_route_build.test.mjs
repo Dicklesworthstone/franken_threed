@@ -1336,6 +1336,15 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
           camera.lookAt(0,0,0);renderer.render(studio,camera);await renderer.waitForGPU();
           floor.visible=false;camera.lookAt(0,panel.position.y,0);renderer.render(studio,camera);await renderer.waitForGPU();
           floor.visible=true;camera.lookAt(0,0,0);lamp.needsUpdate=true;renderer.render(studio,camera);await renderer.waitForGPU();
+          // The second, dim lamp can change the first lamp's WebGL storage
+          // in this very frame. A WebGPU clone has its own upload history.
+          const twin=panel.clone();
+          twin.material=material.clone();twin.position.x=2.1;twin.material.emissiveIntensity=.1;
+          const copy=twin.material.emissiveMap=lamp.clone();
+          studio.add(twin);renderer.render(studio,camera);await renderer.waitForGPU();
+          copy.image.data.set([255,0,0,255]);copy.needsUpdate=true;
+          renderer.render(studio,camera);await renderer.waitForGPU();
+          twin.visible=false;renderer.render(studio,camera);await renderer.waitForGPU();
         }
         return [f.route,f.presentedRenders,charts,uploads,ranges,growth,after];
       }finally{renderer.dispose();}
@@ -1345,7 +1354,7 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  assert.deepEqual(presented,[['general-webgpu',24,2,0,Number(webgl),4*(128**2+16**2),6],
+  assert.deepEqual(presented,[['general-webgpu',27,2,0,Number(webgl),4*(128**2+16**2),6],
     ['general-webgpu',17,2,0,Number(webgl),0,2]]);
   const colors=frames.map(([r,g,b])=>{
     if(Math.max(r,g,b)<50)return 'dark';
@@ -1355,8 +1364,9 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   const right=webgl?'green':'white';
   const queued=['dark','dark','red','green',right,'blue','dark','dark','white'];
   const reused=[right,'white','green','dark','blue'];
+  const original=webgl?'red':'blue';
   assert.deepEqual(colors,[...queued,'dark',...reused,'white','blue','green','white','green','red','red','red','blue',
-    'dark','dark','dark',...queued,...reused],JSON.stringify(frames));
+    'blue',original,original,'dark','dark','dark',...queued,...reused],JSON.stringify(frames));
 });
 
 for(const webgl of [true,false])

@@ -5526,35 +5526,38 @@ function poolShelter(words,at,count) {
 
 // Publish one lighting copy per texture version. The history belongs to
 // the renderer so a cold queue can capture it before a bridge exists.
-function readRoomMap(record,texture,webgl,input){
+function readRoomMap(maps,texture,webgl,input){
+  const record=maps.get(texture);
   const tex=input?.view??texture;
   if(tex.source?.dataReady===false)return record;
-  if(!record || record.version!==tex.version){
+  if(!record || (maps.version?.(texture)??record.version)!==tex.version){
     const {width,height}=tex.image??{};
     // r186 WebGLTextures.getTextureCacheKey selects fresh storage after
     // sampler or unpack changes. Unwritten rows then start at zero.
-    const storage=webgl && tex.isDataTexture?[texture.source,tex.wrapS,tex.wrapT,tex.wrapR,tex.magFilter,tex.minFilter,
+    const storage=webgl && texture.source?[texture.source,[tex.wrapS,tex.wrapT,tex.wrapR||0,tex.magFilter,tex.minFilter,
       tex.anisotropy,tex.internalFormat,tex.format,tex.type,tex.generateMipmaps,tex.premultiplyAlpha,
-      tex.flipY,tex.unpackAlignment,tex.colorSpace]:null;
+      tex.flipY,tex.unpackAlignment,tex.colorSpace].join()]:null;
+    const previous=storage && (maps.shared?.(storage)??record);
+    const same=previous?.storage && previous.width===width && previous.height===height &&
+      storage[0]===previous.storage[0] && storage[1]===previous.storage[1];
+    if(same && previous.sourceVersion!==undefined && previous.sourceVersion===tex.source.version)return previous;
     const ranged=webgl && tex.updateRanges?.length;
-    const same=ranged && record?.storage && record.width===width && record.height===height &&
-      storage?.every((value,i)=>value===record.storage[i]);
-    const pixels=mapPixels(tex,same?record.pixels:null,ranged,webgl && !input?.publication.ready);
+    const pixels=mapPixels(tex,same?previous.pixels:null,ranged,webgl && !input?.publication.ready);
     // Data textures retain source centers. The canvas path already
     // rasterized its image at the target resolution.
     const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
     const hdr=pixels instanceof Uint32Array;
     // A grid inferred from the live array would reveal unpublished edits.
     const raw=!ranged && !tex.premultiplyAlpha && !(storage && tex.unpackAlignment===8 && width%2);
-    return {version:tex.version,width,height,pixels,small,hdr,storage,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels,raw),pending:0};
+    return {version:tex.version,sourceVersion:tex.source?.version,width,height,pixels,small,hdr,storage,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels,raw),pending:0};
   }
   return record;
 }
 
 function roomMap(maps,tex,allowRanges){
   if(!tex?.matrix || tex.isRenderTargetTexture)return null;
-  const previous=maps.get(tex),record=readRoomMap(previous,tex,allowRanges);
-  if(record!==previous)maps.set(tex,record);
+  const record=readRoomMap(maps,tex,allowRanges);
+  if(record && (record!==maps.get(tex) || record.storage && maps.version && maps.version(tex)!==tex.version))maps.set(tex,record);
   return record?.pixels?record:null;
 }
 
@@ -5566,7 +5569,7 @@ const roomColorMap=(tex,m)=>tex && (tex.type===1009 ||
 // camera publication before a later CPU edit or WebGL range consumption.
 export function rememberPanelEmission(maps,shapes,webgl,object,m){
   const tex=m.isMeshBasicMaterial?m.map:m.emissiveMap;
-  if(tex?.version>0 && maps.get(tex)?.version!==tex.version && !tex.isVideoTexture &&
+  if(tex?.version>0 && (maps.version?.(tex)??maps.get(tex)?.version)!==tex.version && !tex.isVideoTexture &&
      !tex.isCubeTexture && !tex.isCompressedTexture && object && standardMesh(object,m) &&
      panelRects(object.geometry,shapes))roomMap(maps,tex,webgl);
 }
@@ -5601,7 +5604,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
       // A prop sharing the texture still needs its own mirror geometry.
       if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
       if(masks?.has(tex))continue;
-      const record=tex.version>0?readRoomMap(maps.get(tex),tex,webgl,dataMaps?.get(tex)):null;
+      const record=tex.version>0?readRoomMap(maps,tex,webgl,dataMaps?.get(tex)):null;
       if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
       (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,magFilter:tex.magFilter,
         repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});
@@ -6190,7 +6193,17 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     used=emissionEnd=0;
     let glass=0, mirrorId=-1, largest=0, waterId=-1, waterArea=0, surface=null, pool=null, medium=null;
     let emitted=0,independentSky=false,otherEmission=false,lastPanel=0,areaCount=0;
-    for(const {source,o,m,group,trans} of receivers(meshes,roomPanels,materialFor)){
+    const panels=receivers(meshes,roomPanels,materialFor);
+    // A later WebGL clone may update storage sampled by the first panel.
+    // Resolve changes before reading any chart. Queued bindings already
+    // selected their immutable records at admission.
+    if(useRanges && maps.shared && !singlePlane)for(const {m} of panels){
+      const a=m.map,b=m.emissiveMap;
+      if(a?.version>0 && !masks?.has(a) && maps.version(a)!==a.version && roomColorMap(a,m))roomMap(maps,a,true);
+      if(b?.version>0 && !masks?.has(b) && maps.version(b)!==b.version && m.emissiveIntensity &&
+         (m.emissive.r || m.emissive.g || m.emissive.b))roomMap(maps,b,true);
+    }
+    for(const {source,o,m,group,trans} of panels){
       const {faces}=group;
       const g=o.geometry;
       ids.set(source,count);

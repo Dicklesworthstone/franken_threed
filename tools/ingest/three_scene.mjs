@@ -816,7 +816,7 @@ export async function createGpuThreeScene(device,scene,{
   const studioMaps=renderOptions.visualQuality?.forwardStudio===true;
   const webgpuMaps=studioMaps&&!programSupport;
   const ownedTextures=()=>textureOwner??=textureState.owner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,
-    queuedDataMap:queuedMap(textureState),
+    queuedDataMap:queuedMap(textureState),watchMap:textureState.watchMap,
     webgpuMaps,
     ...(conditioningHints?{conditioningHints,roughnessSources,cutoutSources}:{})});
   const textureBindings=createThreeTextureBindings(device,{
