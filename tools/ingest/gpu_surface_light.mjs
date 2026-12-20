@@ -75,7 +75,7 @@ struct Room {
   rim: array<vec2f,ROOM_RIM>, // dry times for the exposed film and porous substrate
   boxCount: vec4f, // x = count, y = incomplete refraction, z = submerged draws, w = pool shelter
   boxes: array<ContactBox,${BOX_LIMIT}>,
-  exterior: array<vec4f,3>, // inverse rotation, w = encoding, intensity, replaces IBL
+  exterior: array<vec4f,4>, // inverse rotation and flags, then world-space sky sampling cap
   panorama: array<u32,ROOM_SKY_WORDS>,
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
   columns: array<vec2u>,
@@ -488,7 +488,7 @@ fn scramble(seed:u32) -> f32 {
 }
 // First two Sobol dimensions, digitally shifted per chart texel. The
 // second coordinate uses the binary Pascal transform of the index.
-// Compute the common part once per dispatch, even for a split block.
+// Compute the common part once per block, even for a partial block.
 fn chart_block(seed:u32,first:u32) -> vec2u {
   let x=first & ~7u;
   var y=x;
@@ -510,13 +510,15 @@ fn chart_sample(block:vec2u,k:u32) -> vec2f {
                              vec2u(1,5),vec2u(5,1),vec2u(3,3),vec2u(7,7));
   return vec2f(block ^ (eighths[k]*((1u<<21u)+(1u<<18u))))*(1.0/16777216.0);
 }
-fn cosine_ray(n:vec3f, pair:vec2f) -> vec3f {
-  let r=pair.x;
-  let a=pair.y*6.2831853;
-  let z=sqrt(1.0-r);
+fn polar_ray(n:vec3f,z:f32,r2:f32,azimuth:f32) -> vec3f {
+  let a=azimuth*6.2831853;
   let axis=select(vec3f(0,0,1),vec3f(0,1,0),abs(n.z)>0.9);
   let u=normalize(cross(n,axis));
-  return n*z+sqrt(max(0.0,1.0-z*z))*(u*cos(a)+cross(n,u)*sin(a));
+  return n*z+sqrt(max(0.0,r2))*(u*cos(a)+cross(n,u)*sin(a));
+}
+fn cosine_ray(n:vec3f, pair:vec2f) -> vec3f {
+  let z=sqrt(1.0-pair.x);
+  return polar_ray(n,z,1.0-z*z,pair.y);
 }
 // Rotate a cube uniformly once per eight paths. Opposite corners come in
 // pairs, including when dense rooms schedule just two paths per dispatch.
@@ -1242,21 +1244,58 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     }
     var frame:mat3x3f;
     var block:vec2u;
+    let cap=room.exterior[3];
+    let guided=ROOM_SKY_WORDS>4u && cap.w>0.0 && (probe || dot(n,cap.xyz)> -sqrt(2.0*cap.w));
+    let shift=select(2u,1u,rays==2u);
+    var skyBlock:vec2u;
+    if(guided){skyBlock=chart_block(idx*15731u+8123u,u32(prior)>>shift);}
     if(probe){frame=probe_frame(idx*15731u+(u32(prior)&~7u)*19260817u);}
-    else{block=chart_block(idx*15731u,u32(prior));}
+    else if(!guided){block=chart_block(idx*15731u,u32(prior));}
     for(var j=0u;j<rays;j++){
       let seed=idx*15731u+(u32(prior)+j)*19260817u;
       let k=(u32(prior)+j)&7u;
       var origin=x;
       var d:vec3f;
-      if(probe){d=probe_ray(frame,k);}
+      var weight=1.0;
+      if(guided){
+        // One ray in four (one in two for dense batches) samples solid
+        // angle uniformly inside the cap. Balance both densities for
+        // every direction, even a cosine ray that also hit the cap.
+        let stride=1u<<shift;
+        let aim=(k & (stride-1u))==0u;
+        if(aim){
+          let pair=chart_sample(skyBlock,((u32(prior)+j)>>shift)&7u);
+          // Keep the radial component even when z rounds to one.
+          let delta=cap.w*pair.x;
+          d=polar_ray(cap.xyz,1.0-delta,delta*(2.0-delta),pair.y);
+          if(!probe && dot(n,d)<=0.0){continue;}
+        }else if(probe){
+          // Keep the unguided sphere samples balanced. Six directions
+          // form an octahedron, four a tetrahedron, in the rotated frame.
+          if(stride==4u){d=frame[(k&3u)-1u]*select(1.73205081,-1.73205081,k>=4u);}
+          else{d=probe_ray(frame,array<u32,4>(0u,3u,5u,6u)[k>>1u]);}
+        }else{
+          // Compact the cosine sequence. Replacing every fourth index
+          // in place would leave the same angular strata empty forever.
+          let sample=u32(prior)+j;
+          let ordinal=sample-(sample>>shift)-1u;
+          if(j==1u || (ordinal&7u)==0u){block=chart_block(idx*15731u,ordinal);}
+          d=cosine_ray(n,chart_sample(block,ordinal&7u));
+        }
+        let q=1.0/f32(stride);
+        // Target density divided by uniform cap density. Probes use the
+        // whole sphere, while chart receivers use a cosine hemisphere.
+        let ratio=cap.w*select(2.0*max(dot(n,d),0.0),0.5,probe);
+        weight=1.0/(1.0-q);
+        if(aim || dot(d,cap.xyz)>=1.0-cap.w){weight=ratio/(q+(1.0-q)*ratio);}
+      }else if(probe){d=probe_ray(frame,k);}
       else{d=cosine_ray(n,chart_sample(block,k));}
       let initial=d;
       let before=sky+indirect;
       let sunBefore=solar+solarSky;
       var throughGlass=true;
       var aperture=0.0;
-      var throughput=vec3f(1);
+      var throughput=vec3f(weight);
       var areaGain=1.0;
       var removed=vec3f(0);
       var secondRemoved=vec3f(0);
@@ -1353,7 +1392,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         let direct=throughput*direct_sun(origin,normal)*0.31830989;
         if(ROOM_MIXED){solar+=direct;}else{indirect+=direct;}
         b++;
-        if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015){break;}
+        if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015*weight){break;}
         let bounceSeed=seed+1471u*b;
         d=cosine_ray(normal,vec2f(scramble(bounceSeed),scramble(bounceSeed+3217u)));
       }
@@ -1369,7 +1408,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         let w2=initial*initial;
         for(var axis=0u;axis<3u;axis++){
           let k=2u*axis+select(0u,1u,initial[axis]<0.0);
-          lobes[k]+=vec4f(light,1)*w2[axis]*w2[axis];
+          lobes[k]+=vec4f(light,weight)*w2[axis]*w2[axis];
           if(ROOM_MIXED){solarAxes[k]+=sunPath*w2[axis]*w2[axis];}
         }
       }
@@ -4430,6 +4469,45 @@ function finishRadiance(pixels,start,low,scale,hdr) {
   }
 }
 
+// Find a compact concentration of sky energy, using the already reduced
+// image. Refine only its neighborhood and include the full bilinear tent.
+// This selects a proposal, never a replacement for the HDR panorama.
+function skyCap(pixels,w,low){
+  const block=w/SKY_ROUGH;
+  let peak=0,total=0,at=0;
+  for(let j=0;j<SKY_ROUGH/2;j++){
+    const area=Math.sin((j+.5)*2*Math.PI/SKY_ROUGH);
+    for(let i=0;i<SKY_ROUGH;i++){
+      const k=3*(j*SKY_ROUGH+i);
+      const energy=area*(.2126*low[k]+.7152*low[k+1]+.0722*low[k+2]);
+      total+=energy;
+      if(energy>peak){peak=energy;at=j*SKY_ROUGH+i;}
+    }
+  }
+  if(!(peak>total*.015))return null;
+  const x0=block*(at%SKY_ROUGH),y0=block*Math.floor(at/SKY_ROUGH);
+  let left=Infinity,right=-Infinity,bottom=Infinity,top=-Infinity;
+  const threshold=peak/(32*block*block);
+  for(let y=Math.max(0,y0-2*block);y<Math.min(w/2,y0+3*block);y++){
+    for(let x=x0-2*block;x<x0+3*block;x++){
+      const bits=pixels[y*w+((x+w)%w)];
+      const energy=((bits&511)*.2126+((bits>>>9)&511)*.7152+((bits>>>18)&511)*.0722)*2**((bits>>>27)-24);
+      if(energy<=threshold)continue;
+      left=Math.min(left,x);right=Math.max(right,x);
+      bottom=Math.min(bottom,y);top=Math.max(top,y);
+    }
+  }
+  if(left>right)return null;
+  const step=Math.PI/w;
+  const longitude=(left+right+1-w)*step,latitude=(bottom+top+1-w/2)*step;
+  const xz=Math.cos(latitude),y=Math.sin(latitude);
+  const edge=Math.cos((right-left+2)*step);
+  const cosine=a=>xz*Math.cos(a)*edge+y*Math.sin(a);
+  const lo=Math.max(-Math.PI/2,latitude-(top-bottom+2)*step);
+  const hi=Math.min(Math.PI/2,latitude+(top-bottom+2)*step);
+  return [xz*Math.cos(longitude),y,xz*Math.sin(longitude),1-Math.min(cosine(lo),cosine(hi))];
+}
+
 function hdrPixels(texture,w,h,sky,previous,ranged) {
   const {data:source,width,height}=texture.image;
   // Half-float input is a Uint16Array, including on engines without
@@ -4495,7 +4573,7 @@ function hdrPixels(texture,w,h,sky,previous,ranged) {
     }
   }
   finishRadiance(pixels,w*h,low,1/(block*block),true);
-  return sky?{pixels,mean:mean.map(c=>c/total),hdr:true}:pixels;
+  return sky?{pixels,mean:mean.map(c=>c/total),hdr:true,cap:skyCap(pixels,w,low)}:pixels;
 }
 
 function panoramaPixels(texture,w) {
@@ -5300,7 +5378,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
-  const exterior=new Float32Array(12);
+  const exterior=new Float32Array(16);
   // The optional sun field shares one binding with the charts, contacts and
   // sky. Decide before generating WGSL or sizing a second filtered probe field.
   let tailBytes=chartData.byteLength+4*supportWords+optics.byteLength+rimWater.byteLength+
@@ -5804,7 +5882,16 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         if(value!==exterior[i]){exterior[i]=value;transformUpload=true;}
       }
     }
-    if(transformUpload)dirty=true;
+    if(transformUpload){
+      const cap=record?.cap;
+      if(cap && exterior[7]>0){
+        // The panorama lookup maps world to sky. Apply its transpose
+        // to rotate the proposal back to the same direction in the room.
+        for(let i=0;i<3;i++)exterior[12+i]=cap[0]*exterior[i]+cap[1]*exterior[i+4]+cap[2]*exterior[i+8];
+        exterior[15]=cap[3];
+      }else exterior[15]=0;
+      dirty=true;
+    }
   }
   // Admit whole groups, never individual faces of a box. Keep the water
   // interface and rank the rest by area per chart, weighted by radiance.

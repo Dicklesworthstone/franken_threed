@@ -1359,11 +1359,70 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           read.unmap();errors.push({mode,n,rays,bias:sum/n,rms:Math.sqrt(square/n)});
         }
       }
-      read.destroy();b.destroy();return {errors,scheduleError};
+      // A small HDR source on a dim red sky. Integrate each bilinear
+      // tent against the floor cosine and the uniform sphere separately.
+      // Green contains only the source, so a missed or blocked ray is dark.
+      const W=512,H=256,a=Math.PI/H,src=new Float32Array(W*H*4);
+      const map=scene.background=new T.DataTexture(src,W,H,T.RGBAFormat,T.FloatType);
+      map.mapping=T.EquirectangularReflectionMapping;
+      floor.material.color.set(0);wall.position.y=0;
+      const hdr=[];
+      let expected,sphere,leak=0,replaced=0;
+      full.length=0;
+      for(const mode of [1,2,4,8,'split','turn','roof','replace']){
+        const split=mode==='split',roof=mode==='roof',replace=mode==='replace';
+        if(typeof mode==='number'){
+          const hot=8192/(mode*mode);
+          for(let i=0;i<src.length;i+=4){src[i]=.125;src[i+1]=0;}
+          expected=.125;sphere=0;
+          for(let y=0;y<mode;y++)for(let x=0;x<mode;x++){
+            const row=191+y,lat=a*(row+.5-H/2);
+            const i=4*(W*row+((mode===2?W-1:201)+x)%W); // straddle the wrap seam
+            src[i]=src[i+1]=hot;
+            expected+=(hot-.125)*Math.PI/(W*H)*Math.sin(2*lat)*(Math.sin(a)/a)**2;
+            sphere+=hot*Math.PI/(2*W*H)*Math.cos(lat)*(Math.sin(a/2)/(a/2))**2;
+          }
+          map.needsUpdate=true;
+        }else if(split)map.needsUpdate=true;
+        if(mode==='turn')scene.backgroundRotation.y=1.93;
+        if(replace)scene.background=white;
+        wall.position.y=roof?1.3:0;wall.scale.setScalar(roof?5:1);
+        scene.updateMatrixWorld();owner.setFramePressure(split);
+        for(let j=0;j<(split?15:roof||replace?1:8);j++){
+          owner.update(scene.children,[],[0,1,2],null,0,null,scene,rot);
+          const enc=device.createCommandEncoder();owner.encode(enc);
+          const [w,h]=owner.chartSize(0),n=w*h,{samples:rays,texels,probes}=owner.diagnostics;
+          const bytes=(texels+probes)*48,measure=rays===8||rays===64;
+          if(measure)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,bytes);
+          device.queue.submit([enc.finish()]);
+          if(!measure)continue;
+          await read.mapAsync(1,0,bytes);
+          const data=new Float32Array(read.getMappedRange(0,bytes));
+          let sum=0,square=0,probeSum=0,probeSquare=0,count=0,missed=0;
+          for(let i=0;i<n;i++){
+            const value=data[12*i],error=value-expected;
+            sum+=error;square+=error*error;
+            if(mode===8 && rays===64)full.push(value);
+            if(split && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
+            if(roof)leak=Math.max(leak,data[12*i+1]);
+            if(replace)replaced=Math.max(replaced,Math.abs(value-1));
+          }
+          for(let i=0;i<probes;i++){
+            if(Math.floor(i/12)%8<4)continue; // above the coplanar black surfaces
+            const light=data[12*(texels+i)+1],error=light-sphere;
+            if(light===0)missed++;
+            probeSum+=error;probeSquare+=error*error;count++;
+          }
+          read.unmap();
+          hdr.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),count,missed,
+            probeBias:probeSum/count,probeRms:Math.sqrt(probeSquare/count)});
+        }
+      }
+      read.destroy();b.destroy();return {errors,scheduleError,hdr,leak,replaced};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
-    const {errors,scheduleError}=result.result;
-    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,errors,scheduleError}));
+    const {errors,scheduleError,hdr,leak,replaced}=result.result;
+    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,errors,scheduleError,hdr,leak,replaced}));
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
     const limits={floor:[.015,.002],wall:[.035,.004],blocked:[.09,.025],split:[.09,.025]};
     for(const {n,rays,mode,bias,rms} of errors){
@@ -1371,6 +1430,17 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       assert.ok(Math.abs(bias)<.001 && rms<limits[mode][Number(rays===64)],JSON.stringify({mode,rays,bias,rms}));
     }
     assert.ok(scheduleError<1e-6);
+    assert.deepEqual(hdr.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','turn'].flatMap(m=>[[m,8],[m,64]])
+      .concat([['roof',8],['replace',8]]));
+    for(const e of hdr.slice(0,-2)){
+      assert.equal(e.n,192**2);
+      assert.equal(e.count,576);
+      assert.ok(Math.abs(e.bias)<.003 && e.rms<(e.rays===8?.20:.035),JSON.stringify(e));
+      assert.ok(Math.abs(e.probeBias)<.003 && e.probeRms<(e.rays===8?.07:.012),JSON.stringify(e));
+      if(e.rays===64)assert.equal(e.missed,0,JSON.stringify(e));
+    }
+    assert.equal(leak,0);
+    assert.equal(replaced,0);
   }finally{await chrome.close();}
 });
 
