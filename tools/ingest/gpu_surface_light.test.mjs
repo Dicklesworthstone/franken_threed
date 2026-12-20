@@ -1368,22 +1368,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       floor.material.color.set(0);wall.position.y=0;
       const hdr=[];
       let expected,sphere,leak=0,replaced=0;
+      function patch(size,col,base){
+        const hot=8192/(size*size);
+        for(let i=0;i<src.length;i+=4){src[i]=base;src[i+1]=0;}
+        expected=base;sphere=0;
+        for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+          const row=191+y,lat=a*(row+.5-H/2);
+          const i=4*(W*row+(col+x)%W);
+          src[i]=src[i+1]=hot;
+          expected+=(hot-base)*Math.PI/(W*H)*Math.sin(2*lat)*(Math.sin(a)/a)**2;
+          sphere+=hot*Math.PI/(2*W*H)*Math.cos(lat)*(Math.sin(a/2)/(a/2))**2;
+        }
+        map.needsUpdate=true;
+      }
       full.length=0;
       for(const mode of [1,2,4,8,'split','turn','roof','replace']){
         const split=mode==='split',roof=mode==='roof',replace=mode==='replace';
-        if(typeof mode==='number'){
-          const hot=8192/(mode*mode);
-          for(let i=0;i<src.length;i+=4){src[i]=.125;src[i+1]=0;}
-          expected=.125;sphere=0;
-          for(let y=0;y<mode;y++)for(let x=0;x<mode;x++){
-            const row=191+y,lat=a*(row+.5-H/2);
-            const i=4*(W*row+((mode===2?W-1:201)+x)%W); // straddle the wrap seam
-            src[i]=src[i+1]=hot;
-            expected+=(hot-.125)*Math.PI/(W*H)*Math.sin(2*lat)*(Math.sin(a)/a)**2;
-            sphere+=hot*Math.PI/(2*W*H)*Math.cos(lat)*(Math.sin(a/2)/(a/2))**2;
-          }
-          map.needsUpdate=true;
-        }else if(split)map.needsUpdate=true;
+        if(typeof mode==='number')patch(mode,mode===2?W-1:201,.125); // straddle the wrap seam
+        else if(split)map.needsUpdate=true;
         if(mode==='turn')scene.backgroundRotation.y=1.93;
         if(replace)scene.background=white;
         wall.position.y=roof?1.3:0;wall.scale.setScalar(roof?5:1);
@@ -1418,11 +1420,57 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
             probeBias:probeSum/count,probeRms:Math.sqrt(probeSquare/count)});
         }
       }
-      read.destroy();b.destroy();return {errors,scheduleError,hdr,leak,replaced};
+      // A black vertical wall receives one bounce from the grey floor.
+      // The patch lies entirely in front of the wall, so every point of
+      // the floor receives the same irradiance until the roof covers it.
+      const bounce=[],objects=[wall,floor];
+      wall.geometry=new T.PlaneGeometry(6,3);
+      wall.position.set(0,1.5,-3);wall.rotation.x=0;
+      floor.material.color.setRGB(.75,.75,.75);
+      scene.background=map;scene.backgroundRotation.y=0;
+      full.length=0;
+      for(const mode of [1,2,4,8,'split','broad','roof']){
+        const split=mode==='split',roof=mode==='roof';
+        if(mode==='broad'){
+          for(let j=0;j<W*H;j++)src[4*j]=src[4*j+1]=Number(j%W>=W/2);
+          expected=.5;map.needsUpdate=true;
+        }else if(split)map.needsUpdate=true;
+        else patch(roof?1:mode,310,0);
+        if(roof){
+          const shade=new T.Mesh(new T.PlaneGeometry(20,20),wall.material);
+          shade.rotation.x=Math.PI/2;shade.position.y=3.5;
+          scene.add(shade);objects.push(shade);
+        }
+        scene.updateMatrixWorld();owner.setFramePressure(split);
+        for(let j=0;j<(split?15:8);j++){
+          owner.update(objects,[],[0,1,2],null,0,null,scene,rot);
+          const enc=device.createCommandEncoder();owner.encode(enc);
+          const [w,h]=owner.chartSize(0),n=w*h,rays=owner.diagnostics.samples;
+          const measure=rays===8||rays===64;
+          if(measure)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);
+          device.queue.submit([enc.finish()]);
+          if(!measure)continue;
+          await read.mapAsync(1,0,n*48);
+          const data=new Float32Array(read.getMappedRange(0,n*48));
+          let sum=0,square=0;
+          for(let i=0;i<n;i++){
+            // Integrate y*z/(pi*r^4) over the perpendicular rectangle.
+            const x=((Math.floor(i/w)+.5)/h-.5)*6,y=3*(1-(i%w+.5)/w);
+            const r=Math.hypot(y,6-.0003),span=z=>Math.atan((3-x)/z)+Math.atan((3+x)/z);
+            const reference=roof?0:.75*expected*(span(y)-y/r*span(r))/(2*Math.PI);
+            const value=data[12*i+4],error=value-reference;
+            sum+=error;square+=error*error;
+            if(mode===8 && rays===64)full.push(value);
+            if(split && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
+          }
+          read.unmap();bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n)});
+        }
+      }
+      read.destroy();b.destroy();return {errors,scheduleError,hdr,bounce,leak,replaced};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
-    const {errors,scheduleError,hdr,leak,replaced}=result.result;
-    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,errors,scheduleError,hdr,leak,replaced}));
+    const {errors,scheduleError,hdr,bounce,leak,replaced}=result.result;
+    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,errors,scheduleError,hdr,bounce,leak,replaced}));
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
     const limits={floor:[.015,.002],wall:[.035,.004],blocked:[.09,.025],split:[.09,.025]};
     for(const {n,rays,mode,bias,rms} of errors){
@@ -1441,6 +1489,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
     }
     assert.equal(leak,0);
     assert.equal(replaced,0);
+    assert.deepEqual(bounce.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','broad','roof'].flatMap(m=>[[m,8],[m,64]]));
+    for(const e of bounce){
+      if(e.mode==='roof'){
+        assert.ok(e.n>0);assert.equal(e.rms,0);
+      }else{
+        assert.equal(e.n,96*192);
+        assert.ok(Math.abs(e.bias)<.002 && e.rms<(e.rays===8?.10:.04),JSON.stringify(e));
+      }
+    }
   }finally{await chrome.close();}
 });
 

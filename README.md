@@ -523,11 +523,15 @@ panorama need neither copy. Video, cube, render-target and unreadable
 backgrounds keep the room solver’s sky approximation.
 
 When a small patch of an HDR sky carries much of the light, Studio aims
-one in four first rays toward it, or one in two in dense rooms. The rest
-still sample the full hemisphere for surfaces or the full sphere for
-probes. Studio weights both sets by their combined sampling density.
-The rays still test walls and windows and use the original sky radiance.
-Changing the sky rotation moves the sampled patch with it.
+one in four first rays toward it, or one in two in dense rooms. Samples
+favor the bright center and still cover the edges. At each diffuse bounce
+where the patch lies fully above the local horizon, a ray has a one in
+four chance of aiming toward it. That helps a wall pick up daylight
+reflected off the floor. The remaining rays cover the whole hemisphere
+at a surface or the whole sphere at a probe. Studio weights both sets by
+their combined sampling density. The rays still test walls and windows
+and use the original sky radiance. Changing the sky rotation moves the
+sampled patch with it.
 
 From above the pool, Studio bends the view of submerged props as well as
 the tiled floor. A 512×512 RGBA16F view adds 2 MiB in water scenes and

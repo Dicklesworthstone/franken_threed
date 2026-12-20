@@ -520,6 +520,25 @@ fn cosine_ray(n:vec3f, pair:vec2f) -> vec3f {
   let z=sqrt(1.0-pair.x);
   return polar_ray(n,z,1.0-z*z,pair.y);
 }
+fn cap_ray(cap:vec4f,pair:vec2f) -> vec3f {
+  // Concentrate samples near the bright core, retaining a uniform
+  // quarter for the fringes. Invert CDF(t)=1.75*t-0.75*t*t, where t is
+  // the fraction of cap solid angle between the axis and this direction.
+  let t=2.0*pair.x/(1.75+sqrt(3.0625-3.0*pair.x));
+  // Keep the radial component even when z rounds to one.
+  let delta=cap.w*t;
+  return polar_ray(cap.xyz,1.0-delta,delta*(2.0-delta),pair.y);
+}
+fn sky_weight(cap:vec4f,d:vec3f,aim:bool,ratio:f32,q:f32) -> f32 {
+  // Use chord length to resolve narrow peaks without subtracting
+  // nearly equal cosines. Apply the same density to either proposal.
+  let chord2=dot(d-cap.xyz,d-cap.xyz);
+  if(aim || chord2<=2.0*cap.w){
+    let density=1.75-1.5*saturate(chord2/(2.0*cap.w));
+    return ratio/(q*density+(1.0-q)*ratio);
+  }
+  return 1.0/(1.0-q);
+}
 // Rotate a cube uniformly once per eight paths. Opposite corners come in
 // pairs, including when dense rooms schedule just two paths per dispatch.
 // Each complete set has zero mean and isotropic second moment.
@@ -1245,7 +1264,9 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     var frame:mat3x3f;
     var block:vec2u;
     let cap=room.exterior[3];
-    let guided=ROOM_SKY_WORDS>4u && cap.w>0.0 && (probe || dot(n,cap.xyz)> -sqrt(2.0*cap.w));
+    let daylight=ROOM_SKY_WORDS>4u && cap.w>0.0;
+    let radius=sqrt(2.0*cap.w);
+    let guided=daylight && (probe || dot(n,cap.xyz)> -radius);
     let shift=select(2u,1u,rays==2u);
     var skyBlock:vec2u;
     if(guided){skyBlock=chart_block(idx*15731u+8123u,u32(prior)>>shift);}
@@ -1258,16 +1279,12 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       var d:vec3f;
       var weight=1.0;
       if(guided){
-        // One ray in four (one in two for dense batches) samples solid
-        // angle uniformly inside the cap. Balance both densities for
-        // every direction, even a cosine ray that also hit the cap.
+        // One ray in four (one in two for dense batches) samples the cap.
         let stride=1u<<shift;
         let aim=(k & (stride-1u))==0u;
         if(aim){
           let pair=chart_sample(skyBlock,((u32(prior)+j)>>shift)&7u);
-          // Keep the radial component even when z rounds to one.
-          let delta=cap.w*pair.x;
-          d=polar_ray(cap.xyz,1.0-delta,delta*(2.0-delta),pair.y);
+          d=cap_ray(cap,pair);
           if(!probe && dot(n,d)<=0.0){continue;}
         }else if(probe){
           // Keep the unguided sphere samples balanced. Six directions
@@ -1286,8 +1303,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         // Target density divided by uniform cap density. Probes use the
         // whole sphere, while chart receivers use a cosine hemisphere.
         let ratio=cap.w*select(2.0*max(dot(n,d),0.0),0.5,probe);
-        weight=1.0/(1.0-q);
-        if(aim || dot(d,cap.xyz)>=1.0-cap.w){weight=ratio/(q+(1.0-q)*ratio);}
+        weight=sky_weight(cap,d,aim,ratio,q);
       }else if(probe){d=probe_ray(frame,k);}
       else{d=cosine_ray(n,chart_sample(block,k));}
       let initial=d;
@@ -1296,6 +1312,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       var throughGlass=true;
       var aperture=0.0;
       var throughput=vec3f(weight);
+      var pathWeight=weight;
       var areaGain=1.0;
       var removed=vec3f(0);
       var secondRemoved=vec3f(0);
@@ -1392,9 +1409,25 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         let direct=throughput*direct_sun(origin,normal)*0.31830989;
         if(ROOM_MIXED){solar+=direct;}else{indirect+=direct;}
         b++;
-        if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015*weight){break;}
+        if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015*pathWeight){break;}
         let bounceSeed=seed+1471u*b;
-        d=cosine_ray(normal,vec2f(scramble(bounceSeed),scramble(bounceSeed+3217u)));
+        let pair=vec2f(scramble(bounceSeed),scramble(bounceSeed+3217u));
+        // Guide a diffuse bounce only when the whole cap is above its
+        // horizon. Grazing light has low cosine weight and aiming below
+        // the surface would waste paths. Remap the existing random pair.
+        if(daylight && dot(normal,cap.xyz)>radius){
+          let aim=pair.x<0.25;
+          if(aim){
+            d=cap_ray(cap,vec2f(pair.x*4.0,pair.y));
+          }else{
+            d=cosine_ray(normal,vec2f((pair.x-0.25)*(4.0/3.0),pair.y));
+          }
+          let w=sky_weight(cap,d,aim,2.0*dot(normal,d)*cap.w,0.25);
+          throughput*=w;
+          // Keep the cutoff in physical reflectance units. Probe lobes
+          // are normalized with the first direction's weight alone.
+          pathWeight*=w;
+        }else{d=cosine_ray(normal,pair);}
       }
       // Preserve the sampled angular moment, including the component
       // integrated analytically for scalar irradiance.
