@@ -33,7 +33,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
-import {createSurfaceLight, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
+import {createSurfaceLight, captureRoomMasks, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, roomCandidate} from './gpu_surface_light.mjs';
 import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGridUs} from './three_timestamp_queries.mjs';
@@ -559,7 +559,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const liveKey = sceneKey(owner, scene, passOptions?.backgroundState);
             const env = sourceScene ? environmentProfile(scene, passOptions?.backgroundState) : 0;
             const backgroundLighting = env === skyLighting && enhance && (!room || room.singlePlane);
-            const surfaceLight = room ? createSurfaceLight(device,room) : null;
+            const surfaceLight = room ? createSurfaceLight(device,room,owner._roomMaps) : null;
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets
@@ -911,6 +911,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       this._occlusionObjects = new WeakSet();
       this._nodeCaptureBytes = 0;
       this._materialCaptureValues = 0;
+      if (forwardStudio) this._roomMaps = new WeakMap();
       this._nodeRaster = new Map();
       this._renderObjectFunction = null;
       this._currentRenderObjectFunction = null;
@@ -1307,6 +1308,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       dispose(() => this._canvases.dispose());
       dispose(() => this._rustUniformOwner?.dispose());
       this._wanted.clear();
+      this._roomMaps = null;
       dispose(() => this._passSnapshots.dispose());
       dispose(() => this._passInstances.dispose());
       dispose(() => this._passShadows.dispose());
@@ -3413,6 +3415,14 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (destination === this) this.info.f3d.presentedRenders++;
       else this.info.f3d.offscreenRenders++;
     }
+    _captureRoomMasks(request) {
+      const frame = request.materialFrame;
+      if (!this._roomMaps || !frame || request.destination !== this || request.overrideMaterial ||
+          !request.scene.isScene || !frame.instanceFrame && !request.nodeFrame) return;
+      if (this._shaderEncodedOutput ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
+        : !this._usesVisualPipelineCanvas()) return;
+      frame.roomMasks = captureRoomMasks(frame, request.nodeFrame, this._roomMaps, this._shaderEncodedOutput);
+    }
     _defer(request) {
       request.deferred = true; this.info.f3d.deferredRenders++;
       try {
@@ -3453,6 +3463,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       // A later clear is NOT a license to discard an earlier target write,
       // source callback or readback. All destinations share this submission FIFO.
       if (this._pending.length >= maxPendingRenders) fail('LIMIT', 'Too many render operations are waiting for preparation');
+      // A rejected frame cannot publish a new lighting texture version.
+      this._captureRoomMasks(request);
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
       request.materialFrame?.shadowFrame?.publish();
@@ -3653,6 +3665,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
               request.matricesUpdated = true;
             }
             request.materialFrame = this._captureMaterialFrame(request);
+            this._captureRoomMasks(request);
             this._restoreSceneLifecycle(request.sceneLifecycle);
             this._nativeRenderDepth = previousNativeRenderDepth;
             pendingAfterCapture = this._pending.length;

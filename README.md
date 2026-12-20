@@ -358,12 +358,15 @@ bytes per available face. A uniform mask scales the whole light.
 For a pattern, Studio integrates a 4×4 grid of linear RGB averages for
 direct lighting and samples the map at reflected hits. Equal averages
 use the uniform area integral while reflections retain the pattern.
-Small RGBA8 data maps keep their pixel spacing for nearest and linear
+Small data maps keep their pixel spacing for nearest and linear
 sampling. Submerged light return uses the panel mean.
-Thin features and non-affine UVs remain
-approximate. WebGL row edits use the atlas texel centers. The room
-solver reads RGBA8 data and canvas-readable images. Linear RGBA
-float and half-float emission maps use the sky’s RGB9E5 encoding.
+Thin features and non-affine UVs remain approximate.
+Queued Studio frames retain each published emission map and its UV
+transform. An off-camera light can use that copy without consuming
+the camera's pending texture updates. WebGL row edits use the atlas
+texel centers. The room solver reads RGBA8 data and canvas-readable
+images. Linear RGBA float and half-float emission maps use the sky’s
+RGB9E5 encoding.
 Each texel shares one exponent across RGB, with values capped at 65,408.
 An unreadable emission map contributes no extra room light. The visible
 material keeps its own texture binding.

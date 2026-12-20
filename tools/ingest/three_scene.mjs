@@ -770,8 +770,9 @@ export async function createGpuThreeScene(device,scene,{
     // The upload owner consumes WebGL ranges before room capture. Preserve
     // the requested rows without acknowledging any upload on its behalf.
     if(surfaceLight && programSupport){
-      if(m.map?.updateRanges?.length)surfaceLight.captureMapRows(m.map);
-      if(m.emissiveMap?.updateRanges?.length)surfaceLight.captureMapRows(m.emissiveMap);
+      const masks=passMaterialFrame?.roomMasks;
+      if(m.map?.updateRanges?.length && !masks?.has(m.map))surfaceLight.captureMapRows(m.map);
+      if(m.emissiveMap?.updateRanges?.length && !masks?.has(m.emissiveMap))surfaceLight.captureMapRows(m.emissiveMap);
     }
     if(m.map?.isTexture){
       // A single texture cutoff only describes a hard mask with no other
@@ -2235,6 +2236,9 @@ export async function createGpuThreeScene(device,scene,{
       const instanceSignature=instanceSource&&!instancedMorph(instanceSource)?instanceAdmission(instanceSource).signature:null;
       const captured=passMaterialFrame?.instanceFrame;
       const prop=surfaceLight && captured?.roomOnly?.get(object);
+      // A lighting-only panel already has its chart input. Preparing a
+      // camera binding here would acknowledge a texture the draw never used.
+      if(prop && passMaterialFrame.roomMaskPanels?.has(object) && !stagingPlan?.casters.has(object))continue;
       // Only texture-free solids can enter here after the texture scan.
       // Prepare their own binding so a later camera turn can use it directly.
       const hidden=prop||(captured?.staging&&stagingPlan?.synthesized&&stagingPlan.casters.has(object)&&captured.staging.offCamera.get(object));
@@ -3230,7 +3234,7 @@ export async function createGpuThreeScene(device,scene,{
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
           passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame,!!programSupport,
-          passMaterialFrame?roomMaterial:null);
+          passMaterialFrame?roomMaterial:null,passMaterialFrame?.roomMasks);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(roomLighting && selected.length){

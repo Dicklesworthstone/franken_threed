@@ -1243,6 +1243,65 @@ test('automatic Studio keeps queued water and off-camera emitter colors in a pac
 });
 
 for(const webgl of [true,false])
+test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'WebGL':'WebGPU'} frames`, {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from '${webgl?'three/legacy':'three/webgpu'}';
+    export async function draw() {
+      const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}({antialias:true});
+      ${webgl?'':'await renderer.init();'}
+      renderer.setSize(64,64);renderer.toneMappingExposure=1.01;
+      const scene=new T.Scene(),camera=new T.PerspectiveCamera(50,1,.1,20);
+      camera.position.set(0,1.5,.1);camera.lookAt(0,0,0);
+      const mask=new T.DataTexture(new Uint8Array(8),2,1);
+      mask.needsUpdate=true;mask.repeat.x=0;
+      let uploads=0;
+      ${webgl?'mask.onUpdate=()=>uploads++;':''}
+      const floor=new T.Mesh(new T.PlaneGeometry(6,6),new T.MeshStandardMaterial({roughness:1}));
+      const panel=new T.Mesh(new T.PlaneGeometry(2,2),new T.MeshStandardMaterial({
+        color:0,emissive:0xffffff,emissiveIntensity:16,emissiveMap:mask}));
+      floor.rotation.x=-Math.PI/2;panel.rotation.x=Math.PI/2;panel.position.y=3;
+      scene.add(floor,panel,new T.AmbientLight(0xffffff,.02));
+      const render=x=>{mask.offset.x=x;renderer.render(scene,camera);};
+      try{
+        render(.25);
+        mask.image.data.set([255,0,0,255,0,255,0,255]);render(.25);
+        mask.needsUpdate=true;render(.25);render(.75);
+        mask.image.data.set([0,0,255,255,255,255,255,255]);
+        ${webgl?'mask.addUpdateRange(0,4);':''}
+        mask.needsUpdate=true;render(.75);render(.25);mask.offset.x=.75;
+        const ctx=new OffscreenCanvas(8,8).getContext('2d');
+        ctx.fillRect(0,0,8,8);
+        const image=panel.material.emissiveMap=new T.CanvasTexture(ctx.canvas);
+        renderer.render(scene,camera);
+        ctx.fillStyle='white';ctx.fillRect(0,0,8,8);renderer.render(scene,camera);
+        image.needsUpdate=true;renderer.render(scene,camera);
+        panel.material.emissiveMap=mask;
+        await renderer.waitForGPU();
+        const ranges=mask.updateRanges.length;
+        render(.75);await renderer.waitForGPU();
+        mask.clearUpdateRanges();mask.needsUpdate=true;render(.75);await renderer.waitForGPU();
+        const f=renderer.info.f3d;
+        return [f.route,f.presentedRenders,f.visualPreset.surfaceLight.charts,uploads,ranges];
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),null);
+  assert.deepEqual(presented,[['general-webgpu',11,2,0,Number(webgl)]]);
+  const colors=frames.map(([r,g,b])=>{
+    if(Math.max(r,g,b)<50)return 'dark';
+    if(Math.min(r,g,b)>180 && Math.max(r,g,b)-Math.min(r,g,b)<10)return 'white';
+    return r>Math.max(g,b)+40?'red':g>Math.max(r,b)+40?'green':b>Math.max(r,g)+40?'blue':'other';
+  });
+  const right=webgl?'green':'white';
+  assert.deepEqual(colors,['dark','dark','red','green',right,'blue','dark','dark','white',right,'white'],JSON.stringify(frames));
+});
+
+for(const webgl of [true,false])
 test(`automatic Studio lights RG and RGB Phong normals alike in packaged ${webgl?'WebGL':'WebGPU'}`, {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {

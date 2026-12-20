@@ -4800,8 +4800,16 @@ const wrapMode=x=>x===1000?1:x===1002?2:0;
 // 3 × 3 boundary choices, two color spaces and two filters. Store the
 // optional native dimensions above those 36 modes in the same exact f32.
 const mapMode=tex=>wrapMode(tex.wrapS)+3*wrapMode(tex.wrapT)+(tex.colorSpace==='srgb'?9:0)+(tex.magFilter===1003?18:0);
-// Compose the chart basis with the authored UV matrix without modifying
-// the texture. An auto-updated matrix may still hold last frame's values.
+// The public auto-updated matrix can still hold last frame's values.
+function mapTransform(tex){
+  if(!tex.matrixAutoUpdate)return tex.matrix.elements;
+  const co=Math.cos(tex.rotation),si=Math.sin(tex.rotation);
+  const xx=tex.repeat.x*co,xy=tex.repeat.x*si,yx=-tex.repeat.y*si,yy=tex.repeat.y*co;
+  const tx=tex.offset.x+tex.center.x-xx*tex.center.x-xy*tex.center.y;
+  const ty=tex.offset.y+tex.center.y-yx*tex.center.x-yy*tex.center.y;
+  return [xx,yx,0,xy,yy,0,tx,ty,1];
+}
+// Compose the chart basis with the authored UV matrix without modifying it.
 function chartUV(tex,uv,corners,out,at,slot,history,record) {
   const [a,b,c]=corners;
   // Keep published corners independent of chart orientation, texture
@@ -4821,14 +4829,7 @@ function chartUV(tex,uv,corners,out,at,slot,history,record) {
   }
   const {x:ox,y:oy}=point(a),u=point(b),v=point(c);
   const ux=u.x-ox,uy=u.y-oy,vx=v.x-ox,vy=v.y-oy;
-  let [xx,yx,,xy,yy,,tx,ty]=tex.matrix.elements;
-  if(tex.matrixAutoUpdate){
-    const co=Math.cos(tex.rotation),si=Math.sin(tex.rotation);
-    xx=tex.repeat.x*co;xy=tex.repeat.x*si;
-    yx=-tex.repeat.y*si;yy=tex.repeat.y*co;
-    tx=tex.offset.x+tex.center.x-xx*tex.center.x-xy*tex.center.y;
-    ty=tex.offset.y+tex.center.y-yx*tex.center.x-yy*tex.center.y;
-  }
+  const [xx,yx,,xy,yy,,tx,ty]=mapTransform(tex);
   const flags=record.mode+36*record.small;
   out.set([xx*ux+xy*uy,xx*vx+xy*vy,xx*ox+xy*oy+tx,slot,
     yx*ux+yy*uy,yx*vx+yy*vy,yx*ox+yy*oy+ty,flags],at);
@@ -5346,10 +5347,61 @@ function poolShelter(words,at,count) {
   return t*t*(3-2*t);
 }
 
+// Publish one lighting copy per texture version. The history belongs to
+// the renderer so a cold queue can capture it before a bridge exists.
+function roomMap(maps,tex,allowRanges){
+  if(!tex?.matrix || tex.isRenderTargetTexture)return null;
+  let record=maps.get(tex);
+  if(tex.source?.dataReady===false)return record?.pixels?record:null;
+  if(!record || record.version!==tex.version){
+    const {width,height}=tex.image??{};
+    const same=record && record.width===width && record.height===height;
+    const pixels=mapPixels(tex,same?record.pixels:null,allowRanges && tex.updateRanges?.length);
+    // Data textures retain source centers. The canvas path already
+    // rasterized its image at the target resolution.
+    const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
+    const hdr=pixels instanceof Uint32Array;
+    record={version:tex.version,width,height,pixels,small,hdr,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels)};
+    maps.set(tex,record);
+  }else if(!allowRanges && mapMode(tex)!==record.mode){
+    // Native WebGPU sampler edits are live. Never mutate an older
+    // queued frame's interpretation of the same pixels.
+    record={...record,mode:mapMode(tex),constant:undefined};
+    maps.set(tex,record);
+  }
+  return record.pixels?record:null;
+}
+
+// Queued materials preserve public texture identity. Keep only the bounded
+// light transport input here, without consuming any camera upload ranges.
+export function captureRoomMasks(frame,nodeFrame,maps,webgl){
+  const instances=frame.instanceFrame;
+  let masks;
+  for(const [object,source] of frame.objects){
+    const view=instances?.objects.get(object);
+    if(instances && !view)continue;
+    const selected=view?instances.roomOnly?.get(view)??frame.objects.get(view):source;
+    const m=frame.materials.get(selected);
+    const tex=m && Object.getOwnPropertyDescriptor(m,'emissiveMap')?.value;
+    if(!tex?.isTexture || !tex.matrix || tex.isRenderTargetTexture ||
+        tex.isVideoTexture || tex.isCompressedTexture || tex.isCubeTexture || !standardMesh(object,m) ||
+        !m.emissiveIntensity || !(m.emissive?.r || m.emissive?.g || m.emissive?.b) ||
+        nodeFrame?.fixedGeometries?.get(object)===null && !nodeFrame.roomPanels?.has(object) ||
+        !rects(object.geometry))continue;
+    // A prop sharing the texture still needs its own mirror geometry.
+    if(instances?.roomOnly?.has(view))(frame.roomMaskPanels??=new Set()).add(view);
+    if(masks?.has(tex))continue;
+    const record=tex.version>0?roomMap(maps,tex,webgl):null;
+    (masks??=new Map()).set(tex,{record,channel:tex.channel,matrix:{elements:mapTransform(tex).slice()}});
+    if(masks.size===LIT_LIMIT)break;
+  }
+  return masks;
+}
+
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
 export function createSurfaceLight(device,{glossy=false,glazing=false,layered=false,water=false,panorama=false,propShadows=false,
-  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={}) {
+  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={},maps=new WeakMap()) {
   glossy ||= water || singlePlane;
   glazing ||= water;
   // Use the larger layout only for rooms with many faces. Shader
@@ -5742,31 +5794,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     return true;
   }
   const ids=new Map(), cache=new WeakMap();
-  const maps=new WeakMap(), uvHistory=new WeakMap(), slots=[], pending=new Set();
-  let used=0,emissionEnd=0,webglRanges=true;
+  const uvHistory=new WeakMap(), slots=[], pending=new Set();
+  let used=0,emissionEnd=0;
   const mappedFaces=[],uvRows=new Float32Array(8);
-  function mapRecord(tex,allowRanges=webglRanges){
-    if(!tex?.matrix || tex.isRenderTargetTexture)return null;
-    let record=maps.get(tex);
-    if(tex.source?.dataReady===false)return record?.pixels?record:null;
-    if(!record || record.version!==tex.version){
-      const {width,height}=tex.image??{};
-      const same=record && record.width===width && record.height===height;
-      const pixels=mapPixels(tex,same?record.pixels:null,allowRanges && tex.updateRanges?.length);
-      // Only byte arrays were expanded by nearest replication. The
-      // canvas path already rasterized images at the target resolution.
-      const small=tex.image?.data && (width<128 || height<128)?Math.min(width,128)+128*(Math.min(height,128)-1):0;
-      const hdr=pixels instanceof Uint32Array;
-      record={version:tex.version,width,height,pixels,small,hdr,mode:mapMode(tex),grid:hdr?0:tileGrid(tex,pixels)};
-      maps.set(tex,record);
-    }else if(!allowRanges){
-      // Only WebGL gates sampler changes on the upload version. The
-      // texture matrix is separate and remains live in both routes.
-      const mode=mapMode(tex);
-      if(mode!==record.mode){record.mode=mode;record.constant=undefined;}
-    }
-    return record.pixels?record:null;
-  }
   function mapSlot(record){
     if(!record)return 0;
     let slot=0;
@@ -5935,8 +5965,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     return picked.sort((a,b)=>a.order-b.order);
   }
   const reflectors=[];
-  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor) {
-    webglRanges=useRanges;
+  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor,masks) {
     reflectors.length=0;
     poolBaked=false;
     if(water || panorama)updateExterior(background,matrix,environment);
@@ -5969,16 +5998,18 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         const area=faces[0].w*faces[0].h;
         if(area>waterArea){waterId=count;waterArea=area;surface=o.id??o;pool=o;medium=m;}
       }
-      const tex=singlePlane?null:m.map, uv=tex && g.attributes[tex.channel?'uv'+tex.channel:'uv'];
+      const tex=singlePlane?null:m.map,base=masks?.get(tex);
+      const channel=base?base.channel:tex?.channel,uv=tex && g.attributes[channel?'uv'+channel:'uv'];
       // RGB9E5 has no opacity channel. Reserve it for emission.
-      const slot=uv && tex.type===1009?mapSlot(mapRecord(tex)):0;
+      const slot=uv && tex.type===1009?mapSlot(base?base.record:roomMap(maps,tex,useRanges)):0;
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
-      const mask=m.emissiveMap;
+      const captured=masks?.get(m.emissiveMap);
+      const mask=captured??m.emissiveMap;
       const coords=mask && g.attributes[mask.channel?'uv'+mask.channel:'uv'];
       let emissionSlot=0;
       if(mask && !m.isMeshBasicMaterial && em.some(v=>v!==0)){
-        const record=coords && mask.version>0 && mapRecord(mask);
+        const record=coords && (captured?captured.record:mask.version>0 && roomMap(maps,mask,useRanges));
         if(record && record.constant===undefined)record.constant=constantEmission(record.pixels,record.mode%18>=9);
         if(record?.constant){
           for(let c=0;c<3;c++)em[c]*=record.constant[c];
@@ -6022,7 +6053,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           }
           next[at+31]=m.roughness*m.roughness;
         }else if(slot){
-          chartUV(tex,uv,p.corners,next,at+24,slot,uvHistory,slots[slot-1]);
+          chartUV(base??tex,uv,p.corners,next,at+24,slot,uvHistory,slots[slot-1]);
           // Many authored planes bake their repeats into vertex UVs and
           // leave Texture.repeat at (1,1). Inspect the composed transform.
           if(next[at+15]===0 && (Math.hypot(next[at+24],next[at+25])>1.001 ||
@@ -6437,7 +6468,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   }
   return {
     update, encode, glazing, water, singlePlane, filteredContacts, fixtureClearance, waterPlane:water?waterPlane:null, contactWater,
-    captureMapRows(tex){mapRecord(tex,true);},
+    captureMapRows(tex){roomMap(maps,tex,true);},
     setFramePressure(value){framePressure=value;},
     // Keep the shader route stable as roughness changes. The chart ID
     // and the virtual view control whether this frame receives a hit.

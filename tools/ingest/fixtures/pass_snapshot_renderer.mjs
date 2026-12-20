@@ -9,6 +9,7 @@ class Scene extends passThree.Object3D { isScene = true; background = null; envi
 export const T = {...passThree, ...targetThree, EventDispatcher, Color, ColorManagement, LinearTransfer, SRGBTransfer,
   Scene, PerspectiveCamera: passThree.Camera, NoToneMapping: 0, ACESFilmicToneMapping: 4, AgXToneMapping: 6, PCFShadowMap: 1};
 export {passFixture};
+export {intersectsDaylightMesh} from '../three_scene.mjs';
 export const createThreeProgramSupport = options => ({...options, dispose() {}});
 export const createThreeProgramPMREM = () => {};
 export const createThreeProgramShadows = () => {};
