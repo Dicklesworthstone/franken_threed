@@ -737,8 +737,10 @@ fn surface_finish(n:vec3f, w:vec3f, map_uv:vec2f, paint:vec3f, rough:f32, mode:f
   let duv=abs(ux.x*uy.y-ux.y*uy.x);
   let det=dot(n,cross(wx,wy));
   let footprint=max(length(ux),length(uy));
-  if(mode==0.0 || footprint>=0.22 || duv<1e-14 || abs(det)<1e-16){return vec4f(n,rough);}
-  let fade=1.0-smoothstep(0.04,0.22,footprint);
+  let span=sqrt(ux*ux+uy*uy);
+  let extent=select(footprint,min(span.x,span.y),mode>=2.0);
+  if(mode==0.0 || extent>=0.22 || duv<1e-14 || abs(det)<1e-16){return vec4f(n,rough);}
+  let fade=1.0-smoothstep(0.04,0.22,extent);
   var dh=grain*0.0035;
   var r=rough+0.06*(0.5-luma);
   if(mode>=2.0){
@@ -749,37 +751,50 @@ fn surface_finish(n:vec3f, w:vec3f, map_uv:vec2f, paint:vec3f, rough:f32, mode:f
     let seed=fract((h.xxy+h.yzz)*h.zyx)-0.5;
     let seam=0.5-abs(local);
     let along=select(local.x,local.y,seam.x<seam.y);
-    let chip=sin(along*88.0+seed.z*23.0)*sin(along*151.0+seed.y*32.0);
-    let width=0.016+0.009*max(chip,0.0)*(1.0-smoothstep(0.005,0.035,footprint));
-    let s=max(0.5*footprint,0.001);
+    var width=0.016;
+    if(footprint<0.035){
+      let chip=sin(along*88.0+seed.z*23.0)*sin(along*151.0+seed.y*32.0);
+      width+=0.009*max(chip,0.0)*(1.0-smoothstep(0.005,0.035,footprint));
+    }
+    // Integrate the two strips separately. Looking down a row can
+    // minify the entire tile length while leaving its width resolved.
+    let s=max(0.5*span,vec2f(0.001));
+    let halfGap=0.66*width;
+    let overlap=min(seam+s,vec2f(halfGap))-max(seam-s,vec2f(-halfGap));
+    let cover=mix(saturate(overlap/(2.0*s)),vec2f(2.0*halfGap),smoothstep(vec2f(0.19),vec2f(0.48),s));
+    let detail=1.0-smoothstep(0.04,0.22,max(span.x,span.y));
     // Rounded corners expose a little extra mortar where four tiles meet.
     let corner=max(vec2f(0.039)-seam,vec2f(0));
     let curve=all(corner>vec2f(0));
-    let distance=select(min(seam.x,seam.y),0.039-length(corner),curve);
-    let joint=1.0-smoothstep(width*0.32-s,width+s,distance);
-    let band=clamp((distance-0.005+s)/(width+s*2.0),0.0,1.0);
+    let roundness=select(0.0,detail,curve);
+    let radius=length(corner);
+    let blur=max(s.x,s.y);
+    let joint=mix(cover.x+cover.y-cover.x*cover.y,
+      1.0-smoothstep(width*0.32-blur,width+blur,0.039-radius),roundness);
+    let band=saturate((mix(seam,vec2f(0.039-radius),roundness)-0.005+s)/(width+s*2.0));
     let bevel=6.0*band*(1.0-band)*0.004/(width+2.0*s);
-    let axis=select(select(vec2f(0,1),vec2f(1,0),seam.x<seam.y),
-      corner/max(length(corner),0.0001),curve);
+    let axis=mix(1.0-cover.yx,corner/max(radius,0.0001),roundness)*
+      (1.0-smoothstep(vec2f(0.04),vec2f(0.22),span));
     // Each tile has its own setting angle and slight convexity. The edge
     // derivative points in the actual UV direction even on mirrored meshes.
-    let slope=(1.0-joint)*(seed.xy*0.045-0.048*local)-sign(local)*axis*bevel;
-    dh=grain*0.0008+vec2f(dot(ux,slope),dot(uy,slope));
-    r=clamp(r+seed.z*0.20,0.05,1.0);
+    let slope=detail*(1.0-joint)*(seed.xy*0.045-0.048*local)-sign(local)*axis*bevel;
+    dh=grain*(0.0008*detail)+vec2f(dot(ux,slope),dot(uy,slope));
+    r=clamp(mix(rough,r+seed.z*0.20,detail),0.05,1.0);
     // On glossy upward-facing ceramic, a thin film fills low spots before
     // it covers a crown. Vary in continuous tile space across grout lines.
     var fill=0.0;
-    if(n.y>0.9 && rough<0.32){
+    if(detail>0.0 && n.y>0.9 && rough<0.32){
       let film=smoothstep(0.9,0.99,n.y)*(1.0-smoothstep(0.18,0.32,rough));
       let level=glaze_noise(uv*0.47)+0.32*glaze_noise(uv*2.3);
-      fill=film*smoothstep(0.61,0.84,level+0.12*joint+0.12*dot(local,local)-0.12*seed.z);
+      fill=detail*film*smoothstep(0.61,0.84,level+0.12*joint+0.12*dot(local,local)-0.12*seed.z);
       dh*=1.0-0.86*fill;
-      r=mix(min(1.0,r+film*0.09),0.065,fill);
+      r=mix(min(1.0,r+detail*film*0.09),0.065,fill);
     }
     r=mix(r,0.87,joint*(1.0-0.74*fill));
     // Occluded mortar and saturated pores reduce diffuse return. Keep
     // the reflected light and the authored transparency independent.
-    glaze_albedo=1.0-fade*(0.32*joint+0.23*fill);
+    // Grid detection already found dark joints in the authored albedo.
+    glaze_albedo=1.0-fade*(select(0.32*joint,0.0,mode>=33.0)+0.23*fill);
   }
   // Area ratio converts the height (in texture repeats) to scene units.
   let scale=sqrt(abs(det)/duv);
@@ -1582,7 +1597,11 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
         (${roomLighting.water ? "pool_key" : "(light.radiance.w == 0.0 && dot(incoming,room.sun.xyz)>0.99999)"} || light.radiance.w == 2.0)) {
       let origin = position+normal*room.state.z;
       var filter_rgb:vec3f;
-      if(light.radiance.w==0.0){filter_rgb=room_sun_filter(origin${roomLighting.water ? ",pool_beam" : ""});}
+      if(light.radiance.w==0.0){${roomLighting.filteredContacts ? `
+        var cap=1.0;
+        if(draw_info.world_from_local[0].w>=0.0 && normal.y>0.7){cap=floor_sun(position);}
+        filter_rgb=room_sun_visibility(origin${roomLighting.water ? ",pool_beam" : ""},cap);`
+        : `filter_rgb=room_sun_filter(origin${roomLighting.water ? ",pool_beam" : ""});`}}
       else{filter_rgb=room_visibility(origin,incoming,length(light.vector.xyz-position));}
       result = before_window + (result-before_window)*filter_rgb;
     }` : ""}${mrtDeferredEligible ? `

@@ -1136,7 +1136,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const panel=new T.Mesh(new T.PlaneGeometry(2,1),new T.MeshStandardMaterial({color:0,emissive:0x0000ff,emissiveIntensity:4}));
       panel.rotation.x=Math.PI/2;panel.position.y=3.8;scene.add(panel);scene.updateMatrixWorld();
       const lamp={type:'spot',position:[0,1.5,-1.5],direction:[0,0,-1],color:[1,0,0],intensity:40,outerConeAngle:.45};
-      const owner=createSurfaceLight(device),binding=owner.allocate(x=>x)[0];
+      const owner=createSurfaceLight(device,{mixedDaylight:true}),binding=owner.allocate(x=>x)[0];
       const module=device.createShaderModule({code:owner.fragment(0)+\`
         @group(0) @binding(0) var<storage,read_write> out:array<vec4f,2>;
         @group(0) @binding(15) var<storage,read_write> sweep:array<f32>;
@@ -1156,7 +1156,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         @compute @workgroup_size(24) fn horizon(@builtin(local_invocation_index) j:u32){
           if(room.sunlight.b>0.0){
             let k=probe_index(vec3f(f32(j%12u),probe_size.y-1.0,f32(j/12u)));
-            sweep[j]=axis_sample(k,2u,1.0).b*room.sampling.w;
+            sweep[j]=axis_sample(k,2u,1.0).b;
             sweep[j+24u]=room.gridMin.w+f32(k);
             return;
           }
@@ -1219,8 +1219,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const output=device.createBuffer({size:32,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
       const read=device.createBuffer({size:32,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
       const group=device.createBindGroup({layout:pipe.getBindGroupLayout(0),entries:[binding,{binding:0,resource:{buffer:output}}]});
+      const lights=[lamp];
       function frame(power){
-        lamp.intensity=power;owner.update(scene.children,[lamp]);
+        lamp.intensity=power;owner.update(scene.children,lights);
         const enc=device.createCommandEncoder();owner.encode(enc);device.queue.submit([enc.finish()]);
       }
       async function sample(power){
@@ -1350,9 +1351,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         daylight.push({intensity,samples:owner.diagnostics.samples,axes:[...new Float32Array(results.getMappedRange(),0,48)]});
         results.unmap();
       }
+      const sky={type:'ambient',color:[1,0,0],intensity:.5};
+      sun.color=[0,1,0];
+      lights.push(sun,sky);
+      const mixed=[];
+      for(const power of [1,2,1]){
+        sun.intensity=power;
+        if(power===1 && !mixed.length){
+          frame(30);
+          while(owner.diagnostics.samples<owner.diagnostics.budget)frame(30);
+        }
+        mixed.push({rgb:await sample(30),frames:owner.diagnostics.frames});
+      }
+      sky.intensity=1;
+      frame(30);
+      const restarted=owner.diagnostics.samples;
       results.destroy();sweep.destroy();
       output.destroy();read.destroy();binding.resource.buffer.destroy();
-      return {pairs,values,changed,bad,times,narrow,oblique,heights,deficits,daylight};
+      return {pairs,values,changed,bad,times,narrow,oblique,heights,deficits,daylight,mixed,restarted};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
@@ -1360,6 +1376,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.ok(result.result.heights.some(row=>row[3]>0));
     assert.ok(Math.max(...result.result.deficits)<1e-5,'missing panel light '+JSON.stringify(result.result.deficits));
     assert.deepEqual(result.result.daylight.map(s=>s.samples),[8,16,768,768]);
+    const [dim,bright,restored]=result.result.mixed;
+    assert.deepEqual(restored,dim);
+    assert.equal(bright.frames,dim.frames);
+    assert.equal(result.result.restarted,8);
+    for(const i of [0,4]){
+      assert.equal(bright.rgb[i],dim.rgb[i]);
+      assert.equal(bright.rgb[i+2],dim.rgb[i+2]);
+      assert.ok(dim.rgb[i+1]>0 && Math.abs(bright.rgb[i+1]-2*dim.rgb[i+1])<1e-5,JSON.stringify({dim,bright}));
+    }
     for(const {intensity,samples,axes} of result.result.daylight)for(let i=0;i<24;i++){
       // Integrate the original ray sequence in one sum, independent of
       // the number of batches and intermediate exposure changes.
@@ -1752,10 +1777,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       scene.remove(glass,glass2);
       floor.scale.x=-1;
       scene.updateMatrixWorld();
-      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true,panorama:true,volume:true});
+      const reflected=createSurfaceLight(device,{glossy:true,propShadows:true,panorama:true,volume:true,filteredContacts:true,filteredProbes:true});
       const resources=[];
       const propEntries=reflected.allocate(r=>{resources.push(r);return r;});
-      const texture=resources.find(r=>r.format==='rgba16float');
+      const texture=resources.find(r=>r.format==='rgba16float' && r.dimension==='2d');
       const vertices=new Float32Array([-1,0,-2,1,0,-2,0,2,-2]);
       const vbo=device.createBuffer({size:vertices.byteLength,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST});
       device.queue.writeBuffer(vbo,0,vertices);
@@ -1794,11 +1819,13 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
         await reflection(x);
         const enc=device.createCommandEncoder();
         enc.copyTextureToBuffer({texture:contactsMap,origin:[768,1024]}, {buffer:read,bytesPerRow:256},[1,1]);
+        enc.copyTextureToBuffer({texture:contactsMap,origin:[768,1024,1]}, {buffer:read,offset:256,bytesPerRow:256},[1,1]);
         device.queue.submit([enc.finish()]);
         await read.mapAsync(GPUMapMode.READ);
-        const height=new Float16Array(read.getMappedRange())[0];
+        const values=new Float16Array(read.getMappedRange());
+        const height=values[0],halo=values[128];
         read.unmap();
-        return [height,reflected.diagnostics.mirror.supportFrames];
+        return [height,reflected.diagnostics.mirror.supportFrames,halo];
       }
       const cohort=[];
       for(const dx of [0,0.2,0.4,0.4]){
@@ -2181,6 +2208,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
               let glazed=wet_glaze(tile,vec2f(-0.5),0.0001,p.n.xyz);
               let seam=wet_glaze(tile,vec2f(0,-0.5),0.0001,p.n.xyz);
               samples[1]=vec4f(glazed.roughness,seam.roughness,length(glazed.normal-p.n.xyz),seam.color.g);
+              tile.tex_u.x=1.0;
+              tile.tex_v.y=64.0;
+              let row=tile_detail(tile,vec2f(0,-0.5),0.1);
+              let face=tile_detail(tile,vec2f(-0.5),0.1);
+              samples[2]=vec4f(row.grout,face.grout,row.fade);
               return;
             }
           }
@@ -2388,7 +2420,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       uplight.position.set(-1,.45,0);uplight.rotation.y=Math.PI/2;
       scene.add(uplight);scene.updateMatrixWorld();
       sun.intensity=0;
-      area.uplight=(await underwater()).slice(0,8);
+      area.uplight=(await underwater()).slice(0,12);
       const cover=new T.Mesh(new T.PlaneGeometry(5,5),floor.material);
       cover.rotation.x=-Math.PI/2;cover.position.y=.84;
       scene.add(cover);scene.updateMatrixWorld();
@@ -2615,8 +2647,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     for(const dry of [evaporated,rewound,resized])assert.deepEqual(dry.slice(0,4),[0,0,0,0]);
     const [floorHit,cameraMove,lifted]=a.footprints;
     assert.ok(floorHit[0]>.95);
+    assert.ok(floorHit[2]>.45 && floorHit[2]<=.49);
     assert.deepEqual(cameraMove,floorHit);
-    assert.deepEqual(lifted,[0,floorHit[1]+1]);
+    assert.deepEqual(lifted,[0,floorHit[1]+1,0]);
     assert.ok(a.glassReturn[0]>0 && a.glassReturn.slice(1).every(v=>v===0),
       'the elevated red window lights the vault where the solar ray misses');
     assert.ok(a.overcast[0]>0 && a.overcast.slice(1).every(v=>v===0),
@@ -2837,6 +2870,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(Math.abs(raised[4]-.25)<.001);
     for(const row of [dry,removed])assert.deepEqual(row.slice(1,5),[0,0,0,0],'no stale underwater silhouette');
     assert.ok(pool.every(Number.isFinite) && roof.every(Number.isFinite));
+    assert.ok(a.uplight[8]>.95 && Math.abs(a.uplight[9]-.036)<.001 && a.uplight[10]===1 && a.uplight[11]===0,
+      'resolved seam survives while the compressed axis converges to mean coverage '+a.uplight.slice(8,12));
     assert.ok(pool[76]>0 && pool[76]<=1,'an exposed part of the rim carries a thin film');
     assert.deepEqual(pool.slice(77),[0,0,0],'the film excludes elevated surfaces, the water and distant ground');
     assert.ok(pool[2]>roof[2]+0.001,'a solid roof blocks the underwater sun shaft');

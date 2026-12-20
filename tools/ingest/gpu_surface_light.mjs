@@ -26,6 +26,7 @@ struct Panel {
   tex_u: vec4f, tex_v: vec4f, // unmapped group head uses tex_v for center, radius squared
 }
 struct LightCell { sky: vec4f, bounce: vec4f, lamp: vec4f }
+struct SolarCell { sky: vec3f, bounce: vec3f, moment: vec4f, resolved: vec3f }
 // Only xyz of the affine transform is consumed. world[0].w stores
 // roughness for secondary lighting, color.w stores metalness.
 struct Prop { world:mat4x4f, color:vec4f }
@@ -47,10 +48,13 @@ struct Room {
   panelAxes: array<vec4f,ROOM_LOBES>,
   radiance: array<vec4f,ROOM_CELLS>,
   waterLight: array<vec4f,ROOM_WET_CELLS>, // window irradiance and packed water entry
+  solar: array<SolarCell,ROOM_SOLAR_CELLS>,
+  solarAxes: array<vec3f,ROOM_SOLAR_AXES>,
   gridMin: vec4f, gridStep: vec4f, // w = chart texel count, window lighting enabled
   sampling: vec4f, // floor Y, paths per batch, submerged emitters, daylight gain
   sunRect: vec4f, // conservative min/max UV of transmitting panes
   probeLo: vec4f, probeHi: vec4f, // second and penultimate centres, probeLo.w = lamp gain
+  ambient: vec4f, // independent sky before the inferred daylight fill
   charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, reserved
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
   supportMap: array<u32,ROOM_SUPPORT_WORDS>, // two half-float heights per word
@@ -312,8 +316,9 @@ fn lamp_flux(x: vec3f,n: vec3f) -> vec3f {
 }
 `;
 
-const bake = /* wgsl */ `
+const bake = filteredProbes => /* wgsl */ `
 @group(0) @binding(0) var<storage,read_write> room: Room;
+${filteredProbes?'@group(0) @binding(1) var probe_out:texture_storage_3d<rgba16float,write>;':''}
 ${common}
 // One ray per light-space column, from outside the bounding sphere. Keep
 // the illuminated interval between the last pane and the first solid face.
@@ -717,6 +722,12 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
     var indirect=vec3f(0);
     var moment=vec4f(0);
     var lobes:array<vec4f,6>;
+    // In dry mixed rooms the same path carries two independent radiance
+    // sums. Normalize only the sun and its inferred sky to the bake power.
+    var solar=vec3f(0);
+    var solarSky=vec3f(0);
+    var solarMoment=vec4f(0);
+    var solarAxes:array<vec3f,6>;
     let rays=u32(room.sampling.y);
     for(var j=0u;j<rays;j++){
       let seed=idx*15731u+(u32(prior)+j)*19260817u;
@@ -724,6 +735,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       var d=cosine_ray(n,seed,probe);
       let initial=d;
       let before=sky+indirect;
+      let sunBefore=solar+solarSky;
       var throughGlass=true;
       var aperture=0.0;
       var throughput=vec3f(1);
@@ -736,8 +748,18 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         if(h.id<0){
           // A sunlit translucent pane is a broad source. Only add its
           // scattered component for rays that actually reach the outdoors.
-          let incoming=(outdoor_light(d)
-            +room.sunlight.rgb*(0.31830989*aperture))*throughput;
+          let scatter=room.sunlight.rgb*(0.31830989*aperture);
+          var incoming=(outdoor_light(d)+scatter)*throughput;
+          if(ROOM_MIXED){
+            var sun=scatter;
+            incoming=outdoor_light(d)*throughput;
+            if(room.exterior[0].w==0.0){
+              let factor=0.38+0.62*max(0.0,d.y);
+              incoming=room.ambient.rgb*factor*throughput;
+              sun+=room.sunlight.rgb*vec3f(0.085,0.15,0.31)*factor;
+            }
+            if(throughGlass){solarSky+=sun*throughput;}else{solar+=sun*throughput;}
+          }
           if(throughGlass){sky+=incoming;}else{indirect+=incoming;}
           break;
         }
@@ -784,12 +806,15 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
           areaGain*=0.82;
           indirect+=throughput*areaGain*room.panelFlux[chart_index(chart,cell)].rgb;
         }
-        indirect+=throughput*direct_sun(origin,normal)*0.31830989;
+        let direct=throughput*direct_sun(origin,normal)*0.31830989;
+        if(ROOM_MIXED){solar+=direct;}else{indirect+=direct;}
         b++;
         if(b==5u || max(throughput.x,max(throughput.y,throughput.z))<0.015){break;}
         d=cosine_ray(normal,seed+1471u*b,false);
       }
       let light=max(vec3f(0),sky+indirect-before);
+      let sunPath=max(vec3f(0),solar+solarSky-sunBefore)/room.sampling.w;
+      if(ROOM_MIXED){solarMoment+=vec4f(initial,1.0)*power(sunPath);}
       moment+=vec4f(initial,1.0)*power(light);
       if(probe){
         // Six overlapping cosine-power lobes retain directional color.
@@ -798,18 +823,24 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         for(var axis=0u;axis<3u;axis++){
           let k=2u*axis+select(0u,1u,initial[axis]<0.0);
           lobes[k]+=vec4f(light,1)*w2[axis]*w2[axis];
+          if(ROOM_MIXED){solarAxes[k]+=sunPath*w2[axis]*w2[axis];}
         }
       }
     }
     // A gain change during convergence must leave every sample in the
     // original exposure. Keep geometric weights and wear unscaled.
-    if(room.sampling.w!=1.0){
+    if(!ROOM_MIXED && room.sampling.w!=1.0){
       sky/=room.sampling.w;indirect/=room.sampling.w;moment/=room.sampling.w;
       if(probe){
         for(var k=0u;k<6u;k++){lobes[k]=vec4f(lobes[k].rgb/room.sampling.w,lobes[k].w);}
       }
     }
     let denom=1.0/(prior+f32(rays));
+    if(ROOM_MIXED){
+      let a=(room.solar[idx].sky*prior+solarSky/room.sampling.w)*denom;
+      let b=(room.solar[idx].bounce*prior+solar/room.sampling.w)*denom;
+      room.solar[idx]=SolarCell(a,b,(room.solar[idx].moment*prior+solarMoment)*denom,a+b);
+    }
     room.cells[idx].sky=vec4f((room.cells[idx].sky.rgb*prior+sky)*denom,wear.x);
     room.cells[idx].bounce=vec4f((room.cells[idx].bounce.rgb*prior+indirect)*denom,wear.y);
     room.radiance[idx]=vec4f(room.cells[idx].sky.rgb+room.cells[idx].bounce.rgb,0);
@@ -831,7 +862,22 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
           paths+=vec4f((old.rgb-panel)*max(old.w,0.02*prior),old.w);
         }
         let confidence=max(paths.w,0.02*(prior+f32(rays)));
+        if(ROOM_MIXED){
+          let old=room.lobes[slot].w;
+          let weight=select(0.0,max(old,0.02*prior),prior>0.0);
+          room.solarAxes[slot]=(room.solarAxes[slot]*weight+solarAxes[k])/confidence;
+        }
         room.lobes[slot]=vec4f(panel+paths.rgb/confidence,paths.w);
+        ${filteredProbes?`
+        // Six Z slabs share one binding. The source remains f32 for
+        // continued accumulation and for out-of-range interpolation.
+        let i=idx-end;
+        let pos=vec3u(i%${NX}u,(i/${NX}u)%${NY}u,i/${SLICE}u+k*${NZ}u);
+        var rgb=room.lobes[slot].rgb;
+        if(ROOM_MIXED){rgb+=room.solarAxes[slot];}
+        let unsafeRange=any(bitcast<vec3u>(abs(rgb))>vec3u(bitcast<u32>(65504.0))) ||
+          any((abs(rgb)>vec3f(0)) & (abs(rgb)<vec3f(0.00006103515625)));
+        textureStore(probe_out,pos,select(vec4f(rgb,0),vec4f(0,0,0,1),unsafeRange));`:""}
       }
     }
   }
@@ -876,16 +922,21 @@ fn resolve_main(@builtin(global_invocation_id) gid:vec3u) {
   let xy=vec2i(i32(local%c.x),i32(local/c.x));
   var sum=vec3f(0);
   var daylight=vec3f(0);
+  var sunSum=vec3f(0);
   for(var y=-1;y<=1;y++){
     for(var x=-1;x<=1;x++){
       let q=clamp(xy+vec2i(x,y),vec2i(0),vec2i(c.xy)-1);
       let k=chart_index(c,vec2u(q));
       let weight=f32((2-abs(x))*(2-abs(y)));
       sum+=room.cells[k].bounce.rgb*weight;
+      if(ROOM_MIXED){
+        sunSum+=(room.solar[k].bounce+select(vec3f(0),room.solar[k].sky,panorama))*weight;
+      }
       if(panorama){daylight+=room.cells[k].sky.rgb*weight;}
     }
   }
   room.radiance[idx]=vec4f(sum/16.0+select(room.cells[idx].sky.rgb,daylight/16.0,panorama),0);
+  if(ROOM_MIXED){room.solar[idx].resolved=sunSum/16.0+select(room.solar[idx].sky,vec3f(0),panorama);}
 }
 `;
 
@@ -1276,7 +1327,7 @@ fn deck_film(p:Panel,uv:vec2f,x:vec3f,rough:f32) -> vec3f {
   var joint=0.0;
   if(p.n.w>=2.0 && p.tex_u.w>0.0){
     let tile=tile_detail(p,uv,width/scale);
-    joint=tile.grout*tile.fade;
+    joint=tile.grout;
   }
   let patches=foam_patch(st*2.1,width*2.1);
   let beads=foam_patch(st*9.7,width*9.7);
@@ -1493,43 +1544,49 @@ fn window_return(id:u32,uv:vec2f,x:vec3f) -> vec3f {
 // a transport mip, so a thin ceramic joint can disappear at this stage.
 // Keep its phase locked to the source UVs, including rotated charts.
 struct Glaze { color:vec3f, normal:vec3f, roughness:f32 }
-struct TileDetail { grid:vec2f, st:vec2f, rate:vec2f, edge:vec2f, width:f32, grout:f32, fade:f32 }
+struct TileDetail { st:vec2f, edge:vec2f, width:vec2f, grout:f32, fade:vec2f }
 fn tile_detail(p:Panel,uv:vec2f,span:f32) -> TileDetail {
   let grid=vec2f(p.n.w%32.0,floor(p.n.w/32.0));
   let q=vec3f(0.5+uv*0.5,1);
   let st=grid*vec2f(dot(p.tex_u.xyz,q),dot(p.tex_v.xyz,q));
   let invSize=0.5/vec2f(p.u.w,p.v.w);
-  let rate=grid*vec2f(length(p.tex_u.xy*invSize),length(p.tex_v.xy*invSize));
-  let width=max(0.002,span*max(rate.x,rate.y));
+  let basis=mat2x3f(p.u.xyz,p.v.xyz);
+  let grad=basis*mat2x2f(grid.x*p.tex_u.xy*invSize,grid.y*p.tex_v.xy*invSize);
+  let pixel=max(length(water_pixel[0]),length(water_pixel[1]));
+  let dx=water_pixel[0]*grad;
+  let dy=water_pixel[1]*grad;
+  let rate=select(vec2f(length(grad[0]),length(grad[1])),sqrt(dx*dx+dy*dy)/max(pixel,1e-8),pixel>1e-8);
+  let width=max(vec2f(0.002),span*rate*0.5);
   let edge=0.5-abs(fract(st)-0.5);
-  let d=min(edge.x,edge.y);
-  let grout=1.0-smoothstep(0.018-width,0.018+width,d);
-  return TileDetail(grid,st,rate,edge,width,grout,1.0-smoothstep(0.045,0.32,width));
+  let overlap=min(edge+width,vec2f(0.018))-max(edge-width,vec2f(-0.018));
+  let cover=mix(saturate(overlap/(2.0*width)),vec2f(0.036),smoothstep(vec2f(0.19),vec2f(0.48),width));
+  let fade=1.0-smoothstep(vec2f(0.045),vec2f(0.32),2.0*width);
+  return TileDetail(st,edge,width,(cover.x+cover.y-cover.x*cover.y)*max(fade.x,fade.y),fade);
 }
 fn wet_glaze(p:Panel,uv:vec2f,span:f32,n:vec3f) -> Glaze {
   let tile=tile_detail(p,uv,span);
-  let grid=tile.grid;
+  let grid=vec2f(p.n.w%32.0,floor(p.n.w/32.0));
   let st=tile.st;
-  let rate=tile.rate;
   let edge=tile.edge;
   let width=tile.width;
   let grout=tile.grout;
-  let fade=tile.fade;
+  let fade=min(tile.fade.x,tile.fade.y);
+  if(all(tile.fade==vec2f(0))){return Glaze(vec3f(1),n,0.29);}
   let invSize=0.5/vec2f(p.u.w,p.v.w);
   let cell=floor(st);
   let grain=fract(sin(dot(cell,vec2f(47.13,19.37)))*1251.6)-0.5;
-  let mineral=grain*vec3f(0.21,0.14,0.085)-0.76*grout;
+  let mineral=grain*vec3f(0.21,0.14,0.085)*fade-0.76*grout;
   // Rotate the two tile slopes through the actual texture transform.
   // A bevel tilts the specular peak away from the tile, while the grout
   // itself is matte. Unresolved relief broadens into one lobe.
   let local=fract(st)-0.5;
   let tilt=fract(vec2f(19.31,43.71)*grain)-0.5;
-  let slope=tilt*0.052+local*0.08+sign(local)*(1.0-smoothstep(vec2f(0.022),vec2f(0.052+width),edge))*0.32;
+  let slope=(tilt*0.052+local*0.08)*fade+sign(local)*(1.0-smoothstep(vec2f(0.022),0.052+width,edge))*0.32*tile.fade;
   let du=grid.x*p.tex_u.xy*invSize;
   let dv=grid.y*p.tex_v.xy*invSize;
-  let grad=(du*slope.x+dv*slope.y)/max(0.0001,max(rate.x,rate.y));
-  let normal=normalize(n+(p.u.xyz*grad.x+p.v.xyz*grad.y)*fade*(1.0-grout));
-  return Glaze(vec3f(1)+mineral*fade,normal,mix(0.29,mix(0.15+grain*0.12,0.84,grout),fade));
+  let grad=(du*slope.x+dv*slope.y)/max(0.0001,max(length(du),length(dv)));
+  let normal=normalize(n+(p.u.xyz*grad.x+p.v.xyz*grad.y)*(1.0-grout));
+  return Glaze(vec3f(1)+mineral,normal,mix(mix(0.29,0.15+grain*0.12,fade),0.84,grout));
 }
 // Light returning from the pool bed reaches the undersides of swimmers.
 // Sample the sun column feeding that patch, including its first obstruction.
@@ -1684,13 +1741,28 @@ fn pool_view(rgb:vec3f,eye:vec4f,x:vec3f,pixel:vec2f) -> vec3f {
 }
 `;
 
+const supportRings=/* wgsl */ `
+fn support_rings(i:vec2i) -> f32 {
+  var near=0.0;
+  var wide=0.0;
+  for(var k=0;k<8;k++){
+    let axis=array<vec2i,8>(vec2i(2,1),vec2i(-1,2),vec2i(-2,-1),vec2i(1,-2),
+      vec2i(1,2),vec2i(-2,1),vec2i(-1,-2),vec2i(2,-1))[k];
+    near+=support_at(i+axis);
+    wide+=support_at(i+axis*4);
+  }
+  return 0.32*near/8.0+0.17*wide/8.0;
+}`;
+
 function fragment(group,profile,horizon) {
   const {glossy:mirror,glazing,water,propShadows:shadows,volume,singlePlane}=profile;
   const opaque=[water&&"!waterFace",glazing&&"pane_opacity>=1.0"].filter(Boolean).join(" && ");
   const header = /* wgsl */ `
 @group(${group}) @binding(12) var<storage,read> room: Room;
 ${mirror?`@group(${group}) @binding(13) var mirror_map:texture_2d<f32>;`:""}
-${mirror||volume?`@group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
+${mirror||volume||profile.filteredContacts||profile.filteredProbes?`@group(${group}) @binding(14) var mirror_sampler:sampler;`:""}
+${profile.filteredContacts?`@group(${group}) @binding(20) var contacts:texture_2d_array<f32>;`:""}
+${profile.filteredProbes?`@group(${group}) @binding(21) var probe_map:texture_3d<f32>;`:""}
 ${common}`;
   if(singlePlane)return header+/* wgsl */ `
 // The atlas stores premultiplied radiance and coverage. Where the virtual
@@ -1796,7 +1868,7 @@ fn pool_sun(x:vec3f,ray:vec4f) -> vec3f {
   let focus=mix(vec3f(flux),split,0.55);
   return tint*absorption(ray.w,p)*mix(vec3f(1),min(focus,vec3f(5)),0.88);
 }`:""}
-fn room_sun_filter(x:vec3f${water?",ray:vec4f":""}) -> vec3f {
+fn room_sun_visibility(x:vec3f${water?",ray:vec4f":""},limit:f32) -> vec3f {
   var visibility=1.0;
   ${shadows?`if(room.optics.z>0.0){
     let receiver=${water?"pool_shadow_position(x,ray)":"x"};
@@ -1810,7 +1882,10 @@ fn room_sun_filter(x:vec3f${water?",ray:vec4f":""}) -> vec3f {
     visibility=0.25*(prop_visibility(uv+a,d)+prop_visibility(uv-a,d)
       +prop_visibility(uv+b,d)+prop_visibility(uv-b,d));
   }`:""}
-  return visibility*${water?"pool_sun(x,ray)":"room_visibility(x,room.sun.xyz,1e8)"};
+  return min(limit,visibility)*${water?"pool_sun(x,ray)":"room_visibility(x,room.sun.xyz,1e8)"};
+}
+fn room_sun_filter(x:vec3f${water?",ray:vec4f":""}) -> vec3f {
+  return room_sun_visibility(x${water?",ray":""},1.0);
 }
 fn surface_sun(x:vec3f,n:vec3f) -> vec3f {
   ${water?`let ray=pool_ray(x);
@@ -1820,7 +1895,8 @@ fn surface_sun(x:vec3f,n:vec3f) -> vec3f {
 }
 ${glazing?daylightScatter:""}
 fn cached_light(i:u32) -> vec3f {
-  let light=room.radiance[i].rgb*room.sampling.w;
+  var light=room.radiance[i].rgb*room.sampling.w;
+  if(ROOM_MIXED){light=room.radiance[i].rgb+room.solar[i].resolved*room.sampling.w;}
   if(room.lamp.w<=0.0 && room.sky.w<2.0){return light;}
   var direct=room.cells[i].lamp.rgb*room.probeLo.w;
   if(room.sky.w>=2.0 && room.lamp.w>0.0){direct+=room.panelFlux[i].rgb;}
@@ -1855,6 +1931,7 @@ fn lamp_relief(id:u32,uv:vec2f,n:vec3f,g:vec3f,response:f32) -> vec3f {
 }
 fn chart_moment(i:u32) -> vec4f {
   var m=room.chartMoment[i]*room.sampling.w;
+  if(ROOM_MIXED){m=room.chartMoment[i]+room.solar[i].moment*room.sampling.w;}
   if(room.sky.w>=2.0){
     let lamp=room.panelFlux[i];
     m+=vec4f(unpack4x8snorm(u32(lamp.w)).xyz,1.0)*dot(lamp.rgb,vec3f(0.2126,0.7152,0.0722));
@@ -1895,9 +1972,13 @@ fn chart_wear(id:u32,uv:vec2f) -> vec2f {
 }
 // The first angular moment gives the cosine convolution its directional
 // response on uncharted geometry. Interpolate flux before normalizing.
+fn axis_moment(i:u32) -> vec4f {
+  if(ROOM_MIXED){return room.moment[i]+room.solar[u32(room.gridMin.w)+i].moment*room.sampling.w;}
+  return room.moment[i]*room.sampling.w;
+}
 fn probe_moment(i:u32,f:vec2f) -> vec4f {
-  return mix(mix(room.moment[i],room.moment[i+1u],f.x),
-    mix(room.moment[i+${NX}u],room.moment[i+${NX+1}u],f.x),f.y);
+  return mix(mix(axis_moment(i),axis_moment(i+1u),f.x),
+    mix(axis_moment(i+${NX}u),axis_moment(i+${NX+1}u),f.x),f.y);
 }
 fn probe_lamp(i:u32,f:vec2f) -> vec3f {
   return mix(mix(room.cells[i].lamp.rgb,room.cells[i+1u].lamp.rgb,f.x),
@@ -1922,7 +2003,7 @@ fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
     if(room.lamp.w>0.0){rgb+=mix(probe_lamp(i,f.xy),probe_lamp(i+${SLICE}u,f.xy),f.z)*room.probeLo.w;}
     return rgb;
   }
-  let a=mix(probe_moment(k,f.xy),probe_moment(k+${SLICE}u,f.xy),f.z)*room.sampling.w;
+  let a=mix(probe_moment(k,f.xy),probe_moment(k+${SLICE}u,f.xy),f.z);
   let flux=mix(bilerp_light(i,${NX}u,f.xy),bilerp_light(i+${SLICE}u,${NX}u,f.xy),f.z);
   let strength=length(a.xyz);
   let key=a.xyz/max(strength,1e-6);
@@ -1937,11 +2018,22 @@ fn grid_light(x:vec3f,n:vec3f,v:vec3f,rough:f32) -> vec3f {
   return flux*clamp(1.0+2.0*directionality*facing,0.08,3.0)+fill*(0.39*wrap*wrap+0.68*rim);
 }
 fn axis_sample(i:u32,dir:u32,w:f32) -> vec3f {
-  return room.lobes[i*6u+dir].rgb*w;
+  let slot=i*6u+dir;
+  if(ROOM_MIXED){return (room.lobes[slot].rgb+room.solarAxes[slot]*room.sampling.w)*w;}
+  return room.lobes[slot].rgb*w;
 }
 fn probe_gloss(i:u32,dirs:vec3u,w:vec3f) -> vec3f {
   return axis_sample(i,dirs.x,w.x)+axis_sample(i,dirs.y,w.y)+axis_sample(i,dirs.z,w.z);
 }
+${profile.filteredProbes?`
+fn filtered_axis(i:u32,f:vec3f,dir:u32) -> vec4f {
+  // Use the already wall-clipped fractions, including exact upper
+  // corners, without allowing a tap to enter the adjacent slab.
+  let start=vec3u(i%${NX}u,(i/${NX}u)%${NY}u,i/${SLICE}u);
+  let p=clamp(vec3f(start)+f,vec3f(0),probe_size-1.0);
+  let uvw=(p+vec3f(0.5,0.5,0.5+f32(dir)*probe_size.z))/(probe_size*vec3f(1,1,6));
+  return textureSampleLevel(probe_map,mirror_sampler,uvw,0.0);
+}`:""}
 // Flat faces can use one of the six lobes at each corner. Keep the
 // generic path for varying normals and glossy rays. Even a tiny nonzero
 // component can pick up a bright source on a different axis.
@@ -1954,11 +2046,15 @@ fn probe_diffuse(i:u32,f:vec3f,n:vec3f) -> vec3f {
   let axis=used.y+2u*used.z;
   let dir=2u*axis+u32(n[axis]<0.0);
   let w=n[axis]*n[axis];
+  ${profile.filteredProbes?`if(!ROOM_MIXED || room.sampling.w==1.0){
+    let sample=filtered_axis(i,f,dir);
+    if(sample.a==0.0){return sample.rgb*(w*room.sampling.w);}
+  }`:""}
   let a=mix(axis_sample(i,dir,w),axis_sample(i+1u,dir,w),f.x);
   let b=mix(axis_sample(i+${NX}u,dir,w),axis_sample(i+${NX+1}u,dir,w),f.x);
   let c=mix(axis_sample(i+${SLICE}u,dir,w),axis_sample(i+${SLICE+1}u,dir,w),f.x);
   let e=mix(axis_sample(i+${SLICE+NX}u,dir,w),axis_sample(i+${SLICE+NX+1}u,dir,w),f.x);
-  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*room.sampling.w;
+  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*select(room.sampling.w,1.0,ROOM_MIXED);
 }
 fn rough_reflection(x:vec3f,d:vec3f) -> vec3f {
   let t=probe_coord(x);
@@ -1968,11 +2064,17 @@ fn rough_reflection(x:vec3f,d:vec3f) -> vec3f {
 fn probe_reflection(i:u32,f:vec3f,d:vec3f) -> vec3f {
   let dirs=select(vec3u(0,2,4),vec3u(1,3,5),d<vec3f(0));
   let w=d*d;
+  ${profile.filteredProbes?`if(!ROOM_MIXED || room.sampling.w==1.0){
+    let x=filtered_axis(i,f,dirs.x);
+    let y=filtered_axis(i,f,dirs.y);
+    let z=filtered_axis(i,f,dirs.z);
+    if(x.a+y.a+z.a==0.0){return (x.rgb*w.x+y.rgb*w.y+z.rgb*w.z)*room.sampling.w;}
+  }`:""}
   let a=mix(probe_gloss(i,dirs,w),probe_gloss(i+1u,dirs,w),f.x);
   let b=mix(probe_gloss(i+${NX}u,dirs,w),probe_gloss(i+${NX+1}u,dirs,w),f.x);
   let c=mix(probe_gloss(i+${SLICE}u,dirs,w),probe_gloss(i+${SLICE+1}u,dirs,w),f.x);
   let e=mix(probe_gloss(i+${SLICE+NX}u,dirs,w),probe_gloss(i+${SLICE+NX+1}u,dirs,w),f.x);
-  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*room.sampling.w;
+  return mix(mix(a,b,f.y),mix(c,e,f.y),f.z)*select(room.sampling.w,1.0,ROOM_MIXED);
 }
 // Integrate along the visible view segment. Reject occluded samples even
 // when the wall between the light and the camera is outside the frustum.
@@ -2046,10 +2148,26 @@ fn beam(x:vec3f,v:vec3f,depth:f32) -> vec3f {
 // Evaluate the gap in the box frame so silhouettes stay attached in motion.
 // Diffuse visibility includes the instanced boxes. Only the compact
 // support below a prop also attenuates its reflected light.
+${profile.filteredContacts?`
+fn floor_contact(x:vec3f) -> f32 {
+  let q=support_uv(x);
+  if(abs(support_height(x.y))>0.025 || any(abs(q-0.5)>vec2f(0.5))){return 1.0;}
+  let center=textureSampleLevel(contacts,mirror_sampler,q,0,0.0).r;
+  return 1.0-0.45*center*center-textureSampleLevel(contacts,mirror_sampler,q,1,0.0).r;
+}
+// Limit the live shadow only at the caster itself, where bias can open
+// a light gap. The broad halo attenuates ambient illumination separately.
+fn floor_sun(x:vec3f) -> f32 {
+  let q=support_uv(x);
+  if(abs(support_height(x.y))>0.025 || any(abs(q-0.5)>vec2f(0.5))){return 1.0;}
+  return 1.0-smoothstep(0.85,1.0,textureSampleLevel(contacts,mirror_sampler,q,0,0.0).r);
+}
+`:`
 fn support_at(ij:vec2i) -> f32 {
   let p=vec2u(clamp(ij,vec2i(0),vec2i(${CONTACT-1})));
   return unpack2x16float(room.supportMap[p.y*${CONTACT/2}u+p.x/2u])[p.x%2u];
 }
+${supportRings}
 // Integrate the near horizon from the lowest caster over the primary
 // floor. Tiny chair feet and rail flanges survive the coarse diffuse bake.
 fn floor_contact(x:vec3f) -> f32 {
@@ -2061,16 +2179,8 @@ fn floor_contact(x:vec3f) -> f32 {
   let f=fract(st);
   let center=mix(mix(support_at(i),support_at(i+vec2i(1,0)),f.x),
     mix(support_at(i+vec2i(0,1)),support_at(i+vec2i(1)),f.x),f.y);
-  var near=0.0;
-  var wide=0.0;
-  for(var k=0;k<8;k++){
-    let axis=array<vec2i,8>(vec2i(2,1),vec2i(-1,2),vec2i(-2,-1),vec2i(1,-2),
-      vec2i(1,2),vec2i(-2,1),vec2i(-1,-2),vec2i(2,-1))[k];
-    near+=support_at(i+axis);
-    wide+=support_at(i+axis*4);
-  }
-  return 1.0-0.45*center*center-0.32*near/8.0-0.17*wide/8.0;
-}
+  return 1.0-0.45*center*center-support_rings(i);
+}`}
 fn contact_visibility(x:vec3f,n:vec3f) -> vec2f {
   var blocked=0.0;
   var support=0.0;
@@ -2325,17 +2435,25 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
           r=max(r,footprint+0.0016*smoothstep(0.5,2.0,reflectedPath));
         }
       }`:""}
+      if(all(abs(center-0.5)<=vec2f(0.5))){
       var kernel=mat2x2f(r,0,0,r);
       ${water?`if((waterFace || deck) && projected_mirror()){
         kernel=mirror_taps(mirror_kernel(x,reflectedN,reflect(-v,reflectedN),reflectedPath,r));
       }`:""}
       let a=kernel[0];
       let b=kernel[1];
-      planar=0.25*(textureSampleLevel(mirror_map,mirror_sampler,center+a,0.0)
-        +textureSampleLevel(mirror_map,mirror_sampler,center-a,0.0)
-        +textureSampleLevel(mirror_map,mirror_sampler,center+b,0.0)
-        +textureSampleLevel(mirror_map,mirror_sampler,center-b,0.0));
-      if(any(abs(center-0.5)>vec2f(0.5))){planar=vec4f(0);}
+      // Within one bilinear cell the two axis-aligned pairs each
+      // average to the center, including the encoded coverage channel.
+      let margin=abs(fract(center*${ATLAS}.0)-0.5);
+      if(a.y==0.0 && b.x==0.0 && all(abs(vec2f(a.x,b.y))*${ATLAS}.0<margin)){
+        planar=textureSampleLevel(mirror_map,mirror_sampler,center,0.0);
+      }else{
+        planar=0.25*(textureSampleLevel(mirror_map,mirror_sampler,center+a,0.0)
+          +textureSampleLevel(mirror_map,mirror_sampler,center-a,0.0)
+          +textureSampleLevel(mirror_map,mirror_sampler,center+b,0.0)
+          +textureSampleLevel(mirror_map,mirror_sampler,center-b,0.0));
+      }
+      }
       // Dry receivers use proximity for contact. Water returns separately.
       contact=1.0-0.76*smoothstep(0.5,1.0,planar.a);
       ${water?`if(waterFace || deck){
@@ -2361,7 +2479,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   }
   if(id>=0 && n.y>0.7 && room.panels[id].color.w==0.0){
     let ao=floor_contact(x);
-    contact*=ao;
+    ${profile.filteredContacts?`let combined=min(visibility.x,ao);
+    indirect*=combined/max(visibility.x,1e-6);
+    visibility.x=combined;`:"contact*=ao;"}
   }
   let diffuse=indirect+relief*visibility.x;
   var rgb=tint*(lit+base*(1.0-metal)*diffuse*(1.0-f0));
@@ -2889,8 +3009,8 @@ function outsideView(view,p,at,box,m){
 }
 
 function createPropViews(device,layoutCode,baseBytes,profile) {
-  const {glossy,propShadows:shadows,water,volume,singlePlane,supportOffset}=profile;
-  let supportMap,supportFrames=0;
+  const {glossy,propShadows:shadows,water,volume,singlePlane,supportOffset,filteredContacts}=profile;
+  let supportMap,supportView,haloView,filter,filterGroup,supportFrames=0;
   const size=ATLAS, slots=32, maxVertices=PROP_VERTICES, pipelines=new Map();
   let texture,wet,depth,shadowDepth,fixedDepth,shader,shadowFrames=0,cast=false,wasCasting=false;
   let wetFrames=0, wetDraws=0, lastWet=false;
@@ -2913,10 +3033,34 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
   }
   function allocate(remember) {
     const make=(format,bpp,usage)=>remember(device.createTexture({size:[size,size],format,usage}),size*size*bpp).createView();
-    if(supportOffset)supportMap=remember(device.createTexture({label:'F3D floor contacts',
-      size:[CONTACT,CONTACT],format:'r16float',usage:16|1}),CONTACT*CONTACT*2);
     const entries=[];
-    const sampler=glossy||volume?device.createSampler({magFilter:'linear',minFilter:'linear',mipmapFilter:singlePlane?'linear':'nearest'}):null;
+    if(supportOffset){
+      const layers=filteredContacts?2:1;
+      supportMap=remember(device.createTexture({label:'F3D floor contacts',
+        size:[CONTACT,CONTACT,layers],format:'r16float',usage:filteredContacts?16|4|1:16|1}),CONTACT*CONTACT*2*layers);
+      supportView=supportMap.createView({dimension:'2d',arrayLayerCount:1});
+      if(filteredContacts){
+        // Read and write disjoint layers. Never sample the array view in this pass.
+        haloView=supportMap.createView({dimension:'2d',baseArrayLayer:1,arrayLayerCount:1});
+        entries.push({binding:20,resource:supportMap.createView({dimension:'2d-array'})});
+        const module=device.createShaderModule({label:'F3D floor halo',code:`
+          @group(0) @binding(0) var source:texture_2d<f32>;
+          fn support_at(i:vec2i) -> f32 {
+            return textureLoad(source,clamp(i,vec2i(0),vec2i(${CONTACT-1})),0).r;
+          }
+          ${supportRings}
+          @vertex fn full(@builtin(vertex_index) i:u32) -> @builtin(position) vec4f {
+            return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1);
+          }
+          @fragment fn halo(@builtin(position) p:vec4f) -> @location(0) f32 {
+            return support_rings(vec2i(p.xy));
+          }`});
+        filter=device.createRenderPipeline({layout:'auto',vertex:{module,entryPoint:'full'},
+          fragment:{module,entryPoint:'halo',targets:[{format:'r16float'}]}});
+        filterGroup=device.createBindGroup({layout:filter.getBindGroupLayout(0),entries:[{binding:0,resource:supportView}]});
+      }
+    }
+    const sampler=glossy||volume||filteredContacts?device.createSampler({magFilter:'linear',minFilter:'linear',mipmapFilter:singlePlane?'linear':'nearest'}):null;
     if(glossy){
       const map=remember(device.createTexture({size:[size,size],format:'rgba16float',mipLevelCount:singlePlane?4:1,usage:16|4|1}),size*size*8+mipBytes);
       depth=make('depth24plus',4,16);
@@ -3196,7 +3340,12 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     rows.length=draws;
     if(footprint){
       draw(encoder,buffer,'contact');
-      encoder.copyTextureToBuffer({texture:supportMap},{buffer,offset:supportOffset,bytesPerRow:CONTACT*2},[CONTACT,CONTACT]);
+      if(filteredContacts){
+        const pass=encoder.beginRenderPass({label:'F3D floor halo',colorAttachments:[
+          {view:haloView,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
+        if(draws){pass.setPipeline(filter);pass.setBindGroup(0,filterGroup);pass.draw(3);}
+        pass.end();
+      }else encoder.copyTextureToBuffer({texture:supportMap},{buffer,offset:supportOffset,bytesPerRow:CONTACT*2},[CONTACT,CONTACT]);
       supportFrames++;
     }
     if(redraw){
@@ -3276,7 +3425,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     const shadow=!voxel && !under && !contact && mode!=='mirror';
     shader??=device.createShaderModule({label:'F3D prop views',code:layoutCode+reflectionShader(water,singlePlane)+(volume?volumeShader:'')});
     const pass=encoder.beginRenderPass(contact?{label:'F3D floor contacts',colorAttachments:[
-      {view:supportMap.createView(),loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]}
+      {view:supportView,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]}
       :voxel?{label:'F3D local reflections',colorAttachments:[],
       depthStencilAttachment:{view:depth,depthLoadOp:'clear',depthClearValue:1,depthStoreOp:'discard'}}
       :shadow?{label:'F3D moving sunlight blockers',colorAttachments:[],
@@ -3319,7 +3468,7 @@ function createPropViews(device,layoutCode,baseBytes,profile) {
     pass.end();
   }
   return {begin,collect,encode,allocate,dropCache,planeRoughness,get cacheBytes(){return fixedVolume?volumeBytes:0;},
-    bytes:mipBytes+size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes+(glossy?0:vx*vz*4):0)+(supportOffset?CONTACT*CONTACT*2:0),
+    bytes:mipBytes+size*size*((glossy?12:0)+(shadows?8:0)+(water?8:0))+(volume?2*volumeBytes+(glossy?0:vx*vz*4):0)+(supportOffset?CONTACT*CONTACT*(filteredContacts?4:2):0),
     get stats(){return {frames,draws,vertices,size,shadowFrames,fixedFrames,shadowDraws,shadowVertices,supportFrames,
       ...(volume?{volumeFrames,volumeDraws,volumeVertices,volumeReuses}:{}),...(water?{wetFrames,wetDraws}:{})};}};
 }
@@ -3966,18 +4115,19 @@ export function roomCandidate(root,background=root.background,limits) {
     (limits?.maxStorageBufferBindingSize??volumeBytes)>=volumeBytes && (limits?.maxBufferSize??volumeBytes)>=volumeBytes;
   let slotsUsed=7;
   function crowded(m){
-    if(!m?.isMeshPhysicalMaterial)return false;
+    if(!m?.isMeshStandardMaterial)return false;
     let slots=7;
     for(const key of physicalMaps)if(m[key] && ++slots>textures)return true;
     slotsUsed=Math.max(slotsUsed,slots);
     return false;
   }
   let count=0, glossy=false, faces=0, ordinary=0, glazing=false, water=false, sun=false, props=false;
-  let planes=0, shell=false;
+  let planes=0, shell=false, steady=false;
   const maps=new Set();
   root.traverseVisible?.(obj=>{
     if(obj.isDirectionalLight)sun=true;
-    if(fits && textures<21 && (Array.isArray(obj.material)?obj.material.some(crowded):crowded(obj.material)))fits=false;
+    if(obj.isAmbientLight || obj.isHemisphereLight)steady=true;
+    if(Array.isArray(obj.material)?obj.material.some(crowded):crowded(obj.material))fits=false;
     if(!standardMesh(obj))return;
     const charts=rects(obj.geometry);
     if(!charts){
@@ -3992,6 +4142,8 @@ export function roomCandidate(root,background=root.background,limits) {
     }
     count++;
     faces+=charts.length;
+    const emission=obj.material.emissive;
+    if(obj.material.isMeshBasicMaterial || (emission && Math.max(emission.r,emission.g,emission.b)>0))steady=true;
     if(charts.length===1)planes++;
     else if(obj.material.side===1)shell=true;
     if(count===1 && charts.length===1 && polishedPlane(obj.material))singlePlane=true;
@@ -4011,7 +4163,14 @@ export function roomCandidate(root,background=root.background,limits) {
   // A dense field of boxes alone isn't evidence of a room. For an actual
   // enclosure keep the same bounded atlas even as more objects arrive.
   const architecture=water || planes>=2 || shell;
+  // Only add filter bindings where the existing material paths all fit.
+  // The seven reserved slots already include a mirror, depth and volume.
+  const extra=fits && limits?.maxSamplersPerShaderStage>=16?textures-slotsUsed-(water?2:0):0;
+  const filteredContacts=extra>=1 && rigid && (water || sun);
   return count>=2 && (architecture || (ordinary<=LIMIT && faces<=LIT_LIMIT)) ? {glossy:glossy||water,
+    ...(extra>Number(filteredContacts) && props && limits?.maxStorageTexturesPerShaderStage>=1?{filteredProbes:true}:{}),
+    ...(sun && !water && (steady || image) && fits?{mixedDaylight:true}:{}),
+    ...(filteredContacts?{filteredContacts:true}:{}),
     ...(fits && (water?rigid && slotsUsed+2<=textures:polished)?{volume:true}:{}),
     ...(image && !water?{panorama:true}:{}),
     ...(maps.size>4?{mapCount:maps.size}:{}),
@@ -4183,7 +4342,8 @@ function poolShelter(words,at,count) {
 
 // One resident buffer per participating scene. A settled, camera-only frame
 // neither dispatches the baker nor uploads the lightmaps.
-export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false}={}) {
+export function createSurfaceLight(device,{glossy=false,glazing=false,water=false,panorama=false,propShadows=false,
+  volume=false,large=false,detailedSky=false,mapCount=4,singlePlane=false,filteredContacts=false,mixedDaylight=false,filteredProbes=false}={}) {
   glossy ||= water || singlePlane;
   glazing ||= water;
   // Use the larger layout only for rooms with many faces. Shader
@@ -4197,13 +4357,17 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const baseBytes=WORDS*4+cells*48+probes*16;
   const IMAGE_OFFSET=baseBytes+(VIEW_WORDS+32*20)*4;
   const wetCells=water?2*texels:1;
-  const chartOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16;
-  const chartHeader=24;
+  mixedDaylight &&= !singlePlane && !water;
+  const solarCells=mixedDaylight?cells:1,solarAxes=mixedDaylight?probes*6:1;
+  const chartOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16+
+    solarCells*64+solarAxes*16;
+  const chartHeader=28;
   const chartData=new Float32Array(chartHeader+4*capacity+texels/64);
   const sizes=new Uint32Array(chartData.buffer,4*chartHeader,4*capacity);
   const owners=new Uint32Array(chartData.buffer,4*chartHeader+16*capacity);
   const supportOffset=(water || propShadows) && !singlePlane?chartOffset+chartData.byteLength:0;
-  const supportWords=supportOffset?CONTACT*CONTACT/2:4;
+  filteredContacts=!!supportOffset && filteredContacts;
+  const supportWords=supportOffset && !filteredContacts?CONTACT*CONTACT/2:4;
   const BYTES=chartOffset+chartData.byteLength+4*supportWords;
   let activeTexels=0, rays=RAYS;
   // Project the actual panes onto the same basis as sun_main. Pad for
@@ -4295,11 +4459,16 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,water=fals
   const layoutCode=`const ROOM_PANELS=${capacity}u; const ROOM_CELLS=${cells}u; const ROOM_SKY_WORDS=${skyWords}u;
 const ROOM_IMAGE_WORDS=${mapCapacity*MAP_WORDS}u;
 const ROOM_WET_CELLS=${wetCells}u;
+const ROOM_MIXED=${mixedDaylight};
+const ROOM_SOLAR_CELLS=${solarCells}u; const ROOM_SOLAR_AXES=${solarAxes}u;
 const ROOM_RIM=${water?4*(RIM_BINS+1):2}u;
 const ROOM_SUPPORT_WORDS=${supportWords}u;
 const ROOM_BLOCKS=${texels/64}u; const ROOM_PROBES=${probes}u; const ROOM_LOBES=${6*probes}u;
 const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
-  const profile={glossy,glazing,water,propShadows,volume,singlePlane,supportOffset};
+  filteredProbes &&= !singlePlane;
+  const probeBytes=filteredProbes?probes*6*8:0;
+  let probeView;
+  const profile={glossy,glazing,water,propShadows,volume,singlePlane,supportOffset,filteredContacts,filteredProbes};
   const mirror=glossy||volume||propShadows?createPropViews(device,layoutCode,baseBytes,profile):null;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const rimOffset=BYTES+optics.byteLength;
@@ -4787,6 +4956,10 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     if(count){
       const extent=Math.max(...sub(hi,lo));
+      for(let i=0;i<3;i++){
+        if(mixedDaylight && chartData[24+i]!==next[12+i])dirty=true;
+        chartData[24+i]=next[12+i];
+      }
       // Compare total emitting power with a middle-grey wall spanning
       // the room. A tiny status LED must not disable the unlit fallback.
       panelWeight=extent>0?Math.min(1,4*emitted/(0.18*extent*extent)):0;
@@ -4814,7 +4987,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     hasEmission=!singlePlane && count>0 && emitted>0;
     const dry=count && !singlePlane && !water;
-    const sunSource=dry && !independentSky && !skyRecord && sun && Math.hypot(...sun.direction)>0 ? sun:null;
+    const sunSource=dry && (mixedDaylight || (!independentSky && !skyRecord)) && sun && Math.hypot(...sun.direction)>0 ? sun:null;
     const beamSource=dry?lamp:null;
     const daylight=gain(sunBase,sunSource),beam=gain(lampBase,beamSource);
     columnsDirty ||= dirty;
@@ -5006,10 +5179,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     uploads++;
     if(budget && (relight || accumulate)){
       if(!pipeline){
-        module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake});
+        module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake(filteredProbes)});
         pipeline=device.createComputePipeline({label:'F3D diffuse surface transport',layout:'auto',
           compute:{module,entryPoint:'bake_main'}});
-        group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+        group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}},
+          ...(filteredProbes?[{binding:1,resource:probeView}]:[])]});
       }
       const pass=encoder.beginComputePass({label:'F3D surface light bake'});
       if(columnsDirty && (previous[11]>0 || (optics[0]>0 && previous[5]>0))){
@@ -5062,7 +5236,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     columnsDirty=sunGainDirty=gainDirty=dirty=lampDirty=false;
   }
   return {
-    update, encode, glazing, water, singlePlane, fixtureClearance, waterPlane:water?waterPlane:null, contactWater,
+    update, encode, glazing, water, singlePlane, filteredContacts, fixtureClearance, waterPlane:water?waterPlane:null, contactWater,
     // Keep the shader route stable as roughness changes. The chart ID
     // and the virtual view control whether this frame receives a hit.
     planeReceiver:singlePlane?isRoomPanel:null,
@@ -5076,12 +5250,14 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     collect,
     layouts:[{binding:12,visibility:2,buffer:{type:'read-only-storage',minBindingSize:bufferBytes}},
       ...(glossy?[{binding:13,visibility:2,texture:{}}]:[]),
-      ...(glossy||volume?[{binding:14,visibility:2,sampler:{}}]:[]),
+      ...(glossy||volume||filteredContacts||filteredProbes?[{binding:14,visibility:2,sampler:{}}]:[]),
+      ...(filteredProbes?[{binding:21,visibility:2,texture:{viewDimension:'3d'}}]:[]),
+      ...(filteredContacts?[{binding:20,visibility:2,texture:{viewDimension:'2d-array'}}]:[]),
       ...(volume?[{binding:water?19:16,visibility:2,texture:{viewDimension:'3d'}}]:[]),
       ...(propShadows?[{binding:15,visibility:2,texture:{sampleType:'depth'}},
         {binding:17,visibility:2,sampler:{type:'comparison'}}]:[]),
       ...(water?[{binding:16,visibility:2,texture:{viewDimension:'2d-array'}},{binding:18,visibility:2,texture:{}}]:[])],
-    bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*16:0),
+    bytes:bufferBytes+(mirror?.bytes??0)+(water?ATLAS*ATLAS*16:0)+probeBytes,
     get cacheBytes(){return (mirror?.cacheBytes??0)+(waveGrid?WAVE_BYTES:0);},
     dropCache(){mirror?.dropCache();dropWaves();},
     allocate(remember) {
@@ -5093,7 +5269,15 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         flux=atlas.createView({dimension:'2d',arrayLayerCount:1});
         skyFlux=atlas.createView({dimension:'2d',baseArrayLayer:1,arrayLayerCount:1});
       }
-      return [{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:atlas.createView()}]:[])];
+      const entries=[{binding:12,resource:{buffer}},...(mirror?.allocate(remember)??[]),...(water?[{binding:16,resource:atlas.createView()}]:[])];
+      if(filteredProbes){
+        probeView=remember(device.createTexture({label:'F3D filtered lobes',dimension:'3d',format:'rgba16float',
+          size:[NX,NY,6*NZ],usage:4|8}),probeBytes).createView();
+        entries.push({binding:21,resource:probeView});
+        if(!glossy && !volume && !filteredContacts)
+          entries.push({binding:14,resource:device.createSampler({minFilter:'linear',magFilter:'linear'})});
+      }
+      return entries;
     },
     get diagnostics(){return {charts:count,samples,budget:buffer?budget:0,frames,uploads,boxCount:boxes[0],boxUploads,supportCount,supportScans,bytes:buffer?this.bytes+this.cacheBytes:0,
       texels:activeTexels,probes:buffer&&count&&!singlePlane?probes:0,reflectionLobes:samples?6*probes:0,pointPatches:patchCount,beamUpdates,sunUpdates,waterFrames,wakeCount,mirror:mirror?.stats??null};},
