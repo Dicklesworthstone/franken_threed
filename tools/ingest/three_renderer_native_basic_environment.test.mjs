@@ -306,6 +306,41 @@ test(`${Material.name} keeps the first draw unreflected until the source checks 
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const Material of [T.MeshBasicMaterial, T.MeshLambertNodeMaterial, T.MeshPhongMaterial])
+test(`${Material.name} keeps its live color map when a deferred reflection is added`, async t => {
+  const f = fixture(t, Material); await f.renderer.init();
+  const reflection = f.material.envMap, source = sourceCache(t, f);
+  const color = cube(t, 80).image[0], replacement = cube(t, 160).image[0];
+  color.needsUpdate = true; replacement.needsUpdate = true;
+  f.material.envMap = null; f.material.map = color;
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  const initial = source();
+  draw();
+  f.material.map = replacement;
+  f.material.envMap = reflection;
+  assert.equal(source().state, initial.state);
+  draw();
+  replacement.image.data[0] = 144;
+  replacement.needsUpdate = true;
+  assert.equal(source().state, initial.state);
+  draw();
+  f.material.needsUpdate = true;
+  const active = source();
+  draw(); await drain(f.renderer);
+  const packets = meshPackets(f);
+  assert.equal(packets.length, 4);
+  assertSourceProgram(packets[1].binding.nodeProgram, initial);
+  assertSourceProgram(packets[2].binding.nodeProgram, initial);
+  assertSourceProgram(packets[3].binding.nodeProgram, active);
+  const [first, next, refreshed, last] = rawPackets(f).map(sampled);
+  assert.deepEqual(first, [color]);
+  assert.deepEqual(next, [replacement]);
+  assert.deepEqual(refreshed, [replacement]);
+  assert.equal(last.length, 2);
+  assert.ok(last.includes(replacement) && last.includes(reflection));
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 test('removing and restoring an ordinary environment retains source-native material shading', async t => {
   for (const Material of [T.MeshBasicMaterial, T.MeshLambertMaterial, T.MeshPhongMaterial]) {
     const f = fixture(t, Material); await f.renderer.init();

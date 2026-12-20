@@ -2068,17 +2068,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // In a sampled 2D graph an upload changes the binding, not the shader.
     // Validate changed images before callbacks without walking update nodes.
     const version = sampledMaps?.get(texture);
-    if (version !== undefined || mapNode) {
-      liveSampler = true;
+    const liveImage = version !== undefined || mapNode != null;
+    if (liveImage) {
+      // A nearest 2D load has no sampler. Its wrap arithmetic is in WGSL.
+      liveSampler = texture.minFilter !== three.NearestFilter || texture.magFilter !== three.NearestFilter;
       if (token.prior && version !== texture.version) token.checkMaps = true;
     }
-    for (const value of [liveSampler ? null : texture.version, texture.mapping, texture.channel, texture.format, texture.type,
+    for (const value of [liveImage || liveSampler ? null : texture.version, texture.mapping, texture.channel, texture.format, texture.type,
       texture.internalFormat, texture.colorSpace, texture.isRenderTargetTexture === true, texture.isPMREMTexture === true,
       liveSampler ? null : texture.wrapS, liveSampler ? null : texture.wrapT, liveSampler ? null : texture.wrapR,
       texture.magFilter, texture.minFilter, texture.anisotropy,
       texture.compareFunction, texture.flipY, texture.generateMipmaps, texture.pmremVersion]) token.put(value);
   };
-  function retainedToken(material, object, context, entry, token) {
+  function retainedToken(material, object, context, entry, token, deferEnvironment = false) {
     const geometry = object.geometry, contextNode = renderer.contextNode ?? null, scene = context.scene ?? null;
     const camera = context.camera ?? null, shadowMap = renderer.shadowMap;
     // The lighting flag already invalidates this token on reactivation.
@@ -2086,7 +2088,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : context.sceneEnvironment ?? scene;
     for (const value of [material.version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
       material.vertexColors, material.flatShading, material.wireframe, material.alphaTest > 0, material.alphaHash,
-      material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, material.envMap ?? null,
+      material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, deferEnvironment ? null : material.envMap ?? null,
       geometry, geometry.index, geometry.isInstancedBufferGeometry === true, contextNode, contextNode?.version,
       scene, environmentScene?.environmentNode ?? null, scene?.fog ?? null, scene?.fogNode ?? null,
       renderer.library ?? null, renderer.library?.getLightNodeClass, renderer.library?.fromMaterial,
@@ -2108,7 +2110,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Map and node slots, sprite/line/volume controls and render state. Any
     // property change other than a uniform value re-keys, as capture would.
     for (const key in material) {
-      const value = material[key];
+      const value = deferEnvironment && key === 'envMap' ? null : material[key];
       if (value !== null && typeof value === 'object') {
         token.put(key);
         const slot = entry.sampledSlots?.get(key);
@@ -2160,17 +2162,21 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const record = retainedRecord(material, object, chain);
     if (!record) return null;
     const entry = record.entry;
-    const token = retainedToken(material, object, context, entry, new RetainedToken(record.token));
+    // A Basic/Lambert/Phong graph selected before envMap was assigned has
+    // no reflection sampler. Reuse its original shader until r186 re-keys
+    // it, still checking the version, light list and every live binding.
+    const state = nodeStates.get(entry.descriptor);
+    const deferEnvironment = context.sourceRenderContext !== undefined &&
+      basicEnvironmentPrototypes.includes(state.preparedPrototype) && state.environment === null &&
+      state.environmentGraph === null && material.envNode == null && materialDataProperty(material, 'envMap')?.isTexture === true;
+    const token = retainedToken(material, object, context, entry, new RetainedToken(record.token), deferEnvironment);
     if (!token.matches) return null;
-    if (token.checkSlots) {
-      const state = nodeStates.get(entry.descriptor);
-      if (materialMapSignature(material, state.textureFiltering) !== state.materialMapSignature) return null;
-    }
+    if (token.checkSlots && materialMapSignature(material, state.textureFiltering) !== state.materialMapSignature) return null;
     // Uploads and sampler changes can reuse the graph, but still validate the
     // current image, layout and aliases before accepting this retained draw.
     if ((entry.layeredSamplers || token.checkMaps) && textureSignature(entry.textureNodes, entry.textureReferences,
-        nodeStates.get(entry.descriptor).textureFiltering, null, entry.layeredSamplers) !== entry.textureSignature) return null;
-    if (token.checkMaps) trackSampledMaps(entry, nodeStates.get(entry.descriptor));
+        state.textureFiltering, null, entry.layeredSamplers) !== entry.textureSignature) return null;
+    if (token.checkMaps) trackSampledMaps(entry, state);
     return entry;
   }
   function trackSampledMaps(entry, state) {
@@ -2204,7 +2210,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
     if (!record && !hasThreeCustomProgramCacheKey(three, material) &&
         !materialExtension(material) && !customGeometrySetup(material)) {
-      if (!lazyGeometrySetup(material) && !sharedEnvironmentMaterial(material, context)) {
+      if (!lazyGeometrySetup(material)) {
         // The per-object reuse path's only effect is the clipping update.
         const retained = retainedEntry(material, object, context, chain);
         if (retained) {
@@ -2212,12 +2218,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           retainedHit = true;
           return retained.descriptor;
         }
-        // A record can exist but fail its token check (e.g. lighting toggled).
-        // Only then select the builder inputs, independently of the scene key.
-        selectBuilderEnvironment?.();
-        const descriptor = compileProgram(material, object, context);
-        retainDraw(material, object, context, chain, descriptor);
-        return descriptor;
+        if (!sharedEnvironmentMaterial(material, context)) {
+          // A record can exist but fail its token check (e.g. lighting toggled).
+          // Only then select the builder inputs, independently of the scene key.
+          selectBuilderEnvironment?.();
+          const descriptor = compileProgram(material, object, context);
+          retainDraw(material, object, context, chain, descriptor);
+          return descriptor;
+        }
       }
       const prepared = inspect(material, object, context);
       if (!sharedConstruction(material, prepared, object, context, sourceLights(prepared, context),
@@ -2766,9 +2774,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         if (!sampled && (textureLayout.viewDimension === '3d' || textureLayout.viewDimension === '2d-array' &&
             (binding.textureNode.value.isDataArrayTexture || binding.textureNode.value.isCompressedArrayTexture)))
           (sampledLayers ??= new Set()).add(binding.textureNode.value);
-        if (!sampled && textureLayout.viewDimension === '2d' && textureLayout.sampleType === 'float') {
+        if (textureLayout.viewDimension === '2d' && textureLayout.sampleType === 'float') {
           const map = binding.textureNode.value;
-          if (!map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture)
+          // Nearest-filtered color maps use textureLoad without a sampler,
+          // but their material reference still follows compatible exchanges.
+          const colorLoad = sampled && basicEnvironmentMaterial(preparedMaterial) && map === preparedMaterial.map &&
+            map.minFilter === three.NearestFilter && map.magFilter === three.NearestFilter;
+          if ((!sampled || colorLoad) && !map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture)
             (sampledMapNodes ??= new Map()).set(binding.textureNode, map);
         }
         if (!sampled && integerTextureType(binding.textureNode.value))
@@ -3661,7 +3673,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
      * compares its token, and admits and re-keys the draw when it changed. */
     retained(material, object, context = {}) {
       if (hasThreeCustomProgramCacheKey(three, material) || materialExtension(material) || customGeometrySetup(material) ||
-          lazyGeometrySetup(material) || sharedEnvironmentMaterial(material, context)) return false;
+          lazyGeometrySetup(material)) return false;
       const chain = builderScope(context).chain;
       return !customKeyCache.get(object)?.get(material)?.get(chain) && retainedRecord(material, object, chain) !== null;
     },
