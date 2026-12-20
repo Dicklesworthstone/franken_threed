@@ -1366,7 +1366,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       const map=scene.background=new T.DataTexture(src,W,H,T.RGBAFormat,T.FloatType);
       map.mapping=T.EquirectangularReflectionMapping;
       floor.material.color.set(0);wall.position.y=0;
-      const hdr=[];
+      const hdr=[],pairs=[];
       let expected,sphere,leak=0,replaced=0;
       function patch(size,col,base){
         const hot=8192/(size*size);
@@ -1382,11 +1382,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
         map.needsUpdate=true;
       }
       full.length=0;
-      for(const mode of [1,2,4,8,'split','turn','roof','replace']){
-        const split=mode==='split',roof=mode==='roof',replace=mode==='replace';
+      for(const mode of [1,2,4,8,'split','turn','pair','rotatePair','coverPair','single','roof','replace']){
+        const split=mode==='split',roof=mode==='roof'||mode==='coverPair',replace=mode==='replace';
+        const pair=mode==='pair'||mode==='rotatePair'||mode==='coverPair';
         if(typeof mode==='number')patch(mode,mode===2?W-1:201,.125); // straddle the wrap seam
         else if(split)map.needsUpdate=true;
         if(mode==='turn')scene.backgroundRotation.y=1.93;
+        if(mode==='pair'){
+          // Equal color-channel power, different luminance. The second
+          // peak was previously almost absent from a 64-ray bake.
+          patch(1,310,0);
+          src[4*(W*191+310)+1]=0;
+          src[4*(W*191+77)+1]=8192;
+        }
+        if(mode==='rotatePair')scene.backgroundRotation.y=-1.05;
+        if(mode==='single')patch(1,77,.125);
         if(replace)scene.background=white;
         wall.position.y=roof?1.3:0;wall.scale.setScalar(roof?5:1);
         scene.updateMatrixWorld();owner.setFramePressure(split);
@@ -1401,12 +1411,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           await read.mapAsync(1,0,bytes);
           const data=new Float32Array(read.getMappedRange(0,bytes));
           let sum=0,square=0,probeSum=0,probeSquare=0,count=0,missed=0;
+          let greenSum=0,greenSquare=0,dark=0;
           for(let i=0;i<n;i++){
             const value=data[12*i],error=value-expected;
             sum+=error;square+=error*error;
             if(mode===8 && rays===64)full.push(value);
             if(split && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
             if(roof)leak=Math.max(leak,data[12*i+1]);
+            if(pair){
+              const green=data[12*i+1],delta=green-expected;
+              greenSum+=delta;greenSquare+=delta*delta;
+              if(value===0 || green===0)dark++;
+              if(roof)leak=Math.max(leak,value);
+            }
             if(replace)replaced=Math.max(replaced,Math.abs(value-1));
           }
           for(let i=0;i<probes;i++){
@@ -1416,8 +1433,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
             probeSum+=error;probeSquare+=error*error;count++;
           }
           read.unmap();
-          hdr.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),count,missed,
-            probeBias:probeSum/count,probeRms:Math.sqrt(probeSquare/count)});
+          const stats={mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),count,missed,
+            probeBias:probeSum/count,probeRms:Math.sqrt(probeSquare/count)};
+          if(pair)pairs.push({...stats,greenBias:greenSum/n,greenRms:Math.sqrt(greenSquare/n),dark});
+          else hdr.push(stats);
         }
       }
       // A black vertical wall receives one bounce from the grey floor.
@@ -1466,11 +1485,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           read.unmap();bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n)});
         }
       }
-      read.destroy();b.destroy();return {errors,scheduleError,hdr,bounce,leak,replaced};
+      read.destroy();b.destroy();return {errors,scheduleError,hdr,pairs,bounce,leak,replaced};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
-    const {errors,scheduleError,hdr,bounce,leak,replaced}=result.result;
-    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,errors,scheduleError,hdr,bounce,leak,replaced}));
+    const {errors,scheduleError,hdr,pairs,bounce,leak,replaced}=result.result;
+    t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,...result.result}));
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
     const limits={floor:[.015,.002],wall:[.035,.004],blocked:[.09,.025],split:[.09,.025]};
     for(const {n,rays,mode,bias,rms} of errors){
@@ -1478,7 +1497,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       assert.ok(Math.abs(bias)<.001 && rms<limits[mode][Number(rays===64)],JSON.stringify({mode,rays,bias,rms}));
     }
     assert.ok(scheduleError<1e-6);
-    assert.deepEqual(hdr.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','turn'].flatMap(m=>[[m,8],[m,64]])
+    assert.deepEqual(hdr.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','turn','single'].flatMap(m=>[[m,8],[m,64]])
       .concat([['roof',8],['replace',8]]));
     for(const e of hdr.slice(0,-2)){
       assert.equal(e.n,192**2);
@@ -1489,6 +1508,15 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
     }
     assert.equal(leak,0);
     assert.equal(replaced,0);
+    assert.deepEqual(pairs.map(e=>[e.mode,e.rays]),[['pair',8],['pair',64],['rotatePair',8],['rotatePair',64],['coverPair',8]]);
+    for(const e of pairs.slice(0,-1)){
+      assert.equal(e.n,192**2);
+      assert.ok(Math.max(Math.abs(e.bias),Math.abs(e.greenBias))<.004,JSON.stringify(e));
+      assert.ok(Math.max(e.rms,e.greenRms)<(e.rays===8?.22:.05),JSON.stringify(e));
+      assert.equal(e.count,576);
+      assert.ok(Math.abs(e.probeBias)<.004 && e.probeRms<(e.rays===8?.08:.015),JSON.stringify(e));
+      if(e.rays===64){assert.equal(e.dark,0);assert.equal(e.missed,0);}
+    }
     assert.deepEqual(bounce.map(e=>[e.mode,e.rays]),[1,2,4,8,'split','broad','roof'].flatMap(m=>[[m,8],[m,64]]));
     for(const e of bounce){
       if(e.mode==='roof'){
