@@ -145,6 +145,8 @@ pub struct MarchingCubesKernel {
 
     field: Vec<f32>,
     normal_cache: Vec<f32>,
+    // Only populated during a private update of a verified reset grid.
+    normal_touches: Vec<u16>,
     palette: Vec<f32>,
 
     vlist: [f32; 36],
@@ -188,6 +190,7 @@ impl MarchingCubesKernel {
             zd: 0,
             field: Vec::new(),
             normal_cache: Vec::new(),
+            normal_touches: Vec::new(),
             palette: Vec::new(),
             vlist: [0.0; 36],
             nlist: [0.0; 36],
@@ -534,11 +537,15 @@ impl MarchingCubesKernel {
     /// caller still owns an untouched source state and can use its live tables.
     /// With colors disabled an empty palette requests the final (a, b) edge
     /// indices instead of RGB triples. A negative a leaves that edge untouched.
+    /// Pass `None` only after checking that every live cache X sentinel is
+    /// zero. The cache prefix then reserves two scratch normals and one 16-bit
+    /// touch mask per 16 points, matching the source-derived Wasm kernel.
+    /// Only marked triples may be recomputed in the caller's public cache.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn update_owned(
         field: Vec<f32>,
-        normal_cache: Vec<f32>,
+        normal_cache: impl Into<Option<Vec<f32>>>,
         palette: Vec<f32>,
         scratch: &[f32],
         size: usize,
@@ -548,10 +555,13 @@ impl MarchingCubesKernel {
         enable_colors: bool,
         max_polys: usize,
     ) -> Option<Vec<f32>> {
+        let normal_cache = normal_cache.into();
         if !(1..=128).contains(&size)
             || field.len() != size.pow(3)
-            || normal_cache.len() != 3 * field.len()
-            || (enable_colors || !palette.is_empty()) && palette.len() != normal_cache.len()
+            || normal_cache
+                .as_ref()
+                .is_some_and(|cache| cache.len() != 3 * field.len())
+            || (enable_colors || !palette.is_empty()) && palette.len() != 3 * field.len()
             || max_polys > 100_000
             || scratch.len() != 108 + EDGE_TABLE.len() + TRI_TABLE.len()
         {
@@ -575,7 +585,16 @@ impl MarchingCubesKernel {
         grid.set_grid(size);
         grid.isolation = isolation;
         grid.field = field;
-        grid.normal_cache = normal_cache;
+        if let Some(cache) = normal_cache {
+            grid.normal_cache = cache;
+        } else {
+            // Both walks visit cubes in increasing Z. Every edge endpoint
+            // belongs to plane z or z+1, so no two live points can collide
+            // in a ring at least two planes long. Touch bits use global IDs.
+            let slots = (2 * grid.size2).next_power_of_two();
+            grid.normal_cache = vec![0.0; 3 * slots];
+            grid.normal_touches = vec![0; grid.size3.div_ceil(16)];
+        }
         grid.palette = palette;
         grid.vlist.copy_from_slice(&scratch[..36]);
         grid.nlist.copy_from_slice(&scratch[36..72]);
@@ -592,8 +611,9 @@ impl MarchingCubesKernel {
         if grid.count > max_polys * 3 {
             return None;
         }
+        let dense = grid.normal_touches.is_empty();
         let slices: [&[f32]; 8] = [
-            &grid.normal_cache,
+            if dense { &grid.normal_cache } else { &[] },
             &grid.vlist,
             &grid.nlist,
             &grid.clist,
@@ -603,8 +623,17 @@ impl MarchingCubesKernel {
             grid.active_colors(),
         ];
         let mut out = Vec::new();
-        out.try_reserve_exact(slices.iter().map(|s| s.len()).sum())
+        let prefix = if dense {
+            0
+        } else {
+            6 + grid.normal_touches.len()
+        };
+        out.try_reserve_exact(prefix + slices.iter().map(|s| s.len()).sum::<usize>())
             .ok()?;
+        if !dense {
+            out.resize(6, 0.0);
+            out.extend(grid.normal_touches.iter().copied().map(f32::from));
+        }
         for values in slices {
             // NaN payloads are observable through public typed array aliases.
             if values.iter().any(|v| v.is_nan()) {
@@ -715,15 +744,39 @@ impl MarchingCubesKernel {
     }
 
     #[inline]
-    fn comp_norm(&mut self, q: usize) {
-        let q3 = q * 3;
-        if self.normal_cache[q3] == 0.0 {
-            self.normal_cache[q3] =
-                ((self.field[q - 1] as f64) - (self.field[q + 1] as f64)) as f32;
-            self.normal_cache[q3 + 1] =
-                ((self.field[q - self.yd] as f64) - (self.field[q + self.yd] as f64)) as f32;
-            self.normal_cache[q3 + 2] =
-                ((self.field[q - self.zd] as f64) - (self.field[q + self.zd] as f64)) as f32;
+    fn comp_norm(&mut self, q: usize) -> usize {
+        let q3 = if self.normal_touches.is_empty() {
+            if self.normal_cache[q * 3] != 0.0 {
+                return q * 3;
+            }
+            q * 3
+        } else {
+            let slot = 3 * (q & (self.normal_cache.len() / 3 - 1));
+            let word = &mut self.normal_touches[q / 16];
+            let bit = 1 << (q % 16);
+            // Even a zero X gradient is reusable within this one call:
+            // the private field cannot change between neighboring cubes.
+            if *word & bit != 0 {
+                return slot;
+            }
+            *word |= bit;
+            slot
+        };
+        self.normal_cache[q3] = ((self.field[q - 1] as f64) - (self.field[q + 1] as f64)) as f32;
+        self.normal_cache[q3 + 1] =
+            ((self.field[q - self.yd] as f64) - (self.field[q + self.yd] as f64)) as f32;
+        self.normal_cache[q3 + 2] =
+            ((self.field[q - self.zd] as f64) - (self.field[q + self.zd] as f64)) as f32;
+        q3
+    }
+
+    #[inline]
+    fn normal_edge(&mut self, offset: usize, a: usize, b: usize, mu: f64) {
+        let i = self.comp_norm(a);
+        let j = self.comp_norm(b);
+        let nc = &self.normal_cache;
+        for k in 0..3 {
+            self.nlist[offset + k] = lerp_f64(nc[i + k] as f64, nc[j + k] as f64, mu) as f32;
         }
     }
 
@@ -746,7 +799,6 @@ impl MarchingCubesKernel {
     #[allow(clippy::too_many_arguments)]
     fn v_int_x(
         &mut self,
-        q: usize,
         offset: usize,
         isol: f64,
         x: f64,
@@ -758,16 +810,12 @@ impl MarchingCubesKernel {
         c_offset2: usize,
     ) {
         let mu = (isol - valp1) / (valp2 - valp1);
-        let nc = &self.normal_cache;
 
         self.vlist[offset] = (x + mu * self.delta) as f32;
         self.vlist[offset + 1] = y as f32;
         self.vlist[offset + 2] = z as f32;
 
-        self.nlist[offset] = lerp_f64(nc[q] as f64, nc[q + 3] as f64, mu) as f32;
-        self.nlist[offset + 1] = lerp_f64(nc[q + 1] as f64, nc[q + 4] as f64, mu) as f32;
-        self.nlist[offset + 2] = lerp_f64(nc[q + 2] as f64, nc[q + 5] as f64, mu) as f32;
-
+        self.normal_edge(offset, c_offset1, c_offset2, mu);
         self.color_edge(offset, c_offset1, c_offset2, mu);
     }
 
@@ -775,7 +823,6 @@ impl MarchingCubesKernel {
     #[allow(clippy::too_many_arguments)]
     fn v_int_y(
         &mut self,
-        q: usize,
         offset: usize,
         isol: f64,
         x: f64,
@@ -787,17 +834,12 @@ impl MarchingCubesKernel {
         c_offset2: usize,
     ) {
         let mu = (isol - valp1) / (valp2 - valp1);
-        let nc = &self.normal_cache;
 
         self.vlist[offset] = x as f32;
         self.vlist[offset + 1] = (y + mu * self.delta) as f32;
         self.vlist[offset + 2] = z as f32;
 
-        let q2 = q + self.yd * 3;
-        self.nlist[offset] = lerp_f64(nc[q] as f64, nc[q2] as f64, mu) as f32;
-        self.nlist[offset + 1] = lerp_f64(nc[q + 1] as f64, nc[q2 + 1] as f64, mu) as f32;
-        self.nlist[offset + 2] = lerp_f64(nc[q + 2] as f64, nc[q2 + 2] as f64, mu) as f32;
-
+        self.normal_edge(offset, c_offset1, c_offset2, mu);
         self.color_edge(offset, c_offset1, c_offset2, mu);
     }
 
@@ -805,7 +847,6 @@ impl MarchingCubesKernel {
     #[allow(clippy::too_many_arguments)]
     fn v_int_z(
         &mut self,
-        q: usize,
         offset: usize,
         isol: f64,
         x: f64,
@@ -817,17 +858,12 @@ impl MarchingCubesKernel {
         c_offset2: usize,
     ) {
         let mu = (isol - valp1) / (valp2 - valp1);
-        let nc = &self.normal_cache;
 
         self.vlist[offset] = x as f32;
         self.vlist[offset + 1] = y as f32;
         self.vlist[offset + 2] = (z + mu * self.delta) as f32;
 
-        let q2 = q + self.zd * 3;
-        self.nlist[offset] = lerp_f64(nc[q] as f64, nc[q2] as f64, mu) as f32;
-        self.nlist[offset + 1] = lerp_f64(nc[q + 1] as f64, nc[q2 + 1] as f64, mu) as f32;
-        self.nlist[offset + 2] = lerp_f64(nc[q + 2] as f64, nc[q2 + 2] as f64, mu) as f32;
-
+        self.normal_edge(offset, c_offset1, c_offset2, mu);
         self.color_edge(offset, c_offset1, c_offset2, mu);
     }
 
@@ -894,66 +930,42 @@ impl MarchingCubesKernel {
         let fz2 = fz + d;
 
         if (bits & 1) != 0 {
-            self.comp_norm(q);
-            self.comp_norm(q1);
-            self.v_int_x(q * 3, 0, isol, fx, fy, fz, field0, field1, q, q1);
+            self.v_int_x(0, isol, fx, fy, fz, field0, field1, q, q1);
         }
         if (bits & 2) != 0 {
-            self.comp_norm(q1);
-            self.comp_norm(q1y);
-            self.v_int_y(q1 * 3, 3, isol, fx2, fy, fz, field1, field3, q1, q1y);
+            self.v_int_y(3, isol, fx2, fy, fz, field1, field3, q1, q1y);
         }
         if (bits & 4) != 0 {
-            self.comp_norm(qy);
-            self.comp_norm(q1y);
-            self.v_int_x(qy * 3, 6, isol, fx, fy2, fz, field2, field3, qy, q1y);
+            self.v_int_x(6, isol, fx, fy2, fz, field2, field3, qy, q1y);
         }
         if (bits & 8) != 0 {
-            self.comp_norm(q);
-            self.comp_norm(qy);
-            self.v_int_y(q * 3, 9, isol, fx, fy, fz, field0, field2, q, qy);
+            self.v_int_y(9, isol, fx, fy, fz, field0, field2, q, qy);
         }
 
         if (bits & 16) != 0 {
-            self.comp_norm(qz);
-            self.comp_norm(q1z);
-            self.v_int_x(qz * 3, 12, isol, fx, fy, fz2, field4, field5, qz, q1z);
+            self.v_int_x(12, isol, fx, fy, fz2, field4, field5, qz, q1z);
         }
         if (bits & 32) != 0 {
-            self.comp_norm(q1z);
-            self.comp_norm(q1yz);
-            self.v_int_y(q1z * 3, 15, isol, fx2, fy, fz2, field5, field7, q1z, q1yz);
+            self.v_int_y(15, isol, fx2, fy, fz2, field5, field7, q1z, q1yz);
         }
         if (bits & 64) != 0 {
-            self.comp_norm(qyz);
-            self.comp_norm(q1yz);
-            self.v_int_x(qyz * 3, 18, isol, fx, fy2, fz2, field6, field7, qyz, q1yz);
+            self.v_int_x(18, isol, fx, fy2, fz2, field6, field7, qyz, q1yz);
         }
         if (bits & 128) != 0 {
-            self.comp_norm(qz);
-            self.comp_norm(qyz);
-            self.v_int_y(qz * 3, 21, isol, fx, fy, fz2, field4, field6, qz, qyz);
+            self.v_int_y(21, isol, fx, fy, fz2, field4, field6, qz, qyz);
         }
 
         if (bits & 256) != 0 {
-            self.comp_norm(q);
-            self.comp_norm(qz);
-            self.v_int_z(q * 3, 24, isol, fx, fy, fz, field0, field4, q, qz);
+            self.v_int_z(24, isol, fx, fy, fz, field0, field4, q, qz);
         }
         if (bits & 512) != 0 {
-            self.comp_norm(q1);
-            self.comp_norm(q1z);
-            self.v_int_z(q1 * 3, 27, isol, fx2, fy, fz, field1, field5, q1, q1z);
+            self.v_int_z(27, isol, fx2, fy, fz, field1, field5, q1, q1z);
         }
         if (bits & 1024) != 0 {
-            self.comp_norm(q1y);
-            self.comp_norm(q1yz);
-            self.v_int_z(q1y * 3, 30, isol, fx2, fy2, fz, field3, field7, q1y, q1yz);
+            self.v_int_z(30, isol, fx2, fy2, fz, field3, field7, q1y, q1yz);
         }
         if (bits & 2048) != 0 {
-            self.comp_norm(qy);
-            self.comp_norm(qyz);
-            self.v_int_z(qy * 3, 33, isol, fx, fy2, fz, field2, field6, qy, qyz);
+            self.v_int_z(33, isol, fx, fy2, fz, field2, field6, qy, qyz);
         }
 
         let tri_base = cubeindex << 4;

@@ -573,7 +573,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField,executeUpdate;
+  let executeField,executeUpdate,executeReset;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
@@ -581,6 +581,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.equal(typeof wasm.f3d_marching_cubes_field,'function');
     executeField=wasm.f3d_marching_cubes_field;
     executeUpdate=wasm.f3d_marching_cubes_update;
+    executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
   }else{
     const source=await fs.readFile(path.join(upstream,'examples/jsm/objects/MarchingCubes.js'),'utf8');
@@ -614,12 +615,23 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   assert.equal(last[7],100000000,'source loop limit crosses the Rust ABI explicitly');
   assert.equal(actual.diagnostics(warm.effect).ballLoops.rustWasmCalls,1,'warm generated dispatch adopts the shared runtime');
 
-  let polygonCalls=0,paletteFloats,refuse=false;
-  actual.installRustField({f3d_marching_cubes_field:entry,f3d_marching_cubes_update(...args){
+  let polygonCalls=0,resetCalls=0,paletteFloats,refuse=false,badMask=false;
+  const runtime={f3d_marching_cubes_field:entry,f3d_marching_cubes_update(...args){
     polygonCalls++;paletteFloats=args[2].length;
     if(refuse || !executeUpdate)return new Float32Array(1);
     return executeUpdate(...args);
-  }});
+  }};
+  if(executeReset)runtime.f3d_marching_cubes_update_reset=(...args)=>{
+    resetCalls++;paletteFloats=args[1].length;
+    if(refuse)return new Float32Array(1);
+    const result=executeReset(...args);
+    if(badMask){
+      result[6]=1;
+      result[5+Math.ceil(args[0].length/16)]=65535;
+    }
+    return result;
+  };
+  actual.installRustField(runtime);
   await t.test('polygonization preserves live caches, material edits and tails across runtime adoption',()=>{
     const a=warm.effect,b=warmReference.effect;
     for(const effect of [a,b]){
@@ -656,6 +668,38 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.equal(actual.diagnostics(a).implementationOwner,'source-derived-wasm');
   });
 
+  await t.test('reset gradients preserve offset views, untouched bits and later public edits',()=>{
+    const [a,b]=pair(17).map(app=>app.effect);
+    const center=8*(17*17+17+1),before=resetCalls;
+    for(const effect of [a,b]){
+      const data=new Float32Array(effect.size3*3+11).fill(-0);
+      effect.normal_cache=new Float32Array(data.buffer,12,data.length-6);
+      new Uint32Array(data.buffer)[4]=0x7fc01234; // untouched Y payload
+      effect.normal_cache.set([-0,30,-40],3*center);
+      effect.field[center]=120;
+      effect.update();
+    }
+    const bits=effect=>new Uint32Array(effect.normal_cache.buffer);
+    equal(a,b);assert.deepEqual(bits(a),bits(b));
+    assert.equal(resetCalls-before,executeReset?1:0);
+    if(executeReset)assert.equal(actual.diagnostics(a).rustWasmCalls,1);
+    assert.deepEqual([...a.normal_cache.slice(3*center,3*center+3)],[0,0,0]);
+    const dense=polygonCalls;
+    for(const effect of [a,b]){
+      effect.normal_cache[1]=12;
+      effect.normal_cache.set([.25,-.5,.75],3*center);
+      effect.update();
+    }
+    equal(a,b);assert.deepEqual(bits(a),bits(b));
+    assert.equal(polygonCalls,dense+1);
+    if(executeReset){
+      badMask=true;
+      try{for(const effect of [a,b]){effect.reset();effect.update();}}finally{badMask=false;}
+      assert.equal(resetCalls,before+2);
+      assert.equal(actual.diagnostics(a).implementationOwner,'source-derived-wasm');
+      equal(a,b);assert.deepEqual(bits(a),bits(b));
+    }
+  });
   await t.test('overflow keeps the full source count, truncated attributes and one publication',()=>{
     const [a,b]=pair(26).map(app=>app.effect);
     for(const effect of [a,b]){
@@ -674,6 +718,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
 
   await t.test('all material selectors, all wall masks and current OBJ export',()=>{
     const [a,b]=pair(12),field=a.effect.field,palette=a.effect.palette;
+    const before=resetCalls;
     let expectedCalls=0,expectedPlanes=0;
     for(const material of Object.keys(a.materials)){
       actual.select(a,material);expected.select(b,material);
@@ -686,6 +731,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     }
     const stats=actual.diagnostics(a.effect).ballLoops;
     assert.equal(actual.diagnostics(a.effect).rustWasmCalls,executeUpdate?expectedCalls:0);
+    assert.equal(resetCalls-before,executeReset?expectedCalls:0);
     assert.equal(stats.rustWasmCalls,expectedCalls);assert.equal(stats.rustPlanes,expectedPlanes);
     assert.equal(stats.fallbackCalls,0);assert.equal(stats.implementationOwner,'rust-wasm-f3d-scene');
     assert.equal(a.effect.field,field);assert.equal(a.effect.palette,palette);

@@ -33,7 +33,7 @@ stage="$out.partial"
 wasm-bindgen --target web --remove-name-section --out-dir "$stage" "$wasm"
 # Exports the routed renderer loader and the numeric adapters install
 # (tools/ingest/bundler.mjs loadRustCore).
-for name in WasmUniformPageAllocator f3d_update_transform_batch f3d_marching_cubes_field f3d_marching_cubes_update f3d_batch_skeleton_palette; do
+for name in WasmUniformPageAllocator f3d_update_transform_batch f3d_marching_cubes_field f3d_marching_cubes_update f3d_marching_cubes_update_reset f3d_batch_skeleton_palette; do
   grep -qE "^export (class|function) $name\b" "$stage/f3d_runtime.js" ||
     { echo "built package lacks $name; left in $stage" >&2; exit 1; }
 done

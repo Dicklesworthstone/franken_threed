@@ -61,7 +61,7 @@ const ballOwners=privateMap(),ballColors=privateMap(),ballManagements=privateMap
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
-let rustMarchingCubesField=null,rustMarchingCubesUpdate=null;
+let rustMarchingCubesField=null,rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -193,6 +193,13 @@ function publishEdgeColors(edges,field,palette,isolation,colors,origin) {
 
 const maskLength=points=>6+((points+15)>>>4);
 
+// reset() only clears X. Inspect the live, isolated view on every call:
+// any nonzero or NaN X could supply a gradient edited by the application.
+function resetNormals(cache,points) {
+  for(let i=0;i<points*3;i+=3)if(cache[i]!==0)return false;
+  return true;
+}
+
 // The dense field and cache can fit while leaving too little room for the
 // generated vertices. Keep the ordinary cache when the full layout fits.
 // Inspect native slots only: public views can shadow byteLength with getters.
@@ -215,9 +222,7 @@ function compactNormalCache(record,input,volume,edgePositions,edgeNormals,edgeCo
     views[0]=field;
     if(!isolatedNumericF32View(cache,points*3,views))return null;
   }
-  // Nonzero and NaN X sentinels carry live gradients. Preserve those and
-  // every untouched Y/Z lane, including after a previous failed invocation.
-  for(let i=0;i<points*3;i+=3)if(cache[i]!==0)return null;
+  if(!resetNormals(cache,points))return null;
   // Each 16-bit integer is exactly representable in the Float32 ABI. Clear
   // the private mask before reuse, including after a failed transaction.
   const length=maskLength(points);
@@ -430,8 +435,8 @@ function stageRustUpdate(record,input,positions,normals,colors) {
   // scratch output by surface area. Dense surfaces keep the existing path.
   const capacity=v.size2*12>100000?100000:v.size2*12;
   const width=6+(v.enableUvs?2:0)+(v.enableColors?3:0);
-  if(v.size>128 || !(record.maxIterations>=8*points) ||
-      !(record.byteBudget>=(v.enableColors?40:28)*points+24*capacity*width+65536) ||
+  const fixed=(v.enableColors?16:4)*points+24*capacity*width+65536;
+  if(v.size>128 || !(record.maxIterations>=8*points) || !(record.byteBudget>=fixed) ||
       !matrixNumericPlatformIntact())return null;
   const targets=[v.normal_cache,positions,normals,colors,v.positionArray,v.normalArray];
   const widths=[3*points,36,36,36,3,3];
@@ -443,17 +448,28 @@ function stageRustUpdate(record,input,positions,normals,colors) {
     if(!isolatedNumericF32View(view,0,views))return null;
     views[i]=view;
   }
+  const cache=numericF32Window(v.normal_cache,0,3*points);
+  const compact=rustMarchingCubesUpdateReset!==null && points>1 && resetNormals(cache,points);
+  if(compact){
+    // Rust retains two adjacent planes in a power-of-two ring. Its u16
+    // touch words coexist with the Float32 reply until publication.
+    let slots=1;
+    while(slots<2*v.size2)slots*=2;
+    widths[0]=maskLength(points);
+    if(record.byteBudget<fixed+12*slots+2*(widths[0]-6)+4*widths[0])return null;
+  }else if(record.byteBudget<fixed+8*widths[0])return null;
   // Canonical table values are small signed integers, exactly representable
   // in f32. Rust compares every entry before using its compiled tables.
   const scratch=new F32(108+256+4096);
   for(let i=0;i<3;i++)apply(typedSet,scratch,[numericF32Window(targets[i+1],0,36),36*i]);
   apply(typedSet,scratch,[numericArrayWindow(record.edgeTable,'i32[]',0,256),108]);
   apply(typedSet,scratch,[numericArrayWindow(record.triTable,'i32[]',0,4096),108+256]);
-  const palette=numericF32Window(v.palette,0,3*points);
-  const result=apply(rustMarchingCubesUpdate,undefined,[numericF32Window(v.field,0,points),
-    numericF32Window(v.normal_cache,0,3*points),v.enableColors?palette:empty,
-    scratch,v.size,v.isolation,input.flat===1,v.enableUvs,v.enableColors,capacity]);
-  const count=(apply(typedLength,result,[])-3*points-108)/width;
+  const field=numericF32Window(v.field,0,points),palette=numericF32Window(v.palette,0,3*points);
+  const args=compact?[field]:[field,cache];
+  args.push(v.enableColors?palette:empty,scratch,v.size,v.isolation,input.flat===1,
+    v.enableUvs,v.enableColors,capacity);
+  const result=apply(compact?rustMarchingCubesUpdateReset:rustMarchingCubesUpdate,undefined,args);
+  const count=(apply(typedLength,result,[])-widths[0]-108)/width;
   if(!isInteger(count)||count<0||count%3||count>capacity*3||!isolatedNumericF32View(result,0,views))return null;
   const slices=[];
   let offset=0;
@@ -462,6 +478,13 @@ function stageRustUpdate(record,input,positions,normals,colors) {
     if(apply(typedLength,targets[i],[])<n)return null;
     slices.push(numericF32Window(result,offset,offset+n));
     offset+=n;
+  }
+  if(compact){
+    // Validate before any public store, including the padding in the last word.
+    for(let i=6;i<widths[0];i++){
+      const bits=slices[0][i],remaining=points-16*(i-6);
+      if(!isInteger(bits)||bits<0||bits>65535||(remaining<16 && bits>>>remaining))return null;
+    }
   }
   if(!v.enableColors){
     // The source still updates its edge history, but no triangle reads it.
@@ -475,7 +498,7 @@ function stageRustUpdate(record,input,positions,normals,colors) {
     slices[3]=numericF32Window(scratch,72,108);
     publishEdgeColors(endpoints,v.field,palette,v.isolation,slices[3],0);
   }
-  return {count,targets,slices};
+  return {count,targets,slices,volume:compact?{field,cache,points}:null};
 }
 
 /**
@@ -503,7 +526,8 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
     catch { /* Nothing published. Continue through the source-derived kernel. */ }
     if(staged){
       // All lengths, backings and sources are checked before the first store.
-      for(let i=0;i<staged.targets.length;i++)apply(typedSet,staged.targets[i],[staged.slices[i]]);
+      if(staged.volume)publishNormalCache(staged.slices[0],staged.volume,input.values);
+      for(let i=staged.volume?1:0;i<staged.targets.length;i++)apply(typedSet,staged.targets[i],[staged.slices[i]]);
       object.count=staged.count;
       stats.wasmCalls++;stats.rustWasmCalls++;stats.lastFailure=null;
       stats.implementationOwner='rust-wasm-f3d-scene';
@@ -588,11 +612,14 @@ export function installRustMarchingCubesField(wasm) {
   const entry=wasm?.f3d_marching_cubes_field;
   if(typeof entry!=='function')return false;
   const update=wasm.f3d_marching_cubes_update;
+  const reset=wasm.f3d_marching_cubes_update_reset;
   if(rustMarchingCubesField && rustMarchingCubesField!==entry ||
-     rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update)
+     rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update ||
+     rustMarchingCubesUpdateReset && rustMarchingCubesUpdateReset!==reset)
     throw new Error('MARCHING_CUBES_RUNTIME: one application runtime must own field execution');
   rustMarchingCubesField=entry;
   if(typeof update==='function')rustMarchingCubesUpdate=update;
+  if(typeof reset==='function')rustMarchingCubesUpdateReset=reset;
   return true;
 }
 /** Invoked at allocation of the verified function, BEFORE assignment to the

@@ -183,17 +183,27 @@ fn owned_surface_preserves_order_at_word_edges_and_final_partial_rows() {
     let mut scratch = vec![0.0; 108];
     scratch.extend(EDGE_TABLE.map(|v| v as f32));
     scratch.extend(TRI_TABLE.map(f32::from));
-    for n in [16, 34, 35, 65, 66] {
+    for n in [4, 5, 15, 16, 17, 34, 35, 65, 66] {
         let mut mc = MarchingCubesKernel::new(n, false, false, 100);
         for x in [1, 31, 32, 33, 62, 63, n - 2] {
             if x <= n - 2 {
                 mc.set_cell(x, n - 2, 2, 100.0 + x as f64);
             }
         }
+        // Revisit the same row across adjacent planes and after ring wrap.
+        for z in [1, 2, n / 2, n - 3, n - 2] {
+            mc.set_cell(2, 2, z, 150.0 + z as f64);
+        }
         let offset = n.pow(3) * 3;
+        // The source reset leaves Y and Z alone. This Y sentinel is outside
+        // the field's gradient range, including when all three gradients vanish.
+        let mut cache = vec![0.0; offset];
+        for triple in cache.as_chunks_mut::<3>().0 {
+            triple[1] = -12_345.0;
+        }
         let result = MarchingCubesKernel::update_owned(
             mc.field().to_vec(),
-            vec![0.0; offset],
+            cache,
             Vec::new(),
             &scratch,
             n,
@@ -204,6 +214,35 @@ fn owned_surface_preserves_order_at_word_edges_and_final_partial_rows() {
             100,
         )
         .expect("sparse surface fits");
+        let compact = MarchingCubesKernel::update_owned(
+            mc.field().to_vec(),
+            None,
+            Vec::new(),
+            &scratch,
+            n,
+            mc.isolation,
+            false,
+            false,
+            false,
+            100,
+        )
+        .expect("reset surface fits");
+        let (touches, edges_and_vertices) = compact.split_at(6 + n.pow(3).div_ceil(16));
+        for (word, triples) in touches[6..].iter().zip(result[..offset].chunks(48)) {
+            let mut expected = 0u16;
+            for (bit, triple) in triples.as_chunks::<3>().0.iter().enumerate() {
+                if triple[1] != -12_345.0 {
+                    expected |= 1 << bit;
+                }
+            }
+            assert_eq!(*word, f32::from(expected));
+        }
+        assert!(
+            edges_and_vertices
+                .iter()
+                .map(|v| v.to_bits())
+                .eq(result[offset..].iter().map(|v| v.to_bits()))
+        );
         mc.update(false);
         assert!(mc.count() > 0);
         let (p, normals) = result[offset + 108..].split_at(mc.count() * 3);

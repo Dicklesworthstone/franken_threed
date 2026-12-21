@@ -258,6 +258,37 @@ pub fn f3d_marching_cubes_update(
     .unwrap_or_default()
 }
 
+/// Polygonize a grid whose public cache X sentinels were all checked as zero.
+/// Return the compact endpoint and touch mask prefix instead of a dense cache.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn f3d_marching_cubes_update_reset(
+    field: Vec<f32>,
+    palette: Vec<f32>,
+    scratch: &[f32],
+    size: u32,
+    isolation: f64,
+    flat_shading: bool,
+    enable_uvs: bool,
+    enable_colors: bool,
+    max_polys: u32,
+) -> Vec<f32> {
+    MarchingCubesKernel::update_owned(
+        field,
+        None,
+        palette,
+        scratch,
+        size as usize,
+        isolation,
+        flat_shading,
+        enable_uvs,
+        enable_colors,
+        max_polys as usize,
+    )
+    .unwrap_or_default()
+}
+
 /// Evaluates an admitted ball/plane span, returning field then palette values.
 /// Inputs and the output are owned copies, never borrowed Wasm memory views.
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
