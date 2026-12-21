@@ -265,7 +265,13 @@ fn pack_glare(p:vec2u,i:u32) {
   workgroupBarrier();
   if(i==0u){
     let tile=p/16u;
-    meter.sources[tile.x+16u*tile.y]=moments[0]+moments[8]+moments[128]+moments[136];
+    var m=moments[0]+moments[8]+moments[128]+moments[136];
+    // Hot mass is nonnegative. Reserve -1 for an empty tile. A dim source
+    // can scatter even with zero hot mass. All four 8x8 means are sums
+    // of nonnegative samples, so no cancellation or brightness cutoff.
+    let sum=highlights[0]+highlights[8]+highlights[128]+highlights[136];
+    if(all(sum==vec3f(0))){m.w=-1.0;}
+    meter.sources[tile.x+16u*tile.y]=m;
   }
 }
 `;
@@ -273,9 +279,15 @@ fn pack_glare(p:vec2u,i:u32) {
 const resolveSource = /* wgsl */ `
 @group(0) @binding(3) var glare_out: texture_storage_2d<rgba16float,write>;
 var<workgroup> tiles: array<vec4f,256>;
+var<workgroup> support: array<u32,198>; // 16x9 plus a zero border
+var<workgroup> emitter: vec3f;
 fn resolve_source(i:u32) {
   var m=vec4f(0);
-  if(i<144u && (params.flags & 8u)!=0u){m=meter.sources[i];}
+  if(i<144u && (params.flags & 8u)!=0u){
+    m=meter.sources[i];
+    support[19u+i+2u*(i/16u)]=u32(m.w>=0.0);
+    m.w=max(0.0,m.w);
+  }
   tiles[i]=m;
   for(var s=64u;s>0u;s/=4u){
     workgroupBarrier();
@@ -293,8 +305,22 @@ fn resolve_source(i:u32) {
     // Require a resolved source before adding a separate diffraction star.
     let power=smoothstep(1.0,5.0,total.w)*(1.0-smoothstep(1.0,6.0,variance))
       *smoothstep(0.0,0.065,min(edge.x,edge.y));
-    // The last sample of the last packed level ends at (287,125).
-    textureStore(glare_out,vec2u(383,143),vec4f(uv,power,0));
+    emitter=vec3f(uv,power);
+  }
+}
+fn publish_source(i:u32) {
+  if(i<144u){
+    // The coarsest level has two texels per tile on each axis. Its cubic
+    // footprint reaches at most the adjacent tile, including at corners.
+    let tile=vec2u(i%16u,i/16u);
+    let first=tile.x+18u*tile.y;
+    var lit=0u;
+    for(var j=first;j<=first+36u;j+=18u){
+      lit|=support[j]|support[j+1u]|support[j+2u];
+    }
+    // Replicate the emitter in spare space beyond the last packed level
+    // (287,125). One load supplies both the star and the spread guard.
+    textureStore(glare_out,vec2u(368,135)+tile,vec4f(emitter,f32(lit)));
   }
 }
 `;
@@ -426,6 +452,7 @@ fn main(@builtin(local_invocation_index) lidx: u32) {
   bin_counts[lidx] = c;
   ${glare ? 'resolve_source(lidx);' : ''}
   workgroupBarrier();
+  ${glare ? 'publish_source(lidx);' : ''}
 
   if (lidx != 0u) { return; }
 

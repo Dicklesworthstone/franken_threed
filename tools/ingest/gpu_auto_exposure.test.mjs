@@ -769,7 +769,7 @@ test('AgX separates extended highlights and metered ACES preserves reflective de
   }finally{await session.close();}
 });
 
-test('forward glare spreads a bounded HDR source without coloring transparent edges or changing the meter', async () => {
+test('forward glare spreads a bounded HDR source without coloring transparent edges or changing the meter', async t => {
   assert.throws(() => buildAnimationOutputWgsl({sensorGlare:true}), /contact projection/);
   const session=await launchChromeWebGpuSession();
   const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
@@ -777,15 +777,17 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
   const moduleUrl=url(source('./gpu_auto_exposure.mjs').replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))));
   const output=buildAnimationOutputWgsl({format:'rgba8unorm',outputColorSpace:'linear',contactSamples:1,sensorGlare:true});
   const depthless=buildAnimationOutputWgsl({format:'rgba8unorm',outputColorSpace:'linear',autoExposure:true,sensorGlare:true});
+  const full=depthless.replace('if(emitter.w>0.0){','{');
+  assert.notEqual(full,depthless);
   try {
     const result=await session.evaluate(`(async()=>{
       const {createGpuAutoExposure}=await import("${moduleUrl}");
       const {device,uncapturedErrors}=await window.__f3dGpuVerify.ensureDevice();
       const meter=await createGpuAutoExposure(device,{compactMeter:true,sensorGlare:true,premultiplied:true});
-      const makePipeline=code=>{
+      const makePipeline=(code,format='rgba8unorm')=>{
         const module=device.createShaderModule({code});
         return device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vertex_main'},
-          fragment:{module,entryPoint:'fragment_main',targets:[{format:'rgba8unorm'}]}});
+          fragment:{module,entryPoint:'fragment_main',targets:[{format}]}});
       };
       const forward=await makePipeline(${JSON.stringify(output)});
       const colorOnly=await makePipeline(${JSON.stringify(depthless)});
@@ -846,8 +848,65 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
       const shifted=[];
       for(const projection of [[-.5,.001],[0,.5],[0,0]])
         shifted.push((await sample(true,0x3c00,null,colorOnly,3,projection)).shoulder);
+
+      // Compare the production composite with all 16 spread taps forced
+      // on. Read tile coverage via the atlas's actual TEXTURE_BINDING usage.
+      const format='rgba16float';
+      const passes=[await makePipeline(${JSON.stringify(depthless)},format),await makePipeline(${JSON.stringify(full)},format)];
+      const inspect=device.createComputePipeline({layout:'auto',compute:{entryPoint:'main',module:device.createShaderModule({
+        code:'@group(0) @binding(0) var atlas:texture_2d<f32>; @group(0) @binding(1) var<storage,read_write> mask:array<u32>; '+
+          '@compute @workgroup_size(16,9) fn main(@builtin(local_invocation_id) p:vec3u){'+
+          'mask[p.x+16u*p.y]=u32(textureLoad(atlas,vec2u(368,135)+p.xy,0).w);}'})}});
+      const mask=device.createBuffer({size:576,usage:132});
+      const group=device.createBindGroup({layout:inspect.getBindGroupLayout(0),entries:[
+        {binding:0,resource:meter.glareAtlas.view},{binding:1,resource:{buffer:mask}}]});
+      const comparisons=[];
+      for(const [w,h] of [[512,288],[288,512],[319,177]]){
+        const size=[w,h],stride=Math.ceil(w/32)*256,bytes=h*stride;
+        const src=device.createTexture({size,format,usage:6}),dst=device.createTexture({size,format,usage:17});
+        const staging=device.createBuffer({size:2*bytes+576,usage:9});
+        const entries=passes.map(p=>device.createBindGroup({layout:p.getBindGroupLayout(0),entries:[
+          {binding:0,resource:src.createView()},{binding:1,resource:{buffer:params}},{binding:2,resource:{buffer:meter.stateBuffer}},
+          {binding:3,resource:meter.glareAtlas.view},{binding:4,resource:meter.glareAtlas.sampler}]}));
+        for(const pattern of ['dense','off','dark','below','dim','corner','star','seams','clear']){
+          const data=new Uint16Array(w*h*4);
+          for(let i=0;i<w*h;i++){
+            const u=(i%w+.5)/w,v=(Math.floor(i/w)+.5)/h,x=(h>w?v:u)*256,y=(h>w?u:v)*144;
+            const center=Math.abs(x-80)<2 && Math.abs(y-64)<2;
+            const edge=(x<2 || x>254) && (y<2 || y>142);
+            if(pattern==='dense' || pattern==='off' || (pattern==='dim' && x>102 && x<106 && y>55 && y<57) ||
+              (pattern==='corner' && edge))data[4*i+2]=0x4400;
+            if(pattern==='below')data[4*i]=0x3ac0;
+            if(pattern==='star' && center || pattern==='seams' && Math.abs(x-128)<1 && Math.abs(y-80)<46)data[4*i]=0x6000;
+            data[4*i+3]=i%w===6?0x3800:0x3c00;
+          }
+          const enabled=pattern!=='off';
+          device.queue.writeTexture({texture:src},data,{bytesPerRow:w*8},size);
+          device.queue.writeBuffer(params,0,new Float32Array([1,0,0,0,0,0,Number(enabled),0]));
+          const enc=device.createCommandEncoder();
+          meter.dispatchTexture(enc,src,{reset:true,glareEnabled:enabled});
+          const probe=enc.beginComputePass();probe.setPipeline(inspect);probe.setBindGroup(0,group);probe.dispatchWorkgroups(1);probe.end();
+          enc.copyBufferToBuffer(mask,0,staging,2*bytes,576);
+          for(const [i,pipeline] of passes.entries()){
+            const pass=enc.beginRenderPass({colorAttachments:[{view:dst.createView(),loadOp:'clear',storeOp:'store'}]});
+            pass.setPipeline(pipeline);pass.setBindGroup(0,entries[i]);pass.draw(3);pass.end();
+            enc.copyTextureToBuffer({texture:dst},{buffer:staging,offset:i*bytes,bytesPerRow:stride},size);
+          }
+          device.queue.submit([enc.finish()]);await staging.mapAsync(1);
+          const range=staging.getMappedRange(),words=new Uint16Array(range);
+          let differences=0;
+          for(let y=0;y<h;y++)for(let x=0;x<w*4;x++){
+            const p=y*(stride/2)+x;
+            if(words[p]!==words[p+bytes/2])differences++;
+          }
+          comparisons.push({w,h,pattern,differences,tiles:new Uint32Array(range,2*bytes).reduce((a,b)=>a+b,0)});
+          staging.unmap();
+        }
+        src.destroy();dst.destroy();staging.destroy();
+      }
+      mask.destroy();
       meter.dispose();for(const value of [input,depth,target,params,read])value.destroy();
-      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,shifted,malformed,uncapturedErrors};
+      return {on,off,hidden,half,left,right,closed,twin,transparent,noDepth,glint,shifted,malformed,comparisons,uncapturedErrors};
     })()`);
     assert.deepEqual(result.uncapturedErrors,[]);
     const {on,off,hidden}=result;
@@ -873,6 +932,15 @@ test('forward glare spreads a bounded HDR source without coloring transparent ed
     assert.deepEqual(result.glint.wings,[0,0,0],'a tiny highlight must not project a star across the frame');
     for(const sample of [result.closed,result.twin,result.transparent]){
       assert.deepEqual(sample.wings,[0,0,0],'no stale, midpoint or transparent source');
+    }
+    assert.equal(result.comparisons.length,27);
+    t.diagnostic(JSON.stringify(result.comparisons));
+    for(const row of result.comparisons){
+      const {differences,tiles,pattern}=row;
+      assert.equal(differences,0,JSON.stringify(row));
+      const expected={dense:144,off:0,dark:0,below:0,dim:9,corner:16,star:16,clear:0};
+      if(pattern==='seams')assert.ok(tiles>16 && tiles<144);
+      else assert.equal(tiles,expected[pattern],JSON.stringify(row));
     }
   }finally{await session.close();}
 });

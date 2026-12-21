@@ -222,14 +222,18 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
   let extent=vec2f(textureDimensions(source));
   let st=xy/extent;
   let uv=select(st,st.yx,extent.y>extent.x);
-  let spread=0.24*glare_level(uv,vec2f(0),vec2f(256,144))
-            +0.28*glare_level(uv,vec2f(256,0),vec2f(128,72))
-            +0.27*glare_level(uv,vec2f(256,72),vec2f(64,36))
-            +0.21*glare_level(uv,vec2f(256,108),vec2f(32,18));
+  let tile=clamp(vec2i(uv*vec2f(16,9)),vec2i(0),vec2i(15,8));
+  let emitter=textureLoad(glare_atlas,vec2i(368,135)+tile,0);
+  var spread=vec3f(0);
+  if(emitter.w>0.0){
+    spread=0.24*glare_level(uv,vec2f(0),vec2f(256,144))
+          +0.28*glare_level(uv,vec2f(256,0),vec2f(128,72))
+          +0.27*glare_level(uv,vec2f(256,72),vec2f(64,36))
+          +0.21*glare_level(uv,vec2f(256,108),vec2f(32,18));
+  }
   let peak=max(color.r,max(color.g,color.b));
   let local=color*(smoothstep(0.85,2.4,peak)*min(1.0,12.0/max(peak,0.01)));
   var result=color+0.075*(spread-local);
-  let emitter=textureLoad(glare_atlas,vec2i(383,143),0);
   if(emitter.z>0.0){
     // Work in sensor heights, undoing the meter's portrait transpose.
     let center=select(emitter.xy,emitter.yx,extent.y>extent.x);
