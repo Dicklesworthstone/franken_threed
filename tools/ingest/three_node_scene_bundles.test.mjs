@@ -163,22 +163,36 @@ test('static source bundles retain local uniforms while shared camera state adva
 
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
-  f.scene.add(new T.DirectionalLight());
+  const light = new T.DirectionalLight();
+  f.scene.add(light);
   for (const color of [0xff0000, 0x00ff00]) f.mesh(new T.MeshToonNodeMaterial({color}), f.group, geometry);
   const first = f.capture().draws, camera = uniform(first[0], 'render').slice();
   const entry = f.bundles.select(f.group, f.camera, null, null).entry, recorded = entry.draws;
   assert.equal(uniform(first[0], 'render'), uniform(first[1], 'render'));
   assert.notDeepEqual(uniform(first[0], 'object'), uniform(first[1], 'object'));
   f.camera.position.y = 1;
-  const moved = f.capture().draws;
+  const refreshes = [];
+  const observe = {...f.programs, refresh(...args) {
+    const kind = f.programs.refresh(...args);
+    refreshes.push(kind);
+    return kind;
+  }};
+  const moved = f.capture({getPrograms: () => observe}).draws;
+  const {SHARED, NONE} = T.RenderObjectRefreshType;
+  assert.deepEqual(refreshes, [SHARED, NONE], 'r186 updates one shared node builder per render');
   assert.ok(entry.draws === recorded, 'camera motion does not replace the recorded draw list');
   assert.notEqual(moved[0].bundleGeometry, recorded[0].bundleGeometry, 'the frame still owns a lease');
   const budget = moved.flatMap(d => d.nodeUniforms).reduce((sum, bytes) => sum + bytes.byteLength, 0);
   assert.equal(f.capture({maxUniformBytes: budget}).bytes, budget);
-  assert.throws(() => f.capture({maxUniformBytes: budget - 1}), /pending uniform and attribute byte budget/);
   assert.equal(uniform(moved[0], 'render'), uniform(moved[1], 'render'));
   assert.notDeepEqual(uniform(moved[0], 'render'), camera);
   assert.deepEqual(uniform(first[1], 'render'), camera);
+  light.intensity = 3;
+  f.renderer._nodes.nodeFrame.frameId++;
+  const brighter = f.capture().draws;
+  assert.equal(uniform(brighter[0], 'render'), uniform(brighter[1], 'render'));
+  assert.notDeepEqual(uniform(brighter[0], 'render'), uniform(moved[0], 'render'));
+  assert.deepEqual(uniform(brighter[1], 'object'), uniform(first[1], 'object'));
   f.group.static = false; f.group.children[0].position.x = 2;
   const dynamic = f.capture().draws;
   assert.ok(entry.draws === recorded, 'local uniform updates do not replace geometry leases');
@@ -194,6 +208,35 @@ test('shared Toon camera packets follow the binding, independently of local obje
   f.group.needsUpdate = true;
   f.capture();
   assert.ok(entry.draws !== replaced, 'version changes rerecord unchanged geometry');
+  assert.throws(() => f.capture({maxUniformBytes: budget - 1}), /pending uniform and attribute byte budget/);
+});
+
+for (const Light of [T.DirectionalLight, T.AmbientLight, T.HemisphereLight, T.PointLight])
+test(`ordinary ${Light.name} bundles reselect changed lights and retain independent material owners`, t => {
+  const f = fixture(t), geometry = new T.BoxGeometry(), light = new Light(0xff0000);
+  f.scene.add(light);
+  const a = f.mesh(new T.MeshPhongNodeMaterial(), f.group, geometry);
+  f.mesh(new T.MeshPhongNodeMaterial(), f.group, geometry);
+  const cold = f.capture().draws, original = uniform(cold[0], 'render').slice();
+  const rerecord = () => {
+    f.renderer._nodes.nodeFrame.frameId++;
+    f.group.needsUpdate = true;
+    return f.capture().draws;
+  };
+  assert.deepEqual(rerecord().map(draw => draw.binding.retained), [true, true]);
+  f.scene.remove(light);
+  f.scene.add(new Light(0x00ff00));
+  const relit = rerecord();
+  assert.deepEqual(relit.map(draw => draw.binding.retained), [false, false]);
+  assert.notDeepEqual(uniform(relit[0], 'render'), original);
+  assert.equal(uniform(relit[0], 'render'), uniform(relit[1], 'render'));
+  assert.deepEqual(uniform(cold[0], 'render'), original);
+  a.material.flatShading = true;
+  a.material.needsUpdate = true;
+  const changed = rerecord();
+  assert.deepEqual(changed.map(draw => draw.binding.retained), [false, true]);
+  assert.notEqual(changed[0].binding.nodeProgram, relit[0].binding.nodeProgram);
+  assert.equal(changed[1].binding.nodeProgram, relit[1].binding.nodeProgram);
 });
 
 test('a versioned shared bundle uniform publishes only requested words and leaves earlier frames intact', t => {

@@ -238,6 +238,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     three.MeshPhongNodeMaterial.prototype, three.ShadowNodeMaterial.prototype, ...standardPrototypes,
     ...(three.VolumeNodeMaterial ? [three.VolumeNodeMaterial.prototype] : [])];
   const spotLightClasses = new Set([three.SpotLight, three.IESSpotLight, three.ProjectorLight].filter(Boolean));
+  const sharedLightClasses = new Map([
+    [three.DirectionalLight, three.DirectionalLightNode], [three.AmbientLight, three.AmbientLightNode],
+    [three.HemisphereLight, three.HemisphereLightNode], [three.PointLight, three.PointLightNode],
+  ]);
   const lightClassIds = new WeakMap();
   let lightClassSerial = 0;
   const environmentNodes = new WeakMap(), sceneEnvironmentNodes = new WeakMap(), environmentAtlases = new WeakMap(), uniformBuffers = new WeakMap(), fogNodes = new WeakMap();
@@ -1927,8 +1931,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           attribute.isStorageBufferAttribute && !geometrySetup && !ordinaryGeometryExtension && !primitiveExtension) ||
         !materialProfile && (context.lightingEnabled === false || renderer.lighting?.enabled === false ||
           environmentScene?.environment || environmentScene?.environmentNode || context.scene?.fog || context.scene?.fogNode) ||
-        !extension && context.camera?.isArrayCamera || context.lightsNode || !materialProfile && (context.lights?.length || lights.length ||
-          rendererContextSignature !== null) ||
+        !extension && context.camera?.isArrayCamera || context.lightsNode ||
+        // The source light key below already includes these lights' identities.
+        // Sharing the builder also shares its observer, so a static bundle
+        // refreshes the render group once while keeping local bindings separate.
+        !materialProfile && (rendererContextSignature !== null || (context.lights?.length ?? 0) !== lights.length ||
+          lights.some(light => light.castShadow || light.colorNode != null || light.map != null ||
+            sharedLightClasses.get(light.constructor) !== sourceLightClass(light))) ||
         !materialProfile && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
         !extension && ((context.colorAttachmentCount ?? 1) !== 1 || renderer.getMRT?.() != null) ||
         renderer.getOutputRenderTarget?.()?.multiview) return null;
@@ -2202,7 +2211,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const passes = cache.get(object)?.get(material), entry = passes?.get(passes.has(chain) ? chain : context.passId ?? null);
     const state = entry ? nodeStates.get(descriptor) : null;
     let materials = retainedDraws.get(object), chains = materials?.get(material);
-    if (!entry || entry.descriptor !== descriptor || entry.sharedBuilder || descriptor.wireframe || !state || state.generated ||
+    // Plain lit meshes still have per-object descriptors and bindings. Their
+    // retained token tracks the light list and the material and geometry keys
+    // even when several descriptors now use one source builder.
+    if (!entry || entry.descriptor !== descriptor || descriptor.wireframe || !state || state.generated ||
+        entry.sharedBuilder && (entry.sharedBuilder.materialProfile || !state.lights.length) ||
         entry.storageNodes.length || object.isBatchedMesh || object.isSkinnedMesh || object.morphTargetInfluences != null) {
       chains?.delete(chain);
       return;
