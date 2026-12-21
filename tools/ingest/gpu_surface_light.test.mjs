@@ -657,6 +657,50 @@ test('room emission uses the uploaded bytes before sRGB filtering and preserves 
   assert.equal(read(stripe,false)[0],255);
 });
 
+test('only bright opaque unlit cards light a room without changing its display curve',()=>{
+  const {scene,wall}=interior(THREE);
+  const {device,encoder,calls}=roomCommands(),owner=createSurfaceLight(device);
+  owner.allocate(x=>x);
+  const m=wall.material=new THREE.MeshBasicMaterial();
+  function frame(){
+    calls.length=0;
+    owner.update(scene.children,[]);
+    owner.encode(encoder);
+    assert.equal(owner.panelLighting,false);
+    return owner.diagnostics.samples;
+  }
+  assert.equal(frame(),0);
+  m.color.setRGB(12,6,3);
+  assert.equal(frame(),8);
+  assert.deepEqual(calls,['area_main','bake_main']);
+  m.color.multiplyScalar(.5);
+  assert.equal(frame(),16);
+  assert.deepEqual(calls,['bake_main']);
+  for(const key of ['vertexColors','transparent','alphaHash','alphaMap','aoMap','envMap','lightMap','colorWrite']){
+    const original=m[key];
+    m[key]=key.endsWith('Map')?new THREE.Texture():!original;
+    assert.equal(frame(),0,key);
+    m[key]=original;
+  }
+  const data=Float32Array.of(1,0,0,1);
+  m.color.setRGB(1,1,1);
+  m.map=new THREE.DataTexture(data,1,1,THREE.RGBAFormat,THREE.FloatType);
+  m.map.needsUpdate=true;
+  assert.equal(frame(),0);
+  data[0]=8;
+  assert.equal(frame(),0,'a CPU edit alone cannot make an ordinary display a lamp');
+  m.map.needsUpdate=true;
+  assert.equal(frame(),8);
+  m.color.r=.125;
+  assert.equal(frame(),0,'the tint filters the published HDR channel');
+  m.color.setRGB(2,2,2);
+  m.map=new THREE.DataTexture(Uint8Array.of(128,0,0,255,0,150,0,255),2,1);
+  m.map.colorSpace=THREE.SRGBColorSpace;m.map.needsUpdate=true;
+  assert.equal(frame(),0,'decode sRGB before testing brightness');
+  m.color.g=8;
+  assert.equal(frame(),8);
+});
+
 test('emission shares published map slots but has independent coordinates and invalidation',()=>{
   const {device,encoder,calls}=roomCommands(),{scene,wall,floor}=interior(THREE);
   const texture=()=>new THREE.DataTexture(new Uint8Array([255,0,0,255,0,0,255,255]),2,1);
@@ -1464,7 +1508,12 @@ test('grout classification follows the published texture and repeat mode',()=>{
   assert.equal(owner.tileGrid(floor),33);
   tex.wrapT=THREE.ClampToEdgeWrapping;
   assert.equal(tiled(),false);
+  tex.needsUpdate=true;
+  assert.equal(tiled(),false);
   tex.wrapT=THREE.RepeatWrapping;
+  assert.equal(tiled(),false,'the sampler still clamps');
+  tex.needsUpdate=true;
+  assert.equal(tiled(),true);
   pixels.fill(220);
   assert.equal(tiled(),true);
   tex.needsUpdate=true;
@@ -1995,8 +2044,25 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       const invalid=await sample(1,dark);
       subview.fill(0x4800);fp16.needsUpdate=true;
       const restored=await sample(1,dark);
+      const basic=panel.material=new T.MeshBasicMaterial({color:new T.Color(16,16,16),map:mask});
+      const card=await sample();
+      basic.side=T.BackSide;
+      const reversed=await sample();
+      basic.side=T.DoubleSide;
+      basic.color.setRGB(1,1,1);
+      basic.map=hdr;
+      data.set([16,0,0,0,0,0,4,1]);hdr.needsUpdate=true;
+      const display=await sample();
+      basic.map=null;
+      basic.color.setRGB(300,300,300);
+      panel.scale.set(.08,.08,1);panel.updateMatrixWorld();
+      const tiny=await sample();
+      const accumulated=await sample(7,dark);
+      basic.map=mask;
+      mask.image.data.fill(0);mask.needsUpdate=true;
+      const off=await sample(1,dark);
       entry.resource.buffer.destroy();read.destroy();output.destroy();
-      return {black,half,outstanding,white,plain,hard,split,midpoint,quarter,pending,nearest,seam,flipped,
+      return {card,reversed,display,tiny,accumulated,off,black,half,outstanding,white,plain,hard,split,midpoint,quarter,pending,nearest,seam,flipped,
         gradient,shaded,left,right,back,both,repeated,shifted,fine,fractional,bright,partial,full,halfFloat,invalid,restored};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
@@ -2075,6 +2141,24 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
     assert.deepEqual(full.slice(24),[0,0,32,1]);
     assert.deepEqual(invalid.slice(0,7),black.slice(0,7));
     assert.deepEqual(restored.slice(0,7),white.slice(0,7));
+    const {card,reversed,display,tiny,accumulated,off}=result.result;
+    assert.deepEqual(card,split,'the same mask lights the floor, probe and reflected image');
+    assert.deepEqual(reversed.slice(0,7),black.slice(0,7));
+    assert.deepEqual(display,bright,'linear HDR display texels supply the same radiance');
+    assert.deepEqual(off.slice(0,7),black.slice(0,7));
+    // Parallel rectangle form factor at the center chart texel. Its
+    // center is half a texel from both axes, offset above the floor.
+    const z=3-6*5e-5;
+    function primitive(x,y){
+      const a=Math.hypot(x,z),b=Math.hypot(y,z);
+      return (x/a*Math.atan(y/a)+y/b*Math.atan(x/b))/(2*Math.PI);
+    }
+    const lo=3/192-.08,hi=3/192+.08;
+    const expected=300*(primitive(hi,hi)-2*primitive(lo,hi)+primitive(lo,lo));
+    for(const light of [tiny,accumulated]){
+      assert.ok(Math.abs(light[0]-expected)<1e-5);
+      assert.equal(light[3],0,'a coincident path hit cannot add another copy');
+    }
   }finally{await chrome.close();}
 });
 

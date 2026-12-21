@@ -5412,6 +5412,36 @@ function areaSource(m){
     !m.transparent && !m.transmission && Math.max(m.emissive.r,m.emissive.g,m.emissive.b)>0;
 }
 
+// Basic cards already supply radiance on a ray hit. Integrate bright,
+// opaque ones as rectangles. Leave ordinary displays and surfaces whose
+// output depends on other material inputs on their existing path.
+function basicPower(m,record){
+  if(!m.isMeshBasicMaterial || m.colorWrite===false || m.transparent || m.alphaHash ||
+     m.vertexColors || m.alphaMap || m.aoMap || m.lightMap || m.envMap)return 0;
+  const {r,g,b}=m.color;
+  const gain=Math.max(r,g,b);
+  if(!record)return !m.map && gain>1?gain:0;
+  if(!record.hdr && gain<=1)return 0;
+  // A floating point image or a bright tint can still yield an ordinary
+  // SDR display. Inspect the published texels once, independently of tint.
+  if(!record.peak){
+    const {pixels}=record,srgb=record.mode%18>=9;
+    if(record.constant===undefined)record.constant=constantEmission(pixels,srgb);
+    const peak=record.peak=record.constant??[0,0,0];
+    if(!record.constant && record.hdr){
+      for(let i=0;i<16384;i++){
+        const bits=pixels[i],scale=2**((bits>>>27)-24);
+        for(let c=0;c<3;c++)peak[c]=Math.max(peak[c],((bits>>>(9*c))&511)*scale);
+      }
+    }else if(!record.constant){
+      for(let i=0;i<65536;i+=4)for(let c=0;c<3;c++)peak[c]=Math.max(peak[c],pixels[i+c]);
+      for(let c=0;c<3;c++)peak[c]=(srgb?linearByte[peak[c]]:peak[c])/255;
+    }
+  }
+  const power=Math.max(r*record.peak[0],g*record.peak[1],b*record.peak[2]);
+  return power>1?power:0;
+}
+
 // Leave room for three environment textures, the source shadow, the mirror,
 // prop depth and the volume. With both pool textures and both filters,
 // even the sixth Phong or Toon map would exceed a 16-texture limit.
@@ -6227,7 +6257,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     }
     return mappedFaces[id].mean;
   }
-  let budget=0,beamOnly=false,hasEmission=false,panelWeight=0;
+  let budget=0,beamOnly=false,hasEmission=false,panelExposure=false;
   const patches=new Float32Array(48);
   let patchCount=0;
   function groupFor(o,source,m) {
@@ -6343,7 +6373,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     for(const c of candidates){
       const m=c.m, faces=c.group.faces;
       c.pool=c.cost===1 && faces[0].n[1]>0.9999 && waterMaterial(c.o,m);
-      const power=areaSource(m)?Math.max(m.emissive.r,m.emissive.g,m.emissive.b)*m.emissiveIntensity:0;
+      const power=areaSource(m)?Math.max(m.emissive.r,m.emissive.g,m.emissive.b)*m.emissiveIntensity:basicPower(m);
       let area=0;
       for(const p of faces)area+=p.w*p.h;
       c.weight=area*(1+Math.sqrt(Math.max(0,power)))/c.cost;
@@ -6370,11 +6400,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     next.fill(0);
     ids.clear();
     count=0;
-    panelWeight=0;
+    panelExposure=false;
     const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
     used=emissionEnd=0;
     let glass=0, mirrorId=-1, largest=0, waterId=-1, waterArea=0, surface=null, pool=null, medium=null;
-    let emitted=0,independentSky=false,otherEmission=false,lastPanel=0,areaCount=0;
+    let emitted=0,authoredPower=0,independentSky=false,otherEmission=false,lastPanel=0,areaCount=0;
     const panels=receivers(meshes,roomPanels,materialFor);
     // A later WebGL clone may update storage sampled by the first panel.
     // Resolve changes before reading any chart. Queued bindings already
@@ -6404,22 +6434,26 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       const tex=singlePlane?null:m.map,base=masks?.get(tex),map=base??tex;
       const channel=map?.channel,uv=tex && g.attributes[channel?'uv'+channel:'uv'];
-      const slot=uv && roomColorMap(map,m)?mapSlot(base?base.record:
-        (!m.isMeshBasicMaterial || tex.version>0) && roomMap(maps,tex,useRanges)):0;
+      const record=uv && roomColorMap(map,m) && (base?base.record:
+        (!m.isMeshBasicMaterial || tex.version>0) && roomMap(maps,tex,useRanges));
+      const basicLight=basicPower(m,record)>0;
+      // An unlit card has zero diffuse albedo. Bind its image exactly
+      // once, as the emission mask when the area integral owns the light.
+      const slot=basicLight?0:mapSlot(record);
       const albedo=color(m.color,trans>0?1:m.isMeshBasicMaterial?0:1-(m.metalness??0));
       const em=m.isMeshBasicMaterial?color(m.color):color(m.emissive,m.emissiveIntensity);
-      if(m.isMeshBasicMaterial && tex && !slot)em.fill(0);
+      if(m.isMeshBasicMaterial && tex && !slot && !basicLight)em.fill(0);
       const captured=masks?.get(m.emissiveMap);
-      const mask=captured??m.emissiveMap;
+      const mask=basicLight?map:captured??m.emissiveMap;
       const coords=mask && g.attributes[mask.channel?'uv'+mask.channel:'uv'];
       let emissionSlot=0;
-      if(mask && !m.isMeshBasicMaterial && em.some(v=>v!==0)){
-        const record=coords && (captured?captured.record:mask.version>0 && roomMap(maps,mask,useRanges));
-        if(record && record.constant===undefined)record.constant=constantEmission(record.pixels,record.mode%18>=9);
-        if(record?.constant){
-          for(let c=0;c<3;c++)em[c]*=record.constant[c];
+      if(mask && (basicLight || !m.isMeshBasicMaterial) && em.some(v=>v!==0)){
+        const field=basicLight?record:coords && (captured?captured.record:mask.version>0 && roomMap(maps,mask,useRanges));
+        if(field && field.constant===undefined)field.constant=constantEmission(field.pixels,field.mode%18>=9);
+        if(field?.constant){
+          for(let c=0;c<3;c++)em[c]*=field.constant[c];
         }else{
-          emissionSlot=mapSlot(record);
+          emissionSlot=mapSlot(field);
           // An unreadable mask must not become a solid light. The authored
           // surface shader still samples its own full-resolution binding.
           if(!emissionSlot)em.fill(0);
@@ -6427,8 +6461,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       const samplers=(slot||emissionSlot)?samplersFor?.(source):null;
       const mode=slot&&roomMode(slots[slot-1],map,source,m,useRanges,samplers?.map);
-      const emissionMode=emissionSlot&&roomMode(slots[emissionSlot-1],mask,source,m,useRanges,samplers?.emissiveMap);
-      const area=areaSource(m);
+      const emissionMode=emissionSlot&&roomMode(slots[emissionSlot-1],mask,source,m,useRanges,
+        basicLight?samplers?.map:samplers?.emissiveMap);
+      const area=basicLight || areaSource(m);
       const head=32+32*count;
       let emitting=false;
       for(const p of faces){
@@ -6439,6 +6474,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           emitting=true;
           const strength=mean?Math.max(0,rgb[0]*mean[0],rgb[1]*mean[1],rgb[2]*mean[2]):Math.max(...rgb);
           emitted+=p.w*p.h*strength;
+          if(!basicLight)authoredPower+=p.w*p.h*strength;
         }else if(rgb.some(v=>v!==0))otherEmission=true;
         const at=32+32*count++;
         next.set([...p.center,faces.length,...p.u,p.w,...p.v,p.h,...p.n,
@@ -6467,7 +6503,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           // leave Texture.repeat at (1,1). Inspect the composed transform.
           if(next[at+15]===0 && (Math.hypot(next[at+24],next[at+25])>1.001 ||
             Math.hypot(next[at+28],next[at+29])>1.001))next[at+15]=1;
-          if(next[at+15] && mode%9===4 && record.grid)next[at+15]=record.grid;
+          // Relief needs both authored repeats and a repeating sampler.
+          // A wrap edit can precede the next upload or program change.
+          if(next[at+15] && mode%9===4 && map.wrapS===1000 && map.wrapT===1000 && record.grid)next[at+15]=record.grid;
         }
       }
       if(emitting){areaCount++;lastPanel=ids.get(source)+1;}
@@ -6590,7 +6628,11 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       // Compare total emitting power with a middle-grey wall spanning
       // the room. A tiny status LED must not disable the unlit fallback.
-      panelWeight=extent>0?Math.min(1,4*emitted/(0.18*extent*extent)):0;
+      const threshold=0.18*extent*extent;
+      const panelWeight=extent>0?Math.min(1,4*emitted/threshold):0;
+      // Lighting from an unlit display must not switch its camera view
+      // to the HDR interior curve and wash out the authored colors.
+      panelExposure=extent>0 && 4*authoredPower>=threshold;
       next.set([count,0,Math.max(1e-5,extent*0.00005),lights.length||skyRecord?1:panelWeight],0);
       next.set([...lo.map((v,i)=>(v+hi[i]-extent)*0.5),extent*0.25],28);
       if(sun && Math.hypot(...sun.direction)>0){
@@ -6920,7 +6962,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // and the virtual view control whether this frame receives a hit.
     planeReceiver:singlePlane?o=>isRoomPanel(o,shapes):null,
     planeRoughness:singlePlane?mirror.planeRoughness:null,
-    get panelLighting(){return hasEmission && panelWeight===1;},
+    get panelLighting(){return hasEmission && panelExposure;},
     tiled:o=>ids.has(o) && previous[32+32*ids.get(o)+15]>=2,
     tileGrid:o=>ids.has(o)?previous[32+32*ids.get(o)+15]:0,
     fitsSky(texture){

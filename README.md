@@ -254,7 +254,12 @@ joints retain their authored color. Through water, Studio projects the
 pixel footprint onto the submerged floor or wall along the refracted ray.
 
 Inspired by [Afterlight’s Buanderie](https://afterlight-piscine-des-ormes.openai.chatgpt.site/?start=buanderie),
-Studio integrates light over each emitting rectangle. Strips longer than
+Studio integrates light over each emitting rectangle. An opaque
+`MeshBasicMaterial` rectangle can light the room even without a light
+object when its color times the published map exceeds one in any linear
+RGB channel. This applies to plain colors and color maps without vertex
+colors, alpha masks, baked lighting or environment maps. These displays
+keep the usual camera tone curve. Strips longer than
 three times their width get four separate visibility samples, so a column
 can shade part of a tube. Each lightmap texel also stores the average
 incoming light direction. A bevel facing the light can brighten without

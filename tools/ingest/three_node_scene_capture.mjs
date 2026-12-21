@@ -871,6 +871,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             isMeshBasicMaterial: m.isMeshBasicMaterial, isMeshStandardMaterial: m.isMeshStandardMaterial,
             isMeshLambertMaterial: m.isMeshLambertMaterial, isMeshPhongMaterial: m.isMeshPhongMaterial,
             colorWrite: m.colorWrite, map: m.map, emissiveMap: m.emissiveMap, name: m.name, ior: m.ior,
+            ...(m.isMeshBasicMaterial && {vertexColors: m.vertexColors, alphaHash: m.alphaHash,
+              alphaMap: m.alphaMap, aoMap: m.aoMap, lightMap: m.lightMap, envMap: m.envMap}),
             emissiveIntensity: m.emissiveIntensity, side: m.side, visible: m.visible, metalness: m.metalness,
             roughness: m.roughness, transmission: m.transmission, opacity: m.opacity, transparent: m.transparent};
           (roomPanels ??= new Map()).set(object, {isMesh: true, id: object.id, name: object.name, isWater: object.isWater,
