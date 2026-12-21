@@ -1376,7 +1376,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // on SHARED refresh, including the small instance-matrix buffer.
         // Loading or replacing an image in a scene PMREM graph runs the
         // filter but does not invalidate an ordinary material's bindings.
-        ...(sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
+        ...(!draw.nodeBundle && sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
           (environment && !environmentNode || draw.binding.nodeProgram.usesPMREM) && nativeEnvironmentMaterial(draw.material) ||
           draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)
           ? {fogRenderContext: sourceRenderContext,
@@ -1587,14 +1587,19 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const proof = storageOwner.uploadIdentity?.(lease);
         if (proof) (vertexProofs ??= new Map()).set(proof.attribute, proof.identity);
       }
-      for (const attribute of Object.values(draw.geometry.attributes)) {
-        if (!attribute) continue;
-        const source = attribute.isInterleavedBufferAttribute ? attribute.data : attribute;
-        recordBuffer(source, vertexProofs?.get(source) ?? null);
+      if (reuseResources && draw.bundleGeometry) {
+        draw.bundleGeometry.recordReads(recordBuffer, vertexProofs);
+        if (draw.nodeIndirect) recordBuffer(draw.nodeIndirect.attribute);
+      } else {
+        for (const attribute of Object.values(draw.geometry.attributes)) {
+          if (!attribute) continue;
+          const source = attribute.isInterleavedBufferAttribute ? attribute.data : attribute;
+          recordBuffer(source, vertexProofs?.get(source) ?? null);
+        }
+        for (const attribute of [draw.geometry.index, draw.geometry.indirect])
+          if (attribute) recordBuffer(attribute.isInterleavedBufferAttribute ? attribute.data : attribute);
       }
       if (vertexProofs) for (const [attribute, identity] of vertexProofs) recordBuffer(attribute, identity);
-      for (const attribute of [draw.geometry.index, draw.geometry.indirect])
-        if (attribute) recordBuffer(attribute.isInterleavedBufferAttribute ? attribute.data : attribute);
       for (let index = 0; index < draw.nodeStorage.length; index++) {
         const proof = storageOwner.uploadIdentity?.(draw.nodeStorage[index].lease);
         if (proof) recordBuffer(proof.attribute, proof.identity);
@@ -1644,7 +1649,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       }
       const beforeCopies = copies;
       copies = null;
-      draw.occlusionTest = draw.object.occlusionTest === true;
+      if (!draw.bundleWarm) draw.occlusionTest = draw.object.occlusionTest === true;
       if (draw.nodeBundle && !draw.bundleWarm && draw.occlusionTest && !(camera.isArrayCamera && camera.cameras.length))
         three.warnOnce('WebGPUBackend: Occlusion queries can not be recorded into render bundles.');
       // r186 updates Info before node after-updates and object callbacks.

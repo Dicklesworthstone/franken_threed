@@ -6,6 +6,7 @@ import {createThreeNodePrograms} from './three_node_program.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
 import {isRetiredBundleGeometry} from './three_node_bundle_geometry.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
+import {assertThreeNativeComputeOutsideCapture, withThreeNativeComputePrerequisites} from './three_node_shadows.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -159,6 +160,36 @@ test('static source bundles retain local uniforms while shared camera state adva
   const full = f.capture().draws[0];
   assert.notDeepEqual(uniform(full, 'object'), local);
   assert.deepEqual(uniform(first, 'object'), local, 'earlier accepted frames retain their bytes');
+});
+
+test('warm replay protects recorded vertex and index reads without inspecting replacements', t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshToonNodeMaterial()), geometry = mesh.geometry;
+  const position = geometry.attributes.position, index = geometry.index;
+  const replacement = position.clone(), material = new T.MeshBasicNodeMaterial();
+  let check = false, checks = 0;
+  material.colorNode = T.TSL.uniform(.5).onObjectUpdate(() => {
+    if (check) withThreeNativeComputePrerequisites(f.renderer, () => {
+      const compute = buffer => assertThreeNativeComputeOutsideCapture(f.renderer, [buffer]);
+      assert.throws(() => compute(position), {code: 'THREE_COMPUTE_REENTRY'});
+      assert.throws(() => compute(index), {code: 'THREE_COMPUTE_REENTRY'});
+      assert.doesNotThrow(() => compute(replacement));
+      checks++;
+    }, true);
+    return .5;
+  });
+  f.mesh(material, f.scene);
+  f.capture();
+  geometry.setAttribute('position', replacement);
+  geometry.setIndex(index.clone());
+  const reads = [];
+  for (const [owner, name] of [[geometry, 'attributes'], [geometry, 'index'], [geometry, 'indirect'], [mesh, 'occlusionTest']]) {
+    const value = owner[name];
+    Object.defineProperty(owner, name, {configurable: true, get() { reads.push(name); return value; }});
+  }
+  check = true;
+  f.capture();
+  assert.equal(checks, 1);
+  assert.deepEqual(reads, []);
 });
 
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {

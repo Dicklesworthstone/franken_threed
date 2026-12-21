@@ -65,6 +65,11 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   function lease(view, uploadedBytes = 0) {
     view.refs++; let released = false, uploaded = uploadedBytes;
     return Object.freeze({geometry: view.geometry, bytes: view.bytes,
+      // A cached draw reads these source owners even if the public geometry
+      // now names other attributes. Storage upload identities remain per use.
+      recordReads(record, uploads) {
+        for (const {owner} of view.selected) record(owner, uploads?.get(owner) ?? null);
+      },
       takeUploadedBytes() { const taken = uploaded; uploaded = 0; return taken; },
       // A retired program's wrapper can still name a view retained by a bundle.
       retain() { if (view.refs === 0) reject('RELEASED', 'Bundle geometry view has retired'); return lease(view); },
