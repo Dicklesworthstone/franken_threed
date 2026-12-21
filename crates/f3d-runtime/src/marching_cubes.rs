@@ -226,6 +226,38 @@ pub use browser::WasmMarchingCubes;
 
 pub use f3d_scene::marching_cubes::{MarchingCubesError, marching_cubes_field};
 
+/// Run a private polygonization transaction. Even an empty surface has a cache
+/// and edge history, so a zero-length reply unambiguously means refusal.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn f3d_marching_cubes_update(
+    field: Vec<f32>,
+    normal_cache: Vec<f32>,
+    palette: Vec<f32>,
+    scratch: &[f32],
+    size: u32,
+    isolation: f64,
+    flat_shading: bool,
+    enable_uvs: bool,
+    enable_colors: bool,
+    max_polys: u32,
+) -> Vec<f32> {
+    MarchingCubesKernel::update_owned(
+        field,
+        normal_cache,
+        palette,
+        scratch,
+        size as usize,
+        isolation,
+        flat_shading,
+        enable_uvs,
+        enable_colors,
+        max_polys as usize,
+    )
+    .unwrap_or_default()
+}
+
 /// Evaluates an admitted ball/plane span, returning field then palette values.
 /// Inputs and the output are owned copies, never borrowed Wasm memory views.
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]

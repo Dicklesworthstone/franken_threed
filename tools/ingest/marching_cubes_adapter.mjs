@@ -9,7 +9,7 @@
  * Unknown owners/materials, including proxies around known objects, take the
  * original path without property inspection. Bootstrap trusted platform APIs.
  */
-import {instantiateNumericKernel,isNumericIntrinsic,isolatedNumericF32View,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic,isolatedNumericF32View,numericArrayWindow,numericF32Window,numericArrayIterationIntact,tryZeroNumericF32Ranges} from './numeric_kernel_runtime.mjs';
 import {registerNumericObject,isNumericObject} from './numeric_objects.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const apply=Reflect.apply, descriptor=Object.getOwnPropertyDescriptor, hasOwn=Object.hasOwn, create=Object.create;
@@ -61,7 +61,7 @@ const ballOwners=privateMap(),ballColors=privateMap(),ballManagements=privateMap
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
-let rustMarchingCubesField=null;
+let rustMarchingCubesField=null,rustMarchingCubesUpdate=null;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -107,10 +107,10 @@ function kernelRecord(properties) {
 }
 
 /** No binary decoding or Wasm allocation until the first admitted update. */
-export function createMarchingCubesDispatch(base64,edgeTable,triTable,maxMemoryPages=0) {
+export function createMarchingCubesDispatch(base64,edgeTable,triTable,maxMemoryPages=0,maxIterations=0) {
   if (typeof base64!=='string' || base64.length>1024*1024) throw new TypeError('Expected bounded compiled Wasm');
   const token=Object.freeze({});
-  dispatches.set(token,kernelRecord({base64,edgeTable,triTable,byteBudget:maxMemoryPages*65536,
+  dispatches.set(token,kernelRecord({base64,edgeTable,triTable,maxIterations,byteBudget:maxMemoryPages*65536,
     surface:null,touches:null,resultPrefixWidths:vertexWidths}));
   return token;
 }
@@ -421,6 +421,63 @@ function publishSurfaceBands({edge,last},input,positions,normals,colors){
   apply(copyFloats,colors,[edge.c]);
 }
 
+// One synchronous transaction in the already initialized application runtime.
+// Never pass a caller's own typed array properties to the wasm-bindgen glue.
+// Even an unchanged mesh may have a new palette, cache or lookup table.
+function stageRustUpdate(record,input,positions,normals,colors) {
+  const v=input.values,points=v.size3;
+  // Three nested loops and at most five triangles per source cell. Bound
+  // scratch output by surface area. Dense surfaces keep the existing path.
+  const capacity=v.size2*12>100000?100000:v.size2*12;
+  const width=6+(v.enableUvs?2:0)+(v.enableColors?3:0);
+  if(v.size>128 || !(record.maxIterations>=8*points) ||
+      !(record.byteBudget>=(v.enableColors?40:28)*points+24*capacity*width+65536) ||
+      !matrixNumericPlatformIntact())return null;
+  const targets=[v.normal_cache,positions,normals,colors,v.positionArray,v.normalArray];
+  const widths=[3*points,36,36,36,3,3];
+  if(v.enableUvs){targets.push(input.uvs);widths.push(2);}
+  if(v.enableColors){targets.push(input.colors);widths.push(3);}
+  const views=[...targets,v.field,v.palette,record.edgeTable,record.triTable];
+  for(let i=0;i<targets.length+2;i++){
+    const view=views[i];views[i]=empty;
+    if(!isolatedNumericF32View(view,0,views))return null;
+    views[i]=view;
+  }
+  // Canonical table values are small signed integers, exactly representable
+  // in f32. Rust compares every entry before using its compiled tables.
+  const scratch=new F32(108+256+4096);
+  for(let i=0;i<3;i++)apply(typedSet,scratch,[numericF32Window(targets[i+1],0,36),36*i]);
+  apply(typedSet,scratch,[numericArrayWindow(record.edgeTable,'i32[]',0,256),108]);
+  apply(typedSet,scratch,[numericArrayWindow(record.triTable,'i32[]',0,4096),108+256]);
+  const palette=numericF32Window(v.palette,0,3*points);
+  const result=apply(rustMarchingCubesUpdate,undefined,[numericF32Window(v.field,0,points),
+    numericF32Window(v.normal_cache,0,3*points),v.enableColors?palette:empty,
+    scratch,v.size,v.isolation,input.flat===1,v.enableUvs,v.enableColors,capacity]);
+  const count=(apply(typedLength,result,[])-3*points-108)/width;
+  if(!isInteger(count)||count<0||count%3||count>capacity*3||!isolatedNumericF32View(result,0,views))return null;
+  const slices=[];
+  let offset=0;
+  for(let i=0;i<targets.length;i++){
+    const n=widths[i]*(i<4?1:count);
+    if(apply(typedLength,targets[i],[])<n)return null;
+    slices.push(numericF32Window(result,offset,offset+n));
+    offset+=n;
+  }
+  if(!v.enableColors){
+    // The source still updates its edge history, but no triangle reads it.
+    // Interpolate the final twelve endpoint pairs against the live palette
+    // in private storage, retaining any edges untouched by this update.
+    const endpoints=slices[3];
+    for(let i=0;i<36;i+=3){
+      const a=endpoints[i],b=endpoints[i+1];
+      if(a!==-1&&(!isInteger(a)||!isInteger(b)||a<0||b<=a||b>=points))return null;
+    }
+    slices[3]=numericF32Window(scratch,72,108);
+    publishEdgeColors(endpoints,v.field,palette,v.isolation,slices[3],0);
+  }
+  return {count,targets,slices};
+}
+
 /**
  * Compiler-emitted branch at the start of the original update function. False
  * means execute its retained numeric body once; true skips only that body.
@@ -430,9 +487,9 @@ function publishSurfaceBands({edge,last},input,positions,normals,colors){
  */
 export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors) {
   let stats=updates.get(object);
-  if (!stats) {stats={wasmCalls:0,fallbackCalls:0,lastFailure:null,token:null};updates.set(object,stats);}
+  if (!stats) {stats={wasmCalls:0,rustWasmCalls:0,fallbackCalls:0,lastFailure:null,token:null,implementationOwner:null};updates.set(object,stats);}
   stats.token=token;
-  const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
+  const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;stats.implementationOwner='retained-js';return false;};
   // No inspection of a borrowed/proxied receiver: preserve original this/scope.
   if (receiver!==object || !objects.has(object)) return fallback('MARCHING_CUBES_RECEIVER');
   const record=dispatches.get(token);
@@ -440,6 +497,19 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   let input=snapshot(object);
   if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
+  if(rustMarchingCubesUpdate && record.maxIterations){
+    let staged;
+    try {staged=stageRustUpdate(record,input,edgePositions,edgeNormals,edgeColors);}
+    catch { /* Nothing published. Continue through the source-derived kernel. */ }
+    if(staged){
+      // All lengths, backings and sources are checked before the first store.
+      for(let i=0;i<staged.targets.length;i++)apply(typedSet,staged.targets[i],[staged.slices[i]]);
+      object.count=staged.count;
+      stats.wasmCalls++;stats.rustWasmCalls++;stats.lastFailure=null;
+      stats.implementationOwner='rust-wasm-f3d-scene';
+      return true;
+    }
+  }
   const initialized=record.attempted;
   const kernel=kernelFor(record);
   if (!kernel) return fallback(record.initializationFailure);
@@ -479,16 +549,19 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   }
   object.count=count;
   stats.wasmCalls++;stats.lastFailure=null;
+  stats.implementationOwner='source-derived-wasm';
   return true;
 }
 
 /** Opt-in diagnostics; the generated Three module gains no new public exports. */
 export function marchingCubesDiagnostics(object) {
   const stats=updates.get(object),fieldKernels=fieldDiagnostics(object),ballLoops=ballDiagnostics(object);
-  if (!stats) return Object.freeze({wasmCalls:0,fallbackCalls:0,lastFailure:null,initialized:false,kernel:null,fieldKernels,ballLoops});
+  if (!stats) return Object.freeze({wasmCalls:0,rustWasmCalls:0,implementationOwner:null,
+    fallbackCalls:0,lastFailure:null,initialized:false,kernel:null,fieldKernels,ballLoops});
   const dispatch=dispatches.get(stats.token);
-  return Object.freeze({wasmCalls:stats.wasmCalls,fallbackCalls:stats.fallbackCalls,lastFailure:stats.lastFailure,
-    initialized:dispatch?.attempted??false,kernel:dispatch?.kernel?.diagnostics??null,fieldKernels,ballLoops});
+  return Object.freeze({wasmCalls:stats.wasmCalls,rustWasmCalls:stats.rustWasmCalls,implementationOwner:stats.implementationOwner,
+    fallbackCalls:stats.fallbackCalls,lastFailure:stats.lastFailure,
+    initialized:stats.rustWasmCalls>0||!!dispatch?.attempted,kernel:dispatch?.kernel?.diagnostics??null,fieldKernels,ballLoops});
 }
 
 /** Emitted around the pinned ColorManagement literal before its initialization
@@ -514,9 +587,12 @@ export function attachMarchingCubesBallBatch(token,base64,resolveMath,maxMemoryP
 export function installRustMarchingCubesField(wasm) {
   const entry=wasm?.f3d_marching_cubes_field;
   if(typeof entry!=='function')return false;
-  if(rustMarchingCubesField && rustMarchingCubesField!==entry)
+  const update=wasm.f3d_marching_cubes_update;
+  if(rustMarchingCubesField && rustMarchingCubesField!==entry ||
+     rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update)
     throw new Error('MARCHING_CUBES_RUNTIME: one application runtime must own field execution');
   rustMarchingCubesField=entry;
+  if(typeof update==='function')rustMarchingCubesUpdate=update;
   return true;
 }
 /** Invoked at allocation of the verified function, BEFORE assignment to the

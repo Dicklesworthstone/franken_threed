@@ -1808,6 +1808,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           operation: "ordered-ball-and-plane-field-transaction",
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
+      ...(integrateRustCore && bundleResult.numericSpecialization?.libraryKernels?.marchingCubes?.compiledPolygonizers > 0
+        ? {marchingCubesPolygonization: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
+          operation: "guarded-live-grid-update", fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
       ...(integrateRustCore && options.specializeNumeric &&
         (!enabledLibraryKernels || enabledLibraryKernels.has("skeletonUpdates")) ? {skeletonPalettes: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-runtime-when-export-present",

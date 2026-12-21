@@ -115,7 +115,7 @@ export function specializeMarchingCubesModule(source,{
   // var is initialized before an ESM cycle can call the source method. Before
   // table/dispatch registration the original function supplies its own TDZ/error.
   const encoded=artifact?Buffer.from(artifact.wasm).toString('base64'):'';
-  let registration=`\n${token}=${createName}(${JSON.stringify(encoded)},edgeTable,triTable,${maxMemoryPages});\n`;
+  let registration=`\n${token}=${createName}(${JSON.stringify(encoded)},edgeTable,triTable,${maxMemoryPages},${pinned && artifact ? maxIterations : 0});\n`;
   if (fields.length) {
     const specifications=fields.map(field=>({name:field.name,parameters:field.parameters,locals:field.locals,resultPrefixWidths:field.resultPrefixWidths,
       ...(field.name==='reset'?{resetIterationLimit:field.manifest.maxIterations}:{}),

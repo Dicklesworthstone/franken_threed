@@ -384,6 +384,10 @@ for(const [name,marchingCubesField,specializeNumeric]of[
     operation:'ordered-ball-and-plane-field-transaction',fallback:'source-derived-wasm-or-retained-js',accelerationClaim:false,
   });
   else assert.equal(result.rustCore.marchingCubesFields,undefined);
+  assert.deepEqual(result.rustCore.marchingCubesPolygonization,specializeNumeric?{
+    initialization:'renderer-init',implementationOwner:'rust-wasm-f3d-scene-when-export-present',
+    operation:'guarded-live-grid-update',fallback:'source-derived-wasm-or-retained-js',accelerationClaim:false,
+  }:undefined);
   const packed=path.join(f.root,'standalone.html');packHtml(path.join(f.out,'index.html'),packed);
   const standalone=await packedEntry(packed);
   fs.renameSync(f.sourceDir,path.join(f.root,'source-unavailable'));

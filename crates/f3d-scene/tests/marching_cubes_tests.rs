@@ -178,6 +178,41 @@ fn load_oracle() -> OracleFile {
 }
 
 #[test]
+fn owned_surface_preserves_order_at_word_edges_and_final_partial_rows() {
+    use f3d_scene::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};
+    let mut scratch = vec![0.0; 108];
+    scratch.extend(EDGE_TABLE.map(|v| v as f32));
+    scratch.extend(TRI_TABLE.map(f32::from));
+    for n in [16, 34, 35, 65, 66] {
+        let mut mc = MarchingCubesKernel::new(n, false, false, 100);
+        for x in [1, 31, 32, 33, 62, 63, n - 2] {
+            if x <= n - 2 {
+                mc.set_cell(x, n - 2, 2, 100.0 + x as f64);
+            }
+        }
+        let offset = n.pow(3) * 3;
+        let result = MarchingCubesKernel::update_owned(
+            mc.field().to_vec(),
+            vec![0.0; offset],
+            Vec::new(),
+            &scratch,
+            n,
+            mc.isolation,
+            false,
+            false,
+            false,
+            100,
+        )
+        .expect("sparse surface fits");
+        mc.update(false);
+        assert!(mc.count() > 0);
+        let (p, normals) = result[offset + 108..].split_at(mc.count() * 3);
+        assert_eq!(p, mc.active_positions());
+        assert_eq!(normals, mc.active_normals());
+    }
+}
+
+#[test]
 fn bit_exact_differential_scenario_1_h2_res28_uv_color_walls() {
     let oracle_file = load_oracle();
     let oracle = &oracle_file.scenarios[0];
@@ -227,6 +262,47 @@ fn bit_exact_differential_scenario_1_h2_res28_uv_color_walls() {
     let report = mc.update(oracle.flat_shading);
     assert!(!report.buffer_overflowed);
     assert_matches_oracle(&mc, oracle);
+
+    // Feed the same live field through the application boundary, including
+    // the caller's current cache and the source's editable lookup tables.
+    use f3d_scene::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};
+    let mut scratch = vec![0.0; 108];
+    scratch.extend(EDGE_TABLE.map(|v| v as f32));
+    scratch.extend(TRI_TABLE.map(f32::from));
+    let points = mc.field().len();
+    let update = |tables: &[f32], limit| {
+        MarchingCubesKernel::update_owned(
+            mc.field().to_vec(),
+            vec![0.0; points * 3],
+            mc.palette().to_vec(),
+            tables,
+            oracle.resolution,
+            mc.isolation,
+            oracle.flat_shading,
+            mc.enable_uvs,
+            mc.enable_colors,
+            limit,
+        )
+    };
+    let triangles = mc.count() / 3;
+    let output = update(&scratch, triangles).expect("fits exactly");
+    let mut active = &output[points * 3 + 108..];
+    for expected in [
+        mc.active_positions(),
+        mc.active_normals(),
+        mc.active_uvs(),
+        mc.active_colors(),
+    ] {
+        assert_eq!(
+            fnv1a64_f32(&active[..expected.len()]),
+            fnv1a64_f32(expected)
+        );
+        active = &active[expected.len()..];
+    }
+    assert!(active.is_empty());
+    assert!(update(&scratch, triangles - 1).is_none());
+    scratch[108 + 256 + 16] = 1.0;
+    assert!(update(&scratch, triangles).is_none());
 }
 
 #[test]

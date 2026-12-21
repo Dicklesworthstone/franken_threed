@@ -27,6 +27,7 @@ async function applicationSource(diagnostics) {
   assert.equal(functions.length, 3);
   return `import * as Library from 'three';
 import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
+export {edgeTable,triTable} from 'three/addons/objects/MarchingCubes.js';
 export {Color, ColorManagement} from 'three';
 import {ToonShader1,ToonShader2,ToonShaderHatching,ToonShaderDotted} from 'three/addons/shaders/ToonShader.js';
 ${diagnostics ? `export {marchingCubesDiagnostics as diagnostics,installRustMarchingCubesField as installRustField} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};` : ''}
@@ -572,13 +573,15 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField;
+  let executeField,executeUpdate;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
     await wasm.default({module_or_path:await fs.readFile(path.join(pkg,'f3d_runtime_bg.wasm'))});
     assert.equal(typeof wasm.f3d_marching_cubes_field,'function');
     executeField=wasm.f3d_marching_cubes_field;
+    executeUpdate=wasm.f3d_marching_cubes_update;
+    assert.equal(typeof executeUpdate,'function');
   }else{
     const source=await fs.readFile(path.join(upstream,'examples/jsm/objects/MarchingCubes.js'),'utf8');
     const runtimes=new Map();
@@ -611,18 +614,78 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   assert.equal(last[7],100000000,'source loop limit crosses the Rust ABI explicitly');
   assert.equal(actual.diagnostics(warm.effect).ballLoops.rustWasmCalls,1,'warm generated dispatch adopts the shared runtime');
 
+  let polygonCalls=0,paletteFloats,refuse=false;
+  actual.installRustField({f3d_marching_cubes_field:entry,f3d_marching_cubes_update(...args){
+    polygonCalls++;paletteFloats=args[2].length;
+    if(refuse || !executeUpdate)return new Float32Array(1);
+    return executeUpdate(...args);
+  }});
+  await t.test('polygonization preserves live caches, material edits and tails across runtime adoption',()=>{
+    const a=warm.effect,b=warmReference.effect;
+    for(const effect of [a,b]){
+      effect.material.flatShading=true;
+      effect.enableColors=false;effect.enableUvs=true;
+      effect.field[313]=125;
+      effect.palette[939]=.75;
+      effect.normal_cache.set([.25,-.5,.75],939);
+      effect.positionArray[effect.positionArray.length-1]=17;
+    }
+    a.update();b.update();equal(a,b);
+    assert.equal(polygonCalls,1);
+    assert.equal(paletteFloats,0);
+    assert.equal(actual.diagnostics(a).rustWasmCalls,executeUpdate?1:0);
+    // Only edge zero is recomputed in this single cell. The edited triangle
+    // reads three other edges left by the preceding update, even across init.
+    const old=actual.edgeTable[255],row=actual.triTable.slice(4080,4084);
+    try{
+      for(const module of [actual,expected]){
+        module.edgeTable[255]=1;
+        module.triTable.set([1,2,3,-1],4080);
+      }
+      for(const effect of [a,b]){effect.enableColors=true;effect.init(4);effect.field[22]=1;effect.update();}
+      equal(a,b);
+      assert.equal(a.count,3);
+      assert.equal(actual.diagnostics(a).implementationOwner,'source-derived-wasm');
+    }finally{
+      for(const module of [actual,expected]){
+        module.edgeTable[255]=old;module.triTable.set(row,4080);
+      }
+    }
+    refuse=true;
+    try {update(warm,warmReference,.3,4,true);} finally {refuse=false;}
+    assert.equal(actual.diagnostics(a).implementationOwner,'source-derived-wasm');
+  });
+
+  await t.test('overflow keeps the full source count, truncated attributes and one publication',()=>{
+    const [a,b]=pair(26).map(app=>app.effect);
+    for(const effect of [a,b]){
+      for(let i=1;i<effect.field.length;i+=2)effect.field[i]=100;
+      let calls=0;
+      const publish=effect.geometry.setDrawRange;
+      effect.geometry.setDrawRange=function(...args){calls++;return publish.apply(this,args);};
+      effect.update();
+      assert.equal(calls,1);
+    }
+    equal(a,b);
+    assert.equal(a.count,23**3*6);
+    assert.ok(a.count>a.positionArray.length/3);
+    assert.equal(actual.diagnostics(a).rustWasmCalls,0);
+  });
+
   await t.test('all material selectors, all wall masks and current OBJ export',()=>{
     const [a,b]=pair(12),field=a.effect.field,palette=a.effect.palette;
     let expectedCalls=0,expectedPlanes=0;
     for(const material of Object.keys(a.materials)){
       actual.select(a,material);expected.select(b,material);
       update(a,b,.375,50,true,true,true);expectedCalls++;expectedPlanes+=3;
+      assert.equal(paletteFloats,a.effect.enableColors?a.effect.palette.length:0);
     }
     for(let mask=0;mask<8;mask++){
       const flags=[1,2,4].map(bit=>Boolean(mask&bit));
       update(a,b,.625,7,...flags);expectedCalls++;expectedPlanes+=flags.filter(Boolean).length;
     }
     const stats=actual.diagnostics(a.effect).ballLoops;
+    assert.equal(actual.diagnostics(a.effect).rustWasmCalls,executeUpdate?expectedCalls:0);
     assert.equal(stats.rustWasmCalls,expectedCalls);assert.equal(stats.rustPlanes,expectedPlanes);
     assert.equal(stats.fallbackCalls,0);assert.equal(stats.implementationOwner,'rust-wasm-f3d-scene');
     assert.equal(a.effect.field,field);assert.equal(a.effect.palette,palette);

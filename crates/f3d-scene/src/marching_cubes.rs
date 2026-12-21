@@ -206,8 +206,7 @@ impl MarchingCubesKernel {
         kernel
     }
 
-    /// Reinitializes grid and geometry storage for `resolution`, matching r186 `this.init(resolution)`.
-    pub fn init(&mut self, resolution: usize) {
+    fn set_grid(&mut self, resolution: usize) {
         self.resolution = resolution;
         self.isolation = DEFAULT_ISOLATION;
 
@@ -223,7 +222,11 @@ impl MarchingCubesKernel {
         };
         self.yd = self.size;
         self.zd = self.size2;
+    }
 
+    /// Reinitializes grid and geometry storage for `resolution`, matching r186 `this.init(resolution)`.
+    pub fn init(&mut self, resolution: usize) {
+        self.set_grid(resolution);
         self.field = vec![0.0_f32; self.size3];
         self.normal_cache = vec![0.0_f32; self.size3.saturating_mul(3)];
         self.palette = vec![0.0_f32; self.size3.saturating_mul(3)];
@@ -524,6 +527,148 @@ impl MarchingCubesKernel {
         }
     }
 
+    /// Update a JS-owned grid without assuming the preceding frame's contents.
+    /// Scratch holds the three 36-float edge lists followed by the live edge
+    /// and triangle tables. The result contains the cache, all edge lists,
+    /// then active position, normal, UV and color prefixes. On refusal the
+    /// caller still owns an untouched source state and can use its live tables.
+    /// With colors disabled an empty palette requests the final (a, b) edge
+    /// indices instead of RGB triples. A negative a leaves that edge untouched.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_owned(
+        field: Vec<f32>,
+        normal_cache: Vec<f32>,
+        palette: Vec<f32>,
+        scratch: &[f32],
+        size: usize,
+        isolation: f64,
+        flat_shading: bool,
+        enable_uvs: bool,
+        enable_colors: bool,
+        max_polys: usize,
+    ) -> Option<Vec<f32>> {
+        if !(1..=128).contains(&size)
+            || field.len() != size.pow(3)
+            || normal_cache.len() != 3 * field.len()
+            || (enable_colors || !palette.is_empty()) && palette.len() != normal_cache.len()
+            || max_polys > 100_000
+            || scratch.len() != 108 + EDGE_TABLE.len() + TRI_TABLE.len()
+        {
+            return None;
+        }
+        let (edges, triangles) = scratch[108..].split_at(EDGE_TABLE.len());
+        if edges
+            .iter()
+            .zip(EDGE_TABLE.iter())
+            .any(|(&a, &b)| a != b as f32)
+            || triangles
+                .iter()
+                .zip(TRI_TABLE.iter())
+                .any(|(&a, &b)| a != f32::from(b))
+        {
+            return None;
+        }
+        // Adopt the input allocations. Allocating another zeroed grid here
+        // would double the largest transfer on a resolution change.
+        let mut grid = Self::new(0, enable_uvs, enable_colors, max_polys);
+        grid.set_grid(size);
+        grid.isolation = isolation;
+        grid.field = field;
+        grid.normal_cache = normal_cache;
+        grid.palette = palette;
+        grid.vlist.copy_from_slice(&scratch[..36]);
+        grid.nlist.copy_from_slice(&scratch[36..72]);
+        if grid.palette.is_empty() {
+            grid.clist.fill(-1.0);
+        } else {
+            grid.clist.copy_from_slice(&scratch[72..108]);
+        }
+        if size < 16 {
+            grid.update(flat_shading);
+        } else {
+            grid.walk_surface(flat_shading);
+        }
+        if grid.count > max_polys * 3 {
+            return None;
+        }
+        let slices: [&[f32]; 8] = [
+            &grid.normal_cache,
+            &grid.vlist,
+            &grid.nlist,
+            &grid.clist,
+            grid.active_positions(),
+            grid.active_normals(),
+            grid.active_uvs(),
+            grid.active_colors(),
+        ];
+        let mut out = Vec::new();
+        out.try_reserve_exact(slices.iter().map(|s| s.len()).sum())
+            .ok()?;
+        for values in slices {
+            // NaN payloads are observable through public typed array aliases.
+            if values.iter().any(|v| v.is_nan()) {
+                return None;
+            }
+            out.extend_from_slice(values);
+        }
+        Some(out)
+    }
+
+    // Each bit is the exact f64 source comparison at a corner. Four rows
+    // and their x-neighbors identify cells with both inside and outside
+    // corners. Only canonical tables admit skipping cases 0 and 255.
+    fn walk_surface(&mut self, flat: bool) {
+        let width = self.size - 3;
+        let blocks = width.div_ceil(31);
+        let plane = blocks * (width + 1);
+        let mut rows = vec![0u32; 2 * plane];
+        let h = self.halfsize;
+        let coord = |i: usize| (i as f64 - h) / h;
+        for z in 1..=width + 1 {
+            let base = (z & 1) * plane;
+            for y in 1..=width + 1 {
+                for block in 0..blocks {
+                    let first = 1 + block * 31;
+                    let start = z * self.zd + y * self.yd + first;
+                    let n = (width + 1 - first).min(31);
+                    let mut row = 0u32;
+                    for (i, &sample) in self.field[start..=start + n].iter().enumerate() {
+                        row |= u32::from(f64::from(sample) < self.isolation) << i;
+                    }
+                    let at = (y - 1) * blocks + block;
+                    rows[base + at] = row;
+                    if z == 1 || y == 1 {
+                        continue;
+                    }
+                    let prior = plane - base + at;
+                    let a = rows[prior - blocks];
+                    let b = rows[prior];
+                    let c = rows[base + at - blocks];
+                    let any = a | b | c | row;
+                    let all = a & b & c & row;
+                    let mut mixed = (any | any >> 1) & !(all & all >> 1) & ((1 << n) - 1);
+                    while mixed != 0 {
+                        let x = mixed.trailing_zeros() as usize;
+                        mixed &= mixed - 1;
+                        let q = start - self.zd - self.yd + x;
+                        self.polygonize(
+                            coord(first + x),
+                            coord(y - 1),
+                            coord(z - 1),
+                            q,
+                            self.isolation,
+                            flat,
+                        );
+                        if self.count > self.max_poly_count * 3 {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Polygonizes the scalar field into `position_array`, `normal_array`, and
     /// optional `uv_array`/`color_array`, matching r186 `this.update()`.
     pub fn update(&mut self, flat_shading: bool) -> MarchingCubesUpdateReport {
@@ -583,6 +728,21 @@ impl MarchingCubesKernel {
     }
 
     #[inline]
+    fn color_edge(&mut self, offset: usize, a: usize, b: usize, mu: f64) {
+        if self.palette.is_empty() {
+            // Both indices fit exactly in f32 for admitted grids.
+            self.clist[offset] = a as f32;
+            self.clist[offset + 1] = b as f32;
+            return;
+        }
+        for i in 0..3 {
+            let left = f64::from(self.palette[3 * a + i]);
+            let right = f64::from(self.palette[3 * b + i]);
+            self.clist[offset + i] = lerp_f64(left, right, mu) as f32;
+        }
+    }
+
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn v_int_x(
         &mut self,
@@ -599,7 +759,6 @@ impl MarchingCubesKernel {
     ) {
         let mu = (isol - valp1) / (valp2 - valp1);
         let nc = &self.normal_cache;
-        let pal = &self.palette;
 
         self.vlist[offset] = (x + mu * self.delta) as f32;
         self.vlist[offset + 1] = y as f32;
@@ -609,11 +768,7 @@ impl MarchingCubesKernel {
         self.nlist[offset + 1] = lerp_f64(nc[q + 1] as f64, nc[q + 4] as f64, mu) as f32;
         self.nlist[offset + 2] = lerp_f64(nc[q + 2] as f64, nc[q + 5] as f64, mu) as f32;
 
-        let c1 = c_offset1 * 3;
-        let c2 = c_offset2 * 3;
-        self.clist[offset] = lerp_f64(pal[c1] as f64, pal[c2] as f64, mu) as f32;
-        self.clist[offset + 1] = lerp_f64(pal[c1 + 1] as f64, pal[c2 + 1] as f64, mu) as f32;
-        self.clist[offset + 2] = lerp_f64(pal[c1 + 2] as f64, pal[c2 + 2] as f64, mu) as f32;
+        self.color_edge(offset, c_offset1, c_offset2, mu);
     }
 
     #[inline]
@@ -633,7 +788,6 @@ impl MarchingCubesKernel {
     ) {
         let mu = (isol - valp1) / (valp2 - valp1);
         let nc = &self.normal_cache;
-        let pal = &self.palette;
 
         self.vlist[offset] = x as f32;
         self.vlist[offset + 1] = (y + mu * self.delta) as f32;
@@ -644,11 +798,7 @@ impl MarchingCubesKernel {
         self.nlist[offset + 1] = lerp_f64(nc[q + 1] as f64, nc[q2 + 1] as f64, mu) as f32;
         self.nlist[offset + 2] = lerp_f64(nc[q + 2] as f64, nc[q2 + 2] as f64, mu) as f32;
 
-        let c1 = c_offset1 * 3;
-        let c2 = c_offset2 * 3;
-        self.clist[offset] = lerp_f64(pal[c1] as f64, pal[c2] as f64, mu) as f32;
-        self.clist[offset + 1] = lerp_f64(pal[c1 + 1] as f64, pal[c2 + 1] as f64, mu) as f32;
-        self.clist[offset + 2] = lerp_f64(pal[c1 + 2] as f64, pal[c2 + 2] as f64, mu) as f32;
+        self.color_edge(offset, c_offset1, c_offset2, mu);
     }
 
     #[inline]
@@ -668,7 +818,6 @@ impl MarchingCubesKernel {
     ) {
         let mu = (isol - valp1) / (valp2 - valp1);
         let nc = &self.normal_cache;
-        let pal = &self.palette;
 
         self.vlist[offset] = x as f32;
         self.vlist[offset + 1] = y as f32;
@@ -679,11 +828,7 @@ impl MarchingCubesKernel {
         self.nlist[offset + 1] = lerp_f64(nc[q + 1] as f64, nc[q2 + 1] as f64, mu) as f32;
         self.nlist[offset + 2] = lerp_f64(nc[q + 2] as f64, nc[q2 + 2] as f64, mu) as f32;
 
-        let c1 = c_offset1 * 3;
-        let c2 = c_offset2 * 3;
-        self.clist[offset] = lerp_f64(pal[c1] as f64, pal[c2] as f64, mu) as f32;
-        self.clist[offset + 1] = lerp_f64(pal[c1 + 1] as f64, pal[c2 + 1] as f64, mu) as f32;
-        self.clist[offset + 2] = lerp_f64(pal[c1 + 2] as f64, pal[c2 + 2] as f64, mu) as f32;
+        self.color_edge(offset, c_offset1, c_offset2, mu);
     }
 
     fn polygonize(
