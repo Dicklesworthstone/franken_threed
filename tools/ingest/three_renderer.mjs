@@ -291,7 +291,16 @@ async function initializeVisualRuntime(load) {
   return runtime;
 }
 
+function observeRenderer(renderer) {
+  if (typeof __THREE_DEVTOOLS__ !== 'undefined')
+    __THREE_DEVTOOLS__.dispatchEvent(new CustomEvent('observe', {detail: renderer}));
+}
+
 export function createWebGPURendererClass(THREE, classOptions = {}) {
+  return createRendererClass(THREE, classOptions, observeRenderer);
+}
+
+function createRendererClass(THREE, classOptions, onConstruct) {
   if (THREE?.REVISION !== '186' || typeof THREE.Scene !== 'function' || typeof THREE.Color !== 'function' ||
       typeof THREE.Vector2 !== 'function') fail('SOURCE', 'Supply the pinned r186 three module namespace');
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
@@ -4295,7 +4304,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
     }
   }
   const nativeInit = WebGPURenderer.prototype.init;
-  const Routed = withThreeCompute(WebGPURenderer, THREE, sceneLimits.texture);
+  const Routed = withThreeCompute(WebGPURenderer, THREE, sceneLimits.texture, onConstruct);
   if (exactBackend) {
     SOURCE_RENDERER_CONSTRUCTORS.set(Routed, exactBackend);
     Object.defineProperty(Routed, Symbol.hasInstance, {value(value) {
@@ -4334,7 +4343,8 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
   if (exactBackend !== null && typeof exactBackend !== 'function') fail('OPTIONS', 'exactBackend must be a renderer constructor');
   // Native WGSL leaves render-target UVs unchanged; WebGL programs retain their
   // bottom-left sampling convention. Keep this owner policy fixed per facade.
-  const Base = createWebGPURendererClass(THREE, {...options, targetTextureFlipY: true});
+  // A WebGL facade becomes observable only after its own constructor finishes.
+  const Base = createRendererClass(THREE, {...options, targetTextureFlipY: true});
   function retainWebGL(args, reason) {
     const renderer = new exactBackend(...args);
     if (options.visualPreset && options.visualPreset !== 'parity') {
@@ -4434,8 +4444,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       });
       // Source construction is synchronous: start device negotiation now.
       this.init().catch(error => { this._deferredError ??= error; });
-      if (typeof __THREE_DEVTOOLS__ !== 'undefined')
-        __THREE_DEVTOOLS__.dispatchEvent(new CustomEvent('observe', {detail: this}));
+      observeRenderer(this);
     }
     _parameterNames() { return WEBGL_PARAMETERS; }
     async _init() {

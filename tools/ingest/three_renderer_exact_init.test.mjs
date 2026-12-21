@@ -32,6 +32,39 @@ function fixture({gpu = capableGpu} = {}) {
   return {calls, canvas, ExactRenderer, Routed, original, forceWebGL: installSettings(Routed, T.WebGLBackend)};
 }
 
+test('DevTools observes each finished renderer exactly once on native and source routes', t => {
+  const f = fixture(), events = [];
+  const previous = Object.getOwnPropertyDescriptor(globalThis, '__THREE_DEVTOOLS__');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, '__THREE_DEVTOOLS__', previous);
+    else delete globalThis.__THREE_DEVTOOLS__;
+  });
+  const tools = new EventTarget();
+  globalThis.__THREE_DEVTOOLS__ = tools;
+  const observe = ({detail}) => events.push({
+    renderer: detail, gpu: detail.isWebGPURenderer, gl: detail.isWebGLRenderer,
+    canvas: detail.domElement, storage: detail._storageTextures,
+  });
+  tools.addEventListener('observe', observe);
+  t.after(() => tools.removeEventListener('observe', observe));
+  const RoutedGL = createWebGLRendererClass(GL, {gpu: capableGpu});
+  for (const [Renderer, options] of [[f.ExactRenderer, {}], [f.Routed, {}],
+    [f.Routed, {forceWebGL: true}], [RoutedGL, {}]]) {
+    const renderer = new Renderer({canvas: f.canvas, ...options});
+    if (renderer.isF3DRenderer) t.after(() => renderer.dispose());
+    assert.equal(events.length, 1);
+    const event = events.pop();
+    assert.equal(event.renderer, renderer);
+    assert.equal(event.canvas, f.canvas);
+    assert.equal(event.gpu, renderer.isWebGPURenderer);
+    assert.equal(event.gl, renderer.isWebGLRenderer);
+    if (renderer.isF3DRenderer) {
+      assert.ok(event.storage);
+      assert.equal(event.storage, renderer._storageTextures);
+    }
+  }
+});
+
 test('compiler-selected source construction preserves exact options, prototype and exported instanceof', () => {
   const f = fixture(), events = [];
   const options = () => ({canvas: f.canvas, forceWebGL: true,

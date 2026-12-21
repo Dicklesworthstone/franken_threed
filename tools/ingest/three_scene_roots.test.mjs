@@ -22,7 +22,12 @@ test('non-Scene roots use empty scene effects while preserving child traversal',
   // WebGLRenderer.getProgram uses its empty Scene for non-Scene root inputs.
   group.background = {isColor: true, r: 1, g: 0, b: 0}; group.fog = {unsupported: true}; group.environment = {};
   group.overrideMaterial = {unsupported: true};
-  const bridge = await make(f, group); bridge.render(f.camera, {colorView: {}, clearColor: [0, 0, 0, 0]});
+  // A real r186 Scene constructor consumes an Object3D ID and notifies DevTools.
+  class ObservedScene extends T.Scene {
+    constructor() { super(); assert.fail('A non-Scene root published an internal Scene'); }
+  }
+  const bridge = await createGpuThreeScene(f.device, group, {three: {...T, Scene: ObservedScene}, program: f.program});
+  bridge.render(f.camera, {colorView: {}, clearColor: [0, 0, 0, 0]});
   assert.equal(f.device.frames[0].frame.draws.length, 1); assert.deepEqual(f.device.frames[0].frame.clearColor, [0, 0, 0, 0]);
   bridge.dispose();
 });

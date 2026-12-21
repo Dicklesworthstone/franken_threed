@@ -466,11 +466,15 @@ export async function createGpuThreeScene(device,scene,{
   if(three?.REVISION!=='186'||typeof three.Matrix4!=='function'||typeof three.Frustum!=='function'||
       typeof three.Mesh!=='function'||!(scene instanceof three.Object3D))fail('SOURCE','Supply the pinned r186 module and an Object3D root');
   if(typeof sourceAttributeCallbacks!=='boolean')fail('OPTIONS','Expected a boolean source attribute callback profile');
-  // WebGLRenderer accepts Mesh/Group/Line/Points roots. Its program state uses
-  // an empty Scene in that case, but traversal, matrix updates and callbacks
-  // still refer to the original root. Never clone, reparent or mutate it.
+  // Keep non-Scene program defaults private, as in WebGLRenderer._emptyScene.
+  // Constructing a Scene for a fullscreen quad emits a spurious DevTools event
+  // and advances public Object3D IDs. Traversal and callbacks still use root.
   const root=scene;
-  if(root.isScene!==true)scene=new three.Scene();
+  if(root.isScene!==true)scene={
+    background:null,environment:null,fog:null,overrideMaterial:null,
+    backgroundBlurriness:0,backgroundIntensity:1,environmentIntensity:1,
+    backgroundRotation:three.Euler&&new three.Euler(),environmentRotation:three.Euler&&new three.Euler(),
+  };
   // A pass may capture only the override selector while keeping source objects,
   // callbacks, geometry and textures live. Never rewrite the caller's Scene
   // across an asynchronous preparation boundary.

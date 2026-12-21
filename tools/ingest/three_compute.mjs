@@ -756,7 +756,7 @@ function createThreeCompute(renderer, three) {
 /** All GPU work joins the renderer FIFO. Source updates and upload snapshots
  * are taken at the initialized call, not replayed when preparation finishes.
  * Before init(), source preparation follows upstream's asynchronous boundary. */
-export function withThreeCompute(Base, THREE, textureLimits) {
+export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
   Base = withStorageTextureCopies(Base);
   const owners = new WeakMap(), computeCompletions = new WeakMap();
   const owner = renderer => {
@@ -842,6 +842,7 @@ export function withThreeCompute(Base, THREE, textureLimits) {
         const textureCompare = typeof navigator === 'undefined' || !/Android/.test(navigator.userAgent);
         this._backend.hasCompatibility = name => name === THREE.Compatibility.TEXTURE_COMPARE && textureCompare;
       }
+      onConstruct?.(this);
     }
     get highPrecision() {
       const data = this.contextNode.value;
