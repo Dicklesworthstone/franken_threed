@@ -202,25 +202,34 @@ test('shared Toon camera packets follow the binding, independently of local obje
   assert.equal(uniform(first[0], 'render'), uniform(first[1], 'render'));
   assert.notDeepEqual(uniform(first[0], 'object'), uniform(first[1], 'object'));
   f.camera.position.y = 1;
-  const refreshes = [];
-  const observe = {...f.programs, refresh(...args) {
-    const kind = f.programs.refresh(...args);
-    refreshes.push(kind);
-    return kind;
-  }};
+  const refreshes = [], phases = [];
+  const observe = {...f.programs,
+    before(...args) { phases.push('before'); return f.programs.before(...args); },
+    after(...args) { phases.push('after'); return f.programs.after(...args); },
+    refresh(...args) {
+      const kind = f.programs.refresh(...args);
+      refreshes.push(kind);
+      return kind;
+    }};
   const moved = f.capture({getPrograms: () => observe}).draws;
   const {SHARED, NONE} = T.RenderObjectRefreshType;
   assert.deepEqual(refreshes, [SHARED, NONE], 'r186 updates one shared node builder per render');
+  assert.deepEqual(phases, ['before', 'after']);
   assert.ok(entry.draws === recorded, 'camera motion does not replace the recorded draw list');
   assert.notEqual(moved[0].bundleGeometry, recorded[0].bundleGeometry, 'the frame still owns a lease');
   const budget = moved.flatMap(d => d.nodeUniforms).reduce((sum, bytes) => sum + bytes.byteLength, 0);
-  assert.equal(f.capture({maxUniformBytes: budget}).bytes, budget);
+  const same = f.capture({maxUniformBytes: budget});
+  assert.equal(same.bytes, budget);
+  assert.ok(Object.isFrozen(moved[1].nodeUniforms));
+  assert.equal(same.draws[1].nodeUniforms, moved[1].nodeUniforms);
+  assert.notEqual(same.draws[1].bundleGeometry, moved[1].bundleGeometry);
   assert.equal(uniform(moved[0], 'render'), uniform(moved[1], 'render'));
   assert.notDeepEqual(uniform(moved[0], 'render'), camera);
   assert.deepEqual(uniform(first[1], 'render'), camera);
   light.intensity = 3;
   f.renderer._nodes.nodeFrame.frameId++;
   const brighter = f.capture().draws;
+  assert.notEqual(brighter[1].nodeUniforms, moved[1].nodeUniforms);
   assert.equal(uniform(brighter[0], 'render'), uniform(brighter[1], 'render'));
   assert.notDeepEqual(uniform(brighter[0], 'render'), uniform(moved[0], 'render'));
   assert.deepEqual(uniform(brighter[1], 'object'), uniform(first[1], 'object'));

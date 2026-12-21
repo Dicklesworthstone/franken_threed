@@ -3570,6 +3570,21 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function captureDraw(descriptor, context = {}) {
     const state = stateOf(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
     const reuse = record && !record.fog && Object.hasOwn(context, 'reuseBundleUniforms') && context.reuseBundleUniforms === true;
+    if (reuse && kind === three.RenderObjectRefreshType.NONE && Object.isFrozen(record.packet.uniforms)) {
+      // No node phase runs here. A prior SHARED draw can still have published
+      // a new camera packet. Copy the list only where an immutable slice
+      // changed, preserving the bytes of every already queued frame.
+      const previous = record.packet;
+      let uniforms = previous.uniforms;
+      for (let i = 0; i < state.bindings.length; i++) {
+        const packet = uniformPacket(state.bindings[i], descriptor.groups[i], true, uniforms[i], false);
+        if (packet === uniforms[i]) continue;
+        if (uniforms === previous.uniforms) uniforms = uniforms.slice();
+        uniforms[i] = packet;
+      }
+      if (uniforms === previous.uniforms && previous.refreshType === kind) return previous;
+      return record.packet = {...previous, uniforms, refreshType: kind};
+    }
     if (kind !== three.RenderObjectRefreshType.FULL) return withFrame(state, context, () => {
       // SHARED runs the complete node lifecycle, but only shared uniform
       // bindings reach the GPU. NONE consumes any shared bytes another source

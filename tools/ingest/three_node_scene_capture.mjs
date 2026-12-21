@@ -1395,7 +1395,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // ShadowNode recursively renders here. Keep the complete source before
       // sequence outside this draw's resource transaction, without hoisting it
       // ahead of the preceding draw or replaying false-returning callbacks.
-      const beforeDone = typeof programs.before === 'function';
+      const unchanged = draw.bundleWarm && updateContext.refreshType === three.RenderObjectRefreshType.NONE;
+      const beforeDone = !unchanged && typeof programs.before === 'function';
       if (beforeDone) programs.before(draw.binding.nodeProgram, updateContext);
       const capture = () => {
       markThreeNativeDrawCaptured(renderer, true);
@@ -1432,6 +1433,22 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const previous = draw.binding;
         draw.binding = Object.freeze({...previous, programGeometry: capturedGeometry});
         compiledBindings.delete(previous); compiledBindings.add(draw.binding);
+      }
+      // NONE cannot change the recorded command. A plain bundle draw with no
+      // external leases needs only this frame's uniforms and geometry hold.
+      // Keep the compute read barrier and logical draw accounting in order.
+      if (unchanged && draw.bundleGeometry && !draw.hookCapture && !copies && !textureOwner && !storageOwner &&
+          !captured.textures.length && !captured.storage.length &&
+          !draw.nodeIndirect && !draw.nodeViews && !draw.bundleRanges &&
+          !draw.nodeTextures.length && !draw.nodeStorage.length && !draw.nodeVertexStorage?.length &&
+          !draw.nodeFramebufferCopies.length && !draw.nodeFramebufferAfterCopies.length) {
+        draw.bundleGeometry.recordReads(recordBuffer, null);
+        if (capturedDraws.length >= maxDraws) fail('LIMIT', 'Native source draw list exceeds its capacity');
+        if (uniforms && info && draw.instanceCount !== 0) countedNativeDraws++;
+        Object.freeze(draw.nodeUniforms); Object.freeze(draw);
+        capturedBundleDraws.push(draw);
+        capturedDraws.push(draw);
+        return;
       }
       if (draw.binding.nodeProgram.wireframe && !draw.object.isBatchedMesh && !draw.bundleWarm) {
         // The source doubles range/group bounds, then clips against the actual
@@ -1666,7 +1683,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           }
         }
       }
-      programs.after(draw.binding.nodeProgram, updateContext);
+      if (!unchanged) programs.after(draw.binding.nodeProgram, updateContext);
       draw.nodeFramebufferCopies = beforeCopies ? Object.freeze(beforeCopies) : NO_RESOURCES;
       draw.nodeFramebufferAfterCopies = copies ? Object.freeze(copies) : NO_RESOURCES;
       Object.freeze(draw.nodeUniforms); Object.freeze(draw);
