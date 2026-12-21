@@ -307,8 +307,15 @@ first diffuse rays over the cosine hemisphere. Later bounces keep
 independent random draws. Rays stop when no color channel carries light.
 During convergence, Studio smooths indirect light across neighboring
 texels of the same face in rooms with a panorama or at least three
-faces and an emitting panel. Each update keeps the original path sums
-for the next frame. Direct panel lighting and beam shadows stay sharp.
+faces and an emitting panel. In HDR interiors a 9×9 tent smooths early
+bounces, fading to the usual 3×3 filter by 128 samples. For a concentrated
+sky source, Studio uses local brightness gradients to protect shadow
+edges while smoothing direct skylight. This filter returns to 3×3 by
+64 samples. Both filters keep a channel dark where its 3×3 neighborhood
+receives no light.
+The wider filter uses more shared memory and arithmetic in the same
+compute pass. Each update keeps the original path sums for the next
+frame. Direct panel lighting and beam shadows stay sharp.
 Under sustained frame pressure, Studio can split subsequent eight-ray
 batches across two frames. Dense rooms already trace two rays at a
 time. Both schedules keep the same ray sequence and final sample budget.

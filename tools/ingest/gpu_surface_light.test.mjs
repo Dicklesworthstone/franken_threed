@@ -1219,6 +1219,29 @@ test('room sky pixels and dimensions share a publication and a pending byte rese
   assert.equal(sky.version,2);
 });
 
+test('HDR preview uses one resolve per batch and survives camera motion and lighting resets',()=>{
+  const hdr=new THREE.DataTexture(new Float32Array(8).fill(2),2,1,THREE.RGBAFormat,THREE.FloatType);
+  const ldr=new THREE.DataTexture(new Uint8Array(8).fill(255),2,1);
+  for(const sky of [hdr,ldr]){sky.mapping=THREE.EquirectangularReflectionMapping;sky.needsUpdate=true;}
+  for(const limit of [8192,16384]){
+    const {device,calls,encoder}=roomCommands(),{scene}=interior(THREE),rot=new THREE.Matrix4();
+    device.limits.maxComputeWorkgroupStorageSize=limit;
+    const owner=createSurfaceLight(device,{panorama:true});
+    owner.allocate(x=>x);owner.setFramePressure(true);
+    function frame(sky,samples){
+      calls.length=0;scene.background=sky;
+      owner.update(scene.children,[],[samples/64,1,2],null,0,null,scene,rot);
+      owner.encode(encoder);
+      assert.equal(owner.diagnostics.samples,samples);
+      const preview=limit===16384 && sky===hdr && samples<128;
+      assert.deepEqual(calls,['bake_main',preview?'resolve_hdr':'resolve_main']);
+    }
+    for(let n=8;n<=132;n+=4)frame(hdr,n);
+    scene.backgroundRotation.y=1.4;frame(hdr,8);
+    frame(ldr,8);frame(hdr,8);
+  }
+});
+
 test('only typed WebGPU sky uploads can disregard WebGL unpack hints',()=>{
   const skies=new WeakMap(),sky=new THREE.DataTexture(Uint8Array.of(255,0,0,0,255,0,0,0),2,1);
   sky.mapping=THREE.EquirectangularReflectionMapping;
@@ -1670,6 +1693,21 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       const sample=device.createComputePipeline({layout:'auto',compute:{module,entryPoint:'chart'}});
       const group=device.createBindGroup({layout:sample.getBindGroupLayout(0),entries:[
         {binding:0,resource:{buffer:resolved}},{binding:12,resource:{buffer:b}}]});
+      function copyChart(enc,n){
+        const pass=enc.beginComputePass();
+        pass.setPipeline(sample);pass.setBindGroup(0,group);pass.dispatchWorkgroups(n/64);pass.end();
+        enc.copyBufferToBuffer(resolved,0,read,n*48,n*4);
+      }
+      // Reconstruct the ordinary 3x3 resolve from the raw paths, including
+      // the clamped border at each edge of the first chart.
+      function tent(data,w,h,i,channel=0){
+        let value=0;
+        for(let y=-1;y<=1;y++)for(let x=-1;x<=1;x++){
+          const u=Math.min(w-1,Math.max(0,i%w+x)),v=Math.min(h-1,Math.max(0,Math.floor(i/w)+y));
+          value+=data[12*(v*w+u)+channel]*(x?1:2)*(y?1:2)/16;
+        }
+        return value;
+      }
       // Integral of cos(theta)^2 / (pi * distance^2) over a parallel
       // rectangle, with both lengths expressed in units of its height.
       function corner(x,y){
@@ -1691,11 +1729,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           const [w,h]=owner.chartSize(0),n=w*h,rays=owner.diagnostics.samples;
           const measure=rays===8||rays===64;
           if(measure)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);
-          if(measure && blocked){
-            const pass=enc.beginComputePass();
-            pass.setPipeline(sample);pass.setBindGroup(0,group);pass.dispatchWorkgroups(n/64);pass.end();
-            enc.copyBufferToBuffer(resolved,0,read,n*48,n*4);
-          }
+          if(measure && blocked)copyChart(enc,n);
           device.queue.submit([enc.finish()]);
           if(!measure)continue;
           const bytes=n*(blocked?52:48);
@@ -1711,13 +1745,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
             const value=data[12*i],error=value-expected;
             sum+=error;square+=error*error;
             if(blocked){
-              // Reconstruct from raw paths across every tile and chart edge.
               // The black blocker contributes no secondary radiance.
-              let reference=0;
-              for(let y=-1;y<=1;y++)for(let x=-1;x<=1;x++){
-                const u=Math.min(w-1,Math.max(0,i%w+x)),v=Math.min(h-1,Math.max(0,Math.floor(i/w)+y));
-                reference+=data[12*(v*w+u)]*(x?1:2)*(y?1:2)/16;
-              }
+              const reference=tent(data,w,h,i);
               const pixel=data[n*12+i];
               disagreement=Math.max(disagreement,Math.abs(pixel-reference));
               smoothed+=(pixel-expected)**2;
@@ -1729,7 +1758,6 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
             ...(blocked?{disagreement,filtered:Math.sqrt(smoothed/n)}:{})});
         }
       }
-      resolved.destroy();
       // A small HDR source on a dim red sky. Integrate each bilinear
       // tent against the floor cosine and the uniform sphere separately.
       // Green contains only the source, so a missed or blocked ray is dark.
@@ -1816,18 +1844,46 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           else hdr.push(stats);
         }
       }
+      // A black awning covers half the floor. Aim a one-texel sun along
+      // the cut so that the two transition rows straddle a tile boundary.
+      const shadow=[];
+      scene.background=map;scene.backgroundRotation.y=0;
+      patch(1,383,0);
+      wall.scale.setScalar(5);wall.position.set(-6,1.3,0);
+      scene.updateMatrixWorld();
+      for(let j=0;j<8;j++){
+        owner.update(scene.children,[],[0,1,2],null,0,null,scene,rot);
+        const enc=device.createCommandEncoder();owner.encode(enc);
+        const [w,h]=owner.chartSize(0),n=w*h,rays=owner.diagnostics.samples;
+        const measure=rays===8||rays===64;
+        if(measure){enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);copyChart(enc,n);}
+        device.queue.submit([enc.finish()]);
+        if(!measure)continue;
+        await read.mapAsync(1,0,n*52);
+        const data=new Float32Array(read.getMappedRange(0,n*52));
+        let dark=0,edge=0,square=0,filtered=0,delta=0;
+        for(let i=0;i<n;i++){
+          const row=Math.floor(i/w)-h/2,reference=tent(data,w,h,i),value=data[12*n+i];
+          if(row<-1 && reference===0 && value===0)dark++;
+          if(row>=-1 && row<=1)edge=Math.max(edge,Math.abs(value-reference));
+          if(row>=4){square+=(reference-expected)**2;filtered+=(value-expected)**2;}
+          delta=Math.max(delta,Math.abs(value-reference));
+        }
+        shadow.push({w,h,rays,dark,edge,delta,ratio:Math.sqrt(filtered/square)});
+        read.unmap();
+      }
+      wall.scale.setScalar(1);
       // A black vertical wall receives one bounce from the grey floor.
       // The patch lies entirely in front of the wall, so every point of
       // the floor receives the same irradiance until the roof covers it.
-      const bounce=[],objects=[wall,floor];
+      const bounce=[],indirect=[],objects=[wall,floor];
       wall.geometry=new T.PlaneGeometry(6,3);
       wall.position.set(0,1.5,-3);wall.rotation.x=0;
       floor.material.color.setRGB(.75,.75,.75);
-      scene.background=map;scene.backgroundRotation.y=0;
       full.length=0;
       for(const mode of [1,2,4,8,'split','dawn','broad','roof']){
-        const split=mode==='split',roof=mode==='roof';
-        if(mode==='broad'){
+        const split=mode==='split',roof=mode==='roof',broad=mode==='broad';
+        if(broad){
           for(let j=0;j<W*H;j++)src[4*j]=src[4*j+1]=Number(j%W>=W/2);
           expected=.5;map.needsUpdate=true;
         }else if(mode==='dawn'){
@@ -1842,17 +1898,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           scene.add(shade);objects.push(shade);
         }
         scene.updateMatrixWorld();owner.setFramePressure(split);
-        for(let j=0;j<(split?15:8);j++){
+        for(let j=0;j<(split?15:broad?16:8);j++){
           owner.update(objects,[],[0,1,2],null,0,null,scene,rot);
           const enc=device.createCommandEncoder();owner.encode(enc);
           const [w,h]=owner.chartSize(0),n=w*h,rays=owner.diagnostics.samples;
-          const measure=rays===8||rays===64;
+          const measure=rays===8||rays===64||rays===128;
           if(measure)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);
+          if(measure && broad)copyChart(enc,n);
           device.queue.submit([enc.finish()]);
           if(!measure)continue;
-          await read.mapAsync(1,0,n*48);
-          const data=new Float32Array(read.getMappedRange(0,n*48));
-          let sum=0,square=0;
+          const bytes=n*(broad?52:48);
+          await read.mapAsync(1,0,bytes);
+          const data=new Float32Array(read.getMappedRange(0,bytes));
+          let sum=0,square=0,ordinary=0,filtered=0,delta=0;
           for(let i=0;i<n;i++){
             // Integrate y*z/(pi*r^4) over the perpendicular rectangle.
             const x=((Math.floor(i/w)+.5)/h-.5)*6,y=3*(1-(i%w+.5)/w);
@@ -1860,10 +1918,19 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
             const reference=roof?0:.75*expected*(span(y)-y/r*span(r))/(2*Math.PI);
             const value=data[12*i+4],error=value-reference;
             sum+=error;square+=error*error;
+            if(broad){
+              // No bright cap. Direct light still has the 3x3 footprint,
+              // so isolate the reflected term and compare with the integral.
+              const prior=tent(data,w,h,i,4),pixel=data[12*n+i]-tent(data,w,h,i);
+              ordinary+=(prior-reference)**2;filtered+=(pixel-reference)**2;
+              delta=Math.max(delta,Math.abs(pixel-prior));
+            }
             if(mode===8 && rays===64)full.push(value);
             if(split && rays===64)scheduleError=Math.max(scheduleError,Math.abs(value-full[i]));
           }
-          read.unmap();bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),expected});
+          read.unmap();
+          if(broad)indirect.push({rays,delta,ratio:Math.sqrt(filtered/ordinary)});
+          if(rays<=64)bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),expected});
         }
       }
       // At cell 28220 the first bounce of ray 58 maps very close to the
@@ -1887,11 +1954,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       await read.mapAsync(1,0,bytes);
       const cells=new Float32Array(read.getMappedRange(0,bytes));
       const finite=cells.every(Number.isFinite) && cells[28220*12+4]>0 && owner.diagnostics.samples===64;
-      read.unmap();read.destroy();b.destroy();
-      return {errors,scheduleError,hdr,pairs,bounce,leak,replaced,finite};
+      read.unmap();read.destroy();resolved.destroy();b.destroy();
+      return {errors,scheduleError,hdr,pairs,bounce,shadow,indirect,leak,replaced,finite};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
-    const {errors,scheduleError,hdr,pairs,bounce,leak,replaced}=result.result;
+    const {errors,scheduleError,hdr,pairs,bounce,shadow,indirect,leak,replaced}=result.result;
     t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,...result.result}));
     assert.ok(result.result.finite,'grazing bounce leaves finite chart values');
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
@@ -1916,6 +1983,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
     }
     assert.equal(leak,0);
     assert.equal(replaced,0);
+    assert.deepEqual(shadow.map(s=>s.rays),[8,64]);
+    for(const s of shadow){
+      assert.equal(s.dark,s.w*(s.h/2-1));
+      assert.ok(s.edge<.002,JSON.stringify(s));
+      assert.ok(s.rays===8?s.ratio<.6:s.delta<1e-6,JSON.stringify(s));
+    }
+    assert.deepEqual(indirect.map(s=>s.rays),[8,64,128]);
+    for(const e of indirect)assert.ok(e.rays===128?e.delta<1e-6:e.ratio<.85,JSON.stringify(e));
     assert.deepEqual(pairs.map(e=>[e.mode,e.rays]),[['pair',8],['pair',64],['rotatePair',8],['rotatePair',64],['coverPair',8]]);
     for(const e of pairs.slice(0,-1)){
       assert.equal(e.n,192**2);

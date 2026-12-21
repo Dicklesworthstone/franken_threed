@@ -1656,6 +1656,121 @@ fn resolve_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_ind
 }
 `;
 
+// Early HDR bounces use a separable 9x9 tent in place of the regular
+// resolve. The 8x8 group shares a four-texel border within this face.
+// Two 16x16 tiles, two 8x16 row buffers and tile_sun total 13,888 bytes.
+const HDR_PREVIEW_SAMPLES=128;
+const hdrResolve=/* wgsl */ `
+var<workgroup> hdr_bounce:array<vec3f,256>;
+var<workgroup> hdr_sky:array<vec3f,256>;
+var<workgroup> bounce_rows:array<vec4f,128>;
+var<workgroup> sky_rows:array<vec4f,128>;
+@compute @workgroup_size(64)
+fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
+  // A sky lights every chart. Bakes that skip completed faces have no sky.
+  let start=64u*group.x;
+  let c=room.charts[room.owners[group.x]];
+  let tile=(start-c.z)/64u;
+  let across=c.x/8u;
+  let origin=8u*vec2u(tile%across,tile/across);
+  let samples=room.state.y+room.sampling.y;
+  let bright=room.exterior[3].w>0.0 && samples<64.0;
+  // With independently dimmable panels the sky lives in the second field.
+  let second=ROOM_MIXED && room.ambient.w<0.0;
+  for(var j=lane;j<256u;j+=64u){
+    let offset=vec2i(vec2u(j%16u,j/16u))-4;
+    let q=vec2i(origin)+offset;
+    let k=chart_index(c,vec2u(clamp(q,vec2i(0),vec2i(c.xy)-1)));
+    if(second){
+      hdr_bounce[j]=room.solar[k].bounce;
+      hdr_sky[j]=room.solar[k].sky;
+    }else{
+      hdr_bounce[j]=room.cells[k].bounce.rgb;
+      hdr_sky[j]=room.cells[k].sky.rgb;
+    }
+    // Keep the other source on its original one-texel border.
+    let p=offset+1;
+    if(ROOM_MIXED && all(p>=vec2i(0)) && all(p<vec2i(10))){
+      let i=p.y*10+p.x;
+      if(second){
+        tile_sun[i]=room.cells[k].bounce.rgb+room.cells[k].sky.rgb;
+      }else{
+        tile_sun[i]=room.solar[k].bounce+room.solar[k].sky;
+      }
+    }
+  }
+  workgroupBarrier();
+  // The fourth components carry the sky's second luminance moment
+  // and its first horizontal moment, with no extra workgroup storage.
+  for(var row=lane;row<128u;row+=64u){
+    let base=(row/8u)*16u+row%8u;
+    var h=vec4f(0);
+    var sky=vec4f(0);
+    for(var x=0u;x<9u;x++){
+      let dx=f32(x)-4.0;
+      let w=5.0-abs(dx);
+      h+=vec4f(hdr_bounce[base+x],0)*w;
+      if(bright){
+        let s=hdr_sky[base+x];
+        let l=power(s);
+        sky+=vec4f(s,l*dx)*w;
+        h.w+=l*l*w;
+      }
+    }
+    bounce_rows[row]=h;
+    if(bright){sky_rows[row]=sky;}
+  }
+  workgroupBarrier();
+  let xy=vec2u(lane%8u,lane/8u);
+  let idx=chart_index(c,origin+xy);
+  let first=xy.y*10u+xy.x;
+  let corner=(xy.y+3u)*16u+xy.x+3u;
+  var sum=vec3f(0);
+  var daylight=vec3f(0);
+  var sunSum=vec3f(0);
+  for(var y=0u;y<3u;y++){
+    for(var x=0u;x<3u;x++){
+      let k=corner+16u*y+x;
+      let weight=select(1.0,2.0,x==1u)*select(1.0,2.0,y==1u);
+      sum+=hdr_bounce[k]*weight;
+      daylight+=hdr_sky[k]*weight;
+      if(ROOM_MIXED){sunSum+=tile_sun[first+10u*y+x]*weight;}
+    }
+  }
+  var v=vec4f(0);
+  var sky=vec4f(0);
+  var vertical=0.0;
+  for(var y=0u;y<9u;y++){
+    let dy=f32(y)-4.0;
+    let w=5.0-abs(dy);
+    v+=bounce_rows[lane+8u*y]*w;
+    if(bright){
+      let s=sky_rows[lane+8u*y];
+      sky+=s*w;
+      vertical+=power(s.rgb)*dy*w;
+    }
+  }
+  // Do not add light to a channel blocked throughout the original footprint.
+  let fade=smoothstep(8.0,${HDR_PREVIEW_SAMPLES}.0,samples);
+  let bounce=select(vec3f(0),mix(v.rgb/625.0,sum/16.0,fade),sum>vec3f(0));
+  var direct=daylight/16.0;
+  if(bright){
+    // Preserve a coherent edge, even on its lit side. The tent has
+    // weight 25² and position variance 4 along each axis. Measure the
+    // fraction of luminance variance explained by a linear gradient.
+    let broad=sky.rgb/625.0;
+    let mean=power(broad);
+    let covariance=vec2f(sky.w,vertical)/625.0;
+    let slope=dot(covariance,covariance)/max(1e-12,4.0*(v.w/625.0-mean*mean));
+    let keep=max(smoothstep(0.0625,0.25,slope),smoothstep(8.0,64.0,samples));
+    direct=select(vec3f(0),mix(broad,direct,keep),daylight>vec3f(0));
+  }
+  let lit=bounce+direct;
+  room.radiance[idx]=vec4f(select(lit,sunSum/16.0,second),room.radiance[idx].w);
+  if(ROOM_MIXED){room.solar[idx].resolved=select(sunSum/16.0,lit,second);}
+}
+`;
+
 // Integrate in sun coordinates, stopping exactly at the shaded surface.
 // Stable per-ray jitter trades regularly spaced bands for a fine grain.
 const daylightScatter=/* wgsl */ `
@@ -5865,6 +5980,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   const supportWords=hasSupport && !filteredContacts?CONTACT*CONTACT/2:4;
   const skyWidth=detailedSky?SKY_DETAIL:SKY_BASE;
   const skyWords=water || panorama?skySize(skyWidth):4;
+  const hdrPreview=skyWords>4 && (device.limits?.maxComputeWorkgroupStorageSize??16384)>=13888;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
@@ -6186,7 +6302,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   let flux,skyFlux,inlineFocus,sharedFocus,waveGrid,waterFrames=0;
   let sunPipeline,sunGroup,sunUpdates=0;
   let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
-  let resolvePipeline,resolveGroup,linkPipeline,linkGroup,pairPipeline,pairGroup;
+  let linkPipeline,linkGroup,pairPipeline,pairGroup;
+  const resolves=Object.create(null);
   let samples=0, dirty=true, lampDirty=false, frames=0, uploads=0, beamUpdates=0;
   let gainDirty=false,sunGainDirty=false,columnsDirty=true;
   // Compare with the power at the last bake, never the last frame.
@@ -6908,7 +7025,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     uploads++;
     if((budget || beamOnly) && (relight || accumulate)){
       if(!pipeline){
-        module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake(filteredProbes)});
+        module=device.createShaderModule({label:'F3D room transport',code:layoutCode+bake(filteredProbes)+(hdrPreview?hdrResolve:'')});
         pipeline=device.createComputePipeline({label:'F3D diffuse surface transport',layout:'auto',
           compute:{module,entryPoint:'bake_main'}});
         group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}},
@@ -6968,16 +7085,19 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       // Only a continuation can omit the unchanged zero indirect sum.
       const traceTexels=relight?activeTexels:activeTexels-directTexels;
       pass.dispatchWorkgroups((traceTexels+probes)/64);
-      // A panorama or a room with diffuse exchange needs the same
-      // reconstruction while converging as on its last frame. A lone
-      // analytical panel and receiver keep their final-only resolve.
+      // A lone analytical panel and receiver keep their final-only resolve.
+      // Even the smallest bake reaches 128 samples. Keep its settled kernel
+      // and its smaller tile independent of the HDR preview.
       if(traceTexels && accumulate && (skyRecord || hasEmission && (count>2 || samples+rays===budget))){
-        if(!resolvePipeline){
-          resolvePipeline=device.createComputePipeline({label:'F3D diffuse resolve',layout:'auto',compute:{module,entryPoint:'resolve_main'}});
-          resolveGroup=device.createBindGroup({layout:resolvePipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+        const preview=hdrPreview && skyRecord?.hdr && samples+rays<HDR_PREVIEW_SAMPLES;
+        const entryPoint=preview?'resolve_hdr':'resolve_main';
+        if(!resolves[entryPoint]){
+          const pipeline=device.createComputePipeline({label:'F3D diffuse resolve',layout:'auto',compute:{module,entryPoint}});
+          const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
+          resolves[entryPoint]={pipeline,group};
         }
-        pass.setPipeline(resolvePipeline);
-        pass.setBindGroup(0,resolveGroup);
+        pass.setPipeline(resolves[entryPoint].pipeline);
+        pass.setBindGroup(0,resolves[entryPoint].group);
         pass.dispatchWorkgroups(traceTexels/64);
       }
       pass.end();
