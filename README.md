@@ -558,10 +558,13 @@ finds them, it shares one in four first rays between the visible patches,
 or one in two in dense rooms. On upload, Studio estimates how tightly
 each patch concentrates its light. A small hot core gets more samples
 near its center, while a broad source keeps wider coverage. The samples
-still reach the edges. At each diffuse bounce, a ray has a one in four
-chance of aiming at a patch visible above the local horizon. Even a low
-sun can light a wall by reflecting off the floor. The remaining rays cover the
-whole hemisphere at a surface or the whole sphere at a probe. Studio
+still reach the edges. For a single patch, Studio checks four points on
+each face when the lighting changes. At a diffuse bounce, a patch above
+the local horizon gets a 12.5% to 62.5% sampling chance depending on its
+share of the sky’s energy, the face angle and estimated visibility. For
+two patches, Studio keeps a combined 25% chance. Even a low sun can light
+a wall by reflecting off the floor. The remaining rays cover the whole
+hemisphere at a surface or the whole sphere at a probe. Studio
 weights both sets by their combined sampling density. The rays still test
 walls and windows and use the original sky radiance. Changing the sky
 rotation moves the sampled patches with it.

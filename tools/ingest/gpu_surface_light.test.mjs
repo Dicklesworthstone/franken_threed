@@ -1178,6 +1178,9 @@ test('HDR sampling follows a bright core without losing a second light across th
   const core=[0,191,8192],halo=[11,191,64];
   const [fit]=publish(core,halo);
   assert.ok(fit[4]>1);
+  assert.ok(fit[5]>.98 && fit[5]<=1,'the patch includes the halo across coarse cell boundaries');
+  const [straddled]=publish([511,128,4096],[0,128,4096]);
+  assert.ok(straddled[5]>.99 && straddled[5]<=1,'include both halves of a single seam light');
   const angle=Math.atan2(fit[2],fit[0]);
   assert.ok(Math.abs(angle+Math.PI-Math.PI/512)<1e-4);
   // The fitted cap reaches past the other peak. Both remain disjoint
@@ -1186,6 +1189,7 @@ test('HDR sampling follows a bright core without losing a second light across th
   assert.equal(caps.length,2);
   assert.equal(caps[0][4],0);
   assert.ok(caps[1][4]>1);
+  assert.ok(Math.abs(caps[0][5]/caps[1][5]-(8192+64)/4096)<1e-6);
   const [pole]=publish([511,255,8192]);
   assert.ok(pole.every(Number.isFinite) && pole[3]>0);
   assert.equal(pole[4],0);
@@ -1772,11 +1776,34 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
           read.unmap();bounce.push({mode,rays,n,bias:sum/n,rms:Math.sqrt(square/n),expected});
         }
       }
-      read.destroy();b.destroy();return {errors,scheduleError,hdr,pairs,bounce,leak,replaced};
+      // At cell 28220 the first bounce of ray 58 maps very close to the
+      // horizon. On Metal the division can round the radial sample above
+      // one. A single NaN would also poison the next lighting reset.
+      const ceiling=objects[2];
+      ceiling.geometry=floor.geometry;ceiling.position.y=3.2;
+      wall.geometry=new T.PlaneGeometry(6,3.2);wall.position.y=1.6;
+      floor.material.color.set(0xbeb8af);ceiling.material=wall.material=floor.material;
+      scene.updateMatrixWorld();
+      src.fill(9/256);
+      const hot=4*(139*W+310);
+      src.fill(8192,hot,hot+3);map.needsUpdate=true;
+      for(let i=0;i<8;i++){
+        owner.update([floor,ceiling,wall],[],[0,1,2],null,0,null,scene,rot);
+        const enc=device.createCommandEncoder();owner.encode(enc);
+        if(i===7)enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,owner.diagnostics.texels*48);
+        device.queue.submit([enc.finish()]);
+      }
+      const bytes=owner.diagnostics.texels*48;
+      await read.mapAsync(1,0,bytes);
+      const cells=new Float32Array(read.getMappedRange(0,bytes));
+      const finite=cells.every(Number.isFinite) && cells[28220*12+4]>0 && owner.diagnostics.samples===64;
+      read.unmap();read.destroy();b.destroy();
+      return {errors,scheduleError,hdr,pairs,bounce,leak,replaced,finite};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
     const {errors,scheduleError,hdr,pairs,bounce,leak,replaced}=result.result;
     t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,...result.result}));
+    assert.ok(result.result.finite,'grazing bounce leaves finite chart values');
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
     const limits={floor:[.015,.002],wall:[.035,.004],blocked:[.09,.025],split:[.09,.025]};
     for(const {n,rays,mode,bias,rms,disagreement,filtered} of errors){
@@ -1815,6 +1842,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       }else{
         assert.equal(e.n,96*192);
         assert.ok(Math.abs(e.bias)<.002 && e.rms<(e.rays===8?.10:.04),JSON.stringify(e));
+        // A single concentrated patch reaches the whole floor. The
+        // former fixed one-in-four proposal misses these error bounds.
+        if(e.mode===1 || e.mode===2)assert.ok(e.rms<(e.rays===8?.056:.021),JSON.stringify(e));
         if(e.mode==='dawn'){
           assert.ok(Math.abs(e.bias)<e.expected*.01 && e.rms<e.expected*(e.rays===8?.5:.2),JSON.stringify(e));
         }

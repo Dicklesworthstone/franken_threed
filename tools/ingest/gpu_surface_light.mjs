@@ -66,6 +66,7 @@ struct Room {
   panelScale: vec4f, // RGB and luminance relative to the last geometric bake
   medium: vec4f, // extinction per world unit, w = authored pool absorption
   charts: array<vec4u,ROOM_PANELS>, // width, height, first cell, emission map (1 tiled, 2 equal tile means)
+  skyChance: array<f32,max(4u,ROOM_PANELS)>, // secondary proposal probability per face
   owners: array<u32,ROOM_BLOCKS>, // one panel per 64-thread bake group
   emissionMaps: array<EmissionMap,ROOM_PANELS>,
   supportMap: array<u32,ROOM_SUPPORT_WORDS>, // two half-float heights per word
@@ -533,7 +534,8 @@ fn polar_ray(n:vec3f,z:f32,r2:f32,azimuth:f32) -> vec3f {
   return polar_about(n,axis,z,r2,azimuth);
 }
 fn cosine_ray(n:vec3f, pair:vec2f) -> vec3f {
-  let z=sqrt(1.0-pair.x);
+  // A remapped variate can round just past one on a reciprocal multiply.
+  let z=sqrt(max(0.0,1.0-pair.x));
   return polar_ray(n,z,1.0-z*z,pair.y);
 }
 struct SkyGuide { a:vec4f, b:vec4f, shape:vec2f }
@@ -1467,17 +1469,18 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
         let pair=vec2f(scramble(bounceSeed),scramble(bounceSeed+3217u));
         let local=sky_guide(normal,false);
         if(local.a.w>0.0){
-          let aim=pair.x<0.25;
+          let q=room.skyChance[h.id];
+          let aim=pair.x<q;
           if(aim){
-            d=cap_ray(local,vec2f(pair.x*4.0,pair.y));
+            d=cap_ray(local,vec2f(min(1.0,pair.x/q),pair.y));
           }else{
-            d=cosine_ray(normal,vec2f((pair.x-0.25)*(4.0/3.0),pair.y));
+            d=cosine_ray(normal,vec2f((pair.x-q)/(1.0-q),pair.y));
           }
           // Keep earlier bounces. This draw has zero density under the
           // target cosine, so it ends the path without a replacement.
           let cosine=dot(normal,d);
           if(cosine<=0.0){break;}
-          let w=sky_weight(local,d,aim,2.0*cosine,0.25);
+          let w=sky_weight(local,d,aim,2.0*cosine,q);
           throughput*=w;
           // Keep the cutoff in physical reflectance units. Probe lobes
           // are normalized with the first direction's weight alone.
@@ -4658,7 +4661,7 @@ function skyCaps(pixels,w,low){
 function skyCapOptions(pixels,w,at,peak,total){
   const block=w/SKY_ROUGH;
   const x0=block*(at%SKY_ROUGH),y0=block*Math.floor(at/SKY_ROUGH);
-  let mass=0,mx=0,my=0;
+  let mass=0,mx=0,my=0,flux=0;
   let left=Infinity,right=-Infinity,bottom=Infinity,top=-Infinity;
   const luma=bits=>((bits&511)*.2126+((bits>>>9)&511)*.7152+((bits>>>18)&511)*.0722)*2**((bits>>>27)-24);
   // A single intense sun can occupy a fraction of a coarse texel.
@@ -4671,9 +4674,13 @@ function skyCapOptions(pixels,w,at,peak,total){
     }
   }
   for(let y=Math.max(0,y0-2*block);y<Math.min(w/2,y0+3*block);y++){
+    const area=Math.sin((y+.5)*2*Math.PI/w);
     for(let x=x0-2*block;x<x0+3*block;x++){
       const f=luma(pixels[y*w+(x+w)%w]);
       if(f<=threshold)continue;
+      // A peak can straddle several coarse cells. Estimate its share
+      // using linear radiance even though the fit emphasizes the core.
+      flux+=f*area;
       const p=f*f;
       mx+=p*x;my+=p*y;mass+=p;
       left=Math.min(left,x);right=Math.max(right,x);
@@ -4691,7 +4698,7 @@ function skyCapOptions(pixels,w,at,peak,total){
     const cosine=a=>xz*Math.cos(a)*edge+up*Math.sin(a);
     const lo=Math.max(-Math.PI/2,(bottom-.5-w/4)*step);
     const hi=Math.min(Math.PI/2,(top+1.5-w/4)*step);
-    return [xz*Math.cos(lon),up,xz*Math.sin(lon),1-Math.min(cosine(lo),cosine(hi)),0];
+    return [xz*Math.cos(lon),up,xz*Math.sin(lon),1-Math.min(cosine(lo),cosine(hi)),0,Math.min(1,flux/total)];
   }
   const fallback=bound((left+right)/2,(bottom+top)/2);
   if(bottom===0 || top===w/2-1)return [fallback];
@@ -5498,6 +5505,50 @@ export function captureRoomLayout(root,background=root.background,{shapes,skies,
 }
 
 
+// Opaque panel test shared by point-to-lamp segments and sky directions.
+// Keep the point relative to the tested rectangle throughout.
+function panelBlocked(words,count,at,point,ray,near,far) {
+  for(let j=32;j<32+count*32;j+=32){
+    if(j===at || words[j+19])continue;
+    const a=words[j+12],b=words[j+13],c=words[j+14];
+    const denom=ray[0]*a+ray[1]*b+ray[2]*c;
+    if(Math.abs(denom)<1e-6)continue;
+    let x=point[0]-words[j],y=point[1]-words[j+1],z=point[2]-words[j+2];
+    const t=-(x*a+y*b+z*c)/denom;
+    if(t<=near || t>=far)continue;
+    x+=t*ray[0];y+=t*ray[1];z+=t*ray[2];
+    if(Math.abs(x*words[j+4]+y*words[j+5]+z*words[j+6])<=words[j+7] &&
+       Math.abs(x*words[j+8]+y*words[j+9]+z*words[j+10])<=words[j+11])return true;
+  }
+  return false;
+}
+
+// A face aimed at a bright patch can still be in deep shade. Estimate
+// coverage once on relight. The traced path always checks real visibility.
+function skyChances(words,count,exterior,caps,out){
+  if(!(exterior[15]>0))return;
+  // Two disjoint patches can have very different coverage on the same
+  // face. Keep their joint proposal until they can be estimated separately.
+  if(exterior[19]>0){out.fill(.25,0,count);return;}
+  const ray=exterior.subarray(12,15),share=caps[0][5];
+  const point=[0,0,0],offsets=[-.55,.55];
+  for(let i=0;i<count;i++){
+    const at=32+i*32;
+    const cosine=Math.min(1,Math.abs(dot(ray,words.subarray(at+12,at+15))));
+    let visible=0;
+    for(const x of offsets)for(const y of offsets){
+      const u=x*words[at+7],v=y*words[at+11];
+      for(let j=0;j<3;j++)point[j]=words[at+j]+u*words[at+4+j]+v*words[at+8+j];
+      if(!panelBlocked(words,count,at,point,ray,words[2],Infinity))visible+=.25;
+    }
+    // The second moment scales with visible area, so allocate by its
+    // square root. Half a sample of prior support protects narrow slits.
+    // Keep both proposals even at grazing angles or under a full roof.
+    const strength=Math.max(.25*share,cosine*Math.sqrt((visible+.125)/1.125));
+    out[i]=.125+Math.min(.5,2*share)*strength;
+  }
+}
+
 // ShaderLib point shadows already own the six shadow views. Reduce the same
 // scene panels to four diffuse emitters for this path's packed uniforms.
 function pointPatches(words,count,light,out) {
@@ -5527,18 +5578,7 @@ function pointPatches(words,count,light,out) {
   picks.sort((a,b)=>b.score-a.score);
   let used=0;
   for(const {at,point,n,ray,r2,flux} of picks){
-    let blocked=false;
-    for(let j=32;j<32+count*32;j+=32){
-      if(j===at || words[j+19])continue;
-      const normal=words.subarray(j+12,j+15),denom=dot(ray,normal);
-      if(Math.abs(denom)<1e-6)continue;
-      const q=sub(point,words.subarray(j,j+3)),t=-dot(q,normal)/denom;
-      if(t<=0.0001 || t>=0.9999)continue;
-      for(let c=0;c<3;c++)q[c]+=t*ray[c];
-      if(Math.abs(dot(q,words.subarray(j+4,j+7)))<=words[j+7] &&
-         Math.abs(dot(q,words.subarray(j+8,j+11)))<=words[j+11]){blocked=true;break;}
-    }
-    if(blocked)continue;
+    if(panelBlocked(words,count,at,point,ray,.0001,.9999))continue;
     const rgb=light.color.map((v,k)=>v*words[at+16+k]*flux);
     if(!rgb.some(v=>v>0))continue;
     out.set([...point,r2,...n,0,...rgb,0],used*12);
@@ -5768,10 +5808,12 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   // DiffusePair has two 16-byte rows per face, including vec3 alignment.
   const solarOffset=IMAGE_OFFSET+mapCapacity*MAP_BYTES+PATCHES*48+probes*12*16+cells*48+wetCells*16+capacity*32;
   const chartHeader=36;
-  const emissionStart=chartHeader+4*capacity+texels/64;
+  const chanceStart=chartHeader+4*capacity,ownerStart=chanceStart+Math.max(4,capacity);
+  const emissionStart=ownerStart+texels/64;
   const chartData=new Float32Array(emissionStart+capacity*EMISSION_WORDS);
   const sizes=new Uint32Array(chartData.buffer,4*chartHeader,4*capacity);
-  const owners=new Uint32Array(chartData.buffer,4*chartHeader+16*capacity);
+  const chances=chartData.subarray(chanceStart,ownerStart);
+  const owners=new Uint32Array(chartData.buffer,4*ownerStart);
   const hasSupport=(water || propShadows) && !singlePlane;
   filteredContacts=hasSupport && filteredContacts;
   const supportWords=hasSupport && !filteredContacts?CONTACT*CONTACT/2:4;
@@ -6610,6 +6652,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     if(dirty){
       samples=0;
       layoutCharts(lo,hi);
+      if(!singlePlane && skyRecord?.caps)skyChances(next,count,exterior,skyRecord.caps,chances);
       chartData[10]=0;
       if(waterId>=0 && hasEmission){
         const y=next[33+32*waterId];
@@ -6781,7 +6824,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // Continuation only changes the sample cursor and the lamp flag.
     device.queue.writeBuffer(buffer,0,previous,0,dirty||panelDirty?32+count*32:lampDirty||gainDirty?28:16);
     if(dirty && (activeTexels || singlePlane))device.queue.writeBuffer(buffer,chartOffset,chartData,0,
-      emissionEnd || chartHeader+4*capacity+activeTexels/64);
+      emissionEnd || ownerStart+activeTexels/64);
     else if(gainDirty || lampDirty || batchChanged)device.queue.writeBuffer(buffer,chartOffset,chartData,0,chartHeader);
     uploads++;
     if((budget || beamOnly) && (relight || accumulate)){
