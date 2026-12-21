@@ -325,6 +325,11 @@ as its intensity changes. When these lights are the only sources,
 Studio calculates the beam and its bounce without tracing paths for
 the sky or emitting panels. The diffuse sample count and budget both
 read zero until a source needs those paths.
+In a dry, opaque room lit by panels alone or with a local beam, a lone
+diffuse surface cannot bounce light back onto itself. After the first
+update Studio can skip its zero indirect contribution. The probes and
+other surfaces still sample its reflected light. A moving beam refreshes
+every surface.
 When the panel contribution can be isolated, a common change in
 emissive intensity also preserves the bake. In a dry room with two
 emitting planes or boxes and no sun or sky, the second field can

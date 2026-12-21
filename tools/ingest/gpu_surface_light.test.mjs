@@ -549,6 +549,47 @@ test('a lone panel and floor skip both link passes and ignore a former blocker',
   }
 });
 
+test('continuations skip only a complete direct receiver and keep probes and moving beams',()=>{
+  const {device,encoder,calls}=roomCommands(),{floor,wall}=interior(THREE);
+  const panel=new THREE.Mesh(new THREE.PlaneGeometry(.16,.16),
+    new THREE.MeshBasicMaterial({color:new THREE.Color(300,300,300)}));
+  panel.rotation.x=Math.PI/2;panel.position.y=3;panel.updateMatrixWorld();
+  const owner=createSurfaceLight(device),lights=[],meshes=[panel,floor];
+  owner.allocate(x=>x);
+  const begin=encoder.beginComputePass;
+  let groups;
+  encoder.beginComputePass=()=>({...begin(),dispatchWorkgroups(n){
+    if(calls.at(-1)==='bake_main')groups=n;
+  }});
+  function omitted(){
+    groups=0;
+    owner.update(meshes,lights);owner.encode(encoder);
+    const {texels,probes}=owner.diagnostics;
+    assert.ok(groups*64>=probes);
+    return texels+probes-groups*64;
+  }
+  assert.equal(omitted(),0);
+  assert.equal(omitted(),192**2);
+  const lamp={type:'point',position:[0,2,1],intensity:4,color:[1,0,0]};
+  lights.push(lamp);
+  assert.equal(omitted(),0);
+  assert.equal(omitted(),192**2);
+  lamp.position[0]=1;
+  assert.equal(omitted(),0);
+  assert.equal(omitted(),192**2);
+  lights.push({type:'ambient',intensity:1,color:[0,0,1]});
+  assert.equal(omitted(),0);assert.equal(omitted(),0);
+  lights.pop();meshes.push(wall);
+  assert.equal(omitted(),0);assert.equal(omitted(),0);
+  wall.material.color.setScalar(0);
+  assert.equal(omitted(),0);assert.equal(omitted(),192**2);
+  floor.material.color.setScalar(0);
+  assert.equal(omitted(),0);
+  assert.equal(omitted(),owner.diagnostics.texels);
+  wall.material.transparent=true;wall.material.opacity=.5;
+  assert.equal(omitted(),0);assert.equal(omitted(),0);
+});
+
 test('queued color and emission maps share one reservation per version and retain separate coordinates',()=>{
   const {scene,wall,floor}=interior(THREE),maps=new WeakMap();
   const texture=()=>{
@@ -2214,8 +2255,14 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
             sweep[j]=axis_sample(k,2u,1.0).b;
             sweep[j+24u]=room.gridMin.w+f32(k);
             var minimum=1e8;
-            for(var axis=j;axis<ROOM_LOBES;axis+=24u){minimum=min(minimum,room.lobes[axis].w);}
+            var imbalance=0.0;
+            for(var axis=j;axis<ROOM_LOBES;axis+=24u){
+              let weight=room.lobes[axis].w;
+              minimum=min(minimum,weight);
+              imbalance=max(imbalance,abs(weight-room.lobes[axis^1u].w));
+            }
             sweep[j+48u]=minimum;
+            sweep[j+72u]=imbalance;
             return;
           }
           if(j==0u){
@@ -2438,9 +2485,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
         }
         const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
         pass.setPipeline(horizon);pass.setBindGroup(0,bind);pass.dispatchWorkgroups(1);pass.end();
-        enc.copyBufferToBuffer(sweep,0,results,0,72*4);device.queue.submit([enc.finish()]);
+        enc.copyBufferToBuffer(sweep,0,results,0,96*4);device.queue.submit([enc.finish()]);
         await results.mapAsync(1);
-        daylight.push({intensity,samples:owner.diagnostics.samples,axes:[...new Float32Array(results.getMappedRange(),0,72)]});
+        daylight.push({intensity,samples:owner.diagnostics.samples,axes:[...new Float32Array(results.getMappedRange(),0,96)]});
         results.unmap();
       }
       const sky={type:'ambient',color:[1,0,0],intensity:.5};
@@ -2573,6 +2620,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     }
     for(const {intensity,samples,axes} of result.result.daylight)for(let i=0;i<24;i++){
       assert.ok(axes[i+48]>=.02*samples,'all six lobes have support at every probe');
+      assert.equal(axes[i+72],0,'opposite rays add identical weights to opposite probe lobes');
       // Integrate the original ray sequence in one sum, independent of
       // the number of batches and intermediate exposure changes.
       let sum=0,weight=0;

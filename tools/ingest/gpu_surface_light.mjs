@@ -61,7 +61,7 @@ struct Room {
   gridMin: vec4f, gridStep: vec4f, // w = chart texel count, window lighting enabled
   sampling: vec4f, // floor Y, paths per batch, submerged emitters, daylight gain
   sunRect: vec4f, // conservative min/max UV of transmitting panes
-  probeLo: vec4f, probeHi: vec4f, // second and penultimate centres, probeLo.w = lamp gain
+  probeLo: vec4f, probeHi: vec4f, // inner centres, w = lamp gain and first omitted texel
   ambient: vec4f, // w > 0 is the second emitter's first face id + 1
   panelScale: vec4f, // RGB and luminance relative to the last geometric bake
   medium: vec4f, // extinction per world unit, w = authored pool absorption
@@ -1267,10 +1267,16 @@ fn cell_separators(k:u32,low:vec3f) -> vec4f {
   if(partial){return vec4f(vec2f(candidates),0,-1);}
   return vec4f(cut,f32(mask));
 }
+// A shorter dispatch skips one contiguous run of already complete charts.
+// Keep the physical indices for both chart sampling and probe seeds.
+fn bake_index(i:u32,total:u32,groups:u32)->u32 {
+  let gap=total-64u*groups;
+  return i+select(0u,gap,i>=u32(room.probeHi.w));
+}
 @compute @workgroup_size(64)
-fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
-  let idx=gid.x;
+fn bake_main(@builtin(global_invocation_id) gid: vec3u,@builtin(num_workgroups) groups:vec3u) {
   let end=u32(room.gridMin.w);
+  let idx=bake_index(gid.x,end+ROOM_PROBES,groups.x);
   let probe=idx>=end;
   let x=cell_position(idx,end);
   var n=vec3f(0,1,0);
@@ -1540,7 +1546,10 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
       room.chartMoment[idx]=(room.chartMoment[idx]*prior+moment)*denom;
     }else{
       room.moment[idx-end]=(room.moment[idx-end]*prior+moment)*denom;
-      for(var k=0u;k<6u;k++){
+      // These stores are independent. In ascending order Metal 3 can
+      // retain the previous -Z lobe across interleaved room readbacks.
+      for(var iter=0u;iter<6u;iter++){
+        let k=5u-iter;
         let slot=6u*(idx-end)+k;
         // Normalize once per bake. The confidence floor belongs only to
         // sampled paths. The panel integral is known even with zero hits.
@@ -1609,9 +1618,11 @@ var<workgroup> tile_bounce:array<vec3f,100>;
 var<workgroup> tile_sky:array<vec3f,100>;
 var<workgroup> tile_sun:array<vec3f,100>;
 @compute @workgroup_size(64)
-fn resolve_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32) {
-  let c=room.charts[room.owners[group.x]];
-  let tile=group.x-c.z/64u;
+fn resolve_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32,
+                @builtin(num_workgroups) groups:vec3u) {
+  let start=bake_index(64u*group.x,u32(room.gridMin.w),groups.x);
+  let c=room.charts[room.owners[start/64u]];
+  let tile=(start-c.z)/64u;
   let across=c.x/8u;
   let origin=8u*vec2u(tile%across,tile/across);
   let panorama=room.exterior[0].w>0.0;
@@ -5874,7 +5885,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   const boxOffset=rimOffset+rimWater.byteLength;
   const skyOffset=boxOffset+boxes.byteLength;
   const bufferBytes=chartOffset+tailBytes;
-  let activeTexels=0, batch=RAYS,framePressure=false;
+  let activeTexels=0, directTexels=0, batch=RAYS,framePressure=false;
   // Project the actual panes onto the same basis as sun_main. Pad for
   // texel-centre quantization and float rounding. Ambiguous frames use
   // the full interval, including skew and large world offsets.
@@ -5899,6 +5910,24 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
       }
     }
     return rect;
+  }
+  // With a black exterior and only analytical sources, a single diffuse
+  // rectangle cannot see its own return. Every other hit absorbs the ray.
+  // Its direct field remains live. Other charts and probes can still see it.
+  function directOnly(){
+    let face=-1;
+    for(let i=0;i<count;i++){
+      const at=32+32*i;
+      if(!(next[at+16] || next[at+17] || next[at+18]))continue;
+      if(face>=0)return 0;
+      face=i;
+      // Keep the ordinary path if f32 placement can lose the normal
+      // bias and let rays start behind their own plane.
+      if(Math.max(Math.abs(next[at]),Math.abs(next[at+1]),Math.abs(next[at+2]))*1e-6>next[2])return 0;
+    }
+    if(face<0)return activeTexels;
+    chartData[23]=sizes[4*face+2];
+    return sizes[4*face]*sizes[4*face+1];
   }
   // Allocate by projected surface area in world space. Round each dimension
   // to eight so groups never straddle receivers. The grid fits the real
@@ -6700,6 +6729,8 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     if(dirty){
       samples=0;
       layoutCharts(lo,hi);
+      chartData[23]=0;
+      directTexels=dry && hasEmission && !otherEmission && !fill && !hasHemisphere && !sun && !glass?directOnly():0;
       if(!singlePlane && skyRecord?.caps)skyChances(next,count,exterior,skyRecord.caps,chances);
       chartData[10]=0;
       if(waterId>=0 && hasEmission){
@@ -6933,18 +6964,21 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       pass.setPipeline(pipeline);
       pass.setBindGroup(0,group);
-      pass.dispatchWorkgroups((activeTexels+probes)/64);
+      // Initialize every chart and refresh every point/spot footprint.
+      // Only a continuation can omit the unchanged zero indirect sum.
+      const traceTexels=relight?activeTexels:activeTexels-directTexels;
+      pass.dispatchWorkgroups((traceTexels+probes)/64);
       // A panorama or a room with diffuse exchange needs the same
       // reconstruction while converging as on its last frame. A lone
       // analytical panel and receiver keep their final-only resolve.
-      if(accumulate && (skyRecord || hasEmission && (count>2 || samples+rays===budget))){
+      if(traceTexels && accumulate && (skyRecord || hasEmission && (count>2 || samples+rays===budget))){
         if(!resolvePipeline){
           resolvePipeline=device.createComputePipeline({label:'F3D diffuse resolve',layout:'auto',compute:{module,entryPoint:'resolve_main'}});
           resolveGroup=device.createBindGroup({layout:resolvePipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer}}]});
         }
         pass.setPipeline(resolvePipeline);
         pass.setBindGroup(0,resolveGroup);
-        pass.dispatchWorkgroups(activeTexels/64);
+        pass.dispatchWorkgroups(traceTexels/64);
       }
       pass.end();
       if(accumulate)samples+=rays;
