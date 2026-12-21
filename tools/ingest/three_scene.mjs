@@ -256,7 +256,8 @@ function skySun(opaque,draws,camera,three,captured,cache){
 // Require one shared rigid pose to account for most of the model, and
 // let the ordinary footprint checks reject floors, interiors and crowds.
 function skyGround(draws,camera,sun,footprint){
-  if(sun[9]<.12 || draws.length>128)return null;
+  // Below the end of the ground fade there is no projected contribution.
+  if(!(sun[9]>.03) || draws.length>128)return null;
   let largest=0,total=0,anchor;
   for(const d of draws){
     const count=d.studioShape?.vertexCount;

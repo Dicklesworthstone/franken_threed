@@ -270,12 +270,18 @@ fn lens_scatter(color:vec3f, xy:vec2f) -> vec3f {
 }
 `;
 
+const STUDIO_MASK_SIZE=320;
+function smoothUnit(value){
+  const t=Math.min(1,Math.max(0,value));
+  return t*t*(3-2*t);
+}
+
 // Project the actual triangles into four height bands. A near occluder
 // casts a sharp contact, a high one a penumbra. Max blending keeps coverage
 // independent of face order, winding and the number of overlapping parts.
 // Filter when the projection changes, leaving one texture fetch per receiver.
 function createStudioMask(device) {
-  const size=320, format="rgba8unorm";
+  const size=STUDIO_MASK_SIZE, format="rgba8unorm";
   const pipelines=new Map();
   let mask, scratch, view, heights, heightView, poses, group, shapeLayout, module, filters, previous;
   function allocate(n) {
@@ -1173,7 +1179,7 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32,beam:ptr<fun
         let gloss=paving_light(uv0,ray,dir,up,depth,floor_light,0.45*solar);
         floor_light=mix(floor_light,gloss,1.0-smoothstep(9.0,24.0,r2));
       }
-      sky=mix(sky,floor_light,near);
+      sky=mix(sky,floor_light,near*info.supports[0][0].y);
     }` : ""}
     return mix(color,sky,uncovered);
   }
@@ -1183,6 +1189,8 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32,beam:ptr<fun
   if(angle>0.0){
     ${studioShadows ? `if(grounded){
       shade=key_occlusion(ray,inv,sun,angle);
+      let weight=info.supports[0][0].y;
+      if(weight<1.0){shade=mix(projected_occlusion(p,ray,key,inv,10),shade,weight);}
     }else{` : ""}
     shade=projected_occlusion(p,ray,key,inv,10);
     ${studioShadows ? "}" : ""}
@@ -2132,6 +2140,14 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 for(let i=0;i<4;i++)data.setFloat32(contactOffset+80+i*4,sun[8+i],true);
                 data.setFloat32(contactOffset+96,sun[3],true);
                 data.setFloat32(contactOffset+100,sun[7],true);
+                if(shadow){
+                  // Keep every previously supported fit at full strength.
+                  // As the sun sets, long shadows cover fewer texels per
+                  // footprint radius. Fade these earlier without moving UVs.
+                  const t=smoothUnit((sun[9]-.03)/.09);
+                  const density=smoothUnit((STUDIO_MASK_SIZE*shadow.scale-4)/12);
+                  data.setFloat32(contactOffset+116,t*(t+(1-t)*density),true);
+                }
               }
             }
           }

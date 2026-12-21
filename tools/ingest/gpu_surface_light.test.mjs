@@ -37,6 +37,11 @@ test('studio supports rigid program positions, distinguishing an elevated label 
     sun.set([-.8,.19,.56,1],8);
     const morning=draw(sun).shadow;
     assert.notDeepEqual(morning.poses,initial.shadow.poses);
+    for(const y of [0,-.1,Infinity,NaN,1e-45]){
+      sun[9]=y;
+      assert.equal(draw(sun).shadow,null);
+    }
+    sun[9]=.19;
     camera.position.x=1;camera.lookAt(0,0,0);camera.updateMatrixWorld();
     assert.equal(draw(sun).shadow,morning);
     sun[8]*=-1;

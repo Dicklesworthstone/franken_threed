@@ -378,9 +378,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             if(active===7)device.queue.writeTexture({texture:heights},
               new Uint16Array(32*32).fill(depthScale),{bytesPerRow:64},[32,32]);
             device.queue.writeBuffer(info,0,new Float32Array(active===9?
-              [1,0,0,0,sign,0,0,3,.5,0,0,0,1,0,0,1,0,1,0,.5,0,.6,.8,offset,0,.6,.8,offset,1,.5,depthScale]:
+              [1,0,0,0,sign,0,0,3,.5,0,0,0,1,0,0,1,0,1,0,.5,0,.6,.8,offset,0,.6,.8,offset,1,.5,depthScale,0,0,0]:
               active===8?
-              [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale,0]:
+              [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale,0,0,0,1]:
               active===7?
               [1,0,0,0,sign,0,0,-1,.5,0,0,.125,offset,-1,-.2,.1,0,1,0,2,1,0,0,1,0,0,0,1]:
               active===5?

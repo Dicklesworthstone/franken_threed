@@ -5292,6 +5292,7 @@ export function createStudioFootprint(){
   const transforms=new Map();
   let previous;
   function project(draws,cx,floor,cz,rx,rz,h,r,key){
+    if(key!==true && !(Number.isFinite(key[9]) && key[9]>0))return null;
     const kx=key===true ? .645/.685 : -key[8]/key[9];
     const kz=key===true ? -.34/.685 : -key[10]/key[9];
     // Orbit without re-sorting, packing poses or allocating per-mesh data.
@@ -5306,6 +5307,8 @@ export function createStudioFootprint(){
     // Parallel projection onto y=floor along the world-space Studio key
     // in animation_render. Center its swept box and leave room for the blur.
     const span=2.4*Math.max(rx+.5*Math.abs(kx)*h,rz+.5*Math.abs(kz)*h);
+    // A subnormal scale may flush to zero in the receiver shader.
+    if(!(Number.isFinite(span) && span>0 && r/span>=2**-126))return null;
     // Draw order may change on orbit. Each caster gets its own 48-byte
     // affine pose, independent of material sorting and queue write order.
     const objects=draws.map(d=>d.object).sort((a,b)=>a.id-b.id);

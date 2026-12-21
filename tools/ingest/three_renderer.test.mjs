@@ -2144,6 +2144,57 @@ test('Studio fits the daylight map off origin, reuses it and respects authored s
   }finally{renderer.dispose();subject.geometry.dispose();subject.material.dispose();}
 });
 
+test('Studio fades the whole Sky ground without shrinking or dropping tall shadows',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const {Sky}=await import(pathToFileURL(path.join(root,'examples/jsm/objects/Sky.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(55,2,.1,100);
+  const sky=new Sky(),sun=sky.material.uniforms.sunPosition.value;
+  // The two parts together must own over 80% of vertices including the Sky.
+  const material=new TC.MeshStandardMaterial(),box=new TC.BoxGeometry(2,1,2,2,2,2).translate(0,.5,0);
+  const parts=new TC.Group().add(new TC.Mesh(box,material),new TC.Mesh(box,material));
+  sky.scale.setScalar(50);
+  scene.add(sky,parts);
+  const map=scene.environment=new TC.DataTexture(new Uint8Array(336*256*4).fill(255),336,256);
+  map.mapping=TC.CubeUVReflectionMapping;map.needsUpdate=true;
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  async function draw(y,azimuth){
+    const h=Math.sqrt(1-y*y),start=device.passes.length;
+    sun.set(Math.cos(azimuth)*h,y,Math.sin(azimuth)*h);
+    await renderer.renderAsync(scene,camera);
+    const meta=renderer._dispatcher.entry(scene).bridge.lastRenderMetadata;
+    const {input}=device.writes.findLast(w=>w.buffer.label==='Animation output parameters');
+    const p=new Float32Array(input.buffer,input.byteOffset+input.byteLength-240);
+    const shadows=device.passes.slice(start).filter(pass=>pass.desc.label==='F3D studio shadow');
+    assert.equal(p[3],3);
+    assert.equal(p[7],Math.fround(meta.studioShadow?.scale??0));
+    assert.equal(Boolean(meta.contactGround),p[29]>0);
+    if(!p[29])assert.equal(shadows.length,0);
+    return [p[29],p[7],shadows.length];
+  }
+  try{
+    await renderer.init();
+    for(const scale of [1,2])for(const azimuth of [0,-2.4])for(const height of [1,2,8]){
+      camera.position.set(0,scale,14*scale);
+      parts.scale.set(scale,scale*height,scale);
+      const ys=[.12003,.12001,.11999,.11997,Math.sin(6.8*Math.PI/180),.075,.03001,.03,.02999];
+      const rows=[];
+      for(const y of ys)rows.push(await draw(y,azimuth));
+      assert.equal(rows[1][0],1,JSON.stringify({height,azimuth,scale,rows}));
+      assert.ok(rows[2][0]>.99999 && rows[4][0]>.99);
+      if(height===8 && !azimuth)assert.ok(rows[1][1]*320<4 && rows[5][0]<.26);
+      if(height===1 && !azimuth)assert.ok(rows[5][0]>.49);
+      assert.ok(rows[6][0]>0 && rows[6][0]<1e-6);
+      assert.deepEqual(rows.slice(-2),[[0,0,0],[0,0,0]]);
+      for(let i=ys.length-1;i>=0;i--)assert.deepEqual((await draw(ys[i],azimuth)).slice(0,2),rows[i].slice(0,2));
+      assert.deepEqual(await draw(ys[0],azimuth),[1,rows[0][1],0]);
+    }
+    parts.children[1].position.x=1;
+    assert.deepEqual(await draw(.1,0),[0,0,0]);
+    assert.equal(scene.environment,map);
+  }finally{renderer.dispose();map.dispose();box.dispose();material.dispose();sky.geometry.dispose();sky.material.dispose();}
+});
+
 test('Studio tracks the live r186 Sky independently of its captured environment',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const {Sky}=await import(pathToFileURL(path.join(root,'examples/jsm/objects/Sky.js')));
