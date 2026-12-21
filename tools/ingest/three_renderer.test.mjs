@@ -2155,7 +2155,8 @@ test('Studio tracks the live r186 Sky independently of its captured environment'
   scene.add(sky);
   const map=scene.environment=new TC.DataTexture(new Uint8Array(336*256*4).fill(255),336,256);
   map.mapping=TC.CubeUVReflectionMapping;map.needsUpdate=true;
-  const renderer=new Renderer({canvas:canvasFixture().canvas,device:recordingDevice()});
+  const device=recordingDevice();
+  const renderer=new Renderer({canvas:canvasFixture().canvas,device});
   const draw=async()=>{
     await renderer.renderAsync(scene,camera);
     return renderer._dispatcher.entry(scene).bridge.lastRenderMetadata.contactSun;
@@ -2219,6 +2220,48 @@ test('Studio tracks the live r186 Sky independently of its captured environment'
     assert.deepEqual([next[3],next[7],next[11]],[0,0,0]);
     assert.notEqual(next[0],first[0]);
     assert.equal(scene.environment,map);
+    // Queue different cameras, nonunit directions, cloud fields and disc
+    // strength, then edit the live uniforms again before either presents.
+    const before=device.writes.length,other=camera.clone();
+    other.rotation.y=-.7;
+    values.sunPosition.value.set(0,3,-4);
+    values.cloudCoverage.value=.25;
+    values.cloudDensity.value=.75;
+    values.showSunDisc.value=.5;
+    renderer.render(scene,camera);
+    values.sunPosition.value.set(-12,5,0);
+    values.cloudCoverage.value=1;
+    values.cloudDensity.value=.125;
+    values.showSunDisc.value=0;
+    renderer.render(scene,other);
+    values.sunPosition.value.set(0,-1,0);
+    values.cloudCoverage.value=0;
+    await renderer.waitForGPU();
+    const contacts=device.writes.slice(before).filter(w=>w.buffer.label==='Animation output parameters')
+      .map(({input})=>new Float32Array(input.buffer,input.byteOffset+input.byteLength-240));
+    assert.equal(contacts.length,2);
+    const [a,b]=contacts;
+    assert.deepEqual([a[3],b[3]],[3,3]);
+    assert.deepEqual([...a.slice(20,26)],[0,.6,-.8,.5,.25,.75].map(Math.fround));
+    assert.deepEqual([...b.slice(20,26)],[-12/13,5/13,0,0,1,.125].map(Math.fround));
+    assert.equal(a[8],Math.fround(camera.matrixWorld.elements[0]));
+    assert.equal(b[8],Math.fround(other.matrixWorld.elements[0]));
+    assert.notEqual(a[8],b[8]);
+    assert.equal(await draw(),null);
+    values.sunPosition.value.set(0,0,0);
+    assert.equal(await draw(),null);
+    values.sunPosition.value.set(1,1e-6,0);
+    assert.equal((await draw())[9],Math.fround(1e-6));
+    values.sunPosition.value.set(1e30,1e-30,0);
+    assert.equal(await draw(),null,'a direction rounded onto the horizon cannot project a shadow');
+    values.sunPosition.value.set(Number.NaN,1,0);
+    assert.equal(await draw(),null);
+    values.sunPosition.value.set(0,.6,-.8);
+    const extra=new Sky();
+    extra.scale.setScalar(50);extra.material.uniforms.sunPosition.value.set(0,1,0);
+    scene.add(extra);
+    assert.equal(await draw(),null,'ambiguous sky');
+    scene.remove(extra);extra.geometry.dispose();extra.material.dispose();
     sky.material.fragmentShader+='\n// custom sky';
     sky.material.needsUpdate=true;
     assert.equal(await draw(),null);

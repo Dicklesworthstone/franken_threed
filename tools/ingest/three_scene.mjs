@@ -229,21 +229,25 @@ function skySun(opaque,draws,camera,three,captured,cache){
   if(cache.reflection!==reflection){
     const offsets=Object.fromEntries(reflection.uniforms.filter(u=>u.blockName===undefined).map(u=>[u.name,u.offset]));
     // Specialization must have retained the stock Sky fields.
-    cache.offsets=['sunPosition','cloudCoverage','cloudDensity','showSunDisc','cloudScale','cloudElevation','time','cloudSpeed']
-      .every(name=>Number.isInteger(offsets[name]))?offsets:null;
+    const fields=['sunPosition','cloudCoverage','cloudDensity','showSunDisc','cloudScale','cloudElevation','time','cloudSpeed'];
+    cache.offsets=fields.every(name=>Number.isInteger(offsets[name]) && offsets[name]>=0)?offsets:null;
+    if(cache.offsets)cache.end=Math.max(offsets.sunPosition+12,...fields.map(name=>offsets[name]+4));
     cache.reflection=reflection;
   }
   const slot=cache.offsets;
-  if(!slot)return null;
+  if(!slot || bytes.byteLength<cache.end)return null;
   const data=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
   const read=offset=>data.getFloat32(offset,true);
   const x=read(slot.sunPosition),y=read(slot.sunPosition+4),z=read(slot.sunPosition+8);
   if(!(y>0))return null;
   const size=Math.hypot(x,y,z);
+  if(!Number.isFinite(size))return null;
   const e=camera.matrixWorld.elements;
   const view=new Float32Array([e[0],e[4],e[8],read(slot.cloudCoverage),
     e[1],e[5],e[9],read(slot.cloudDensity),x/size,y/size,z/size,read(slot.showSunDisc)]);
-  if(!view.every(Number.isFinite) || !(Math.abs(Math.hypot(e[1],e[5],e[9])-1)<.001))return null;
+  // A positive component can round to zero after normalization to f32.
+  // In that case the source sky still draws without a projected key.
+  if(!(view[9]>0) || !view.every(Number.isFinite) || !(Math.abs(Math.hypot(e[1],e[5],e[9])-1)<.001))return null;
   const drift=view[3]>0 && view[7]>0 ? Math.fround(read(slot.time)*read(slot.cloudSpeed)) : 0;
   solarOcclusion(cache,view,true,read(slot.cloudElevation),read(slot.cloudScale),drift);
   return view;
