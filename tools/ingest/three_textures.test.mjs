@@ -1474,6 +1474,46 @@ test('fixed WebGPU maps keep per-texture pixels and per-material samplers across
   }finally{p.dispose();}
 });
 
+test('fixed WebGPU nearest wrapping follows the render object through uploads and texture swaps',()=>{
+  for(const filter of [T.NearestFilter,T.LinearFilter]){
+    const p=pool(textureDevice(),{webgpuMaps:true}),a=make(2,1),b=make(2,1);
+    const material=new T.MeshBasicMaterial({map:a});
+    const one={object:new T.Mesh(),material,field:'map'},two={...one,object:new T.Mesh()};
+    const wrap=slot=>p.binding(material.map,slot).samplerDescriptor.addressModeU;
+    const first=filter===T.NearestFilter?'clamp-to-edge':'repeat';
+    try{
+      a.magFilter=a.minFilter=b.magFilter=b.minFilter=filter;
+      b.wrapS=T.RepeatWrapping;
+      p.prepare([a,b]);
+      const original=p.binding(a,one);
+      a.wrapS=T.RepeatWrapping;a.needsUpdate=true;p.update([a]);
+      assert.equal(p.binding(a,one).view,original.view);
+      assert.equal(p.binding(a).sampler.addressModeU,'repeat');
+      assert.equal(wrap(one),first);
+      assert.equal(wrap(two),'repeat');
+      material.map=b;
+      assert.equal(wrap(one),first);
+      assert.equal(wrap(two),'repeat');
+      b.dispose();p.prepare([b]);
+      assert.equal(wrap(one),first);
+      assert.equal(wrap(two),'repeat');
+      material.needsUpdate=true;
+      assert.equal(wrap(one),'repeat');
+      if(filter===T.LinearFilter){
+        // The older program still samples through a sampler, even when
+        // the new mesh starts with the very same nearest filtering.
+        b.magFilter=b.minFilter=T.NearestFilter;b.needsUpdate=true;p.update([b]);
+        assert.equal(wrap(one),'repeat');
+        assert.equal(wrap(two),'repeat');
+        b.wrapS=T.ClampToEdgeWrapping;b.needsUpdate=true;p.update([b]);
+        assert.equal(wrap(one),'clamp-to-edge');
+        assert.equal(wrap(two),'repeat');
+      }
+      assert.equal(p.diagnostics.allocations,3);
+    }finally{p.dispose();}
+  }
+});
+
 test('queued data maps skip off-camera owners and hooks without advancing accessors',()=>{
   const mesh=new T.Mesh(),tex=make(),m=new T.MeshBasicMaterial({map:tex});
   const frame={objects:new Map([[mesh,m]]),materials:new Map([[m,m]])};

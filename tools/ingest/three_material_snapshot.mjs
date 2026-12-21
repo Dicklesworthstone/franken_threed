@@ -451,9 +451,10 @@ export function someThreeStudioMap(m, webgl, visit) {
 // This is a CPU input for the existing texture owner, never a GPU binding.
 export function captureThreeDataMaps(three, frame, nodes, history, remaining, webgl, publishedMapSource) {
   const instances = frame.instanceFrame;
-  let inputs;
+  let inputs, sampled;
   function capture(texture) {
-    if (!texture || inputs?.has(texture)) return;
+    if (!texture) return;
+    if (inputs?.has(texture)) { sampled = true; return; }
     const prototype = Object.getPrototypeOf(texture), typed = prototype === three.DataTexture?.prototype;
     if (!typed && prototype !== three.CanvasTexture?.prototype && prototype !== three.Texture?.prototype) return;
     if (!dataOnly(texture) || texture.onUpdate !== null || texture.isRenderTargetTexture ||
@@ -503,9 +504,14 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
     for (const [key, value] of Object.entries(values)) descriptors[key] = {value, enumerable: true};
     const view = Object.create(prototype, descriptors);
     (inputs ??= new Map()).set(texture, {view, publication});
+    sampled = true;
   }
   const visited = new Set();
   for (const [object, material] of frame.objects) {
+    // A culled panel still lights the room. Preserve its material program
+    // lifetime without acknowledging, or even reading, its camera pixels.
+    const panel = !webgl && nodes?.roomPanels?.get(object)?.material;
+    if (panel?.map || panel?.emissiveMap) (frame.mapLifetimes ??= new Map()).set(material, null);
     const instance = instances?.objects.get(object);
     if (instances ? !instance || instances.roomOnly?.has(instance) : !nodes?.fixedGeometries?.get(object)) continue;
     const selected = instance ? frame.objects.get(instance) : material;
@@ -513,7 +519,11 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
       const m = frame.materials.get(item);
       if (!m || visited.has(m) || data(m, 'visible') !== true) continue;
       visited.add(m);
+      sampled = false;
       someThreeStudioMap(m, webgl, capture);
+      // Material.dispose() also retires the nearest-load shader. Capture
+      // that boundary before queued draws reach their first preparation.
+      if (!webgl && sampled) (frame.mapLifetimes ??= new Map()).set(item, null);
     }
   }
   return inputs;

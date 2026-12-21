@@ -5073,10 +5073,13 @@ const wrapMode=x=>x===1000?1:x===1002?2:0;
 // optional native dimensions above those 36 modes in the same exact f32.
 const mapMode=(tex,srgb=tex.colorSpace==='srgb')=>wrapMode(tex.wrapS)+3*wrapMode(tex.wrapT)+(srgb?9:0)+(tex.magFilter===1003?18:0);
 // One pixel publication can be sampled by different material bindings.
-// WebGPU selects a sampler at binding creation and texture version changes.
+// Prefer the camera's sampler or compiled nearest-load coordinates. A
+// lighting-only surface may have no camera binding yet.
 // The transfer function belongs to the published texture view in both cases.
-function roomMode(record,tex,source,m,webgl){
+function roomMode(record,tex,source,m,webgl,selectedMap){
   if(webgl)return record.mode;
+  if(selectedMap && (selectedMap.load || selectedMap.texture===tex.id && selectedMap.version===record.version))
+    return mapMode(selectedMap,record.mode%18>=9);
   const bindings=record.bindings??=new WeakMap();
   let selected=bindings.get(source);
   if(!selected||selected.id!==m.id||selected.revision!==m.version){
@@ -5782,7 +5785,7 @@ export function captureRoomMasks(frame,nodeFrame,maps,webgl,room,remaining,dataM
       if(masks?.has(tex))continue;
       const record=tex.version>0?readRoomMap(maps,tex,webgl,dataMaps?.get(tex)):null;
       if(record?.pixels && !record.pending && (remaining-=record.pixels.byteLength)<0)return false;
-      (masks??=new Map()).set(tex,{record,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,magFilter:tex.magFilter,
+      (masks??=new Map()).set(tex,{record,id:tex.id,type:tex.type,channel:tex.channel,wrapS:tex.wrapS,wrapT:tex.wrapT,magFilter:tex.magFilter,
         repeat:{x:tex.repeat.x,y:tex.repeat.y},matrix:{elements:mapTransform(tex).slice()}});
       if(masks.size===2*LIT_LIMIT)return {masks,remaining};
     }
@@ -6356,7 +6359,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     return picked.sort((a,b)=>a.order-b.order);
   }
   const reflectors=[];
-  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor,masks,acceptedSky) {
+  function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor,masks,acceptedSky,samplersFor) {
     reflectors.length=0;
     poolBaked=false;
     if(water || panorama)updateExterior(background,matrix,environment,acceptedSky,useRanges);
@@ -6422,8 +6425,9 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           if(!emissionSlot)em.fill(0);
         }
       }
-      const mode=slot&&roomMode(slots[slot-1],map,source,m,useRanges);
-      const emissionMode=emissionSlot&&roomMode(slots[emissionSlot-1],mask,source,m,useRanges);
+      const samplers=(slot||emissionSlot)?samplersFor?.(source):null;
+      const mode=slot&&roomMode(slots[slot-1],map,source,m,useRanges,samplers?.map);
+      const emissionMode=emissionSlot&&roomMode(slots[emissionSlot-1],mask,source,m,useRanges,samplers?.emissiveMap);
       const area=areaSource(m);
       const head=32+32*count;
       let emitting=false;
@@ -6463,7 +6467,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
           // leave Texture.repeat at (1,1). Inspect the composed transform.
           if(next[at+15]===0 && (Math.hypot(next[at+24],next[at+25])>1.001 ||
             Math.hypot(next[at+28],next[at+29])>1.001))next[at+15]=1;
-          if(next[at+15] && map.wrapS===1000 && map.wrapT===1000 && record.grid)next[at+15]=record.grid;
+          if(next[at+15] && mode%9===4 && record.grid)next[at+15]=record.grid;
         }
       }
       if(emitting){areaCount++;lastPanel=ids.get(source)+1;}

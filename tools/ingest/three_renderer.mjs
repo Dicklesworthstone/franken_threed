@@ -3604,6 +3604,10 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           if (frame.roomSky && record.pending++ === 0) this._nodeCaptureBytes += record.pixels.byteLength;
         }
       }
+      if (frame.mapLifetimes) {
+        for (const material of frame.mapLifetimes.keys())
+          frame.mapLifetimes.set(material, this._studioTextures.watch(material));
+      }
       if (inputs) {
         for (const [texture, {publication}] of inputs)
           publication.lifetime ??= this._studioTextures.watch(texture);

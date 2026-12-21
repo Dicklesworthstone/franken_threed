@@ -720,7 +720,10 @@ function textureInspector(T,{
     // Typed native uploads ignore alpha premultiplication. Ignored source
     // metadata must not change the upload bytes or split compatible residency.
     const premultiplyAlpha=nativePixels&&data?false:t.premultiplyAlpha;
-    const key=JSON.stringify([width,height,levels,format,viewFormat,sampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
+    // Fixed WebGPU maps have independent samplers. Only generated levels
+    // can depend on the wrap and filtering of a conditioned mip chain.
+    const storageSampler=fixedMap&&levels===1?null:sampler;
+    const key=JSON.stringify([width,height,levels,format,viewFormat,storageSampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
     return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
       native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,fixedMap,
       imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
@@ -744,6 +747,7 @@ export function createGpuThreeTextures(device,{
   const describe=textureInspector(T,{maxTextureBytes,maxPixels,imageSnapshots,mediaSnapshots,nativeTargetDescriptors,nativeCube,nativeMedia,webglVersioning,minAnisotropy,features:device?.features??new Set(),float32Filterable:device?.features?.has?.('float32-filterable')===true,
     maxDimension:device?.limits?.maxTextureDimension2D??32768,maxDimension3D:device?.limits?.maxTextureDimension3D??1,maxLayers:device?.limits?.maxTextureArrayLayers??1});
   const records=new WeakMap(),residents=new Set(),sources=new Map(),pipelines=new Map(),samplers=new Map();
+  let programs=webgpuMaps?new WeakMap():null;
   let textureBytes=0,disposed=false,terminal=null,busy=false,pending=Promise.resolve(),mipSampler=null,rejectStop,releaseDeviceLoss=null;
   const stopped=new Promise((_,reject)=>{rejectStop=reject;});stopped.catch(()=>{});
   const stats={allocations:0,uploads:0,writeCalls:0,externalCopies:0,mipPasses:0,conditionedUploads:0};
@@ -840,6 +844,7 @@ export function createGpuThreeTextures(device,{
   }
   function remember(r,d){
     if(!webglVersioning&&!d.fixedMap&&!d.externalTexture||r.description===d)return;
+    if(d.fixedMap&&r.description&&d.levels===1)r.resource.sampler=samplerFor(d.sampler);
     // Warm inspection needs metadata only. Do not keep replaced image/mipmap
     // payloads alive; Source and GPU residency already have their existing owner.
     const {images,uploads,layerUpdates,...description}=d;
@@ -869,7 +874,7 @@ export function createGpuThreeTextures(device,{
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
   function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const r of residents)drop(target(r),r);
     for(const variants of sources.values())for(const r of variants.values())if(!r.external)r.texture.destroy();
-    sources.clear();textureBytes=0;pipelines.clear();samplers.clear();mipSampler=null;}
+    sources.clear();textureBytes=0;pipelines.clear();samplers.clear();programs=null;mipSampler=null;}
   function stop(error){if(!terminal){terminal=error;release();rejectStop(error);}return terminal;}
   // Scope only owned GPU work. Source getters, range clearing and onUpdate
   // can issue their own GPU commands; their errors belong to the application.
@@ -1656,20 +1661,50 @@ export function createGpuThreeTextures(device,{
     }finally{endBatch();}
   }
   function check(t){live();const d=inspect(t,{initialize:records.has(t)}),r=match(t,d);if(!r)fail('PREPARE','Prepare the current texture storage and sampler before drawing');return {r,d};}
+  // r186's WGSLNodeBuilder emits textureLoad and a specific wrap function
+  // for Nearest/Nearest. That choice belongs to the render object, even
+  // when a new image or Texture takes over the same material slot.
+  const nearestLoad=t=>t.minFilter===T.NearestFilter&&t.magFilter===T.NearestFilter;
+  function mapProgram(object,source,state=source,lifetime,create=false){
+    let group=programs?.get(source);
+    if(!group&&!create)return;
+    lifetime??=watchMap?.(source);
+    if(!group||group.revision!==state.version||group.lifetime!==lifetime){
+      group={revision:state.version,lifetime,objects:new WeakMap(),latest:{key:'',fields:Object.create(null)},next:1};
+      programs.set(source,group);
+    }
+    const owner=object??source;
+    let program=group.objects.get(owner);
+    if(program)return program;
+    // Meshes first drawn with the same controls can still share a single
+    // material description and geometry binding. Split only on divergence.
+    program=group.latest;
+    for(const name in program.fields){
+      const field=program.fields[name],t=Object.getOwnPropertyDescriptor(state,name)?.value,input=queuedDataMap?.(t)?.view??t;
+      if(!input||field.load!==nearestLoad(input)||field.wrapS!==input.wrapS||field.wrapT!==input.wrapT||
+          field.magFilter!==input.magFilter||field.minFilter!==input.minFilter||field.anisotropy!==input.anisotropy){
+        program=group.latest={key:'|sampler'+group.next++,fields:Object.create(null)};
+        break;
+      }
+    }
+    group.objects.set(owner,program);
+    return program;
+  }
   function binding(t,slot){
     const {r,d}=check(t),a=r.resource;
     let sampler=a.sampler,samplerDescriptor;
     if(d.fixedMap&&slot&&d.sampleType==='float'){
-      // Sampler.update observes Texture.version. A newly built material
-      // binding can select different wrapping over the same resident pixels.
-      const {object,material,field}=slot,input=queuedDataMap?.(t)?.view??t;
-      const cache=r.bindings??=new WeakMap(),owner=object??material;
-      let fields=cache.get(owner);
-      if(!fields)cache.set(owner,fields=Object.create(null));
+      const {object,material,state,lifetime,field}=slot,input=queuedDataMap?.(t)?.view??t;
+      const {fields}=mapProgram(object,material,state,lifetime,true);
       let selected=fields[field];
-      if(!selected||selected.version!==input.version||selected.id!==material.id||selected.revision!==material.version){
+      // A compiled sampler follows Sampler.update through texture swaps,
+      // disposal and version changes. A compiled load stays a load.
+      if(!selected||!selected.load&&(selected.version!==input.version||selected.residency!==r.identity)){
         const descriptor=Object.freeze(describe.mapSampler(input,d.levels));
-        selected=fields[field]={version:input.version,id:material.id,revision:material.version,descriptor,sampler:samplerFor(descriptor)};
+        const {minFilter,magFilter,wrapS,wrapT,anisotropy}=input;
+        const load=!selected&&nearestLoad(input);
+        selected=fields[field]={load,texture:t.id,version:input.version,residency:load?null:(r.identity??={}),
+          minFilter,magFilter,wrapS,wrapT,anisotropy,descriptor,sampler:samplerFor(descriptor)};
       }
       sampler=selected.sampler;samplerDescriptor=selected.descriptor;
     }
@@ -1701,6 +1736,14 @@ export function createGpuThreeTextures(device,{
     finally{endBatch();}
   }
   const api=Object.freeze({prepare,update,binding,inspect,conditioningSource,
+    mapVariant(object,source,state,lifetime){return mapProgram(object,source,state,lifetime)?.key??'';},
+    // Off-camera panels can reuse an earlier program. Looking one up
+    // must never create a binding or advance its disposal history.
+    mapSamplers(object,material,state,lifetime){
+      const group=programs?.get(material);
+      if(group&&group.revision===state.version&&(lifetime?group.lifetime===lifetime:!group.lifetime?.retired))
+        return group.objects.get(object)?.fields;
+    },
     // Only Studio's watched textures survive both a scene switch and a
     // dispose that follows queue admission. A new lifetime must upload.
     publishedMapSource(t){

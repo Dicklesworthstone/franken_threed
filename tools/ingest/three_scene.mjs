@@ -834,6 +834,12 @@ export async function createGpuThreeScene(device,scene,{
   }
   const studioMaps=renderOptions.visualQuality?.forwardStudio===true;
   const webgpuMaps=studioMaps&&!programSupport;
+  const mapVariant=(object,m)=>webgpuMaps&&!textureScan&&object&&m&&textureOwner?
+    textureOwner.mapVariant(object,m,materialState(m),passMaterialFrame?.mapLifetimes?.get(m)):'';
+  function roomSamplers(object){
+    const m=sourceMaterial(object);
+    return textureOwner?.mapSamplers(object,m,materialState(m),passMaterialFrame?.mapLifetimes?.get(m));
+  }
   const ownedTextures=()=>textureOwner??=textureState.owner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,
     ...textureReaders(textureState,conditioningHints),watchMap:textureState.watchMap,webgpuMaps});
   const textureBindings=createThreeTextureBindings(device,{
@@ -1848,7 +1854,7 @@ export async function createGpuThreeScene(device,scene,{
   // different execution paths. Only program draws run object callbacks.
   const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+
     (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+
-    (poolInterface(m,object)?'|water':'')+panelKey(m,object);
+    (poolInterface(m,object)?'|water':'')+panelKey(m,object)+mapVariant(object,m);
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
     if(conditioningHints&&(textureScan||frameTextures))registerConditioningHints(materialState(m),object);
     if(materialState(m)?.isShaderMaterial)return programDescription(m,topology,object);
@@ -2043,10 +2049,11 @@ export async function createGpuThreeScene(device,scene,{
       }
     }
     let transform=null,mapChannels,mapTransforms,roughnessBinding;const textureKey=[];
-    function texture(t,field){
+    function texture(t,field,name){
       const generated=field==='matcapTexture',input=passMaterialFrame?.dataMaps?.get(t)?.view??t;
       if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&input.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
-      const binding=textureBinding(t,null,false,webgpuMaps&&!textureScan?{object,material:m,field}:undefined);
+      const binding=textureBinding(t,null,false,webgpuMaps&&!textureScan?
+        {object,material:source,state:m,lifetime:passMaterialFrame?.mapLifetimes?.get(source),field:name}:undefined);
       if(separateVariance && t===m.roughnessMap && !textures.has(t))roughnessBinding=binding;
       if(binding.sampleType&&binding.sampleType!=='float')fail('TEXTURE','Unfilterable float textures need the program route');
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
@@ -2060,18 +2067,18 @@ export async function createGpuThreeScene(device,scene,{
         transform=next;
       }
     }
-    for(const [source,field] of MAPS)if(m[source])texture(m[source],field);
-    if(shading==='matcap'&&m.matcap)texture(m.matcap,'matcapTexture');
-    if(coat)for(const [source,field] of COAT_MAPS)if(m[source])texture(m[source],field);
-    if(nativePhysical)for(const [source,field] of PHYSICAL_SPECULAR_MAPS)if(m[source])texture(m[source],field);
+    for(const [name,field] of MAPS)if(m[name])texture(m[name],field,name);
+    if(shading==='matcap'&&m.matcap)texture(m.matcap,'matcapTexture','matcap');
+    if(coat)for(const [name,field] of COAT_MAPS)if(m[name])texture(m[name],field,name);
+    if(nativePhysical)for(const [name,field] of PHYSICAL_SPECULAR_MAPS)if(m[name])texture(m[name],field,name);
     if(m.metalnessMap||m.roughnessMap){
-      if(m.metalnessMap===m.roughnessMap)texture(m.metalnessMap,'metallicRoughnessTexture');
+      if(m.metalnessMap===m.roughnessMap)texture(m.metalnessMap,'metallicRoughnessTexture','metalnessMap');
       else{
         if(programRoute())fail('TEXTURE','Independent metallic and roughness maps use the source ShaderLib program on the WebGL route');
         // Each source map has its own identity, channel and live UV transform.
         // A missing map leaves its scalar factor intact, without a dummy image.
-        if(m.metalnessMap)texture(m.metalnessMap,'metallicTexture');
-        if(m.roughnessMap)texture(m.roughnessMap,'roughnessTexture');
+        if(m.metalnessMap)texture(m.metalnessMap,'metallicTexture','metalnessMap');
+        if(m.roughnessMap)texture(m.roughnessMap,'roughnessTexture','roughnessMap');
       }
     }
     if(m.normalMap){
@@ -2295,7 +2302,7 @@ export async function createGpuThreeScene(device,scene,{
         if(wire&&!isProgram&&(instanceSource||deformationSource))fail('MATERIAL','Wireframe instanced or deformed meshes are not admitted');
         const t=wire?'lines':topology,geometry=wire?wireframeGeometry(g):g,itemKey=isProgram?programKeyOf(object):wire?geometry:key;
         let set=seen.get(itemKey);if(!set)seen.set(itemKey,set=new Map());
-        const route=isProgram?t+'|program':t;
+        const route=isProgram?t+'|program':t+mapVariant(object,m);
         const topologies=set.get(m)??new Set();if(topologies.has(route))continue;topologies.add(route);set.set(m,topologies);
         usedGeometry.add(geometry);if(instanceSource&&!isProgram)usedInstances.add(instanceSource);
         if(deformationSource)usedDeformations.add(deformationSource);
@@ -3291,7 +3298,8 @@ export async function createGpuThreeScene(device,scene,{
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
           passNodeFrame?.roomPanels,backgroundScene(),bgRotation??=new three.Matrix4(),environmentFrame,!!programSupport,
-          passMaterialFrame?roomMaterial:null,passMaterialFrame?.roomMasks,passMaterialFrame?.roomSky);
+          passMaterialFrame?roomMaterial:null,passMaterialFrame?.roomMasks,passMaterialFrame?.roomSky,
+          webgpuMaps?roomSamplers:null);
       if(emitters){
         const selected=lighting.fixtures=fixtures.select(emitters,lighting.lights,fixedLightCapacity);
         if(roomLighting && selected.length){

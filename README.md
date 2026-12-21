@@ -396,8 +396,10 @@ For ordinary RGBA data maps, WebGPU uploads the whole image and
 leaves WebGL `updateRanges` intact.
 In the WebGPU path, cloned maps can share CPU data and publish different
 pixels. A new material can select its own wrapping and filtering over the
-same resident pixels. Set the texture’s `needsUpdate` flag to change those
-settings on an existing binding.
+same resident pixels. Set the texture’s `needsUpdate` flag after changing
+these settings. When both filters are `NearestFilter`, r186 WebGPU builds
+wrapping into the shader. Also set `material.needsUpdate = true` to
+rebuild that selection. Studio uses it for the panel and its light.
 Scenes that display the same ordinary texture on one Studio canvas share
 its published pixels. Each renderer keeps its own uploads, even when two
 renderers use the same device.

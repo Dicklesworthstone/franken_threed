@@ -1179,6 +1179,8 @@ async function studioCenterPixels(browser,...inputs) {
   return browser.evaluate(`(async()=>{
     const {draw}=await import('./main.js');
     const ctx=new OffscreenCanvas(64,64).getContext('2d'),frames=[];
+    // Transparent pixels must replace the previous frame and renderer.
+    ctx.globalCompositeOperation='copy';
     const acquire=GPUCanvasContext.prototype.getCurrentTexture,submit=GPUQueue.prototype.submit;
     let canvas;
     try{
@@ -1345,6 +1347,21 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
           copy.image.data.set([255,0,0,255]);copy.needsUpdate=true;
           renderer.render(studio,camera);await renderer.waitForGPU();
           twin.visible=false;renderer.render(studio,camera);await renderer.waitForGPU();
+        }else{
+          // Observe the lamp from the floor before turning to face it.
+          // A future disposal must not change either of the queued views.
+          const tex=material.map=new T.DataTexture(Uint8Array.of(255,0,0,255,0,255,0,255),2,1);
+          tex.repeat.set(0,0);tex.offset.set(1.25,.5);tex.needsUpdate=true;
+          const pair=()=>{
+            camera.lookAt(0,0,0);renderer.render(scene,camera);
+            camera.lookAt(0,3,0);renderer.render(scene,camera);
+          };
+          pair();
+          tex.wrapS=T.RepeatWrapping;tex.needsUpdate=true;pair();
+          material.needsUpdate=true;pair();
+          tex.wrapS=T.ClampToEdgeWrapping;tex.needsUpdate=true;pair();
+          material.dispose();pair();
+          await renderer.waitForGPU();
         }
         return [f.route,f.presentedRenders,charts,uploads,ranges,growth,after];
       }finally{renderer.dispose();}
@@ -1357,7 +1374,7 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   // An off-camera panel cannot acknowledge a WebGL upload. WebGPU
   // ignores pixel rows entirely and publishes both texels.
   assert.deepEqual(presented,[['general-webgpu',27,2,0,1,4*(128**2+16**2),6],
-    ['general-webgpu',17,2,0,1,0,2]]);
+    ['general-webgpu',27,2,0,1,0,2]]);
   const colors=frames.map(([r,g,b])=>{
     if(Math.max(r,g,b)<50)return 'dark';
     if(Math.min(r,g,b)>180 && Math.max(r,g,b)-Math.min(r,g,b)<10)return 'white';
@@ -1367,8 +1384,10 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   const queued=['dark','dark','red','green',right,'blue','dark','dark','white'];
   const reused=[right,'white','green','dark','blue'];
   const original=webgl?'red':'blue';
+  const change=webgl?'red':'green',restore=webgl?'green':'red';
   assert.deepEqual(colors,[...queued,'dark',...reused,'white','blue','green','white','green','red','red','red','blue',
-    'blue',original,original,'dark','dark','dark',...queued,...reused],JSON.stringify(frames));
+    'blue',original,original,'dark','dark','dark',...queued,...reused,
+    'green','green',change,change,'red','red',restore,restore,'green','green'],JSON.stringify(frames));
 });
 
 for(const webgl of [true,false])
