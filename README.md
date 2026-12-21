@@ -382,8 +382,11 @@ An unreadable emission map contributes no extra room light. The visible
 material keeps its own texture binding. On ordinary RGBA maps without
 custom upload hooks or authored mipmaps, queued Studio camera draws also
 retain full-resolution pixels from data textures, canvases, loaded HTML
-images, `ImageData` and `ImageBitmap`. Cameras sharing a pending texture
-version reuse its pixels with their own UVs. Set `needsUpdate` after
+images, `ImageData` and `ImageBitmap`. This includes ordinary mesh UV maps
+for cutouts, normals, ambient occlusion, roughness, metalness, specular
+highlights and active clearcoat. Cameras sharing a pending texture
+version reuse its pixels with their own UV channels and transforms.
+Set `needsUpdate` after
 changing the image. An emission map uses the uploaded RGB. WebGL applies
 requested alpha premultiplication to RGBA8 data before sRGB decoding.
 WebGPU reads tightly packed data rows and leaves their RGB unchanged.

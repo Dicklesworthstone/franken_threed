@@ -2,7 +2,7 @@ import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
 
 /** Per-request values for ordinary fixed-path materials.
  * Source identities remain cache/disposal keys; only callback-free value data is
- * copied. Queued color maps keep a separate upload input under the public
+ * copied. Queued UV maps keep a separate upload input under the public
  * texture identity. Native bindings continue to own their own histories.
  */
 export class ThreeMaterialSnapshotError extends Error {
@@ -411,6 +411,40 @@ function cameraImage(three, texture, typed, remaining, webgl) {
   return {bytes, external: kind ? {width, height, kind} : null, input: {version, dataReady, data: captured}};
 }
 
+// Visit the ordinary mesh UV bindings without evaluating property getters.
+// The r186 physical factors have own backing fields. A dormant extension
+// must not reserve pixels or publish a Texture.matrix update.
+const meshMaps = ['map', 'alphaMap', 'normalMap', 'emissiveMap', 'aoMap', 'specularMap', 'roughnessMap', 'metalnessMap'];
+const physicalMaps = [
+  ['_clearcoat', 'clearcoatMap', 'clearcoatNormalMap', 'clearcoatRoughnessMap'],
+  ['_sheen', 'sheenColorMap', 'sheenRoughnessMap'],
+  ['_iridescence', 'iridescenceMap', 'iridescenceThicknessMap'],
+  ['_anisotropy', 'anisotropyMap'],
+  ['_transmission', 'transmissionMap', 'thicknessMap'],
+];
+export function someThreeStudioMap(m, webgl, visit) {
+  const field = name => Object.getOwnPropertyDescriptor(m, name)?.value;
+  if (!(field('isMeshBasicMaterial') || field('isMeshStandardMaterial') || field('isMeshLambertMaterial') ||
+        field('isMeshPhongMaterial') || field('isMeshToonMaterial') || field('isMeshNormalMaterial') ||
+        field('isMeshMatcapMaterial') || webgl && (field('isMeshDepthMaterial') || field('isMeshDistanceMaterial')))) return false;
+  const test = name => {
+    const map = field(name);
+    return map != null && visit(map);
+  };
+  if (meshMaps.some(test)) return true;
+  // These features use native sampled bindings on the WebGPU entry path.
+  if (webgl && (test('lightMap') || test('displacementMap') || field('wireframe') === false && test('bumpMap'))) return true;
+  if (!field('isMeshPhysicalMaterial')) return false;
+  if (test('specularIntensityMap') || test('specularColorMap')) return true;
+  for (const group of physicalMaps) {
+    if (!webgl && group[0] !== '_clearcoat') continue;
+    const factor = field(group[0]);
+    if (typeof factor === 'number' && factor > 0)
+      for (let i = 1; i < group.length; i++) if (test(group[i])) return true;
+  }
+  return false;
+}
+
 // A queued camera may reach its first automatic texture upload after the
 // application has already drawn another frame. Copy each pending image
 // generation once, but keep the UV transform local to the accepted draw.
@@ -464,16 +498,16 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
     const view = Object.create(prototype, descriptors);
     (inputs ??= new Map()).set(texture, {view, publication});
   }
+  const visited = new Set();
   for (const [object, material] of frame.objects) {
     const instance = instances?.objects.get(object);
     if (instances ? !instance || instances.roomOnly?.has(instance) : !nodes?.fixedGeometries?.get(object)) continue;
     const selected = instance ? frame.objects.get(instance) : material;
     for (const item of Array.isArray(selected) ? selected : [selected]) {
       const m = frame.materials.get(item);
-      if (!m || data(m, 'visible') !== true || !(data(m, 'isMeshBasicMaterial') === true || data(m, 'isMeshStandardMaterial') === true ||
-          data(m, 'isMeshLambertMaterial') === true || data(m, 'isMeshPhongMaterial') === true)) continue;
-      capture(data(m, 'map'));
-      capture(data(m, 'emissiveMap'));
+      if (!m || visited.has(m) || data(m, 'visible') !== true) continue;
+      visited.add(m);
+      someThreeStudioMap(m, webgl, capture);
     }
   }
   return inputs;

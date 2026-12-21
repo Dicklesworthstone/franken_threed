@@ -1481,6 +1481,69 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
 });
 
 for(const webgl of [true,false])
+test(`automatic Studio preserves queued cutouts and surface maps in packaged ${webgl?'WebGL':'WebGPU'} frames`, {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from '${webgl?'three/legacy':'three/webgpu'}';
+    export async function draw(queued){
+      const renderer=new T.${webgl?'WebGLRenderer':'WebGPURenderer'}({antialias:true});
+      ${webgl?'':'await renderer.init();'}
+      renderer.setSize(64,64);renderer.toneMappingExposure=1.01;
+      const scene=new T.Scene(),cam=new T.PerspectiveCamera(45,1,.1,10);cam.position.z=2;
+      scene.background=new T.Color(0);
+      const mesh=new T.Mesh(new T.PlaneGeometry(5,5)),uv=mesh.geometry.attributes.uv.clone();
+      for(let i=0;i<uv.count;i++)uv.setX(i,uv.getX(i)+1);
+      mesh.geometry.setAttribute('uv1',uv);
+      const light=new T.DirectionalLight(0xffffff,2.5);light.position.set(0,0,3);
+      scene.add(mesh,light,light.target);
+      const state=[];
+      try{
+        for(const slot of ['alphaMap','normalMap','metalnessMap','roughnessMap']){
+          const pixels=new Uint8Array(8),map=new T.DataTexture(pixels,2,1);
+          const m=mesh.material=new T.MeshStandardMaterial({[slot]:map,color:0xcc4821,metalness:slot==='metalnessMap'?1:0});
+          if(slot==='alphaMap')m.alphaTest=.5;
+          map.repeat.set(.5,.5);map.offset.y=.25;
+          const a=slot==='normalMap'?[128,128,255,255]:[255,255,255,255];
+          const b=slot==='normalMap'?[255,128,128,255]:[0,0,0,255];
+          for(let i=0;i<8;i++){
+            if(i%4===0){
+              pixels.set(i?b:a);pixels.set(i?a:b,4);
+              if(i)map.addUpdateRange(0,4);
+              map.needsUpdate=true;
+            }
+            map.channel=i%2;m.needsUpdate=true;
+            map.offset.x=[0,0,.5,-.5][i%4];
+            renderer.render(scene,cam);
+            if(!queued)await renderer.waitForGPU();
+            pixels.fill(0);
+          }
+          map.dispose();pixels.set(a);pixels.set(a,4);
+          renderer.render(scene,cam);await renderer.waitForGPU();
+          state.push([map.matrix.elements[6],map.updateRanges.length]);
+        }
+        return [renderer.info.f3d.route,renderer.info.f3d.presentedRenders,state];
+      }finally{renderer.dispose();}
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',36,Array(4).fill([-.5,webgl?0:1])]);
+  assert.equal(frames.length,72);
+  assert.deepEqual(frames.slice(36),frames.slice(0,36));
+  for(let i=0;i<36;i+=9){
+    const [a,b]=frames.slice(i,i+2);
+    assert.notDeepEqual(a,b);
+    // WebGL edits only the first texel. WebGPU uploads both. Disposal
+    // starts a fresh residency with the same public texture identity.
+    assert.deepEqual(frames.slice(i,i+9),[a,b,b,a,b,webgl?b:a,webgl?b:a,b,a]);
+  }
+  assert.ok(frames[0][0]>120 && frames[1][0]===0);
+});
+
+for(const webgl of [true,false])
 test(`automatic Studio preserves queued daylight in packaged ${webgl?'WebGL':'WebGPU'} frames`, {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {

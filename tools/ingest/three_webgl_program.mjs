@@ -48,7 +48,12 @@ export function webglParameters(T, material, object, ctx) {
   if (shaderID) { const shader = T.ShaderLib[shaderID]; vertexShader = shader.vertexShader; fragmentShader = shader.fragmentShader; }
   else { vertexShader = material.vertexShader; fragmentShader = material.fragmentShader; }
   const activeChannels = new Set();
-  const getChannel = value => { activeChannels.add(value); return value === 0 ? 'uv' : `uv${value}`; };
+  const input = map => ctx.dataMaps?.get(map)?.view ?? map;
+  const getChannel = map => {
+    const value = input(map).channel;
+    activeChannels.add(value);
+    return value === 0 ? 'uv' : `uv${value}`;
+  };
   const side = ctx.side ?? material.side;
   const HAS_MAP = !!material.map, HAS_MATCAP = !!material.matcap, HAS_ENVMAP = !!envMap, HAS_AOMAP = !!material.aoMap;
   const HAS_LIGHTMAP = !!material.lightMap, HAS_BUMPMAP = !!material.bumpMap && material.wireframe === false;
@@ -78,7 +83,7 @@ export function webglParameters(T, material, object, ctx) {
     aoMap: HAS_AOMAP, lightMap: HAS_LIGHTMAP, bumpMap: HAS_BUMPMAP, normalMap: HAS_NORMALMAP, displacementMap: HAS_DISPLACEMENTMAP, emissiveMap: HAS_EMISSIVEMAP,
     normalMapObjectSpace: HAS_NORMALMAP && material.normalMapType === T.ObjectSpaceNormalMap,
     normalMapTangentSpace: HAS_NORMALMAP && material.normalMapType === T.TangentSpaceNormalMap,
-    packedNormalMap: HAS_NORMALMAP && material.normalMapType === T.TangentSpaceNormalMap && isPackedRG(material.normalMap.format),
+    packedNormalMap: HAS_NORMALMAP && material.normalMapType === T.TangentSpaceNormalMap && isPackedRG(input(material.normalMap).format),
     metalnessMap: HAS_METALNESSMAP, roughnessMap: HAS_ROUGHNESSMAP, anisotropy: HAS_ANISOTROPY, anisotropyMap: HAS_ANISOTROPYMAP,
     clearcoat: HAS_CLEARCOAT, clearcoatMap: HAS_CLEARCOATMAP, clearcoatNormalMap: HAS_CLEARCOAT_NORMALMAP, clearcoatRoughnessMap: HAS_CLEARCOAT_ROUGHNESSMAP,
     dispersion: HAS_DISPERSION, retroreflection: HAS_RETROREFLECTION, iridescence: HAS_IRIDESCENCE, iridescenceMap: HAS_IRIDESCENCEMAP,
@@ -87,20 +92,20 @@ export function webglParameters(T, material, object, ctx) {
     transmission: HAS_TRANSMISSION, transmissionMap: HAS_TRANSMISSIONMAP, thicknessMap: HAS_THICKNESSMAP, gradientMap: HAS_GRADIENTMAP,
     opaque: material.transparent === false && material.blending === T.NormalBlending && material.alphaToCoverage === false,
     alphaMap: HAS_ALPHAMAP, alphaTest: HAS_ALPHATEST, alphaHash: HAS_ALPHAHASH, combine: material.combine,
-    mapUv: HAS_MAP && getChannel((ctx.dataMaps?.get(material.map)?.view ?? material.map).channel), aoMapUv: HAS_AOMAP && getChannel(material.aoMap.channel),
-    lightMapUv: HAS_LIGHTMAP && getChannel(material.lightMap.channel), bumpMapUv: HAS_BUMPMAP && getChannel(material.bumpMap.channel),
-    normalMapUv: HAS_NORMALMAP && getChannel(material.normalMap.channel), displacementMapUv: HAS_DISPLACEMENTMAP && getChannel(material.displacementMap.channel),
-    emissiveMapUv: HAS_EMISSIVEMAP && getChannel((ctx.dataMaps?.get(material.emissiveMap)?.view ?? material.emissiveMap).channel), metalnessMapUv: HAS_METALNESSMAP && getChannel(material.metalnessMap.channel),
-    roughnessMapUv: HAS_ROUGHNESSMAP && getChannel(material.roughnessMap.channel), anisotropyMapUv: HAS_ANISOTROPYMAP && getChannel(material.anisotropyMap.channel),
-    clearcoatMapUv: HAS_CLEARCOATMAP && getChannel(material.clearcoatMap.channel), clearcoatNormalMapUv: HAS_CLEARCOAT_NORMALMAP && getChannel(material.clearcoatNormalMap.channel),
-    clearcoatRoughnessMapUv: HAS_CLEARCOAT_ROUGHNESSMAP && getChannel(material.clearcoatRoughnessMap.channel),
-    iridescenceMapUv: HAS_IRIDESCENCEMAP && getChannel(material.iridescenceMap.channel),
-    iridescenceThicknessMapUv: HAS_IRIDESCENCE_THICKNESSMAP && getChannel(material.iridescenceThicknessMap.channel),
-    sheenColorMapUv: HAS_SHEEN_COLORMAP && getChannel(material.sheenColorMap.channel), sheenRoughnessMapUv: HAS_SHEEN_ROUGHNESSMAP && getChannel(material.sheenRoughnessMap.channel),
-    specularMapUv: HAS_SPECULARMAP && getChannel(material.specularMap.channel), specularColorMapUv: HAS_SPECULAR_COLORMAP && getChannel(material.specularColorMap.channel),
-    specularIntensityMapUv: HAS_SPECULAR_INTENSITYMAP && getChannel(material.specularIntensityMap.channel),
-    transmissionMapUv: HAS_TRANSMISSIONMAP && getChannel(material.transmissionMap.channel), thicknessMapUv: HAS_THICKNESSMAP && getChannel(material.thicknessMap.channel),
-    alphaMapUv: HAS_ALPHAMAP && getChannel(material.alphaMap.channel),
+    mapUv: HAS_MAP && getChannel(material.map), aoMapUv: HAS_AOMAP && getChannel(material.aoMap),
+    lightMapUv: HAS_LIGHTMAP && getChannel(material.lightMap), bumpMapUv: HAS_BUMPMAP && getChannel(material.bumpMap),
+    normalMapUv: HAS_NORMALMAP && getChannel(material.normalMap), displacementMapUv: HAS_DISPLACEMENTMAP && getChannel(material.displacementMap),
+    emissiveMapUv: HAS_EMISSIVEMAP && getChannel(material.emissiveMap), metalnessMapUv: HAS_METALNESSMAP && getChannel(material.metalnessMap),
+    roughnessMapUv: HAS_ROUGHNESSMAP && getChannel(material.roughnessMap), anisotropyMapUv: HAS_ANISOTROPYMAP && getChannel(material.anisotropyMap),
+    clearcoatMapUv: HAS_CLEARCOATMAP && getChannel(material.clearcoatMap), clearcoatNormalMapUv: HAS_CLEARCOAT_NORMALMAP && getChannel(material.clearcoatNormalMap),
+    clearcoatRoughnessMapUv: HAS_CLEARCOAT_ROUGHNESSMAP && getChannel(material.clearcoatRoughnessMap),
+    iridescenceMapUv: HAS_IRIDESCENCEMAP && getChannel(material.iridescenceMap),
+    iridescenceThicknessMapUv: HAS_IRIDESCENCE_THICKNESSMAP && getChannel(material.iridescenceThicknessMap),
+    sheenColorMapUv: HAS_SHEEN_COLORMAP && getChannel(material.sheenColorMap), sheenRoughnessMapUv: HAS_SHEEN_ROUGHNESSMAP && getChannel(material.sheenRoughnessMap),
+    specularMapUv: HAS_SPECULARMAP && getChannel(material.specularMap), specularColorMapUv: HAS_SPECULAR_COLORMAP && getChannel(material.specularColorMap),
+    specularIntensityMapUv: HAS_SPECULAR_INTENSITYMAP && getChannel(material.specularIntensityMap),
+    transmissionMapUv: HAS_TRANSMISSIONMAP && getChannel(material.transmissionMap), thicknessMapUv: HAS_THICKNESSMAP && getChannel(material.thicknessMap),
+    alphaMapUv: HAS_ALPHAMAP && getChannel(material.alphaMap),
     vertexTangents: !!geometry.attributes.tangent && (HAS_NORMALMAP || HAS_ANISOTROPY), vertexNormals: !!geometry.attributes.normal,
     vertexColors: material.vertexColors, vertexAlphas: material.vertexColors === true && !!geometry.attributes.color && geometry.attributes.color.itemSize === 4,
     pointsUvs: object.isPoints === true && !!geometry.attributes.uv && (HAS_MAP || HAS_ALPHAMAP),

@@ -11,6 +11,7 @@ import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPreci
 import {captureThreeNodeClipping} from './three_node_clipping.mjs';
 import {inspectThreeNativeBatch, captureThreeNativeBatch} from './three_node_batch.mjs';
 import {updateThreeCameraProjection} from './three_pass_snapshot.mjs';
+import {someThreeStudioMap} from './three_material_snapshot.mjs';
 import {nativeShadowClass} from './three_shadows.mjs';
 import {BufferGeometryGpuError, inspectInstanceAttributes} from './gpu_buffer_geometry.mjs';
 import {inspectThreeDeformation, ThreeDeformationError} from './three_deformation_binding.mjs';
@@ -52,7 +53,7 @@ function studioPixelMap(three, material, texture) {
   return Object.getPrototypeOf(texture) === three.DataTexture.prototype &&
     texture.format === three.RGBAFormat && (texture.type === three.UnsignedByteType ||
       texture.type === three.HalfFloatType || texture.type === three.FloatType) &&
-    (dataProperty(material, 'map') === texture || dataProperty(material, 'emissiveMap') === texture);
+    someThreeStudioMap(material, false, map => map === texture);
 }
 
 // Additional source material features use the retained native shader builder.

@@ -996,6 +996,21 @@ test('Studio keeps WebGPU color and emission maps on their existing owner across
   }
 });
 
+test('WebGPU Studio keeps ranged surface maps on the fixed owner without consuming row hints', t => {
+  const f = rig(t);
+  f.renderer.isWebGPURenderer = true;
+  const material = new THREE.MeshPhysicalMaterial({clearcoat: 1}), mesh = f.mesh(material);
+  for (const field of ['alphaMap', 'aoMap', 'metalnessMap', 'roughnessMap', 'normalMap', 'clearcoatNormalMap', 'specularIntensityMap']) {
+    const map = material[field] = new THREE.DataTexture(new Uint8Array(16), 2, 2);
+    map.addUpdateRange(0, 4); map.needsUpdate = true;
+  }
+  const frame = f.capture({preferFixedVisualPipeline: true, webgpuMaps: true, bundles: f.bundles,
+    renderLists: {opaque: true, transparent: true}, getPrograms() { assert.fail('row hints must not change the owner'); }});
+  assert.ok(frame.fixedGeometries.get(mesh));
+  assert.deepEqual(material.alphaMap.updateRanges, [{start: 0, count: 4}]);
+  for (const lease of frame.bundleGeometries) lease.release();
+});
+
 test('ready ordinary 2D maps select the native sampled owner on their first compile and retain companion history', t => {
   const f = rig(t), map = new THREE.DataTexture(new Uint8Array(16).fill(128), 2, 2);
   map.needsUpdate = true; f.renderer.isWebGPURenderer = true;

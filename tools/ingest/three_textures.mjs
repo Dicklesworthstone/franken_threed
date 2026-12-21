@@ -1142,10 +1142,12 @@ export function createGpuThreeTextures(device,{
   }
   function residentPair(t,a,hint,normal,fromBase,old){
     const n=hint.normalTexture,b=normal?.resource;
+    const captured=queuedDataMap?.(n),input=captured?.view??n;
     const x=a.filterShape,y=b?.filterShape;
-    if(!x?.mipped||!x.linear||!y?.linear||b===a||b.conditioned||normal.version!==n.version||(!webglVersioning&&b.source!==n.source)||
+    if(!x?.mipped||!x.linear||!y?.linear||b===a||b.conditioned||normal.version!==input.version||
+       (!webglVersioning&&b.source!==(captured?.publication.source??n.source))||
        conditioningHints.get(n)?.kind!=='normal'||x.width!==y.width||x.height!==y.height||
-       x.flipY!==y.flipY||!matchingUV(t,n,x.sampler,y.sampler))return null;
+       x.flipY!==y.flipY||!matchingUV(queuedDataMap?.(t)?.view??t,input,x.sampler,y.sampler))return null;
     // Direct texture owners may first request independent variance
     // after upload. Inspect the accepted bytes once, including a negative
     // result, even if the callback has since replaced the public image.
@@ -1550,7 +1552,7 @@ export function createGpuThreeTextures(device,{
         if(reuse)a.conditioned=old;
         if(a.filterShape.linear&&
             conditioningHints.get(hint.normalTexture)?.kind==='normal'&&
-            records.get(hint.normalTexture)?.version!==hint.normalTexture.version){
+            records.get(hint.normalTexture)?.version!==(queuedDataMap?.(hint.normalTexture)?.view??hint.normalTexture).version){
           if(roughness&&hint.normalTexture.isDataTexture)pairUploads.set(a.filterShape,a.filterShape.roughness??roughness.slice());
           // If ordinary levels already match, callbacks can use them
           // directly. finishPairs still checks the pairing after upload.

@@ -1394,6 +1394,58 @@ test('queued data maps use one upload per generation and keep public source alia
   }finally{p.dispose();}
 });
 
+test('queued shared ORM and normal maps condition only matching per-draw UVs and pixels',()=>{
+  for(const webgl of [false,true])for(const reversed of [false,true]){
+    const n=make(4,2),r=make(4,2),batch=reversed?[r,n]:[n,r];
+    r.generateMipmaps=true;r.minFilter=T.LinearMipmapLinearFilter;
+    for(let i=0;i<8;i++){
+      n.image.data.set(i%2?[95,127,250,255]:[160,128,250,255],4*i);
+      r.image.data.set([i*24,40,219-i,255],4*i);
+    }
+    const expected=foldToksvigNormalVarianceMips(n.image,r.image,{wrapX:false,wrapY:false,directional:true});
+    const m=new T.MeshStandardMaterial({normalMap:n,roughnessMap:r,aoMap:r,metalnessMap:r}),mesh=new T.Mesh();
+    const frame={objects:new Map([[mesh,[m,m]]]),materials:new Map([[m,m]])},history=new WeakMap();
+    const capture=bytes=>captureThreeDataMaps(T,frame,{fixedGeometries:new Map([[mesh,{}]])},history,bytes,webgl);
+    assert.throws(()=>capture(63),{code:'THREE_MATERIAL_SNAPSHOT_LIMIT'});
+    const paired=capture(64);
+    assert.equal(paired.size,2);
+    for(const [map,{publication}] of paired)history.set(map,publication);
+    n.channel=1;
+    const split=capture(0);
+    r.channel=1;n.offset.x=.25;
+    const shifted=capture(0);
+    r.offset.x=.25;
+    const aligned=capture(0);
+    n.image.data.fill(0);n.needsUpdate=true;n.offset.x=.5;r.image.data.fill(0);
+    const d=textureDevice(),hints=new Map([[n,{kind:'normal'}],[r,{kind:'toksvig-roughness',normalTexture:n}]]);
+    let active=paired;
+    const p=pool(d,{webglVersioning:webgl,webgpuMaps:!webgl,visualConditioning:true,conditioningHints:hints,
+      queuedDataMap:t=>active.get(t)});
+    try{
+      p.prepare(batch);
+      const binding=p.binding(r);
+      assert.equal(binding.roughnessMode,1);
+      assert.deepEqual(d.textureWrites.filter(w=>w.destination.mipLevel>0).map(w=>w.pixels),expected.slice(1).map(m=>m.data));
+      for(const [draw,mode] of [[split,0],[shifted,0],[aligned,1]]){
+        active=draw;p.update(batch);assert.equal(binding.roughnessMode,mode);
+      }
+      assert.equal(p.diagnostics.uploads,2);
+    }finally{p.dispose();}
+  }
+});
+
+test('queued physical maps skip dormant lobes and accessors without touching their upload budget',()=>{
+  const mesh=new T.Mesh(),m=new T.MeshPhysicalMaterial({clearcoatMap:make(),specularColorMap:make(),sheenColorMap:make()});
+  Object.defineProperty(m,'alphaMap',{get(){assert.fail('read material accessor');}});
+  const frame={objects:new Map([[mesh,m]]),materials:new Map([[m,m]])};
+  const capture=(bytes,gl)=>captureThreeDataMaps(T,frame,{fixedGeometries:new Map([[mesh,{}]])},new WeakMap(),bytes,gl);
+  assert.deepEqual([...capture(16,true).keys()],[m.specularColorMap]);
+  m.clearcoat=.4;
+  assert.deepEqual([...capture(32,false).keys()],[m.specularColorMap,m.clearcoatMap]);
+  m.sheen=1;
+  assert.deepEqual([...capture(48,true).keys()],[m.specularColorMap,m.clearcoatMap,m.sheenColorMap]);
+});
+
 test('fixed WebGPU maps keep per-texture pixels and per-material samplers across shared Source updates',()=>{
   const d=textureDevice(),p=pool(d,{webgpuMaps:true}),a=make(2,1),b=a.clone();
   const mesh=new T.Mesh(),slot={object:mesh,material:mesh.material,field:'baseColorTexture'};
