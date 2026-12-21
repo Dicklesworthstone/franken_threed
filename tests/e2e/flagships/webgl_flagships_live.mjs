@@ -57,6 +57,7 @@
  *  - webgpu_textures_anisotropy    : examples/webgpu_textures_anisotropy.html (Native WebGPURenderer + anisotropic texture filtering split-screen)
  *
  * Usage: node tests/e2e/flagships/webgl_flagships_live.mjs [tag[,tag...]|all]
+ *        node tests/e2e/flagships/webgl_flagships_live.mjs --automatic [tag[,tag...]|all]
  */
 
 import assert from 'node:assert/strict';
@@ -73,6 +74,16 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '../../..');
 const UPSTREAM_DIR = path.join(REPO_ROOT, 'upstream/three.js');
 const EVIDENCE_DIR = path.resolve(process.env.F3D_EVIDENCE_DIR || path.join(REPO_ROOT, 'evidence'), 'flagships');
 fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+
+// Keep the expected ordinary owner independent of the build's decision.
+// The source-only control is intentionally outside the forced suite.
+const AUTOMATIC = {
+  webgl_animation_keyframes: 'forward-studio',
+  webgl_instancing_dynamic: 'forward-studio',
+  webgl_animation_skinning_morph: 'forward-studio',
+  webgl_shadowmap_performance: 'webgpu-materials',
+  webgl_instancing_performance: 'retained-materials',
+};
 
 const FLAGSHIPS = {
   transmission: {
@@ -783,6 +794,13 @@ const FLAGSHIPS = {
     tag: 'webgl_multiple_scenes_comparison',
     entryRel: 'examples/webgl_multiple_scenes_comparison.html',
     settleMs: 1800,
+    onDemand: false,
+    maxMae: 4.0,
+  },
+  webgl_animation_keyframes: {
+    tag: 'webgl_animation_keyframes',
+    entryRel: 'examples/webgl_animation_keyframes.html',
+    settleMs: 2400,
     onDemand: false,
     maxMae: 4.0,
   },
@@ -2171,7 +2189,7 @@ function findChromeBinary() {
   throw new Error('Could not locate Chrome binary (set CHROME_BIN)');
 }
 
-function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0, presentsPerFrame = 1) {
+function buildHarnessScript(mode, settleMs, onDemand, useWebGpu, captureAtFrame = 0, presentsPerFrame = 1) {
   return `<script>
 (() => {
   const MODE = ${JSON.stringify(mode)};
@@ -2179,7 +2197,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
   const ON_DEMAND = ${Boolean(onDemand)};
   const CAPTURE_AT_FRAME = ${Number(captureAtFrame || 0)};
   const PRESENTS_PER_FRAME = ${Math.max(1, Number(presentsPerFrame || 1))};
-  const USE_WEBGPU_CAPTURE = MODE === 'candidate' || ${Boolean(refIsWebGpu)};
+  const USE_WEBGPU_CAPTURE = ${Boolean(useWebGpu)};
   const GRID_W = 48;
   const GRID_H = 32;
 
@@ -2228,6 +2246,23 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     wantCapture: Boolean(ON_DEMAND && USE_WEBGPU_CAPTURE),
     captureFrameNum: null,
   };
+  if (MODE === 'automatic') {
+    // r186 announces construction on this event target. Tie the observed
+    // renderer to the canvas we actually read, even with auxiliary contexts.
+    const owners = new WeakMap();
+    window.__THREE_DEVTOOLS__ = new EventTarget();
+    window.__THREE_DEVTOOLS__.addEventListener('observe', ({detail}) => {
+      if (detail?.isWebGLRenderer || detail?.isWebGPURenderer) owners.set(detail.domElement, detail);
+    });
+    obs.owner = () => {
+      const renderer = owners.get((USE_WEBGPU_CAPTURE ? obs.primaryCtx : obs.gl)?.canvas);
+      const f = renderer?.info?.f3d;
+      return { route: f?.route, presented: f?.presentedRenders, pipeline: f?.visualPreset?.pipeline,
+        budget: f?.visualPreset?.forwardBudget, glare: f?.visualPreset?.sensorGlare,
+        native: !f && renderer?.isWebGLRenderer && obs.gl instanceof WebGL2RenderingContext &&
+          renderer.getContext() === obs.gl && !obs.gl.isContextLost() };
+    };
+  }
 
   window.addEventListener('error', (ev) => {
     obs.pageErrors.push(String(ev.error?.stack ?? ev.message ?? ev));
@@ -2365,6 +2400,10 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     const origReq = GPUAdapter.prototype.requestDevice;
     GPUAdapter.prototype.requestDevice = async function (...args) {
       const dev = await origReq.apply(this, args);
+      if (MODE === 'automatic' && this.info) {
+        const {vendor, architecture, isFallbackAdapter} = this.info;
+        obs.adapter = {vendor, architecture, isFallbackAdapter};
+      }
       if (!obs.device) obs.device = dev;
       dev.addEventListener('uncapturederror', (e) => {
         obs.gpuErrors.push(String(e.error?.message ?? e.error));
@@ -2460,7 +2499,7 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
     }
     if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
       obs.webglContextCalls += 1;
-      if (MODE === 'reference') {
+      if (!USE_WEBGPU_CAPTURE) {
         const opts = { ...(rest[0] && typeof rest[0] === 'object' ? rest[0] : {}), preserveDrawingBuffer: true };
         const gl = origGetCtx.call(this, type, opts);
         obs.gl = gl;
@@ -2559,6 +2598,10 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
       const raw = new Uint8Array(w * h * 4);
       gl.finish();
       gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      if (MODE === 'automatic') {
+        obs.glError = gl.getError();
+        obs.adapter = {renderer: gl.getParameter(gl.RENDERER), version: gl.getParameter(gl.VERSION)};
+      }
       return summarizePixels(raw, w, h, w * 4, false, true);
     }
     if (CAPTURE_AT_FRAME === 0) {
@@ -2629,6 +2672,9 @@ function buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu = false, captu
           ok: captured,
           ...(!captured ? {error: 'No framebuffer captured at animation frame ' + obs.framesRendered} : {}),
           mode: MODE,
+          owner: obs.owner?.(),
+          adapter: obs.adapter,
+          glError: obs.glError,
           userAgent: navigator.userAgent,
           webgpuContextCalls: obs.webgpuContextCalls,
           webglContextCalls: obs.webglContextCalls,
@@ -2691,10 +2737,10 @@ function diffGrids(refFrame, candFrame) {
   };
 }
 
-async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGpu = false, captureAtFrame = 0, presentsPerFrame = 1) {
+async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, useWebGpu, captureAtFrame = 0, presentsPerFrame = 1) {
   let resolveReport;
   const reportPromise = new Promise((r) => { resolveReport = r; });
-  const harness = buildHarnessScript(mode, settleMs, onDemand, refIsWebGpu, captureAtFrame, presentsPerFrame);
+  const harness = buildHarnessScript(mode, settleMs, onDemand, useWebGpu, captureAtFrame, presentsPerFrame);
   const targetRel = path.posix.normalize(htmlRel);
 
   const server = http.createServer((req, res) => {
@@ -2764,34 +2810,42 @@ async function runBrowser(rootDir, htmlRel, mode, settleMs, onDemand, refIsWebGp
   }
 }
 
-async function runFlagship(spec) {
+async function runFlagship(spec, expected) {
   const outDir = fs.mkdtempSync(path.join(os.tmpdir(), `f3d-flagship-${spec.tag}-out-`));
   try {
     const entry = path.join(UPSTREAM_DIR, spec.entryRel);
     const buildRes = await buildApplication(entry, outDir, {
       documentRoot: UPSTREAM_DIR,
       packageRootUrl: UPSTREAM_DIR,
-      routeWebGLRenderer: true,
-      routeWebGPURenderer: true,
-      specializeNumeric: true,
+      ...(!expected && {routeWebGLRenderer: true, routeWebGPURenderer: true, specializeNumeric: true}),
     });
     const buildSummary = {
       routed: Boolean(buildRes.rendererRoute?.routed),
       routeReason: buildRes.rendererRoute?.reason ?? null,
       targets: (buildRes.rendererRoute?.targets ?? []).map((t) => t.exportName),
       exactSites: buildRes.rendererRoute?.exactConstructionSites?.length ?? 0,
+      sites: buildRes.rendererRoute?.decisions?.map(d => [d.constructorName, d.route]),
+      pipeline: buildRes.visualPreset?.pipeline,
+      surface: buildRes.rendererRoute?.surfaceEnhancement,
+      fallback: buildRes.rendererRoute?.visualFallback,
       emittedCount: buildRes.emittedFiles?.length ?? 0,
     };
-    assert.equal(buildSummary.routed, true, `${spec.tag} must route to WebGPU (got ${buildSummary.routeReason})`);
+    if (expected) {
+      assert.equal(buildSummary.pipeline ?? buildSummary.surface, expected, JSON.stringify(buildSummary));
+      assert.equal(buildSummary.fallback, expected === 'retained-materials' ? 'source-renderer'
+        : expected === 'webgpu-materials' ? 'manual-composition' : undefined);
+      assert.deepEqual(buildSummary.sites, [['WebGLRenderer', expected === 'retained-materials' ? 'exact-backend' : 'general-webgpu']]);
+    }
+    assert.equal(buildSummary.routed, expected !== 'retained-materials', `${spec.tag} unexpected route (${buildSummary.routeReason})`);
     assert.equal(buildSummary.exactSites, 0, `${spec.tag} must have 0 exact-backend construction sites`);
 
-    const cand = await runBrowser(outDir, buildRes.htmlFile, 'candidate', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0, spec.presentsPerFrame || 1);
+    const cand = await runBrowser(outDir, buildRes.htmlFile, expected ? 'automatic' : 'candidate', spec.settleMs, spec.onDemand, buildSummary.routed, spec.captureAtFrame || 0, spec.presentsPerFrame || 1);
     const ref = await runBrowser(UPSTREAM_DIR, spec.entryRel, 'reference', spec.settleMs, spec.onDemand, Boolean(spec.isWebGPU), spec.captureAtFrame || 0, spec.presentsPerFrame || 1);
     const diff = diffGrids(ref.frame, cand.frame);
 
     const strip = (s) => ({ ...s, frame: s.frame ? (({ grid, ...r }) => r)(s.frame) : null });
     const summary = { tag: spec.tag, entry: spec.entryRel, build: buildSummary, candidate: strip(cand), reference: strip(ref), diff };
-    const outPath = path.join(EVIDENCE_DIR, `${spec.tag}_live_chrome.json`);
+    const outPath = path.join(EVIDENCE_DIR, `${spec.tag}_${expected ? 'automatic_' : ''}live_chrome.json`);
     fs.writeFileSync(outPath, JSON.stringify(summary, null, 2) + '\n', 'utf8');
     console.log(`[flagship:${spec.tag}]`, JSON.stringify({
       routed: buildSummary.routed,
@@ -2801,9 +2855,22 @@ async function runFlagship(spec) {
     }));
 
     assert.equal(cand.ok, true, cand.error ?? `${spec.tag} candidate failed`);
-    assert.ok(cand.webgpuContextCalls >= 1, `${spec.tag} must run through WebGPU`);
-    assert.equal(cand.webglContextCalls, 0, `${spec.tag} must not fall back to WebGL`);
-    assert.ok(cand.gpuSubmits >= 1, `${spec.tag} must submit GPU work`);
+    if (expected === 'retained-materials') {
+      assert.equal(cand.owner.native, true);
+      assert.equal(cand.glError, 0);
+      assert.ok(cand.webglContextCalls >= 1);
+      assert.equal(cand.webgpuContextCalls, 0);
+      assert.equal(cand.gpuSubmits, 0);
+    } else {
+      assert.ok(cand.webgpuContextCalls >= 1, `${spec.tag} must run through WebGPU`);
+      assert.equal(cand.webglContextCalls, 0, `${spec.tag} must not fall back to WebGL`);
+      assert.ok(cand.gpuSubmits >= 1, `${spec.tag} must submit GPU work`);
+      if (expected) {
+        assert.equal(cand.owner.route, 'general-webgpu');
+        assert.equal(cand.owner.pipeline, expected === 'webgpu-materials' ? 'surface-lighting' : expected);
+        assert.ok(cand.owner.presented > 0);
+      }
+    }
     assert.deepEqual(cand.gpuErrors, [], `${spec.tag} WebGPU uncaptured errors: ${JSON.stringify(cand.gpuErrors)}`);
     assert.deepEqual(cand.scopedGpuErrors, [], `${spec.tag} WebGPU scoped errors: ${JSON.stringify(cand.scopedGpuErrors)}`);
     assert.deepEqual(cand.pageErrors, [], `${spec.tag} page errors: ${JSON.stringify(cand.pageErrors)}`);
@@ -2815,6 +2882,12 @@ async function runFlagship(spec) {
       assert.ok(cand.frame?.lumaStdDev > 1.0, `${spec.tag} rendered flat/blank image`);
     }
     assert.equal(ref.ok, true, ref.error ?? `${spec.tag} reference failed`);
+    if (expected) {
+      assert.deepEqual(ref.pageErrors, []);
+      assert.deepEqual(ref.consoleErrors, []);
+      assert.ok(ref.frame.lumaStdDev > 1, `${spec.tag} blank source control`);
+      assert.ok(cand.adapter, `${spec.tag} missing device information`);
+    }
     if (spec.isWebGPU) {
       assert.ok(ref.webgpuContextCalls >= 1, `${spec.tag} reference must run through WebGPU`);
       assert.equal(ref.webglContextCalls, 0, `${spec.tag} reference must not fall back to WebGL`);
@@ -2825,17 +2898,22 @@ async function runFlagship(spec) {
       assert.ok(ref.webglContextCalls >= 1);
     }
     assert.equal(diff.comparable, true, `${spec.tag} missing comparable grid`);
-    assert.ok(diff.mae <= spec.maxMae, `${spec.tag} MAE too high vs reference: ${diff.mae}/255 (limit ${spec.maxMae})`);
+    // Only the forced parity lane compares source appearance. The automatic
+    // lane records its visual delta separately from submission ownership.
+    if (!expected) assert.ok(diff.mae <= spec.maxMae, `${spec.tag} MAE too high vs reference: ${diff.mae}/255 (limit ${spec.maxMae})`);
     return summary;
   } finally {
     try { fs.rmSync(outDir, { recursive: true, force: true }); } catch {}
   }
 }
 
-const arg = (process.argv[2] || 'all').toLowerCase();
-const selected = arg === 'all' ? Object.keys(FLAGSHIPS) : arg.split(',').map((s) => s.trim()).filter(Boolean);
+const automatic = process.argv[2] === '--automatic';
+const arg = (process.argv[automatic ? 3 : 2] || 'all').toLowerCase();
+const cases = automatic ? AUTOMATIC : FLAGSHIPS;
+const selected = arg === 'all' ? Object.keys(cases) : arg.split(',').map((s) => s.trim()).filter(Boolean);
 for (const key of selected) {
-  if (!FLAGSHIPS[key]) throw new Error(`Unknown flagship "${key}" (expected ${Object.keys(FLAGSHIPS).join(', ')}, or all)`);
-  await runFlagship(FLAGSHIPS[key]);
+  if (!Object.hasOwn(cases,key)) throw new Error(`Unknown flagship "${key}" (expected ${Object.keys(cases).join(', ')}, or all)`);
+  const spec = FLAGSHIPS[key] ?? {tag:key,entryRel:`examples/${key}.html`,settleMs:2400,onDemand:false};
+  await runFlagship(spec, automatic ? AUTOMATIC[key] : undefined);
 }
 console.log(`[flagships:${selected.join(',')}] PASS`);
