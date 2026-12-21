@@ -1471,6 +1471,53 @@ test(`Studio keeps queued ${webgl?'WebGL':'WebGPU'} texture lifetimes separate w
 });
 
 for(const webgl of [true,false])
+test(`Studio shares published ${webgl?'WebGL':'WebGPU'} pixels with queued UVs after buffer transfer`,async t=>{
+  const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  t.after(()=>renderer.dispose());
+  const camera=new TC.PerspectiveCamera(50,1,.1,20),scene=new TC.Scene();
+  camera.position.z=2;
+  const pixels=Uint8Array.of(255,0,0,255,0,255,0,255),map=new TC.DataTexture(pixels,2,1);
+  map.needsUpdate=true;
+  scene.add(new TC.Mesh(new TC.PlaneGeometry(3,3),new TC.MeshBasicMaterial({map})));
+  const writes=[];
+  device.queue.writeTexture=({texture,origin},bytes,layout,size)=>{
+    if(texture.label==='f3d-three-textures')writes.push({texture,origin,width:size[0],rgba:[...bytes]});
+  };
+  await renderer.init();
+  const draw=u=>{map.offset.x=u;renderer.render(scene,camera);};
+  draw(.25);await renderer.waitForGPU();
+  renderer.render(new TC.Scene(),camera);
+  map.addUpdateRange(0,4);draw(.75);
+  assert.equal(renderer._dataMapBytes,0);
+  structuredClone(pixels.buffer,{transfer:[pixels.buffer]});
+  draw(.25);map.offset.x=.75;
+  await renderer.waitForGPU();
+  assert.equal(map.matrix.elements[6],.25);
+  assert.equal(writes.length,1);
+  // Replacing the CPU Source alone does not request a new upload.
+  const original=map.source;
+  map.source=new TC.TextureSource({data:new Uint8Array(8),width:2,height:1});
+  renderer.render(new TC.Scene(),camera);draw(.75);
+  assert.equal(renderer._dataMapBytes,0);
+  assert.equal(renderer._pendingDataMaps.get(map).source,original);
+  map.image.data=Uint8Array.of(0,0,255,255,255,255,255,255);
+  map.needsUpdate=true;draw(.25);
+  assert.equal(renderer._dataMapBytes,8);
+  map.dispose();map.image.data.fill(127);draw(.25);
+  assert.equal(renderer._dataMapBytes,16);
+  await renderer.waitForGPU();
+  assert.equal(renderer._dataMapBytes,0);
+  assert.deepEqual(writes.map(w=>w.width),[2,webgl?1:2,2]);
+  assert.deepEqual(writes[1].rgba.slice(0,4),[0,0,255,255]);
+  assert.notEqual(writes[0].texture,writes[1].texture);
+  assert.equal(writes[0].texture.destroyed,true);
+  assert.notEqual(writes[2].texture,writes[0].texture);
+  assert.equal(map.updateRanges.length,webgl?0:1);
+});
+
+for(const webgl of [true,false])
 test(`Studio retains published ${webgl?'WebGL':'WebGPU'} pixels across a room pipeline change`,async t=>{
   const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
   const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});

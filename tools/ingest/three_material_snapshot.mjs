@@ -449,7 +449,7 @@ export function someThreeStudioMap(m, webgl, visit) {
 // application has already drawn another frame. Copy each pending image
 // generation once, but keep the UV transform local to the accepted draw.
 // This is a CPU input for the existing texture owner, never a GPU binding.
-export function captureThreeDataMaps(three, frame, nodes, history, remaining, webgl) {
+export function captureThreeDataMaps(three, frame, nodes, history, remaining, webgl, publishedMapSource) {
   const instances = frame.instanceFrame;
   let inputs;
   function capture(texture) {
@@ -470,11 +470,17 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
         !Array.isArray(texture.matrix.elements) || texture.matrix.elements.length !== 9 || !dataOnly(texture.matrix.elements)) return;
     let publication = history.get(texture);
     if (!publication || publication.lifetime?.retired || publication.loading ||
-        publication.version !== texture.version || publication.source !== source ||
-        publication.input.dataReady !== source.dataReady) {
-      const ranges = webgl ? selectorArray(texture.updateRanges, 1048576) : [];
+        publication.version !== texture.version || !publication.resident &&
+        (publication.source !== source || publication.input.dataReady !== source.dataReady)) {
+      // The renderer holds this lifetime until submission. A warm draw
+      // only needs its UVs, even after ImageBitmap.close() or a buffer
+      // transfer. New row hints belong to the next requested upload.
+      const resident = !publication && publishedMapSource?.(texture);
+      const ranges = webgl && !resident ? selectorArray(texture.updateRanges, 1048576) : [];
       if (!ranges || ranges.some(r => !r || !dataOnly(r))) return;
-      const image = cameraImage(three, texture, typed, remaining, webgl);
+      const image = resident ? {bytes: 0, resident: true,
+        input: {version: source.version, dataReady: source.dataReady, data: null}} :
+        cameraImage(three, texture, typed, remaining, webgl);
       if (!image) return;
       remaining -= image.bytes;
       // An earlier queued upload can still own part of the public range
@@ -485,7 +491,7 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
         rows.set(r, {start: r.start, count: r.count});
         if (!old || old.start !== r.start || old.count !== r.count) writes.push(r);
       }
-      publication = {...image, source, version: texture.version, pending: 0, rows, writes};
+      publication = {...image, source: resident || source, version: texture.version, pending: 0, rows, writes};
     }
     // No Texture.clone(), UUID allocation or listener registration. Preserve
     // the public Source as the residency key even while inspecting private data.

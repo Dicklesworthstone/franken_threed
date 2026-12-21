@@ -5702,7 +5702,9 @@ function poolShelter(words,at,count) {
 // the renderer so a cold queue can capture it before a bridge exists.
 function readRoomMap(maps,texture,webgl,input){
   const record=maps.get(texture);
-  const tex=input?.view??texture;
+  // A resident camera view carries only transforms. Read a first lighting
+  // chart here at admission, before the source can be edited again.
+  const tex=input?.publication.resident?texture:input?.view??texture;
   if(tex.source?.dataReady===false)return record;
   if(!record || (maps.version?.(texture)??record.version)!==tex.version){
     const {width,height}=tex.image??{};

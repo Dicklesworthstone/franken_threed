@@ -386,8 +386,10 @@ images, `ImageData` and `ImageBitmap`. This includes ordinary mesh UV maps
 for cutouts, normals, ambient occlusion, roughness, metalness, specular
 highlights and active clearcoat. Cameras sharing a pending texture
 version reuse its pixels with their own UV channels and transforms.
-Set `needsUpdate` after
-changing the image. An emission map uses the uploaded RGB. WebGL applies
+After upload, queued cameras can keep using those GPU pixels even if
+the app closes the bitmap or transfers the data buffer. A new upload
+or reuse after `dispose()` needs readable pixels again. Set `needsUpdate`
+after changing the image. An emission map uses the uploaded RGB. WebGL applies
 requested alpha premultiplication to RGBA8 data before sRGB decoding.
 WebGPU reads tightly packed data rows and leaves their RGB unchanged.
 For ordinary RGBA data maps, WebGPU uploads the whole image and

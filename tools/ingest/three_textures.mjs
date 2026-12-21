@@ -1701,6 +1701,14 @@ export function createGpuThreeTextures(device,{
     finally{endBatch();}
   }
   const api=Object.freeze({prepare,update,binding,inspect,conditioningSource,
+    // Only Studio's watched textures survive both a scene switch and a
+    // dispose that follows queue admission. A new lifetime must upload.
+    publishedMapSource(t){
+      const r=records.get(t);
+      if(!disposed&&!terminal&&r?.lifetime&&!r.lifetime.retired&&r.version>0&&
+          r.version===t.version&&r.description&&(webglVersioning||r.description.fixedMap))
+        return r.resource.source;
+    },
     sampler(descriptor){live();return samplerFor(descriptor);},
     validatePreparation(input){validatePlans(plans(input));},
     // Borrowed native storage, for consumers such as the background renderer.

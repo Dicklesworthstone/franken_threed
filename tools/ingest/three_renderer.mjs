@@ -3579,7 +3579,8 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
       if (this._shaderEncodedOutput ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
         : !this._usesVisualPipelineCanvas()) return;
       const inputs = captureThreeDataMaps(THREE, frame, request.nodeFrame, this._pendingDataMaps,
-        (sceneLimits.texture?.maxTextureBytes ?? 1024 * 1024 * 1024) - this._dataMapBytes, this._shaderEncodedOutput);
+        (sceneLimits.texture?.maxTextureBytes ?? 1024 * 1024 * 1024) - this._dataMapBytes, this._shaderEncodedOutput,
+        this._studioTextures.textures.owner?.publishedMapSource);
       const background = request.backgroundState, sky = background?.background;
       let profile = background?.roomProfile;
       if (profile === undefined) profile = this._dispatcher?.entry(request.scene)?.room ?? undefined;
