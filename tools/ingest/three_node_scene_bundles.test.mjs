@@ -166,17 +166,34 @@ test('shared Toon camera packets follow the binding, independently of local obje
   f.scene.add(new T.DirectionalLight());
   for (const color of [0xff0000, 0x00ff00]) f.mesh(new T.MeshToonNodeMaterial({color}), f.group, geometry);
   const first = f.capture().draws, camera = uniform(first[0], 'render').slice();
+  const entry = f.bundles.select(f.group, f.camera, null, null).entry, recorded = entry.draws;
   assert.equal(uniform(first[0], 'render'), uniform(first[1], 'render'));
   assert.notDeepEqual(uniform(first[0], 'object'), uniform(first[1], 'object'));
   f.camera.position.y = 1;
   const moved = f.capture().draws;
+  assert.ok(entry.draws === recorded, 'camera motion does not replace the recorded draw list');
+  assert.notEqual(moved[0].bundleGeometry, recorded[0].bundleGeometry, 'the frame still owns a lease');
+  const budget = moved.flatMap(d => d.nodeUniforms).reduce((sum, bytes) => sum + bytes.byteLength, 0);
+  assert.equal(f.capture({maxUniformBytes: budget}).bytes, budget);
+  assert.throws(() => f.capture({maxUniformBytes: budget - 1}), /pending uniform and attribute byte budget/);
   assert.equal(uniform(moved[0], 'render'), uniform(moved[1], 'render'));
   assert.notDeepEqual(uniform(moved[0], 'render'), camera);
   assert.deepEqual(uniform(first[1], 'render'), camera);
   f.group.static = false; f.group.children[0].position.x = 2;
   const dynamic = f.capture().draws;
+  assert.ok(entry.draws === recorded, 'local uniform updates do not replace geometry leases');
   assert.notDeepEqual(uniform(dynamic[0], 'object'), uniform(first[0], 'object'));
   assert.deepEqual(uniform(dynamic[1], 'object'), uniform(first[1], 'object'));
+  geometry.attributes.position.setX(0, 7);
+  geometry.attributes.position.needsUpdate = true;
+  const uploaded = f.capture().draws;
+  assert.ok(entry.draws !== recorded);
+  assert.equal(entry.draws[0].bundleGeometry.geometry, uploaded[0].bundleGeometry.geometry);
+  assert.notEqual(uploaded[0].bundleGeometry.geometry, first[0].bundleGeometry.geometry);
+  const replaced = entry.draws;
+  f.group.needsUpdate = true;
+  f.capture();
+  assert.ok(entry.draws !== replaced, 'version changes rerecord unchanged geometry');
 });
 
 test('a versioned shared bundle uniform publishes only requested words and leaves earlier frames intact', t => {

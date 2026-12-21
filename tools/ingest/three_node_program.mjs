@@ -2729,7 +2729,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!Number.isSafeInteger(alignment) || alignment < 1 || !Number.isInteger(Math.log2(alignment)))
       fail('LIMIT', 'Native uniform offsets require a valid device alignment');
     const sampledCounts = [0, 0], samplerCounts = [0, 0], storageCounts = [0, 0], storageTextureCounts = [0, 0], uniformCounts = [0, 0];
-    let textureIndex = 0;
+    let textureIndex = 0, hasStorageBuffer = false;
     const groups = bindings.map((group, index) => {
       let byteLength = 0;
       const uniforms = [];
@@ -2757,6 +2757,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           return Object.freeze({...base, buffer: Object.freeze({type: 'uniform', hasDynamicOffset, minBindingSize: size})});
         }
         if (binding.isStorageBuffer && binding.nodeUniform?.isStorageBufferNode) {
+          hasStorageBuffer = true;
           const minBindingSize = inspectStorage(binding.nodeUniform);
           const atomic = binding.nodeUniform.isAtomic === true;
           if (atomic && binding.visibility !== 2)
@@ -2859,7 +2860,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       ...(pmremNodes.length ? {usesPMREM: true} : {}),
       cameraIndex,
       ...primitiveLayout(object, preparedMaterial),
-      attributes: Object.freeze(attributes), attributesKey: JSON.stringify(attributes), groups: Object.freeze(groups),
+      attributes: Object.freeze(attributes), attributesKey: JSON.stringify(attributes), groups: Object.freeze(groups), uniformBytes,
       ...(instances ? {instanceCapacity: instances.capacity} : {})});
     // Node.build() deduplicates unsized storage by attribute before addNode().
     // Walk the original child edges too, including graphs created inside Fn,
@@ -2919,6 +2920,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       generated.length ? generatedAttributes.geometry(descriptor) : object.geometry);
     for (const attribute of instances?.cpu ?? []) instanceArrays.set(attribute, attribute.array);
     nodeStates.set(descriptor, {owner: api, descriptor, builder, bindings, material, object, lights, lightSignature: lightKey, analyticLightNodes, shadowGraphs,
+      sampledBindings: textureIndex, hasStorageBuffer,
       sharedBuilder, sharedDynamic: construction?.dynamic, sharedClippingKey: construction?.clippingKey,
       preparedPrototype: materialPrototype(preparedMaterial),
       environment, materialEnvironment: materialEnvironment(preparedMaterial, environment), environmentGraph: environmentGraphKey(preparedMaterial, context),
@@ -3252,12 +3254,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (materialMapSignature(state.material, filtering) !== state.materialMapSignature)
       fail('CHANGED', 'Native material map slots, layout, normal mode or aliases changed; compile the graph again');
   }
+  // The compiled layout fixes the kinds of bindings. Their values still
+  // follow node updates, and even unbound graph nodes need alias checks.
+  const emptyBindings = Object.freeze([]);
   function readTextures(state, liveReferences = false, validate = true) {
     // Preparation reads source properties without executing updates. Draw
     // capture uses the values produced by the actual NodeFrame update order;
     // a later application callback may already have edited the public map.
     const references = liveReferences ? state.textureReferences : null;
     if (validate) checkMaterialMaps(state);
+    if (!state.sampledBindings && !state.textureNodes.length) return emptyBindings;
     // Resolve the sampler first, as r186 does. A removed material map
     // can leave a live sampler whose texture is now null. Alias checks
     // must not replace the source error with a UUID lookup failure.
@@ -3289,6 +3295,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return Object.freeze(textures);
   }
   function readStorage(state) {
+    if (!state.hasStorageBuffer && !state.storageNodes.length) return emptyBindings;
     if (storageSignature(state.storageNodes) !== state.storageSignature)
       fail('CHANGED', 'Native storage layout, struct schema or binding aliases changed; compile the graph again');
     const storage = [], attributes = new Map();
@@ -3690,15 +3697,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     /** Whether the last compile() reused a retained draw. */
     get retainedHit() { return retainedHit; },
     /** Sampled texture and sampler bindings of a compiled draw. */
-    sampledBindings(descriptor) {
-      const state = stateOf(descriptor);
-      if (state.sampledBindings === undefined) {
-        let count = 0;
-        for (const source of state.bindings) for (const value of source.bindings) if (value.isSampledTexture || value.isSampler) count++;
-        state.sampledBindings = count;
-      }
-      return state.sampledBindings;
-    },
+    sampledBindings(descriptor) { return stateOf(descriptor).sampledBindings; },
     storage(descriptor) { return readStorage(stateOf(descriptor)); },
     vertexStorage(descriptor) { const state = stateOf(descriptor); return state.generated ? generatedAttributes.storage(state.attributeOwner) : []; },
     release(descriptor) { for (const entry of entries) if (entry.descriptor === descriptor) { retire(entry); break; } },

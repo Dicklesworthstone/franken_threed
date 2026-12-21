@@ -1233,12 +1233,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       });
     }
   };
-  const chargeBindings = selectedBindings => {
-    for (const binding of selectedBindings)
-      bytes += (programs.attributeBytes?.(binding.nodeProgram) ?? 0) +
-        binding.nodeProgram.groups.reduce((sum, group) => sum + group.byteLength, 0);
+  const chargeBinding = ({nodeProgram}) => {
+    bytes += (programs.attributeBytes?.(nodeProgram) ?? 0) +
+      (nodeProgram.uniformBytes ?? nodeProgram.groups.reduce((sum, group) => sum + group.byteLength, 0));
     if (!Number.isSafeInteger(bytes) || bytes > maxUniformBytes)
       fail('LIMIT', 'Native scene capture exceeds its pending uniform and attribute byte budget');
+  };
+  const chargeBindings = selectedBindings => {
+    for (const binding of selectedBindings) chargeBinding(binding);
   };
   const orderedEnvironment = !fixedDrawCandidates && !shadowPass && !customRenderObject;
   const prepareEnvironment = (selectedBindings, first) => {
@@ -1398,7 +1400,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const capture = () => {
       markThreeNativeDrawCaptured(renderer, true);
       const vertexStart = vertexStorageUses.length;
-      const captured = programs.captureDraw(draw.binding.nodeProgram, {...updateContext, beforeDone});
+      updateContext.beforeDone = beforeDone;
+      const captured = programs.captureDraw(draw.binding.nodeProgram, updateContext);
       draw.nodeUniforms = captured.uniforms;
       draw.nodeAttributes = captured.attributes ?? null;
       draw.nodeSharedGeometry = !draw.nodeBundle && updateContext.fogRenderContext !== undefined &&
@@ -1822,7 +1825,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         for (const recorded of selection.entry.draws) {
           textureOwner ??= recorded.bundleTextureOwner;
           storageOwner ??= recorded.bundleStorageOwner;
-          chargeBindings([recorded.binding]);
+          chargeBinding(recorded.binding);
           captureDraw({...recorded, bundleSelection: selection, bundleWarm: true});
         }
       } else {

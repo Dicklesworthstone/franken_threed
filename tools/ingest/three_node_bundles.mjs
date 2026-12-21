@@ -102,6 +102,20 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
     },
     commit(selection, draws, version = selection.group.version) {
       if (disposed) fail('DISPOSED', 'Source bundle owner is disposed');
+      // Warm draws keep the recorded ranges and winding. Uniforms belong to
+      // the program observer and each accepted frame, not this lease owner.
+      // Keep the original holds when even the immutable geometry views match.
+      const previous = selection.entry.draws;
+      if (selection.warm && selection.entry.version === version && previous?.length === draws.length &&
+          draws.every((draw, i) => {
+            const old = previous[i];
+            return draw.bundleWarm && draw.binding === old.binding &&
+              draw.bundleGeometry?.geometry === old.bundleGeometry?.geometry &&
+              draw.nodeTextures === old.nodeTextures && draw.nodeStorage === old.nodeStorage &&
+              draw.nodeVertexStorage === old.nodeVertexStorage && draw.nodeIndirect === old.nodeIndirect &&
+              draw.bundleTextureOwner === old.bundleTextureOwner && draw.bundleStorageOwner === old.bundleStorageOwner &&
+              draw.nodeViews === null && draw.bundleRanges === null;
+          })) return;
       const retained = [], leases = [], geometryLeases = new Map();
       const retain = (owner, lease) => {
         owner.retain(lease);
@@ -121,7 +135,8 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
           for (const binding of draw.nodeStorage) retain(draw.bundleStorageOwner, binding.lease);
           for (const vertexLease of draw.nodeVertexStorage ?? []) retain(draw.bundleStorageOwner, vertexLease);
           if (draw.nodeIndirect) retain(draw.bundleStorageOwner, draw.nodeIndirect.lease);
-          retained.push(Object.freeze({...draw, bundleGeometry: lease}));
+          // Do not pin the projection lists or the first frame's uniform pages.
+          retained.push(Object.freeze({...draw, bundleSelection: null, nodeUniforms: null, bundleGeometry: lease}));
         }
       } catch (error) {
         releaseLeases(leases);
