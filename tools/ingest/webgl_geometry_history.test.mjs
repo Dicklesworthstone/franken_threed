@@ -354,6 +354,40 @@ test('nested uploads leave pending ranges and previously captured images intact'
   history.dispose();
 });
 
+test('growing Float32 surfaces preserve the last changed word across reverse block and window boundaries', () => {
+  const windowWords = 65536, n = 3 * windowWords + 113;
+  const storage = new Uint32Array(n + 8).fill(0xffffffff);
+  const words = storage.subarray(3, n + 3).fill(0);
+  const a = new T.BufferAttribute(new Float32Array(words.buffer, words.byteOffset, n), 1);
+  const history = createWebGLInstanceHistory({geometry: true});
+  const gpu = new Uint32Array(n), spans = [];
+  const sink = data => gpu.set(new Uint32Array(data.buffer, data.byteOffset, data.length));
+  const write = (start, data) => { spans.push([start, data.length]); gpu.set(data, start); };
+  words[71] = 1;
+  let revision = history.upload(a, sink, null, -1, write).revision;
+  function update(expected) {
+    spans.length = 0;
+    a.needsUpdate = true;
+    revision = history.upload(a, sink, null, revision, write).revision;
+    assert.deepEqual(spans, expected);
+    assert.deepEqual(gpu, words);
+  }
+  for (const boundary of [113, n - 2 * windowWords, n - windowWords, n - 16]) {
+    for (const offset of [-17, -16, -1, 0, 1, 15]) {
+      const i = boundary + offset;
+      const expected = i - 73 >= 16384 ? [[72, 1], [i, 1]] : [[72, i - 71]];
+      words[72] = 1;
+      words[i] = 0x80000000;
+      update(expected);
+      words[i] = 0x7fc00123;
+      update([[i, 1]]);
+      words[72] = words[i] = 0;
+      update(expected);
+    }
+  }
+  history.dispose();
+});
+
 test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloads, and tail growth/shrinkage', () => {
   const history = createWebGLInstanceHistory({geometry: true});
   const len = 80000; // 320 KiB (> 256 KiB SIMD scratch window + non-64B-aligned tail)

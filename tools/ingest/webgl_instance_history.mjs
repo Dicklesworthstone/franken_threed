@@ -37,24 +37,28 @@ function getSimdZeroVerifier() {
     const memory = new WebAssembly.Memory({initial: 4});
     const anyNonZero = new WebAssembly.Instance(new WebAssembly.Module(bytes), {e: {m: memory}}).exports.f;
     const scratch = new Uint8Array(memory.buffer);
-    const CHUNK = scratch.byteLength;
-    simdZeroVerifier = (buffer, byteOffset, byteLength) => {
-      let off = byteOffset;
-      const limit = byteOffset + byteLength;
-      while (off < limit) {
-        const n = Math.min(CHUNK, limit - off);
-        const n64 = n & ~63;
-        if (n64 > 0) {
-          scratch.set(new Uint8Array(buffer, off, n64), 0);
-          if (anyNonZero(0, n64) !== 0) return false;
-          off += n64;
-        } else {
-          const tail = new Uint8Array(buffer, off, n);
-          for (let i = 0; i < n; i++) if (tail[i] !== 0) return false;
-          break;
+    const chunkWords = scratch.byteLength / 4;
+    // Only the old image is known to be zero from first onwards. Work
+    // backwards so growth at first cannot discard a proven zero suffix.
+    simdZeroVerifier = (buffer, byteOffset, first, end) => {
+      while (end - first >= 16) {
+        const count = Math.min(chunkWords, end - first) & ~15;
+        const start = end - count;
+        scratch.set(new Uint8Array(buffer, byteOffset + start * 4, count * 4));
+        if (anyNonZero(0, count * 4)) {
+          // Locate the last nonzero 64-byte block in this copy. Leave
+          // that block and any unaligned prefix to the raw comparison.
+          let lo = 0, hi = count;
+          while (hi - lo > 16) {
+            const mid = ((lo + hi) >>> 1) & ~15;
+            if (anyNonZero(mid * 4, hi * 4)) lo = mid;
+            else hi = mid;
+          }
+          return start + hi;
         }
+        end = start;
       }
-      return true;
+      return end;
     };
   } catch { simdZeroVerifier = null; }
   return simdZeroVerifier;
@@ -181,9 +185,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     let start = 0, end = next.length;
     if (priorZero + 1024 <= end) {
       const verifyZero = getSimdZeroVerifier();
-      if (verifyZero && verifyZero(source.buffer, source.byteOffset + priorZero * 4, (end - priorZero) * 4)) {
-        end = priorZero;
-      }
+      if (verifyZero) end = verifyZero(source.buffer, source.byteOffset, priorZero, end);
     }
     while (end >= start + 8 && ((next[end - 1] ^ prior[end - 1]) | (next[end - 2] ^ prior[end - 2]) |
       (next[end - 3] ^ prior[end - 3]) | (next[end - 4] ^ prior[end - 4]) |
