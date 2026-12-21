@@ -208,6 +208,67 @@ test('forward draws preserve fog and background policy without assuming borrowed
   drained(f);
 });
 
+test('Studio shadows and alpha use the presented camera cut before temporal resolve', async () => {
+  const {f} = studioFixture();
+  const camera = {
+    isPerspectiveCamera: true, near: 0.1, far: 100, layers: {mask: 1},
+    projectionMatrix: {elements: [2,0,0,0, 0,2,0,0, 0,0,-1,-1, 0,0,-0.1,0]},
+    matrixWorld: {elements: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]},
+    matrixWorldInverse: {elements: [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]},
+    getEffectiveFOV() { assert.fail('use the projection captured at the draw'); },
+  };
+  const input = {scene: {}, camera, visualCamera: {}};
+  const source = f.source.render, raster = [], resolved = [];
+  let x = 0, failResolve = false;
+  f.source.render = (...args) => {
+    // The scene bridge may be the first place that has current matrices.
+    camera.matrixWorld.elements[12] = x;
+    camera.matrixWorldInverse.elements[12] = -x;
+    camera.projectionMatrix.elements[0] = 2;
+    const temporal = args[6];
+    assert.equal(temporal.taaEnabled, true);
+    raster.push([temporal.temporalFrameIndex, temporal.taaResetFrame]);
+    const result = source(...args);
+    camera.projectionMatrix.elements[0] = 20;
+    camera.matrixWorldInverse.elements[12] = 55;
+    return result;
+  };
+  const owner = await make(f, {visualPreset: 'studio', visualPipeline: {
+    zeroStorageIngress: true, jitterForFrame: () => [0, 0],
+    executeTextureFrame(_encoder, frame) {
+      resolved.push([frame.frameIndex, frame.resetHistory]);
+      assert.equal(frame.projScaleX, 0.5);
+      if (frame.frameIndex === 1 && x === 0.2) assert.equal(frame.prevClipFromCurView[12], Math.fround(0.4));
+      if (failResolve) throw Error('failed before presentation');
+      return {};
+    },
+  }});
+  const draw = (index, reset) => {
+    owner.render(input);
+    assert.deepEqual(raster.at(-1), [index, reset]);
+    assert.deepEqual(resolved.at(-1), [index, reset]);
+  };
+  try {
+    draw(0, true);
+    x = 0.2; draw(1, false);
+    x = 20; draw(2, true);
+    draw(3, false);
+    camera.layers.mask = 2; draw(4, true);
+    input.scene = {}; draw(5, true);
+    input.visualCamera = {};
+    owner.render(input, {outputEnabled: false});
+    failResolve = true;
+    assert.throws(() => owner.render(input), /failed before presentation/);
+    failResolve = false;
+    draw(6, true);
+    draw(7, false);
+    owner.resize(32, 16);
+    draw(0, true);
+    draw(1, false);
+    await owner.whenIdle();
+  } finally { owner.dispose(); }
+});
+
 test('a static camera clears its pan in command order while object motion survives until a cut', async () => {
   const {f, compute} = studioFixture();
   const pipeline = await createGpuTextureVisualPipeline(f.device, {

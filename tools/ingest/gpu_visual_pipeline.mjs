@@ -691,27 +691,46 @@ function sameVisualSelection(previous, current) {
   return true;
 }
 
-/**
- * Extracts physically accurate camera projection (`fovYRadians`, `near`, `far`,
- * `orthographic`, `orthoHalfWidth`, `orthoHalfHeight`), primary directional-light
- * directions (`sunDirection` world, `lightViewDir` view space), safe froxel fog
- * range, and automatic TAA camera-cut `resetHistory` from a live Three.js
- * `{ scene, camera }` render payload.
- */
-export function extractVisualCameraAndLightParams(input, prevState = null) {
+function captureMatrix(elements, destination) {
+  if (!destination || !(elements?.length >= 16)) return elements;
+  for (let i = 0; i < 16; i++) destination[i] = elements[i];
+  return destination;
+}
+
+// During a draw use the captured projection instead of entering a user
+// camera method. A later callback may mutate the public matrices in place.
+export function captureVisualView(input, prevState, matrices = null) {
   const camera = input && typeof input === 'object' ? (input.camera ?? null) : null;
   const scene = input && typeof input === 'object' ? (input.scene ?? null) : null;
 
-  const pm = camera?.projectionMatrix?.elements;
-  const mw = camera?.matrixWorld?.elements;
+  const pm = captureMatrix(camera?.projectionMatrix?.elements, matrices?.projection);
+  const mw = captureMatrix(camera?.matrixWorld?.elements, matrices?.world);
+  const inverse = captureMatrix(camera?.matrixWorldInverse?.elements, matrices?.inverse);
   const tracked = Boolean(prevState && typeof prevState === 'object');
   // Commit the pose with its view-projection only after scene extraction
   // succeeds. An exception from a scene getter must leave both unchanged.
   const selection = input?.nodeFrame?.visualSelection;
   const pose = {scene: input?.visualScene ?? scene, layers: camera?.layers?.mask, selection};
-  const cameraCut = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose);
+  const cameraCut = captureVisualCameraHistory(camera, input?.visualCamera ?? camera, pm, mw, prevState, pose, matrices !== null);
   const resetHistory = tracked && (cameraCut || prevState.scene !== pose.scene ||
     prevState.layers !== pose.layers || !sameVisualSelection(prevState.selection, selection));
+  return {camera, scene, pm, mw, inverse, pose, resetHistory, tracked, prevState};
+}
+
+/**
+ * Extract the projection, primary light, fog range and camera reprojection.
+ * Standalone callers advance prevState only on success.
+ */
+export function extractVisualCameraAndLightParams(input, prevState = null) {
+  const view = captureVisualView(input, prevState);
+  const result = resolveVisualView(view);
+  if (view.tracked) Object.assign(prevState, view.pose);
+  return result;
+}
+
+// A canvas keeps the next pose private until it has presented the view.
+export function resolveVisualView(view) {
+  const {camera, scene, pm, mw, inverse: mwiCam, pose, resetHistory, tracked, prevState} = view;
   const {orthographic, near, far, fovYRadians, hasMw, fx, fy, fz, ux, uy, uz} = pose;
 
   let orthoHalfWidth = 1.0;
@@ -747,7 +766,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
   let sunDirection = [0.0, 0.55, -0.835];
   let lightViewDir = [0.0, 0.55, -0.835];
   const worldToViewDir = (sx, sy, sz) => {
-    const mwi = camera?.matrixWorldInverse?.elements;
+    const mwi = mwiCam;
     if (mwi && mwi.length >= 16) {
       // Column-major upper-3x3 rotation into right-handed view space
       const vx = mwi[0] * sx + mwi[4] * sy + mwi[8] * sz;
@@ -769,7 +788,7 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
       visited += 1;
       if (!node || typeof node !== 'object' || node.visible === false) continue;
       // Layers select the light itself. Its children keep their own masks.
-      if (node.isDirectionalLight && ((node.layers?.mask ?? -1) & (camera?.layers?.mask ?? -1))) {
+      if (node.isDirectionalLight && ((node.layers?.mask ?? -1) & (pose.layers ?? -1))) {
         const inten = Number.isFinite(Number(node.intensity)) ? Number(node.intensity) : 1.0;
         if (inten > bestIntensity) {
           bestIntensity = inten;
@@ -820,7 +839,6 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
 
   let prevClipFromCurView = null;
   let previousViewDepth = null;
-  const mwiCam = camera?.matrixWorldInverse?.elements;
   let curViewProj = null;
   if (pm && pm.length >= 16 && mwiCam && mwiCam.length >= 16 && hasMw) {
     const vp = new Float32Array(16);
@@ -887,9 +905,8 @@ export function extractVisualCameraAndLightParams(input, prevState = null) {
         }
       }
     }
-    Object.assign(prevState, pose);
-    prevState.prevViewProj = curViewProj;
-    prevState.depthPlane = curViewProj ? [-mwiCam[2], -mwiCam[6], -mwiCam[10], -mwiCam[14]] : null;
+    pose.prevViewProj = curViewProj;
+    pose.depthPlane = curViewProj ? [-mwiCam[2], -mwiCam[6], -mwiCam[10], -mwiCam[14]] : null;
   }
 
   const fogNear = Math.max(near, Math.min(0.5, far * 0.25));

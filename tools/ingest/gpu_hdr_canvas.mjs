@@ -8,7 +8,7 @@ import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget, GpuRenderTargetError} from './gpu_render_target.mjs';
 import {BLOOM_RECOMBINE_WGSL, createGpuAnimationBloom} from './animation_bloom.mjs';
 import {ANIMATION_DITHER_MODES, animationOutputSettings, animationOutputColorMatrix, createGpuAnimationOutput} from './animation_output.mjs';
-import {captureVisualCameraHistory, createGpuVisualQualityPipeline, extractVisualCameraAndLightParams} from './gpu_visual_pipeline.mjs';
+import {captureVisualCameraHistory, captureVisualView, createGpuVisualQualityPipeline, extractVisualCameraAndLightParams, resolveVisualView} from './gpu_visual_pipeline.mjs';
 import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {selectThinMrtAttachmentPlan, GBUFFER_MOTION_SENTINEL, MRT_FLAG_FORWARD_INDIRECT} from './gpu_gbuffer.mjs';
 import {createGpuAutoExposure} from './gpu_auto_exposure.mjs';
@@ -129,7 +129,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
     let haloPasses = 0;
     let lastDofDispatched = false, lastStudioGroundDispatched = false;
     let convergedCache = null, lastIdleReused = false;
-    const visualCameraState = {initialized: false};
+    let visualCameraState = {initialized: false};
+    const rasterMatrices = activePreset?.taa?.enabled ? {
+      projection: new Float64Array(16), world: new Float64Array(16), inverse: new Float64Array(16),
+    } : null;
     let previousMeter = null, pendingMeter = null, exposureLocked = false;
     if (forwardExposure && !activePreset) {
       previousMeter = {initialized: false};
@@ -503,12 +506,20 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               }
             }
             const taaActiveForShadow = Boolean(activeVisualPipeline && canJitterProjection && activePreset?.taa?.enabled);
+            const firstVisualFrame = visualFrameIndex === 0;
+            let view;
+            const currentView = () => view ??= captureVisualView(input, firstVisualFrame ? {} : visualCameraState,
+              taaActiveForShadow ? rasterMatrices : null);
             const joinForward = renderer.forwardStudio && outputEnabled && !activePreset;
             const temporalShadow = activePreset || joinForward
               ? {
                   temporalFrameIndex: taaActiveForShadow ? (visualFrameIndex % 64) : 0,
                   taaEnabled: taaActiveForShadow,
-                  taaResetFrame: visualFrameIndex === 0,
+                  // The bridge may update the camera itself. Read only when
+                  // its matrices are current and share both scene phases.
+                  get taaResetFrame() {
+                    return taaActiveForShadow && outputEnabled ? currentView().resetHistory : firstVisualFrame;
+                  },
                   roomPressure: joinForward && (pressure || fallbackAdapter),
                   hillaireSkyView: activeVisualPipeline?.hillaireSkyView ?? null,
                   isCompositedAlpha: transparent === true,
@@ -636,7 +647,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                     (handles.depth.usage & 4) === 4
                       ? handles.depth
                       : null;
-                  const camLight = extractVisualCameraAndLightParams(input, visualCameraState);
+                  const camLight = resolveVisualView(currentView());
                   dofCamLight = camLight;
                   const useV15Inputs = Boolean(
                     mrtActive &&
@@ -676,7 +687,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                     } : {}),
                     targetTexture: visualOut,
                     targetView: visualView,
-                    frameIndex: visualFrameIndex++,
+                    frameIndex: visualFrameIndex,
                   };
                   const doTransparentPost = Boolean(canSplitPhases && renderMeta?.hasTransparentDraws && !renderMeta?.hasArrayViews);
                   lastTransparentPostPass = doTransparentPost;
@@ -898,6 +909,10 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 timestamp: sample?.raster ? sample.timestamp : frame.timestamp,
               }, post, bloom);
               effectLevel = nextLevel;
+              if (activeVisualPipeline) {
+                visualCameraState = view.pose;
+                visualFrameIndex++;
+              }
               // A skipped or failed presentation must not consume the next cut.
               if (meteredView) {
                 exposureLocked = authoredExposure;

@@ -602,7 +602,6 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             ...(temporalShadow ? {
               temporalFrameIndex: temporalShadow.temporalFrameIndex,
               taaEnabled: temporalShadow.taaEnabled,
-              taaResetFrame: temporalShadow.taaResetFrame === true,
               ...(temporalShadow.hillaireSkyView ? {hillaireSkyView: temporalShadow.hillaireSkyView} : {}),
               ...(temporalShadow.mipLodBias ? {mipLodBias: temporalShadow.mipLodBias} : {}),
               ...(temporalShadow.hizCuller ? {
@@ -611,7 +610,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
                 hizCullLogDepthMode: temporalShadow.hizCullLogDepthMode ?? 'webgpu',
               } : {}),
               isCompositedAlpha: temporalShadow.isCompositedAlpha === true,
-            } : {})}, temporalShadow?.continueScene);
+            } : {})}, temporalShadow?.continueScene, temporalShadow);
           entry.lastDiagnostics = entry.bridge.diagnostics;
           return entry;
         },

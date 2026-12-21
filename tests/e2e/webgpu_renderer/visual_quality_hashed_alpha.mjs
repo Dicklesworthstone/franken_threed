@@ -104,16 +104,19 @@ try {
       enc.copyTextureToBuffer({ texture: currentTex }, { buffer: activeReadBuf, bytesPerRow: bpr, rowsPerImage: H }, [W, H, 1]);
       originalSubmit([enc.finish()]);
       capturedFmt = fmt;
-      currentTex = null;
-      wantCapture = false;
     };
     const gpuErrors = [];
     device.addEventListener('uncapturederror', ev => gpuErrors.push(ev.error?.message || String(ev.error)));
     async function captureFrame(scene, camera) {
       device.pushErrorScope('out-of-memory');
       device.pushErrorScope('validation');
+      // The split glass pass can submit after acquiring the canvas and
+      // before writing it. Keep the last copy from this render only.
+      currentTex = null;
       wantCapture = true;
-      await renderer.renderAsync(scene, camera);
+      try { await renderer.renderAsync(scene, camera); }
+      finally { wantCapture = false; }
+      if (!currentTex) throw new Error('No canvas texture acquired for capture');
       const valErr = await device.popErrorScope();
       const oomErr = await device.popErrorScope();
       if (valErr) gpuErrors.push('validation: ' + valErr.message);
@@ -327,6 +330,19 @@ try {
   const csmAfter = getCsm3();
   const vpInfo = structuredClone(hostStudio.renderer.info.f3d.visualPreset);
 
+  // A camera replacement with the exact same pose still starts a new view.
+  // The mask and both leaves use deterministic coverage until history exists.
+  const replacement = s1.cam.clone();
+  const cut = await hostStudio.captureFrame(s1.scene, replacement);
+  const reset = hostStudio.renderer.info.f3d.visualPreset;
+  if (reset.hashedAlphaMaskDraws !== 0 || reset.hashedAlphaBimodalDraws !== 0)
+    throw new Error('Temporal alpha survived a camera cut');
+  const recovered = await hostStudio.captureFrame(s1.scene, replacement);
+  const resumed = hostStudio.renderer.info.f3d.visualPreset;
+  if (resumed.hashedAlphaMaskDraws !== vpInfo.hashedAlphaMaskDraws ||
+      resumed.hashedAlphaBimodalDraws !== vpInfo.hashedAlphaBimodalDraws)
+    throw new Error('Temporal alpha did not resume on the following frame');
+
   // Verify zero mutation of JS-visible material properties
   const jsUnmutated =
     s1.leafMatA.transparent === true &&
@@ -433,7 +449,7 @@ try {
     if (d > parityMaxPixelDiff) parityMaxPixelDiff = d;
   }
 
-  const totalNonFinite = s1Img.nonFinite + s2Img.nonFinite + pA.nonFinite + pB.nonFinite;
+  const totalNonFinite = s1Img.nonFinite + cut.nonFinite + recovered.nonFinite + s2Img.nonFinite + pA.nonFinite + pB.nonFinite;
   const gpuErrors = [...studioGpuErrors, ...hostParity.gpuErrors];
 
   hostParity.dispose();

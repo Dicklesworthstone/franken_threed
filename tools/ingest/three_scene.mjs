@@ -2941,7 +2941,7 @@ export async function createGpuThreeScene(device,scene,{
         // Pinned Background inserts a default-layer mesh after parent culling.
         background:backgroundOwner&&(child.layers.mask&1)!==0?backgroundOwner.capture(backgroundScene(),child):null};
   }
-  function render(camera,frame,options={},continueScene){
+  function render(camera,frame,options={},continueScene,temporalShadow){
     live();if(busy)fail('REENTRANT','A source-scene operation is already running');busy=true;
     let backgroundSubmitted=false,drawCallbacksRan=false;
     const publicRenderer=programRoute()?shadowRenderer():null;
@@ -3027,6 +3027,7 @@ export async function createGpuThreeScene(device,scene,{
         backgroundOwner?.check();
       }
       const lighting=cameraFrame(camera,options.matricesUpdated===true,options.taaJitter??null);lighting.lights=[];
+      const taaResetFrame=(temporalShadow??options).taaResetFrame===true;
       // Evaluate non-mutating auto-staging plan AFTER root.updateMatrixWorld() has run!
       let frameStagingPlan=null;
       if(shadowEnabled&&shadowStagingMode!=='none'){
@@ -3398,7 +3399,7 @@ export async function createGpuThreeScene(device,scene,{
         if(box.min[0]<=box.max[0])casterBounds=box;
       }
       const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
-        ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame:options.taaResetFrame===true,casterBounds,receiverFar})
+        ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame,casterBounds,receiverFar})
         : shadowSpotLayers?shadowOwner.capture(camera,{spots:frameStagingPlan.spots.map(source=>({source,lightIndex:lightSources.indexOf(source)}))})
         : shadowOwner.capture(camera,{
             stagingPlan:frameStagingPlan,casterBounds,
@@ -3873,7 +3874,7 @@ export async function createGpuThreeScene(device,scene,{
           }
         }
       }
-      const temporalHashedNow=hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive&&options.taaResetFrame!==true;
+      const temporalHashedNow=hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive&&!taaResetFrame;
       const temporalHashFrame=(options.temporalFrameIndex??0)%64;
       let hashedAlphaMaskDraws=0,hashedAlphaBimodalDraws=0;
       for(const {item,view} of executions()){
