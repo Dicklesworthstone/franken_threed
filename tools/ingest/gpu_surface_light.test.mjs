@@ -1873,6 +1873,33 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
         read.unmap();
       }
       wall.scale.setScalar(1);
+      // A single chart row in shade, then the inverse. Opposite edges
+      // have almost zero net gradient. Check the full cross section.
+      const strips=[];
+      for(const slit of [false,true]){
+        patch(1,383,slit?0:.0125);
+        const panels=[floor];
+        for(const dx of slit?[-3.03,3.03]:[0]){
+          const bar=new T.Mesh(new T.PlaneGeometry(slit?6:.06,12),wall.material);
+          // Half a texel plus the sun's horizontal shift at this height.
+          bar.position.set(1/32+.0031+dx,.5,0);bar.rotation.x=Math.PI/2;
+          bar.updateMatrixWorld();panels.push(bar);
+        }
+        owner.update(panels,[],[0,1,2],null,0,null,scene,rot);
+        const enc=device.createCommandEncoder();owner.encode(enc);
+        const [w,h]=owner.chartSize(0),n=w*h;
+        enc.copyBufferToBuffer(b,(32+32*32)*4,read,0,n*48);copyChart(enc,n);
+        device.queue.submit([enc.finish()]);
+        await read.mapAsync(1,0,n*52);
+        const data=new Float32Array(read.getMappedRange(0,n*52));
+        const profile=[];
+        for(let y=h/2-4;y<=h/2+4;y++){
+          let ordinary=0,filtered=0;
+          for(let i=y*w;i<(y+1)*w;i++){ordinary+=tent(data,w,h,i);filtered+=data[12*n+i];}
+          profile.push([ordinary/w,filtered/w]);
+        }
+        strips.push({slit,w,h,rays:owner.diagnostics.samples,profile});read.unmap();
+      }
       // A black vertical wall receives one bounce from the grey floor.
       // The patch lies entirely in front of the wall, so every point of
       // the floor receives the same irradiance until the roof covers it.
@@ -1955,10 +1982,10 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       const cells=new Float32Array(read.getMappedRange(0,bytes));
       const finite=cells.every(Number.isFinite) && cells[28220*12+4]>0 && owner.diagnostics.samples===64;
       read.unmap();read.destroy();resolved.destroy();b.destroy();
-      return {errors,scheduleError,hdr,pairs,bounce,shadow,indirect,leak,replaced,finite};
+      return {errors,scheduleError,hdr,pairs,bounce,shadow,strips,indirect,leak,replaced,finite};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
-    const {errors,scheduleError,hdr,pairs,bounce,shadow,indirect,leak,replaced}=result.result;
+    const {errors,scheduleError,hdr,pairs,bounce,shadow,strips,indirect,leak,replaced}=result.result;
     t.diagnostic(JSON.stringify({adapter:chrome.adapterInfo,...result.result}));
     assert.ok(result.result.finite,'grazing bounce leaves finite chart values');
     assert.deepEqual(errors.map(e=>e.rays),[8,64,8,64,8,64,8,64]);
@@ -1988,6 +2015,12 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU chart sky converges against co
       assert.equal(s.dark,s.w*(s.h/2-1));
       assert.ok(s.edge<.002,JSON.stringify(s));
       assert.ok(s.rays===8?s.ratio<.6:s.delta<1e-6,JSON.stringify(s));
+    }
+    assert.deepEqual(strips.map(s=>[s.slit,s.w,s.h,s.rays]),[[false,96,96,8],[true,96,96,8]]);
+    for(const {slit,profile} of strips){
+      const contrast=profile[4][0]-profile[0][0];
+      assert.ok((slit?contrast:-contrast)>.08);
+      for(const [ordinary,filtered] of profile)assert.ok(Math.abs(filtered-ordinary)<.006,JSON.stringify(profile));
     }
     assert.deepEqual(indirect.map(s=>s.rays),[8,64,128]);
     for(const e of indirect)assert.ok(e.rays===128?e.delta<1e-6:e.ratio<.85,JSON.stringify(e));

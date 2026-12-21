@@ -1658,13 +1658,15 @@ fn resolve_main(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_ind
 
 // Early HDR bounces use a separable 9x9 tent in place of the regular
 // resolve. The 8x8 group shares a four-texel border within this face.
-// Two 16x16 tiles, two 8x16 row buffers and tile_sun total 13,888 bytes.
+// Two 16x16 tiles, the three 8x16 row buffers and tile_sun fit in 16 KiB.
+const HDR_PREVIEW_BYTES=2*256*16+128*(16+16+8)+100*16;
 const HDR_PREVIEW_SAMPLES=128;
 const hdrResolve=/* wgsl */ `
 var<workgroup> hdr_bounce:array<vec3f,256>;
 var<workgroup> hdr_sky:array<vec3f,256>;
 var<workgroup> bounce_rows:array<vec4f,128>;
 var<workgroup> sky_rows:array<vec4f,128>;
+var<workgroup> sky_support:array<vec2f,128>; // lit weight and minimum luminance
 @compute @workgroup_size(64)
 fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_index) lane:u32){
   // A sky lights every chart. Bakes that skip completed faces have no sky.
@@ -1706,6 +1708,8 @@ fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_inde
     let base=(row/8u)*16u+row%8u;
     var h=vec4f(0);
     var sky=vec4f(0);
+    var hits=0.0;
+    var low=1e30;
     for(var x=0u;x<9u;x++){
       let dx=f32(x)-4.0;
       let w=5.0-abs(dx);
@@ -1713,18 +1717,21 @@ fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_inde
       if(bright){
         let s=hdr_sky[base+x];
         let l=power(s);
+        hits+=select(0.0,w,l>0.0);
+        low=min(low,l);
         sky+=vec4f(s,l*dx)*w;
         h.w+=l*l*w;
       }
     }
     bounce_rows[row]=h;
-    if(bright){sky_rows[row]=sky;}
+    if(bright){sky_rows[row]=sky;sky_support[row]=vec2f(hits,low);}
   }
   workgroupBarrier();
   let xy=vec2u(lane%8u,lane/8u);
   let idx=chart_index(c,origin+xy);
   let first=xy.y*10u+xy.x;
   let corner=(xy.y+3u)*16u+xy.x+3u;
+  var visible=0.0;
   var sum=vec3f(0);
   var daylight=vec3f(0);
   var sunSum=vec3f(0);
@@ -1734,12 +1741,15 @@ fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_inde
       let weight=select(1.0,2.0,x==1u)*select(1.0,2.0,y==1u);
       sum+=hdr_bounce[k]*weight;
       daylight+=hdr_sky[k]*weight;
+      if(bright && any(hdr_sky[k]>vec3f(0))){visible+=weight;}
       if(ROOM_MIXED){sunSum+=tile_sun[first+10u*y+x]*weight;}
     }
   }
   var v=vec4f(0);
   var sky=vec4f(0);
   var vertical=0.0;
+  var hits=0.0;
+  var darkest=1e30;
   for(var y=0u;y<9u;y++){
     let dy=f32(y)-4.0;
     let w=5.0-abs(dy);
@@ -1748,6 +1758,9 @@ fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_inde
       let s=sky_rows[lane+8u*y];
       sky+=s*w;
       vertical+=power(s.rgb)*dy*w;
+      let support=sky_support[lane+8u*y];
+      hits+=support.x*w;
+      darkest=min(darkest,support.y);
     }
   }
   // Do not add light to a channel blocked throughout the original footprint.
@@ -1760,10 +1773,19 @@ fn resolve_hdr(@builtin(workgroup_id) group:vec3u,@builtin(local_invocation_inde
     // fraction of luminance variance explained by a linear gradient.
     let broad=sky.rgb/625.0;
     let mean=power(broad);
+    let secondMoment=v.w/625.0;
     let covariance=vec2f(sky.w,vertical)/625.0;
-    let slope=dot(covariance,covariance)/max(1e-12,4.0*(v.w/625.0-mean*mean));
-    let keep=max(smoothstep(0.0625,0.25,slope),smoothstep(8.0,64.0,samples));
-    direct=select(vec3f(0),mix(broad,direct,keep),daylight>vec3f(0));
+    let slope=dot(covariance,covariance)/max(1e-12,4.0*(secondMoment-mean*mean));
+    // Opposite edges of a thin shadow cancel in the gradient. Protect
+    // dark gaps where the surrounding light is consistent. A few rare
+    // hits have low mean² / second moment even in a uniformly lit region.
+    let consistency=mean*mean/max(1e-12,secondMoment);
+    let gap=smoothstep(0.4,0.65,consistency)*(1.0-smoothstep(0.1,0.3,darkest/max(1e-8,mean)));
+    let keep=max(gap,max(smoothstep(0.0625,0.25,slope),smoothstep(8.0,64.0,samples)));
+    // Smooth the brightness of lit texels, retaining the 3x3 fraction
+    // that received light. A narrow sunbeam keeps its width and energy.
+    let filtered=sky.rgb*(visible/(16.0*max(hits,1.0)));
+    direct=select(vec3f(0),mix(filtered,direct,keep),daylight>vec3f(0));
   }
   let lit=bounce+direct;
   room.radiance[idx]=vec4f(select(lit,sunSum/16.0,second),room.radiance[idx].w);
@@ -5980,7 +6002,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   const supportWords=hasSupport && !filteredContacts?CONTACT*CONTACT/2:4;
   const skyWidth=detailedSky?SKY_DETAIL:SKY_BASE;
   const skyWords=water || panorama?skySize(skyWidth):4;
-  const hdrPreview=skyWords>4 && (device.limits?.maxComputeWorkgroupStorageSize??16384)>=13888;
+  const hdrPreview=skyWords>4 && (device.limits?.maxComputeWorkgroupStorageSize??16384)>=HDR_PREVIEW_BYTES;
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
