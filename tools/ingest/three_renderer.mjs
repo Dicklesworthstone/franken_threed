@@ -3439,13 +3439,16 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         };
         const textures = nodeFrame?.textureOwner, storage = nodeFrame?.storageOwner;
         const resources = () => {
-          if (nodeFrame) nodeFrame = {...nodeFrame, draws: nodeFrame.draws.map(draw => ({...draw,
+          // A uniform-only draw has no leases to resolve. Keep the immutable
+          // capture even when other draws in the frame do need resources.
+          if (nodeFrame) nodeFrame = {...nodeFrame, draws: nodeFrame.draws.map(draw =>
+            !draw.nodeIndirect && !draw.nodeTextures.length && !draw.nodeStorage.length ? draw : {...draw,
             nodeIndirect: draw.nodeIndirect ? {...storage.resolve(draw.nodeIndirect.lease),
               offsets: draw.nodeIndirect.offsets, skip: draw.nodeIndirect.skip} : null,
             nodeResources: [
               ...draw.nodeTextures.map(({group, binding, lease}) => ({group, binding, resource: textures.resolve(lease)})),
               ...draw.nodeStorage.map(({group, binding, lease}) => ({group, binding, resource: storage.resolve(lease)})),
-            ]}))};
+            ]})};
           issue();
         };
         const readStorage = () => storage && nodeFrame.storageUses.length

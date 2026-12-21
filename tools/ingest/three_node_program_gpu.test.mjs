@@ -667,6 +667,24 @@ test('uniform-only preparation follows arena pages even when dynamic offsets rep
     assert.ok(uniformBytes(draws[i], binding).every(value => value === i));
 });
 
+test('stable offsets survive new uniform bytes but a second use gets its own slice', async t => {
+  const f = rig(t), record = await f.add([], {nodeProgram: multiUniformProgram(f)});
+  const first = f.stage(record, [11]);
+  f.owner.prepare(); f.owner.write();
+  const offsets = first.nodeProgram.groups[0].offsets;
+  assert.ok(Object.isFrozen(offsets));
+  f.owner.begin();
+  const warm = f.stage(record, [13]), next = f.stage(record, [17]);
+  f.owner.prepare(); f.owner.write();
+  assert.equal(warm.nodeProgram.groups[0].offsets, offsets);
+  assert.deepEqual(offsets, [0, 0]);
+  assert.deepEqual(next.nodeProgram.groups[0].offsets, [512, 512]);
+  for (const binding of [1, 5]) {
+    assert.ok(uniformBytes(warm, binding).every(value => value === 13));
+    assert.ok(uniformBytes(next, binding).every(value => value === 17));
+  }
+});
+
 test('uniform-only draws reuse binding ranges without aliasing a different packing of the same layout', async t => {
   const f = rig(t), first = multiUniformProgram(f), padded = multiUniformProgram(f);
   padded.groups[0].uniforms[0].offset = 512;

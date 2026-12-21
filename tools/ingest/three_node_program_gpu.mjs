@@ -164,7 +164,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     const arena = uniforms.length ? arenaAt(index) : null;
     arena?.checkPacketSize(byteLength);
     const dynamicCount = uniforms.filter(member => member.dynamic).length;
-    return {index, byteLength, arena, dynamicCount, sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
+    return {index, byteLength, arena, dynamicCount, offsets: NO_RESOURCES,
+      sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
       resources: entries.filter(entry => entry.buffer?.type !== 'uniform'),
       arenaLayout: dynamicCount === 1 && entries.length === 1 && uniforms[0].binding === 0 &&
         uniforms[0].offset === 0 && entries[0].visibility === 3};
@@ -492,7 +493,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const groups = record.groups.map((group, index) => {
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms) : null;
-      const offsets = Object.freeze(Array(group.dynamicCount).fill(packet?.offset));
+      // Only the integer offsets repeat. Every use still stages its own bytes
+      // and resolves the bind group against the selected page and resources.
+      if (group.dynamicCount && group.offsets[0] !== packet.offset)
+        group.offsets = Object.freeze(Array(group.dynamicCount).fill(packet.offset));
+      const offsets = group.offsets;
       if (group.arenaLayout) return {...packet, offsets};
       const output = {group: null, offset: packet?.offset ?? null, offsets};
       pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});
