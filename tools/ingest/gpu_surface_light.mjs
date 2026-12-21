@@ -76,6 +76,7 @@ struct Room {
   boxCount: vec4f, // x = count, y = incomplete refraction, z = submerged draws, w = pool shelter
   boxes: array<ContactBox,${BOX_LIMIT}>,
   exterior: array<vec4f,6>, // inverse rotation and flags, two disjoint caps, radial shapes
+  hemisphere: array<vec4f,3>, // RGB rows of world-space gradient and spherical mean
   panorama: array<u32,ROOM_SKY_WORDS>,
   // Projected, tinted intervals. One dummy entry for rooms without glazing.
   columns: array<vec2u>,
@@ -117,9 +118,21 @@ fn sky_level(uv:vec2f,width:i32,start:u32,robust:bool) -> vec3f {
   let sample=mix(a,b,f.y);
   return sample.rgb/sample.w;
 }
+fn analytic_sky(base:vec3f,d:vec3f,factor:f32) -> vec3f {
+  if(room.exterior[5].z==0.0){return base*factor;}
+  // Only the inferred ambient and solar sky use the world-up falloff.
+  // Each hemisphere instead interpolates its own ground and sky colors
+  // along its light axis. The base already contains their combined mean.
+  let r=room.hemisphere[0];
+  let g=room.hemisphere[1];
+  let b=room.hemisphere[2];
+  let mean=vec3f(r.w,g.w,b.w);
+  let slope=vec3f(dot(r.xyz,d),dot(g.xyz,d),dot(b.xyz,d));
+  return max(base-mean,vec3f(0))*factor+max(mean+slope,vec3f(0));
+}
 fn filtered_sky(d:vec3f,cone:f32,secondary:bool) -> vec3f {
   if(ROOM_SKY_WORDS<=4u || room.exterior[0].w==0.0){
-    return room.sky.rgb*(0.38+0.62*max(0.0,d.y));
+    return analytic_sky(room.sky.rgb,d,0.38+0.62*max(0.0,d.y));
   }
   let r=vec3f(dot(room.exterior[0].xyz,d),dot(room.exterior[1].xyz,d),dot(room.exterior[2].xyz,d));
   // The same longitude and latitude as the visible panorama. Wrap only
@@ -1374,7 +1387,7 @@ fn bake_main(@builtin(global_invocation_id) gid: vec3u) {
             var sun=scatter;
             if(room.exterior[0].w==0.0){
               let factor=0.38+0.62*max(0.0,d.y);
-              incoming=room.ambient.rgb*factor;
+              incoming=analytic_sky(room.ambient.rgb,d,factor);
               sun+=room.sunlight.rgb*vec3f(0.085,0.15,0.31)*factor;
             }else{incoming=outdoor_light(d);}
             // Route the unattenuated source first. Both fields share the
@@ -3208,7 +3221,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       let scatter=1.0-smoothstep(0.48,1.0,p.color.w);
       glossyCorrection*=scatter;
       relief*=scatter;
-      indirect=scatter*(indirect+p.color.w*(room.sky.rgb+room.sunlight.rgb*back*0.31830989));
+      indirect=scatter*(indirect+p.color.w*(analytic_sky(room.sky.rgb,-n,1)+room.sunlight.rgb*back*0.31830989));
     }
     // Vary finish in surface space. Keep photographic color in its own map.
     if(p.n.w==1.0 && p.color.w==0.0 && p.emission.w==0.0){
@@ -3482,7 +3495,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     let variance=0.000045+subpixel+finish*finish*finish*finish;
     let solar=surface_sun(origin,sparkleN);
     var glints=solar*water_gloss(sparkleN,v,room.sun.xyz,variance);
-    var foamLight=room.sky.rgb+solar*0.31830989;
+    var foamLight=analytic_sky(room.sky.rgb,sparkleN,1)+solar*0.31830989;
     let delta=room.lamp.xyz-origin;
     if(delta.y>0.0 && any(room.lampColor.rgb>vec3f(0))){
       let lamp=lamp_flux(origin,sparkleN);
@@ -3564,7 +3577,7 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
     let panel=room.panels[h.id];
     let normal=faceForward(panel.n.xyz,d,panel.n.xyz);
     // The only panel cannot occlude itself.
-    let flux=0.14*room.sky.rgb+0.31830989*room.sunlight.rgb*max(0.0,dot(normal,room.sun.xyz));
+    let flux=analytic_sky(room.sky.rgb,normal,0.14)+0.31830989*room.sunlight.rgb*max(0.0,dot(normal,room.sun.xyz));
     let rim=pow(1.0-saturate(dot(-d,normal)),5.0);
     reflected=mix(panel.tex_v.rgb,vec3f(panel.tex_u.x),rim);
     surface=panel_emission(u32(h.id),panel,h.uv,dot(normal,panel.n.xyz)<0.0,vec2f(cone),vec3f(1))
@@ -3581,7 +3594,7 @@ fn prop_light(in:Vertex,n:vec3f,view:vec3f,diffuse:vec3f) -> vec3f {
     }else{
       let point=in.x+d*h.t;
       let normal=faceForward(panel.n.xyz,d,panel.n.xyz);
-      let flux=0.14*room.sky.rgb+0.31830989*direct_sun(point,normal);
+      let flux=analytic_sky(room.sky.rgb,normal,0.14)+0.31830989*direct_sun(point,normal);
       let texel=panel_level(panel,h.uv,true).rgb;
       let emission=panel_emission(u32(h.id),panel,h.uv,dot(normal,panel.n.xyz)<0.0,vec2f(in.rough*in.rough),texel);
       gloss=emission+panel.color.rgb*texel*mix(flux,gloss,panel.color.w);
@@ -3620,7 +3633,7 @@ ${water?`
   let sun=pool_ray(in.x);
   let entry=in.x+sun.w*sun.xyz;
   let direct=room.sunlight.rgb*max(dot(n,sun.xyz),0.0)*pool_irradiance(sun)*room_visibility(entry,room.sun.xyz,1e8)*medium_filter(sun.w);
-  let flux=room.sky.rgb*(0.22+0.13*n.y)+(direct+lamp_flux(in.x,n))*0.31830989;
+  let flux=analytic_sky(room.sky.rgb,n,0.22+0.13*n.y)+(direct+lamp_flux(in.x,n))*0.31830989;
   let p=room.panels[u32(room.optics.x)-1u];
   let depth=saturate((p.center.y-in.x.y)/(-p.n.w));
   let contact=1.0-0.58*smoothstep(0.84,1.0,depth);
@@ -3678,7 +3691,7 @@ ${water?`
   if(all(transmission==vec3f(0))){discard;}
   let n=faceForward(normal,ray,normal);
   let direct=direct_sun(in.x,n)+lamp_flux(in.x,n);
-  let flux=room.sky.rgb*(0.21+0.16*n.y)+direct*0.31830989;
+  let flux=analytic_sky(room.sky.rgb,n,0.21+0.16*n.y)+direct*0.31830989;
   let view=-normalize(ray);
   var color=prop_light(in,n,view,flux);
   ${water?`if(p.n.w<0.0){
@@ -3727,7 +3740,7 @@ fn splat(index:vec3i,c:vec3f,w:f32){
   if(any(abs(in.uv-0.5)>=vec3f(0.5))){return;}
   let n=normalize(select(raw,-raw,front));
   let x=p+room.bounds.xyz+2.0*room.bounds.w-0.5/volume_scale();
-  let flux=room.sky.rgb*(0.2+0.13*n.y)+direct_sun(x+n*room.state.z,n)*0.31831;
+  let flux=analytic_sky(room.sky.rgb,n,0.2+0.13*n.y)+direct_sun(x+n*room.state.z,n)*0.31831;
   let color=saturate(in.color.rgb*flux*0.25);
   let t=voxel[axis]-0.5;
   var cell=vec3i(voxel);
@@ -5725,7 +5738,7 @@ export function createSurfaceLight(device,{glossy=false,glazing=false,layered=fa
   const optics=new Float32Array(4+6*WAKES), uploaded=optics.slice();
   const rimWater=new Float32Array(water?8*(RIM_BINS+1):4);
   const boxes=new Float32Array(4+16*BOX_LIMIT), lastBoxes=boxes.slice();
-  const exterior=new Float32Array(24);
+  const exterior=new Float32Array(36),hemisphere=new Float32Array(12);
   // The optional sun field shares one binding with the charts, contacts and
   // sky. Decide before generating WGSL or sizing a second filtered probe field.
   let tailBytes=chartData.byteLength+4*supportWords+optics.byteLength+rimWater.byteLength+
@@ -6438,7 +6451,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       optics[3]=Math.min(depth,size*0.55);
       disturb(meshes,at,size);
     }
-    let sun=null, lamp=null;
+    let sun=null, lamp=null, hasHemisphere=false;
     for(const l of lights){
       if(!(l.intensity>0))continue;
       if(l.type==='directional' && (!sun || sun.intensity<l.intensity))sun=l;
@@ -6446,10 +6459,37 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
         if(!lamp || (l.type==='spot' && lamp.type!=='spot') ||
            (l.type===lamp.type && l.intensity>lamp.intensity))lamp=l;
       }
-      if(l.type==='ambient'||l.type==='hemisphere'){
+      if(l.type==='hemisphere' && !skyRecord){
+        independentSky=true;
+        if(!hasHemisphere){hemisphere.fill(0);hasHemisphere=true;}
+        // Sum the three affine color functions once. Match the direct
+        // light packet even for directions outside the f32 range.
+        const [x,y,z]=l.direction??[0,1,0],scale=Math.max(Math.abs(x),Math.abs(y),Math.abs(z));
+        if(!scale)continue;
+        const length=Math.hypot(x/scale,y/scale,z/scale);
+        for(let i=0;i<3;i++){
+          const sky=l.color[i],ground=l.groundColor?.[i]??0;
+          const slope=(sky-ground)*l.intensity/(2*Math.PI*length);
+          hemisphere[4*i]+=x/scale*slope;
+          hemisphere[4*i+1]+=y/scale*slope;
+          hemisphere[4*i+2]+=z/scale*slope;
+          hemisphere[4*i+3]+=(sky+ground)*l.intensity/(2*Math.PI);
+        }
+      }else if(l.type==='ambient'||l.type==='hemisphere'){
         independentSky=true;
         for(let i=0;i<3;i++)next[12+i]+=l.color[i]*l.intensity/Math.PI;
       }
+    }
+    if(hasHemisphere){
+      for(let i=0;i<3;i++)next[12+i]+=hemisphere[4*i+3];
+      if(!exterior[22] || hemisphere.some((v,i)=>v!==exterior[24+i])){
+        exterior.set(hemisphere,24);
+        exterior[22]=1;
+        transformUpload=dirty=true;
+      }
+    }else if(exterior[22]){
+      exterior[22]=0;
+      transformUpload=dirty=true;
     }
     const fill=!!skyRecord || !!(next[12] || next[13] || next[14]);
     if(count){

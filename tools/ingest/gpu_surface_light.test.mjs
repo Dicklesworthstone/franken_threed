@@ -730,6 +730,13 @@ test('a lamp alone updates the beam without scheduling empty diffuse batches',()
     assert.deepEqual(frame(fill),[768,8,'beam_main','bake_main']);
     assert.deepEqual(frame(fill),[768,16,'bake_main']);
     assert.deepEqual(frame(),beam);
+    const hemi={type:'hemisphere',color:[0,0,0],groundColor:[0,1,0],direction:[0,-1,0],intensity:1};
+    assert.deepEqual(frame(hemi),[768,8,'beam_main','bake_main'],'the ground alone supplies light');
+    hemi.direction[1]=-1e250;
+    assert.deepEqual(frame(hemi),[768,16,'bake_main'],'only the unit axis matters');
+    hemi.direction[1]=1e-250;
+    assert.deepEqual(frame(hemi),[768,8,'beam_main','bake_main'],'same mean, opposite direction');
+    assert.deepEqual(frame(),beam);
     wall.material.emissive.setRGB(4,0,0);
     assert.deepEqual(frame(),[768,8,'beam_main','area_main','bake_main']);
     wall.material.emissive.setRGB(0,0,0);
@@ -2235,6 +2242,17 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       // Double daylight during convergence, then halve it after convergence.
       const daylight=[],sun={type:'directional',direction:[0,-1,0],color:[1,1,1]};
       const tile=floor.clone();tile.position.x+=2;tile.updateMatrixWorld();
+      // The expected direction of a cosine-weighted ray is 2/3 of
+      // the normal. Test the full RGB gradient on this unobstructed floor.
+      const hemispheres=[],hemi={type:'hemisphere',intensity:Math.PI,color:[1,0,0],groundColor:[0,0,1]};
+      lights.push(hemi);
+      for(const axis of [[0,1,0],[0,-1,0],[3,4,0]]){
+        hemi.direction=axis;
+        if(axis[0])lights.push({...hemi,direction:[0,-1,0],color:[0,0,0],groundColor:[0,1,0]});
+        for(let i=0;i<7;i++)frame(0,[floor,tile]);
+        hemispheres.push((await sample(0,[floor,tile])).slice(0,3));
+      }
+      lights.length=1;
       const pressureSamples=[];
       for(const [frames,intensity] of [[1,1],[2,2],[94,2],[1,1]]){
         sun.intensity=intensity;
@@ -2253,7 +2271,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       }
       const sky={type:'ambient',color:[1,0,0],intensity:.5};
       sun.color=[0,1,0];
-      lights.push(sun,sky);
+      lights.push(sun,sky,{...hemi,intensity:.5});
       const mixed=[];
       for(const power of [1,2,1]){
         sun.intensity=power;
@@ -2331,7 +2349,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const afterBox=await sample(0,two),boxSamples=owner.diagnostics.samples;
       results.destroy();sweep.destroy();
       output.destroy();read.destroy();for(const resource of resources)resource.destroy();
-      return {pairs,values,changed,bad,times,narrow,oblique,heights,positions,deficits,daylight,pressureSamples,
+      return {pairs,values,changed,bad,times,narrow,oblique,heights,positions,deficits,hemispheres,daylight,pressureSamples,
         mixed,restarted,filtered,fades,freshFade,warm,warmSamples,isolated,combined,ordered,reversed,beforeBox,afterBox,boxSamples};
     }`);
     assert.ok(result.ok,result.error);
@@ -2341,6 +2359,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.ok(Math.max(...result.result.deficits)<1e-5,'missing panel light '+JSON.stringify(result.result.deficits));
     assert.deepEqual(result.result.daylight.map(s=>s.samples),[8,16,768,768]);
     assert.deepEqual(result.result.pressureSamples,[12,16]);
+    const expected=[[5/6,0,1/6],[1/6,0,5/6],[.5+4/15,5/6,.5-4/15]];
+    assert.equal(result.result.hemispheres.length,expected.length);
+    for(const [j,rgb] of result.result.hemispheres.entries()){
+      assert.ok(rgb.every((v,i)=>Math.abs(v-expected[j][i])<.005),JSON.stringify({j,rgb}));
+    }
     const [dim,bright,restored]=result.result.mixed;
     assert.deepEqual(restored,dim);
     assert.equal(bright.frames,dim.frames);
@@ -2424,7 +2447,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.equal(axis,1);
     const ramp=(Math.cos(.0000875)-Math.cos(.0001))/(Math.cos(.000075)-Math.cos(.0001));
     assert.ok(Math.abs(penumbra-ramp*ramp*(3-2*ramp))<1e-5);
-    t.diagnostic(JSON.stringify({changed,bad,times}));
+    t.diagnostic(JSON.stringify({changed,bad,times,hemispheres:result.result.hemispheres}));
     assert.equal(bad,0);
     assert.ok(changed>0);
     let index=0;

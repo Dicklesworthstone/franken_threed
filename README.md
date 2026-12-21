@@ -530,6 +530,11 @@ its rotation and intensity control the light independently of the view.
 Studio counts that light once. A separate environment takes precedence
 for lighting in dry rooms. The window view keeps the authored blur.
 
+When the room solver has no panorama, it estimates incoming light from
+each `HemisphereLight` by blending its ground and sky colors along its
+world-space direction. Turning the light changes both polished reflections
+and bounced light. Studio combines the gradients into 48 bytes per room.
+
 Use a readable RGBA byte panorama or a 2:1 linear half-float or float
 `DataTexture` with `EquirectangularReflectionMapping`. Set
 `texture.needsUpdate = true` after editing pixels or resizing the image.
