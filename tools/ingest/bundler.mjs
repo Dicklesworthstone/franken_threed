@@ -303,6 +303,7 @@ export function f3dRollupPlugin(options = {}) {
     if (extension !== ".gltf" && extension !== ".glb") {
       const refId = context.emitFile({
         type: "asset", name: path.basename(assetPath), source, originalFileName: assetPath,
+        ...(assetPath === options.rustCoreBinaryPath ? {fileName: RUST_CORE_BINARY} : {}),
       });
       emittedAssetsByPath.set(assetPath, refId);
       moduleAssetRefIds.add(refId);
@@ -928,6 +929,8 @@ export function f3dRollupPlugin(options = {}) {
  */
 const ROUTED_RENDERER_PREFIX = "\0f3d-renderer-route:";
 const RUST_CORE_LOADER_ID = "\0f3d-rust-core-loader";
+export const RUST_CORE_ENTRY = "f3d_wasm/f3d_runtime.js";
+export const RUST_CORE_BINARY = "f3d_wasm/f3d_runtime_bg.wasm";
 const THREE_RENDERER_URL = new URL("./three_renderer.mjs", import.meta.url).href;
 // These anchors operate on a verified r186 renderer build in the emitted
 // bundle only. Preserve public ShaderChunk strings, native objects, renderer
@@ -1294,7 +1297,7 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
   rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
   probeAdapter = false, surfaceLighting = false }) {
-  const runtime = "./f3d_wasm/f3d_runtime.js";
+  const runtime = "./" + RUST_CORE_ENTRY;
   // Expanded ShaderLib sources repeat entire chunks. Decode a large table
   // once, synchronously, so the first draw still has no async boundary.
   const codecId = "\0f3d:shader-inflate";
@@ -1601,6 +1604,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
     orderedEntryIds.push(entryUrl);
   }
 
+  const rustCoreModule = options.rendererRoute?.rustCoreModuleUrl;
   const routePlugin = options.rendererRoute ? rendererRoutePlugin({...options.rendererRoute,
     rustTransformBatches: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('transformBatches'))),
     rustMarchingCubesFields: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('marchingCubes'))),
@@ -1690,6 +1694,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         }),
         f3dRollupPlugin({
           target,
+          rustCoreBinaryPath: rustCoreModule && fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustCoreModule)),
           surfaceModule: options.surfaceModule,
           soleModuleScript,
           _numericRuntime: marchingPlugin,
@@ -1730,6 +1735,10 @@ export async function bundleWithRollup(entryPath, options = {}) {
       // r186 applications use native import attributes; Rollup's default
       // legacy `assert` syntax is rejected by current supported hosts.
       importAttributesKey: "with",
+      // Use the public module URL for the renderer's lazy import as well.
+      // Two URLs would give wasm-bindgen two independent instance caches.
+      ...(rustCoreModule ? {chunkFileNames: chunk =>
+        chunk.facadeModuleId === rustCoreModule ? RUST_CORE_ENTRY : "[name]-[hash].js"} : {}),
       // A library called during module evaluation can import a lazy module
       // sharing one of its static helpers. Merging that helper into the caller's
       // async chunk makes the lazy module wait for the caller that awaits it.

@@ -93,6 +93,7 @@ try {
   if(workerData.gated){await Promise.race([atConstructor,pending]);
     before={evaluations:host.evaluations,initializations:host.initializations,fetches:host.fetches.slice()};release();}
   const module=await pending;
+  if(workerData.runtime)await import(workerData.runtime);
   parentPort.postMessage({ok:true,before,observed:module.observed,
     evaluations:host.evaluations,initializations:host.initializations,fetches:host.fetches});
 } catch(error){parentPort.postMessage({ok:false,message:error.message,
@@ -212,8 +213,13 @@ test('routed Rust core initializes lazily once after relocation and standalone p
   assert.equal(result.rustCore.instanceScope, 'routed-renderers');
   assert.equal(result.rustCore.implementationOwner, 'rust-wasm-program-uniform-allocation');
   assert.equal(result.rustCore.component, 'program-uniform-allocation');
+  assert.deepEqual(result.emittedFiles.filter(file => file.endsWith('.wasm')), [result.rustCore.wasmBinary]);
+  assert.equal(result.chunks.find(chunk => chunk.facadeModuleId ===
+    pathToFileURL(path.join(f.pkg, 'f3d_runtime.js')).href)?.fileName, result.rustCore.wasmEntry);
   const packed = path.join(f.root, 'standalone.html');
-  packHtml(path.join(f.out, 'index.html'), packed);
+  const assets = [];
+  packHtml(path.join(f.out, 'index.html'), packed, {onWasmAsset: (file, bytes) => assets.push([file, bytes])});
+  assert.deepEqual(assets, [[path.join(f.out, result.rustCore.wasmBinary), result.rustCore.wasmBytes]]);
   const standalone = await packedEntry(packed);
   fs.renameSync(f.sourceDir, path.join(f.root, 'source-unavailable'));
   fs.renameSync(f.pkg, path.join(f.root, 'package-unavailable'));
@@ -221,7 +227,8 @@ test('routed Rust core initializes lazily once after relocation and standalone p
   const expected = {ok: true, before: {evaluations: 0, initializations: 0, fetches: []},
     observed: {native: true, first: true, second: true, component: 'program-uniform-allocation'},
     evaluations: 1, initializations: 1};
-  assert.deepEqual(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true}),
+  assert.deepEqual(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true,
+    runtime: pathToFileURL(path.join(relocated, result.rustCore.wasmEntry)).href}),
     {...expected, fetches: ['file:']});
   fs.renameSync(relocated, path.join(f.root, 'output-unavailable'));
   assert.deepEqual(await execute(standalone), {...expected, fetches: ['data:']});
@@ -503,6 +510,13 @@ test('incompatible Rust package rejects at renderer.init without running its ini
   assert.equal(observed.evaluations, 1);
   assert.equal(observed.initializations, 0);
   assert.deepEqual(observed.fetches, []);
+});
+
+test('a packaged Rust runtime cannot overwrite a different application resource at the public URL', async () => {
+  const f = fixture("export const load = () => fetch('./f3d_wasm/f3d_runtime_bg.wasm');");
+  fs.mkdirSync(path.join(f.sourceDir, 'f3d_wasm'));
+  fs.writeFileSync(path.join(f.sourceDir, 'f3d_wasm/f3d_runtime_bg.wasm'), 'application resource', {flag: 'wx'});
+  await assert.rejects(build(f, {inMemory: true}), /Collision detected: Rust core package conflicts with "f3d_wasm\/f3d_runtime_bg\.wasm"/);
 });
 
 for (const [name, source, observed] of [

@@ -37,7 +37,7 @@ import * as acorn from "acorn";
 import * as walk from "acorn-walk";
 import { analyzeModuleAst, classifyDynamicImportArgument, classifyImportType, createDynamicImportClassifier, isIdentifierShadowedAtAncestors, moduleUrlAsset, parseModuleSource } from "./ast_analyzer.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
-import { bundleWithRollup } from "./bundler.mjs";
+import { bundleWithRollup, RUST_CORE_BINARY, RUST_CORE_ENTRY } from "./bundler.mjs";
 import {
   parseHtmlEntries,
   parseSrcsetUrls,
@@ -1775,11 +1775,20 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (options.specializeRustCore) {
     const bridgeSrcPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "rust_core_bridge.mjs");
     const bridgeCode = fs.readFileSync(bridgeSrcPath, "utf8");
-    targetFiles.set("f3d_rust_core_bridge.mjs", bridgeCode);
+    const publish = (name, bytes) => {
+      const existing = targetFiles.get(name);
+      if (existing !== undefined && !Buffer.from(existing).equals(Buffer.from(bytes)))
+        throw new Error(`Collision detected: Rust core package conflicts with ${JSON.stringify(name)}`);
+      if (existing === undefined) targetFiles.set(name, bytes);
+    };
+    publish("f3d_rust_core_bridge.mjs", bridgeCode);
 
     if (rustWasmPackage) {
-      targetFiles.set("f3d_wasm/f3d_runtime.js", rustWasmPackage.js);
-      targetFiles.set("f3d_wasm/f3d_runtime_bg.wasm", rustWasmPackage.binary);
+      // Routed code already includes Rollup's relocated module. Keep its
+      // imports and asset references intact. Other routes ship the raw pair.
+      if (!bundleResult.chunks.some(chunk => chunk.fileName === RUST_CORE_ENTRY &&
+          chunk.facadeModuleId === rustWasmPackage.moduleUrl)) publish(RUST_CORE_ENTRY, rustWasmPackage.js);
+      publish(RUST_CORE_BINARY, rustWasmPackage.binary);
     }
     rustCoreReport = {
       enabled: true,
@@ -1809,8 +1818,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       bridgeEntry: "f3d_rust_core_bridge.mjs",
       ...(rustWasmPackage
         ? {
-            wasmEntry: "f3d_wasm/f3d_runtime.js",
-            wasmBinary: "f3d_wasm/f3d_runtime_bg.wasm",
+            wasmEntry: RUST_CORE_ENTRY,
+            wasmBinary: RUST_CORE_BINARY,
             wasmBytes: rustWasmPackage.binary.byteLength,
           }
         : {}),

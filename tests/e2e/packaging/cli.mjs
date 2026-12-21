@@ -120,14 +120,16 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   fs.writeFileSync(path.join(cwd, "pkg/f3d_runtime_bg.wasm"), bytes);
   fs.writeFileSync(path.join(cwd, "pkg/f3d_runtime.js"),
     'export default () => WebAssembly.instantiateStreaming(fetch(new URL("f3d_runtime_bg.wasm", import.meta.url)));');
-  const args = ["build", "app.html", "--visual-preset", "studio", "--specialize-rust-core", "--rust-wasm-pkg", "pkg", "--format", "json"];
-  const directory = JSON.parse(run(cwd, [...args, "--out", "dist"])).application;
+  const args = preset => ["build", "app.html", "--visual-preset", preset, "--specialize-rust-core", "--rust-wasm-pkg", "pkg", "--format", "json"];
+  const directory = JSON.parse(run(cwd, [...args("studio"), "--out", "dist"])).application;
   assert.equal(directory.rust_core_wasm_bytes, bytes.length);
   assert.deepEqual(fs.readFileSync(path.join(directory.output, "f3d_wasm/f3d_runtime_bg.wasm")), bytes);
-  const retained = JSON.parse(run(cwd, [...args, "--standalone", "--out", "source.html"])).application;
+  // Studio itself requests renderer routing. Select parity to retain the source.
+  const retained = JSON.parse(run(cwd, [...args("parity"), "--standalone", "--out", "source.html"])).application;
+  assert.equal(retained.renderer_route, null);
   assert.equal(retained.rust_core_wasm_bytes, 0);
   assert.equal(retained.single_html.startupMemory.payload.decodedWasmAssetBytes, bytes.length);
-  const json = run(cwd, [...args, "--standalone", "--route-webgpu-renderer", "--out", "studio.html"]);
+  const json = run(cwd, [...args("studio"), "--standalone", "--route-webgpu-renderer", "--out", "studio.html"]);
   const {application: app, header} = JSON.parse(json);
   assert.equal(header.visual_preset, "Studio");
   assert.equal(app.renderer_route.routed, true);
