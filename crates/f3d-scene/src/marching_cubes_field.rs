@@ -144,58 +144,40 @@ pub fn marching_cubes_field(
     palette_base: u32,
     max_iterations: u32,
 ) -> Result<Vec<f32>, MarchingCubesError> {
-    accumulate(
-        Windows::Live(field, palette),
+    let (mut field, mut palette) = marching_cubes_field_windows(
+        field,
+        palette,
         size,
         balls,
         planes,
         field_base,
         palette_base,
         max_iterations,
-    )
+    )?;
+    field
+        .try_reserve_exact(palette.len())
+        .map_err(|_| MarchingCubesError::Allocation)?;
+    field.append(&mut palette);
+    Ok(field)
 }
 
-/// Evaluate the same additions in one result allocation when both live windows
-/// have been checked to contain only positive zero, including the sign bit.
+/// Apply the same additions as [`marching_cubes_field`] in the two owned input
+/// allocations. Callers that can publish both windows together need no joined
+/// allocation. Neither window is returned on failure.
 ///
 /// # Errors
-/// As for [`marching_cubes_field`]. Reset windows must fit inside the grid.
+/// As for [`marching_cubes_field`], except that no output allocation is needed.
 #[allow(clippy::too_many_arguments)]
-pub fn marching_cubes_field_reset(
-    field_len: u32,
-    palette_len: u32,
+pub fn marching_cubes_field_windows(
+    mut field: Vec<f32>,
+    mut palette: Vec<f32>,
     size: u32,
     balls: &[f64],
     planes: &[f64],
     field_base: u32,
     palette_base: u32,
     max_iterations: u32,
-) -> Result<Vec<f32>, MarchingCubesError> {
-    accumulate(
-        Windows::Reset(field_len as usize, palette_len as usize),
-        size,
-        balls,
-        planes,
-        field_base,
-        palette_base,
-        max_iterations,
-    )
-}
-
-enum Windows {
-    Live(Vec<f32>, Vec<f32>),
-    Reset(usize, usize),
-}
-
-fn accumulate(
-    windows: Windows,
-    size: u32,
-    balls: &[f64],
-    planes: &[f64],
-    field_base: u32,
-    palette_base: u32,
-    max_iterations: u32,
-) -> Result<Vec<f32>, MarchingCubesError> {
+) -> Result<(Vec<f32>, Vec<f32>), MarchingCubesError> {
     if !(1..=256).contains(&size) {
         return Err(MarchingCubesError::Size(size));
     }
@@ -224,31 +206,6 @@ fn accumulate(
     if palette_base > size3 * 3 {
         return Err(MarchingCubesError::Window("palette"));
     }
-    let (mut output, split) = match windows {
-        Windows::Live(mut field, mut palette) => {
-            let split = field.len();
-            field
-                .try_reserve_exact(palette.len())
-                .map_err(|_| MarchingCubesError::Allocation)?;
-            field.append(&mut palette);
-            (field, split)
-        }
-        Windows::Reset(f, p) => {
-            if f > size3 - field_base {
-                return Err(MarchingCubesError::Window("field"));
-            }
-            if p > 3 * size3 - palette_base {
-                return Err(MarchingCubesError::Window("palette"));
-            }
-            let mut output = Vec::new();
-            output
-                .try_reserve_exact(f + p)
-                .map_err(|_| MarchingCubesError::Allocation)?;
-            output.resize(f + p, 0.0);
-            (output, f)
-        }
-    };
-    let (field, palette) = output.split_at_mut(split);
     let mut remaining = max_iterations;
     let size_number = size as f64;
 
@@ -290,23 +247,29 @@ fn accumulate(
                     let val = strength / (0.000001 + fx * fx + fy2 + fz2) - subtract;
                     if val > 0.0 {
                         let index = y_offset + x;
-                        add_to_window(field, field_base, index, val * sign, "field")?;
+                        add_to_window(&mut field, field_base, index, val * sign, "field")?;
                         let dx = x as f64 - xs;
                         let dy = y as f64 - ys;
                         let dz = z as f64 - zs;
                         let ratio = (dx * dx + dy * dy + dz * dz).sqrt() / radius;
                         let contrib =
                             1.0 - ratio * ratio * ratio * (ratio * (ratio * 6.0 - 15.0) + 10.0);
-                        add_to_window(palette, palette_base, index * 3, red * contrib, "palette")?;
                         add_to_window(
-                            palette,
+                            &mut palette,
+                            palette_base,
+                            index * 3,
+                            red * contrib,
+                            "palette",
+                        )?;
+                        add_to_window(
+                            &mut palette,
                             palette_base,
                             index * 3 + 1,
                             green * contrib,
                             "palette",
                         )?;
                         add_to_window(
-                            palette,
+                            &mut palette,
                             palette_base,
                             index * 3 + 2,
                             blue * contrib,
@@ -345,7 +308,7 @@ fn accumulate(
                         } else {
                             (size2 * coordinate + row * size) + column
                         };
-                        add_to_window(field, field_base, index, val, "field")?;
+                        add_to_window(&mut field, field_base, index, val, "field")?;
                     }
                 }
             }
@@ -353,7 +316,7 @@ fn accumulate(
         }
     }
 
-    Ok(output)
+    Ok((field, palette))
 }
 
 #[cfg(test)]
@@ -377,26 +340,23 @@ mod tests {
     }
 
     #[test]
-    fn reset_windows_match_live_additions_and_reject_missing_or_excess_cells() {
+    fn private_windows_reuse_both_allocations_and_preserve_unwritten_bits() {
         let balls = [0.5, 0.5, 0.5, 0.8, 8.0, 0.2, 0.4, 0.6];
         let planes = [1.0, 2.0, 12.0];
-        let reset = |f, p, fuel| marching_cubes_field_reset(f, p, 8, &balls, &planes, 0, 192, fuel);
-        let live = run(8, &balls, &planes);
-        let expected = live[..512]
-            .iter()
-            .chain(&live[512 + 192..])
-            .map(|v| v.to_bits());
-        let actual = reset(512, 1344, 1_000_000).unwrap();
-        assert!(actual.into_iter().map(f32::to_bits).eq(expected));
-        assert_eq!(reset(512, 1344, 1), Err(MarchingCubesError::IterationLimit));
-        for (f, p, name) in [
-            (513, 1344, "field"),
-            (512, u32::MAX, "palette"),
-            (512, 1, "palette"),
-        ] {
-            let result = reset(f, p, 1_000_000);
-            assert_eq!(result, Err(MarchingCubesError::Window(name)));
-        }
+        let mut field = vec![0.0; 512];
+        let mut palette = vec![0.0; 1344];
+        field[511] = -0.0;
+        palette[0] = f32::from_bits(0x7fc0_1234);
+        let original = (field.as_ptr(), palette.as_ptr());
+        let (field, palette) =
+            marching_cubes_field_windows(field, palette, 8, &balls, &planes, 0, 192, 1_000_000)
+                .unwrap();
+        assert_eq!((field.as_ptr(), palette.as_ptr()), original);
+        assert_eq!(field[511].to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(palette[0].to_bits(), 0x7fc0_1234);
+        assert_eq!(field[0], (2.0 / 0.0001 - 12.0) as f32);
+        let center = 3 * (4 * 64 + 4 * 8 + 4) - 192;
+        assert_eq!(&palette[center..center + 3], &[0.2, 0.4, 0.6]);
     }
 
     #[test]

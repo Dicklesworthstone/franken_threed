@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "std")]
 pub use crate::marching_cubes_field::{
-    MarchingCubesError, marching_cubes_field, marching_cubes_field_reset,
+    MarchingCubesError, marching_cubes_field, marching_cubes_field_windows,
 };
 use f3d_math::{Sphere, Vector3, js_sign};
 

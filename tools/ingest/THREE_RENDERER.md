@@ -85,7 +85,7 @@ This component does not establish full scene ownership, pixel parity or speedup.
 ### Executing Rust MarchingCubes field updates
 
 The same package and numeric-specialization flags connect admitted MarchingCubes
-ball loops to `f3d_marching_cubes_field` when that export is present. One owned
+ball loops to `f3d_marching_cubes_field_windows` when available. One owned
 Rust transaction evaluates the complete ordered ball sequence and its following
 guarded floor/wall updates. The existing source proof still owns color conversion,
 method identity, callback exclusion and the affected grid windows. Each numerical
@@ -94,28 +94,29 @@ their identities, offsets, untouched bytes and synchronous visibility.
 
 The runtime checks grid dimensions, record shapes, cell bounds and the source
 loop budget. The host checks transport memory, independent writable windows and
-the complete owned return before publishing either output. If every bit of both
-live windows is zero, `f3d_marching_cubes_field_reset` can build them directly in
-the Rust result. Even a single negative zero requires the original input bytes.
+the complete owned return before publishing either output. Rust updates the two
+live windows in their original private allocations, then copies both into one
+private JavaScript result. The older `f3d_marching_cubes_field` binding joins
+the windows in Wasm first. Both preserve edits made by a custom `reset()`.
 A failed field transaction or a NaN store replays the source synchronously.
 
 The polygonizer reads the live grid independently at `update()`. When all normal
 cache X values compare equal to zero, `f3d_marching_cubes_update_reset` keeps two
 planes of gradients and returns a mask of touched points. The adapter rebuilds
 only those public triples. Edited X values require the full cache through
-`f3d_marching_cubes_update`. Packages without the optional reset exports use
-the full inputs. Before initialization or when a kernel is unavailable, the
+`f3d_marching_cubes_update`. Packages without the optional reset export use
+the full cache. Before initialization or when a kernel is unavailable, the
 source-derived Wasm or original JavaScript runs. JavaScript still publishes
 the geometry, draw range and attribute updates in source order.
 
 The build report lists `rustCore.marchingCubesFields` and
 `rustCore.marchingCubesPolygonization` separately. In `marchingCubesDiagnostics`,
 `rustWasmCalls` counts successful polygonizations and `ballLoops.rustWasmCalls`
-counts field transactions alongside `rustBalls` and `rustPlanes`. The H2 ball-loop application suite
-checks all material selectors, wall combinations and current OBJ exports. Set
-`F3D_TEST_RUNTIME_PACKAGE` to a generated package to exercise the real export;
-the default package fixture tests the host contract. This connection establishes
-the implementation route, without a browser parity or hardware speedup claim.
+counts field transactions alongside `rustBalls` and `rustPlanes`. The H2
+ball-loop suite checks all material selectors, wall combinations and current OBJ
+exports. Set `F3D_TEST_RUNTIME_PACKAGE` to a generated package to exercise the
+real exports. The default package fixture tests the host contract. Browser parity
+and performance require separate measurements.
 
 The build decides the route from the whole module graph with the existing route
 decider. It substitutes when at least one `WebGPURenderer` construction site routes

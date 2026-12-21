@@ -289,23 +289,24 @@ pub fn f3d_marching_cubes_update_reset(
     .unwrap_or_default()
 }
 
-/// Build a private field and palette directly from verified positive-zero windows.
+/// Copy both completed windows into one private JS result without first
+/// concatenating them in linear memory. No public grid is touched here.
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
-pub fn f3d_marching_cubes_field_reset(
-    field_len: u32,
-    palette_len: u32,
+pub fn f3d_marching_cubes_field_windows(
+    field: Vec<f32>,
+    palette: Vec<f32>,
     size: u32,
     balls: &[f64],
     planes: &[f64],
     field_base: u32,
     palette_base: u32,
     max_iterations: u32,
-) -> Result<Vec<f32>, wasm_bindgen::JsValue> {
-    f3d_scene::marching_cubes::marching_cubes_field_reset(
-        field_len,
-        palette_len,
+) -> Result<js_sys::Float32Array, wasm_bindgen::JsValue> {
+    let (field, palette) = f3d_scene::marching_cubes::marching_cubes_field_windows(
+        field,
+        palette,
         size,
         balls,
         planes,
@@ -313,7 +314,17 @@ pub fn f3d_marching_cubes_field_reset(
         palette_base,
         max_iterations,
     )
-    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
+    let len = field
+        .len()
+        .checked_add(palette.len())
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| wasm_bindgen::JsValue::from_str("field result too large"))?;
+    let split = field.len() as u32;
+    let result = js_sys::Float32Array::new_with_length(len);
+    result.subarray(0, split).copy_from(&field);
+    result.subarray(split, len).copy_from(&palette);
+    Ok(result)
 }
 
 /// Evaluates an admitted ball/plane span, returning field then palette values.
