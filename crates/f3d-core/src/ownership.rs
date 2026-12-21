@@ -47,12 +47,7 @@ fn allocate_store_id_from(counter: &AtomicU64) -> Result<u64, OwnershipError> {
         let next = current
             .checked_add(1)
             .ok_or(OwnershipError::StoreIdOverflow { current })?;
-        match counter.compare_exchange_weak(
-            current,
-            next,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(_) => return Ok(current),
             Err(actual) => current = actual,
         }
@@ -498,7 +493,10 @@ impl fmt::Display for OwnershipError {
                 write!(f, "per-use slice {slice_id} not found in buffer")
             }
             Self::InvalidSliceLength { length } => {
-                write!(f, "invalid slice length {length}: exceeds addressable memory")
+                write!(
+                    f,
+                    "invalid slice length {length}: exceeds addressable memory"
+                )
             }
             Self::InvalidAlignment { alignment } => {
                 write!(
@@ -650,12 +648,12 @@ impl<D: Domain> RegionState<D> {
         }
 
         let next_version = self.current_version.checked_next()?;
-        self.unpublished_writes = self
-            .unpublished_writes
-            .checked_add(1)
-            .ok_or(OwnershipError::VersionOverflow {
-                current: self.unpublished_writes as u64,
-            })?;
+        self.unpublished_writes =
+            self.unpublished_writes
+                .checked_add(1)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: self.unpublished_writes as u64,
+                })?;
         self.current_version = next_version;
         Ok(self.current_version)
     }
@@ -802,7 +800,6 @@ impl<D: Domain> RegionState<D> {
     }
 }
 
-
 /// Diagnostic summary of region authorship, mode, and publication epochs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -824,7 +821,11 @@ impl fmt::Display for RegionAuthorshipDump {
         write!(
             f,
             "mode={}, author={}, current_epoch={}, published_epoch={}, unpublished_writes={}",
-            self.mode, self.author, self.current_epoch, self.published_epoch, self.unpublished_writes
+            self.mode,
+            self.author,
+            self.current_epoch,
+            self.published_epoch,
+            self.unpublished_writes
         )
     }
 }
@@ -994,7 +995,10 @@ impl<D: Domain, T: Copy + PartialEq + 'static> PerUseSnapshotStore<D, T> {
     /// Construct a store with an explicit store ID for testing.
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_store_id_for_testing(store_id: u64, alignment: u64) -> Result<Self, OwnershipError> {
+    pub fn with_store_id_for_testing(
+        store_id: u64,
+        alignment: u64,
+    ) -> Result<Self, OwnershipError> {
         if alignment == 0 || (alignment & (alignment - 1)) != 0 {
             return Err(OwnershipError::InvalidAlignment { alignment });
         }
@@ -1049,24 +1053,23 @@ impl<D: Domain, T: Copy + PartialEq + 'static> PerUseSnapshotStore<D, T> {
         }
 
         let aligned_offset = align_up(self.current_offset, self.alignment)?;
-        let slice_end = aligned_offset
-            .checked_add(byte_length)
-            .ok_or(OwnershipError::VersionOverflow {
+        let slice_end =
+            aligned_offset
+                .checked_add(byte_length)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: aligned_offset,
+                })?;
+
+        // Ensure the end offset and the subsequent aligned offset do not overflow u64
+        let _next_aligned =
+            align_up(slice_end, self.alignment).map_err(|_| OwnershipError::VersionOverflow {
                 current: aligned_offset,
             })?;
 
-        // Ensure the end offset and the subsequent aligned offset do not overflow u64
-        let _next_aligned = align_up(slice_end, self.alignment).map_err(|_| {
-            OwnershipError::VersionOverflow {
-                current: aligned_offset,
-            }
-        })?;
-
-        let slice_id = u32::try_from(self.entries.len()).map_err(|_| {
-            OwnershipError::VersionOverflow {
+        let slice_id =
+            u32::try_from(self.entries.len()).map_err(|_| OwnershipError::VersionOverflow {
                 current: self.entries.len() as u64,
-            }
-        })?;
+            })?;
 
         let record = UseRecord::new(
             handle,
@@ -1106,12 +1109,12 @@ impl<D: Domain, T: Copy + PartialEq + 'static> PerUseSnapshotStore<D, T> {
                 slice_id: record.slice_id,
             });
         }
-        let entry = self
-            .entries
-            .get(record.slice_id as usize)
-            .ok_or(OwnershipError::SliceNotFound {
-                slice_id: record.slice_id,
-            })?;
+        let entry =
+            self.entries
+                .get(record.slice_id as usize)
+                .ok_or(OwnershipError::SliceNotFound {
+                    slice_id: record.slice_id,
+                })?;
         if entry.record != *record {
             return Err(OwnershipError::SliceIdentityMismatch {
                 slice_id: record.slice_id,
@@ -1158,12 +1161,12 @@ impl<D: Domain, T: Copy + PartialEq + 'static> PerUseSnapshotStore<D, T> {
     /// Reset the store for a subsequent submission cycle or frame, advancing the allocation generation
     /// to invalidate old [`UseRecord`] handles (ABA prevention).
     pub fn reset(&mut self) -> Result<u64, OwnershipError> {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(OwnershipError::VersionOverflow {
-                current: self.generation,
-            })?;
+        self.generation =
+            self.generation
+                .checked_add(1)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: self.generation,
+                })?;
         self.entries.clear();
         self.current_offset = 0;
         Ok(self.generation)
@@ -1205,7 +1208,10 @@ impl<D: Domain> PerUseByteBuffer<D> {
     /// Construct a byte buffer with an explicit store ID for testing.
     #[doc(hidden)]
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_store_id_for_testing(store_id: u64, alignment: u64) -> Result<Self, OwnershipError> {
+    pub fn with_store_id_for_testing(
+        store_id: u64,
+        alignment: u64,
+    ) -> Result<Self, OwnershipError> {
         if alignment == 0 || (alignment & (alignment - 1)) != 0 {
             return Err(OwnershipError::InvalidAlignment { alignment });
         }
@@ -1282,13 +1288,19 @@ impl<D: Domain> PerUseByteBuffer<D> {
                         });
                     }
                 };
-                let existing = self.bytes.get(start..end).ok_or(OwnershipError::SliceOutOfBounds {
-                    offset: record.byte_offset,
-                    length: record.byte_length,
-                    buffer_len: self.bytes.len(),
-                })?;
+                let existing =
+                    self.bytes
+                        .get(start..end)
+                        .ok_or(OwnershipError::SliceOutOfBounds {
+                            offset: record.byte_offset,
+                            length: record.byte_length,
+                            buffer_len: self.bytes.len(),
+                        })?;
 
-                if record.epoch == epoch && record.byte_length == byte_len && existing == slice_bytes {
+                if record.epoch == epoch
+                    && record.byte_length == byte_len
+                    && existing == slice_bytes
+                {
                     return Ok(*record);
                 }
                 return Err(OwnershipError::ImmutableSnapshotViolation {
@@ -1300,33 +1312,31 @@ impl<D: Domain> PerUseByteBuffer<D> {
 
         let current_len = self.bytes.len() as u64;
         let aligned_offset = align_up(current_len, self.alignment)?;
-        let slice_end = aligned_offset
-            .checked_add(byte_len)
-            .ok_or(OwnershipError::VersionOverflow {
+        let slice_end =
+            aligned_offset
+                .checked_add(byte_len)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: aligned_offset,
+                })?;
+
+        // Ensure the end offset and the subsequent aligned offset do not overflow u64
+        let _next_aligned =
+            align_up(slice_end, self.alignment).map_err(|_| OwnershipError::VersionOverflow {
                 current: aligned_offset,
             })?;
 
-        // Ensure the end offset and the subsequent aligned offset do not overflow u64
-        let _next_aligned = align_up(slice_end, self.alignment).map_err(|_| {
-            OwnershipError::VersionOverflow {
-                current: aligned_offset,
-            }
-        })?;
-
-        let _ = usize::try_from(slice_end).map_err(|_| OwnershipError::InvalidSliceLength {
-            length: slice_end,
-        })?;
+        let _ = usize::try_from(slice_end)
+            .map_err(|_| OwnershipError::InvalidSliceLength { length: slice_end })?;
 
         let padding = (aligned_offset - current_len) as usize;
         self.bytes.resize(self.bytes.len() + padding, 0);
         let byte_offset = self.bytes.len() as u64;
         self.bytes.extend_from_slice(slice_bytes);
 
-        let slice_id = u32::try_from(self.records.len()).map_err(|_| {
-            OwnershipError::VersionOverflow {
+        let slice_id =
+            u32::try_from(self.records.len()).map_err(|_| OwnershipError::VersionOverflow {
                 current: self.records.len() as u64,
-            }
-        })?;
+            })?;
 
         let record = UseRecord::new(
             handle,
@@ -1362,12 +1372,12 @@ impl<D: Domain> PerUseByteBuffer<D> {
             });
         }
 
-        let stored = self
-            .records
-            .get(record.slice_id as usize)
-            .ok_or(OwnershipError::SliceNotFound {
-                slice_id: record.slice_id,
-            })?;
+        let stored =
+            self.records
+                .get(record.slice_id as usize)
+                .ok_or(OwnershipError::SliceNotFound {
+                    slice_id: record.slice_id,
+                })?;
 
         if stored != record {
             return Err(OwnershipError::SliceIdentityMismatch {
@@ -1375,20 +1385,18 @@ impl<D: Domain> PerUseByteBuffer<D> {
             });
         }
 
-        let start = usize::try_from(record.byte_offset).map_err(|_| {
-            OwnershipError::SliceOutOfBounds {
+        let start =
+            usize::try_from(record.byte_offset).map_err(|_| OwnershipError::SliceOutOfBounds {
                 offset: record.byte_offset,
                 length: record.byte_length,
                 buffer_len: self.bytes.len(),
-            }
-        })?;
-        let len = usize::try_from(record.byte_length).map_err(|_| {
-            OwnershipError::SliceOutOfBounds {
+            })?;
+        let len =
+            usize::try_from(record.byte_length).map_err(|_| OwnershipError::SliceOutOfBounds {
                 offset: record.byte_offset,
                 length: record.byte_length,
                 buffer_len: self.bytes.len(),
-            }
-        })?;
+            })?;
         let end = start
             .checked_add(len)
             .ok_or(OwnershipError::SliceOutOfBounds {
@@ -1439,12 +1447,12 @@ impl<D: Domain> PerUseByteBuffer<D> {
     /// Reset the buffer for a subsequent submission cycle or frame, advancing the allocation generation
     /// to invalidate old [`UseRecord`] handles (ABA prevention).
     pub fn reset(&mut self) -> Result<u64, OwnershipError> {
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or(OwnershipError::VersionOverflow {
-                current: self.generation,
-            })?;
+        self.generation =
+            self.generation
+                .checked_add(1)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: self.generation,
+                })?;
         self.records.clear();
         self.bytes.clear();
         Ok(self.generation)
@@ -1548,7 +1556,8 @@ impl CopyAccounting {
     /// Total bytes explicitly copied (writeBuffer + staging).
     #[inline]
     pub const fn total_copied_bytes(&self) -> u64 {
-        self.bytes_copied_write_buffer.saturating_add(self.bytes_copied_staging)
+        self.bytes_copied_write_buffer
+            .saturating_add(self.bytes_copied_staging)
     }
 
     /// Total bytes transported across the host/core boundary (view + copied).
@@ -1633,7 +1642,10 @@ impl BorrowScope {
     #[inline]
     #[must_use]
     pub const fn is_growth_blocked(&self) -> bool {
-        matches!(self.state, BorrowState::Borrowed | BorrowState::GrowthBlocked)
+        matches!(
+            self.state,
+            BorrowState::Borrowed | BorrowState::GrowthBlocked
+        )
     }
 
     /// Returns the monotonic growth generation counter.
@@ -1671,12 +1683,12 @@ impl BorrowScope {
             });
         }
         let token_val = self.next_token;
-        self.next_token = self
-            .next_token
-            .checked_add(1)
-            .ok_or(OwnershipError::VersionOverflow {
-                current: self.next_token,
-            })?;
+        self.next_token =
+            self.next_token
+                .checked_add(1)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: self.next_token,
+                })?;
         self.active_token = token_val;
         self.state = BorrowState::Borrowed;
         Ok(BorrowToken(token_val))
@@ -1734,12 +1746,12 @@ impl BorrowScope {
             return Err(OwnershipError::LinearMemoryGrowthBlocked { state: self.state });
         }
         let _ = pages; // Accounted in metrics / logs
-        self.growth_generation = self
-            .growth_generation
-            .checked_add(1)
-            .ok_or(OwnershipError::VersionOverflow {
-                current: self.growth_generation,
-            })?;
+        self.growth_generation =
+            self.growth_generation
+                .checked_add(1)
+                .ok_or(OwnershipError::VersionOverflow {
+                    current: self.growth_generation,
+                })?;
         Ok(self.growth_generation)
     }
 
@@ -1780,10 +1792,7 @@ mod store_id_overflow_tests {
         assert_eq!(allocate_store_id_for_testing(&counter), Ok(u64::MAX - 1));
         let err = allocate_store_id_for_testing(&counter)
             .expect_err("store ID at u64::MAX must overflow");
-        assert_eq!(
-            err,
-            OwnershipError::StoreIdOverflow { current: u64::MAX }
-        );
+        assert_eq!(err, OwnershipError::StoreIdOverflow { current: u64::MAX });
         assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
         assert_eq!(allocate_store_id_for_testing(&counter), Err(err));
         // Fault injection must not affect ordinary stores or parallel tests.

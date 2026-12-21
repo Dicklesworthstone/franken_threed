@@ -93,7 +93,13 @@ fn assert_matrix4_bitwise_match(scalar: &Matrix4, simd: &Matrix4, n: usize, item
             s.to_bits(),
             v.to_bits(),
             "Mismatch at N={}, item={}, element {}: scalar={} (0x{:016x}), simd={} (0x{:016x})",
-            n, item, elem, s, s.to_bits(), v, v.to_bits()
+            n,
+            item,
+            elem,
+            s,
+            s.to_bits(),
+            v,
+            v.to_bits()
         );
     }
 }
@@ -108,11 +114,18 @@ fn test_batch_compose_simd_parity_all_sizes() {
         let mut scalar_outputs = vec![Matrix4::zero(); n];
         let mut simd_outputs = vec![Matrix4::zero(); n];
 
-        let scalar_res = Matrix4::batch_compose(&positions, &quaternions, &scales, &mut scalar_outputs);
-        let simd_res = Matrix4::batch_compose_simd(&positions, &quaternions, &scales, &mut simd_outputs);
+        let scalar_res =
+            Matrix4::batch_compose(&positions, &quaternions, &scales, &mut scalar_outputs);
+        let simd_res =
+            Matrix4::batch_compose_simd(&positions, &quaternions, &scales, &mut simd_outputs);
 
         assert_eq!(scalar_res, Ok(()), "scalar batch_compose failed at N={}", n);
-        assert_eq!(simd_res, Ok(()), "simd batch_compose_simd failed at N={}", n);
+        assert_eq!(
+            simd_res,
+            Ok(()),
+            "simd batch_compose_simd failed at N={}",
+            n
+        );
 
         for i in 0..n {
             assert_matrix4_bitwise_match(&scalar_outputs[i], &simd_outputs[i], n, i);
@@ -123,17 +136,15 @@ fn test_batch_compose_simd_parity_all_sizes() {
 #[test]
 fn test_batch_compose_simd_length_mismatch_untouched_outputs() {
     let sentinel = Matrix4::from_elements([
-        1.0, 2.0, 3.0, 4.0,
-        5.0, 6.0, 7.0, 8.0,
-        9.0, 10.0, 11.0, 12.0,
-        13.0, 14.0, 15.0, 16.0,
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
     ]);
 
     let (positions, quaternions, scales) = generate_deterministic_inputs(8);
 
     // 1. Quaternions slice too short
     let mut outputs = vec![sentinel; 8];
-    let err_simd = Matrix4::batch_compose_simd(&positions, &quaternions[..6], &scales, &mut outputs);
+    let err_simd =
+        Matrix4::batch_compose_simd(&positions, &quaternions[..6], &scales, &mut outputs);
     let err_scalar = Matrix4::batch_compose(&positions, &quaternions[..6], &scales, &mut outputs);
     assert_eq!(err_simd, err_scalar);
     assert_eq!(
@@ -151,7 +162,8 @@ fn test_batch_compose_simd_length_mismatch_untouched_outputs() {
 
     // 2. Scales slice too short
     let mut outputs = vec![sentinel; 8];
-    let err_simd = Matrix4::batch_compose_simd(&positions, &quaternions, &scales[..5], &mut outputs);
+    let err_simd =
+        Matrix4::batch_compose_simd(&positions, &quaternions, &scales[..5], &mut outputs);
     let err_scalar = Matrix4::batch_compose(&positions, &quaternions, &scales[..5], &mut outputs);
     assert_eq!(err_simd, err_scalar);
     assert_eq!(
@@ -169,7 +181,8 @@ fn test_batch_compose_simd_length_mismatch_untouched_outputs() {
 
     // 3. Outputs slice too short
     let mut short_outputs = vec![sentinel; 4];
-    let err_simd = Matrix4::batch_compose_simd(&positions, &quaternions, &scales, &mut short_outputs);
+    let err_simd =
+        Matrix4::batch_compose_simd(&positions, &quaternions, &scales, &mut short_outputs);
     let err_scalar = Matrix4::batch_compose(&positions, &quaternions, &scales, &mut short_outputs);
     assert_eq!(err_simd, err_scalar);
     assert_eq!(
@@ -187,7 +200,8 @@ fn test_batch_compose_simd_length_mismatch_untouched_outputs() {
 
     // 4. Positions slice too short
     let mut outputs = vec![sentinel; 8];
-    let err_simd = Matrix4::batch_compose_simd(&positions[..3], &quaternions, &scales, &mut outputs);
+    let err_simd =
+        Matrix4::batch_compose_simd(&positions[..3], &quaternions, &scales, &mut outputs);
     let err_scalar = Matrix4::batch_compose(&positions[..3], &quaternions, &scales, &mut outputs);
     assert_eq!(err_simd, err_scalar);
     assert_eq!(

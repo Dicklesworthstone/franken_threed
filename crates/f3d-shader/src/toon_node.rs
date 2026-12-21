@@ -317,7 +317,9 @@ pub fn lower_mesh_toon_node_graph(
                 coverage.push(NodeCoverageEntry {
                     node: node.node_name().to_string(),
                     status: NodeLowerStatus::Translated,
-                    detail: String::from("unused optional vertex UV (pruned; gradientMap samples dotNL)"),
+                    detail: String::from(
+                        "unused optional vertex UV (pruned; gradientMap samples dotNL)",
+                    ),
                 });
             }
             ToonNodeKind::ModelViewMatrix => {
@@ -352,7 +354,9 @@ pub fn lower_mesh_toon_node_graph(
                 coverage.push(NodeCoverageEntry {
                     node: node.node_name().to_string(),
                     status: NodeLowerStatus::Translated,
-                    detail: String::from("uniform object.normal_matrix: mat3x3<f32> (3x16B std140 cols)"),
+                    detail: String::from(
+                        "uniform object.normal_matrix: mat3x3<f32> (3x16B std140 cols)",
+                    ),
                 });
                 ir_ops.push(TypedIrOp {
                     stage: "vertex",
@@ -380,7 +384,9 @@ pub fn lower_mesh_toon_node_graph(
                 coverage.push(NodeCoverageEntry {
                     node: node.node_name().to_string(),
                     status: NodeLowerStatus::Translated,
-                    detail: String::from("storage instances[instance_index].color: vec4<f32> (linear RGB)"),
+                    detail: String::from(
+                        "storage instances[instance_index].color: vec4<f32> (linear RGB)",
+                    ),
                 });
                 ir_ops.push(TypedIrOp {
                     stage: "fragment",
@@ -443,7 +449,9 @@ pub fn lower_mesh_toon_node_graph(
                 coverage.push(NodeCoverageEntry {
                     node: node.node_name().to_string(),
                     status: NodeLowerStatus::Translated,
-                    detail: String::from("@group(1) @binding(1..2) texture_2d<f32> + sampler (reads .r)"),
+                    detail: String::from(
+                        "@group(1) @binding(1..2) texture_2d<f32> + sampler (reads .r)",
+                    ),
                 });
             }
             ToonNodeKind::DirectionalLightNode => {
@@ -462,7 +470,9 @@ pub fn lower_mesh_toon_node_graph(
                 coverage.push(NodeCoverageEntry {
                     node: node.node_name().to_string(),
                     status: NodeLowerStatus::Translated,
-                    detail: String::from("uniform frame.ambient_color.rgb (linear color*intensity)"),
+                    detail: String::from(
+                        "uniform frame.ambient_color.rgb (linear color*intensity)",
+                    ),
                 });
             }
             ToonNodeKind::ToonGradientIrradiance => {
@@ -487,14 +497,18 @@ pub fn lower_mesh_toon_node_graph(
                 coverage.push(NodeCoverageEntry {
                     node: node.node_name().to_string(),
                     status: NodeLowerStatus::Translated,
-                    detail: String::from("BRDF_Lambert: diffuseColor.rgb * 0.3183098861837907 (1/PI)"),
+                    detail: String::from(
+                        "BRDF_Lambert: diffuseColor.rgb * 0.3183098861837907 (1/PI)",
+                    ),
                 });
                 ir_ops.push(TypedIrOp {
                     stage: "fragment",
                     dest: String::from("direct_diffuse"),
                     ty: "vec3<f32>",
                     source_node: node.node_name().to_string(),
-                    expr: String::from("direct_diffuse + irradiance * (diffuse_rgb * RECIPROCAL_PI)"),
+                    expr: String::from(
+                        "direct_diffuse + irradiance * (diffuse_rgb * RECIPROCAL_PI)",
+                    ),
                 });
             }
             ToonNodeKind::LightingContextNode => {
@@ -522,7 +536,9 @@ pub fn lower_mesh_toon_node_graph(
                     dest: String::from("frag_out"),
                     ty: "vec4<f32>",
                     source_node: node.node_name().to_string(),
-                    expr: String::from("srgb_transfer_oetf(vec4<f32>(outgoing_light, material.color.a))"),
+                    expr: String::from(
+                        "srgb_transfer_oetf(vec4<f32>(outgoing_light, material.color.a))",
+                    ),
                 });
             }
             ToonNodeKind::CustomOrUnsupported { node_class, reason } => {
@@ -833,7 +849,10 @@ mod tests {
         let prog = lower_mesh_toon_node_graph(&spec, &limits).expect("fallback record");
         assert!(!prog.fully_translated);
         assert_eq!(prog.fallback_count, 1);
-        assert!(prog.wgsl.is_none(), "must never silently drop an unsupported node");
+        assert!(
+            prog.wgsl.is_none(),
+            "must never silently drop an unsupported node"
+        );
         assert!(prog.coverage.iter().any(|e| {
             e.node == "TriplanarNormalNode" && e.status == NodeLowerStatus::RetainedBuilderFallback
         }));

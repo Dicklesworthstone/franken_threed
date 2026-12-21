@@ -195,12 +195,20 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
     // Combined dir + spot + point + hemi lights with all 3 shadow struct arrays (PCF).
     let mut phong_multilight_shadow_opts = base_opts();
     phong_multilight_shadow_opts.light_nums.num_dir_lights = 1;
-    phong_multilight_shadow_opts.light_nums.num_dir_light_shadows = 1;
+    phong_multilight_shadow_opts
+        .light_nums
+        .num_dir_light_shadows = 1;
     phong_multilight_shadow_opts.light_nums.num_spot_lights = 1;
-    phong_multilight_shadow_opts.light_nums.num_spot_light_shadows = 1;
-    phong_multilight_shadow_opts.light_nums.num_spot_light_coords = 1;
+    phong_multilight_shadow_opts
+        .light_nums
+        .num_spot_light_shadows = 1;
+    phong_multilight_shadow_opts
+        .light_nums
+        .num_spot_light_coords = 1;
     phong_multilight_shadow_opts.light_nums.num_point_lights = 1;
-    phong_multilight_shadow_opts.light_nums.num_point_light_shadows = 1;
+    phong_multilight_shadow_opts
+        .light_nums
+        .num_point_light_shadows = 1;
     phong_multilight_shadow_opts.light_nums.num_hemi_lights = 1;
     phong_multilight_shadow_opts
         .defines
@@ -272,12 +280,14 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
     physical_pmrem_opts
         .defines
         .insert(String::from("ENVMAP_MODE_REFLECTION"), String::new());
-    physical_pmrem_opts
-        .defines
-        .insert(String::from("CUBEUV_TEXEL_WIDTH"), String::from("0.0013020833"));
-    physical_pmrem_opts
-        .defines
-        .insert(String::from("CUBEUV_TEXEL_HEIGHT"), String::from("0.0009765625"));
+    physical_pmrem_opts.defines.insert(
+        String::from("CUBEUV_TEXEL_WIDTH"),
+        String::from("0.0013020833"),
+    );
+    physical_pmrem_opts.defines.insert(
+        String::from("CUBEUV_TEXEL_HEIGHT"),
+        String::from("0.0009765625"),
+    );
     physical_pmrem_opts
         .defines
         .insert(String::from("CUBEUV_MAX_MIP"), String::from("8.0"));
@@ -306,9 +316,10 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
     lambert_morph_opts
         .defines
         .insert(String::from("MORPHTARGETS_COUNT"), String::from("4"));
-    lambert_morph_opts
-        .defines
-        .insert(String::from("MORPHTARGETS_TEXTURE_STRIDE"), String::from("2"));
+    lambert_morph_opts.defines.insert(
+        String::from("MORPHTARGETS_TEXTURE_STRIDE"),
+        String::from("2"),
+    );
 
     // `BatchedMesh` (`usampler2D batchingIdTexture`, `_gl_DrawID`, `USE_BATCHING_COLOR`).
     let mut lambert_batched_opts = lambert_dir_opts.clone();
@@ -330,7 +341,11 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
             "DISPLACEMENTMAP_UV",
             "uniform mat3 displacementMapTransform;",
         ),
-        ("USE_BUMPMAP", "BUMPMAP_UV", "uniform mat3 bumpMapTransform;"),
+        (
+            "USE_BUMPMAP",
+            "BUMPMAP_UV",
+            "uniform mat3 bumpMapTransform;",
+        ),
     ] {
         phong_disp_bump_opts
             .defines
@@ -361,10 +376,14 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
     // Basic (non-depth RGBA `sampler2D` + `samplerCube`) spot + point shadows.
     let mut phong_point_spot_basic_opts = base_opts();
     phong_point_spot_basic_opts.light_nums.num_spot_lights = 1;
-    phong_point_spot_basic_opts.light_nums.num_spot_light_shadows = 1;
+    phong_point_spot_basic_opts
+        .light_nums
+        .num_spot_light_shadows = 1;
     phong_point_spot_basic_opts.light_nums.num_spot_light_coords = 1;
     phong_point_spot_basic_opts.light_nums.num_point_lights = 1;
-    phong_point_spot_basic_opts.light_nums.num_point_light_shadows = 1;
+    phong_point_spot_basic_opts
+        .light_nums
+        .num_point_light_shadows = 1;
     phong_point_spot_basic_opts
         .defines
         .insert(String::from("USE_SHADOWMAP"), String::new());
@@ -391,26 +410,78 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         ("meshlambert_dir1", "meshlambert", lambert_dir_opts),
         ("meshlambert_clip2", "meshlambert", lambert_clip_opts),
         ("meshlambert_skinned", "meshlambert", lambert_skinned_opts),
-        ("meshlambert_morphtargets", "meshlambert", lambert_morph_opts),
+        (
+            "meshlambert_morphtargets",
+            "meshlambert",
+            lambert_morph_opts,
+        ),
         ("meshlambert_batched", "meshlambert", lambert_batched_opts),
         ("meshmatcap", "meshmatcap", base_opts()),
         ("meshnormal", "meshnormal", base_opts()),
         ("meshphong_dir1", "meshphong", phong_dir_opts),
         ("meshphong_fog_exp2", "meshphong", phong_fog_opts),
-        ("meshphong_displacement_bump", "meshphong", phong_disp_bump_opts),
+        (
+            "meshphong_displacement_bump",
+            "meshphong",
+            phong_disp_bump_opts,
+        ),
         ("meshphong_shadow_dir1", "meshphong", phong_shadow_opts),
-        ("meshphong_shadow_basic_dir1", "meshphong", phong_shadow_basic_opts),
-        ("meshphong_shadow_vsm_dir1", "meshphong", phong_shadow_vsm_opts),
-        ("meshphong_point_spot_basic_shadow", "meshphong", phong_point_spot_basic_opts),
-        ("meshphong_multilight_shadows", "meshphong", phong_multilight_shadow_opts),
-        ("meshphong_instanced_shadow", "meshphong", phong_inst_shadow_opts),
+        (
+            "meshphong_shadow_basic_dir1",
+            "meshphong",
+            phong_shadow_basic_opts,
+        ),
+        (
+            "meshphong_shadow_vsm_dir1",
+            "meshphong",
+            phong_shadow_vsm_opts,
+        ),
+        (
+            "meshphong_point_spot_basic_shadow",
+            "meshphong",
+            phong_point_spot_basic_opts,
+        ),
+        (
+            "meshphong_multilight_shadows",
+            "meshphong",
+            phong_multilight_shadow_opts,
+        ),
+        (
+            "meshphong_instanced_shadow",
+            "meshphong",
+            phong_inst_shadow_opts,
+        ),
         ("meshphysical_standard_dir1", "meshphysical", physical_opts),
-        ("meshphysical_clearcoat", "meshphysical", physical_clearcoat_opts),
-        ("meshphysical_sheen_iridescence", "meshphysical", physical_sheen_irid_opts),
-        ("meshphysical_pbr_maps", "meshphysical", physical_pbr_maps_opts),
-        ("meshphysical_pmrem_envmap", "meshphysical", physical_pmrem_opts),
-        ("meshphysical_transmission", "meshphysical", physical_transmission_opts),
-        ("meshphysical_rectarea_sun", "meshphysical", physical_rectarea_sun_opts),
+        (
+            "meshphysical_clearcoat",
+            "meshphysical",
+            physical_clearcoat_opts,
+        ),
+        (
+            "meshphysical_sheen_iridescence",
+            "meshphysical",
+            physical_sheen_irid_opts,
+        ),
+        (
+            "meshphysical_pbr_maps",
+            "meshphysical",
+            physical_pbr_maps_opts,
+        ),
+        (
+            "meshphysical_pmrem_envmap",
+            "meshphysical",
+            physical_pmrem_opts,
+        ),
+        (
+            "meshphysical_transmission",
+            "meshphysical",
+            physical_transmission_opts,
+        ),
+        (
+            "meshphysical_rectarea_sun",
+            "meshphysical",
+            physical_rectarea_sun_opts,
+        ),
         ("meshtoon_dir1", "meshtoon", toon_dir_opts),
         ("points", "points", base_opts()),
         ("shadow_dir1", "shadow", shadow_mat_opts),
@@ -419,7 +490,9 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         ("vsm_horiz", "vsm", vsm_opts),
     ];
 
-    let dump_dir = std::env::var("F3D_DUMP_ESSL_CORPUS").ok().map(PathBuf::from);
+    let dump_dir = std::env::var("F3D_DUMP_ESSL_CORPUS")
+        .ok()
+        .map(PathBuf::from);
     let print_corpus = std::env::var("F3D_PRINT_ESSL_CORPUS").is_ok_and(|v| v == "1");
     if let Some(ref d) = dump_dir {
         fs::create_dir_all(d).expect("create F3D_DUMP_ESSL_CORPUS dir");
@@ -445,7 +518,8 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
     for (case_name, lib_name, opts) in cases {
         let (vert, frag) = load_shaderlib_pair(&root, lib_name);
         let t0 = Instant::now();
-        let compiled = match compile_essl_program(case_name, &vert, &frag, &chunks, &opts, &limits) {
+        let compiled = match compile_essl_program(case_name, &vert, &frag, &chunks, &opts, &limits)
+        {
             Ok(c) => c,
             Err(err) => {
                 failures.push(format!("{case_name} ({lib_name}): {err}"));
@@ -457,7 +531,10 @@ fn translates_and_naga_validates_pinned_r186_shaderlib_corpus() {
         let v_wgsl = compiled.vertex.wgsl.as_deref().expect("vertex WGSL");
         let f_wgsl = compiled.fragment.wgsl.as_deref().expect("fragment WGSL");
         assert!(v_wgsl.contains("@vertex"), "{case_name} missing @vertex");
-        assert!(f_wgsl.contains("@fragment"), "{case_name} missing @fragment");
+        assert!(
+            f_wgsl.contains("@fragment"),
+            "{case_name} missing @fragment"
+        );
 
         if let Some(ref d) = dump_dir {
             fs::write(d.join(format!("{case_name}.vert.wgsl")), v_wgsl).unwrap();
@@ -536,9 +613,18 @@ void main() {
     .expect("spike_features must compile & Naga-validate");
     let custom_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let cf = custom.fragment.wgsl.as_deref().unwrap();
-    assert!(cf.contains("dpdx") && cf.contains("dpdy") && cf.contains("frag_depth") && cf.contains("discard"));
+    assert!(
+        cf.contains("dpdx")
+            && cf.contains("dpdy")
+            && cf.contains("frag_depth")
+            && cf.contains("discard")
+    );
     if let Some(ref d) = dump_dir {
-        fs::write(d.join("spike_features.vert.wgsl"), custom.vertex.wgsl.as_deref().unwrap()).unwrap();
+        fs::write(
+            d.join("spike_features.vert.wgsl"),
+            custom.vertex.wgsl.as_deref().unwrap(),
+        )
+        .unwrap();
         fs::write(d.join("spike_features.frag.wgsl"), cf).unwrap();
     }
     if print_corpus {

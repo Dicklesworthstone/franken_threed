@@ -15,7 +15,7 @@
 
 use core::num::NonZeroU32;
 use f3d_core::handle::{Handle, MaterialDomain};
-use f3d_core::layout::{aligned_bytes_per_row, COPY_BYTES_PER_ROW_ALIGNMENT};
+use f3d_core::layout::{COPY_BYTES_PER_ROW_ALIGNMENT, aligned_bytes_per_row};
 use f3d_core::ownership::{DataVersion, Epoch, PerUseByteBuffer};
 use f3d_graph::canvas::{CanvasEpochTracker, CanvasFormat, CanvasId};
 use f3d_graph::error::{CanvasError, GraphError, HazardError};
@@ -34,8 +34,12 @@ use f3d_graph::resource::{
 use f3d_graph::schedule::PassGraph;
 
 fn single_use_compute_pass(id: u32, usage: ResourceUse) -> Pass {
-    Pass::new_compute(PassId::new(id), format!("compute_{id}"))
-        .with_dispatch(Dispatch::new(0, 1, [1, 1, 1], vec![usage]))
+    Pass::new_compute(PassId::new(id), format!("compute_{id}")).with_dispatch(Dispatch::new(
+        0,
+        1,
+        [1, 1, 1],
+        vec![usage],
+    ))
 }
 
 #[test]
@@ -44,26 +48,51 @@ fn indirect_dispatch_preserves_whole_buffer_hazards_and_writer_dependencies() {
     let indirect = ResourceUse::buffer_indirect(ResourceId::new(55), version, Some(512), Some(13));
     assert!(indirect.access.is_read());
     assert_eq!(indirect.subresource, SubresourceRange::WholeBuffer);
-    let dispatch = Dispatch::new_with_bindings(7, 300, [1, 1, 1], vec![
-        ResourceUse::buffer_uniform(ResourceId::new(77), version, Some(0), Some(4)),
-        indirect.clone(),
-    ], vec![ComputeBufferBinding::new(0, 0)]).with_indirect_buffer(1);
+    let dispatch = Dispatch::new_with_bindings(
+        7,
+        300,
+        [1, 1, 1],
+        vec![
+            ResourceUse::buffer_uniform(ResourceId::new(77), version, Some(0), Some(4)),
+            indirect.clone(),
+        ],
+        vec![ComputeBufferBinding::new(0, 0)],
+    )
+    .with_indirect_buffer(1);
     let pass = Pass::new_compute(PassId::new(1), "indirect").with_dispatch(dispatch);
 
     for offset in [0, 512] {
         let mut conflict = pass.clone();
-        conflict.dispatches[0].uses.push(ResourceUse::buffer_storage_write(
-            ResourceId::new(55), version, Some(offset), Some(4),
-        ));
-        conflict.dispatches[0].bindings.push(ComputeBufferBinding::new(1, 2));
+        conflict.dispatches[0]
+            .uses
+            .push(ResourceUse::buffer_storage_write(
+                ResourceId::new(55),
+                version,
+                Some(offset),
+                Some(4),
+            ));
+        conflict.dispatches[0]
+            .bindings
+            .push(ComputeBufferBinding::new(1, 2));
         let error = validate_pass_hazards(&conflict).unwrap_err();
         if offset == 0 {
-            assert!(matches!(error, HazardError::WholeBufferConflict {
-                buffer_id: 55, access_a: ResourceAccess::IndirectBuffer,
-                access_b: ResourceAccess::StorageBufferWrite, ..
-            }));
+            assert!(matches!(
+                error,
+                HazardError::WholeBufferConflict {
+                    buffer_id: 55,
+                    access_a: ResourceAccess::IndirectBuffer,
+                    access_b: ResourceAccess::StorageBufferWrite,
+                    ..
+                }
+            ));
         } else {
-            assert!(matches!(error, HazardError::ComputeWritableAlias { resource_id: 55, .. }));
+            assert!(matches!(
+                error,
+                HazardError::ComputeWritableAlias {
+                    resource_id: 55,
+                    ..
+                }
+            ));
         }
     }
     for read in [
@@ -72,28 +101,53 @@ fn indirect_dispatch_preserves_whole_buffer_hazards_and_writer_dependencies() {
     ] {
         let mut readonly = pass.clone();
         readonly.dispatches[0].uses.push(read);
-        readonly.dispatches[0].bindings.push(ComputeBufferBinding::new(1, 2));
+        readonly.dispatches[0]
+            .bindings
+            .push(ComputeBufferBinding::new(1, 2));
         validate_pass_hazards(&readonly).unwrap();
     }
 
     for writer in [
         Pass::new_copy(PassId::new(30), "copy_arguments").with_copy(CopyCommand::BufferToBuffer {
-            src: ResourceId::new(66), src_offset: 0,
-            dst: ResourceId::new(55), dst_offset: 0, size: 4,
+            src: ResourceId::new(66),
+            src_offset: 0,
+            dst: ResourceId::new(55),
+            dst_offset: 0,
+            size: 4,
         }),
-        single_use_compute_pass(30, ResourceUse::buffer_storage_write(
-            ResourceId::new(55), DataVersion::new(8), Some(0), Some(4),
-        )),
+        single_use_compute_pass(
+            30,
+            ResourceUse::buffer_storage_write(
+                ResourceId::new(55),
+                DataVersion::new(8),
+                Some(0),
+                Some(4),
+            ),
+        ),
     ] {
         // A blocked writer must precede the reader despite disjoint offsets and
         // distinct versions; source-order tie breaking alone cannot ensure this.
         let mut graph = PassGraph::new();
-        graph.add_pass(writer.with_dependency(PassId::new(50))).unwrap();
+        graph
+            .add_pass(writer.with_dependency(PassId::new(50)))
+            .unwrap();
         graph.add_pass(pass.clone()).unwrap();
-        graph.add_pass(Pass::new_copy(PassId::new(50), "prerequisite")).unwrap();
+        graph
+            .add_pass(Pass::new_copy(PassId::new(50), "prerequisite"))
+            .unwrap();
         let plan = graph.compile(None).unwrap();
-        assert_eq!(plan.segments.iter().map(|s| s.pass_id.get()).collect::<Vec<_>>(), vec![50, 30, 1]);
-        assert!(plan.segments[2].versioned_reads.contains(&(ResourceId::new(55), version)));
+        assert_eq!(
+            plan.segments
+                .iter()
+                .map(|s| s.pass_id.get())
+                .collect::<Vec<_>>(),
+            vec![50, 30, 1]
+        );
+        assert!(
+            plan.segments[2]
+                .versioned_reads
+                .contains(&(ResourceId::new(55), version))
+        );
         assert_eq!(plan.segments[2].dispatches[0].indirect_use_index, Some(1));
         assert_eq!(plan.segments[2].dispatches[0].uses[1], indirect);
     }
@@ -101,34 +155,74 @@ fn indirect_dispatch_preserves_whole_buffer_hazards_and_writer_dependencies() {
 
 #[test]
 fn graph_rejects_invalid_indirect_declarations_before_certifying_a_plan() {
-    let usage = ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::INITIAL, Some(4), Some(12));
+    let usage =
+        ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::INITIAL, Some(4), Some(12));
     let direct = Dispatch::new(7, 300, [2, 3, 4], vec![usage.clone()]);
     assert_eq!(direct.indirect_use_index, None);
     assert_eq!(direct.indirect_buffer_use(), Ok(None));
     let dispatch = direct.with_indirect_buffer(0);
     let reject = |dispatch: Dispatch| {
         let mut graph = PassGraph::new();
-        graph.add_pass(Pass::new_compute(PassId::new(1), "bad_indirect").with_dispatch(dispatch)).unwrap();
-        assert!(matches!(graph.compile(None), Err(GraphError::Hazard(
-            HazardError::InvalidIndirectBuffer { dispatch_id: 7, .. }
-        ))));
+        graph
+            .add_pass(Pass::new_compute(PassId::new(1), "bad_indirect").with_dispatch(dispatch))
+            .unwrap();
+        assert!(matches!(
+            graph.compile(None),
+            Err(GraphError::Hazard(HazardError::InvalidIndirectBuffer {
+                dispatch_id: 7,
+                ..
+            }))
+        ));
     };
     reject(dispatch.clone().with_indirect_buffer(1));
     let mut no_pipeline = dispatch.clone();
     no_pipeline.pipeline_id = 0;
     reject(no_pipeline);
     for invalid in [
-        ResourceUse { resource_id: ResourceId::new(0), ..usage.clone() },
-        ResourceUse { kind: ResourceKind::Texture, ..usage.clone() },
-        ResourceUse { access: ResourceAccess::StorageBufferRead, ..usage.clone() },
-        ResourceUse { subresource: SubresourceRange::full_texture(), ..usage.clone() },
-        ResourceUse { byte_size: None, ..usage.clone() },
-        ResourceUse { byte_size: Some(0), ..usage.clone() },
-        ResourceUse { byte_size: Some(11), ..usage.clone() },
-        ResourceUse { byte_offset: Some(2), ..usage.clone() },
-        ResourceUse { byte_offset: Some(u64::MAX - 3), ..usage.clone() },
-        ResourceUse { byte_offset: Some((1u64 << 53) - 4), ..usage.clone() },
-        ResourceUse { byte_size: Some(u64::MAX), ..usage.clone() },
+        ResourceUse {
+            resource_id: ResourceId::new(0),
+            ..usage.clone()
+        },
+        ResourceUse {
+            kind: ResourceKind::Texture,
+            ..usage.clone()
+        },
+        ResourceUse {
+            access: ResourceAccess::StorageBufferRead,
+            ..usage.clone()
+        },
+        ResourceUse {
+            subresource: SubresourceRange::full_texture(),
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_size: None,
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_size: Some(0),
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_size: Some(11),
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_offset: Some(2),
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_offset: Some(u64::MAX - 3),
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_offset: Some((1u64 << 53) - 4),
+            ..usage.clone()
+        },
+        ResourceUse {
+            byte_size: Some(u64::MAX),
+            ..usage.clone()
+        },
     ] {
         let mut bad = dispatch.clone();
         bad.uses[0] = invalid;
@@ -138,7 +232,10 @@ fn graph_rejects_invalid_indirect_declarations_before_certifying_a_plan() {
         let mut valid = dispatch.clone();
         valid.uses[0].byte_offset = offset;
         valid.uses[0].byte_size = Some(size);
-        validate_pass_hazards(&Pass::new_compute(PassId::new(1), "valid_indirect").with_dispatch(valid)).unwrap();
+        validate_pass_hazards(
+            &Pass::new_compute(PassId::new(1), "valid_indirect").with_dispatch(valid),
+        )
+        .unwrap();
     }
 }
 
@@ -147,34 +244,63 @@ fn indexed_draw_preserves_whole_buffer_hazards_and_copy_dependencies() {
     let version = DataVersion::new(9);
     let index_use = ResourceUse::buffer_index(ResourceId::new(55), version, Some(512), Some(7));
     assert_eq!(index_use.subresource, SubresourceRange::WholeBuffer);
-    let draw = Draw::new(0, 1, 3, 0, vec![index_use.clone()])
-        .with_indexed(0, IndexFormat::Uint16, -2);
+    let draw =
+        Draw::new(0, 1, 3, 0, vec![index_use.clone()]).with_indexed(0, IndexFormat::Uint16, -2);
     let pass = Pass::new_render(PassId::new(1), "indexed")
         .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]))
         .with_draw(draw);
-    let conflict = pass.clone().with_draw(Draw::new(1, 1, 3, 0, vec![
-        ResourceUse::buffer_storage_write(ResourceId::new(55), version, Some(0), Some(4)),
-    ]));
-    assert!(matches!(validate_pass_hazards(&conflict), Err(HazardError::WholeBufferConflict {
-        buffer_id: 55, access_a: ResourceAccess::IndexBuffer,
-        access_b: ResourceAccess::StorageBufferWrite, ..
-    })));
+    let conflict = pass.clone().with_draw(Draw::new(
+        1,
+        1,
+        3,
+        0,
+        vec![ResourceUse::buffer_storage_write(
+            ResourceId::new(55),
+            version,
+            Some(0),
+            Some(4),
+        )],
+    ));
+    assert!(matches!(
+        validate_pass_hazards(&conflict),
+        Err(HazardError::WholeBufferConflict {
+            buffer_id: 55,
+            access_a: ResourceAccess::IndexBuffer,
+            access_b: ResourceAccess::StorageBufferWrite,
+            ..
+        })
+    ));
 
     // Even a disjoint copy write must precede the index read. Its prerequisite
     // blocks the writer so source-order tie breaking cannot mask a missing edge.
     let copy = Pass::new_copy(PassId::new(30), "copy_indices")
         .with_dependency(PassId::new(50))
         .with_copy(CopyCommand::BufferToBuffer {
-            src: ResourceId::new(66), src_offset: 0,
-            dst: ResourceId::new(55), dst_offset: 0, size: 4,
+            src: ResourceId::new(66),
+            src_offset: 0,
+            dst: ResourceId::new(55),
+            dst_offset: 0,
+            size: 4,
         });
     let mut graph = PassGraph::new();
     graph.add_pass(copy).unwrap();
     graph.add_pass(pass).unwrap();
-    graph.add_pass(Pass::new_copy(PassId::new(50), "prerequisite")).unwrap();
+    graph
+        .add_pass(Pass::new_copy(PassId::new(50), "prerequisite"))
+        .unwrap();
     let plan = graph.compile(None).unwrap();
-    assert_eq!(plan.segments.iter().map(|s| s.pass_id.get()).collect::<Vec<_>>(), vec![50, 30, 1]);
-    assert!(plan.segments[2].versioned_reads.contains(&(ResourceId::new(55), version)));
+    assert_eq!(
+        plan.segments
+            .iter()
+            .map(|s| s.pass_id.get())
+            .collect::<Vec<_>>(),
+        vec![50, 30, 1]
+    );
+    assert!(
+        plan.segments[2]
+            .versioned_reads
+            .contains(&(ResourceId::new(55), version))
+    );
     assert_eq!(plan.segments[2].draws[0].uses, vec![index_use]);
 }
 
@@ -182,69 +308,147 @@ fn indexed_draw_preserves_whole_buffer_hazards_and_copy_dependencies() {
 fn indirect_draws_preserve_zero_count_dependencies_and_whole_buffer_hazards() {
     for indexed in [false, true] {
         let version = DataVersion::new(9);
-        let mut draw = Draw::new(7, 100, 0, 0, vec![
-            ResourceUse::buffer_indirect(ResourceId::new(55), version, Some(256), Some(20)),
-            ResourceUse::buffer_index(ResourceId::new(66), version, Some(4), Some(0)),
-        ]).with_indirect_buffer(0);
-        if indexed { draw = draw.with_indexed(1, IndexFormat::Uint32, i32::MIN); }
+        let mut draw = Draw::new(
+            7,
+            100,
+            0,
+            0,
+            vec![
+                ResourceUse::buffer_indirect(ResourceId::new(55), version, Some(256), Some(20)),
+                ResourceUse::buffer_index(ResourceId::new(66), version, Some(4), Some(0)),
+            ],
+        )
+        .with_indirect_buffer(0);
+        if indexed {
+            draw = draw.with_indexed(1, IndexFormat::Uint32, i32::MIN);
+        }
         let pass = Pass::new_render(PassId::new(1), "indirect_draw")
             .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]))
             .with_draw(draw);
         let mut conflict = pass.clone();
-        conflict.draws[0].uses.push(ResourceUse::buffer_storage_write(ResourceId::new(55), version, Some(0), Some(4)));
-        assert!(matches!(validate_pass_hazards(&conflict), Err(HazardError::WholeBufferConflict { buffer_id: 55, .. })));
+        conflict.draws[0]
+            .uses
+            .push(ResourceUse::buffer_storage_write(
+                ResourceId::new(55),
+                version,
+                Some(0),
+                Some(4),
+            ));
+        assert!(matches!(
+            validate_pass_hazards(&conflict),
+            Err(HazardError::WholeBufferConflict { buffer_id: 55, .. })
+        ));
         let mut warm = pass.clone();
         warm.draws[0].assumes_warm_state = true;
-        warm.draws.insert(0, Draw::new_bundle(6, 42, 100, Vec::new()));
-        assert!(matches!(validate_pass_hazards(&warm), Err(HazardError::BundleDirectDrawRequiresRebind { draw_id: 7, .. })));
+        warm.draws
+            .insert(0, Draw::new_bundle(6, 42, 100, Vec::new()));
+        assert!(matches!(
+            validate_pass_hazards(&warm),
+            Err(HazardError::BundleDirectDrawRequiresRebind { draw_id: 7, .. })
+        ));
         let mut graph = PassGraph::new();
-        graph.add_pass(Pass::new_copy(PassId::new(30), "write_arguments").with_dependency(PassId::new(50))
-            .with_copy(CopyCommand::BufferToBuffer {
-                src: ResourceId::new(99), src_offset: 0, dst: ResourceId::new(55), dst_offset: 0, size: 4,
-            })).unwrap();
+        graph
+            .add_pass(
+                Pass::new_copy(PassId::new(30), "write_arguments")
+                    .with_dependency(PassId::new(50))
+                    .with_copy(CopyCommand::BufferToBuffer {
+                        src: ResourceId::new(99),
+                        src_offset: 0,
+                        dst: ResourceId::new(55),
+                        dst_offset: 0,
+                        size: 4,
+                    }),
+            )
+            .unwrap();
         graph.add_pass(pass).unwrap();
-        graph.add_pass(Pass::new_copy(PassId::new(50), "prerequisite")).unwrap();
+        graph
+            .add_pass(Pass::new_copy(PassId::new(50), "prerequisite"))
+            .unwrap();
         let plan = graph.compile(None).unwrap();
-        assert_eq!(plan.segments.iter().map(|s| s.pass_id.get()).collect::<Vec<_>>(), vec![50, 30, 1]);
-        assert!(plan.segments[2].versioned_reads.contains(&(ResourceId::new(55), version)));
+        assert_eq!(
+            plan.segments
+                .iter()
+                .map(|s| s.pass_id.get())
+                .collect::<Vec<_>>(),
+            vec![50, 30, 1]
+        );
+        assert!(
+            plan.segments[2]
+                .versioned_reads
+                .contains(&(ResourceId::new(55), version))
+        );
         assert_eq!(plan.segments[2].draws[0].indirect_use_index, Some(0));
     }
 }
 
 #[test]
 fn graph_rejects_short_indirect_draw_records_and_bundle_or_wrong_index_selection() {
-    let args = ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::INITIAL, Some(4), Some(20));
+    let args =
+        ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::INITIAL, Some(4), Some(20));
     let base = Draw::new(7, 100, u32::MAX, 0, vec![args]).with_indirect_buffer(0);
     for bad in [
-        Draw { uses: vec![ResourceUse { byte_size: Some(15), ..base.uses[0].clone() }], ..base.clone() },
+        Draw {
+            uses: vec![ResourceUse {
+                byte_size: Some(15),
+                ..base.uses[0].clone()
+            }],
+            ..base.clone()
+        },
         base.clone().with_indexed(0, IndexFormat::Uint32, 0),
         Draw::new_bundle(7, 42, 100, base.uses.clone()).with_indirect_buffer(0),
         base.clone().with_indirect_buffer(1),
     ] {
         let pass = Pass::new_render(PassId::new(1), "bad_indirect").with_draw(bad);
-        assert!(matches!(validate_pass_hazards(&pass), Err(HazardError::InvalidIndirectDraw { draw_id: 7, .. })));
+        assert!(matches!(
+            validate_pass_hazards(&pass),
+            Err(HazardError::InvalidIndirectDraw { draw_id: 7, .. })
+        ));
     }
     let mut indexed = base.with_indexed(1, IndexFormat::Uint16, 0);
-    indexed.uses.push(ResourceUse::buffer_index(ResourceId::new(66), DataVersion::INITIAL, Some(2), Some(1)));
+    indexed.uses.push(ResourceUse::buffer_index(
+        ResourceId::new(66),
+        DataVersion::INITIAL,
+        Some(2),
+        Some(1),
+    ));
     indexed.uses[0].byte_size = Some(19);
     assert!(indexed.indirect_buffer_use().is_err());
     indexed.uses[0].byte_size = Some(20);
-    assert!(indexed.indirect_buffer_use().is_ok(), "GPU counts must not be checked against CPU fields");
+    assert!(
+        indexed.indirect_buffer_use().is_ok(),
+        "GPU counts must not be checked against CPU fields"
+    );
 }
 
 #[test]
 fn indexed_draw_after_bundle_requires_explicit_rebind() {
-    let draw = Draw::new(1, 100, 3, 0, vec![ResourceUse::buffer_index(
-        ResourceId::new(55), DataVersion::INITIAL, Some(0), Some(6),
-    )]).with_indexed(0, IndexFormat::Uint16, i32::MIN).with_assumes_warm_state(true);
+    let draw = Draw::new(
+        1,
+        100,
+        3,
+        0,
+        vec![ResourceUse::buffer_index(
+            ResourceId::new(55),
+            DataVersion::INITIAL,
+            Some(0),
+            Some(6),
+        )],
+    )
+    .with_indexed(0, IndexFormat::Uint16, i32::MIN)
+    .with_assumes_warm_state(true);
     assert!(draw.is_direct());
     assert!(!draw.is_bundle());
     assert_eq!(draw.bundle_id(), None);
     let mut pass = Pass::new_render(PassId::new(1), "bundle_then_indexed")
-        .with_draw(Draw::new_bundle(0, 42, 100, Vec::new())).with_draw(draw);
-    assert_eq!(validate_pass_hazards(&pass), Err(HazardError::BundleDirectDrawRequiresRebind {
-        pass_id: 1, draw_id: 1,
-    }));
+        .with_draw(Draw::new_bundle(0, 42, 100, Vec::new()))
+        .with_draw(draw);
+    assert_eq!(
+        validate_pass_hazards(&pass),
+        Err(HazardError::BundleDirectDrawRequiresRebind {
+            pass_id: 1,
+            draw_id: 1,
+        })
+    );
     pass.draws[1].assumes_warm_state = false;
     validate_pass_hazards(&pass).unwrap();
     assert!(f3d_graph::PlanSegment::from_pass(&pass).draw_crosses_bundle_boundary(1));
@@ -645,9 +849,12 @@ fn resolve_destination_is_recorded_as_a_write_before_later_sampling() {
             .versioned_writes
             .contains(&(resolved, DataVersion::INITIAL))
     );
-    assert!(plan.segments[0].all_uses().iter().any(|u| {
-        u.resource_id == resolved && u.access == ResourceAccess::ColorAttachment
-    }));
+    assert!(
+        plan.segments[0]
+            .all_uses()
+            .iter()
+            .any(|u| { u.resource_id == resolved && u.access == ResourceAccess::ColorAttachment })
+    );
     assert!(
         plan.segments[1]
             .versioned_reads
@@ -690,10 +897,8 @@ fn positive_legal_read_only_combinations_execute() {
     let mut p1 = Pass::new_render(p1_id, "render_scene");
 
     let target_tex = ResourceId::new(10);
-    p1.color_attachments.push(ColorAttachment::new_clear(
-        target_tex,
-        [0.1, 0.2, 0.3, 1.0],
-    ));
+    p1.color_attachments
+        .push(ColorAttachment::new_clear(target_tex, [0.1, 0.2, 0.3, 1.0]));
 
     let buf_uniform = ResourceId::new(20);
     let buf_vertex = ResourceId::new(21);
@@ -762,7 +967,8 @@ fn negative_whole_buffer_rule_disjoint_offsets_cannot_legalize_conflict() {
     pass.draws.push(draw0);
     pass.draws.push(draw1);
 
-    let err = validate_pass_hazards(&pass).expect_err("disjoint byte offsets cannot legalize conflict");
+    let err =
+        validate_pass_hazards(&pass).expect_err("disjoint byte offsets cannot legalize conflict");
     match err {
         HazardError::WholeBufferConflict {
             buffer_id,
@@ -791,10 +997,8 @@ fn negative_unsupported_feedback_loop_rejected_without_dropping_outputs() {
     let buf_v = ResourceId::new(102);
 
     let mut pass = Pass::new_render(PassId::new(1), "feedback_loop_pass");
-    pass.color_attachments.push(ColorAttachment::new_clear(
-        tex_a,
-        [0.0, 0.0, 0.0, 1.0],
-    ));
+    pass.color_attachments
+        .push(ColorAttachment::new_clear(tex_a, [0.0, 0.0, 0.0, 1.0]));
 
     // Draw 0: Writes to attachment tex_a
     pass.draws.push(Draw::new(
@@ -829,7 +1033,8 @@ fn negative_unsupported_feedback_loop_rejected_without_dropping_outputs() {
     // Must be recognized as an unsupported split: cannot drop the sole destination!
     assert!(!can_split_pass(&pass));
 
-    let split_err = split_pass_on_hazard(&pass, PassId::new(2)).expect_err("must reject feedback loop");
+    let split_err =
+        split_pass_on_hazard(&pass, PassId::new(2)).expect_err("must reject feedback loop");
     match split_err {
         GraphError::Hazard(HazardError::AttachmentSamplingConflict { texture_id, .. }) => {
             assert_eq!(texture_id, tex_a.get());
@@ -839,7 +1044,9 @@ fn negative_unsupported_feedback_loop_rejected_without_dropping_outputs() {
 
     let mut graph = PassGraph::new();
     graph.add_pass(pass).expect("add pass");
-    let compile_err = graph.compile(None).expect_err("compilation must reject unsupported feedback");
+    let compile_err = graph
+        .compile(None)
+        .expect_err("compilation must reject unsupported feedback");
     match compile_err {
         GraphError::Hazard(HazardError::AttachmentSamplingConflict { texture_id, .. }) => {
             assert_eq!(texture_id, tex_a.get());
@@ -909,11 +1116,16 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
     conflicting_graph.add_pass(pass.clone()).unwrap();
     assert!(matches!(
         conflicting_graph.compile(None),
-        Err(GraphError::Hazard(HazardError::AttachmentSamplingConflict { .. }))
+        Err(GraphError::Hazard(
+            HazardError::AttachmentSamplingConflict { .. }
+        ))
     ));
 
     pass.draws[1].uses = vec![ResourceUse::buffer_storage_write(
-        buf_v, DataVersion::new(2), Some(0), Some(64),
+        buf_v,
+        DataVersion::new(2),
+        Some(0),
+        Some(64),
     )];
     pass.history_dependencies.push(ResourceId::new(104));
     assert!(can_split_pass(&pass));
@@ -923,7 +1135,9 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
 
     let mut graph = PassGraph::new();
     graph.add_pass(pass.clone()).expect("add pass");
-    let plan = graph.compile(None).expect("split pass must compile successfully");
+    let plan = graph
+        .compile(None)
+        .expect("split pass must compile successfully");
 
     assert_eq!(plan.split_count, 1);
     assert_eq!(plan.pass_count, 2);
@@ -933,9 +1147,20 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
     let seg1 = &plan.segments[0];
     assert_eq!(seg1.draws.len(), 1);
     assert_eq!(seg1.draws[0].draw_id, 0);
-    assert!(seg1.color_attachments.iter().any(|ca| ca.target_id == tex_intermediate && ca.store_op == StoreOp::Store));
-    assert!(seg1.color_attachments.iter().any(|ca| ca.target_id == tex_destination && ca.store_op == StoreOp::Store));
-    let dsa1 = seg1.depth_stencil_attachment.as_ref().expect("segment 1 depth attachment");
+    assert!(
+        seg1.color_attachments
+            .iter()
+            .any(|ca| ca.target_id == tex_intermediate && ca.store_op == StoreOp::Store)
+    );
+    assert!(
+        seg1.color_attachments
+            .iter()
+            .any(|ca| ca.target_id == tex_destination && ca.store_op == StoreOp::Store)
+    );
+    let dsa1 = seg1
+        .depth_stencil_attachment
+        .as_ref()
+        .expect("segment 1 depth attachment");
     assert_eq!(dsa1.target_id, tex_depth);
     assert_eq!(dsa1.depth_store_op, Some(StoreOp::Store));
 
@@ -947,7 +1172,11 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
     assert_eq!(seg2.draws, pass.draws[1..]);
     for segment in [seg1, seg2] {
         assert_eq!(
-            segment.color_attachments.iter().map(|ca| ca.target_id).collect::<Vec<_>>(),
+            segment
+                .color_attachments
+                .iter()
+                .map(|ca| ca.target_id)
+                .collect::<Vec<_>>(),
             vec![tex_intermediate, tex_destination],
         );
     }
@@ -963,7 +1192,10 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
     assert_eq!(ca2_dest.store_op, StoreOp::Store);
 
     // Depth/stencil is PRESERVED in pass 2 with LoadOp::Load and StoreOp::Store
-    let dsa2 = seg2.depth_stencil_attachment.as_ref().expect("depth must be preserved in pass 2");
+    let dsa2 = seg2
+        .depth_stencil_attachment
+        .as_ref()
+        .expect("depth must be preserved in pass 2");
     assert_eq!(dsa2.target_id, tex_depth);
     assert_eq!(dsa2.depth_load_op, Some(LoadOp::Load));
     assert_eq!(dsa2.depth_store_op, Some(StoreOp::Store));
@@ -987,12 +1219,21 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
         assert_eq!(plan.segments.len(), 2);
 
         let first = &plan.segments[0];
-        assert!(first.color_attachments.iter().all(|ca| ca.store_op == StoreOp::Store));
+        assert!(
+            first
+                .color_attachments
+                .iter()
+                .all(|ca| ca.store_op == StoreOp::Store)
+        );
         let first_depth = first.depth_stencil_attachment.as_ref().unwrap();
         assert_eq!(first_depth.depth_store_op, Some(StoreOp::Store));
         assert_eq!(first_depth.stencil_store_op, Some(StoreOp::Store));
         let last = &plan.segments[1];
-        let color = last.color_attachments.iter().find(|ca| ca.target_id == tex_destination).unwrap();
+        let color = last
+            .color_attachments
+            .iter()
+            .find(|ca| ca.target_id == tex_destination)
+            .unwrap();
         assert_eq!(color.load_op, LoadOp::Load);
         assert_eq!(color.store_op, color_store);
         let depth = last.depth_stencil_attachment.as_ref().unwrap();
@@ -1012,14 +1253,27 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
     assert_eq!(split[0].color_attachments[0].store_op, StoreOp::Store);
     assert_eq!(split[1].color_attachments[0].resolve_target, Some(resolved));
     assert_eq!(split[1].color_attachments[0].store_op, StoreOp::Discard);
-    assert!(!split[0].all_uses().iter().any(|u| u.resource_id == resolved));
-    assert!(split[1].all_uses().iter().any(|u| u.resource_id == resolved && u.access.is_write()));
+    assert!(
+        !split[0]
+            .all_uses()
+            .iter()
+            .any(|u| u.resource_id == resolved)
+    );
+    assert!(
+        split[1]
+            .all_uses()
+            .iter()
+            .any(|u| u.resource_id == resolved && u.access.is_write())
+    );
 
     // Do not erase an intra-draw conflict or an invalid original bundle boundary.
     let mut variants = Vec::new();
     let mut within_draw = pass.clone();
     within_draw.draws[1].uses.push(ResourceUse::buffer_vertex(
-        buf_v, DataVersion::INITIAL, Some(0), Some(64),
+        buf_v,
+        DataVersion::INITIAL,
+        Some(0),
+        Some(64),
     ));
     variants.push(within_draw);
     let mut warm = pass.clone();
@@ -1027,7 +1281,10 @@ fn positive_automatic_pass_splitting_preserves_targets_and_depth_stencil() {
     warm.draws[0] = Draw::new_bundle(0, 1, 1, pass.draws[0].uses.clone());
     variants.push(warm);
     let mut missing_stencil_store = pass.clone();
-    let depth = missing_stencil_store.depth_stencil_attachment.as_mut().unwrap();
+    let depth = missing_stencil_store
+        .depth_stencil_attachment
+        .as_mut()
+        .unwrap();
     depth.stencil_read_only = false;
     depth.stencil_load_op = Some(LoadOp::Clear);
     depth.stencil_store_op = None;
@@ -1057,26 +1314,45 @@ fn positive_automatic_pass_splitting_preserves_readonly_depth_matrix() {
 
     for (sample_draw0, sample_draw1) in [(false, false), (false, true), (true, true)] {
         let mut pass = Pass::new_render(PassId::new(1), "split_readonly_depth");
-        pass.color_attachments.push(ColorAttachment::new_clear(tex_a, [0.0, 0.0, 0.0, 1.0]));
-        pass.color_attachments.push(ColorAttachment::new_clear(tex_b, [0.0, 0.0, 0.0, 1.0]));
+        pass.color_attachments
+            .push(ColorAttachment::new_clear(tex_a, [0.0, 0.0, 0.0, 1.0]));
+        pass.color_attachments
+            .push(ColorAttachment::new_clear(tex_b, [0.0, 0.0, 0.0, 1.0]));
         let mut dsa = DepthStencilAttachment::new_depth_clear(tex_d, 1.0);
         dsa.depth_read_only = true;
         dsa.depth_load_op = None;
         dsa.depth_store_op = None;
         pass.depth_stencil_attachment = Some(dsa);
 
-        let mut draw0_uses = vec![ResourceUse::buffer_vertex(buf_v, DataVersion::INITIAL, Some(0), Some(64))];
+        let mut draw0_uses = vec![ResourceUse::buffer_vertex(
+            buf_v,
+            DataVersion::INITIAL,
+            Some(0),
+            Some(64),
+        )];
         if sample_draw0 {
-            draw0_uses.push(ResourceUse::texture_sampled(tex_d, DataVersion::INITIAL, SubresourceRange::full_texture()));
+            draw0_uses.push(ResourceUse::texture_sampled(
+                tex_d,
+                DataVersion::INITIAL,
+                SubresourceRange::full_texture(),
+            ));
         }
         pass.draws.push(Draw::new(0, 1, 3, 0, draw0_uses));
 
         let mut draw1_uses = vec![
             ResourceUse::buffer_vertex(buf_v, DataVersion::INITIAL, Some(0), Some(64)),
-            ResourceUse::texture_sampled(tex_a, DataVersion::INITIAL, SubresourceRange::full_texture()),
+            ResourceUse::texture_sampled(
+                tex_a,
+                DataVersion::INITIAL,
+                SubresourceRange::full_texture(),
+            ),
         ];
         if sample_draw1 {
-            draw1_uses.push(ResourceUse::texture_sampled(tex_d, DataVersion::INITIAL, SubresourceRange::full_texture()));
+            draw1_uses.push(ResourceUse::texture_sampled(
+                tex_d,
+                DataVersion::INITIAL,
+                SubresourceRange::full_texture(),
+            ));
         }
         pass.draws.push(Draw::new(1, 2, 3, 0, draw1_uses));
 
@@ -1088,9 +1364,14 @@ fn positive_automatic_pass_splitting_preserves_readonly_depth_matrix() {
             Err(GraphError::Hazard(HazardError::AttachmentSamplingConflict { texture_id, .. }))
                 if texture_id == tex_a.get()
         ));
-        pass.draws[1].uses.retain(|u| u.resource_id != tex_a && u.resource_id != buf_v);
+        pass.draws[1]
+            .uses
+            .retain(|u| u.resource_id != tex_a && u.resource_id != buf_v);
         pass.draws[1].uses.push(ResourceUse::buffer_storage_write(
-            buf_v, DataVersion::new(2), Some(0), Some(64),
+            buf_v,
+            DataVersion::new(2),
+            Some(0),
+            Some(64),
         ));
         assert!(can_split_pass(&pass));
 
@@ -1105,8 +1386,16 @@ fn positive_automatic_pass_splitting_preserves_readonly_depth_matrix() {
         let s1 = &plan.segments[0];
         assert_eq!(s1.draws.len(), 1);
         assert_eq!(s1.draws[0].draw_id, 0);
-        assert!(s1.color_attachments.iter().any(|ca| ca.target_id == tex_a && ca.store_op == StoreOp::Store));
-        assert!(s1.color_attachments.iter().any(|ca| ca.target_id == tex_b && ca.store_op == StoreOp::Store));
+        assert!(
+            s1.color_attachments
+                .iter()
+                .any(|ca| ca.target_id == tex_a && ca.store_op == StoreOp::Store)
+        );
+        assert!(
+            s1.color_attachments
+                .iter()
+                .any(|ca| ca.target_id == tex_b && ca.store_op == StoreOp::Store)
+        );
         let d1 = s1.depth_stencil_attachment.as_ref().expect("seg1 depth");
         assert_eq!(d1.target_id, tex_d);
         assert!(d1.depth_read_only);
@@ -1124,7 +1413,11 @@ fn positive_automatic_pass_splitting_preserves_readonly_depth_matrix() {
         assert_eq!(s2.color_attachments[1].target_id, tex_b);
         assert_eq!(s2.color_attachments[0].load_op, LoadOp::Load);
         assert_eq!(s2.color_attachments[0].store_op, StoreOp::Store);
-        let ca_b = s2.color_attachments.iter().find(|ca| ca.target_id == tex_b).expect("seg2 color b");
+        let ca_b = s2
+            .color_attachments
+            .iter()
+            .find(|ca| ca.target_id == tex_b)
+            .expect("seg2 color b");
         assert_eq!(ca_b.load_op, LoadOp::Load);
         assert_eq!(ca_b.store_op, StoreOp::Store);
         let d2 = s2.depth_stencil_attachment.as_ref().expect("seg2 depth");
@@ -1175,7 +1468,10 @@ fn test_split_rewires_downstream_consumers_to_final_segment() {
         3,
         0,
         vec![ResourceUse::buffer_storage_write(
-            buf_v, DataVersion::new(2), Some(0), Some(64),
+            buf_v,
+            DataVersion::new(2),
+            Some(0),
+            Some(64),
         )],
     ));
 
@@ -1467,12 +1763,16 @@ fn negative_duplicate_pass_id_rejected_before_mutation() {
     let p2 = Pass::new_render(PassId::new(42), "duplicate_pass");
 
     assert!(graph.add_pass(p1).is_ok());
-    let err = graph.add_pass(p2).expect_err("duplicate PassId must be rejected");
+    let err = graph
+        .add_pass(p2)
+        .expect_err("duplicate PassId must be rejected");
 
     assert_eq!(err, GraphError::DuplicatePassId { pass_id: 42 });
 
     // Graph still compiles cleanly with the single valid pass
-    let plan = graph.compile(None).expect("graph must compile without false cycle");
+    let plan = graph
+        .compile(None)
+        .expect("graph must compile without false cycle");
     assert_eq!(plan.segments.len(), 1);
     assert_eq!(plan.segments[0].pass_id, PassId::new(42));
 }
@@ -1483,7 +1783,9 @@ fn negative_pass_id_overflow_rejected() {
     // Saturation at u32::MAX is rejected with checked overflow error.
     let mut graph = PassGraph::new();
     let p_max = Pass::new_render(PassId::new(u32::MAX), "max_id_pass");
-    let err = graph.add_pass(p_max).expect_err("u32::MAX pass id next_id overflow must be rejected");
+    let err = graph
+        .add_pass(p_max)
+        .expect_err("u32::MAX pass id next_id overflow must be rejected");
     assert_eq!(err, GraphError::PassIdOverflow);
 }
 
@@ -1503,7 +1805,9 @@ fn test_canvas_stale_captured_epoch_rejected_on_tracker_advance() {
     tracker.register_canvas(canvas_id, canvas_res, 800, 600, CanvasFormat::Bgra8Unorm);
 
     // Frame 1: Acquire swapchain texture with epoch e1
-    let out1 = tracker.begin_frame_acquire(canvas_id).expect("frame 1 acquire");
+    let out1 = tracker
+        .begin_frame_acquire(canvas_id)
+        .expect("frame 1 acquire");
     let epoch_e1 = out1.epoch;
 
     // Plan 1 captures epoch e1
@@ -1522,13 +1826,19 @@ fn test_canvas_stale_captured_epoch_rejected_on_tracker_advance() {
     assert!(plan1.validate_execution(&tracker).is_ok());
 
     // Submit frame 1 and advance to Frame 2 (epoch e2)
-    tracker.end_frame_interval(canvas_id, epoch_e1).expect("end frame 1 interval");
-    let out2 = tracker.begin_frame_acquire(canvas_id).expect("frame 2 acquire");
+    tracker
+        .end_frame_interval(canvas_id, epoch_e1)
+        .expect("end frame 1 interval");
+    let out2 = tracker
+        .begin_frame_acquire(canvas_id)
+        .expect("frame 2 acquire");
     let epoch_e2 = out2.epoch;
     assert_ne!(epoch_e1, epoch_e2);
 
     // 1. Validating the old Plan 1 against advanced tracker MUST FAIL with CanvasCachedAcrossEpochs
-    let exec_err = plan1.validate_execution(&tracker).expect_err("stale plan1 must fail against frame 2");
+    let exec_err = plan1
+        .validate_execution(&tracker)
+        .expect_err("stale plan1 must fail against frame 2");
     match exec_err {
         GraphError::Canvas(CanvasError::CanvasCachedAcrossEpochs {
             canvas_id: cid,
@@ -1682,7 +1992,9 @@ fn test_consumer_api_execution_plan_accessors_and_bridge_lowering() {
     let canvas_res = ResourceId::new(501);
     let mut tracker = CanvasEpochTracker::new();
     tracker.register_canvas(canvas_id, canvas_res, 800, 600, CanvasFormat::Bgra8Unorm);
-    let out = tracker.begin_frame_acquire(canvas_id).expect("frame acquire");
+    let out = tracker
+        .begin_frame_acquire(canvas_id)
+        .expect("frame acquire");
 
     let offscreen = ResourceId::new(500);
     let readback = ResourceId::new(502);
@@ -1860,8 +2172,7 @@ fn positive_compute_repeated_readonly_use_index_accepted() {
     );
     pass.dispatches.push(dispatch);
 
-    validate_pass_hazards(&pass)
-        .expect("repeated read-only compute binding must be accepted");
+    validate_pass_hazards(&pass).expect("repeated read-only compute binding must be accepted");
 }
 
 #[test]
@@ -1923,8 +2234,7 @@ fn negative_compute_binding_invalid_use_index_rejected() {
     );
     pass.dispatches.push(dispatch);
 
-    let err = validate_pass_hazards(&pass)
-        .expect_err("out of bounds use_index must be rejected");
+    let err = validate_pass_hazards(&pass).expect_err("out of bounds use_index must be rejected");
     match err {
         HazardError::InvalidUseIndex {
             dispatch_id,
@@ -1953,18 +2263,8 @@ fn negative_compute_binding_duplicate_binding_index_rejected() {
         500,
         [64, 1, 1],
         vec![
-            ResourceUse::buffer_storage_read(
-                buf0,
-                DataVersion::INITIAL,
-                Some(0),
-                Some(256),
-            ),
-            ResourceUse::buffer_storage_read(
-                buf1,
-                DataVersion::INITIAL,
-                Some(0),
-                Some(256),
-            ),
+            ResourceUse::buffer_storage_read(buf0, DataVersion::INITIAL, Some(0), Some(256)),
+            ResourceUse::buffer_storage_read(buf1, DataVersion::INITIAL, Some(0), Some(256)),
         ],
         vec![
             ComputeBufferBinding::new(0, 0),
@@ -1973,8 +2273,7 @@ fn negative_compute_binding_duplicate_binding_index_rejected() {
     );
     pass.dispatches.push(dispatch);
 
-    let err = validate_pass_hazards(&pass)
-        .expect_err("duplicate binding_index must be rejected");
+    let err = validate_pass_hazards(&pass).expect_err("duplicate binding_index must be rejected");
     match err {
         HazardError::DuplicateBindingIndex {
             dispatch_id,
@@ -2260,7 +2559,8 @@ fn negative_mixed_role_disjoint_offsets_rejected_in_compute_and_render() {
     // D. Compute pass with UniformBuffer + StorageBufferWrite in the SAME dispatch at disjoint offsets
     {
         let shared_buffer = ResourceId::new(78);
-        let mut pass = Pass::new_compute(PassId::new(4), "mixed_compute_same_dispatch_uniform_write");
+        let mut pass =
+            Pass::new_compute(PassId::new(4), "mixed_compute_same_dispatch_uniform_write");
         let dispatch = Dispatch::new(
             0,
             500,
@@ -2324,8 +2624,9 @@ fn positive_compute_separate_dispatches_mixed_roles_accepted() {
     pass.dispatches.push(dispatch0);
     pass.dispatches.push(dispatch1);
 
-    validate_pass_hazards(&pass)
-        .expect("separate dispatches with mixed buffer roles in same compute pass must be accepted");
+    validate_pass_hazards(&pass).expect(
+        "separate dispatches with mixed buffer roles in same compute pass must be accepted",
+    );
 }
 
 #[test]
@@ -2393,8 +2694,9 @@ fn positive_uniform_and_storage_read_coexistence_accepted() {
         );
         pass.dispatches.push(dispatch);
 
-        validate_pass_hazards(&pass)
-            .expect("uniform and storage-read coexistence in single compute dispatch must be accepted");
+        validate_pass_hazards(&pass).expect(
+            "uniform and storage-read coexistence in single compute dispatch must be accepted",
+        );
     }
 }
 
@@ -2402,17 +2704,25 @@ fn positive_uniform_and_storage_read_coexistence_accepted() {
 fn test_resource_access_compatibility_matrix() {
     // WebGPU spec (§8.5, Compatible Usage List):
     // 1. Only StorageBufferWrite + StorageBufferWrite is the storage exception
-    assert!(ResourceAccess::StorageBufferWrite.is_compatible_with(&ResourceAccess::StorageBufferWrite));
+    assert!(
+        ResourceAccess::StorageBufferWrite.is_compatible_with(&ResourceAccess::StorageBufferWrite)
+    );
 
     // 2. All-read-only combinations are compatible
     assert!(ResourceAccess::UniformBuffer.is_compatible_with(&ResourceAccess::StorageBufferRead));
     assert!(ResourceAccess::StorageBufferRead.is_compatible_with(&ResourceAccess::UniformBuffer));
     assert!(ResourceAccess::VertexBuffer.is_compatible_with(&ResourceAccess::StorageBufferRead));
-    assert!(ResourceAccess::StorageBufferRead.is_compatible_with(&ResourceAccess::StorageBufferRead));
+    assert!(
+        ResourceAccess::StorageBufferRead.is_compatible_with(&ResourceAccess::StorageBufferRead)
+    );
 
     // 3. Mixed read/write is whole-buffer incompatible
-    assert!(!ResourceAccess::StorageBufferRead.is_compatible_with(&ResourceAccess::StorageBufferWrite));
-    assert!(!ResourceAccess::StorageBufferWrite.is_compatible_with(&ResourceAccess::StorageBufferRead));
+    assert!(
+        !ResourceAccess::StorageBufferRead.is_compatible_with(&ResourceAccess::StorageBufferWrite)
+    );
+    assert!(
+        !ResourceAccess::StorageBufferWrite.is_compatible_with(&ResourceAccess::StorageBufferRead)
+    );
     assert!(!ResourceAccess::UniformBuffer.is_compatible_with(&ResourceAccess::StorageBufferWrite));
     assert!(!ResourceAccess::StorageBufferWrite.is_compatible_with(&ResourceAccess::UniformBuffer));
     assert!(!ResourceAccess::VertexBuffer.is_compatible_with(&ResourceAccess::StorageBufferWrite));
@@ -2424,10 +2734,10 @@ fn test_buffer_range_bounds_via_validate_pass_hazards() {
     // Unknown (None) or overflow ranges are conservatively treated as potentially overlapping
     let cases: &[(Option<u64>, Option<u64>, Option<u64>, Option<u64>, bool)] = &[
         // (offset_a, size_a, offset_b, size_b, is_legal)
-        (Some(0), Some(1024), Some(1024), Some(1024), true),    // exact adjacent -> legal
-        (Some(0), Some(1024), Some(512), Some(1024), false),    // real overlap -> alias
-        (None, Some(1024), Some(1024), Some(1024), false),      // unknown offset -> alias
-        (Some(0), None, Some(1024), Some(1024), false),          // unknown size -> alias
+        (Some(0), Some(1024), Some(1024), Some(1024), true), // exact adjacent -> legal
+        (Some(0), Some(1024), Some(512), Some(1024), false), // real overlap -> alias
+        (None, Some(1024), Some(1024), Some(1024), false),   // unknown offset -> alias
+        (Some(0), None, Some(1024), Some(1024), false),      // unknown size -> alias
         (Some(u64::MAX - 10), Some(20), Some(0), Some(1024), false), // overflow -> alias
     ];
 
@@ -2448,7 +2758,8 @@ fn test_buffer_range_bounds_via_validate_pass_hazards() {
         if is_legal {
             validate_pass_hazards(&pass).expect("disjoint ranges must pass");
         } else {
-            let err = validate_pass_hazards(&pass).expect_err("overlapping/unknown/overflow must fail");
+            let err =
+                validate_pass_hazards(&pass).expect_err("overlapping/unknown/overflow must fail");
             assert!(matches!(err, HazardError::ComputeWritableAlias { .. }));
         }
     }
@@ -2467,11 +2778,19 @@ fn negative_dependency_cycle_rejected() {
     graph.add_pass(p3).unwrap();
 
     // Cycle: 1 -> 2 -> 3 -> 1
-    graph.add_dependency(PassId::new(2), PassId::new(1)).unwrap();
-    graph.add_dependency(PassId::new(3), PassId::new(2)).unwrap();
-    graph.add_dependency(PassId::new(1), PassId::new(3)).unwrap();
+    graph
+        .add_dependency(PassId::new(2), PassId::new(1))
+        .unwrap();
+    graph
+        .add_dependency(PassId::new(3), PassId::new(2))
+        .unwrap();
+    graph
+        .add_dependency(PassId::new(1), PassId::new(3))
+        .unwrap();
 
-    let err = graph.compile(None).expect_err("cyclic graph must be rejected");
+    let err = graph
+        .compile(None)
+        .expect_err("cyclic graph must be rejected");
     match err {
         GraphError::CycleDetected { cycle } => {
             assert!(!cycle.is_empty());
@@ -2488,12 +2807,18 @@ fn negative_canvas_texture_cached_across_output_epochs_fails() {
     tracker.register_canvas(canvas_id, canvas_res, 800, 600, CanvasFormat::Bgra8Unorm);
 
     // Frame 1: Acquire and get epoch 1
-    let frame1_output = tracker.begin_frame_acquire(canvas_id).expect("frame 1 acquire");
+    let frame1_output = tracker
+        .begin_frame_acquire(canvas_id)
+        .expect("frame 1 acquire");
     let cached_epoch = frame1_output.epoch;
-    tracker.end_frame_interval(canvas_id, cached_epoch).expect("end frame 1 interval");
+    tracker
+        .end_frame_interval(canvas_id, cached_epoch)
+        .expect("end frame 1 interval");
 
     // Frame 2: Acquire next interval
-    let frame2_output = tracker.begin_frame_acquire(canvas_id).expect("frame 2 acquire");
+    let frame2_output = tracker
+        .begin_frame_acquire(canvas_id)
+        .expect("frame 2 acquire");
     assert_ne!(cached_epoch, frame2_output.epoch);
 
     // Attempting to validate or use the cached texture from Frame 1 in Frame 2 fails
@@ -2541,9 +2866,15 @@ fn canvas_lifecycle_acquisition_interval_and_zero_size_policy() {
     assert_eq!(output.height, 768);
 
     // 4. Repeated accesses remain valid until the host ends the interval.
-    tracker.validate_canvas_access(canvas_id, output.epoch).expect("first access");
-    tracker.validate_canvas_access(canvas_id, output.epoch).expect("second access");
-    tracker.end_frame_interval(canvas_id, output.epoch).expect("end interval");
+    tracker
+        .validate_canvas_access(canvas_id, output.epoch)
+        .expect("first access");
+    tracker
+        .validate_canvas_access(canvas_id, output.epoch)
+        .expect("second access");
+    tracker
+        .end_frame_interval(canvas_id, output.epoch)
+        .expect("end interval");
     let err = tracker
         .validate_canvas_access(canvas_id, output.epoch)
         .expect_err("expired canvas cannot be reused");
@@ -2655,7 +2986,9 @@ fn re_register_canvas_with_changed_config_advances_epoch_and_invalidates_acquire
 
     // Old output is now stale: interval closed and epoch advanced
     assert!(
-        tracker.validate_canvas_access(canvas_id, out1.epoch).is_err(),
+        tracker
+            .validate_canvas_access(canvas_id, out1.epoch)
+            .is_err(),
         "old output from epoch 1 must be rejected after re-registration"
     );
 
@@ -2688,14 +3021,22 @@ fn re_register_canvas_with_changed_config_advances_epoch_and_invalidates_acquire
     assert_eq!(tracker.epoch_of(canvas_id), Some(Epoch::new(4)));
     assert_eq!(tracker.find_by_resource(res1), None);
     assert_eq!(tracker.find_by_resource(res2), Some(canvas_id));
-    assert!(tracker.validate_canvas_access(canvas_id, out2.epoch).is_err());
+    assert!(
+        tracker
+            .validate_canvas_access(canvas_id, out2.epoch)
+            .is_err()
+    );
 
     // 6. Re-register with CHANGED format: advances epoch and invalidates interval
     let out3 = tracker.begin_frame_acquire(canvas_id).expect("acquire 3");
     assert_eq!(out3.epoch, Epoch::new(5));
     tracker.register_canvas(canvas_id, res2, 1024, 768, CanvasFormat::Rgba8Unorm);
     assert_eq!(tracker.epoch_of(canvas_id), Some(Epoch::new(6)));
-    assert!(tracker.validate_canvas_access(canvas_id, out3.epoch).is_err());
+    assert!(
+        tracker
+            .validate_canvas_access(canvas_id, out3.epoch)
+            .is_err()
+    );
 }
 
 #[test]
@@ -2734,8 +3075,9 @@ fn re_register_canvas_at_u64_max_handles_overflow_without_wrapping() {
 fn bridge_single_pass_plan_matches_expected_contract() {
     let canvas_res = ResourceId::new(100);
     let vbuf = ResourceId::new(101);
-    let plan = build_single_pass_bridge_plan(canvas_res, 10, vbuf, 3, DataVersion::INITIAL, None, None)
-        .expect("single pass bridge plan compiles");
+    let plan =
+        build_single_pass_bridge_plan(canvas_res, 10, vbuf, 3, DataVersion::INITIAL, None, None)
+            .expect("single pass bridge plan compiles");
 
     assert_eq!(plan.segment_count(), 1);
     let seg = &plan.segments()[0];
@@ -2809,8 +3151,8 @@ fn red_a_blue_b_plan_preserves_per_use_versions_without_overwrite() {
     // GrayFox #5657: Allocate real per-use versioned slices via PerUseByteBuffer
     // instead of hard-coded literals, exercising the core ownership allocation contract.
     let mat_handle = Handle::<MaterialDomain>::new(50, NonZeroU32::new(1).unwrap());
-    let mut byte_buf = PerUseByteBuffer::<MaterialDomain>::new(256)
-        .expect("byte buffer with 256-byte alignment");
+    let mut byte_buf =
+        PerUseByteBuffer::<MaterialDomain>::new(256).expect("byte buffer with 256-byte alignment");
 
     let red_bytes: [u8; 16] = [255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let blue_bytes: [u8; 16] = [0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -2955,7 +3297,10 @@ fn copy_in_render_pass_and_overlapping_copy_endpoints_rejected() {
         size: 64,
     });
     let err2 = validate_pass_hazards(&copy_pass).expect_err("overlapping copy must fail");
-    assert_eq!(err2, HazardError::OverlappingCopyEndpoints { resource_id: 1 });
+    assert_eq!(
+        err2,
+        HazardError::OverlappingCopyEndpoints { resource_id: 1 }
+    );
 }
 
 #[test]
@@ -3256,11 +3601,8 @@ fn property_test_overlapping_read_write_subresources_rejected() {
 
                 let mip = rng.next_range(0, 3);
                 let layer = rng.next_range(0, 5);
-                let subresource = SubresourceRange::single_mip_layer(
-                    mip,
-                    layer,
-                    TextureAspect::All,
-                );
+                let subresource =
+                    SubresourceRange::single_mip_layer(mip, layer, TextureAspect::All);
 
                 let mut ca = ColorAttachment::new_clear(tex_id, [0.0, 0.0, 0.0, 1.0]);
                 ca.view_subresource = subresource.clone();
@@ -3315,8 +3657,10 @@ fn property_test_overlapping_read_write_subresources_rejected() {
                 let buf_id = ResourceId::new(rng.next_range(1, 100));
                 let mut pass = Pass::new_compute(pass_id, format!("compute_hazard_{iter}"));
 
-                let write_use = ResourceUse::buffer_storage_write(buf_id, DataVersion::INITIAL, None, None);
-                let read_use = ResourceUse::buffer_storage_read(buf_id, DataVersion::INITIAL, None, None);
+                let write_use =
+                    ResourceUse::buffer_storage_write(buf_id, DataVersion::INITIAL, None, None);
+                let read_use =
+                    ResourceUse::buffer_storage_read(buf_id, DataVersion::INITIAL, None, None);
 
                 let dispatch = Dispatch::new(0, 10, [1, 1, 1], vec![write_use, read_use]);
                 pass = pass.with_dispatch(dispatch);
@@ -3395,12 +3739,8 @@ fn property_test_disjoint_offset_buffer_writes_rejected_under_whole_buffer_rule(
             Some(offset_a),
             Some(size_a),
         );
-        let use_b = ResourceUse::buffer_uniform(
-            buf_id,
-            DataVersion::INITIAL,
-            Some(offset_b),
-            Some(size_b),
-        );
+        let use_b =
+            ResourceUse::buffer_uniform(buf_id, DataVersion::INITIAL, Some(offset_b), Some(size_b));
 
         let draw0 = Draw::new(0, 10, 3, 0, vec![use_a]);
         let draw1 = Draw::new(1, 10, 3, 0, vec![use_b]);
@@ -3425,7 +3765,9 @@ fn property_test_disjoint_offset_buffer_writes_rejected_under_whole_buffer_rule(
         // Separate draws can be legalized only by separate usage scopes.
         let mut graph = PassGraph::new();
         graph.add_pass(pass.clone()).expect("add pass");
-        let plan = graph.compile(None).expect("cross-draw buffer conflict must split");
+        let plan = graph
+            .compile(None)
+            .expect("cross-draw buffer conflict must split");
         assert_eq!(plan.segments.len(), 2);
         assert_eq!(plan.split_count, 1);
         assert_eq!(plan.segments[0].pass_id, pass_id);
@@ -3602,8 +3944,9 @@ fn property_test_dag_compilation_always_yields_valid_topological_order() {
 fn test_draw_viewport_and_scissor_accessors_and_compilation() {
     let mut graph = PassGraph::new();
     let pass_id = PassId::new(1);
-    let mut pass = Pass::new_render(pass_id, "viewport_scissor_pass")
-        .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(10), [0.0, 0.0, 0.0, 1.0]));
+    let mut pass = Pass::new_render(pass_id, "viewport_scissor_pass").with_color_attachment(
+        ColorAttachment::new_clear(ResourceId::new(10), [0.0, 0.0, 0.0, 1.0]),
+    );
 
     // 1. Default draw has None for viewport/scissor and disabled scissor test
     let default_draw = Draw::new(1, 100, 3, 0, vec![]);
@@ -3612,8 +3955,7 @@ fn test_draw_viewport_and_scissor_accessors_and_compilation() {
     assert!(!default_draw.scissor_test_enabled());
 
     // 2. Explicit zero-size viewport (near-neighbor case: distinct from None default)
-    let draw_explicit_zero = Draw::new(2, 100, 3, 0, vec![])
-        .with_viewport_rect([0, 0, 0, 0]);
+    let draw_explicit_zero = Draw::new(2, 100, 3, 0, vec![]).with_viewport_rect([0, 0, 0, 0]);
     assert_eq!(draw_explicit_zero.viewport(), Some([0, 0, 0, 0]));
     assert_ne!(draw_explicit_zero.viewport(), default_draw.viewport());
 
@@ -3623,13 +3965,16 @@ fn test_draw_viewport_and_scissor_accessors_and_compilation() {
         .with_scissor_rect([100, 200, 800, 600]);
 
     assert_eq!(draw_configured.viewport(), Some([0, 0, 1920, 1080]));
-    assert_eq!(draw_configured.viewport_f32(), Some([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0]));
+    assert_eq!(
+        draw_configured.viewport_f32(),
+        Some([0.0, 0.0, 1920.0, 1080.0, 0.0, 1.0])
+    );
     assert_eq!(draw_configured.scissor(), Some([100, 200, 800, 600]));
     assert!(draw_configured.scissor_test_enabled());
 
     // 4. Scissor-disable after enable: emit full-attachment scissor to clear clipping
-    let draw_restore_scissor = Draw::new(4, 102, 3, 0, vec![])
-        .with_full_attachment_scissor(1920, 1080);
+    let draw_restore_scissor =
+        Draw::new(4, 102, 3, 0, vec![]).with_full_attachment_scissor(1920, 1080);
     assert_eq!(draw_restore_scissor.scissor(), Some([0, 0, 1920, 1080]));
     assert!(!draw_restore_scissor.scissor_test_enabled());
 
@@ -3662,16 +4007,14 @@ fn test_draw_viewport_and_scissor_accessors_and_compilation() {
 
 #[test]
 fn test_draw_with_range_preserves_explicit_parameters() {
-    let draw = Draw::new(1, 10, 0, 0, vec![])
-        .with_range([3, 2, 3, 5]);
+    let draw = Draw::new(1, 10, 0, 0, vec![]).with_range([3, 2, 3, 5]);
 
     assert_eq!(draw.vertex_count, 3);
     assert_eq!(draw.instance_count(), 2);
     assert_eq!(draw.first_vertex(), 3);
     assert_eq!(draw.first_instance(), 5);
 
-    let draw_zero = Draw::new(2, 10, 0, 0, vec![])
-        .with_range([6, 0, 0, 0]);
+    let draw_zero = Draw::new(2, 10, 0, 0, vec![]).with_range([6, 0, 0, 0]);
 
     assert_eq!(draw_zero.vertex_count, 6);
     assert_eq!(draw_zero.instance_count(), 0);
@@ -3681,8 +4024,12 @@ fn test_draw_with_range_preserves_explicit_parameters() {
 
 #[test]
 fn positive_readonly_depth_stencil_and_sampled_view_coexistence_accepted() {
-    assert!(ResourceAccess::ReadOnlyDepthStencil.is_compatible_with(&ResourceAccess::SampledTexture));
-    assert!(ResourceAccess::SampledTexture.is_compatible_with(&ResourceAccess::ReadOnlyDepthStencil));
+    assert!(
+        ResourceAccess::ReadOnlyDepthStencil.is_compatible_with(&ResourceAccess::SampledTexture)
+    );
+    assert!(
+        ResourceAccess::SampledTexture.is_compatible_with(&ResourceAccess::ReadOnlyDepthStencil)
+    );
 
     let tex_depth = ResourceId::new(200);
     let mut pass = Pass::new_render(PassId::new(1), "readonly_depth_sampling_pass");
@@ -3699,7 +4046,10 @@ fn positive_readonly_depth_stencil_and_sampled_view_coexistence_accepted() {
         stencil_read_only: true,
     });
     pass.draws.push(Draw::new(
-        0, 1, 3, 0,
+        0,
+        1,
+        3,
+        0,
         vec![ResourceUse::texture_sampled(
             tex_depth,
             DataVersion::INITIAL,
@@ -3718,8 +4068,12 @@ fn positive_readonly_depth_stencil_and_sampled_view_coexistence_accepted() {
 
 #[test]
 fn negative_writable_depth_stencil_and_sampled_view_rejected() {
-    assert!(!ResourceAccess::DepthStencilAttachment.is_compatible_with(&ResourceAccess::SampledTexture));
-    assert!(!ResourceAccess::SampledTexture.is_compatible_with(&ResourceAccess::DepthStencilAttachment));
+    assert!(
+        !ResourceAccess::DepthStencilAttachment.is_compatible_with(&ResourceAccess::SampledTexture)
+    );
+    assert!(
+        !ResourceAccess::SampledTexture.is_compatible_with(&ResourceAccess::DepthStencilAttachment)
+    );
 
     let tex_depth = ResourceId::new(201);
     let mut pass = Pass::new_render(PassId::new(1), "writable_depth_sampling_pass");
@@ -3736,7 +4090,10 @@ fn negative_writable_depth_stencil_and_sampled_view_rejected() {
         stencil_read_only: true,
     });
     pass.draws.push(Draw::new(
-        0, 1, 3, 0,
+        0,
+        1,
+        3,
+        0,
         vec![ResourceUse::texture_sampled(
             tex_depth,
             DataVersion::INITIAL,

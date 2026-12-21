@@ -38,9 +38,9 @@ pub mod vector4;
 pub use affine3x4::Affine3x4;
 pub use box3::Box3;
 pub use color::{
-    linear_to_srgb, srgb_to_linear, Color, ColorSpace, Hsl, StyleOutcome, COLOR_NAMES,
-    LINEAR_DISPLAY_P3_TO_LINEAR_SRGB, LINEAR_DISPLAY_P3_TO_XYZ, LINEAR_REC709_TO_XYZ,
-    LINEAR_SRGB_TO_LINEAR_DISPLAY_P3, XYZ_TO_LINEAR_DISPLAY_P3, XYZ_TO_LINEAR_REC709,
+    COLOR_NAMES, Color, ColorSpace, Hsl, LINEAR_DISPLAY_P3_TO_LINEAR_SRGB,
+    LINEAR_DISPLAY_P3_TO_XYZ, LINEAR_REC709_TO_XYZ, LINEAR_SRGB_TO_LINEAR_DISPLAY_P3, StyleOutcome,
+    XYZ_TO_LINEAR_DISPLAY_P3, XYZ_TO_LINEAR_REC709, linear_to_srgb, srgb_to_linear,
 };
 pub use euler::{Euler, EulerOrder};
 pub use frustum::Frustum;
@@ -51,7 +51,7 @@ pub use jsnum::{
 pub use line3::Line3;
 pub use matrix3::Matrix3;
 pub use matrix4::{BatchComposeError, CoordinateSystem, Matrix4};
-pub use narrowing::{check_narrow_f64, NarrowingError, NarrowingTolerance};
+pub use narrowing::{NarrowingError, NarrowingTolerance, check_narrow_f64};
 pub use plane::Plane;
 pub use quaternion::Quaternion;
 pub use ray::Ray;
@@ -60,5 +60,3 @@ pub use triangle::Triangle;
 pub use vector2::Vector2;
 pub use vector3::Vector3;
 pub use vector4::Vector4;
-
-

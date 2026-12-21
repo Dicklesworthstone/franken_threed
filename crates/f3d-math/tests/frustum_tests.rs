@@ -51,7 +51,16 @@ fn test_frustum_constructors_and_defaults() {
 fn test_frustum_set_from_projection_matrix_webgpu_non_reversed() {
     // Standard perspective projection: frustum from z = -1 to z = -100, fov = 90 deg (left=-1, right=1, top=1, bottom=-1)
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 1.0, 100.0, CoordinateSystem::WebGPU, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
 
     let mut frustum = Frustum::default();
     frustum.set_from_projection_matrix(&proj, CoordinateSystem::WebGPU, false);
@@ -99,21 +108,57 @@ fn test_frustum_set_from_projection_matrix_webgpu_non_reversed() {
     assert_eq!(f_factory, frustum);
 
     // Point containment
-    assert!(frustum.contains_point(&Vector3::new(0.0, 0.0, -50.0)), "center must be inside");
-    assert!(frustum.contains_point(&Vector3::new(0.0, 0.0, -1.0)), "point on near plane must be inside");
-    assert!(frustum.contains_point(&Vector3::new(0.0, 0.0, -99.99)), "point just inside far plane");
-    assert!(!frustum.contains_point(&Vector3::new(0.0, 0.0, -0.5)), "point in front of near plane is outside");
-    assert!(!frustum.contains_point(&Vector3::new(0.0, 0.0, -150.0)), "point beyond far plane is outside");
-    assert!(!frustum.contains_point(&Vector3::new(100.0, 0.0, -50.0)), "point outside right plane");
-    assert!(!frustum.contains_point(&Vector3::new(-100.0, 0.0, -50.0)), "point outside left plane");
-    assert!(!frustum.contains_point(&Vector3::new(0.0, 100.0, -50.0)), "point outside top plane");
-    assert!(!frustum.contains_point(&Vector3::new(0.0, -100.0, -50.0)), "point outside bottom plane");
+    assert!(
+        frustum.contains_point(&Vector3::new(0.0, 0.0, -50.0)),
+        "center must be inside"
+    );
+    assert!(
+        frustum.contains_point(&Vector3::new(0.0, 0.0, -1.0)),
+        "point on near plane must be inside"
+    );
+    assert!(
+        frustum.contains_point(&Vector3::new(0.0, 0.0, -99.99)),
+        "point just inside far plane"
+    );
+    assert!(
+        !frustum.contains_point(&Vector3::new(0.0, 0.0, -0.5)),
+        "point in front of near plane is outside"
+    );
+    assert!(
+        !frustum.contains_point(&Vector3::new(0.0, 0.0, -150.0)),
+        "point beyond far plane is outside"
+    );
+    assert!(
+        !frustum.contains_point(&Vector3::new(100.0, 0.0, -50.0)),
+        "point outside right plane"
+    );
+    assert!(
+        !frustum.contains_point(&Vector3::new(-100.0, 0.0, -50.0)),
+        "point outside left plane"
+    );
+    assert!(
+        !frustum.contains_point(&Vector3::new(0.0, 100.0, -50.0)),
+        "point outside top plane"
+    );
+    assert!(
+        !frustum.contains_point(&Vector3::new(0.0, -100.0, -50.0)),
+        "point outside bottom plane"
+    );
 }
 
 #[test]
 fn test_frustum_set_from_projection_matrix_webgl_non_reversed() {
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 1.0, 100.0, CoordinateSystem::WebGL, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGL,
+        false,
+    );
 
     let mut frustum = Frustum::default();
     frustum.set_from_projection_matrix(&proj, CoordinateSystem::WebGL, false);
@@ -163,7 +208,16 @@ fn test_frustum_set_from_projection_matrix_reversed_depth() {
 #[test]
 fn test_frustum_orthographic() {
     let mut proj = Matrix4::identity();
-    proj.make_orthographic(-10.0, 10.0, 10.0, -10.0, 1.0, 100.0, CoordinateSystem::WebGPU, false);
+    proj.make_orthographic(
+        -10.0,
+        10.0,
+        10.0,
+        -10.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
 
     let mut frustum = Frustum::default();
     frustum.set_from_projection_matrix(&proj, CoordinateSystem::WebGPU, false);
@@ -182,10 +236,16 @@ fn test_frustum_orthographic() {
     assert_eq!(frustum.planes[3].constant, 10.0);
 
     // Exact Three.js r186 floating-point normalization oracle values:
-    assert_eq!(frustum.planes[4].normal, Vector3::new(0.0, 0.0, 0.9999999999999999));
+    assert_eq!(
+        frustum.planes[4].normal,
+        Vector3::new(0.0, 0.0, 0.9999999999999999)
+    );
     assert_eq!(frustum.planes[4].constant, 99.99999999999999);
 
-    assert_eq!(frustum.planes[5].normal, Vector3::new(0.0, 0.0, -0.9999999999999999));
+    assert_eq!(
+        frustum.planes[5].normal,
+        Vector3::new(0.0, 0.0, -0.9999999999999999)
+    );
     assert_eq!(frustum.planes[5].constant, -0.9999999999999999);
 
     assert!(frustum.contains_point(&Vector3::new(0.0, 0.0, -50.0)));
@@ -199,7 +259,16 @@ fn test_frustum_orthographic() {
 #[test]
 fn test_frustum_contains_point_and_nonfinite_oracle() {
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 1.0, 100.0, CoordinateSystem::WebGPU, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
     let frustum = Frustum::from_projection_matrix(&proj, CoordinateSystem::WebGPU, false);
 
     assert!(frustum.contains_point(&Vector3::new(0.0, 0.0, -50.0)));
@@ -222,7 +291,16 @@ fn test_frustum_contains_point_and_nonfinite_oracle() {
 #[test]
 fn test_frustum_intersects_sphere() {
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 1.0, 100.0, CoordinateSystem::WebGPU, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
     let frustum = Frustum::from_projection_matrix(&proj, CoordinateSystem::WebGPU, false);
 
     // 1. Sphere completely inside
@@ -241,7 +319,10 @@ fn test_frustum_intersects_sphere() {
     // Distance to near plane (0,0,-1, -1) is -1.0; neg_radius is -1.0.
     // In Three.js: `distance < negRadius` (-1.0 < -1.0) is false, returning true!
     let s_boundary = Sphere::new(Vector3::new(0.0, 0.0, 0.0), 1.0);
-    assert!(frustum.intersects_sphere(&s_boundary), "boundary tangent sphere must intersect");
+    assert!(
+        frustum.intersects_sphere(&s_boundary),
+        "boundary tangent sphere must intersect"
+    );
 
     // 5. Zero-radius point sphere inside and outside
     let s_point_inside = Sphere::new(Vector3::new(0.0, 0.0, -50.0), 0.0);
@@ -252,17 +333,32 @@ fn test_frustum_intersects_sphere() {
 
     // 6. Empty sphere (center 0,0,0, radius -1.0 matching Three.js default)
     let empty_sphere = Sphere::empty();
-    assert!(!frustum.intersects_sphere(&empty_sphere), "empty sphere must not intersect frustum");
+    assert!(
+        !frustum.intersects_sphere(&empty_sphere),
+        "empty sphere must not intersect frustum"
+    );
 }
 
 #[test]
 fn test_frustum_intersects_box() {
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 1.0, 100.0, CoordinateSystem::WebGPU, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
     let frustum = Frustum::from_projection_matrix(&proj, CoordinateSystem::WebGPU, false);
 
     // 1. Box completely inside
-    let b_inside = Box3::new(Vector3::new(-1.0, -1.0, -55.0), Vector3::new(1.0, 1.0, -45.0));
+    let b_inside = Box3::new(
+        Vector3::new(-1.0, -1.0, -55.0),
+        Vector3::new(1.0, 1.0, -45.0),
+    );
     assert!(frustum.intersects_box(&b_inside));
 
     // 2. Box completely outside near plane
@@ -270,11 +366,17 @@ fn test_frustum_intersects_box() {
     assert!(!frustum.intersects_box(&b_outside_near));
 
     // 3. Box completely outside far plane
-    let b_outside_far = Box3::new(Vector3::new(-1.0, -1.0, -200.0), Vector3::new(1.0, 1.0, -150.0));
+    let b_outside_far = Box3::new(
+        Vector3::new(-1.0, -1.0, -200.0),
+        Vector3::new(1.0, 1.0, -150.0),
+    );
     assert!(!frustum.intersects_box(&b_outside_far));
 
     // 4. Box straddling far plane
-    let b_straddle_far = Box3::new(Vector3::new(-1.0, -1.0, -110.0), Vector3::new(1.0, 1.0, -90.0));
+    let b_straddle_far = Box3::new(
+        Vector3::new(-1.0, -1.0, -110.0),
+        Vector3::new(1.0, 1.0, -90.0),
+    );
     assert!(frustum.intersects_box(&b_straddle_far));
 
     // 5. Box straddling near plane
@@ -282,16 +384,28 @@ fn test_frustum_intersects_box() {
     assert!(frustum.intersects_box(&b_straddle_near));
 
     // 6. Boxes completely outside on lateral axes
-    let b_outside_right = Box3::new(Vector3::new(100.0, -1.0, -50.0), Vector3::new(110.0, 1.0, -45.0));
+    let b_outside_right = Box3::new(
+        Vector3::new(100.0, -1.0, -50.0),
+        Vector3::new(110.0, 1.0, -45.0),
+    );
     assert!(!frustum.intersects_box(&b_outside_right));
 
-    let b_outside_left = Box3::new(Vector3::new(-110.0, -1.0, -50.0), Vector3::new(-100.0, 1.0, -45.0));
+    let b_outside_left = Box3::new(
+        Vector3::new(-110.0, -1.0, -50.0),
+        Vector3::new(-100.0, 1.0, -45.0),
+    );
     assert!(!frustum.intersects_box(&b_outside_left));
 
-    let b_outside_top = Box3::new(Vector3::new(-1.0, 100.0, -50.0), Vector3::new(1.0, 110.0, -45.0));
+    let b_outside_top = Box3::new(
+        Vector3::new(-1.0, 100.0, -50.0),
+        Vector3::new(1.0, 110.0, -45.0),
+    );
     assert!(!frustum.intersects_box(&b_outside_top));
 
-    let b_outside_bottom = Box3::new(Vector3::new(-1.0, -110.0, -50.0), Vector3::new(1.0, -100.0, -45.0));
+    let b_outside_bottom = Box3::new(
+        Vector3::new(-1.0, -110.0, -50.0),
+        Vector3::new(1.0, -100.0, -45.0),
+    );
     assert!(!frustum.intersects_box(&b_outside_bottom));
 
     // 7. Empty box (min = +Inf, max = -Inf matching Three.js default)

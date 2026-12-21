@@ -32,9 +32,9 @@ fn affine_rows_mapping_from_column_major() {
     // Col 2: e8,  e9,  e10, e11
     // Col 3: e12, e13, e14, e15
     let e = [
-        1.0, 2.0, 3.0, 0.0,   // col 0
-        4.0, 5.0, 6.0, 0.0,   // col 1
-        7.0, 8.0, 9.0, 0.0,   // col 2
+        1.0, 2.0, 3.0, 0.0, // col 0
+        4.0, 5.0, 6.0, 0.0, // col 1
+        7.0, 8.0, 9.0, 0.0, // col 2
         10.0, 11.0, 12.0, 1.0, // col 3
     ];
 
@@ -60,10 +60,7 @@ fn positive_translation_roundtrip_byte_exact() {
     let tz = 100.125f32;
 
     let e = [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        tx,  ty,  tz,  1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, tx, ty, tz, 1.0,
     ];
 
     let affine = AffineRows::from_column_major(&e).expect("translation is affine");
@@ -105,10 +102,7 @@ fn positive_negative_scale_roundtrip_byte_exact() {
     let sz = -0.5f32;
 
     let e = [
-        sx,  0.0, 0.0, 0.0,
-        0.0, sy,  0.0, 0.0,
-        0.0, 0.0, sz,  0.0,
-        0.0, 0.0, 0.0, 1.0,
+        sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, sz, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
 
     let affine = AffineRows::from_column_major(&e).expect("scale is affine");
@@ -146,20 +140,20 @@ fn positive_shear_and_composite_roundtrip_byte_exact() {
 
     let test_pt = [2.0, 4.0, -6.0];
     let expected_x = 1.0 * 2.0 + 0.5 * 4.0 + (-1.5) * (-6.0) + 10.0; // 2 + 2 + 9 + 10 = 23
-    let expected_y = 0.0 * 2.0 + 1.0 * 4.0 + 2.0 * (-6.0) - 20.0;    // 4 - 12 - 20 = -28
-    let expected_z = 0.0 * 2.0 + 0.0 * 4.0 + 1.0 * (-6.0) + 30.0;    // -6 + 30 = 24
+    let expected_y = 0.0 * 2.0 + 1.0 * 4.0 + 2.0 * (-6.0) - 20.0; // 4 - 12 - 20 = -28
+    let expected_z = 0.0 * 2.0 + 0.0 * 4.0 + 1.0 * (-6.0) + 30.0; // -6 + 30 = 24
 
-    assert_eq!(affine.transform_point(test_pt), [expected_x, expected_y, expected_z]);
+    assert_eq!(
+        affine.transform_point(test_pt),
+        [expected_x, expected_y, expected_z]
+    );
 }
 
 #[test]
 fn negative_non_affine_matrix_rejected_and_projective_retained() {
     // Perspective projection matrix (e11 = -1.0, e15 = 0.0, row 3 is not [0, 0, 0, 1])
     let proj_elements = [
-        1.299, 0.0,   0.0,    0.0,
-        0.0,   1.732, 0.0,    0.0,
-        0.0,   0.0,   -1.002, -1.0,
-        0.0,   0.0,   -0.2,   0.0,
+        1.299, 0.0, 0.0, 0.0, 0.0, 1.732, 0.0, 0.0, 0.0, 0.0, -1.002, -1.0, 0.0, 0.0, -0.2, 0.0,
     ];
 
     // Attempting to convert into AffineRows must be rejected
@@ -169,7 +163,10 @@ fn negative_non_affine_matrix_rejected_and_projective_retained() {
     // Must be retained as full ProjectiveMat4 (64 bytes)
     let proj = ProjectiveMat4::from_elements(proj_elements);
     assert!(!proj.is_affine());
-    assert_eq!(proj.to_affine_rows().expect_err("cannot be affine"), LayoutError::NonAffineMatrix);
+    assert_eq!(
+        proj.to_affine_rows().expect_err("cannot be affine"),
+        LayoutError::NonAffineMatrix
+    );
 
     // Byte round-trip for 64-byte projective matrix
     let bytes = proj.to_bytes();
@@ -239,12 +236,18 @@ fn negative_dynamic_uniform_alignment_256_is_not_storage_stride_48() {
     // Stride smaller than element size is rejected
     assert_eq!(
         validate_storage_array_stride(32, 48, 16),
-        Err(LayoutError::BufferTooSmall { required: 48, provided: 32 })
+        Err(LayoutError::BufferTooSmall {
+            required: 48,
+            provided: 32
+        })
     );
     // Stride not aligned to 16 bytes is rejected
     assert_eq!(
         validate_storage_array_stride(50, 48, 16),
-        Err(LayoutError::UnalignedOffset { offset: 50, required_alignment: 16 })
+        Err(LayoutError::UnalignedOffset {
+            offset: 50,
+            required_alignment: 16
+        })
     );
 }
 
@@ -254,7 +257,9 @@ fn negative_undersized_and_overflow_output_rejected() {
 
     // 47 bytes is 1 byte short of 48 bytes
     let mut small_buf = [0u8; 47];
-    let err = affine.write_to_slice(&mut small_buf).expect_err("undersized buffer must fail");
+    let err = affine
+        .write_to_slice(&mut small_buf)
+        .expect_err("undersized buffer must fail");
     assert_eq!(
         err,
         LayoutError::BufferTooSmall {
@@ -277,11 +282,17 @@ fn negative_undersized_and_overflow_output_rejected() {
     let mut small_proj_buf = [0u8; 63];
     assert_eq!(
         proj.write_to_slice(&mut small_proj_buf),
-        Err(LayoutError::BufferTooSmall { required: 64, provided: 63 })
+        Err(LayoutError::BufferTooSmall {
+            required: 64,
+            provided: 63
+        })
     );
     assert_eq!(
         ProjectiveMat4::read_from_slice(&small_proj_buf),
-        Err(LayoutError::BufferTooSmall { required: 64, provided: 63 })
+        Err(LayoutError::BufferTooSmall {
+            required: 64,
+            provided: 63
+        })
     );
 }
 
@@ -332,7 +343,9 @@ fn instance_record_and_indirect_args_wire_packing() {
         first_instance: 1,
     };
     let mut draw_buf = [0u8; 16];
-    draw_args.write_to_slice(&mut draw_buf).expect("write draw args ok");
+    draw_args
+        .write_to_slice(&mut draw_buf)
+        .expect("write draw args ok");
     assert_eq!(&draw_buf[0..4], &36u32.to_le_bytes());
     assert_eq!(&draw_buf[4..8], &5u32.to_le_bytes());
 
@@ -345,7 +358,9 @@ fn instance_record_and_indirect_args_wire_packing() {
         first_instance: 0,
     };
     let mut indexed_buf = [0u8; 20];
-    indexed_args.write_to_slice(&mut indexed_buf).expect("write indexed args ok");
+    indexed_args
+        .write_to_slice(&mut indexed_buf)
+        .expect("write indexed args ok");
     assert_eq!(&indexed_buf[0..4], &128u32.to_le_bytes());
     assert_eq!(&indexed_buf[12..16], &(-4i32).to_le_bytes());
 }
@@ -375,15 +390,13 @@ fn regression_exact_structural_affine_preserves_small_projective_terms() {
     // Perspective divide yields x'/w' = 1e7 / 6.0 approx 1.666667e6.
     // Silently discarding e[3] as "zero" yields w' = 1.0 and x'/w' = 1e7 (a 6x geometric error!).
     let elements = [
-        1.0f32, 0.0, 0.0, 5e-7,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0f32, 0.0, 0.0, 5e-7, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
 
     // Must fail exact structural check
     assert!(!is_matrix4_affine(&elements));
-    let err = AffineRows::from_column_major(&elements).expect_err("must reject small perspective term");
+    let err =
+        AffineRows::from_column_major(&elements).expect_err("must reject small perspective term");
     assert_eq!(err, LayoutError::NonAffineMatrix);
 
     // Must be retained as ProjectiveMat4
@@ -395,10 +408,7 @@ fn regression_exact_structural_affine_preserves_small_projective_terms() {
 
     // Subnormal perspective component (e.g. 1e-40 or f32::from_bits(1))
     let mut subnormal_elements = [
-        1.0f32, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     subnormal_elements[7] = f32::from_bits(1); // smallest positive subnormal f32
     assert!(!is_matrix4_affine(&subnormal_elements));
@@ -409,10 +419,22 @@ fn regression_exact_structural_affine_preserves_small_projective_terms() {
 
     // Near-1 e15 values: e15 must be exactly 1.0
     let near_one_high = [
-        1.0f32, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0 + 1e-7,
+        1.0f32,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0 + 1e-7,
     ];
     assert!(!is_matrix4_affine(&near_one_high));
     assert_eq!(
@@ -421,10 +443,7 @@ fn regression_exact_structural_affine_preserves_small_projective_terms() {
     );
 
     let near_one_low = [
-        1.0f32, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 0.9999999,
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.9999999,
     ];
     assert!(!is_matrix4_affine(&near_one_low));
     assert_eq!(
@@ -438,10 +457,7 @@ fn regression_f64_source_eligibility_before_narrowing() {
     // In f64, small perspective terms must be verified BEFORE narrowing to f32.
     // If a term is non-zero in f64, narrowing or treating as affine would illegally drop it.
     let f64_elements_with_perspective = [
-        1.0f64, 0.0, 0.0, 1e-15,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0f64, 0.0, 0.0, 1e-15, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     assert!(!is_matrix4_f64_affine(&f64_elements_with_perspective));
     assert_eq!(
@@ -451,10 +467,7 @@ fn regression_f64_source_eligibility_before_narrowing() {
 
     // Valid f64 affine matrix transforms accurately when converted
     let f64_affine = [
-        2.0f64, 0.0, 0.0, 0.0,
-        0.0, 3.0, 0.0, 0.0,
-        0.0, 0.0, 4.0, 0.0,
-        10.0, 20.0, 30.0, 1.0,
+        2.0f64, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 10.0, 20.0, 30.0, 1.0,
     ];
     assert!(is_matrix4_f64_affine(&f64_affine));
     let affine = AffineRows::from_column_major_f64(&f64_affine).expect("valid f64 affine");
@@ -475,11 +488,17 @@ fn storage_array_stride_lawful_scalar_vec2_and_composite() {
     assert!(validate_storage_array_stride(16, 4, 4).is_ok());
     assert_eq!(
         validate_storage_array_stride(2, 4, 4),
-        Err(LayoutError::BufferTooSmall { required: 4, provided: 2 })
+        Err(LayoutError::BufferTooSmall {
+            required: 4,
+            provided: 2
+        })
     );
     assert_eq!(
         validate_storage_array_stride(6, 4, 4),
-        Err(LayoutError::UnalignedOffset { offset: 6, required_alignment: 4 })
+        Err(LayoutError::UnalignedOffset {
+            offset: 6,
+            required_alignment: 4
+        })
     );
 
     // Lawful vec2<f32> storage array: (size 8, alignment 8)
@@ -488,11 +507,17 @@ fn storage_array_stride_lawful_scalar_vec2_and_composite() {
     assert!(validate_storage_array_stride(24, 8, 8).is_ok());
     assert_eq!(
         validate_storage_array_stride(4, 8, 8),
-        Err(LayoutError::BufferTooSmall { required: 8, provided: 4 })
+        Err(LayoutError::BufferTooSmall {
+            required: 8,
+            provided: 4
+        })
     );
     assert_eq!(
         validate_storage_array_stride(12, 8, 8),
-        Err(LayoutError::UnalignedOffset { offset: 12, required_alignment: 8 })
+        Err(LayoutError::UnalignedOffset {
+            offset: 12,
+            required_alignment: 8
+        })
     );
 
     // Composite 16-byte aligned record: AffineRows (size 48, alignment 16)
@@ -502,7 +527,10 @@ fn storage_array_stride_lawful_scalar_vec2_and_composite() {
     assert!(validate_composite_storage_array_stride(64, 48).is_ok());
     assert_eq!(
         validate_composite_storage_array_stride(50, 48),
-        Err(LayoutError::UnalignedOffset { offset: 50, required_alignment: 16 })
+        Err(LayoutError::UnalignedOffset {
+            offset: 50,
+            required_alignment: 16
+        })
     );
 }
 
@@ -523,11 +551,20 @@ fn aligned_bytes_per_row_regression_tests() {
     assert!(validate_copy_bytes_per_row(aligned_bytes_per_row(65).unwrap()).is_ok());
 
     // Overflowing width: u32::MAX * 4 overflows u32
-    assert_eq!(aligned_bytes_per_row(u32::MAX), Err(LayoutError::CalculationOverflow));
-    assert_eq!(aligned_bytes_per_row(u32::MAX / 4 + 1), Err(LayoutError::CalculationOverflow));
+    assert_eq!(
+        aligned_bytes_per_row(u32::MAX),
+        Err(LayoutError::CalculationOverflow)
+    );
+    assert_eq!(
+        aligned_bytes_per_row(u32::MAX / 4 + 1),
+        Err(LayoutError::CalculationOverflow)
+    );
 
     // Alignment overflow: 1_073_741_823 * 4 = 4294967292, rounding up by 4 overflows u32
-    assert_eq!(aligned_bytes_per_row(1_073_741_823), Err(LayoutError::CalculationOverflow));
+    assert_eq!(
+        aligned_bytes_per_row(1_073_741_823),
+        Err(LayoutError::CalculationOverflow)
+    );
 }
 
 #[test]
@@ -552,14 +589,35 @@ fn vertex_pos_uv_and_color_uniform_wire_invariants() {
 
     let mut vertex_bytes = [0u8; 60];
     for (i, v) in vertices.iter().enumerate() {
-        v.write_to_slice(&mut vertex_bytes[i * 20..(i + 1) * 20]).expect("write vertex");
+        v.write_to_slice(&mut vertex_bytes[i * 20..(i + 1) * 20])
+            .expect("write vertex");
     }
 
     // Verify first vertex position float bytes at offsets 0, 4, 8 and uv at 12, 16
-    let v0_pos_x = f32::from_le_bytes([vertex_bytes[0], vertex_bytes[1], vertex_bytes[2], vertex_bytes[3]]);
-    let v0_pos_y = f32::from_le_bytes([vertex_bytes[4], vertex_bytes[5], vertex_bytes[6], vertex_bytes[7]]);
-    let v0_uv_u = f32::from_le_bytes([vertex_bytes[12], vertex_bytes[13], vertex_bytes[14], vertex_bytes[15]]);
-    let v0_uv_v = f32::from_le_bytes([vertex_bytes[16], vertex_bytes[17], vertex_bytes[18], vertex_bytes[19]]);
+    let v0_pos_x = f32::from_le_bytes([
+        vertex_bytes[0],
+        vertex_bytes[1],
+        vertex_bytes[2],
+        vertex_bytes[3],
+    ]);
+    let v0_pos_y = f32::from_le_bytes([
+        vertex_bytes[4],
+        vertex_bytes[5],
+        vertex_bytes[6],
+        vertex_bytes[7],
+    ]);
+    let v0_uv_u = f32::from_le_bytes([
+        vertex_bytes[12],
+        vertex_bytes[13],
+        vertex_bytes[14],
+        vertex_bytes[15],
+    ]);
+    let v0_uv_v = f32::from_le_bytes([
+        vertex_bytes[16],
+        vertex_bytes[17],
+        vertex_bytes[18],
+        vertex_bytes[19],
+    ]);
     assert_eq!(v0_pos_x, 0.0);
     assert_eq!(v0_pos_y, 0.5);
     assert_eq!(v0_uv_u, 0.5);
@@ -609,7 +667,8 @@ fn vertex_pos_normal_uv_and_color_offsets_and_sizes() {
     ];
     let mut pnu_bytes = [0u8; 96];
     for (i, v) in pnu_vertices.iter().enumerate() {
-        v.write_to_slice(&mut pnu_bytes[i * 32..(i + 1) * 32]).expect("write pnu vertex");
+        v.write_to_slice(&mut pnu_bytes[i * 32..(i + 1) * 32])
+            .expect("write pnu vertex");
     }
     for (i, v) in pnu_vertices.iter().enumerate() {
         let restored = VertexPosNormalUv::read_from_slice(&pnu_bytes[i * 32..(i + 1) * 32])
@@ -625,7 +684,8 @@ fn vertex_pos_normal_uv_and_color_offsets_and_sizes() {
     ];
     let mut pc_bytes = [0u8; 84];
     for (i, v) in pc_vertices.iter().enumerate() {
-        v.write_to_slice(&mut pc_bytes[i * 28..(i + 1) * 28]).expect("write pc vertex");
+        v.write_to_slice(&mut pc_bytes[i * 28..(i + 1) * 28])
+            .expect("write pc vertex");
     }
     for (i, v) in pc_vertices.iter().enumerate() {
         let restored = VertexPosColor::read_from_slice(&pc_bytes[i * 28..(i + 1) * 28])
@@ -686,9 +746,24 @@ fn property_test_affine_rows_byte_roundtrip_and_conversions() {
     let mut rng = TestLcg::new(SEED);
 
     for i in 0..ITERATIONS {
-        let r0 = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
-        let r1 = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
-        let r2 = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
+        let r0 = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
+        let r1 = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
+        let r2 = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
 
         let affine = AffineRows::new(r0, r1, r2);
 
@@ -712,15 +787,16 @@ fn property_test_affine_rows_byte_roundtrip_and_conversions() {
 
         // 2. Slice serialization roundtrip
         let mut slice_buf = [0u8; 48];
-        affine
-            .write_to_slice(&mut slice_buf)
-            .unwrap_or_else(|e| panic!("write_to_slice failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        affine.write_to_slice(&mut slice_buf).unwrap_or_else(|e| {
+            panic!("write_to_slice failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             slice_buf, bytes,
             "write_to_slice output mismatch for seed {SEED:#018x} at iter {i}"
         );
-        let from_slice = AffineRows::read_from_slice(&slice_buf)
-            .unwrap_or_else(|e| panic!("read_from_slice failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        let from_slice = AffineRows::read_from_slice(&slice_buf).unwrap_or_else(|e| {
+            panic!("read_from_slice failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             from_slice, affine,
             "read_from_slice roundtrip failed for seed {SEED:#018x} at iter {i}"
@@ -733,28 +809,77 @@ fn property_test_affine_rows_byte_roundtrip_and_conversions() {
             "to_column_major must produce valid affine matrix for seed {SEED:#018x} at iter {i}"
         );
         // Verify mapping: row 0 [e0, e4, e8, e12], row 1 [e1, e5, e9, e13], row 2 [e2, e6, e10, e14]
-        assert_eq!(col_major[0], r0[0], "col_major[0] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[4], r0[1], "col_major[4] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[8], r0[2], "col_major[8] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[12], r0[3], "col_major[12] mapping failed for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            col_major[0], r0[0],
+            "col_major[0] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[4], r0[1],
+            "col_major[4] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[8], r0[2],
+            "col_major[8] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[12], r0[3],
+            "col_major[12] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
 
-        assert_eq!(col_major[1], r1[0], "col_major[1] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[5], r1[1], "col_major[5] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[9], r1[2], "col_major[9] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[13], r1[3], "col_major[13] mapping failed for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            col_major[1], r1[0],
+            "col_major[1] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[5], r1[1],
+            "col_major[5] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[9], r1[2],
+            "col_major[9] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[13], r1[3],
+            "col_major[13] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
 
-        assert_eq!(col_major[2], r2[0], "col_major[2] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[6], r2[1], "col_major[6] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[10], r2[2], "col_major[10] mapping failed for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[14], r2[3], "col_major[14] mapping failed for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            col_major[2], r2[0],
+            "col_major[2] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[6], r2[1],
+            "col_major[6] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[10], r2[2],
+            "col_major[10] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[14], r2[3],
+            "col_major[14] mapping failed for seed {SEED:#018x} at iter {i}"
+        );
 
-        assert_eq!(col_major[3], 0.0, "col_major[3] must be 0 for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[7], 0.0, "col_major[7] must be 0 for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[11], 0.0, "col_major[11] must be 0 for seed {SEED:#018x} at iter {i}");
-        assert_eq!(col_major[15], 1.0, "col_major[15] must be 1 for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            col_major[3], 0.0,
+            "col_major[3] must be 0 for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[7], 0.0,
+            "col_major[7] must be 0 for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[11], 0.0,
+            "col_major[11] must be 0 for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            col_major[15], 1.0,
+            "col_major[15] must be 1 for seed {SEED:#018x} at iter {i}"
+        );
 
-        let reconstructed = AffineRows::from_column_major(&col_major)
-            .unwrap_or_else(|e| panic!("from_column_major failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        let reconstructed = AffineRows::from_column_major(&col_major).unwrap_or_else(|e| {
+            panic!("from_column_major failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             reconstructed, affine,
             "reconstructed affine matrix mismatch for seed {SEED:#018x} at iter {i}"
@@ -771,9 +896,24 @@ fn property_test_affine_rows_rejection_of_every_short_length() {
     let mut buf = [0u8; 48];
 
     for i in 0..ITERATIONS {
-        let r0 = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
-        let r1 = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
-        let r2 = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
+        let r0 = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
+        let r1 = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
+        let r2 = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
         let affine = AffineRows::new(r0, r1, r2);
 
         // Randomize buffer content
@@ -842,13 +982,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             0 => {
                 // Perturb e[3]
                 perturbed[3] = match stride {
-                    0 => f32::from_bits(1),           // subnormal float
-                    1 => -5e-7,                       // negative small perspective
-                    2 => f32::MAX,                    // max finite float
-                    3 => f32::MIN_POSITIVE,           // minimum positive normal float
-                    4 => -f32::MAX,                   // negative max finite float
-                    5 => 5e-7,                        // analytical counterexample value
-                    6 => 1e-15,                       // tiny float
+                    0 => f32::from_bits(1), // subnormal float
+                    1 => -5e-7,             // negative small perspective
+                    2 => f32::MAX,          // max finite float
+                    3 => f32::MIN_POSITIVE, // minimum positive normal float
+                    4 => -f32::MAX,         // negative max finite float
+                    5 => 5e-7,              // analytical counterexample value
+                    6 => 1e-15,             // tiny float
                     _ => {
                         let v = rng.next_f32();
                         if v == 0.0 { 0.5 } else { v }
@@ -858,13 +998,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             1 => {
                 // Perturb e[7]
                 perturbed[7] = match stride {
-                    0 => f32::from_bits(1),           // subnormal float
-                    1 => -1e-15,                      // tiny negative float
-                    2 => f32::MAX,                    // max finite float
-                    3 => f32::MIN_POSITIVE,           // minimum positive normal float
-                    4 => -f32::MAX,                   // negative max finite float
-                    5 => 1e-15,                       // analytical tiny value
-                    6 => 5e-7,                        // analytical counterexample value
+                    0 => f32::from_bits(1), // subnormal float
+                    1 => -1e-15,            // tiny negative float
+                    2 => f32::MAX,          // max finite float
+                    3 => f32::MIN_POSITIVE, // minimum positive normal float
+                    4 => -f32::MAX,         // negative max finite float
+                    5 => 1e-15,             // analytical tiny value
+                    6 => 5e-7,              // analytical counterexample value
                     _ => {
                         let v = rng.next_f32();
                         if v == 0.0 { -0.5 } else { v }
@@ -890,13 +1030,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             _ => {
                 // Perturb e[15] (affine requires exactly 1.0)
                 perturbed[15] = match stride {
-                    0 => 0.0,                         // standard zero
-                    1 => -0.0,                        // negative zero (-0.0 != 1.0, must reject)
-                    2 => f32::MAX,                    // max finite float
-                    3 => f32::from_bits(1),           // subnormal float
-                    4 => -1.0,                        // negative one
-                    5 => 1.0 + 1e-7,                  // near-one high
-                    6 => 0.9999999,                   // near-one low
+                    0 => 0.0,               // standard zero
+                    1 => -0.0,              // negative zero (-0.0 != 1.0, must reject)
+                    2 => f32::MAX,          // max finite float
+                    3 => f32::from_bits(1), // subnormal float
+                    4 => -1.0,              // negative one
+                    5 => 1.0 + 1e-7,        // near-one high
+                    6 => 0.9999999,         // near-one low
                     _ => {
                         let delta = rng.next_f32();
                         1.0 + if delta == 0.0 { 0.5 } else { delta }
@@ -939,13 +1079,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             0 => {
                 // Perturb e[3] in f64
                 perturbed_f64[3] = match stride {
-                    0 => f64::from_bits(1),           // subnormal f64
-                    1 => -1e-15,                      // small analytical negative perspective
-                    2 => f64::MAX,                    // max finite f64
-                    3 => f64::MIN_POSITIVE,           // minimum positive normal f64
-                    4 => -f64::MAX,                   // negative max finite f64
-                    5 => 1e-15,                       // analytical tiny value
-                    6 => 1e-30,                       // ultra-tiny value
+                    0 => f64::from_bits(1), // subnormal f64
+                    1 => -1e-15,            // small analytical negative perspective
+                    2 => f64::MAX,          // max finite f64
+                    3 => f64::MIN_POSITIVE, // minimum positive normal f64
+                    4 => -f64::MAX,         // negative max finite f64
+                    5 => 1e-15,             // analytical tiny value
+                    6 => 1e-30,             // ultra-tiny value
                     _ => {
                         let v = rng.next_f64();
                         if v == 0.0 { 0.5 } else { v }
@@ -955,13 +1095,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             1 => {
                 // Perturb e[7] in f64
                 perturbed_f64[7] = match stride {
-                    0 => f64::from_bits(1),           // subnormal f64
-                    1 => -1e-30,                      // tiny negative f64
-                    2 => f64::MAX,                    // max finite f64
-                    3 => f64::MIN_POSITIVE,           // minimum positive normal f64
-                    4 => -f64::MAX,                   // negative max finite f64
-                    5 => 1e-30,                       // analytical tiny value
-                    6 => 1e-15,                       // analytical tiny value
+                    0 => f64::from_bits(1), // subnormal f64
+                    1 => -1e-30,            // tiny negative f64
+                    2 => f64::MAX,          // max finite f64
+                    3 => f64::MIN_POSITIVE, // minimum positive normal f64
+                    4 => -f64::MAX,         // negative max finite f64
+                    5 => 1e-30,             // analytical tiny value
+                    6 => 1e-15,             // analytical tiny value
                     _ => {
                         let v = rng.next_f64();
                         if v == 0.0 { -0.5 } else { v }
@@ -971,13 +1111,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             2 => {
                 // Perturb e[11] in f64
                 perturbed_f64[11] = match stride {
-                    0 => f64::from_bits(1),                           // subnormal f64
-                    1 => f64::from_bits(0x8000_0000_0000_0001),       // negative subnormal f64
-                    2 => f64::MAX,                                    // max finite f64
-                    3 => f64::MIN_POSITIVE,                           // minimum positive normal f64
-                    4 => -1.0,                                        // standard perspective depth value
-                    5 => 1e-15,                                       // analytical tiny value
-                    6 => 1e-100,                                      // small normal f64 perspective term
+                    0 => f64::from_bits(1),                     // subnormal f64
+                    1 => f64::from_bits(0x8000_0000_0000_0001), // negative subnormal f64
+                    2 => f64::MAX,                              // max finite f64
+                    3 => f64::MIN_POSITIVE,                     // minimum positive normal f64
+                    4 => -1.0,                                  // standard perspective depth value
+                    5 => 1e-15,                                 // analytical tiny value
+                    6 => 1e-100,                                // small normal f64 perspective term
                     _ => {
                         let v = rng.next_f64();
                         if v == 0.0 { 2.0 } else { v }
@@ -987,13 +1127,13 @@ fn property_test_affine_rows_rejection_of_non_affine_rows() {
             _ => {
                 // Perturb e[15] in f64 (affine requires exactly 1.0)
                 perturbed_f64[15] = match stride {
-                    0 => 0.0,                         // standard zero
-                    1 => -0.0,                        // negative zero (-0.0 != 1.0, must reject)
-                    2 => f64::MAX,                    // max finite f64
-                    3 => f64::from_bits(1),           // subnormal f64
-                    4 => -1.0,                        // negative one
-                    5 => 1.0 + 1e-15,                 // near-one high in f64
-                    6 => 0.999999999999999,           // near-one low in f64
+                    0 => 0.0,               // standard zero
+                    1 => -0.0,              // negative zero (-0.0 != 1.0, must reject)
+                    2 => f64::MAX,          // max finite f64
+                    3 => f64::from_bits(1), // subnormal f64
+                    4 => -1.0,              // negative one
+                    5 => 1.0 + 1e-15,       // near-one high in f64
+                    6 => 0.999999999999999, // near-one low in f64
                     _ => {
                         let delta = rng.next_f64();
                         1.0 + if delta == 0.0 { 0.5 } else { delta }
@@ -1048,14 +1188,16 @@ fn property_test_projective_mat4_byte_roundtrip_and_short_lengths() {
         );
 
         // 2. Slice serialization roundtrip
-        proj.write_to_slice(&mut buf)
-            .unwrap_or_else(|e| panic!("write_to_slice failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        proj.write_to_slice(&mut buf).unwrap_or_else(|e| {
+            panic!("write_to_slice failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             buf, bytes,
             "write_to_slice output mismatch for seed {SEED:#018x} at iter {i}"
         );
-        let from_slice = ProjectiveMat4::read_from_slice(&buf)
-            .unwrap_or_else(|e| panic!("read_from_slice failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        let from_slice = ProjectiveMat4::read_from_slice(&buf).unwrap_or_else(|e| {
+            panic!("read_from_slice failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             from_slice, proj,
             "read_from_slice roundtrip failed for seed {SEED:#018x} at iter {i}"
@@ -1118,14 +1260,16 @@ fn property_test_vertex_pos_uv_byte_roundtrip_and_short_lengths() {
         );
 
         // 2. Slice serialization roundtrip
-        v.write_to_slice(&mut buf)
-            .unwrap_or_else(|e| panic!("write_to_slice failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        v.write_to_slice(&mut buf).unwrap_or_else(|e| {
+            panic!("write_to_slice failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             buf, bytes,
             "write_to_slice output mismatch for seed {SEED:#018x} at iter {i}"
         );
-        let from_slice = VertexPosUv::read_from_slice(&buf)
-            .unwrap_or_else(|e| panic!("read_from_slice failed for seed {SEED:#018x} at iter {i}: {e:?}"));
+        let from_slice = VertexPosUv::read_from_slice(&buf).unwrap_or_else(|e| {
+            panic!("read_from_slice failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
         assert_eq!(
             from_slice, v,
             "read_from_slice roundtrip failed for seed {SEED:#018x} at iter {i}"
@@ -1276,14 +1420,18 @@ fn property_test_vertex_pos_normal_uv_byte_roundtrip_and_short_lengths() {
         );
 
         // 2. Slice serialization roundtrip
-        v.write_to_slice(&mut buf)
-            .unwrap_or_else(|e| panic!("write_to_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}"));
+        v.write_to_slice(&mut buf).unwrap_or_else(|e| {
+            panic!("write_to_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}")
+        });
         assert_eq!(
             buf, bytes,
             "write_to_slice output mismatch for seed {SEED:#018x} at iter {i} stride {stride}"
         );
-        let from_slice = VertexPosNormalUv::read_from_slice(&buf)
-            .unwrap_or_else(|e| panic!("read_from_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}"));
+        let from_slice = VertexPosNormalUv::read_from_slice(&buf).unwrap_or_else(|e| {
+            panic!(
+                "read_from_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}"
+            )
+        });
         assert_eq!(
             from_slice.to_bytes(),
             v.to_bytes(),
@@ -1367,7 +1515,12 @@ fn property_test_vertex_pos_color_byte_roundtrip_and_short_lengths() {
 
     for i in 0..ITERATIONS {
         let mut position = [rng.next_f32(), rng.next_f32(), rng.next_f32()];
-        let mut color = [rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32()];
+        let mut color = [
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+            rng.next_f32(),
+        ];
 
         // Fixed stride perturbations injecting explicit NaN payloads, negative zero, and infinities
         let stride = i % 8;
@@ -1470,14 +1623,18 @@ fn property_test_vertex_pos_color_byte_roundtrip_and_short_lengths() {
         );
 
         // 2. Slice serialization roundtrip
-        v.write_to_slice(&mut buf)
-            .unwrap_or_else(|e| panic!("write_to_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}"));
+        v.write_to_slice(&mut buf).unwrap_or_else(|e| {
+            panic!("write_to_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}")
+        });
         assert_eq!(
             buf, bytes,
             "write_to_slice output mismatch for seed {SEED:#018x} at iter {i} stride {stride}"
         );
-        let from_slice = VertexPosColor::read_from_slice(&buf)
-            .unwrap_or_else(|e| panic!("read_from_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}"));
+        let from_slice = VertexPosColor::read_from_slice(&buf).unwrap_or_else(|e| {
+            panic!(
+                "read_from_slice failed for seed {SEED:#018x} at iter {i} stride {stride}: {e:?}"
+            )
+        });
         assert_eq!(
             from_slice.to_bytes(),
             v.to_bytes(),
@@ -1572,24 +1729,65 @@ fn property_test_u32_word_abi_epoch_and_data_version() {
         // Epoch
         let epoch = Epoch::new(val);
         let (high, low) = epoch.to_words();
-        assert_eq!(high, (val >> 32) as u32, "Epoch edge case {k} high word mismatch");
+        assert_eq!(
+            high,
+            (val >> 32) as u32,
+            "Epoch edge case {k} high word mismatch"
+        );
         assert_eq!(low, val as u32, "Epoch edge case {k} low word mismatch");
-        assert_eq!(epoch.high_u32(), high, "Epoch edge case {k} high_u32() mismatch");
-        assert_eq!(epoch.low_u32(), low, "Epoch edge case {k} low_u32() mismatch");
+        assert_eq!(
+            epoch.high_u32(),
+            high,
+            "Epoch edge case {k} high_u32() mismatch"
+        );
+        assert_eq!(
+            epoch.low_u32(),
+            low,
+            "Epoch edge case {k} low_u32() mismatch"
+        );
         let restored_epoch = Epoch::from_words(high, low);
-        assert_eq!(restored_epoch, epoch, "Epoch edge case {k} from_words roundtrip mismatch");
-        assert_eq!(restored_epoch.get(), val, "Epoch edge case {k} get() mismatch");
+        assert_eq!(
+            restored_epoch, epoch,
+            "Epoch edge case {k} from_words roundtrip mismatch"
+        );
+        assert_eq!(
+            restored_epoch.get(),
+            val,
+            "Epoch edge case {k} get() mismatch"
+        );
 
         // DataVersion
         let dv = DataVersion::new(val);
         let (dv_high, dv_low) = dv.to_words();
-        assert_eq!(dv_high, (val >> 32) as u32, "DataVersion edge case {k} high word mismatch");
-        assert_eq!(dv_low, val as u32, "DataVersion edge case {k} low word mismatch");
-        assert_eq!(dv.high_u32(), dv_high, "DataVersion edge case {k} high_u32() mismatch");
-        assert_eq!(dv.low_u32(), dv_low, "DataVersion edge case {k} low_u32() mismatch");
+        assert_eq!(
+            dv_high,
+            (val >> 32) as u32,
+            "DataVersion edge case {k} high word mismatch"
+        );
+        assert_eq!(
+            dv_low, val as u32,
+            "DataVersion edge case {k} low word mismatch"
+        );
+        assert_eq!(
+            dv.high_u32(),
+            dv_high,
+            "DataVersion edge case {k} high_u32() mismatch"
+        );
+        assert_eq!(
+            dv.low_u32(),
+            dv_low,
+            "DataVersion edge case {k} low_u32() mismatch"
+        );
         let restored_dv = DataVersion::from_words(dv_high, dv_low);
-        assert_eq!(restored_dv, dv, "DataVersion edge case {k} from_words roundtrip mismatch");
-        assert_eq!(restored_dv.get(), val, "DataVersion edge case {k} get() mismatch");
+        assert_eq!(
+            restored_dv, dv,
+            "DataVersion edge case {k} from_words roundtrip mismatch"
+        );
+        assert_eq!(
+            restored_dv.get(),
+            val,
+            "DataVersion edge case {k} get() mismatch"
+        );
     }
 
     // Randomized cases
@@ -1605,8 +1803,7 @@ fn property_test_u32_word_abi_epoch_and_data_version() {
             "Epoch high word mismatch for val {val:#018x}, seed {SEED:#018x} at iter {i}"
         );
         assert_eq!(
-            low,
-            val as u32,
+            low, val as u32,
             "Epoch low word mismatch for val {val:#018x}, seed {SEED:#018x} at iter {i}"
         );
         assert_eq!(
@@ -1621,8 +1818,7 @@ fn property_test_u32_word_abi_epoch_and_data_version() {
         );
         let restored_epoch = Epoch::from_words(high, low);
         assert_eq!(
-            restored_epoch,
-            epoch,
+            restored_epoch, epoch,
             "Epoch from_words roundtrip mismatch for val {val:#018x}, seed {SEED:#018x} at iter {i}"
         );
         assert_eq!(
@@ -1640,8 +1836,7 @@ fn property_test_u32_word_abi_epoch_and_data_version() {
             "DataVersion high word mismatch for val {val:#018x}, seed {SEED:#018x} at iter {i}"
         );
         assert_eq!(
-            dv_low,
-            val as u32,
+            dv_low, val as u32,
             "DataVersion low word mismatch for val {val:#018x}, seed {SEED:#018x} at iter {i}"
         );
         assert_eq!(
@@ -1656,8 +1851,7 @@ fn property_test_u32_word_abi_epoch_and_data_version() {
         );
         let restored_dv = DataVersion::from_words(dv_high, dv_low);
         assert_eq!(
-            restored_dv,
-            dv,
+            restored_dv, dv,
             "DataVersion from_words roundtrip mismatch for val {val:#018x}, seed {SEED:#018x} at iter {i}"
         );
         assert_eq!(
@@ -1726,7 +1920,9 @@ fn property_test_alignment_validators_on_random_offsets() {
         let unaligned_off = aligned_off + rem_off;
         assert_eq!(
             validate_write_buffer_alignment(unaligned_off, aligned_sz),
-            Err(LayoutError::UnalignedWriteBuffer { value: unaligned_off }),
+            Err(LayoutError::UnalignedWriteBuffer {
+                value: unaligned_off
+            }),
             "Unaligned writeBuffer offset {unaligned_off} must fail for seed {SEED:#018x} at iter {i}"
         );
 
@@ -1734,7 +1930,9 @@ fn property_test_alignment_validators_on_random_offsets() {
         let unaligned_sz = aligned_sz + rem_sz;
         assert_eq!(
             validate_write_buffer_alignment(aligned_off, unaligned_sz),
-            Err(LayoutError::UnalignedWriteBuffer { value: unaligned_sz }),
+            Err(LayoutError::UnalignedWriteBuffer {
+                value: unaligned_sz
+            }),
             "Unaligned writeBuffer size {unaligned_sz} must fail for seed {SEED:#018x} at iter {i}"
         );
 
@@ -1793,53 +1991,170 @@ fn property_test_alignment_validators_on_random_offsets() {
 #[test]
 fn test_layout_table_cross_check_and_evidence() {
     let table = layout_table();
-    assert_eq!(table.len(), 42, "Layout table must contain all 42 defined field and padding rows");
+    assert_eq!(
+        table.len(),
+        42,
+        "Layout table must contain all 42 defined field and padding rows"
+    );
 
     for row in table {
         let (expected_offset, expected_size) = match (row.record, row.field) {
-            ("AffineRows", "r0") => (core::mem::offset_of!(AffineRows, r0), core::mem::size_of::<[f32; 4]>()),
-            ("AffineRows", "r1") => (core::mem::offset_of!(AffineRows, r1), core::mem::size_of::<[f32; 4]>()),
-            ("AffineRows", "r2") => (core::mem::offset_of!(AffineRows, r2), core::mem::size_of::<[f32; 4]>()),
-            ("ProjectiveMat4", "elements") => (core::mem::offset_of!(ProjectiveMat4, elements), core::mem::size_of::<[f32; 16]>()),
-            ("VertexPosUv", "position") => (core::mem::offset_of!(VertexPosUv, position), core::mem::size_of::<[f32; 3]>()),
-            ("VertexPosUv", "uv") => (core::mem::offset_of!(VertexPosUv, uv), core::mem::size_of::<[f32; 2]>()),
-            ("VertexPosNormalUv", "position") => (core::mem::offset_of!(VertexPosNormalUv, position), core::mem::size_of::<[f32; 3]>()),
-            ("VertexPosNormalUv", "normal") => (core::mem::offset_of!(VertexPosNormalUv, normal), core::mem::size_of::<[f32; 3]>()),
-            ("VertexPosNormalUv", "uv") => (core::mem::offset_of!(VertexPosNormalUv, uv), core::mem::size_of::<[f32; 2]>()),
-            ("VertexPosColor", "position") => (core::mem::offset_of!(VertexPosColor, position), core::mem::size_of::<[f32; 3]>()),
-            ("VertexPosColor", "color") => (core::mem::offset_of!(VertexPosColor, color), core::mem::size_of::<[f32; 4]>()),
-            ("InstanceRecord", "transform") => (core::mem::offset_of!(InstanceRecord, transform), core::mem::size_of::<AffineRows>()),
-            ("InstanceRecord", "instance_id") => (core::mem::offset_of!(InstanceRecord, instance_id), core::mem::size_of::<u32>()),
+            ("AffineRows", "r0") => (
+                core::mem::offset_of!(AffineRows, r0),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("AffineRows", "r1") => (
+                core::mem::offset_of!(AffineRows, r1),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("AffineRows", "r2") => (
+                core::mem::offset_of!(AffineRows, r2),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("ProjectiveMat4", "elements") => (
+                core::mem::offset_of!(ProjectiveMat4, elements),
+                core::mem::size_of::<[f32; 16]>(),
+            ),
+            ("VertexPosUv", "position") => (
+                core::mem::offset_of!(VertexPosUv, position),
+                core::mem::size_of::<[f32; 3]>(),
+            ),
+            ("VertexPosUv", "uv") => (
+                core::mem::offset_of!(VertexPosUv, uv),
+                core::mem::size_of::<[f32; 2]>(),
+            ),
+            ("VertexPosNormalUv", "position") => (
+                core::mem::offset_of!(VertexPosNormalUv, position),
+                core::mem::size_of::<[f32; 3]>(),
+            ),
+            ("VertexPosNormalUv", "normal") => (
+                core::mem::offset_of!(VertexPosNormalUv, normal),
+                core::mem::size_of::<[f32; 3]>(),
+            ),
+            ("VertexPosNormalUv", "uv") => (
+                core::mem::offset_of!(VertexPosNormalUv, uv),
+                core::mem::size_of::<[f32; 2]>(),
+            ),
+            ("VertexPosColor", "position") => (
+                core::mem::offset_of!(VertexPosColor, position),
+                core::mem::size_of::<[f32; 3]>(),
+            ),
+            ("VertexPosColor", "color") => (
+                core::mem::offset_of!(VertexPosColor, color),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("InstanceRecord", "transform") => (
+                core::mem::offset_of!(InstanceRecord, transform),
+                core::mem::size_of::<AffineRows>(),
+            ),
+            ("InstanceRecord", "instance_id") => (
+                core::mem::offset_of!(InstanceRecord, instance_id),
+                core::mem::size_of::<u32>(),
+            ),
             ("InstanceRecord", "_padding") => (52, 12),
-            ("DrawIndirectArgs", "vertex_count") => (core::mem::offset_of!(DrawIndirectArgs, vertex_count), core::mem::size_of::<u32>()),
-            ("DrawIndirectArgs", "instance_count") => (core::mem::offset_of!(DrawIndirectArgs, instance_count), core::mem::size_of::<u32>()),
-            ("DrawIndirectArgs", "first_vertex") => (core::mem::offset_of!(DrawIndirectArgs, first_vertex), core::mem::size_of::<u32>()),
-            ("DrawIndirectArgs", "first_instance") => (core::mem::offset_of!(DrawIndirectArgs, first_instance), core::mem::size_of::<u32>()),
-            ("DrawIndexedIndirectArgs", "index_count") => (core::mem::offset_of!(DrawIndexedIndirectArgs, index_count), core::mem::size_of::<u32>()),
-            ("DrawIndexedIndirectArgs", "instance_count") => (core::mem::offset_of!(DrawIndexedIndirectArgs, instance_count), core::mem::size_of::<u32>()),
-            ("DrawIndexedIndirectArgs", "first_index") => (core::mem::offset_of!(DrawIndexedIndirectArgs, first_index), core::mem::size_of::<u32>()),
-            ("DrawIndexedIndirectArgs", "base_vertex") => (core::mem::offset_of!(DrawIndexedIndirectArgs, base_vertex), core::mem::size_of::<i32>()),
-            ("DrawIndexedIndirectArgs", "first_instance") => (core::mem::offset_of!(DrawIndexedIndirectArgs, first_instance), core::mem::size_of::<u32>()),
+            ("DrawIndirectArgs", "vertex_count") => (
+                core::mem::offset_of!(DrawIndirectArgs, vertex_count),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndirectArgs", "instance_count") => (
+                core::mem::offset_of!(DrawIndirectArgs, instance_count),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndirectArgs", "first_vertex") => (
+                core::mem::offset_of!(DrawIndirectArgs, first_vertex),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndirectArgs", "first_instance") => (
+                core::mem::offset_of!(DrawIndirectArgs, first_instance),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndexedIndirectArgs", "index_count") => (
+                core::mem::offset_of!(DrawIndexedIndirectArgs, index_count),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndexedIndirectArgs", "instance_count") => (
+                core::mem::offset_of!(DrawIndexedIndirectArgs, instance_count),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndexedIndirectArgs", "first_index") => (
+                core::mem::offset_of!(DrawIndexedIndirectArgs, first_index),
+                core::mem::size_of::<u32>(),
+            ),
+            ("DrawIndexedIndirectArgs", "base_vertex") => (
+                core::mem::offset_of!(DrawIndexedIndirectArgs, base_vertex),
+                core::mem::size_of::<i32>(),
+            ),
+            ("DrawIndexedIndirectArgs", "first_instance") => (
+                core::mem::offset_of!(DrawIndexedIndirectArgs, first_instance),
+                core::mem::size_of::<u32>(),
+            ),
             ("ColorUniform", "rgba") => (0, COLOR_UNIFORM_BYTES),
-            ("MaterialParams", "color") => (core::mem::offset_of!(MaterialParams, color), core::mem::size_of::<[f32; 4]>()),
-            ("MaterialParams", "opacity") => (core::mem::offset_of!(MaterialParams, opacity), core::mem::size_of::<f32>()),
-            ("MaterialParams", "alpha_test") => (core::mem::offset_of!(MaterialParams, alpha_test), core::mem::size_of::<f32>()),
-            ("MaterialParams", "_pad0") => (core::mem::offset_of!(MaterialParams, _pad0), core::mem::size_of::<[u8; 8]>()),
-            ("MaterialParams", "map_transform") => (core::mem::offset_of!(MaterialParams, map_transform), core::mem::size_of::<AffineRows>()),
-            ("MaterialParams", "flags") => (core::mem::offset_of!(MaterialParams, flags), core::mem::size_of::<u32>()),
-            ("MaterialParams", "_pad1") => (core::mem::offset_of!(MaterialParams, _pad1), core::mem::size_of::<[u8; 12]>()),
+            ("MaterialParams", "color") => (
+                core::mem::offset_of!(MaterialParams, color),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("MaterialParams", "opacity") => (
+                core::mem::offset_of!(MaterialParams, opacity),
+                core::mem::size_of::<f32>(),
+            ),
+            ("MaterialParams", "alpha_test") => (
+                core::mem::offset_of!(MaterialParams, alpha_test),
+                core::mem::size_of::<f32>(),
+            ),
+            ("MaterialParams", "_pad0") => (
+                core::mem::offset_of!(MaterialParams, _pad0),
+                core::mem::size_of::<[u8; 8]>(),
+            ),
+            ("MaterialParams", "map_transform") => (
+                core::mem::offset_of!(MaterialParams, map_transform),
+                core::mem::size_of::<AffineRows>(),
+            ),
+            ("MaterialParams", "flags") => (
+                core::mem::offset_of!(MaterialParams, flags),
+                core::mem::size_of::<u32>(),
+            ),
+            ("MaterialParams", "_pad1") => (
+                core::mem::offset_of!(MaterialParams, _pad1),
+                core::mem::size_of::<[u8; 12]>(),
+            ),
             ("MeshUniforms", "model_view") => (0, 64),
             ("MeshUniforms", "projection") => (64, 64),
             ("MeshUniforms", "color") => (128, 16),
-            ("ToonMeshUniforms", "model_world") => (core::mem::offset_of!(ToonMeshUniforms, model_world), core::mem::size_of::<[f32; 16]>()),
-            ("ToonMeshUniforms", "projection") => (core::mem::offset_of!(ToonMeshUniforms, projection), core::mem::size_of::<[f32; 16]>()),
-            ("ToonMeshUniforms", "camera_view") => (core::mem::offset_of!(ToonMeshUniforms, camera_view), core::mem::size_of::<[f32; 16]>()),
-            ("ToonMeshUniforms", "model_normal_matrix") => (core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix), core::mem::size_of::<[[f32; 4]; 3]>()),
-            ("ToonMeshUniforms", "color") => (core::mem::offset_of!(ToonMeshUniforms, color), core::mem::size_of::<[f32; 4]>()),
-            ("ToonMeshUniforms", "light_direction") => (core::mem::offset_of!(ToonMeshUniforms, light_direction), core::mem::size_of::<[f32; 4]>()),
-            ("ToonMeshUniforms", "light_color") => (core::mem::offset_of!(ToonMeshUniforms, light_color), core::mem::size_of::<[f32; 4]>()),
-            ("ToonMeshUniforms", "params") => (core::mem::offset_of!(ToonMeshUniforms, params), core::mem::size_of::<[u32; 4]>()),
-            (unknown_rec, unknown_field) => panic!("Unknown record/field in layout table: {unknown_rec}.{unknown_field}"),
+            ("ToonMeshUniforms", "model_world") => (
+                core::mem::offset_of!(ToonMeshUniforms, model_world),
+                core::mem::size_of::<[f32; 16]>(),
+            ),
+            ("ToonMeshUniforms", "projection") => (
+                core::mem::offset_of!(ToonMeshUniforms, projection),
+                core::mem::size_of::<[f32; 16]>(),
+            ),
+            ("ToonMeshUniforms", "camera_view") => (
+                core::mem::offset_of!(ToonMeshUniforms, camera_view),
+                core::mem::size_of::<[f32; 16]>(),
+            ),
+            ("ToonMeshUniforms", "model_normal_matrix") => (
+                core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix),
+                core::mem::size_of::<[[f32; 4]; 3]>(),
+            ),
+            ("ToonMeshUniforms", "color") => (
+                core::mem::offset_of!(ToonMeshUniforms, color),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("ToonMeshUniforms", "light_direction") => (
+                core::mem::offset_of!(ToonMeshUniforms, light_direction),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("ToonMeshUniforms", "light_color") => (
+                core::mem::offset_of!(ToonMeshUniforms, light_color),
+                core::mem::size_of::<[f32; 4]>(),
+            ),
+            ("ToonMeshUniforms", "params") => (
+                core::mem::offset_of!(ToonMeshUniforms, params),
+                core::mem::size_of::<[u32; 4]>(),
+            ),
+            (unknown_rec, unknown_field) => {
+                panic!("Unknown record/field in layout table: {unknown_rec}.{unknown_field}")
+            }
         };
 
         assert_eq!(
@@ -1859,11 +2174,17 @@ fn test_layout_table_cross_check_and_evidence() {
         ("AffineRows", core::mem::size_of::<AffineRows>()),
         ("ProjectiveMat4", core::mem::size_of::<ProjectiveMat4>()),
         ("VertexPosUv", core::mem::size_of::<VertexPosUv>()),
-        ("VertexPosNormalUv", core::mem::size_of::<VertexPosNormalUv>()),
+        (
+            "VertexPosNormalUv",
+            core::mem::size_of::<VertexPosNormalUv>(),
+        ),
         ("VertexPosColor", core::mem::size_of::<VertexPosColor>()),
         ("InstanceRecord", InstanceRecord::BYTE_SIZE),
         ("DrawIndirectArgs", core::mem::size_of::<DrawIndirectArgs>()),
-        ("DrawIndexedIndirectArgs", core::mem::size_of::<DrawIndexedIndirectArgs>()),
+        (
+            "DrawIndexedIndirectArgs",
+            core::mem::size_of::<DrawIndexedIndirectArgs>(),
+        ),
         ("ColorUniform", COLOR_UNIFORM_BYTES),
         ("MaterialParams", core::mem::size_of::<MaterialParams>()),
         ("MeshUniforms", MESH_UNIFORMS_BYTES),
@@ -1895,23 +2216,51 @@ fn test_layout_table_cross_check_and_evidence() {
     // Verify Display formatting
     let table_view = dump_layouts();
     let display_str = format!("{table_view}");
-    assert!(display_str.contains("RECORD"), "Display must contain column header RECORD");
-    assert!(display_str.contains("WGSL_TYPE"), "Display must contain column header WGSL_TYPE");
-    assert!(display_str.contains("AffineRows"), "Display must render AffineRows");
-    assert!(display_str.contains("VertexPosColor"), "Display must render VertexPosColor");
-    assert!(display_str.contains("ColorUniform"), "Display must render ColorUniform");
-    assert!(display_str.contains("MaterialParams"), "Display must render MaterialParams");
-    assert!(display_str.contains("MeshUniforms"), "Display must render MeshUniforms");
-    assert!(display_str.contains("ToonMeshUniforms"), "Display must render ToonMeshUniforms");
-    assert!(display_str.contains("_padding"), "Display must render _padding row");
+    assert!(
+        display_str.contains("RECORD"),
+        "Display must contain column header RECORD"
+    );
+    assert!(
+        display_str.contains("WGSL_TYPE"),
+        "Display must contain column header WGSL_TYPE"
+    );
+    assert!(
+        display_str.contains("AffineRows"),
+        "Display must render AffineRows"
+    );
+    assert!(
+        display_str.contains("VertexPosColor"),
+        "Display must render VertexPosColor"
+    );
+    assert!(
+        display_str.contains("ColorUniform"),
+        "Display must render ColorUniform"
+    );
+    assert!(
+        display_str.contains("MaterialParams"),
+        "Display must render MaterialParams"
+    );
+    assert!(
+        display_str.contains("MeshUniforms"),
+        "Display must render MeshUniforms"
+    );
+    assert!(
+        display_str.contains("ToonMeshUniforms"),
+        "Display must render ToonMeshUniforms"
+    );
+    assert!(
+        display_str.contains("_padding"),
+        "Display must render _padding row"
+    );
 
     // When test-support feature is active and F3D_EVIDENCE_DIR is set, emit evidence under bead 05.2
     #[cfg(feature = "test-support")]
     {
         if let Ok(evidence_dir) = std::env::var("F3D_EVIDENCE_DIR") {
             let base = std::path::Path::new(&evidence_dir);
-            let writer = f3d_core::test_evidence::EvidenceWriter::init(base, "05.2", "layout_table")
-                .expect("Failed to initialize EvidenceWriter under 05.2");
+            let writer =
+                f3d_core::test_evidence::EvidenceWriter::init(base, "05.2", "layout_table")
+                    .expect("Failed to initialize EvidenceWriter under 05.2");
             writer
                 .write_json("layout_catalog.json", &table)
                 .expect("Failed to write layout_catalog.json");
@@ -1937,7 +2286,9 @@ fn test_layout_table_cross_check_and_evidence() {
                 msg: "Verified all 42 layout table rows against core::mem::offset_of, size_of, and gapless tiling".into(),
                 data: Some(serde_json::to_value(table).expect("Failed to serialize layout table")),
             };
-            writer.write_event(&event).expect("Failed to write evidence event");
+            writer
+                .write_event(&event)
+                .expect("Failed to write evidence event");
             let summary = f3d_core::test_evidence::EvidenceSummary {
                 commit: "HEAD".into(),
                 upstream_commit: f3d_core::test_evidence::UPSTREAM_COMMIT.into(),
@@ -1947,7 +2298,9 @@ fn test_layout_table_cross_check_and_evidence() {
                 fail: 0,
                 first_failure: None,
             };
-            writer.write_summary(&summary).expect("Failed to write evidence summary");
+            writer
+                .write_summary(&summary)
+                .expect("Failed to write evidence summary");
         }
     }
 }
@@ -1993,11 +2346,17 @@ fn test_material_params_exact_layout_and_roundtrip() {
     let mut short_buf = [0u8; 95];
     assert_eq!(
         mat.write_to_slice(&mut short_buf),
-        Err(LayoutError::BufferTooSmall { required: 96, provided: 95 })
+        Err(LayoutError::BufferTooSmall {
+            required: 96,
+            provided: 95
+        })
     );
     assert_eq!(
         MaterialParams::read_from_slice(&short_buf),
-        Err(LayoutError::BufferTooSmall { required: 96, provided: 95 })
+        Err(LayoutError::BufferTooSmall {
+            required: 96,
+            provided: 95
+        })
     );
 }
 
@@ -2007,7 +2366,10 @@ fn test_canonical_layout_macro_consistency_and_regression() {
     assert!(WGSL_AFFINE_ROWS_DECLARATION.contains("r0: vec4<f32>,"));
     assert!(WGSL_AFFINE_ROWS_DECLARATION.contains("r1: vec4<f32>,"));
     assert!(WGSL_AFFINE_ROWS_DECLARATION.contains("r2: vec4<f32>,"));
-    assert!(WGSL_AFFINE_ROWS_DECLARATION.contains("fn transform_affine_point(m: AffineRows, p: vec3<f32>) -> vec3<f32>"));
+    assert!(
+        WGSL_AFFINE_ROWS_DECLARATION
+            .contains("fn transform_affine_point(m: AffineRows, p: vec3<f32>) -> vec3<f32>")
+    );
 
     assert!(WGSL_MATERIAL_PARAMS_DECLARATION.contains("struct MaterialParams {"));
     assert!(WGSL_MATERIAL_PARAMS_DECLARATION.contains("color: vec4<f32>,"));
@@ -2029,7 +2391,9 @@ fn test_canonical_layout_macro_consistency_and_regression() {
     assert!(WGSL_DRAW_INDIRECT_ARGS_DECLARATION.contains("first_vertex: u32,"));
     assert!(WGSL_DRAW_INDIRECT_ARGS_DECLARATION.contains("first_instance: u32,"));
 
-    assert!(WGSL_DRAW_INDEXED_INDIRECT_ARGS_DECLARATION.contains("struct DrawIndexedIndirectArgs {"));
+    assert!(
+        WGSL_DRAW_INDEXED_INDIRECT_ARGS_DECLARATION.contains("struct DrawIndexedIndirectArgs {")
+    );
     assert!(WGSL_DRAW_INDEXED_INDIRECT_ARGS_DECLARATION.contains("index_count: u32,"));
     assert!(WGSL_DRAW_INDEXED_INDIRECT_ARGS_DECLARATION.contains("instance_count: u32,"));
     assert!(WGSL_DRAW_INDEXED_INDIRECT_ARGS_DECLARATION.contains("first_index: u32,"));
@@ -2086,13 +2450,34 @@ fn test_canonical_layout_macro_consistency_and_regression() {
     assert_eq!(table[1].offset, core::mem::offset_of!(AffineRows, r1));
     assert_eq!(table[2].offset, core::mem::offset_of!(AffineRows, r2));
 
-    assert_eq!(table[24].offset, core::mem::offset_of!(MaterialParams, color));
-    assert_eq!(table[25].offset, core::mem::offset_of!(MaterialParams, opacity));
-    assert_eq!(table[26].offset, core::mem::offset_of!(MaterialParams, alpha_test));
-    assert_eq!(table[27].offset, core::mem::offset_of!(MaterialParams, _pad0));
-    assert_eq!(table[28].offset, core::mem::offset_of!(MaterialParams, map_transform));
-    assert_eq!(table[29].offset, core::mem::offset_of!(MaterialParams, flags));
-    assert_eq!(table[30].offset, core::mem::offset_of!(MaterialParams, _pad1));
+    assert_eq!(
+        table[24].offset,
+        core::mem::offset_of!(MaterialParams, color)
+    );
+    assert_eq!(
+        table[25].offset,
+        core::mem::offset_of!(MaterialParams, opacity)
+    );
+    assert_eq!(
+        table[26].offset,
+        core::mem::offset_of!(MaterialParams, alpha_test)
+    );
+    assert_eq!(
+        table[27].offset,
+        core::mem::offset_of!(MaterialParams, _pad0)
+    );
+    assert_eq!(
+        table[28].offset,
+        core::mem::offset_of!(MaterialParams, map_transform)
+    );
+    assert_eq!(
+        table[29].offset,
+        core::mem::offset_of!(MaterialParams, flags)
+    );
+    assert_eq!(
+        table[30].offset,
+        core::mem::offset_of!(MaterialParams, _pad1)
+    );
     assert_eq!(table[28].wgsl_type, "AffineRows");
 
     assert_eq!(table[31].offset, 0);
@@ -2162,7 +2547,8 @@ fn test_wgsl_host_shareable_layout_rule_verification() {
         match wgsl_type {
             "f32" | "u32" | "i32" => 4,
             "vec2<f32>" => 8,
-            "vec3<f32>" | "vec4<f32>" | "vec4<u32>" | "mat4x4<f32>" | "mat3x3<f32>" | "AffineRows" => 16,
+            "vec3<f32>" | "vec4<f32>" | "vec4<u32>" | "mat4x4<f32>" | "mat3x3<f32>"
+            | "AffineRows" => 16,
             other => panic!("Unsupported WGSL host-shareable type: {other}"),
         }
     }
@@ -2183,7 +2569,10 @@ fn test_wgsl_host_shareable_layout_rule_verification() {
 
     // WGSL roundUp rule: roundUp(k, align) = (k + align - 1) & !(align - 1)
     fn wgsl_round_up(k: usize, align: usize) -> usize {
-        assert!(align > 0 && align.is_power_of_two(), "alignment must be power of two");
+        assert!(
+            align > 0 && align.is_power_of_two(),
+            "alignment must be power of two"
+        );
         (k + align - 1) & !(align - 1)
     }
 
@@ -2192,7 +2581,10 @@ fn test_wgsl_host_shareable_layout_rule_verification() {
         ("ProjectiveMat4", core::mem::size_of::<ProjectiveMat4>()),
         ("InstanceRecord", InstanceRecord::BYTE_SIZE),
         ("DrawIndirectArgs", core::mem::size_of::<DrawIndirectArgs>()),
-        ("DrawIndexedIndirectArgs", core::mem::size_of::<DrawIndexedIndirectArgs>()),
+        (
+            "DrawIndexedIndirectArgs",
+            core::mem::size_of::<DrawIndexedIndirectArgs>(),
+        ),
         ("ColorUniform", COLOR_UNIFORM_BYTES),
         ("MaterialParams", core::mem::size_of::<MaterialParams>()),
         ("MeshUniforms", MESH_UNIFORMS_BYTES),
@@ -2202,10 +2594,8 @@ fn test_wgsl_host_shareable_layout_rule_verification() {
     let table = layout_table();
 
     for &(record_name, expected_total_size) in non_vertex_records {
-        let record_rows: Vec<&LayoutRow> = table
-            .iter()
-            .filter(|r| r.record == record_name)
-            .collect();
+        let record_rows: Vec<&LayoutRow> =
+            table.iter().filter(|r| r.record == record_name).collect();
         assert!(
             !record_rows.is_empty(),
             "Record {record_name} must have rows in LAYOUT_TABLE"
@@ -2269,8 +2659,14 @@ fn test_wgsl_host_shareable_layout_rule_verification() {
     // NOT WGSL host-shareable structs.
     // In WGSL struct layout, a vec2<f32> immediately following vec3<f32> would be padded from 12 to 16.
     // In VertexPosUv, position (vec3) ends at 12 and uv (vec2) starts at 12 with stride 20.
-    let v_uv = table.iter().find(|r| r.record == "VertexPosUv" && r.field == "uv").unwrap();
-    assert_eq!(v_uv.offset, 12, "VertexPosUv uv must reside at packed vertex offset 12");
+    let v_uv = table
+        .iter()
+        .find(|r| r.record == "VertexPosUv" && r.field == "uv")
+        .unwrap();
+    assert_eq!(
+        v_uv.offset, 12,
+        "VertexPosUv uv must reside at packed vertex offset 12"
+    );
     assert_ne!(
         v_uv.offset,
         wgsl_round_up(12, wgsl_align_of("vec2<f32>")),
@@ -2291,9 +2687,15 @@ fn test_toon_mesh_uniforms_layout_and_roundtrip() {
     assert_eq!(core::mem::offset_of!(ToonMeshUniforms, model_world), 0);
     assert_eq!(core::mem::offset_of!(ToonMeshUniforms, projection), 64);
     assert_eq!(core::mem::offset_of!(ToonMeshUniforms, camera_view), 128);
-    assert_eq!(core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix), 192);
+    assert_eq!(
+        core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix),
+        192
+    );
     assert_eq!(core::mem::offset_of!(ToonMeshUniforms, color), 240);
-    assert_eq!(core::mem::offset_of!(ToonMeshUniforms, light_direction), 256);
+    assert_eq!(
+        core::mem::offset_of!(ToonMeshUniforms, light_direction),
+        256
+    );
     assert_eq!(core::mem::offset_of!(ToonMeshUniforms, light_color), 272);
     assert_eq!(core::mem::offset_of!(ToonMeshUniforms, params), 288);
 
@@ -2312,24 +2714,38 @@ fn test_toon_mesh_uniforms_layout_and_roundtrip() {
     let mut small = [0u8; 303];
     assert_eq!(
         default_u.write_to_slice(&mut small),
-        Err(LayoutError::BufferTooSmall { required: 304, provided: 303 })
+        Err(LayoutError::BufferTooSmall {
+            required: 304,
+            provided: 303
+        })
     );
     assert_eq!(
         ToonMeshUniforms::read_from_slice(&small),
-        Err(LayoutError::BufferTooSmall { required: 304, provided: 303 })
+        Err(LayoutError::BufferTooSmall {
+            required: 304,
+            provided: 303
+        })
     );
 
     // Dynamic uniform offset alignment validation (stride 512 against standard 256)
-    assert!(validate_dynamic_uniform_offset(0, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_ok());
-    assert!(validate_dynamic_uniform_offset(512, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_ok());
-    assert!(validate_dynamic_uniform_offset(1024, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_ok());
-    assert!(validate_dynamic_uniform_offset(304, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_err());
+    assert!(
+        validate_dynamic_uniform_offset(0, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_ok()
+    );
+    assert!(
+        validate_dynamic_uniform_offset(512, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_ok()
+    );
+    assert!(
+        validate_dynamic_uniform_offset(1024, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_ok()
+    );
+    assert!(
+        validate_dynamic_uniform_offset(304, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT).is_err()
+    );
 
     // Normal matrix column padding verification
     let raw_normal: [f32; 9] = [
-        1.0, 2.0, 3.0,  // col 0
-        4.0, 5.0, 6.0,  // col 1
-        7.0, 8.0, 9.0,  // col 2
+        1.0, 2.0, 3.0, // col 0
+        4.0, 5.0, 6.0, // col 1
+        7.0, 8.0, 9.0, // col 2
     ];
     let padded = ToonMeshUniforms::pad_normal_matrix(&raw_normal);
     assert_eq!(padded[0], [1.0, 2.0, 3.0, 0.0]);

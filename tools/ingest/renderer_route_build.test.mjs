@@ -1280,7 +1280,7 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
         mask.image.data.set([255,0,0,255,0,255,0,255]);render(.25);
         mask.needsUpdate=true;render(.25);render(.75);
         mask.image.data.set([0,0,255,255,255,255,255,255]);
-        ${webgl?'mask.addUpdateRange(0,4);':''}
+        mask.addUpdateRange(0,4);
         mask.needsUpdate=true;render(.75);render(.25);mask.offset.x=.75;
         const ctx=new OffscreenCanvas(8,8).getContext('2d');
         ctx.fillRect(0,0,8,8);
@@ -1354,8 +1354,10 @@ test(`automatic Studio freezes queued light pixels and UVs in packaged ${webgl?'
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  assert.deepEqual(presented,[['general-webgpu',27,2,0,Number(webgl),4*(128**2+16**2),6],
-    ['general-webgpu',17,2,0,Number(webgl),0,2]]);
+  // An off-camera panel cannot acknowledge a WebGL upload. WebGPU
+  // ignores pixel rows entirely and publishes both texels.
+  assert.deepEqual(presented,[['general-webgpu',27,2,0,1,4*(128**2+16**2),6],
+    ['general-webgpu',17,2,0,1,0,2]]);
   const colors=frames.map(([r,g,b])=>{
     if(Math.max(r,g,b)<50)return 'dark';
     if(Math.min(r,g,b)>180 && Math.max(r,g,b)-Math.min(r,g,b)<10)return 'white';
@@ -1396,7 +1398,7 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
       try{
         pixels.set([255,0,0,255,0,255,0,255]);pair();
         pixels.set([0,0,255,255,255,255,255,255]);
-        ${webgl?'tex.addUpdateRange(0,4);':''}
+        tex.addUpdateRange(0,4);
         pair();
         pixels.set([255,0,0,255,255,0,255,255]);
         ${webgl?'tex.addUpdateRange(4,4);':''}
@@ -1465,7 +1467,7 @@ test(`automatic Studio preserves queued camera maps in packaged ${webgl?'WebGL':
   assert.equal(result.rendererRoute.routed,true,result.rendererRoute.reason);
   assert.equal(result.visualPreset.pipeline,'forward-studio');
   const {frames,presented}=await studioCenterPixels(await openStudioApp(t,a.out),false,true);
-  for(const state of presented)assert.deepEqual(state,['general-webgpu',30,3,Number(webgl),.75,.25]);
+  for(const state of presented)assert.deepEqual(state,['general-webgpu',30,3,1,.75,.25]);
   // Each bit is one bright channel. Each GL edit only publishes one pixel.
   const names=['dark','blue','green','cyan','red','magenta','yellow','white'];
   const colors=frames.map(([r,g,b])=>names[(r>160?4:0)+(g>160?2:0)+(b>160?1:0)]);

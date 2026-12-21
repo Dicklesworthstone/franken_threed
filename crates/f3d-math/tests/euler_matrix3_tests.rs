@@ -64,11 +64,7 @@ fn test_euler_matrix4_roundtrip_all_orders() {
         EulerOrder::XZY,
     ];
 
-    let test_angles = [
-        (0.25, 0.35, 0.45),
-        (-0.5, 0.6, -0.7),
-        (0.8, -0.4, 0.3),
-    ];
+    let test_angles = [(0.25, 0.35, 0.45), (-0.5, 0.6, -0.7), (0.8, -0.4, 0.3)];
 
     for &order in &orders {
         for &(x, y, z) in &test_angles {
@@ -248,9 +244,21 @@ fn test_matrix3_normal_matrix_non_uniform_scale() {
 
     let pe = prod.elements;
     // Diagonal must be 1.0 within 1e-12
-    assert!((pe[0] - 1.0).abs() < 1e-12, "prod[0] should be 1.0, got {}", pe[0]);
-    assert!((pe[4] - 1.0).abs() < 1e-12, "prod[4] should be 1.0, got {}", pe[4]);
-    assert!((pe[8] - 1.0).abs() < 1e-12, "prod[8] should be 1.0, got {}", pe[8]);
+    assert!(
+        (pe[0] - 1.0).abs() < 1e-12,
+        "prod[0] should be 1.0, got {}",
+        pe[0]
+    );
+    assert!(
+        (pe[4] - 1.0).abs() < 1e-12,
+        "prod[4] should be 1.0, got {}",
+        pe[4]
+    );
+    assert!(
+        (pe[8] - 1.0).abs() < 1e-12,
+        "prod[8] should be 1.0, got {}",
+        pe[8]
+    );
 
     // Off-diagonals must be 0.0 within 1e-12
     for &idx in &[1, 2, 3, 5, 6, 7] {
@@ -268,16 +276,15 @@ fn test_matrix3_singular_invert_yields_zeros_matching_r186() {
     // if ( det === 0 ) return this.set( 0, 0, 0, 0, 0, 0, 0, 0, 0 );
 
     // 1. Matrix with linearly dependent rows (det == 0)
-    let mut singular = Matrix3::new(
-        1.0, 2.0, 3.0,
-        4.0, 5.0, 6.0,
-        7.0, 8.0, 9.0,
+    let mut singular = Matrix3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
+    assert_eq!(
+        singular.determinant(),
+        0.0,
+        "Determinant of singular matrix must be 0"
     );
-    assert_eq!(singular.determinant(), 0.0, "Determinant of singular matrix must be 0");
     singular.invert();
     assert_eq!(
-        singular.elements,
-        [0.0; 9],
+        singular.elements, [0.0; 9],
         "Inverting a singular matrix must produce all zeros matching Three.js r186"
     );
 
@@ -287,19 +294,16 @@ fn test_matrix3_singular_invert_yields_zeros_matching_r186() {
     assert_eq!(zero_mat.elements, [0.0; 9]);
 
     // 3. Fallible try_invert returns None for singular, Some for invertible
-    let singular_test = Matrix3::new(
-        1.0, 2.0, 3.0,
-        4.0, 5.0, 6.0,
-        7.0, 8.0, 9.0,
+    let singular_test = Matrix3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
+    assert!(
+        singular_test.try_invert().is_none(),
+        "try_invert on singular must return None"
     );
-    assert!(singular_test.try_invert().is_none(), "try_invert on singular must return None");
 
-    let invertible = Matrix3::new(
-        1.0, 0.0, 0.0,
-        0.0, 2.0, 0.0,
-        0.0, 0.0, 4.0,
-    );
-    let inv = invertible.try_invert().expect("Invertible matrix should succeed");
+    let invertible = Matrix3::new(1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 4.0);
+    let inv = invertible
+        .try_invert()
+        .expect("Invertible matrix should succeed");
     assert_eq!(inv.elements[0], 1.0);
     assert_eq!(inv.elements[4], 0.5);
     assert_eq!(inv.elements[8], 0.25);
@@ -311,11 +315,7 @@ fn test_matrix3_basic_operations_and_transpose() {
     // row 0: 1, 2, 3
     // row 1: 4, 5, 6
     // row 2: 7, 8, 0
-    let m = Matrix3::new(
-        1.0, 2.0, 3.0,
-        4.0, 5.0, 6.0,
-        7.0, 8.0, 0.0,
-    );
+    let m = Matrix3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0);
     assert_eq!(m.elements, [1.0, 4.0, 7.0, 2.0, 5.0, 8.0, 3.0, 6.0, 0.0]);
 
     // Determinant:
@@ -370,7 +370,10 @@ fn test_matrix3_transform_make_translate_rotate_scale_uv_basis() {
     // Derived from Node Matrix3.js: new Matrix3().makeTranslation(2, 3).elements -> [1,0,0,0,1,0,2,3,1]
     let mut m_trans = Matrix3::identity();
     m_trans.make_translation(2.0, 3.0);
-    assert_eq!(m_trans.elements, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0, 1.0]);
+    assert_eq!(
+        m_trans.elements,
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 2.0, 3.0, 1.0]
+    );
 
     let v_trans = Vector2::new(2.0, 3.0);
     let mut m_trans_v = Matrix3::identity();
@@ -404,18 +407,17 @@ fn test_matrix3_transform_make_translate_rotate_scale_uv_basis() {
     // Derived from Node Matrix3.js: new Matrix3().makeScale(2, 3).elements -> [2,0,0,0,3,0,0,0,1]
     let mut m_scale = Matrix3::identity();
     m_scale.make_scale(2.0, 3.0);
-    assert_eq!(m_scale.elements, [2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        m_scale.elements,
+        [2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 1.0]
+    );
 
     // 4. Chained translate(2, 3) then rotate(PI / 6) then scale(2, 3) on non-identity start matrix
     // Start: Matrix3.set(1, 2, 3, 4, 5, 6, 7, 8, 9)
     // Derived from Node Matrix3.js:
     // m = new Matrix3().set(1, 2, 3, 4, 5, 6, 7, 8, 9); m.translate(2, 3); m.rotate(Math.PI / 6); m.scale(2, 3);
     // -> [50.98076211353316, 42.45190528383291, 7, 60.17691453623979, 48.34421012924618, 8, 69.37306695894642, 54.23651497465943, 9]
-    let mut m_chain = Matrix3::new(
-        1.0, 2.0, 3.0,
-        4.0, 5.0, 6.0,
-        7.0, 8.0, 9.0,
-    );
+    let mut m_chain = Matrix3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
     m_chain.translate(2.0, 3.0);
     m_chain.rotate(PI / 6.0);
     m_chain.scale(2.0, 3.0);
@@ -469,11 +471,7 @@ fn test_matrix3_transform_make_translate_rotate_scale_uv_basis() {
     // Derived from Node Matrix3.js:
     // new Matrix3().set(1, 2, 3, 4, 5, 6, 7, 8, 9).extractBasis(x, y, z)
     // -> x = [1, 4, 7], y = [2, 5, 8], z = [3, 6, 9]
-    let mut m_basis = Matrix3::new(
-        1.0, 2.0, 3.0,
-        4.0, 5.0, 6.0,
-        7.0, 8.0, 9.0,
-    );
+    let mut m_basis = Matrix3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
     let mut x_axis = Vector3::zero();
     let mut y_axis = Vector3::zero();
     let mut z_axis = Vector3::zero();
@@ -492,7 +490,9 @@ fn test_matrix3_array_and_identity_parity() {
     // Derived Node oracle values verified against Three.js r186 Matrix3.js.
 
     // 1. Matrix3 from_array offset 2 of a 12-element buffer
-    let buf12 = [999.0, 888.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 777.0];
+    let buf12 = [
+        999.0, 888.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 777.0,
+    ];
     let mut m = Matrix3::zero();
     let ret_m = m.from_array(&buf12, 2);
     let expected_elements = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
@@ -500,29 +500,28 @@ fn test_matrix3_array_and_identity_parity() {
     assert_eq!(m.elements, expected_elements);
 
     // 2. Matrix3 to_array into a 12-element sentinel buffer at offset 1
-    let mut out_buf12 = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0];
+    let mut out_buf12 = [
+        100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0,
+    ];
     m.to_array(&mut out_buf12, 1);
-    let expected_out_buf12 = [100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1100.0, 1200.0];
+    let expected_out_buf12 = [
+        100.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1100.0, 1200.0,
+    ];
     assert_eq!(out_buf12, expected_out_buf12);
 
     // 3. Matrix3 transpose_into_array of set(1..9) -> exact 9 values
-    let m_trans = Matrix3::new(
-        1.0, 2.0, 3.0,
-        4.0, 5.0, 6.0,
-        7.0, 8.0, 9.0,
-    );
+    let m_trans = Matrix3::new(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
     let mut r = [-1.0; 9];
     m_trans.transpose_into_array(&mut r);
     let expected_r = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
     assert_eq!(r, expected_r);
 
     // 4. Matrix3 set_identity on a filled matrix
-    let mut m_fill = Matrix3::new(
-        9.0, 8.0, 7.0,
-        6.0, 5.0, 4.0,
-        3.0, 2.0, 1.0,
-    );
+    let mut m_fill = Matrix3::new(9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0);
     m_fill.set_identity();
     assert_eq!(m_fill, Matrix3::identity());
-    assert_eq!(m_fill.elements, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(
+        m_fill.elements,
+        [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    );
 }

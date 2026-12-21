@@ -13,9 +13,7 @@ use f3d_assets::{
     build_glb, compute_acmr, decode_octahedral_normal_snorm16, encode_octahedral_normal_snorm16,
     optimize_vertex_cache_forsyth, parse_glb, validate_accessor_range,
 };
-use f3d_compiler::{
-    ImportRequirement, MaterialSpec, VisualPresetMode, compile_specialized_app,
-};
+use f3d_compiler::{ImportRequirement, MaterialSpec, VisualPresetMode, compile_specialized_app};
 use f3d_core::capability::DeviceLimits;
 use f3d_core::manifest::{FeatureEntry, FeatureManifest, FeatureRoute, FeatureStatus};
 use f3d_core::ownership::{DataVersion, Epoch};
@@ -80,8 +78,12 @@ fn check_red_a_blue_b_queue_ordering() -> ConformanceCheckResult {
 
     let ok = (|| -> Result<String, String> {
         let slot = ring.begin_frame(epoch).map_err(|e| format!("{e}"))?;
-        let slice_a = ring.allocate_write(64, 256, red_v).map_err(|e| format!("{e}"))?;
-        let slice_b = ring.allocate_write(64, 256, blue_v).map_err(|e| format!("{e}"))?;
+        let slice_a = ring
+            .allocate_write(64, 256, red_v)
+            .map_err(|e| format!("{e}"))?;
+        let slice_b = ring
+            .allocate_write(64, 256, blue_v)
+            .map_err(|e| format!("{e}"))?;
         if slice_a.frame_slot != slot || slice_b.frame_slot != slot {
             return Err(String::from("slices placed in different slots"));
         }
@@ -100,7 +102,8 @@ fn check_red_a_blue_b_queue_ordering() -> ConformanceCheckResult {
         )
         .map_err(|e| format!("{e:?}"))?;
         ring.finish_frame().map_err(|e| format!("{e}"))?;
-        ring.retire_completed_epoch(epoch).map_err(|e| format!("{e}"))?;
+        ring.retire_completed_epoch(epoch)
+            .map_err(|e| format!("{e}"))?;
         Ok(format!(
             "disjoint offsets {} and {} across {} graph segments",
             slice_a.byte_offset,
@@ -248,8 +251,14 @@ fn check_compiler_and_shader_specialization() -> ConformanceCheckResult {
         supports_static_specialization: true,
     }];
     let mats = vec![
-        MaterialSpec { label: String::from("m0"), flags },
-        MaterialSpec { label: String::from("m1"), flags },
+        MaterialSpec {
+            label: String::from("m0"),
+            flags,
+        },
+        MaterialSpec {
+            label: String::from("m1"),
+            flags,
+        },
     ];
     match compile_specialized_app(
         "conformance_app",
@@ -317,7 +326,9 @@ fn check_four_promises_and_honesty_gates() -> ConformanceCheckResult {
     };
     let rejected_studio = matches!(
         validate_benchmark_claim(&studio_claim),
-        Err(HonestyViolation::NonParityVisualPreset(VisualPresetMode::Studio))
+        Err(HonestyViolation::NonParityVisualPreset(
+            VisualPresetMode::Studio
+        ))
     );
 
     // ExactBackend route MUST be rejected for acceleration claims.
@@ -328,7 +339,9 @@ fn check_four_promises_and_honesty_gates() -> ConformanceCheckResult {
     };
     let rejected_exact = matches!(
         validate_benchmark_claim(&exact_claim),
-        Err(HonestyViolation::RouteCannotClaimAcceleration(FeatureRoute::ExactBackend))
+        Err(HonestyViolation::RouteCannotClaimAcceleration(
+            FeatureRoute::ExactBackend
+        ))
     );
 
     // Failed candidate cells MUST block speedup claim.
@@ -340,7 +353,10 @@ fn check_four_promises_and_honesty_gates() -> ConformanceCheckResult {
     };
     let rejected_failed = matches!(
         validate_benchmark_claim(&failed_cell_claim),
-        Err(HonestyViolation::FailedCellsPresent { failed: 1, total: 4 })
+        Err(HonestyViolation::FailedCellsPresent {
+            failed: 1,
+            total: 4
+        })
     );
 
     let passed = clean.release_ready
@@ -353,7 +369,9 @@ fn check_four_promises_and_honesty_gates() -> ConformanceCheckResult {
         name: String::from("four_promises_and_honesty_gates"),
         owner: String::from("f3d-conformance+f3d-core"),
         passed,
-        detail: String::from("separated route counts + studio/exact/failed-cell honesty gates enforced"),
+        detail: String::from(
+            "separated route counts + studio/exact/failed-cell honesty gates enforced",
+        ),
     }
 }
 
@@ -409,7 +427,9 @@ void main() {
                 .glsl450
                 .contains("gl_Position.z=gl_Position.z*0.5+gl_Position.w*0.5;")
         {
-            return Err(String::from("unexpected ESSL link/sampler/clip-Z normalization"));
+            return Err(String::from(
+                "unexpected ESSL link/sampler/clip-Z normalization",
+            ));
         }
 
         let toon_ok = lower_mesh_toon_node_graph(&ToonGraphSpec::h1_instanced(true), &limits)
@@ -482,7 +502,11 @@ mod tests {
     fn workspace_conformance_suite_passes_all_invariants() {
         let report = run_workspace_conformance_suite();
         for check in &report.checks {
-            assert!(check.passed, "check '{}' failed: {}", check.name, check.detail);
+            assert!(
+                check.passed,
+                "check '{}' failed: {}",
+                check.name, check.detail
+            );
         }
         assert!(report.all_passed);
         assert_eq!(report.failed, 0);

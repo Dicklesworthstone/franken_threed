@@ -309,7 +309,10 @@ pub fn derive_unit_cache_key(inputs: &SemanticBuildInputs, unit: &BuildUnitSpec)
             }
             h.field(b"admission_profile", inputs.admission_profile.as_bytes());
             h.field(b"module_graph_hash", inputs.module_graph_hash.as_bytes());
-            h.field(b"asset_manifest_hash", inputs.asset_manifest_hash.as_bytes());
+            h.field(
+                b"asset_manifest_hash",
+                inputs.asset_manifest_hash.as_bytes(),
+            );
         }
     }
 

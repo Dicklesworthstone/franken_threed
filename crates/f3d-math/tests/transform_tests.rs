@@ -14,7 +14,10 @@ const EPS: f64 = 1e-10;
 
 fn assert_close(a: f64, b: f64, eps: f64, msg: &str) {
     let diff = (a - b).abs();
-    assert!(diff <= eps, "{msg}: expected {b}, got {a} (diff {diff} > {eps})");
+    assert!(
+        diff <= eps,
+        "{msg}: expected {b}, got {a} (diff {diff} > {eps})"
+    );
 }
 
 fn assert_vec_close(v: &Vector3, expected: [f64; 3], eps: f64, msg: &str) {
@@ -50,10 +53,7 @@ fn test_trs_compose_identity_and_components() {
     // col 2: [0.0, 0.0, 4.0, 0.0]
     // col 3: [10.0, 20.0, 30.0, 1.0]
     let expected = [
-        -2.0, 0.0, 0.0, 0.0,
-        0.0, -3.0, 0.0, 0.0,
-        0.0, 0.0, 4.0, 0.0,
-        10.0, 20.0, 30.0, 1.0,
+        -2.0, 0.0, 0.0, 0.0, 0.0, -3.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 10.0, 20.0, 30.0, 1.0,
     ];
     assert_mat_close(&m, &expected, EPS, "TRS composition");
 
@@ -68,7 +68,11 @@ fn test_nontrivial_hierarchy_multiplication() {
     // Parent: translation (10, 0, 0), uniform scale 2.0
     let mut parent = Matrix4::identity();
     let q_id = Quaternion::identity();
-    parent.compose(&Vector3::new(10.0, 0.0, 0.0), &q_id, &Vector3::new(2.0, 2.0, 2.0));
+    parent.compose(
+        &Vector3::new(10.0, 0.0, 0.0),
+        &q_id,
+        &Vector3::new(2.0, 2.0, 2.0),
+    );
 
     // Child: translation (0, 5, 0), 90 deg rotation around Z
     // q = (0, 0, 1/sqrt(2), 1/sqrt(2))
@@ -86,14 +90,23 @@ fn test_nontrivial_hierarchy_multiplication() {
     // Parent scales by 2 -> (0,12,0) + translates (10,0,0) -> (10,12,0)
     let mut p = Vector3::new(1.0, 0.0, 0.0);
     p.apply_matrix4(&world);
-    assert_vec_close(&p, [10.0, 12.0, 0.0], 1e-9, "Hierarchy point transformation");
+    assert_vec_close(
+        &p,
+        [10.0, 12.0, 0.0],
+        1e-9,
+        "Hierarchy point transformation",
+    );
 }
 
 #[test]
 fn test_invert_positive_and_roundtrip() {
     let mut parent = Matrix4::identity();
     let q_id = Quaternion::identity();
-    parent.compose(&Vector3::new(10.0, 0.0, 0.0), &q_id, &Vector3::new(2.0, 2.0, 2.0));
+    parent.compose(
+        &Vector3::new(10.0, 0.0, 0.0),
+        &q_id,
+        &Vector3::new(2.0, 2.0, 2.0),
+    );
 
     let s = (0.5f64).sqrt();
     let q_child = Quaternion::new(0.0, 0.0, s, s);
@@ -112,12 +125,22 @@ fn test_invert_positive_and_roundtrip() {
     // Multiplying world * world_inv must yield identity
     let mut ident = Matrix4::identity();
     ident.multiply_matrices(&world, &world_inv);
-    assert_mat_close(&ident, &Matrix4::identity().elements, 1e-9, "Inverse * Original == Identity");
+    assert_mat_close(
+        &ident,
+        &Matrix4::identity().elements,
+        1e-9,
+        "Inverse * Original == Identity",
+    );
 
     // Applying world_inv to transformed point (10, 12, 0) must return (1, 0, 0)
     let mut p_trans = Vector3::new(10.0, 12.0, 0.0);
     p_trans.apply_matrix4(&world_inv);
-    assert_vec_close(&p_trans, [1.0, 0.0, 0.0], 1e-9, "Inverse restores original point");
+    assert_vec_close(
+        &p_trans,
+        [1.0, 0.0, 0.0],
+        1e-9,
+        "Inverse restores original point",
+    );
 }
 
 #[test]
@@ -130,14 +153,18 @@ fn test_singular_matrix_inversion_behavior_matches_threejs() {
         &Vector3::new(2.0, 0.0, 2.0),
     );
 
-    assert_close(m_singular.determinant(), 0.0, EPS, "Singular determinant is zero");
+    assert_close(
+        m_singular.determinant(),
+        0.0,
+        EPS,
+        "Singular determinant is zero",
+    );
     assert_eq!(m_singular.try_invert(), None);
 
     // Three.js r186 invert() specifically sets all elements to 0.0 on det == 0
     m_singular.invert();
     assert_eq!(
-        m_singular.elements,
-        [0.0; 16],
+        m_singular.elements, [0.0; 16],
         "Singular invert must produce all-zero matrix matching Three.js r186"
     );
 }
@@ -155,9 +182,24 @@ fn test_non_unit_authored_quaternion_preserves_unnormalized_math() {
     // te[5] = (1 - (xx + zz)) * sy = 1.0.
     // te[10] = (1 - (xx + yy)) * sz = -7.0.
     // Premature normalization would erroneously yield te[0] == -1.0, te[10] == -1.0.
-    assert_close(m.elements[0], -7.0, EPS, "te[0] unnormalized quaternion expansion");
-    assert_close(m.elements[5], 1.0, EPS, "te[5] unnormalized quaternion expansion");
-    assert_close(m.elements[10], -7.0, EPS, "te[10] unnormalized quaternion expansion");
+    assert_close(
+        m.elements[0],
+        -7.0,
+        EPS,
+        "te[0] unnormalized quaternion expansion",
+    );
+    assert_close(
+        m.elements[5],
+        1.0,
+        EPS,
+        "te[5] unnormalized quaternion expansion",
+    );
+    assert_close(
+        m.elements[10],
+        -7.0,
+        EPS,
+        "te[10] unnormalized quaternion expansion",
+    );
 }
 
 #[test]
@@ -180,7 +222,12 @@ fn test_negative_scale_and_reflection() {
     assert_vec_close(&v, [-5.0, 2.0, 6.0], EPS, "Reflection scales correctly");
 
     v.apply_matrix4(&m_inv);
-    assert_vec_close(&v, [5.0, 1.0, 2.0], EPS, "Inverted reflection restores original");
+    assert_vec_close(
+        &v,
+        [5.0, 1.0, 2.0],
+        EPS,
+        "Inverted reflection restores original",
+    );
 }
 
 #[test]
@@ -188,13 +235,15 @@ fn test_shear_matrix_and_inversion() {
     let mut m_shear = Matrix4::identity();
     // Shear in XY: x' = x + 0.5 * y
     m_shear.set(
-        1.0, 0.5, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     );
 
-    assert_close(m_shear.determinant(), 1.0, EPS, "Shear matrix determinant is 1.0");
+    assert_close(
+        m_shear.determinant(),
+        1.0,
+        EPS,
+        "Shear matrix determinant is 1.0",
+    );
 
     let mut v = Vector3::new(2.0, 4.0, 1.0);
     v.apply_matrix4(&m_shear);
@@ -216,10 +265,7 @@ fn test_perspective_divide_in_apply_matrix4() {
     // row 2: [0, 0, 6, 0]
     // row 3: [0, 0, 2, 0] -> denom = 2.0 * z
     m_proj.set(
-        2.0, 0.0, 0.0, 0.0,
-        0.0, 4.0, 0.0, 0.0,
-        0.0, 0.0, 6.0, 0.0,
-        0.0, 0.0, 2.0, 0.0,
+        2.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 2.0, 0.0,
     );
 
     let mut v = Vector3::new(1.0, 1.0, 3.0);
@@ -257,9 +303,17 @@ fn test_wire_conversion_seam_affine_rows() {
 
     // But succeeds with ProjectiveMat4
     let proj: ProjectiveMat4 = m_proj.to_projective_mat4();
-    assert_eq!(proj.elements[11], -1.0f32, "ProjectiveMat4 elements field preserves perspective value");
+    assert_eq!(
+        proj.elements[11], -1.0f32,
+        "ProjectiveMat4 elements field preserves perspective value"
+    );
     let restored_proj = Matrix4::from_projective_mat4(&proj);
-    assert_mat_close(&restored_proj, &m_proj.elements, EPS, "ProjectiveMat4 roundtrip");
+    assert_mat_close(
+        &restored_proj,
+        &m_proj.elements,
+        EPS,
+        "ProjectiveMat4 roundtrip",
+    );
 }
 
 #[test]
@@ -342,7 +396,12 @@ fn test_to_affine_rows_f64_subnormal_and_narrowing_rejection() {
     let mut pt = Vector3::new(1e7, 2.0, 3.0);
     pt.apply_matrix4(&m_persp);
     // x' = 1e7 / 6.0
-    assert_close(pt.x, 1e7 / 6.0, 1e-3, "Point coordinate divided by 6 under 5e-7 perspective");
+    assert_close(
+        pt.x,
+        1e7 / 6.0,
+        1e-3,
+        "Point coordinate divided by 6 under 5e-7 perspective",
+    );
 }
 
 #[test]
@@ -387,12 +446,23 @@ fn test_decompose_reference_cases() {
     m_refl.compose(&pos, &q, &scale_refl);
 
     let det_refl = m_refl.determinant_affine();
-    assert!(det_refl < 0.0, "Reflection matrix has negative affine determinant");
+    assert!(
+        det_refl < 0.0,
+        "Reflection matrix has negative affine determinant"
+    );
 
     let success_refl = m_refl.decompose(&mut dec_pos, &mut dec_q, &mut dec_scale);
-    assert!(success_refl, "decompose must succeed for negative determinant matrix");
+    assert!(
+        success_refl,
+        "decompose must succeed for negative determinant matrix"
+    );
     assert_vec_close(&dec_pos, [1.5, -2.5, 3.75], 1e-12, "negative det position");
-    assert_vec_close(&dec_scale, [-2.0, 3.0, 4.0], 1e-12, "negative det flips sx to -2.0");
+    assert_vec_close(
+        &dec_scale,
+        [-2.0, 3.0, 4.0],
+        1e-12,
+        "negative det flips sx to -2.0",
+    );
     let dot_refl = dec_q.dot(&q).abs();
     assert!(
         (dot_refl - 1.0).abs() < 1e-12,
@@ -404,17 +474,36 @@ fn test_decompose_reference_cases() {
     let mut m_singular = Matrix4::identity();
     m_singular.compose(&pos, &q, &scale_zero);
 
-    assert_close(m_singular.determinant_affine(), 0.0, 1e-12, "singular affine det is 0.0");
+    assert_close(
+        m_singular.determinant_affine(),
+        0.0,
+        1e-12,
+        "singular affine det is 0.0",
+    );
 
     // Initialize with dirty values to verify explicit reset
     let mut dec_pos_sing = Vector3::zero();
     let mut dec_q_sing = Quaternion::new(42.0, 42.0, 42.0, 42.0);
     let mut dec_scale_sing = Vector3::new(99.0, 99.0, 99.0);
 
-    let success_sing = m_singular.decompose(&mut dec_pos_sing, &mut dec_q_sing, &mut dec_scale_sing);
-    assert!(!success_sing, "singular decompose must return false per Three.js r186 fallback");
-    assert_vec_close(&dec_pos_sing, [1.5, -2.5, 3.75], 1e-12, "singular decompose preserves position");
-    assert_vec_close(&dec_scale_sing, [1.0, 1.0, 1.0], 1e-12, "singular decompose sets unit scale");
+    let success_sing =
+        m_singular.decompose(&mut dec_pos_sing, &mut dec_q_sing, &mut dec_scale_sing);
+    assert!(
+        !success_sing,
+        "singular decompose must return false per Three.js r186 fallback"
+    );
+    assert_vec_close(
+        &dec_pos_sing,
+        [1.5, -2.5, 3.75],
+        1e-12,
+        "singular decompose preserves position",
+    );
+    assert_vec_close(
+        &dec_scale_sing,
+        [1.0, 1.0, 1.0],
+        1e-12,
+        "singular decompose sets unit scale",
+    );
     assert_eq!(
         dec_q_sing,
         Quaternion::identity(),
@@ -433,43 +522,100 @@ fn test_make_perspective_ndc_and_reversal() {
 
     // 1. WebGL coordinate system (depth range [-1, 1]):
     let mut m_webgl = Matrix4::identity();
-    m_webgl.make_perspective(left, right, top, bottom, near, far, CoordinateSystem::WebGL, false);
+    m_webgl.make_perspective(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGL,
+        false,
+    );
 
     // Near plane point (0, 0, -near)
     let mut pt_near_gl = Vector3::new(0.0, 0.0, -near);
     pt_near_gl.apply_matrix4(&m_webgl);
-    assert_close(pt_near_gl.z, -1.0, 1e-12, "WebGL perspective near plane maps to z = -1.0");
+    assert_close(
+        pt_near_gl.z,
+        -1.0,
+        1e-12,
+        "WebGL perspective near plane maps to z = -1.0",
+    );
 
     // Far plane point (0, 0, -far)
     let mut pt_far_gl = Vector3::new(0.0, 0.0, -far);
     pt_far_gl.apply_matrix4(&m_webgl);
-    assert_close(pt_far_gl.z, 1.0, 1e-12, "WebGL perspective far plane maps to z = 1.0");
+    assert_close(
+        pt_far_gl.z,
+        1.0,
+        1e-12,
+        "WebGL perspective far plane maps to z = 1.0",
+    );
 
     // 2. WebGPU coordinate system (depth range [0, 1]):
     let mut m_webgpu = Matrix4::identity();
-    m_webgpu.make_perspective(left, right, top, bottom, near, far, CoordinateSystem::WebGPU, false);
+    m_webgpu.make_perspective(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGPU,
+        false,
+    );
 
     // Near plane point (0, 0, -near)
     let mut pt_near_gpu = Vector3::new(0.0, 0.0, -near);
     pt_near_gpu.apply_matrix4(&m_webgpu);
-    assert_close(pt_near_gpu.z, 0.0, 1e-12, "WebGPU perspective near plane maps to z = 0.0");
+    assert_close(
+        pt_near_gpu.z,
+        0.0,
+        1e-12,
+        "WebGPU perspective near plane maps to z = 0.0",
+    );
 
     // Far plane point (0, 0, -far)
     let mut pt_far_gpu = Vector3::new(0.0, 0.0, -far);
     pt_far_gpu.apply_matrix4(&m_webgpu);
-    assert_close(pt_far_gpu.z, 1.0, 1e-12, "WebGPU perspective far plane maps to z = 1.0");
+    assert_close(
+        pt_far_gpu.z,
+        1.0,
+        1e-12,
+        "WebGPU perspective far plane maps to z = 1.0",
+    );
 
     // 3. Reversed depth swaps near and far to [1.0, 0.0]:
     let mut m_rev = Matrix4::identity();
-    m_rev.make_perspective(left, right, top, bottom, near, far, CoordinateSystem::WebGPU, true);
+    m_rev.make_perspective(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGPU,
+        true,
+    );
 
     let mut pt_near_rev = Vector3::new(0.0, 0.0, -near);
     pt_near_rev.apply_matrix4(&m_rev);
-    assert_close(pt_near_rev.z, 1.0, 1e-12, "Reversed depth near plane maps to z = 1.0");
+    assert_close(
+        pt_near_rev.z,
+        1.0,
+        1e-12,
+        "Reversed depth near plane maps to z = 1.0",
+    );
 
     let mut pt_far_rev = Vector3::new(0.0, 0.0, -far);
     pt_far_rev.apply_matrix4(&m_rev);
-    assert_close(pt_far_rev.z, 0.0, 1e-12, "Reversed depth far plane maps to z = 0.0");
+    assert_close(
+        pt_far_rev.z,
+        0.0,
+        1e-12,
+        "Reversed depth far plane maps to z = 0.0",
+    );
 
     // 4. Layout rejection / retention:
     // Perspective matrices have non-zero perspective coefficients (e[11] = -1.0, e[15] = 0.0)
@@ -489,15 +635,17 @@ fn test_make_perspective_ndc_and_reversal() {
     let proj = m_webgpu.to_projective_mat4();
     for i in 0..16 {
         assert_eq!(
-            proj.elements[i],
-            m_webgpu.elements[i] as f32,
+            proj.elements[i], m_webgpu.elements[i] as f32,
             "ProjectiveMat4 element {i} matches perspective matrix element byte-for-byte"
         );
     }
     let bytes = proj.to_bytes();
     assert_eq!(bytes.len(), 64, "ProjectiveMat4 serializes to 64 bytes");
     let restored_proj = ProjectiveMat4::from_bytes(&bytes);
-    assert_eq!(proj, restored_proj, "ProjectiveMat4 byte deserialization roundtrips");
+    assert_eq!(
+        proj, restored_proj,
+        "ProjectiveMat4 byte deserialization roundtrips"
+    );
 }
 
 #[test]
@@ -511,49 +659,111 @@ fn test_make_orthographic_ndc_and_reversal() {
 
     // 1. WebGL coordinate system (depth range [-1, 1]):
     let mut m_webgl = Matrix4::identity();
-    m_webgl.make_orthographic(left, right, top, bottom, near, far, CoordinateSystem::WebGL, false);
+    m_webgl.make_orthographic(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGL,
+        false,
+    );
 
     let mut pt_near_gl = Vector3::new(0.0, 0.0, -near);
     pt_near_gl.apply_matrix4(&m_webgl);
-    assert_close(pt_near_gl.z, -1.0, 1e-12, "WebGL orthographic near plane maps to z = -1.0");
+    assert_close(
+        pt_near_gl.z,
+        -1.0,
+        1e-12,
+        "WebGL orthographic near plane maps to z = -1.0",
+    );
 
     let mut pt_far_gl = Vector3::new(0.0, 0.0, -far);
     pt_far_gl.apply_matrix4(&m_webgl);
-    assert_close(pt_far_gl.z, 1.0, 1e-12, "WebGL orthographic far plane maps to z = 1.0");
+    assert_close(
+        pt_far_gl.z,
+        1.0,
+        1e-12,
+        "WebGL orthographic far plane maps to z = 1.0",
+    );
 
     // 2. WebGPU coordinate system (depth range [0, 1]):
     let mut m_webgpu = Matrix4::identity();
-    m_webgpu.make_orthographic(left, right, top, bottom, near, far, CoordinateSystem::WebGPU, false);
+    m_webgpu.make_orthographic(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGPU,
+        false,
+    );
 
     let mut pt_near_gpu = Vector3::new(0.0, 0.0, -near);
     pt_near_gpu.apply_matrix4(&m_webgpu);
-    assert_close(pt_near_gpu.z, 0.0, 1e-12, "WebGPU orthographic near plane maps to z = 0.0");
+    assert_close(
+        pt_near_gpu.z,
+        0.0,
+        1e-12,
+        "WebGPU orthographic near plane maps to z = 0.0",
+    );
 
     let mut pt_far_gpu = Vector3::new(0.0, 0.0, -far);
     pt_far_gpu.apply_matrix4(&m_webgpu);
-    assert_close(pt_far_gpu.z, 1.0, 1e-12, "WebGPU orthographic far plane maps to z = 1.0");
+    assert_close(
+        pt_far_gpu.z,
+        1.0,
+        1e-12,
+        "WebGPU orthographic far plane maps to z = 1.0",
+    );
 
     // 3. Reversed depth swaps near and far to [1.0, 0.0]:
     let mut m_rev = Matrix4::identity();
-    m_rev.make_orthographic(left, right, top, bottom, near, far, CoordinateSystem::WebGPU, true);
+    m_rev.make_orthographic(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGPU,
+        true,
+    );
 
     let mut pt_near_rev = Vector3::new(0.0, 0.0, -near);
     pt_near_rev.apply_matrix4(&m_rev);
-    assert_close(pt_near_rev.z, 1.0, 1e-12, "Reversed depth orthographic near plane maps to z = 1.0");
+    assert_close(
+        pt_near_rev.z,
+        1.0,
+        1e-12,
+        "Reversed depth orthographic near plane maps to z = 1.0",
+    );
 
     let mut pt_far_rev = Vector3::new(0.0, 0.0, -far);
     pt_far_rev.apply_matrix4(&m_rev);
-    assert_close(pt_far_rev.z, 0.0, 1e-12, "Reversed depth orthographic far plane maps to z = 0.0");
+    assert_close(
+        pt_far_rev.z,
+        0.0,
+        1e-12,
+        "Reversed depth orthographic far plane maps to z = 0.0",
+    );
 
     // 4. Layout behavior: Orthographic matrices have row 3 = [0, 0, 0, 1], so they are affine:
-    assert!(m_webgpu.is_affine(), "Orthographic matrix is structurally affine");
-    assert!(m_webgpu.to_affine_rows().is_ok(), "Orthographic matrix converts to AffineRows");
+    assert!(
+        m_webgpu.is_affine(),
+        "Orthographic matrix is structurally affine"
+    );
+    assert!(
+        m_webgpu.to_affine_rows().is_ok(),
+        "Orthographic matrix converts to AffineRows"
+    );
 
     let proj = m_webgpu.to_projective_mat4();
     for i in 0..16 {
         assert_eq!(
-            proj.elements[i],
-            m_webgpu.elements[i] as f32,
+            proj.elements[i], m_webgpu.elements[i] as f32,
             "ProjectiveMat4 element {i} matches orthographic matrix element byte-for-byte"
         );
     }
@@ -569,7 +779,16 @@ fn test_projective_mat4_transform_homogeneous_matches_apply_matrix4() {
     let far = 10.0;
 
     let mut m_webgpu = Matrix4::identity();
-    m_webgpu.make_perspective(left, right, top, bottom, near, far, CoordinateSystem::WebGPU, false);
+    m_webgpu.make_perspective(
+        left,
+        right,
+        top,
+        bottom,
+        near,
+        far,
+        CoordinateSystem::WebGPU,
+        false,
+    );
 
     let proj = m_webgpu.to_projective_mat4();
 
@@ -595,19 +814,28 @@ fn test_projective_mat4_transform_homogeneous_matches_apply_matrix4() {
             h_ndc[0] as f64,
             v.x,
             1e-6,
-            &format!("ProjectiveMat4 X matches Vector3::apply_matrix4 for point ({}, {}, {})", pt.x, pt.y, pt.z),
+            &format!(
+                "ProjectiveMat4 X matches Vector3::apply_matrix4 for point ({}, {}, {})",
+                pt.x, pt.y, pt.z
+            ),
         );
         assert_close(
             h_ndc[1] as f64,
             v.y,
             1e-6,
-            &format!("ProjectiveMat4 Y matches Vector3::apply_matrix4 for point ({}, {}, {})", pt.x, pt.y, pt.z),
+            &format!(
+                "ProjectiveMat4 Y matches Vector3::apply_matrix4 for point ({}, {}, {})",
+                pt.x, pt.y, pt.z
+            ),
         );
         assert_close(
             h_ndc[2] as f64,
             v.z,
             1e-6,
-            &format!("ProjectiveMat4 Z matches Vector3::apply_matrix4 for point ({}, {}, {})", pt.x, pt.y, pt.z),
+            &format!(
+                "ProjectiveMat4 Z matches Vector3::apply_matrix4 for point ({}, {}, {})",
+                pt.x, pt.y, pt.z
+            ),
         );
     }
 }
@@ -617,9 +845,13 @@ fn test_vector3_checked_narrowing_policy() {
     // 1. Exact value in f32:
     // 0.5 = 2^-1, -0.25 = -2^-2, 1024.0 = 2^10. Exactly representable with 0 diff.
     let v_exact = Vector3::new(0.5, -0.25, 1024.0);
-    let narrowed = v_exact.to_f32_checked(0.0, 0.0).expect("exact f32 passes with 0 tolerance");
+    let narrowed = v_exact
+        .to_f32_checked(0.0, 0.0)
+        .expect("exact f32 passes with 0 tolerance");
     assert_eq!(narrowed, [0.5f32, -0.25f32, 1024.0f32]);
-    let strict_exact = v_exact.to_f32_strict(0.0, 0.0).expect("strict exact passes");
+    let strict_exact = v_exact
+        .to_f32_strict(0.0, 0.0)
+        .expect("strict exact passes");
     assert_eq!(strict_exact, [0.5f32, -0.25f32, 1024.0f32]);
 
     // 2. Inexact value in f32:
@@ -629,9 +861,18 @@ fn test_vector3_checked_narrowing_policy() {
     // Relative diff = 2^-30 / (1.0 + 2^-30) ~= 9.31322573748e-10.
     let v_inexact = Vector3::new(1.0 + 2.0f64.powi(-30), 0.0, 0.0);
     // Should fail when tolerance is 1e-12:
-    let err = v_inexact.to_f32_checked(1e-12, 1e-12).expect_err("should reject precision loss");
+    let err = v_inexact
+        .to_f32_checked(1e-12, 1e-12)
+        .expect_err("should reject precision loss");
     match err {
-        NarrowingError::PrecisionLossExceeded { index, original, narrowed, abs_diff, max_abs_err, .. } => {
+        NarrowingError::PrecisionLossExceeded {
+            index,
+            original,
+            narrowed,
+            abs_diff,
+            max_abs_err,
+            ..
+        } => {
             assert_eq!(index, 0);
             assert_eq!(original, 1.0 + 2.0f64.powi(-30));
             assert_eq!(narrowed, 1.0);
@@ -641,17 +882,23 @@ fn test_vector3_checked_narrowing_policy() {
         _ => panic!("unexpected error variant: {err:?}"),
     }
     // Should pass when tolerance is relaxed to 1e-8:
-    let pass = v_inexact.to_f32_checked(1e-8, 1e-8).expect("passes with 1e-8 tolerance");
+    let pass = v_inexact
+        .to_f32_checked(1e-8, 1e-8)
+        .expect("passes with 1e-8 tolerance");
     assert_eq!(pass[0], 1.0f32);
 
     // 3. Non-finite values: NaN
     let v_nan = Vector3::new(f64::NAN, 1.0, 2.0);
     // Permissive mode preserves NaN:
-    let perm_nan = v_nan.to_f32_checked(1e-6, 1e-6).expect("permissive allows NaN");
+    let perm_nan = v_nan
+        .to_f32_checked(1e-6, 1e-6)
+        .expect("permissive allows NaN");
     assert!(perm_nan[0].is_nan());
     assert_eq!(perm_nan[1], 1.0f32);
     // Strict mode rejects NaN:
-    let strict_nan_err = v_nan.to_f32_strict(1e-6, 1e-6).expect_err("strict mode rejects NaN");
+    let strict_nan_err = v_nan
+        .to_f32_strict(1e-6, 1e-6)
+        .expect_err("strict mode rejects NaN");
     match strict_nan_err {
         NarrowingError::NonFinite { index, value } => {
             assert_eq!(index, 0);
@@ -663,11 +910,15 @@ fn test_vector3_checked_narrowing_policy() {
     // 4. Non-finite values: Infinity
     let v_inf = Vector3::new(1.0, f64::INFINITY, -f64::INFINITY);
     // Permissive mode preserves Infinity:
-    let perm_inf = v_inf.to_f32_checked(1e-6, 1e-6).expect("permissive allows Infinity");
+    let perm_inf = v_inf
+        .to_f32_checked(1e-6, 1e-6)
+        .expect("permissive allows Infinity");
     assert_eq!(perm_inf[1], f32::INFINITY);
     assert_eq!(perm_inf[2], -f32::INFINITY);
     // Strict mode rejects Infinity:
-    let strict_inf_err = v_inf.to_f32_strict(1e-6, 1e-6).expect_err("strict mode rejects +Infinity");
+    let strict_inf_err = v_inf
+        .to_f32_strict(1e-6, 1e-6)
+        .expect_err("strict mode rejects +Infinity");
     match strict_inf_err {
         NarrowingError::NonFinite { index, value } => {
             assert_eq!(index, 1);
@@ -704,7 +955,9 @@ fn test_matrix4_checked_narrowing_and_conversions() {
         .to_affine_rows_checked(1e-12, 1e-12)
         .expect_err("should reject precision loss in affine element");
     match affine_err {
-        NarrowingError::PrecisionLossExceeded { index, original, .. } => {
+        NarrowingError::PrecisionLossExceeded {
+            index, original, ..
+        } => {
             assert_eq!(index, 0);
             assert_eq!(original, 1.0 + 2.0f64.powi(-30));
         }
@@ -759,7 +1012,16 @@ fn test_matrix4_checked_narrowing_and_conversions() {
     // 5. Non-affine matrix rejection before narrowing:
     // Perspective matrix (e[11] = -1.0, e[15] = 0.0)
     let mut m_persp = Matrix4::identity();
-    m_persp.make_perspective(-1.0, 1.0, 1.0, -1.0, 2.0, 10.0, CoordinateSystem::WebGPU, false);
+    m_persp.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        2.0,
+        10.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
     let non_affine_err = m_persp
         .to_affine_rows_checked(1e-4, 1e-4)
         .expect_err("perspective matrix must be rejected by to_affine_rows_checked");
@@ -849,7 +1111,12 @@ fn test_vector3_lerp_and_lerp_vectors() {
     // Extrapolation with alpha = -0.5: 10 + 20*(-0.5) = 0
     let mut ext = v1;
     ext.lerp(&v2, -0.5);
-    assert_vec_close(&ext, [0.0, 10.0, 20.0], EPS, "lerp extrapolation alpha=-0.5");
+    assert_vec_close(
+        &ext,
+        [0.0, 10.0, 20.0],
+        EPS,
+        "lerp extrapolation alpha=-0.5",
+    );
 }
 
 #[test]
@@ -859,8 +1126,18 @@ fn test_vector3_angle_to_analytical() {
     let ez = Vector3::new(0.0, 0.0, 1.0);
 
     // Orthogonal: PI / 2
-    assert_close(ex.angle_to(&ey), core::f64::consts::FRAC_PI_2, EPS, "ex angle_to ey == PI/2");
-    assert_close(ey.angle_to(&ez), core::f64::consts::FRAC_PI_2, EPS, "ey angle_to ez == PI/2");
+    assert_close(
+        ex.angle_to(&ey),
+        core::f64::consts::FRAC_PI_2,
+        EPS,
+        "ex angle_to ey == PI/2",
+    );
+    assert_close(
+        ey.angle_to(&ez),
+        core::f64::consts::FRAC_PI_2,
+        EPS,
+        "ey angle_to ez == PI/2",
+    );
 
     // Collinear same direction: 0
     assert_close(ex.angle_to(&ex), 0.0, EPS, "ex angle_to ex == 0");
@@ -869,16 +1146,36 @@ fn test_vector3_angle_to_analytical() {
 
     // Collinear opposite direction: PI
     let neg_ex = Vector3::new(-1.0, 0.0, 0.0);
-    assert_close(ex.angle_to(&neg_ex), core::f64::consts::PI, EPS, "ex angle_to -ex == PI");
+    assert_close(
+        ex.angle_to(&neg_ex),
+        core::f64::consts::PI,
+        EPS,
+        "ex angle_to -ex == PI",
+    );
 
     // 45 degrees: (1, 1, 0) and (1, 0, 0) -> cos(theta) = 1/sqrt(2) -> PI/4
     let diag = Vector3::new(1.0, 1.0, 0.0);
-    assert_close(diag.angle_to(&ex), core::f64::consts::FRAC_PI_4, EPS, "(1,1,0) angle_to (1,0,0) == PI/4");
+    assert_close(
+        diag.angle_to(&ex),
+        core::f64::consts::FRAC_PI_4,
+        EPS,
+        "(1,1,0) angle_to (1,0,0) == PI/4",
+    );
 
     // Zero vector fallback matching Three.js r186: if denominator == 0 return PI / 2
     let zero = Vector3::zero();
-    assert_close(zero.angle_to(&ex), core::f64::consts::FRAC_PI_2, EPS, "zero angle_to ex == PI/2");
-    assert_close(ex.angle_to(&zero), core::f64::consts::FRAC_PI_2, EPS, "ex angle_to zero == PI/2");
+    assert_close(
+        zero.angle_to(&ex),
+        core::f64::consts::FRAC_PI_2,
+        EPS,
+        "zero angle_to ex == PI/2",
+    );
+    assert_close(
+        ex.angle_to(&zero),
+        core::f64::consts::FRAC_PI_2,
+        EPS,
+        "ex angle_to zero == PI/2",
+    );
 }
 
 #[test]
@@ -887,9 +1184,19 @@ fn test_vector3_distance_methods_pythagorean() {
     let a = Vector3::new(1.0, 2.0, 3.0);
     let b = Vector3::new(4.0, 6.0, 15.0);
 
-    assert_close(a.distance_to_squared(&b), 169.0, EPS, "distance_to_squared 3-4-12");
+    assert_close(
+        a.distance_to_squared(&b),
+        169.0,
+        EPS,
+        "distance_to_squared 3-4-12",
+    );
     assert_close(a.distance_to(&b), 13.0, EPS, "distance_to 3-4-12");
-    assert_close(a.manhattan_distance_to(&b), 19.0, EPS, "manhattan_distance_to 3-4-12");
+    assert_close(
+        a.manhattan_distance_to(&b),
+        19.0,
+        EPS,
+        "manhattan_distance_to 3-4-12",
+    );
 
     // Symmetry
     assert_close(b.distance_to(&a), 13.0, EPS, "distance_to symmetry");
@@ -897,8 +1204,18 @@ fn test_vector3_distance_methods_pythagorean() {
 
     // Zero distance to self
     assert_close(a.distance_to(&a), 0.0, EPS, "distance to self is 0");
-    assert_close(a.distance_to_squared(&a), 0.0, EPS, "distance squared to self is 0");
-    assert_close(a.manhattan_distance_to(&a), 0.0, EPS, "manhattan to self is 0");
+    assert_close(
+        a.distance_to_squared(&a),
+        0.0,
+        EPS,
+        "distance squared to self is 0",
+    );
+    assert_close(
+        a.manhattan_distance_to(&a),
+        0.0,
+        EPS,
+        "manhattan to self is 0",
+    );
 }
 
 #[test]
@@ -954,15 +1271,17 @@ fn test_vector3_set_from_matrix_columns_scale_and_position() {
 #[test]
 fn test_vector3_apply_matrix4_perspective_divide_analytical() {
     let m = Matrix4::from_elements([
-        2.0, 0.0, 0.0, 0.0,
-        0.0, 3.0, 0.0, 0.0,
-        0.0, 0.0, 4.0, -1.0,
-        0.0, 0.0, 5.0, 0.0,
+        2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 4.0, -1.0, 0.0, 0.0, 5.0, 0.0,
     ]);
 
     let mut v = Vector3::new(2.0, 4.0, -2.0);
     v.apply_matrix4(&m);
-    assert_vec_close(&v, [2.0, 6.0, -1.5], EPS, "apply_matrix4 perspective divide");
+    assert_vec_close(
+        &v,
+        [2.0, 6.0, -1.5],
+        EPS,
+        "apply_matrix4 perspective divide",
+    );
 }
 
 #[test]
@@ -993,9 +1312,20 @@ fn test_vector3_project_and_unproject_analytical() {
     matrix_world_inv.elements[14] = -10.0;
 
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 1.0, 100.0, CoordinateSystem::WebGPU, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        1.0,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
 
-    let proj_inv = proj.try_invert().expect("perspective projection is invertible");
+    let proj_inv = proj
+        .try_invert()
+        .expect("perspective projection is invertible");
 
     let original = Vector3::new(2.5, -1.25, 5.0);
     let mut p = original;
@@ -1005,7 +1335,12 @@ fn test_vector3_project_and_unproject_analytical() {
     assert_vec_close(&p, [0.5, -0.25, expected_z_ndc], 1e-9, "project to NDC");
 
     p.unproject(&proj_inv, &matrix_world);
-    assert_vec_close(&p, [original.x, original.y, original.z], 1e-9, "unproject roundtrip");
+    assert_vec_close(
+        &p,
+        [original.x, original.y, original.z],
+        1e-9,
+        "unproject roundtrip",
+    );
 }
 
 #[test]
@@ -1051,7 +1386,10 @@ fn test_batch_compose_matches_per_item_compose_scalar_exact() {
 fn test_batch_compose_valid_empty_input() {
     let mut outputs: [Matrix4; 0] = [];
     let res = Matrix4::batch_compose(&[], &[], &[], &mut outputs);
-    assert!(res.is_ok(), "empty batch compose must succeed without writes");
+    assert!(
+        res.is_ok(),
+        "empty batch compose must succeed without writes"
+    );
 }
 
 #[test]
@@ -1066,11 +1404,7 @@ fn test_batch_compose_length_mismatch_no_partial_writes() {
         Quaternion::identity(),
         Quaternion::identity(),
     ];
-    let scales = [
-        Vector3::one(),
-        Vector3::one(),
-        Vector3::one(),
-    ];
+    let scales = [Vector3::one(), Vector3::one(), Vector3::one()];
 
     let sentinel = Matrix4::from_elements([42.0; 16]);
 
@@ -1223,55 +1557,127 @@ fn test_make_rotation_from_euler_oracle_all_six_orders() {
         (
             EulerOrder::XYZ,
             [
-                0.6712121661589577, 0.5070818727544463, 0.5406867876359134, 0.0,
-                -0.5653542083811438, 0.8219543695041275, -0.06903356805788474, 0.0,
-                -0.479425538604203, -0.2593433800522308, 0.8383866435942036, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                0.6712121661589577,
+                0.5070818727544463,
+                0.5406867876359134,
+                0.0,
+                -0.5653542083811438,
+                0.8219543695041275,
+                -0.06903356805788474,
+                0.0,
+                -0.479425538604203,
+                -0.2593433800522308,
+                0.8383866435942036,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         ),
         (
             EulerOrder::YXZ,
             [
-                0.5799394465903427, 0.6154446635582734, 0.5337584700837362, 0.0,
-                -0.673716999184971, 0.7306816499355124, -0.11049765362538344, 0.0,
-                -0.45801271084729195, -0.29552020666133955, 0.8383866435942036, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                0.5799394465903427,
+                0.6154446635582734,
+                0.5337584700837362,
+                0.0,
+                -0.673716999184971,
+                0.7306816499355124,
+                -0.11049765362538344,
+                0.0,
+                -0.45801271084729195,
+                -0.29552020666133955,
+                0.8383866435942036,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         ),
         (
             EulerOrder::ZXY,
             [
-                0.7624848857275728, 0.4569914175773167, 0.45801271084729195, 0.0,
-                -0.6154446635582734, 0.7306816499355124, 0.29552020666133955, 0.0,
-                -0.19961128508842896, -0.5072111697391846, 0.8383866435942036, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                0.7624848857275728,
+                0.4569914175773167,
+                0.45801271084729195,
+                0.0,
+                -0.6154446635582734,
+                0.7306816499355124,
+                0.29552020666133955,
+                0.0,
+                -0.19961128508842896,
+                -0.5072111697391846,
+                0.8383866435942036,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         ),
         (
             EulerOrder::ZYX,
             [
-                0.6712121661589577, 0.5653542083811438, 0.479425538604203, 0.0,
-                -0.7238074543621006, 0.6394089303668974, 0.2593433800522308, 0.0,
-                -0.15992809950116813, -0.5210862105571308, 0.8383866435942036, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                0.6712121661589577,
+                0.5653542083811438,
+                0.479425538604203,
+                0.0,
+                -0.7238074543621006,
+                0.6394089303668974,
+                0.2593433800522308,
+                0.0,
+                -0.15992809950116813,
+                -0.5210862105571308,
+                0.8383866435942036,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         ),
         (
             EulerOrder::YZX,
             [
-                0.6712121661589577, 0.644217687237691, 0.3666848775860826, 0.0,
-                -0.6817834387942662, 0.7306816499355124, -0.035716509255276974, 0.0,
-                -0.29093911834963826, -0.22602632124962302, 0.9296593631628186, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                0.6712121661589577,
+                0.644217687237691,
+                0.3666848775860826,
+                0.0,
+                -0.6817834387942662,
+                0.7306816499355124,
+                -0.035716509255276974,
+                0.0,
+                -0.29093911834963826,
+                -0.22602632124962302,
+                0.9296593631628186,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         ),
         (
             EulerOrder::XZY,
             [
-                0.6712121661589577, 0.39842357030019004, 0.6250863033449456, 0.0,
-                -0.644217687237691, 0.7306816499355124, 0.22602632124962302, 0.0,
-                -0.3666848775860826, -0.5544032693597385, 0.7471139240255885, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                0.6712121661589577,
+                0.39842357030019004,
+                0.6250863033449456,
+                0.0,
+                -0.644217687237691,
+                0.7306816499355124,
+                0.22602632124962302,
+                0.0,
+                -0.3666848775860826,
+                -0.5544032693597385,
+                0.7471139240255885,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
             ],
         ),
     ];
@@ -1287,7 +1693,10 @@ fn test_make_rotation_from_euler_oracle_all_six_orders() {
             1e-15,
             &format!("make_rotation_from_euler oracle match for {order:?}"),
         );
-        assert!(m.is_affine(), "rotation matrix must be affine for {order:?}");
+        assert!(
+            m.is_affine(),
+            "rotation matrix must be affine for {order:?}"
+        );
     }
 }
 
@@ -1384,14 +1793,24 @@ fn test_get_max_scale_on_axis_finite_cases() {
     m_scale.elements[0] = 2.0;
     m_scale.elements[5] = 5.0;
     m_scale.elements[10] = 3.0;
-    assert_close(m_scale.get_max_scale_on_axis(), 5.0, EPS, "diagonal scale max");
+    assert_close(
+        m_scale.get_max_scale_on_axis(),
+        5.0,
+        EPS,
+        "diagonal scale max",
+    );
 
     // 3. Negative scales (-4, 2, -3) -> norms are (4, 2, 3) -> max 4
     let mut m_neg = Matrix4::identity();
     m_neg.elements[0] = -4.0;
     m_neg.elements[5] = 2.0;
     m_neg.elements[10] = -3.0;
-    assert_close(m_neg.get_max_scale_on_axis(), 4.0, EPS, "negative scale max");
+    assert_close(
+        m_neg.get_max_scale_on_axis(),
+        4.0,
+        EPS,
+        "negative scale max",
+    );
 
     // 4. Upstream Three.js Matrix4.tests.js test vector:
     // set(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
@@ -1401,10 +1820,7 @@ fn test_get_max_scale_on_axis_finite_cases() {
     // max norm = sqrt(179)
     let mut m_three = Matrix4::zero();
     m_three.set(
-        1.0, 2.0, 3.0, 4.0,
-        5.0, 6.0, 7.0, 8.0,
-        9.0, 10.0, 11.0, 12.0,
-        13.0, 14.0, 15.0, 16.0,
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
     );
     let expected_three = (3.0 * 3.0 + 7.0 * 7.0 + 11.0 * 11.0f64).sqrt();
     assert_close(
@@ -1577,8 +1993,16 @@ fn test_quaternion_slerp_small_angles_lerp_normalize() {
 
     let mut res = q1;
     res.slerp(&q2, 0.5);
-    assert_close(res.length(), 1.0, 1e-14, "small-angle slerp must normalize result");
-    assert!(res.x > 0.0 && res.x < 0.001, "x must interpolate intermediate value");
+    assert_close(
+        res.length(),
+        1.0,
+        1e-14,
+        "small-angle slerp must normalize result",
+    );
+    assert!(
+        res.x > 0.0 && res.x < 0.001,
+        "x must interpolate intermediate value"
+    );
 }
 
 #[test]
@@ -1589,25 +2013,50 @@ fn test_quaternion_slerp_nonunit_authored_and_extrapolation() {
 
     let mut res0 = g;
     res0.slerp(&h, 0.0);
-    assert_close(res0.x, 2.0, 1e-15, "nonunit slerp @ t=0 preserves authored magnitude");
+    assert_close(
+        res0.x,
+        2.0,
+        1e-15,
+        "nonunit slerp @ t=0 preserves authored magnitude",
+    );
     assert_close(res0.y, 0.0, 1e-15, "nonunit slerp @ t=0 (y)");
 
     let mut res1 = g;
     res1.slerp(&h, 1.0);
     assert_close(res1.x, 0.0, 1e-15, "nonunit slerp @ t=1 (x)");
-    assert_close(res1.y, 2.0, 1e-15, "nonunit slerp @ t=1 preserves authored magnitude");
+    assert_close(
+        res1.y,
+        2.0,
+        1e-15,
+        "nonunit slerp @ t=1 preserves authored magnitude",
+    );
 
     // Extrapolation: t = 2.0
     // q_a is identity (0 deg rotation); q_b has half-angle PI/4, representing a 90 deg rotation around Y.
     // Extrapolating to t = 2.0 produces a 180 deg rotation around Y: [0, sin(PI/2), 0, cos(PI/2)] = [0, 1, 0, ~0].
     let q_a = Quaternion::identity();
-    let q_b = Quaternion::new(0.0, (core::f64::consts::FRAC_PI_4).sin(), 0.0, (core::f64::consts::FRAC_PI_4).cos());
+    let q_b = Quaternion::new(
+        0.0,
+        (core::f64::consts::FRAC_PI_4).sin(),
+        0.0,
+        (core::f64::consts::FRAC_PI_4).cos(),
+    );
     let mut ext = q_a;
     ext.slerp(&q_b, 2.0);
     assert_close(ext.x, 0.0, 1e-15, "extrapolated slerp (x)");
-    assert_close(ext.y, 1.0, 1e-15, "extrapolated slerp to 180 deg around Y (y)");
+    assert_close(
+        ext.y,
+        1.0,
+        1e-15,
+        "extrapolated slerp to 180 deg around Y (y)",
+    );
     assert_close(ext.z, 0.0, 1e-15, "extrapolated slerp (z)");
-    assert_close(ext.w, 2.220446049250313e-16, 1e-15, "extrapolated slerp cos(PI/2) (w)");
+    assert_close(
+        ext.w,
+        2.220446049250313e-16,
+        1e-15,
+        "extrapolated slerp cos(PI/2) (w)",
+    );
 }
 
 #[test]
@@ -1620,7 +2069,12 @@ fn test_quaternion_slerp_nonunit_same_input_t0_normalizes_matching_pinned_r186()
     let b = Quaternion::new(2.0, 0.0, 0.0, 0.0);
     a.slerp(&b, 0.0);
 
-    assert_close(a.x, 1.0, 1e-15, "nonunit same-input slerp @ t=0 must normalize to 1.0 per r186");
+    assert_close(
+        a.x,
+        1.0,
+        1e-15,
+        "nonunit same-input slerp @ t=0 must normalize to 1.0 per r186",
+    );
     assert_close(a.y, 0.0, 1e-15, "y must remain 0");
     assert_close(a.z, 0.0, 1e-15, "z must remain 0");
     assert_close(a.w, 0.0, 1e-15, "w must remain 0");
@@ -1651,13 +2105,28 @@ fn test_quaternion_slerp_quaternions_and_equals() {
 
     let mut direct = qa;
     direct.slerp(&qb, 0.5);
-    assert!(target.equals(&direct), "slerp_quaternions must equal copy().slerp()");
+    assert!(
+        target.equals(&direct),
+        "slerp_quaternions must equal copy().slerp()"
+    );
 }
 
 #[test]
 fn test_quaternion_slerp_flat() {
-    let src0 = [10.0, 0.6753410084407496, 0.4087830051091744, 0.32856700410659473, 0.5185120064806223];
-    let src1 = [20.0, 0.6602792107657797, 0.43647413932562285, 0.35119011210236006, 0.5001871596632682];
+    let src0 = [
+        10.0,
+        0.6753410084407496,
+        0.4087830051091744,
+        0.32856700410659473,
+        0.5185120064806223,
+    ];
+    let src1 = [
+        20.0,
+        0.6602792107657797,
+        0.43647413932562285,
+        0.35119011210236006,
+        0.5001871596632682,
+    ];
     let mut dst = [0.0; 6];
 
     // Offsets: src0 starts at index 1, src1 starts at index 1, dst starts at index 2
@@ -1681,20 +2150,32 @@ fn test_quaternion_slerp_flat() {
 fn test_quaternion_angle_to_cases() {
     let id = Quaternion::identity();
     let rot_y_pi = Euler::new(0.0, core::f64::consts::PI, 0.0, EulerOrder::XYZ).to_quaternion();
-    let rot_y_2pi = Euler::new(0.0, core::f64::consts::PI * 2.0, 0.0, EulerOrder::XYZ).to_quaternion();
-    let rot_y_half_pi = Euler::new(0.0, core::f64::consts::FRAC_PI_2, 0.0, EulerOrder::XYZ).to_quaternion();
+    let rot_y_2pi =
+        Euler::new(0.0, core::f64::consts::PI * 2.0, 0.0, EulerOrder::XYZ).to_quaternion();
+    let rot_y_half_pi =
+        Euler::new(0.0, core::f64::consts::FRAC_PI_2, 0.0, EulerOrder::XYZ).to_quaternion();
 
     // 1. Same orientation: angle = 0
     assert_close(id.angle_to(&id), 0.0, 1e-15, "angleTo(self) == 0");
 
     // 2. 180 degrees rotation around Y: angle = PI
-    assert_close(id.angle_to(&rot_y_pi), core::f64::consts::PI, 1e-14, "angleTo(180 deg) == PI");
+    assert_close(
+        id.angle_to(&rot_y_pi),
+        core::f64::consts::PI,
+        1e-14,
+        "angleTo(180 deg) == PI",
+    );
 
     // 3. 360 degrees rotation around Y: angle = 0
     assert_close(id.angle_to(&rot_y_2pi), 0.0, 1e-14, "angleTo(360 deg) == 0");
 
     // 4. 90 degrees rotation around Y: angle = PI / 2
-    assert_close(id.angle_to(&rot_y_half_pi), core::f64::consts::FRAC_PI_2, 1e-14, "angleTo(90 deg) == PI/2");
+    assert_close(
+        id.angle_to(&rot_y_half_pi),
+        core::f64::consts::FRAC_PI_2,
+        1e-14,
+        "angleTo(90 deg) == PI/2",
+    );
 
     // 5. Antipodal quaternion: angle = 0
     let minus_id = Quaternion::new(0.0, 0.0, 0.0, -1.0);
@@ -1703,11 +2184,19 @@ fn test_quaternion_angle_to_cases() {
     // 6. Non-unit or out-of-range dot clamped to [-1, 1] without NaN
     let q_big1 = Quaternion::new(0.0, 0.0, 0.0, 2.0);
     let q_big2 = Quaternion::new(0.0, 0.0, 0.0, 2.0);
-    assert_close(q_big1.angle_to(&q_big2), 0.0, 1e-15, "clamped dot prevents acos(>1) NaN");
+    assert_close(
+        q_big1.angle_to(&q_big2),
+        0.0,
+        1e-15,
+        "clamped dot prevents acos(>1) NaN",
+    );
 
     // 7. NaN dot propagates NaN
     let q_nan = Quaternion::new(f64::NAN, 0.0, 0.0, 1.0);
-    assert!(id.angle_to(&q_nan).is_nan(), "angleTo with NaN propagates NaN");
+    assert!(
+        id.angle_to(&q_nan).is_nan(),
+        "angleTo with NaN propagates NaN"
+    );
 }
 
 #[test]
@@ -1739,17 +2228,39 @@ fn test_quaternion_rotate_towards_cases() {
     assert_close(q3.y, d, 1e-15, "half step (y)");
     assert_close(q3.z, 0.0, 1e-15, "half step (z)");
     assert_close(q3.w, d, 1e-15, "half step (w)");
-    assert_close(q3.angle_to(&id), core::f64::consts::FRAC_PI_2, 1e-14, "angle from start is PI/2");
-    assert_close(q3.angle_to(&rot_y_pi), core::f64::consts::FRAC_PI_2, 1e-14, "angle to target is PI/2");
+    assert_close(
+        q3.angle_to(&id),
+        core::f64::consts::FRAC_PI_2,
+        1e-14,
+        "angle from start is PI/2",
+    );
+    assert_close(
+        q3.angle_to(&rot_y_pi),
+        core::f64::consts::FRAC_PI_2,
+        1e-14,
+        "angle to target is PI/2",
+    );
 
     // 4. angle == 0 early return: non-unit quaternion is not normalized
     let mut q_nonunit = Quaternion::new(2.0, 0.0, 0.0, 0.0);
     let q_same = Quaternion::new(2.0, 0.0, 0.0, 0.0);
     q_nonunit.rotate_towards(&q_same, 1.0);
-    assert_eq!(q_nonunit.x, 2.0, "angle 0 early return preserves non-unit x");
-    assert_eq!(q_nonunit.y, 0.0, "angle 0 early return preserves non-unit y");
-    assert_eq!(q_nonunit.z, 0.0, "angle 0 early return preserves non-unit z");
-    assert_eq!(q_nonunit.w, 0.0, "angle 0 early return preserves non-unit w");
+    assert_eq!(
+        q_nonunit.x, 2.0,
+        "angle 0 early return preserves non-unit x"
+    );
+    assert_eq!(
+        q_nonunit.y, 0.0,
+        "angle 0 early return preserves non-unit y"
+    );
+    assert_eq!(
+        q_nonunit.z, 0.0,
+        "angle 0 early return preserves non-unit z"
+    );
+    assert_eq!(
+        q_nonunit.w, 0.0,
+        "angle 0 early return preserves non-unit w"
+    );
 }
 
 #[test]
@@ -1778,7 +2289,12 @@ fn test_quaternion_set_from_axis_angle_cases() {
     let axis_nonunit = Vector3::new(0.0, 2.0, 0.0);
     q.set_from_axis_angle(&axis_nonunit, core::f64::consts::FRAC_PI_2);
     assert_close(q.x, 0.0, 1e-15, "nonunit axis_angle (x)");
-    assert_close(q.y, 1.414213562373095, 1e-15, "nonunit axis_angle preserves magnitude (y)");
+    assert_close(
+        q.y,
+        1.414213562373095,
+        1e-15,
+        "nonunit axis_angle preserves magnitude (y)",
+    );
     assert_close(q.z, 0.0, 1e-15, "nonunit axis_angle (z)");
     assert_close(q.w, 0.7071067811865476, 1e-15, "nonunit axis_angle (w)");
 
@@ -1791,9 +2307,21 @@ fn test_quaternion_set_from_axis_angle_cases() {
 
     // 4. Signed zero angle: sin(-0.0) produces -0.0 for x, y, z
     q.set_from_axis_angle(&axis_x, -0.0);
-    assert_eq!(q.x.to_bits(), (-0.0f64).to_bits(), "signed zero angle preserves -0.0 on x");
-    assert_eq!(q.y.to_bits(), (-0.0f64).to_bits(), "signed zero angle preserves -0.0 on y");
-    assert_eq!(q.z.to_bits(), (-0.0f64).to_bits(), "signed zero angle preserves -0.0 on z");
+    assert_eq!(
+        q.x.to_bits(),
+        (-0.0f64).to_bits(),
+        "signed zero angle preserves -0.0 on x"
+    );
+    assert_eq!(
+        q.y.to_bits(),
+        (-0.0f64).to_bits(),
+        "signed zero angle preserves -0.0 on y"
+    );
+    assert_eq!(
+        q.z.to_bits(),
+        (-0.0f64).to_bits(),
+        "signed zero angle preserves -0.0 on z"
+    );
     assert_close(q.w, 1.0, 1e-15, "signed zero angle w is 1.0");
 
     // 5. NaN propagation
@@ -1802,7 +2330,12 @@ fn test_quaternion_set_from_axis_angle_cases() {
     assert!(q.x.is_nan(), "NaN axis x propagates NaN");
     assert_close(q.y, 0.0, 1e-15, "NaN axis y remains 0");
     assert_close(q.z, 0.0, 1e-15, "NaN axis z remains 0");
-    assert_close(q.w, 0.7071067811865476, 1e-15, "NaN axis w computed from angle");
+    assert_close(
+        q.w,
+        0.7071067811865476,
+        1e-15,
+        "NaN axis w computed from angle",
+    );
 
     q.set_from_axis_angle(&axis_y, f64::NAN);
     assert!(q.x.is_nan(), "NaN angle propagates NaN to x");
@@ -1836,7 +2369,11 @@ fn test_quaternion_set_from_unit_vectors_cases() {
     // |1| > |0| -> x = -v_from.y = -0.0, y = v_from.x = 1.0, z = 0.0, w = 0.0
     let v_neg_x = Vector3::new(-1.0, 0.0, 0.0);
     q.set_from_unit_vectors(&v_x, &v_neg_x);
-    assert_eq!(q.x.to_bits(), (-0.0f64).to_bits(), "antipodal branch 1 preserves -0.0 on x");
+    assert_eq!(
+        q.x.to_bits(),
+        (-0.0f64).to_bits(),
+        "antipodal branch 1 preserves -0.0 on x"
+    );
     assert_close(q.y, 1.0, 1e-15, "antipodal branch 1 (y)");
     assert_close(q.z, 0.0, 1e-15, "antipodal branch 1 (z)");
     assert_close(q.w, 0.0, 1e-15, "antipodal branch 1 (w)");
@@ -1866,8 +2403,17 @@ fn test_quaternion_set_from_unit_vectors_cases() {
     let dot_below = -1.0 + 0.5e-8;
     let v_to_below = Vector3::new(dot_below, (1.0 - dot_below * dot_below).sqrt(), 0.0);
     q.set_from_unit_vectors(&v_x, &v_to_below);
-    assert_eq!(q.x.to_bits(), (-0.0f64).to_bits(), "near threshold below (x is -0.0)");
-    assert_close(q.y, 1.0, 1e-15, "near threshold below triggers antipodal branch (y)");
+    assert_eq!(
+        q.x.to_bits(),
+        (-0.0f64).to_bits(),
+        "near threshold below (x is -0.0)"
+    );
+    assert_close(
+        q.y,
+        1.0,
+        1e-15,
+        "near threshold below triggers antipodal branch (y)",
+    );
     assert_close(q.z, 0.0, 1e-15, "near threshold below (z)");
     assert_close(q.w, 0.0, 1e-15, "near threshold below (w)");
 
@@ -1877,8 +2423,18 @@ fn test_quaternion_set_from_unit_vectors_cases() {
     q.set_from_unit_vectors(&v_x, &v_to_above);
     assert_close(q.x, 0.0, 1e-15, "near threshold above (x)");
     assert_close(q.y, 0.0, 1e-15, "near threshold above (y)");
-    assert_close(q.z, 0.999999995, 1e-14, "near threshold above regular branch (z)");
-    assert_close(q.w, 0.00010000000002879373, 1e-14, "near threshold above regular branch (w)");
+    assert_close(
+        q.z,
+        0.999999995,
+        1e-14,
+        "near threshold above regular branch (z)",
+    );
+    assert_close(
+        q.w,
+        0.00010000000002879373,
+        1e-14,
+        "near threshold above regular branch (w)",
+    );
 
     // 6. Non-unit authored inputs (no implicit normalization of inputs beyond source)
     // v_from = (2, 0, 0), v_to = (0, 2, 0). Upstream yields normalized [0, 0, 4/sqrt(17), 1/sqrt(17)]
@@ -1887,8 +2443,18 @@ fn test_quaternion_set_from_unit_vectors_cases() {
     q.set_from_unit_vectors(&v_from_nonunit, &v_to_nonunit);
     assert_close(q.x, 0.0, 1e-15, "nonunit inputs (x)");
     assert_close(q.y, 0.0, 1e-15, "nonunit inputs (y)");
-    assert_close(q.z, 0.9701425001453319, 1e-15, "nonunit inputs 4/sqrt(17) (z)");
-    assert_close(q.w, 0.24253562503633297, 1e-15, "nonunit inputs 1/sqrt(17) (w)");
+    assert_close(
+        q.z,
+        0.9701425001453319,
+        1e-15,
+        "nonunit inputs 4/sqrt(17) (z)",
+    );
+    assert_close(
+        q.w,
+        0.24253562503633297,
+        1e-15,
+        "nonunit inputs 1/sqrt(17) (w)",
+    );
 
     // 7. NaN propagation
     let v_nan = Vector3::new(f64::NAN, 0.0, 0.0);
@@ -1909,10 +2475,7 @@ fn test_matrix4_look_at_cases() {
     let up = Vector3::new(0.0, 1.0, 0.0);
     m.look_at(&eye, &target, &up);
     let expected_ordinary = [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     assert_mat_close(&m, &expected_ordinary, 1e-15, "look_at ordinary");
 
@@ -1921,47 +2484,95 @@ fn test_matrix4_look_at_cases() {
     let target_diag = Vector3::new(4.0, 5.0, 6.0);
     m.look_at(&eye_diag, &target_diag, &up);
     let expected_diag = [
-        -0.7071067811865475, 0.0, 0.7071067811865475, 0.0,
-        -0.40824829046386296, 0.8164965809277259, -0.40824829046386296, 0.0,
-        -0.5773502691896257, -0.5773502691896257, -0.5773502691896257, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        -0.7071067811865475,
+        0.0,
+        0.7071067811865475,
+        0.0,
+        -0.40824829046386296,
+        0.8164965809277259,
+        -0.40824829046386296,
+        0.0,
+        -0.5773502691896257,
+        -0.5773502691896257,
+        -0.5773502691896257,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
     assert_mat_close(&m, &expected_diag, 1e-14, "look_at diagonal");
 
     // 3. Coincident eye and target: sets z.z = 1.0 and resolves to identity upper 3x3
     m.look_at(&eye_diag, &eye_diag, &up);
-    assert_mat_close(&m, &expected_ordinary, 1e-15, "look_at coincident eye/target");
+    assert_mat_close(
+        &m,
+        &expected_ordinary,
+        1e-15,
+        "look_at coincident eye/target",
+    );
 
     // 4. Parallel up and z with |up.z| == 1.0
     let up_z1 = Vector3::new(0.0, 0.0, 1.0);
     m.look_at(&eye, &target, &up_z1);
     let expected_parallel_z1 = [
-        0.0, 0.9999999999999999, 0.0, 0.0,
-        -0.9999999949999999, 0.0, 0.0000999999995, 0.0,
-        0.00009999999950000001, 0.0, 0.999999995, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        0.0,
+        0.9999999999999999,
+        0.0,
+        0.0,
+        -0.9999999949999999,
+        0.0,
+        0.0000999999995,
+        0.0,
+        0.00009999999950000001,
+        0.0,
+        0.999999995,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
-    assert_mat_close(&m, &expected_parallel_z1, 1e-14, "look_at parallel up |up.z| == 1");
+    assert_mat_close(
+        &m,
+        &expected_parallel_z1,
+        1e-14,
+        "look_at parallel up |up.z| == 1",
+    );
 
     // 5. Parallel up and z with |up.z| != 1.0 (looking along +Y with up=(0,1,0))
     let eye_y = Vector3::new(0.0, 5.0, 0.0);
     m.look_at(&eye_y, &target, &up);
     let expected_parallel_y = [
-        0.9999999999999999, 0.0, 0.0, 0.0,
-        0.0, 0.0000999999995, -0.9999999949999999, 0.0,
-        0.0, 0.999999995, 0.00009999999950000001, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        0.9999999999999999,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0000999999995,
+        -0.9999999949999999,
+        0.0,
+        0.0,
+        0.999999995,
+        0.00009999999950000001,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
-    assert_mat_close(&m, &expected_parallel_y, 1e-14, "look_at parallel up |up.z| != 1");
+    assert_mat_close(
+        &m,
+        &expected_parallel_y,
+        1e-14,
+        "look_at parallel up |up.z| != 1",
+    );
 
     // 6. Source-defined untouched matrix elements:
     // look_at only writes elements [0..=2], [4..=6], [8..=10].
     // elements [3], [7], [11], and [12..=15] must be left untouched.
     let mut m_untouched = Matrix4::from_elements([
-        1.0, 2.0, 3.0, 4.0,
-        5.0, 6.0, 7.0, 8.0,
-        9.0, 10.0, 11.0, 12.0,
-        13.0, 14.0, 15.0, 16.0,
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
     ]);
     m_untouched.look_at(&eye, &target, &up);
     // Columns 0, 1, 2 top 3 elements are updated to ordinary rotation:
@@ -1975,13 +2586,34 @@ fn test_matrix4_look_at_cases() {
     assert_close(m_untouched.elements[9], 0.0, 1e-15, "col 2 y");
     assert_close(m_untouched.elements[10], 1.0, 1e-15, "col 2 z");
     // Assert untouched elements:
-    assert_eq!(m_untouched.elements[3], 4.0, "elements[3] preserved untouched");
-    assert_eq!(m_untouched.elements[7], 8.0, "elements[7] preserved untouched");
-    assert_eq!(m_untouched.elements[11], 12.0, "elements[11] preserved untouched");
-    assert_eq!(m_untouched.elements[12], 13.0, "elements[12] preserved untouched");
-    assert_eq!(m_untouched.elements[13], 14.0, "elements[13] preserved untouched");
-    assert_eq!(m_untouched.elements[14], 15.0, "elements[14] preserved untouched");
-    assert_eq!(m_untouched.elements[15], 16.0, "elements[15] preserved untouched");
+    assert_eq!(
+        m_untouched.elements[3], 4.0,
+        "elements[3] preserved untouched"
+    );
+    assert_eq!(
+        m_untouched.elements[7], 8.0,
+        "elements[7] preserved untouched"
+    );
+    assert_eq!(
+        m_untouched.elements[11], 12.0,
+        "elements[11] preserved untouched"
+    );
+    assert_eq!(
+        m_untouched.elements[12], 13.0,
+        "elements[12] preserved untouched"
+    );
+    assert_eq!(
+        m_untouched.elements[13], 14.0,
+        "elements[13] preserved untouched"
+    );
+    assert_eq!(
+        m_untouched.elements[14], 15.0,
+        "elements[14] preserved untouched"
+    );
+    assert_eq!(
+        m_untouched.elements[15], 16.0,
+        "elements[15] preserved untouched"
+    );
 }
 
 #[test]
@@ -1998,7 +2630,12 @@ fn test_matrix4_extract_rotation_cases() {
     let mut scaled = rot;
     scaled.scale(&Vector3::new(2.0, 3.0, 4.0));
     dst.extract_rotation(&scaled);
-    assert_mat_close(&dst, &rot.elements, 1e-14, "extract_rotation nonuniform scale");
+    assert_mat_close(
+        &dst,
+        &rot.elements,
+        1e-14,
+        "extract_rotation nonuniform scale",
+    );
 
     // 3. Negative scale (reflection): rot * scale(-2, 3, 4)
     // Upstream divides by Euclidean length (positive), preserving the negative sign without reflection normalization
@@ -2006,35 +2643,56 @@ fn test_matrix4_extract_rotation_cases() {
     neg_scaled.scale(&Vector3::new(-2.0, 3.0, 4.0));
     dst.extract_rotation(&neg_scaled);
     let expected_neg = [
-        -rot.elements[0], -rot.elements[1], -rot.elements[2], 0.0,
-        rot.elements[4], rot.elements[5], rot.elements[6], 0.0,
-        rot.elements[8], rot.elements[9], rot.elements[10], 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        -rot.elements[0],
+        -rot.elements[1],
+        -rot.elements[2],
+        0.0,
+        rot.elements[4],
+        rot.elements[5],
+        rot.elements[6],
+        0.0,
+        rot.elements[8],
+        rot.elements[9],
+        rot.elements[10],
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
-    assert_mat_close(&dst, &expected_neg, 1e-14, "extract_rotation negative scale");
+    assert_mat_close(
+        &dst,
+        &expected_neg,
+        1e-14,
+        "extract_rotation negative scale",
+    );
 
     // 4. Zero scale / singular matrix (determinant_affine == 0): resets to identity
     let mut zero_scaled = rot;
     zero_scaled.scale(&Vector3::new(0.0, 3.0, 4.0));
     let mut dirty_dst = Matrix4::from_elements([
-        1.0, 2.0, 3.0, 4.0,
-        5.0, 6.0, 7.0, 8.0,
-        9.0, 10.0, 11.0, 12.0,
-        13.0, 14.0, 15.0, 16.0,
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
     ]);
     dirty_dst.extract_rotation(&zero_scaled);
-    assert_mat_close(&dirty_dst, &Matrix4::identity().elements, 1e-15, "extract_rotation zero scale resets to identity");
+    assert_mat_close(
+        &dirty_dst,
+        &Matrix4::identity().elements,
+        1e-15,
+        "extract_rotation zero scale resets to identity",
+    );
 
     // 5. Overwrites all 16 elements on valid matrix:
     // Unlike look_at, extract_rotation explicitly writes all 16 elements (col 3 is [0,0,0,1], row 3 is [0,0,0,1])
     let mut dirty_dst2 = Matrix4::from_elements([
-        1.0, 2.0, 3.0, 4.0,
-        5.0, 6.0, 7.0, 8.0,
-        9.0, 10.0, 11.0, 12.0,
-        13.0, 14.0, 15.0, 16.0,
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
     ]);
     dirty_dst2.extract_rotation(&rot);
-    assert_mat_close(&dirty_dst2, &rot.elements, 1e-15, "extract_rotation overwrites all 16 elements");
+    assert_mat_close(
+        &dirty_dst2,
+        &rot.elements,
+        1e-15,
+        "extract_rotation overwrites all 16 elements",
+    );
 }
 
 #[test]
@@ -2054,35 +2712,70 @@ fn test_vector3_projection_and_reflection_cases() {
     // 3. project_on_plane of (1,2,3) with unit normal (0,0,1) -> (1,2,0)
     let mut v3a = Vector3::new(1.0, 2.0, 3.0);
     v3a.project_on_plane(&Vector3::new(0.0, 0.0, 1.0));
-    assert_vec_close(&v3a, [1.0, 2.0, 0.0], 1e-15, "project_on_plane unit normal (0,0,1)");
+    assert_vec_close(
+        &v3a,
+        [1.0, 2.0, 0.0],
+        1e-15,
+        "project_on_plane unit normal (0,0,1)",
+    );
 
     // and nonunit normal (0,0,2) -> same (1,2,0)
     let mut v3b = Vector3::new(1.0, 2.0, 3.0);
     v3b.project_on_plane(&Vector3::new(0.0, 0.0, 2.0));
-    assert_vec_close(&v3b, [1.0, 2.0, 0.0], 1e-15, "project_on_plane nonunit normal (0,0,2)");
+    assert_vec_close(
+        &v3b,
+        [1.0, 2.0, 0.0],
+        1e-15,
+        "project_on_plane nonunit normal (0,0,2)",
+    );
 
     // 4. reflect (1,-1,0) about unit normal (0,1,0) -> (1,1,0)
     let mut v4 = Vector3::new(1.0, -1.0, 0.0);
     v4.reflect(&Vector3::new(0.0, 1.0, 0.0));
-    assert_vec_close(&v4, [1.0, 1.0, 0.0], 1e-15, "reflect about unit normal (0,1,0)");
+    assert_vec_close(
+        &v4,
+        [1.0, 1.0, 0.0],
+        1e-15,
+        "reflect about unit normal (0,1,0)",
+    );
 
     // 5. reflect with nonunit normal (0,2,0) -> upstream's value (1,7,0)
     let mut v5 = Vector3::new(1.0, -1.0, 0.0);
     v5.reflect(&Vector3::new(0.0, 2.0, 0.0));
-    assert_vec_close(&v5, [1.0, 7.0, 0.0], 1e-15, "reflect with nonunit normal (0,2,0)");
+    assert_vec_close(
+        &v5,
+        [1.0, 7.0, 0.0],
+        1e-15,
+        "reflect with nonunit normal (0,2,0)",
+    );
 
     // 6. zero vector v -> (0,0,0) for project_on_vector, identity for plane/reflect
     let mut v6a = Vector3::new(1.0, 2.0, 3.0);
     v6a.project_on_vector(&Vector3::zero());
-    assert_vec_close(&v6a, [0.0, 0.0, 0.0], 1e-15, "project_on_vector zero vector resets to zero");
+    assert_vec_close(
+        &v6a,
+        [0.0, 0.0, 0.0],
+        1e-15,
+        "project_on_vector zero vector resets to zero",
+    );
 
     let mut v6b = Vector3::new(1.0, 2.0, 3.0);
     v6b.project_on_plane(&Vector3::zero());
-    assert_vec_close(&v6b, [1.0, 2.0, 3.0], 1e-15, "project_on_plane zero normal leaves vector unchanged");
+    assert_vec_close(
+        &v6b,
+        [1.0, 2.0, 3.0],
+        1e-15,
+        "project_on_plane zero normal leaves vector unchanged",
+    );
 
     let mut v6c = Vector3::new(1.0, 2.0, 3.0);
     v6c.reflect(&Vector3::zero());
-    assert_vec_close(&v6c, [1.0, 2.0, 3.0], 1e-15, "reflect zero normal leaves vector unchanged");
+    assert_vec_close(
+        &v6c,
+        [1.0, 2.0, 3.0],
+        1e-15,
+        "reflect zero normal leaves vector unchanged",
+    );
 
     // 7. Argument aliasing a clone of self
     let s = Vector3::new(1.0, 2.0, 3.0);
@@ -2102,20 +2795,33 @@ fn test_vector3_projection_and_reflection_cases() {
     let v_nan = Vector3::new(f64::NAN, 0.0, 0.0);
     let mut v8a = s;
     v8a.project_on_vector(&v_nan);
-    assert!(v8a.x.is_nan() && v8a.y.is_nan() && v8a.z.is_nan(), "project_on_vector NaN");
+    assert!(
+        v8a.x.is_nan() && v8a.y.is_nan() && v8a.z.is_nan(),
+        "project_on_vector NaN"
+    );
 
     let mut v8b = s;
     v8b.project_on_plane(&v_nan);
-    assert!(v8b.x.is_nan() && v8b.y.is_nan() && v8b.z.is_nan(), "project_on_plane NaN");
+    assert!(
+        v8b.x.is_nan() && v8b.y.is_nan() && v8b.z.is_nan(),
+        "project_on_plane NaN"
+    );
 
     let mut v8c = s;
     v8c.reflect(&v_nan);
-    assert!(v8c.x.is_nan() && v8c.y.is_nan() && v8c.z.is_nan(), "reflect NaN");
+    assert!(
+        v8c.x.is_nan() && v8c.y.is_nan() && v8c.z.is_nan(),
+        "reflect NaN"
+    );
 
     // 9. Signed zero preservation
     let mut v9 = Vector3::new(-0.0, 0.0, 0.0);
     v9.project_on_plane(&Vector3::new(0.0, 1.0, 0.0));
-    assert_eq!(v9.x.to_bits(), (-0.0f64).to_bits(), "project_on_plane preserves -0.0 on x");
+    assert_eq!(
+        v9.x.to_bits(),
+        (-0.0f64).to_bits(),
+        "project_on_plane preserves -0.0 on x"
+    );
 }
 
 #[test]
@@ -2125,7 +2831,12 @@ fn test_vector3_axis_angle_length_and_coords_cases() {
     // 1. apply_axis_angle of (1,0,0) about (0,0,1) by PI/2 -> [2.220446049250313e-16, 1.0, 0.0]
     let mut v1 = Vector3::new(1.0, 0.0, 0.0);
     v1.apply_axis_angle(&Vector3::new(0.0, 0.0, 1.0), core::f64::consts::FRAC_PI_2);
-    assert_close(v1.x, 2.220446049250313e-16, 1e-15, "apply_axis_angle unit axis (x)");
+    assert_close(
+        v1.x,
+        2.220446049250313e-16,
+        1e-15,
+        "apply_axis_angle unit axis (x)",
+    );
     assert_close(v1.y, 1.0, 1e-15, "apply_axis_angle unit axis (y)");
     assert_close(v1.z, 0.0, 1e-15, "apply_axis_angle unit axis (z)");
 
@@ -2133,14 +2844,24 @@ fn test_vector3_axis_angle_length_and_coords_cases() {
     // Upstream Three.js r186 does not normalize the axis, producing (-3.0, 2.0, 0.0).
     let mut v2 = Vector3::new(1.0, 0.0, 0.0);
     v2.apply_axis_angle(&Vector3::new(0.0, 0.0, 2.0), core::f64::consts::FRAC_PI_2);
-    assert_close(v2.x, -2.999999999999999, 1e-14, "apply_axis_angle nonunit axis (x)");
+    assert_close(
+        v2.x,
+        -2.999999999999999,
+        1e-14,
+        "apply_axis_angle nonunit axis (x)",
+    );
     assert_close(v2.y, 2.0, 1e-15, "apply_axis_angle nonunit axis (y)");
     assert_close(v2.z, 0.0, 1e-15, "apply_axis_angle nonunit axis (z)");
 
     // 3. set_length of (3,4,0) to 10 -> (6.0, 8.0, 0.0)
     let mut v3 = Vector3::new(3.0, 4.0, 0.0);
     v3.set_length(10.0);
-    assert_vec_close(&v3, [6.000000000000001, 8.0, 0.0], 1e-15, "set_length (3,4,0) to 10");
+    assert_vec_close(
+        &v3,
+        [6.000000000000001, 8.0, 0.0],
+        1e-15,
+        "set_length (3,4,0) to 10",
+    );
 
     // 4. set_length of zero vector -> remains (0.0, 0.0, 0.0)
     let mut v4 = Vector3::zero();
@@ -2151,12 +2872,22 @@ fn test_vector3_axis_angle_length_and_coords_cases() {
     // with [1,2] -> clamped to 2 -> (1.2, 1.6, 0.0)
     let mut v5a = Vector3::new(3.0, 4.0, 0.0);
     v5a.clamp_length(1.0, 2.0);
-    assert_vec_close(&v5a, [1.2000000000000002, 1.6, 0.0], 1e-15, "clamp_length [1,2]");
+    assert_vec_close(
+        &v5a,
+        [1.2000000000000002, 1.6, 0.0],
+        1e-15,
+        "clamp_length [1,2]",
+    );
 
     // with [10,20] -> clamped to 10 -> (6.0, 8.0, 0.0)
     let mut v5b = Vector3::new(3.0, 4.0, 0.0);
     v5b.clamp_length(10.0, 20.0);
-    assert_vec_close(&v5b, [6.000000000000001, 8.0, 0.0], 1e-15, "clamp_length [10,20]");
+    assert_vec_close(
+        &v5b,
+        [6.000000000000001, 8.0, 0.0],
+        1e-15,
+        "clamp_length [10,20]",
+    );
 
     // on zero vector with [1,2] -> remains (0.0, 0.0, 0.0)
     let mut v5c = Vector3::zero();
@@ -2165,17 +2896,46 @@ fn test_vector3_axis_angle_length_and_coords_cases() {
 
     // 6. set_from_spherical_coords(2, PI/3, PI/4) -> [1.224744871391589, 1.0000000000000002, 1.2247448713915892]
     let mut v6 = Vector3::zero();
-    v6.set_from_spherical_coords(2.0, core::f64::consts::PI / 3.0, core::f64::consts::FRAC_PI_4);
-    assert_close(v6.x, 1.224744871391589, 1e-15, "set_from_spherical_coords (x)");
-    assert_close(v6.y, 1.0000000000000002, 1e-15, "set_from_spherical_coords (y)");
-    assert_close(v6.z, 1.2247448713915892, 1e-15, "set_from_spherical_coords (z)");
+    v6.set_from_spherical_coords(
+        2.0,
+        core::f64::consts::PI / 3.0,
+        core::f64::consts::FRAC_PI_4,
+    );
+    assert_close(
+        v6.x,
+        1.224744871391589,
+        1e-15,
+        "set_from_spherical_coords (x)",
+    );
+    assert_close(
+        v6.y,
+        1.0000000000000002,
+        1e-15,
+        "set_from_spherical_coords (y)",
+    );
+    assert_close(
+        v6.z,
+        1.2247448713915892,
+        1e-15,
+        "set_from_spherical_coords (z)",
+    );
 
     // 7. set_from_cylindrical_coords(2, PI/6, 5) -> [0.9999999999999999, 5.0, 1.7320508075688774]
     let mut v7 = Vector3::zero();
     v7.set_from_cylindrical_coords(2.0, core::f64::consts::PI / 6.0, 5.0);
-    assert_close(v7.x, 0.9999999999999999, 1e-15, "set_from_cylindrical_coords (x)");
+    assert_close(
+        v7.x,
+        0.9999999999999999,
+        1e-15,
+        "set_from_cylindrical_coords (x)",
+    );
     assert_close(v7.y, 5.0, 1e-15, "set_from_cylindrical_coords (y)");
-    assert_close(v7.z, 1.7320508075688774, 1e-15, "set_from_cylindrical_coords (z)");
+    assert_close(
+        v7.z,
+        1.7320508075688774,
+        1e-15,
+        "set_from_cylindrical_coords (z)",
+    );
 }
 
 #[test]
@@ -2186,10 +2946,22 @@ fn test_matrix4_transform_generators_parity() {
     let mut m = Matrix4::identity();
     m.make_rotation_x(core::f64::consts::PI / 3.0);
     let expected_rot_x = [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 0.5000000000000001, 0.8660254037844386, 0.0,
-        0.0, -0.8660254037844386, 0.5000000000000001, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.5000000000000001,
+        0.8660254037844386,
+        0.0,
+        0.0,
+        -0.8660254037844386,
+        0.5000000000000001,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
     for (i, (&actual, &expected)) in m.elements.iter().zip(expected_rot_x.iter()).enumerate() {
         assert!(
@@ -2201,10 +2973,22 @@ fn test_matrix4_transform_generators_parity() {
     // 2. make_rotation_y(PI / 3)
     m.make_rotation_y(core::f64::consts::PI / 3.0);
     let expected_rot_y = [
-        0.5000000000000001, 0.0, -0.8660254037844386, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.8660254037844386, 0.0, 0.5000000000000001, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        0.5000000000000001,
+        0.0,
+        -0.8660254037844386,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.8660254037844386,
+        0.0,
+        0.5000000000000001,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
     for (i, (&actual, &expected)) in m.elements.iter().zip(expected_rot_y.iter()).enumerate() {
         assert!(
@@ -2216,10 +3000,22 @@ fn test_matrix4_transform_generators_parity() {
     // 3. make_rotation_z(PI / 3)
     m.make_rotation_z(core::f64::consts::PI / 3.0);
     let expected_rot_z = [
-        0.5000000000000001, 0.8660254037844386, 0.0, 0.0,
-        -0.8660254037844386, 0.5000000000000001, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        0.5000000000000001,
+        0.8660254037844386,
+        0.0,
+        0.0,
+        -0.8660254037844386,
+        0.5000000000000001,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
     for (i, (&actual, &expected)) in m.elements.iter().zip(expected_rot_z.iter()).enumerate() {
         assert!(
@@ -2232,10 +3028,22 @@ fn test_matrix4_transform_generators_parity() {
     let axis = Vector3::new(1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0);
     m.make_rotation_axis(&axis, core::f64::consts::PI / 4.0);
     let expected_rot_axis = [
-        0.73965047216582, 0.5364919027495766, -0.40631713883248666, 0.0,
-        -0.40631713883248666, 0.8372815451036375, 0.36587702431260577, 0.0,
-        0.5364919027495766, -0.10552749647842585, 0.8372815451036375, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        0.73965047216582,
+        0.5364919027495766,
+        -0.40631713883248666,
+        0.0,
+        -0.40631713883248666,
+        0.8372815451036375,
+        0.36587702431260577,
+        0.0,
+        0.5364919027495766,
+        -0.10552749647842585,
+        0.8372815451036375,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
     ];
     for (i, (&actual, &expected)) in m.elements.iter().zip(expected_rot_axis.iter()).enumerate() {
         assert!(
@@ -2247,10 +3055,7 @@ fn test_matrix4_transform_generators_parity() {
     // 5. make_scale
     m.make_scale(2.0, 3.0, 4.0);
     let expected_scale = [
-        2.0, 0.0, 0.0, 0.0,
-        0.0, 3.0, 0.0, 0.0,
-        0.0, 0.0, 4.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     assert_eq!(m.elements, expected_scale);
 
@@ -2260,20 +3065,14 @@ fn test_matrix4_transform_generators_parity() {
     assert_eq!(
         m.elements,
         [
-            5.0, 0.0, 0.0, 0.0,
-            0.0, 6.0, 0.0, 0.0,
-            0.0, 0.0, 7.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            5.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0, 7.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ]
     );
 
     // 6. make_translation
     m.make_translation(1.0, 2.0, 3.0);
     let expected_trans = [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        1.0, 2.0, 3.0, 1.0,
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 3.0, 1.0,
     ];
     assert_eq!(m.elements, expected_trans);
 
@@ -2283,30 +3082,21 @@ fn test_matrix4_transform_generators_parity() {
     assert_eq!(
         m.elements,
         [
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            4.0, 5.0, 6.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0,
         ]
     );
     m.make_translation_v(&trans_v);
     assert_eq!(
         m.elements,
         [
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            4.0, 5.0, 6.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 4.0, 5.0, 6.0, 1.0,
         ]
     );
 
     // 7. make_shear
     m.make_shear(1.0, 2.0, 3.0, 4.0, 5.0, 6.0);
     let expected_shear = [
-        1.0, 1.0, 2.0, 0.0,
-        3.0, 1.0, 4.0, 0.0,
-        5.0, 6.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 1.0, 2.0, 0.0, 3.0, 1.0, 4.0, 0.0, 5.0, 6.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     assert_eq!(m.elements, expected_shear);
 
@@ -2316,10 +3106,7 @@ fn test_matrix4_transform_generators_parity() {
     let bz = Vector3::new(7.0, 8.0, 10.0);
     m.make_basis(&bx, &by, &bz);
     let expected_basis = [
-        1.0, 2.0, 3.0, 0.0,
-        4.0, 5.0, 6.0, 0.0,
-        7.0, 8.0, 10.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0, 7.0, 8.0, 10.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     assert_eq!(m.elements, expected_basis);
     let mut ex = Vector3::zero();
@@ -2345,10 +3132,7 @@ fn test_matrix4_transform_generators_parity() {
     assert_eq!(
         m_dst.elements,
         [
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            10.0, 20.0, 30.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0,
         ]
     );
 
@@ -2357,10 +3141,7 @@ fn test_matrix4_transform_generators_parity() {
     m3.set(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0);
     m.set_from_matrix3(&m3);
     let expected_from_m3 = [
-        1.0, 4.0, 7.0, 0.0,
-        2.0, 5.0, 8.0, 0.0,
-        3.0, 6.0, 9.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0, 4.0, 7.0, 0.0, 2.0, 5.0, 8.0, 0.0, 3.0, 6.0, 9.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     assert_eq!(m.elements, expected_from_m3);
 }
@@ -2377,13 +3158,19 @@ fn test_vector3_componentwise_family_cases() {
     v_min.min(&v_other);
     assert_close(v_min.x, -3.0, 1e-15, "min x");
     assert_close(v_min.y, -2.0, 1e-15, "min y");
-    assert!(v_min.z.is_nan(), "min z propagates NaN per ECMAScript Math.min");
+    assert!(
+        v_min.z.is_nan(),
+        "min z propagates NaN per ECMAScript Math.min"
+    );
 
     let mut v_max = v_base;
     v_max.max(&v_other);
     assert_close(v_max.x, 1.0, 1e-15, "max x");
     assert_close(v_max.y, 4.0, 1e-15, "max y");
-    assert!(v_max.z.is_nan(), "max z propagates NaN per ECMAScript Math.max");
+    assert!(
+        v_max.z.is_nan(),
+        "max z propagates NaN per ECMAScript Math.max"
+    );
 
     let c_min = Vector3::new(-1.0, -1.0, -1.0);
     let c_max = Vector3::new(2.0, 2.0, 2.0);
@@ -2391,7 +3178,10 @@ fn test_vector3_componentwise_family_cases() {
     v_clamp.clamp(&c_min, &c_max);
     assert_close(v_clamp.x, 0.5, 1e-15, "clamp x");
     assert_close(v_clamp.y, -1.0, 1e-15, "clamp y");
-    assert!(v_clamp.z.is_nan(), "clamp z propagates NaN per ECMAScript clamp");
+    assert!(
+        v_clamp.z.is_nan(),
+        "clamp z propagates NaN per ECMAScript clamp"
+    );
 
     // 2. clamp_scalar
     let mut v_cs = Vector3::new(-5.0, 1.5, 10.0);
@@ -2409,46 +3199,84 @@ fn test_vector3_componentwise_family_cases() {
     ce3a.ceil();
     assert_close(ce3a.x, -1.0, 1e-15, "ceil x");
     assert_close(ce3a.y, 3.0, 1e-15, "ceil y");
-    assert_eq!(ce3a.z.to_bits(), (-0.0f64).to_bits(), "ceil of -0.5 yields -0.0");
+    assert_eq!(
+        ce3a.z.to_bits(),
+        (-0.0f64).to_bits(),
+        "ceil of -0.5 yields -0.0"
+    );
 
     let mut ro3a = v3a;
     ro3a.round();
     assert_close(ro3a.x, -1.0, 1e-15, "round x");
     assert_close(ro3a.y, 3.0, 1e-15, "round y");
-    assert_eq!(ro3a.z.to_bits(), (-0.0f64).to_bits(), "round of -0.5 yields -0.0 per JS Math.round");
+    assert_eq!(
+        ro3a.z.to_bits(),
+        (-0.0f64).to_bits(),
+        "round of -0.5 yields -0.0 per JS Math.round"
+    );
 
     let mut rz3a = v3a;
     rz3a.round_to_zero();
     assert_close(rz3a.x, -1.0, 1e-15, "round_to_zero x");
     assert_close(rz3a.y, 2.0, 1e-15, "round_to_zero y");
-    assert_eq!(rz3a.z.to_bits(), (-0.0f64).to_bits(), "round_to_zero of -0.5 yields -0.0 per JS Math.trunc");
+    assert_eq!(
+        rz3a.z.to_bits(),
+        (-0.0f64).to_bits(),
+        "round_to_zero of -0.5 yields -0.0 per JS Math.trunc"
+    );
 
     // 3b. on (0.49999999999999994, -2.5, 1e16+1 as f64)
     let v3b = Vector3::new(0.49999999999999994, -2.5, 1e16 + 1.0);
 
     let mut fl3b = v3b;
     fl3b.floor();
-    assert_vec_close(&fl3b, [0.0, -3.0, 10000000000000000.0], 1e-15, "floor (0.499..., -2.5, 1e16+1)");
+    assert_vec_close(
+        &fl3b,
+        [0.0, -3.0, 10000000000000000.0],
+        1e-15,
+        "floor (0.499..., -2.5, 1e16+1)",
+    );
 
     let mut ce3b = v3b;
     ce3b.ceil();
-    assert_vec_close(&ce3b, [1.0, -2.0, 10000000000000000.0], 1e-15, "ceil (0.499..., -2.5, 1e16+1)");
+    assert_vec_close(
+        &ce3b,
+        [1.0, -2.0, 10000000000000000.0],
+        1e-15,
+        "ceil (0.499..., -2.5, 1e16+1)",
+    );
 
     let mut ro3b = v3b;
     ro3b.round();
     assert_close(ro3b.x, 0.0, 1e-15, "round 0.499... -> 0.0");
     assert_close(ro3b.y, -2.0, 1e-15, "round -2.5 -> -2.0 per JS Math.round");
-    assert_close(ro3b.z, 10000000000000000.0, 1e-15, "round 1e16+1 preserves integer precision");
+    assert_close(
+        ro3b.z,
+        10000000000000000.0,
+        1e-15,
+        "round 1e16+1 preserves integer precision",
+    );
 
     let mut rz3b = v3b;
     rz3b.round_to_zero();
-    assert_vec_close(&rz3b, [0.0, -2.0, 10000000000000000.0], 1e-15, "round_to_zero (0.499..., -2.5, 1e16+1)");
+    assert_vec_close(
+        &rz3b,
+        [0.0, -2.0, 10000000000000000.0],
+        1e-15,
+        "round_to_zero (0.499..., -2.5, 1e16+1)",
+    );
 
     // 4. divide by a zero component (Infinity / -Infinity / NaN)
     let mut v_div = Vector3::new(1.0, -2.0, 0.0);
     v_div.divide(&Vector3::new(0.0, 0.0, 0.0));
-    assert!(v_div.x.is_infinite() && v_div.x > 0.0, "divide by 0.0 produces +Infinity");
-    assert!(v_div.y.is_infinite() && v_div.y < 0.0, "divide by 0.0 produces -Infinity");
+    assert!(
+        v_div.x.is_infinite() && v_div.x > 0.0,
+        "divide by 0.0 produces +Infinity"
+    );
+    assert!(
+        v_div.y.is_infinite() && v_div.y < 0.0,
+        "divide by 0.0 produces -Infinity"
+    );
     assert!(v_div.z.is_nan(), "0.0 / 0.0 produces NaN");
 
     // 5. multiply_vectors aliasing a = self
@@ -2456,7 +3284,12 @@ fn test_vector3_componentwise_family_cases() {
     let v_mult = Vector3::new(5.0, 6.0, 7.0);
     let a_clone = v_alias;
     v_alias.multiply_vectors(&a_clone, &v_mult);
-    assert_vec_close(&v_alias, [10.0, 18.0, 28.0], 1e-15, "multiply_vectors aliasing a = self");
+    assert_vec_close(
+        &v_alias,
+        [10.0, 18.0, 28.0],
+        1e-15,
+        "multiply_vectors aliasing a = self",
+    );
 
     // 6. set_scalar / add_scalar / sub_scalar / multiply
     let mut v_ss = Vector3::zero();
@@ -2488,13 +3321,19 @@ fn test_vector3_componentwise_family_cases() {
         let v = Vector3::new(1.0, 2.0, 3.0);
         let _ = v.get_component(3);
     });
-    assert!(panic_get.is_err(), "get_component(3) must panic out of range");
+    assert!(
+        panic_get.is_err(),
+        "get_component(3) must panic out of range"
+    );
 
     let panic_set = std::panic::catch_unwind(|| {
         let mut v = Vector3::new(1.0, 2.0, 3.0);
         v.set_component(3, 44.0);
     });
-    assert!(panic_set.is_err(), "set_component(3) must panic out of range");
+    assert!(
+        panic_set.is_err(),
+        "set_component(3) must panic out of range"
+    );
 }
 
 #[test]
@@ -2541,7 +3380,11 @@ fn test_vector3_euler_color_manhattan_equals_and_array_slice() {
 
     // 4. manhattan_length of (-1, 2, -3) -> 6.0
     let v5 = Vector3::new(-1.0, 2.0, -3.0);
-    assert_eq!(v5.manhattan_length(), 6.0, "manhattan_length of (-1, 2, -3)");
+    assert_eq!(
+        v5.manhattan_length(),
+        6.0,
+        "manhattan_length of (-1, 2, -3)"
+    );
 
     // 5. equals cases: identical, different, NaN != NaN, -0.0 == +0.0
     let a = Vector3::new(1.0, 2.0, 3.0);
@@ -2554,23 +3397,41 @@ fn test_vector3_euler_color_manhattan_equals_and_array_slice() {
 
     assert!(a.equals(&b), "equals identical vectors");
     assert!(!a.equals(&diff), "equals differing vectors");
-    assert!(!nan_v1.equals(&nan_v2), "equals with NaN components must yield false");
-    assert!(neg_zero.equals(&pos_zero), "equals -0.0 vs +0.0 must yield true");
+    assert!(
+        !nan_v1.equals(&nan_v2),
+        "equals with NaN components must yield false"
+    );
+    assert!(
+        neg_zero.equals(&pos_zero),
+        "equals -0.0 vs +0.0 must yield true"
+    );
 
     // 6. from_slice_offset with offset 2 from 6-element array
     let arr = [99.0, 88.0, 1.5, 2.5, 3.5, 77.0];
     let mut v6 = Vector3::zero();
     v6.from_slice_offset(&arr, 2);
-    assert_eq!(v6, Vector3::new(1.5, 2.5, 3.5), "from_slice_offset at offset 2");
+    assert_eq!(
+        v6,
+        Vector3::new(1.5, 2.5, 3.5),
+        "from_slice_offset at offset 2"
+    );
 
     // 7. to_slice_offset into 6-element sentinel array at offset 1
     let mut out = [-1.0; 6];
     let v7 = Vector3::new(4.5, 5.5, 6.5);
     v7.to_slice_offset(&mut out, 1);
-    assert_eq!(out, [-1.0, 4.5, 5.5, 6.5, -1.0, -1.0], "to_slice_offset at offset 1");
+    assert_eq!(
+        out,
+        [-1.0, 4.5, 5.5, 6.5, -1.0, -1.0],
+        "to_slice_offset at offset 1"
+    );
 
     // 8. set_x / set_y / set_z chaining
     let mut v8 = Vector3::zero();
     v8.set_x(10.0).set_y(20.0).set_z(30.0);
-    assert_eq!(v8, Vector3::new(10.0, 20.0, 30.0), "set_x/set_y/set_z chaining");
+    assert_eq!(
+        v8,
+        Vector3::new(10.0, 20.0, 30.0),
+        "set_x/set_y/set_z chaining"
+    );
 }

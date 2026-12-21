@@ -30,9 +30,9 @@ pub use honesty::{
     audit_feature_manifest, validate_benchmark_claim,
 };
 pub use lanes::{
-    FamilyCoverageMatrix, FamilyCoverageRow, LaneCaseRecord, LaneContractViolation,
-    LaneDefinition, LaneRunSummary, build_family_coverage_matrix, canonical_lane_definitions,
-    evaluate_lane_run, render_family_matrix_text,
+    FamilyCoverageMatrix, FamilyCoverageRow, LaneCaseRecord, LaneContractViolation, LaneDefinition,
+    LaneRunSummary, build_family_coverage_matrix, canonical_lane_definitions, evaluate_lane_run,
+    render_family_matrix_text,
 };
 pub use suite::{ConformanceCheckResult, ConformanceSuiteReport, run_workspace_conformance_suite};
 pub use upstream_verifier::{

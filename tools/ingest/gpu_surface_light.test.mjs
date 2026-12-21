@@ -641,6 +641,19 @@ test('room emission uses the uploaded bytes before sRGB filtering and preserves 
   for(let i=0;i<256;i++)stripe.image.data.set([255,0,0,i%2?255:0],4*i);
   stripe.colorSpace=THREE.SRGBColorSpace;stripe.premultiplyAlpha=true;stripe.needsUpdate=true;
   assert.equal(read(stripe,true)[0],188,'half linear intensity after premultiplication');
+  const rows=new THREE.DataTexture(new Uint8Array(192*2*4),192,2);
+  for(let i=1;i<192;i+=3)rows.image.data[4*i]=255;
+  rows.flipY=true;
+  rows.addUpdateRange(768,768);rows.addUpdateRange(384,384);rows.addUpdateRange(0,384);
+  rows.needsUpdate=true;
+  const full=read(rows,true);
+  assert.equal(full[0],85,'complete row requests integrate the footprint');
+  assert.equal(full[bottom],0,'each row keeps its own orientation');
+  rows.image.data.fill(255);rows.clearUpdateRanges();rows.addUpdateRange(768,768);
+  rows.needsUpdate=true;
+  const patch=read(rows,true);
+  assert.equal(patch[0],85,'unpublished edits stay hidden');
+  assert.equal(patch[bottom],255);
   assert.equal(read(stripe,false)[0],255);
 });
 
@@ -1119,6 +1132,23 @@ test('room sky pixels and dimensions share a publication and a pending byte rese
   assert.equal(first.pixels[0],255);
   assert.equal(first.pending,1);
   assert.equal(sky.version,2);
+});
+
+test('a hot sky texel between four lighting samples shares its energy across all four',()=>{
+  const pixels=new Float32Array(768*384*4),skies=new WeakMap();
+  const sky=new THREE.DataTexture(pixels,768,384,THREE.RGBAFormat,THREE.FloatType);
+  sky.mapping=THREE.EquirectangularReflectionMapping;
+  pixels[4*(289*768+193)]=9*1024;
+  for(const flip of [false,true]){
+    sky.flipY=flip;sky.needsUpdate=true;
+    const {pixels:packed,mean,caps}=captureRoomSky(skies,sky);
+    // Each 1.5 x 1.5 footprint covers a quarter of the source texel.
+    for(const y of [192,193])for(const x of [128,129]){
+      const p=packed[512*(flip?255-y:y)+x];
+      assert.equal((p&511)*2**((p>>>27)-24),1024);
+    }
+    assert.ok(caps?.length && mean[0]>0);
+  }
 });
 
 test('HDR sampling follows a bright core without losing a second light across the seam',()=>{
@@ -1809,8 +1839,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
           let c=room.charts[0];
           let i=chart_index(c,c.xy/2u);
           out[0]=vec4f(cached_light(i),room.cells[i].bounce.r);
-          let k=6u*probe_index(vec3f(5,4,5))+2u;
-          out[1]=room.lobes[k];
+          let k=probe_index(vec3f(5,4,5));
+          // Uniform color edits can reuse the paths at a new gain.
+          out[1]=vec4f(axis_sample(k,2u,1),room.lobes[6u*k+2u].w);
           let d=vec3f(0,1,0);
           for(var j=0u;j<2u;j++){
             let x=vec3f(f32(j)-0.5,1,0);
@@ -1893,6 +1924,16 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
         texture.colorSpace=T.SRGBColorSpace;texture.needsUpdate=true;
         fine.push(await sample());
       }
+      const fractional=[];
+      for(const [w,h,hdr] of [[192,1],[1,320],[448,192],[192,320,true]]){
+        const dx=w===1?1:w/64,dy=h===1?1:h/64;
+        const pixels=hdr?new Float32Array(w*h*4):new Uint8Array(w*h*4);
+        for(let y=dy>>1;y<h;y+=dy)for(let x=dx>>1;x<w;x+=dx)pixels[4*(w*y+x)]=hdr?dx*dy:255;
+        const texture=mat.emissiveMap=new T.DataTexture(pixels,w,h,T.RGBAFormat,hdr?T.FloatType:T.UnsignedByteType);
+        if(!hdr)texture.colorSpace=T.SRGBColorSpace;
+        texture.needsUpdate=true;
+        fractional.push(await sample());
+      }
       mat.emissiveIntensity=2;
       const data=Float32Array.of(8,0,0,0,0,0,2,1);
       const hdr=mat.emissiveMap=new T.DataTexture(data,2,1,T.RGBAFormat,T.FloatType);
@@ -1912,7 +1953,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       const restored=await sample(1,dark);
       entry.resource.buffer.destroy();read.destroy();output.destroy();
       return {black,half,outstanding,white,plain,hard,split,midpoint,quarter,pending,nearest,seam,flipped,
-        gradient,shaded,left,right,back,both,repeated,shifted,fine,bright,partial,full,halfFloat,invalid,restored};
+        gradient,shaded,left,right,back,both,repeated,shifted,fine,fractional,bright,partial,full,halfFloat,invalid,restored};
     }`);
     assert.ok(result.ok,JSON.stringify(result));
     const {black,white,plain,split,flipped,shaded,back,both}=result.result;
@@ -1968,6 +2009,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU mapped panels agree across flo
       for(const k of [0,1,4,5,8,9]){
         assert.ok(Math.abs(light[k]/white[k]-.5)<.004,'equal stripe energy in linear light');
       }
+    }
+    const powers=[1/3,1/5,1/21,1];
+    for(const [j,expected] of powers.entries())for(const k of [0,4,8,12,24]){
+      const actual=result.result.fractional[j][k]/white[k];
+      assert.ok(Math.abs(actual-expected)<.002,JSON.stringify({j,k,actual,expected}));
     }
     const {bright,partial,full,halfFloat,invalid,restored}=result.result;
     assert.deepEqual(halfFloat,bright,'the actual half-float subview agrees with linear float pixels');

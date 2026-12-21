@@ -177,7 +177,9 @@ impl GpuJob {
                 self.state = GpuJobState::Published { epoch };
                 Ok(())
             }
-            _ => Err("cannot publish job that is not Completed (stale/cancelled publication refused)"),
+            _ => Err(
+                "cannot publish job that is not Completed (stale/cancelled publication refused)",
+            ),
         }
     }
 
@@ -191,7 +193,9 @@ impl GpuJob {
                     effects_issued: false,
                     rollback_claimed: false,
                 },
-                String::from("cancelled before issue: zero queue effects issued; staging reclaimed"),
+                String::from(
+                    "cancelled before issue: zero queue effects issued; staging reclaimed",
+                ),
             ),
             GpuJobState::TransferIssued => {
                 let vis = match self.destination {
@@ -423,7 +427,9 @@ pub fn canonical_device_loss_state_table() -> Vec<StateClassEntry> {
         StateClassEntry {
             state_name: String::from("immutable_textures_and_samplers"),
             recovery_class: LossRecoveryClass::AutomaticRecreatable,
-            action_on_loss: String::from("recreate from retained source image/bitmap on fresh generation"),
+            action_on_loss: String::from(
+                "recreate from retained source image/bitmap on fresh generation"
+            ),
         },
         StateClassEntry {
             state_name: String::from("shader_modules_and_pipeline_variants"),
@@ -433,17 +439,23 @@ pub fn canonical_device_loss_state_table() -> Vec<StateClassEntry> {
         StateClassEntry {
             state_name: String::from("render_bundles"),
             recovery_class: LossRecoveryClass::AutomaticRecreatable,
-            action_on_loss: String::from("invalidate old generation bundles and re-record on next frame"),
+            action_on_loss: String::from(
+                "invalidate old generation bundles and re-record on next frame"
+            ),
         },
         StateClassEntry {
             state_name: String::from("gpu_render_targets_and_temporal_history"),
             recovery_class: LossRecoveryClass::NonRecoverableAppNotified,
-            action_on_loss: String::from("discard history, reset TAA/SSGI accumulation, notify app loss hook"),
+            action_on_loss: String::from(
+                "discard history, reset TAA/SSGI accumulation, notify app loss hook"
+            ),
         },
         StateClassEntry {
             state_name: String::from("stateful_compute_simulation_buffers"),
             recovery_class: LossRecoveryClass::NonRecoverableAppNotified,
-            action_on_loss: String::from("surface device-loss event to application; never fabricate state"),
+            action_on_loss: String::from(
+                "surface device-loss event to application; never fabricate state"
+            ),
         },
     ]
 }
@@ -540,7 +552,8 @@ impl SubmissionEpochTracker {
 
     /// Available credit count in the window.
     pub fn available_credits(&self) -> usize {
-        self.max_in_flight.saturating_sub(self.in_flight_epochs.len())
+        self.max_in_flight
+            .saturating_sub(self.in_flight_epochs.len())
     }
 
     /// Total frames acknowledged via successful `onSubmittedWorkDone`.
@@ -587,7 +600,9 @@ impl SubmissionEpochTracker {
         self.in_flight_epochs
             .retain(|ep| ep.get() > self.last_acked_epoch);
         let credits_released = before.saturating_sub(self.in_flight_epochs.len());
-        self.completed_frames = self.completed_frames.saturating_add(credits_released as u64);
+        self.completed_frames = self
+            .completed_frames
+            .saturating_add(credits_released as u64);
 
         self.queued_retirements
             .retain(|(ep, _)| ep.get() > self.last_acked_epoch);
@@ -605,10 +620,7 @@ impl SubmissionEpochTracker {
     /// Terminal cleanup path on device loss or rejected `onSubmittedWorkDone` promise:
     /// forces retirement of all outstanding epochs and releases all credits **WITHOUT** counting
     /// any failed/lost submission as a completed frame (Plan §11.4 / §16.3; Bead `22a.5`).
-    pub fn on_terminal_failure(
-        &mut self,
-        registry: &mut GpuResourceRegistry,
-    ) -> EpochAckSummary {
+    pub fn on_terminal_failure(&mut self, registry: &mut GpuResourceRegistry) -> EpochAckSummary {
         let credits_released = self.in_flight_epochs.len();
         let high_water = self
             .in_flight_epochs
@@ -785,13 +797,15 @@ pub fn verify_lifecycle_matrix_outcomes(
         if o.leaked_resources > 0 {
             errors.push(alloc::format!(
                 "{}: leaked {} resource(s) after drain",
-                o.id, o.leaked_resources
+                o.id,
+                o.leaked_resources
             ));
         }
         if o.stale_publications > 0 {
             errors.push(alloc::format!(
                 "{}: observed {} stale publication(s)",
-                o.id, o.stale_publications
+                o.id,
+                o.stale_publications
             ));
         }
         if o.claimed_false_rollback {

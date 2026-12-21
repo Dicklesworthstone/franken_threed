@@ -57,12 +57,18 @@ fn vs_pos_color(v: VertexPosColor) -> @builtin(position) vec4<f32> {{
     );
 
     let module = naga::front::wgsl::parse_str(&module_src).unwrap_or_else(|err| {
-        panic!("Naga WGSL parse failed for generated f3d-core layouts:\n{}", err.emit_to_string(&module_src));
+        panic!(
+            "Naga WGSL parse failed for generated f3d-core layouts:\n{}",
+            err.emit_to_string(&module_src)
+        );
     });
 
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
     validator.validate(&module).unwrap_or_else(|err| {
-        panic!("Naga WGSL validation failed for generated f3d-core layouts:\n{}", err.emit_to_string(&module_src));
+        panic!(
+            "Naga WGSL validation failed for generated f3d-core layouts:\n{}",
+            err.emit_to_string(&module_src)
+        );
     });
 
     // Group LAYOUT_TABLE rows by record name.
@@ -196,7 +202,10 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
     );
 
     let module = naga::front::wgsl::parse_str(&module_src).unwrap_or_else(|err| {
-        panic!("Naga WGSL parse failed for Auto-CSM3 PCSS:\n{}", err.emit_to_string(&module_src));
+        panic!(
+            "Naga WGSL parse failed for Auto-CSM3 PCSS:\n{}",
+            err.emit_to_string(&module_src)
+        );
     });
 
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());

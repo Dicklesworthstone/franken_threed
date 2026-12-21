@@ -171,7 +171,9 @@ impl WorklistOptimizer {
         let mut codegen_ready_islands: Vec<String> = Vec::new();
 
         let cap = self.config.max_iterations.max(1);
-        let mut final_status = FixpointStatus::CapReached { max_iterations: cap };
+        let mut final_status = FixpointStatus::CapReached {
+            max_iterations: cap,
+        };
 
         for iteration in 1..=cap {
             let mut any_changed = false;
@@ -282,8 +284,10 @@ fn run_shape_recognition(ir: &mut SemanticIr) -> (bool, String) {
     for idx in 0..ir.objects.len() {
         let oid = crate::ir::ObjectId(idx as u32);
         if let Some(obj) = ir.objects.get_mut(oid) {
-            if matches!(obj.shape, ObjectShape::Inspector | ObjectShape::UnknownRendererSubclass(_))
-                && !obj.escaped
+            if matches!(
+                obj.shape,
+                ObjectShape::Inspector | ObjectShape::UnknownRendererSubclass(_)
+            ) && !obj.escaped
             {
                 obj.escaped = true;
                 obj.owner_mode = OwnerMode::Js;
@@ -305,7 +309,10 @@ fn run_alias_analysis(ir: &mut SemanticIr) -> (bool, String) {
                 || obj.has_captured_alias
                 || obj.has_replaced_method
                 || obj.is_proxy_wrapped
-                || matches!(obj.shape, ObjectShape::Opaque | ObjectShape::UnknownRendererSubclass(_));
+                || matches!(
+                    obj.shape,
+                    ObjectShape::Opaque | ObjectShape::UnknownRendererSubclass(_)
+                );
             if unsafe_for_wasm && obj.owner_mode != OwnerMode::Js {
                 obj.owner_mode = OwnerMode::Js;
                 forced_js += 1;

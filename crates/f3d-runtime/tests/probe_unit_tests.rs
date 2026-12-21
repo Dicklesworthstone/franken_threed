@@ -237,7 +237,10 @@ fn cancellation_observed_within_one_chunk_and_cleanup_once() {
     pump.step();
     pump.step();
     pump.step();
-    assert!(chunk_count.get() >= 1, "at least one chunk must run before cancellation");
+    assert!(
+        chunk_count.get() >= 1,
+        "at least one chunk must run before cancellation"
+    );
 
     cancel_cx.cancel_fast(CancelKind::User);
     let chunk_before = chunk_count.get();
@@ -259,4 +262,3 @@ fn cancellation_observed_within_one_chunk_and_cleanup_once() {
         "cleanup counter must be exactly 1 (cleanup ran once, no leak, no duplication)"
     );
 }
-

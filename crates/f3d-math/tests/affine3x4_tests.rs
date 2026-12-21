@@ -24,12 +24,12 @@ fn test_affine3x4_identity_and_constructors() {
     assert_eq!(zero.r2, [0.0; 4]);
 
     let col_major = id.to_column_major();
-    assert_eq!(col_major, [
-        1.0, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
-    ]);
+    assert_eq!(
+        col_major,
+        [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]
+    );
 
     let m_id = id.to_matrix4();
     assert_eq!(m_id, Matrix4::identity());
@@ -84,24 +84,45 @@ fn test_affine3x4_checked_conversion_and_non_affine_rejection() {
     // 4. Perspective elements e[7] and e[11] non-zero are rejected
     let mut non_affine_e7 = m;
     non_affine_e7.elements[7] = 0.001;
-    assert_eq!(Affine3x4::from_matrix4(&non_affine_e7), Err(LayoutError::NonAffineMatrix));
+    assert_eq!(
+        Affine3x4::from_matrix4(&non_affine_e7),
+        Err(LayoutError::NonAffineMatrix)
+    );
 
     let mut non_affine_e11 = m;
     non_affine_e11.elements[11] = -1.0;
-    assert_eq!(Affine3x4::from_matrix4(&non_affine_e11), Err(LayoutError::NonAffineMatrix));
+    assert_eq!(
+        Affine3x4::from_matrix4(&non_affine_e11),
+        Err(LayoutError::NonAffineMatrix)
+    );
 
     // 5. Scale element e[15] != 1.0 is rejected
     let mut non_affine_e15_zero = m;
     non_affine_e15_zero.elements[15] = 0.0;
-    assert_eq!(Affine3x4::from_matrix4(&non_affine_e15_zero), Err(LayoutError::NonAffineMatrix));
+    assert_eq!(
+        Affine3x4::from_matrix4(&non_affine_e15_zero),
+        Err(LayoutError::NonAffineMatrix)
+    );
 
     let mut non_affine_e15_two = m;
     non_affine_e15_two.elements[15] = 2.0;
-    assert_eq!(Affine3x4::from_matrix4(&non_affine_e15_two), Err(LayoutError::NonAffineMatrix));
+    assert_eq!(
+        Affine3x4::from_matrix4(&non_affine_e15_two),
+        Err(LayoutError::NonAffineMatrix)
+    );
 
     // 6. Three.js perspective projection matrix is strictly rejected
     let mut persp = Matrix4::identity();
-    persp.make_perspective(-1.0, 1.0, 1.0, -1.0, 0.1, 1000.0, CoordinateSystem::WebGPU, false);
+    persp.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        0.1,
+        1000.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
     assert_eq!(
         Affine3x4::from_matrix4(&persp),
         Err(LayoutError::NonAffineMatrix),
@@ -110,9 +131,21 @@ fn test_affine3x4_checked_conversion_and_non_affine_rejection() {
 
     // 7. Three.js orthographic projection matrix is affine and must be accepted
     let mut ortho = Matrix4::identity();
-    ortho.make_orthographic(-10.0, 10.0, 10.0, -10.0, 0.1, 100.0, CoordinateSystem::WebGPU, false);
+    ortho.make_orthographic(
+        -10.0,
+        10.0,
+        10.0,
+        -10.0,
+        0.1,
+        100.0,
+        CoordinateSystem::WebGPU,
+        false,
+    );
     let ortho_aff = Affine3x4::from_matrix4(&ortho);
-    assert!(ortho_aff.is_ok(), "orthographic projection matrix must convert cleanly");
+    assert!(
+        ortho_aff.is_ok(),
+        "orthographic projection matrix must convert cleanly"
+    );
 }
 
 #[test]
@@ -148,7 +181,8 @@ fn test_affine3x4_composition_and_multiplication_oracle() {
     //   Row 2: [ 1*1 + 0*0 + 3*0 + 30*0, 1*2 + 0*1 + 3*0 + 30*0, 1*0 + 0*1 + 3*1 + 30*0, 1*(-5) + 0*4 + 3*2 + 30*1 ]
     //        = [ 1.0, 2.0, 3.0, 31.0 ]
     let mut c = Affine3x4::zero();
-    c.multiply_affines(&aff_a, &aff_b).expect("valid affine composition must succeed");
+    c.multiply_affines(&aff_a, &aff_b)
+        .expect("valid affine composition must succeed");
 
     assert_eq!(c.r0, [2.0, 4.5, 0.5, 2.0]);
     assert_eq!(c.r1, [0.0, -1.0, 0.0, 18.0]);
@@ -156,16 +190,22 @@ fn test_affine3x4_composition_and_multiplication_oracle() {
 
     // Test multiply (self = self * b)
     let mut c_mul = aff_a;
-    c_mul.multiply(&aff_b).expect("valid affine multiply must succeed");
+    c_mul
+        .multiply(&aff_b)
+        .expect("valid affine multiply must succeed");
     assert_eq!(c_mul, c);
 
     // Test premultiply (self = a * self)
     let mut c_pre = aff_b;
-    c_pre.premultiply(&aff_a).expect("valid affine premultiply must succeed");
+    c_pre
+        .premultiply(&aff_a)
+        .expect("valid affine premultiply must succeed");
     assert_eq!(c_pre, c);
 
     // Test checked_multiply
-    let c_checked = aff_a.checked_multiply(&aff_b).expect("checked_multiply must succeed");
+    let c_checked = aff_a
+        .checked_multiply(&aff_b)
+        .expect("checked_multiply must succeed");
     assert_eq!(c_checked, c);
 
     // Cross-check against Matrix4::multiply_matrices
@@ -197,10 +237,15 @@ fn test_affine3x4_multiply_affines_nonfinite_differential() {
     let identity = Affine3x4::identity();
 
     let mut result = Affine3x4::zero();
-    result.multiply_affines(&inf_trans, &identity).expect("LHS non-finite with finite RHS remains affine");
+    result
+        .multiply_affines(&inf_trans, &identity)
+        .expect("LHS non-finite with finite RHS remains affine");
 
     // Linear entry r0[0] must be NaN matching Three.js
-    assert!(result.r0[0].is_nan(), "Infinity translation * 0.0 must produce NaN in linear entry matching Three.js");
+    assert!(
+        result.r0[0].is_nan(),
+        "Infinity translation * 0.0 must produce NaN in linear entry matching Three.js"
+    );
     assert!(result.r0[1].is_nan());
     assert!(result.r0[2].is_nan());
     assert!(result.r0[3].is_infinite());
@@ -210,7 +255,10 @@ fn test_affine3x4_multiply_affines_nonfinite_differential() {
     let m_id = identity.to_matrix4();
     let mut m_res = Matrix4::zero();
     m_res.multiply_matrices(&m_inf, &m_id);
-    assert!(m_res.elements[0].is_nan(), "Matrix4::multiply_matrices must also yield NaN");
+    assert!(
+        m_res.elements[0].is_nan(),
+        "Matrix4::multiply_matrices must also yield NaN"
+    );
     assert_eq!(m_res.elements[3], 0.0);
     assert_eq!(m_res.elements[7], 0.0);
     assert_eq!(m_res.elements[11], 0.0);
@@ -250,7 +298,10 @@ fn test_affine3x4_composition_rhs_nonfinite_refusal_preserves_receiver() {
     let m_b = rhs_inf_trans.to_matrix4();
     let mut m_c = Matrix4::zero();
     m_c.multiply_matrices(&m_a, &m_b);
-    assert!(m_c.elements[15].is_nan(), "full Matrix4 product element[15] must be NaN in Three.js");
+    assert!(
+        m_c.elements[15].is_nan(),
+        "full Matrix4 product element[15] must be NaN in Three.js"
+    );
     assert!(!m_c.is_affine(), "full Matrix4 product is not affine");
 
     // 2. RHS with Infinity in linear block (b.r0[0]):
@@ -273,7 +324,10 @@ fn test_affine3x4_composition_rhs_nonfinite_refusal_preserves_receiver() {
     let m_b_lin = rhs_inf_linear.to_matrix4();
     let mut m_c_lin = Matrix4::zero();
     m_c_lin.multiply_matrices(&m_a, &m_b_lin);
-    assert!(m_c_lin.elements[3].is_nan(), "full Matrix4 product element[3] must be NaN in Three.js");
+    assert!(
+        m_c_lin.elements[3].is_nan(),
+        "full Matrix4 product element[3] must be NaN in Three.js"
+    );
     assert!(!m_c_lin.is_affine(), "full Matrix4 product is not affine");
 
     // 3. RHS with NaN in linear block:
@@ -301,10 +355,16 @@ fn test_affine3x4_composition_rhs_nonfinite_refusal_preserves_receiver() {
     let dest_copy = dest;
     let res4 = dest.multiply_affines(&original, &rhs_inf_trans);
     assert_eq!(res4, Err(LayoutError::NonAffineMatrix));
-    assert_eq!(dest, dest_copy, "destination matrix must not be modified when multiply_affines fails");
+    assert_eq!(
+        dest, dest_copy,
+        "destination matrix must not be modified when multiply_affines fails"
+    );
 
     // 5. Non-mutating checked_multiply also returns Err:
-    assert_eq!(original.checked_multiply(&rhs_inf_trans), Err(LayoutError::NonAffineMatrix));
+    assert_eq!(
+        original.checked_multiply(&rhs_inf_trans),
+        Err(LayoutError::NonAffineMatrix)
+    );
 }
 
 #[test]
@@ -343,7 +403,10 @@ fn test_affine3x4_point_and_vector_transformation_oracle() {
     // For identity with x = Infinity: 0.0 * Infinity + 1.0 = NaN, w = NaN, result = NaN!
     let id = Affine3x4::identity();
     let inf_pt = id.transform_point([f64::INFINITY, 0.0, 0.0]);
-    assert!(inf_pt[0].is_nan(), "point transform on Infinity coordinate must yield NaN matching Three.js applyMatrix4");
+    assert!(
+        inf_pt[0].is_nan(),
+        "point transform on Infinity coordinate must yield NaN matching Three.js applyMatrix4"
+    );
     assert!(inf_pt[1].is_nan());
     assert!(inf_pt[2].is_nan());
 }

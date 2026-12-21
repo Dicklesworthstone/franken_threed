@@ -17,7 +17,9 @@ pub struct UniformPageBridge {
 impl UniformPageBridge {
     /// Creates a page planner with device alignment and the host's byte budget.
     pub fn new(alignment: u64, max_bytes: u64) -> Result<Self, String> {
-        Ok(Self { inner: UniformPageAllocator::new(alignment, max_bytes).map_err(|e| e.to_string())? })
+        Ok(Self {
+            inner: UniformPageAllocator::new(alignment, max_bytes).map_err(|e| e.to_string())?,
+        })
     }
 
     /// Publishes a complete successful host page-allocation batch atomically.
@@ -27,23 +29,31 @@ impl UniformPageBridge {
 
     /// Returns `[page_index, byte_offset]`, or an empty vector on exhaustion.
     pub fn allocate(&mut self, byte_length: u32) -> Result<Vec<u32>, String> {
-        self.inner.allocate(byte_length).map(|slice| match slice {
-            Some(slice) => vec![slice.page_index, slice.byte_offset],
-            None => Vec::new(),
-        }).map_err(|e| e.to_string())
+        self.inner
+            .allocate(byte_length)
+            .map(|slice| match slice {
+                Some(slice) => vec![slice.page_index, slice.byte_offset],
+                None => Vec::new(),
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Returns `[page_index, byte_offset, byte_stride, count]` for a complete
     /// fixed-size run, or an empty vector when no page can hold the whole run.
     pub fn allocate_run(&mut self, byte_stride: u32, count: u32) -> Result<Vec<u32>, String> {
-        self.inner.allocate_run(byte_stride, count).map(|run| match run {
-            Some(run) => vec![run.page_index, run.byte_offset, run.byte_stride, run.count],
-            None => Vec::new(),
-        }).map_err(|e| e.to_string())
+        self.inner
+            .allocate_run(byte_stride, count)
+            .map(|run| match run {
+                Some(run) => vec![run.page_index, run.byte_offset, run.byte_stride, run.count],
+                None => Vec::new(),
+            })
+            .map_err(|e| e.to_string())
     }
 
     /// Resets cursors after the previous commands were submitted or discarded.
-    pub fn begin(&mut self) { self.inner.begin(); }
+    pub fn begin(&mut self) {
+        self.inner.begin();
+    }
 }
 
 /// Browser wrapper in the existing, single `f3d_runtime` Wasm instance.
@@ -59,27 +69,36 @@ impl WasmUniformPageAllocator {
     /// Accepts exact BigInt alignment and capacity from the checked host adapter.
     #[wasm_bindgen(constructor)]
     pub fn new(alignment: u64, max_bytes: u64) -> Result<WasmUniformPageAllocator, JsValue> {
-        let inner = UniformPageBridge::new(alignment, max_bytes).map_err(|e| JsValue::from_str(&e))?;
+        let inner =
+            UniformPageBridge::new(alignment, max_bytes).map_err(|e| JsValue::from_str(&e))?;
         Ok(Self { inner })
     }
 
     /// Appends validated page capacities without resetting live slices.
     pub fn add_pages(&mut self, capacities: &[u32]) -> Result<(), JsValue> {
-        self.inner.add_pages(capacities).map_err(|e| JsValue::from_str(&e))
+        self.inner
+            .add_pages(capacities)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Returns an owned copy-out page/offset pair, or an empty exhausted result.
     pub fn allocate(&mut self, byte_length: u32) -> Result<Vec<u32>, JsValue> {
-        self.inner.allocate(byte_length).map_err(|e| JsValue::from_str(&e))
+        self.inner
+            .allocate(byte_length)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Reserves a compact run plan once, without a host call per fixed draw.
     pub fn allocate_run(&mut self, byte_stride: u32, count: u32) -> Result<Vec<u32>, JsValue> {
-        self.inner.allocate_run(byte_stride, count).map_err(|e| JsValue::from_str(&e))
+        self.inner
+            .allocate_run(byte_stride, count)
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Begins the next queue-ordered submission window.
-    pub fn begin(&mut self) { self.inner.begin(); }
+    pub fn begin(&mut self) {
+        self.inner.begin();
+    }
 }
 
 #[cfg(test)]

@@ -49,14 +49,26 @@ pub enum DeformationError {
 impl fmt::Display for DeformationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Length { field, expected, actual } =>
-                write!(f, "{field}: expected {expected} components, got {actual}"),
-            Self::IncompleteVertex { components } =>
-                write!(f, "attribute has {components} components, not complete xyz triples"),
-            Self::NonFinite { field, index } =>
-                write!(f, "non-finite {field} component at {index}"),
-            Self::JointOutOfBounds { influence, joint, joint_count } =>
-                write!(f, "influence {influence} uses joint {joint}, palette has {joint_count}"),
+            Self::Length {
+                field,
+                expected,
+                actual,
+            } => write!(f, "{field}: expected {expected} components, got {actual}"),
+            Self::IncompleteVertex { components } => write!(
+                f,
+                "attribute has {components} components, not complete xyz triples"
+            ),
+            Self::NonFinite { field, index } => {
+                write!(f, "non-finite {field} component at {index}")
+            }
+            Self::JointOutOfBounds {
+                influence,
+                joint,
+                joint_count,
+            } => write!(
+                f,
+                "influence {influence} uses joint {joint}, palette has {joint_count}"
+            ),
             Self::SizeOverflow => write!(f, "deformation attribute size overflow"),
         }
     }
@@ -66,7 +78,11 @@ impl core::error::Error for DeformationError {}
 
 fn length(field: &'static str, actual: usize, expected: usize) -> Result<(), DeformationError> {
     if actual != expected {
-        return Err(DeformationError::Length { field, expected, actual });
+        return Err(DeformationError::Length {
+            field,
+            expected,
+            actual,
+        });
     }
     Ok(())
 }
@@ -106,7 +122,11 @@ pub fn morph_attribute_into(
         length("morph target", target.len(), base.len())?;
         finite("morph target", target)?;
     }
-    let base_weight = if relative { 1.0 } else { 1.0 - weights.iter().sum::<f64>() };
+    let base_weight = if relative {
+        1.0
+    } else {
+        1.0 - weights.iter().sum::<f64>()
+    };
     finite("morph base weight", &[base_weight])?;
     for (index, (value, destination)) in base.iter().zip(output).enumerate() {
         let mut result = value * base_weight;
@@ -116,7 +136,10 @@ pub fn morph_attribute_into(
             }
         }
         if !result.is_finite() {
-            return Err(DeformationError::NonFinite { field: "morph output", index });
+            return Err(DeformationError::NonFinite {
+                field: "morph output",
+                index,
+            });
         }
         *destination = result;
     }
@@ -177,9 +200,13 @@ pub fn skin_attribute_into(
     output: &mut [f64],
 ) -> Result<(), DeformationError> {
     if attribute.len() % 3 != 0 {
-        return Err(DeformationError::IncompleteVertex { components: attribute.len() });
+        return Err(DeformationError::IncompleteVertex {
+            components: attribute.len(),
+        });
     }
-    let influences = (attribute.len() / 3).checked_mul(4).ok_or(DeformationError::SizeOverflow)?;
+    let influences = (attribute.len() / 3)
+        .checked_mul(4)
+        .ok_or(DeformationError::SizeOverflow)?;
     length("skin output", output.len(), attribute.len())?;
     length("joint indices", skin.joint_indices.len(), influences)?;
     length("joint weights", skin.joint_weights.len(), influences)?;
@@ -190,15 +217,30 @@ pub fn skin_attribute_into(
     for matrix in skin.palette {
         finite("joint palette", &matrix.elements)?;
     }
-    for (influence, (&joint, &weight)) in skin.joint_indices.iter().zip(skin.joint_weights).enumerate() {
+    for (influence, (&joint, &weight)) in skin
+        .joint_indices
+        .iter()
+        .zip(skin.joint_weights)
+        .enumerate()
+    {
         if weight != 0.0 && (joint as usize) >= skin.palette.len() {
             return Err(DeformationError::JointOutOfBounds {
-                influence, joint, joint_count: skin.palette.len(),
+                influence,
+                joint,
+                joint_count: skin.palette.len(),
             });
         }
     }
-    let w = if kind == SkinAttribute::Position { 1.0 } else { 0.0 };
-    for (vertex, (source, destination)) in attribute.chunks_exact(3).zip(output.chunks_exact_mut(3)).enumerate() {
+    let w = if kind == SkinAttribute::Position {
+        1.0
+    } else {
+        0.0
+    };
+    for (vertex, (source, destination)) in attribute
+        .chunks_exact(3)
+        .zip(output.chunks_exact_mut(3))
+        .enumerate()
+    {
         let bound = transform(skin.bind_matrix, [source[0], source[1], source[2], w]);
         let mut blended = [0.0; 4];
         for lane in 0..4 {
@@ -216,7 +258,8 @@ pub fn skin_attribute_into(
         for component in 0..3 {
             if !result[component].is_finite() {
                 return Err(DeformationError::NonFinite {
-                    field: "skin output", index: vertex * 3 + component,
+                    field: "skin output",
+                    index: vertex * 3 + component,
                 });
             }
         }
@@ -238,7 +281,11 @@ pub fn build_joint_palette_into(
     inverse_bind: &[Matrix4],
     output: &mut [Matrix4],
 ) -> Result<(), DeformationError> {
-    length("inverse bind palette", inverse_bind.len(), joint_world.len())?;
+    length(
+        "inverse bind palette",
+        inverse_bind.len(),
+        joint_world.len(),
+    )?;
     length("joint palette output", output.len(), joint_world.len())?;
     for matrix in joint_world.iter().chain(inverse_bind) {
         finite("joint matrix", &matrix.elements)?;

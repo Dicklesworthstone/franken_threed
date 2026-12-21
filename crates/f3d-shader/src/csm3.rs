@@ -77,10 +77,7 @@ const _: () = assert!(core::mem::align_of::<Csm3ShadowUniforms>() <= CSM3_SHADOW
 impl Default for Csm3ShadowUniforms {
     fn default() -> Self {
         let identity = [
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         Self {
             clip_0: identity,
@@ -280,11 +277,17 @@ mod tests {
         let bytes = u.to_bytes();
         assert_eq!(bytes.len(), CSM3_SHADOW_UNIFORM_BYTES);
         // Verify meta_0.x (offset 192) = 100.0
-        assert_eq!(f32::from_le_bytes(bytes[192..196].try_into().unwrap()), 100.0);
+        assert_eq!(
+            f32::from_le_bytes(bytes[192..196].try_into().unwrap()),
+            100.0
+        );
         // Verify options.w (lightSize at offset 300) = 2.0
         assert_eq!(f32::from_le_bytes(bytes[300..304].try_into().unwrap()), 2.0);
         // Verify texel.x (1/1024 at offset 304)
-        assert_eq!(f32::from_le_bytes(bytes[304..308].try_into().unwrap()), 1.0 / 1024.0);
+        assert_eq!(
+            f32::from_le_bytes(bytes[304..308].try_into().unwrap()),
+            1.0 / 1024.0
+        );
         let mut small = [0u8; 288];
         assert!(!u.write_to_slice(&mut small));
         let mut exact = [0u8; 320];

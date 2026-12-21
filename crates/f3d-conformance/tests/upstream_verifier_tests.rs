@@ -48,7 +48,11 @@ fn t18a_5_updater_joins_lane_results_and_blocks_retained_claimed_as_new_backend(
         functional_status: "unclassified".into(),
         new_webgpu_status: "unclassified".into(),
         test_refs: vec![],
-        ..sample_record("src/materials/MeshStandardMaterial.js#MeshStandardMaterial", "src/materials/MeshStandardMaterial.js", "material")
+        ..sample_record(
+            "src/materials/MeshStandardMaterial.js#MeshStandardMaterial",
+            "src/materials/MeshStandardMaterial.js",
+            "material",
+        )
     }]);
 
     // Functional lane passing via retained_js updates functional_status ONLY, never new_webgpu_status:
@@ -101,22 +105,35 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
             new_webgpu_status: "not_applicable".into(),
             intrinsic_native_backend: true,
             host_prerequisites: vec!["webgl2".into()],
-            ..sample_record("src/renderers/WebGLRenderer.js#WebGLRenderer", "src/renderers/WebGLRenderer.js", "webgl-renderer")
+            ..sample_record(
+                "src/renderers/WebGLRenderer.js#WebGLRenderer",
+                "src/renderers/WebGLRenderer.js",
+                "webgl-renderer",
+            )
         },
     ]);
     let clean_report = verify_upstream_manifest(&clean, &UpstreamVerifyInputs::default());
     assert!(clean_report.passed);
     assert_eq!(clean_report.coverage.import_symbol_closure.covered, 2);
     assert_eq!(clean_report.coverage.validated_behavior_families.covered, 2);
-    assert_eq!(clean_report.coverage.new_backend_rendering_coverage.covered, 1);
-    assert_eq!(clean_report.coverage.new_backend_rendering_coverage.total, 1);
+    assert_eq!(
+        clean_report.coverage.new_backend_rendering_coverage.covered,
+        1
+    );
+    assert_eq!(
+        clean_report.coverage.new_backend_rendering_coverage.total,
+        1
+    );
     assert_eq!(clean_report.coverage.exact_component_integration.covered, 1);
     assert_eq!(clean_report.coverage.exact_component_integration.total, 1);
     assert_eq!(clean_report.coverage.capable_host_validation.covered, 1);
     assert_eq!(clean_report.coverage.capable_host_validation.total, 1);
 
     let txt = render_upstream_verifier_text(&clean_report, 10);
-    assert!(!txt.contains('%'), "output must NEVER average/collapse into a merged %: {txt}");
+    assert!(
+        !txt.contains('%'),
+        "output must NEVER average/collapse into a merged %: {txt}"
+    );
     assert!(txt.contains("import_symbol_closure: 2/2"));
     assert!(txt.contains("new_backend_rendering_coverage: 1/1"));
     assert!(txt.contains("exact_component_integration: 1/1"));
@@ -130,7 +147,10 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
         },
     );
     assert!(!r1.passed);
-    assert!(r1.violations_by_rule.contains_key("unmatched_source_or_export_path"));
+    assert!(
+        r1.violations_by_rule
+            .contains_key("unmatched_source_or_export_path")
+    );
 
     // Rule 2: blocking status (unclassified / untested / verified without test_refs)
     let mut m2 = clean.clone();
@@ -144,14 +164,20 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
     m3.records[0].functional_status = "candidate_refusal_on_valid_source".into();
     let r3 = verify_upstream_manifest(&m3, &UpstreamVerifyInputs::default());
     assert!(!r3.passed);
-    assert!(r3.violations_by_rule.contains_key("candidate_refusal_on_valid_source"));
+    assert!(
+        r3.violations_by_rule
+            .contains_key("candidate_refusal_on_valid_source")
+    );
 
     // Rule 4: placeholder / no-op substitution
     let mut m4 = clean.clone();
     m4.records[0].owner_route = "no_op_substitute".into();
     let r4 = verify_upstream_manifest(&m4, &UpstreamVerifyInputs::default());
     assert!(!r4.passed);
-    assert!(r4.violations_by_rule.contains_key("placeholder_or_noop_substitution"));
+    assert!(
+        r4.violations_by_rule
+            .contains_key("placeholder_or_noop_substitution")
+    );
 
     // Rule 5: unexplained extra candidate skip
     let r5 = verify_upstream_manifest(
@@ -184,7 +210,10 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
         },
     );
     assert!(!r6.passed);
-    assert!(r6.violations_by_rule.contains_key("incomplete_runtime_closure"));
+    assert!(
+        r6.violations_by_rule
+            .contains_key("incomplete_runtime_closure")
+    );
 
     // Rule 7: known functional regression
     let mut m7 = clean.clone();
@@ -197,21 +226,32 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
         },
     );
     assert!(!r7.passed);
-    assert!(r7.violations_by_rule.contains_key("known_functional_regression"));
+    assert!(
+        r7.violations_by_rule
+            .contains_key("known_functional_regression")
+    );
 
     // Tampered manifest claiming new_webgpu_status=verified with retained_js owner MUST fail:
     let mut m_tampered = clean.clone();
     m_tampered.records[0].owner_route = "retained_js".into();
     let r_tampered = verify_upstream_manifest(&m_tampered, &UpstreamVerifyInputs::default());
     assert!(!r_tampered.passed);
-    assert!(r_tampered.violations_by_rule.contains_key("retained_claimed_as_new_backend"));
+    assert!(
+        r_tampered
+            .violations_by_rule
+            .contains_key("retained_claimed_as_new_backend")
+    );
 
     // New-WebGPU regression on a functionally-verified record MUST STILL fail verification:
     let mut m_gpu_reg = clean.clone();
     m_gpu_reg.records[0].new_webgpu_status = "known_regression".into();
     let r_gpu_reg = verify_upstream_manifest(&m_gpu_reg, &UpstreamVerifyInputs::default());
     assert!(!r_gpu_reg.passed);
-    assert!(r_gpu_reg.violations_by_rule.contains_key("known_functional_regression"));
+    assert!(
+        r_gpu_reg
+            .violations_by_rule
+            .contains_key("known_functional_regression")
+    );
 
     // Verified claim with zero test_refs MUST fail AND MUST NOT inflate exact/host/new-backend coverage:
     let mut m_no_refs = clean.clone();
@@ -230,5 +270,9 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
     m_dup.records.push(m_dup.records[0].clone());
     let r_dup = verify_upstream_manifest(&m_dup, &UpstreamVerifyInputs::default());
     assert!(!r_dup.passed);
-    assert!(r_dup.violations_by_rule.contains_key("unmatched_source_or_export_path"));
+    assert!(
+        r_dup
+            .violations_by_rule
+            .contains_key("unmatched_source_or_export_path")
+    );
 }

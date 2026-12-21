@@ -163,31 +163,55 @@ impl fmt::Display for LayoutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::BufferTooSmall { required, provided } => {
-                write!(f, "buffer too small: required {required} bytes, provided {provided} bytes")
+                write!(
+                    f,
+                    "buffer too small: required {required} bytes, provided {provided} bytes"
+                )
             }
-            Self::UnalignedOffset { offset, required_alignment } => {
-                write!(f, "unaligned offset {offset}: must be a multiple of {required_alignment}")
+            Self::UnalignedOffset {
+                offset,
+                required_alignment,
+            } => {
+                write!(
+                    f,
+                    "unaligned offset {offset}: must be a multiple of {required_alignment}"
+                )
             }
             Self::NonAffineMatrix => {
-                write!(f, "matrix is non-affine: perspective elements are non-zero or scale is invalid")
+                write!(
+                    f,
+                    "matrix is non-affine: perspective elements are non-zero or scale is invalid"
+                )
             }
-            Self::IncompatibleTargetLayout { target_size, source_size } => {
+            Self::IncompatibleTargetLayout {
+                target_size,
+                source_size,
+            } => {
                 write!(
                     f,
                     "incompatible GPU layout target: target is {target_size} bytes, source record is {source_size} bytes"
                 )
             }
-            Self::UnalignedBytesPerRow { bytes_per_row, required_alignment } => {
+            Self::UnalignedBytesPerRow {
+                bytes_per_row,
+                required_alignment,
+            } => {
                 write!(
                     f,
                     "unaligned bytesPerRow {bytes_per_row}: must be a multiple of {required_alignment}"
                 )
             }
             Self::UnalignedWriteBuffer { value } => {
-                write!(f, "writeBuffer parameter {value} must be a multiple of 4 bytes")
+                write!(
+                    f,
+                    "writeBuffer parameter {value} must be a multiple of 4 bytes"
+                )
             }
             Self::CalculationOverflow => {
-                write!(f, "arithmetic overflow during layout, stride, or pitch calculation")
+                write!(
+                    f,
+                    "arithmetic overflow during layout, stride, or pitch calculation"
+                )
             }
         }
     }
@@ -286,10 +310,8 @@ impl AffineRows {
     /// Expands `AffineRows` back into a full 16-element column-major 4x4 matrix.
     pub const fn to_column_major(&self) -> [f32; 16] {
         [
-            self.r0[0], self.r1[0], self.r2[0], 0.0,
-            self.r0[1], self.r1[1], self.r2[1], 0.0,
-            self.r0[2], self.r1[2], self.r2[2], 0.0,
-            self.r0[3], self.r1[3], self.r2[3], 1.0,
+            self.r0[0], self.r1[0], self.r2[0], 0.0, self.r0[1], self.r1[1], self.r2[1], 0.0,
+            self.r0[2], self.r1[2], self.r2[2], 0.0, self.r0[3], self.r1[3], self.r2[3], 1.0,
         ]
     }
 
@@ -403,10 +425,7 @@ impl ProjectiveMat4 {
     pub const fn identity() -> Self {
         Self {
             elements: [
-                1.0, 0.0, 0.0, 0.0,
-                0.0, 1.0, 0.0, 0.0,
-                0.0, 0.0, 1.0, 0.0,
-                0.0, 0.0, 0.0, 1.0,
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
             ],
         }
     }
@@ -567,7 +586,10 @@ pub fn validate_affine_target(target: GpuMatrixLayout) -> Result<(), LayoutError
 /// Validates dynamic uniform buffer binding offset alignment.
 ///
 /// WebGPU requires dynamic uniform buffer offsets to be multiples of `minUniformBufferOffsetAlignment` (default 256).
-pub fn validate_dynamic_uniform_offset(offset: usize, min_alignment: usize) -> Result<(), LayoutError> {
+pub fn validate_dynamic_uniform_offset(
+    offset: usize,
+    min_alignment: usize,
+) -> Result<(), LayoutError> {
     if min_alignment == 0 || offset % min_alignment != 0 {
         Err(LayoutError::UnalignedOffset {
             offset,
@@ -581,7 +603,10 @@ pub fn validate_dynamic_uniform_offset(offset: usize, min_alignment: usize) -> R
 /// Validates dynamic storage buffer binding offset alignment.
 ///
 /// WebGPU requires dynamic storage buffer offsets to be multiples of `minStorageBufferOffsetAlignment` (default 256).
-pub fn validate_dynamic_storage_offset(offset: usize, min_alignment: usize) -> Result<(), LayoutError> {
+pub fn validate_dynamic_storage_offset(
+    offset: usize,
+    min_alignment: usize,
+) -> Result<(), LayoutError> {
     if min_alignment == 0 || offset % min_alignment != 0 {
         Err(LayoutError::UnalignedOffset {
             offset,
@@ -658,7 +683,9 @@ pub fn validate_copy_bytes_per_row(bytes_per_row: u32) -> Result<(), LayoutError
 /// Returns `Err(LayoutError::CalculationOverflow)` if `width * 4` overflows `u32`
 /// or if rounding up to the next 256-byte boundary overflows `u32`.
 pub fn aligned_bytes_per_row(width: u32) -> Result<u32, LayoutError> {
-    let unpadded = width.checked_mul(4).ok_or(LayoutError::CalculationOverflow)?;
+    let unpadded = width
+        .checked_mul(4)
+        .ok_or(LayoutError::CalculationOverflow)?;
     let align = COPY_BYTES_PER_ROW_ALIGNMENT as u32; // 256
     let remainder = unpadded % align;
     let aligned = if remainder == 0 {
@@ -689,7 +716,6 @@ pub fn aligned_copy_bytes_per_row(width: u32, bytes_per_pixel: u32) -> Result<u3
     Ok(aligned)
 }
 
-
 /// Instance transform record layout for GPU instance buffers (world transform + instance ID).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -710,7 +736,10 @@ impl InstanceRecord {
 
     /// Constructs a new `InstanceRecord`.
     pub const fn new(transform: AffineRows, instance_id: u32) -> Self {
-        Self { transform, instance_id }
+        Self {
+            transform,
+            instance_id,
+        }
     }
 
     /// Safely writes the 64-byte instance record into a slice.
@@ -721,7 +750,8 @@ impl InstanceRecord {
                 provided: out.len(),
             });
         }
-        self.transform.write_to_slice(&mut out[..AFFINE_ROWS_BYTES])?;
+        self.transform
+            .write_to_slice(&mut out[..AFFINE_ROWS_BYTES])?;
         out[48..52].copy_from_slice(&self.instance_id.to_le_bytes());
         // Trailing 12 bytes of padding to reach 64-byte alignment
         out[52..64].fill(0);
@@ -740,7 +770,10 @@ impl InstanceRecord {
         let mut id_bytes = [0u8; 4];
         id_bytes.copy_from_slice(&src[48..52]);
         let instance_id = u32::from_le_bytes(id_bytes);
-        Ok(Self { transform, instance_id })
+        Ok(Self {
+            transform,
+            instance_id,
+        })
     }
 }
 
@@ -929,7 +962,11 @@ impl VertexPosNormalUv {
 
     /// Constructs a new `VertexPosNormalUv` record.
     pub const fn new(position: [f32; 3], normal: [f32; 3], uv: [f32; 2]) -> Self {
-        Self { position, normal, uv }
+        Self {
+            position,
+            normal,
+            uv,
+        }
     }
 
     /// Serializes the vertex record into an exact 32-byte array in little-endian order.
@@ -1317,7 +1354,6 @@ macro_rules! define_canonical_vertex_layout {
     };
 }
 
-
 define_canonical_layout! {
     record: "AffineRows",
     shader_const: WGSL_AFFINE_ROWS_DECLARATION,
@@ -1359,7 +1395,6 @@ define_canonical_layout! {
         "elements", "mat4x4<f32>", 0, 64, 16;
     ],
 }
-
 
 /// Canonical GPU uniform parameter block record for materials matching Three.js r186 `MeshBasicMaterial`.
 ///
@@ -1499,12 +1534,7 @@ impl MaterialParams {
             b.copy_from_slice(&bytes[offset..offset + 4]);
             f32::from_le_bytes(b)
         };
-        let color = [
-            read_f32(0),
-            read_f32(4),
-            read_f32(8),
-            read_f32(12),
-        ];
+        let color = [read_f32(0), read_f32(4), read_f32(8), read_f32(12)];
         let opacity = read_f32(16);
         let alpha_test = read_f32(20);
         let mut _pad0 = [0u8; 8];
@@ -1767,7 +1797,11 @@ impl ToonMeshUniforms {
         }
         for col in 0..3 {
             for row in 0..4 {
-                write_f32(&mut out, 192 + col * 16 + row * 4, self.model_normal_matrix[col][row]);
+                write_f32(
+                    &mut out,
+                    192 + col * 16 + row * 4,
+                    self.model_normal_matrix[col][row],
+                );
             }
         }
         for i in 0..4 {
@@ -1845,33 +1879,13 @@ impl ToonMeshUniforms {
             }
         }
 
-        let color = [
-            read_f32(240),
-            read_f32(244),
-            read_f32(248),
-            read_f32(252),
-        ];
+        let color = [read_f32(240), read_f32(244), read_f32(248), read_f32(252)];
 
-        let light_direction = [
-            read_f32(256),
-            read_f32(260),
-            read_f32(264),
-            read_f32(268),
-        ];
+        let light_direction = [read_f32(256), read_f32(260), read_f32(264), read_f32(268)];
 
-        let light_color = [
-            read_f32(272),
-            read_f32(276),
-            read_f32(280),
-            read_f32(284),
-        ];
+        let light_color = [read_f32(272), read_f32(276), read_f32(280), read_f32(284)];
 
-        let params = [
-            read_u32(288),
-            read_u32(292),
-            read_u32(296),
-            read_u32(300),
-        ];
+        let params = [read_u32(288), read_u32(292), read_u32(296), read_u32(300)];
 
         Self {
             model_world,
@@ -1959,46 +1973,37 @@ pub const LAYOUT_TABLE: [LayoutRow; 42] = [
     AFFINE_ROWS_LAYOUT_ROWS[0],
     AFFINE_ROWS_LAYOUT_ROWS[1],
     AFFINE_ROWS_LAYOUT_ROWS[2],
-
     // 2. ProjectiveMat4 (64 bytes, 16-byte aligned)
     PROJECTIVE_MAT4_LAYOUT_ROWS[0],
-
     // 3. VertexPosUv (20 bytes, 4-byte aligned)
     VERTEX_POS_UV_LAYOUT_ROWS[0],
     VERTEX_POS_UV_LAYOUT_ROWS[1],
-
     // 4. VertexPosNormalUv (32 bytes, 4-byte aligned)
     VERTEX_POS_NORMAL_UV_LAYOUT_ROWS[0],
     VERTEX_POS_NORMAL_UV_LAYOUT_ROWS[1],
     VERTEX_POS_NORMAL_UV_LAYOUT_ROWS[2],
-
     // 5. VertexPosColor (28 bytes, 4-byte aligned)
     VERTEX_POS_COLOR_LAYOUT_ROWS[0],
     VERTEX_POS_COLOR_LAYOUT_ROWS[1],
-
     // 6. InstanceRecord (64 bytes, 16-byte aligned)
     // Note: `transform` is stored as AffineRows (three vec4<f32> rows), not mat3x4 column-major.
     // Bytes 52..64 constitute 12 bytes of trailing alignment padding to reach the 64-byte struct allocation.
     INSTANCE_RECORD_LAYOUT_ROWS[0],
     INSTANCE_RECORD_LAYOUT_ROWS[1],
     INSTANCE_RECORD_LAYOUT_ROWS[2],
-
     // 7. DrawIndirectArgs (16 bytes, 4-byte aligned)
     DRAW_INDIRECT_ARGS_LAYOUT_ROWS[0],
     DRAW_INDIRECT_ARGS_LAYOUT_ROWS[1],
     DRAW_INDIRECT_ARGS_LAYOUT_ROWS[2],
     DRAW_INDIRECT_ARGS_LAYOUT_ROWS[3],
-
     // 8. DrawIndexedIndirectArgs (20 bytes, 4-byte aligned)
     DRAW_INDEXED_INDIRECT_ARGS_LAYOUT_ROWS[0],
     DRAW_INDEXED_INDIRECT_ARGS_LAYOUT_ROWS[1],
     DRAW_INDEXED_INDIRECT_ARGS_LAYOUT_ROWS[2],
     DRAW_INDEXED_INDIRECT_ARGS_LAYOUT_ROWS[3],
     DRAW_INDEXED_INDIRECT_ARGS_LAYOUT_ROWS[4],
-
     // 9. Color Uniform (16 bytes, 16-byte aligned)
     COLOR_UNIFORM_LAYOUT_ROWS[0],
-
     // 10. MaterialParams Uniform (96 bytes, 16-byte aligned)
     MATERIAL_PARAMS_LAYOUT_ROWS[0],
     MATERIAL_PARAMS_LAYOUT_ROWS[1],
@@ -2007,12 +2012,10 @@ pub const LAYOUT_TABLE: [LayoutRow; 42] = [
     MATERIAL_PARAMS_LAYOUT_ROWS[4],
     MATERIAL_PARAMS_LAYOUT_ROWS[5],
     MATERIAL_PARAMS_LAYOUT_ROWS[6],
-
     // 11. MeshUniforms Uniform (144 bytes, 16-byte aligned)
     MESH_UNIFORMS_LAYOUT_ROWS[0],
     MESH_UNIFORMS_LAYOUT_ROWS[1],
     MESH_UNIFORMS_LAYOUT_ROWS[2],
-
     // 12. ToonMeshUniforms Uniform (304 bytes, 16-byte aligned)
     TOON_MESH_UNIFORMS_LAYOUT_ROWS[0],
     TOON_MESH_UNIFORMS_LAYOUT_ROWS[1],
@@ -2069,7 +2072,12 @@ impl fmt::Display for LayoutTable {
         writeln!(
             f,
             "{:<24} {:<16} {:>6} {:>6} {:>6}  {:<16}",
-            "------------------------", "----------------", "------", "------", "------", "----------------"
+            "------------------------",
+            "----------------",
+            "------",
+            "------",
+            "------",
+            "----------------"
         )?;
         for row in self.0 {
             writeln!(f, "{row}")?;
@@ -2105,10 +2113,7 @@ mod tests {
     #[test]
     fn affine_rows_translation_point_transform() {
         let e = [
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            10.0, 20.0, 30.0, 1.0,
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 10.0, 20.0, 30.0, 1.0,
         ];
         let affine = AffineRows::from_column_major(&e).unwrap();
         assert_eq!(affine.transform_point([1.0, 2.0, 3.0]), [11.0, 22.0, 33.0]);
@@ -2120,20 +2125,23 @@ mod tests {
         let mut e = [0.0; 16];
         e[15] = 1.0;
         e[11] = 0.5; // perspective component
-        assert_eq!(AffineRows::from_column_major(&e), Err(LayoutError::NonAffineMatrix));
+        assert_eq!(
+            AffineRows::from_column_major(&e),
+            Err(LayoutError::NonAffineMatrix)
+        );
     }
 
     #[test]
     fn exact_structural_affine_regression_and_f64_eligibility() {
         // e3 = 5e-7, x = 1e7 => homogeneous w = e3 * x + e15 = 5.0 + 1.0 = 6.0 != 1.0.
         let mut e = [
-            1.0f32, 0.0, 0.0, 5e-7,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            1.0f32, 0.0, 0.0, 5e-7, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         assert!(!is_matrix4_affine(&e));
-        assert_eq!(AffineRows::from_column_major(&e), Err(LayoutError::NonAffineMatrix));
+        assert_eq!(
+            AffineRows::from_column_major(&e),
+            Err(LayoutError::NonAffineMatrix)
+        );
 
         let proj = ProjectiveMat4::from_elements(e);
         let h = proj.transform_homogeneous([1e7, 0.0, 0.0, 1.0]);
@@ -2142,23 +2150,29 @@ mod tests {
         // Subnormal perspective term
         e[3] = 1e-40;
         assert!(!is_matrix4_affine(&e));
-        assert_eq!(AffineRows::from_column_major(&e), Err(LayoutError::NonAffineMatrix));
+        assert_eq!(
+            AffineRows::from_column_major(&e),
+            Err(LayoutError::NonAffineMatrix)
+        );
 
         // Near 1 e15
         e[3] = 0.0;
         e[15] = 1.0000001;
         assert!(!is_matrix4_affine(&e));
-        assert_eq!(AffineRows::from_column_major(&e), Err(LayoutError::NonAffineMatrix));
+        assert_eq!(
+            AffineRows::from_column_major(&e),
+            Err(LayoutError::NonAffineMatrix)
+        );
 
         // f64 source matrix with small perspective term before narrowing
         let mut e_f64 = [
-            1.0f64, 0.0, 0.0, 5e-7,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0,
+            1.0f64, 0.0, 0.0, 5e-7, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ];
         assert!(!is_matrix4_f64_affine(&e_f64));
-        assert_eq!(AffineRows::from_column_major_f64(&e_f64), Err(LayoutError::NonAffineMatrix));
+        assert_eq!(
+            AffineRows::from_column_major_f64(&e_f64),
+            Err(LayoutError::NonAffineMatrix)
+        );
 
         e_f64[3] = 0.0;
         assert!(is_matrix4_f64_affine(&e_f64));
@@ -2191,7 +2205,10 @@ mod tests {
         assert!(validate_storage_array_stride(8, 4, 4).is_ok());
         assert_eq!(
             validate_storage_array_stride(6, 4, 4),
-            Err(LayoutError::UnalignedOffset { offset: 6, required_alignment: 4 })
+            Err(LayoutError::UnalignedOffset {
+                offset: 6,
+                required_alignment: 4
+            })
         );
 
         // vec2<f32> (size 8, align 8)
@@ -2199,7 +2216,10 @@ mod tests {
         assert!(validate_storage_array_stride(16, 8, 8).is_ok());
         assert_eq!(
             validate_storage_array_stride(12, 8, 8),
-            Err(LayoutError::UnalignedOffset { offset: 12, required_alignment: 8 })
+            Err(LayoutError::UnalignedOffset {
+                offset: 12,
+                required_alignment: 8
+            })
         );
 
         // Composite record AffineRows (size 48, align 16)
@@ -2207,7 +2227,10 @@ mod tests {
         assert!(validate_composite_storage_array_stride(64, 48).is_ok());
         assert_eq!(
             validate_composite_storage_array_stride(50, 48),
-            Err(LayoutError::UnalignedOffset { offset: 50, required_alignment: 16 })
+            Err(LayoutError::UnalignedOffset {
+                offset: 50,
+                required_alignment: 16
+            })
         );
     }
 
@@ -2226,11 +2249,20 @@ mod tests {
         assert_eq!(aligned_bytes_per_row(0), Ok(0));
 
         // Overflow: width * 4 overflows u32
-        assert_eq!(aligned_bytes_per_row(u32::MAX), Err(LayoutError::CalculationOverflow));
-        assert_eq!(aligned_bytes_per_row(u32::MAX / 4 + 1), Err(LayoutError::CalculationOverflow));
+        assert_eq!(
+            aligned_bytes_per_row(u32::MAX),
+            Err(LayoutError::CalculationOverflow)
+        );
+        assert_eq!(
+            aligned_bytes_per_row(u32::MAX / 4 + 1),
+            Err(LayoutError::CalculationOverflow)
+        );
 
         // Alignment overflow: unpadded + padding overflows u32
-        assert_eq!(aligned_bytes_per_row(1_073_741_823), Err(LayoutError::CalculationOverflow));
+        assert_eq!(
+            aligned_bytes_per_row(1_073_741_823),
+            Err(LayoutError::CalculationOverflow)
+        );
 
         // Custom bytes_per_pixel helper
         assert_eq!(aligned_copy_bytes_per_row(32, 4), Ok(256));
@@ -2264,11 +2296,17 @@ mod tests {
         let mut small = [0u8; 19];
         assert_eq!(
             v.write_to_slice(&mut small),
-            Err(LayoutError::BufferTooSmall { required: 20, provided: 19 })
+            Err(LayoutError::BufferTooSmall {
+                required: 20,
+                provided: 19
+            })
         );
         assert_eq!(
             VertexPosUv::read_from_slice(&small),
-            Err(LayoutError::BufferTooSmall { required: 20, provided: 19 })
+            Err(LayoutError::BufferTooSmall {
+                required: 20,
+                provided: 19
+            })
         );
     }
 
@@ -2293,18 +2331,26 @@ mod tests {
         assert_eq!(v_pnu, restored_pnu);
 
         let mut slice_pnu = [0u8; 32];
-        v_pnu.write_to_slice(&mut slice_pnu).expect("write slice ok");
+        v_pnu
+            .write_to_slice(&mut slice_pnu)
+            .expect("write slice ok");
         let from_slice_pnu = VertexPosNormalUv::read_from_slice(&slice_pnu).expect("read slice ok");
         assert_eq!(v_pnu, from_slice_pnu);
 
         let mut small_pnu = [0u8; 31];
         assert_eq!(
             v_pnu.write_to_slice(&mut small_pnu),
-            Err(LayoutError::BufferTooSmall { required: 32, provided: 31 })
+            Err(LayoutError::BufferTooSmall {
+                required: 32,
+                provided: 31
+            })
         );
         assert_eq!(
             VertexPosNormalUv::read_from_slice(&small_pnu),
-            Err(LayoutError::BufferTooSmall { required: 32, provided: 31 })
+            Err(LayoutError::BufferTooSmall {
+                required: 32,
+                provided: 31
+            })
         );
 
         assert_eq!(core::mem::size_of::<VertexPosColor>(), 28);
@@ -2332,11 +2378,17 @@ mod tests {
         let mut small_pc = [0u8; 27];
         assert_eq!(
             v_pc.write_to_slice(&mut small_pc),
-            Err(LayoutError::BufferTooSmall { required: 28, provided: 27 })
+            Err(LayoutError::BufferTooSmall {
+                required: 28,
+                provided: 27
+            })
         );
         assert_eq!(
             VertexPosColor::read_from_slice(&small_pc),
-            Err(LayoutError::BufferTooSmall { required: 28, provided: 27 })
+            Err(LayoutError::BufferTooSmall {
+                required: 28,
+                provided: 27
+            })
         );
     }
 
@@ -2382,11 +2434,17 @@ mod tests {
         let mut short_buf = [0u8; 80];
         assert_eq!(
             mat.write_to_slice(&mut short_buf),
-            Err(LayoutError::BufferTooSmall { required: 96, provided: 80 })
+            Err(LayoutError::BufferTooSmall {
+                required: 96,
+                provided: 80
+            })
         );
         assert_eq!(
             MaterialParams::read_from_slice(&short_buf),
-            Err(LayoutError::BufferTooSmall { required: 96, provided: 80 })
+            Err(LayoutError::BufferTooSmall {
+                required: 96,
+                provided: 80
+            })
         );
     }
 
@@ -2397,48 +2455,159 @@ mod tests {
 
         for row in table {
             let (expected_offset, expected_size) = match (row.record, row.field) {
-                ("AffineRows", "r0") => (core::mem::offset_of!(AffineRows, r0), core::mem::size_of::<[f32; 4]>()),
-                ("AffineRows", "r1") => (core::mem::offset_of!(AffineRows, r1), core::mem::size_of::<[f32; 4]>()),
-                ("AffineRows", "r2") => (core::mem::offset_of!(AffineRows, r2), core::mem::size_of::<[f32; 4]>()),
-                ("ProjectiveMat4", "elements") => (core::mem::offset_of!(ProjectiveMat4, elements), core::mem::size_of::<[f32; 16]>()),
-                ("VertexPosUv", "position") => (core::mem::offset_of!(VertexPosUv, position), core::mem::size_of::<[f32; 3]>()),
-                ("VertexPosUv", "uv") => (core::mem::offset_of!(VertexPosUv, uv), core::mem::size_of::<[f32; 2]>()),
-                ("VertexPosNormalUv", "position") => (core::mem::offset_of!(VertexPosNormalUv, position), core::mem::size_of::<[f32; 3]>()),
-                ("VertexPosNormalUv", "normal") => (core::mem::offset_of!(VertexPosNormalUv, normal), core::mem::size_of::<[f32; 3]>()),
-                ("VertexPosNormalUv", "uv") => (core::mem::offset_of!(VertexPosNormalUv, uv), core::mem::size_of::<[f32; 2]>()),
-                ("VertexPosColor", "position") => (core::mem::offset_of!(VertexPosColor, position), core::mem::size_of::<[f32; 3]>()),
-                ("VertexPosColor", "color") => (core::mem::offset_of!(VertexPosColor, color), core::mem::size_of::<[f32; 4]>()),
-                ("InstanceRecord", "transform") => (core::mem::offset_of!(InstanceRecord, transform), core::mem::size_of::<AffineRows>()),
-                ("InstanceRecord", "instance_id") => (core::mem::offset_of!(InstanceRecord, instance_id), core::mem::size_of::<u32>()),
+                ("AffineRows", "r0") => (
+                    core::mem::offset_of!(AffineRows, r0),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("AffineRows", "r1") => (
+                    core::mem::offset_of!(AffineRows, r1),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("AffineRows", "r2") => (
+                    core::mem::offset_of!(AffineRows, r2),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("ProjectiveMat4", "elements") => (
+                    core::mem::offset_of!(ProjectiveMat4, elements),
+                    core::mem::size_of::<[f32; 16]>(),
+                ),
+                ("VertexPosUv", "position") => (
+                    core::mem::offset_of!(VertexPosUv, position),
+                    core::mem::size_of::<[f32; 3]>(),
+                ),
+                ("VertexPosUv", "uv") => (
+                    core::mem::offset_of!(VertexPosUv, uv),
+                    core::mem::size_of::<[f32; 2]>(),
+                ),
+                ("VertexPosNormalUv", "position") => (
+                    core::mem::offset_of!(VertexPosNormalUv, position),
+                    core::mem::size_of::<[f32; 3]>(),
+                ),
+                ("VertexPosNormalUv", "normal") => (
+                    core::mem::offset_of!(VertexPosNormalUv, normal),
+                    core::mem::size_of::<[f32; 3]>(),
+                ),
+                ("VertexPosNormalUv", "uv") => (
+                    core::mem::offset_of!(VertexPosNormalUv, uv),
+                    core::mem::size_of::<[f32; 2]>(),
+                ),
+                ("VertexPosColor", "position") => (
+                    core::mem::offset_of!(VertexPosColor, position),
+                    core::mem::size_of::<[f32; 3]>(),
+                ),
+                ("VertexPosColor", "color") => (
+                    core::mem::offset_of!(VertexPosColor, color),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("InstanceRecord", "transform") => (
+                    core::mem::offset_of!(InstanceRecord, transform),
+                    core::mem::size_of::<AffineRows>(),
+                ),
+                ("InstanceRecord", "instance_id") => (
+                    core::mem::offset_of!(InstanceRecord, instance_id),
+                    core::mem::size_of::<u32>(),
+                ),
                 ("InstanceRecord", "_padding") => (52, 12),
-                ("DrawIndirectArgs", "vertex_count") => (core::mem::offset_of!(DrawIndirectArgs, vertex_count), core::mem::size_of::<u32>()),
-                ("DrawIndirectArgs", "instance_count") => (core::mem::offset_of!(DrawIndirectArgs, instance_count), core::mem::size_of::<u32>()),
-                ("DrawIndirectArgs", "first_vertex") => (core::mem::offset_of!(DrawIndirectArgs, first_vertex), core::mem::size_of::<u32>()),
-                ("DrawIndirectArgs", "first_instance") => (core::mem::offset_of!(DrawIndirectArgs, first_instance), core::mem::size_of::<u32>()),
-                ("DrawIndexedIndirectArgs", "index_count") => (core::mem::offset_of!(DrawIndexedIndirectArgs, index_count), core::mem::size_of::<u32>()),
-                ("DrawIndexedIndirectArgs", "instance_count") => (core::mem::offset_of!(DrawIndexedIndirectArgs, instance_count), core::mem::size_of::<u32>()),
-                ("DrawIndexedIndirectArgs", "first_index") => (core::mem::offset_of!(DrawIndexedIndirectArgs, first_index), core::mem::size_of::<u32>()),
-                ("DrawIndexedIndirectArgs", "base_vertex") => (core::mem::offset_of!(DrawIndexedIndirectArgs, base_vertex), core::mem::size_of::<i32>()),
-                ("DrawIndexedIndirectArgs", "first_instance") => (core::mem::offset_of!(DrawIndexedIndirectArgs, first_instance), core::mem::size_of::<u32>()),
+                ("DrawIndirectArgs", "vertex_count") => (
+                    core::mem::offset_of!(DrawIndirectArgs, vertex_count),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndirectArgs", "instance_count") => (
+                    core::mem::offset_of!(DrawIndirectArgs, instance_count),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndirectArgs", "first_vertex") => (
+                    core::mem::offset_of!(DrawIndirectArgs, first_vertex),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndirectArgs", "first_instance") => (
+                    core::mem::offset_of!(DrawIndirectArgs, first_instance),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndexedIndirectArgs", "index_count") => (
+                    core::mem::offset_of!(DrawIndexedIndirectArgs, index_count),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndexedIndirectArgs", "instance_count") => (
+                    core::mem::offset_of!(DrawIndexedIndirectArgs, instance_count),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndexedIndirectArgs", "first_index") => (
+                    core::mem::offset_of!(DrawIndexedIndirectArgs, first_index),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("DrawIndexedIndirectArgs", "base_vertex") => (
+                    core::mem::offset_of!(DrawIndexedIndirectArgs, base_vertex),
+                    core::mem::size_of::<i32>(),
+                ),
+                ("DrawIndexedIndirectArgs", "first_instance") => (
+                    core::mem::offset_of!(DrawIndexedIndirectArgs, first_instance),
+                    core::mem::size_of::<u32>(),
+                ),
                 ("ColorUniform", "rgba") => (0, COLOR_UNIFORM_BYTES),
-                ("MaterialParams", "color") => (core::mem::offset_of!(MaterialParams, color), core::mem::size_of::<[f32; 4]>()),
-                ("MaterialParams", "opacity") => (core::mem::offset_of!(MaterialParams, opacity), core::mem::size_of::<f32>()),
-                ("MaterialParams", "alpha_test") => (core::mem::offset_of!(MaterialParams, alpha_test), core::mem::size_of::<f32>()),
-                ("MaterialParams", "_pad0") => (core::mem::offset_of!(MaterialParams, _pad0), core::mem::size_of::<[u8; 8]>()),
-                ("MaterialParams", "map_transform") => (core::mem::offset_of!(MaterialParams, map_transform), core::mem::size_of::<AffineRows>()),
-                ("MaterialParams", "flags") => (core::mem::offset_of!(MaterialParams, flags), core::mem::size_of::<u32>()),
-                ("MaterialParams", "_pad1") => (core::mem::offset_of!(MaterialParams, _pad1), core::mem::size_of::<[u8; 12]>()),
+                ("MaterialParams", "color") => (
+                    core::mem::offset_of!(MaterialParams, color),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("MaterialParams", "opacity") => (
+                    core::mem::offset_of!(MaterialParams, opacity),
+                    core::mem::size_of::<f32>(),
+                ),
+                ("MaterialParams", "alpha_test") => (
+                    core::mem::offset_of!(MaterialParams, alpha_test),
+                    core::mem::size_of::<f32>(),
+                ),
+                ("MaterialParams", "_pad0") => (
+                    core::mem::offset_of!(MaterialParams, _pad0),
+                    core::mem::size_of::<[u8; 8]>(),
+                ),
+                ("MaterialParams", "map_transform") => (
+                    core::mem::offset_of!(MaterialParams, map_transform),
+                    core::mem::size_of::<AffineRows>(),
+                ),
+                ("MaterialParams", "flags") => (
+                    core::mem::offset_of!(MaterialParams, flags),
+                    core::mem::size_of::<u32>(),
+                ),
+                ("MaterialParams", "_pad1") => (
+                    core::mem::offset_of!(MaterialParams, _pad1),
+                    core::mem::size_of::<[u8; 12]>(),
+                ),
                 ("MeshUniforms", "model_view") => (0, 64),
                 ("MeshUniforms", "projection") => (64, 64),
                 ("MeshUniforms", "color") => (128, 16),
-                ("ToonMeshUniforms", "model_world") => (core::mem::offset_of!(ToonMeshUniforms, model_world), core::mem::size_of::<[f32; 16]>()),
-                ("ToonMeshUniforms", "projection") => (core::mem::offset_of!(ToonMeshUniforms, projection), core::mem::size_of::<[f32; 16]>()),
-                ("ToonMeshUniforms", "camera_view") => (core::mem::offset_of!(ToonMeshUniforms, camera_view), core::mem::size_of::<[f32; 16]>()),
-                ("ToonMeshUniforms", "model_normal_matrix") => (core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix), core::mem::size_of::<[[f32; 4]; 3]>()),
-                ("ToonMeshUniforms", "color") => (core::mem::offset_of!(ToonMeshUniforms, color), core::mem::size_of::<[f32; 4]>()),
-                ("ToonMeshUniforms", "light_direction") => (core::mem::offset_of!(ToonMeshUniforms, light_direction), core::mem::size_of::<[f32; 4]>()),
-                ("ToonMeshUniforms", "light_color") => (core::mem::offset_of!(ToonMeshUniforms, light_color), core::mem::size_of::<[f32; 4]>()),
-                ("ToonMeshUniforms", "params") => (core::mem::offset_of!(ToonMeshUniforms, params), core::mem::size_of::<[u32; 4]>()),
+                ("ToonMeshUniforms", "model_world") => (
+                    core::mem::offset_of!(ToonMeshUniforms, model_world),
+                    core::mem::size_of::<[f32; 16]>(),
+                ),
+                ("ToonMeshUniforms", "projection") => (
+                    core::mem::offset_of!(ToonMeshUniforms, projection),
+                    core::mem::size_of::<[f32; 16]>(),
+                ),
+                ("ToonMeshUniforms", "camera_view") => (
+                    core::mem::offset_of!(ToonMeshUniforms, camera_view),
+                    core::mem::size_of::<[f32; 16]>(),
+                ),
+                ("ToonMeshUniforms", "model_normal_matrix") => (
+                    core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix),
+                    core::mem::size_of::<[[f32; 4]; 3]>(),
+                ),
+                ("ToonMeshUniforms", "color") => (
+                    core::mem::offset_of!(ToonMeshUniforms, color),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("ToonMeshUniforms", "light_direction") => (
+                    core::mem::offset_of!(ToonMeshUniforms, light_direction),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("ToonMeshUniforms", "light_color") => (
+                    core::mem::offset_of!(ToonMeshUniforms, light_color),
+                    core::mem::size_of::<[f32; 4]>(),
+                ),
+                ("ToonMeshUniforms", "params") => (
+                    core::mem::offset_of!(ToonMeshUniforms, params),
+                    core::mem::size_of::<[u32; 4]>(),
+                ),
                 (r, f) => panic!("Unknown record/field: {r}.{f}"),
             };
 
@@ -2459,11 +2628,17 @@ mod tests {
             ("AffineRows", core::mem::size_of::<AffineRows>()),
             ("ProjectiveMat4", core::mem::size_of::<ProjectiveMat4>()),
             ("VertexPosUv", core::mem::size_of::<VertexPosUv>()),
-            ("VertexPosNormalUv", core::mem::size_of::<VertexPosNormalUv>()),
+            (
+                "VertexPosNormalUv",
+                core::mem::size_of::<VertexPosNormalUv>(),
+            ),
             ("VertexPosColor", core::mem::size_of::<VertexPosColor>()),
             ("InstanceRecord", InstanceRecord::BYTE_SIZE),
             ("DrawIndirectArgs", core::mem::size_of::<DrawIndirectArgs>()),
-            ("DrawIndexedIndirectArgs", core::mem::size_of::<DrawIndexedIndirectArgs>()),
+            (
+                "DrawIndexedIndirectArgs",
+                core::mem::size_of::<DrawIndexedIndirectArgs>(),
+            ),
             ("ColorUniform", COLOR_UNIFORM_BYTES),
             ("MaterialParams", core::mem::size_of::<MaterialParams>()),
             ("MeshUniforms", MESH_UNIFORMS_BYTES),
@@ -2527,9 +2702,15 @@ mod tests {
         assert_eq!(core::mem::offset_of!(ToonMeshUniforms, model_world), 0);
         assert_eq!(core::mem::offset_of!(ToonMeshUniforms, projection), 64);
         assert_eq!(core::mem::offset_of!(ToonMeshUniforms, camera_view), 128);
-        assert_eq!(core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix), 192);
+        assert_eq!(
+            core::mem::offset_of!(ToonMeshUniforms, model_normal_matrix),
+            192
+        );
         assert_eq!(core::mem::offset_of!(ToonMeshUniforms, color), 240);
-        assert_eq!(core::mem::offset_of!(ToonMeshUniforms, light_direction), 256);
+        assert_eq!(
+            core::mem::offset_of!(ToonMeshUniforms, light_direction),
+            256
+        );
         assert_eq!(core::mem::offset_of!(ToonMeshUniforms, light_color), 272);
         assert_eq!(core::mem::offset_of!(ToonMeshUniforms, params), 288);
 
@@ -2540,7 +2721,9 @@ mod tests {
         assert_eq!(restored, default_uniforms);
 
         let mut slice_buf = [0u8; 304];
-        default_uniforms.write_to_slice(&mut slice_buf).expect("write ok");
+        default_uniforms
+            .write_to_slice(&mut slice_buf)
+            .expect("write ok");
         let read_back = ToonMeshUniforms::read_from_slice(&slice_buf).expect("read ok");
         assert_eq!(read_back, default_uniforms);
 
@@ -2548,19 +2731,21 @@ mod tests {
         let mut short_buf = [0u8; 300];
         assert_eq!(
             default_uniforms.write_to_slice(&mut short_buf),
-            Err(LayoutError::BufferTooSmall { required: 304, provided: 300 })
+            Err(LayoutError::BufferTooSmall {
+                required: 304,
+                provided: 300
+            })
         );
         assert_eq!(
             ToonMeshUniforms::read_from_slice(&short_buf),
-            Err(LayoutError::BufferTooSmall { required: 304, provided: 300 })
+            Err(LayoutError::BufferTooSmall {
+                required: 304,
+                provided: 300
+            })
         );
 
         // Normal matrix padding helper verification
-        let mat3_raw = [
-            1.0, 2.0, 3.0,
-            4.0, 5.0, 6.0,
-            7.0, 8.0, 9.0,
-        ];
+        let mat3_raw = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
         let padded = ToonMeshUniforms::pad_normal_matrix(&mat3_raw);
         assert_eq!(padded[0], [1.0, 2.0, 3.0, 0.0]);
         assert_eq!(padded[1], [4.0, 5.0, 6.0, 0.0]);
@@ -2571,5 +2756,3 @@ mod tests {
         assert_eq!(custom.unpad_normal_matrix(), mat3_raw);
     }
 }
-
-

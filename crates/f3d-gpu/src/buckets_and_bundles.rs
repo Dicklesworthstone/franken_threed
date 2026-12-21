@@ -391,7 +391,9 @@ impl RenderBundleCache {
         if !allow_bundle_by_cost {
             self.excluded_count += 1;
             return BundleLookupOutcome::Excluded {
-                reason: String::from("bundle rebuild cost exceeds direct encode savings on this profile"),
+                reason: String::from(
+                    "bundle rebuild cost exceeds direct encode savings on this profile",
+                ),
             };
         }
 

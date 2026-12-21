@@ -312,7 +312,8 @@ impl CsmStaticCacheState {
         }
 
         let is_new = self.casters[idx].is_none();
-        let state = self.casters[idx].get_or_insert_with(|| CasterMobilityState::new(slot, never_promote));
+        let state =
+            self.casters[idx].get_or_insert_with(|| CasterMobilityState::new(slot, never_promote));
 
         if is_new && state.class == CasterClass::Static {
             self.static_dirty_mask |= mask;
@@ -467,7 +468,10 @@ mod tests {
 
         // Frame 0: initial build populates static atlas, zero working atlas needed.
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(0, false, false, 0b111), CasterClass::Static);
+        assert_eq!(
+            cache.record_caster_frame(0, false, false, 0b111),
+            CasterClass::Static
+        );
         let s0 = [
             cache.update_guard_band(0, [0.0, 0.0, 0.0], 5.0, light_dir, [0, 0]),
             cache.update_guard_band(1, [0.0, 0.0, 0.0], 20.0, light_dir, [0, 0]),
@@ -481,7 +485,10 @@ mod tests {
 
         // Frame 1: stationary camera & caster -> 0 rebuilds, 3 hits, 0 working atlas.
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(0, false, false, 0b111), CasterClass::Static);
+        assert_eq!(
+            cache.record_caster_frame(0, false, false, 0b111),
+            CasterClass::Static
+        );
         let s1 = [
             cache.update_guard_band(0, [0.1, 0.0, 0.0], 5.0, light_dir, [1, 0]),
             cache.update_guard_band(1, [0.1, 0.0, 0.0], 20.0, light_dir, [0, 0]),
@@ -489,7 +496,11 @@ mod tests {
         ];
         let p1 = cache.plan_frame(s1, false);
         assert!(!p1.working_atlas_needed);
-        assert!(p1.cascades.iter().all(|c| !c.rebuild_static && !c.copy_static_to_working));
+        assert!(
+            p1.cascades
+                .iter()
+                .all(|c| !c.rebuild_static && !c.copy_static_to_working)
+        );
         assert_eq!(cache.static_cascade_rebuilds, 3);
         assert_eq!(cache.static_cascade_hits, 3);
     }
@@ -502,7 +513,10 @@ mod tests {
         // Frame 0: static box (slot 0) + dynamic sphere (slot 1, starts moving)
         cache.begin_frame();
         cache.record_caster_frame(0, false, false, 0b111);
-        assert_eq!(cache.record_caster_frame(1, true, false, 0b001), CasterClass::Dynamic);
+        assert_eq!(
+            cache.record_caster_frame(1, true, false, 0b001),
+            CasterClass::Dynamic
+        );
         let s0 = [
             cache.update_guard_band(0, [0.0, 0.0, 0.0], 5.0, light_dir, [0, 0]),
             cache.update_guard_band(1, [0.0, 0.0, 0.0], 20.0, light_dir, [0, 0]),
@@ -517,7 +531,10 @@ mod tests {
         for _ in 1..=5 {
             cache.begin_frame();
             cache.record_caster_frame(0, false, false, 0b111);
-            assert_eq!(cache.record_caster_frame(1, true, false, 0b001), CasterClass::Dynamic);
+            assert_eq!(
+                cache.record_caster_frame(1, true, false, 0b001),
+                CasterClass::Dynamic
+            );
             let s = [CascadeScrollUpdate::NoChange; 3];
             let p = cache.plan_frame(s, false);
             assert!(p.working_atlas_needed);
@@ -533,7 +550,10 @@ mod tests {
 
         // Mutating the static box (slot 0) in cascade 1 invalidates immediately on that exact frame!
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(0, true, false, 0b010), CasterClass::Dynamic);
+        assert_eq!(
+            cache.record_caster_frame(0, true, false, 0b010),
+            CasterClass::Dynamic
+        );
         cache.record_caster_frame(1, true, false, 0b001);
         let p_mut = cache.plan_frame([CascadeScrollUpdate::NoChange; 3], false);
         assert!(p_mut.cascades[0].rebuild_static);
@@ -548,44 +568,77 @@ mod tests {
 
         // Initial static placement.
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Static);
+        assert_eq!(
+            cache.record_caster_frame(7, false, false, 0b001),
+            CasterClass::Static
+        );
 
         // 1st demotion -> cooldown 16 frames.
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, true, false, 0b001), CasterClass::Dynamic);
+        assert_eq!(
+            cache.record_caster_frame(7, true, false, 0b001),
+            CasterClass::Dynamic
+        );
         assert_eq!(cache.caster_state(7).unwrap().cooldown_threshold, 16);
         for _ in 0..15 {
             cache.begin_frame();
-            assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Dynamic);
+            assert_eq!(
+                cache.record_caster_frame(7, false, false, 0b001),
+                CasterClass::Dynamic
+            );
         }
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Static);
+        assert_eq!(
+            cache.record_caster_frame(7, false, false, 0b001),
+            CasterClass::Static
+        );
 
         // 2nd demotion -> cooldown 64 frames.
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, true, false, 0b001), CasterClass::Dynamic);
+        assert_eq!(
+            cache.record_caster_frame(7, true, false, 0b001),
+            CasterClass::Dynamic
+        );
         assert_eq!(cache.caster_state(7).unwrap().cooldown_threshold, 64);
         for _ in 0..63 {
             cache.begin_frame();
-            assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Dynamic);
+            assert_eq!(
+                cache.record_caster_frame(7, false, false, 0b001),
+                CasterClass::Dynamic
+            );
         }
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Static);
+        assert_eq!(
+            cache.record_caster_frame(7, false, false, 0b001),
+            CasterClass::Static
+        );
 
         // 3rd demotion -> cooldown 256 frames.
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, true, false, 0b001), CasterClass::Dynamic);
+        assert_eq!(
+            cache.record_caster_frame(7, true, false, 0b001),
+            CasterClass::Dynamic
+        );
         assert_eq!(cache.caster_state(7).unwrap().cooldown_threshold, 256);
         for _ in 0..255 {
             cache.begin_frame();
-            assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Dynamic);
+            assert_eq!(
+                cache.record_caster_frame(7, false, false, 0b001),
+                CasterClass::Dynamic
+            );
         }
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, false, false, 0b001), CasterClass::Static);
+        assert_eq!(
+            cache.record_caster_frame(7, false, false, 0b001),
+            CasterClass::Static
+        );
 
         // 4th demotion -> permanently PinnedDynamic (never promoted again).
         cache.begin_frame();
-        assert_eq!(cache.record_caster_frame(7, true, false, 0b001), CasterClass::PinnedDynamic);
+        assert_eq!(
+            cache.record_caster_frame(7, true, false, 0b001),
+            CasterClass::PinnedDynamic
+        );
         for _ in 0..512 {
             cache.begin_frame();
             assert_eq!(

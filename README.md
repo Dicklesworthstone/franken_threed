@@ -370,8 +370,11 @@ sampling. Submerged light return uses the panel mean.
 Thin features and non-affine UVs remain approximate.
 Queued Studio frames retain published lighting maps with their UV
 transforms. An off-camera light can use that copy without consuming
-the camera's pending texture updates. WebGL row edits use the atlas
-texel centers. The room solver reads RGBA8 data and canvas-readable
+the camera's pending texture updates. For data maps and panoramas, full
+uploads average source pixels in linear light by the area they cover
+when reducing either axis by up to 4×. Larger reductions use four
+staggered samples per axis. Partial WebGL row edits use the atlas texel
+centers. The room solver reads RGBA8 data and canvas-readable
 images. Linear RGBA float and half-float emission maps use the sky’s
 RGB9E5 encoding, as do color maps on opaque `MeshBasicMaterial` panels.
 Each texel shares one exponent across RGB, with values capped at 65,408.

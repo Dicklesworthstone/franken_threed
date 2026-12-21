@@ -73,19 +73,31 @@ fn integration_codec_closure_feeds_upstream_verifier_rule6_and_route_attribution
             ..Default::default()
         },
     );
-    assert!(pass_report.passed, "violations: {:?}", pass_report.violations);
+    assert!(
+        pass_report.passed,
+        "violations: {:?}",
+        pass_report.violations
+    );
 
     // Dropping a required runtime codec MUST trigger Rule 6 (incomplete_runtime_closure):
     let fail_report = verify_upstream_manifest(
         &manifest,
         &UpstreamVerifyInputs {
-            required_runtime_items: vec!["codec:gltf".into(), "codec:draco".into(), "codec:ktx2".into()],
+            required_runtime_items: vec![
+                "codec:gltf".into(),
+                "codec:draco".into(),
+                "codec:ktx2".into(),
+            ],
             included_runtime_items: vec!["codec:gltf".into()],
             ..Default::default()
         },
     );
     assert!(!fail_report.passed);
-    assert!(fail_report.violations_by_rule.contains_key("incomplete_runtime_closure"));
+    assert!(
+        fail_report
+            .violations_by_rule
+            .contains_key("incomplete_runtime_closure")
+    );
 
     // 2. F3D-07.6 RouteAttributionTracker -> F3D-18a.5 apply_lane_evidence:
     let mut tracker = RouteAttributionTracker::new(ExecutionLane::ForcedNewBackend, 8);
@@ -98,7 +110,11 @@ fn integration_codec_closure_feeds_upstream_verifier_rule6_and_route_attribution
             declared_exact_gl_contract: false,
         })
         .unwrap();
-    assert!(tracker.expect_route_new_backend("loaders:gpu_upload").is_ok());
+    assert!(
+        tracker
+            .expect_route_new_backend("loaders:gpu_upload")
+            .is_ok()
+    );
 
     let (transitions, violations) = apply_lane_evidence(
         &mut manifest,
@@ -131,7 +147,8 @@ fn integration_standalone_html_packer_is_bit_deterministic_under_build_cache_ver
     let mut shaders = BTreeMap::new();
     shaders.insert(
         "toon.wgsl".into(),
-        "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.2, 0.8, 0.4, 1.0); }".into(),
+        "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.2, 0.8, 0.4, 1.0); }"
+            .into(),
     );
     let pack_input = StandalonePackInput {
         title: "H1 Deterministic Build Proof".into(),

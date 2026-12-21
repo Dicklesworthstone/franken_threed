@@ -4487,6 +4487,22 @@ const linearByte=Float32Array.from({length:256},(_,i)=>{
   const c=i/255;
   return 255*(c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);
 });
+// At e.g. 192 -> 128 a center tap misses every third source texel.
+// Integrate exact overlaps up to a four-texel footprint (at most five
+// taps). Weights use integer units of 1/target and sum to source.
+// Integral reductions already cover every texel. Wider footprints keep
+// their bounded, phase-varied samples below.
+function fractionalSpans(source,target){
+  if(source<=target || source>4*target || source%target===0)return null;
+  return Array.from({length:target},(_,x)=>{
+    const start=x*source,end=start+source,first=Math.floor(start/target),weights=[];
+    for(let j=first;j*target<end;j++){
+      weights.push(Math.min(end,(j+1)*target)-Math.max(start,j*target));
+    }
+    return {first,weights};
+  });
+}
+
 function imageSource(texture,targetWidth,targetHeight,pitch=0,premultiply=null) {
   const image=texture.image, w=image?.width, h=image?.height;
   if(!w || !h || texture.isVideoTexture || texture.isCompressedTexture)return null;
@@ -4505,12 +4521,14 @@ function imageSource(texture,targetWidth,targetHeight,pitch=0,premultiply=null) 
   }
   if(!image.data)return {data,width:targetWidth,height:targetHeight,premultiply};
   // Point sampling a 512px tile at every fourth texel can erase *all*
-  // grout lines. Integrate the footprint in linear light, up to 4x4 taps.
+  // grout lines. Integrate the footprint in linear light.
   const nx=Math.min(4,Math.floor(w/targetWidth)),ny=Math.min(4,Math.floor(h/targetHeight));
-  if(nx<2 && ny<2)return {data,width:w,height:h,pitch,premultiply};
+  const cols=fractionalSpans(w,targetWidth),rows=fractionalSpans(h,targetHeight);
+  if(nx<2 && ny<2 && !cols && !rows)return {data,width:w,height:h,pitch,premultiply};
   const width=Math.min(w,targetWidth),height=Math.min(h,targetHeight);
-  const out=new Uint8Array(width*height*4),sum=new Float32Array(4);
+  const out=new Uint8Array(width*height*4),sum=cols||rows?new Float64Array(4):new Float32Array(4);
   const dx=Math.max(1,nx),dy=Math.max(1,ny),srgb=texture.colorSpace==='srgb';
+  const area=(cols?w:dx)*(rows?h:dy);
   for(let y=0;y<height;y++)for(let x=0;x<width;x++){
     sum.fill(0);
     // When a stratum covers several source texels, a fixed center can
@@ -4518,17 +4536,19 @@ function imageSource(texture,targetWidth,targetHeight,pitch=0,premultiply=null) 
     // them across the output so the four taps still span the footprint.
     const fx=w>4*width?((13*x+37*y&127)+.5)/128:.5;
     const fy=h>4*height?((43*x+19*y&127)+.5)/128:.5;
-    for(let j=0;j<dy;j++)for(let i=0;i<dx;i++){
-      const u=Math.floor((x+(i+(i&1?1-fx:fx))/dx)*w/width);
-      const v=Math.floor((y+(j+(j&1?1-fy:fy))/dy)*h/height);
+    const cx=cols?.[x],cy=rows?.[y];
+    for(let j=0;j<(cy?.weights.length??dy);j++)for(let i=0;i<(cx?.weights.length??dx);i++){
+      const u=cx?cx.first+i:Math.floor((x+(i+(i&1?1-fx:fx))/dx)*w/width);
+      const v=cy?cy.first+j:Math.floor((y+(j+(j&1?1-fy:fy))/dy)*h/height);
+      const weight=(cx?cx.weights[i]:1)*(cy?cy.weights[j]:1);
       const src=v*(pitch||4*w)+4*u;
       for(let c=0;c<4;c++){
         const t=premultiply && c<3?premultiply(data[src+c]*data[src+3]/255):data[src+c];
-        sum[c]+=srgb && c<3?linearByte[t]:t;
+        sum[c]+=weight*(srgb && c<3?linearByte[t]:t);
       }
     }
     for(let c=0;c<4;c++){
-      let t=sum[c]/(dx*dy);
+      let t=sum[c]/area;
       if(srgb && c<3)t=t<=0.0031308*255?12.92*t:255*(1.055*(t/255)**(1/2.4)-0.055);
       out[4*(y*width+x)+c]=Math.round(t);
     }
@@ -4695,7 +4715,7 @@ function skyCapOptions(pixels,w,at,peak,total){
   return [fit,fallback];
 }
 
-function hdrPixels(texture,w,h,sky,previous,ranged) {
+function hdrPixels(texture,w,h,sky,previous,ranged,flip=texture.flipY) {
   const {data:source,width,height}=texture.image;
   // Half-float input is a Uint16Array, including on engines without
   // Float16Array. Decode its actual subview, never the entire backing store.
@@ -4709,7 +4729,8 @@ function hdrPixels(texture,w,h,sky,previous,ranged) {
   const mean=[0,0,0];
   const nx=Math.max(1,Math.min(4,Math.floor(width/w)));
   const ny=Math.max(1,Math.min(4,Math.floor(height/h)));
-  const weight=1/(nx*ny);
+  const cols=ranged?null:fractionalSpans(width,w),rows=ranged?null:fractionalSpans(height,h);
+  const weight=1/((cols?width:nx)*(rows?height:ny));
   const rgb=[0,0,0];
   function add(src,amount){
     for(let k=0;k<3;k++){
@@ -4734,7 +4755,7 @@ function hdrPixels(texture,w,h,sky,previous,ranged) {
   }
   let total=0;
   for(let y=0;y<h;y++){
-    const row=texture.flipY?h-y-1:y;
+    const row=flip?h-y-1:y;
     const area=sky?Math.sin(Math.PI*(y+0.5)/h):0;
     total+=area*w;
     for(let x=0;x<w;x++){
@@ -4745,10 +4766,11 @@ function hdrPixels(texture,w,h,sky,previous,ranged) {
         rgb.fill(0);
         const fx=width>4*w?((13*x+37*row&127)+.5)/128:.5;
         const fy=height>4*h?((43*x+19*row&127)+.5)/128:.5;
-        for(let j=0;j<ny;j++)for(let i=0;i<nx;i++){
-          const u=Math.floor((x+(i+(i&1?1-fx:fx))/nx)*width/w);
-          const v=Math.floor((row+(j+(j&1?1-fy:fy))/ny)*height/h);
-          if(!add(4*(v*width+u),weight))return null;
+        const cx=cols?.[x],cy=rows?.[row];
+        for(let j=0;j<(cy?.weights.length??ny);j++)for(let i=0;i<(cx?.weights.length??nx);i++){
+          const u=cx?cx.first+i:Math.floor((x+(i+(i&1?1-fx:fx))/nx)*width/w);
+          const v=cy?cy.first+j:Math.floor((row+(j+(j&1?1-fy:fy))/ny)*height/h);
+          if(!add(4*(v*width+u),weight*(cx?cx.weights[i]:1)*(cy?cy.weights[j]:1)))return null;
         }
         pixels[y*w+x]=packRadiance(rgb[0],rgb[1],rgb[2]);
       }
@@ -4867,8 +4889,22 @@ function updateMapRows(texture,previous,pitch,premultiply){
   return {data:pixels,width:128,height:128};
 }
 
+// Only use full-image filtering if every source component was published.
+// A one-row GL write never flips, even when these rows cover the image.
+function completeRows(texture){
+  const {width,height}=texture.image??{},stride=4*width;
+  if(!(width>128 || height>128) || texture.updateRanges.length<height)return false;
+  let end=0;
+  for(const {start,count} of texture.updateRanges.slice().sort((a,b)=>a.start-b.start)){
+    if(start<0 || start>end || count<0 || start%stride+count>stride)return false;
+    end=Math.max(end,start+count);
+  }
+  return end===stride*height;
+}
+
 function mapPixels(texture,previous,ranged,webgl) {
-  if(linearHdr(texture))return hdrPixels(texture,128,128,false,previous,ranged);
+  const partial=ranged && !completeRows(texture);
+  if(linearHdr(texture))return hdrPixels(texture,128,128,false,previous,partial,!ranged && texture.flipY);
   const decoded=webgl && typeof ImageBitmap==='function' && texture.image instanceof ImageBitmap;
   const typed=texture.isDataTexture;
   // Apply requested upload conversion in encoded bytes, before sRGB
@@ -4877,7 +4913,7 @@ function mapPixels(texture,previous,ranged,webgl) {
   const premultiply=multiply?(typed?Math.trunc:Math.round):null;
   const row=4*texture.image?.width;
   const pitch=typed && webgl && texture.unpackAlignment===8?Math.ceil(row/8)*8:row;
-  const source=ranged?updateMapRows(texture,previous,pitch,premultiply):imageSource(texture,128,128,pitch,premultiply);
+  const source=partial?updateMapRows(texture,previous,pitch,premultiply):imageSource(texture,128,128,pitch,premultiply);
   if(!source)return null;
   const {data,width,height,premultiply:convert}=source;
   // WebGL receives a decoded bitmap in its authored orientation. A WebGPU

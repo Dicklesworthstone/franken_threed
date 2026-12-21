@@ -310,10 +310,8 @@ pub fn read_ingested_bundle_value(
                         if let Some(s) = c.as_str() {
                             Some((String::from(s), None))
                         } else if let Some(obj) = c.as_object() {
-                            let name = obj
-                                .get("name")
-                                .and_then(|n| n.as_str())
-                                .map(String::from)?;
+                            let name =
+                                obj.get("name").and_then(|n| n.as_str()).map(String::from)?;
                             let super_cls = obj
                                 .get("super_class")
                                 .or_else(|| obj.get("superClass"))
@@ -407,7 +405,8 @@ pub fn read_ingested_bundle_value(
                 if specifier.ends_with("objects/MarchingCubes.js")
                     || resolved_id.ends_with("/examples/jsm/objects/MarchingCubes.js")
                 {
-                    let pinned_unmodified = resolved_id.contains("/upstream/three.js/examples/jsm/objects/MarchingCubes.js");
+                    let pinned_unmodified = resolved_id
+                        .contains("/upstream/three.js/examples/jsm/objects/MarchingCubes.js");
                     let _ = ir.objects.push(IrObject {
                         name: String::from("MarchingCubes"),
                         module: mid,

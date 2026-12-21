@@ -138,7 +138,9 @@ fn lint_emitted_js_text(js_src: &str, span: &SourceSpan, violations: &mut Vec<Sy
         {
             violations.push(SyncViolation {
                 kind: SyncViolationKind::AwaitOrPromiseSuspension,
-                detail: format!("emitted synchronous glue contains illegal async/await: '{trimmed}'"),
+                detail: format!(
+                    "emitted synchronous glue contains illegal async/await: '{trimmed}'"
+                ),
                 span: line_span,
             });
         } else if trimmed.contains("setTimeout")
@@ -147,19 +149,16 @@ fn lint_emitted_js_text(js_src: &str, span: &SourceSpan, violations: &mut Vec<Sy
         {
             violations.push(SyncViolation {
                 kind: SyncViolationKind::TimerOrHostYield,
-                detail: format!("emitted synchronous glue contains illegal timer/yield: '{trimmed}'"),
+                detail: format!(
+                    "emitted synchronous glue contains illegal timer/yield: '{trimmed}'"
+                ),
                 span: line_span,
             });
         }
     }
 }
 
-fn walk_expr_sync(
-    ir: &SemanticIr,
-    eid: ExprId,
-    depth: usize,
-    violations: &mut Vec<SyncViolation>,
-) {
+fn walk_expr_sync(ir: &SemanticIr, eid: ExprId, depth: usize, violations: &mut Vec<SyncViolation>) {
     if depth >= MAX_SYNC_WALK_DEPTH {
         return;
     }
@@ -187,12 +186,7 @@ fn walk_expr_sync(
     }
 }
 
-fn walk_stmt_sync(
-    ir: &SemanticIr,
-    sid: StmtId,
-    depth: usize,
-    violations: &mut Vec<SyncViolation>,
-) {
+fn walk_stmt_sync(ir: &SemanticIr, sid: StmtId, depth: usize, violations: &mut Vec<SyncViolation>) {
     if depth >= MAX_SYNC_WALK_DEPTH {
         return;
     }

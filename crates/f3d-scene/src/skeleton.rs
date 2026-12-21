@@ -28,8 +28,14 @@ pub enum SkeletonBatchError {
 impl fmt::Display for SkeletonBatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LengthMismatch { world_count, inverse_count } => {
-                write!(f, "skeleton bone count mismatch: {world_count} world vs {inverse_count} inverse")
+            Self::LengthMismatch {
+                world_count,
+                inverse_count,
+            } => {
+                write!(
+                    f,
+                    "skeleton bone count mismatch: {world_count} world vs {inverse_count} inverse"
+                )
             }
             Self::NonAffineBone { bone_index, layout } => {
                 write!(f, "bone {bone_index} transform is non-affine: {layout}")
@@ -80,7 +86,11 @@ pub fn evaluate_skeleton_palette_affine(
         });
     }
     let mut out = Vec::with_capacity(bone_world_matrices.len());
-    for (bone_index, (world, inv_bind)) in bone_world_matrices.iter().zip(bone_inverses.iter()).enumerate() {
+    for (bone_index, (world, inv_bind)) in bone_world_matrices
+        .iter()
+        .zip(bone_inverses.iter())
+        .enumerate()
+    {
         let mut local_bone = Matrix4::identity();
         local_bone.multiply_matrices(inv_mesh_world, world);
         let mut final_mat = Matrix4::identity();
@@ -125,7 +135,8 @@ mod tests {
         assert!((mat4s[0][12] - 2.0).abs() < 1e-6);
         assert!(mat4s[0][13].abs() < 1e-6);
 
-        let affines = evaluate_skeleton_palette_affine(&inv_root, &[bone_world], &[bone_inv]).unwrap();
+        let affines =
+            evaluate_skeleton_palette_affine(&inv_root, &[bone_world], &[bone_inv]).unwrap();
         assert_eq!(affines.len(), 1);
         assert!((affines[0].r0[3] - 2.0).abs() < 1e-6);
         assert!(affines[0].r1[3].abs() < 1e-6);

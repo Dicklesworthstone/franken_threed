@@ -157,7 +157,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
-  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, selectRoomPanel = null, selectRoomSky = null} = {}) {
+  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, webgpuMaps = false,
+  selectRoomPanel = null, selectRoomSky = null} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
     fail('LIMIT', 'Invalid native scene capture capacity');
   const sortObjects = sortState ? sortState.sortObjects : renderer?.sortObjects === true;
@@ -176,6 +177,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !texture.isFramebufferTexture && !texture.isExternalTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
     if (!hasThreeNativeTexture(material, sampled2D)) return false;
+    // The Studio WebGPU owner uploads the full image and leaves WebGL
+    // row hints alone, just like r186 WebGPUTextureUtils. Switching to
+    // sampled history here would also drop the room on every later draw.
+    const studioPixels = texture => webgpuMaps && Object.getPrototypeOf(texture) === three.DataTexture.prototype &&
+      texture.format === three.RGBAFormat && (texture.type === three.UnsignedByteType ||
+        texture.type === three.HalfFloatType || texture.type === three.FloatType) &&
+      (dataProperty(material, 'map') === texture || dataProperty(material, 'emissiveMap') === texture);
     if (preferFixedVisualPipeline && !hasThreeNativeTexture(material, texture =>
         sampled2D(texture) && (
           copied?.(texture) ||
@@ -188,7 +196,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           texture.format === three.RGIntegerFormat ||
           texture.format === three.RedIntegerFormat ||
           (texture.mipmaps?.length ?? 0) > 0 ||
-          (texture.updateRanges?.length ?? 0) > 0
+          (texture.updateRanges?.length ?? 0) > 0 && !studioPixels(texture)
         ))) {
       return false;
     }

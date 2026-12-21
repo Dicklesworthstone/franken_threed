@@ -39,7 +39,10 @@ impl fmt::Display for MegabufferError {
         match self {
             Self::ZeroSize => write!(f, "megabuffer allocation size must be > 0"),
             Self::InvalidAlignment { alignment } => {
-                write!(f, "megabuffer alignment must be a power of two >= 4, got {alignment}")
+                write!(
+                    f,
+                    "megabuffer alignment must be a power of two >= 4, got {alignment}"
+                )
             }
             Self::PoolExhausted {
                 requested,
@@ -49,7 +52,9 @@ impl fmt::Display for MegabufferError {
                 f,
                 "megabuffer exhausted: requested {requested} bytes (largest free {largest_free}, total free {total_free})"
             ),
-            Self::StaleAllocation => write!(f, "stale or cross-device megabuffer allocation handle"),
+            Self::StaleAllocation => {
+                write!(f, "stale or cross-device megabuffer allocation handle")
+            }
         }
     }
 }
@@ -133,7 +138,11 @@ impl MegabufferPool {
     }
 
     /// Allocates `size` bytes aligned to `alignment` (power-of-two, `>= 4`).
-    pub fn allocate(&mut self, size: u64, alignment: u64) -> Result<MegabufferAllocation, MegabufferError> {
+    pub fn allocate(
+        &mut self,
+        size: u64,
+        alignment: u64,
+    ) -> Result<MegabufferAllocation, MegabufferError> {
         if size == 0 {
             return Err(MegabufferError::ZeroSize);
         }
@@ -213,14 +222,14 @@ impl MegabufferPool {
             reserved_start,
             reserved_len: best_reserved_len,
         };
-        let raw_handle = self
-            .records
-            .insert(placeholder)
-            .map_err(|_| MegabufferError::PoolExhausted {
-                requested: padded_size,
-                largest_free: self.free_list.iter().map(|r| r.len).max().unwrap_or(0),
-                total_free: self.capacity.saturating_sub(self.used_bytes),
-            })?;
+        let raw_handle =
+            self.records
+                .insert(placeholder)
+                .map_err(|_| MegabufferError::PoolExhausted {
+                    requested: padded_size,
+                    largest_free: self.free_list.iter().map(|r| r.len).max().unwrap_or(0),
+                    total_free: self.capacity.saturating_sub(self.used_bytes),
+                })?;
         if remainder == 0 {
             self.free_list.remove(idx);
         } else {
@@ -266,7 +275,10 @@ impl MegabufferPool {
     }
 
     /// Looks up a live allocation, validating both slot generation and device generation.
-    pub fn get(&self, handle: GpuHandle<GeometryDomain>) -> Result<MegabufferAllocation, MegabufferError> {
+    pub fn get(
+        &self,
+        handle: GpuHandle<GeometryDomain>,
+    ) -> Result<MegabufferAllocation, MegabufferError> {
         let raw = handle
             .validate_device(self.device_generation)
             .map_err(|_| MegabufferError::StaleAllocation)?;
@@ -378,8 +390,14 @@ mod tests {
         assert!(pool.get(alloc.handle).is_ok());
 
         pool.reset_for_new_device(gen2);
-        assert_eq!(pool.get(alloc.handle), Err(MegabufferError::StaleAllocation));
-        assert_eq!(pool.free(alloc.handle), Err(MegabufferError::StaleAllocation));
+        assert_eq!(
+            pool.get(alloc.handle),
+            Err(MegabufferError::StaleAllocation)
+        );
+        assert_eq!(
+            pool.free(alloc.handle),
+            Err(MegabufferError::StaleAllocation)
+        );
         assert_eq!(pool.stats().largest_free_block, 1024);
     }
 }

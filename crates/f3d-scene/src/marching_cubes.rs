@@ -349,7 +349,8 @@ impl MarchingCubesKernel {
                         let contrib =
                             1.0 - ratio * ratio * ratio * (ratio * (ratio * 6.0 - 15.0) + 10.0);
                         let p = idx * 3;
-                        self.palette[p] = ((self.palette[p] as f64) + ball_color[0] * contrib) as f32;
+                        self.palette[p] =
+                            ((self.palette[p] as f64) + ball_color[0] * contrib) as f32;
                         self.palette[p + 1] =
                             ((self.palette[p + 1] as f64) + ball_color[1] * contrib) as f32;
                         self.palette[p + 2] =

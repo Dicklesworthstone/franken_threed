@@ -10,9 +10,9 @@
 //! Row 2: [e[2], e[6], e[10], e[14]]  (Z-axis basis + translation Z)
 //! ```
 
-use f3d_core::layout::{AffineRows, LayoutError};
 use crate::matrix4::Matrix4;
 use crate::vector3::Vector3;
+use f3d_core::layout::{AffineRows, LayoutError};
 
 /// A packed 3x4 affine matrix represented by three 4-element `f64` rows.
 #[repr(C)]
@@ -104,10 +104,8 @@ impl Affine3x4 {
     #[inline]
     pub const fn to_column_major(&self) -> [f64; 16] {
         [
-            self.r0[0], self.r1[0], self.r2[0], 0.0,
-            self.r0[1], self.r1[1], self.r2[1], 0.0,
-            self.r0[2], self.r1[2], self.r2[2], 0.0,
-            self.r0[3], self.r1[3], self.r2[3], 1.0,
+            self.r0[0], self.r1[0], self.r2[0], 0.0, self.r0[1], self.r1[1], self.r2[1], 0.0,
+            self.r0[2], self.r1[2], self.r2[2], 0.0, self.r0[3], self.r1[3], self.r2[3], 1.0,
         ]
     }
 
@@ -121,9 +119,24 @@ impl Affine3x4 {
     #[inline]
     pub const fn to_affine_rows(&self) -> AffineRows {
         AffineRows {
-            r0: [self.r0[0] as f32, self.r0[1] as f32, self.r0[2] as f32, self.r0[3] as f32],
-            r1: [self.r1[0] as f32, self.r1[1] as f32, self.r1[2] as f32, self.r1[3] as f32],
-            r2: [self.r2[0] as f32, self.r2[1] as f32, self.r2[2] as f32, self.r2[3] as f32],
+            r0: [
+                self.r0[0] as f32,
+                self.r0[1] as f32,
+                self.r0[2] as f32,
+                self.r0[3] as f32,
+            ],
+            r1: [
+                self.r1[0] as f32,
+                self.r1[1] as f32,
+                self.r1[2] as f32,
+                self.r1[3] as f32,
+            ],
+            r2: [
+                self.r2[0] as f32,
+                self.r2[1] as f32,
+                self.r2[2] as f32,
+                self.r2[3] as f32,
+            ],
         }
     }
 
@@ -131,9 +144,24 @@ impl Affine3x4 {
     #[inline]
     pub const fn from_affine_rows(rows: &AffineRows) -> Self {
         Self {
-            r0: [rows.r0[0] as f64, rows.r0[1] as f64, rows.r0[2] as f64, rows.r0[3] as f64],
-            r1: [rows.r1[0] as f64, rows.r1[1] as f64, rows.r1[2] as f64, rows.r1[3] as f64],
-            r2: [rows.r2[0] as f64, rows.r2[1] as f64, rows.r2[2] as f64, rows.r2[3] as f64],
+            r0: [
+                rows.r0[0] as f64,
+                rows.r0[1] as f64,
+                rows.r0[2] as f64,
+                rows.r0[3] as f64,
+            ],
+            r1: [
+                rows.r1[0] as f64,
+                rows.r1[1] as f64,
+                rows.r1[2] as f64,
+                rows.r1[3] as f64,
+            ],
+            r2: [
+                rows.r2[0] as f64,
+                rows.r2[1] as f64,
+                rows.r2[2] as f64,
+                rows.r2[3] as f64,
+            ],
         }
     }
 
@@ -166,13 +194,31 @@ impl Affine3x4 {
             return Err(LayoutError::NonAffineMatrix);
         }
 
-        let a00 = a.r0[0]; let a01 = a.r0[1]; let a02 = a.r0[2]; let a03 = a.r0[3];
-        let a10 = a.r1[0]; let a11 = a.r1[1]; let a12 = a.r1[2]; let a13 = a.r1[3];
-        let a20 = a.r2[0]; let a21 = a.r2[1]; let a22 = a.r2[2]; let a23 = a.r2[3];
+        let a00 = a.r0[0];
+        let a01 = a.r0[1];
+        let a02 = a.r0[2];
+        let a03 = a.r0[3];
+        let a10 = a.r1[0];
+        let a11 = a.r1[1];
+        let a12 = a.r1[2];
+        let a13 = a.r1[3];
+        let a20 = a.r2[0];
+        let a21 = a.r2[1];
+        let a22 = a.r2[2];
+        let a23 = a.r2[3];
 
-        let b00 = b.r0[0]; let b01 = b.r0[1]; let b02 = b.r0[2]; let b03 = b.r0[3];
-        let b10 = b.r1[0]; let b11 = b.r1[1]; let b12 = b.r1[2]; let b13 = b.r1[3];
-        let b20 = b.r2[0]; let b21 = b.r2[1]; let b22 = b.r2[2]; let b23 = b.r2[3];
+        let b00 = b.r0[0];
+        let b01 = b.r0[1];
+        let b02 = b.r0[2];
+        let b03 = b.r0[3];
+        let b10 = b.r1[0];
+        let b11 = b.r1[1];
+        let b12 = b.r1[2];
+        let b13 = b.r1[3];
+        let b20 = b.r2[0];
+        let b21 = b.r2[1];
+        let b22 = b.r2[2];
+        let b23 = b.r2[3];
 
         // Compute into locals first: receiver is only mutated after all computations succeed.
         let r0 = [
@@ -235,7 +281,9 @@ impl Affine3x4 {
     /// produces `NaN` when any coordinate is `Infinity`, yielding `NaN` point components.
     #[inline]
     pub fn transform_point(&self, p: [f64; 3]) -> [f64; 3] {
-        let x = p[0]; let y = p[1]; let z = p[2];
+        let x = p[0];
+        let y = p[1];
+        let z = p[2];
         let denom = 0.0 * x + 0.0 * y + 0.0 * z + 1.0;
         let w = 1.0 / denom;
         [
@@ -255,7 +303,9 @@ impl Affine3x4 {
     /// Transforms a 3D direction vector `(x, y, z)` ignoring translation (`w = 0.0`).
     #[inline]
     pub fn transform_vector(&self, v: [f64; 3]) -> [f64; 3] {
-        let x = v[0]; let y = v[1]; let z = v[2];
+        let x = v[0];
+        let y = v[1];
+        let z = v[2];
         [
             self.r0[0] * x + self.r0[1] * y + self.r0[2] * z,
             self.r1[0] * x + self.r1[1] * y + self.r1[2] * z,
@@ -275,13 +325,18 @@ impl Affine3x4 {
     /// Matches Three.js r186 `Matrix4.determinantAffine()`.
     #[inline]
     pub fn determinant(&self) -> f64 {
-        let n11 = self.r0[0]; let n12 = self.r0[1]; let n13 = self.r0[2];
-        let n21 = self.r1[0]; let n22 = self.r1[1]; let n23 = self.r1[2];
-        let n31 = self.r2[0]; let n32 = self.r2[1]; let n33 = self.r2[2];
+        let n11 = self.r0[0];
+        let n12 = self.r0[1];
+        let n13 = self.r0[2];
+        let n21 = self.r1[0];
+        let n22 = self.r1[1];
+        let n23 = self.r1[2];
+        let n31 = self.r2[0];
+        let n32 = self.r2[1];
+        let n33 = self.r2[2];
 
-        n11 * (n22 * n33 - n23 * n32) -
-        n12 * (n21 * n33 - n23 * n31) +
-        n13 * (n21 * n32 - n22 * n31)
+        n11 * (n22 * n33 - n23 * n32) - n12 * (n21 * n33 - n23 * n31)
+            + n13 * (n21 * n32 - n22 * n31)
     }
 
     /// Returns `true` if this transform contains reflection/negative scale (`determinant < 0.0`).

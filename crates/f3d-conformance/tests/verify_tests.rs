@@ -50,12 +50,20 @@ fn causal_trace_allows_independent_commutation_but_rejects_causal_inversion() {
     ];
 
     // Independent events `a` and `b` commute legally before `c`:
-    let commuted = vec![expected[1].clone(), expected[0].clone(), expected[2].clone()];
+    let commuted = vec![
+        expected[1].clone(),
+        expected[0].clone(),
+        expected[2].clone(),
+    ];
     let ok = compare_causal_traces(&expected, &commuted);
     assert!(ok.passed, "independent events must commute legally");
 
     // Causal inversion (`c` before its parent `b`) MUST fail:
-    let inverted = vec![expected[0].clone(), expected[2].clone(), expected[1].clone()];
+    let inverted = vec![
+        expected[0].clone(),
+        expected[2].clone(),
+        expected[1].clone(),
+    ];
     let bad = compare_causal_traces(&expected, &inverted);
     assert!(!bad.passed);
     assert_eq!(bad.divergences[0].kind, "causal_order_violation");
@@ -71,10 +79,12 @@ fn causal_trace_allows_independent_commutation_but_rejects_causal_inversion() {
     }];
     let empty_res = compare_causal_traces(&empty_id, &empty_id);
     assert!(!empty_res.passed);
-    assert!(empty_res
-        .divergences
-        .iter()
-        .all(|d| d.kind == "invalid_event_id"));
+    assert!(
+        empty_res
+            .divergences
+            .iter()
+            .all(|d| d.kind == "invalid_event_id")
+    );
 }
 
 #[test]

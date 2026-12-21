@@ -219,17 +219,31 @@ impl fmt::Display for HonestyViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NonParityVisualPreset(p) => {
-                write!(f, "non-parity visual preset '{}' cannot claim parity speedup", p.as_str())
+                write!(
+                    f,
+                    "non-parity visual preset '{}' cannot claim parity speedup",
+                    p.as_str()
+                )
             }
             Self::RouteCannotClaimAcceleration(r) => {
-                write!(f, "route '{}' cannot claim new-renderer acceleration", r.name())
+                write!(
+                    f,
+                    "route '{}' cannot claim new-renderer acceleration",
+                    r.name()
+                )
             }
             Self::NotHardwareVerified => {
-                write!(f, "hardware GPU verification required (fallback adapter rejected)")
+                write!(
+                    f,
+                    "hardware GPU verification required (fallback adapter rejected)"
+                )
             }
             Self::EmptyCellDenominator => write!(f, "benchmark cell denominator is zero"),
             Self::FailedCellsPresent { failed, total } => {
-                write!(f, "{failed}/{total} benchmark cells failed; speedup claim blocked")
+                write!(
+                    f,
+                    "{failed}/{total} benchmark cells failed; speedup claim blocked"
+                )
             }
             Self::EmptyWorkloadName => write!(f, "benchmark workload name cannot be empty"),
             Self::MalformedConfidenceInterval => {

@@ -996,10 +996,7 @@ pub fn render_verify_text(summary: &VerifySummary) -> String {
     let scored_tag = if summary.unscored { " [UNSCORED]" } else { "" };
     lines.push(format!(
         "f3d verify [{status}]{scored_tag}: case={} ({}/{} checkpoints passed, lane={:?})",
-        summary.case_id,
-        summary.passed_checkpoints,
-        summary.total_checkpoints,
-        summary.lane
+        summary.case_id, summary.passed_checkpoints, summary.total_checkpoints, summary.lane
     ));
     lines.push(format!(
         "  original={} candidate={} seed={} host={}",

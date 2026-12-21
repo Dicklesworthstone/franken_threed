@@ -1,12 +1,12 @@
 //! 2D infinite plane in 3D space in Hessian normal form matching Three.js r186 `Plane`.
 
-use core::fmt;
 use crate::box3::Box3;
 use crate::line3::Line3;
 use crate::matrix3::Matrix3;
 use crate::matrix4::Matrix4;
 use crate::sphere::Sphere;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// A 2D plane extending infinitely in 3D space represented in Hessian normal form
 /// by a unit length normal vector and a constant signed distance from the origin.
@@ -51,7 +51,11 @@ impl Plane {
     /// Evaluates `normal = *normal` and `constant = -point.dot(normal)`.
     /// Matches Three.js r186 `Plane.setFromNormalAndCoplanarPoint(normal, point)`.
     #[inline]
-    pub fn set_from_normal_and_coplanar_point(&mut self, normal: &Vector3, point: &Vector3) -> &mut Self {
+    pub fn set_from_normal_and_coplanar_point(
+        &mut self,
+        normal: &Vector3,
+        point: &Vector3,
+    ) -> &mut Self {
         self.normal = *normal;
         self.constant = -point.dot(&self.normal);
         self
@@ -188,7 +192,11 @@ impl Plane {
     /// An optional pre-computed normal matrix (inverse transpose of upper 3x3) can be passed.
     /// If `None`, it is derived from `matrix.get_normal_matrix()`.
     /// Matches Three.js r186 `Plane.applyMatrix4(matrix, optionalNormalMatrix)`.
-    pub fn apply_matrix4(&mut self, matrix: &Matrix4, optional_normal_matrix: Option<&Matrix3>) -> &mut Self {
+    pub fn apply_matrix4(
+        &mut self,
+        matrix: &Matrix4,
+        optional_normal_matrix: Option<&Matrix3>,
+    ) -> &mut Self {
         let normal_matrix = match optional_normal_matrix {
             Some(nm) => *nm,
             None => {
@@ -238,6 +246,10 @@ impl Default for Plane {
 
 impl fmt::Display for Plane {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Plane(normal: {}, constant: {})", self.normal, self.constant)
+        write!(
+            f,
+            "Plane(normal: {}, constant: {})",
+            self.normal, self.constant
+        )
     }
 }

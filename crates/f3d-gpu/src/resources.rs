@@ -322,8 +322,13 @@ impl GpuResourceRegistry {
     }
 
     /// Registers a new resource in [`ResourceLifecycleState::CpuExists`].
-    pub fn register_cpu(&mut self, kind: GpuResourceKind, bytes: u64) -> Result<ResourceId, ResourceError> {
-        let slot = u32::try_from(self.records.len()).map_err(|_| ResourceError::GenerationOverflow)?;
+    pub fn register_cpu(
+        &mut self,
+        kind: GpuResourceKind,
+        bytes: u64,
+    ) -> Result<ResourceId, ResourceError> {
+        let slot =
+            u32::try_from(self.records.len()).map_err(|_| ResourceError::GenerationOverflow)?;
         let id = ResourceId {
             slot,
             slot_generation: 1,
@@ -525,7 +530,8 @@ impl GpuResourceRegistry {
             if let ResourceLifecycleState::SubmittedInUse { epoch } = rec.state {
                 if epoch.get() <= acked_epoch.get() {
                     if let Some(req_ep) = rec.pending_retirement_epoch {
-                        if req_ep.get() <= acked_epoch.get() && rec.referenced_by_bundles.is_empty() {
+                        if req_ep.get() <= acked_epoch.get() && rec.referenced_by_bundles.is_empty()
+                        {
                             rec.state = ResourceLifecycleState::Retired;
                             rec.pending_retirement_epoch = None;
                             retired_now.push((rec.kind, rec.id, rec.bytes));
@@ -655,9 +661,8 @@ impl PipelineVariantCache {
             if delta >= 0 {
                 entry.pinned_by_bundles = entry.pinned_by_bundles.saturating_add(delta as u32);
             } else {
-                entry.pinned_by_bundles = entry
-                    .pinned_by_bundles
-                    .saturating_sub(delta.unsigned_abs());
+                entry.pinned_by_bundles =
+                    entry.pinned_by_bundles.saturating_sub(delta.unsigned_abs());
             }
         }
     }

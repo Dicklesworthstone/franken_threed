@@ -28,7 +28,9 @@ impl fmt::Display for UniformArenaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidConfiguration => "invalid uniform page alignment or byte budget",
-            Self::InvalidByteLength => "uniform pages and packets require positive four-byte lengths",
+            Self::InvalidByteLength => {
+                "uniform pages and packets require positive four-byte lengths"
+            }
             Self::InvalidRun => "uniform runs require a nonzero count and aligned slot size",
             Self::ByteBudgetExceeded => "uniform pages exceed the configured byte budget",
             Self::PageIndexOverflow => "uniform page index exceeds the host ABI",
@@ -81,13 +83,21 @@ impl UniformPageAllocator {
         {
             return Err(UniformArenaError::InvalidConfiguration);
         }
-        Ok(Self { alignment, max_bytes, allocated_bytes: 0, pages: Vec::new() })
+        Ok(Self {
+            alignment,
+            max_bytes,
+            allocated_bytes: 0,
+            pages: Vec::new(),
+        })
     }
 
     /// Appends a fully validated page batch without changing earlier cursors.
     /// Invalid lengths or an exceeded budget leave the entire batch unpublished.
     pub fn add_pages(&mut self, capacities: &[u32]) -> Result<(), UniformArenaError> {
-        let total_pages = self.pages.len().checked_add(capacities.len())
+        let total_pages = self
+            .pages
+            .len()
+            .checked_add(capacities.len())
             .ok_or(UniformArenaError::PageIndexOverflow)?;
         if total_pages > u32::MAX as usize {
             return Err(UniformArenaError::PageIndexOverflow);
@@ -97,20 +107,28 @@ impl UniformPageAllocator {
             if capacity == 0 || capacity % 4 != 0 {
                 return Err(UniformArenaError::InvalidByteLength);
             }
-            total = total.checked_add(u64::from(capacity))
+            total = total
+                .checked_add(u64::from(capacity))
                 .ok_or(UniformArenaError::ByteBudgetExceeded)?;
             if total > self.max_bytes {
                 return Err(UniformArenaError::ByteBudgetExceeded);
             }
         }
-        self.pages.extend(capacities.iter().map(|&capacity| Page { capacity, used: 0 }));
+        self.pages.extend(
+            capacities
+                .iter()
+                .map(|&capacity| Page { capacity, used: 0 }),
+        );
         self.allocated_bytes = total;
         Ok(())
     }
 
     /// Reserves the first fitting aligned range. Exhaustion returns `None` and
     /// does not consume any capacity; the host retains its existing error policy.
-    pub fn allocate(&mut self, byte_length: u32) -> Result<Option<UniformPageSlice>, UniformArenaError> {
+    pub fn allocate(
+        &mut self,
+        byte_length: u32,
+    ) -> Result<Option<UniformPageSlice>, UniformArenaError> {
         if byte_length == 0 || byte_length % 4 != 0 {
             return Err(UniformArenaError::InvalidByteLength);
         }
@@ -120,7 +138,10 @@ impl UniformPageAllocator {
             let end = offset + u64::from(byte_length);
             if end <= u64::from(page.capacity) {
                 page.used = end as u32;
-                return Ok(Some(UniformPageSlice { page_index: index as u32, byte_offset: offset as u32 }));
+                return Ok(Some(UniformPageSlice {
+                    page_index: index as u32,
+                    byte_offset: offset as u32,
+                }));
             }
         }
         Ok(None)
@@ -133,7 +154,11 @@ impl UniformPageAllocator {
     ///
     /// Invalid or exhausted requests leave every page cursor unchanged. The
     /// result has constant size even for a large count; no offset array is built.
-    pub fn allocate_run(&mut self, byte_stride: u32, count: u32) -> Result<Option<UniformPageRun>, UniformArenaError> {
+    pub fn allocate_run(
+        &mut self,
+        byte_stride: u32,
+        count: u32,
+    ) -> Result<Option<UniformPageRun>, UniformArenaError> {
         if byte_stride == 0 || byte_stride % 4 != 0 {
             return Err(UniformArenaError::InvalidByteLength);
         }
@@ -141,28 +166,38 @@ impl UniformPageAllocator {
             return Err(UniformArenaError::InvalidRun);
         }
         let byte_length = u64::from(byte_stride) * u64::from(count);
-        let Ok(byte_length) = u32::try_from(byte_length) else { return Ok(None) };
-        self.allocate(byte_length).map(|slice| slice.map(|slice| UniformPageRun {
-            page_index: slice.page_index,
-            byte_offset: slice.byte_offset,
-            byte_stride,
-            count,
-        }))
+        let Ok(byte_length) = u32::try_from(byte_length) else {
+            return Ok(None);
+        };
+        self.allocate(byte_length).map(|slice| {
+            slice.map(|slice| UniformPageRun {
+                page_index: slice.page_index,
+                byte_offset: slice.byte_offset,
+                byte_stride,
+                count,
+            })
+        })
     }
 
     /// Starts a fresh submission window while preserving every page identity.
     /// The host must first submit, or discard, the preceding window's commands.
     pub fn begin(&mut self) {
-        for page in &mut self.pages { page.used = 0; }
+        for page in &mut self.pages {
+            page.used = 0;
+        }
     }
 
     /// Total byte capacity of the currently published pages.
     #[must_use]
-    pub const fn allocated_bytes(&self) -> u64 { self.allocated_bytes }
+    pub const fn allocated_bytes(&self) -> u64 {
+        self.allocated_bytes
+    }
 
     /// Number of published host pages.
     #[must_use]
-    pub fn page_count(&self) -> usize { self.pages.len() }
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +205,10 @@ mod tests {
     use super::*;
 
     fn slice(page_index: u32, byte_offset: u32) -> Option<UniformPageSlice> {
-        Some(UniformPageSlice { page_index, byte_offset })
+        Some(UniformPageSlice {
+            page_index,
+            byte_offset,
+        })
     }
 
     #[test]
@@ -204,8 +242,14 @@ mod tests {
         let mut arena = UniformPageAllocator::new(16, 1024).unwrap();
         arena.add_pages(&[256]).unwrap();
         assert_eq!(arena.allocate(16).unwrap(), slice(0, 0));
-        assert_eq!(arena.add_pages(&[256, 3]), Err(UniformArenaError::InvalidByteLength));
-        assert_eq!(arena.add_pages(&[512, 512]), Err(UniformArenaError::ByteBudgetExceeded));
+        assert_eq!(
+            arena.add_pages(&[256, 3]),
+            Err(UniformArenaError::InvalidByteLength)
+        );
+        assert_eq!(
+            arena.add_pages(&[512, 512]),
+            Err(UniformArenaError::ByteBudgetExceeded)
+        );
         assert_eq!((arena.page_count(), arena.allocated_bytes()), (1, 256));
         assert_eq!(arena.allocate(16).unwrap(), slice(0, 16));
         arena.add_pages(&[768]).unwrap();
@@ -243,7 +287,10 @@ mod tests {
     #[test]
     fn configuration_and_empty_allocator_are_checked() {
         for alignment in [0, 2, 6, 0x2_0000_0000] {
-            assert!(matches!(UniformPageAllocator::new(alignment, 4096), Err(UniformArenaError::InvalidConfiguration)));
+            assert!(matches!(
+                UniformPageAllocator::new(alignment, 4096),
+                Err(UniformArenaError::InvalidConfiguration)
+            ));
         }
         assert!(UniformPageAllocator::new(4, 3).is_err());
         let mut arena = UniformPageAllocator::new(4, 4).unwrap();
@@ -257,9 +304,15 @@ mod tests {
         let mut arena = UniformPageAllocator::new(256, 4096).unwrap();
         arena.add_pages(&[512, 2048]).unwrap();
         assert_eq!(arena.allocate(4).unwrap(), slice(0, 0));
-        assert_eq!(arena.allocate_run(512, 3).unwrap(), Some(UniformPageRun {
-            page_index: 1, byte_offset: 0, byte_stride: 512, count: 3,
-        }));
+        assert_eq!(
+            arena.allocate_run(512, 3).unwrap(),
+            Some(UniformPageRun {
+                page_index: 1,
+                byte_offset: 0,
+                byte_stride: 512,
+                count: 3,
+            })
+        );
         assert_eq!(arena.allocate(256).unwrap(), slice(0, 256));
         assert_eq!(arena.allocate(512).unwrap(), slice(1, 1536));
         assert_eq!(arena.allocate(4).unwrap(), None);
@@ -270,14 +323,29 @@ mod tests {
         let mut arena = UniformPageAllocator::new(256, 1024).unwrap();
         arena.add_pages(&[1024]).unwrap();
         assert_eq!(arena.allocate(16).unwrap(), slice(0, 0));
-        assert_eq!(arena.allocate_run(3, 1), Err(UniformArenaError::InvalidByteLength));
-        assert_eq!(arena.allocate_run(16, 1), Err(UniformArenaError::InvalidRun));
-        assert_eq!(arena.allocate_run(256, 0), Err(UniformArenaError::InvalidRun));
+        assert_eq!(
+            arena.allocate_run(3, 1),
+            Err(UniformArenaError::InvalidByteLength)
+        );
+        assert_eq!(
+            arena.allocate_run(16, 1),
+            Err(UniformArenaError::InvalidRun)
+        );
+        assert_eq!(
+            arena.allocate_run(256, 0),
+            Err(UniformArenaError::InvalidRun)
+        );
         assert_eq!(arena.allocate_run(256, 4).unwrap(), None);
         assert_eq!(arena.allocate_run(256, u32::MAX).unwrap(), None);
-        assert_eq!(arena.allocate_run(256, 3).unwrap(), Some(UniformPageRun {
-            page_index: 0, byte_offset: 256, byte_stride: 256, count: 3,
-        }));
+        assert_eq!(
+            arena.allocate_run(256, 3).unwrap(),
+            Some(UniformPageRun {
+                page_index: 0,
+                byte_offset: 256,
+                byte_stride: 256,
+                count: 3,
+            })
+        );
     }
 
     #[test]

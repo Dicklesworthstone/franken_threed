@@ -190,7 +190,12 @@ fn axis_val(v: Vector3, axis: usize) -> f64 {
 ///
 /// Exact edge handling for zero-direction components (IEEE-754 `1.0 / 0.0 = +-inf`).
 #[inline]
-fn ray_intersects_aabb_interval(ray: &Ray, b: &Box3, t_near: f64, t_far: f64) -> Option<(f64, f64)> {
+fn ray_intersects_aabb_interval(
+    ray: &Ray,
+    b: &Box3,
+    t_near: f64,
+    t_far: f64,
+) -> Option<(f64, f64)> {
     if b.is_empty() || t_near > t_far || t_near.is_nan() || t_far.is_nan() {
         return None;
     }

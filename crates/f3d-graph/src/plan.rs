@@ -217,10 +217,7 @@ impl PlanSegment {
     /// Returns the list of all bundle IDs executed in this segment.
     #[must_use]
     pub fn bundle_ids(&self) -> Vec<u32> {
-        self.draws
-            .iter()
-            .filter_map(Draw::bundle_id)
-            .collect()
+        self.draws.iter().filter_map(Draw::bundle_id).collect()
     }
 
     /// Returns `true` if the draw command at `draw_idx` directly follows a render bundle execution,
@@ -372,9 +369,11 @@ impl ExecutionPlan {
                         .unwrap_or_else(|| CanvasId::new(ca.target_id.get()));
                     tracker.validate_canvas_access(canvas_id, epoch)?;
                 } else if let Some(canvas_id) = tracker.find_by_resource(ca.target_id) {
-                    return Err(GraphError::Canvas(crate::error::CanvasError::CanvasNotAcquired {
-                        canvas_id: canvas_id.get(),
-                    }));
+                    return Err(GraphError::Canvas(
+                        crate::error::CanvasError::CanvasNotAcquired {
+                            canvas_id: canvas_id.get(),
+                        },
+                    ));
                 }
             }
         }

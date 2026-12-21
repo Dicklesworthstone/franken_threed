@@ -372,7 +372,11 @@ impl ConsumedVersions {
     /// Recomputes `compute` strictly iff [`Self::is_stale`] is true, updating recorded
     /// consumed versions and incrementing `recompute_count`.
     #[inline]
-    pub fn derive_if_stale<F>(&mut self, current_versions: &[u64; DependencyKind::COUNT], compute: F) -> bool
+    pub fn derive_if_stale<F>(
+        &mut self,
+        current_versions: &[u64; DependencyKind::COUNT],
+        compute: F,
+    ) -> bool
     where
         F: FnOnce(),
     {
@@ -424,7 +428,8 @@ impl SemanticDependencyGraph {
     /// Creates a dependency graph pre-sized for `entity_count` entities (all versions start at `1`).
     #[must_use]
     pub fn new(entity_count: usize) -> Self {
-        let dirty_sets = core::array::from_fn(|_| DirtyBitset::with_capacity_entities(entity_count));
+        let dirty_sets =
+            core::array::from_fn(|_| DirtyBitset::with_capacity_entities(entity_count));
         Self {
             entity_count,
             entity_versions: vec![[1u64; DependencyKind::COUNT]; entity_count],

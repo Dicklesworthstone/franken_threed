@@ -51,11 +51,11 @@ pub use guards::{
     RuntimeAssumptionSnapshot, evaluate_island_cost, synthesize_guard_plan,
 };
 pub use ir::{
-    EffectId, EffectKind, ExprId, ExprKind, ForceWebGlState, FunctionId, IrArena, IrEffect,
-    IrExpr, IrFunction, IrImport, IrModule, IrObject, IrObservation, IrProperty, IrStmt,
-    IrSummary, IrValue, LightKind, ModuleId, NumericOp, NumericType, ObjectId, ObjectShape,
-    ObservationId, ObservationKind, PropertyId, RendererSite, SemanticIr, SiteId, StmtId, StmtKind,
-    UnboundSource, ValueId, file_span,
+    EffectId, EffectKind, ExprId, ExprKind, ForceWebGlState, FunctionId, IrArena, IrEffect, IrExpr,
+    IrFunction, IrImport, IrModule, IrObject, IrObservation, IrProperty, IrStmt, IrSummary,
+    IrValue, LightKind, ModuleId, NumericOp, NumericType, ObjectId, ObjectShape, ObservationId,
+    ObservationKind, PropertyId, RendererSite, SemanticIr, SiteId, StmtId, StmtKind, UnboundSource,
+    ValueId, file_span,
 };
 pub use island_analysis::{
     AdmissionAnswers, IslandAnalysisReport, IslandCandidate, IslandKind, IslandRefusal,

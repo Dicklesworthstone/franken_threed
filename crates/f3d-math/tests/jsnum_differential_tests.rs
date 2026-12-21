@@ -52,7 +52,8 @@ fn test_jsnum_differential_against_v8_reference() {
         let (actual, actual_bits, expected_bits, inputs_str) = match op {
             "to_int32" => {
                 assert_eq!(
-                    parts.len(), 3,
+                    parts.len(),
+                    3,
                     "Line {line_num}: unary op 'to_int32' requires exactly 3 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -75,11 +76,17 @@ fn test_jsnum_differential_against_v8_reference() {
                     "Line {line_num}: to_int32(0x{x_bits:016x}) integer mismatch: actual {act_i32}, expected {exp_i32}"
                 );
                 let act = act_i32 as f64;
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x})"),
+                )
             }
             "to_uint32" => {
                 assert_eq!(
-                    parts.len(), 3,
+                    parts.len(),
+                    3,
                     "Line {line_num}: unary op 'to_uint32' requires exactly 3 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -102,11 +109,17 @@ fn test_jsnum_differential_against_v8_reference() {
                     "Line {line_num}: to_uint32(0x{x_bits:016x}) integer mismatch: actual {act_u32}, expected {exp_u32}"
                 );
                 let act = act_u32 as f64;
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x})"),
+                )
             }
             "round" => {
                 assert_eq!(
-                    parts.len(), 3,
+                    parts.len(),
+                    3,
                     "Line {line_num}: unary op 'round' requires exactly 3 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -114,11 +127,17 @@ fn test_jsnum_differential_against_v8_reference() {
                 let exp_bits = parse_hex_u64(parts[2]);
                 let x = f64::from_bits(x_bits);
                 let act = js_round(x);
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x})"),
+                )
             }
             "trunc" => {
                 assert_eq!(
-                    parts.len(), 3,
+                    parts.len(),
+                    3,
                     "Line {line_num}: unary op 'trunc' requires exactly 3 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -126,11 +145,17 @@ fn test_jsnum_differential_against_v8_reference() {
                 let exp_bits = parse_hex_u64(parts[2]);
                 let x = f64::from_bits(x_bits);
                 let act = js_trunc(x);
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x})"),
+                )
             }
             "sign" => {
                 assert_eq!(
-                    parts.len(), 3,
+                    parts.len(),
+                    3,
                     "Line {line_num}: unary op 'sign' requires exactly 3 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -138,11 +163,17 @@ fn test_jsnum_differential_against_v8_reference() {
                 let exp_bits = parse_hex_u64(parts[2]);
                 let x = f64::from_bits(x_bits);
                 let act = js_sign(x);
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x})"),
+                )
             }
             "shift_left" => {
                 assert_eq!(
-                    parts.len(), 4,
+                    parts.len(),
+                    4,
                     "Line {line_num}: binary op 'shift_left' requires exactly 4 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -167,11 +198,17 @@ fn test_jsnum_differential_against_v8_reference() {
                     "Line {line_num}: shift_left integer mismatch: actual {act_i32}, expected {exp_i32}"
                 );
                 let act = act_i32 as f64;
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x}), s=0x{s_bits:016x} ({s})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x}), s=0x{s_bits:016x} ({s})"),
+                )
             }
             "shift_right" => {
                 assert_eq!(
-                    parts.len(), 4,
+                    parts.len(),
+                    4,
                     "Line {line_num}: binary op 'shift_right' requires exactly 4 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -196,11 +233,17 @@ fn test_jsnum_differential_against_v8_reference() {
                     "Line {line_num}: shift_right integer mismatch: actual {act_i32}, expected {exp_i32}"
                 );
                 let act = act_i32 as f64;
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x}), s=0x{s_bits:016x} ({s})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x}), s=0x{s_bits:016x} ({s})"),
+                )
             }
             "shift_unsigned_right" => {
                 assert_eq!(
-                    parts.len(), 4,
+                    parts.len(),
+                    4,
                     "Line {line_num}: binary op 'shift_unsigned_right' requires exactly 4 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -225,11 +268,17 @@ fn test_jsnum_differential_against_v8_reference() {
                     "Line {line_num}: shift_unsigned_right integer mismatch: actual {act_u32}, expected {exp_u32}"
                 );
                 let act = act_u32 as f64;
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x}), s=0x{s_bits:016x} ({s})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x}), s=0x{s_bits:016x} ({s})"),
+                )
             }
             "rem" => {
                 assert_eq!(
-                    parts.len(), 4,
+                    parts.len(),
+                    4,
                     "Line {line_num}: binary op 'rem' requires exactly 4 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -239,11 +288,17 @@ fn test_jsnum_differential_against_v8_reference() {
                 let x = f64::from_bits(x_bits);
                 let y = f64::from_bits(y_bits);
                 let act = js_rem(x, y);
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x}), y=0x{y_bits:016x} ({y})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x}), y=0x{y_bits:016x} ({y})"),
+                )
             }
             "min" => {
                 assert_eq!(
-                    parts.len(), 4,
+                    parts.len(),
+                    4,
                     "Line {line_num}: binary op 'min' requires exactly 4 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -253,11 +308,17 @@ fn test_jsnum_differential_against_v8_reference() {
                 let x = f64::from_bits(x_bits);
                 let y = f64::from_bits(y_bits);
                 let act = js_min(x, y);
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x}), y=0x{y_bits:016x} ({y})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x}), y=0x{y_bits:016x} ({y})"),
+                )
             }
             "max" => {
                 assert_eq!(
-                    parts.len(), 4,
+                    parts.len(),
+                    4,
                     "Line {line_num}: binary op 'max' requires exactly 4 tokens, got {}: '{line}'",
                     parts.len()
                 );
@@ -267,7 +328,12 @@ fn test_jsnum_differential_against_v8_reference() {
                 let x = f64::from_bits(x_bits);
                 let y = f64::from_bits(y_bits);
                 let act = js_max(x, y);
-                (act, act.to_bits(), exp_bits, format!("x=0x{x_bits:016x} ({x}), y=0x{y_bits:016x} ({y})"))
+                (
+                    act,
+                    act.to_bits(),
+                    exp_bits,
+                    format!("x=0x{x_bits:016x} ({x}), y=0x{y_bits:016x} ({y})"),
+                )
             }
             other => panic!("Line {line_num}: unrecognized op '{other}' in '{line}'"),
         };
@@ -281,14 +347,12 @@ fn test_jsnum_differential_against_v8_reference() {
             let act_sign = (actual_bits >> 63) & 1;
             let exp_sign = (expected_bits >> 63) & 1;
             assert_eq!(
-                act_sign,
-                exp_sign,
+                act_sign, exp_sign,
                 "Line {line_num}: {op}({inputs_str}) NaN sign mismatch: actual sign {act_sign} (bits 0x{actual_bits:016x}), expected sign {exp_sign} (bits 0x{expected_bits:016x})"
             );
         } else {
             assert_eq!(
-                actual_bits,
-                expected_bits,
+                actual_bits, expected_bits,
                 "Line {line_num}: {op}({inputs_str}) mismatch: actual {actual} (bits 0x{actual_bits:016x}), expected {exp_f64} (bits 0x{expected_bits:016x})"
             );
         }
@@ -300,8 +364,7 @@ fn test_jsnum_differential_against_v8_reference() {
         "fixture header cases count must be exactly 11844, got {header_count}"
     );
     assert_eq!(
-        actual_cases_count,
-        header_count,
+        actual_cases_count, header_count,
         "Total processed cases ({actual_cases_count}) must equal header count ({header_count})"
     );
 }

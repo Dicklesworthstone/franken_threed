@@ -30,9 +30,8 @@ pub use conventions::{
 };
 pub use normalize::{
     BUILTIN_SEMANTIC_TABLE, BuiltinSemanticNote, BuiltinUsage, CrossStageLinkReport,
-    NormalizedStage, PrecisionRecord, SamplerBinding, StageInterface, StageIoVar,
-    UniformBlockVar, UniformVar, cross_stage_link, normalize_essl_stage,
-    normalize_essl_stage_with_conventions,
+    NormalizedStage, PrecisionRecord, SamplerBinding, StageInterface, StageIoVar, UniformBlockVar,
+    UniformVar, cross_stage_link, normalize_essl_stage, normalize_essl_stage_with_conventions,
 };
 pub use preprocess::{
     ChunkTable, ClippingCounts, ExtensionDirective, GlslVersion, LightCounts, LineMap,
@@ -206,7 +205,9 @@ pub fn map_naga_error_to_diagnostic(
 
     let (origin, stack) = norm_line
         .and_then(|l| line_map.lookup(l))
-        .map_or((None, Vec::new()), |e| (Some(e.origin.clone()), e.include_stack.clone()));
+        .map_or((None, Vec::new()), |e| {
+            (Some(e.origin.clone()), e.include_stack.clone())
+        });
 
     EsslDiagnostic {
         phase: phase.to_string(),
@@ -364,8 +365,15 @@ pub fn compile_essl_program_with_conventions(
     let v_root = format!("{program_name}_vert");
     let f_root = format!("{program_name}_frag");
 
-    let v_pre = assemble_three_program_stage(&v_root, vertex_source, ShaderStage::Vertex, chunks, opts)?;
-    let f_pre = assemble_three_program_stage(&f_root, fragment_source, ShaderStage::Fragment, chunks, opts)?;
+    let v_pre =
+        assemble_three_program_stage(&v_root, vertex_source, ShaderStage::Vertex, chunks, opts)?;
+    let f_pre = assemble_three_program_stage(
+        &f_root,
+        fragment_source,
+        ShaderStage::Fragment,
+        chunks,
+        opts,
+    )?;
 
     let v_initial = normalize_essl_stage_with_conventions(
         &v_pre,
@@ -427,17 +435,12 @@ fn finalize_stage(
 
     #[cfg(feature = "naga-glsl")]
     let (naga_path, wgsl, wgsl_validation) = {
-        let translated = crate::naga_bridge::translate_glsl_to_wgsl(&norm.glsl450, stage)
-            .map_err(|err| {
+        let translated =
+            crate::naga_bridge::translate_glsl_to_wgsl(&norm.glsl450, stage).map_err(|err| {
                 map_naga_error_to_diagnostic(err.phase, &err.message, &norm.glsl450, &norm.line_map)
             })?;
         let report = validate_wgsl_module(&translated.wgsl, limits).map_err(|err| {
-            EsslDiagnostic::new(
-                "wgsl-validate",
-                format!("{err:?}"),
-                None,
-                Vec::new(),
-            )
+            EsslDiagnostic::new("wgsl-validate", format!("{err:?}"), None, Vec::new())
         })?;
         (NagaPath::GlslIn, Some(translated.wgsl), Some(report))
     };
@@ -506,12 +509,20 @@ float after_undef = 1.0;
 ";
         let pre = preprocess_essl("test_root", src, &chunks, &BTreeMap::new()).unwrap();
         assert_eq!(pre.version.as_ref().map(|v| v.version), Some(300));
-        assert_eq!(pre.version.as_ref().and_then(|v| v.profile.as_deref()), Some("es"));
+        assert_eq!(
+            pre.version.as_ref().and_then(|v| v.profile.as_deref()),
+            Some("es")
+        );
         assert_eq!(pre.extensions.len(), 1);
         assert_eq!(pre.extensions[0].name, "GL_OES_standard_derivatives");
         assert_eq!(pre.extensions[0].behavior, "enable");
         assert_eq!(pre.included_chunks, alloc::vec![String::from("math_chunk")]);
-        assert!(pre.source.contains("float gain_val = ((2.0) * (1.0 + 3.0));"), "{}", pre.source);
+        assert!(
+            pre.source
+                .contains("float gain_val = ((2.0) * (1.0 + 3.0));"),
+            "{}",
+            pre.source
+        );
         assert!(!pre.source.contains("dead_branch"));
         assert!(!pre.source.contains("dead_else"));
         assert!(pre.source.contains("float after_undef = 1.0;"));
@@ -523,9 +534,15 @@ float after_undef = 1.0;
             .position(|l| l.contains("gain_val"))
             .unwrap()
             + 1;
-        let entry = pre.line_map.lookup(u32::try_from(gain_line).unwrap()).unwrap();
+        let entry = pre
+            .line_map
+            .lookup(u32::try_from(gain_line).unwrap())
+            .unwrap();
         assert_eq!(entry.origin, SourceOrigin::new("math_chunk", 4));
-        assert_eq!(entry.include_stack, alloc::vec![SourceOrigin::new("test_root", 7)]);
+        assert_eq!(
+            entry.include_stack,
+            alloc::vec![SourceOrigin::new("test_root", 7)]
+        );
     }
 
     #[test]
@@ -545,7 +562,14 @@ for ( int i = 0; i < NUM_DIR_LIGHTS; i ++ ) {
 #pragma unroll_loop_end
 int planes = NUM_CLIPPING_PLANES;
 ";
-        let pre = assemble_three_program_stage("loop_test", src, ShaderStage::Fragment, &ChunkTable::new(), &opts).unwrap();
+        let pre = assemble_three_program_stage(
+            "loop_test",
+            src,
+            ShaderStage::Fragment,
+            &ChunkTable::new(),
+            &opts,
+        )
+        .unwrap();
         assert!(pre.source.contains("acc += float( 0 );"), "{}", pre.source);
         assert!(pre.source.contains("acc += float( 1 );"), "{}", pre.source);
         assert!(pre.source.contains("acc += float( 2 );"), "{}", pre.source);
@@ -563,16 +587,32 @@ int planes = NUM_CLIPPING_PLANES;
         assert_eq!(err.origin, Some(SourceOrigin::new("b", 1)));
         assert_eq!(err.include_stack.len(), 2);
 
-        let missing = preprocess_essl("main", "\n#include <nope>\n", &chunks, &BTreeMap::new()).unwrap_err();
-        assert!(missing.message.contains("unknown Three.js ShaderChunk"), "{missing}");
+        let missing =
+            preprocess_essl("main", "\n#include <nope>\n", &chunks, &BTreeMap::new()).unwrap_err();
+        assert!(
+            missing.message.contains("unknown Three.js ShaderChunk"),
+            "{missing}"
+        );
         assert_eq!(missing.origin, Some(SourceOrigin::new("main", 2)));
 
         let mut broken = ChunkTable::new();
-        broken.insert(String::from("bad_chunk"), String::from("float ok = 1.0;\n#error boom here\n"));
-        let herr = preprocess_essl("root", "int x = 0;\nint y = 1;\n#include <bad_chunk>\n", &broken, &BTreeMap::new()).unwrap_err();
+        broken.insert(
+            String::from("bad_chunk"),
+            String::from("float ok = 1.0;\n#error boom here\n"),
+        );
+        let herr = preprocess_essl(
+            "root",
+            "int x = 0;\nint y = 1;\n#include <bad_chunk>\n",
+            &broken,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
         assert!(herr.message.contains("boom here"), "{herr}");
         assert_eq!(herr.origin, Some(SourceOrigin::new("bad_chunk", 2)));
-        assert_eq!(herr.include_stack, alloc::vec![SourceOrigin::new("root", 3)]);
+        assert_eq!(
+            herr.include_stack,
+            alloc::vec![SourceOrigin::new("root", 3)]
+        );
     }
 
     #[test]
@@ -625,22 +665,59 @@ void main() {
 
         // Check bool -> uint lowering & struct/param shadow preservation.
         assert!(compiled.vertex.normalized.glsl450.contains("uint flipY;"));
-        assert!(compiled.vertex.normalized.glsl450.contains("(f3d_u.flipY!=0u)"));
+        assert!(
+            compiled
+                .vertex
+                .normalized
+                .glsl450
+                .contains("(f3d_u.flipY!=0u)")
+        );
         assert!(compiled.vertex.normalized.glsl450.contains("s.mvp"));
-        assert!(compiled.vertex.normalized.glsl450.contains("return mvp*2.0;"));
-        assert!(compiled.vertex.normalized.glsl450.contains("f3d_u.mvp*vec4"));
+        assert!(
+            compiled
+                .vertex
+                .normalized
+                .glsl450
+                .contains("return mvp*2.0;")
+        );
+        assert!(
+            compiled
+                .vertex
+                .normalized
+                .glsl450
+                .contains("f3d_u.mvp*vec4")
+        );
 
         // Check sampler split & unused varying pruning & cross-stage location match.
         assert_eq!(compiled.fragment.normalized.interface.samplers.len(), 1);
         let smp = &compiled.fragment.normalized.interface.samplers[0];
         assert_eq!(smp.texture_binding, 1);
         assert_eq!(smp.sampler_binding, 2);
-        assert_eq!(compiled.link.pruned_unused_fragment_inputs, alloc::vec![String::from("vUnusedNormal")]);
+        assert_eq!(
+            compiled.link.pruned_unused_fragment_inputs,
+            alloc::vec![String::from("vUnusedNormal")]
+        );
         assert_eq!(compiled.link.matched_varyings.len(), 1);
         assert_eq!(compiled.link.matched_varyings[0].0, "vUv");
         assert!(compiled.fragment.normalized.interface.precisions.len() == 1);
-        assert!(compiled.fragment.normalized.interface.builtins.iter().any(|b| b.name == "discard"));
-        assert!(compiled.fragment.normalized.interface.builtins.iter().any(|b| b.name == "dFdx"));
+        assert!(
+            compiled
+                .fragment
+                .normalized
+                .interface
+                .builtins
+                .iter()
+                .any(|b| b.name == "discard")
+        );
+        assert!(
+            compiled
+                .fragment
+                .normalized
+                .interface
+                .builtins
+                .iter()
+                .any(|b| b.name == "dFdx")
+        );
 
         #[cfg(feature = "naga-glsl")]
         {
@@ -665,21 +742,52 @@ void main() {
         };
         let v_mis = "varying vec2 vX; void main(){ vX = vec2(0.0); gl_Position = vec4(0.0); }";
         let f_mis = "varying vec3 vX; void main(){ gl_FragColor = vec4(vX, 1.0); }";
-        let err = compile_essl_program("mis", v_mis, f_mis, &ChunkTable::new(), &opts, &DeviceLimits::default_webgpu_limits()).unwrap_err();
+        let err = compile_essl_program(
+            "mis",
+            v_mis,
+            f_mis,
+            &ChunkTable::new(),
+            &opts,
+            &DeviceLimits::default_webgpu_limits(),
+        )
+        .unwrap_err();
         assert_eq!(err.phase, "link");
         assert!(err.message.contains("type mismatch"), "{err}");
 
         let v_miss = "void main(){ gl_Position = vec4(0.0); }";
-        let f_miss = "varying vec2 vMissing; void main(){ gl_FragColor = vec4(vMissing, 0.0, 1.0); }";
-        let err2 = compile_essl_program("miss", v_miss, f_miss, &ChunkTable::new(), &opts, &DeviceLimits::default_webgpu_limits()).unwrap_err();
+        let f_miss =
+            "varying vec2 vMissing; void main(){ gl_FragColor = vec4(vMissing, 0.0, 1.0); }";
+        let err2 = compile_essl_program(
+            "miss",
+            v_miss,
+            f_miss,
+            &ChunkTable::new(),
+            &opts,
+            &DeviceLimits::default_webgpu_limits(),
+        )
+        .unwrap_err();
         assert_eq!(err2.phase, "link");
         assert!(err2.message.contains("vMissing"), "{err2}");
     }
 
     #[test]
     fn builtin_semantic_table_covers_plan_entries() {
-        let joined: String = BUILTIN_SEMANTIC_TABLE.iter().map(|n| n.glsl).collect::<Vec<_>>().join(" ");
-        for key in ["mod(", "atan(", "inversesqrt(", "dFdx(", "pow(", "min(", "texture2D(", "gl_Position.z", "gl_FragCoord.y"] {
+        let joined: String = BUILTIN_SEMANTIC_TABLE
+            .iter()
+            .map(|n| n.glsl)
+            .collect::<Vec<_>>()
+            .join(" ");
+        for key in [
+            "mod(",
+            "atan(",
+            "inversesqrt(",
+            "dFdx(",
+            "pow(",
+            "min(",
+            "texture2D(",
+            "gl_Position.z",
+            "gl_FragCoord.y",
+        ] {
             assert!(joined.contains(key), "missing semantic note for {key}");
         }
     }

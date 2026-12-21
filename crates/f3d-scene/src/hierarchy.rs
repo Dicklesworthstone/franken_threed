@@ -82,7 +82,11 @@ pub enum HierarchyError {
 impl fmt::Display for HierarchyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Length { field, expected, actual } => {
+            Self::Length {
+                field,
+                expected,
+                actual,
+            } => {
                 write!(f, "{field}: expected {expected} elements, got {actual}")
             }
             Self::TooManyNodes => write!(f, "hierarchy exceeds signed 32-bit node indexing"),
@@ -92,7 +96,10 @@ impl fmt::Display for HierarchyError {
                 write!(f, "node {index} is outside hierarchy of {count} nodes")
             }
             Self::Flag { node, value } => {
-                write!(f, "world-auto flag for node {node} must be 0 or 1, got {value}")
+                write!(
+                    f,
+                    "world-auto flag for node {node} must be 0 or 1, got {value}"
+                )
             }
             Self::AutomaticWorld { node } => write!(
                 f,
@@ -100,7 +107,10 @@ impl fmt::Display for HierarchyError {
             ),
             Self::RevisionExhausted => write!(f, "hierarchy mutation revision exhausted"),
             Self::Stale { requested, current } => {
-                write!(f, "stale hierarchy revision {requested}; current revision is {current}")
+                write!(
+                    f,
+                    "stale hierarchy revision {requested}; current revision is {current}"
+                )
             }
             Self::Unsolved { current } => {
                 write!(f, "hierarchy revision {current} has not been solved")
@@ -688,8 +698,8 @@ mod tests {
             translation(20.0, 0.0, 0.0),
             translation(0.0, 0.0, 0.0),
         ]);
-        let mut h = TransformHierarchy::new(&[-1, 0, 1], &locals, Some(&worlds), Some(&[1, 0, 1]))
-            .unwrap();
+        let mut h =
+            TransformHierarchy::new(&[-1, 0, 1], &locals, Some(&worlds), Some(&[1, 0, 1])).unwrap();
         assert_eq!(h.solve().preserved_worlds, 1);
         assert_eq!(x(&h, 2), 21.0);
         h.set_local_matrices(&[0], &translation(100.0, 0.0, 0.0))
@@ -708,7 +718,10 @@ mod tests {
         // Atomic validation rejects bad trailing entries without mutating state.
         let mut a = forest(&[-1, 0]);
         a.solve();
-        assert!(a.set_local_matrices(&[0, 2], &flat(&[translation(99.0, 0.0, 0.0); 2])).is_err());
+        assert!(
+            a.set_local_matrices(&[0, 2], &flat(&[translation(99.0, 0.0, 0.0); 2]))
+                .is_err()
+        );
         assert_eq!(a.revision(), 0);
         assert!(a.set_world_auto(&[0, 1], &[0, 2]).is_err());
         assert_eq!(a.revision(), 0);
@@ -734,15 +747,28 @@ mod tests {
 
         // Receipts, no-op preservation, and signed-zero bit distinction.
         let mut r = forest(&[-1]);
-        assert!(matches!(r.world_matrices(0), Err(HierarchyError::Unsolved { current: 0 })));
+        assert!(matches!(
+            r.world_matrices(0),
+            Err(HierarchyError::Unsolved { current: 0 })
+        ));
         r.solve();
-        assert_eq!(r.set_local_matrices(&[0], &translation(1.0, 0.0, 0.0)).unwrap(), 0);
+        assert_eq!(
+            r.set_local_matrices(&[0], &translation(1.0, 0.0, 0.0))
+                .unwrap(),
+            0
+        );
         let mut neg_zero = translation(1.0, 0.0, 0.0);
         neg_zero[1] = -0.0;
         assert_eq!(r.set_local_matrices(&[0], &neg_zero).unwrap(), 1);
-        assert!(matches!(r.world_matrices(0), Err(HierarchyError::Stale { .. })));
+        assert!(matches!(
+            r.world_matrices(0),
+            Err(HierarchyError::Stale { .. })
+        ));
         r.solve();
-        assert_eq!(r.world_matrices(1).unwrap()[0].elements[1].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(
+            r.world_matrices(1).unwrap()[0].elements[1].to_bits(),
+            (-0.0f64).to_bits()
+        );
 
         // NaN payloads & infinities survive root copies.
         let mut nan_local = translation(0.0, 0.0, 0.0);
@@ -750,7 +776,10 @@ mod tests {
         nan_local[2] = f64::INFINITY;
         let mut nh = TransformHierarchy::new(&[-1], &nan_local, None, None).unwrap();
         nh.solve();
-        assert_eq!(nh.world_matrices(0).unwrap()[0].elements[0].to_bits(), nan_local[0].to_bits());
+        assert_eq!(
+            nh.world_matrices(0).unwrap()[0].elements[0].to_bits(),
+            nan_local[0].to_bits()
+        );
         assert_eq!(nh.world_matrices(0).unwrap()[0].elements[2], f64::INFINITY);
 
         // Non-commuting projective parent * local multiplication order.
@@ -760,9 +789,13 @@ mod tests {
         let local = Matrix4::from_elements(translation(3.0, 4.0, 5.0));
         let mut expected = Matrix4::zero();
         expected.multiply_matrices(&parent, &local);
-        let mut ph =
-            TransformHierarchy::new(&[-1, 0], &flat(&[parent.elements, local.elements]), None, None)
-                .unwrap();
+        let mut ph = TransformHierarchy::new(
+            &[-1, 0],
+            &flat(&[parent.elements, local.elements]),
+            None,
+            None,
+        )
+        .unwrap();
         ph.solve();
         assert_eq!(ph.world_matrices(0).unwrap()[1], expected);
     }

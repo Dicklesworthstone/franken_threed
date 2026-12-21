@@ -2,7 +2,7 @@
 
 use crate::jsnum::{js_max, js_min, js_round, js_trunc};
 use crate::matrix4::Matrix4;
-use crate::narrowing::{check_narrow_f64, NarrowingError, NarrowingTolerance};
+use crate::narrowing::{NarrowingError, NarrowingTolerance, check_narrow_f64};
 use crate::quaternion::Quaternion;
 use core::fmt;
 

@@ -243,7 +243,13 @@ void main() {
         .find(|e| e.kind == "clip-depth-z-remap")
         .expect("z event");
     assert!(z_ev.applied && z_ev.sites == 2, "{z_ev:?}");
-    assert!(c_webgl.vertex.normalized.glsl450.contains("gl_Position.z=gl_Position.z*0.5+gl_Position.w*0.5;"));
+    assert!(
+        c_webgl
+            .vertex
+            .normalized
+            .glsl450
+            .contains("gl_Position.z=gl_Position.z*0.5+gl_Position.w*0.5;")
+    );
 
     let mut webgl_pre_adj = CoordinateConventionOptions::webgl_source();
     webgl_pre_adj.projection_already_adjusted = true;
@@ -265,7 +271,13 @@ void main() {
         .find(|e| e.kind == "clip-depth-z-remap")
         .unwrap();
     assert!(!z_adj.applied && z_adj.sites == 0, "{z_adj:?}");
-    assert!(!c_adj.vertex.normalized.glsl450.contains("*0.5+gl_Position.w*0.5"));
+    assert!(
+        !c_adj
+            .vertex
+            .normalized
+            .glsl450
+            .contains("*0.5+gl_Position.w*0.5")
+    );
 
     let c_wgpu = compile_essl_program_with_conventions(
         "depth_wgpu",
@@ -310,7 +322,13 @@ void main() {
         &limits,
     )
     .expect("conv_flip");
-    assert!(c_flip.vertex.normalized.glsl450.contains("gl_Position.y=-gl_Position.y;"));
+    assert!(
+        c_flip
+            .vertex
+            .normalized
+            .glsl450
+            .contains("gl_Position.y=-gl_Position.y;")
+    );
     assert!(
         c_flip
             .fragment
@@ -320,9 +338,21 @@ void main() {
             .iter()
             .any(|u| u.name == "f3d_viewport_height")
     );
-    assert!(c_flip.fragment.normalized.glsl450.contains("f3d_u.f3d_viewport_height-gl_FragCoord.y"));
+    assert!(
+        c_flip
+            .fragment
+            .normalized
+            .glsl450
+            .contains("f3d_u.f3d_viewport_height-gl_FragCoord.y")
+    );
     assert!(c_flip.fragment.normalized.glsl450.contains("(-dFdy("));
-    assert!(c_flip.fragment.normalized.glsl450.contains("(!gl_FrontFacing)"));
+    assert!(
+        c_flip
+            .fragment
+            .normalized
+            .glsl450
+            .contains("(!gl_FrontFacing)")
+    );
 
     // 3. TextureFlipYPolicy::FlipSampleV targeted to `tFlip` only.
     let mut tv_conv = CoordinateConventionOptions::neutral();
@@ -349,7 +379,11 @@ void main() {
     )
     .expect("flip_v");
     let glsl_tv = &c_tv.fragment.normalized.glsl450;
-    assert_eq!(glsl_tv.matches("f3d_flip_v(").count(), 2, "1 def + 1 call only:\n{glsl_tv}");
+    assert_eq!(
+        glsl_tv.matches("f3d_flip_v(").count(),
+        2,
+        "1 def + 1 call only:\n{glsl_tv}"
+    );
 
     // 4. Non-constant gl_FragData[idx] cleanly rejected; constant MRT gl_FragData[0..2] preserved.
     let f_mrt_bad = "uniform int idx; void main() { gl_FragData[idx] = vec4(1.0); }";
@@ -393,7 +427,11 @@ void main() {
         .collect();
     assert_eq!(locs, vec![0, 1, 2]);
     let mrt_wgsl = c_mrt.wgsl.as_deref().unwrap();
-    assert!(mrt_wgsl.contains("@location(0)") && mrt_wgsl.contains("@location(1)") && mrt_wgsl.contains("@location(2)"));
+    assert!(
+        mrt_wgsl.contains("@location(0)")
+            && mrt_wgsl.contains("@location(1)")
+            && mrt_wgsl.contains("@location(2)")
+    );
 
     // 5. GLSL3 explicit layout(location = N) out preserved.
     let glsl3_opts = ProgramAssemblyOptions {
@@ -454,12 +492,23 @@ void main() {
         &limits,
     )
     .expect("auto-flat integer varyings + base_instance");
-    assert!(c_int.vertex.normalized.interface.uniforms.iter().any(|u| u.name == "f3d_base_instance"));
+    assert!(
+        c_int
+            .vertex
+            .normalized
+            .interface
+            .uniforms
+            .iter()
+            .any(|u| u.name == "f3d_base_instance")
+    );
     let v_int_wgsl = c_int.vertex.wgsl.as_deref().unwrap();
     let f_int_wgsl = c_int.fragment.wgsl.as_deref().unwrap();
     assert!(v_int_wgsl.contains("@interpolate(flat)"), "{v_int_wgsl}");
     assert!(f_int_wgsl.contains("@interpolate(flat)"), "{f_int_wgsl}");
-    assert!(v_int_wgsl.contains("@builtin(vertex_index)") && v_int_wgsl.contains("@builtin(instance_index)"));
+    assert!(
+        v_int_wgsl.contains("@builtin(vertex_index)")
+            && v_int_wgsl.contains("@builtin(instance_index)")
+    );
     assert!(v_int_wgsl.contains("f3d_base_instance"));
 }
 
@@ -488,7 +537,10 @@ fn f3d_15a_4_sampler_table_std140_layout_attributes_points_and_lines() {
         "textureGrad",
         "textureProj",
     ] {
-        assert!(table_keys.contains(req), "missing sampler table entry: {req}");
+        assert!(
+            table_keys.contains(req),
+            "missing sampler table entry: {req}"
+        );
     }
 
     // Compile real GLSL exercising ALL sampler types & texture functions through Naga 31!
@@ -555,10 +607,27 @@ void main() {
         "textureSampleCompareLevel(",
         "f3d_textureProj",
     ] {
-        assert!(wgsl.contains(expected), "missing `{expected}` in WGSL:\n{wgsl}");
+        assert!(
+            wgsl.contains(expected),
+            "missing `{expected}` in WGSL:\n{wgsl}"
+        );
     }
-    assert!(c_smp.normalized.interface.samplers.iter().any(|s| s.name == "uITex2D" && s.is_integer));
-    assert!(c_smp.normalized.interface.samplers.iter().any(|s| s.name == "uShadow2D" && s.is_shadow));
+    assert!(
+        c_smp
+            .normalized
+            .interface
+            .samplers
+            .iter()
+            .any(|s| s.name == "uITex2D" && s.is_integer)
+    );
+    assert!(
+        c_smp
+            .normalized
+            .interface
+            .samplers
+            .iter()
+            .any(|s| s.name == "uShadow2D" && s.is_shadow)
+    );
 
     // Verify std140 vs WGSL layout table & byte offsets (vec3 + trailing float, mat3 48B, mat2 32B, arrays 16B).
     assert!(STD140_WGSL_LAYOUT_TABLE.len() >= 15);
@@ -570,17 +639,21 @@ void main() {
     let mk_u = |name: &str, ty: &str, arr: Option<&str>| UniformVar {
         name: name.to_string(),
         glsl_type: ty.to_string(),
-        std140_type: if ty == "bool" { "uint".to_string() } else { ty.to_string() },
+        std140_type: if ty == "bool" {
+            "uint".to_string()
+        } else {
+            ty.to_string()
+        },
         array_suffix: arr.map(str::to_string),
         lowered_from_bool: ty == "bool",
         origin: SourceOrigin::new("test", 1),
     };
     let layout = compute_std140_layout(&[
-        mk_u("mvp", "mat4", None),        // 0..64
-        mk_u("normalMat", "mat3", None),  // 64..112 (48B)
-        mk_u("color", "vec3", None),      // 112..124 (12B)
-        mk_u("opacity", "float", None),   // 124..128 (packs right after vec3!)
-        mk_u("enabled", "bool", None),    // 128..132 (uint 4B)
+        mk_u("mvp", "mat4", None),             // 0..64
+        mk_u("normalMat", "mat3", None),       // 64..112 (48B)
+        mk_u("color", "vec3", None),           // 112..124 (12B)
+        mk_u("opacity", "float", None),        // 124..128 (packs right after vec3!)
+        mk_u("enabled", "bool", None),         // 128..132 (uint 4B)
         mk_u("weights", "float", Some("[3]")), // 144..192 (16B align, 3*16=48B)
     ]);
     assert!(layout.exact_primitives_only);
@@ -598,7 +671,11 @@ void main() {
     assert!(
         VERTEX_ATTRIBUTE_NORMALIZATION_TABLE
             .iter()
-            .any(|e| e.typed_array == "Uint8Array" && e.item_size == 3 && e.normalized && e.gpu_vertex_format == "unorm8x4" && e.requires_cpu_repack)
+            .any(|e| e.typed_array == "Uint8Array"
+                && e.item_size == 3
+                && e.normalized
+                && e.gpu_vertex_format == "unorm8x4"
+                && e.requires_cpu_repack)
     );
 
     // Verify point-sprite quad expansion WGSL validates cleanly for both WebGL & WebGPU.
@@ -619,8 +696,14 @@ void main() {
     validate_wgsl_module(&ps_gpu, &limits).expect("point-sprite WebGPU WGSL valid");
 
     // Verify wide-line route classification.
-    assert_eq!(classify_line_route("LineBasicMaterial", 5.0).0, WideLineRoute::NativeOnePixelLine);
-    assert_eq!(classify_line_route("LineMaterial", 5.0).0, WideLineRoute::ScreenSpaceQuadExpansion);
+    assert_eq!(
+        classify_line_route("LineBasicMaterial", 5.0).0,
+        WideLineRoute::NativeOnePixelLine
+    );
+    assert_eq!(
+        classify_line_route("LineMaterial", 5.0).0,
+        WideLineRoute::ScreenSpaceQuadExpansion
+    );
 
     // Verify dead-function call-graph pruning removes unused normal/uv from meshbasic!
     let root = repo_root();
@@ -641,8 +724,19 @@ void main() {
         &limits,
     )
     .expect("meshbasic pruned");
-    let v_inputs: Vec<&str> = mb.vertex.normalized.interface.inputs.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(v_inputs, vec!["position"], "meshbasic should keep only `position` after call-graph pruning");
+    let v_inputs: Vec<&str> = mb
+        .vertex
+        .normalized
+        .interface
+        .inputs
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect();
+    assert_eq!(
+        v_inputs,
+        vec!["position"],
+        "meshbasic should keep only `position` after call-graph pruning"
+    );
 }
 
 #[test]
@@ -803,7 +897,12 @@ fn f3d_15a_2_and_3_and_4_full_corpus_translate_and_export() {
     });
     let fb_lowered = lower_mesh_toon_node_graph(&fb_spec, &limits).expect("fallback probe");
     assert!(!fb_lowered.fully_translated && fb_lowered.fallback_count == 1);
-    assert!(fb_lowered.coverage.iter().any(|c| c.status == NodeLowerStatus::RetainedBuilderFallback));
+    assert!(
+        fb_lowered
+            .coverage
+            .iter()
+            .any(|c| c.status == NodeLowerStatus::RetainedBuilderFallback)
+    );
 
     // === 3. 7k8.2 H2 finite shader corpus (4 ToonShader.js + all 9 built-in ShaderLib branches + flat_shaded) ===
     let toon_path = root.join("upstream/three.js/examples/jsm/shaders/ToonShader.js");
@@ -840,13 +939,23 @@ fn f3d_15a_2_and_3_and_4_full_corpus_translate_and_export() {
         let mut o = h2_base_opts();
         o.defines.insert(String::from("STANDARD"), String::new());
         o.defines.insert(String::from("USE_ENVMAP"), String::new());
-        o.defines.insert(String::from("ENVMAP_TYPE_CUBE_UV"), String::new());
-        o.defines.insert(String::from("ENVMAP_MODE_REFLECTION"), String::new());
-        o.defines.insert(String::from("ENVMAP_BLENDING_NONE"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_TYPE_CUBE_UV"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_MODE_REFLECTION"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_BLENDING_NONE"), String::new());
         // Exact generateCubeUVSize(256) from pinned WebGLProgram.js:398-410
-        o.defines.insert(String::from("CUBEUV_TEXEL_WIDTH"), String::from("0.002976190476190476"));
-        o.defines.insert(String::from("CUBEUV_TEXEL_HEIGHT"), String::from("0.00390625"));
-        o.defines.insert(String::from("CUBEUV_MAX_MIP"), String::from("6.0"));
+        o.defines.insert(
+            String::from("CUBEUV_TEXEL_WIDTH"),
+            String::from("0.002976190476190476"),
+        );
+        o.defines.insert(
+            String::from("CUBEUV_TEXEL_HEIGHT"),
+            String::from("0.00390625"),
+        );
+        o.defines
+            .insert(String::from("CUBEUV_MAX_MIP"), String::from("6.0"));
         h2_cases.push(("shiny", "meshphysical(STANDARD+CUBE_UV)", v, f, o));
     }
     // 1b. shiny_direct: MeshStandardMaterial without envMap (direct light differential test)
@@ -861,9 +970,12 @@ fn f3d_15a_2_and_3_and_4_full_corpus_translate_and_export() {
         let (v, f) = load_shaderlib_pair(&root, "meshlambert");
         let mut o = h2_base_opts();
         o.defines.insert(String::from("USE_ENVMAP"), String::new());
-        o.defines.insert(String::from("ENVMAP_TYPE_CUBE"), String::new());
-        o.defines.insert(String::from("ENVMAP_MODE_REFLECTION"), String::new());
-        o.defines.insert(String::from("ENVMAP_BLENDING_MULTIPLY"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_TYPE_CUBE"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_MODE_REFLECTION"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_BLENDING_MULTIPLY"), String::new());
         h2_cases.push(("chrome", "meshlambert(CUBE_REFLECTION)", v, f, o));
     }
     // 3. liquid: MeshLambertMaterial + CubeRefractionMapping
@@ -871,9 +983,12 @@ fn f3d_15a_2_and_3_and_4_full_corpus_translate_and_export() {
         let (v, f) = load_shaderlib_pair(&root, "meshlambert");
         let mut o = h2_base_opts();
         o.defines.insert(String::from("USE_ENVMAP"), String::new());
-        o.defines.insert(String::from("ENVMAP_TYPE_CUBE"), String::new());
-        o.defines.insert(String::from("ENVMAP_MODE_REFRACTION"), String::new());
-        o.defines.insert(String::from("ENVMAP_BLENDING_MULTIPLY"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_TYPE_CUBE"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_MODE_REFRACTION"), String::new());
+        o.defines
+            .insert(String::from("ENVMAP_BLENDING_MULTIPLY"), String::new());
         h2_cases.push(("liquid", "meshlambert(CUBE_REFRACTION)", v, f, o));
     }
     // 4. matte: MeshPhongMaterial (shininess: 1)
@@ -899,8 +1014,10 @@ fn f3d_15a_2_and_3_and_4_full_corpus_translate_and_export() {
         let mut o = h2_base_opts();
         o.defines.insert(String::from("USE_MAP"), String::new());
         o.defines.insert(String::from("USE_UV"), String::new());
-        o.defines.insert(String::from("MAP_UV"), String::from("vUv"));
-        o.extra_prefix_lines.push(String::from("uniform mat3 mapTransform;"));
+        o.defines
+            .insert(String::from("MAP_UV"), String::from("vUv"));
+        o.extra_prefix_lines
+            .push(String::from("uniform mat3 mapTransform;"));
         h2_cases.push(("textured", "meshphong(USE_MAP)", v, f, o));
     }
     // 7. colors: MeshPhongMaterial + USE_COLOR
@@ -945,26 +1062,48 @@ fn f3d_15a_2_and_3_and_4_full_corpus_translate_and_export() {
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let vw = compiled.vertex.wgsl.as_deref().unwrap();
         let fw = compiled.fragment.wgsl.as_deref().unwrap();
-        assert!(vw.contains("@vertex") && fw.contains("@fragment"), "{branch}");
+        assert!(
+            vw.contains("@vertex") && fw.contains("@fragment"),
+            "{branch}"
+        );
 
         // Verify hatching & dotted actually apply bottom-left gl_FragCoord.y flip + floor mod!
         if matches!(branch, "hatching" | "dotted") {
             assert!(
-                compiled.fragment.normalized.interface.uniforms.iter().any(|u| u.name == "f3d_viewport_height"),
+                compiled
+                    .fragment
+                    .normalized
+                    .interface
+                    .uniforms
+                    .iter()
+                    .any(|u| u.name == "f3d_viewport_height"),
                 "{branch} missing f3d_viewport_height"
             );
-            assert!(fw.contains("floor("), "{branch} must use GLSL floor mod, not truncating %");
+            assert!(
+                fw.contains("floor("),
+                "{branch} must use GLSL floor mod, not truncating %"
+            );
         }
         // Verify flat_shaded actually negates dFdy!
         if branch == "flat_shaded" {
             assert!(
-                compiled.fragment.normalized.applied_transforms.iter().any(|e| e.kind == "dfdy-sign-flip" && e.applied),
+                compiled
+                    .fragment
+                    .normalized
+                    .applied_transforms
+                    .iter()
+                    .any(|e| e.kind == "dfdy-sign-flip" && e.applied),
                 "flat_shaded must apply dfdy-sign-flip"
             );
         }
         // Every WebGL H2 program must apply clip-depth Z remap once.
         assert!(
-            compiled.vertex.normalized.applied_transforms.iter().any(|e| e.kind == "clip-depth-z-remap" && e.applied && e.sites >= 1),
+            compiled
+                .vertex
+                .normalized
+                .applied_transforms
+                .iter()
+                .any(|e| e.kind == "clip-depth-z-remap" && e.applied && e.sites >= 1),
             "{branch} missing clip-depth-z-remap"
         );
 
@@ -1091,7 +1230,9 @@ void main() {
     //    and `textureProj` with FlipSampleV emits `f3d_textureProj_flipv` + `f3d_flip_v`.
     let mut flip_param_conv = CoordinateConventionOptions::webgl_source();
     flip_param_conv.texture_flip_y = TextureFlipYPolicy::FlipSampleV;
-    flip_param_conv.flip_v_samplers.insert(String::from("sParam"));
+    flip_param_conv
+        .flip_v_samplers
+        .insert(String::from("sParam"));
     let f_flip_param = r#"
 precision highp float;
 uniform sampler2D uTex;
@@ -1117,9 +1258,21 @@ void main() {
         &flip_param_conv,
         &limits,
     )
-    .expect("param sampler flipV, textureProj flipV, unnamed proto, and qualifier combos must compile");
-    assert!(flip_param.normalized.glsl450.contains("vec2 f3d_flip_v(vec2 uv)"));
-    assert!(flip_param.normalized.glsl450.contains("f3d_textureProj_flipv("));
+    .expect(
+        "param sampler flipV, textureProj flipV, unnamed proto, and qualifier combos must compile",
+    );
+    assert!(
+        flip_param
+            .normalized
+            .glsl450
+            .contains("vec2 f3d_flip_v(vec2 uv)")
+    );
+    assert!(
+        flip_param
+            .normalized
+            .glsl450
+            .contains("f3d_textureProj_flipv(")
+    );
     assert!(
         flip_param
             .normalized
@@ -1133,7 +1286,12 @@ void main() {
         "must strip `in` before split sampler parameter:\n{}",
         flip_param.normalized.glsl450
     );
-    assert!(flip_param.wgsl.as_deref().is_some_and(|w| w.contains("@fragment")));
+    assert!(
+        flip_param
+            .wgsl
+            .as_deref()
+            .is_some_and(|w| w.contains("@fragment"))
+    );
 
     // 3. Function prototype parameter names must NOT pull dead vertex attributes into interface.
     let v_proto = r#"
@@ -1190,8 +1348,14 @@ void main() {
     .expect("local initializer self-shadowing must compile");
     let glsl = &shadow.normalized.glsl450;
     assert!(glsl.contains("float opacity=f3d_u.opacity*0.5;"), "{glsl}");
-    assert!(glsl.contains("float a=opacity, scale=f3d_u.scale+a;"), "{glsl}");
-    assert!(glsl.contains("pc_fragColor=vec4(scale, a, opacity, opacity);"), "{glsl}");
+    assert!(
+        glsl.contains("float a=opacity, scale=f3d_u.scale+a;"),
+        "{glsl}"
+    );
+    assert!(
+        glsl.contains("pc_fragColor=vec4(scale, a, opacity, opacity);"),
+        "{glsl}"
+    );
 
     // 5. BuiltinUsage.normalized_as matches emitted `int(...)` expressions.
     let v_ids = r#"
@@ -1254,8 +1418,16 @@ void main() {
         &BTreeSet::new(),
     )
     .expect("normalize");
-    assert!(norm_grad.glsl450.contains("textureProjGrad("), "{}", norm_grad.glsl450);
-    assert!(norm_grad.glsl450.contains(", texture(arr[1]"), "{}", norm_grad.glsl450);
+    assert!(
+        norm_grad.glsl450.contains("textureProjGrad("),
+        "{}",
+        norm_grad.glsl450
+    );
+    assert!(
+        norm_grad.glsl450.contains(", texture(arr[1]"),
+        "{}",
+        norm_grad.glsl450
+    );
 
     // 7. Conventions: Int16Array(3, norm) repack entry, point-sprite comment honesty, round_up safety.
     assert!(VERTEX_ATTRIBUTE_NORMALIZATION_TABLE.iter().any(|e| {
@@ -1399,15 +1571,26 @@ void main() {
         &limits,
     )
     .expect("array varying + following varying must not collide on @location");
-    let sh_loc = compiled_arr.link.location_map.get("vShadow").copied().unwrap();
-    let nm_loc = compiled_arr.link.location_map.get("vNorm").copied().unwrap();
+    let sh_loc = compiled_arr
+        .link
+        .location_map
+        .get("vShadow")
+        .copied()
+        .unwrap();
+    let nm_loc = compiled_arr
+        .link
+        .location_map
+        .get("vNorm")
+        .copied()
+        .unwrap();
     assert!(
         nm_loc >= sh_loc + 2 || sh_loc >= nm_loc + 1,
         "overlapping locations: vShadow={sh_loc}, vNorm={nm_loc}"
     );
 
     // 7. `cross_stage_link` rejects array-length mismatch and conflicting explicit locations.
-    let f_arr_bad = "precision highp float; varying vec4 vShadow[3]; void main(){ gl_FragColor = vShadow[0]; }";
+    let f_arr_bad =
+        "precision highp float; varying vec4 vShadow[3]; void main(){ gl_FragColor = vShadow[0]; }";
     let err_arr = compile_essl_program_with_conventions(
         "reg_arr_mis",
         v_arr,
@@ -1438,7 +1621,10 @@ void main() {
     )
     .expect_err("conflicting explicit locations must fail link");
     assert_eq!(err_loc.phase, "link");
-    assert!(err_loc.message.contains("explicit location mismatch"), "{err_loc}");
+    assert!(
+        err_loc.message.contains("explicit location mismatch"),
+        "{err_loc}"
+    );
 
     // 8. `uniform bvec3` & `uniform bool arr[2]` lower to `uvec3` / `uint[2]` and compile through Naga.
     let f_bvec = "\
@@ -1462,10 +1648,30 @@ void main() {
         &limits,
     )
     .expect("bvec3 and bool[2] uniform lowering must compile through Naga");
-    assert!(bvec.normalized.glsl450.contains("uvec3 mask;"), "{}", bvec.normalized.glsl450);
-    assert!(bvec.normalized.glsl450.contains("uvec4 switches[2];"), "{}", bvec.normalized.glsl450);
-    assert!(bvec.normalized.glsl450.contains("notEqual(f3d_u.mask, uvec3(0u))"), "{}", bvec.normalized.glsl450);
-    assert!(bvec.normalized.glsl450.contains("(f3d_u.switches[1].x!=0u)"), "{}", bvec.normalized.glsl450);
+    assert!(
+        bvec.normalized.glsl450.contains("uvec3 mask;"),
+        "{}",
+        bvec.normalized.glsl450
+    );
+    assert!(
+        bvec.normalized.glsl450.contains("uvec4 switches[2];"),
+        "{}",
+        bvec.normalized.glsl450
+    );
+    assert!(
+        bvec.normalized
+            .glsl450
+            .contains("notEqual(f3d_u.mask, uvec3(0u))"),
+        "{}",
+        bvec.normalized.glsl450
+    );
+    assert!(
+        bvec.normalized
+            .glsl450
+            .contains("(f3d_u.switches[1].x!=0u)"),
+        "{}",
+        bvec.normalized.glsl450
+    );
 
     // 9. Constant-indexed sampler array scalarization (incl. helper fn arg + FlipSampleV base name)
     //    and honest rejection of dynamic / out-of-bounds indices.
@@ -1509,7 +1715,10 @@ void main() {
         &limits,
     )
     .expect_err("dynamic sampler array index must fail cleanly");
-    assert!(err_dyn.message.contains("constant integer literal index"), "{err_dyn}");
+    assert!(
+        err_dyn.message.contains("constant integer literal index"),
+        "{err_dyn}"
+    );
 
     let f_sarr_oob = "precision highp float; uniform sampler2D uMaps[2]; void main(){ gl_FragColor = texture2D(uMaps[3], vec2(0.5)); }";
     let err_oob = compile_essl_stage_with_conventions(
@@ -1543,7 +1752,10 @@ void main() {
     let dup_rev = "@binding(0) @group(0) var<uniform> a: vec4<f32>;\n@group(0) @binding(0) var<uniform> b: vec4<f32>;\n@compute @workgroup_size(1) fn main() {}";
     assert!(matches!(
         validate_wgsl_module(dup_rev, &limits),
-        Err(f3d_shader::ShaderError::DuplicateBinding { group: 0, binding: 0 })
+        Err(f3d_shader::ShaderError::DuplicateBinding {
+            group: 0,
+            binding: 0
+        })
     ));
 
     // 11. `map_naga_error_to_diagnostic` prefers `Span { start: N }` over earlier `start: `.
@@ -1579,11 +1791,28 @@ void main() {
         &limits,
     )
     .expect("mat3 vertex attribute column splitting must compile through Naga");
-    assert!(mat_stage.normalized.glsl450.contains("layout(location = 0) in vec3 f3d_col_instBasis_0;"));
-    assert!(mat_stage.normalized.glsl450.contains("layout(location = 2) in vec3 f3d_col_instBasis_2;"));
-    assert!(mat_stage.normalized.glsl450.contains("layout(location = 3) in vec3 position;"));
+    assert!(
+        mat_stage
+            .normalized
+            .glsl450
+            .contains("layout(location = 0) in vec3 f3d_col_instBasis_0;")
+    );
+    assert!(
+        mat_stage
+            .normalized
+            .glsl450
+            .contains("layout(location = 2) in vec3 f3d_col_instBasis_2;")
+    );
+    assert!(
+        mat_stage
+            .normalized
+            .glsl450
+            .contains("layout(location = 3) in vec3 position;")
+    );
     assert!(mat_stage.normalized.glsl450.contains("return instBasis*p;"));
-    assert!(mat_stage.normalized.glsl450.contains("apply(mat3(f3d_col_instBasis_0, f3d_col_instBasis_1, f3d_col_instBasis_2), position)"));
+    assert!(mat_stage.normalized.glsl450.contains(
+        "apply(mat3(f3d_col_instBasis_0, f3d_col_instBasis_1, f3d_col_instBasis_2), position)"
+    ));
 }
 
 #[test]
@@ -1627,11 +1856,26 @@ void main() {
     )
     .expect("bvec component indexing, multi-dim bool array, and .length() must Naga-validate");
     let g = &compiled_bools.normalized.glsl450;
-    assert!(g.contains("(f3d_u.mask[c]!=0u)"), "expected scalar component test:\n{g}");
-    assert!(g.contains("notEqual(f3d_u.pairArr[1].xy, uvec2(0u))"), "expected 16B-padded vec2 test:\n{g}");
-    assert!(g.contains("(f3d_u.pairArr[0][1]!=0u)"), "expected bvec array component test:\n{g}");
-    assert!(g.contains("(f3d_u.grid[1][0].x!=0u)"), "expected 16B-padded 2D bool array test:\n{g}");
-    assert!(g.contains("f3d_u.grid.length()"), "expected bare unindexed array for .length():\n{g}");
+    assert!(
+        g.contains("(f3d_u.mask[c]!=0u)"),
+        "expected scalar component test:\n{g}"
+    );
+    assert!(
+        g.contains("notEqual(f3d_u.pairArr[1].xy, uvec2(0u))"),
+        "expected 16B-padded vec2 test:\n{g}"
+    );
+    assert!(
+        g.contains("(f3d_u.pairArr[0][1]!=0u)"),
+        "expected bvec array component test:\n{g}"
+    );
+    assert!(
+        g.contains("(f3d_u.grid[1][0].x!=0u)"),
+        "expected 16B-padded 2D bool array test:\n{g}"
+    );
+    assert!(
+        g.contains("f3d_u.grid.length()"),
+        "expected bare unindexed array for .length():\n{g}"
+    );
     assert!(
         compiled_bools
             .normalized
@@ -1670,7 +1914,10 @@ void main() {
     let pw = pad_ok.wgsl.as_deref().unwrap();
     assert!(pw.contains("weights: array<vec4<f32>, 4>"), "{pw}");
     assert!(pw.contains("offsets: array<vec4<f32>, 2>"), "{pw}");
-    assert_eq!(pad_ok.normalized.interface.uniform_layout.total_bytes, (4 + 2) * 16);
+    assert_eq!(
+        pad_ok.normalized.interface.uniform_layout.total_bytes,
+        (4 + 2) * 16
+    );
 
     // 1c. GLSL octal integer literals (`010` == 8, not decimal 10) in sampler array indices.
     let f_octal = "\
@@ -1715,7 +1962,10 @@ void main() {
     )
     .expect("isinf/isnan polyfills must compile through Naga to WGSL");
     let iw = inf_ok.wgsl.as_deref().unwrap();
-    assert!(iw.contains("bitcast<u32>") && iw.contains("bitcast<vec3<u32>>"), "{iw}");
+    assert!(
+        iw.contains("bitcast<u32>") && iw.contains("bitcast<vec3<u32>>"),
+        "{iw}"
+    );
     assert!(
         inf_ok
             .normalized
@@ -1775,7 +2025,10 @@ void main() { outColor = texture(maps[0][0], vUv); }
         &limits,
     )
     .expect_err("2D sampler array must be rejected");
-    assert!(err_2d.message.contains("multi-dimensional sampler array"), "{err_2d}");
+    assert!(
+        err_2d.message.contains("multi-dimensional sampler array"),
+        "{err_2d}"
+    );
 
     // 4. Scalarized `foo[0]` never collides with standalone `foo_0`.
     let f_col_smp = "\
@@ -1874,9 +2127,18 @@ export  var   fragment = /* glsl */`void main() {}`;
     );
 
     // 7. `STD140_WGSL_LAYOUT_TABLE` includes `bvec2..4`, and `compute_std140_layout` handles 2D arrays.
-    assert_eq!(lookup_std140_rule("bvec2").map(|r| (r.std140_align, r.std140_size)), Some((8, 8)));
-    assert_eq!(lookup_std140_rule("bvec3").map(|r| (r.std140_align, r.std140_size)), Some((16, 12)));
-    assert_eq!(lookup_std140_rule("bvec4").map(|r| (r.std140_align, r.std140_size)), Some((16, 16)));
+    assert_eq!(
+        lookup_std140_rule("bvec2").map(|r| (r.std140_align, r.std140_size)),
+        Some((8, 8))
+    );
+    assert_eq!(
+        lookup_std140_rule("bvec3").map(|r| (r.std140_align, r.std140_size)),
+        Some((16, 12))
+    );
+    assert_eq!(
+        lookup_std140_rule("bvec4").map(|r| (r.std140_align, r.std140_size)),
+        Some((16, 16))
+    );
     let layout_2d = compute_std140_layout(&[UniformVar {
         name: String::from("grid"),
         glsl_type: String::from("vec4"),

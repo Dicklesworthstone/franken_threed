@@ -233,11 +233,17 @@ impl SceneState {
 
     /// Resolves a generational object handle into its dense slot index.
     pub fn slot_of(&self, handle: Handle<ObjectDomain>) -> Result<u32, SceneError> {
-        self.handles.get(handle).copied().map_err(|_| SceneError::InvalidHandle)
+        self.handles
+            .get(handle)
+            .copied()
+            .map_err(|_| SceneError::InvalidHandle)
     }
 
     /// Inserts a new root node with identity transform and unit bounding sphere.
-    pub fn insert_node(&mut self, parent: Option<Handle<ObjectDomain>>) -> Result<Handle<ObjectDomain>, SceneError> {
+    pub fn insert_node(
+        &mut self,
+        parent: Option<Handle<ObjectDomain>>,
+    ) -> Result<Handle<ObjectDomain>, SceneError> {
         let parent_slot = match parent {
             Some(h) => Some(self.slot_of(h)?),
             None => None,
@@ -294,7 +300,10 @@ impl SceneState {
             idx as u32
         };
 
-        let handle = self.handles.insert(slot).map_err(|_| SceneError::CapacityExceeded)?;
+        let handle = self
+            .handles
+            .insert(slot)
+            .map_err(|_| SceneError::CapacityExceeded)?;
         set_bit(&mut self.local_dirty, slot as usize);
         set_bit(&mut self.world_dirty, slot as usize);
         set_bit(&mut self.gpu_dirty, slot as usize);
@@ -305,7 +314,10 @@ impl SceneState {
 
     /// Removes a node; any direct children are detached to root and marked dirty.
     pub fn remove_node(&mut self, handle: Handle<ObjectDomain>) -> Result<(), SceneError> {
-        let slot = self.handles.remove(handle).map_err(|_| SceneError::InvalidHandle)?;
+        let slot = self
+            .handles
+            .remove(handle)
+            .map_err(|_| SceneError::InvalidHandle)?;
         let idx = slot as usize;
         let was_static = test_bit(&self.static_nodes, idx);
         self.alive[idx] = false;
@@ -365,7 +377,11 @@ impl SceneState {
     }
 
     /// Marks the subtree dirty when the local position changes.
-    pub fn set_position(&mut self, handle: Handle<ObjectDomain>, position: Vector3) -> Result<(), SceneError> {
+    pub fn set_position(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        position: Vector3,
+    ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         if same_components(self.positions[slot].to_array(), position.to_array()) {
             return Ok(());
@@ -376,7 +392,11 @@ impl SceneState {
     }
 
     /// Marks the subtree dirty when the local quaternion changes.
-    pub fn set_rotation(&mut self, handle: Handle<ObjectDomain>, rotation: Quaternion) -> Result<(), SceneError> {
+    pub fn set_rotation(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        rotation: Quaternion,
+    ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         if same_components(self.rotations[slot].to_array(), rotation.to_array()) {
             return Ok(());
@@ -387,7 +407,11 @@ impl SceneState {
     }
 
     /// Marks the subtree dirty when the local scale changes.
-    pub fn set_scale(&mut self, handle: Handle<ObjectDomain>, scale: Vector3) -> Result<(), SceneError> {
+    pub fn set_scale(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        scale: Vector3,
+    ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         if same_components(self.scales[slot].to_array(), scale.to_array()) {
             return Ok(());
@@ -421,7 +445,11 @@ impl SceneState {
     }
 
     /// Sets the node's local bounding sphere (in object space) and triggers world-bound refit.
-    pub fn set_local_bound(&mut self, handle: Handle<ObjectDomain>, bound: Sphere) -> Result<(), SceneError> {
+    pub fn set_local_bound(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        bound: Sphere,
+    ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         self.local_bounds[slot] = bound;
         set_bit(&mut self.world_dirty, slot);
@@ -429,7 +457,11 @@ impl SceneState {
     }
 
     /// Sets a node's local visibility flag (inherited by descendants).
-    pub fn set_visible(&mut self, handle: Handle<ObjectDomain>, visible: bool) -> Result<(), SceneError> {
+    pub fn set_visible(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        visible: bool,
+    ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         if self.visible[slot] != visible {
             self.visible[slot] = visible;
@@ -455,7 +487,10 @@ impl SceneState {
 
     /// Returns `true` if `handle`'s world matrix changed since the last
     /// [`SceneState::snapshot_previous_transforms`] call.
-    pub fn has_moved_since_snapshot(&self, handle: Handle<ObjectDomain>) -> Result<bool, SceneError> {
+    pub fn has_moved_since_snapshot(
+        &self,
+        handle: Handle<ObjectDomain>,
+    ) -> Result<bool, SceneError> {
         let slot = self.slot_of(handle)? as usize;
         Ok(test_bit(&self.moved_since_snapshot, slot))
     }
@@ -477,7 +512,11 @@ impl SceneState {
 
     /// Tags a node as static (eligible for cached static shadow cascades) or dynamic.
     /// Changing a node's static classification invalidates cached static shadows.
-    pub fn set_static(&mut self, handle: Handle<ObjectDomain>, is_static: bool) -> Result<(), SceneError> {
+    pub fn set_static(
+        &mut self,
+        handle: Handle<ObjectDomain>,
+        is_static: bool,
+    ) -> Result<(), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         let currently = test_bit(&self.static_nodes, slot);
         if currently != is_static {
@@ -531,7 +570,10 @@ impl SceneState {
     }
 
     /// Returns `(cpu_version, gpu_visible_version)` for `handle`.
-    pub fn versions(&self, handle: Handle<ObjectDomain>) -> Result<(DataVersion, DataVersion), SceneError> {
+    pub fn versions(
+        &self,
+        handle: Handle<ObjectDomain>,
+    ) -> Result<(DataVersion, DataVersion), SceneError> {
         let slot = self.slot_of(handle)? as usize;
         Ok((self.cpu_versions[slot], self.gpu_visible_versions[slot]))
     }
@@ -600,8 +642,8 @@ impl SceneState {
         };
 
         // Fast exit if no dirty bits are set anywhere.
-        let any_dirty = self.local_dirty.iter().any(|&w| w != 0)
-            || self.world_dirty.iter().any(|&w| w != 0);
+        let any_dirty =
+            self.local_dirty.iter().any(|&w| w != 0) || self.world_dirty.iter().any(|&w| w != 0);
         if !any_dirty {
             return Ok(stats);
         }
@@ -622,7 +664,11 @@ impl SceneState {
 
             if is_local_dirty {
                 let mut local = Matrix4::identity();
-                local.compose(&self.positions[slot], &self.rotations[slot], &self.scales[slot]);
+                local.compose(
+                    &self.positions[slot],
+                    &self.rotations[slot],
+                    &self.scales[slot],
+                );
                 self.local_matrices[slot] = local;
                 clear_bit(&mut self.local_dirty, slot);
                 is_world_dirty = true;
@@ -634,14 +680,18 @@ impl SceneState {
                     Some(p) => {
                         let p_idx = p as usize;
                         let mut mat = Matrix4::identity();
-                        mat.multiply_matrices(&self.world_matrices[p_idx], &self.local_matrices[slot]);
+                        mat.multiply_matrices(
+                            &self.world_matrices[p_idx],
+                            &self.local_matrices[slot],
+                        );
                         (mat, self.world_visible[p_idx] && self.visible[slot])
                     }
                     None => (self.local_matrices[slot], self.visible[slot]),
                 };
                 self.world_matrices[slot] = world_mat;
                 self.world_visible[slot] = world_vis;
-                self.world_bounds[slot] = transform_bounding_sphere(&self.local_bounds[slot], &world_mat);
+                self.world_bounds[slot] =
+                    transform_bounding_sphere(&self.local_bounds[slot], &world_mat);
 
                 if !self.has_prev_snapshot[slot] {
                     // First propagation for a freshly spawned node: match prev == curr
@@ -691,12 +741,12 @@ impl SceneState {
                 let bit = word.trailing_zeros() as usize;
                 let slot = word_idx * 64 + bit;
                 if slot < self.alive.len() && self.alive[slot] {
-                    let affine = self.world_matrices[slot].to_affine_rows().map_err(|layout| {
-                        SceneError::NonAffineTransform {
+                    let affine = self.world_matrices[slot]
+                        .to_affine_rows()
+                        .map_err(|layout| SceneError::NonAffineTransform {
                             slot: slot as u32,
                             layout,
-                        }
-                    })?;
+                        })?;
                     deltas.push(AffineDeltaRecord {
                         slot: slot as u32,
                         version: self.cpu_versions[slot],
@@ -719,19 +769,19 @@ impl SceneState {
                 let bit = word.trailing_zeros() as usize;
                 let slot = word_idx * 64 + bit;
                 if slot < self.alive.len() && self.alive[slot] {
-                    let current = self.world_matrices[slot].to_affine_rows().map_err(|layout| {
-                        SceneError::NonAffineTransform {
+                    let current = self.world_matrices[slot]
+                        .to_affine_rows()
+                        .map_err(|layout| SceneError::NonAffineTransform {
                             slot: slot as u32,
                             layout,
-                        }
-                    })?;
+                        })?;
                     let previous =
-                        self.prev_world_matrices[slot].to_affine_rows().map_err(|layout| {
-                            SceneError::NonAffineTransform {
+                        self.prev_world_matrices[slot]
+                            .to_affine_rows()
+                            .map_err(|layout| SceneError::NonAffineTransform {
                                 slot: slot as u32,
                                 layout,
-                            }
-                        })?;
+                            })?;
                     records.push(MotionAffineRecord {
                         slot: slot as u32,
                         version: self.cpu_versions[slot],
@@ -776,7 +826,9 @@ impl SceneState {
         let mut out = vec![0u8; deltas.len() * AFFINE_ROWS_BYTES];
         for (i, delta) in deltas.iter().enumerate() {
             let base = i * AFFINE_ROWS_BYTES;
-            let _ = delta.affine.write_to_slice(&mut out[base..base + AFFINE_ROWS_BYTES]);
+            let _ = delta
+                .affine
+                .write_to_slice(&mut out[base..base + AFFINE_ROWS_BYTES]);
         }
         out
     }
@@ -905,10 +957,18 @@ mod tests {
         let root_b = scene.insert_node(None).unwrap();
         let child_b = scene.insert_node(Some(root_b)).unwrap();
 
-        scene.set_position(root_a, Vector3::new(10.0, 0.0, 0.0)).unwrap();
-        scene.set_position(child_a, Vector3::new(0.0, 5.0, 0.0)).unwrap();
-        scene.set_position(root_b, Vector3::new(-4.0, 0.0, 0.0)).unwrap();
-        scene.set_position(child_b, Vector3::new(0.0, 2.0, 0.0)).unwrap();
+        scene
+            .set_position(root_a, Vector3::new(10.0, 0.0, 0.0))
+            .unwrap();
+        scene
+            .set_position(child_a, Vector3::new(0.0, 5.0, 0.0))
+            .unwrap();
+        scene
+            .set_position(root_b, Vector3::new(-4.0, 0.0, 0.0))
+            .unwrap();
+        scene
+            .set_position(child_b, Vector3::new(0.0, 2.0, 0.0))
+            .unwrap();
 
         let first = scene.propagate_transforms().unwrap();
         assert_eq!(first.world_updated, 4);
@@ -925,7 +985,9 @@ mod tests {
         assert_eq!(idle.local_recomposed, 0);
 
         // Mutating ONLY root_a updates root_a + child_a (2 nodes), skipping root_b + child_b!
-        scene.set_position(root_a, Vector3::new(25.0, 0.0, 0.0)).unwrap();
+        scene
+            .set_position(root_a, Vector3::new(25.0, 0.0, 0.0))
+            .unwrap();
         let partial = scene.propagate_transforms().unwrap();
         assert_eq!(partial.local_recomposed, 1);
         assert_eq!(partial.world_updated, 2);
@@ -976,8 +1038,14 @@ mod tests {
         let b = scene.insert_node(Some(a)).unwrap();
         let c = scene.insert_node(Some(b)).unwrap();
 
-        assert!(matches!(scene.set_parent(a, Some(c)), Err(SceneError::CycleDetected { .. })));
-        assert!(matches!(scene.set_parent(a, Some(a)), Err(SceneError::CycleDetected { .. })));
+        assert!(matches!(
+            scene.set_parent(a, Some(c)),
+            Err(SceneError::CycleDetected { .. })
+        ));
+        assert!(matches!(
+            scene.set_parent(a, Some(a)),
+            Err(SceneError::CycleDetected { .. })
+        ));
     }
 
     #[test]
@@ -986,12 +1054,22 @@ mod tests {
         let near_mesh = scene.insert_node(None).unwrap();
         let far_mesh = scene.insert_node(None).unwrap();
 
-        scene.set_local_bound(near_mesh, Sphere::new(VEC3_ZERO, 1.0)).unwrap();
-        scene.set_position(near_mesh, Vector3::new(0.0, 0.0, -5.0)).unwrap();
-        scene.set_scale(near_mesh, Vector3::new(2.0, 3.0, 1.0)).unwrap();
+        scene
+            .set_local_bound(near_mesh, Sphere::new(VEC3_ZERO, 1.0))
+            .unwrap();
+        scene
+            .set_position(near_mesh, Vector3::new(0.0, 0.0, -5.0))
+            .unwrap();
+        scene
+            .set_scale(near_mesh, Vector3::new(2.0, 3.0, 1.0))
+            .unwrap();
 
-        scene.set_local_bound(far_mesh, Sphere::new(VEC3_ZERO, 1.0)).unwrap();
-        scene.set_position(far_mesh, Vector3::new(0.0, 0.0, 50.0)).unwrap(); // Behind camera
+        scene
+            .set_local_bound(far_mesh, Sphere::new(VEC3_ZERO, 1.0))
+            .unwrap();
+        scene
+            .set_position(far_mesh, Vector3::new(0.0, 0.0, 50.0))
+            .unwrap(); // Behind camera
 
         scene.propagate_transforms().unwrap();
 
@@ -1011,11 +1089,8 @@ mod tests {
             f3d_math::CoordinateSystem::WebGPU,
             false,
         );
-        let frustum = Frustum::from_projection_matrix(
-            &proj,
-            f3d_math::CoordinateSystem::WebGPU,
-            false,
-        );
+        let frustum =
+            Frustum::from_projection_matrix(&proj, f3d_math::CoordinateSystem::WebGPU, false);
         let visible = scene.cull_visible_spheres(&frustum);
         assert_eq!(visible, vec![scene.slot_of(near_mesh).unwrap()]);
     }
@@ -1091,10 +1166,17 @@ mod tests {
         assert!(scene.any_static_shadow_dirty());
 
         // First propagation: freshly spawned nodes must have prev == curr (no velocity spike)
-        scene.set_position(floor, Vector3::new(0.0, -1.0, 0.0)).unwrap();
-        scene.set_position(mover, Vector3::new(1.0, 2.0, 3.0)).unwrap();
+        scene
+            .set_position(floor, Vector3::new(0.0, -1.0, 0.0))
+            .unwrap();
+        scene
+            .set_position(mover, Vector3::new(1.0, 2.0, 3.0))
+            .unwrap();
         scene.propagate_transforms().unwrap();
-        assert_eq!(scene.prev_world_matrix(mover).unwrap(), scene.world_matrix(mover).unwrap());
+        assert_eq!(
+            scene.prev_world_matrix(mover).unwrap(),
+            scene.world_matrix(mover).unwrap()
+        );
         assert!(!scene.has_moved_since_snapshot(mover).unwrap());
         assert!(scene.collect_moved_affine_pairs().unwrap().is_empty());
 
@@ -1104,7 +1186,9 @@ mod tests {
 
         // Frame 2: only dynamic mover translates -> static shadow cache stays CLEAN!
         scene.snapshot_previous_transforms();
-        scene.set_position(mover, Vector3::new(4.0, 2.0, 3.0)).unwrap();
+        scene
+            .set_position(mover, Vector3::new(4.0, 2.0, 3.0))
+            .unwrap();
         scene.propagate_transforms().unwrap();
         assert!(!scene.any_static_shadow_dirty());
         assert!(scene.any_dynamic_moved());
@@ -1123,7 +1207,9 @@ mod tests {
         assert!((scene.prev_world_matrix(mover).unwrap().elements[12] - 4.0).abs() < 1e-12);
 
         // Mutating static floor invalidates static shadow cache immediately
-        scene.set_position(floor, Vector3::new(0.0, -2.0, 0.0)).unwrap();
+        scene
+            .set_position(floor, Vector3::new(0.0, -2.0, 0.0))
+            .unwrap();
         scene.propagate_transforms().unwrap();
         assert!(scene.any_static_shadow_dirty());
 

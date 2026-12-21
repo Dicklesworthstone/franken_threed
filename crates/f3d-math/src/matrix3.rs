@@ -10,10 +10,10 @@
 //! The constructor and [`Matrix3::set`] accept arguments in row-major order `(n11, n12, n13, n21, ...)`
 //! matching Three.js conventions.
 
-use core::fmt;
 use crate::matrix4::Matrix4;
 use crate::vector2::Vector2;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// A 3x3 matrix represented in column-major order by double-precision `f64` elements.
 #[derive(Clone, Copy, PartialEq)]
@@ -57,9 +57,7 @@ impl Matrix3 {
     /// Constructs an all-zero 3x3 matrix.
     #[inline]
     pub const fn zero() -> Self {
-        Self {
-            elements: [0.0; 9],
-        }
+        Self { elements: [0.0; 9] }
     }
 
     /// Constructs a matrix from direct column-major elements `[f64; 9]`.
@@ -72,9 +70,15 @@ impl Matrix3 {
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub const fn new(
-        n11: f64, n12: f64, n13: f64,
-        n21: f64, n22: f64, n23: f64,
-        n31: f64, n32: f64, n33: f64,
+        n11: f64,
+        n12: f64,
+        n13: f64,
+        n21: f64,
+        n22: f64,
+        n23: f64,
+        n31: f64,
+        n32: f64,
+        n33: f64,
     ) -> Self {
         Self {
             elements: [
@@ -90,14 +94,26 @@ impl Matrix3 {
     #[allow(clippy::too_many_arguments)]
     pub fn set(
         &mut self,
-        n11: f64, n12: f64, n13: f64,
-        n21: f64, n22: f64, n23: f64,
-        n31: f64, n32: f64, n33: f64,
+        n11: f64,
+        n12: f64,
+        n13: f64,
+        n21: f64,
+        n22: f64,
+        n23: f64,
+        n31: f64,
+        n32: f64,
+        n33: f64,
     ) -> &mut Self {
         let te = &mut self.elements;
-        te[0] = n11; te[1] = n21; te[2] = n31;
-        te[3] = n12; te[4] = n22; te[5] = n32;
-        te[6] = n13; te[7] = n23; te[8] = n33;
+        te[0] = n11;
+        te[1] = n21;
+        te[2] = n31;
+        te[3] = n12;
+        te[4] = n22;
+        te[5] = n32;
+        te[6] = n13;
+        te[7] = n23;
+        te[8] = n33;
         self
     }
 
@@ -185,9 +201,15 @@ impl Matrix3 {
     #[inline]
     pub fn determinant(&self) -> f64 {
         let te = &self.elements;
-        let a = te[0]; let b = te[1]; let c = te[2];
-        let d = te[3]; let e = te[4]; let f = te[5];
-        let g = te[6]; let h = te[7]; let i = te[8];
+        let a = te[0];
+        let b = te[1];
+        let c = te[2];
+        let d = te[3];
+        let e = te[4];
+        let f = te[5];
+        let g = te[6];
+        let h = te[7];
+        let i = te[8];
 
         a * e * i - a * f * h - b * d * i + b * f * g + c * d * h - c * e * g
     }
@@ -198,9 +220,15 @@ impl Matrix3 {
     /// matrix `[0.0; 9]` and returns without panicking.
     pub fn invert(&mut self) -> &mut Self {
         let te = self.elements;
-        let n11 = te[0]; let n21 = te[1]; let n31 = te[2];
-        let n12 = te[3]; let n22 = te[4]; let n32 = te[5];
-        let n13 = te[6]; let n23 = te[7]; let n33 = te[8];
+        let n11 = te[0];
+        let n21 = te[1];
+        let n31 = te[2];
+        let n12 = te[3];
+        let n22 = te[4];
+        let n32 = te[5];
+        let n13 = te[6];
+        let n23 = te[7];
+        let n33 = te[8];
 
         let t11 = n33 * n22 - n32 * n23;
         let t12 = n32 * n13 - n33 * n12;
@@ -265,13 +293,25 @@ impl Matrix3 {
         let ae = &a.elements;
         let be = &b.elements;
 
-        let a11 = ae[0]; let a12 = ae[3]; let a13 = ae[6];
-        let a21 = ae[1]; let a22 = ae[4]; let a23 = ae[7];
-        let a31 = ae[2]; let a32 = ae[5]; let a33 = ae[8];
+        let a11 = ae[0];
+        let a12 = ae[3];
+        let a13 = ae[6];
+        let a21 = ae[1];
+        let a22 = ae[4];
+        let a23 = ae[7];
+        let a31 = ae[2];
+        let a32 = ae[5];
+        let a33 = ae[8];
 
-        let b11 = be[0]; let b12 = be[3]; let b13 = be[6];
-        let b21 = be[1]; let b22 = be[4]; let b23 = be[7];
-        let b31 = be[2]; let b32 = be[5]; let b33 = be[8];
+        let b11 = be[0];
+        let b12 = be[3];
+        let b13 = be[6];
+        let b21 = be[1];
+        let b22 = be[4];
+        let b23 = be[7];
+        let b31 = be[2];
+        let b32 = be[5];
+        let b33 = be[8];
 
         let te = &mut self.elements;
         te[0] = a11 * b11 + a12 * b21 + a13 * b31;
@@ -323,11 +363,7 @@ impl Matrix3 {
     /// Matches Three.js r186 `Matrix3.makeTranslation(x, y)`.
     #[inline]
     pub fn make_translation(&mut self, x: f64, y: f64) -> &mut Self {
-        self.set(
-            1.0, 0.0, x,
-            0.0, 1.0, y,
-            0.0, 0.0, 1.0,
-        )
+        self.set(1.0, 0.0, x, 0.0, 1.0, y, 0.0, 0.0, 1.0)
     }
 
     /// Sets this matrix as a 2D translation transform from a [`Vector2`].
@@ -346,11 +382,7 @@ impl Matrix3 {
         let c = theta.cos();
         let s = theta.sin();
 
-        self.set(
-            c, -s, 0.0,
-            s, c, 0.0,
-            0.0, 0.0, 1.0,
-        )
+        self.set(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
     }
 
     /// Sets this matrix as a 2D scale transform.
@@ -358,11 +390,7 @@ impl Matrix3 {
     /// Matches Three.js r186 `Matrix3.makeScale(x, y)`.
     #[inline]
     pub fn make_scale(&mut self, x: f64, y: f64) -> &mut Self {
-        self.set(
-            x, 0.0, 0.0,
-            0.0, y, 0.0,
-            0.0, 0.0, 1.0,
-        )
+        self.set(x, 0.0, 0.0, 0.0, y, 0.0, 0.0, 0.0, 1.0)
     }
 
     /// Translates this matrix by the given scalar values.
@@ -417,9 +445,15 @@ impl Matrix3 {
         let s = rotation.sin();
 
         self.set(
-            sx * c, sx * s, -sx * (c * cx + s * cy) + cx + tx,
-            -sy * s, sy * c, -sy * (-s * cx + c * cy) + cy + ty,
-            0.0, 0.0, 1.0,
+            sx * c,
+            sx * s,
+            -sx * (c * cx + s * cy) + cx + tx,
+            -sy * s,
+            sy * c,
+            -sy * (-s * cx + c * cy) + cy + ty,
+            0.0,
+            0.0,
+            1.0,
         )
     }
 

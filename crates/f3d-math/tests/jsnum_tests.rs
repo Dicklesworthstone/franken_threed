@@ -24,7 +24,7 @@ use f3d_math::jsnum::{
 };
 
 const NEG_ZERO_BITS: u64 = (-0.0f64).to_bits(); // 0x8000_0000_0000_0000
-const POS_ZERO_BITS: u64 = (0.0f64).to_bits();  // 0x0000_0000_0000_0000
+const POS_ZERO_BITS: u64 = (0.0f64).to_bits(); // 0x0000_0000_0000_0000
 
 /// Helper to check if an f64 is exact negative zero (-0.0) with bit pattern comparison.
 fn is_neg_zero(x: f64) -> bool {
@@ -64,31 +64,55 @@ fn test_to_uint32_spec_cases_and_edge_values() {
     assert_eq!(to_uint32(0.0), 0, "ToUint32(+0) must be 0");
     assert_eq!(to_uint32(-0.0), 0, "ToUint32(-0) must be 0");
     assert_eq!(to_uint32(f64::INFINITY), 0, "ToUint32(+Infinity) must be 0");
-    assert_eq!(to_uint32(f64::NEG_INFINITY), 0, "ToUint32(-Infinity) must be 0");
+    assert_eq!(
+        to_uint32(f64::NEG_INFINITY),
+        0,
+        "ToUint32(-Infinity) must be 0"
+    );
 
     // Subnormals: magnitude < 1.0 truncates to 0
     let subnormal_pos = f64::from_bits(1); // 5e-324
     let subnormal_neg = -f64::from_bits(1);
     assert_eq!(to_uint32(subnormal_pos), 0, "ToUint32(subnormal) must be 0");
-    assert_eq!(to_uint32(subnormal_neg), 0, "ToUint32(-subnormal) must be 0");
+    assert_eq!(
+        to_uint32(subnormal_neg),
+        0,
+        "ToUint32(-subnormal) must be 0"
+    );
 
     // Fractional numbers between -1 and 1 truncate to 0
-    assert_eq!(to_uint32(0.49999999999999994), 0, "ToUint32(0.49999999999999994) must be 0");
+    assert_eq!(
+        to_uint32(0.49999999999999994),
+        0,
+        "ToUint32(0.49999999999999994) must be 0"
+    );
     assert_eq!(to_uint32(0.5), 0, "ToUint32(0.5) must be 0");
     assert_eq!(to_uint32(-0.5), 0, "ToUint32(-0.5) must be 0");
 
     // Standard integers
     assert_eq!(to_uint32(1.0), 1, "ToUint32(1) must be 1");
     assert_eq!(to_uint32(-1.0), 4294967295, "ToUint32(-1) must be 2^32 - 1");
-    assert_eq!(to_uint32(-1.5), 4294967295, "ToUint32(-1.5) truncates to -1 => 2^32 - 1");
+    assert_eq!(
+        to_uint32(-1.5),
+        4294967295,
+        "ToUint32(-1.5) truncates to -1 => 2^32 - 1"
+    );
     assert_eq!(to_uint32(2.5), 2, "ToUint32(2.5) must be 2");
-    assert_eq!(to_uint32(-2.5), 4294967294, "ToUint32(-2.5) truncates to -2 => 2^32 - 2");
+    assert_eq!(
+        to_uint32(-2.5),
+        4294967294,
+        "ToUint32(-2.5) truncates to -2 => 2^32 - 2"
+    );
 
     // Boundary powers of 2
     // 2^31 = 2147483648.0
     const TWO_POW_31: f64 = 2147483648.0;
     assert_eq!(to_uint32(TWO_POW_31), 2147483648, "ToUint32(2^31)");
-    assert_eq!(to_uint32(-TWO_POW_31), 2147483648, "ToUint32(-2^31) wraps to 2^31");
+    assert_eq!(
+        to_uint32(-TWO_POW_31),
+        2147483648,
+        "ToUint32(-2^31) wraps to 2^31"
+    );
 
     // 2^32 = 4294967296.0 => wraps to 0
     const TWO_POW_32: f64 = 4294967296.0;
@@ -96,7 +120,11 @@ fn test_to_uint32_spec_cases_and_edge_values() {
 
     // 2^32 + 1 = 4294967297.0 => wraps to 1
     assert_eq!(to_uint32(4294967297.0), 1, "ToUint32(2^32 + 1) wraps to 1");
-    assert_eq!(to_uint32(-4294967295.5), 1, "ToUint32(-4294967295.5) truncates to -4294967295 => 1");
+    assert_eq!(
+        to_uint32(-4294967295.5),
+        1,
+        "ToUint32(-4294967295.5) truncates to -4294967295 => 1"
+    );
 
     // Large finite doubles:
     // 1e15: 1000000000000000 % 4294967296 = 2764472320
@@ -105,14 +133,25 @@ fn test_to_uint32_spec_cases_and_edge_values() {
 
     // 2^60
     const TWO_POW_60: f64 = 1152921504606846976.0;
-    assert_eq!(to_uint32(TWO_POW_60), 0, "ToUint32(2^60) wraps to 0 (multiple of 2^32)");
+    assert_eq!(
+        to_uint32(TWO_POW_60),
+        0,
+        "ToUint32(2^60) wraps to 0 (multiple of 2^32)"
+    );
     // In IEEE 754 f64, -2^60 + 7.0 rounds to -2^60 (matching Node `(-Math.pow(2, 60) + 7) >>> 0 === 0`):
-    assert_eq!(to_uint32(-TWO_POW_60 + 7.0), 0, "ToUint32(-(2^60) + 7) rounds to -2^60 in f64 and wraps to 0");
+    assert_eq!(
+        to_uint32(-TWO_POW_60 + 7.0),
+        0,
+        "ToUint32(-(2^60) + 7) rounds to -2^60 in f64 and wraps to 0"
+    );
 
     // 2^50 (fits within 53-bit mantissa): -(2^50) + 7 wraps modulo 2^32 to 7:
     const TWO_POW_50: f64 = 1125899906842624.0;
-    assert_eq!(to_uint32(-TWO_POW_50 + 7.0), 7, "ToUint32(-(2^50) + 7) wraps to 7");
-
+    assert_eq!(
+        to_uint32(-TWO_POW_50 + 7.0),
+        7,
+        "ToUint32(-(2^50) + 7) wraps to 7"
+    );
 
     // Magnitude >= 2^84: all significand bits are at or above 2^32 => identically 0
     assert_eq!(to_uint32(f64::MAX), 0, "ToUint32(f64::MAX) must be 0");
@@ -127,22 +166,46 @@ fn test_to_int32_spec_cases_and_edge_values() {
     assert_eq!(to_int32(0.0), 0, "ToInt32(+0) must be 0");
     assert_eq!(to_int32(-0.0), 0, "ToInt32(-0) must be 0");
     assert_eq!(to_int32(f64::INFINITY), 0, "ToInt32(+Infinity) must be 0");
-    assert_eq!(to_int32(f64::NEG_INFINITY), 0, "ToInt32(-Infinity) must be 0");
+    assert_eq!(
+        to_int32(f64::NEG_INFINITY),
+        0,
+        "ToInt32(-Infinity) must be 0"
+    );
 
     // Subnormals
-    assert_eq!(to_int32(f64::from_bits(1)), 0, "ToInt32(subnormal) must be 0");
-    assert_eq!(to_int32(-f64::from_bits(1)), 0, "ToInt32(-subnormal) must be 0");
+    assert_eq!(
+        to_int32(f64::from_bits(1)),
+        0,
+        "ToInt32(subnormal) must be 0"
+    );
+    assert_eq!(
+        to_int32(-f64::from_bits(1)),
+        0,
+        "ToInt32(-subnormal) must be 0"
+    );
 
     // Fractions
-    assert_eq!(to_int32(0.49999999999999994), 0, "ToInt32(0.49999999999999994) must be 0");
+    assert_eq!(
+        to_int32(0.49999999999999994),
+        0,
+        "ToInt32(0.49999999999999994) must be 0"
+    );
     assert_eq!(to_int32(-1.5), -1, "ToInt32(-1.5) truncates to -1");
     assert_eq!(to_int32(1.999), 1, "ToInt32(1.999) truncates to 1");
     assert_eq!(to_int32(-2.5), -2, "ToInt32(-2.5) truncates to -2");
 
     // 2^31 = 2147483648.0 => two's complement wraps to i32::MIN (-2147483648)
     const TWO_POW_31: f64 = 2147483648.0;
-    assert_eq!(to_int32(TWO_POW_31), i32::MIN, "ToInt32(2^31) wraps to i32::MIN");
-    assert_eq!(to_int32(-TWO_POW_31), i32::MIN, "ToInt32(-2^31) wraps to i32::MIN");
+    assert_eq!(
+        to_int32(TWO_POW_31),
+        i32::MIN,
+        "ToInt32(2^31) wraps to i32::MIN"
+    );
+    assert_eq!(
+        to_int32(-TWO_POW_31),
+        i32::MIN,
+        "ToInt32(-2^31) wraps to i32::MIN"
+    );
 
     // 2^32 + 1 = 4294967297.0 => wraps to 1
     assert_eq!(to_int32(4294967297.0), 1, "ToInt32(2^32 + 1) wraps to 1");
@@ -169,7 +232,10 @@ fn test_rust_as_casts_saturate_and_differ_from_ecmascript() {
     // ECMAScript ToInt32 wraps modulo 2^32 to -1530494976
     let ecmascript_i32 = to_int32(large_val);
     assert_eq!(ecmascript_i32, -1530494976, "ECMAScript wraps modulo 2^32");
-    assert_ne!(rust_cast_i32, ecmascript_i32, "Rust as-cast is NOT equal to ToInt32");
+    assert_ne!(
+        rust_cast_i32, ecmascript_i32,
+        "Rust as-cast is NOT equal to ToInt32"
+    );
 
     // Rust as-cast saturates to u32::MAX (4294967295)
     let rust_cast_u32 = large_val as u32;
@@ -178,12 +244,19 @@ fn test_rust_as_casts_saturate_and_differ_from_ecmascript() {
     // ECMAScript ToUint32 wraps modulo 2^32 to 2764472320
     let ecmascript_u32 = to_uint32(large_val);
     assert_eq!(ecmascript_u32, 2764472320, "ECMAScript wraps modulo 2^32");
-    assert_ne!(rust_cast_u32, ecmascript_u32, "Rust as-cast is NOT equal to ToUint32");
+    assert_ne!(
+        rust_cast_u32, ecmascript_u32,
+        "Rust as-cast is NOT equal to ToUint32"
+    );
 
     // For 3e9 (greater than i32::MAX 2.147e9, less than u32::MAX 4.294e9):
     let val_3e9 = 3_000_000_000.0f64;
     assert_eq!(val_3e9 as i32, i32::MAX, "Rust as i32 saturates for 3e9");
-    assert_eq!(to_int32(val_3e9), -1294967296, "ToInt32 wraps 3e9 to negative two's complement");
+    assert_eq!(
+        to_int32(val_3e9),
+        -1294967296,
+        "ToInt32 wraps 3e9 to negative two's complement"
+    );
 }
 
 #[test]
@@ -214,13 +287,20 @@ fn test_js_rem_spec_cases_and_sign_of_dividend() {
 
     // Dividend is infinite returns NaN
     assert!(js_rem(f64::INFINITY, 5.0).is_nan(), "Infinity % 5 is NaN");
-    assert!(js_rem(f64::NEG_INFINITY, 5.0).is_nan(), "-Infinity % 5 is NaN");
+    assert!(
+        js_rem(f64::NEG_INFINITY, 5.0).is_nan(),
+        "-Infinity % 5 is NaN"
+    );
 
     // Divisor is infinite returns dividend
     assert_eq!(js_rem(5.0, f64::INFINITY), 5.0, "5 % Infinity == 5");
     assert_eq!(js_rem(5.0, f64::NEG_INFINITY), 5.0, "5 % -Infinity == 5");
     assert_eq!(js_rem(-5.0, f64::INFINITY), -5.0, "-5 % Infinity == -5");
-    assert_eq!(js_rem(-5.0, f64::NEG_INFINITY), -5.0, "-5 % -Infinity == -5");
+    assert_eq!(
+        js_rem(-5.0, f64::NEG_INFINITY),
+        -5.0,
+        "-5 % -Infinity == -5"
+    );
 
     // NaN operands return NaN
     assert!(js_rem(f64::NAN, 5.0).is_nan(), "NaN % 5 is NaN");
@@ -249,21 +329,49 @@ fn test_js_shift_operators_spec_cases_and_5bit_mask() {
     assert_eq!(js_shift_right(-1.0, 1.0), -1, "-1 >> 1 == -1");
     assert_eq!(js_shift_right(-1.0, 33.0), -1, "-1 >> 33 == -1");
     // -2147483648 >> 1 = -1073741824
-    assert_eq!(js_shift_right(-2147483648.0, 1.0), -1073741824, "i32::MIN >> 1");
-    assert_eq!(js_shift_right(2147483648.0, 1.0), -1073741824, "2^31 >> 1 is sign-extended");
+    assert_eq!(
+        js_shift_right(-2147483648.0, 1.0),
+        -1073741824,
+        "i32::MIN >> 1"
+    );
+    assert_eq!(
+        js_shift_right(2147483648.0, 1.0),
+        -1073741824,
+        "2^31 >> 1 is sign-extended"
+    );
 
     // Unsigned right shift (>>>) with zero fill
-    assert_eq!(js_shift_unsigned_right(-1.0, 1.0), 2147483647, "-1 >>> 1 == 2^31 - 1");
-    assert_eq!(js_shift_unsigned_right(-1.0, 33.0), 2147483647, "-1 >>> 33 == 2^31 - 1");
-    assert_eq!(js_shift_unsigned_right(-2147483648.0, 1.0), 1073741824, "-2^31 >>> 1 == 2^30");
-    assert_eq!(js_shift_unsigned_right(2147483648.0, 1.0), 1073741824, "2^31 >>> 1 == 2^30");
+    assert_eq!(
+        js_shift_unsigned_right(-1.0, 1.0),
+        2147483647,
+        "-1 >>> 1 == 2^31 - 1"
+    );
+    assert_eq!(
+        js_shift_unsigned_right(-1.0, 33.0),
+        2147483647,
+        "-1 >>> 33 == 2^31 - 1"
+    );
+    assert_eq!(
+        js_shift_unsigned_right(-2147483648.0, 1.0),
+        1073741824,
+        "-2^31 >>> 1 == 2^30"
+    );
+    assert_eq!(
+        js_shift_unsigned_right(2147483648.0, 1.0),
+        1073741824,
+        "2^31 >>> 1 == 2^30"
+    );
 
     // Alias js_unsigned_shift_right works identically
     assert_eq!(js_unsigned_shift_right(-1.0, 1.0), 2147483647);
 
     // Non-finite shift count evaluates ToUint32 => 0
     assert_eq!(js_shift_left(1.0, f64::NAN), 1, "1 << NaN == 1 << 0");
-    assert_eq!(js_shift_left(1.0, f64::INFINITY), 1, "1 << Infinity == 1 << 0");
+    assert_eq!(
+        js_shift_left(1.0, f64::INFINITY),
+        1,
+        "1 << Infinity == 1 << 0"
+    );
     assert_eq!(js_shift_left(f64::NAN, 1.0), 0, "NaN << 1 == 0 << 1");
 
     // 1e15 shifts: ToInt32(1e15) = -1530494976, ToUint32(1e15) = 2764472320
@@ -301,8 +409,16 @@ fn test_js_min_max_spec_cases_and_zero_ordering() {
     assert_eq!(js_max(f64::INFINITY, 100.0), f64::INFINITY);
 
     // Slice functions
-    assert_eq!(js_min_slice(&[]), f64::INFINITY, "Math.min() with 0 args is +Infinity");
-    assert_eq!(js_max_slice(&[]), f64::NEG_INFINITY, "Math.max() with 0 args is -Infinity");
+    assert_eq!(
+        js_min_slice(&[]),
+        f64::INFINITY,
+        "Math.min() with 0 args is +Infinity"
+    );
+    assert_eq!(
+        js_max_slice(&[]),
+        f64::NEG_INFINITY,
+        "Math.max() with 0 args is -Infinity"
+    );
 
     let slice_min = js_min_slice(&[3.0, 0.0, -0.0, 5.0]);
     assert_neg_zero(slice_min, "js_min_slice preserves -0.0");
@@ -310,8 +426,14 @@ fn test_js_min_max_spec_cases_and_zero_ordering() {
     let slice_max = js_max_slice(&[-3.0, -0.0, 0.0, -5.0]);
     assert_pos_zero(slice_max, "js_max_slice preserves +0.0");
 
-    assert!(js_min_slice(&[1.0, f64::NAN, 2.0]).is_nan(), "js_min_slice with NaN returns NaN");
-    assert!(js_max_slice(&[1.0, f64::NAN, 2.0]).is_nan(), "js_max_slice with NaN returns NaN");
+    assert!(
+        js_min_slice(&[1.0, f64::NAN, 2.0]).is_nan(),
+        "js_min_slice with NaN returns NaN"
+    );
+    assert!(
+        js_max_slice(&[1.0, f64::NAN, 2.0]).is_nan(),
+        "js_max_slice with NaN returns NaN"
+    );
 }
 
 #[test]
@@ -323,11 +445,23 @@ fn test_js_round_spec_cases_half_toward_pos_infinity() {
     assert_neg_zero(round_neg_half, "Math.round(-0.5) must be -0.0");
 
     assert_eq!(js_round(1.5), 2.0, "Math.round(1.5) == 2");
-    assert_eq!(js_round(-1.5), -1.0, "Math.round(-1.5) == -1 (half toward +Infinity)");
+    assert_eq!(
+        js_round(-1.5),
+        -1.0,
+        "Math.round(-1.5) == -1 (half toward +Infinity)"
+    );
     assert_eq!(js_round(2.5), 3.0, "Math.round(2.5) == 3");
-    assert_eq!(js_round(-2.5), -2.0, "Math.round(-2.5) == -2 (half toward +Infinity)");
+    assert_eq!(
+        js_round(-2.5),
+        -2.0,
+        "Math.round(-2.5) == -2 (half toward +Infinity)"
+    );
     assert_eq!(js_round(3.5), 4.0, "Math.round(3.5) == 4");
-    assert_eq!(js_round(-3.5), -3.0, "Math.round(-3.5) == -3 (half toward +Infinity)");
+    assert_eq!(
+        js_round(-3.5),
+        -3.0,
+        "Math.round(-3.5) == -3 (half toward +Infinity)"
+    );
 
     // Values strictly between 0 and 0.5 round to +0.0
     let r_low_pos = js_round(0.49999999999999994);
@@ -340,8 +474,14 @@ fn test_js_round_spec_cases_half_toward_pos_infinity() {
     // Subnormals
     let subnormal_pos = f64::from_bits(1);
     let subnormal_neg = -f64::from_bits(1);
-    assert_pos_zero(js_round(subnormal_pos), "Math.round(subnormal) must be +0.0");
-    assert_neg_zero(js_round(subnormal_neg), "Math.round(-subnormal) must be -0.0");
+    assert_pos_zero(
+        js_round(subnormal_pos),
+        "Math.round(subnormal) must be +0.0",
+    );
+    assert_neg_zero(
+        js_round(subnormal_neg),
+        "Math.round(-subnormal) must be -0.0",
+    );
 
     // Zeros and non-finites
     assert_pos_zero(js_round(0.0), "Math.round(+0) is +0.0");
@@ -367,30 +507,61 @@ fn test_js_round_negative_half_ulp_boundaries_and_signed_zero() {
     // 2. Values in [-0.5, 0.0) must produce -0.0
     // -0.5 + 1 ULP (0xbfdfffffffffffff = -0.49999999999999994)
     let neg_half_plus_ulp = f64::from_bits(0xbfdfffffffffffff);
-    assert_neg_zero(js_round(neg_half_plus_ulp), "Math.round(-0.5 + 1 ULP) must be -0.0");
+    assert_neg_zero(
+        js_round(neg_half_plus_ulp),
+        "Math.round(-0.5 + 1 ULP) must be -0.0",
+    );
 
     // 3. Values strictly less than -0.5 must round down to -1.0 or lower
     // -0.5 - 1 ULP (0xbfe0000000000001 = -0.5000000000000001)
     let neg_half_minus_ulp = f64::from_bits(0xbfe0000000000001);
-    assert_eq!(js_round(neg_half_minus_ulp), -1.0, "Math.round(-0.5 - 1 ULP) must be -1.0");
+    assert_eq!(
+        js_round(neg_half_minus_ulp),
+        -1.0,
+        "Math.round(-0.5 - 1 ULP) must be -1.0"
+    );
 
     // 4. -1.5 halfway boundary (rounds toward +Infinity -> -1.0 per ECMAScript)
-    assert_eq!(js_round(-1.5), -1.0, "Math.round(-1.5) must be -1.0 (round-half-up)");
+    assert_eq!(
+        js_round(-1.5),
+        -1.0,
+        "Math.round(-1.5) must be -1.0 (round-half-up)"
+    );
     // -1.5 + 1 ULP (0xbff7ffffffffffff = -1.4999999999999998) -> -1.0
     let neg_one_half_plus_ulp = f64::from_bits(0xbff7ffffffffffff);
-    assert_eq!(js_round(neg_one_half_plus_ulp), -1.0, "Math.round(-1.5 + 1 ULP) must be -1.0");
+    assert_eq!(
+        js_round(neg_one_half_plus_ulp),
+        -1.0,
+        "Math.round(-1.5 + 1 ULP) must be -1.0"
+    );
     // -1.5 - 1 ULP (0xbff8000000000001 = -1.5000000000000002) -> -2.0
     let neg_one_half_minus_ulp = f64::from_bits(0xbff8000000000001);
-    assert_eq!(js_round(neg_one_half_minus_ulp), -2.0, "Math.round(-1.5 - 1 ULP) must be -2.0");
+    assert_eq!(
+        js_round(neg_one_half_minus_ulp),
+        -2.0,
+        "Math.round(-1.5 - 1 ULP) must be -2.0"
+    );
 
     // 5. -2.5 halfway boundary (rounds toward +Infinity -> -2.0 per ECMAScript)
-    assert_eq!(js_round(-2.5), -2.0, "Math.round(-2.5) must be -2.0 (round-half-up)");
+    assert_eq!(
+        js_round(-2.5),
+        -2.0,
+        "Math.round(-2.5) must be -2.0 (round-half-up)"
+    );
     // -2.5 + 1 ULP (0xc003ffffffffffff) -> -2.0
     let neg_two_half_plus_ulp = f64::from_bits(0xc003ffffffffffff);
-    assert_eq!(js_round(neg_two_half_plus_ulp), -2.0, "Math.round(-2.5 + 1 ULP) must be -2.0");
+    assert_eq!(
+        js_round(neg_two_half_plus_ulp),
+        -2.0,
+        "Math.round(-2.5 + 1 ULP) must be -2.0"
+    );
     // -2.5 - 1 ULP (0xc004000000000001) -> -3.0
     let neg_two_half_minus_ulp = f64::from_bits(0xc004000000000001);
-    assert_eq!(js_round(neg_two_half_minus_ulp), -3.0, "Math.round(-2.5 - 1 ULP) must be -3.0");
+    assert_eq!(
+        js_round(neg_two_half_minus_ulp),
+        -3.0,
+        "Math.round(-2.5 - 1 ULP) must be -3.0"
+    );
 
     // 6. Signed zero preservation
     assert_neg_zero(js_round(-0.0), "Math.round(-0.0) must be -0.0");
@@ -450,7 +621,11 @@ fn test_js_sign_spec_cases_and_zeros() {
     // Positives return 1.0
     assert_eq!(js_sign(1.0), 1.0);
     assert_eq!(js_sign(0.49999999999999994), 1.0);
-    assert_eq!(js_sign(f64::from_bits(1)), 1.0, "Math.sign(subnormal) == 1.0");
+    assert_eq!(
+        js_sign(f64::from_bits(1)),
+        1.0,
+        "Math.sign(subnormal) == 1.0"
+    );
     assert_eq!(js_sign(2147483648.0), 1.0);
     assert_eq!(js_sign(4294967297.0), 1.0);
     assert_eq!(js_sign(f64::INFINITY), 1.0);
@@ -459,7 +634,11 @@ fn test_js_sign_spec_cases_and_zeros() {
     // Negatives return -1.0
     assert_eq!(js_sign(-1.0), -1.0);
     assert_eq!(js_sign(-1.5), -1.0);
-    assert_eq!(js_sign(-f64::from_bits(1)), -1.0, "Math.sign(-subnormal) == -1.0");
+    assert_eq!(
+        js_sign(-f64::from_bits(1)),
+        -1.0,
+        "Math.sign(-subnormal) == -1.0"
+    );
     assert_eq!(js_sign(-2147483648.0), -1.0);
     assert_eq!(js_sign(f64::NEG_INFINITY), -1.0);
     assert_eq!(js_sign(-f64::MAX), -1.0);

@@ -107,8 +107,18 @@ fn assert_matches_oracle(mc: &MarchingCubesKernel, oracle: &OracleScenario) {
         "[{}] palette FNV-1a64 mismatch",
         oracle.label
     );
-    assert_samples_exact("position", &oracle.label, mc.active_positions(), &oracle.position_samples);
-    assert_samples_exact("normal", &oracle.label, mc.active_normals(), &oracle.normal_samples);
+    assert_samples_exact(
+        "position",
+        &oracle.label,
+        mc.active_positions(),
+        &oracle.position_samples,
+    );
+    assert_samples_exact(
+        "normal",
+        &oracle.label,
+        mc.active_normals(),
+        &oracle.normal_samples,
+    );
     assert_eq!(
         fnv1a64_f32(mc.active_positions()),
         oracle.position_fnv1a64,
@@ -135,7 +145,12 @@ fn assert_matches_oracle(mc: &MarchingCubesKernel, oracle: &OracleScenario) {
     }
 
     if let Some(ref exp_col) = oracle.color_fnv1a64 {
-        assert_samples_exact("color", &oracle.label, mc.active_colors(), &oracle.color_samples);
+        assert_samples_exact(
+            "color",
+            &oracle.label,
+            mc.active_colors(),
+            &oracle.color_samples,
+        );
         assert_eq!(
             fnv1a64_f32(mc.active_colors()),
             *exp_col,

@@ -361,10 +361,7 @@ pub fn assemble_three_program_stage(
     let prefix = build_three_prefix(stage, opts);
     let mut tagged_lines: Vec<(String, SourceOrigin, Vec<SourceOrigin>)> = Vec::new();
     if !prefix.is_empty() {
-        for (i, line) in strip_comments_and_splice(&prefix)
-            .into_iter()
-            .enumerate()
-        {
+        for (i, line) in strip_comments_and_splice(&prefix).into_iter().enumerate() {
             tagged_lines.push((
                 line,
                 SourceOrigin::new("<three_prefix>", u32::try_from(i + 1).unwrap_or(u32::MAX)),
@@ -381,10 +378,7 @@ pub fn assemble_three_program_stage(
         tagged_lines.retain(|(l, _, _)| !l.trim_start().starts_with("#version"));
     }
 
-    for (i, line) in strip_comments_and_splice(source)
-        .into_iter()
-        .enumerate()
-    {
+    for (i, line) in strip_comments_and_splice(source).into_iter().enumerate() {
         tagged_lines.push((
             line,
             SourceOrigin::new(root_name, u32::try_from(i + 1).unwrap_or(u32::MAX)),
@@ -455,7 +449,11 @@ fn skip_js_ws_and_comments(src: &str, mut i: usize) -> usize {
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = if i + 1 < bytes.len() { i + 2 } else { bytes.len() };
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
             continue;
         }
         break;
@@ -687,7 +685,9 @@ fn expand_includes_in_lines(
             if active_names.len() >= MAX_INCLUDE_DEPTH {
                 return Err(EsslDiagnostic::new(
                     "preprocess",
-                    format!("#include depth limit ({MAX_INCLUDE_DEPTH}) exceeded at <{chunk_name}>"),
+                    format!(
+                        "#include depth limit ({MAX_INCLUDE_DEPTH}) exceeded at <{chunk_name}>"
+                    ),
                     Some(origin),
                     stack,
                 ));
@@ -843,7 +843,8 @@ fn unroll_pragmas(
             for iter_idx in start_val..end_val {
                 let iter_str = iter_idx.to_string();
                 let with_index = replace_bracketed_index_token(&body, &loop_var, &iter_str);
-                let substituted = replace_ident_token(&with_index, "UNROLLED_LOOP_INDEX", &iter_str);
+                let substituted =
+                    replace_ident_token(&with_index, "UNROLLED_LOOP_INDEX", &iter_str);
                 for (offset, b_line) in substituted.split('\n').enumerate() {
                     let origin = SourceOrigin::new(
                         body_origin.chunk.clone(),
@@ -980,7 +981,10 @@ fn run_directives_and_macros(
     for (raw_line, raw_origin, include_stack) in lines {
         let origin = if let Some((ref chunk_ov, delta)) = line_override {
             let adjusted = i64::from(raw_origin.line).saturating_add(delta).max(1);
-            SourceOrigin::new(chunk_ov.clone(), u32::try_from(adjusted).unwrap_or(u32::MAX))
+            SourceOrigin::new(
+                chunk_ov.clone(),
+                u32::try_from(adjusted).unwrap_or(u32::MAX),
+            )
         } else {
             raw_origin
         };
@@ -1204,7 +1208,10 @@ fn run_directives_and_macros(
     if let Some(unclosed) = cond_stack.last() {
         return Err(EsslDiagnostic::new(
             "preprocess",
-            format!("unterminated #if/#ifdef block opened at line {}", unclosed.line),
+            format!(
+                "unterminated #if/#ifdef block opened at line {}",
+                unclosed.line
+            ),
             None,
             Vec::new(),
         ));
@@ -1577,9 +1584,7 @@ fn tokenize_expr(
         }
         if c.is_ascii_digit() {
             let start = i;
-            while i < chars.len()
-                && (chars[i].is_ascii_alphanumeric() || chars[i] == '_')
-            {
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
             }
             let raw: String = chars[start..i].iter().collect();
@@ -1617,30 +1622,102 @@ fn tokenize_expr(
         }
         let next = chars.get(i + 1).copied();
         let tok = match (c, next) {
-            ('|', Some('|')) => { i += 2; ExprTok::OrOr }
-            ('&', Some('&')) => { i += 2; ExprTok::AndAnd }
-            ('=', Some('=')) => { i += 2; ExprTok::EqEq }
-            ('!', Some('=')) => { i += 2; ExprTok::BangEq }
-            ('<', Some('=')) => { i += 2; ExprTok::LtEq }
-            ('>', Some('=')) => { i += 2; ExprTok::GtEq }
-            ('<', Some('<')) => { i += 2; ExprTok::Shl }
-            ('>', Some('>')) => { i += 2; ExprTok::Shr }
-            ('(', _) => { i += 1; ExprTok::LParen }
-            (')', _) => { i += 1; ExprTok::RParen }
-            ('|', _) => { i += 1; ExprTok::Pipe }
-            ('^', _) => { i += 1; ExprTok::Caret }
-            ('&', _) => { i += 1; ExprTok::Amp }
-            ('<', _) => { i += 1; ExprTok::Lt }
-            ('>', _) => { i += 1; ExprTok::Gt }
-            ('+', _) => { i += 1; ExprTok::Plus }
-            ('-', _) => { i += 1; ExprTok::Minus }
-            ('*', _) => { i += 1; ExprTok::Star }
-            ('/', _) => { i += 1; ExprTok::Slash }
-            ('%', _) => { i += 1; ExprTok::Percent }
-            ('!', _) => { i += 1; ExprTok::Bang }
-            ('~', _) => { i += 1; ExprTok::Tilde }
-            ('?', _) => { i += 1; ExprTok::Question }
-            (':', _) => { i += 1; ExprTok::Colon }
+            ('|', Some('|')) => {
+                i += 2;
+                ExprTok::OrOr
+            }
+            ('&', Some('&')) => {
+                i += 2;
+                ExprTok::AndAnd
+            }
+            ('=', Some('=')) => {
+                i += 2;
+                ExprTok::EqEq
+            }
+            ('!', Some('=')) => {
+                i += 2;
+                ExprTok::BangEq
+            }
+            ('<', Some('=')) => {
+                i += 2;
+                ExprTok::LtEq
+            }
+            ('>', Some('=')) => {
+                i += 2;
+                ExprTok::GtEq
+            }
+            ('<', Some('<')) => {
+                i += 2;
+                ExprTok::Shl
+            }
+            ('>', Some('>')) => {
+                i += 2;
+                ExprTok::Shr
+            }
+            ('(', _) => {
+                i += 1;
+                ExprTok::LParen
+            }
+            (')', _) => {
+                i += 1;
+                ExprTok::RParen
+            }
+            ('|', _) => {
+                i += 1;
+                ExprTok::Pipe
+            }
+            ('^', _) => {
+                i += 1;
+                ExprTok::Caret
+            }
+            ('&', _) => {
+                i += 1;
+                ExprTok::Amp
+            }
+            ('<', _) => {
+                i += 1;
+                ExprTok::Lt
+            }
+            ('>', _) => {
+                i += 1;
+                ExprTok::Gt
+            }
+            ('+', _) => {
+                i += 1;
+                ExprTok::Plus
+            }
+            ('-', _) => {
+                i += 1;
+                ExprTok::Minus
+            }
+            ('*', _) => {
+                i += 1;
+                ExprTok::Star
+            }
+            ('/', _) => {
+                i += 1;
+                ExprTok::Slash
+            }
+            ('%', _) => {
+                i += 1;
+                ExprTok::Percent
+            }
+            ('!', _) => {
+                i += 1;
+                ExprTok::Bang
+            }
+            ('~', _) => {
+                i += 1;
+                ExprTok::Tilde
+            }
+            ('?', _) => {
+                i += 1;
+                ExprTok::Question
+            }
+            (':', _) => {
+                i += 1;
+                ExprTok::Colon
+            }
             _ => {
                 return Err(EsslDiagnostic::new(
                     "preprocess",
@@ -1760,10 +1837,22 @@ impl ExprParser<'_> {
         let mut lhs = self.parse_shift(eval)?;
         loop {
             match self.peek() {
-                Some(ExprTok::Lt) => { self.pos += 1; lhs = i64::from(lhs < self.parse_shift(eval)?); }
-                Some(ExprTok::LtEq) => { self.pos += 1; lhs = i64::from(lhs <= self.parse_shift(eval)?); }
-                Some(ExprTok::Gt) => { self.pos += 1; lhs = i64::from(lhs > self.parse_shift(eval)?); }
-                Some(ExprTok::GtEq) => { self.pos += 1; lhs = i64::from(lhs >= self.parse_shift(eval)?); }
+                Some(ExprTok::Lt) => {
+                    self.pos += 1;
+                    lhs = i64::from(lhs < self.parse_shift(eval)?);
+                }
+                Some(ExprTok::LtEq) => {
+                    self.pos += 1;
+                    lhs = i64::from(lhs <= self.parse_shift(eval)?);
+                }
+                Some(ExprTok::Gt) => {
+                    self.pos += 1;
+                    lhs = i64::from(lhs > self.parse_shift(eval)?);
+                }
+                Some(ExprTok::GtEq) => {
+                    self.pos += 1;
+                    lhs = i64::from(lhs >= self.parse_shift(eval)?);
+                }
                 _ => return Ok(lhs),
             }
         }
@@ -1794,8 +1883,14 @@ impl ExprParser<'_> {
         let mut lhs = self.parse_mul(eval)?;
         loop {
             match self.peek() {
-                Some(ExprTok::Plus) => { self.pos += 1; lhs = lhs.wrapping_add(self.parse_mul(eval)?); }
-                Some(ExprTok::Minus) => { self.pos += 1; lhs = lhs.wrapping_sub(self.parse_mul(eval)?); }
+                Some(ExprTok::Plus) => {
+                    self.pos += 1;
+                    lhs = lhs.wrapping_add(self.parse_mul(eval)?);
+                }
+                Some(ExprTok::Minus) => {
+                    self.pos += 1;
+                    lhs = lhs.wrapping_sub(self.parse_mul(eval)?);
+                }
                 _ => return Ok(lhs),
             }
         }
@@ -1805,7 +1900,10 @@ impl ExprParser<'_> {
         let mut lhs = self.parse_unary(eval)?;
         loop {
             match self.peek() {
-                Some(ExprTok::Star) => { self.pos += 1; lhs = lhs.wrapping_mul(self.parse_unary(eval)?); }
+                Some(ExprTok::Star) => {
+                    self.pos += 1;
+                    lhs = lhs.wrapping_mul(self.parse_unary(eval)?);
+                }
                 Some(ExprTok::Slash) => {
                     self.pos += 1;
                     let rhs = self.parse_unary(eval)?;
@@ -1837,10 +1935,22 @@ impl ExprParser<'_> {
 
     fn parse_unary(&mut self, eval: bool) -> Result<i64, EsslDiagnostic> {
         match self.peek() {
-            Some(ExprTok::Plus) => { self.pos += 1; self.parse_unary(eval) }
-            Some(ExprTok::Minus) => { self.pos += 1; Ok(self.parse_unary(eval)?.wrapping_neg()) }
-            Some(ExprTok::Bang) => { self.pos += 1; Ok(i64::from(self.parse_unary(eval)? == 0)) }
-            Some(ExprTok::Tilde) => { self.pos += 1; Ok(!self.parse_unary(eval)?) }
+            Some(ExprTok::Plus) => {
+                self.pos += 1;
+                self.parse_unary(eval)
+            }
+            Some(ExprTok::Minus) => {
+                self.pos += 1;
+                Ok(self.parse_unary(eval)?.wrapping_neg())
+            }
+            Some(ExprTok::Bang) => {
+                self.pos += 1;
+                Ok(i64::from(self.parse_unary(eval)? == 0))
+            }
+            Some(ExprTok::Tilde) => {
+                self.pos += 1;
+                Ok(!self.parse_unary(eval)?)
+            }
             _ => self.parse_primary(eval),
         }
     }

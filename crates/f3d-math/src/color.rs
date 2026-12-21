@@ -19,10 +19,10 @@
 //! Primaries conversions between Rec. 709 (sRGB) and Display P3 evaluate through intermediate
 //! CIE 1931 XYZ space using the canonical Three.js r186 3x3 transformation matrices.
 
-use core::fmt::{self, Write};
 use crate::jsnum::{js_max, js_min};
 use crate::matrix3::Matrix3;
 use crate::vector3::Vector3;
+use core::fmt::{self, Write};
 
 #[cfg(feature = "std")]
 use std::string::String;
@@ -33,48 +33,42 @@ use std::string::String;
 
 /// CIE XYZ to Linear Rec. 709 (sRGB) 3x3 matrix from Three.js r186 `ColorManagement.js`.
 pub const XYZ_TO_LINEAR_REC709: Matrix3 = Matrix3::new(
-    3.2409699, -1.5373832, -0.4986108,
-    -0.9692436, 1.8759675, 0.0415551,
-    0.0556301, -0.2039770, 1.0569715,
+    3.2409699, -1.5373832, -0.4986108, -0.9692436, 1.8759675, 0.0415551, 0.0556301, -0.2039770,
+    1.0569715,
 );
 
 /// Linear Rec. 709 (sRGB) to CIE XYZ 3x3 matrix from Three.js r186 `ColorManagement.js`.
 pub const LINEAR_REC709_TO_XYZ: Matrix3 = Matrix3::new(
-    0.4123908, 0.3575843, 0.1804808,
-    0.2126390, 0.7151687, 0.0721923,
-    0.0193308, 0.1191948, 0.9505322,
+    0.4123908, 0.3575843, 0.1804808, 0.2126390, 0.7151687, 0.0721923, 0.0193308, 0.1191948,
+    0.9505322,
 );
 
 /// CIE XYZ to Linear Display P3 3x3 matrix from Three.js r186 `ColorSpaces.js`.
 pub const XYZ_TO_LINEAR_DISPLAY_P3: Matrix3 = Matrix3::new(
-    2.4934969, -0.9313836, -0.4027108,
-    -0.8294890, 1.7626641, 0.0236247,
-    0.0358458, -0.0761724, 0.9568845,
+    2.4934969, -0.9313836, -0.4027108, -0.8294890, 1.7626641, 0.0236247, 0.0358458, -0.0761724,
+    0.9568845,
 );
 
 /// Linear Display P3 to CIE XYZ 3x3 matrix from Three.js r186 `ColorSpaces.js`.
 pub const LINEAR_DISPLAY_P3_TO_XYZ: Matrix3 = Matrix3::new(
-    0.4865709, 0.2656677, 0.1982173,
-    0.2289746, 0.6917385, 0.0792869,
-    0.0000000, 0.0451134, 1.0439444,
+    0.4865709, 0.2656677, 0.1982173, 0.2289746, 0.6917385, 0.0792869, 0.0000000, 0.0451134,
+    1.0439444,
 );
 
 /// Direct Linear sRGB (Rec. 709) to Linear Display P3 3x3 matrix.
 ///
 /// Evaluated as `XYZ_TO_LINEAR_DISPLAY_P3 * LINEAR_REC709_TO_XYZ`.
 pub const LINEAR_SRGB_TO_LINEAR_DISPLAY_P3: Matrix3 = Matrix3::new(
-    0.8224620, 0.1775380, 0.0000000,
-    0.0331942, 0.9668058, 0.0000000,
-    0.0170826, 0.0723974, 0.9105200,
+    0.8224620, 0.1775380, 0.0000000, 0.0331942, 0.9668058, 0.0000000, 0.0170826, 0.0723974,
+    0.9105200,
 );
 
 /// Direct Linear Display P3 to Linear sRGB (Rec. 709) 3x3 matrix.
 ///
 /// Evaluated as `XYZ_TO_LINEAR_REC709 * LINEAR_DISPLAY_P3_TO_XYZ`.
 pub const LINEAR_DISPLAY_P3_TO_LINEAR_SRGB: Matrix3 = Matrix3::new(
-    1.2249401, -0.2249404, 0.0000000,
-    -0.0420569, 1.0420571, 0.0000000,
-    -0.0196376, -0.0786361, 1.0982735,
+    1.2249401, -0.2249404, 0.0000000, -0.0420569, 1.0420571, 0.0000000, -0.0196376, -0.0786361,
+    1.0982735,
 );
 
 // ============================================================================
@@ -545,9 +539,17 @@ impl From<(f64, f64, f64)> for Color {
 
 impl Color {
     /// Pure white constant `(1.0, 1.0, 1.0)`.
-    pub const WHITE: Self = Self { r: 1.0, g: 1.0, b: 1.0 };
+    pub const WHITE: Self = Self {
+        r: 1.0,
+        g: 1.0,
+        b: 1.0,
+    };
     /// Pure black constant `(0.0, 0.0, 0.0)`.
-    pub const BLACK: Self = Self { r: 0.0, g: 0.0, b: 0.0 };
+    pub const BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    };
 
     /// Constructs a new color from raw components in linear working space.
     #[inline]
@@ -737,7 +739,11 @@ impl Color {
     }
 
     /// Formats the 6-character lowercase hexadecimal string into a caller-supplied `Write` destination.
-    pub fn write_hex_string<W: Write>(&self, writer: &mut W, color_space: ColorSpace) -> fmt::Result {
+    pub fn write_hex_string<W: Write>(
+        &self,
+        writer: &mut W,
+        color_space: ColorSpace,
+    ) -> fmt::Result {
         write!(writer, "{:06x}", self.get_hex(color_space))
     }
 
@@ -973,7 +979,10 @@ impl Color {
         // Must start with word characters [a-zA-Z0-9_]+ followed immediately by '('
         if let Some(open_paren) = style.find('(') {
             let prefix = &style[..open_paren];
-            let is_word = !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            let is_word = !prefix.is_empty()
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_');
             if is_word {
                 if let Some(close_paren) = style[open_paren + 1..].find(')') {
                     let close_idx = open_paren + 1 + close_paren;
@@ -990,11 +999,18 @@ impl Color {
             if !hex_str.is_empty() && hex_str.chars().all(|c| c.is_ascii_hexdigit()) {
                 if hex_str.len() == 3 {
                     let mut chars = hex_str.chars();
-                    if let (Some(c0), Some(c1), Some(c2)) = (chars.next(), chars.next(), chars.next()) {
+                    if let (Some(c0), Some(c1), Some(c2)) =
+                        (chars.next(), chars.next(), chars.next())
+                    {
                         let d0 = c0.to_digit(16).unwrap_or(0);
                         let d1 = c1.to_digit(16).unwrap_or(0);
                         let d2 = c2.to_digit(16).unwrap_or(0);
-                        self.set_rgb(d0 as f64 / 15.0, d1 as f64 / 15.0, d2 as f64 / 15.0, color_space);
+                        self.set_rgb(
+                            d0 as f64 / 15.0,
+                            d1 as f64 / 15.0,
+                            d2 as f64 / 15.0,
+                            color_space,
+                        );
                         return StyleOutcome::Applied;
                     }
                 } else if hex_str.len() == 6 {
@@ -1017,7 +1033,12 @@ impl Color {
     }
 
     /// Internal helper parsing functional `rgb(...)`, `rgba(...)`, `hsl(...)`, `hsla(...)` components.
-    fn parse_functional_style(&mut self, name: &str, components: &str, color_space: ColorSpace) -> StyleOutcome {
+    fn parse_functional_style(
+        &mut self,
+        name: &str,
+        components: &str,
+        color_space: ColorSpace,
+    ) -> StyleOutcome {
         // Parse up to 4 comma-separated tokens on the stack
         let mut parts = [""; 4];
         let mut count = 0;
@@ -1221,7 +1242,11 @@ impl Color {
     }
 
     /// Formats this color as a CSS style string into a caller-supplied byte buffer without heap allocation.
-    pub fn format_style<'a>(&self, buf: &'a mut [u8], color_space: ColorSpace) -> Result<&'a str, fmt::Error> {
+    pub fn format_style<'a>(
+        &self,
+        buf: &'a mut [u8],
+        color_space: ColorSpace,
+    ) -> Result<&'a str, fmt::Error> {
         let len = {
             let mut writer = BufWriter::new(&mut *buf);
             self.write_style(&mut writer, color_space)?;

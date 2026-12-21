@@ -24,10 +24,9 @@ use core::fmt;
 use f3d_core::{
     handle::{Handle, MaterialDomain},
     layout::{
-        aligned_bytes_per_row, ToonMeshUniforms, VertexPosColor, VertexPosNormalUv, VertexPosUv,
-        MESH_UNIFORMS_BYTES, TOON_MESH_UNIFORMS_BYTES, VERTEX_POS_COLOR_STRIDE,
-        VERTEX_POS_UV_STRIDE, WGSL_MESH_UNIFORMS_DECLARATION,
-        WGSL_TOON_MESH_UNIFORMS_DECLARATION,
+        MESH_UNIFORMS_BYTES, TOON_MESH_UNIFORMS_BYTES, ToonMeshUniforms, VERTEX_POS_COLOR_STRIDE,
+        VERTEX_POS_UV_STRIDE, VertexPosColor, VertexPosNormalUv, VertexPosUv,
+        WGSL_MESH_UNIFORMS_DECLARATION, WGSL_TOON_MESH_UNIFORMS_DECLARATION, aligned_bytes_per_row,
     },
     ownership::{DataVersion, Epoch},
 };
@@ -39,14 +38,13 @@ use f3d_graph::{
 
 use crate::frame::{FrameSession, RenderContext};
 use crate::gpu_host::{
-    with_global_resource_table, GpuCommand, GpuSubmissionPacket, BUFFER_USAGE_COPY_DST,
-    BUFFER_USAGE_MAP_READ, BUFFER_USAGE_UNIFORM, BUFFER_USAGE_VERTEX, CULL_MODE_BACK,
-    CULL_MODE_NONE, DEPTH_COMPARE_ALWAYS, DEPTH_COMPARE_LESS,
-    DEPTH_COMPARE_LESS_EQUAL, FRONT_FACE_CCW, FRONT_FACE_CW, LOAD_OP_CLEAR,
-    OPCODE_CREATE_PIPELINE_CULL, OPCODE_CREATE_PIPELINE_DEPTH_CULL, PASS_FLAG_NEW_PASS,
-    STORE_OP_STORE, TARGET_CANVAS, TARGET_FORMAT_DEPTH24PLUS, TARGET_FORMAT_PREFERRED_CANVAS,
-    TARGET_FORMAT_RGBA8UNORM, TARGET_OFFSCREEN, TEXTURE_USAGE_COPY_SRC,
-    TEXTURE_USAGE_RENDER_ATTACHMENT,
+    BUFFER_USAGE_COPY_DST, BUFFER_USAGE_MAP_READ, BUFFER_USAGE_UNIFORM, BUFFER_USAGE_VERTEX,
+    CULL_MODE_BACK, CULL_MODE_NONE, DEPTH_COMPARE_ALWAYS, DEPTH_COMPARE_LESS,
+    DEPTH_COMPARE_LESS_EQUAL, FRONT_FACE_CCW, FRONT_FACE_CW, GpuCommand, GpuSubmissionPacket,
+    LOAD_OP_CLEAR, OPCODE_CREATE_PIPELINE_CULL, OPCODE_CREATE_PIPELINE_DEPTH_CULL,
+    PASS_FLAG_NEW_PASS, STORE_OP_STORE, TARGET_CANVAS, TARGET_FORMAT_DEPTH24PLUS,
+    TARGET_FORMAT_PREFERRED_CANVAS, TARGET_FORMAT_RGBA8UNORM, TARGET_OFFSCREEN,
+    TEXTURE_USAGE_COPY_SRC, TEXTURE_USAGE_RENDER_ATTACHMENT, with_global_resource_table,
 };
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
@@ -72,13 +70,21 @@ pub enum MeshPacketError {
     /// Invalid depth write boolean code (must be 0 = false, 1 = true).
     InvalidDepthWrite { value: u8 },
     /// Array length mismatch for depth arrays in batch submission.
-    InvalidDepthArrayLength { name: &'static str, expected: usize, actual: usize },
+    InvalidDepthArrayLength {
+        name: &'static str,
+        expected: usize,
+        actual: usize,
+    },
     /// Invalid face culling mode code (must be 0 = None, 1 = Front, 2 = Back).
     InvalidCullMode { value: u8 },
     /// Invalid front face winding code (must be 0 = CCW, 1 = CW).
     InvalidFrontFace { value: u8 },
     /// Array length mismatch for culling arrays in batch submission.
-    InvalidCullArrayLength { name: &'static str, expected: usize, actual: usize },
+    InvalidCullArrayLength {
+        name: &'static str,
+        expected: usize,
+        actual: usize,
+    },
     /// Invalid color write boolean code (must be 0 = false, 1 = true).
     InvalidColorWrite { value: u8 },
     /// Array length mismatch for color write array in batch submission.
@@ -114,31 +120,59 @@ impl fmt::Display for MeshPacketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroDimensions { width, height } => {
-                write!(f, "target dimensions must be non-zero (got {width}x{height})")
+                write!(
+                    f,
+                    "target dimensions must be non-zero (got {width}x{height})"
+                )
             }
             Self::InvalidPositionLength { len } => {
                 write!(f, "positions length must be a multiple of 3 (got {len})")
             }
-            Self::IndexOutOfBounds { index, vertex_count } => {
-                write!(f, "index {index} out of bounds for vertex count {vertex_count}")
+            Self::IndexOutOfBounds {
+                index,
+                vertex_count,
+            } => {
+                write!(
+                    f,
+                    "index {index} out of bounds for vertex count {vertex_count}"
+                )
             }
             Self::InvalidMatrixLength { name, len } => {
-                write!(f, "{name} matrix must contain exactly 16 elements (got {len})")
+                write!(
+                    f,
+                    "{name} matrix must contain exactly 16 elements (got {len})"
+                )
             }
             Self::InvalidColorLength { len } => {
                 write!(f, "color must contain 3 or 4 elements (got {len})")
             }
             Self::InvalidDepthCompare { value } => {
-                write!(f, "depth compare function code must be between 1 and 8 (got {value})")
+                write!(
+                    f,
+                    "depth compare function code must be between 1 and 8 (got {value})"
+                )
             }
             Self::InvalidDepthTest { value } => {
-                write!(f, "depth test code must be 0 (false) or 1 (true) (got {value})")
+                write!(
+                    f,
+                    "depth test code must be 0 (false) or 1 (true) (got {value})"
+                )
             }
             Self::InvalidDepthWrite { value } => {
-                write!(f, "depth write code must be 0 (false) or 1 (true) (got {value})")
+                write!(
+                    f,
+                    "depth write code must be 0 (false) or 1 (true) (got {value})"
+                )
             }
-            Self::InvalidDepthArrayLength { name, expected, actual } => {
-                write!(f, "{name} array length must match mesh count {expected} (got {actual})")
+            Self::InvalidDepthArrayLength {
+                name,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "{name} array length must match mesh count {expected} (got {actual})"
+                )
             }
             Self::InvalidCullMode { value } => {
                 write!(f, "cull mode code must be between 0 and 2 (got {value})")
@@ -146,17 +180,33 @@ impl fmt::Display for MeshPacketError {
             Self::InvalidFrontFace { value } => {
                 write!(f, "front face code must be 0 (CCW) or 1 (CW) (got {value})")
             }
-            Self::InvalidCullArrayLength { name, expected, actual } => {
-                write!(f, "{name} array length must match mesh count {expected} (got {actual})")
+            Self::InvalidCullArrayLength {
+                name,
+                expected,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "{name} array length must match mesh count {expected} (got {actual})"
+                )
             }
             Self::InvalidColorWrite { value } => {
-                write!(f, "color write code must be 0 (false) or 1 (true) (got {value})")
+                write!(
+                    f,
+                    "color write code must be 0 (false) or 1 (true) (got {value})"
+                )
             }
             Self::InvalidColorWriteArrayLength { expected, actual } => {
-                write!(f, "color_writes array length must match mesh count {expected} (got {actual})")
+                write!(
+                    f,
+                    "color_writes array length must match mesh count {expected} (got {actual})"
+                )
             }
             Self::InvalidVertexColorLength { expected, actual } => {
-                write!(f, "vertex_colors array length must match total vertex count * 4 = {expected} (got {actual})")
+                write!(
+                    f,
+                    "vertex_colors array length must match total vertex count * 4 = {expected} (got {actual})"
+                )
             }
             Self::InvalidClearColorLength { len } => {
                 write!(f, "clear_color must contain exactly 4 elements (got {len})")
@@ -175,10 +225,16 @@ impl fmt::Display for MeshPacketError {
                 "mismatched mesh dimensions: expected {expected_width}x{expected_height}, got {actual_width}x{actual_height}"
             ),
             Self::InvalidNormalLength { expected, actual } => {
-                write!(f, "normal length mismatch: expected {expected}, actual {actual}")
+                write!(
+                    f,
+                    "normal length mismatch: expected {expected}, actual {actual}"
+                )
             }
             Self::InvalidUvLength { expected, actual } => {
-                write!(f, "uv length mismatch: expected {expected}, actual {actual}")
+                write!(
+                    f,
+                    "uv length mismatch: expected {expected}, actual {actual}"
+                )
             }
             Self::InvalidSide { value } => {
                 write!(f, "invalid side: {value} (must be 0, 1, or 2)")
@@ -267,7 +323,9 @@ impl<'a> DynamicMeshInput<'a> {
             return Err(MeshPacketError::ZeroDimensions { width, height });
         }
         if positions.len() % 3 != 0 {
-            return Err(MeshPacketError::InvalidPositionLength { len: positions.len() });
+            return Err(MeshPacketError::InvalidPositionLength {
+                len: positions.len(),
+            });
         }
         let vertex_count = positions.len() / 3;
 
@@ -333,10 +391,14 @@ impl<'a> DynamicMeshInput<'a> {
     /// Configures explicit face culling and front-face winding for this mesh.
     pub fn with_cull(mut self, cull_mode: u32, front_face: u32) -> Result<Self, MeshPacketError> {
         if cull_mode > 2 {
-            return Err(MeshPacketError::InvalidCullMode { value: cull_mode as u8 });
+            return Err(MeshPacketError::InvalidCullMode {
+                value: cull_mode as u8,
+            });
         }
         if front_face > 1 {
-            return Err(MeshPacketError::InvalidFrontFace { value: front_face as u8 });
+            return Err(MeshPacketError::InvalidFrontFace {
+                value: front_face as u8,
+            });
         }
         self.cull = Some((cull_mode, front_face));
         Ok(self)
@@ -359,7 +421,11 @@ impl<'a> DynamicMeshInput<'a> {
         depth_write: bool,
         depth_compare: u32,
     ) -> Result<Self, MeshPacketError> {
-        self.depth = Some(MeshDepthOptions::new(depth_test, depth_write, depth_compare)?);
+        self.depth = Some(MeshDepthOptions::new(
+            depth_test,
+            depth_write,
+            depth_compare,
+        )?);
         Ok(self)
     }
 
@@ -389,9 +455,9 @@ impl<'a> DynamicMeshInput<'a> {
     /// # Errors
     /// Returns [`MeshPacketError::InvalidVertexColorLength`] if length does not match `(positions.len() / 3) * 4`.
     pub fn with_vertex_colors(mut self, vertex_colors: &'a [f32]) -> Result<Self, MeshPacketError> {
-        let expected_len = (self.positions.len() / 3)
-            .checked_mul(4)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("vertex color length calculation overflow".into()))?;
+        let expected_len = (self.positions.len() / 3).checked_mul(4).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("vertex color length calculation overflow".into())
+        })?;
         if vertex_colors.len() != expected_len {
             return Err(MeshPacketError::InvalidVertexColorLength {
                 expected: expected_len,
@@ -535,7 +601,9 @@ impl<'a> ToonMeshInput<'a> {
             return Err(MeshPacketError::ZeroDimensions { width, height });
         }
         if positions.len() % 3 != 0 {
-            return Err(MeshPacketError::InvalidPositionLength { len: positions.len() });
+            return Err(MeshPacketError::InvalidPositionLength {
+                len: positions.len(),
+            });
         }
         if normals.len() != positions.len() {
             return Err(MeshPacketError::InvalidNormalLength {
@@ -592,10 +660,14 @@ impl<'a> ToonMeshInput<'a> {
             return Err(MeshPacketError::InvalidColorLength { len: color.len() });
         }
         if light_direction.len() != 3 && light_direction.len() != 4 {
-            return Err(MeshPacketError::InvalidColorLength { len: light_direction.len() });
+            return Err(MeshPacketError::InvalidColorLength {
+                len: light_direction.len(),
+            });
         }
         if light_color.len() != 3 && light_color.len() != 4 {
-            return Err(MeshPacketError::InvalidColorLength { len: light_color.len() });
+            return Err(MeshPacketError::InvalidColorLength {
+                len: light_color.len(),
+            });
         }
         if side > 2 {
             return Err(MeshPacketError::InvalidSide { value: side });
@@ -613,8 +685,7 @@ impl<'a> ToonMeshInput<'a> {
         let n32 = model_world[6];
         let n33 = model_world[10];
 
-        let det_affine = n11 * (n22 * n33 - n23 * n32)
-            - n12 * (n21 * n33 - n23 * n31)
+        let det_affine = n11 * (n22 * n33 - n23 * n32) - n12 * (n21 * n33 - n23 * n31)
             + n13 * (n21 * n32 - n22 * n31);
         let negative_determinant = det_affine < 0.0;
 
@@ -700,9 +771,15 @@ impl MeshDepthOptions {
     ///
     /// # Errors
     /// Returns [`MeshPacketError::InvalidDepthCompare`] if `depth_compare` is not in `1..=8`.
-    pub fn new(depth_test: bool, depth_write: bool, depth_compare: u32) -> Result<Self, MeshPacketError> {
+    pub fn new(
+        depth_test: bool,
+        depth_write: bool,
+        depth_compare: u32,
+    ) -> Result<Self, MeshPacketError> {
         if !(1..=8).contains(&depth_compare) {
-            return Err(MeshPacketError::InvalidDepthCompare { value: depth_compare });
+            return Err(MeshPacketError::InvalidDepthCompare {
+                value: depth_compare,
+            });
         }
         Ok(Self {
             depth_test,
@@ -739,11 +816,7 @@ fn compute_depth_tag(depth_write_enabled: bool, depth_compare: u32) -> u32 {
         0
     } else {
         let raw = (depth_write_enabled as u32) * 8 + (depth_compare.saturating_sub(1));
-        if raw < 9 {
-            raw + 1
-        } else {
-            raw
-        }
+        if raw < 9 { raw + 1 } else { raw }
     }
 }
 
@@ -755,7 +828,11 @@ fn compute_depth_tag(depth_write_enabled: bool, depth_compare: u32) -> u32 {
 ///
 /// When `output_srgb` is `false` (offscreen render target), the shader retains linear-sRGB output
 /// matching default upstream `RenderTarget` working space.
-fn generate_mesh_wgsl_internal(webgl_depth: bool, output_srgb: bool, has_vertex_color: bool) -> String {
+fn generate_mesh_wgsl_internal(
+    webgl_depth: bool,
+    output_srgb: bool,
+    has_vertex_color: bool,
+) -> String {
     if !has_vertex_color {
         let depth_remap = if webgl_depth {
             "    clip.z = (clip.z + clip.w) * 0.5;\n"
@@ -1018,8 +1095,16 @@ fn format_toon_mesh_geometry_and_uniforms(
             i
         };
         let p_base = vi * 3;
-        let pos = [input.positions[p_base], input.positions[p_base + 1], input.positions[p_base + 2]];
-        let norm = [input.normals[p_base], input.normals[p_base + 1], input.normals[p_base + 2]];
+        let pos = [
+            input.positions[p_base],
+            input.positions[p_base + 1],
+            input.positions[p_base + 2],
+        ];
+        let norm = [
+            input.normals[p_base],
+            input.normals[p_base + 1],
+            input.normals[p_base + 2],
+        ];
         let uv = if let Some(uvs) = input.uvs {
             [uvs[vi * 2], uvs[vi * 2 + 1]]
         } else {
@@ -1031,8 +1116,9 @@ fn format_toon_mesh_geometry_and_uniforms(
 
     let vertex_count_u32 = u32::try_from(v_count)
         .map_err(|_| MeshPacketError::InvalidDimensions("vertex count exceeds u32::MAX".into()))?;
-    let raw_vertex_bytes_len = u32::try_from(v_bytes.len())
-        .map_err(|_| MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into()))?;
+    let raw_vertex_bytes_len = u32::try_from(v_bytes.len()).map_err(|_| {
+        MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into())
+    })?;
     let vertex_stride_u32 = u32::try_from(VertexPosNormalUv::STRIDE)
         .map_err(|_| MeshPacketError::InvalidDimensions("vertex stride exceeds u32::MAX".into()))?;
     let vertex_buffer_size = raw_vertex_bytes_len.max(4);
@@ -1076,7 +1162,11 @@ fn prepare_vertex_and_uniform_data(
             let v_count = input.positions.len() / 3;
             let mut v_bytes = Vec::with_capacity(v_count * VertexPosColor::BYTE_SIZE);
             for i in 0..v_count {
-                let pos = [input.positions[i * 3], input.positions[i * 3 + 1], input.positions[i * 3 + 2]];
+                let pos = [
+                    input.positions[i * 3],
+                    input.positions[i * 3 + 1],
+                    input.positions[i * 3 + 2],
+                ];
                 let col = if let Some(vc) = input.vertex_colors {
                     [vc[i * 4], vc[i * 4 + 1], vc[i * 4 + 2], vc[i * 4 + 3]]
                 } else {
@@ -1099,10 +1189,19 @@ fn prepare_vertex_and_uniform_data(
                     });
                 }
                 let base = (idx as usize) * 3;
-                let pos = [input.positions[base], input.positions[base + 1], input.positions[base + 2]];
+                let pos = [
+                    input.positions[base],
+                    input.positions[base + 1],
+                    input.positions[base + 2],
+                ];
                 let col = if let Some(vc) = input.vertex_colors {
                     let col_base = (idx as usize) * 4;
-                    [vc[col_base], vc[col_base + 1], vc[col_base + 2], vc[col_base + 3]]
+                    [
+                        vc[col_base],
+                        vc[col_base + 1],
+                        vc[col_base + 2],
+                        vc[col_base + 3],
+                    ]
                 } else {
                     white_color
                 };
@@ -1133,7 +1232,11 @@ fn prepare_vertex_and_uniform_data(
             }
             let base = (idx as usize) * 3;
             let vertex = VertexPosUv::new(
-                [input.positions[base], input.positions[base + 1], input.positions[base + 2]],
+                [
+                    input.positions[base],
+                    input.positions[base + 1],
+                    input.positions[base + 2],
+                ],
                 [0.0, 0.0],
             );
             v_bytes.extend_from_slice(&vertex.to_bytes());
@@ -1143,8 +1246,9 @@ fn prepare_vertex_and_uniform_data(
 
     let vertex_count_u32 = u32::try_from(vertex_count)
         .map_err(|_| MeshPacketError::InvalidDimensions("vertex count exceeds u32::MAX".into()))?;
-    let raw_vertex_bytes_len = u32::try_from(vertex_bytes.len())
-        .map_err(|_| MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into()))?;
+    let raw_vertex_bytes_len = u32::try_from(vertex_bytes.len()).map_err(|_| {
+        MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into())
+    })?;
     let vertex_stride_u32 = u32::try_from(vertex_stride)
         .map_err(|_| MeshPacketError::InvalidDimensions("vertex stride exceeds u32::MAX".into()))?;
 
@@ -1179,7 +1283,9 @@ fn prepare_vertex_and_uniform_data(
 }
 
 /// Builds a verified [`GpuSubmissionPacket`] from typed dynamic mesh inputs for offscreen rendering.
-pub fn build_mesh_submission(input: &DynamicMeshInput<'_>) -> Result<GpuSubmissionPacket, MeshPacketError> {
+pub fn build_mesh_submission(
+    input: &DynamicMeshInput<'_>,
+) -> Result<GpuSubmissionPacket, MeshPacketError> {
     build_multi_mesh_submission(core::slice::from_ref(input))
 }
 
@@ -1190,7 +1296,12 @@ pub fn build_mesh_depth_submission(
     depth_write: bool,
     depth_compare: u32,
 ) -> Result<GpuSubmissionPacket, MeshPacketError> {
-    build_multi_mesh_depth_submission(core::slice::from_ref(input), depth_test, depth_write, depth_compare)
+    build_multi_mesh_depth_submission(
+        core::slice::from_ref(input),
+        depth_test,
+        depth_write,
+        depth_compare,
+    )
 }
 
 /// Builds a verified [`GpuSubmissionPacket`] from a slice of dynamic mesh inputs for offscreen rendering.
@@ -1237,16 +1348,18 @@ fn build_multi_mesh_submission_internal(
         }
         if input.webgl_depth != first.webgl_depth {
             return Err(MeshPacketError::InvalidDimensions(
-                "all meshes in a multi-mesh submission must share the same webgl_depth setting".into(),
+                "all meshes in a multi-mesh submission must share the same webgl_depth setting"
+                    .into(),
             ));
         }
     }
 
-    let bytes_per_row = aligned_bytes_per_row(first.width)
-        .map_err(|e| MeshPacketError::InvalidDimensions(alloc::format!("width {}: {e:?}", first.width)))?;
-    let readback_size = bytes_per_row
-        .checked_mul(first.height)
-        .ok_or_else(|| MeshPacketError::InvalidDimensions("readback size calculation overflow".into()))?;
+    let bytes_per_row = aligned_bytes_per_row(first.width).map_err(|e| {
+        MeshPacketError::InvalidDimensions(alloc::format!("width {}: {e:?}", first.width))
+    })?;
+    let readback_size = bytes_per_row.checked_mul(first.height).ok_or_else(|| {
+        MeshPacketError::InvalidDimensions("readback size calculation overflow".into())
+    })?;
 
     // 2. Prepare vertex data and uniform payloads for each mesh
     let has_vertex_color = inputs.iter().any(|i| i.vertex_colors().is_some());
@@ -1259,9 +1372,9 @@ fn build_multi_mesh_submission_internal(
         let (v_count, _v_stride, _v_size, v_upload, u_bytes) =
             prepare_vertex_and_uniform_data(input, has_vertex_color)?;
         let first_vertex = total_vertices;
-        total_vertices = total_vertices
-            .checked_add(v_count)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("total vertex count exceeds u32::MAX".into()))?;
+        total_vertices = total_vertices.checked_add(v_count).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("total vertex count exceeds u32::MAX".into())
+        })?;
         if v_count > 0 {
             total_vertex_bytes.extend_from_slice(&v_upload);
         }
@@ -1269,8 +1382,9 @@ fn build_multi_mesh_submission_internal(
         mesh_uniform_payloads.push(u_bytes);
     }
 
-    let raw_vertex_bytes_len = u32::try_from(total_vertex_bytes.len())
-        .map_err(|_| MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into()))?;
+    let raw_vertex_bytes_len = u32::try_from(total_vertex_bytes.len()).map_err(|_| {
+        MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into())
+    })?;
     let vertex_buffer_size = raw_vertex_bytes_len.max(4);
     let vertex_upload_data = if total_vertex_bytes.is_empty() {
         alloc::vec![0u8; 4]
@@ -1287,7 +1401,9 @@ fn build_multi_mesh_submission_internal(
     let uniform_buffer_size = u32::try_from(inputs.len())
         .map_err(|_| MeshPacketError::InvalidDimensions("mesh count exceeds u32::MAX".into()))?
         .checked_mul(256)
-        .ok_or_else(|| MeshPacketError::InvalidDimensions("uniform buffer size exceeds u32::MAX".into()))?;
+        .ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("uniform buffer size exceeds u32::MAX".into())
+        })?;
 
     let has_explicit_cull = inputs.iter().any(|i| i.cull().is_some());
     let has_per_mesh_depth = inputs.iter().any(|i| i.depth().is_some());
@@ -1306,15 +1422,23 @@ fn build_multi_mesh_submission_internal(
             let write_mask = if input.color_write() { 0xF } else { 0x0 };
             let color_tag = if input.color_write() { 0 } else { 1 };
             if has_depth {
-                let (depth_write_enabled, depth_compare) = if let Some(d) = input.depth().or(depth_opts) {
-                    d.resolve_effective()
-                } else {
-                    (false, DEPTH_COMPARE_ALWAYS)
-                };
+                let (depth_write_enabled, depth_compare) =
+                    if let Some(d) = input.depth().or(depth_opts) {
+                        d.resolve_effective()
+                    } else {
+                        (false, DEPTH_COMPARE_ALWAYS)
+                    };
                 let depth_tag = compute_depth_tag(depth_write_enabled, depth_compare);
                 let pipeline_id = MESH_PIPELINE_ID + cull_tag + depth_tag * 6 + color_tag * 96;
                 draw_pipeline_ids.push(pipeline_id);
-                let config = (pipeline_id, cull_mode, front_face, depth_write_enabled, depth_compare, write_mask);
+                let config = (
+                    pipeline_id,
+                    cull_mode,
+                    front_face,
+                    depth_write_enabled,
+                    depth_compare,
+                    write_mask,
+                );
                 if !unique_pipeline_configs.contains(&config) {
                     unique_pipeline_configs.push(config);
                 }
@@ -1395,7 +1519,15 @@ fn build_multi_mesh_submission_internal(
     let wgsl_code = generate_mesh_wgsl_internal(first.webgl_depth, false, has_vertex_color);
     if has_explicit_cull || has_per_mesh_depth || has_color_write_override {
         if has_depth {
-            for &(pipeline_id, cull_mode, front_face, depth_write_enabled, depth_compare, write_mask) in &unique_pipeline_configs {
+            for &(
+                pipeline_id,
+                cull_mode,
+                front_face,
+                depth_write_enabled,
+                depth_compare,
+                write_mask,
+            ) in &unique_pipeline_configs
+            {
                 if write_mask != 0xF {
                     packet.push(GpuCommand::CreatePipelineDepthCullColor {
                         pipeline_id,
@@ -1430,7 +1562,8 @@ fn build_multi_mesh_submission_internal(
                 }
             }
         } else {
-            for &(pipeline_id, cull_mode, front_face, _, _, write_mask) in &unique_pipeline_configs {
+            for &(pipeline_id, cull_mode, front_face, _, _, write_mask) in &unique_pipeline_configs
+            {
                 if write_mask != 0xF {
                     packet.push(GpuCommand::CreatePipelineDepthCullColor {
                         pipeline_id,
@@ -1501,16 +1634,22 @@ fn build_multi_mesh_submission_internal(
 
     let mut mat_records = Vec::with_capacity(inputs.len());
     for (i, u_bytes) in mesh_uniform_payloads.iter().enumerate() {
-        let mat_handle = Handle::<MaterialDomain>::from_raw(i as u32 + 1, 1)
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("Handle::from_raw: {e:?}")))?;
+        let mat_handle = Handle::<MaterialDomain>::from_raw(i as u32 + 1, 1).map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("Handle::from_raw: {e:?}"))
+        })?;
         let rec_mat = session
             .snapshot_material_use(mat_handle, DataVersion::new(1), Epoch::ZERO, u_bytes)
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("snapshot_material_use: {e:?}")))?;
+            .map_err(|e| {
+                MeshPacketError::SessionError(alloc::format!("snapshot_material_use: {e:?}"))
+            })?;
         mat_records.push(rec_mat);
     }
 
     let depth_attachment = if has_depth {
-        Some(DepthStencilAttachment::new_depth_clear(ResourceId::new(MESH_DEPTH_TEXTURE_ID), 1.0))
+        Some(DepthStencilAttachment::new_depth_clear(
+            ResourceId::new(MESH_DEPTH_TEXTURE_ID),
+            1.0,
+        ))
     } else {
         None
     };
@@ -1518,14 +1657,17 @@ fn build_multi_mesh_submission_internal(
     let clear = clear_color.unwrap_or(MESH_CLEAR_COLOR);
     session
         .begin_render_pass_with_depth("mesh_render_pass", clear, depth_attachment)
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("begin_render_pass_with_depth: {e:?}")))?;
+        .map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("begin_render_pass_with_depth: {e:?}"))
+        })?;
 
     for (i, &(first_vertex, v_count)) in mesh_draw_ranges.iter().enumerate() {
-        let draw_pipeline_id = if has_explicit_cull || has_per_mesh_depth || has_color_write_override {
-            draw_pipeline_ids[i]
-        } else {
-            MESH_PIPELINE_ID
-        };
+        let draw_pipeline_id =
+            if has_explicit_cull || has_per_mesh_depth || has_color_write_override {
+                draw_pipeline_ids[i]
+            } else {
+                MESH_PIPELINE_ID
+            };
         session
             .record_direct_draw_with_range(
                 draw_pipeline_id,
@@ -1533,16 +1675,20 @@ fn build_multi_mesh_submission_internal(
                 [v_count, 1, first_vertex, 0],
                 Some(mat_records[i]),
             )
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("record_direct_draw_with_range: {e:?}")))?;
+            .map_err(|e| {
+                MeshPacketError::SessionError(alloc::format!(
+                    "record_direct_draw_with_range: {e:?}"
+                ))
+            })?;
     }
 
     session
         .end_render_pass()
         .map_err(|e| MeshPacketError::SessionError(alloc::format!("end_render_pass: {e:?}")))?;
 
-    let session_packet = session
-        .build_submission_packet()
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("build_submission_packet: {e:?}")))?;
+    let session_packet = session.build_submission_packet().map_err(|e| {
+        MeshPacketError::SessionError(alloc::format!("build_submission_packet: {e:?}"))
+    })?;
 
     for cmd in session_packet.into_commands() {
         packet.push(cmd);
@@ -1576,7 +1722,12 @@ pub fn build_mesh_canvas_depth_submission(
     depth_write: bool,
     depth_compare: u32,
 ) -> Result<GpuSubmissionPacket, MeshPacketError> {
-    build_multi_mesh_canvas_depth_submission(core::slice::from_ref(input), depth_test, depth_write, depth_compare)
+    build_multi_mesh_canvas_depth_submission(
+        core::slice::from_ref(input),
+        depth_test,
+        depth_write,
+        depth_compare,
+    )
 }
 
 /// Builds a verified [`GpuSubmissionPacket`] targeting a visible canvas swapchain
@@ -1625,7 +1776,8 @@ fn build_multi_mesh_canvas_submission_internal(
         }
         if input.webgl_depth != first.webgl_depth {
             return Err(MeshPacketError::InvalidDimensions(
-                "all meshes in a multi-mesh submission must share the same webgl_depth setting".into(),
+                "all meshes in a multi-mesh submission must share the same webgl_depth setting"
+                    .into(),
             ));
         }
     }
@@ -1641,9 +1793,9 @@ fn build_multi_mesh_canvas_submission_internal(
         let (v_count, _v_stride, _v_size, v_upload, u_bytes) =
             prepare_vertex_and_uniform_data(input, has_vertex_color)?;
         let first_vertex = total_vertices;
-        total_vertices = total_vertices
-            .checked_add(v_count)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("total vertex count exceeds u32::MAX".into()))?;
+        total_vertices = total_vertices.checked_add(v_count).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("total vertex count exceeds u32::MAX".into())
+        })?;
         if v_count > 0 {
             total_vertex_bytes.extend_from_slice(&v_upload);
         }
@@ -1651,8 +1803,9 @@ fn build_multi_mesh_canvas_submission_internal(
         mesh_uniform_payloads.push(u_bytes);
     }
 
-    let raw_vertex_bytes_len = u32::try_from(total_vertex_bytes.len())
-        .map_err(|_| MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into()))?;
+    let raw_vertex_bytes_len = u32::try_from(total_vertex_bytes.len()).map_err(|_| {
+        MeshPacketError::InvalidDimensions("vertex buffer bytes exceed u32::MAX".into())
+    })?;
     let vertex_buffer_size = raw_vertex_bytes_len.max(4);
     let vertex_upload_data = if total_vertex_bytes.is_empty() {
         alloc::vec![0u8; 4]
@@ -1669,7 +1822,9 @@ fn build_multi_mesh_canvas_submission_internal(
     let uniform_buffer_size = u32::try_from(inputs.len())
         .map_err(|_| MeshPacketError::InvalidDimensions("mesh count exceeds u32::MAX".into()))?
         .checked_mul(256)
-        .ok_or_else(|| MeshPacketError::InvalidDimensions("uniform buffer size exceeds u32::MAX".into()))?;
+        .ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("uniform buffer size exceeds u32::MAX".into())
+        })?;
 
     let has_explicit_cull = inputs.iter().any(|i| i.cull().is_some());
     let has_per_mesh_depth = inputs.iter().any(|i| i.depth().is_some());
@@ -1688,15 +1843,24 @@ fn build_multi_mesh_canvas_submission_internal(
             let write_mask = if input.color_write() { 0xF } else { 0x0 };
             let color_tag = if input.color_write() { 0 } else { 1 };
             if has_depth {
-                let (depth_write_enabled, depth_compare) = if let Some(d) = input.depth().or(depth_opts) {
-                    d.resolve_effective()
-                } else {
-                    (false, DEPTH_COMPARE_ALWAYS)
-                };
+                let (depth_write_enabled, depth_compare) =
+                    if let Some(d) = input.depth().or(depth_opts) {
+                        d.resolve_effective()
+                    } else {
+                        (false, DEPTH_COMPARE_ALWAYS)
+                    };
                 let depth_tag = compute_depth_tag(depth_write_enabled, depth_compare);
-                let pipeline_id = MESH_CANVAS_PIPELINE_ID + cull_tag + depth_tag * 6 + color_tag * 96;
+                let pipeline_id =
+                    MESH_CANVAS_PIPELINE_ID + cull_tag + depth_tag * 6 + color_tag * 96;
                 draw_pipeline_ids.push(pipeline_id);
-                let config = (pipeline_id, cull_mode, front_face, depth_write_enabled, depth_compare, write_mask);
+                let config = (
+                    pipeline_id,
+                    cull_mode,
+                    front_face,
+                    depth_write_enabled,
+                    depth_compare,
+                    write_mask,
+                );
                 if !unique_pipeline_configs.contains(&config) {
                     unique_pipeline_configs.push(config);
                 }
@@ -1762,7 +1926,15 @@ fn build_multi_mesh_canvas_submission_internal(
     let wgsl_code = generate_mesh_wgsl_internal(first.webgl_depth, true, has_vertex_color);
     if has_explicit_cull || has_per_mesh_depth || has_color_write_override {
         if has_depth {
-            for &(pipeline_id, cull_mode, front_face, depth_write_enabled, depth_compare, write_mask) in &unique_pipeline_configs {
+            for &(
+                pipeline_id,
+                cull_mode,
+                front_face,
+                depth_write_enabled,
+                depth_compare,
+                write_mask,
+            ) in &unique_pipeline_configs
+            {
                 if write_mask != 0xF {
                     packet.push(GpuCommand::CreatePipelineDepthCullColor {
                         pipeline_id,
@@ -1797,7 +1969,8 @@ fn build_multi_mesh_canvas_submission_internal(
                 }
             }
         } else {
-            for &(pipeline_id, cull_mode, front_face, _, _, write_mask) in &unique_pipeline_configs {
+            for &(pipeline_id, cull_mode, front_face, _, _, write_mask) in &unique_pipeline_configs
+            {
                 if write_mask != 0xF {
                     packet.push(GpuCommand::CreatePipelineDepthCullColor {
                         pipeline_id,
@@ -1881,16 +2054,22 @@ fn build_multi_mesh_canvas_submission_internal(
 
     let mut mat_records = Vec::with_capacity(inputs.len());
     for (i, u_bytes) in mesh_uniform_payloads.iter().enumerate() {
-        let mat_handle = Handle::<MaterialDomain>::from_raw(i as u32 + 1, 1)
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("Handle::from_raw: {e:?}")))?;
+        let mat_handle = Handle::<MaterialDomain>::from_raw(i as u32 + 1, 1).map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("Handle::from_raw: {e:?}"))
+        })?;
         let rec_mat = session
             .snapshot_material_use(mat_handle, DataVersion::new(1), Epoch::ZERO, u_bytes)
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("snapshot_material_use: {e:?}")))?;
+            .map_err(|e| {
+                MeshPacketError::SessionError(alloc::format!("snapshot_material_use: {e:?}"))
+            })?;
         mat_records.push(rec_mat);
     }
 
     let depth_attachment = if has_depth {
-        Some(DepthStencilAttachment::new_depth_clear(ResourceId::new(MESH_DEPTH_TEXTURE_ID), 1.0))
+        Some(DepthStencilAttachment::new_depth_clear(
+            ResourceId::new(MESH_DEPTH_TEXTURE_ID),
+            1.0,
+        ))
     } else {
         None
     };
@@ -1898,14 +2077,17 @@ fn build_multi_mesh_canvas_submission_internal(
     let clear = clear_color.unwrap_or(MESH_CLEAR_COLOR);
     session
         .begin_render_pass_with_depth("mesh_canvas_render_pass", clear, depth_attachment)
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("begin_render_pass_with_depth: {e:?}")))?;
+        .map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("begin_render_pass_with_depth: {e:?}"))
+        })?;
 
     for (i, &(first_vertex, v_count)) in mesh_draw_ranges.iter().enumerate() {
-        let draw_pipeline_id = if has_explicit_cull || has_per_mesh_depth || has_color_write_override {
-            draw_pipeline_ids[i]
-        } else {
-            MESH_CANVAS_PIPELINE_ID
-        };
+        let draw_pipeline_id =
+            if has_explicit_cull || has_per_mesh_depth || has_color_write_override {
+                draw_pipeline_ids[i]
+            } else {
+                MESH_CANVAS_PIPELINE_ID
+            };
         session
             .record_direct_draw_with_range(
                 draw_pipeline_id,
@@ -1913,7 +2095,11 @@ fn build_multi_mesh_canvas_submission_internal(
                 [v_count, 1, first_vertex, 0],
                 Some(mat_records[i]),
             )
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("record_direct_draw_with_range: {e:?}")))?;
+            .map_err(|e| {
+                MeshPacketError::SessionError(alloc::format!(
+                    "record_direct_draw_with_range: {e:?}"
+                ))
+            })?;
     }
 
     session
@@ -1922,7 +2108,11 @@ fn build_multi_mesh_canvas_submission_internal(
 
     let session_packet = session
         .build_submission_packet_with_tracker(Some(&tracker))
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("build_submission_packet_with_tracker: {e:?}")))?;
+        .map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!(
+                "build_submission_packet_with_tracker: {e:?}"
+            ))
+        })?;
 
     for cmd in session_packet.into_commands() {
         packet.push(cmd);
@@ -1947,8 +2137,13 @@ fn build_toon_mesh_submission_internal(
         TOON_MESH_PIPELINE_ID
     };
 
-    let (vertex_count_u32, vertex_stride_u32, vertex_buffer_size, vertex_upload_data, uniform_bytes) =
-        format_toon_mesh_geometry_and_uniforms(input)?;
+    let (
+        vertex_count_u32,
+        vertex_stride_u32,
+        vertex_buffer_size,
+        vertex_upload_data,
+        uniform_bytes,
+    ) = format_toon_mesh_geometry_and_uniforms(input)?;
 
     let flip_sided = (input.side == MATERIAL_SIDE_BACK) ^ input.negative_determinant;
     let front_face = if flip_sided {
@@ -2005,11 +2200,12 @@ fn build_toon_mesh_submission_internal(
     });
 
     if !is_canvas {
-        let bytes_per_row = aligned_bytes_per_row(input.width)
-            .map_err(|e| MeshPacketError::InvalidDimensions(alloc::format!("width {}: {e:?}", input.width)))?;
-        let readback_size = bytes_per_row
-            .checked_mul(input.height)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("readback size calculation overflow".into()))?;
+        let bytes_per_row = aligned_bytes_per_row(input.width).map_err(|e| {
+            MeshPacketError::InvalidDimensions(alloc::format!("width {}: {e:?}", input.width))
+        })?;
+        let readback_size = bytes_per_row.checked_mul(input.height).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("readback size calculation overflow".into())
+        })?;
 
         packet.push(GpuCommand::CreateTexture {
             texture_id: MESH_TARGET_TEXTURE_ID,
@@ -2084,17 +2280,25 @@ fn build_toon_mesh_submission_internal(
         .map_err(|e| MeshPacketError::SessionError(alloc::format!("Handle::from_raw: {e:?}")))?;
     let rec_mat = session
         .snapshot_material_use(mat_handle, DataVersion::new(1), Epoch::ZERO, &uniform_bytes)
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("snapshot_material_use: {e:?}")))?;
+        .map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("snapshot_material_use: {e:?}"))
+        })?;
 
     let depth_attachment = Some(DepthStencilAttachment::new_depth_clear(
         ResourceId::new(MESH_DEPTH_TEXTURE_ID),
         1.0,
     ));
 
-    let pass_name = if is_canvas { "toon_mesh_canvas_render_pass" } else { "toon_mesh_render_pass" };
+    let pass_name = if is_canvas {
+        "toon_mesh_canvas_render_pass"
+    } else {
+        "toon_mesh_render_pass"
+    };
     session
         .begin_render_pass_with_depth(pass_name, MESH_CLEAR_COLOR, depth_attachment)
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("begin_render_pass_with_depth: {e:?}")))?;
+        .map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("begin_render_pass_with_depth: {e:?}"))
+        })?;
 
     session
         .record_direct_draw_with_range(
@@ -2103,7 +2307,9 @@ fn build_toon_mesh_submission_internal(
             [vertex_count_u32, 1, 0, 0],
             Some(rec_mat),
         )
-        .map_err(|e| MeshPacketError::SessionError(alloc::format!("record_direct_draw_with_range: {e:?}")))?;
+        .map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("record_direct_draw_with_range: {e:?}"))
+        })?;
 
     session
         .end_render_pass()
@@ -2112,11 +2318,15 @@ fn build_toon_mesh_submission_internal(
     let session_packet = if let Some(ref trk) = tracker_opt {
         session
             .build_submission_packet_with_tracker(Some(trk))
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("build_submission_packet_with_tracker: {e:?}")))?
+            .map_err(|e| {
+                MeshPacketError::SessionError(alloc::format!(
+                    "build_submission_packet_with_tracker: {e:?}"
+                ))
+            })?
     } else {
-        session
-            .build_submission_packet()
-            .map_err(|e| MeshPacketError::SessionError(alloc::format!("build_submission_packet: {e:?}")))?
+        session.build_submission_packet().map_err(|e| {
+            MeshPacketError::SessionError(alloc::format!("build_submission_packet: {e:?}"))
+        })?
     };
 
     for cmd in session_packet.into_commands() {
@@ -2503,7 +2713,8 @@ fn build_mesh_canvas_depth_packet_impl(
         webgl_depth,
     )?;
 
-    let packet = build_mesh_canvas_depth_submission(&input, depth_test, depth_write, depth_compare)?;
+    let packet =
+        build_mesh_canvas_depth_submission(&input, depth_test, depth_write, depth_compare)?;
     packet
         .encode()
         .map_err(|e| MeshPacketError::EncodeError(alloc::format!("{e:?}")))
@@ -2802,15 +3013,17 @@ fn build_mesh_batch_packet_impl(
 
     let mut total_vertices: usize = 0;
     for &vc in vertex_counts {
-        total_vertices = total_vertices
-            .checked_add(vc as usize)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("total vertex count overflow".into()))?;
+        total_vertices = total_vertices.checked_add(vc as usize).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("total vertex count overflow".into())
+        })?;
     }
-    let expected_pos_len = total_vertices
-        .checked_mul(3)
-        .ok_or_else(|| MeshPacketError::InvalidDimensions("total positions length overflow".into()))?;
+    let expected_pos_len = total_vertices.checked_mul(3).ok_or_else(|| {
+        MeshPacketError::InvalidDimensions("total positions length overflow".into())
+    })?;
     if positions.len() != expected_pos_len {
-        return Err(MeshPacketError::InvalidPositionLength { len: positions.len() });
+        return Err(MeshPacketError::InvalidPositionLength {
+            len: positions.len(),
+        });
     }
 
     let mut inputs = Vec::with_capacity(num_meshes);
@@ -2839,7 +3052,12 @@ fn build_mesh_batch_packet_impl(
 
     let packet = if canvas {
         if depth_test || depth_write {
-            build_multi_mesh_canvas_depth_submission(&inputs, depth_test, depth_write, depth_compare)?
+            build_multi_mesh_canvas_depth_submission(
+                &inputs,
+                depth_test,
+                depth_write,
+                depth_compare,
+            )?
         } else {
             build_multi_mesh_canvas_submission(&inputs)?
         }
@@ -3042,21 +3260,23 @@ fn build_mesh_batch_unified_internal(
 
     let mut total_vertices: usize = 0;
     for &vc in vertex_counts {
-        total_vertices = total_vertices
-            .checked_add(vc as usize)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("total vertex count overflow".into()))?;
+        total_vertices = total_vertices.checked_add(vc as usize).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("total vertex count overflow".into())
+        })?;
     }
-    let expected_pos_len = total_vertices
-        .checked_mul(3)
-        .ok_or_else(|| MeshPacketError::InvalidDimensions("total positions length overflow".into()))?;
+    let expected_pos_len = total_vertices.checked_mul(3).ok_or_else(|| {
+        MeshPacketError::InvalidDimensions("total positions length overflow".into())
+    })?;
     if positions.len() != expected_pos_len {
-        return Err(MeshPacketError::InvalidPositionLength { len: positions.len() });
+        return Err(MeshPacketError::InvalidPositionLength {
+            len: positions.len(),
+        });
     }
 
     if let Some(vc) = vertex_colors {
-        let expected_vc_len = total_vertices
-            .checked_mul(4)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("total vertex colors length overflow".into()))?;
+        let expected_vc_len = total_vertices.checked_mul(4).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("total vertex colors length overflow".into())
+        })?;
         if vc.len() != expected_vc_len {
             return Err(MeshPacketError::InvalidVertexColorLength {
                 expected: expected_vc_len,
@@ -3213,7 +3433,9 @@ pub fn build_mesh_batch_vertex_color_clear_packet_impl(
     clear_color: &[f32],
 ) -> Result<Vec<u8>, MeshPacketError> {
     if clear_color.len() != 4 {
-        return Err(MeshPacketError::InvalidClearColorLength { len: clear_color.len() });
+        return Err(MeshPacketError::InvalidClearColorLength {
+            len: clear_color.len(),
+        });
     }
     let clear_rgba = [
         clear_color[0],
@@ -3282,11 +3504,12 @@ pub fn build_scene_clear_submission(
             pass_flags: PASS_FLAG_NEW_PASS,
         });
     } else {
-        let bytes_per_row = aligned_bytes_per_row(width)
-            .map_err(|e| MeshPacketError::InvalidDimensions(alloc::format!("width {width}: {e:?}")))?;
-        let readback_size = bytes_per_row
-            .checked_mul(height)
-            .ok_or_else(|| MeshPacketError::InvalidDimensions("readback size calculation overflow".into()))?;
+        let bytes_per_row = aligned_bytes_per_row(width).map_err(|e| {
+            MeshPacketError::InvalidDimensions(alloc::format!("width {width}: {e:?}"))
+        })?;
+        let readback_size = bytes_per_row.checked_mul(height).ok_or_else(|| {
+            MeshPacketError::InvalidDimensions("readback size calculation overflow".into())
+        })?;
 
         with_global_resource_table(|table| {
             table.register(MESH_TARGET_TEXTURE_ID);

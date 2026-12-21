@@ -28,7 +28,8 @@ fn steady_state_rebuilds_reuse_gpu_residency_and_reinit_reallocates() {
     planner
         .kernel_mut()
         .add_ball(0.5, 0.5, 0.5, 1.0, 12.0, Some([1.0, 0.25, 0.0]));
-    let rep1 = planner.update_and_mark_requests(false, MarchingCubesUploadPolicy::UpstreamFullBuffer);
+    let rep1 =
+        planner.update_and_mark_requests(false, MarchingCubesUploadPolicy::UpstreamFullBuffer);
     assert!(rep1.vertex_count > 0);
 
     let frame1 = planner.plan_replica_uploads(REPLICA_WEBGPU, 256);
@@ -47,7 +48,10 @@ fn steady_state_rebuilds_reuse_gpu_residency_and_reinit_reallocates() {
         .position_history()
         .replica_gpu_shadow(REPLICA_WEBGPU)
         .expect("shadow retained");
-    assert_eq!(&gpu_pos_shadow[..active_pos_bytes.len()], active_pos_bytes.as_slice());
+    assert_eq!(
+        &gpu_pos_shadow[..active_pos_bytes.len()],
+        active_pos_bytes.as_slice()
+    );
 
     // Frames 2..=6: steady-state rebuilds MUST allocate ZERO GPU buffers!
     for step in 2..=6u32 {
@@ -97,7 +101,9 @@ fn steady_state_rebuilds_reuse_gpu_residency_and_reinit_reallocates() {
 fn unrequested_cpu_edits_are_never_uploaded_early() {
     let mut planner = MarchingCubesUploadPlanner::new(16, false, false, 1_000, true);
     planner.kernel_mut().reset();
-    planner.kernel_mut().add_ball(0.5, 0.5, 0.5, 0.9, 12.0, None);
+    planner
+        .kernel_mut()
+        .add_ball(0.5, 0.5, 0.5, 0.9, 12.0, None);
     planner.update_and_mark_requests(false, MarchingCubesUploadPolicy::UpstreamFullBuffer);
     let f1 = planner.plan_replica_uploads(REPLICA_WEBGPU, 256);
     assert!(f1.total_upload_bytes > 0);
@@ -130,7 +136,9 @@ fn per_replica_allocations_and_zero_vertex_active_range_avoid_full_upload_fallba
     const REPLICA_EXACT_GL: u32 = 2;
     let mut planner = MarchingCubesUploadPlanner::new(16, true, true, 500, true);
     planner.kernel_mut().reset();
-    planner.kernel_mut().add_ball(0.5, 0.5, 0.5, 1.0, 12.0, None);
+    planner
+        .kernel_mut()
+        .add_ball(0.5, 0.5, 0.5, 1.0, 12.0, None);
     planner.update_and_mark_requests(false, MarchingCubesUploadPolicy::UpstreamFullBuffer);
 
     let r1 = planner.plan_replica_uploads(REPLICA_WEBGPU, 256);

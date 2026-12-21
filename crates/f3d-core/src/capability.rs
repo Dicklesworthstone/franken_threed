@@ -123,15 +123,20 @@ impl CapabilityRecord {
     /// Preserves omitted/privacy-hidden fields explicitly as `"unknown"` and never invents WebGPU limits.
     #[cfg(feature = "serde")]
     pub fn from_probe_json(value: &serde_json::Value) -> Result<Self, crate::error::F3dError> {
-        let obj = value.as_object().ok_or_else(|| crate::error::F3dError::ManifestValidation {
-            message: String::from("capability probe JSON must be an object"),
-        })?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| crate::error::F3dError::ManifestValidation {
+                message: String::from("capability probe JSON must be an object"),
+            })?;
 
         let browser_product = obj
             .get("browser")
             .and_then(|b| b.get("product"))
             .and_then(|v| v.as_str());
-        let os_platform = obj.get("os").and_then(|o| o.get("platform")).and_then(|v| v.as_str());
+        let os_platform = obj
+            .get("os")
+            .and_then(|o| o.get("platform"))
+            .and_then(|v| v.as_str());
         let os_version = obj
             .get("os")
             .and_then(|o| o.get("product_version"))
@@ -157,7 +162,9 @@ impl CapabilityRecord {
                 .unwrap_or_else(|| String::from("unknown"))
         };
 
-        let adapter_obj = webgpu.and_then(|w| w.get("adapter_info")).and_then(|a| a.as_object());
+        let adapter_obj = webgpu
+            .and_then(|w| w.get("adapter_info"))
+            .and_then(|a| a.as_object());
         let adapter = AdapterInfo {
             vendor: str_or_unknown(adapter_obj.and_then(|a| a.get("vendor"))),
             architecture: str_or_unknown(adapter_obj.and_then(|a| a.get("architecture"))),
@@ -169,7 +176,12 @@ impl CapabilityRecord {
                 .unwrap_or(false),
         };
 
-        let limits = match (webgpu_supported, webgpu.and_then(|w| w.get("limits")).and_then(|l| l.as_object())) {
+        let limits = match (
+            webgpu_supported,
+            webgpu
+                .and_then(|w| w.get("limits"))
+                .and_then(|l| l.as_object()),
+        ) {
             (true, Some(l)) => {
                 let req_u32 = |key: &str| -> Result<u32, crate::error::F3dError> {
                     let raw = l.get(key).and_then(|v| v.as_u64()).ok_or_else(|| {
@@ -192,8 +204,12 @@ impl CapabilityRecord {
                     max_texture_dimension_2d: req_u32("maxTextureDimension2D")?,
                     max_buffer_size: req_u64("maxBufferSize")?,
                     max_bind_groups: req_u32("maxBindGroups")?,
-                    min_uniform_buffer_offset_alignment: req_u32("minUniformBufferOffsetAlignment")?,
-                    min_storage_buffer_offset_alignment: req_u32("minStorageBufferOffsetAlignment")?,
+                    min_uniform_buffer_offset_alignment: req_u32(
+                        "minUniformBufferOffsetAlignment",
+                    )?,
+                    min_storage_buffer_offset_alignment: req_u32(
+                        "minStorageBufferOffsetAlignment",
+                    )?,
                     max_compute_workgroup_storage_size: req_u32("maxComputeWorkgroupStorageSize")?,
                 })
             }

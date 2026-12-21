@@ -126,7 +126,10 @@ impl fmt::Display for F3giError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TruncatedHeader { got } => {
-                write!(f, "F3GI header truncated: got {got} bytes, need {F3GI_HEADER_BYTES}")
+                write!(
+                    f,
+                    "F3GI header truncated: got {got} bytes, need {F3GI_HEADER_BYTES}"
+                )
             }
             Self::BadMagic { got } => write!(f, "F3GI bad magic: {got:?}"),
             Self::UnsupportedVersion { version } => {
@@ -136,10 +139,16 @@ impl fmt::Display for F3giError {
             Self::ReservedFieldNonZero => write!(f, "F3GI reserved flags or header bytes non-zero"),
             Self::InvalidDimensions { reason } => write!(f, "F3GI invalid dimensions: {reason}"),
             Self::ElementLimitExceeded { count } => {
-                write!(f, "F3GI element count {count} exceeds limit {MAX_F3GI_ELEMENTS}")
+                write!(
+                    f,
+                    "F3GI element count {count} exceeds limit {MAX_F3GI_ELEMENTS}"
+                )
             }
             Self::LengthMismatch { got, expected } => {
-                write!(f, "F3GI byte length mismatch: got {got}, expected {expected}")
+                write!(
+                    f,
+                    "F3GI byte length mismatch: got {got}, expected {expected}"
+                )
             }
             Self::ChecksumMismatch { stored, computed } => {
                 write!(
@@ -347,11 +356,12 @@ pub fn encode_f3gi_v1(
             }
         }
     }
-    let expected_payload = (element_count as usize)
-        .checked_mul(4)
-        .ok_or(F3giError::ElementLimitExceeded {
-            count: element_count,
-        })?;
+    let expected_payload =
+        (element_count as usize)
+            .checked_mul(4)
+            .ok_or(F3giError::ElementLimitExceeded {
+                count: element_count,
+            })?;
     if rgba8_payload.len() != expected_payload {
         return Err(F3giError::LengthMismatch {
             got: rgba8_payload.len(),
@@ -656,10 +666,16 @@ mod tests {
         // Non-zero reserved flags & header bytes
         let mut bad_flags = valid.clone();
         bad_flags[7] = 0x80;
-        assert_eq!(decode_f3gi_v1(&bad_flags), Err(F3giError::ReservedFieldNonZero));
+        assert_eq!(
+            decode_f3gi_v1(&bad_flags),
+            Err(F3giError::ReservedFieldNonZero)
+        );
         let mut bad_res = valid.clone();
         bad_res[14] = 1;
-        assert_eq!(decode_f3gi_v1(&bad_res), Err(F3giError::ReservedFieldNonZero));
+        assert_eq!(
+            decode_f3gi_v1(&bad_res),
+            Err(F3giError::ReservedFieldNonZero)
+        );
         // Element count overflow / OOM attack (0xFFFF_FFFF)
         let mut oom = valid.clone();
         oom[16..20].copy_from_slice(&u32::MAX.to_le_bytes());

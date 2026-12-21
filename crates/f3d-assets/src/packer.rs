@@ -302,7 +302,9 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, PackError> {
             let c = b64_val(q[2])
                 .ok_or_else(|| PackError::InvalidBase64(format!("invalid byte {}", q[2])))?;
             if (c & 0x03) != 0 {
-                return Err(PackError::InvalidBase64(String::from("non-canonical padding bits")));
+                return Err(PackError::InvalidBase64(String::from(
+                    "non-canonical padding bits",
+                )));
             }
             out.push((a << 2) | (b >> 4));
             out.push((b << 4) | (c >> 2));
@@ -320,7 +322,10 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, PackError> {
 }
 
 /// Encodes `input` into bounded-size Base64 chunks (`chunk_raw_bytes` rounded down to multiple of 3).
-pub fn encode_base64_chunked(input: &[u8], chunk_raw_bytes: usize) -> Result<Vec<String>, PackError> {
+pub fn encode_base64_chunked(
+    input: &[u8],
+    chunk_raw_bytes: usize,
+) -> Result<Vec<String>, PackError> {
     if chunk_raw_bytes < 3 {
         return Err(PackError::InvalidConfig(String::from(
             "chunk_raw_bytes must be >= 3",
@@ -595,7 +600,10 @@ pub fn emit_standalone_html(
             escape_html_attr(&csp.header_value)
         ));
     }
-    html.push_str(&format!("<title>{}</title>\n", escape_html_text(&input.title)));
+    html.push_str(&format!(
+        "<title>{}</title>\n",
+        escape_html_text(&input.title)
+    ));
     // Prevent browsers (notably Safari) from issuing an implicit `/favicon.ico` subresource
     // fetch that violates standalone `default-src 'none'; img-src data:` CSP policies:
     html.push_str("<link rel=\"icon\" href=\"data:,\">\n");
@@ -642,7 +650,9 @@ pub fn emit_standalone_html(
     html.push_str("  decodeAsset: (uri) => {\n");
     html.push_str("    const rec = Object.prototype.hasOwnProperty.call(F3D_PACK_ASSETS, uri) ? F3D_PACK_ASSETS[uri] : undefined;\n");
     html.push_str("    if (!rec) throw new Error('Missing embedded asset: ' + uri);\n");
-    html.push_str("    if (!rec._decoded) rec._decoded = f3dDecodeChunkedBase64(rec.chunks, rec.rawBytes);\n");
+    html.push_str(
+        "    if (!rec._decoded) rec._decoded = f3dDecodeChunkedBase64(rec.chunks, rec.rawBytes);\n",
+    );
     html.push_str("    return { mediaType: rec.mediaType, bytes: rec._decoded };\n");
     html.push_str("  },\n");
     html.push_str("  streamingWasmAvailable: false,\n");
@@ -763,7 +773,10 @@ fn validate_emitted_html_style_count(
                 }
             } else if in_script
                 && lb[i..].starts_with(b"</script")
-                && matches!(lb.get(i + 8), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+                && matches!(
+                    lb.get(i + 8),
+                    Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
+                )
             {
                 if let Some(gt) = lb[i + 8..].iter().position(|&b| b == b'>') {
                     in_script = false;
@@ -779,7 +792,10 @@ fn validate_emitted_html_style_count(
                 continue;
             } else if !in_script
                 && lb[i..].starts_with(b"</style")
-                && matches!(lb.get(i + 7), Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/'))
+                && matches!(
+                    lb.get(i + 7),
+                    Some(b'>' | b' ' | b'\t' | b'\n' | b'\r' | b'/')
+                )
             {
                 close_count += 1;
                 i += 7;
@@ -1091,14 +1107,18 @@ pub fn verify_standalone_notices(
     for &req in required_substrings {
         let req_lc = req.trim().to_ascii_lowercase();
         if req_lc.is_empty() {
-            missing.push(String::from("empty required license notice pattern is invalid"));
+            missing.push(String::from(
+                "empty required license notice pattern is invalid",
+            ));
             continue;
         }
         let found = packed_notices
             .iter()
             .any(|n| n.to_ascii_lowercase().contains(&req_lc));
         if !found {
-            missing.push(format!("missing required embedded license notice matching '{req}'"));
+            missing.push(format!(
+                "missing required embedded license notice matching '{req}'"
+            ));
         }
     }
     if missing.is_empty() {

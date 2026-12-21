@@ -1,8 +1,8 @@
 //! 3D analytical line segment matching Three.js r186 `Line3`.
 
-use core::fmt;
 use crate::matrix4::Matrix4;
 use crate::vector3::Vector3;
+use core::fmt;
 
 #[inline]
 fn js_clamp(value: f64, min: f64, max: f64) -> f64 {

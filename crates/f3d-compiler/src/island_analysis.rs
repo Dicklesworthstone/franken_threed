@@ -370,7 +370,11 @@ impl<'a> WalkContext<'a> {
             ObjectShape::Opaque | ObjectShape::UnknownRendererSubclass(_) => {
                 self.record_refusal(
                     IslandRefusalReason::OpaqueOperation,
-                    format!("object '{}' has non-admissible shape '{}'", obj.name, obj.shape.label()),
+                    format!(
+                        "object '{}' has non-admissible shape '{}'",
+                        obj.name,
+                        obj.shape.label()
+                    ),
                     span.clone(),
                 );
             }
@@ -556,10 +560,7 @@ impl<'a> WalkContext<'a> {
                             span.clone(),
                         );
                     } else {
-                        push_unique(
-                            &mut self.answers.effect_barriers,
-                            format!("call:{target}"),
-                        );
+                        push_unique(&mut self.answers.effect_barriers, format!("call:{target}"));
                     }
                 } else {
                     if let Some(oid) = receiver {
@@ -789,9 +790,8 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
             );
         }
 
-        let admitted = kind != IslandKind::JsOwnedControlFlow
-            && has_covered_target
-            && ctx.refusals.is_empty();
+        let admitted =
+            kind != IslandKind::JsOwnedControlFlow && has_covered_target && ctx.refusals.is_empty();
 
         // Determine whether JS-visible observers (Inspector, UserCallback, DomOrExport, CpuAttribute)
         // require OwnerMode::Mirrored vs pure Wasm ownership.

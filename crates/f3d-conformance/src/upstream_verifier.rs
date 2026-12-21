@@ -540,7 +540,10 @@ pub fn verify_upstream_manifest(
         let has_evidence = !rec.test_refs.is_empty();
         if rec.intrinsic_native_backend {
             exact_total += 1;
-            if rec.functional_status == "verified" && has_evidence && rec.owner_route == "exact_backend" {
+            if rec.functional_status == "verified"
+                && has_evidence
+                && rec.owner_route == "exact_backend"
+            {
                 exact_covered += 1;
             }
         } else {
@@ -586,7 +589,9 @@ pub fn verify_upstream_manifest(
                         ),
                     );
                     *fam_entry = false;
-                } else if rec.owner_route == "specialized_webgpu" || rec.owner_route == "general_webgpu" {
+                } else if rec.owner_route == "specialized_webgpu"
+                    || rec.owner_route == "general_webgpu"
+                {
                     new_backend_covered += 1;
                 } else {
                     push_v(
@@ -687,7 +692,10 @@ pub fn verify_upstream_manifest(
 /// Prints all five disaggregated coverage counts strictly separately and NEVER emits
 /// a merged overall percentage (Plan §5.15 / `AGENTS.md`).
 #[must_use]
-pub fn render_upstream_verifier_text(report: &UpstreamVerifyReport, max_listed_violations: usize) -> String {
+pub fn render_upstream_verifier_text(
+    report: &UpstreamVerifyReport,
+    max_listed_violations: usize,
+) -> String {
     let c = &report.coverage;
     let mut out = format!(
         "f3d verify-upstream: {} ({})\nverdict={} total_records={} total_violations={}\n",

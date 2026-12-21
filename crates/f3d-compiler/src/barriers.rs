@@ -217,7 +217,10 @@ pub struct BarrierPlanSummary {
 /// conservative scan/copy with disclosed byte cost.
 pub fn rewrite_write_site(site: &WriteSiteSpec) -> EmittedWriteRewrite {
     if site.kind == WriteSiteKind::EscapedAliasWrite {
-        let original = format!("{}.{} = {};", site.receiver_expr, site.member, site.rhs_expr);
+        let original = format!(
+            "{}.{} = {};",
+            site.receiver_expr, site.member, site.rhs_expr
+        );
         return EmittedWriteRewrite {
             span: site.span.clone(),
             rewritten_js: original,
@@ -239,7 +242,10 @@ pub fn rewrite_write_site(site: &WriteSiteSpec) -> EmittedWriteRewrite {
 
     let core_stmt = match site.kind {
         WriteSiteKind::SimplePropertyWrite => {
-            format!("{target_ref}.{} = {}; {mark_call}", site.member, site.rhs_expr)
+            format!(
+                "{target_ref}.{} = {}; {mark_call}",
+                site.member, site.rhs_expr
+            )
         }
         WriteSiteKind::CompoundAssignment { op } => {
             format!(
@@ -291,8 +297,9 @@ pub fn plan_write_barriers(sites: &[WriteSiteSpec]) -> BarrierPlanSummary {
         let rw = rewrite_write_site(site);
         if rw.routed_to_scan_copy {
             summary.escaped_scan_copy_sites += 1;
-            summary.total_scan_copy_bytes =
-                summary.total_scan_copy_bytes.saturating_add(rw.scan_copy_bytes);
+            summary.total_scan_copy_bytes = summary
+                .total_scan_copy_bytes
+                .saturating_add(rw.scan_copy_bytes);
         } else {
             summary.covered_barrier_sites += 1;
         }

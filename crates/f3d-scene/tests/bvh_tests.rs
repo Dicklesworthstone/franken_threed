@@ -100,7 +100,16 @@ fn scene_bvh_ray_and_frustum_queries_match_brute_force_across_200_random_scenes(
     ];
 
     let mut proj = Matrix4::identity();
-    proj.make_perspective(-1.0, 1.0, 1.0, -1.0, 0.5, 50.0, CoordinateSystem::WebGL, false);
+    proj.make_perspective(
+        -1.0,
+        1.0,
+        1.0,
+        -1.0,
+        0.5,
+        50.0,
+        CoordinateSystem::WebGL,
+        false,
+    );
     let frustum = Frustum::from_projection_matrix(&proj, CoordinateSystem::WebGL, false);
 
     for scene_idx in 0..200usize {
@@ -147,11 +156,7 @@ fn scene_bvh_ray_and_frustum_queries_match_brute_force_across_200_random_scenes(
         let ox = rng.f64_range(-10.0, 10.0);
         let oy = rng.f64_range(-10.0, 10.0);
         let oz = 15.0;
-        let mut dir = Vector3::new(
-            rng.f64_range(-0.5, 0.5),
-            rng.f64_range(-0.5, 0.5),
-            -1.0,
-        );
+        let mut dir = Vector3::new(rng.f64_range(-0.5, 0.5), rng.f64_range(-0.5, 0.5), -1.0);
         dir.normalize();
         let ray = Ray::new(Vector3::new(ox, oy, oz), dir);
 
@@ -201,11 +206,7 @@ fn triangle_bvh_matches_linear_scan_with_coincident_tie_breaking_and_canonical_f
         let ray = if r == 0 {
             Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, -1.0))
         } else {
-            let mut dir = Vector3::new(
-                rng.f64_range(-0.6, 0.6),
-                rng.f64_range(-0.6, 0.6),
-                -1.0,
-            );
+            let mut dir = Vector3::new(rng.f64_range(-0.6, 0.6), rng.f64_range(-0.6, 0.6), -1.0);
             dir.normalize();
             Ray::new(
                 Vector3::new(rng.f64_range(-4.0, 4.0), rng.f64_range(-4.0, 4.0), 2.0),
@@ -354,11 +355,19 @@ fn non_unit_ray_interval_and_invalid_refit_or_nan_triangle_bounds_stay_sound() {
         scene_bvh.query_ray_candidates(&non_unit_ray, 1, 3.5, 6.5),
         vec![77]
     );
-    assert!(scene_bvh.query_ray_candidates(&non_unit_ray, 1, 0.1, 3.0).is_empty());
+    assert!(
+        scene_bvh
+            .query_ray_candidates(&non_unit_ray, 1, 0.1, 3.0)
+            .is_empty()
+    );
 
     // Zero-length ray must not panic or match indexed boxes:
     let zero_ray = Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(0.0, 0.0, 0.0));
-    assert!(scene_bvh.query_ray_candidates(&zero_ray, 1, 0.0, 100.0).is_empty());
+    assert!(
+        scene_bvh
+            .query_ray_candidates(&zero_ray, 1, 0.0, 100.0)
+            .is_empty()
+    );
 
     // TriangleBvh with non-unit ray + a NaN-vertex degenerate triangle mixed in:
     let tri_bvh = TriangleBvh::build(vec![
@@ -382,11 +391,19 @@ fn non_unit_ray_interval_and_invalid_refit_or_nan_triangle_bounds_stay_sound() {
 
     // Invalid (NaN/empty) refit bounds must NEVER poison ancestor AABBs and must recommend InvalidRefitBounds:
     let bad_refit = scene_bvh.refit(
-        |_| Some(Box3::new(Vector3::new(f64::NAN, 0.0, 0.0), Vector3::new(1.0, 1.0, 1.0))),
+        |_| {
+            Some(Box3::new(
+                Vector3::new(f64::NAN, 0.0, 0.0),
+                Vector3::new(1.0, 1.0, 1.0),
+            ))
+        },
         DEFAULT_REBUILD_SAH_RATIO,
     );
     assert!(bad_refit.rebuild_recommended);
-    assert_eq!(bad_refit.rebuild_reason, BvhRebuildReason::InvalidRefitBounds);
+    assert_eq!(
+        bad_refit.rebuild_reason,
+        BvhRebuildReason::InvalidRefitBounds
+    );
     // Existing valid indexed box still hits cleanly (not poisoned by NaN):
     assert_eq!(
         scene_bvh.query_ray_candidates(&non_unit_ray, 1, 3.5, 6.5),
@@ -405,8 +422,16 @@ fn triangle_bvh_any_hit_matches_intersect_ray_across_100_random_rays() {
         prims.push(TrianglePrim {
             canonical_face_index: i,
             a: Vector3::new(cx, cy, cz),
-            b: Vector3::new(cx + rng.f64_range(-1.5, 1.5), cy + rng.f64_range(-1.5, 1.5), cz + 0.4),
-            c: Vector3::new(cx + rng.f64_range(-1.5, 1.5), cy - 0.5, cz + rng.f64_range(-1.5, 1.5)),
+            b: Vector3::new(
+                cx + rng.f64_range(-1.5, 1.5),
+                cy + rng.f64_range(-1.5, 1.5),
+                cz + 0.4,
+            ),
+            c: Vector3::new(
+                cx + rng.f64_range(-1.5, 1.5),
+                cy - 0.5,
+                cz + rng.f64_range(-1.5, 1.5),
+            ),
         });
     }
     let bvh = TriangleBvh::build(prims);
@@ -429,6 +454,9 @@ fn triangle_bvh_any_hit_matches_intersect_ray_across_100_random_rays() {
         let cull = (r & 1) == 0;
         let expected = !bvh.intersect_ray(&ray, near, far, cull).is_empty();
         let actual = bvh.any_hit(&ray, near, far, cull);
-        assert_eq!(actual, expected, "any_hit mismatch on ray {r} (cull={cull})");
+        assert_eq!(
+            actual, expected,
+            "any_hit mismatch on ray {r} (cull={cull})"
+        );
     }
 }

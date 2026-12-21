@@ -307,9 +307,7 @@ fn tokenize_glsl(src: &str) -> Vec<Tok> {
             });
             continue;
         }
-        if c.is_ascii_digit()
-            || (c == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit))
-        {
+        if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit)) {
             let start = i;
             if c == '0' && matches!(chars.get(i + 1), Some('x' | 'X')) {
                 i += 2;
@@ -349,7 +347,11 @@ fn tokenize_glsl(src: &str) -> Vec<Tok> {
             _ => None,
         };
         if let Some(op) = multi3 {
-            out.push(Tok { kind: TokKind::Punct, text: op.to_string(), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: op.to_string(),
+                line,
+            });
             i += 3;
             continue;
         }
@@ -376,11 +378,19 @@ fn tokenize_glsl(src: &str) -> Vec<Tok> {
             _ => None,
         };
         if let Some(op) = multi2 {
-            out.push(Tok { kind: TokKind::Punct, text: op.to_string(), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: op.to_string(),
+                line,
+            });
             i += 2;
             continue;
         }
-        out.push(Tok { kind: TokKind::Punct, text: c.to_string(), line });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: c.to_string(),
+            line,
+        });
         i += 1;
     }
     out
@@ -391,7 +401,10 @@ fn is_precision_qual(s: &str) -> bool {
 }
 
 fn is_interp_qual(s: &str) -> bool {
-    matches!(s, "flat" | "smooth" | "noperspective" | "centroid" | "sample" | "invariant")
+    matches!(
+        s,
+        "flat" | "smooth" | "noperspective" | "centroid" | "sample" | "invariant"
+    )
 }
 
 fn sampler_to_texture_type(s: &str) -> Option<(&'static str, bool)> {
@@ -557,11 +570,7 @@ fn parse_layout_location(tokens: &[Tok], start: usize) -> Option<(Option<u32>, u
         }
         i += 1;
     }
-    if depth == 0 {
-        Some((loc, i))
-    } else {
-        None
-    }
+    if depth == 0 { Some((loc, i)) } else { None }
 }
 
 fn origin_of(pre: &PreprocessedShader, line: u32) -> (SourceOrigin, Vec<SourceOrigin>) {
@@ -644,11 +653,21 @@ pub fn normalize_essl_stage_with_conventions(
         if tokens[i].text == "precision" {
             let Some(qual) = tokens.get(i + 1) else {
                 let (o, s) = origin_of(pre, start_line);
-                return Err(EsslDiagnostic::new("normalize", "incomplete precision statement", Some(o), s));
+                return Err(EsslDiagnostic::new(
+                    "normalize",
+                    "incomplete precision statement",
+                    Some(o),
+                    s,
+                ));
             };
             let Some(ty) = tokens.get(i + 2) else {
                 let (o, s) = origin_of(pre, start_line);
-                return Err(EsslDiagnostic::new("normalize", "incomplete precision statement", Some(o), s));
+                return Err(EsslDiagnostic::new(
+                    "normalize",
+                    "incomplete precision statement",
+                    Some(o),
+                    s,
+                ));
             };
             let (origin, _) = origin_of(pre, start_line);
             precisions.push(PrecisionRecord {
@@ -692,7 +711,10 @@ pub fn normalize_essl_stage_with_conventions(
         }
 
         let storage = tokens.get(cursor).map(|t| t.text.as_str());
-        let is_io_or_uniform = matches!(storage, Some("attribute" | "varying" | "in" | "out" | "uniform"));
+        let is_io_or_uniform = matches!(
+            storage,
+            Some("attribute" | "varying" | "in" | "out" | "uniform")
+        );
 
         if is_io_or_uniform {
             let storage_str = storage.unwrap_or("");
@@ -710,7 +732,12 @@ pub fn normalize_essl_stage_with_conventions(
                 let brace_start = cursor + 1;
                 let Some(brace_end) = find_matching(&tokens, brace_start, "{", "}") else {
                     let (o, s) = origin_of(pre, start_line);
-                    return Err(EsslDiagnostic::new("normalize", format!("unclosed uniform block `{block_name}`"), Some(o), s));
+                    return Err(EsslDiagnostic::new(
+                        "normalize",
+                        format!("unclosed uniform block `{block_name}`"),
+                        Some(o),
+                        s,
+                    ));
                 };
                 let mut end = brace_end + 1;
                 let mut instance_array = None;
@@ -724,7 +751,10 @@ pub fn normalize_essl_stage_with_conventions(
                         end = rb + 1;
                     }
                     if end > arr_start {
-                        let suffix: String = tokens[arr_start..end].iter().map(|t| t.text.as_str()).collect();
+                        let suffix: String = tokens[arr_start..end]
+                            .iter()
+                            .map(|t| t.text.as_str())
+                            .collect();
                         instance_array = Some(suffix);
                     }
                     Some(n)
@@ -774,18 +804,23 @@ pub fn normalize_essl_stage_with_conventions(
                                         let (o, s) = origin_of(pre, start_line);
                                         return Err(EsslDiagnostic::new(
                                             "normalize",
-                                            format!("multi-dimensional sampler array `{name}{arr_suf}` is not supported for WGSL core scalarization"),
+                                            format!(
+                                                "multi-dimensional sampler array `{name}{arr_suf}` is not supported for WGSL core scalarization"
+                                            ),
                                             Some(o),
                                             s,
                                         ));
                                     }
-                                    let Some(arr_len) = parse_const_array_len(Some(arr_suf.as_str()))
-                                        .filter(|&n| n >= 1 && n <= MAX_SCALARIZED_SAMPLERS)
+                                    let Some(arr_len) =
+                                        parse_const_array_len(Some(arr_suf.as_str()))
+                                            .filter(|&n| n >= 1 && n <= MAX_SCALARIZED_SAMPLERS)
                                     else {
                                         let (o, s) = origin_of(pre, start_line);
                                         return Err(EsslDiagnostic::new(
                                             "normalize",
-                                            format!("sampler array `{name}{arr_suf}` requires a constant size in 1..={MAX_SCALARIZED_SAMPLERS} for WGSL core scalarization"),
+                                            format!(
+                                                "sampler array `{name}{arr_suf}` requires a constant size in 1..={MAX_SCALARIZED_SAMPLERS} for WGSL core scalarization"
+                                            ),
                                             Some(o),
                                             s,
                                         ));
@@ -795,7 +830,10 @@ pub fn normalize_essl_stage_with_conventions(
                                         for k in 0..arr_len {
                                             let elem_name = format!("{name}[{k}]");
                                             let (texture_ident, sampler_ident) =
-                                                unique_sampler_idents(&samplers, &format!("{name}_{k}"));
+                                                unique_sampler_idents(
+                                                    &samplers,
+                                                    &format!("{name}_{k}"),
+                                                );
                                             let tb = next_binding;
                                             let sb = next_binding + 1;
                                             next_binding += 2;
@@ -838,7 +876,8 @@ pub fn normalize_essl_stage_with_conventions(
                                 let lowered = bool_uniform_lowering(&ty);
                                 let base_std = lowered.map_or(ty.as_str(), |(std_ty, _)| std_ty);
                                 let std140_type = if array_suffix.is_some()
-                                    && let Some((padded_ty, _)) = uniform_array_stride16_pad(base_std)
+                                    && let Some((padded_ty, _)) =
+                                        uniform_array_stride16_pad(base_std)
                                 {
                                     String::from(padded_ty)
                                 } else {
@@ -887,7 +926,12 @@ pub fn normalize_essl_stage_with_conventions(
         // 3. General top-level item (struct, const, global var, function prototype/definition).
         let end = consume_top_level_item(&tokens, item_start).ok_or_else(|| {
             let (o, s) = origin_of(pre, start_line);
-            EsslDiagnostic::new("normalize", "unclosed brace or missing `;` in top-level declaration", Some(o), s)
+            EsslDiagnostic::new(
+                "normalize",
+                "unclosed brace or missing `;` in top-level declaration",
+                Some(o),
+                s,
+            )
         })?;
         body_items.push(BodyItem {
             tokens: tokens[item_start..end].to_vec(),
@@ -929,7 +973,9 @@ pub fn normalize_essl_stage_with_conventions(
         ),
         (
             "gl_FragCoord",
-            if stage == ShaderStage::Fragment && conventions.frag_coord_y == FragCoordYPolicy::BottomLeftFlip {
+            if stage == ShaderStage::Fragment
+                && conventions.frag_coord_y == FragCoordYPolicy::BottomLeftFlip
+            {
                 "vec4(gl_FragCoord.x, f3d_u.f3d_viewport_height - gl_FragCoord.y, gl_FragCoord.z, gl_FragCoord.w)"
             } else {
                 "gl_FragCoord"
@@ -970,7 +1016,8 @@ pub fn normalize_essl_stage_with_conventions(
     }
 
     // Synthesize `layout(location = 0) out vec4 pc_fragColor;` if fragment uses `gl_FragColor`.
-    let uses_frag_color = stage == ShaderStage::Fragment && referenced_idents.contains("gl_FragColor");
+    let uses_frag_color =
+        stage == ShaderStage::Fragment && referenced_idents.contains("gl_FragColor");
     if uses_frag_color && !outputs.iter().any(|o| o.name == "pc_fragColor") {
         outputs.push(StageIoVar {
             name: String::from("pc_fragColor"),
@@ -1011,7 +1058,10 @@ pub fn normalize_essl_stage_with_conventions(
             "mrt-frag-data",
             true,
             frag_data_slots.len(),
-            format!("synthesized {} MRT fragment outputs for gl_FragData[n]", frag_data_slots.len()),
+            format!(
+                "synthesized {} MRT fragment outputs for gl_FragData[n]",
+                frag_data_slots.len()
+            ),
         ));
     }
 
@@ -1068,14 +1118,30 @@ pub fn normalize_essl_stage_with_conventions(
                 "auto-flat-integer-varying",
                 true,
                 flat_added,
-                format!("added required `flat` qualifier to {flat_added} integer inter-stage varying(s)"),
+                format!(
+                    "added required `flat` qualifier to {flat_added} integer inter-stage varying(s)"
+                ),
             ));
         }
     }
 
     // Assign deterministic locations honoring explicit layout & cross-stage overrides.
-    assign_locations(&mut inputs, if stage == ShaderStage::Fragment { Some(location_overrides) } else { None });
-    assign_locations(&mut outputs, if stage == ShaderStage::Vertex { Some(location_overrides) } else { None });
+    assign_locations(
+        &mut inputs,
+        if stage == ShaderStage::Fragment {
+            Some(location_overrides)
+        } else {
+            None
+        },
+    );
+    assign_locations(
+        &mut outputs,
+        if stage == ShaderStage::Vertex {
+            Some(location_overrides)
+        } else {
+            None
+        },
+    );
 
     // Collect user-defined `struct <Name>` type names so local variable shadowing tracks
     // both built-in GLSL types and struct-typed locals.
@@ -1117,7 +1183,8 @@ pub fn normalize_essl_stage_with_conventions(
         }
     }
     uniforms.retain(|u| referenced_idents.contains(&u.name));
-    samplers.retain(|s| referenced_idents.contains(&s.name) || used_sampler_elems.contains(&s.name));
+    samplers
+        .retain(|s| referenced_idents.contains(&s.name) || used_sampler_elems.contains(&s.name));
 
     // Synthesize convention helper uniforms only when the stage actually references the builtin.
     let flip_frag_coord_y = stage == ShaderStage::Fragment
@@ -1151,7 +1218,11 @@ pub fn normalize_essl_stage_with_conventions(
     let uniform_layout = compute_std140_layout(&uniforms);
     let uniform_buffer_binding = if uniforms.is_empty() { None } else { Some(0) };
     // Re-pack sampler & block bindings tightly starting right after UBO (0 if no UBO, else 1).
-    let mut tight_binding = if uniform_buffer_binding.is_some() { 1 } else { 0 };
+    let mut tight_binding = if uniform_buffer_binding.is_some() {
+        1
+    } else {
+        0
+    };
     for s in &mut samplers {
         s.texture_binding = tight_binding;
         s.sampler_binding = tight_binding + 1;
@@ -1278,13 +1349,16 @@ pub fn normalize_essl_stage_with_conventions(
 
     // Record coordinate/interface transform audit events.
     if stage == ShaderStage::Vertex {
-        let z_detail = match (conventions.source_system, conventions.projection_already_adjusted) {
-            (SourceCoordinateSystem::WebGL, false) => {
-                String::from("applied gl_Position.z = gl_Position.z * 0.5 + gl_Position.w * 0.5 (WebGL [-w,w] -> WebGPU [0,w])")
-            }
-            (SourceCoordinateSystem::WebGL, true) => {
-                String::from("skipped: projection matrix already carries WebGPU [0,1] depth (07.8 single-conversion guard)")
-            }
+        let z_detail = match (
+            conventions.source_system,
+            conventions.projection_already_adjusted,
+        ) {
+            (SourceCoordinateSystem::WebGL, false) => String::from(
+                "applied gl_Position.z = gl_Position.z * 0.5 + gl_Position.w * 0.5 (WebGL [-w,w] -> WebGPU [0,w])",
+            ),
+            (SourceCoordinateSystem::WebGL, true) => String::from(
+                "skipped: projection matrix already carries WebGPU [0,1] depth (07.8 single-conversion guard)",
+            ),
             (SourceCoordinateSystem::WebGPU, _) => {
                 String::from("skipped: source uses WebGPUCoordinateSystem [0,1]")
             }
@@ -1384,12 +1458,18 @@ pub fn normalize_essl_stage_with_conventions(
     // Emit Vulkan GLSL 450 with 1:1 LineMap entries!
     let mut out_lines: Vec<String> = Vec::new();
     let mut out_map = LineMap::default();
-    let push_syn = |lines: &mut Vec<String>, map: &mut LineMap, text: String, origin: SourceOrigin| {
-        lines.push(text);
-        map.push(origin, Vec::new());
-    };
+    let push_syn =
+        |lines: &mut Vec<String>, map: &mut LineMap, text: String, origin: SourceOrigin| {
+            lines.push(text);
+            map.push(origin, Vec::new());
+        };
 
-    push_syn(&mut out_lines, &mut out_map, String::from("#version 450"), SourceOrigin::new("<normalized>", 1));
+    push_syn(
+        &mut out_lines,
+        &mut out_map,
+        String::from("#version 450"),
+        SourceOrigin::new("<normalized>", 1),
+    );
 
     // WGSL has no `@builtin(point_size)` (point-list is always 1x1 px); lower `gl_PointSize`
     // to a module-scope vertex sink with an explicit warning (use `emit_point_sprite_quad_wgsl` for >1px).
@@ -1412,7 +1492,9 @@ pub fn normalize_essl_stage_with_conventions(
             push_syn(
                 &mut out_lines,
                 &mut out_map,
-                format!("{ty} f3d_modf({ty} x, out {ty} i) {{ {ty} ip = trunc(x); i = ip; return x - ip; }}"),
+                format!(
+                    "{ty} f3d_modf({ty} x, out {ty} i) {{ {ty} ip = trunc(x); i = ip; return x - ip; }}"
+                ),
                 SourceOrigin::new("<polyfill_modf>", 1),
             );
         }
@@ -1466,11 +1548,26 @@ pub fn normalize_essl_stage_with_conventions(
     // Bias overloads are fragment-only in GLSL 450 / WGSL (`textureSampleBias`).
     if counters.texture_proj_sites > 0 {
         for (frag_only, helper) in [
-            (false, "vec4 f3d_textureProj(texture2D t, sampler s, vec3 c) { return texture(sampler2D(t, s), c.xy / c.z); }"),
-            (false, "vec4 f3d_textureProj(texture2D t, sampler s, vec4 c) { return texture(sampler2D(t, s), c.xy / c.w); }"),
-            (true, "vec4 f3d_textureProj(texture2D t, sampler s, vec3 c, float b) { return texture(sampler2D(t, s), c.xy / c.z, b); }"),
-            (true, "vec4 f3d_textureProj(texture2D t, sampler s, vec4 c, float b) { return texture(sampler2D(t, s), c.xy / c.w, b); }"),
-            (false, "vec4 f3d_textureProj(texture3D t, sampler s, vec4 c) { return texture(sampler3D(t, s), c.xyz / c.w); }"),
+            (
+                false,
+                "vec4 f3d_textureProj(texture2D t, sampler s, vec3 c) { return texture(sampler2D(t, s), c.xy / c.z); }",
+            ),
+            (
+                false,
+                "vec4 f3d_textureProj(texture2D t, sampler s, vec4 c) { return texture(sampler2D(t, s), c.xy / c.w); }",
+            ),
+            (
+                true,
+                "vec4 f3d_textureProj(texture2D t, sampler s, vec3 c, float b) { return texture(sampler2D(t, s), c.xy / c.z, b); }",
+            ),
+            (
+                true,
+                "vec4 f3d_textureProj(texture2D t, sampler s, vec4 c, float b) { return texture(sampler2D(t, s), c.xy / c.w, b); }",
+            ),
+            (
+                false,
+                "vec4 f3d_textureProj(texture3D t, sampler s, vec4 c) { return texture(sampler3D(t, s), c.xyz / c.w); }",
+            ),
         ] {
             if frag_only && stage != ShaderStage::Fragment {
                 continue;
@@ -1485,10 +1582,22 @@ pub fn normalize_essl_stage_with_conventions(
     }
     if counters.texture_proj_flipv_sites > 0 {
         for (frag_only, helper) in [
-            (false, "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec3 c) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.z)); }"),
-            (false, "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec4 c) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.w)); }"),
-            (true, "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec3 c, float b) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.z), b); }"),
-            (true, "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec4 c, float b) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.w), b); }"),
+            (
+                false,
+                "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec3 c) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.z)); }",
+            ),
+            (
+                false,
+                "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec4 c) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.w)); }",
+            ),
+            (
+                true,
+                "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec3 c, float b) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.z), b); }",
+            ),
+            (
+                true,
+                "vec4 f3d_textureProj_flipv(texture2D t, sampler s, vec4 c, float b) { return texture(sampler2D(t, s), f3d_flip_v(c.xy / c.w), b); }",
+            ),
         ] {
             if frag_only && stage != ShaderStage::Fragment {
                 continue;
@@ -1542,7 +1651,10 @@ pub fn normalize_essl_stage_with_conventions(
             push_syn(
                 &mut out_lines,
                 &mut out_map,
-                format!("layout(location = {}) {interp_str}in {} {}{arr};", v.assigned_location, v.ty, v.name),
+                format!(
+                    "layout(location = {}) {interp_str}in {} {}{arr};",
+                    v.assigned_location, v.ty, v.name
+                ),
                 v.origin.clone(),
             );
         }
@@ -1571,7 +1683,10 @@ pub fn normalize_essl_stage_with_conventions(
         push_syn(
             &mut out_lines,
             &mut out_map,
-            format!("layout(location = {}) {interp_str}out {} {}{arr};", v.assigned_location, v.ty, v.name),
+            format!(
+                "layout(location = {}) {interp_str}out {} {}{arr};",
+                v.assigned_location, v.ty, v.name
+            ),
             v.origin.clone(),
         );
     }
@@ -1592,7 +1707,9 @@ pub fn normalize_essl_stage_with_conventions(
         push_syn(
             &mut out_lines,
             &mut out_map,
-            format!("layout(set = {bind_group}, binding = {ubo_binding}, std140) uniform F3dUniforms {{"),
+            format!(
+                "layout(set = {bind_group}, binding = {ubo_binding}, std140) uniform F3dUniforms {{"
+            ),
             SourceOrigin::new("<f3d_uniforms>", 1),
         );
         for u in &uniforms {
@@ -1623,7 +1740,11 @@ pub fn normalize_essl_stage_with_conventions(
             ),
             s.origin.clone(),
         );
-        let smp_kw = if s.is_shadow { "samplerShadow" } else { "sampler" };
+        let smp_kw = if s.is_shadow {
+            "samplerShadow"
+        } else {
+            "sampler"
+        };
         push_syn(
             &mut out_lines,
             &mut out_map,
@@ -1728,16 +1849,20 @@ pub fn cross_stage_link(
     for vo in &vert.outputs {
         if let Some(loc) = vo.explicit_location {
             let width = location_slots_for_var(&vo.ty, vo.array_suffix.as_deref());
-            reserve_explicit(&vo.name, loc, width, &vo.origin, &mut used_slots, &mut slot_owners)?;
+            reserve_explicit(
+                &vo.name,
+                loc,
+                width,
+                &vo.origin,
+                &mut used_slots,
+                &mut slot_owners,
+            )?;
             loc_map.insert(vo.name.clone(), loc);
         }
     }
 
-    let vert_map: BTreeMap<&str, &StageIoVar> = vert
-        .outputs
-        .iter()
-        .map(|v| (v.name.as_str(), v))
-        .collect();
+    let vert_map: BTreeMap<&str, &StageIoVar> =
+        vert.outputs.iter().map(|v| (v.name.as_str(), v)).collect();
 
     // Also validate types/explicit mismatches and reserve fragment-only explicit locations
     // BEFORE auto-allocating slots so an earlier unannotated varying never steals a later
@@ -1751,7 +1876,13 @@ pub fn cross_stage_link(
                     "link",
                     format!(
                         "varying `{}` type mismatch: vertex emits `{}{v_arr}` ({}:{}), fragment reads `{}{f_arr}` ({}:{})",
-                        fi.name, vo.ty, vo.origin.chunk, vo.origin.line, fi.ty, fi.origin.chunk, fi.origin.line
+                        fi.name,
+                        vo.ty,
+                        vo.origin.chunk,
+                        vo.origin.line,
+                        fi.ty,
+                        fi.origin.chunk,
+                        fi.origin.line
                     ),
                     Some(fi.origin.clone()),
                     Vec::new(),
@@ -1774,7 +1905,14 @@ pub fn cross_stage_link(
                 && let Some(fl) = fi.explicit_location
             {
                 let width = location_slots_for_var(&fi.ty, fi.array_suffix.as_deref());
-                reserve_explicit(&fi.name, fl, width, &fi.origin, &mut used_slots, &mut slot_owners)?;
+                reserve_explicit(
+                    &fi.name,
+                    fl,
+                    width,
+                    &fi.origin,
+                    &mut used_slots,
+                    &mut slot_owners,
+                )?;
                 loc_map.insert(fi.name.clone(), fl);
             }
         }
@@ -1902,8 +2040,14 @@ fn consume_top_level_item(tokens: &[Tok], start: usize) -> Option<usize> {
     let mut paren = 0usize;
     while i < tokens.len() {
         match tokens[i].text.as_str() {
-            "(" => { paren += 1; i += 1; }
-            ")" => { paren = paren.saturating_sub(1); i += 1; }
+            "(" => {
+                paren += 1;
+                i += 1;
+            }
+            ")" => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
             "{" if paren == 0 => {
                 let end = find_matching(tokens, i, "{", "}")?;
                 i = end + 1;
@@ -1931,8 +2075,14 @@ fn split_declarators(slice: &[Tok]) -> Vec<(String, Option<String>)> {
     let mut bracket = 0usize;
     for t in slice {
         match t.text.as_str() {
-            "[" => { bracket += 1; cur.push(t); }
-            "]" => { bracket = bracket.saturating_sub(1); cur.push(t); }
+            "[" => {
+                bracket += 1;
+                cur.push(t);
+            }
+            "]" => {
+                bracket = bracket.saturating_sub(1);
+                cur.push(t);
+            }
             "," if bracket == 0 => {
                 if let Some(d) = parse_single_declarator(&cur) {
                     out.push(d);
@@ -2017,15 +2167,35 @@ fn collect_function_param_names(tokens: &[Tok]) -> BTreeSet<String> {
 fn is_glsl_type_keyword(s: &str) -> bool {
     matches!(
         s,
-        "float" | "int" | "uint" | "bool" | "double"
-        | "vec2" | "vec3" | "vec4"
-        | "ivec2" | "ivec3" | "ivec4"
-        | "uvec2" | "uvec3" | "uvec4"
-        | "bvec2" | "bvec3" | "bvec4"
-        | "mat2" | "mat3" | "mat4"
-        | "mat2x2" | "mat2x3" | "mat2x4"
-        | "mat3x2" | "mat3x3" | "mat3x4"
-        | "mat4x2" | "mat4x3" | "mat4x4"
+        "float"
+            | "int"
+            | "uint"
+            | "bool"
+            | "double"
+            | "vec2"
+            | "vec3"
+            | "vec4"
+            | "ivec2"
+            | "ivec3"
+            | "ivec4"
+            | "uvec2"
+            | "uvec3"
+            | "uvec4"
+            | "bvec2"
+            | "bvec3"
+            | "bvec4"
+            | "mat2"
+            | "mat3"
+            | "mat4"
+            | "mat2x2"
+            | "mat2x3"
+            | "mat2x4"
+            | "mat3x2"
+            | "mat3x3"
+            | "mat3x4"
+            | "mat4x2"
+            | "mat4x3"
+            | "mat4x4"
     )
 }
 
@@ -2062,7 +2232,9 @@ struct RewriteCounters {
 fn collect_sampler_param_fns(body_items: &[BodyItem]) -> BTreeMap<String, BTreeSet<usize>> {
     let mut map: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for item in body_items {
-        let Some(fname) = extract_fn_def_name(&item.tokens).or_else(|| extract_fn_proto_name(&item.tokens)) else {
+        let Some(fname) =
+            extract_fn_def_name(&item.tokens).or_else(|| extract_fn_proto_name(&item.tokens))
+        else {
             continue;
         };
         let Some(lp) = item.tokens.iter().position(|t| t.text == "(") else {
@@ -2076,7 +2248,10 @@ fn collect_sampler_param_fns(body_items: &[BodyItem]) -> BTreeMap<String, BTreeS
             continue;
         }
         for (pidx, part) in slice.split(|t| t.text == ",").enumerate() {
-            if part.iter().any(|t| t.kind == TokKind::Ident && sampler_to_texture_type(&t.text).is_some()) {
+            if part
+                .iter()
+                .any(|t| t.kind == TokKind::Ident && sampler_to_texture_type(&t.text).is_some())
+            {
                 map.entry(fname.clone()).or_default().insert(pidx);
             }
         }
@@ -2092,11 +2267,16 @@ fn parse_sampler_fn_params(tokens: &[Tok]) -> BTreeMap<String, SamplerBinding> {
     let Some(rp) = find_matching(tokens, lp, "(", ")") else {
         return out;
     };
-    if !tokens.get(rp + 1).is_some_and(|t| t.text == "{" || t.text == ";") {
+    if !tokens
+        .get(rp + 1)
+        .is_some_and(|t| t.text == "{" || t.text == ";")
+    {
         return out;
     }
     for part in tokens[lp + 1..rp].split(|t| t.text == ",") {
-        if let Some(ty_pos) = part.iter().position(|t| t.kind == TokKind::Ident && sampler_to_texture_type(&t.text).is_some())
+        if let Some(ty_pos) = part
+            .iter()
+            .position(|t| t.kind == TokKind::Ident && sampler_to_texture_type(&t.text).is_some())
             && let Some(name_tok) = part[ty_pos + 1..]
                 .iter()
                 .find(|t| !(t.kind == TokKind::Ident && is_precision_qual(&t.text)))
@@ -2165,11 +2345,7 @@ fn resolve_sampler_arg<'a>(
     None
 }
 
-fn is_local_decl_type_start(
-    tokens: &[Tok],
-    i: usize,
-    struct_names: &BTreeSet<String>,
-) -> bool {
+fn is_local_decl_type_start(tokens: &[Tok], i: usize, struct_names: &BTreeSet<String>) -> bool {
     let tok = &tokens[i];
     tok.kind == TokKind::Ident
         && (is_glsl_type_keyword(&tok.text) || struct_names.contains(&tok.text))
@@ -2204,7 +2380,10 @@ fn scan_sampler_array_expr(
                     let (o, s) = origin_of(pre, toks[i].line);
                     return Err(EsslDiagnostic::new(
                         "normalize",
-                        format!("sampler array `{}` index {idx} out of bounds (len {arr_len})", toks[i].text),
+                        format!(
+                            "sampler array `{}` index {idx} out of bounds (len {arr_len})",
+                            toks[i].text
+                        ),
                         Some(o),
                         s,
                     ));
@@ -2279,13 +2458,25 @@ fn collect_sampler_array_uses(
                     while toks.get(j).is_some_and(|t| t.text == "[")
                         && let Some(rb) = find_matching(toks, j, "[", "]")
                     {
-                        scan_sampler_array_expr(&toks[j + 1..rb], sampler_arrays, &scopes, pre, used)?;
+                        scan_sampler_array_expr(
+                            &toks[j + 1..rb],
+                            sampler_arrays,
+                            &scopes,
+                            pre,
+                            used,
+                        )?;
                         j = rb + 1;
                     }
                     if toks.get(j).is_some_and(|t| t.text == "=") {
                         j += 1;
                         let init_end = find_decl_init_end(toks, j);
-                        scan_sampler_array_expr(&toks[j..init_end], sampler_arrays, &scopes, pre, used)?;
+                        scan_sampler_array_expr(
+                            &toks[j..init_end],
+                            sampler_arrays,
+                            &scopes,
+                            pre,
+                            used,
+                        )?;
                         j = init_end;
                     }
                     if let Some(top) = scopes.last_mut() {
@@ -2323,7 +2514,10 @@ fn collect_sampler_array_uses(
                         let (o, s) = origin_of(pre, toks[i].line);
                         return Err(EsslDiagnostic::new(
                             "normalize",
-                            format!("sampler array `{}` index {idx} out of bounds (len {arr_len})", toks[i].text),
+                            format!(
+                                "sampler array `{}` index {idx} out of bounds (len {arr_len})",
+                                toks[i].text
+                            ),
                             Some(o),
                             s,
                         ));
@@ -2362,7 +2556,10 @@ fn should_flip_sampler_v(sb: &SamplerBinding, conv: &CoordinateConventionOptions
 }
 
 fn extract_fn_def_name(tokens: &[Tok]) -> Option<String> {
-    if tokens.first().is_some_and(|t| matches!(t.text.as_str(), "struct" | "const")) {
+    if tokens
+        .first()
+        .is_some_and(|t| matches!(t.text.as_str(), "struct" | "const"))
+    {
         return None;
     }
     let lp = tokens.iter().position(|t| t.text == "(")?;
@@ -2378,7 +2575,10 @@ fn extract_fn_def_name(tokens: &[Tok]) -> Option<String> {
 }
 
 fn extract_fn_proto_name(tokens: &[Tok]) -> Option<String> {
-    if tokens.first().is_some_and(|t| matches!(t.text.as_str(), "struct" | "const")) {
+    if tokens
+        .first()
+        .is_some_and(|t| matches!(t.text.as_str(), "struct" | "const"))
+    {
         return None;
     }
     let lp = tokens.iter().position(|t| t.text == "(")?;
@@ -2549,7 +2749,11 @@ fn push_vertex_epilogue_toks(
             (TokKind::Ident, "y"),
             (TokKind::Punct, ";"),
         ] {
-            out.push(Tok { kind, text: String::from(text), line });
+            out.push(Tok {
+                kind,
+                text: String::from(text),
+                line,
+            });
         }
     }
     if remap_z {
@@ -2572,7 +2776,11 @@ fn push_vertex_epilogue_toks(
             (TokKind::Number, "0.5"),
             (TokKind::Punct, ";"),
         ] {
-            out.push(Tok { kind, text: String::from(text), line });
+            out.push(Tok {
+                kind,
+                text: String::from(text),
+                line,
+            });
         }
     }
 }
@@ -2614,13 +2822,21 @@ fn inject_vertex_main_epilogue(
             && tok.text == "return"
             && tokens.get(i + 1).is_some_and(|t| t.text == ";")
         {
-            out.push(Tok { kind: TokKind::Punct, text: String::from("{"), line: tok.line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("{"),
+                line: tok.line,
+            });
             push_vertex_epilogue_toks(&mut out, remap_z, flip_y, tok.line, counters);
             out.push(tok.clone());
             out.push(tokens[i + 1].clone());
-            out.push(Tok { kind: TokKind::Punct, text: String::from("}"), line: tok.line });
-            let starts_stmt = i == open_brace + 1
-                || matches!(tokens[i - 1].text.as_str(), ";" | "{" | "}");
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("}"),
+                line: tok.line,
+            });
+            let starts_stmt =
+                i == open_brace + 1 || matches!(tokens[i - 1].text.as_str(), ";" | "{" | "}");
             ended_with_top_return = depth == 1 && i + 2 == close_brace && starts_stmt;
             i += 2;
             continue;
@@ -2662,7 +2878,11 @@ fn push_flipped_frag_coord(out: &mut Vec<Tok>, line: u32) {
         (TokKind::Ident, "w"),
         (TokKind::Punct, ")"),
     ] {
-        out.push(Tok { kind, text: String::from(text), line });
+        out.push(Tok {
+            kind,
+            text: String::from(text),
+            line,
+        });
     }
 }
 
@@ -2682,7 +2902,11 @@ fn push_base_instance_id(out: &mut Vec<Tok>, line: u32) {
         (TokKind::Ident, "f3d_base_instance"),
         (TokKind::Punct, ")"),
     ] {
-        out.push(Tok { kind, text: String::from(text), line });
+        out.push(Tok {
+            kind,
+            text: String::from(text),
+            line,
+        });
     }
 }
 
@@ -2693,7 +2917,11 @@ fn push_int_builtin(out: &mut Vec<Tok>, ident: &str, line: u32) {
         (TokKind::Ident, ident),
         (TokKind::Punct, ")"),
     ] {
-        out.push(Tok { kind, text: String::from(text), line });
+        out.push(Tok {
+            kind,
+            text: String::from(text),
+            line,
+        });
     }
 }
 
@@ -2704,7 +2932,11 @@ fn push_inverted_front_facing(out: &mut Vec<Tok>, line: u32) {
         (TokKind::Ident, "gl_FrontFacing"),
         (TokKind::Punct, ")"),
     ] {
-        out.push(Tok { kind, text: String::from(text), line });
+        out.push(Tok {
+            kind,
+            text: String::from(text),
+            line,
+        });
     }
 }
 
@@ -2730,39 +2962,101 @@ fn rewrite_texture_call(
             counters.texture_proj_sites += 1;
             "f3d_textureProj"
         };
-        out.push(Tok { kind: TokKind::Ident, text: String::from(helper_name), line: fn_tok.line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: fn_tok.line });
-        out.push(Tok { kind: TokKind::Ident, text: sb.texture_ident.clone(), line: fn_tok.line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: fn_tok.line });
-        out.push(Tok { kind: TokKind::Ident, text: sb.sampler_ident.clone(), line: fn_tok.line });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: String::from(helper_name),
+            line: fn_tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from("("),
+            line: fn_tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: sb.texture_ident.clone(),
+            line: fn_tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from(","),
+            line: fn_tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: sb.sampler_ident.clone(),
+            line: fn_tok.line,
+        });
         for arg in args.iter().skip(1) {
-            out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: fn_tok.line });
-            out.extend(rewrite_expr_slice(arg, ctx, param_samplers, scopes, counters));
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(","),
+                line: fn_tok.line,
+            });
+            out.extend(rewrite_expr_slice(
+                arg,
+                ctx,
+                param_samplers,
+                scopes,
+                counters,
+            ));
         }
-        out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: close_line });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from(")"),
+            line: close_line,
+        });
         return;
     }
 
     let flip_uv = matches!(upgraded_fn, "texture" | "textureLod" | "textureGrad")
         && should_flip_sampler_v(sb, ctx.conventions);
 
-    out.push(Tok { kind: TokKind::Ident, text: upgraded_fn.to_string(), line: fn_tok.line });
-    out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: fn_tok.line });
+    out.push(Tok {
+        kind: TokKind::Ident,
+        text: upgraded_fn.to_string(),
+        line: fn_tok.line,
+    });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from("("),
+        line: fn_tok.line,
+    });
     push_combined_sampler_ctor(out, sb, fn_tok.line);
     for (arg_idx, arg) in args.iter().skip(1).enumerate() {
-        out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: fn_tok.line });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from(","),
+            line: fn_tok.line,
+        });
         let rewritten_arg = rewrite_expr_slice(arg, ctx, param_samplers, scopes, counters);
         if flip_uv && arg_idx == 0 {
             counters.flip_v_sites += 1;
-            out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_flip_v"), line: fn_tok.line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: fn_tok.line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: String::from("f3d_flip_v"),
+                line: fn_tok.line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("("),
+                line: fn_tok.line,
+            });
             out.extend(rewritten_arg);
-            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: fn_tok.line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(")"),
+                line: fn_tok.line,
+            });
         } else {
             out.extend(rewritten_arg);
         }
     }
-    out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: close_line });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from(")"),
+        line: close_line,
+    });
 }
 
 fn rewrite_user_sampler_call(
@@ -2777,22 +3071,52 @@ fn rewrite_user_sampler_call(
     counters: &mut RewriteCounters,
 ) {
     out.push(fn_tok.clone());
-    out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: fn_tok.line });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from("("),
+        line: fn_tok.line,
+    });
     for (aidx, arg) in args.iter().enumerate() {
         if aidx > 0 {
-            out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: fn_tok.line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(","),
+                line: fn_tok.line,
+            });
         }
         if sampler_indices.contains(&aidx)
             && let Some(sb) = resolve_sampler_arg(arg, ctx, param_samplers, scopes)
         {
-            out.push(Tok { kind: TokKind::Ident, text: sb.texture_ident.clone(), line: arg[0].line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: arg[0].line });
-            out.push(Tok { kind: TokKind::Ident, text: sb.sampler_ident.clone(), line: arg[0].line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: sb.texture_ident.clone(),
+                line: arg[0].line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(","),
+                line: arg[0].line,
+            });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: sb.sampler_ident.clone(),
+                line: arg[0].line,
+            });
         } else {
-            out.extend(rewrite_expr_slice(arg, ctx, param_samplers, scopes, counters));
+            out.extend(rewrite_expr_slice(
+                arg,
+                ctx,
+                param_samplers,
+                scopes,
+                counters,
+            ));
         }
     }
-    out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: close_line });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from(")"),
+        line: close_line,
+    });
 }
 
 fn is_followed_by_sampler_type(tokens: &[Tok], mut idx: usize) -> bool {
@@ -2859,13 +3183,43 @@ fn try_rewrite_expr_token(
         && let Some(rp) = find_matching(tokens, i + 1, "(", ")")
     {
         counters.dfdy_sites += 1;
-        out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: tok.line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("-"), line: tok.line });
-        out.push(Tok { kind: TokKind::Ident, text: String::from("dFdy"), line: tok.line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: tok.line });
-        out.extend(rewrite_expr_slice(&tokens[i + 2..rp], ctx, param_samplers, scopes, counters));
-        out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tokens[rp].line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tokens[rp].line });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from("("),
+            line: tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from("-"),
+            line: tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: String::from("dFdy"),
+            line: tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from("("),
+            line: tok.line,
+        });
+        out.extend(rewrite_expr_slice(
+            &tokens[i + 2..rp],
+            ctx,
+            param_samplers,
+            scopes,
+            counters,
+        ));
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from(")"),
+            line: tokens[rp].line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from(")"),
+            line: tokens[rp].line,
+        });
         return Some(rp + 1);
     }
 
@@ -2877,7 +3231,11 @@ fn try_rewrite_expr_token(
         && let Some(slot) = parse_const_u32_literal(&idx_tok.text)
         && tokens.get(i + 3).is_some_and(|t| t.text == "]")
     {
-        out.push(Tok { kind: TokKind::Ident, text: format!("pc_fragData_{slot}"), line: tok.line });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: format!("pc_fragData_{slot}"),
+            line: tok.line,
+        });
         return Some(i + 4);
     }
 
@@ -2897,10 +3255,28 @@ fn try_rewrite_expr_token(
             counters.isnan_sites += 1;
             "f3d_isnan"
         };
-        out.push(Tok { kind: TokKind::Ident, text: String::from(helper), line: tok.line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: tok.line });
-        out.extend(rewrite_expr_slice(&tokens[i + 2..rp], ctx, param_samplers, scopes, counters));
-        out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tokens[rp].line });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: String::from(helper),
+            line: tok.line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from("("),
+            line: tok.line,
+        });
+        out.extend(rewrite_expr_slice(
+            &tokens[i + 2..rp],
+            ctx,
+            param_samplers,
+            scopes,
+            counters,
+        ));
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from(")"),
+            line: tokens[rp].line,
+        });
         return Some(rp + 1);
     }
 
@@ -2911,7 +3287,17 @@ fn try_rewrite_expr_token(
         && let Some(rp) = find_matching(tokens, i + 1, "(", ")")
     {
         let args = split_call_args(&tokens[i + 2..rp]);
-        rewrite_user_sampler_call(out, tok, s_indices, &args, tokens[rp].line, ctx, param_samplers, scopes, counters);
+        rewrite_user_sampler_call(
+            out,
+            tok,
+            s_indices,
+            &args,
+            tokens[rp].line,
+            ctx,
+            param_samplers,
+            scopes,
+            counters,
+        );
         return Some(rp + 1);
     }
 
@@ -2924,25 +3310,52 @@ fn try_rewrite_expr_token(
         if let Some(first_arg) = args.first()
             && let Some(sb) = resolve_sampler_arg(first_arg, ctx, param_samplers, scopes)
         {
-            rewrite_texture_call(out, tok, upgraded_fn, sb, &args, tokens[rp].line, ctx, param_samplers, scopes, counters);
+            rewrite_texture_call(
+                out,
+                tok,
+                upgraded_fn,
+                sb,
+                &args,
+                tokens[rp].line,
+                ctx,
+                param_samplers,
+                scopes,
+                counters,
+            );
             return Some(rp + 1);
         }
         // Even if first arg is an unresolved sampler expression, still upgrade legacy function name.
-        out.push(Tok { kind: TokKind::Ident, text: upgraded_fn.to_string(), line: tok.line });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: upgraded_fn.to_string(),
+            line: tok.line,
+        });
         return Some(i + 1);
     }
 
     match tok.text.as_str() {
         "gl_PointSize" => {
-            out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_point_size"), line: tok.line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: String::from("f3d_point_size"),
+                line: tok.line,
+            });
             return Some(i + 1);
         }
         "modf" if is_call_name => {
-            out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_modf"), line: tok.line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: String::from("f3d_modf"),
+                line: tok.line,
+            });
             return Some(i + 1);
         }
         "gl_FragColor" => {
-            out.push(Tok { kind: TokKind::Ident, text: String::from("pc_fragColor"), line: tok.line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: String::from("pc_fragColor"),
+                line: tok.line,
+            });
             return Some(i + 1);
         }
         "gl_VertexID" => {
@@ -2963,7 +3376,9 @@ fn try_rewrite_expr_token(
             push_flipped_frag_coord(out, tok.line);
             return Some(i + 1);
         }
-        "gl_FrontFacing" if ctx.stage == ShaderStage::Fragment && ctx.conventions.invert_front_facing => {
+        "gl_FrontFacing"
+            if ctx.stage == ShaderStage::Fragment && ctx.conventions.invert_front_facing =>
+        {
             counters.front_facing_sites += 1;
             push_inverted_front_facing(out, tok.line);
             return Some(i + 1);
@@ -2973,11 +3388,23 @@ fn try_rewrite_expr_token(
 
     if allow_ident_rewrite && !is_call_name && !scopes.iter().any(|s| s.contains(&tok.text)) {
         if let Some((mat_ty, cols)) = ctx.matrix_inputs.get(&tok.text) {
-            out.push(Tok { kind: TokKind::Ident, text: mat_ty.clone(), line: tok.line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line: tok.line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: mat_ty.clone(),
+                line: tok.line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("("),
+                line: tok.line,
+            });
             for c in 0..*cols {
                 if c > 0 {
-                    out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: tok.line });
+                    out.push(Tok {
+                        kind: TokKind::Punct,
+                        text: String::from(","),
+                        line: tok.line,
+                    });
                 }
                 out.push(Tok {
                     kind: TokKind::Ident,
@@ -2985,7 +3412,11 @@ fn try_rewrite_expr_token(
                     line: tok.line,
                 });
             }
-            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line: tok.line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(")"),
+                line: tok.line,
+            });
             return Some(i + 1);
         }
         if let Some(&info) = ctx.uniforms.get(&tok.text) {
@@ -3085,25 +3516,66 @@ fn rewrite_body_item(
             && tok.kind == TokKind::Ident
             && let Some((tex_ty, is_shadow)) = sampler_to_texture_type(&tok.text)
         {
-            let smp_kw = if is_shadow { "samplerShadow" } else { "sampler" };
+            let smp_kw = if is_shadow {
+                "samplerShadow"
+            } else {
+                "sampler"
+            };
             if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::Ident)
-                && tokens.get(i + 2).is_some_and(|t| t.text == "," || t.text == ")")
+                && tokens
+                    .get(i + 2)
+                    .is_some_and(|t| t.text == "," || t.text == ")")
             {
                 let pname = &tokens[i + 1].text;
                 counters.sampler_param_splits += 1;
-                out.push(Tok { kind: TokKind::Ident, text: tex_ty.to_string(), line: tok.line });
-                out.push(Tok { kind: TokKind::Ident, text: format!("f3d_ptex_{pname}"), line: tok.line });
-                out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: tok.line });
-                out.push(Tok { kind: TokKind::Ident, text: String::from(smp_kw), line: tok.line });
-                out.push(Tok { kind: TokKind::Ident, text: format!("f3d_psmp_{pname}"), line: tok.line });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: tex_ty.to_string(),
+                    line: tok.line,
+                });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: format!("f3d_ptex_{pname}"),
+                    line: tok.line,
+                });
+                out.push(Tok {
+                    kind: TokKind::Punct,
+                    text: String::from(","),
+                    line: tok.line,
+                });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: String::from(smp_kw),
+                    line: tok.line,
+                });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: format!("f3d_psmp_{pname}"),
+                    line: tok.line,
+                });
                 i += 2;
                 continue;
             }
-            if tokens.get(i + 1).is_some_and(|t| t.text == "," || t.text == ")") {
+            if tokens
+                .get(i + 1)
+                .is_some_and(|t| t.text == "," || t.text == ")")
+            {
                 counters.sampler_param_splits += 1;
-                out.push(Tok { kind: TokKind::Ident, text: tex_ty.to_string(), line: tok.line });
-                out.push(Tok { kind: TokKind::Punct, text: String::from(","), line: tok.line });
-                out.push(Tok { kind: TokKind::Ident, text: String::from(smp_kw), line: tok.line });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: tex_ty.to_string(),
+                    line: tok.line,
+                });
+                out.push(Tok {
+                    kind: TokKind::Punct,
+                    text: String::from(","),
+                    line: tok.line,
+                });
+                out.push(Tok {
+                    kind: TokKind::Ident,
+                    text: String::from(smp_kw),
+                    line: tok.line,
+                });
                 i += 1;
                 continue;
             }
@@ -3168,7 +3640,13 @@ fn rewrite_body_item(
                     && let Some(rb) = find_matching(tokens, j, "[", "]")
                 {
                     out.push(tokens[j].clone());
-                    out.extend(rewrite_expr_slice(&tokens[j + 1..rb], ctx, &param_samplers, &scopes, counters));
+                    out.extend(rewrite_expr_slice(
+                        &tokens[j + 1..rb],
+                        ctx,
+                        &param_samplers,
+                        &scopes,
+                        counters,
+                    ));
                     out.push(tokens[rb].clone());
                     j = rb + 1;
                 }
@@ -3176,7 +3654,13 @@ fn rewrite_body_item(
                     out.push(tokens[j].clone());
                     j += 1;
                     let init_end = find_decl_init_end(tokens, j);
-                    out.extend(rewrite_expr_slice(&tokens[j..init_end], ctx, &param_samplers, &scopes, counters));
+                    out.extend(rewrite_expr_slice(
+                        &tokens[j..init_end],
+                        ctx,
+                        &param_samplers,
+                        &scopes,
+                        counters,
+                    ));
                     j = init_end;
                 }
                 if let Some(top) = scopes.last_mut() {
@@ -3259,27 +3743,71 @@ fn push_uniform_access(
     line: u32,
 ) {
     let push_member = |out: &mut Vec<Tok>| {
-        out.push(Tok { kind: TokKind::Ident, text: String::from("f3d_u"), line });
-        out.push(Tok { kind: TokKind::Punct, text: String::from("."), line });
-        out.push(Tok { kind: TokKind::Ident, text: name.to_string(), line });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: String::from("f3d_u"),
+            line,
+        });
+        out.push(Tok {
+            kind: TokKind::Punct,
+            text: String::from("."),
+            line,
+        });
+        out.push(Tok {
+            kind: TokKind::Ident,
+            text: name.to_string(),
+            line,
+        });
         for idx in subscripts {
-            out.push(Tok { kind: TokKind::Punct, text: String::from("["), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("["),
+                line,
+            });
             out.extend_from_slice(idx);
-            out.push(Tok { kind: TokKind::Punct, text: String::from("]"), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("]"),
+                line,
+            });
         }
         if let Some(sw) = pad_swizzle {
-            out.push(Tok { kind: TokKind::Punct, text: String::from("."), line });
-            out.push(Tok { kind: TokKind::Ident, text: sw.to_string(), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("."),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: sw.to_string(),
+                line,
+            });
         }
     };
     match bool_kind {
         UniformBoolKind::None => push_member(out),
         UniformBoolKind::Scalar => {
-            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("("),
+                line,
+            });
             push_member(out);
-            out.push(Tok { kind: TokKind::Punct, text: String::from("!="), line });
-            out.push(Tok { kind: TokKind::Number, text: String::from("0u"), line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("!="),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Number,
+                text: String::from("0u"),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(")"),
+                line,
+            });
         }
         UniformBoolKind::Vec2 | UniformBoolKind::Vec3 | UniformBoolKind::Vec4 => {
             let uvec = match bool_kind {
@@ -3287,26 +3815,82 @@ fn push_uniform_access(
                 UniformBoolKind::Vec3 => "uvec3",
                 _ => "uvec4",
             };
-            out.push(Tok { kind: TokKind::Ident, text: String::from("notEqual"), line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: String::from("notEqual"),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("("),
+                line,
+            });
             push_member(out);
-            out.push(Tok { kind: TokKind::Punct, text: String::from(","), line });
-            out.push(Tok { kind: TokKind::Ident, text: String::from(uvec), line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
-            out.push(Tok { kind: TokKind::Number, text: String::from("0u"), line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
-            out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(","),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Ident,
+                text: String::from(uvec),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from("("),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Number,
+                text: String::from("0u"),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(")"),
+                line,
+            });
+            out.push(Tok {
+                kind: TokKind::Punct,
+                text: String::from(")"),
+                line,
+            });
         }
     }
 }
 
 fn push_combined_sampler_ctor(out: &mut Vec<Tok>, sb: &SamplerBinding, line: u32) {
-    out.push(Tok { kind: TokKind::Ident, text: sb.sampler_type.clone(), line });
-    out.push(Tok { kind: TokKind::Punct, text: String::from("("), line });
-    out.push(Tok { kind: TokKind::Ident, text: sb.texture_ident.clone(), line });
-    out.push(Tok { kind: TokKind::Punct, text: String::from(","), line });
-    out.push(Tok { kind: TokKind::Ident, text: sb.sampler_ident.clone(), line });
-    out.push(Tok { kind: TokKind::Punct, text: String::from(")"), line });
+    out.push(Tok {
+        kind: TokKind::Ident,
+        text: sb.sampler_type.clone(),
+        line,
+    });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from("("),
+        line,
+    });
+    out.push(Tok {
+        kind: TokKind::Ident,
+        text: sb.texture_ident.clone(),
+        line,
+    });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from(","),
+        line,
+    });
+    out.push(Tok {
+        kind: TokKind::Ident,
+        text: sb.sampler_ident.clone(),
+        line,
+    });
+    out.push(Tok {
+        kind: TokKind::Punct,
+        text: String::from(")"),
+        line,
+    });
 }
 
 fn upgraded_texture_fn(name: &str) -> Option<&'static str> {
@@ -3363,7 +3947,9 @@ fn group_tokens_by_line(tokens: &[Tok], fallback_line: u32) -> Vec<(u32, String)
             cur_line = t.line;
             prev = None;
         }
-        if let Some(p) = prev && needs_space(p, t) {
+        if let Some(p) = prev
+            && needs_space(p, t)
+        {
             buf.push(' ');
         }
         buf.push_str(&t.text);

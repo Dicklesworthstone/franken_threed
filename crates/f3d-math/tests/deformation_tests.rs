@@ -1,7 +1,7 @@
 use f3d_math::Matrix4;
 use f3d_math::deformation::{
-    build_joint_palette_into, morph_attribute_into, skin_attribute_into,
-    DeformationError, SkinAttribute, Skinning,
+    DeformationError, SkinAttribute, Skinning, build_joint_palette_into, morph_attribute_into,
+    skin_attribute_into,
 };
 
 fn translated(x: f64) -> Matrix4 {
@@ -47,7 +47,9 @@ fn bind_space_skinning_preserves_blended_homogeneous_coordinate() {
     let skin = Skinning {
         joint_indices: &[0, u32::MAX, u32::MAX, u32::MAX],
         joint_weights: &[2.0, 0.0, 0.0, 0.0],
-        palette: &palette, bind_matrix: &bind, bind_matrix_inverse: &inverse,
+        palette: &palette,
+        bind_matrix: &bind,
+        bind_matrix_inverse: &inverse,
     };
     let mut out = [0.0; 3];
     skin_attribute_into(&[1.0, 0.0, 0.0], &skin, SkinAttribute::Position, &mut out).unwrap();
@@ -59,10 +61,18 @@ fn bind_space_skinning_preserves_blended_homogeneous_coordinate() {
 #[test]
 fn four_joints_blend_and_zero_weights_do_not_become_identity() {
     let identity = Matrix4::identity();
-    let palette = [translated(1.0), translated(2.0), translated(3.0), translated(4.0)];
+    let palette = [
+        translated(1.0),
+        translated(2.0),
+        translated(3.0),
+        translated(4.0),
+    ];
     let mut skin = Skinning {
-        joint_indices: &[0, 1, 2, 3], joint_weights: &[0.25; 4], palette: &palette,
-        bind_matrix: &identity, bind_matrix_inverse: &identity,
+        joint_indices: &[0, 1, 2, 3],
+        joint_weights: &[0.25; 4],
+        palette: &palette,
+        bind_matrix: &identity,
+        bind_matrix_inverse: &identity,
     };
     let mut out = [0.0; 3];
     skin_attribute_into(&[1.0, 2.0, 3.0], &skin, SkinAttribute::Position, &mut out).unwrap();
@@ -76,12 +86,17 @@ fn four_joints_blend_and_zero_weights_do_not_become_identity() {
 fn active_invalid_joint_and_nonfinite_palette_are_rejected_before_writes() {
     let identity = Matrix4::identity();
     let mut skin = Skinning {
-        joint_indices: &[0, 0, 0, 0], joint_weights: &[1.0, 0.0, 0.0, 0.0], palette: &[],
-        bind_matrix: &identity, bind_matrix_inverse: &identity,
+        joint_indices: &[0, 0, 0, 0],
+        joint_weights: &[1.0, 0.0, 0.0, 0.0],
+        palette: &[],
+        bind_matrix: &identity,
+        bind_matrix_inverse: &identity,
     };
     let mut out = [9.0; 3];
-    assert!(matches!(skin_attribute_into(&[1.0; 3], &skin, SkinAttribute::Position, &mut out),
-        Err(DeformationError::JointOutOfBounds { .. })));
+    assert!(matches!(
+        skin_attribute_into(&[1.0; 3], &skin, SkinAttribute::Position, &mut out),
+        Err(DeformationError::JointOutOfBounds { .. })
+    ));
     assert_eq!(out, [9.0; 3]);
     let palette = [translated(f64::INFINITY)];
     skin.palette = &palette;
@@ -92,12 +107,22 @@ fn active_invalid_joint_and_nonfinite_palette_are_rejected_before_writes() {
 #[test]
 fn morphing_precedes_skinning() {
     let mut morphed = [0.0; 3];
-    morph_attribute_into(&[1.0, 0.0, 0.0], &[&[3.0, 0.0, 0.0]], &[0.5], false, &mut morphed).unwrap();
+    morph_attribute_into(
+        &[1.0, 0.0, 0.0],
+        &[&[3.0, 0.0, 0.0]],
+        &[0.5],
+        false,
+        &mut morphed,
+    )
+    .unwrap();
     let identity = Matrix4::identity();
     let palette = [translated(3.0)];
     let skin = Skinning {
-        joint_indices: &[0; 4], joint_weights: &[1.0, 0.0, 0.0, 0.0], palette: &palette,
-        bind_matrix: &identity, bind_matrix_inverse: &identity,
+        joint_indices: &[0; 4],
+        joint_weights: &[1.0, 0.0, 0.0, 0.0],
+        palette: &palette,
+        bind_matrix: &identity,
+        bind_matrix_inverse: &identity,
     };
     let mut out = [0.0; 3];
     skin_attribute_into(&morphed, &skin, SkinAttribute::Position, &mut out).unwrap();
@@ -109,7 +134,12 @@ fn palette_uses_world_times_inverse_bind_in_joint_order() {
     let mut scaled = translated(10.0);
     scaled.elements[0] = 2.0;
     let mut out = [Matrix4::zero(); 2];
-    build_joint_palette_into(&[scaled, translated(4.0)], &[translated(-3.0), translated(-1.0)], &mut out).unwrap();
+    build_joint_palette_into(
+        &[scaled, translated(4.0)],
+        &[translated(-3.0), translated(-1.0)],
+        &mut out,
+    )
+    .unwrap();
     assert_eq!(out[0].elements[12], 4.0);
     assert_eq!(out[0].elements[0], 2.0);
     assert_eq!(out[1].elements[12], 3.0);
@@ -121,12 +151,25 @@ fn palette_uses_world_times_inverse_bind_in_joint_order() {
 #[test]
 fn finite_inputs_cannot_silently_produce_infinite_outputs() {
     let mut out = [0.0; 3];
-    assert!(morph_attribute_into(&[f64::MAX; 3], &[&[f64::MAX; 3]], &[2.0], true, &mut out).is_err());
+    assert!(
+        morph_attribute_into(&[f64::MAX; 3], &[&[f64::MAX; 3]], &[2.0], true, &mut out).is_err()
+    );
     let identity = Matrix4::identity();
     let palette = [translated(f64::MAX)];
     let skin = Skinning {
-        joint_indices: &[0; 4], joint_weights: &[1.0, 0.0, 0.0, 0.0], palette: &palette,
-        bind_matrix: &identity, bind_matrix_inverse: &identity,
+        joint_indices: &[0; 4],
+        joint_weights: &[1.0, 0.0, 0.0, 0.0],
+        palette: &palette,
+        bind_matrix: &identity,
+        bind_matrix_inverse: &identity,
     };
-    assert!(skin_attribute_into(&[f64::MAX, 0.0, 0.0], &skin, SkinAttribute::Position, &mut out).is_err());
+    assert!(
+        skin_attribute_into(
+            &[f64::MAX, 0.0, 0.0],
+            &skin,
+            SkinAttribute::Position,
+            &mut out
+        )
+        .is_err()
+    );
 }

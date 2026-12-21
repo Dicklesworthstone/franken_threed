@@ -189,10 +189,16 @@ impl fmt::Display for HandleError {
                 )
             }
             Self::GenerationOverflow { index } => {
-                write!(f, "generation counter overflow in slot {index}; slot retired")
+                write!(
+                    f,
+                    "generation counter overflow in slot {index}; slot retired"
+                )
             }
             Self::InvalidLifecycleTransition => {
-                write!(f, "invalid lifecycle transition: Retired and Exhausted states cannot be set via public setter")
+                write!(
+                    f,
+                    "invalid lifecycle transition: Retired and Exhausted states cannot be set via public setter"
+                )
             }
         }
     }

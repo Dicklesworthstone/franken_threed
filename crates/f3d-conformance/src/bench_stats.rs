@@ -511,7 +511,10 @@ fn validate_cell_config(cell: &CellRunInput) -> Result<(), BenchStatsError> {
             ("cand_p95_frame_ms", comp.cand_p95_frame_ms),
             ("ref_p99_frame_ms", comp.ref_p99_frame_ms),
             ("cand_p99_frame_ms", comp.cand_p99_frame_ms),
-            ("cand_input_response_p95_ms", comp.cand_input_response_p95_ms),
+            (
+                "cand_input_response_p95_ms",
+                comp.cand_input_response_p95_ms,
+            ),
             ("cand_startup_cold_ms", comp.cand_startup_cold_ms),
             ("cand_startup_warm_ms", comp.cand_startup_warm_ms),
         ];
@@ -627,7 +630,10 @@ fn analyze_single_cell(
                 .cand_failure_reason
                 .as_deref()
                 .unwrap_or("unspecified candidate failure");
-            reasons.push(format!("block {}: candidate failed ({note})", b.block_index));
+            reasons.push(format!(
+                "block {}: candidate failed ({note})",
+                b.block_index
+            ));
             continue;
         }
         if b.ref_completed_frames == 0 || !(b.ref_elapsed_ms > 0.0 && b.ref_elapsed_ms.is_finite())
@@ -994,7 +1000,9 @@ pub fn analyze_paired_dataset(
         } else if (passed + inconclusive == denom)
             && (inconclusive > 0
                 || !agg.floor_met
-                || agg.ci_high.is_none_or(|hi| hi >= dataset.stratum_geomean_target))
+                || agg
+                    .ci_high
+                    .is_none_or(|hi| hi >= dataset.stratum_geomean_target))
             && agg.geomean_ratio >= dataset.cell_floor_multiplier
         {
             StratumVerdict::Inconclusive
@@ -1043,7 +1051,11 @@ pub fn render_markdown_report(report: &BenchAnalysisReport) -> String {
     out.push_str(&format!(
         "- **Verdict:** `{}`{}\n",
         report.verdict.as_str(),
-        if report.diagnostic { " *(diagnostic batch)*" } else { "" }
+        if report.diagnostic {
+            " *(diagnostic batch)*"
+        } else {
+            ""
+        }
     ));
     out.push_str(&format!(
         "- **Denominator:** {}/{} required cells passed ({} inconclusive, {} failed)\n",
@@ -1179,7 +1191,11 @@ mod tests {
     fn block(i: u32, ref_ms: f64, cand_ms: f64) -> PairedBlockInput {
         PairedBlockInput {
             block_index: i,
-            order: String::from(if i % 2 == 0 { "ref-first" } else { "cand-first" }),
+            order: String::from(if i % 2 == 0 {
+                "ref-first"
+            } else {
+                "cand-first"
+            }),
             warmup_frames: 10,
             ref_completed_frames: 60,
             ref_elapsed_ms: ref_ms,
@@ -1336,7 +1352,11 @@ mod tests {
         assert_eq!(t_rep.cells[0].verdict, CellVerdict::Pass);
         assert_eq!(t_rep.verdict, StratumVerdict::BelowTarget);
         let md = render_markdown_report(&t_rep);
-        assert!(md.contains("## Companion Metrics") && md.contains("320.00 ms") && md.contains("`BELOW_TARGET`"));
+        assert!(
+            md.contains("## Companion Metrics")
+                && md.contains("320.00 ms")
+                && md.contains("`BELOW_TARGET`")
+        );
     }
 
     #[test]

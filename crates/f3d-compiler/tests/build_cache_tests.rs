@@ -82,7 +82,8 @@ fn t10_6_every_semantic_input_changes_key_and_feature_order_is_canonical() {
         }),
         ("shader_options", {
             let mut x = inputs.clone();
-            x.shader_options.insert("tone_mapping".into(), "neutral".into());
+            x.shader_options
+                .insert("tone_mapping".into(), "neutral".into());
             x
         }),
         ("admission_profile", {
@@ -167,10 +168,17 @@ fn t10_6_color_only_edit_hits_islands_and_assets_while_abi_bump_invalidates_all(
         unit_content_hash: hash_bytes_hex128(b"mat", b"color=#22aaff"),
     };
 
-    let (_, ev_mc) = cache.get_or_build(&color_edit_inputs, &island_mc, || panic!("island_mc must hit!"));
-    let (_, ev_orbit) = cache.get_or_build(&color_edit_inputs, &island_orbit, || panic!("island_orbit must hit!"));
-    let (_, ev_asset) = cache.get_or_build(&color_edit_inputs, &asset_hdr, || panic!("asset_hdr must hit!"));
-    let (_, ev_mat) = cache.get_or_build(&color_edit_inputs, &mat_toon_blue, || b"wgsl-blue".to_vec());
+    let (_, ev_mc) = cache.get_or_build(&color_edit_inputs, &island_mc, || {
+        panic!("island_mc must hit!")
+    });
+    let (_, ev_orbit) = cache.get_or_build(&color_edit_inputs, &island_orbit, || {
+        panic!("island_orbit must hit!")
+    });
+    let (_, ev_asset) = cache.get_or_build(&color_edit_inputs, &asset_hdr, || {
+        panic!("asset_hdr must hit!")
+    });
+    let (_, ev_mat) =
+        cache.get_or_build(&color_edit_inputs, &mat_toon_blue, || b"wgsl-blue".to_vec());
 
     assert_eq!(ev_mc.status, CacheHitStatus::Hit);
     assert_eq!(ev_orbit.status, CacheHitStatus::Hit);
@@ -184,9 +192,14 @@ fn t10_6_color_only_edit_hits_islands_and_assets_while_abi_bump_invalidates_all(
         unit_id: "island:marching_cubes".into(),
         unit_content_hash: hash_bytes_hex128(b"ir", b"mc_update_v2"),
     };
-    let (_, ev_mc2) = cache.get_or_build(&color_edit_inputs, &island_mc_v2, || b"wasm-mc-v2".to_vec());
-    let (_, ev_orbit2) = cache.get_or_build(&color_edit_inputs, &island_orbit, || panic!("orbit must hit!"));
-    let (_, ev_mat2) = cache.get_or_build(&color_edit_inputs, &mat_toon_blue, || panic!("mat must hit!"));
+    let (_, ev_mc2) =
+        cache.get_or_build(&color_edit_inputs, &island_mc_v2, || b"wasm-mc-v2".to_vec());
+    let (_, ev_orbit2) = cache.get_or_build(&color_edit_inputs, &island_orbit, || {
+        panic!("orbit must hit!")
+    });
+    let (_, ev_mat2) = cache.get_or_build(&color_edit_inputs, &mat_toon_blue, || {
+        panic!("mat must hit!")
+    });
     assert_eq!(ev_mc2.status, CacheHitStatus::Miss);
     assert_eq!(ev_mc2.reason, "unit_content_changed");
     assert_eq!(ev_orbit2.status, CacheHitStatus::Hit);
@@ -197,7 +210,12 @@ fn t10_6_color_only_edit_hits_islands_and_assets_while_abi_bump_invalidates_all(
     abi_bumped.abi_layout_version = "abi-v2.0".into();
     for u in [&island_mc_v2, &island_orbit, &mat_toon_blue, &asset_hdr] {
         let (_, ev) = cache.get_or_build(&abi_bumped, u, || b"rebuilt-abi-v2".to_vec());
-        assert_eq!(ev.status, CacheHitStatus::Miss, "ABI bump must miss {}", u.unit_id);
+        assert_eq!(
+            ev.status,
+            CacheHitStatus::Miss,
+            "ABI bump must miss {}",
+            u.unit_id
+        );
         assert!(ev.reason.contains("abi_layout_version_changed"));
     }
     // Bounded capacity eviction MUST cap entries and report evicted_capacity_miss on re-request:
@@ -222,8 +240,14 @@ fn t10_6_deterministic_rebuild_verifier_accepts_identical_and_flags_drift() {
     };
     assert!(!verify_deterministic_rebuild(&empty_a, &empty_a).deterministic);
     let mut digests_a = BTreeMap::new();
-    digests_a.insert("dist/h1.html".into(), hash_bytes_hex128(b"out", b"<html>deterministic</html>"));
-    digests_a.insert("dist/toon.wgsl".into(), hash_bytes_hex128(b"out", b"@fragment fn fs() {}"));
+    digests_a.insert(
+        "dist/h1.html".into(),
+        hash_bytes_hex128(b"out", b"<html>deterministic</html>"),
+    );
+    digests_a.insert(
+        "dist/toon.wgsl".into(),
+        hash_bytes_hex128(b"out", b"@fragment fn fs() {}"),
+    );
 
     let run1 = BuildArtifactManifest {
         build_label: "h1-build-1".into(),
@@ -243,9 +267,10 @@ fn t10_6_deterministic_rebuild_verifier_accepts_identical_and_flags_drift() {
 
     // Inject a 1-byte timestamp drift in build 2 -> MUST fail with both manifests attached:
     let mut drifted = run2;
-    drifted
-        .artifact_digests
-        .insert("dist/h1.html".into(), hash_bytes_hex128(b"out", b"<html>ts=12345</html>"));
+    drifted.artifact_digests.insert(
+        "dist/h1.html".into(),
+        hash_bytes_hex128(b"out", b"<html>ts=12345</html>"),
+    );
     let bad = verify_deterministic_rebuild(&run1, &drifted);
     assert!(!bad.deterministic);
     assert_eq!(bad.mismatches.len(), 1);
@@ -280,9 +305,13 @@ fn t_vq2_26_build_cache_isolates_parity_studio_cinematic_with_100pct_repeat_hits
 
     let mut keys = Vec::new();
     for (preset_idx, inp) in [&parity, &studio, &cinematic].iter().enumerate() {
-        let (m, ev_m) = cache.get_or_build(inp, &unit_mat, || format!("wgsl-{preset_idx}").into_bytes());
-        let (a, ev_a) = cache.get_or_build(inp, &unit_asset, || format!("asset-{preset_idx}").into_bytes());
-        let (e, ev_e) = cache.get_or_build(inp, &unit_env, || format!("env-{preset_idx}").into_bytes());
+        let (m, ev_m) =
+            cache.get_or_build(inp, &unit_mat, || format!("wgsl-{preset_idx}").into_bytes());
+        let (a, ev_a) = cache.get_or_build(inp, &unit_asset, || {
+            format!("asset-{preset_idx}").into_bytes()
+        });
+        let (e, ev_e) =
+            cache.get_or_build(inp, &unit_env, || format!("env-{preset_idx}").into_bytes());
         assert_eq!(ev_m.status, CacheHitStatus::Miss);
         assert_eq!(ev_a.status, CacheHitStatus::Miss);
         assert_eq!(ev_e.status, CacheHitStatus::Miss);
@@ -305,7 +334,8 @@ fn t_vq2_26_build_cache_isolates_parity_studio_cinematic_with_100pct_repeat_hits
     // Repeat builds across all 3 presets hit 100% of cached entries with zero rebuilds:
     for inp in [&parity, &studio, &cinematic] {
         for u in [&unit_mat, &unit_asset, &unit_env] {
-            let (_, ev) = cache.get_or_build(inp, u, || panic!("repeat preset build must hit cache"));
+            let (_, ev) =
+                cache.get_or_build(inp, u, || panic!("repeat preset build must hit cache"));
             assert_eq!(ev.status, CacheHitStatus::Hit);
         }
     }
@@ -322,7 +352,8 @@ fn t_vq2_18_channel_a_f3gi_cache_hits_100pct_across_code_and_shader_edits() {
     let mut studio = base_inputs();
     studio.visual_preset = VisualPresetMode::Studio;
 
-    let (first, ev0) = cache.get_or_build(&studio, &f3gi_unit, || b"F3GI-v1-studio-payload".to_vec());
+    let (first, ev0) =
+        cache.get_or_build(&studio, &f3gi_unit, || b"F3GI-v1-studio-payload".to_vec());
     assert_eq!(ev0.status, CacheHitStatus::Miss);
 
     // Camera/light/shader-option edits MUST hit 100% cache for PreprocessedAsset F3GI!

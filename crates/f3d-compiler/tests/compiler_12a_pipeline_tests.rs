@@ -307,11 +307,20 @@ fn t12a4_cost_model_admits_h1_4000_and_keeps_tiny_island_in_js() {
     // Tiny 4-object island -> semantically valid, REFUSED by cost model & kept in JS!
     let tiny_out = WorklistOptimizer::default().run(build_h1_loop_ir(4.0));
     assert_eq!(tiny_out.islands.admitted_count, 1);
-    let tiny_plan = synthesize_guard_plan(&tiny_out.ir, &tiny_out.islands.candidates[0], &constants);
-    assert!(!tiny_plan.cost.admitted_by_cost, "tiny island must stay in JS");
+    let tiny_plan =
+        synthesize_guard_plan(&tiny_out.ir, &tiny_out.islands.candidates[0], &constants);
+    assert!(
+        !tiny_plan.cost.admitted_by_cost,
+        "tiny island must stay in JS"
+    );
     assert!(!tiny_plan.emit_specialized);
     assert!(tiny_plan.optimized_kernel_symbol.is_none());
-    assert!(tiny_plan.cost.rationale.contains("kept in JS by cost model"));
+    assert!(
+        tiny_plan
+            .cost
+            .rationale
+            .contains("kept in JS by cost model")
+    );
 
     // Direct cost-model unit check on tiny frequently materialized crossing.
     let freq_tiny = evaluate_island_cost(
@@ -356,13 +365,19 @@ fn t12a4_guard_failure_without_double_execution_and_method_replacement_deopt() {
         ..expected
     };
     assert!(!rt.execute_operation(expected, replaced));
-    assert_eq!(rt.pre_side_effect_runs, 4, "prior side effect MUST NOT double-execute");
+    assert_eq!(
+        rt.pre_side_effect_runs, 4,
+        "prior side effect MUST NOT double-execute"
+    );
     assert_eq!(rt.specialized_kernel_runs, 3);
     assert_eq!(rt.conservative_path_runs, 1);
     assert!(!rt.plan_valid);
     assert!(rt.respecialize_queued);
     assert_eq!(rt.deopt_count, 1);
-    assert_eq!(rt.trap_invocations, 0, "guards must never invoke getter/Proxy traps");
+    assert_eq!(
+        rt.trap_invocations, 0,
+        "guards must never invoke getter/Proxy traps"
+    );
 
     // Frame 4: stays on conservative path cleanly without double-execution.
     assert!(!rt.execute_operation(expected, replaced));
@@ -535,7 +550,11 @@ fn t12a9_build_report_on_real_h1_h2_and_plan_3_5_escape_copy_fixture() {
         .expect("Plan §3.5 escape barrier must appear with exact span");
     assert_eq!(esc_barrier.category, BarrierCategory::OptimizationBarrier);
     assert_eq!(esc_barrier.conservative_copy_bytes, Some(4096));
-    assert!(esc_barrier.unlock_suggestion.contains("unknown external plugins"));
+    assert!(
+        esc_barrier
+            .unlock_suggestion
+            .contains("unknown external plugins")
+    );
     assert!(
         esc_rep
             .render_text()
@@ -614,8 +633,16 @@ fn t12a3_write_barriers_preserve_eval_order_avoid_proxies_and_report_escaped_sca
 
     // Side-effecting receiver: uses single temp `__f3d_r`, compound `+=`, barrier AFTER write.
     assert!(plan.rewrites[1].uses_receiver_temporary);
-    assert!(plan.rewrites[1].rewritten_js.contains("const __f3d_r = getObj().position;"));
-    assert!(plan.rewrites[1].rewritten_js.contains("__f3d_r.y += f(); __f3d_mark_dirty(0, 1);"));
+    assert!(
+        plan.rewrites[1]
+            .rewritten_js
+            .contains("const __f3d_r = getObj().position;")
+    );
+    assert!(
+        plan.rewrites[1]
+            .rewritten_js
+            .contains("__f3d_r.y += f(); __f3d_mark_dirty(0, 1);")
+    );
 
     // Escaped alias routed to scan/copy with exact byte count.
     assert!(plan.rewrites[3].routed_to_scan_copy);

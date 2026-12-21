@@ -153,10 +153,15 @@ fn t18a_4_five_column_matrix_forbids_cross_lane_credit_substitution_and_merged_t
     assert_eq!(row.contributing_lanes, vec![ExecutionLane::Functional]);
 
     // Lane 2 summary flagged cross-lane substitution!
-    assert_eq!(matrix.lane_summaries[1].violations[0].rule, "cross_lane_substitution");
+    assert_eq!(
+        matrix.lane_summaries[1].violations[0].rule,
+        "cross_lane_substitution"
+    );
 
     // Rendered text keeps 5 separate columns and NEVER emits '%'
     let txt = render_family_matrix_text(&matrix);
-    assert!(txt.contains("family=loaders import=1 behavior=1 new_backend=0 exact=0 capable_host=0"));
+    assert!(
+        txt.contains("family=loaders import=1 behavior=1 new_backend=0 exact=0 capable_host=0")
+    );
     assert!(!txt.contains('%'));
 }

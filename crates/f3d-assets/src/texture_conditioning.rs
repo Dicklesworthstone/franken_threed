@@ -228,7 +228,9 @@ impl RgbaImage {
     /// Creates a validated RGBA8 image, returning `None` if dimensions are zero or length mismatches.
     #[must_use]
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
-        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         if width == 0 || height == 0 || pixels.len() != expected {
             return None;
         }
@@ -509,7 +511,11 @@ impl UvTransformKey {
                 0
             } else {
                 let s = (v * 10_000.0).clamp(-1e9, 1e9);
-                if s >= 0.0 { (s + 0.5) as i32 } else { (s - 0.5) as i32 }
+                if s >= 0.0 {
+                    (s + 0.5) as i32
+                } else {
+                    (s - 0.5) as i32
+                }
             }
         };
         Self {
@@ -565,15 +571,16 @@ pub fn validate_toksvig_material_bindings(
     materials: &[MaterialTextureBinding],
 ) -> Vec<(String, ToksvigBindingVerdict)> {
     // Track all `(normal_texture_id, normal_uv, roughness_uv)` signatures per roughness texture.
-    let mut users_by_roughness: BTreeMap<&str, Vec<(Option<&str>, UvTransformKey, UvTransformKey)>> =
-        BTreeMap::new();
+    let mut users_by_roughness: BTreeMap<
+        &str,
+        Vec<(Option<&str>, UvTransformKey, UvTransformKey)>,
+    > = BTreeMap::new();
     for m in materials {
         if let Some(ref rough_id) = m.roughness_texture_id {
-            users_by_roughness.entry(rough_id.as_str()).or_default().push((
-                m.normal_texture_id.as_deref(),
-                m.normal_uv,
-                m.roughness_uv,
-            ));
+            users_by_roughness
+                .entry(rough_id.as_str())
+                .or_default()
+                .push((m.normal_texture_id.as_deref(), m.normal_uv, m.roughness_uv));
         }
     }
 
@@ -592,9 +599,9 @@ pub fn validate_toksvig_material_bindings(
             }
             (Some(norm_id), Some(rough_id)) => {
                 let users = &users_by_roughness[rough_id.as_str()];
-                let compatible = users
-                    .iter()
-                    .all(|&(n_id, n_uv, r_uv)| n_id == Some(norm_id.as_str()) && n_uv == m.normal_uv && r_uv == m.roughness_uv);
+                let compatible = users.iter().all(|&(n_id, n_uv, r_uv)| {
+                    n_id == Some(norm_id.as_str()) && n_uv == m.normal_uv && r_uv == m.roughness_uv
+                });
                 if compatible {
                     ToksvigBindingVerdict::SafeInPlace
                 } else {
@@ -1103,8 +1110,14 @@ mod tests {
                 "level {lvl}: noisy normal must fold variance into higher roughness (raw={r_raw}, folded={r_bump})"
             );
             // AO (R) and metallic (B) channels stay completely untouched!
-            assert_eq!(bumpy_folded.levels[lvl].pixels[0], raw_mips.levels[lvl].pixels[0]);
-            assert_eq!(bumpy_folded.levels[lvl].pixels[2], raw_mips.levels[lvl].pixels[2]);
+            assert_eq!(
+                bumpy_folded.levels[lvl].pixels[0],
+                raw_mips.levels[lvl].pixels[0]
+            );
+            assert_eq!(
+                bumpy_folded.levels[lvl].pixels[2],
+                raw_mips.levels[lvl].pixels[2]
+            );
         }
     }
 
@@ -1141,10 +1154,19 @@ mod tests {
             },
         ];
         let verdicts = validate_toksvig_material_bindings(&bindings);
-        assert!(matches!(verdicts[0].1, ToksvigBindingVerdict::RequiresCloneOrSkip { .. }));
-        assert!(matches!(verdicts[1].1, ToksvigBindingVerdict::RequiresCloneOrSkip { .. }));
+        assert!(matches!(
+            verdicts[0].1,
+            ToksvigBindingVerdict::RequiresCloneOrSkip { .. }
+        ));
+        assert!(matches!(
+            verdicts[1].1,
+            ToksvigBindingVerdict::RequiresCloneOrSkip { .. }
+        ));
         assert_eq!(verdicts[2].1, ToksvigBindingVerdict::SafeInPlace);
-        assert!(matches!(verdicts[3].1, ToksvigBindingVerdict::Skipped { .. }));
+        assert!(matches!(
+            verdicts[3].1,
+            ToksvigBindingVerdict::Skipped { .. }
+        ));
     }
 
     #[test]
@@ -1173,10 +1195,18 @@ mod tests {
                 for &(lx, ly, r) in &leaves {
                     let mut dx = (x as f32) - lx;
                     let mut dy = (y as f32) - ly;
-                    if dx > (w as f32) * 0.5 { dx -= w as f32; }
-                    if dx < -(w as f32) * 0.5 { dx += w as f32; }
-                    if dy > (h as f32) * 0.5 { dy -= h as f32; }
-                    if dy < -(h as f32) * 0.5 { dy += h as f32; }
+                    if dx > (w as f32) * 0.5 {
+                        dx -= w as f32;
+                    }
+                    if dx < -(w as f32) * 0.5 {
+                        dx += w as f32;
+                    }
+                    if dy > (h as f32) * 0.5 {
+                        dy -= h as f32;
+                    }
+                    if dy < -(h as f32) * 0.5 {
+                        dy += h as f32;
+                    }
                     if dx * dx + dy * dy <= r * r {
                         inside = true;
                         break;

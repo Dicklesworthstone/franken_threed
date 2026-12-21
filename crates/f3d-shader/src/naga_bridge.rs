@@ -85,22 +85,20 @@ pub fn translate_glsl_to_wgsl(
         naga::valid::ValidationFlags::all(),
         naga::valid::Capabilities::empty(),
     );
-    let info = validator
-        .validate(&module)
-        .map_err(|err| {
-            // Pick the innermost (most specific) source span attached to `WithSpan`.
-            let span_suffix = err
-                .spans()
-                .filter_map(|(span, _)| span.to_range())
-                .last()
-                .map_or_else(String::new, |r| {
-                    format!(" [Span {{ start: {}, end: {} }}]", r.start, r.end)
-                });
-            NagaTranslateError {
-                phase: "validate",
-                message: format!("{} ({:?}){span_suffix}", err.as_inner(), err.as_inner()),
-            }
-        })?;
+    let info = validator.validate(&module).map_err(|err| {
+        // Pick the innermost (most specific) source span attached to `WithSpan`.
+        let span_suffix = err
+            .spans()
+            .filter_map(|(span, _)| span.to_range())
+            .last()
+            .map_or_else(String::new, |r| {
+                format!(" [Span {{ start: {}, end: {} }}]", r.start, r.end)
+            });
+        NagaTranslateError {
+            phase: "validate",
+            message: format!("{} ({:?}){span_suffix}", err.as_inner(), err.as_inner()),
+        }
+    })?;
 
     let raw_wgsl =
         naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
@@ -448,7 +446,10 @@ fn collect_hoistable_samples_block(
     globals: &naga::Arena<naga::GlobalVariable>,
     pre_if_emitted: &BTreeSet<usize>,
     mutated: &MutatedVars,
-    out: &mut Vec<(naga::Handle<naga::Expression>, naga::Handle<naga::Expression>)>,
+    out: &mut Vec<(
+        naga::Handle<naga::Expression>,
+        naga::Handle<naga::Expression>,
+    )>,
 ) {
     for stmt in block.iter() {
         match stmt {
@@ -1493,7 +1494,8 @@ mod tests {
         // Naga's `Namer` appends `_` to digit-ending identifiers (`Shadow24` -> `Shadow24_`);
         // matching by `module.types` emission order must still annotate its first member.
         assert!(
-            out.wgsl.contains("struct Shadow24_ {\n    @align(16) intensity: f32,"),
+            out.wgsl
+                .contains("struct Shadow24_ {\n    @align(16) intensity: f32,"),
             "expected @align(16) on Shadow24_ first field, got:\n{}",
             out.wgsl
         );

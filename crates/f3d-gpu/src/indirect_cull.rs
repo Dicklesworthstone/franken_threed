@@ -382,7 +382,8 @@ impl IndirectBucketPlanner {
                         key: sub.bucket,
                         first_command: cmd_idx as u32,
                         command_count: 1,
-                        indirect_byte_offset: (cmd_idx as u64) * (DrawIndexedIndirectArgs::BYTE_SIZE as u64),
+                        indirect_byte_offset: (cmd_idx as u64)
+                            * (DrawIndexedIndirectArgs::BYTE_SIZE as u64),
                     });
                     id
                 }
@@ -558,17 +559,27 @@ mod tests {
         }
 
         let native = planner.build_with_capability(true);
-        assert_eq!(native.cost.path, Some(IndirectFirstInstancePath::NativeFirstInstance));
+        assert_eq!(
+            native.cost.path,
+            Some(IndirectFirstInstancePath::NativeFirstInstance)
+        );
         assert_eq!(native.cost.total_indirect_slots, 3);
         assert_eq!(native.cost.active_slots, 2);
         assert_eq!(native.cost.zero_instance_slots, 1);
         assert_eq!(
-            native.indirect_args.iter().map(|a| a.first_instance).collect::<Vec<_>>(),
+            native
+                .indirect_args
+                .iter()
+                .map(|a| a.first_instance)
+                .collect::<Vec<_>>(),
             vec![5, 9, 12]
         );
 
         let fallback = planner.build_with_capability(false);
-        assert_eq!(fallback.cost.path, Some(IndirectFirstInstancePath::BucketBaseFallback));
+        assert_eq!(
+            fallback.cost.path,
+            Some(IndirectFirstInstancePath::BucketBaseFallback)
+        );
         assert_eq!(fallback.cost.total_indirect_slots, 3);
         assert_eq!(fallback.cost.active_slots, 2);
         assert_eq!(fallback.cost.zero_instance_slots, 1);
@@ -579,11 +590,41 @@ mod tests {
     #[test]
     fn bounded_texture_array_grouping_separates_formats_sizes_and_splits_oversized_batches() {
         let specs = vec![
-            TextureSlotSpec { texture_id: 3, format_id: 1, width: 512, height: 512, mip_levels: 10 },
-            TextureSlotSpec { texture_id: 1, format_id: 1, width: 512, height: 512, mip_levels: 10 },
-            TextureSlotSpec { texture_id: 2, format_id: 1, width: 512, height: 512, mip_levels: 10 },
-            TextureSlotSpec { texture_id: 4, format_id: 2, width: 512, height: 512, mip_levels: 10 },
-            TextureSlotSpec { texture_id: 5, format_id: 1, width: 256, height: 256, mip_levels: 9 },
+            TextureSlotSpec {
+                texture_id: 3,
+                format_id: 1,
+                width: 512,
+                height: 512,
+                mip_levels: 10,
+            },
+            TextureSlotSpec {
+                texture_id: 1,
+                format_id: 1,
+                width: 512,
+                height: 512,
+                mip_levels: 10,
+            },
+            TextureSlotSpec {
+                texture_id: 2,
+                format_id: 1,
+                width: 512,
+                height: 512,
+                mip_levels: 10,
+            },
+            TextureSlotSpec {
+                texture_id: 4,
+                format_id: 2,
+                width: 512,
+                height: 512,
+                mip_levels: 10,
+            },
+            TextureSlotSpec {
+                texture_id: 5,
+                format_id: 1,
+                width: 256,
+                height: 256,
+                mip_levels: 9,
+            },
         ];
         // Cap array layers at 2 -> the 3 compatible 512x512 format-1 textures split into [1,2] and [3].
         let groups = group_compatible_texture_slots(&specs, 2);

@@ -25,7 +25,10 @@ pub enum DeformedMeshError {
     /// Scratch/output allocation could not be satisfied.
     Allocation,
     /// A final upload component cannot be represented as finite f32.
-    UploadRange { attribute: &'static str, index: usize },
+    UploadRange {
+        attribute: &'static str,
+        index: usize,
+    },
 }
 
 impl fmt::Display for DeformedMeshError {
@@ -34,8 +37,10 @@ impl fmt::Display for DeformedMeshError {
             Self::Deformation(e) => fmt::Display::fmt(e, f),
             Self::Mesh(e) => fmt::Display::fmt(e, f),
             Self::Allocation => write!(f, "could not allocate deformation buffers"),
-            Self::UploadRange { attribute, index } =>
-                write!(f, "{attribute} component {index} is outside finite f32 upload range"),
+            Self::UploadRange { attribute, index } => write!(
+                f,
+                "{attribute} component {index} is outside finite f32 upload range"
+            ),
         }
     }
 }
@@ -43,11 +48,15 @@ impl fmt::Display for DeformedMeshError {
 impl core::error::Error for DeformedMeshError {}
 
 impl From<DeformationError> for DeformedMeshError {
-    fn from(value: DeformationError) -> Self { Self::Deformation(value) }
+    fn from(value: DeformationError) -> Self {
+        Self::Deformation(value)
+    }
 }
 
 impl From<MeshPacketError> for DeformedMeshError {
-    fn from(value: MeshPacketError) -> Self { Self::Mesh(value) }
+    fn from(value: MeshPacketError) -> Self {
+        Self::Mesh(value)
+    }
 }
 
 /// Parallel morph attributes. A missing target family leaves that base attribute
@@ -85,26 +94,45 @@ pub struct DeformedGeometry {
     bounds: Option<([f32; 3], [f32; 3])>,
 }
 
-fn checked_length(field: &'static str, actual: usize, expected: usize) -> Result<(), DeformedMeshError> {
+fn checked_length(
+    field: &'static str,
+    actual: usize,
+    expected: usize,
+) -> Result<(), DeformedMeshError> {
     if actual != expected {
-        return Err(DeformationError::Length { field, expected, actual }.into());
+        return Err(DeformationError::Length {
+            field,
+            expected,
+            actual,
+        }
+        .into());
     }
     Ok(())
 }
 
 fn scratch(len: usize) -> Result<Vec<f64>, DeformedMeshError> {
     let mut values = Vec::new();
-    values.try_reserve_exact(len).map_err(|_| DeformedMeshError::Allocation)?;
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| DeformedMeshError::Allocation)?;
     values.resize(len, 0.0);
     Ok(values)
 }
 
 fn evaluate_attribute(
-    base: &[f64], targets: &[&[f64]], morph: &MorphTargets<'_>,
-    skin: Option<&Skinning<'_>>, kind: SkinAttribute, name: &'static str,
+    base: &[f64],
+    targets: &[&[f64]],
+    morph: &MorphTargets<'_>,
+    skin: Option<&Skinning<'_>>,
+    kind: SkinAttribute,
+    name: &'static str,
 ) -> Result<Vec<f32>, DeformedMeshError> {
     let mut values = scratch(base.len())?;
-    let weights = if targets.is_empty() { &[][..] } else { morph.weights };
+    let weights = if targets.is_empty() {
+        &[][..]
+    } else {
+        morph.weights
+    };
     morph_attribute_into(base, targets, weights, morph.relative, &mut values)?;
     if let Some(skin) = skin {
         let mut skinned = scratch(base.len())?;
@@ -112,11 +140,16 @@ fn evaluate_attribute(
         values = skinned;
     }
     let mut upload = Vec::new();
-    upload.try_reserve_exact(values.len()).map_err(|_| DeformedMeshError::Allocation)?;
+    upload
+        .try_reserve_exact(values.len())
+        .map_err(|_| DeformedMeshError::Allocation)?;
     for (index, value) in values.into_iter().enumerate() {
         let narrowed = value as f32;
         if !narrowed.is_finite() {
-            return Err(DeformedMeshError::UploadRange { attribute: name, index });
+            return Err(DeformedMeshError::UploadRange {
+                attribute: name,
+                index,
+            });
         }
         upload.push(narrowed);
     }
@@ -133,24 +166,39 @@ fn evaluate_attribute(
 /// # Errors
 /// Rejects malformed/non-finite attributes, bad palettes, allocation failure,
 /// and non-finite final f32 values. Does not expose partially evaluated output.
-pub fn deform_geometry(input: &GeometryDeformation<'_>) -> Result<DeformedGeometry, DeformedMeshError> {
+pub fn deform_geometry(
+    input: &GeometryDeformation<'_>,
+) -> Result<DeformedGeometry, DeformedMeshError> {
     if input.positions.len() % 3 != 0 {
-        return Err(DeformationError::IncompleteVertex { components: input.positions.len() }.into());
+        return Err(DeformationError::IncompleteVertex {
+            components: input.positions.len(),
+        }
+        .into());
     }
     if let Some(normals) = input.normals {
         checked_length("base normals", normals.len(), input.positions.len())?;
     } else if !input.morph.normals.is_empty() {
         return Err(DeformationError::Length {
-            field: "base normals", expected: input.positions.len(), actual: 0,
-        }.into());
+            field: "base normals",
+            expected: input.positions.len(),
+            actual: 0,
+        }
+        .into());
     }
     if let Some(index) = input.morph.weights.iter().position(|x| !x.is_finite()) {
-        return Err(DeformationError::NonFinite { field: "morph weights", index }.into());
+        return Err(DeformationError::NonFinite {
+            field: "morph weights",
+            index,
+        }
+        .into());
     }
     if input.morph.positions.is_empty() && input.morph.normals.is_empty() {
         checked_length("unused morph weights", input.morph.weights.len(), 0)?;
     }
-    for (field, targets) in [("position morphs", input.morph.positions), ("normal morphs", input.morph.normals)] {
+    for (field, targets) in [
+        ("position morphs", input.morph.positions),
+        ("normal morphs", input.morph.normals),
+    ] {
         if !targets.is_empty() {
             checked_length(field, targets.len(), input.morph.weights.len())?;
             for target in targets {
@@ -159,13 +207,26 @@ pub fn deform_geometry(input: &GeometryDeformation<'_>) -> Result<DeformedGeomet
         }
     }
     let positions = evaluate_attribute(
-        input.positions, input.morph.positions, &input.morph, input.skin.as_ref(),
-        SkinAttribute::Position, "position",
+        input.positions,
+        input.morph.positions,
+        &input.morph,
+        input.skin.as_ref(),
+        SkinAttribute::Position,
+        "position",
     )?;
-    let normals = input.normals.map(|base| evaluate_attribute(
-        base, input.morph.normals, &input.morph, input.skin.as_ref(),
-        SkinAttribute::Direction, "normal",
-    )).transpose()?;
+    let normals = input
+        .normals
+        .map(|base| {
+            evaluate_attribute(
+                base,
+                input.morph.normals,
+                &input.morph,
+                input.skin.as_ref(),
+                SkinAttribute::Direction,
+                "normal",
+            )
+        })
+        .transpose()?;
     let mut bounds: Option<([f32; 3], [f32; 3])> = None;
     for vertex in positions.chunks_exact(3) {
         if let Some((min, max)) = &mut bounds {
@@ -178,18 +239,28 @@ pub fn deform_geometry(input: &GeometryDeformation<'_>) -> Result<DeformedGeomet
             bounds = Some((point, point));
         }
     }
-    Ok(DeformedGeometry { positions, normals, bounds })
+    Ok(DeformedGeometry {
+        positions,
+        normals,
+        bounds,
+    })
 }
 
 impl DeformedGeometry {
     /// Final mesh-local positions in GPU upload precision.
-    pub fn positions(&self) -> &[f32] { &self.positions }
+    pub fn positions(&self) -> &[f32] {
+        &self.positions
+    }
 
     /// Deformed normals for normal-aware material paths; absent when unauthored.
-    pub fn normals(&self) -> Option<&[f32]> { self.normals.as_deref() }
+    pub fn normals(&self) -> Option<&[f32]> {
+        self.normals.as_deref()
+    }
 
     /// Inclusive local-space (minimum, maximum), or None for empty geometry.
-    pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> { self.bounds }
+    pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.bounds
+    }
 
     /// Replace a mesh's positions while preserving indices, transforms, color,
     /// depth, culling, color-write mask and vertex colors. This basic-material
@@ -199,18 +270,36 @@ impl DeformedGeometry {
     /// # Errors
     /// Rejects vertex-count mismatch or invalid existing mesh parameters.
     pub fn mesh_input<'a>(
-        &'a self, template: &DynamicMeshInput<'a>,
+        &'a self,
+        template: &DynamicMeshInput<'a>,
     ) -> Result<DynamicMeshInput<'a>, DeformedMeshError> {
-        checked_length("deformed positions", self.positions.len(), template.positions().len())?;
+        checked_length(
+            "deformed positions",
+            self.positions.len(),
+            template.positions().len(),
+        )?;
         let model_view: [f64; 16] = core::array::from_fn(|i| f64::from(template.model_view()[i]));
         let projection: [f64; 16] = core::array::from_fn(|i| f64::from(template.projection()[i]));
         let mut mesh = DynamicMeshInput::try_from_raw(
-            &self.positions, template.indices(), &model_view, &projection,
-            template.color(), template.width(), template.height(), template.webgl_depth(),
-        )?.with_color_write(template.color_write());
-        if let Some((cull, winding)) = template.cull() { mesh = mesh.with_cull(cull, winding)?; }
-        if let Some(depth) = template.depth() { mesh = mesh.with_depth(depth)?; }
-        if let Some(colors) = template.vertex_colors() { mesh = mesh.with_vertex_colors(colors)?; }
+            &self.positions,
+            template.indices(),
+            &model_view,
+            &projection,
+            template.color(),
+            template.width(),
+            template.height(),
+            template.webgl_depth(),
+        )?
+        .with_color_write(template.color_write());
+        if let Some((cull, winding)) = template.cull() {
+            mesh = mesh.with_cull(cull, winding)?;
+        }
+        if let Some(depth) = template.depth() {
+            mesh = mesh.with_depth(depth)?;
+        }
+        if let Some(colors) = template.vertex_colors() {
+            mesh = mesh.with_vertex_colors(colors)?;
+        }
         Ok(mesh)
     }
 }
@@ -220,9 +309,14 @@ impl DeformedGeometry {
 /// # Errors
 /// Returns deformation or existing render-packet validation errors.
 pub fn build_deformed_mesh_submission(
-    template: &DynamicMeshInput<'_>, input: &GeometryDeformation<'_>,
+    template: &DynamicMeshInput<'_>,
+    input: &GeometryDeformation<'_>,
 ) -> Result<GpuSubmissionPacket, DeformedMeshError> {
-    checked_length("base positions", input.positions.len(), template.positions().len())?;
+    checked_length(
+        "base positions",
+        input.positions.len(),
+        template.positions().len(),
+    )?;
     let geometry = deform_geometry(input)?;
     Ok(build_mesh_submission(&geometry.mesh_input(template)?)?)
 }
@@ -245,50 +339,95 @@ fn matrix(values: &[f64], field: &'static str) -> Result<Matrix4, DeformedMeshEr
 /// Returns a diagnostic string for malformed input or failed packet encoding.
 #[allow(clippy::too_many_arguments)]
 pub fn build_deformed_mesh_packet(
-    positions: &[f64], morph_positions: &[f64], morph_weights: &[f64], relative: bool,
-    joint_indices: &[u32], joint_weights: &[f64], joint_palette: &[f64],
-    bind_matrix: &[f64], bind_matrix_inverse: &[f64],
-    indices: &[u32], model_view: &[f64], projection: &[f64], color: &[f32],
-    width: u32, height: u32, webgl_depth: bool,
+    positions: &[f64],
+    morph_positions: &[f64],
+    morph_weights: &[f64],
+    relative: bool,
+    joint_indices: &[u32],
+    joint_weights: &[f64],
+    joint_palette: &[f64],
+    bind_matrix: &[f64],
+    bind_matrix_inverse: &[f64],
+    indices: &[u32],
+    model_view: &[f64],
+    projection: &[f64],
+    color: &[f32],
+    width: u32,
+    height: u32,
+    webgl_depth: bool,
 ) -> Result<Vec<u8>, String> {
     let build = || -> Result<Vec<u8>, DeformedMeshError> {
-        let expected = positions.len().checked_mul(morph_weights.len())
+        let expected = positions
+            .len()
+            .checked_mul(morph_weights.len())
             .ok_or(DeformationError::SizeOverflow)?;
         checked_length("flat morph positions", morph_positions.len(), expected)?;
         let mut targets = Vec::new();
-        targets.try_reserve_exact(morph_weights.len()).map_err(|_| DeformedMeshError::Allocation)?;
+        targets
+            .try_reserve_exact(morph_weights.len())
+            .map_err(|_| DeformedMeshError::Allocation)?;
         for target in 0..morph_weights.len() {
             let start = target * positions.len();
             targets.push(&morph_positions[start..start + positions.len()]);
         }
-        let has_skin = !joint_indices.is_empty() || !joint_weights.is_empty()
-            || !joint_palette.is_empty() || !bind_matrix.is_empty() || !bind_matrix_inverse.is_empty();
+        let has_skin = !joint_indices.is_empty()
+            || !joint_weights.is_empty()
+            || !joint_palette.is_empty()
+            || !bind_matrix.is_empty()
+            || !bind_matrix_inverse.is_empty();
         let mut palette = Vec::new();
         let bind;
         let inverse;
         let skin = if has_skin {
             if joint_palette.len() % 16 != 0 {
                 return Err(DeformationError::Length {
-                    field: "flat joint palette", expected: joint_palette.len() / 16 * 16,
+                    field: "flat joint palette",
+                    expected: joint_palette.len() / 16 * 16,
                     actual: joint_palette.len(),
-                }.into());
+                }
+                .into());
             }
             bind = matrix(bind_matrix, "bind matrix")?;
             inverse = matrix(bind_matrix_inverse, "inverse bind matrix")?;
-            palette.try_reserve_exact(joint_palette.len() / 16).map_err(|_| DeformedMeshError::Allocation)?;
-            for values in joint_palette.chunks_exact(16) { palette.push(matrix(values, "joint matrix")?); }
-            Some(Skinning { joint_indices, joint_weights, palette: &palette,
-                bind_matrix: &bind, bind_matrix_inverse: &inverse })
-        } else { None };
+            palette
+                .try_reserve_exact(joint_palette.len() / 16)
+                .map_err(|_| DeformedMeshError::Allocation)?;
+            for values in joint_palette.chunks_exact(16) {
+                palette.push(matrix(values, "joint matrix")?);
+            }
+            Some(Skinning {
+                joint_indices,
+                joint_weights,
+                palette: &palette,
+                bind_matrix: &bind,
+                bind_matrix_inverse: &inverse,
+            })
+        } else {
+            None
+        };
         let geometry = deform_geometry(&GeometryDeformation {
-            positions, normals: None,
-            morph: MorphTargets { positions: &targets, normals: &[], weights: morph_weights, relative },
+            positions,
+            normals: None,
+            morph: MorphTargets {
+                positions: &targets,
+                normals: &[],
+                weights: morph_weights,
+                relative,
+            },
             skin,
         })?;
         let input = DynamicMeshInput::try_from_raw(
-            geometry.positions(), indices, model_view, projection, color, width, height, webgl_depth,
+            geometry.positions(),
+            indices,
+            model_view,
+            projection,
+            color,
+            width,
+            height,
+            webgl_depth,
         )?;
-        build_mesh_submission(&input)?.encode()
+        build_mesh_submission(&input)?
+            .encode()
             .map_err(|e| MeshPacketError::EncodeError(format!("{e:?}")).into())
     };
     build().map_err(|e| e.to_string())
@@ -299,17 +438,42 @@ pub fn build_deformed_mesh_packet(
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn f3d_build_deformed_mesh_packet(
-    positions: &[f64], morph_positions: &[f64], morph_weights: &[f64], relative: bool,
-    joint_indices: &[u32], joint_weights: &[f64], joint_palette: &[f64],
-    bind_matrix: &[f64], bind_matrix_inverse: &[f64],
-    indices: &[u32], model_view: &[f64], projection: &[f64], color: &[f32],
-    width: u32, height: u32, webgl_depth: bool,
+    positions: &[f64],
+    morph_positions: &[f64],
+    morph_weights: &[f64],
+    relative: bool,
+    joint_indices: &[u32],
+    joint_weights: &[f64],
+    joint_palette: &[f64],
+    bind_matrix: &[f64],
+    bind_matrix_inverse: &[f64],
+    indices: &[u32],
+    model_view: &[f64],
+    projection: &[f64],
+    color: &[f32],
+    width: u32,
+    height: u32,
+    webgl_depth: bool,
 ) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
     build_deformed_mesh_packet(
-        positions, morph_positions, morph_weights, relative, joint_indices, joint_weights,
-        joint_palette, bind_matrix, bind_matrix_inverse, indices, model_view, projection,
-        color, width, height, webgl_depth,
-    ).map_err(|e| wasm_bindgen::JsValue::from_str(&e))
+        positions,
+        morph_positions,
+        morph_weights,
+        relative,
+        joint_indices,
+        joint_weights,
+        joint_palette,
+        bind_matrix,
+        bind_matrix_inverse,
+        indices,
+        model_view,
+        projection,
+        color,
+        width,
+        height,
+        webgl_depth,
+    )
+    .map_err(|e| wasm_bindgen::JsValue::from_str(&e))
 }
 
 /// Native counterpart of the Wasm export, for host-side callers and tests.

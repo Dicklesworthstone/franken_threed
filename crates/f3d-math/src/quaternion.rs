@@ -1,16 +1,15 @@
 //! 4D quaternion primitive with `f64` public semantics matching Three.js r186 `Quaternion`.
 
-use core::fmt;
 use crate::jsnum::{js_max, js_min};
 use crate::matrix4::Matrix4;
-use crate::narrowing::{check_narrow_f64, NarrowingError, NarrowingTolerance};
+use crate::narrowing::{NarrowingError, NarrowingTolerance, check_narrow_f64};
 use crate::vector3::Vector3;
+use core::fmt;
 
 #[inline]
 fn clamp_scalar(value: f64, min: f64, max: f64) -> f64 {
     js_max(min, js_min(max, value))
 }
-
 
 /// A quaternion represented by components `(x, y, z, w)`.
 ///
@@ -39,7 +38,12 @@ impl Quaternion {
     /// Constructs the identity quaternion `(0.0, 0.0, 0.0, 1.0)`.
     #[inline]
     pub const fn identity() -> Self {
-        Self { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            w: 1.0,
+        }
     }
 
     /// Sets the components of this quaternion.
@@ -408,9 +412,18 @@ impl Quaternion {
         src_offset1: usize,
         t: f64,
     ) {
-        assert!(dst.len() >= dst_offset + 4, "dst slice too short for slerp_flat");
-        assert!(src0.len() >= src_offset0 + 4, "src0 slice too short for slerp_flat");
-        assert!(src1.len() >= src_offset1 + 4, "src1 slice too short for slerp_flat");
+        assert!(
+            dst.len() >= dst_offset + 4,
+            "dst slice too short for slerp_flat"
+        );
+        assert!(
+            src0.len() >= src_offset0 + 4,
+            "src0 slice too short for slerp_flat"
+        );
+        assert!(
+            src1.len() >= src_offset1 + 4,
+            "src1 slice too short for slerp_flat"
+        );
 
         let mut x0 = src0[src_offset0];
         let mut y0 = src0[src_offset0 + 1];
@@ -547,7 +560,12 @@ impl Quaternion {
     /// Constructs a `Quaternion` from an array `[x, y, z, w]`.
     #[inline]
     pub const fn from_array(a: [f64; 4]) -> Self {
-        Self { x: a[0], y: a[1], z: a[2], w: a[3] }
+        Self {
+            x: a[0],
+            y: a[1],
+            z: a[2],
+            w: a[3],
+        }
     }
 
     /// Resets this quaternion to identity `(0, 0, 0, 1)`.
@@ -565,7 +583,10 @@ impl Quaternion {
     /// Matches Three.js r186 `Quaternion.fromArray(array, offset)` in the valid native slice domain.
     #[inline]
     pub fn from_slice_offset(&mut self, array: &[f64], offset: usize) -> &mut Self {
-        assert!(offset + 4 <= array.len(), "slice too short for quaternion read");
+        assert!(
+            offset + 4 <= array.len(),
+            "slice too short for quaternion read"
+        );
         self.x = array[offset];
         self.y = array[offset + 1];
         self.z = array[offset + 2];
@@ -579,7 +600,10 @@ impl Quaternion {
     /// Matches Three.js r186 `Quaternion.toArray(array, offset)` in the valid native slice domain.
     #[inline]
     pub fn to_slice_offset<'a>(&self, array: &'a mut [f64], offset: usize) -> &'a mut [f64] {
-        assert!(offset + 4 <= array.len(), "destination slice too short for quaternion write");
+        assert!(
+            offset + 4 <= array.len(),
+            "destination slice too short for quaternion write"
+        );
         array[offset] = self.x;
         array[offset + 1] = self.y;
         array[offset + 2] = self.z;
@@ -630,10 +654,13 @@ impl Quaternion {
     }
 }
 
-
 impl fmt::Display for Quaternion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Quaternion({}, {}, {}, {})", self.x, self.y, self.z, self.w)
+        write!(
+            f,
+            "Quaternion({}, {}, {}, {})",
+            self.x, self.y, self.z, self.w
+        )
     }
 }
 
@@ -739,7 +766,11 @@ mod tests {
             Quaternion::multiply_quaternions_flat(&mut dst, 2, &src0, 0, &src1, 0);
         }));
         assert!(result.is_err(), "must panic when dst slice is too short");
-        assert_eq!(dst, [11.0, 22.0, 33.0, 44.0, 55.0], "dst must have zero partial mutation");
+        assert_eq!(
+            dst,
+            [11.0, 22.0, 33.0, 44.0, 55.0],
+            "dst must have zero partial mutation"
+        );
 
         let mut dst2 = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0];
         let src0_short = [1.0, 2.0];
@@ -747,7 +778,11 @@ mod tests {
             Quaternion::multiply_quaternions_flat(&mut dst2, 1, &src0_short, 0, &src1, 0);
         }));
         assert!(result2.is_err(), "must panic when src0 slice is too short");
-        assert_eq!(dst2, [11.0, 22.0, 33.0, 44.0, 55.0, 66.0], "dst must have zero partial mutation on invalid src0");
+        assert_eq!(
+            dst2,
+            [11.0, 22.0, 33.0, 44.0, 55.0, 66.0],
+            "dst must have zero partial mutation on invalid src0"
+        );
 
         let mut dst3 = [11.0, 22.0, 33.0, 44.0, 55.0, 66.0];
         let src1_short = [5.0, 6.0, 7.0];
@@ -755,7 +790,11 @@ mod tests {
             Quaternion::multiply_quaternions_flat(&mut dst3, 1, &src0, 0, &src1_short, 0);
         }));
         assert!(result3.is_err(), "must panic when src1 slice is too short");
-        assert_eq!(dst3, [11.0, 22.0, 33.0, 44.0, 55.0, 66.0], "dst must have zero partial mutation on invalid src1");
+        assert_eq!(
+            dst3,
+            [11.0, 22.0, 33.0, 44.0, 55.0, 66.0],
+            "dst must have zero partial mutation on invalid src1"
+        );
     }
 
     #[test]
@@ -799,14 +838,28 @@ mod tests {
         let res_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             q_err.from_slice_offset(&short_src, 2);
         }));
-        assert!(res_read.is_err(), "from_slice_offset must panic on out-of-range read");
-        assert_eq!(q_err, Quaternion::new(1.0, 2.0, 3.0, 4.0), "quaternion must have zero partial mutation on read failure");
+        assert!(
+            res_read.is_err(),
+            "from_slice_offset must panic on out-of-range read"
+        );
+        assert_eq!(
+            q_err,
+            Quaternion::new(1.0, 2.0, 3.0, 4.0),
+            "quaternion must have zero partial mutation on read failure"
+        );
 
         let mut short_dst = [10.0, 20.0, 30.0, 40.0, 50.0];
         let res_write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             q_to.to_slice_offset(&mut short_dst, 2);
         }));
-        assert!(res_write.is_err(), "to_slice_offset must panic on out-of-range write");
-        assert_eq!(short_dst, [10.0, 20.0, 30.0, 40.0, 50.0], "dst buffer must have zero partial mutation on write failure");
+        assert!(
+            res_write.is_err(),
+            "to_slice_offset must panic on out-of-range write"
+        );
+        assert_eq!(
+            short_dst,
+            [10.0, 20.0, 30.0, 40.0, 50.0],
+            "dst buffer must have zero partial mutation on write failure"
+        );
     }
 }

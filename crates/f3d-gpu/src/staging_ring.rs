@@ -9,9 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use f3d_core::layout::{
-    DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT, WRITE_BUFFER_ALIGNMENT,
-};
+use f3d_core::layout::{DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT, WRITE_BUFFER_ALIGNMENT};
 use f3d_core::ownership::{DataVersion, Epoch};
 
 /// Errors produced by [`StagingRing`].
@@ -73,21 +71,35 @@ impl fmt::Display for StagingRingError {
                 write!(f, "staging ring requires 2..=4 frame slots, got {slots}")
             }
             Self::InvalidRequest { bytes, alignment } => {
-                write!(f, "invalid staging allocation: bytes={bytes}, alignment={alignment}")
+                write!(
+                    f,
+                    "invalid staging allocation: bytes={bytes}, alignment={alignment}"
+                )
             }
             Self::NoActiveFrame => write!(f, "no active staging frame; call begin_frame() first"),
             Self::FrameAlreadyActive { active_slot } => {
-                write!(f, "staging frame slot {active_slot} is already active; call finish_frame() first")
+                write!(
+                    f,
+                    "staging frame slot {active_slot} is already active; call finish_frame() first"
+                )
             }
-            Self::InvalidEpoch { requested, last_started } => write!(
+            Self::InvalidEpoch {
+                requested,
+                last_started,
+            } => write!(
                 f,
                 "staging epoch {} must exceed last acquired epoch {}",
-                requested.get(), last_started.get()
+                requested.get(),
+                last_started.get()
             ),
-            Self::UnsubmittedCompletion { completed, last_submitted } => write!(
+            Self::UnsubmittedCompletion {
+                completed,
+                last_submitted,
+            } => write!(
                 f,
                 "completion epoch {} exceeds last submitted epoch {}",
-                completed.get(), last_submitted.get()
+                completed.get(),
+                last_submitted.get()
             ),
             Self::RingFull {
                 slots,
@@ -237,18 +249,23 @@ impl StagingRing {
 
         let slot = &mut self.slots[slot_idx];
         let remaining = self.slot_capacity.saturating_sub(slot.cursor);
-        let aligned_len = checked_align_up(bytes, min_align).ok_or(StagingRingError::FrameArenaExhausted {
-            requested: bytes,
-            remaining,
-        })?;
-        let offset = checked_align_up(slot.cursor, alignment).ok_or(StagingRingError::FrameArenaExhausted {
-            requested: aligned_len,
-            remaining,
-        })?;
-        let end = offset.checked_add(aligned_len).ok_or(StagingRingError::FrameArenaExhausted {
-            requested: aligned_len,
-            remaining,
-        })?;
+        let aligned_len =
+            checked_align_up(bytes, min_align).ok_or(StagingRingError::FrameArenaExhausted {
+                requested: bytes,
+                remaining,
+            })?;
+        let offset = checked_align_up(slot.cursor, alignment).ok_or(
+            StagingRingError::FrameArenaExhausted {
+                requested: aligned_len,
+                remaining,
+            },
+        )?;
+        let end = offset
+            .checked_add(aligned_len)
+            .ok_or(StagingRingError::FrameArenaExhausted {
+                requested: aligned_len,
+                remaining,
+            })?;
         if end > self.slot_capacity {
             return Err(StagingRingError::FrameArenaExhausted {
                 requested: aligned_len,
@@ -267,7 +284,10 @@ impl StagingRing {
 
     /// Marks the active frame slot as submitted and in flight on the GPU queue.
     pub fn finish_frame(&mut self) -> Result<(usize, u64), StagingRingError> {
-        let slot_idx = self.active_slot.take().ok_or(StagingRingError::NoActiveFrame)?;
+        let slot_idx = self
+            .active_slot
+            .take()
+            .ok_or(StagingRingError::NoActiveFrame)?;
         self.slots[slot_idx].in_flight_epoch = Some(self.active_epoch);
         self.last_submitted_epoch = self.active_epoch;
         Ok((slot_idx, self.slots[slot_idx].cursor))
@@ -276,7 +296,10 @@ impl StagingRing {
     /// Releases an unsubmitted frame. Callers must discard every encoded use of
     /// its slices before cancellation; submitted slots are never released here.
     pub fn cancel_frame(&mut self) -> Result<(usize, u64), StagingRingError> {
-        let slot_idx = self.active_slot.take().ok_or(StagingRingError::NoActiveFrame)?;
+        let slot_idx = self
+            .active_slot
+            .take()
+            .ok_or(StagingRingError::NoActiveFrame)?;
         let used = self.slots[slot_idx].cursor;
         self.slots[slot_idx].cursor = 0;
         Ok((slot_idx, used))
@@ -284,7 +307,10 @@ impl StagingRing {
 
     /// Retires all ring slots whose `in_flight_epoch <= completed_epoch` after
     /// `queue.onSubmittedWorkDone()` acknowledges GPU completion.
-    pub fn retire_completed_epoch(&mut self, completed_epoch: Epoch) -> Result<usize, StagingRingError> {
+    pub fn retire_completed_epoch(
+        &mut self,
+        completed_epoch: Epoch,
+    ) -> Result<usize, StagingRingError> {
         if completed_epoch > self.last_submitted_epoch {
             return Err(StagingRingError::UnsubmittedCompletion {
                 completed: completed_epoch,
@@ -307,7 +333,10 @@ impl StagingRing {
     /// Number of slots currently awaiting GPU completion.
     #[must_use]
     pub fn in_flight_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.in_flight_epoch.is_some()).count()
+        self.slots
+            .iter()
+            .filter(|s| s.in_flight_epoch.is_some())
+            .count()
     }
 }
 
@@ -372,7 +401,10 @@ mod tests {
         let mut ring = StagingRing::new(2, 1024).unwrap();
         ring.begin_frame(Epoch::new(1)).unwrap();
         let first = ring.allocate_write(64, 256, DataVersion::INITIAL).unwrap();
-        assert_eq!(ring.begin_frame(Epoch::new(2)), Err(StagingRingError::FrameAlreadyActive { active_slot: 0 }));
+        assert_eq!(
+            ring.begin_frame(Epoch::new(2)),
+            Err(StagingRingError::FrameAlreadyActive { active_slot: 0 })
+        );
         let second = ring.allocate_write(64, 256, DataVersion::INITIAL).unwrap();
         assert_eq!(first.frame_slot, second.frame_slot);
         assert_eq!(second.byte_offset, 256);
@@ -383,13 +415,21 @@ mod tests {
         assert_eq!(ring.cancel_frame().unwrap(), (1, 16));
         assert_eq!(ring.in_flight_count(), 1);
         assert_eq!(ring.begin_frame(Epoch::new(3)).unwrap(), 1);
-        assert_eq!(ring.allocate_write(16, 256, DataVersion::INITIAL).unwrap().byte_offset, 0);
+        assert_eq!(
+            ring.allocate_write(16, 256, DataVersion::INITIAL)
+                .unwrap()
+                .byte_offset,
+            0
+        );
     }
 
     #[test]
     fn retired_or_cancelled_epochs_cannot_be_reissued() {
         let mut ring = StagingRing::new(2, 1024).unwrap();
-        assert!(matches!(ring.begin_frame(Epoch::ZERO), Err(StagingRingError::InvalidEpoch { .. })));
+        assert!(matches!(
+            ring.begin_frame(Epoch::ZERO),
+            Err(StagingRingError::InvalidEpoch { .. })
+        ));
         ring.begin_frame(Epoch::new(5)).unwrap();
         ring.finish_frame().unwrap();
         assert!(matches!(
@@ -398,10 +438,16 @@ mod tests {
         ));
         assert_eq!(ring.in_flight_count(), 1);
         ring.retire_completed_epoch(Epoch::new(5)).unwrap();
-        assert!(matches!(ring.begin_frame(Epoch::new(5)), Err(StagingRingError::InvalidEpoch { .. })));
+        assert!(matches!(
+            ring.begin_frame(Epoch::new(5)),
+            Err(StagingRingError::InvalidEpoch { .. })
+        ));
         ring.begin_frame(Epoch::new(6)).unwrap();
         ring.cancel_frame().unwrap();
-        assert!(matches!(ring.begin_frame(Epoch::new(6)), Err(StagingRingError::InvalidEpoch { .. })));
+        assert!(matches!(
+            ring.begin_frame(Epoch::new(6)),
+            Err(StagingRingError::InvalidEpoch { .. })
+        ));
         ring.begin_frame(Epoch::new(7)).unwrap();
         ring.finish_frame().unwrap();
         assert_eq!(ring.retire_completed_epoch(Epoch::new(5)).unwrap(), 0);
@@ -416,7 +462,9 @@ mod tests {
             ring.allocate_write(u64::MAX, 4, DataVersion::INITIAL),
             Err(StagingRingError::FrameArenaExhausted { .. })
         ));
-        let huge = ring.allocate_write(u64::MAX - 3, 4, DataVersion::INITIAL).unwrap();
+        let huge = ring
+            .allocate_write(u64::MAX - 3, 4, DataVersion::INITIAL)
+            .unwrap();
         assert_eq!(huge.byte_offset, 0);
         assert!(matches!(
             ring.allocate_write(4, 256, DataVersion::INITIAL),

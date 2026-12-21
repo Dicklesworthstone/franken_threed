@@ -93,7 +93,10 @@ fn test_dependency_direction_forbids_browser_bindings_in_core_numeric_compiler_c
     ];
 
     for member in host_free_members {
-        let manifest_path = workspace_root.join("crates").join(member).join("Cargo.toml");
+        let manifest_path = workspace_root
+            .join("crates")
+            .join(member)
+            .join("Cargo.toml");
         let content = fs::read_to_string(&manifest_path)
             .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
         for forbidden in forbidden_crates {

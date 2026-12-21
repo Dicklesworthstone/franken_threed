@@ -93,8 +93,8 @@ fn test_transcendental_differential_against_v8_reference() {
 
     // Ordered list of known operations for consistent summary output
     const KNOWN_OPS: &[&str] = &[
-        "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "sqrt", "cbrt", "atan2",
-        "pow", "hypot",
+        "sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "sqrt", "cbrt", "atan2", "pow",
+        "hypot",
     ];
 
     let mut stats_map: [(&'static str, OpStats); 13] = [

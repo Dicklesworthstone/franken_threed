@@ -133,14 +133,18 @@ pub fn analyze_application_routes(
             exact_backend_count += 1;
             (
                 FeatureRoute::ExactBackend,
-                String::from("requires native WebGL context/handle; isolated to pinned upstream backend"),
+                String::from(
+                    "requires native WebGL context/handle; isolated to pinned upstream backend",
+                ),
                 None,
             )
         } else if req.is_host_or_tool_component {
             retained_js_count += 1;
             (
                 FeatureRoute::RetainedJs,
-                String::from("host/tool/control component executes via retained JS compatibility path"),
+                String::from(
+                    "host/tool/control component executes via retained JS compatibility path",
+                ),
                 None,
             )
         } else if req.uses_dynamic_shader_hook || !req.supports_static_specialization {
@@ -437,7 +441,11 @@ pub fn classify_renderer_sites(ir: &SemanticIr) -> Vec<RendererSiteDecision> {
                     site.constructor_name
                 )
             };
-            (SiteRouteClass::NewBackendEligible, FeatureRoute::GeneralWebGpu, msg)
+            (
+                SiteRouteClass::NewBackendEligible,
+                FeatureRoute::GeneralWebGpu,
+                msg,
+            )
         } else {
             let reason_list: Vec<String> = reasons.iter().map(|r| format!("{r:?}")).collect();
             let msg = format!(
@@ -445,7 +453,11 @@ pub fn classify_renderer_sites(ir: &SemanticIr) -> Vec<RendererSiteDecision> {
                 site.constructor_name,
                 reason_list.join(", ")
             );
-            (SiteRouteClass::ExactRequired, FeatureRoute::ExactBackend, msg)
+            (
+                SiteRouteClass::ExactRequired,
+                FeatureRoute::ExactBackend,
+                msg,
+            )
         };
 
         decisions.push(RendererSiteDecision {

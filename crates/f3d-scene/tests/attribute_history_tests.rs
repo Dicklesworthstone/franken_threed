@@ -9,7 +9,10 @@ fn t06_6_cpu_mutation_without_needs_update_never_uploads_and_subword_padding_use
     // 16-byte Uint8 color attribute (sub-word: element_bytes=1 -> auto-retains shadow!).
     let init = vec![10u8; 16];
     let mut attr = AttributeHistory::new(init.clone(), 1, 1, false);
-    assert!(attr.retains_shadow(), "Uint8 sub-word attribute must auto-retain shadow");
+    assert!(
+        attr.retains_shadow(),
+        "Uint8 sub-word attribute must auto-retain shadow"
+    );
 
     // Initial upload on replica 1 syncs full buffer & fires onUpload once.
     let first = attr.plan_and_commit_replica_upload(1, 16);
@@ -22,7 +25,10 @@ fn t06_6_cpu_mutation_without_needs_update_never_uploads_and_subword_padding_use
     attr.mutate_cpu_bytes(0, &[99, 88, 77, 66]);
     assert_eq!(attr.cpu_version(), 1);
     let noop = attr.plan_and_commit_replica_upload(1, 16);
-    assert!(noop.slices.is_empty(), "CPU mutation without needsUpdate must NEVER upload");
+    assert!(
+        noop.slices.is_empty(),
+        "CPU mutation without needsUpdate must NEVER upload"
+    );
     assert!(!noop.fire_on_upload);
 
     // Now request upload ONLY for odd byte offset 1 (1 byte: value 88)!
@@ -33,7 +39,10 @@ fn t06_6_cpu_mutation_without_needs_update_never_uploads_and_subword_padding_use
     let subword = attr.plan_and_commit_replica_upload(1, 16);
     assert_eq!(subword.slices.len(), 1);
     assert_eq!(subword.slices[0].byte_offset, 0);
-    assert_eq!(subword.slices[0].fill_source, UploadFillSource::ShadowGapFill);
+    assert_eq!(
+        subword.slices[0].fill_source,
+        UploadFillSource::ShadowGapFill
+    );
     assert_eq!(
         subword.slices[0].bytes,
         vec![10, 88, 10, 10],
@@ -58,7 +67,10 @@ fn t06_6_gap_coalescing_fills_from_shadow_or_splits_without_leaking_stale_cpu_ed
     let coalesced = with_shadow.plan_and_commit_replica_upload(1, 32);
     assert_eq!(coalesced.slices.len(), 1);
     assert_eq!(coalesced.slices[0].byte_offset, 0);
-    assert_eq!(coalesced.slices[0].fill_source, UploadFillSource::ShadowGapFill);
+    assert_eq!(
+        coalesced.slices[0].fill_source,
+        UploadFillSource::ShadowGapFill
+    );
     assert_eq!(&coalesced.slices[0].bytes[0..16], &[2u8; 16]);
     assert_eq!(
         &coalesced.slices[0].bytes[16..32],
@@ -78,12 +90,19 @@ fn t06_6_gap_coalescing_fills_from_shadow_or_splits_without_leaking_stale_cpu_ed
     no_shadow.request_upload();
 
     let split = no_shadow.plan_and_commit_replica_upload(1, 32);
-    assert_eq!(split.slices.len(), 2, "must split without shadow to preserve stale gap");
+    assert_eq!(
+        split.slices.len(),
+        2,
+        "must split without shadow to preserve stale gap"
+    );
     assert_eq!(split.slices[0].byte_offset, 0);
     assert_eq!(split.slices[0].bytes, vec![2u8; 16]);
     assert_eq!(split.slices[1].byte_offset, 32);
     assert_eq!(split.slices[1].bytes, vec![3u8; 16]);
-    assert_eq!(split.slices[1].fill_source, UploadFillSource::SplitToPreserveStale);
+    assert_eq!(
+        split.slices[1].fill_source,
+        UploadFillSource::SplitToPreserveStale
+    );
 }
 
 #[test]

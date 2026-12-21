@@ -19,7 +19,9 @@ use alloc::vec::Vec;
 
 use f3d_core::error::SourceSpan;
 
-use crate::ir::{ExprId, ExprKind, NumericOp, ObjectShape, SemanticIr, StmtId, StmtKind, UnboundSource, ValueId};
+use crate::ir::{
+    ExprId, ExprKind, NumericOp, ObjectShape, SemanticIr, StmtId, StmtKind, UnboundSource, ValueId,
+};
 
 const MAX_EVAL_DEPTH: usize = 64;
 

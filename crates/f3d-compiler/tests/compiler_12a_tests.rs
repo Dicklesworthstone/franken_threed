@@ -509,8 +509,8 @@ fn t12a1_bundle_reader_fuzz_2000_malformed_and_mutated_inputs_never_panic() {
                     2 => val["modules"]["m1"] = serde_json::json!(["not-an-object"]),
                     3 => val["entry_path"] = serde_json::Value::Null,
                     _ => {
-                        val["modules"]["m1"]["routing_facts"]["renderer_construction_sites"][0]
-                            ["source_span"] = serde_json::json!({"start":{"line":-1,"column":"x"}});
+                        val["modules"]["m1"]["routing_facts"]["renderer_construction_sites"][0]["source_span"] =
+                            serde_json::json!({"start":{"line":-1,"column":"x"}});
                     }
                 }
                 buf = serde_json::to_vec(&val).unwrap();
@@ -615,7 +615,10 @@ fn t12a2_adversarial_variants_refuse_with_exact_reasons_and_spans_forcing_js() {
     // Variant 1: captured alias to `position`
     {
         let mut ir = build_h1_update_loop_ir();
-        ir.objects.get_mut(f3d_compiler::ObjectId(0)).unwrap().has_captured_alias = true;
+        ir.objects
+            .get_mut(f3d_compiler::ObjectId(0))
+            .unwrap()
+            .has_captured_alias = true;
         let out = WorklistOptimizer::default().run(ir);
         assert_eq!(out.islands.admitted_count, 0);
         assert_eq!(out.islands.candidates[0].owner_mode, OwnerMode::Js);
@@ -630,7 +633,10 @@ fn t12a2_adversarial_variants_refuse_with_exact_reasons_and_spans_forcing_js() {
     // Variant 2: replaced `updateMatrixWorld`
     {
         let mut ir = build_h1_update_loop_ir();
-        ir.objects.get_mut(f3d_compiler::ObjectId(0)).unwrap().has_replaced_method = true;
+        ir.objects
+            .get_mut(f3d_compiler::ObjectId(0))
+            .unwrap()
+            .has_replaced_method = true;
         let out = WorklistOptimizer::default().run(ir);
         assert_eq!(out.islands.admitted_count, 0);
         assert!(
@@ -644,7 +650,10 @@ fn t12a2_adversarial_variants_refuse_with_exact_reasons_and_spans_forcing_js() {
     // Variant 3: Proxy-wrapped object
     {
         let mut ir = build_h1_update_loop_ir();
-        ir.objects.get_mut(f3d_compiler::ObjectId(0)).unwrap().is_proxy_wrapped = true;
+        ir.objects
+            .get_mut(f3d_compiler::ObjectId(0))
+            .unwrap()
+            .is_proxy_wrapped = true;
         let out = WorklistOptimizer::default().run(ir);
         assert_eq!(out.islands.admitted_count, 0);
         assert!(
@@ -666,7 +675,11 @@ fn t12a2_adversarial_variants_refuse_with_exact_reasons_and_spans_forcing_js() {
                 span: file_span("webgpu_performance_renderbundle.html", 315, 8),
             })
             .unwrap();
-        ir.functions.get_mut(f3d_compiler::FunctionId(0)).unwrap().effects.push(eid);
+        ir.functions
+            .get_mut(f3d_compiler::FunctionId(0))
+            .unwrap()
+            .effects
+            .push(eid);
         let out = WorklistOptimizer::default().run(ir);
         assert_eq!(out.islands.admitted_count, 0);
         assert!(
@@ -690,14 +703,19 @@ fn t12a2_adversarial_variants_refuse_with_exact_reasons_and_spans_forcing_js() {
                 span: file_span("webgpu_performance_renderbundle.html", 316, 8),
             })
             .unwrap();
-        ir.functions.get_mut(f3d_compiler::FunctionId(0)).unwrap().effects.push(eid);
+        ir.functions
+            .get_mut(f3d_compiler::FunctionId(0))
+            .unwrap()
+            .effects
+            .push(eid);
         let out = WorklistOptimizer::default().run(ir);
         assert_eq!(out.islands.admitted_count, 0);
         assert!(
             out.islands.candidates[0]
                 .refusals
                 .iter()
-                .any(|r| r.reason == IslandRefusalReason::ReflectiveAccess && r.span.start_line == 316)
+                .any(|r| r.reason == IslandRefusalReason::ReflectiveAccess
+                    && r.span.start_line == 316)
         );
     }
 
@@ -1077,40 +1095,41 @@ fn t12a7_counter_prologue_and_capture_advisory_never_eliminate_branches() {
 
 #[test]
 fn t12a6_irreversible_route_classification_covers_escapes_native_contracts_and_closed_sites() {
-    let make_single_site_ir = |ctor: &str, force_webgl: ForceWebGlState| -> (SemanticIr, ModuleId) {
-        let mut ir = SemanticIr::new("app.js");
-        let mid = ir
-            .modules
-            .push(IrModule {
-                id: String::from("app.js"),
-                source_path: String::from("app.js"),
-                content_hash: String::from("sha256:app"),
-                is_inline: false,
-                has_top_level_side_effects: false,
-                has_live_bindings: false,
-                imports: Vec::new(),
-                dynamic_imports: Vec::new(),
-                prototype_writes: Vec::new(),
-                classes: Vec::new(),
-                functions: Vec::new(),
-                span: file_span("app.js", 1, 1),
-            })
-            .unwrap();
-        let _ = ir.renderer_sites.push(RendererSite {
-            module: mid,
-            constructor_name: String::from(ctor),
-            force_webgl,
-            has_canvas_option: false,
-            has_opaque_gl_escapes: false,
-            has_native_context_access: false,
-            has_unresolved_context_access: false,
-            escaped_to_unknown_plugin: false,
-            is_unknown_subclass: !matches!(ctor, "WebGPURenderer" | "WebGLRenderer"),
-            escape_spans: Vec::new(),
-            span: file_span("app.js", 12, 18),
-        });
-        (ir, mid)
-    };
+    let make_single_site_ir =
+        |ctor: &str, force_webgl: ForceWebGlState| -> (SemanticIr, ModuleId) {
+            let mut ir = SemanticIr::new("app.js");
+            let mid = ir
+                .modules
+                .push(IrModule {
+                    id: String::from("app.js"),
+                    source_path: String::from("app.js"),
+                    content_hash: String::from("sha256:app"),
+                    is_inline: false,
+                    has_top_level_side_effects: false,
+                    has_live_bindings: false,
+                    imports: Vec::new(),
+                    dynamic_imports: Vec::new(),
+                    prototype_writes: Vec::new(),
+                    classes: Vec::new(),
+                    functions: Vec::new(),
+                    span: file_span("app.js", 1, 1),
+                })
+                .unwrap();
+            let _ = ir.renderer_sites.push(RendererSite {
+                module: mid,
+                constructor_name: String::from(ctor),
+                force_webgl,
+                has_canvas_option: false,
+                has_opaque_gl_escapes: false,
+                has_native_context_access: false,
+                has_unresolved_context_access: false,
+                escaped_to_unknown_plugin: false,
+                is_unknown_subclass: !matches!(ctor, "WebGPURenderer" | "WebGLRenderer"),
+                escape_spans: Vec::new(),
+                span: file_span("app.js", 12, 18),
+            });
+            (ir, mid)
+        };
 
     // 1. Closed WebGLRenderer (like H2) -> NewBackendEligible
     {
@@ -1119,7 +1138,10 @@ fn t12a6_irreversible_route_classification_covers_escapes_native_contracts_and_c
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].classification, SiteRouteClass::NewBackendEligible);
         assert_eq!(d[0].route, FeatureRoute::GeneralWebGpu);
-        assert_eq!(d[0].reasons, vec![SiteRouteReason::ClosedNewBackendEligible]);
+        assert_eq!(
+            d[0].reasons,
+            vec![SiteRouteReason::ClosedNewBackendEligible]
+        );
         assert!(d[0].reasoning.contains("Plan §5.12"));
     }
 
@@ -1157,7 +1179,10 @@ fn t12a6_irreversible_route_classification_covers_escapes_native_contracts_and_c
         });
         let d = classify_renderer_sites(&ir);
         assert_eq!(d[0].classification, SiteRouteClass::ExactRequired);
-        assert!(d[0].reasons.contains(&SiteRouteReason::SyncReadbackContract));
+        assert!(
+            d[0].reasons
+                .contains(&SiteRouteReason::SyncReadbackContract)
+        );
         assert!(d[0].spans.iter().any(|s| s.start_line == 88));
     }
 

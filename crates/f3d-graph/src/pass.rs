@@ -578,7 +578,11 @@ impl Draw {
         index_format: IndexFormat,
         base_vertex: i32,
     ) -> Self {
-        self.kind = DrawKind::Indexed { index_use_index, index_format, base_vertex };
+        self.kind = DrawKind::Indexed {
+            index_use_index,
+            index_format,
+            base_vertex,
+        };
         self
     }
 
@@ -594,23 +598,38 @@ impl Draw {
 
     /// Resolve and validate the selected index-buffer slice, without inspecting draw counts.
     pub fn index_buffer_use(&self) -> Result<&ResourceUse, &'static str> {
-        let DrawKind::Indexed { index_use_index, index_format, .. } = self.kind else {
+        let DrawKind::Indexed {
+            index_use_index,
+            index_format,
+            ..
+        } = self.kind
+        else {
             return Err("Draw does not select an index-buffer declaration");
         };
-        let usage = self.uses.get(index_use_index)
+        let usage = self
+            .uses
+            .get(index_use_index)
             .ok_or("Index use is outside the draw's declarations")?;
-        if usage.kind != ResourceKind::Buffer || usage.access != ResourceAccess::IndexBuffer
+        if usage.kind != ResourceKind::Buffer
+            || usage.access != ResourceAccess::IndexBuffer
             || usage.subresource != SubresourceRange::WholeBuffer
         {
             return Err("Selected index use must be a whole-buffer IndexBuffer read");
         }
-        if usage.resource_id.get() == 0 { return Err("Index-buffer ID must not be zero"); }
-        let size = usage.byte_size.ok_or("Index-buffer byte size must be explicit")?;
+        if usage.resource_id.get() == 0 {
+            return Err("Index-buffer ID must not be zero");
+        }
+        let size = usage
+            .byte_size
+            .ok_or("Index-buffer byte size must be explicit")?;
         let offset = usage.byte_offset.unwrap_or(0);
         if offset % index_format.byte_width() != 0 {
             return Err("Index-buffer offset must be aligned to its element width");
         }
-        if offset.checked_add(size).is_none_or(|end| end > (1u64 << 53) - 1) {
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > (1u64 << 53) - 1)
+        {
             return Err("Index-buffer byte range exceeds JavaScript's exact integer range");
         }
         Ok(usage)
@@ -618,14 +637,25 @@ impl Draw {
 
     /// Resolve the canonical indirect argument read for this draw's native command.
     pub fn indirect_buffer_use(&self) -> Result<Option<&ResourceUse>, &'static str> {
-        let Some(use_index) = self.indirect_use_index else { return Ok(None) };
+        let Some(use_index) = self.indirect_use_index else {
+            return Ok(None);
+        };
         let required_bytes = match self.kind {
             DrawKind::Direct => 16,
-            DrawKind::Indexed { .. } => { self.index_buffer_use()?; 20 }
-            DrawKind::Bundle { .. } => return Err("Render bundles cannot select indirect draw arguments"),
+            DrawKind::Indexed { .. } => {
+                self.index_buffer_use()?;
+                20
+            }
+            DrawKind::Bundle { .. } => {
+                return Err("Render bundles cannot select indirect draw arguments");
+            }
         };
-        if self.pipeline_id == 0 { return Err("Indirect draw pipeline ID must be non-zero"); }
-        let usage = self.uses.get(use_index)
+        if self.pipeline_id == 0 {
+            return Err("Indirect draw pipeline ID must be non-zero");
+        }
+        let usage = self
+            .uses
+            .get(use_index)
             .ok_or("Indirect use index is outside the draw's declarations")?;
         usage.validate_indirect_arguments(required_bytes)?;
         Ok(Some(usage))
@@ -811,7 +841,14 @@ impl Draw {
     #[must_use]
     pub const fn viewport_f32(&self) -> Option<[f32; 6]> {
         if let Some(vp) = self.viewport {
-            Some([vp[0] as f32, vp[1] as f32, vp[2] as f32, vp[3] as f32, 0.0, 1.0])
+            Some([
+                vp[0] as f32,
+                vp[1] as f32,
+                vp[2] as f32,
+                vp[3] as f32,
+                0.0,
+                1.0,
+            ])
         } else {
             None
         }
@@ -931,10 +968,16 @@ impl Dispatch {
     /// Resolve the authoritative indirect argument declaration, checking its
     /// twelve-byte range and the exact integer boundary used by the browser host.
     pub fn indirect_buffer_use(&self) -> Result<Option<&ResourceUse>, &'static str> {
-        let Some(use_index) = self.indirect_use_index else { return Ok(None) };
-        let usage = self.uses.get(use_index)
+        let Some(use_index) = self.indirect_use_index else {
+            return Ok(None);
+        };
+        let usage = self
+            .uses
+            .get(use_index)
             .ok_or("Indirect use index is outside the dispatch's declarations")?;
-        if self.pipeline_id == 0 { return Err("Indirect dispatch pipeline ID must be non-zero"); }
+        if self.pipeline_id == 0 {
+            return Err("Indirect dispatch pipeline ID must be non-zero");
+        }
         usage.validate_indirect_arguments(12)?;
         Ok(Some(usage))
     }
@@ -1009,13 +1052,25 @@ impl CopyCommand {
     /// unbounded range represented by `SubresourceRange` count zero. Width and
     /// height do not change the selected subresources or their overlap rules.
     pub(crate) fn has_empty_texture_layer_range(&self) -> bool {
-        matches!(self, Self::TextureToTexture { extent: [_, _, 0], .. })
+        matches!(
+            self,
+            Self::TextureToTexture {
+                extent: [_, _, 0],
+                ..
+            }
+        )
     }
 
     /// Extract the resources used by this copy command.
     pub fn all_uses(&self, version: DataVersion) -> (ResourceUse, ResourceUse) {
         match self {
-            Self::BufferToBuffer { src, src_offset, dst, dst_offset, size } => (
+            Self::BufferToBuffer {
+                src,
+                src_offset,
+                dst,
+                dst_offset,
+                size,
+            } => (
                 ResourceUse {
                     resource_id: *src,
                     kind: ResourceKind::Buffer,
@@ -1037,7 +1092,15 @@ impl CopyCommand {
                     canvas_epoch: None,
                 },
             ),
-            Self::TextureToTexture { src, src_mip, src_layer, dst, dst_mip, dst_layer, extent } => (
+            Self::TextureToTexture {
+                src,
+                src_mip,
+                src_layer,
+                dst,
+                dst_mip,
+                dst_layer,
+                extent,
+            } => (
                 ResourceUse {
                     resource_id: *src,
                     kind: ResourceKind::Texture,
@@ -1071,7 +1134,11 @@ impl CopyCommand {
                     canvas_epoch: None,
                 },
             ),
-            Self::TextureToBuffer { texture_id, buffer_id, .. } => (
+            Self::TextureToBuffer {
+                texture_id,
+                buffer_id,
+                ..
+            } => (
                 ResourceUse {
                     resource_id: *texture_id,
                     kind: ResourceKind::Texture,
@@ -1093,7 +1160,11 @@ impl CopyCommand {
                     canvas_epoch: None,
                 },
             ),
-            Self::BufferToTexture { buffer_id, texture_id, .. } => (
+            Self::BufferToTexture {
+                buffer_id,
+                texture_id,
+                ..
+            } => (
                 ResourceUse {
                     resource_id: *buffer_id,
                     kind: ResourceKind::Buffer,
@@ -1259,7 +1330,8 @@ impl Pass {
         uses: Vec<ResourceUse>,
     ) -> Self {
         let draw_id = self.draws.len() as u32;
-        self.draws.push(Draw::new_bundle(draw_id, bundle_id, pipeline_id, uses));
+        self.draws
+            .push(Draw::new_bundle(draw_id, bundle_id, pipeline_id, uses));
         self
     }
 

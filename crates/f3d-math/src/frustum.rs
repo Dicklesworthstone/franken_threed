@@ -3,12 +3,12 @@
 //! Frustums define a camera's viewing volume enclosed by 6 planes (Right, Left,
 //! Bottom, Top, Far, Near). They are used for visibility determination and view-frustum culling.
 
-use core::fmt;
 use crate::box3::Box3;
 use crate::matrix4::{CoordinateSystem, Matrix4};
 use crate::plane::Plane;
 use crate::sphere::Sphere;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// 3D frustum enclosed by six boundary planes matching Three.js r186 `Frustum`.
 ///
@@ -82,28 +82,58 @@ impl Frustum {
         reversed_depth: bool,
     ) -> &mut Self {
         let me = &m.elements;
-        let me0 = me[0];   let me1 = me[1];   let me2 = me[2];   let me3 = me[3];
-        let me4 = me[4];   let me5 = me[5];   let me6 = me[6];   let me7 = me[7];
-        let me8 = me[8];   let me9 = me[9];   let me10 = me[10]; let me11 = me[11];
-        let me12 = me[12]; let me13 = me[13]; let me14 = me[14]; let me15 = me[15];
+        let me0 = me[0];
+        let me1 = me[1];
+        let me2 = me[2];
+        let me3 = me[3];
+        let me4 = me[4];
+        let me5 = me[5];
+        let me6 = me[6];
+        let me7 = me[7];
+        let me8 = me[8];
+        let me9 = me[9];
+        let me10 = me[10];
+        let me11 = me[11];
+        let me12 = me[12];
+        let me13 = me[13];
+        let me14 = me[14];
+        let me15 = me[15];
 
-        self.planes[0].set_components(me3 - me0, me7 - me4, me11 - me8, me15 - me12).normalize();
-        self.planes[1].set_components(me3 + me0, me7 + me4, me11 + me8, me15 + me12).normalize();
-        self.planes[2].set_components(me3 + me1, me7 + me5, me11 + me9, me15 + me13).normalize();
-        self.planes[3].set_components(me3 - me1, me7 - me5, me11 - me9, me15 - me13).normalize();
+        self.planes[0]
+            .set_components(me3 - me0, me7 - me4, me11 - me8, me15 - me12)
+            .normalize();
+        self.planes[1]
+            .set_components(me3 + me0, me7 + me4, me11 + me8, me15 + me12)
+            .normalize();
+        self.planes[2]
+            .set_components(me3 + me1, me7 + me5, me11 + me9, me15 + me13)
+            .normalize();
+        self.planes[3]
+            .set_components(me3 - me1, me7 - me5, me11 - me9, me15 - me13)
+            .normalize();
 
         if reversed_depth {
-            self.planes[4].set_components(me2, me6, me10, me14).normalize();
-            self.planes[5].set_components(me3 - me2, me7 - me6, me11 - me10, me15 - me14).normalize();
+            self.planes[4]
+                .set_components(me2, me6, me10, me14)
+                .normalize();
+            self.planes[5]
+                .set_components(me3 - me2, me7 - me6, me11 - me10, me15 - me14)
+                .normalize();
         } else {
-            self.planes[4].set_components(me3 - me2, me7 - me6, me11 - me10, me15 - me14).normalize();
+            self.planes[4]
+                .set_components(me3 - me2, me7 - me6, me11 - me10, me15 - me14)
+                .normalize();
 
             match coordinate_system {
                 CoordinateSystem::WebGL => {
-                    self.planes[5].set_components(me3 + me2, me7 + me6, me11 + me10, me15 + me14).normalize();
+                    self.planes[5]
+                        .set_components(me3 + me2, me7 + me6, me11 + me10, me15 + me14)
+                        .normalize();
                 }
                 CoordinateSystem::WebGPU => {
-                    self.planes[5].set_components(me2, me6, me10, me14).normalize();
+                    self.planes[5]
+                        .set_components(me2, me6, me10, me14)
+                        .normalize();
                 }
             }
         }
@@ -159,9 +189,21 @@ impl Frustum {
     #[inline]
     pub fn intersects_box(&self, b: &Box3) -> bool {
         for plane in &self.planes {
-            let vx = if plane.normal.x > 0.0 { b.max.x } else { b.min.x };
-            let vy = if plane.normal.y > 0.0 { b.max.y } else { b.min.y };
-            let vz = if plane.normal.z > 0.0 { b.max.z } else { b.min.z };
+            let vx = if plane.normal.x > 0.0 {
+                b.max.x
+            } else {
+                b.min.x
+            };
+            let vy = if plane.normal.y > 0.0 {
+                b.max.y
+            } else {
+                b.min.y
+            };
+            let vz = if plane.normal.z > 0.0 {
+                b.max.z
+            } else {
+                b.min.z
+            };
             let v = Vector3::new(vx, vy, vz);
 
             if plane.distance_to_point(&v) < 0.0 {

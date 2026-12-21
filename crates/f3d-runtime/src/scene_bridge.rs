@@ -103,7 +103,10 @@ impl SceneCoreBridge {
             )
             .map_err(|e| e.to_string())?;
         self.scene
-            .set_local_bound(handle, Sphere::new(Vector3::new(0.0, 0.0, 0.0), local_radius))
+            .set_local_bound(
+                handle,
+                Sphere::new(Vector3::new(0.0, 0.0, 0.0), local_radius),
+            )
             .map_err(|e| e.to_string())?;
         self.handles.push(handle);
         Ok(idx)
@@ -197,7 +200,10 @@ impl SceneCoreBridge {
         if let Some(pending) = &self.pending_upload {
             return Ok(SceneState::serialize_affine_deltas(&pending.deltas));
         }
-        let _stats = self.scene.propagate_transforms().map_err(|e| e.to_string())?;
+        let _stats = self
+            .scene
+            .propagate_transforms()
+            .map_err(|e| e.to_string())?;
         let deltas = self
             .scene
             .collect_dirty_affine_deltas()
@@ -235,7 +241,9 @@ impl SceneCoreBridge {
     }
 
     fn validate_pending_upload(&self, epoch: u64, byte_offset: u32) -> Result<(), String> {
-        let pending = self.pending_upload.as_ref()
+        let pending = self
+            .pending_upload
+            .as_ref()
             .ok_or_else(|| "no pending transform upload".to_string())?;
         if pending.epoch != epoch || pending.byte_offset != byte_offset {
             return Err("stale transform upload acknowledgement".to_string());
@@ -246,7 +254,11 @@ impl SceneCoreBridge {
     /// Acknowledges only the captured transform versions after the host has
     /// successfully staged their bytes. Cancel the frame if its destination
     /// copies are abandoned before submission.
-    pub fn acknowledge_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), String> {
+    pub fn acknowledge_staging_upload(
+        &mut self,
+        epoch: u64,
+        byte_offset: u32,
+    ) -> Result<(), String> {
         self.total_wasm_calls += 1;
         self.validate_pending_upload(epoch, byte_offset)?;
         if let Some(pending) = self.pending_upload.take() {
@@ -305,7 +317,9 @@ impl SceneCoreBridge {
     pub fn finish_frame(&mut self) -> Result<[u32; 2], String> {
         self.total_wasm_calls += 1;
         if self.pending_upload.is_some() {
-            return Err("cannot submit a frame with an unacknowledged transform upload".to_string());
+            return Err(
+                "cannot submit a frame with an unacknowledged transform upload".to_string(),
+            );
         }
         let (slot, used) = self.staging.finish_frame().map_err(|e| e.to_string())?;
         self.active_frame_slot = None;
@@ -441,7 +455,10 @@ pub struct WasmSceneCoreBridge {
 impl WasmSceneCoreBridge {
     /// Creates a new browser Wasm scene + 3-frame staging ring bridge.
     #[wasm_bindgen(constructor)]
-    pub fn new(node_capacity: u32, staging_slot_bytes: u32) -> Result<WasmSceneCoreBridge, JsValue> {
+    pub fn new(
+        node_capacity: u32,
+        staging_slot_bytes: u32,
+    ) -> Result<WasmSceneCoreBridge, JsValue> {
         let inner = SceneCoreBridge::new(node_capacity as usize, staging_slot_bytes as u64)
             .map_err(|e| JsValue::from_str(&e))?;
         Ok(Self { inner })
@@ -465,7 +482,20 @@ impl WasmSceneCoreBridge {
         local_radius: f64,
     ) -> Result<u32, JsValue> {
         self.inner
-            .add_node(parent_idx, tx, ty, tz, rx, ry, rz, rw, sx, sy, sz, local_radius)
+            .add_node(
+                parent_idx,
+                tx,
+                ty,
+                tz,
+                rx,
+                ry,
+                rz,
+                rw,
+                sx,
+                sy,
+                sz,
+                local_radius,
+            )
             .map_err(|e| JsValue::from_str(&e))
     }
 
@@ -512,24 +542,36 @@ impl WasmSceneCoreBridge {
     }
 
     /// Accepts the captured upload after successful host staging and copy encoding.
-    pub fn acknowledge_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), JsValue> {
-        self.inner.acknowledge_staging_upload(epoch, byte_offset)
+    pub fn acknowledge_staging_upload(
+        &mut self,
+        epoch: u64,
+        byte_offset: u32,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .acknowledge_staging_upload(epoch, byte_offset)
             .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Discards an unacknowledged upload so its dirty transforms can be recaptured.
     pub fn discard_staging_upload(&mut self, epoch: u64, byte_offset: u32) -> Result<(), JsValue> {
-        self.inner.discard_staging_upload(epoch, byte_offset)
+        self.inner
+            .discard_staging_upload(epoch, byte_offset)
             .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Requests a complete upload when persistent transform residency changes.
     pub fn invalidate_scene_uploads(&mut self) -> Result<(), JsValue> {
-        self.inner.invalidate_scene_uploads().map_err(|e| JsValue::from_str(&e))
+        self.inner
+            .invalidate_scene_uploads()
+            .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Allocates a strictly disjoint 256-byte-aligned uniform upload slice `[slot, offset, len]`.
-    pub fn stage_uniform_slice(&mut self, byte_len: u32, version: u64) -> Result<Vec<u32>, JsValue> {
+    pub fn stage_uniform_slice(
+        &mut self,
+        byte_len: u32,
+        version: u64,
+    ) -> Result<Vec<u32>, JsValue> {
         self.inner
             .stage_uniform_slice(byte_len, version)
             .map(|a| a.to_vec())
@@ -546,13 +588,16 @@ impl WasmSceneCoreBridge {
 
     /// Cancels an unsubmitted frame after its encoded uses have been discarded.
     pub fn cancel_frame(&mut self) -> Result<Vec<u32>, JsValue> {
-        self.inner.cancel_frame().map(|a| a.to_vec())
+        self.inner
+            .cancel_frame()
+            .map(|a| a.to_vec())
             .map_err(|e| JsValue::from_str(&e))
     }
 
     /// Retires all staging slots whose epoch `<= completed_epoch`.
     pub fn retire_completed_epoch(&mut self, completed_epoch: u64) -> Result<u32, JsValue> {
-        self.inner.retire_completed_epoch(completed_epoch)
+        self.inner
+            .retire_completed_epoch(completed_epoch)
             .map_err(|e| JsValue::from_str(&e))
     }
 
@@ -636,7 +681,20 @@ mod tests {
             .add_node(-1, 10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0)
             .unwrap();
         let child = bridge
-            .add_node(root as i32, 0.0, 5.0, -2.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.5)
+            .add_node(
+                root as i32,
+                0.0,
+                5.0,
+                -2.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+                1.0,
+                0.5,
+            )
             .unwrap();
         let static_node = bridge
             .add_node(-1, -4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0)
@@ -698,7 +756,9 @@ mod tests {
     }
 
     fn translated_root(bridge: &mut SceneCoreBridge, x: f64) -> u32 {
-        bridge.add_node(-1, x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0).unwrap()
+        bridge
+            .add_node(-1, x, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0)
+            .unwrap()
     }
 
     #[test]
@@ -715,7 +775,9 @@ mod tests {
         assert!(cpu > gpu, "packing is not acknowledgement");
         assert!(bridge.finish_frame().is_err());
         assert!(bridge.begin_frame(2).is_err());
-        bridge.set_trs(node, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0).unwrap();
+        bridge
+            .set_trs(node, 9.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+            .unwrap();
         assert_eq!(bridge.propagate_and_pack_staging().unwrap(), first);
         assert_eq!(bridge.last_staging_meta(), meta);
         assert!(bridge.acknowledge_staging_upload(2, 0).is_err());
@@ -756,7 +818,9 @@ mod tests {
         bridge.finish_frame().unwrap();
 
         bridge.begin_frame(2).unwrap();
-        bridge.set_trs(0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0).unwrap();
+        bridge
+            .set_trs(0, 7.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0)
+            .unwrap();
         let update = bridge.propagate_and_pack_staging().unwrap();
         assert_ne!(initial, update);
         bridge.acknowledge_staging_upload(2, 0).unwrap();

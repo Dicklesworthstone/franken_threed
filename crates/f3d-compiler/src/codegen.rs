@@ -10,9 +10,7 @@ use core::fmt;
 use f3d_core::capability::DeviceLimits;
 use f3d_graph::plan::ExecutionPlan;
 use f3d_scene::SceneState;
-use f3d_shader::{
-    MaterialFeatureFlags, ShaderError, SpecializedShader, emit_specialized_pbr_wgsl,
-};
+use f3d_shader::{MaterialFeatureFlags, ShaderError, SpecializedShader, emit_specialized_pbr_wgsl};
 
 use crate::route::{ImportRequirement, RoutePlan, VisualPresetMode, analyze_application_routes};
 
@@ -146,10 +144,12 @@ pub fn compile_specialized_app(
             existing.shared_by_materials.push(mat.label.clone());
             continue;
         }
-        let spec: SpecializedShader = emit_specialized_pbr_wgsl(effective_flags, limits)
-            .map_err(|error| CompilerError::Shader {
-                material: mat.label.clone(),
-                error,
+        let spec: SpecializedShader =
+            emit_specialized_pbr_wgsl(effective_flags, limits).map_err(|error| {
+                CompilerError::Shader {
+                    material: mat.label.clone(),
+                    error,
+                }
             })?;
 
         let mut shared = Vec::new();
@@ -216,7 +216,10 @@ mod tests {
         assert_eq!(parity_plan.retained_js_count, 1);
         assert_eq!(parity_plan.exact_backend_count, 0);
         assert!(parity_plan.allow_parity_benchmark_claim);
-        assert_eq!(parity_plan.decisions[0].route, FeatureRoute::SpecializedWebGpu);
+        assert_eq!(
+            parity_plan.decisions[0].route,
+            FeatureRoute::SpecializedWebGpu
+        );
         assert_eq!(parity_plan.decisions[1].route, FeatureRoute::GeneralWebGpu);
         assert_eq!(parity_plan.decisions[2].route, FeatureRoute::RetainedJs);
 
@@ -267,9 +270,18 @@ mod tests {
             .union(MaterialFeatureFlags::INSTANCING)
             .union(MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN);
         let mats = vec![
-            MaterialSpec { label: String::from("wall_a"), flags: base_flags },
-            MaterialSpec { label: String::from("wall_b"), flags: base_flags },
-            MaterialSpec { label: String::from("foliage"), flags: instanced_flags },
+            MaterialSpec {
+                label: String::from("wall_a"),
+                flags: base_flags,
+            },
+            MaterialSpec {
+                label: String::from("wall_b"),
+                flags: base_flags,
+            },
+            MaterialSpec {
+                label: String::from("foliage"),
+                flags: instanced_flags,
+            },
         ];
         let reqs = vec![ImportRequirement {
             symbol: String::from("MeshStandardMaterial"),
@@ -295,9 +307,16 @@ mod tests {
         assert_eq!(artifact.graph_segment_count, graph_plan.segment_count());
         // wall_a and wall_b share identical MaterialFeatureFlags -> deduplicated to 2 pipelines!
         assert_eq!(artifact.pipelines.len(), 2);
-        assert_eq!(artifact.pipelines[0].shared_by_materials, vec!["wall_a", "wall_b"]);
+        assert_eq!(
+            artifact.pipelines[0].shared_by_materials,
+            vec!["wall_a", "wall_b"]
+        );
         assert_eq!(artifact.pipelines[1].shared_by_materials, vec!["foliage"]);
-        assert!(artifact.pipelines[1].wgsl.contains("@builtin(instance_index)"));
+        assert!(
+            artifact.pipelines[1]
+                .wgsl
+                .contains("@builtin(instance_index)")
+        );
     }
 
     #[test]
@@ -326,13 +345,26 @@ mod tests {
             .union(MaterialFeatureFlags::METALLIC_ROUGHNESS_MAP);
         let cutout_lit = lit_base.union(MaterialFeatureFlags::ALPHA_TEST);
         let unlit_base = MaterialFeatureFlags::ALBEDO_MAP;
-        let depth_pass = MaterialFeatureFlags::DEPTH_ONLY_PREPASS.union(MaterialFeatureFlags::INSTANCING);
+        let depth_pass =
+            MaterialFeatureFlags::DEPTH_ONLY_PREPASS.union(MaterialFeatureFlags::INSTANCING);
 
         let mats = vec![
-            MaterialSpec { label: String::from("hero_pbr"), flags: lit_base },
-            MaterialSpec { label: String::from("foliage_cutout"), flags: cutout_lit },
-            MaterialSpec { label: String::from("emissive_sign"), flags: unlit_base },
-            MaterialSpec { label: String::from("depth_prepass"), flags: depth_pass },
+            MaterialSpec {
+                label: String::from("hero_pbr"),
+                flags: lit_base,
+            },
+            MaterialSpec {
+                label: String::from("foliage_cutout"),
+                flags: cutout_lit,
+            },
+            MaterialSpec {
+                label: String::from("emissive_sign"),
+                flags: unlit_base,
+            },
+            MaterialSpec {
+                label: String::from("depth_prepass"),
+                flags: depth_pass,
+            },
         ];
         let reqs = vec![
             ImportRequirement {
@@ -355,10 +387,26 @@ mod tests {
         let limits = DeviceLimits::default_webgpu_limits();
 
         // 1. Parity keeps exact base flags with zero MRT/CSM3/EON/AA injection and permits parity benchmark claims.
-        let parity_a = compile_specialized_app("mixed_scene", VisualPresetMode::Parity, &reqs, &mats, &scene, &graph_plan, &limits)
-            .expect("parity compile");
-        let parity_b = compile_specialized_app("mixed_scene", VisualPresetMode::Parity, &reqs, &mats, &scene, &graph_plan, &limits)
-            .expect("parity repeat compile");
+        let parity_a = compile_specialized_app(
+            "mixed_scene",
+            VisualPresetMode::Parity,
+            &reqs,
+            &mats,
+            &scene,
+            &graph_plan,
+            &limits,
+        )
+        .expect("parity compile");
+        let parity_b = compile_specialized_app(
+            "mixed_scene",
+            VisualPresetMode::Parity,
+            &reqs,
+            &mats,
+            &scene,
+            &graph_plan,
+            &limits,
+        )
+        .expect("parity repeat compile");
         assert!(parity_a.route_plan.allow_parity_benchmark_claim);
         assert_eq!(parity_a.route_plan.specialized_count, 1);
         assert_eq!(parity_a.route_plan.general_webgpu_count, 1);
@@ -370,8 +418,16 @@ mod tests {
 
         // 2. Studio & Cinematic augment lit/unlit pipelines deterministically and block parity benchmark claims.
         for preset in [VisualPresetMode::Studio, VisualPresetMode::Cinematic] {
-            let art = compile_specialized_app("mixed_scene", preset, &reqs, &mats, &scene, &graph_plan, &limits)
-                .expect("preset compile");
+            let art = compile_specialized_app(
+                "mixed_scene",
+                preset,
+                &reqs,
+                &mats,
+                &scene,
+                &graph_plan,
+                &limits,
+            )
+            .expect("preset compile");
             assert!(!art.route_plan.allow_parity_benchmark_claim);
             assert_eq!(art.pipelines.len(), 4);
 
@@ -381,22 +437,47 @@ mod tests {
             assert!(hero.flags.contains(MaterialFeatureFlags::MOTION_VECTORS));
             assert!(hero.flags.contains(MaterialFeatureFlags::SHADOW_CSM_PCSS));
             assert!(hero.flags.contains(MaterialFeatureFlags::EON_DIFFUSE));
-            assert!(hero.flags.contains(MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN));
-            assert!(hero.flags.contains(MaterialFeatureFlags::MULTI_SCATTERING_GGX));
-            assert!(hero.flags.contains(MaterialFeatureFlags::HORIZON_SPECULAR_OCCLUSION));
+            assert!(
+                hero.flags
+                    .contains(MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN)
+            );
+            assert!(
+                hero.flags
+                    .contains(MaterialFeatureFlags::MULTI_SCATTERING_GGX)
+            );
+            assert!(
+                hero.flags
+                    .contains(MaterialFeatureFlags::HORIZON_SPECULAR_OCCLUSION)
+            );
             assert!(hero.wgsl.contains("struct FragmentOutput"));
             assert!(hero.wgsl.contains("csm3_projected_shadow"));
             assert!(hero.wgsl.contains("f3d_eon_diffuse_brdf"));
             assert!(hero.wgsl.contains("object_xform.prev_model"));
 
             // Alpha-test cutout receives hashed alpha in studio/cinematic.
-            assert!(art.pipelines[1].flags.contains(MaterialFeatureFlags::HASHED_ALPHA));
+            assert!(
+                art.pipelines[1]
+                    .flags
+                    .contains(MaterialFeatureFlags::HASHED_ALPHA)
+            );
             assert!(art.pipelines[1].wgsl.contains("f3d_hashed_alpha_3d"));
 
             // Unlit receives Thin-MRT + motion without lit-only features.
-            assert!(art.pipelines[2].flags.contains(MaterialFeatureFlags::GBUFFER_MRT));
-            assert!(!art.pipelines[2].flags.contains(MaterialFeatureFlags::EON_DIFFUSE));
-            assert!(!art.pipelines[2].flags.contains(MaterialFeatureFlags::SHADOW_CSM_PCSS));
+            assert!(
+                art.pipelines[2]
+                    .flags
+                    .contains(MaterialFeatureFlags::GBUFFER_MRT)
+            );
+            assert!(
+                !art.pipelines[2]
+                    .flags
+                    .contains(MaterialFeatureFlags::EON_DIFFUSE)
+            );
+            assert!(
+                !art.pipelines[2]
+                    .flags
+                    .contains(MaterialFeatureFlags::SHADOW_CSM_PCSS)
+            );
 
             // Depth-only prepass remains stripped and identical to parity.
             assert_eq!(art.pipelines[3].flags, depth_pass);
@@ -542,16 +623,25 @@ mod tests {
 
         assert_eq!(lights[0].object, sun);
         assert_eq!(lights[0].kind, LightKind::Directional);
-        assert!(lights[0].is_static, "unmutated directional sun must be static");
+        assert!(
+            lights[0].is_static,
+            "unmutated directional sun must be static"
+        );
         assert!(lights[0].casts_shadow);
 
         assert_eq!(lights[1].object, moving_point);
         assert_eq!(lights[1].kind, LightKind::Point);
-        assert!(!lights[1].is_static, "animated torch light must be classified dynamic");
+        assert!(
+            !lights[1].is_static,
+            "animated torch light must be classified dynamic"
+        );
         assert_eq!(lights[1].mutated_properties, vec!["position.x"]);
 
         assert_eq!(lights[2].object, ambient);
         assert!(lights[2].is_static);
-        assert!(!lights[2].casts_shadow, "AmbientLight must not report casts_shadow");
+        assert!(
+            !lights[2].casts_shadow,
+            "AmbientLight must not report casts_shadow"
+        );
     }
 }

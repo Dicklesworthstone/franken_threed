@@ -9,9 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::manifest::{
-    AssetManifest, AssetSourceSpan, normalize_logical_path, split_uri_parts,
-};
+use crate::manifest::{AssetManifest, AssetSourceSpan, normalize_logical_path, split_uri_parts};
 
 /// Classification of a URL or dynamic-import expression discovered during analysis.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,11 +132,7 @@ pub enum CaptureRequestDisposition {
 impl CaptureNetworkPolicy {
     /// Evaluates a single network request captured during sandboxed build-time discovery.
     #[must_use]
-    pub fn evaluate_request(
-        &self,
-        url: &str,
-        has_credentials: bool,
-    ) -> CaptureRequestDisposition {
+    pub fn evaluate_request(&self, url: &str, has_credentials: bool) -> CaptureRequestDisposition {
         if self.forbid_credentials && has_credentials {
             return CaptureRequestDisposition::Blocked(format!(
                 "credentials/cookies forbidden during sandboxed capture for '{url}'"
@@ -163,9 +157,7 @@ impl CaptureNetworkPolicy {
         }
 
         // Authority terminates at '/', '?', or '#' per RFC 3986 (prevents `http://127.0.0.1?x=` bypass).
-        let authority_end = rest
-            .find(['/', '?', '#'])
-            .unwrap_or(rest.len());
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..authority_end];
         if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
             return CaptureRequestDisposition::Blocked(format!(
@@ -331,7 +323,10 @@ pub fn validate_strict_closure(
 
     // 2. External model index locking (Sponza rule: no unlocked mutable branch URLs!)
     for lock in external_indexes {
-        if lock.leaves_mutable_branch_url || contains_mutable_branch_ref(&lock.index_url) && lock.pinned_index_hash.trim().is_empty() {
+        if lock.leaves_mutable_branch_url
+            || contains_mutable_branch_ref(&lock.index_url)
+                && lock.pinned_index_hash.trim().is_empty()
+        {
             violations.push(ClosureViolation {
                 kind: String::from("mutable_external_index"),
                 span: None,
@@ -347,7 +342,10 @@ pub fn validate_strict_closure(
             violations.push(ClosureViolation {
                 kind: String::from("mutable_external_index"),
                 span: None,
-                detail: format!("external model index '{}' has an empty pinned_index_hash", lock.index_url),
+                detail: format!(
+                    "external model index '{}' has an empty pinned_index_hash",
+                    lock.index_url
+                ),
                 hint: String::from("record the content digest of the fetched index JSON"),
             });
         }
@@ -374,7 +372,9 @@ pub fn validate_strict_closure(
                             "locked external index '{}' contains path-escaping entry '{}'",
                             lock.index_url, entry
                         ),
-                        hint: String::from("keep locked index entry paths inside logical project root"),
+                        hint: String::from(
+                            "keep locked index entry paths inside logical project root",
+                        ),
                     });
                 }
             }
@@ -510,7 +510,10 @@ fn parse_host_from_authority(authority: &str) -> Option<&str> {
             return Some(host);
         }
         let port = rest.strip_prefix(':')?;
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err() {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err()
+        {
             return None;
         }
         return Some(host);
@@ -572,8 +575,7 @@ fn is_private_or_metadata_host(host: &str) -> bool {
         // Short-form numeric IPv4 (e.g. `127.1`, `10.0.1`) is non-standard and routinely
         // used to bypass allowlists; resolve its first octet and block private/all ambiguous forms.
         if let Some(first) = parse_ipv4_part(parts[0])
-            && (first <= 255
-                && is_private_ipv4_octets([first as u8, 0, 0, 0])
+            && (first <= 255 && is_private_ipv4_octets([first as u8, 0, 0, 0])
                 || first == 169
                 || first == 172
                 || first == 192

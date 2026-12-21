@@ -27,7 +27,10 @@ fn t10_7_preprocessing_legality_enforces_proofs_and_forbids_observable_or_lossy_
         texture_preservation: None,
     });
     assert!(glb_ok.allowed);
-    assert_eq!(glb_ok.proof_ref.as_deref(), Some("evidence/10.7/hero_semantic_eq.json"));
+    assert_eq!(
+        glb_ok.proof_ref.as_deref(),
+        Some("evidence/10.7/hero_semantic_eq.json")
+    );
 
     let glb_no_proof = decide_asset_preprocessing(&AssetPreprocessRequest {
         asset_uri: "models/hero.gltf".into(),
@@ -124,8 +127,14 @@ fn t10_7_async_callback_order_and_dedupe_instance_isolation() {
         asset_uri: "models/a.glb".into(),
         originally_async: true,
         events: vec![
-            LoaderCallbackEvent { kind: LoaderEventKind::OnProgress, turn_index: 1 },
-            LoaderCallbackEvent { kind: LoaderEventKind::OnLoad, turn_index: 2 },
+            LoaderCallbackEvent {
+                kind: LoaderEventKind::OnProgress,
+                turn_index: 1,
+            },
+            LoaderCallbackEvent {
+                kind: LoaderEventKind::OnLoad,
+                turn_index: 2,
+            },
         ],
     };
     assert!(verify_async_loader_contract(&ok_trace).valid);
@@ -134,7 +143,10 @@ fn t10_7_async_callback_order_and_dedupe_instance_isolation() {
     let sync_bad = AsyncLoaderTrace {
         asset_uri: "models/a.glb".into(),
         originally_async: true,
-        events: vec![LoaderCallbackEvent { kind: LoaderEventKind::OnLoad, turn_index: 0 }],
+        events: vec![LoaderCallbackEvent {
+            kind: LoaderEventKind::OnLoad,
+            turn_index: 0,
+        }],
     };
     let sync_v = verify_async_loader_contract(&sync_bad);
     assert!(!sync_v.valid);
@@ -145,8 +157,14 @@ fn t10_7_async_callback_order_and_dedupe_instance_isolation() {
         asset_uri: "models/a.glb".into(),
         originally_async: true,
         events: vec![
-            LoaderCallbackEvent { kind: LoaderEventKind::OnLoad, turn_index: 1 },
-            LoaderCallbackEvent { kind: LoaderEventKind::OnProgress, turn_index: 2 },
+            LoaderCallbackEvent {
+                kind: LoaderEventKind::OnLoad,
+                turn_index: 1,
+            },
+            LoaderCallbackEvent {
+                kind: LoaderEventKind::OnProgress,
+                turn_index: 2,
+            },
         ],
     };
     assert!(!verify_async_loader_contract(&late_progress).valid);
@@ -189,7 +207,10 @@ fn t10_7_codec_closure_auto_includes_runtime_decoders_on_file_input() {
     // App with <input type="file"> and reachable GLTF+Draco+KTX2+Meshopt MUST ship all runtime codecs
     // even if static assets were predecoded!
     let file_input_app = compute_runtime_codec_closure(&CodecClosureInput {
-        external_input_sources: vec![ExternalInputSource::FileInput, ExternalInputSource::DragDrop],
+        external_input_sources: vec![
+            ExternalInputSource::FileInput,
+            ExternalInputSource::DragDrop,
+        ],
         reachable_loaders: vec![
             ReachableLoaderKind::Gltf,
             ReachableLoaderKind::Draco,
@@ -219,7 +240,10 @@ fn t10_7_codec_closure_auto_includes_runtime_decoders_on_file_input() {
         known_closed_capability_profile: false,
     });
     assert!(!closed_open_gpu.accepts_unseen_inputs);
-    assert_eq!(closed_open_gpu.omitted_static_only_codecs, vec!["codec:draco"]);
+    assert_eq!(
+        closed_open_gpu.omitted_static_only_codecs,
+        vec!["codec:draco"]
+    );
     assert_eq!(closed_open_gpu.included_runtime_items, vec!["codec:ktx2"]);
 }
 

@@ -186,22 +186,23 @@ fn emit_rust_loop_body(
         match &stmt.kind {
             StmtKind::PropertyWrite { property, expr, .. } => {
                 let rhs = emit_rust_expr(ir, *expr, depth + 1);
-                let (slot, is_f32) = ir.properties.get(*property).map_or(("rot_x[i]", false), |p| {
-                    let s = match p.path.as_str() {
-                        "rotation.x" => "rot_x[i]",
-                        "rotation.y" => "rot_y[i]",
-                        "rotation.z" => "rot_z[i]",
-                        "position.x" => "pos_x[i]",
-                        "position.y" => "pos_y[i]",
-                        "position.z" => "pos_z[i]",
-                        _ => "rot_x[i]",
-                    };
-                    (s, p.is_f32_boundary)
-                });
+                let (slot, is_f32) =
+                    ir.properties
+                        .get(*property)
+                        .map_or(("rot_x[i]", false), |p| {
+                            let s = match p.path.as_str() {
+                                "rotation.x" => "rot_x[i]",
+                                "rotation.y" => "rot_y[i]",
+                                "rotation.z" => "rot_z[i]",
+                                "position.x" => "pos_x[i]",
+                                "position.y" => "pos_y[i]",
+                                "position.z" => "pos_z[i]",
+                                _ => "rot_x[i]",
+                            };
+                            (s, p.is_f32_boundary)
+                        });
                 if is_f32 {
-                    rust_out.push_str(&format!(
-                        "        {slot} = (({rhs}) as f32) as f64;\n"
-                    ));
+                    rust_out.push_str(&format!("        {slot} = (({rhs}) as f32) as f64;\n"));
                 } else {
                     rust_out.push_str(&format!("        {slot} = {rhs};\n"));
                 }

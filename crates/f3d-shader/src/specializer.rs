@@ -38,7 +38,10 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 /// Evaluates nested `#ifdef FLAG`, `#ifndef FLAG`, `#else`, and `#endif` directives
 /// at build time, pruning inactive branches cleanly with zero runtime branching.
-pub fn specialize_wgsl_template(template: &str, active_defines: &[&str]) -> Result<String, ShaderError> {
+pub fn specialize_wgsl_template(
+    template: &str,
+    active_defines: &[&str],
+) -> Result<String, ShaderError> {
     struct Branch {
         parent_active: bool,
         this_active: bool,
@@ -51,7 +54,9 @@ pub fn specialize_wgsl_template(template: &str, active_defines: &[&str]) -> Resu
     for (idx, raw_line) in template.lines().enumerate() {
         let line_no = idx + 1;
         let trimmed = raw_line.trim();
-        let currently_active = stack.last().map_or(true, |b| b.parent_active && b.this_active);
+        let currently_active = stack
+            .last()
+            .map_or(true, |b| b.parent_active && b.this_active);
 
         if let Some(rest) = trimmed.strip_prefix("#ifdef ") {
             let sym = rest.trim();
@@ -134,7 +139,10 @@ pub const UNSUPPORTED_PBR_TEMPLATE_FLAGS: &[(MaterialFeatureFlags, &str)] = &[
     (MaterialFeatureFlags::SHADOW_PCSS, "F3D_SHADOW_PCSS"),
     (MaterialFeatureFlags::IBL_ENV, "F3D_IBL_ENV"),
     (MaterialFeatureFlags::FOG, "F3D_FOG"),
-    (MaterialFeatureFlags::CLUSTERED_FORWARD_PLUS, "F3D_CLUSTERED_FORWARD_PLUS"),
+    (
+        MaterialFeatureFlags::CLUSTERED_FORWARD_PLUS,
+        "F3D_CLUSTERED_FORWARD_PLUS",
+    ),
 ];
 
 /// Analytical Karis / Lazarov (UE4 / Three.js r186) GGX split-sum DFG directional
@@ -259,7 +267,10 @@ pub fn emit_specialized_pbr_wgsl(
         }
         if !flags.contains(MaterialFeatureFlags::LIT) {
             for &(bit, name) in &[
-                (MaterialFeatureFlags::NORMAL_MAP, "F3D_NORMAL_MAP (requires F3D_LIT)"),
+                (
+                    MaterialFeatureFlags::NORMAL_MAP,
+                    "F3D_NORMAL_MAP (requires F3D_LIT)",
+                ),
                 (
                     MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN,
                     "F3D_SPECULAR_AA_KAPLANYAN (requires F3D_LIT)",
@@ -874,14 +885,26 @@ mod tests {
         let rough = ggx_multiscatter_compensation(gold, 0.95, 0.8);
         // Smooth mirror has minimal multi-bounce loss (~1.0); rougher metals recover more energy
         assert!(smooth[0] >= 1.0 && smooth[0] < 1.05, "smooth={smooth:?}");
-        assert!(mid[0] > smooth[0], "mid={mid:?} should exceed smooth={smooth:?}");
-        assert!(rough[0] > mid[0], "rough={rough:?} should exceed mid={mid:?}");
+        assert!(
+            mid[0] > smooth[0],
+            "mid={mid:?} should exceed smooth={smooth:?}"
+        );
+        assert!(
+            rough[0] > mid[0],
+            "rough={rough:?} should exceed mid={mid:?}"
+        );
         // Higher F0 channel (R=1.0) compensates more than lower F0 channel (B=0.336)
-        assert!(rough[0] > rough[1] && rough[1] > rough[2], "rough={rough:?}");
+        assert!(
+            rough[0] > rough[1] && rough[1] > rough[2],
+            "rough={rough:?}"
+        );
         // Must stay finite & bounded even at grazing angles
         let grazing = ggx_multiscatter_compensation([1.0, 1.0, 1.0], 1.0, 0.01);
         for c in grazing {
-            assert!(c.is_finite() && c >= 1.0 && c <= 20.0, "grazing={grazing:?}");
+            assert!(
+                c.is_finite() && c >= 1.0 && c <= 20.0,
+                "grazing={grazing:?}"
+            );
         }
     }
 
@@ -1048,21 +1071,50 @@ mod tests {
                     );
                 }
                 if flags.contains(MaterialFeatureFlags::GBUFFER_MRT) {
-                    assert!(emitted.wgsl.contains("struct FragmentOutput"), "{label}: missing MRT FragmentOutput");
-                    assert!(emitted.wgsl.contains("@location(2) albedo_ao: vec4<f32>"), "{label}: missing Thin-MRT v1.5 location(2) albedo_ao");
-                    assert!(emitted.wgsl.contains("@location(4) reactive_flags: vec2<f32>"), "{label}: missing Thin-MRT v1.5 location(4) reactive_flags");
+                    assert!(
+                        emitted.wgsl.contains("struct FragmentOutput"),
+                        "{label}: missing MRT FragmentOutput"
+                    );
+                    assert!(
+                        emitted.wgsl.contains("@location(2) albedo_ao: vec4<f32>"),
+                        "{label}: missing Thin-MRT v1.5 location(2) albedo_ao"
+                    );
+                    assert!(
+                        emitted
+                            .wgsl
+                            .contains("@location(4) reactive_flags: vec2<f32>"),
+                        "{label}: missing Thin-MRT v1.5 location(4) reactive_flags"
+                    );
                 } else {
-                    assert!(!emitted.wgsl.contains("struct FragmentOutput"), "{label}: dead MRT code leaked");
+                    assert!(
+                        !emitted.wgsl.contains("struct FragmentOutput"),
+                        "{label}: dead MRT code leaked"
+                    );
                 }
                 if flags.contains(MaterialFeatureFlags::SHADOW_CSM_PCSS) {
-                    assert!(emitted.wgsl.contains("csm3_projected_shadow"), "{label}: missing CSM3 receiver");
+                    assert!(
+                        emitted.wgsl.contains("csm3_projected_shadow"),
+                        "{label}: missing CSM3 receiver"
+                    );
                 } else {
-                    assert!(!emitted.wgsl.contains("csm3_projected_shadow"), "{label}: dead CSM3 code leaked");
+                    assert!(
+                        !emitted.wgsl.contains("csm3_projected_shadow"),
+                        "{label}: dead CSM3 code leaked"
+                    );
                 }
             } else {
-                assert!(!emitted.wgsl.contains("fn fs_main"), "{label}: depth prepass must strip fs_main");
-                assert!(!emitted.wgsl.contains("struct FragmentOutput"), "{label}: depth prepass must strip MRT");
-                assert!(!emitted.wgsl.contains("csm3_projected_shadow"), "{label}: depth prepass must strip CSM3");
+                assert!(
+                    !emitted.wgsl.contains("fn fs_main"),
+                    "{label}: depth prepass must strip fs_main"
+                );
+                assert!(
+                    !emitted.wgsl.contains("struct FragmentOutput"),
+                    "{label}: depth prepass must strip MRT"
+                );
+                assert!(
+                    !emitted.wgsl.contains("csm3_projected_shadow"),
+                    "{label}: depth prepass must strip CSM3"
+                );
             }
 
             let module = naga::front::wgsl::parse_str(&emitted.wgsl).unwrap_or_else(|err| {

@@ -117,9 +117,15 @@ fn capability_record_limits() {
     let record = CapabilityRecord::unknown();
     assert_eq!(record.host_environment, "unknown");
     assert!(!record.webgpu_supported);
-    assert!(record.limits.is_none(), "unknown() must not fabricate limits");
+    assert!(
+        record.limits.is_none(),
+        "unknown() must not fabricate limits"
+    );
     assert_eq!(record.preferred_canvas_format, "unknown");
-    assert_eq!(record.color_space, "unknown", "unknown() must not fabricate color space");
+    assert_eq!(
+        record.color_space, "unknown",
+        "unknown() must not fabricate color space"
+    );
 }
 
 #[test]
@@ -184,10 +190,16 @@ fn property_test_handle_pack_unpack_and_words_roundtrip() {
         (u32::MAX, u32::MAX),
     ];
     for (idx, (index, generation)) in boundary_pairs.iter().copied().enumerate() {
-        let handle: Handle<GeometryDomain> = Handle::from_raw(index, generation)
-            .unwrap_or_else(|e| panic!("from_raw failed for boundary {idx} ({index}, {generation}): {e:?}"));
+        let handle: Handle<GeometryDomain> =
+            Handle::from_raw(index, generation).unwrap_or_else(|e| {
+                panic!("from_raw failed for boundary {idx} ({index}, {generation}): {e:?}")
+            });
         assert_eq!(handle.index(), index, "index mismatch for boundary {idx}");
-        assert_eq!(handle.generation().get(), generation, "generation mismatch for boundary {idx}");
+        assert_eq!(
+            handle.generation().get(),
+            generation,
+            "generation mismatch for boundary {idx}"
+        );
 
         let (w0, w1) = handle.to_words();
         assert_eq!(w0, index, "to_words w0 mismatch for boundary {idx}");
@@ -195,11 +207,17 @@ fn property_test_handle_pack_unpack_and_words_roundtrip() {
 
         let reconstructed = Handle::<GeometryDomain>::from_words(w0, w1)
             .unwrap_or_else(|e| panic!("from_words failed for boundary {idx}: {e:?}"));
-        assert_eq!(handle, reconstructed, "reconstructed mismatch for boundary {idx}");
+        assert_eq!(
+            handle, reconstructed,
+            "reconstructed mismatch for boundary {idx}"
+        );
 
         let packed = handle.pack_u64();
         let expected_packed = ((generation as u64) << 32) | (index as u64);
-        assert_eq!(packed, expected_packed, "pack_u64 mismatch for boundary {idx}");
+        assert_eq!(
+            packed, expected_packed,
+            "pack_u64 mismatch for boundary {idx}"
+        );
 
         let unpacked = Handle::<GeometryDomain>::unpack_u64(packed)
             .unwrap_or_else(|e| panic!("unpack_u64 failed for boundary {idx}: {e:?}"));
@@ -218,24 +236,46 @@ fn property_test_handle_pack_unpack_and_words_roundtrip() {
         let handle: Handle<MaterialDomain> = Handle::from_raw(index, generation)
             .unwrap_or_else(|e| panic!("from_raw failed for seed {SEED:#018x} at iter {i}: {e:?}"));
 
-        assert_eq!(handle.index(), index, "index mismatch for seed {SEED:#018x} at iter {i}");
-        assert_eq!(handle.generation().get(), generation, "generation mismatch for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            handle.index(),
+            index,
+            "index mismatch for seed {SEED:#018x} at iter {i}"
+        );
+        assert_eq!(
+            handle.generation().get(),
+            generation,
+            "generation mismatch for seed {SEED:#018x} at iter {i}"
+        );
 
         let (w0, w1) = handle.to_words();
         assert_eq!(w0, index, "w0 mismatch for seed {SEED:#018x} at iter {i}");
-        assert_eq!(w1, generation, "w1 mismatch for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            w1, generation,
+            "w1 mismatch for seed {SEED:#018x} at iter {i}"
+        );
 
-        let from_words = Handle::<MaterialDomain>::from_words(w0, w1)
-            .unwrap_or_else(|e| panic!("from_words failed for seed {SEED:#018x} at iter {i}: {e:?}"));
-        assert_eq!(handle, from_words, "from_words mismatch for seed {SEED:#018x} at iter {i}");
+        let from_words = Handle::<MaterialDomain>::from_words(w0, w1).unwrap_or_else(|e| {
+            panic!("from_words failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
+        assert_eq!(
+            handle, from_words,
+            "from_words mismatch for seed {SEED:#018x} at iter {i}"
+        );
 
         let packed = handle.pack_u64();
         let expected_packed = ((generation as u64) << 32) | (index as u64);
-        assert_eq!(packed, expected_packed, "pack_u64 mismatch for seed {SEED:#018x} at iter {i}");
+        assert_eq!(
+            packed, expected_packed,
+            "pack_u64 mismatch for seed {SEED:#018x} at iter {i}"
+        );
 
-        let unpacked = Handle::<MaterialDomain>::unpack_u64(packed)
-            .unwrap_or_else(|e| panic!("unpack_u64 failed for seed {SEED:#018x} at iter {i}: {e:?}"));
-        assert_eq!(handle, unpacked, "unpack_u64 mismatch for seed {SEED:#018x} at iter {i}");
+        let unpacked = Handle::<MaterialDomain>::unpack_u64(packed).unwrap_or_else(|e| {
+            panic!("unpack_u64 failed for seed {SEED:#018x} at iter {i}: {e:?}")
+        });
+        assert_eq!(
+            handle, unpacked,
+            "unpack_u64 mismatch for seed {SEED:#018x} at iter {i}"
+        );
     }
 }
 
@@ -277,16 +317,16 @@ fn property_test_handle_zero_generation_rejection() {
     for i in 0..5_000 {
         let index = rng.next_u32();
 
-        let err_raw = Handle::<AttributeDomain>::from_raw(index, 0)
-            .expect_err("from_raw must reject 0");
+        let err_raw =
+            Handle::<AttributeDomain>::from_raw(index, 0).expect_err("from_raw must reject 0");
         assert_eq!(
             err_raw,
             HandleError::InvalidGeneration { raw_generation: 0 },
             "from_raw failed for seed {SEED:#018x} at iter {i}"
         );
 
-        let err_words = Handle::<AttributeDomain>::from_words(index, 0)
-            .expect_err("from_words must reject 0");
+        let err_words =
+            Handle::<AttributeDomain>::from_words(index, 0).expect_err("from_words must reject 0");
         assert_eq!(
             err_words,
             HandleError::InvalidGeneration { raw_generation: 0 },
@@ -303,4 +343,3 @@ fn property_test_handle_zero_generation_rejection() {
         );
     }
 }
-

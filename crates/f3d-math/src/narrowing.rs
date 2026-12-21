@@ -161,7 +161,11 @@ pub fn check_narrow_f64(
     let widened = narrowed as f64;
     let abs_diff = (val - widened).abs();
     let abs_val = val.abs();
-    let rel_diff = if abs_val == 0.0 { 0.0 } else { abs_diff / abs_val };
+    let rel_diff = if abs_val == 0.0 {
+        0.0
+    } else {
+        abs_diff / abs_val
+    };
 
     if abs_diff > max_abs_err && rel_diff > max_rel_err {
         return Err(NarrowingError::PrecisionLossExceeded {

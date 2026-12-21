@@ -367,8 +367,14 @@ impl fmt::Display for HazardError {
                     "render bundle cannot be executed inside {pass_kind:?} pass {pass_id}; bundles execute strictly within Render passes"
                 )
             }
-            Self::InvalidIndirectBuffer { dispatch_id, reason } => {
-                write!(f, "compute dispatch {dispatch_id} has invalid indirect arguments: {reason}")
+            Self::InvalidIndirectBuffer {
+                dispatch_id,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "compute dispatch {dispatch_id} has invalid indirect arguments: {reason}"
+                )
             }
             Self::InvalidIndirectDraw { draw_id, reason } => {
                 write!(f, "draw {draw_id} has invalid indirect arguments: {reason}")

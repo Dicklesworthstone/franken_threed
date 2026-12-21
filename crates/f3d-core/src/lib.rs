@@ -20,8 +20,8 @@ pub mod ownership;
 pub mod test_evidence;
 
 pub use capability::{
-    AdapterInfo, CAPABILITY_RECORD_JSON_SCHEMA, CAPABILITY_RECORD_SCHEMA_VERSION,
-    CapabilityRecord, DeviceLimits, capability_record_json_schema,
+    AdapterInfo, CAPABILITY_RECORD_JSON_SCHEMA, CAPABILITY_RECORD_SCHEMA_VERSION, CapabilityRecord,
+    DeviceLimits, capability_record_json_schema,
 };
 pub use error::{F3dError, HandleError, SourceSpan};
 pub use handle::{
@@ -31,22 +31,18 @@ pub use handle::{
 };
 pub use layout::{
     AFFINE_ROWS_ALIGNMENT, AFFINE_ROWS_BYTES, AffineRows, COLOR_UNIFORM_BYTES,
-    COPY_BYTES_PER_ROW_ALIGNMENT,
-    DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
-    DrawIndexedIndirectArgs, DrawIndirectArgs, GpuMatrixLayout, InstanceRecord, LAYOUT_TABLE,
-    LayoutError, LayoutRow, LayoutTable, dump_layouts, layout_table,
-    MESH_UNIFORMS_BYTES,
-    PROJECTIVE_MAT4_ALIGNMENT, PROJECTIVE_MAT4_BYTES, ProjectiveMat4, WGSL_MAT4X3_BYTES,
+    COPY_BYTES_PER_ROW_ALIGNMENT, DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+    DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT, DrawIndexedIndirectArgs, DrawIndirectArgs,
+    GpuMatrixLayout, InstanceRecord, LAYOUT_TABLE, LayoutError, LayoutRow, LayoutTable,
+    MESH_UNIFORMS_BYTES, PROJECTIVE_MAT4_ALIGNMENT, PROJECTIVE_MAT4_BYTES, ProjectiveMat4,
     VERTEX_POS_COLOR_ALIGNMENT, VERTEX_POS_COLOR_BYTES, VERTEX_POS_COLOR_STRIDE,
     VERTEX_POS_NORMAL_UV_ALIGNMENT, VERTEX_POS_NORMAL_UV_BYTES, VERTEX_POS_NORMAL_UV_STRIDE,
     VERTEX_POS_UV_BYTES, VERTEX_POS_UV_STRIDE, VertexPosColor, VertexPosNormalUv, VertexPosUv,
-    WRITE_BUFFER_ALIGNMENT,
-    aligned_bytes_per_row, aligned_copy_bytes_per_row,
-    is_matrix4_affine, is_matrix4_f64_affine, validate_affine_target,
-    validate_composite_storage_array_stride,
-    validate_copy_bytes_per_row, validate_dynamic_storage_offset,
-    validate_dynamic_uniform_offset, validate_storage_array_stride,
-    validate_write_buffer_alignment,
+    WGSL_MAT4X3_BYTES, WRITE_BUFFER_ALIGNMENT, aligned_bytes_per_row, aligned_copy_bytes_per_row,
+    dump_layouts, is_matrix4_affine, is_matrix4_f64_affine, layout_table, validate_affine_target,
+    validate_composite_storage_array_stride, validate_copy_bytes_per_row,
+    validate_dynamic_storage_offset, validate_dynamic_uniform_offset,
+    validate_storage_array_stride, validate_write_buffer_alignment,
 };
 pub use manifest::{
     FEATURE_MANIFEST_JSON_SCHEMA, FEATURE_MANIFEST_SCHEMA_VERSION, FeatureEntry, FeatureManifest,

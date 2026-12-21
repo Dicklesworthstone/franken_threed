@@ -37,7 +37,10 @@ fn exported_capability_record_json_schema_is_valid_and_matches_struct() {
     let serialized = serde_json::to_value(&cap).expect("serialize CapabilityRecord");
     let obj = serialized.as_object().expect("JSON object");
     for key in &required {
-        assert!(obj.contains_key(*key), "serialized CapabilityRecord missing '{key}'");
+        assert!(
+            obj.contains_key(*key),
+            "serialized CapabilityRecord missing '{key}'"
+        );
     }
     assert_eq!(obj.len(), required.len());
 }
@@ -76,13 +79,13 @@ fn exported_feature_manifest_json_schema_is_valid_and_lists_all_blocking_states(
         );
     }
 
-    let route_enum: Vec<&str> = schema["properties"]["features"]["items"]["properties"]["route"]
-        ["enum"]
-        .as_array()
-        .expect("route enum")
-        .iter()
-        .map(|v| v.as_str().expect("string"))
-        .collect();
+    let route_enum: Vec<&str> =
+        schema["properties"]["features"]["items"]["properties"]["route"]["enum"]
+            .as_array()
+            .expect("route enum")
+            .iter()
+            .map(|v| v.as_str().expect("string"))
+            .collect();
     for expected in [
         "Unresolved",
         "SpecializedWebGpu",
@@ -107,7 +110,10 @@ fn exported_feature_manifest_json_schema_is_valid_and_lists_all_blocking_states(
     let serialized = serde_json::to_value(&manifest).expect("serialize FeatureManifest");
     let obj = serialized.as_object().expect("object");
     for key in ["upstream_release", "upstream_commit", "features"] {
-        assert!(obj.contains_key(key), "serialized FeatureManifest missing '{key}'");
+        assert!(
+            obj.contains_key(key),
+            "serialized FeatureManifest missing '{key}'"
+        );
     }
 }
 
@@ -128,12 +134,24 @@ fn capability_record_roundtrips_real_03_7_chrome_and_safari_probes() {
         let rec = CapabilityRecord::from_probe_json(&probe_json)
             .unwrap_or_else(|e| panic!("ingest {label} probe JSON: {e}"));
 
-        assert!(rec.webgpu_supported, "{label} probe must report WebGPU supported");
-        assert!(!rec.adapter.is_fallback_adapter, "{label} adapter must not be fallback");
+        assert!(
+            rec.webgpu_supported,
+            "{label} probe must report WebGPU supported"
+        );
+        assert!(
+            !rec.adapter.is_fallback_adapter,
+            "{label} adapter must not be fallback"
+        );
         assert_eq!(rec.adapter.vendor, "apple");
         assert_eq!(rec.preferred_canvas_format, "bgra8unorm");
-        assert_eq!(rec.color_space, "unknown", "absent color_space stays unknown");
-        assert!(!rec.wgsl_features.is_empty(), "{label} wgsl_features populated");
+        assert_eq!(
+            rec.color_space, "unknown",
+            "absent color_space stays unknown"
+        );
+        assert!(
+            !rec.wgsl_features.is_empty(),
+            "{label} wgsl_features populated"
+        );
 
         if expect_privacy_hidden {
             assert_eq!(rec.adapter.device, "unknown");

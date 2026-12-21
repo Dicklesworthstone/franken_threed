@@ -63,7 +63,10 @@ fn t10_1_manifest_deduplication_and_virtual_resolver_preserve_paths_modifiers_an
 
     assert_eq!(manifest.len(), 4);
     assert_eq!(manifest.unique_content_count(), 3);
-    assert_eq!(manifest.total_logical_bytes(), 4_096 + 16_384 + 16_384 + 2_048);
+    assert_eq!(
+        manifest.total_logical_bytes(),
+        4_096 + 16_384 + 16_384 + 2_048
+    );
     assert_eq!(manifest.total_deduplicated_bytes(), 4_096 + 16_384 + 2_048);
 
     // Conflicting content hash for an existing logical URI is refused:
@@ -87,7 +90,10 @@ fn t10_1_manifest_deduplication_and_virtual_resolver_preserve_paths_modifiers_an
     assert_eq!(gltf.logical_uri, "models/sponza/Sponza.gltf");
     assert_eq!(gltf.query.as_deref(), Some("v=2"));
     assert_eq!(gltf.fragment.as_deref(), Some("root"));
-    assert!(gltf.physical_uri.starts_with("f3d-embedded://aaaa1111bbbb2222/"));
+    assert!(
+        gltf.physical_uri
+            .starts_with("f3d-embedded://aaaa1111bbbb2222/")
+    );
     assert!(gltf.physical_uri.ends_with("?v=2#root"));
 
     // Sub-resource resolution respects parent directory first, then setResourcePath override:
@@ -131,7 +137,9 @@ fn t10_1_manifest_deduplication_and_virtual_resolver_preserve_paths_modifiers_an
     let id_map = manifest.identity_map(ResolverMode::NetworkedRelocated);
     assert_eq!(id_map.len(), 4);
     assert_eq!(
-        id_map.get("models/sponza/textures/brick.ktx2").map(String::as_str),
+        id_map
+            .get("models/sponza/textures/brick.ktx2")
+            .map(String::as_str),
         Some("assets/deadbeef00112233.ktx2")
     );
 }
@@ -176,7 +184,10 @@ fn t10_4_strict_closure_catches_dynamic_imports_mutable_index_limits_traversal_a
         &policy,
         &["/dp/project/models/sponza/Sponza.gltf".into()],
     );
-    assert!(good_report.closed, "expected closed report: {good_report:?}");
+    assert!(
+        good_report.closed,
+        "expected closed report: {good_report:?}"
+    );
 
     // Adversarial failure bundle: variable dynamic import, unlocked mutable branch URL,
     // decompressed byte limit breach, and `..` traversal escaping `/dp/project`:
@@ -215,7 +226,11 @@ fn t10_4_strict_closure_catches_dynamic_imports_mutable_index_limits_traversal_a
         &["/dp/project/../../etc/shadow".into()],
     );
     assert!(!bad_report.closed);
-    let kinds: Vec<&str> = bad_report.violations.iter().map(|v| v.kind.as_str()).collect();
+    let kinds: Vec<&str> = bad_report
+        .violations
+        .iter()
+        .map(|v| v.kind.as_str())
+        .collect();
     assert!(kinds.contains(&"unresolvable_dynamic_import"));
     assert!(kinds.contains(&"mutable_external_index"));
     assert!(kinds.contains(&"limit_exceeded"));
@@ -230,8 +245,7 @@ fn t10_4_strict_closure_catches_dynamic_imports_mutable_index_limits_traversal_a
 
     // Sandboxed capture network policy blocks private IPs, metadata IP, credentials, and unknown origins:
     let mut cap = CaptureNetworkPolicy::default();
-    cap.allowed_origins
-        .insert("https://cdn.example.org".into());
+    cap.allowed_origins.insert("https://cdn.example.org".into());
     assert_eq!(
         cap.evaluate_request("https://cdn.example.org/models/Sponza.gltf", false),
         CaptureRequestDisposition::Allowed
@@ -370,7 +384,10 @@ fn t10_audit_regressions_empty_paths_modifier_order_queries_and_lock_normalizati
         &policy,
         &["/dp/project/models/sponza/Sponza.gltf".into()],
     );
-    assert!(ok.closed, "query-bearing literal & normalized lock must pass: {ok:?}");
+    assert!(
+        ok.closed,
+        "query-bearing literal & normalized lock must pass: {ok:?}"
+    );
 
     // Path-escaping locked_entries entry MUST be caught as path_traversal:
     let escaping_lock = vec![ExternalIndexLock {

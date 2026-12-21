@@ -537,20 +537,20 @@ impl BoundedTurnScheduler {
             let need_bg_slot = !self.background_asset.is_empty()
                 && self.high_priority_streak >= self.policy.max_high_priority_before_bg_slot;
 
-            let next_lane = if need_bg_slot && bg_streak < self.policy.max_consecutive_background_chunks
-            {
-                Some(PriorityLevel::BackgroundAsset)
-            } else if !self.ui_cancel.is_empty() {
-                Some(PriorityLevel::UiCancel)
-            } else if !self.scene_critical.is_empty() {
-                Some(PriorityLevel::SceneCritical)
-            } else if !self.background_asset.is_empty()
-                && bg_streak < self.policy.max_consecutive_background_chunks
-            {
-                Some(PriorityLevel::BackgroundAsset)
-            } else {
-                None
-            };
+            let next_lane =
+                if need_bg_slot && bg_streak < self.policy.max_consecutive_background_chunks {
+                    Some(PriorityLevel::BackgroundAsset)
+                } else if !self.ui_cancel.is_empty() {
+                    Some(PriorityLevel::UiCancel)
+                } else if !self.scene_critical.is_empty() {
+                    Some(PriorityLevel::SceneCritical)
+                } else if !self.background_asset.is_empty()
+                    && bg_streak < self.policy.max_consecutive_background_chunks
+                {
+                    Some(PriorityLevel::BackgroundAsset)
+                } else {
+                    None
+                };
 
             let Some(lane) = next_lane else {
                 break;
@@ -796,7 +796,10 @@ mod tests {
 
         // Live generation publication succeeds.
         assert_eq!(session.try_publish(asset1.token(), 42), Ok(()));
-        assert_eq!(session.active_scene().unwrap().last_published_value(), Some(42));
+        assert_eq!(
+            session.active_scene().unwrap().last_published_value(),
+            Some(42)
+        );
 
         // Replacing the scene increments generation monotonically and invalidates prior children.
         let scene2_gen = session.replace_scene().expect("scene 2").generation();

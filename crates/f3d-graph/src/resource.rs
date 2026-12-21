@@ -429,7 +429,9 @@ impl ResourceUse {
         if self.resource_id.get() == 0 {
             return Err("Indirect-buffer ID must be non-zero");
         }
-        let size = self.byte_size.ok_or("Indirect-buffer byte size must be explicit")?;
+        let size = self
+            .byte_size
+            .ok_or("Indirect-buffer byte size must be explicit")?;
         if size < required_bytes {
             return Err("Indirect-buffer range is smaller than its command's argument record");
         }
@@ -437,7 +439,10 @@ impl ResourceUse {
         if offset % 4 != 0 {
             return Err("Indirect-buffer byte offset must be a multiple of four");
         }
-        if offset.checked_add(size).is_none_or(|end| end > (1u64 << 53) - 1) {
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > (1u64 << 53) - 1)
+        {
             return Err("Indirect-buffer byte range exceeds JavaScript's exact integer range");
         }
         Ok(())

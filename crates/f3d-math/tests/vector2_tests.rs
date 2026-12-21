@@ -163,8 +163,14 @@ fn test_vector2_normalize_oracle_and_signed_zero() {
     // Signed zero preservation on zero normalize:
     let mut neg_zero = Vector2::new(-0.0, 0.0);
     neg_zero.normalize();
-    assert!(neg_zero.x.is_sign_negative(), "normalized -0.0 x preserves negative sign");
-    assert!(neg_zero.y.is_sign_positive(), "normalized +0.0 y preserves positive sign");
+    assert!(
+        neg_zero.x.is_sign_negative(),
+        "normalized -0.0 x preserves negative sign"
+    );
+    assert!(
+        neg_zero.y.is_sign_positive(),
+        "normalized +0.0 y preserves positive sign"
+    );
 
     // NaN component preservation:
     let mut nan_vec = Vector2::new(0.0, f64::NAN);
@@ -177,14 +183,29 @@ fn test_vector2_normalize_oracle_and_signed_zero() {
 fn test_vector2_angle_and_angle_to_signed_zero_oracle() {
     // Verified against Node oracle running Three.js r186 Vector2.angle()
     assert_close(Vector2::new(1.0, 0.0).angle(), 0.0, EPS, "angle (1, 0)");
-    assert_close(Vector2::new(0.0, 1.0).angle(), PI / 2.0, EPS, "angle (0, 1)");
+    assert_close(
+        Vector2::new(0.0, 1.0).angle(),
+        PI / 2.0,
+        EPS,
+        "angle (0, 1)",
+    );
     assert_close(Vector2::new(-1.0, 0.0).angle(), PI, EPS, "angle (-1, 0)");
-    assert_close(Vector2::new(0.0, -1.0).angle(), 1.5 * PI, EPS, "angle (0, -1)");
+    assert_close(
+        Vector2::new(0.0, -1.0).angle(),
+        1.5 * PI,
+        EPS,
+        "angle (0, -1)",
+    );
 
     // Signed-zero angles matching Three.js r186 atan2(-y, -x) + PI:
     assert_close(Vector2::new(0.0, 0.0).angle(), 0.0, EPS, "angle (0, 0)");
     assert_close(Vector2::new(-0.0, 0.0).angle(), PI, EPS, "angle (-0, 0)");
-    assert_close(Vector2::new(0.0, -0.0).angle(), 2.0 * PI, EPS, "angle (0, -0)");
+    assert_close(
+        Vector2::new(0.0, -0.0).angle(),
+        2.0 * PI,
+        EPS,
+        "angle (0, -0)",
+    );
     assert_close(Vector2::new(-0.0, -0.0).angle(), PI, EPS, "angle (-0, -0)");
 
     // Angle between vectors:
@@ -199,7 +220,12 @@ fn test_vector2_angle_and_angle_to_signed_zero_oracle() {
     assert_close(va.angle_to(&v_opp), PI, EPS, "angle_to opposite");
 
     // Zero vector angle_to returns PI / 2 per Three.js r186
-    assert_close(va.angle_to(&Vector2::zero()), PI / 2.0, EPS, "angle_to zero vector");
+    assert_close(
+        va.angle_to(&Vector2::zero()),
+        PI / 2.0,
+        EPS,
+        "angle_to zero vector",
+    );
 }
 
 #[test]
@@ -275,13 +301,19 @@ fn test_vector2_rounding_and_truncation() {
     // Rounding with ECMAScript round-half-up and -0.0 for [-0.5, 0.0):
     let mut r = Vector2::new(-0.5, 1.5);
     r.round();
-    assert!(r.x.is_sign_negative() && r.x == 0.0, "round(-0.5) must be -0.0");
+    assert!(
+        r.x.is_sign_negative() && r.x == 0.0,
+        "round(-0.5) must be -0.0"
+    );
     assert_eq!(r.y, 2.0);
 
     // Truncation preserving signed zero:
     let mut t = Vector2::new(-0.9, 1.9);
     t.round_to_zero();
-    assert!(t.x.is_sign_negative() && t.x == 0.0, "trunc(-0.9) must be -0.0");
+    assert!(
+        t.x.is_sign_negative() && t.x == 0.0,
+        "trunc(-0.9) must be -0.0"
+    );
     assert_eq!(t.y, 1.0);
 }
 
@@ -319,15 +351,22 @@ fn test_vector2_equals_and_array_conversion() {
 fn test_vector2_f32_narrowing() {
     let v = Vector2::new(1.5, 2.25);
     let tol = NarrowingTolerance::EXACT;
-    let f32_arr = v.to_f32_with_tolerance(tol, true).expect("narrowing exact f32");
+    let f32_arr = v
+        .to_f32_with_tolerance(tol, true)
+        .expect("narrowing exact f32");
     assert_eq!(f32_arr, [1.5f32, 2.25f32]);
 
     // Strict rejects NaN:
     let nan_v = Vector2::new(1.0, f64::NAN);
-    assert!(nan_v.to_f32_strict(1e-4, 1e-4).is_err(), "strict narrowing must reject NaN");
+    assert!(
+        nan_v.to_f32_strict(1e-4, 1e-4).is_err(),
+        "strict narrowing must reject NaN"
+    );
 
     // Non-strict preserves NaN:
-    let preserved = nan_v.to_f32_checked(1e-4, 1e-4).expect("checked narrowing preserves NaN");
+    let preserved = nan_v
+        .to_f32_checked(1e-4, 1e-4)
+        .expect("checked narrowing preserves NaN");
     assert_eq!(preserved[0], 1.0f32);
     assert!(preserved[1].is_nan());
 }
@@ -337,8 +376,14 @@ fn test_vector2_negative_divide_by_zero_counterexample() {
     // In Three.js / JS: 1 / 0 = Infinity.
     let mut v = Vector2::new(2.0, -3.0);
     v.divide_scalar(0.0);
-    assert!(v.x.is_infinite() && v.x.is_sign_positive(), "divide by +0.0 yields +Inf for positive numerator");
-    assert!(v.y.is_infinite() && v.y.is_sign_negative(), "divide by +0.0 yields -Inf for negative numerator");
+    assert!(
+        v.x.is_infinite() && v.x.is_sign_positive(),
+        "divide by +0.0 yields +Inf for positive numerator"
+    );
+    assert!(
+        v.y.is_infinite() && v.y.is_sign_negative(),
+        "divide by +0.0 yields -Inf for negative numerator"
+    );
 
     let mut z = Vector2::zero();
     z.divide_scalar(0.0);
@@ -379,7 +424,11 @@ fn test_vector2_slice_offset_valid_and_out_of_range_behavior() {
     // 2. to_slice_offset into sentinel buffer at nonzero offset: matches Three.js Vector2.toArray(dst, 1)
     let mut dst = [99.0, 0.0, 0.0, 99.0];
     v.to_slice_offset(&mut dst, 1);
-    assert_eq!(dst, [99.0, 1.5, -2.5, 99.0], "dst buffer with sentinels preserved");
+    assert_eq!(
+        dst,
+        [99.0, 1.5, -2.5, 99.0],
+        "dst buffer with sentinels preserved"
+    );
 
     // 3. Native out-of-range behavior: panics on short slice; partial write occurs before out-of-bounds index
     let short_src = [7.0];
@@ -388,7 +437,10 @@ fn test_vector2_slice_offset_valid_and_out_of_range_behavior() {
         v_partial.from_slice_offset(&short_src, 0);
     }));
     assert!(res_src.is_err(), "must panic when src slice is too short");
-    assert_eq!(v_partial.x, 7.0, "self.x updated before panic on offset + 1");
+    assert_eq!(
+        v_partial.x, 7.0,
+        "self.x updated before panic on offset + 1"
+    );
     assert_eq!(v_partial.y, 200.0, "self.y untouched");
 
     let mut short_dst = [0.0];
@@ -396,5 +448,8 @@ fn test_vector2_slice_offset_valid_and_out_of_range_behavior() {
         v.to_slice_offset(&mut short_dst, 0);
     }));
     assert!(res_dst.is_err(), "must panic when dst slice is too short");
-    assert_eq!(short_dst[0], 1.5, "dst[0] updated before panic on offset + 1");
+    assert_eq!(
+        short_dst[0], 1.5,
+        "dst[0] updated before panic on offset + 1"
+    );
 }

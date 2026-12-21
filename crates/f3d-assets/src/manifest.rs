@@ -125,7 +125,10 @@ impl fmt::Display for ManifestError {
                 f,
                 "unresolved asset '{raw_request}' (normalized logical URI '{logical_uri}')"
             ),
-            Self::PathEscape(raw) => write!(f, "asset path escapes root or contains illegal bytes: '{raw}'"),
+            Self::PathEscape(raw) => write!(
+                f,
+                "asset path escapes root or contains illegal bytes: '{raw}'"
+            ),
         }
     }
 }
@@ -230,7 +233,8 @@ impl AssetManifest {
     pub fn total_deduplicated_bytes(&self) -> u64 {
         let mut seen = BTreeMap::<&str, u64>::new();
         for rec in self.records.values() {
-            seen.entry(rec.content_hash.as_str()).or_insert(rec.bytes_len);
+            seen.entry(rec.content_hash.as_str())
+                .or_insert(rec.bytes_len);
         }
         seen.values().copied().fold(0u64, u64::saturating_add)
     }

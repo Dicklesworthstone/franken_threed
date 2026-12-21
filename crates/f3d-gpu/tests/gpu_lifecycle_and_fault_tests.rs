@@ -46,7 +46,11 @@ fn t07_1_lifecycle_transitions_and_deferred_retirement_outliving_public_release(
     // Legal progression: CpuExists -> GpuAllocated -> Initialized -> SubmittedInUse(epoch 5)
     reg.allocate_gpu(buf).unwrap();
     assert_eq!(reg.budgets().gpu_allocation_used_bytes, 1024);
-    assert_eq!(reg.budgets().cpu_wasm_used_bytes, 0, "three pools stay separate");
+    assert_eq!(
+        reg.budgets().cpu_wasm_used_bytes,
+        0,
+        "three pools stay separate"
+    );
     assert_eq!(reg.budgets().upload_staging_used_bytes, 0);
 
     reg.mark_initialized(buf).unwrap();
@@ -60,7 +64,10 @@ fn t07_1_lifecycle_transitions_and_deferred_retirement_outliving_public_release(
 
     // Public JS dispose/retire while in-flight MUST defer until epoch 5 acks!
     let retired_immediately = reg.request_retire(buf).unwrap();
-    assert!(!retired_immediately, "in-flight use must outlive public release");
+    assert!(
+        !retired_immediately,
+        "in-flight use must outlive public release"
+    );
     assert_eq!(reg.budgets().gpu_allocation_used_bytes, 1024);
 
     // Earlier epoch ack (4) does NOT retire epoch 5.
@@ -85,7 +92,10 @@ fn t07_1_three_pool_budgets_backpressure_and_bundle_pinned_eviction_refusal() {
     budgets.try_alloc_cpu_wasm(512).unwrap();
     assert!(matches!(
         budgets.try_alloc_cpu_wasm(1),
-        Err(ResourceError::BudgetExceeded { pool: "cpu_wasm", .. })
+        Err(ResourceError::BudgetExceeded {
+            pool: "cpu_wasm",
+            ..
+        })
     ));
     budgets.try_alloc_upload_staging(1024).unwrap();
     assert!(matches!(
@@ -124,7 +134,9 @@ fn t07_1_three_pool_budgets_backpressure_and_bundle_pinned_eviction_refusal() {
     // PipelineVariantCache: failed compile NEVER cached; pinned entries refused from eviction.
     let mut cache = PipelineVariantCache::new(2, 2048);
     // Failed async compilation rejected without inserting into cache!
-    cache.record_compilation_result(0xBAD, p3, 512, false).unwrap();
+    cache
+        .record_compilation_result(0xBAD, p3, 512, false)
+        .unwrap();
     assert_eq!(cache.len(), 0);
     assert_eq!(cache.rejected_failed_compiles(), 1);
     assert!(cache.get(0xBAD).is_none());
@@ -186,7 +198,10 @@ fn t22a_1_queued_effect_cancellation_at_every_boundary_never_claims_rollback() {
         }
     );
     assert!(j2.record_submit(Epoch::new(1)).is_err());
-    assert!(j2.record_publish().is_err(), "stale publication must be refused");
+    assert!(
+        j2.record_publish().is_err(),
+        "stale publication must be refused"
+    );
 
     // 3. Cancel AFTER submit: not retractable; completion still tracked for retirement, no publish.
     let mut j3 = GpuJob::new(3, dev_gen, TransferDestinationKind::PrivateVersioned);
@@ -252,7 +267,9 @@ fn t22a_2_and_3_error_scopes_delayed_errors_and_device_loss_generation_transitio
     let mut cache = PipelineVariantCache::new(4, 4096);
     let old_tex = reg.register_cpu(GpuResourceKind::Texture, 512).unwrap();
     reg.allocate_gpu(old_tex).unwrap();
-    cache.record_compilation_result(42, old_tex, 512, true).unwrap();
+    cache
+        .record_compilation_result(42, old_tex, 512, true)
+        .unwrap();
 
     assert_eq!(reg.mark_device_lost(), 1);
     assert_eq!(cache.invalidate_generation(gen1), 1);
@@ -345,7 +362,10 @@ fn t22a_5_two_frame_credit_window_high_water_mark_and_terminal_failure_cleanup()
     assert!(term.was_terminal_failure);
     assert_eq!(term.credits_released, 1);
     assert_eq!(term.resources_retired, 1);
-    assert_eq!(term.completed_frames_added, 0, "lost frame MUST NOT count as completed");
+    assert_eq!(
+        term.completed_frames_added, 0,
+        "lost frame MUST NOT count as completed"
+    );
     assert_eq!(tracker.completed_frames(), 2);
     assert_eq!(tracker.failed_frames(), 1);
     assert_eq!(tracker.available_credits(), 2);
@@ -403,9 +423,16 @@ fn t08_1_and_2_buckets_cost_guided_range_merging_and_instancing_legality() {
 
     let buckets = organize_draw_buckets(&[d_transp, d1, d2]);
     assert_eq!(buckets.len(), 2);
-    assert_eq!(buckets[0].key, opaque_key, "opaque bucket precedes transparent");
     assert_eq!(
-        buckets[0].items.iter().map(|i| i.object_id).collect::<Vec<_>>(),
+        buckets[0].key, opaque_key,
+        "opaque bucket precedes transparent"
+    );
+    assert_eq!(
+        buckets[0]
+            .items
+            .iter()
+            .map(|i| i.object_id)
+            .collect::<Vec<_>>(),
         vec![11, 10],
         "source_order preserved inside bucket"
     );
@@ -521,7 +548,10 @@ fn t08_4_render_bundle_cache_frame_ring_and_empty_bundle_pass_state_reset() {
     // EVEN FOR AN EMPTY BUNDLE SEQUENCE (bundle_count == 0)!
     let mut pass_state = RenderPassStateCache::new();
     assert!(pass_state.bind_pipeline(42));
-    assert!(!pass_state.bind_pipeline(42), "warm cache skips redundant setPipeline");
+    assert!(
+        !pass_state.bind_pipeline(42),
+        "warm cache skips redundant setPipeline"
+    );
     assert!(pass_state.bind_group(0, 100, &[0]));
     assert!(!pass_state.bind_group(0, 100, &[0]));
     assert!(pass_state.bind_vertex_buffer(0, 500));
@@ -531,8 +561,14 @@ fn t08_4_render_bundle_cache_frame_ring_and_empty_bundle_pass_state_reset() {
     pass_state.on_execute_bundles(0);
     assert_eq!(pass_state.state_resets(), 1);
     // Every subsequent direct draw MUST re-emit pipeline, bind group, vertex & index buffers!
-    assert!(pass_state.bind_pipeline(42), "pipeline cache MUST be cold after empty executeBundles");
-    assert!(pass_state.bind_group(0, 100, &[0]), "bind group cache MUST be cold after empty executeBundles");
+    assert!(
+        pass_state.bind_pipeline(42),
+        "pipeline cache MUST be cold after empty executeBundles"
+    );
+    assert!(
+        pass_state.bind_group(0, 100, &[0]),
+        "bind group cache MUST be cold after empty executeBundles"
+    );
     assert!(pass_state.bind_vertex_buffer(0, 500));
     assert!(pass_state.bind_index_buffer(600));
 }

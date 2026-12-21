@@ -107,26 +107,46 @@ pub enum AssetError {
 impl fmt::Display for AssetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Truncated { expected_min, actual } => {
-                write!(f, "GLB truncated: need >= {expected_min} bytes, got {actual}")
+            Self::Truncated {
+                expected_min,
+                actual,
+            } => {
+                write!(
+                    f,
+                    "GLB truncated: need >= {expected_min} bytes, got {actual}"
+                )
             }
             Self::InvalidMagic { found } => {
-                write!(f, "invalid GLB magic: 0x{found:08X} (expected 0x{GLB_MAGIC:08X})")
+                write!(
+                    f,
+                    "invalid GLB magic: 0x{found:08X} (expected 0x{GLB_MAGIC:08X})"
+                )
             }
             Self::UnsupportedVersion { found } => {
-                write!(f, "unsupported GLB version {found} (expected {GLB_VERSION_2})")
+                write!(
+                    f,
+                    "unsupported GLB version {found} (expected {GLB_VERSION_2})"
+                )
             }
             Self::LengthMismatch { declared, actual } => {
-                write!(f, "GLB declared length {declared} != actual length {actual}")
+                write!(
+                    f,
+                    "GLB declared length {declared} != actual length {actual}"
+                )
             }
             Self::UnalignedChunkLength { chunk_length } => {
                 write!(f, "GLB chunk length {chunk_length} is not 4-byte aligned")
             }
             Self::FirstChunkNotJson { found_type } => {
-                write!(f, "first GLB chunk must be JSON (0x{GLB_CHUNK_TYPE_JSON:08X}), found 0x{found_type:08X}")
+                write!(
+                    f,
+                    "first GLB chunk must be JSON (0x{GLB_CHUNK_TYPE_JSON:08X}), found 0x{found_type:08X}"
+                )
             }
             Self::EmptyJsonChunk => write!(f, "GLB JSON chunk cannot be empty"),
-            Self::BinChunkNotSecond => write!(f, "GLB BIN chunk must immediately follow JSON chunk"),
+            Self::BinChunkNotSecond => {
+                write!(f, "GLB BIN chunk must immediately follow JSON chunk")
+            }
             Self::DuplicateBinChunk => write!(f, "GLB contains multiple BIN chunks"),
             Self::InvalidJsonUtf8 => write!(f, "GLB JSON chunk is not valid UTF-8"),
             Self::ContainerTooLarge { total_len } => {
@@ -134,16 +154,34 @@ impl fmt::Display for AssetError {
             }
             Self::ZeroElementSize => write!(f, "accessor element size must be > 0"),
             Self::InvalidAlignment { alignment } => {
-                write!(f, "accessor alignment {alignment} must be a non-zero power of two")
+                write!(
+                    f,
+                    "accessor alignment {alignment} must be a non-zero power of two"
+                )
             }
-            Self::AccessorOutOfBounds { required_end, buffer_len } => {
-                write!(f, "accessor requires {required_end} bytes, backing buffer has {buffer_len}")
+            Self::AccessorOutOfBounds {
+                required_end,
+                buffer_len,
+            } => {
+                write!(
+                    f,
+                    "accessor requires {required_end} bytes, backing buffer has {buffer_len}"
+                )
             }
-            Self::InvalidStride { byte_stride, elem_bytes } => {
-                write!(f, "accessor byteStride {byte_stride} < element size {elem_bytes}")
+            Self::InvalidStride {
+                byte_stride,
+                elem_bytes,
+            } => {
+                write!(
+                    f,
+                    "accessor byteStride {byte_stride} < element size {elem_bytes}"
+                )
             }
             Self::UnalignedAccessor { value, alignment } => {
-                write!(f, "accessor value {value} is not aligned to {alignment} bytes")
+                write!(
+                    f,
+                    "accessor value {value} is not aligned to {alignment} bytes"
+                )
             }
         }
     }
@@ -209,13 +247,17 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbView<'_>, AssetError> {
     let json_type = read_u32_le(bytes, cursor + 4)?;
     cursor += GLB_CHUNK_HEADER_BYTES;
     if json_type != GLB_CHUNK_TYPE_JSON {
-        return Err(AssetError::FirstChunkNotJson { found_type: json_type });
+        return Err(AssetError::FirstChunkNotJson {
+            found_type: json_type,
+        });
     }
     if json_len == 0 {
         return Err(AssetError::EmptyJsonChunk);
     }
     if json_len % 4 != 0 {
-        return Err(AssetError::UnalignedChunkLength { chunk_length: json_len });
+        return Err(AssetError::UnalignedChunkLength {
+            chunk_length: json_len,
+        });
     }
     let json_end = cursor.checked_add(json_len).ok_or(AssetError::Truncated {
         expected_min: usize::MAX,
@@ -247,7 +289,9 @@ pub fn parse_glb(bytes: &[u8]) -> Result<GlbView<'_>, AssetError> {
         let chunk_type = read_u32_le(bytes, cursor + 4)?;
         cursor += GLB_CHUNK_HEADER_BYTES;
         if chunk_len % 4 != 0 {
-            return Err(AssetError::UnalignedChunkLength { chunk_length: chunk_len });
+            return Err(AssetError::UnalignedChunkLength {
+                chunk_length: chunk_len,
+            });
         }
         let chunk_end = cursor.checked_add(chunk_len).ok_or(AssetError::Truncated {
             expected_min: usize::MAX,
@@ -280,12 +324,17 @@ pub fn try_build_glb(json: &str, bin: Option<&[u8]>) -> Result<Vec<u8>, AssetErr
     }
     let json_bytes = json.as_bytes();
     let json_pad = (4 - (json_bytes.len() % 4)) % 4;
-    let json_chunk_len = json_bytes
-        .len()
-        .checked_add(json_pad)
-        .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
-    let json_chunk_len_u32 = u32::try_from(json_chunk_len)
-        .map_err(|_| AssetError::ContainerTooLarge { total_len: json_chunk_len })?;
+    let json_chunk_len =
+        json_bytes
+            .len()
+            .checked_add(json_pad)
+            .ok_or(AssetError::ContainerTooLarge {
+                total_len: usize::MAX,
+            })?;
+    let json_chunk_len_u32 =
+        u32::try_from(json_chunk_len).map_err(|_| AssetError::ContainerTooLarge {
+            total_len: json_chunk_len,
+        })?;
 
     let (bin_total_bytes, bin_chunk_len_u32, bin_pad) = match bin {
         Some(b) => {
@@ -293,12 +342,17 @@ pub fn try_build_glb(json: &str, bin: Option<&[u8]>) -> Result<Vec<u8>, AssetErr
             let clen = b
                 .len()
                 .checked_add(pad)
-                .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
+                .ok_or(AssetError::ContainerTooLarge {
+                    total_len: usize::MAX,
+                })?;
             let clen_u32 = u32::try_from(clen)
                 .map_err(|_| AssetError::ContainerTooLarge { total_len: clen })?;
-            let total = GLB_CHUNK_HEADER_BYTES
-                .checked_add(clen)
-                .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
+            let total =
+                GLB_CHUNK_HEADER_BYTES
+                    .checked_add(clen)
+                    .ok_or(AssetError::ContainerTooLarge {
+                        total_len: usize::MAX,
+                    })?;
             (total, clen_u32, pad)
         }
         None => (0, 0u32, 0),
@@ -308,9 +362,11 @@ pub fn try_build_glb(json: &str, bin: Option<&[u8]>) -> Result<Vec<u8>, AssetErr
         .checked_add(GLB_CHUNK_HEADER_BYTES)
         .and_then(|v| v.checked_add(json_chunk_len))
         .and_then(|v| v.checked_add(bin_total_bytes))
-        .ok_or(AssetError::ContainerTooLarge { total_len: usize::MAX })?;
-    let total_len_u32 = u32::try_from(total_len)
-        .map_err(|_| AssetError::ContainerTooLarge { total_len })?;
+        .ok_or(AssetError::ContainerTooLarge {
+            total_len: usize::MAX,
+        })?;
+    let total_len_u32 =
+        u32::try_from(total_len).map_err(|_| AssetError::ContainerTooLarge { total_len })?;
 
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
@@ -440,14 +496,23 @@ mod tests {
     fn glb_rejects_bad_magic_version_truncation_and_duplicate_bin() {
         let mut bad = build_glb("{}", None);
         bad[0] = b'X';
-        assert!(matches!(parse_glb(&bad), Err(AssetError::InvalidMagic { .. })));
+        assert!(matches!(
+            parse_glb(&bad),
+            Err(AssetError::InvalidMagic { .. })
+        ));
 
         let mut bad_ver = build_glb("{}", None);
         bad_ver[4..8].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(parse_glb(&bad_ver), Err(AssetError::UnsupportedVersion { found: 1 }));
+        assert_eq!(
+            parse_glb(&bad_ver),
+            Err(AssetError::UnsupportedVersion { found: 1 })
+        );
 
         let trunc = &bad_ver[..8];
-        assert!(matches!(parse_glb(trunc), Err(AssetError::Truncated { .. })));
+        assert!(matches!(
+            parse_glb(trunc),
+            Err(AssetError::Truncated { .. })
+        ));
 
         // Duplicate BIN chunk must fail.
         let mut dup = build_glb("{}", Some(&[1, 2, 3, 4]));
@@ -468,11 +533,17 @@ mod tests {
 
         assert_eq!(
             validate_accessor_range(4096, 14, 32, 10, 12, 4),
-            Err(AssetError::UnalignedAccessor { value: 14, alignment: 4 })
+            Err(AssetError::UnalignedAccessor {
+                value: 14,
+                alignment: 4
+            })
         );
         assert_eq!(
             validate_accessor_range(4096, 0, 8, 10, 12, 4),
-            Err(AssetError::InvalidStride { byte_stride: 8, elem_bytes: 12 })
+            Err(AssetError::InvalidStride {
+                byte_stride: 8,
+                elem_bytes: 12
+            })
         );
         assert!(matches!(
             validate_accessor_range(128, 0, 32, 100, 12, 4),

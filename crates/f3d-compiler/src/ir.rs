@@ -52,7 +52,10 @@ define_ir_id!(ValueId, "Typed handle into `SemanticIr::values`.");
 define_ir_id!(StmtId, "Typed handle into `SemanticIr::stmts`.");
 define_ir_id!(ExprId, "Typed handle into `SemanticIr::exprs`.");
 define_ir_id!(EffectId, "Typed handle into `SemanticIr::effects`.");
-define_ir_id!(ObservationId, "Typed handle into `SemanticIr::observations`.");
+define_ir_id!(
+    ObservationId,
+    "Typed handle into `SemanticIr::observations`."
+);
 define_ir_id!(SiteId, "Typed handle into `SemanticIr::renderer_sites`.");
 
 /// Owned dense array arena indexed by typed IR handle `Id`.
@@ -397,13 +400,7 @@ impl NumericOp {
     pub const fn is_transcendental(self) -> bool {
         matches!(
             self,
-            Self::Sin
-                | Self::Cos
-                | Self::Tan
-                | Self::Atan2
-                | Self::Pow
-                | Self::Exp
-                | Self::Log
+            Self::Sin | Self::Cos | Self::Tan | Self::Atan2 | Self::Pow | Self::Exp | Self::Log
         )
     }
 
@@ -1033,7 +1030,12 @@ impl SemanticIr {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        let static_import_count: usize = self.modules.as_slice().iter().map(|m| m.imports.len()).sum();
+        let static_import_count: usize = self
+            .modules
+            .as_slice()
+            .iter()
+            .map(|m| m.imports.len())
+            .sum();
         let dynamic_import_count: usize = self
             .modules
             .as_slice()

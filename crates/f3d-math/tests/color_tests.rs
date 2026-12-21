@@ -12,9 +12,9 @@
 
 use core::fmt::Write;
 use f3d_math::color::{
-    linear_to_srgb, srgb_to_linear, Color, ColorSpace, Hsl, StyleOutcome, COLOR_NAMES,
-    LINEAR_DISPLAY_P3_TO_LINEAR_SRGB, LINEAR_DISPLAY_P3_TO_XYZ, LINEAR_REC709_TO_XYZ,
-    LINEAR_SRGB_TO_LINEAR_DISPLAY_P3, XYZ_TO_LINEAR_DISPLAY_P3, XYZ_TO_LINEAR_REC709,
+    COLOR_NAMES, Color, ColorSpace, Hsl, LINEAR_DISPLAY_P3_TO_LINEAR_SRGB,
+    LINEAR_DISPLAY_P3_TO_XYZ, LINEAR_REC709_TO_XYZ, LINEAR_SRGB_TO_LINEAR_DISPLAY_P3, StyleOutcome,
+    XYZ_TO_LINEAR_DISPLAY_P3, XYZ_TO_LINEAR_REC709, linear_to_srgb, srgb_to_linear,
 };
 
 const EPS: f64 = 1e-9;
@@ -230,12 +230,35 @@ fn test_hsl_pure_hues_round_trip() {
         let mut c = Color::black();
         c.set_hsl_working(h, 1.0, 0.5);
 
-        assert!((c.r - r).abs() < 1e-9, "hue {}: expected r {}, got {}", h, r, c.r);
-        assert!((c.g - g).abs() < 1e-9, "hue {}: expected g {}, got {}", h, g, c.g);
-        assert!((c.b - b).abs() < 1e-9, "hue {}: expected b {}, got {}", h, b, c.b);
+        assert!(
+            (c.r - r).abs() < 1e-9,
+            "hue {}: expected r {}, got {}",
+            h,
+            r,
+            c.r
+        );
+        assert!(
+            (c.g - g).abs() < 1e-9,
+            "hue {}: expected g {}, got {}",
+            h,
+            g,
+            c.g
+        );
+        assert!(
+            (c.b - b).abs() < 1e-9,
+            "hue {}: expected b {}, got {}",
+            h,
+            b,
+            c.b
+        );
 
         let hsl: Hsl = c.get_hsl_working();
-        assert!((hsl.h - h).abs() < 1e-9, "hue recovery: expected {}, got {}", h, hsl.h);
+        assert!(
+            (hsl.h - h).abs() < 1e-9,
+            "hue recovery: expected {}, got {}",
+            h,
+            hsl.h
+        );
         assert!((hsl.s - 1.0).abs() < 1e-9);
         assert!((hsl.l - 0.5).abs() < 1e-9);
     }
@@ -282,49 +305,88 @@ fn test_style_parsing_hex_rgb_hsl() {
     assert_eq!(c.set_style_srgb("rgb(255, 0, 0)"), StyleOutcome::Applied);
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgba(255, 0, 0, 0.5)"), StyleOutcome::AlphaIgnored);
+    assert_eq!(
+        c.set_style_srgb("rgba(255, 0, 0, 0.5)"),
+        StyleOutcome::AlphaIgnored
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgb( 255 , 0,   0 )"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb( 255 , 0,   0 )"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgba( 255,  0,  0  , 1 )"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgba( 255,  0,  0  , 1 )"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgba( 255,  0,  0  , 1.0 )"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgba( 255,  0,  0  , 1.0 )"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
     // Percentage rgb / rgba
-    assert_eq!(c.set_style_srgb("rgb(100%, 50%, 10%)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(100%, 50%, 10%)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF801A);
 
-    assert_eq!(c.set_style_srgb("rgba( 100% ,50%  ,  10%, 0.5 )"), StyleOutcome::AlphaIgnored);
+    assert_eq!(
+        c.set_style_srgb("rgba( 100% ,50%  ,  10%, 0.5 )"),
+        StyleOutcome::AlphaIgnored
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF801A);
 
-    assert_eq!(c.set_style_srgb("rgba( 100% ,50%  ,  10%, 1.0 )"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgba( 100% ,50%  ,  10%, 1.0 )"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF801A);
 
     // HSL / HSLA
-    assert_eq!(c.set_style_srgb("hsl(270, 50%, 75%)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("hsl(270, 50%, 75%)"),
+        StyleOutcome::Applied
+    );
     let hsl = c.get_hsl(ColorSpace::SRGB);
     assert!((hsl.h - 0.75).abs() < 1e-2);
     assert!((hsl.s - 0.50).abs() < 1e-2);
     assert!((hsl.l - 0.75).abs() < 1e-2);
 
-    assert_eq!(c.set_style_srgb("hsla(360, 100.0%, 50.0%, 0.5)"), StyleOutcome::AlphaIgnored);
+    assert_eq!(
+        c.set_style_srgb("hsla(360, 100.0%, 50.0%, 0.5)"),
+        StyleOutcome::AlphaIgnored
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("hsla(360, 100.0%, 50.0%, 1.0)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("hsla(360, 100.0%, 50.0%, 1.0)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
     // Invalid style strings return IgnoredInvalid
     assert_eq!(c.set_style_srgb(""), StyleOutcome::IgnoredInvalid);
-    assert_eq!(c.set_style_srgb("not-a-color"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("not-a-color"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c.set_style_srgb("#12"), StyleOutcome::IgnoredInvalid);
     assert_eq!(c.set_style_srgb("#1234"), StyleOutcome::IgnoredInvalid);
     assert_eq!(c.set_style_srgb("#12345"), StyleOutcome::IgnoredInvalid);
-    assert_eq!(c.set_style_srgb("rgb(10, 20)"), StyleOutcome::IgnoredInvalid);
-    assert_eq!(c.set_style_srgb("hsl(10, 20%)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("rgb(10, 20)"),
+        StyleOutcome::IgnoredInvalid
+    );
+    assert_eq!(
+        c.set_style_srgb("hsl(10, 20%)"),
+        StyleOutcome::IgnoredInvalid
+    );
 }
 
 // ============================================================================
@@ -494,34 +556,61 @@ fn test_style_parsing_upstream_divergence_regressions() {
     let mut c = Color::new(0.1, 0.2, 0.3);
     let initial = c;
 
-    assert_eq!(c.set_style_srgb("rgb(255.5, 0, 0)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("rgb(255.5, 0, 0)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial, "color must remain unchanged on invalid style");
 
-    assert_eq!(c.set_style_srgb("rgb(50.5%, 0%, 0%)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("rgb(50.5%, 0%, 0%)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial, "color must remain unchanged on invalid style");
 
-    assert_eq!(c.set_style_srgb("rgb(-10, 0, 0)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("rgb(-10, 0, 0)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
     // Whitespace before % rejected per Color.js:331 /^\s*(\d+)\%\s*...$/
-    assert_eq!(c.set_style_srgb("rgb(100 %, 50%, 0%)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("rgb(100 %, 50%, 0%)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
-    assert_eq!(c.set_style_srgb("hsl(0, 100 %, 50%)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("hsl(0, 100 %, 50%)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
     // 2. Case-sensitive function names: Color.js:292 switch (name)
-    assert_eq!(c.set_style_srgb("RGB(255, 0, 0)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("RGB(255, 0, 0)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
-    assert_eq!(c.set_style_srgb("RGBA(255, 0, 0, 1)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("RGBA(255, 0, 0, 1)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
-    assert_eq!(c.set_style_srgb("Hsl(0, 100%, 50%)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("Hsl(0, 100%, 50%)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
     // 3. No outer trim: Color.js:290 /^(\w+)\(([^\)]*)\)/
-    assert_eq!(c.set_style_srgb("  rgb(255, 0, 0)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_style_srgb("  rgb(255, 0, 0)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, initial);
 
     assert_eq!(c.set_style_srgb(" #ff0000"), StyleOutcome::IgnoredInvalid);
@@ -529,15 +618,24 @@ fn test_style_parsing_upstream_divergence_regressions() {
 
     // 4. Trailing content after ')' tolerated: Color.js:290 /^(\w+)\(([^\)]*)\)/ has no trailing $ anchor
     let mut red = Color::black();
-    assert_eq!(red.set_style_srgb("rgb(255, 0, 0)trailing text"), StyleOutcome::Applied);
+    assert_eq!(
+        red.set_style_srgb("rgb(255, 0, 0)trailing text"),
+        StyleOutcome::Applied
+    );
     assert_eq!(red.get_hex_srgb(), 0xFF0000);
 
     let mut green = Color::black();
-    assert_eq!(green.set_style_srgb("rgba(0, 255, 0, 0.5); font-weight: bold;"), StyleOutcome::AlphaIgnored);
+    assert_eq!(
+        green.set_style_srgb("rgba(0, 255, 0, 0.5); font-weight: bold;"),
+        StyleOutcome::AlphaIgnored
+    );
     assert_eq!(green.get_hex_srgb(), 0x00FF00);
 
     let mut blue = Color::black();
-    assert_eq!(blue.set_style_srgb("hsl(240, 100%, 50%)!important"), StyleOutcome::Applied);
+    assert_eq!(
+        blue.set_style_srgb("hsl(240, 100%, 50%)!important"),
+        StyleOutcome::Applied
+    );
     assert_eq!(blue.get_hex_srgb(), 0x0000FF);
 
     // 5. Invariant: invalid input leaves color components completely unmodified
@@ -562,8 +660,17 @@ fn test_style_parsing_upstream_divergence_regressions() {
 
     for &input in &invalid_inputs {
         let outcome = test_color.set_style_srgb(input);
-        assert_eq!(outcome, StyleOutcome::IgnoredInvalid, "input '{}' should be IgnoredInvalid", input);
-        assert_eq!(test_color, sentinel, "input '{}' must leave color untouched", input);
+        assert_eq!(
+            outcome,
+            StyleOutcome::IgnoredInvalid,
+            "input '{}' should be IgnoredInvalid",
+            input
+        );
+        assert_eq!(
+            test_color, sentinel,
+            "input '{}' must leave color untouched",
+            input
+        );
     }
 }
 
@@ -574,17 +681,29 @@ fn test_style_parsing_upstream_divergence_regressions() {
 #[test]
 fn test_css_named_colors_and_set_color_name() {
     // 1. Exactly 148 keywords in COLOR_NAMES matching Three.js r186 Color.js:6-29 (140 distinct colors plus 8 aliases)
-    assert_eq!(COLOR_NAMES.len(), 148, "COLOR_NAMES must have exactly 148 entries");
+    assert_eq!(
+        COLOR_NAMES.len(),
+        148,
+        "COLOR_NAMES must have exactly 148 entries"
+    );
 
     // All names must be lowercase ASCII and unique
     for i in 0..COLOR_NAMES.len() {
         let (name, hex) = COLOR_NAMES[i];
         assert!(!name.is_empty(), "color name cannot be empty");
-        assert!(name.chars().all(|c| c.is_ascii_lowercase()), "name '{}' must be lowercase", name);
+        assert!(
+            name.chars().all(|c| c.is_ascii_lowercase()),
+            "name '{}' must be lowercase",
+            name
+        );
         assert!(hex <= 0xFFFFFF, "hex 0x{:x} out of 24-bit range", hex);
 
         for j in (i + 1)..COLOR_NAMES.len() {
-            assert_ne!(COLOR_NAMES[i].0, COLOR_NAMES[j].0, "duplicate name in COLOR_NAMES: {}", name);
+            assert_ne!(
+                COLOR_NAMES[i].0, COLOR_NAMES[j].0,
+                "duplicate name in COLOR_NAMES: {}",
+                name
+            );
         }
     }
 
@@ -598,7 +717,10 @@ fn test_css_named_colors_and_set_color_name() {
     assert_eq!(c.set_color_name_srgb("powderblue"), StyleOutcome::Applied);
     assert_eq!(c.get_hex_srgb(), 0xB0E0E6);
 
-    assert_eq!(c.set_color_name_srgb("rebeccapurple"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_color_name_srgb("rebeccapurple"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0x663399);
 
     // Case-insensitivity matching Three.js Color.js:426 style.toLowerCase()
@@ -608,12 +730,18 @@ fn test_css_named_colors_and_set_color_name() {
     assert_eq!(c.set_color_name_srgb("POWDERBLUE"), StyleOutcome::Applied);
     assert_eq!(c.get_hex_srgb(), 0xB0E0E6);
 
-    assert_eq!(c.set_color_name_srgb("ReBeCcApUrPlE"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_color_name_srgb("ReBeCcApUrPlE"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0x663399);
 
     // Unknown name leaves color unmodified
     let prev = c;
-    assert_eq!(c.set_color_name_srgb("foobar_nonexistent"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        c.set_color_name_srgb("foobar_nonexistent"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(c, prev);
 
     // 3. Fallback through set_style
@@ -655,7 +783,10 @@ fn test_zero_allocation_style_and_hex_formatting() {
         }
     }
 
-    let mut sw = StackWriter { buf: [0u8; 32], pos: 0 };
+    let mut sw = StackWriter {
+        buf: [0u8; 32],
+        pos: 0,
+    };
     c.write_hex_string(&mut sw, ColorSpace::SRGB).unwrap();
     assert_eq!(core::str::from_utf8(&sw.buf[..sw.pos]).unwrap(), "32cd32");
 
@@ -665,7 +796,9 @@ fn test_zero_allocation_style_and_hex_formatting() {
     assert_eq!(style_str, "rgb(50,205,50)");
 
     // Style in Display P3
-    let p3_str = c.format_style(&mut style_buf, ColorSpace::DisplayP3).unwrap();
+    let p3_str = c
+        .format_style(&mut style_buf, ColorSpace::DisplayP3)
+        .unwrap();
     assert!(p3_str.starts_with("color(display-p3 "));
     assert!(p3_str.ends_with(')'));
 
@@ -676,7 +809,12 @@ fn test_zero_allocation_style_and_hex_formatting() {
 
     // Upstream Color.js:650 does NOT clamp r,g,b in getStyle for sRGB (only getHex clamps)
     let mut out_of_gamut = Color::new(0.0, 0.0, 0.0);
-    out_of_gamut.set_rgb(300.0 / 255.0, -20.0 / 255.0, 100.0 / 255.0, ColorSpace::SRGB);
+    out_of_gamut.set_rgb(
+        300.0 / 255.0,
+        -20.0 / 255.0,
+        100.0 / 255.0,
+        ColorSpace::SRGB,
+    );
     let mut oog_buf = [0u8; 32];
     let oog_style = out_of_gamut.format_style_srgb(&mut oog_buf).unwrap();
     assert_eq!(oog_style, "rgb(300,-20,100)");
@@ -692,7 +830,10 @@ fn test_zero_allocation_style_and_hex_formatting() {
     assert_eq!(nf_style, "rgb(NaN,Infinity,-Infinity)");
     #[cfg(feature = "std")]
     {
-        assert_eq!(non_finite_color.get_style_srgb(), "rgb(NaN,Infinity,-Infinity)");
+        assert_eq!(
+            non_finite_color.get_style_srgb(),
+            "rgb(NaN,Infinity,-Infinity)"
+        );
     }
 
     // Large finite channels at 2^63:
@@ -700,13 +841,20 @@ fn test_zero_allocation_style_and_hex_formatting() {
     // r = 2^63 / 255 -> linear_to_srgb(r) * 255 = 2133018191
     // g = -2^63 / 255 -> linear_to_srgb(g) * 255 = -2^63 * 12.92 -> "-119165966716163700000"
     // b = 100 / 255 -> linear_to_srgb(b) * 255 = 168
-    let c_2_63 = Color::new(2.0_f64.powi(63) / 255.0, -2.0_f64.powi(63) / 255.0, 100.0 / 255.0);
+    let c_2_63 = Color::new(
+        2.0_f64.powi(63) / 255.0,
+        -2.0_f64.powi(63) / 255.0,
+        100.0 / 255.0,
+    );
     let mut buf_63 = [0u8; 64];
     let style_63 = c_2_63.format_style_srgb(&mut buf_63).unwrap();
     assert_eq!(style_63, "rgb(2133018191,-119165966716163700000,168)");
     #[cfg(feature = "std")]
     {
-        assert_eq!(c_2_63.get_style_srgb(), "rgb(2133018191,-119165966716163700000,168)");
+        assert_eq!(
+            c_2_63.get_style_srgb(),
+            "rgb(2133018191,-119165966716163700000,168)"
+        );
     }
 
     // Representable values near 1e18 beyond 2^53:
@@ -744,7 +892,10 @@ fn test_zero_allocation_style_and_hex_formatting() {
     assert_eq!(style_large, "rgb(7019281183825,5758158397,-1.292e+21)");
     #[cfg(feature = "std")]
     {
-        assert_eq!(c_large.get_style_srgb(), "rgb(7019281183825,5758158397,-1.292e+21)");
+        assert_eq!(
+            c_large.get_style_srgb(),
+            "rgb(7019281183825,5758158397,-1.292e+21)"
+        );
     }
 }
 
@@ -867,38 +1018,56 @@ fn test_style_parsing_channel_overflow_and_leading_zeros_matching_upstream() {
     let mut c = Color::black();
 
     // 1. Huge integer channel overflow (u32 overflow: 4294967296 = 2^32) clamps to 255 (1.0)
-    assert_eq!(c.set_style_srgb("rgb(4294967296, 0, 0)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(4294967296, 0, 0)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
     assert_eq!(c.r, 1.0);
     assert_eq!(c.g, 0.0);
     assert_eq!(c.b, 0.0);
 
-    assert_eq!(c.set_style_srgb("rgb(0, 4294967296, 0)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(0, 4294967296, 0)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0x00FF00);
     assert_eq!(c.r, 0.0);
     assert_eq!(c.g, 1.0);
     assert_eq!(c.b, 0.0);
 
-    assert_eq!(c.set_style_srgb("rgb(0, 0, 4294967296)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(0, 0, 4294967296)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0x0000FF);
     assert_eq!(c.r, 0.0);
     assert_eq!(c.g, 0.0);
     assert_eq!(c.b, 1.0);
 
     // 2. Huge percentage channel overflow clamps to 100% (1.0)
-    assert_eq!(c.set_style_srgb("rgb(4294967296%, 0%, 0%)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(4294967296%, 0%, 0%)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
     assert_eq!(c.r, 1.0);
     assert_eq!(c.g, 0.0);
     assert_eq!(c.b, 0.0);
 
-    assert_eq!(c.set_style_srgb("rgb(0%, 4294967296%, 0%)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(0%, 4294967296%, 0%)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0x00FF00);
     assert_eq!(c.r, 0.0);
     assert_eq!(c.g, 1.0);
     assert_eq!(c.b, 0.0);
 
-    assert_eq!(c.set_style_srgb("rgb(0%, 0%, 4294967296%)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgb(0%, 0%, 4294967296%)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0x0000FF);
     assert_eq!(c.r, 0.0);
     assert_eq!(c.g, 0.0);
@@ -932,28 +1101,48 @@ fn test_style_parsing_channel_overflow_and_leading_zeros_matching_upstream() {
     assert_eq!(c.b, 0.0);
 
     // 6. Alpha handling on huge values: retains AlphaIgnored when alpha < 1.0, Applied when alpha == 1.0
-    assert_eq!(c.set_style_srgb("rgba(4294967296, 0, 0, 0.5)"), StyleOutcome::AlphaIgnored);
+    assert_eq!(
+        c.set_style_srgb("rgba(4294967296, 0, 0, 0.5)"),
+        StyleOutcome::AlphaIgnored
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgba(4294967296, 0, 0, 1.0)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgba(4294967296, 0, 0, 1.0)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgba(4294967296%, 0%, 0%, 0.5)"), StyleOutcome::AlphaIgnored);
+    assert_eq!(
+        c.set_style_srgb("rgba(4294967296%, 0%, 0%, 0.5)"),
+        StyleOutcome::AlphaIgnored
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
-    assert_eq!(c.set_style_srgb("rgba(4294967296%, 0%, 0%, 1.0)"), StyleOutcome::Applied);
+    assert_eq!(
+        c.set_style_srgb("rgba(4294967296%, 0%, 0%, 1.0)"),
+        StyleOutcome::Applied
+    );
     assert_eq!(c.get_hex_srgb(), 0xFF0000);
 
     // 7. Retain invalid syntax semantics: unchanged color, IgnoredInvalid outcome
     let sentinel = Color::new(0.1, 0.2, 0.3);
     let mut test_c = sentinel;
-    assert_eq!(test_c.set_style_srgb("rgb(255.5, 0, 0)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        test_c.set_style_srgb("rgb(255.5, 0, 0)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(test_c, sentinel);
 
-    assert_eq!(test_c.set_style_srgb("rgb(50.5%, 0%, 0%)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        test_c.set_style_srgb("rgb(50.5%, 0%, 0%)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(test_c, sentinel);
 
-    assert_eq!(test_c.set_style_srgb("rgb(-10, 0, 0)"), StyleOutcome::IgnoredInvalid);
+    assert_eq!(
+        test_c.set_style_srgb("rgb(-10, 0, 0)"),
+        StyleOutcome::IgnoredInvalid
+    );
     assert_eq!(test_c, sentinel);
 }
-

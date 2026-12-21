@@ -68,7 +68,10 @@ impl fmt::Display for ShaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InterStageLimitExceeded { required, limit } => {
-                write!(f, "inter-stage varying count {required} exceeds device limit {limit}")
+                write!(
+                    f,
+                    "inter-stage varying count {required} exceeds device limit {limit}"
+                )
             }
             Self::UnbalancedDirective { line, reason } => {
                 write!(f, "unbalanced shader directive at line {line}: {reason}")
@@ -77,10 +80,16 @@ impl fmt::Display for ShaderError {
                 write!(f, "unbalanced WGSL delimiter '{delimiter}' at line {line}")
             }
             Self::DuplicateBinding { group, binding } => {
-                write!(f, "duplicate WGSL binding @group({group}) @binding({binding})")
+                write!(
+                    f,
+                    "duplicate WGSL binding @group({group}) @binding({binding})"
+                )
             }
             Self::BindGroupLimitExceeded { group, limit } => {
-                write!(f, "WGSL @group({group}) exceeds device max_bind_groups limit {limit}")
+                write!(
+                    f,
+                    "WGSL @group({group}) exceeds device max_bind_groups limit {limit}"
+                )
             }
             Self::WorkgroupLimitExceeded {
                 requested,
@@ -233,10 +242,22 @@ impl MaterialFeatureFlags {
             (MaterialFeatureFlags::IBL_ENV, "F3D_IBL_ENV"),
             (MaterialFeatureFlags::FOG, "F3D_FOG"),
             (MaterialFeatureFlags::ALPHA_TEST, "F3D_ALPHA_TEST"),
-            (MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN, "F3D_SPECULAR_AA_KAPLANYAN"),
-            (MaterialFeatureFlags::MULTI_SCATTERING_GGX, "F3D_MULTI_SCATTERING_GGX"),
-            (MaterialFeatureFlags::CLUSTERED_FORWARD_PLUS, "F3D_CLUSTERED_FORWARD_PLUS"),
-            (MaterialFeatureFlags::DEPTH_ONLY_PREPASS, "F3D_DEPTH_ONLY_PREPASS"),
+            (
+                MaterialFeatureFlags::SPECULAR_AA_KAPLANYAN,
+                "F3D_SPECULAR_AA_KAPLANYAN",
+            ),
+            (
+                MaterialFeatureFlags::MULTI_SCATTERING_GGX,
+                "F3D_MULTI_SCATTERING_GGX",
+            ),
+            (
+                MaterialFeatureFlags::CLUSTERED_FORWARD_PLUS,
+                "F3D_CLUSTERED_FORWARD_PLUS",
+            ),
+            (
+                MaterialFeatureFlags::DEPTH_ONLY_PREPASS,
+                "F3D_DEPTH_ONLY_PREPASS",
+            ),
             (MaterialFeatureFlags::MOTION_VECTORS, "F3D_MOTION_VECTORS"),
             (MaterialFeatureFlags::UV1, "F3D_UV1"),
             (MaterialFeatureFlags::HASHED_ALPHA, "F3D_HASHED_ALPHA"),

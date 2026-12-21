@@ -233,7 +233,10 @@ impl FeatureManifest {
 
     /// Count features currently in blocking states.
     pub fn count_blocking_features(&self) -> usize {
-        self.features.iter().filter(|f| f.status.is_blocking()).count()
+        self.features
+            .iter()
+            .filter(|f| f.status.is_blocking())
+            .count()
     }
 
     /// Count features by assigned route.
@@ -244,9 +247,11 @@ impl FeatureManifest {
     /// Ingest the generated Three.js r186 census manifest (`compatibility/three-r186.json`) into a typed [`FeatureManifest`].
     #[cfg(feature = "serde")]
     pub fn from_census_json(value: &serde_json::Value) -> Result<Self, crate::error::F3dError> {
-        let obj = value.as_object().ok_or_else(|| crate::error::F3dError::ManifestValidation {
-            message: String::from("census manifest JSON must be an object"),
-        })?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| crate::error::F3dError::ManifestValidation {
+                message: String::from("census manifest JSON must be an object"),
+            })?;
         let upstream = obj
             .get("upstream")
             .and_then(|u| u.as_object())
@@ -259,9 +264,7 @@ impl FeatureManifest {
             .ok_or_else(|| crate::error::F3dError::ManifestValidation {
                 message: String::from("census manifest missing 'upstream.release_name'"),
             })?;
-        let upstream_release = release_raw
-            .strip_prefix("Three.js ")
-            .unwrap_or(release_raw);
+        let upstream_release = release_raw.strip_prefix("Three.js ").unwrap_or(release_raw);
         let upstream_commit = upstream
             .get("source_commit")
             .and_then(|v| v.as_str())
@@ -277,9 +280,11 @@ impl FeatureManifest {
 
         let mut features = Vec::with_capacity(records.len());
         for (idx, rec) in records.iter().enumerate() {
-            let r = rec.as_object().ok_or_else(|| crate::error::F3dError::ManifestValidation {
-                message: alloc::format!("census record[{idx}] must be an object"),
-            })?;
+            let r = rec
+                .as_object()
+                .ok_or_else(|| crate::error::F3dError::ManifestValidation {
+                    message: alloc::format!("census record[{idx}] must be an object"),
+                })?;
             let symbol = r
                 .get("id")
                 .or_else(|| r.get("symbol"))

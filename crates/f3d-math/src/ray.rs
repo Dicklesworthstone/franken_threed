@@ -1,12 +1,12 @@
 //! 3D Ray matching Three.js r186 `Ray`.
 
-use core::fmt;
 use crate::box3::Box3;
 use crate::jsnum::{js_max, js_min};
 use crate::matrix4::Matrix4;
 use crate::plane::Plane;
 use crate::sphere::Sphere;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// A 3D ray emitted from an origin in a normalized direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,9 +150,8 @@ impl Ray {
                         let inv_det = 1.0 / det;
                         s0 *= inv_det;
                         s1 *= inv_det;
-                        sqr_dist = s0 * (s0 + a01 * s1 + 2.0 * b0)
-                            + s1 * (a01 * s0 + s1 + 2.0 * b1)
-                            + c;
+                        sqr_dist =
+                            s0 * (s0 + a01 * s1 + 2.0 * b0) + s1 * (a01 * s0 + s1 + 2.0 * b1) + c;
                     } else {
                         // region 1
                         s1 = seg_extent;
@@ -269,11 +268,7 @@ impl Ray {
         }
 
         let t = -(self.origin.dot(&plane.normal) + plane.constant) / denominator;
-        if t >= 0.0 {
-            Some(t)
-        } else {
-            None
-        }
+        if t >= 0.0 { Some(t) } else { None }
     }
 
     /// Intersects this ray with a plane, returning the intersection point.
@@ -313,15 +308,27 @@ impl Ray {
         let origin = self.origin;
 
         let (mut tmin, mut tmax) = if invdirx >= 0.0 {
-            ((box3.min.x - origin.x) * invdirx, (box3.max.x - origin.x) * invdirx)
+            (
+                (box3.min.x - origin.x) * invdirx,
+                (box3.max.x - origin.x) * invdirx,
+            )
         } else {
-            ((box3.max.x - origin.x) * invdirx, (box3.min.x - origin.x) * invdirx)
+            (
+                (box3.max.x - origin.x) * invdirx,
+                (box3.min.x - origin.x) * invdirx,
+            )
         };
 
         let (tymin, tymax) = if invdiry >= 0.0 {
-            ((box3.min.y - origin.y) * invdiry, (box3.max.y - origin.y) * invdiry)
+            (
+                (box3.min.y - origin.y) * invdiry,
+                (box3.max.y - origin.y) * invdiry,
+            )
         } else {
-            ((box3.max.y - origin.y) * invdiry, (box3.min.y - origin.y) * invdiry)
+            (
+                (box3.max.y - origin.y) * invdiry,
+                (box3.min.y - origin.y) * invdiry,
+            )
         };
 
         if (tmin > tymax) || (tymin > tmax) {
@@ -337,9 +344,15 @@ impl Ray {
         }
 
         let (tzmin, tzmax) = if invdirz >= 0.0 {
-            ((box3.min.z - origin.z) * invdirz, (box3.max.z - origin.z) * invdirz)
+            (
+                (box3.min.z - origin.z) * invdirz,
+                (box3.max.z - origin.z) * invdirz,
+            )
         } else {
-            ((box3.max.z - origin.z) * invdirz, (box3.min.z - origin.z) * invdirz)
+            (
+                (box3.max.z - origin.z) * invdirz,
+                (box3.min.z - origin.z) * invdirz,
+            )
         };
 
         if (tmin > tzmax) || (tzmin > tmax) {
@@ -410,31 +423,76 @@ impl Ray {
         let (ckx, cky, ckz);
 
         if adx >= ady && adx >= adz {
-            dkz = dx; akz = aox; bkz = box_x; ckz = cox;
+            dkz = dx;
+            akz = aox;
+            bkz = box_x;
+            ckz = cox;
             if dx >= 0.0 {
-                dkx = dy; dky = dz;
-                akx = aoy; aky = aoz; bkx = boy; bky = boz; ckx = coy; cky = coz;
+                dkx = dy;
+                dky = dz;
+                akx = aoy;
+                aky = aoz;
+                bkx = boy;
+                bky = boz;
+                ckx = coy;
+                cky = coz;
             } else {
-                dkx = dz; dky = dy;
-                akx = aoz; aky = aoy; bkx = boz; bky = boy; ckx = coz; cky = coy;
+                dkx = dz;
+                dky = dy;
+                akx = aoz;
+                aky = aoy;
+                bkx = boz;
+                bky = boy;
+                ckx = coz;
+                cky = coy;
             }
         } else if ady >= adz {
-            dkz = dy; akz = aoy; bkz = boy; ckz = coy;
+            dkz = dy;
+            akz = aoy;
+            bkz = boy;
+            ckz = coy;
             if dy >= 0.0 {
-                dkx = dz; dky = dx;
-                akx = aoz; aky = aox; bkx = boz; bky = box_x; ckx = coz; cky = cox;
+                dkx = dz;
+                dky = dx;
+                akx = aoz;
+                aky = aox;
+                bkx = boz;
+                bky = box_x;
+                ckx = coz;
+                cky = cox;
             } else {
-                dkx = dx; dky = dz;
-                akx = aox; aky = aoz; bkx = box_x; bky = boz; ckx = cox; cky = coz;
+                dkx = dx;
+                dky = dz;
+                akx = aox;
+                aky = aoz;
+                bkx = box_x;
+                bky = boz;
+                ckx = cox;
+                cky = coz;
             }
         } else {
-            dkz = dz; akz = aoz; bkz = boz; ckz = coz;
+            dkz = dz;
+            akz = aoz;
+            bkz = boz;
+            ckz = coz;
             if dz >= 0.0 {
-                dkx = dx; dky = dy;
-                akx = aox; aky = aoy; bkx = box_x; bky = boy; ckx = cox; cky = coy;
+                dkx = dx;
+                dky = dy;
+                akx = aox;
+                aky = aoy;
+                bkx = box_x;
+                bky = boy;
+                ckx = cox;
+                cky = coy;
             } else {
-                dkx = dy; dky = dx;
-                akx = aoy; aky = aox; bkx = boy; bky = box_x; ckx = coy; cky = cox;
+                dkx = dy;
+                dky = dx;
+                akx = aoy;
+                aky = aox;
+                bkx = boy;
+                bky = box_x;
+                ckx = coy;
+                cky = cox;
             }
         }
 
@@ -473,7 +531,11 @@ impl Ray {
         }
 
         let t_scaled = sz * (u * akz + v * bkz + w * ckz);
-        if if det > 0.0 { t_scaled < 0.0 } else { t_scaled > 0.0 } {
+        if if det > 0.0 {
+            t_scaled < 0.0
+        } else {
+            t_scaled > 0.0
+        } {
             return None;
         }
 
@@ -509,6 +571,10 @@ impl Default for Ray {
 
 impl fmt::Display for Ray {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Ray(origin: {}, direction: {})", self.origin, self.direction)
+        write!(
+            f,
+            "Ray(origin: {}, direction: {})",
+            self.origin, self.direction
+        )
     }
 }

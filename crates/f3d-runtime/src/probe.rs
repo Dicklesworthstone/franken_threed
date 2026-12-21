@@ -1,5 +1,7 @@
 //! Real Rust futures driven by Asupersync in one browser Wasm instance.
-use crate::{BrowserHostServices, RuntimeBuilder, burst::BurstCounter, publication::PublishedState};
+use crate::{
+    BrowserHostServices, RuntimeBuilder, burst::BurstCounter, publication::PublishedState,
+};
 use asupersync::{
     cx::ChildRegionSpec,
     runtime::{LocalJoinHandle, PumpDrainOutcome, Runtime, RuntimeHandle},
@@ -296,10 +298,7 @@ async fn run(handle: RuntimeHandle) -> Result<(), JsValue> {
     let _ = HostWait::new(1).await?;
     let _ = HostWait::new(1).await?;
     let after = counter.load(Ordering::SeqCst);
-    require(
-        after == at_close,
-        "late publication after region close",
-    )?;
+    require(after == at_close, "late publication after region close")?;
 
     event("drain", "settled", after);
     event("drain", "complete", at_close);
@@ -404,7 +403,9 @@ async fn run(handle: RuntimeHandle) -> Result<(), JsValue> {
         loop {
             if task_cx.is_cancelled() {
                 controller.abort();
-                let stream_err = wasm_bindgen_futures::JsFuture::from(reader.read()).await.err();
+                let stream_err = wasm_bindgen_futures::JsFuture::from(reader.read())
+                    .await
+                    .err();
                 if let Some(ref err) = stream_err {
                     if is_abort(err) {
                         saw_abort = true;
@@ -435,7 +436,10 @@ async fn run(handle: RuntimeHandle) -> Result<(), JsValue> {
             }
         }
 
-        require(saw_abort, "fetch stream read did not reject with AbortError")?;
+        require(
+            saw_abort,
+            "fetch stream read did not reject with AbortError",
+        )?;
         Ok::<u32, JsValue>(bytes_received)
     });
 
@@ -543,7 +547,11 @@ pub fn start_probes() -> Result<(), JsValue> {
         finish(false, &message);
         return Err(error);
     }
-    event("unsupported-host", "complete", HOST_CAPABILITIES.len() as u32);
+    event(
+        "unsupported-host",
+        "complete",
+        HOST_CAPABILITIES.len() as u32,
+    );
 
     let runtime = RuntimeBuilder::new()
         .worker_threads(1)

@@ -98,7 +98,10 @@ pub fn compute_acmr(indices: &[u32], cache_size: usize) -> f32 {
 
 /// Compacts arbitrarily sparse or `u32::MAX`-containing index lists into dense `0..K`
 /// IDs so adjacency tables never OOM or overflow `usize` on `wasm32`.
-fn compact_sparse_indices(indices: &[u32], vertex_count_hint: usize) -> Option<(Vec<u32>, Vec<u32>)> {
+fn compact_sparse_indices(
+    indices: &[u32],
+    vertex_count_hint: usize,
+) -> Option<(Vec<u32>, Vec<u32>)> {
     let mut max_raw = 0u32;
     let mut has_u32_max = false;
     for &idx in indices {
@@ -145,7 +148,10 @@ pub fn optimize_vertex_cache_forsyth(indices: &[u32], vertex_count_hint: usize) 
     let usable = &indices[..tri_count * 3];
     if let Some((compacted, dense_to_orig)) = compact_sparse_indices(usable, vertex_count_hint) {
         let opt_dense = optimize_vertex_cache_forsyth_dense(&compacted, dense_to_orig.len());
-        return opt_dense.into_iter().map(|d| dense_to_orig[d as usize]).collect();
+        return opt_dense
+            .into_iter()
+            .map(|d| dense_to_orig[d as usize])
+            .collect();
     }
     optimize_vertex_cache_forsyth_dense(usable, vertex_count_hint)
 }
@@ -354,7 +360,11 @@ pub fn decode_octahedral_normal_snorm16(packed: [i16; 2]) -> [f32; 3] {
 
 /// Packs a slice of 3D normals into octahedral `snorm16` pairs (3x memory reduction).
 pub fn pack_octahedral_normals(normals: &[[f32; 3]]) -> Vec<[i16; 2]> {
-    normals.iter().copied().map(encode_octahedral_normal_snorm16).collect()
+    normals
+        .iter()
+        .copied()
+        .map(encode_octahedral_normal_snorm16)
+        .collect()
 }
 
 /// Output of build-time MikkTSpace tangent generation (`F3D-VQ2.19`) stored into a
@@ -516,8 +526,16 @@ pub fn compute_mikktspace_tangents(
             let n = normalize3_fallback(normals[vi], [0.0, 0.0, 1.0]);
             let uv = uvs[vi];
             let key: SeamKey = (
-                [quantize_f32_key(p[0]), quantize_f32_key(p[1]), quantize_f32_key(p[2])],
-                [quantize_f32_key(n[0]), quantize_f32_key(n[1]), quantize_f32_key(n[2])],
+                [
+                    quantize_f32_key(p[0]),
+                    quantize_f32_key(p[1]),
+                    quantize_f32_key(p[2]),
+                ],
+                [
+                    quantize_f32_key(n[0]),
+                    quantize_f32_key(n[1]),
+                    quantize_f32_key(n[2]),
+                ],
                 [quantize_f32_key(uv[0]), quantize_f32_key(uv[1])],
                 pos_handed,
             );
@@ -676,14 +694,20 @@ mod tests {
                 }
             }
         }
-        assert!(max_err < 0.0005, "max octahedral angular error {max_err} >= 0.0005 rad");
+        assert!(
+            max_err < 0.0005,
+            "max octahedral angular error {max_err} >= 0.0005 rad"
+        );
     }
 
     #[test]
     fn sparse_u32_max_and_non_finite_normals_do_not_panic_or_oom() {
         let sparse = [0u32, u32::MAX, 1_000_000, u32::MAX, 1_000_000, 500_000];
         let acmr = compute_acmr(&sparse, 4);
-        assert!((acmr - 2.0).abs() < 1e-6, "4 unique vertices across 2 tris => ACMR 2.0, got {acmr}");
+        assert!(
+            (acmr - 2.0).abs() < 1e-6,
+            "4 unique vertices across 2 tris => ACMR 2.0, got {acmr}"
+        );
 
         let opt = optimize_vertex_cache_forsyth(&sparse, 0);
         assert_eq!(opt.len(), sparse.len());
@@ -692,8 +716,14 @@ mod tests {
         assert_eq!(remapped, vec![0, 1, 2, 1, 2, 3]);
         assert_eq!(order, vec![0, u32::MAX, 1_000_000, 500_000]);
 
-        assert_eq!(encode_octahedral_normal_snorm16([f32::NAN, 0.0, 1.0]), [0, 0]);
-        assert_eq!(encode_octahedral_normal_snorm16([f32::INFINITY, 0.0, 0.0]), [0, 0]);
+        assert_eq!(
+            encode_octahedral_normal_snorm16([f32::NAN, 0.0, 1.0]),
+            [0, 0]
+        );
+        assert_eq!(
+            encode_octahedral_normal_snorm16([f32::INFINITY, 0.0, 0.0]),
+            [0, 0]
+        );
         assert_eq!(encode_octahedral_normal_snorm16([0.0, 0.0, 0.0]), [0, 0]);
     }
 
@@ -730,12 +760,19 @@ mod tests {
             let vi = indices[c_idx] as usize;
             let n = normals[vi];
             let len = sqrt_f32(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]);
-            assert!((len - 1.0).abs() < 1e-5, "corner {c_idx}: non-unit tangent len={len}");
+            assert!(
+                (len - 1.0).abs() < 1e-5,
+                "corner {c_idx}: non-unit tangent len={len}"
+            );
             assert!(
                 dot3([t[0], t[1], t[2]], n).abs() < 1e-5,
                 "corner {c_idx}: tangent not orthogonal to normal"
             );
-            assert!(t[3] == 1.0 || t[3] == -1.0, "corner {c_idx}: invalid handedness {}", t[3]);
+            assert!(
+                t[3] == 1.0 || t[3] == -1.0,
+                "corner {c_idx}: invalid handedness {}",
+                t[3]
+            );
         }
 
         // Left triangle corners (0..3) have +X tangent & +1.0 handedness;

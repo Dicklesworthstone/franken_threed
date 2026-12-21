@@ -1,11 +1,11 @@
 //! 3D analytical bounding sphere with `f64` public semantics matching Three.js r186 `Sphere`.
 
-use core::fmt;
 use crate::box3::Box3;
 use crate::jsnum::js_max;
 use crate::matrix4::Matrix4;
 use crate::plane::Plane;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// Analytical 3D sphere defined by a center point and a radius.
 ///
@@ -72,7 +72,11 @@ impl Sphere {
     /// If `optional_center` is provided, that center is used; otherwise the center of
     /// the axis-aligned bounding box enclosing the points is computed.
     /// Matches Three.js r186 `Sphere.setFromPoints(points, optionalCenter)`.
-    pub fn set_from_points(&mut self, points: &[Vector3], optional_center: Option<Vector3>) -> &mut Self {
+    pub fn set_from_points(
+        &mut self,
+        points: &[Vector3],
+        optional_center: Option<Vector3>,
+    ) -> &mut Self {
         if let Some(center) = optional_center {
             self.center = center;
         } else {
@@ -139,7 +143,11 @@ impl Sphere {
         let delta_length_sq = self.center.distance_to_squared(point);
         if delta_length_sq > self.radius * self.radius {
             let mut target = *point;
-            target.sub(&self.center).normalize().multiply_scalar(self.radius).add(&self.center);
+            target
+                .sub(&self.center)
+                .normalize()
+                .multiply_scalar(self.radius)
+                .add(&self.center);
             target
         } else {
             *point
@@ -256,6 +264,10 @@ impl Default for Sphere {
 
 impl fmt::Display for Sphere {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Sphere(center: {}, radius: {})", self.center, self.radius)
+        write!(
+            f,
+            "Sphere(center: {}, radius: {})",
+            self.center, self.radius
+        )
     }
 }

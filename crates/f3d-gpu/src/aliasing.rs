@@ -151,7 +151,10 @@ impl fmt::Display for AliasingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::OverlapDetected { physical_id } => {
-                write!(f, "aliasing safety violation: overlapping lifetimes in physical slot {physical_id}")
+                write!(
+                    f,
+                    "aliasing safety violation: overlapping lifetimes in physical slot {physical_id}"
+                )
             }
         }
     }
@@ -198,7 +201,8 @@ pub fn alias_transient_textures(
             continue;
         }
         if let Some(&(first_seg, last_seg)) = intervals.get(&rid) {
-            virtual_transient_bytes = virtual_transient_bytes.saturating_add(desc.estimated_bytes());
+            virtual_transient_bytes =
+                virtual_transient_bytes.saturating_add(desc.estimated_bytes());
             transients.push((rid, desc, first_seg, last_seg));
         }
     }
@@ -249,7 +253,10 @@ pub fn alias_transient_textures(
                     descriptor: desc,
                     occupants: alloc::vec![(rid, first_seg, last_seg)],
                 });
-                slots_by_key.entry(key).or_default().push(physical_id as usize);
+                slots_by_key
+                    .entry(key)
+                    .or_default()
+                    .push(physical_id as usize);
                 logical_to_physical.insert(rid, physical_id);
             }
         }
@@ -367,7 +374,11 @@ mod tests {
     use f3d_graph::plan::PlanSegment;
     use f3d_graph::resource::{ResourceAccess, ResourceKind, ResourceUse, SubresourceRange};
 
-    fn make_render_segment(pass_id: u32, write_tex: ResourceId, read_tex: Option<ResourceId>) -> PlanSegment {
+    fn make_render_segment(
+        pass_id: u32,
+        write_tex: ResourceId,
+        read_tex: Option<ResourceId>,
+    ) -> PlanSegment {
         let mut pass = Pass::new_render(PassId::new(pass_id), "seg");
         pass.color_attachments.push(ColorAttachment {
             target_id: write_tex,
@@ -471,8 +482,14 @@ mod tests {
 
         // t0=[0,1], t1=[1,2], t2=[2,3] -> t0 and t2 share physical slot 0, t1 uses slot 1!
         assert_eq!(aliasing.physical_slots.len(), 2);
-        assert_eq!(aliasing.logical_to_physical[&t0], aliasing.logical_to_physical[&t2]);
-        assert_ne!(aliasing.logical_to_physical[&t0], aliasing.logical_to_physical[&t1]);
+        assert_eq!(
+            aliasing.logical_to_physical[&t0],
+            aliasing.logical_to_physical[&t2]
+        );
+        assert_ne!(
+            aliasing.logical_to_physical[&t0],
+            aliasing.logical_to_physical[&t1]
+        );
         assert_eq!(aliasing.bytes_saved(), hdr_transient.estimated_bytes());
     }
 }

@@ -167,7 +167,10 @@ impl CanvasEpochTracker {
     /// 1. If dimensions are zero (0x0), returns `CanvasError::ZeroSizedCanvasPause`.
     /// 2. Advances the canvas output epoch monotonically.
     /// 3. Marks the interval as actively acquired.
-    pub fn begin_frame_acquire(&mut self, canvas_id: CanvasId) -> Result<CanvasOutput, CanvasError> {
+    pub fn begin_frame_acquire(
+        &mut self,
+        canvas_id: CanvasId,
+    ) -> Result<CanvasOutput, CanvasError> {
         let state = self
             .canvases
             .iter_mut()
@@ -184,13 +187,14 @@ impl CanvasEpochTracker {
         }
 
         // Advance output epoch monotonically
-        let next_epoch = state
-            .current_epoch
-            .checked_next()
-            .map_err(|_| CanvasError::EpochOverflow {
-                canvas_id: canvas_id.get(),
-                current: state.current_epoch.get(),
-            })?;
+        let next_epoch =
+            state
+                .current_epoch
+                .checked_next()
+                .map_err(|_| CanvasError::EpochOverflow {
+                    canvas_id: canvas_id.get(),
+                    current: state.current_epoch.get(),
+                })?;
         state.current_epoch = next_epoch;
         state.is_acquired_in_interval = true;
         state.interval_ended = false;
@@ -257,7 +261,11 @@ impl CanvasEpochTracker {
     ///
     /// Call when the host expires the acquired canvas texture, not after each
     /// `queue.submit`. Multiple submissions within one interval remain legal.
-    pub fn end_frame_interval(&mut self, canvas_id: CanvasId, epoch: Epoch) -> Result<(), CanvasError> {
+    pub fn end_frame_interval(
+        &mut self,
+        canvas_id: CanvasId,
+        epoch: Epoch,
+    ) -> Result<(), CanvasError> {
         self.validate_canvas_access(canvas_id, epoch)?;
         let state = self
             .canvases
@@ -289,20 +297,24 @@ impl CanvasEpochTracker {
         state.is_acquired_in_interval = false;
         state.interval_ended = false;
 
-        let next_epoch = state
-            .current_epoch
-            .checked_next()
-            .map_err(|_| CanvasError::EpochOverflow {
-                canvas_id: canvas_id.get(),
-                current: state.current_epoch.get(),
-            })?;
+        let next_epoch =
+            state
+                .current_epoch
+                .checked_next()
+                .map_err(|_| CanvasError::EpochOverflow {
+                    canvas_id: canvas_id.get(),
+                    current: state.current_epoch.get(),
+                })?;
         state.current_epoch = next_epoch;
         Ok(state.current_epoch)
     }
 
     /// Returns the current active epoch for a canvas.
     pub fn epoch_of(&self, canvas_id: CanvasId) -> Option<Epoch> {
-        self.canvases.iter().find(|c| c.canvas_id == canvas_id).map(|c| c.current_epoch)
+        self.canvases
+            .iter()
+            .find(|c| c.canvas_id == canvas_id)
+            .map(|c| c.current_epoch)
     }
 
     /// Returns the CanvasId associated with a resource ID, if registered.

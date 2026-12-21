@@ -235,8 +235,8 @@ impl MarchingCubesUploadPlanner {
 
         self.position_history.clear_update_ranges();
         self.normal_history.clear_update_ranges();
-        let skip_empty_active = policy == MarchingCubesUploadPolicy::SourceActiveDrawRange
-            && report.vertex_count == 0;
+        let skip_empty_active =
+            policy == MarchingCubesUploadPolicy::SourceActiveDrawRange && report.vertex_count == 0;
         if !skip_empty_active {
             if policy == MarchingCubesUploadPolicy::SourceActiveDrawRange {
                 self.position_history

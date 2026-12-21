@@ -100,11 +100,7 @@ pub fn js_rem(x: f64, y: f64) -> f64 {
     // 6. Remainder operation where sign of result equals sign of dividend.
     let r = x % y;
     if r == 0.0 {
-        if x.is_sign_negative() {
-            -0.0
-        } else {
-            0.0
-        }
+        if x.is_sign_negative() { -0.0 } else { 0.0 }
     } else {
         r
     }

@@ -485,7 +485,11 @@ fn bake_single_point(
     const A2: f64 = 0.569_840_290_998_053_2;
 
     let n = normalize_f64_3(
-        [f64::from(normal[0]), f64::from(normal[1]), f64::from(normal[2])],
+        [
+            f64::from(normal[0]),
+            f64::from(normal[1]),
+            f64::from(normal[2]),
+        ],
         [0.0, 1.0, 0.0],
     );
     let n_f32 = [n[0] as f32, n[1] as f32, n[2] as f32];
@@ -535,7 +539,12 @@ fn bake_single_point(
         if sky_dot > 0.0 {
             sky_total += 1;
             let sky_hit_far = ao_max_dist < far_sky
-                && bvh.any_hit(&ray, (ao_max_dist * 0.999_999).max(near_eps), far_sky, backface_culling);
+                && bvh.any_hit(
+                    &ray,
+                    (ao_max_dist * 0.999_999).max(near_eps),
+                    far_sky,
+                    backface_culling,
+                );
             if !hit_local && !sky_hit_far {
                 sky_escaped += 1;
             }
@@ -941,12 +950,66 @@ mod tests {
         let mut n = Vec::new();
         let mut idx = Vec::new();
         // 6 faces of [-1, 1]^3 with INWARD-facing normals (interior room).
-        push_quad(&mut p, &mut n, &mut idx, [-1., -1., -1.], [1., -1., -1.], [1., 1., -1.], [-1., 1., -1.], [0., 0., 1.]);
-        push_quad(&mut p, &mut n, &mut idx, [1., -1., 1.], [-1., -1., 1.], [-1., 1., 1.], [1., 1., 1.], [0., 0., -1.]);
-        push_quad(&mut p, &mut n, &mut idx, [-1., -1., 1.], [1., -1., 1.], [1., -1., -1.], [-1., -1., -1.], [0., 1., 0.]);
-        push_quad(&mut p, &mut n, &mut idx, [-1., 1., -1.], [1., 1., -1.], [1., 1., 1.], [-1., 1., 1.], [0., -1., 0.]);
-        push_quad(&mut p, &mut n, &mut idx, [-1., -1., 1.], [-1., -1., -1.], [-1., 1., -1.], [-1., 1., 1.], [1., 0., 0.]);
-        push_quad(&mut p, &mut n, &mut idx, [1., -1., -1.], [1., -1., 1.], [1., 1., 1.], [1., 1., -1.], [-1., 0., 0.]);
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [-1., -1., -1.],
+            [1., -1., -1.],
+            [1., 1., -1.],
+            [-1., 1., -1.],
+            [0., 0., 1.],
+        );
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [1., -1., 1.],
+            [-1., -1., 1.],
+            [-1., 1., 1.],
+            [1., 1., 1.],
+            [0., 0., -1.],
+        );
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [-1., -1., 1.],
+            [1., -1., 1.],
+            [1., -1., -1.],
+            [-1., -1., -1.],
+            [0., 1., 0.],
+        );
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [-1., 1., -1.],
+            [1., 1., -1.],
+            [1., 1., 1.],
+            [-1., 1., 1.],
+            [0., -1., 0.],
+        );
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [-1., -1., 1.],
+            [-1., -1., -1.],
+            [-1., 1., -1.],
+            [-1., 1., 1.],
+            [1., 0., 0.],
+        );
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [1., -1., -1.],
+            [1., -1., 1.],
+            [1., 1., 1.],
+            [1., 1., -1.],
+            [-1., 0., 0.],
+        );
         // Center sample point right on the interior floor (0, -1, 0) facing +Y
         p.push([0.0, -1.0, 0.0]);
         n.push([0.0, 1.0, 0.0]);
@@ -983,7 +1046,10 @@ mod tests {
         assert_eq!(plane_res.samples[4].multi_bounce_ao, 255);
         assert_eq!(plane_res.samples[4].sky_exposure, 255);
         let bn = plane_res.samples[4].decode_bent_normal();
-        assert!(bn[1] > 0.95, "flat plane bent normal must point +Y, got {bn:?}");
+        assert!(
+            bn[1] > 0.95,
+            "flat plane bent normal must point +Y, got {bn:?}"
+        );
 
         // 2. Closed interior room -> sky_exposure == 0 and AO == 0 at interior floor center!
         let (box_p, box_n, box_idx) = build_closed_box_inward();
@@ -1010,8 +1076,26 @@ mod tests {
         let mut p = Vec::new();
         let mut n = Vec::new();
         let mut idx = Vec::new();
-        push_quad(&mut p, &mut n, &mut idx, [0., 0., -2.], [2., 0., -2.], [2., 0., 2.], [0., 0., 2.], [0., 1., 0.]);
-        push_quad(&mut p, &mut n, &mut idx, [0., 0., -2.], [0., 2., -2.], [0., 2., 2.], [0., 0., 2.], [1., 0., 0.]);
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [0., 0., -2.],
+            [2., 0., -2.],
+            [2., 0., 2.],
+            [0., 0., 2.],
+            [0., 1., 0.],
+        );
+        push_quad(
+            &mut p,
+            &mut n,
+            &mut idx,
+            [0., 0., -2.],
+            [0., 2., -2.],
+            [0., 2., 2.],
+            [0., 0., 2.],
+            [1., 0., 0.],
+        );
         p.push([0.15, 0.0, 0.0]);
         n.push([0.0, 1.0, 0.0]);
         p.push([1.85, 0.0, 0.0]);
@@ -1087,7 +1171,8 @@ mod tests {
         assert_eq!(atlas.samples[4 * 8 + 4].sky_exposure, 255);
 
         // Composition never double-darkens
-        let comp = compose_channel_a_with_ssgi(0.4, 0.7, 0.15, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 0.5);
+        let comp =
+            compose_channel_a_with_ssgi(0.4, 0.7, 0.15, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0], 0.5);
         assert!((comp.effective_ao - 0.4).abs() < 1e-6);
         assert!((comp.sky_ibl_scale - 0.15).abs() < 1e-6);
     }

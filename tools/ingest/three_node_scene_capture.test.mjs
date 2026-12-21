@@ -977,6 +977,25 @@ test('ordinary AO-only materials keep their existing fixed rendering profile', t
   }
 });
 
+test('Studio keeps WebGPU color and emission maps on their existing owner across WebGL row hints', t => {
+  for (const basic of [false, true]) {
+    const f = rig(t), map = new THREE.DataTexture(new Uint8Array(16), 2, 2);
+    f.renderer.isWebGPURenderer = true;
+    const panel = f.mesh(basic ? new THREE.MeshBasicMaterial({map}) :
+      new THREE.MeshStandardMaterial({emissive: 0xffffff, emissiveMap: map}));
+    panel.position.z = 10;
+    const capture = () => f.capture({preferFixedVisualPipeline: true, webgpuMaps: true,
+      bundles: f.bundles, selectRoomPanel: isRoomPanel, renderLists: {opaque: true, transparent: true}});
+    map.needsUpdate = true;
+    assert.ok(capture().roomPanels.has(panel));
+    map.addUpdateRange(0, 4); map.needsUpdate = true;
+    assert.ok(capture().roomPanels.has(panel));
+    assert.deepEqual(map.updateRanges, [{start: 0, count: 4}]);
+    map.clearUpdateRanges();
+    assert.ok(capture().roomPanels.has(panel));
+  }
+});
+
 test('ready ordinary 2D maps select the native sampled owner on their first compile and retain companion history', t => {
   const f = rig(t), map = new THREE.DataTexture(new Uint8Array(16).fill(128), 2, 2);
   map.needsUpdate = true; f.renderer.isWebGPURenderer = true;

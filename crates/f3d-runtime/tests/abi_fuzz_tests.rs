@@ -27,27 +27,27 @@ use f3d_runtime::{
     DecodedPacketSummary, PacketDecodeError, decode_and_validate_packet_wire,
     gpu_host::{
         ADDRESS_MODE_CLAMP_TO_EDGE, BINDING_TYPE_STORAGE_READ, BINDING_TYPE_STORAGE_READ_WRITE,
-        BUFFER_USAGE_COPY_DST, BUFFER_USAGE_COPY_SRC, BUFFER_USAGE_INDIRECT,
-        BUFFER_USAGE_STORAGE, BUFFER_USAGE_UNIFORM, CULL_MODE_BACK, FRONT_FACE_CCW,
-        GpuBufferBinding, GpuColorAttachment, GpuColorTarget, GpuCommand, GpuComputeBindingLayout,
-        GpuDepthAttachment, GpuResourceKind, GpuSubmissionPacket, LOAD_OP_CLEAR,
-        OPCODE_COPY_BUFFER_TO_BUFFER, OPCODE_COPY_BUFFER_TO_TEXTURE,
-        OPCODE_COPY_TEXTURE_TO_BUFFER, OPCODE_COPY_TEXTURE_TO_BUFFER_LAYOUT,
-        OPCODE_COPY_TEXTURE_TO_TEXTURE, OPCODE_CREATE_BUFFER, OPCODE_CREATE_COMPUTE_PIPELINE,
-        OPCODE_CREATE_PIPELINE, OPCODE_CREATE_PIPELINE_CULL, OPCODE_CREATE_PIPELINE_DEPTH,
-        OPCODE_CREATE_PIPELINE_DEPTH_CULL, OPCODE_CREATE_PIPELINE_DEPTH_CULL_COLOR,
-        OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED, OPCODE_CREATE_PIPELINE_MRT,
-        OPCODE_CREATE_PIPELINE_MULTISAMPLED, OPCODE_CREATE_PIPELINE_TEXTURED,
-        OPCODE_CREATE_TEXTURE, OPCODE_CREATE_TEXTURE_MULTISAMPLED, OPCODE_DISPATCH_COMPUTE,
-        OPCODE_DISPATCH_COMPUTE_INDIRECT, OPCODE_EXECUTE_BUNDLES, OPCODE_RECORD_BUNDLE,
-        OPCODE_RECORD_BUNDLE_BATCH, OPCODE_RECORD_BUNDLE_MRT, OPCODE_RELEASE_RESOURCE,
-        OPCODE_RENDER_PASS, OPCODE_RENDER_PASS_DEPTH, OPCODE_RENDER_PASS_DEPTH_RESOLVE,
-        OPCODE_RENDER_PASS_MRT, OPCODE_RENDER_PASS_RESOLVE, OPCODE_SET_DRAW_PARAMETERS,
-        OPCODE_SET_INDEXED_DRAW_PARAMETERS, OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS,
-        OPCODE_SET_INDIRECT_DRAW_PARAMETERS, OPCODE_SET_SCISSOR_RECT, OPCODE_SET_VIEWPORT,
-        OPCODE_WRITE_BUFFER, OPCODE_WRITE_TEXTURE, PACKET_MAGIC, PACKET_VERSION, PASS_FLAG_NONE,
-        SAMPLER_FILTER_LINEAR, STORE_OP_STORE, TARGET_FORMAT_BGRA8UNORM,
-        TARGET_FORMAT_DEPTH24PLUS, TARGET_FORMAT_RGBA8UNORM, TARGET_OFFSCREEN,
+        BUFFER_USAGE_COPY_DST, BUFFER_USAGE_COPY_SRC, BUFFER_USAGE_INDIRECT, BUFFER_USAGE_STORAGE,
+        BUFFER_USAGE_UNIFORM, CULL_MODE_BACK, FRONT_FACE_CCW, GpuBufferBinding, GpuColorAttachment,
+        GpuColorTarget, GpuCommand, GpuComputeBindingLayout, GpuDepthAttachment, GpuResourceKind,
+        GpuSubmissionPacket, LOAD_OP_CLEAR, OPCODE_COPY_BUFFER_TO_BUFFER,
+        OPCODE_COPY_BUFFER_TO_TEXTURE, OPCODE_COPY_TEXTURE_TO_BUFFER,
+        OPCODE_COPY_TEXTURE_TO_BUFFER_LAYOUT, OPCODE_COPY_TEXTURE_TO_TEXTURE, OPCODE_CREATE_BUFFER,
+        OPCODE_CREATE_COMPUTE_PIPELINE, OPCODE_CREATE_PIPELINE, OPCODE_CREATE_PIPELINE_CULL,
+        OPCODE_CREATE_PIPELINE_DEPTH, OPCODE_CREATE_PIPELINE_DEPTH_CULL,
+        OPCODE_CREATE_PIPELINE_DEPTH_CULL_COLOR, OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED,
+        OPCODE_CREATE_PIPELINE_MRT, OPCODE_CREATE_PIPELINE_MULTISAMPLED,
+        OPCODE_CREATE_PIPELINE_TEXTURED, OPCODE_CREATE_TEXTURE, OPCODE_CREATE_TEXTURE_MULTISAMPLED,
+        OPCODE_DISPATCH_COMPUTE, OPCODE_DISPATCH_COMPUTE_INDIRECT, OPCODE_EXECUTE_BUNDLES,
+        OPCODE_RECORD_BUNDLE, OPCODE_RECORD_BUNDLE_BATCH, OPCODE_RECORD_BUNDLE_MRT,
+        OPCODE_RELEASE_RESOURCE, OPCODE_RENDER_PASS, OPCODE_RENDER_PASS_DEPTH,
+        OPCODE_RENDER_PASS_DEPTH_RESOLVE, OPCODE_RENDER_PASS_MRT, OPCODE_RENDER_PASS_RESOLVE,
+        OPCODE_SET_DRAW_PARAMETERS, OPCODE_SET_INDEXED_DRAW_PARAMETERS,
+        OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS, OPCODE_SET_INDIRECT_DRAW_PARAMETERS,
+        OPCODE_SET_SCISSOR_RECT, OPCODE_SET_VIEWPORT, OPCODE_WRITE_BUFFER, OPCODE_WRITE_TEXTURE,
+        PACKET_MAGIC, PACKET_VERSION, PASS_FLAG_NONE, SAMPLER_FILTER_LINEAR, STORE_OP_STORE,
+        TARGET_FORMAT_BGRA8UNORM, TARGET_FORMAT_DEPTH24PLUS, TARGET_FORMAT_RGBA8UNORM,
+        TARGET_OFFSCREEN,
     },
 };
 
@@ -88,13 +88,18 @@ impl SplitMix64 {
 }
 
 fn build_all_38_opcodes_packet() -> Vec<u8> {
-    let wgsl = "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }".to_string();
+    let wgsl =
+        "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }".to_string();
     let cs_wgsl = "@compute @workgroup_size(1) fn main() {}".to_string();
     let commands = vec![
         GpuCommand::CreateBuffer {
             buffer_id: 1,
             size: 256,
-            usage: BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST | BUFFER_USAGE_COPY_SRC | BUFFER_USAGE_INDIRECT | BUFFER_USAGE_STORAGE,
+            usage: BUFFER_USAGE_UNIFORM
+                | BUFFER_USAGE_COPY_DST
+                | BUFFER_USAGE_COPY_SRC
+                | BUFFER_USAGE_INDIRECT
+                | BUFFER_USAGE_STORAGE,
         },
         GpuCommand::WriteBuffer {
             buffer_id: 1,
@@ -436,8 +441,14 @@ fn build_all_38_opcodes_packet() -> Vec<u8> {
             pipeline_id: 18,
             wgsl_code: wgsl,
             color_targets: vec![
-                GpuColorTarget { format: TARGET_FORMAT_RGBA8UNORM, write_mask: 15 },
-                GpuColorTarget { format: TARGET_FORMAT_BGRA8UNORM, write_mask: 15 },
+                GpuColorTarget {
+                    format: TARGET_FORMAT_RGBA8UNORM,
+                    write_mask: 15,
+                },
+                GpuColorTarget {
+                    format: TARGET_FORMAT_BGRA8UNORM,
+                    write_mask: 15,
+                },
             ],
             has_vertex_buffer: true,
             has_uniform_buffer: false,
@@ -682,7 +693,10 @@ fn fuzz_10000_adversarial_and_mutated_binary_f3dp_packets_zero_panics() {
         header_or_trunc_rejected, header_or_trunc_total,
         "every single header-corrupted or truncated packet must be rejected"
     );
-    assert!(rejected >= 2_500, "mutated packets must trigger widespread validation rejection");
+    assert!(
+        rejected >= 2_500,
+        "mutated packets must trigger widespread validation rejection"
+    );
 
     // 5,000 fully random & F3DP-prefixed arbitrary byte buffers
     for i in 0..5_000 {
@@ -724,7 +738,10 @@ fn fuzz_5000_handles_device_generations_and_wire_layouts_zero_panics() {
                 assert_eq!(h.to_words(), (w0, w1));
                 let dev_a = DeviceGeneration::INITIAL;
                 let dev_b = dev_a.next().expect("next dev gen");
-                let gpu_h = GpuHandle::new(Handle::<TextureDomain>::new(h.index(), h.generation()), dev_a);
+                let gpu_h = GpuHandle::new(
+                    Handle::<TextureDomain>::new(h.index(), h.generation()),
+                    dev_a,
+                );
                 assert!(gpu_h.validate_device(dev_a).is_ok());
                 assert_eq!(
                     gpu_h.validate_device(dev_b),
@@ -758,16 +775,23 @@ fn fuzz_5000_handles_device_generations_and_wire_layouts_zero_panics() {
             retired.push(h);
         }
         if let Some(&stale) = retired.last() {
-            assert!(arena.get(stale).is_err(), "retired handle must never resolve");
+            assert!(
+                arena.get(stale).is_err(),
+                "retired handle must never resolve"
+            );
         }
     }
 
     // Boundary u32::MAX generation word-pair & DeviceGeneration transition validation.
     let max_gen = NonZeroU32::new(u32::MAX).unwrap();
-    let max_h = Handle::<ObjectDomain>::from_words(u32::MAX, u32::MAX).expect("u32::MAX words valid");
+    let max_h =
+        Handle::<ObjectDomain>::from_words(u32::MAX, u32::MAX).expect("u32::MAX words valid");
     assert_eq!(max_h.index(), u32::MAX);
     assert_eq!(max_h.generation(), max_gen);
-    assert!(arena.get(max_h).is_err(), "out-of-bounds u32::MAX handle must fail cleanly");
+    assert!(
+        arena.get(max_h).is_err(),
+        "out-of-bounds u32::MAX handle must fail cleanly"
+    );
 
     // 5,000 randomized wire-layout slice decodes & alignment validations without panics.
     for _ in 0..5_000 {

@@ -230,8 +230,9 @@ impl DeviceGeneration {
 
     /// Create from a raw u32 value.
     pub fn new(val: u32) -> Result<Self, HandleError> {
-        let generation_nz = NonZeroU32::new(val)
-            .ok_or(HandleError::InvalidGeneration { raw_generation: val })?;
+        let generation_nz = NonZeroU32::new(val).ok_or(HandleError::InvalidGeneration {
+            raw_generation: val,
+        })?;
         Ok(Self(generation_nz))
     }
 
@@ -343,8 +344,8 @@ impl<D: Domain, T> Arena<D, T> {
             self.free_head = self.find_first_retired();
             Ok(Handle::new(free_idx, current_generation))
         } else {
-            let index = u32::try_from(self.slots.len())
-                .map_err(|_| HandleError::IndexOutOfBounds {
+            let index =
+                u32::try_from(self.slots.len()).map_err(|_| HandleError::IndexOutOfBounds {
                     index: u32::MAX,
                     capacity: u32::MAX,
                 })?;
@@ -361,13 +362,17 @@ impl<D: Domain, T> Arena<D, T> {
     /// Look up a reference to the value for a valid handle.
     pub fn get(&self, handle: Handle<D>) -> Result<&T, HandleError> {
         let slot = self.validate_slot(handle)?;
-        slot.value.as_ref().ok_or(HandleError::SlotVacant { index: handle.index })
+        slot.value.as_ref().ok_or(HandleError::SlotVacant {
+            index: handle.index,
+        })
     }
 
     /// Look up a mutable reference to the value for a valid handle.
     pub fn get_mut(&mut self, handle: Handle<D>) -> Result<&mut T, HandleError> {
         let slot = self.validate_slot_mut(handle)?;
-        slot.value.as_mut().ok_or(HandleError::SlotVacant { index: handle.index })
+        slot.value.as_mut().ok_or(HandleError::SlotVacant {
+            index: handle.index,
+        })
     }
 
     /// Query current lifecycle state of a slot.
@@ -390,7 +395,9 @@ impl<D: Domain, T> Arena<D, T> {
     ) -> Result<(), HandleError> {
         let slot = self.validate_slot_mut(handle)?;
         if slot.value.is_none() || slot.lifecycle == LifecycleState::Exhausted {
-            return Err(HandleError::SlotVacant { index: handle.index });
+            return Err(HandleError::SlotVacant {
+                index: handle.index,
+            });
         }
         match state {
             LifecycleState::Retired | LifecycleState::Exhausted => {
@@ -410,10 +417,17 @@ impl<D: Domain, T> Arena<D, T> {
     /// preventing ABA collisions.
     pub fn remove(&mut self, handle: Handle<D>) -> Result<T, HandleError> {
         let slot = self.validate_slot_mut(handle)?;
-        let val = slot.value.take().ok_or(HandleError::SlotVacant { index: handle.index })?;
+        let val = slot.value.take().ok_or(HandleError::SlotVacant {
+            index: handle.index,
+        })?;
 
         // Advance generation or retire permanently
-        if let Some(next_generation) = slot.generation.get().checked_add(1).and_then(NonZeroU32::new) {
+        if let Some(next_generation) = slot
+            .generation
+            .get()
+            .checked_add(1)
+            .and_then(NonZeroU32::new)
+        {
             slot.generation = next_generation;
             slot.lifecycle = LifecycleState::Retired;
             self.free_head = self.find_first_retired();
@@ -476,7 +490,11 @@ impl<D: Domain, T> Arena<D, T> {
 
     /// Internal helper for testing boundary exhaustion behavior.
     #[cfg(test)]
-    pub(crate) fn force_set_slot_generation_for_test(&mut self, index: u32, generation: NonZeroU32) {
+    pub(crate) fn force_set_slot_generation_for_test(
+        &mut self,
+        index: u32,
+        generation: NonZeroU32,
+    ) {
         if let Some(slot) = self.slots.get_mut(index as usize) {
             slot.generation = generation;
         }

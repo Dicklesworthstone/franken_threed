@@ -50,17 +50,16 @@ use f3d_core::{
     ownership::{DataVersion, Epoch, OwnershipError, PerUseByteBuffer, UseRecord},
 };
 use f3d_graph::{
+    CanvasEpochTracker, CanvasFormat, CanvasId,
     error::{CanvasError, GraphError},
     pass::{ColorAttachment, DepthStencilAttachment, Draw, LoadOp, Pass, PassId, StoreOp},
     resource::{ResourceAccess, ResourceId, ResourceUse},
     schedule::PassGraph,
-    CanvasEpochTracker, CanvasFormat, CanvasId,
 };
 
 use crate::gpu_host::{
-    lower_plan, GpuCommand, GpuSubmissionPacket, PlanLoweringError,
-    LOAD_OP_CLEAR, LOAD_OP_LOAD, PASS_FLAG_NEW_PASS, PASS_FLAG_NONE,
-    STORE_OP_STORE, TARGET_CANVAS, TARGET_OFFSCREEN,
+    GpuCommand, GpuSubmissionPacket, LOAD_OP_CLEAR, LOAD_OP_LOAD, PASS_FLAG_NEW_PASS,
+    PASS_FLAG_NONE, PlanLoweringError, STORE_OP_STORE, TARGET_CANVAS, TARGET_OFFSCREEN, lower_plan,
 };
 
 /// Default maximum allowable depth for nested render contexts to prevent unbounded recursion.
@@ -71,10 +70,7 @@ pub const DEFAULT_MATERIAL_UNIFORM_BUFFER_ID: u32 = 1;
 
 /// Standard identity 4x4 matrix in column-major order (double precision).
 pub const IDENTITY_4X4: [f64; 16] = [
-    1.0, 0.0, 0.0, 0.0,
-    0.0, 1.0, 0.0, 0.0,
-    0.0, 0.0, 1.0, 0.0,
-    0.0, 0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
 /// Encapsulates the logical render state at a given nesting level (§6.7).
@@ -174,7 +170,12 @@ impl RenderContext {
 
     /// Create a new render context targeting an offscreen texture (e.g. shadow map, reflection target).
     #[must_use]
-    pub fn new_offscreen(target_id: ResourceId, width: u32, height: u32, camera_epoch: Epoch) -> Self {
+    pub fn new_offscreen(
+        target_id: ResourceId,
+        width: u32,
+        height: u32,
+        camera_epoch: Epoch,
+    ) -> Self {
         Self {
             target_id,
             is_canvas: false,
@@ -338,7 +339,11 @@ impl RenderContextStack {
     /// Uses [`ContextStackGuard`] to guarantee that upon return—whether normal, error, or panic—
     /// the stack depth and active context are restored to their exact entry values, even if the
     /// callback pushed or popped extra frames.
-    pub fn with_nested_context<R, F>(&mut self, nested: RenderContext, f: F) -> Result<R, FrameError>
+    pub fn with_nested_context<R, F>(
+        &mut self,
+        nested: RenderContext,
+        f: F,
+    ) -> Result<R, FrameError>
     where
         F: FnOnce(&mut RenderContextStack) -> Result<R, FrameError>,
     {
@@ -418,7 +423,9 @@ impl FrameScratch {
         epoch: Epoch,
         bytes: &[u8],
     ) -> Result<UseRecord<MaterialDomain>, FrameError> {
-        let record = self.byte_buffer.append_slice(handle, version, epoch, bytes)?;
+        let record = self
+            .byte_buffer
+            .append_slice(handle, version, epoch, bytes)?;
         Ok(record)
     }
 
@@ -693,7 +700,11 @@ impl FrameSession {
     ///
     /// # Errors
     /// Returns [`FrameError::PassAlreadyActive`] if another pass has not been closed via [`Self::end_render_pass`].
-    pub fn begin_render_pass(&mut self, name: &str, clear_color: [f32; 4]) -> Result<PassId, FrameError> {
+    pub fn begin_render_pass(
+        &mut self,
+        name: &str,
+        clear_color: [f32; 4],
+    ) -> Result<PassId, FrameError> {
         self.begin_render_pass_with_depth(name, clear_color, None)
     }
 
@@ -755,7 +766,9 @@ impl FrameSession {
         epoch: Epoch,
         bytes: &[u8],
     ) -> Result<UseRecord<MaterialDomain>, FrameError> {
-        let record = self.scratch.append_material_slice(handle, version, epoch, bytes)?;
+        let record = self
+            .scratch
+            .append_material_slice(handle, version, epoch, bytes)?;
         Ok(record)
     }
 
@@ -829,7 +842,10 @@ impl FrameSession {
             active.scissor_used = true;
         }
         let scissor = if ctx.scissor_test_enabled {
-            Some(ctx.scissor.unwrap_or([0, 0, ctx.target_width, ctx.target_height]))
+            Some(
+                ctx.scissor
+                    .unwrap_or([0, 0, ctx.target_width, ctx.target_height]),
+            )
         } else if active.scissor_used || ctx.scissor.is_some() {
             Some([0, 0, ctx.target_width, ctx.target_height])
         } else {
@@ -927,11 +943,13 @@ impl FrameSession {
                         self.scratch.byte_buffer.get_slice(rec)?;
                         if let Some(req_len) = u.byte_size {
                             if req_len != rec.byte_length() {
-                                return Err(FrameError::Ownership(OwnershipError::SliceOutOfBounds {
-                                    offset,
-                                    length: req_len,
-                                    buffer_len,
-                                }));
+                                return Err(FrameError::Ownership(
+                                    OwnershipError::SliceOutOfBounds {
+                                        offset,
+                                        length: req_len,
+                                        buffer_len,
+                                    },
+                                ));
                             }
                         }
                     }
@@ -962,7 +980,10 @@ impl FrameSession {
             active.scissor_used = true;
         }
         let scissor = if ctx.scissor_test_enabled {
-            Some(ctx.scissor.unwrap_or([0, 0, ctx.target_width, ctx.target_height]))
+            Some(
+                ctx.scissor
+                    .unwrap_or([0, 0, ctx.target_width, ctx.target_height]),
+            )
         } else if active.scissor_used || ctx.scissor.is_some() {
             Some([0, 0, ctx.target_width, ctx.target_height])
         } else {
@@ -981,8 +1002,8 @@ impl FrameSession {
     /// Returns [`FrameError::NoActivePass`] if no pass is currently open.
     pub fn end_render_pass(&mut self) -> Result<PassId, FrameError> {
         let active = self.active_pass.take().ok_or(FrameError::NoActivePass)?;
-        let mut pass = Pass::new_render(active.id, active.name)
-            .with_color_attachment(active.color_attachment);
+        let mut pass =
+            Pass::new_render(active.id, active.name).with_color_attachment(active.color_attachment);
 
         if let Some(dsa) = active.depth_stencil_attachment {
             pass = pass.with_depth_stencil_attachment(dsa);
@@ -1036,7 +1057,8 @@ impl FrameSession {
         });
 
         let dep = self.last_completed_pass_id.or(Some(resume.prefix_pass_id));
-        let scissor_used = resume.scissor_used || resume.scissor_test_enabled || resume.scissor.is_some();
+        let scissor_used =
+            resume.scissor_used || resume.scissor_test_enabled || resume.scissor.is_some();
 
         self.active_pass = Some(ActivePass {
             id: resumed_id,
@@ -1108,7 +1130,8 @@ impl FrameSession {
             self.last_completed_pass_id = Some(prefix_id);
 
             let ctx = self.context_stack.current();
-            let scissor_used = active.scissor_used || ctx.scissor_test_enabled || ctx.scissor.is_some();
+            let scissor_used =
+                active.scissor_used || ctx.scissor_test_enabled || ctx.scissor.is_some();
             Some(OuterResumeState {
                 target_id: ctx.target_id,
                 is_canvas: ctx.is_canvas,
@@ -1157,7 +1180,10 @@ impl FrameSession {
                 // Discard any incomplete pass left open inside the failing nested scope
                 guard.session.active_pass = None;
                 // Roll back scratch staging bytes to outer watermark
-                guard.session.scratch.truncate_scratch(guard.entry_watermark);
+                guard
+                    .session
+                    .scratch
+                    .truncate_scratch(guard.entry_watermark);
                 // Restore context stack ancestors idempotently
                 guard.restore_context_stack();
 
@@ -1334,7 +1360,10 @@ impl fmt::Display for FrameError {
         match self {
             Self::ContextStackUnderflow => write!(f, "Attempted to pop the root render context"),
             Self::MaxNestingDepthExceeded { depth, max } => {
-                write!(f, "Render context depth {depth} exceeded maximum limit {max}")
+                write!(
+                    f,
+                    "Render context depth {depth} exceeded maximum limit {max}"
+                )
             }
             Self::NoActivePass => write!(f, "No render pass is currently active"),
             Self::PassAlreadyActive { pass_id } => {
@@ -1402,11 +1431,12 @@ mod tests {
         assert_eq!(stack.current(), &root);
 
         // Push nested context for offscreen shadow map
-        let shadow_ctx = RenderContext::new_offscreen(ResourceId::new(2), 1024, 1024, Epoch::new(11))
-            .with_viewport(0, 0, 1024, 1024)
-            .with_scissor(0, 0, 1024, 1024)
-            .with_scissor_test(false)
-            .with_camera_projection([2.0; 16]);
+        let shadow_ctx =
+            RenderContext::new_offscreen(ResourceId::new(2), 1024, 1024, Epoch::new(11))
+                .with_viewport(0, 0, 1024, 1024)
+                .with_scissor(0, 0, 1024, 1024)
+                .with_scissor_test(false)
+                .with_camera_projection([2.0; 16]);
 
         stack.push(shadow_ctx.clone()).expect("push shadow context");
         assert_eq!(stack.depth(), 1);
@@ -1482,8 +1512,13 @@ mod tests {
         stack.push(ctx2).expect("depth 2 ok");
         assert_eq!(stack.depth(), 2);
 
-        let err = stack.push(ctx3).expect_err("depth 3 must exceed max_depth 2");
-        assert_eq!(err, FrameError::MaxNestingDepthExceeded { depth: 2, max: 2 });
+        let err = stack
+            .push(ctx3)
+            .expect_err("depth 3 must exceed max_depth 2");
+        assert_eq!(
+            err,
+            FrameError::MaxNestingDepthExceeded { depth: 2, max: 2 }
+        );
         assert_eq!(stack.depth(), 2);
     }
 
@@ -1501,7 +1536,9 @@ mod tests {
 
         // Nested execution that fails must roll back scratch to outer watermark (16 bytes)
         let fail_result: Result<(), FrameError> = session.with_nested_render(nested_ctx, |s| {
-            let nested_offset = s.scratch_mut().allocate_scratch(b"nested_scratch_that_aborts");
+            let nested_offset = s
+                .scratch_mut()
+                .allocate_scratch(b"nested_scratch_that_aborts");
             assert_eq!(nested_offset, 16);
             assert_eq!(s.scratch().scratch_len(), 42);
             Err(FrameError::InvalidNestingState {
@@ -1547,8 +1584,16 @@ mod tests {
         assert_eq!(rec_b.version(), blue_ver);
 
         // Verify that the byte buffer contains both slices without collision or overwrite
-        let slice_a = session.scratch().byte_buffer().get_slice(&rec_a).expect("get slice a");
-        let slice_b = session.scratch().byte_buffer().get_slice(&rec_b).expect("get slice b");
+        let slice_a = session
+            .scratch()
+            .byte_buffer()
+            .get_slice(&rec_a)
+            .expect("get slice a");
+        let slice_b = session
+            .scratch()
+            .byte_buffer()
+            .get_slice(&rec_b)
+            .expect("get slice b");
         assert_eq!(slice_a, &red_bytes);
         assert_eq!(slice_b, &blue_bytes);
     }
@@ -1559,13 +1604,16 @@ mod tests {
         let mut session = FrameSession::new(root, 256).expect("session init");
 
         // Create a foreign PerUseByteBuffer with its own unique store_id
-        let mut foreign_store = PerUseByteBuffer::<MaterialDomain>::new(256).expect("foreign store");
+        let mut foreign_store =
+            PerUseByteBuffer::<MaterialDomain>::new(256).expect("foreign store");
         let mat_handle = Handle::<MaterialDomain>::new(5, NonZeroU32::new(1).unwrap());
         let foreign_rec = foreign_store
             .append_slice(mat_handle, DataVersion::INITIAL, Epoch::ZERO, &[1, 2, 3, 4])
             .expect("append foreign");
 
-        session.begin_render_pass("pass1", [0.0, 0.0, 0.0, 1.0]).expect("begin pass");
+        session
+            .begin_render_pass("pass1", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin pass");
 
         // Passing foreign_rec must be rejected by checked get_slice ownership validation
         let err = session
@@ -1573,7 +1621,10 @@ mod tests {
             .expect_err("foreign record must be rejected");
 
         match err {
-            FrameError::Ownership(OwnershipError::ForeignSliceRecord { expected_store, actual_store }) => {
+            FrameError::Ownership(OwnershipError::ForeignSliceRecord {
+                expected_store,
+                actual_store,
+            }) => {
                 assert_eq!(expected_store, session.scratch().byte_buffer().store_id());
                 assert_eq!(actual_store, foreign_store.store_id());
             }
@@ -1587,7 +1638,9 @@ mod tests {
         let mut session = FrameSession::new(root, 256).expect("session init");
         session.next_draw_id = u32::MAX;
 
-        session.begin_render_pass("pass_overflow", [0.0, 0.0, 0.0, 1.0]).expect("begin pass");
+        session
+            .begin_render_pass("pass_overflow", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin pass");
         let err = session
             .record_direct_draw(1, 0, 3, None)
             .expect_err("overflow draw ID must error");
@@ -1613,8 +1666,12 @@ mod tests {
             .expect("red snapshot");
 
         // 1. Begin outer pass on Target A and record Draw 1 (Red)
-        session.begin_render_pass("outer_scene", [0.0, 0.0, 0.0, 1.0]).expect("begin outer");
-        session.record_direct_draw(1, 0, 3, Some(rec_red)).expect("draw 1 in outer");
+        session
+            .begin_render_pass("outer_scene", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin outer");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec_red))
+            .expect("draw 1 in outer");
 
         // 2. While outer pass is active, an onBeforeRender callback triggers nested rendering to Target B
         let shadow_ctx = RenderContext::new_offscreen(target_b, 512, 512, Epoch::new(2))
@@ -1630,10 +1687,17 @@ mod tests {
 
                 // Nested pass on Target B with Draw 2 (Blue)
                 let rec_blue = s
-                    .snapshot_material_use(mat_handle, DataVersion::new(2), Epoch::new(2), &blue_bytes)
+                    .snapshot_material_use(
+                        mat_handle,
+                        DataVersion::new(2),
+                        Epoch::new(2),
+                        &blue_bytes,
+                    )
                     .expect("blue snapshot");
-                s.begin_render_pass("nested_shadow", [0.0, 0.0, 0.0, 1.0]).expect("begin shadow");
-                s.record_direct_draw(2, 0, 6, Some(rec_blue)).expect("draw 2 in shadow");
+                s.begin_render_pass("nested_shadow", [0.0, 0.0, 0.0, 1.0])
+                    .expect("begin shadow");
+                s.record_direct_draw(2, 0, 6, Some(rec_blue))
+                    .expect("draw 2 in shadow");
                 s.end_render_pass().expect("end shadow");
                 Ok(())
             })
@@ -1650,7 +1714,9 @@ mod tests {
         assert_eq!(active_resumed.color_attachment.store_op, StoreOp::Store);
 
         // 4. Continue outer rendering in resumed pass with Draw 3 (Red)
-        session.record_direct_draw(1, 0, 3, Some(rec_red)).expect("draw 3 in resumed outer");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec_red))
+            .expect("draw 3 in resumed outer");
         session.end_render_pass().expect("end resumed outer");
 
         // 5. Compile plan and verify topological scheduling and load semantics
@@ -1662,22 +1728,42 @@ mod tests {
         let seg2 = &plan.segments()[2]; // outer_scene_resumed (LoadOp::Load)
 
         assert_eq!(seg0.name(), "outer_scene");
-        assert_eq!(seg0.primary_color_attachment().unwrap().target_id(), target_a);
-        assert_eq!(seg0.primary_color_attachment().unwrap().load_op, LoadOp::Clear);
+        assert_eq!(
+            seg0.primary_color_attachment().unwrap().target_id(),
+            target_a
+        );
+        assert_eq!(
+            seg0.primary_color_attachment().unwrap().load_op,
+            LoadOp::Clear
+        );
         assert_eq!(seg0.draws().len(), 1);
 
         assert_eq!(seg1.name(), "nested_shadow");
-        assert_eq!(seg1.primary_color_attachment().unwrap().target_id(), target_b);
-        assert_eq!(seg1.primary_color_attachment().unwrap().load_op, LoadOp::Clear);
+        assert_eq!(
+            seg1.primary_color_attachment().unwrap().target_id(),
+            target_b
+        );
+        assert_eq!(
+            seg1.primary_color_attachment().unwrap().load_op,
+            LoadOp::Clear
+        );
         assert_eq!(seg1.draws().len(), 1);
 
         assert_eq!(seg2.name(), "outer_scene_resumed");
-        assert_eq!(seg2.primary_color_attachment().unwrap().target_id(), target_a);
-        assert_eq!(seg2.primary_color_attachment().unwrap().load_op, LoadOp::Load);
+        assert_eq!(
+            seg2.primary_color_attachment().unwrap().target_id(),
+            target_a
+        );
+        assert_eq!(
+            seg2.primary_color_attachment().unwrap().load_op,
+            LoadOp::Load
+        );
         assert_eq!(seg2.draws().len(), 1);
 
         // 6. Build packet: lower_plan succeeds and uniform buffer contains both Red and Blue data
-        let packet = session.build_submission_packet().expect("build submission packet");
+        let packet = session
+            .build_submission_packet()
+            .expect("build submission packet");
         let encoded = packet.encode().expect("encode packet");
         assert!(!encoded.is_empty());
     }
@@ -1692,7 +1778,8 @@ mod tests {
         // A callback error propagates after restoring the enclosing context.
         let err: FrameError = session
             .with_nested_render(nested_ctx, |s| {
-                s.begin_render_pass("valid_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin");
+                s.begin_render_pass("valid_pass", [0.0, 0.0, 0.0, 1.0])
+                    .expect("begin");
                 Err::<(), FrameError>(FrameError::InvalidNestingState {
                     detail: String::from("explicit error to test propagation"),
                 })
@@ -1748,7 +1835,9 @@ mod tests {
         let root_ctx = RenderContext::new_canvas(ResourceId::new(1), 100, 100, Epoch::ZERO);
         let mut session = FrameSession::new(root_ctx, 256).unwrap();
 
-        session.begin_render_pass("main", [0.0, 0.0, 0.0, 1.0]).unwrap();
+        session
+            .begin_render_pass("main", [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
         session.record_direct_draw(1, 0, 3, None).unwrap(); // Draw 1 in main prefix
 
         let nested_ctx = RenderContext::new_offscreen(ResourceId::new(2), 100, 100, Epoch::ZERO);
@@ -1790,7 +1879,9 @@ mod tests {
             .snapshot_material_use(mat_handle, DataVersion::INITIAL, Epoch::ZERO, &[1, 2, 3, 4])
             .unwrap();
 
-        session.begin_render_pass("pass_bundle", [0.0, 0.0, 0.0, 1.0]).unwrap();
+        session
+            .begin_render_pass("pass_bundle", [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
 
         // 1. Valid bundle draw with matched uniform use succeeds
         let valid_use = ResourceUse::buffer_uniform(
@@ -1799,7 +1890,9 @@ mod tests {
             Some(rec.byte_offset()),
             Some(rec.byte_length()),
         );
-        let draw_id = session.record_bundle_draw(1, 10, alloc::vec![valid_use]).unwrap();
+        let draw_id = session
+            .record_bundle_draw(1, 10, alloc::vec![valid_use])
+            .unwrap();
         assert_eq!(draw_id, 1);
 
         // 2. Unaligned uniform offset is rejected with InvalidAlignment
@@ -1845,7 +1938,9 @@ mod tests {
             byte_size: None,
             canvas_epoch: None,
         };
-        let vb_draw = session.record_bundle_draw(4, 10, alloc::vec![vb_use]).unwrap();
+        let vb_draw = session
+            .record_bundle_draw(4, 10, alloc::vec![vb_use])
+            .unwrap();
         assert_eq!(vb_draw, 2);
     }
 
@@ -1883,11 +1978,14 @@ mod tests {
         session.context_stack_mut().set_max_depth(1);
 
         // Begin outer pass and record Draw 1
-        session.begin_render_pass("main_pass", [0.0, 0.0, 0.0, 1.0]).unwrap();
+        session
+            .begin_render_pass("main_pass", [0.0, 0.0, 0.0, 1.0])
+            .unwrap();
         session.record_direct_draw(1, 0, 3, None).unwrap();
 
         // Push an offscreen context manually to reach depth 1 (the maximum allowed)
-        let intermediate_ctx = RenderContext::new_offscreen(ResourceId::new(20), 100, 100, Epoch::ZERO);
+        let intermediate_ctx =
+            RenderContext::new_offscreen(ResourceId::new(20), 100, 100, Epoch::ZERO);
         session.context_stack_mut().push(intermediate_ctx).unwrap();
         assert_eq!(session.depth(), 1);
 
@@ -1897,7 +1995,10 @@ mod tests {
             .with_nested_render(nested_ctx, |_| Ok(()))
             .expect_err("must reject when depth >= max_depth");
 
-        assert_eq!(err, FrameError::MaxNestingDepthExceeded { depth: 1, max: 1 });
+        assert_eq!(
+            err,
+            FrameError::MaxNestingDepthExceeded { depth: 1, max: 1 }
+        );
 
         // Outer pass must NOT be stranded as None; it was not split or dropped
         assert!(session.active_pass.is_some());
@@ -1967,7 +2068,12 @@ mod tests {
         let rec_inner = session
             .with_nested_render(nested_ctx, |s| {
                 let rec = s
-                    .snapshot_material_use(mat_handle, DataVersion::new(2), Epoch::new(2), &inner_bytes)
+                    .snapshot_material_use(
+                        mat_handle,
+                        DataVersion::new(2),
+                        Epoch::new(2),
+                        &inner_bytes,
+                    )
                     .expect("snapshot inner");
                 s.begin_render_pass("offscreen_shadow", [0.1, 0.1, 0.1, 1.0])
                     .expect("begin shadow");
@@ -2007,23 +2113,48 @@ mod tests {
 
         // Topological schedule must place inner (seg1) strictly before resume (seg2)
         assert!(seg1.pass_id().get() < seg2.pass_id().get());
-        assert_eq!(seg0.primary_color_attachment().unwrap().target_id(), canvas_target);
-        assert_eq!(seg0.primary_color_attachment().unwrap().load_op, LoadOp::Clear);
-        assert_eq!(seg1.primary_color_attachment().unwrap().target_id(), offscreen_target);
-        assert_eq!(seg1.primary_color_attachment().unwrap().load_op, LoadOp::Clear);
-        assert_eq!(seg2.primary_color_attachment().unwrap().target_id(), canvas_target);
-        assert_eq!(seg2.primary_color_attachment().unwrap().load_op, LoadOp::Load);
+        assert_eq!(
+            seg0.primary_color_attachment().unwrap().target_id(),
+            canvas_target
+        );
+        assert_eq!(
+            seg0.primary_color_attachment().unwrap().load_op,
+            LoadOp::Clear
+        );
+        assert_eq!(
+            seg1.primary_color_attachment().unwrap().target_id(),
+            offscreen_target
+        );
+        assert_eq!(
+            seg1.primary_color_attachment().unwrap().load_op,
+            LoadOp::Clear
+        );
+        assert_eq!(
+            seg2.primary_color_attachment().unwrap().target_id(),
+            canvas_target
+        );
+        assert_eq!(
+            seg2.primary_color_attachment().unwrap().load_op,
+            LoadOp::Load
+        );
 
         // 7. Assert through lower_plan that the packet carries the prepended uniform WriteBuffer
         // and three RenderPass first-draw openers in source order with flags NEW_PASS and >0 vertices (§5.5, §8.5).
         assert_eq!(packet.commands().len(), 4);
         match &packet.commands()[0] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, DEFAULT_MATERIAL_UNIFORM_BUFFER_ID);
                 assert_eq!(*offset, 0);
-                let red_off = usize::try_from(rec_red.byte_offset()).expect("fixture offset fits usize");
-                let inner_off = usize::try_from(rec_inner.byte_offset()).expect("fixture offset fits usize");
-                let blue_off = usize::try_from(rec_blue.byte_offset()).expect("fixture offset fits usize");
+                let red_off =
+                    usize::try_from(rec_red.byte_offset()).expect("fixture offset fits usize");
+                let inner_off =
+                    usize::try_from(rec_inner.byte_offset()).expect("fixture offset fits usize");
+                let blue_off =
+                    usize::try_from(rec_blue.byte_offset()).expect("fixture offset fits usize");
                 assert_eq!(&data[red_off..red_off + 4], &red_bytes);
                 assert_eq!(&data[inner_off..inner_off + 4], &inner_bytes);
                 assert_eq!(&data[blue_off..blue_off + 4], &blue_bytes);
@@ -2037,13 +2168,49 @@ mod tests {
             .collect();
         assert_eq!(render_passes.len(), 3);
 
-        assert_render_pass_first_draw(render_passes[0], TARGET_CANVAS, 10, LOAD_OP_CLEAR, 1, 3, rec_red.byte_offset() as u32);
-        assert_render_pass_first_draw(render_passes[1], TARGET_OFFSCREEN, 11, LOAD_OP_CLEAR, 2, 6, rec_inner.byte_offset() as u32);
-        assert_render_pass_first_draw(render_passes[2], TARGET_CANVAS, 10, LOAD_OP_LOAD, 1, 3, rec_blue.byte_offset() as u32);
+        assert_render_pass_first_draw(
+            render_passes[0],
+            TARGET_CANVAS,
+            10,
+            LOAD_OP_CLEAR,
+            1,
+            3,
+            rec_red.byte_offset() as u32,
+        );
+        assert_render_pass_first_draw(
+            render_passes[1],
+            TARGET_OFFSCREEN,
+            11,
+            LOAD_OP_CLEAR,
+            2,
+            6,
+            rec_inner.byte_offset() as u32,
+        );
+        assert_render_pass_first_draw(
+            render_passes[2],
+            TARGET_CANVAS,
+            10,
+            LOAD_OP_LOAD,
+            1,
+            3,
+            rec_blue.byte_offset() as u32,
+        );
 
-        let pass0_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[0])).unwrap();
-        let pass1_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[1])).unwrap();
-        let pass2_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[2])).unwrap();
+        let pass0_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[0]))
+            .unwrap();
+        let pass1_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[1]))
+            .unwrap();
+        let pass2_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[2]))
+            .unwrap();
 
         assert_eq!(pass0_idx, 1);
         assert_eq!(pass1_idx, 2);
@@ -2064,16 +2231,12 @@ mod tests {
         let canvas_id = CanvasId::new(20);
 
         let mut tracker = CanvasEpochTracker::new();
-        tracker.register_canvas(
-            canvas_id,
-            canvas_res_id,
-            800,
-            600,
-            CanvasFormat::Bgra8Unorm,
-        );
+        tracker.register_canvas(canvas_id, canvas_res_id, 800, 600, CanvasFormat::Bgra8Unorm);
 
         // Frame 1: Camera matrix epoch is 42, canvas acquires epoch 1
-        let frame1_output = tracker.begin_frame_acquire(canvas_id).expect("acquire frame 1");
+        let frame1_output = tracker
+            .begin_frame_acquire(canvas_id)
+            .expect("acquire frame 1");
         assert_eq!(frame1_output.epoch, Epoch::new(1));
 
         let camera_epoch = Epoch::new(42);
@@ -2100,7 +2263,9 @@ mod tests {
 
         // Frame interval advances: Frame 2 acquires epoch 2
         // Meanwhile, camera state epoch remains unchanged (still 42)
-        let frame2_output = tracker.begin_frame_acquire(canvas_id).expect("acquire frame 2");
+        let frame2_output = tracker
+            .begin_frame_acquire(canvas_id)
+            .expect("acquire frame 2");
         assert_eq!(frame2_output.epoch, Epoch::new(2));
 
         // Rejection case: Attempting to compile frame 1 (which captured stale epoch 1)
@@ -2170,16 +2335,12 @@ mod tests {
         let canvas_id = CanvasId::new(30);
 
         let mut tracker = CanvasEpochTracker::new();
-        tracker.register_canvas(
-            canvas_id,
-            canvas_res_id,
-            800,
-            600,
-            CanvasFormat::Bgra8Unorm,
-        );
+        tracker.register_canvas(canvas_id, canvas_res_id, 800, 600, CanvasFormat::Bgra8Unorm);
 
         // Frame interval 1: acquire epoch 1
-        let frame1_output = tracker.begin_frame_acquire(canvas_id).expect("acquire frame 1");
+        let frame1_output = tracker
+            .begin_frame_acquire(canvas_id)
+            .expect("acquire frame 1");
         assert_eq!(frame1_output.epoch, Epoch::new(1));
 
         let camera_epoch = Epoch::new(42);
@@ -2252,7 +2413,9 @@ mod tests {
 
         // Advance to a new frame interval via canvas_tracker_mut: acquire epoch 2
         let tracker_mut = session1.canvas_tracker_mut().expect("tracker present");
-        let frame2_output = tracker_mut.begin_frame_acquire(canvas_id).expect("acquire frame 2");
+        let frame2_output = tracker_mut
+            .begin_frame_acquire(canvas_id)
+            .expect("acquire frame 2");
         assert_eq!(frame2_output.epoch, Epoch::new(2));
 
         // Session 3 constructed for the new interval compiles successfully
@@ -2285,13 +2448,7 @@ mod tests {
 
         // 1. Tracker-acquired canvas swapchain epoch
         let mut tracker = CanvasEpochTracker::new();
-        tracker.register_canvas(
-            canvas_id,
-            canvas_target,
-            800,
-            600,
-            CanvasFormat::Bgra8Unorm,
-        );
+        tracker.register_canvas(canvas_id, canvas_target, 800, 600, CanvasFormat::Bgra8Unorm);
         let canvas_output = tracker
             .begin_frame_acquire(canvas_id)
             .expect("acquire canvas");
@@ -2350,7 +2507,10 @@ mod tests {
         assert_eq!(active.name, "canvas_main_resumed");
         assert_eq!(active.color_attachment.target_id, canvas_target);
         assert_eq!(active.color_attachment.load_op, LoadOp::Load);
-        assert_eq!(active.color_attachment.canvas_epoch, Some(canvas_output.epoch));
+        assert_eq!(
+            active.color_attachment.canvas_epoch,
+            Some(canvas_output.epoch)
+        );
         assert_eq!(
             session.context_stack().current().canvas_output_epoch,
             Some(canvas_output.epoch)
@@ -2373,12 +2533,19 @@ mod tests {
         // with flags NEW_PASS and >0 vertices, preceded by the uniform WriteBuffer (§5.5, §8.5).
         assert_eq!(packet.commands().len(), 4);
         match &packet.commands()[0] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, DEFAULT_MATERIAL_UNIFORM_BUFFER_ID);
                 assert_eq!(*offset, 0);
-                let red_off = usize::try_from(rec_red.byte_offset()).expect("fixture offset fits usize");
-                let inner_off = usize::try_from(rec_inner.byte_offset()).expect("fixture offset fits usize");
-                let blue_off = usize::try_from(rec_blue.byte_offset()).expect("fixture offset fits usize");
+                let red_off =
+                    usize::try_from(rec_red.byte_offset()).expect("fixture offset fits usize");
+                let inner_off =
+                    usize::try_from(rec_inner.byte_offset()).expect("fixture offset fits usize");
+                let blue_off =
+                    usize::try_from(rec_blue.byte_offset()).expect("fixture offset fits usize");
                 assert_eq!(&data[red_off..red_off + 4], &red_bytes);
                 assert_eq!(&data[inner_off..inner_off + 4], &inner_bytes);
                 assert_eq!(&data[blue_off..blue_off + 4], &blue_bytes);
@@ -2392,13 +2559,49 @@ mod tests {
             .collect();
         assert_eq!(render_passes.len(), 3);
 
-        assert_render_pass_first_draw(render_passes[0], TARGET_CANVAS, 10, LOAD_OP_CLEAR, 1, 3, rec_red.byte_offset() as u32);
-        assert_render_pass_first_draw(render_passes[1], TARGET_OFFSCREEN, 11, LOAD_OP_CLEAR, 2, 6, rec_inner.byte_offset() as u32);
-        assert_render_pass_first_draw(render_passes[2], TARGET_CANVAS, 10, LOAD_OP_LOAD, 1, 3, rec_blue.byte_offset() as u32);
+        assert_render_pass_first_draw(
+            render_passes[0],
+            TARGET_CANVAS,
+            10,
+            LOAD_OP_CLEAR,
+            1,
+            3,
+            rec_red.byte_offset() as u32,
+        );
+        assert_render_pass_first_draw(
+            render_passes[1],
+            TARGET_OFFSCREEN,
+            11,
+            LOAD_OP_CLEAR,
+            2,
+            6,
+            rec_inner.byte_offset() as u32,
+        );
+        assert_render_pass_first_draw(
+            render_passes[2],
+            TARGET_CANVAS,
+            10,
+            LOAD_OP_LOAD,
+            1,
+            3,
+            rec_blue.byte_offset() as u32,
+        );
 
-        let pass0_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[0])).unwrap();
-        let pass1_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[1])).unwrap();
-        let pass2_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[2])).unwrap();
+        let pass0_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[0]))
+            .unwrap();
+        let pass1_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[1]))
+            .unwrap();
+        let pass2_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[2]))
+            .unwrap();
 
         assert_eq!(pass0_idx, 1);
         assert_eq!(pass1_idx, 2);
@@ -2446,14 +2649,10 @@ mod tests {
         let canvas_id = CanvasId::new(10);
 
         let mut tracker = CanvasEpochTracker::new();
-        tracker.register_canvas(
-            canvas_id,
-            canvas_target,
-            800,
-            600,
-            CanvasFormat::Bgra8Unorm,
-        );
-        let canvas_output = tracker.begin_frame_acquire(canvas_id).expect("acquire canvas");
+        tracker.register_canvas(canvas_id, canvas_target, 800, 600, CanvasFormat::Bgra8Unorm);
+        let canvas_output = tracker
+            .begin_frame_acquire(canvas_id)
+            .expect("acquire canvas");
         let camera_epoch = Epoch::new(1);
         let root_ctx = RenderContext::new_canvas_acquired(
             canvas_target,
@@ -2466,21 +2665,37 @@ mod tests {
 
         let mat_handle = Handle::<MaterialDomain>::new(10, NonZeroU32::new(1).unwrap());
         let rec_red = session
-            .snapshot_material_use(mat_handle, DataVersion::INITIAL, camera_epoch, &[255, 0, 0, 255])
+            .snapshot_material_use(
+                mat_handle,
+                DataVersion::INITIAL,
+                camera_epoch,
+                &[255, 0, 0, 255],
+            )
             .expect("snapshot red");
 
-        session.begin_render_pass("canvas_main", [0.0, 0.0, 0.0, 1.0]).expect("begin canvas_main");
-        session.record_direct_draw(1, 0, 3, Some(rec_red)).expect("record red draw");
+        session
+            .begin_render_pass("canvas_main", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin canvas_main");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec_red))
+            .expect("record red draw");
 
         // with_nested_render on offscreen 11 returns Ok
         let nested_ctx = RenderContext::new_offscreen(offscreen_target, 256, 256, Epoch::new(2));
         let rec_inner = session
             .with_nested_render(nested_ctx, |s| {
                 let rec = s
-                    .snapshot_material_use(mat_handle, DataVersion::new(2), Epoch::new(2), &[0, 255, 0, 255])
+                    .snapshot_material_use(
+                        mat_handle,
+                        DataVersion::new(2),
+                        Epoch::new(2),
+                        &[0, 255, 0, 255],
+                    )
                     .expect("snapshot inner");
-                s.begin_render_pass("offscreen_shadow", [0.1, 0.1, 0.1, 1.0]).expect("begin shadow");
-                s.record_direct_draw(2, 0, 6, Some(rec)).expect("record inner draw");
+                s.begin_render_pass("offscreen_shadow", [0.1, 0.1, 0.1, 1.0])
+                    .expect("begin shadow");
+                s.record_direct_draw(2, 0, 6, Some(rec))
+                    .expect("record inner draw");
                 s.end_render_pass().expect("commit shadow");
                 Ok(rec)
             })
@@ -2492,13 +2707,26 @@ mod tests {
         assert_eq!(active.name, "canvas_main_resumed");
         assert_eq!(active.color_attachment.target_id, canvas_target);
         assert_eq!(active.color_attachment.load_op, LoadOp::Load);
-        assert_eq!(active.color_attachment.canvas_epoch, Some(canvas_output.epoch));
-        assert_eq!(session.context_stack().current().canvas_output_epoch, Some(canvas_output.epoch));
+        assert_eq!(
+            active.color_attachment.canvas_epoch,
+            Some(canvas_output.epoch)
+        );
+        assert_eq!(
+            session.context_stack().current().canvas_output_epoch,
+            Some(canvas_output.epoch)
+        );
 
         let rec_blue = session
-            .snapshot_material_use(mat_handle, DataVersion::new(3), camera_epoch, &[0, 0, 255, 255])
+            .snapshot_material_use(
+                mat_handle,
+                DataVersion::new(3),
+                camera_epoch,
+                &[0, 0, 255, 255],
+            )
             .expect("snapshot blue");
-        session.record_direct_draw(1, 0, 3, Some(rec_blue)).expect("record blue draw");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec_blue))
+            .expect("record blue draw");
 
         // Compile with tracker yields 1 WriteBuffer and 3 first-draw openers: CANVAS CLEAR NEW_PASS / OFFSCREEN CLEAR NEW_PASS / CANVAS LOAD NEW_PASS
         let packet = session
@@ -2506,12 +2734,19 @@ mod tests {
             .expect("compile submission packet with tracker");
         assert_eq!(packet.commands().len(), 4);
         match &packet.commands()[0] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, DEFAULT_MATERIAL_UNIFORM_BUFFER_ID);
                 assert_eq!(*offset, 0);
-                let red_off = usize::try_from(rec_red.byte_offset()).expect("fixture offset fits usize");
-                let inner_off = usize::try_from(rec_inner.byte_offset()).expect("fixture offset fits usize");
-                let blue_off = usize::try_from(rec_blue.byte_offset()).expect("fixture offset fits usize");
+                let red_off =
+                    usize::try_from(rec_red.byte_offset()).expect("fixture offset fits usize");
+                let inner_off =
+                    usize::try_from(rec_inner.byte_offset()).expect("fixture offset fits usize");
+                let blue_off =
+                    usize::try_from(rec_blue.byte_offset()).expect("fixture offset fits usize");
                 assert_eq!(&data[red_off..red_off + 4], &[255, 0, 0, 255]);
                 assert_eq!(&data[inner_off..inner_off + 4], &[0, 255, 0, 255]);
                 assert_eq!(&data[blue_off..blue_off + 4], &[0, 0, 255, 255]);
@@ -2525,13 +2760,49 @@ mod tests {
             .collect();
         assert_eq!(render_passes.len(), 3);
 
-        assert_render_pass_first_draw(render_passes[0], TARGET_CANVAS, 10, LOAD_OP_CLEAR, 1, 3, rec_red.byte_offset() as u32);
-        assert_render_pass_first_draw(render_passes[1], TARGET_OFFSCREEN, 11, LOAD_OP_CLEAR, 2, 6, rec_inner.byte_offset() as u32);
-        assert_render_pass_first_draw(render_passes[2], TARGET_CANVAS, 10, LOAD_OP_LOAD, 1, 3, rec_blue.byte_offset() as u32);
+        assert_render_pass_first_draw(
+            render_passes[0],
+            TARGET_CANVAS,
+            10,
+            LOAD_OP_CLEAR,
+            1,
+            3,
+            rec_red.byte_offset() as u32,
+        );
+        assert_render_pass_first_draw(
+            render_passes[1],
+            TARGET_OFFSCREEN,
+            11,
+            LOAD_OP_CLEAR,
+            2,
+            6,
+            rec_inner.byte_offset() as u32,
+        );
+        assert_render_pass_first_draw(
+            render_passes[2],
+            TARGET_CANVAS,
+            10,
+            LOAD_OP_LOAD,
+            1,
+            3,
+            rec_blue.byte_offset() as u32,
+        );
 
-        let pass0_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[0])).unwrap();
-        let pass1_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[1])).unwrap();
-        let pass2_idx = packet.commands().iter().position(|cmd| std::ptr::eq(cmd, render_passes[2])).unwrap();
+        let pass0_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[0]))
+            .unwrap();
+        let pass1_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[1]))
+            .unwrap();
+        let pass2_idx = packet
+            .commands()
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_passes[2]))
+            .unwrap();
 
         assert_eq!(pass0_idx, 1);
         assert_eq!(pass1_idx, 2);
@@ -2545,14 +2816,10 @@ mod tests {
         let canvas_id = CanvasId::new(10);
 
         let mut tracker = CanvasEpochTracker::new();
-        tracker.register_canvas(
-            canvas_id,
-            canvas_target,
-            800,
-            600,
-            CanvasFormat::Bgra8Unorm,
-        );
-        let canvas_output = tracker.begin_frame_acquire(canvas_id).expect("acquire canvas");
+        tracker.register_canvas(canvas_id, canvas_target, 800, 600, CanvasFormat::Bgra8Unorm);
+        let canvas_output = tracker
+            .begin_frame_acquire(canvas_id)
+            .expect("acquire canvas");
         let camera_epoch = Epoch::new(1);
         let root_ctx = RenderContext::new_canvas_acquired(
             canvas_target,
@@ -2568,8 +2835,12 @@ mod tests {
         let mut session = FrameSession::new(root_ctx, 256).expect("session init");
 
         // 1. Begin outer pass and record outer prefix draw (left half scissor)
-        session.begin_render_pass("canvas_outer", [0.0, 0.0, 0.0, 1.0]).expect("begin outer");
-        let outer_draw_id = session.record_direct_draw(1, 0, 3, None).expect("record outer draw");
+        session
+            .begin_render_pass("canvas_outer", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin outer");
+        let outer_draw_id = session
+            .record_direct_draw(1, 0, 3, None)
+            .expect("record outer draw");
 
         // 2. Execute with_nested_render targeting offscreen texture 11 with distinct viewport and scissor
         let nested_ctx = RenderContext::new_offscreen(offscreen_target, 256, 256, Epoch::new(2))
@@ -2583,8 +2854,11 @@ mod tests {
                 assert_eq!(s.scissor(), Some([32, 32, 128, 128]));
                 assert!(s.scissor_test_enabled());
 
-                s.begin_render_pass("offscreen_nested", [0.2, 0.2, 0.2, 1.0]).expect("begin nested");
-                let id = s.record_direct_draw(2, 0, 6, None).expect("record nested draw");
+                s.begin_render_pass("offscreen_nested", [0.2, 0.2, 0.2, 1.0])
+                    .expect("begin nested");
+                let id = s
+                    .record_direct_draw(2, 0, 6, None)
+                    .expect("record nested draw");
                 s.end_render_pass().expect("commit nested pass");
                 Ok(id)
             })
@@ -2597,13 +2871,20 @@ mod tests {
 
         // Update scissor to right half for resumed draw
         session.set_scissor(400, 0, 400, 600);
-        let resumed_draw_id = session.record_direct_draw(1, 0, 3, None).expect("record resumed draw");
+        let resumed_draw_id = session
+            .record_direct_draw(1, 0, 3, None)
+            .expect("record resumed draw");
 
         // End outer resumed pass so it is committed to pass_graph before compilation
-        session.end_render_pass().expect("commit outer resumed pass");
+        session
+            .end_render_pass()
+            .expect("commit outer resumed pass");
 
         // 4. Verify pass graph compilation preserves distinct viewport/scissor on each draw
-        let plan = session.pass_graph.compile(Some(&tracker)).expect("compile plan");
+        let plan = session
+            .pass_graph
+            .compile(Some(&tracker))
+            .expect("compile plan");
         assert_eq!(plan.segment_count(), 3);
 
         // Segment 0: outer prefix draw
@@ -2639,7 +2920,9 @@ mod tests {
             .with_scissor_test(true);
         let mut session = FrameSession::new(root_ctx, 256).expect("session init");
 
-        session.begin_render_pass("main", [0.0, 0.0, 0.0, 1.0]).expect("begin pass");
+        session
+            .begin_render_pass("main", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin pass");
         let draw_a_id = session.record_direct_draw(1, 0, 3, None).expect("draw A");
 
         // Mutate context AFTER recording draw A
@@ -2679,7 +2962,9 @@ mod tests {
         let root_ctx = RenderContext::new_canvas(ResourceId::new(1), 800, 600, Epoch::ZERO);
         let mut session = FrameSession::new(root_ctx, 256).expect("session init");
 
-        session.begin_render_pass("viewport_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin");
+        session
+            .begin_render_pass("viewport_pass", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin");
 
         // Draw 0: default unspecified viewport (None)
         let id0 = session.record_direct_draw(1, 0, 3, None).expect("draw 0");
@@ -2726,7 +3011,9 @@ mod tests {
         let root_ctx = RenderContext::new_canvas(ResourceId::new(1), 1024, 768, Epoch::ZERO);
         let mut session = FrameSession::new(root_ctx, 256).expect("session init");
 
-        session.begin_render_pass("scissor_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin");
+        session
+            .begin_render_pass("scissor_pass", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin");
 
         // Draw 0: scissor never enabled in pass -> None
         let id0 = session.record_direct_draw(1, 0, 3, None).expect("draw 0");
@@ -2773,7 +3060,9 @@ mod tests {
         let root_ctx = RenderContext::new_canvas(ResourceId::new(1), 1024, 768, Epoch::ZERO);
         let mut session = FrameSession::new(root_ctx, 256).expect("session init");
 
-        session.begin_render_pass("scissor_leak_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin");
+        session
+            .begin_render_pass("scissor_leak_pass", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin");
 
         // 1. Draw 0: set narrow scissor, enable scissor test, draw
         session.set_scissor(50, 60, 200, 300);
@@ -2830,7 +3119,12 @@ mod tests {
         // then SetScissorRect on disable, and no further redundant scissor commands once disabled (deduped).
         assert_eq!(scissor_commands.len(), 3);
         match scissor_commands[0] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 50);
                 assert_eq!(*y, 60);
                 assert_eq!(*width, 200);
@@ -2839,7 +3133,12 @@ mod tests {
             other => panic!("expected narrow SetScissorRect, got {other:?}"),
         }
         match scissor_commands[1] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 0);
                 assert_eq!(*y, 0);
                 assert_eq!(*width, 1024);
@@ -2848,7 +3147,12 @@ mod tests {
             other => panic!("expected full SetScissorRect on reset, got {other:?}"),
         }
         match scissor_commands[2] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 0);
                 assert_eq!(*y, 0);
                 assert_eq!(*width, 1024);
@@ -3029,7 +3333,9 @@ mod tests {
             .expect("begin outer with depth");
 
         // Record near draw
-        session.record_direct_draw(1, 0, 3, Some(rec_near)).expect("draw near in outer");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec_near))
+            .expect("draw near in outer");
 
         // 2. Nested render (e.g. shadow map on target_b with shadow_depth_target)
         let shadow_ctx = RenderContext::new_offscreen(target_b, 512, 512, Epoch::new(2))
@@ -3039,12 +3345,23 @@ mod tests {
         session
             .with_nested_render(shadow_ctx, |s| {
                 let rec_shadow = s
-                    .snapshot_material_use(mat_handle, DataVersion::new(2), Epoch::new(2), &shadow_bytes)
+                    .snapshot_material_use(
+                        mat_handle,
+                        DataVersion::new(2),
+                        Epoch::new(2),
+                        &shadow_bytes,
+                    )
                     .expect("shadow snapshot");
-                let shadow_depth = DepthStencilAttachment::new_depth_clear(shadow_depth_target, 1.0);
-                s.begin_render_pass_with_depth("nested_shadow", [0.0, 0.0, 0.0, 1.0], Some(shadow_depth))
-                    .expect("begin nested shadow with depth");
-                s.record_direct_draw(2, 0, 6, Some(rec_shadow)).expect("draw in shadow");
+                let shadow_depth =
+                    DepthStencilAttachment::new_depth_clear(shadow_depth_target, 1.0);
+                s.begin_render_pass_with_depth(
+                    "nested_shadow",
+                    [0.0, 0.0, 0.0, 1.0],
+                    Some(shadow_depth),
+                )
+                .expect("begin nested shadow with depth");
+                s.record_direct_draw(2, 0, 6, Some(rec_shadow))
+                    .expect("draw in shadow");
                 s.end_render_pass().expect("end shadow");
                 Ok(())
             })
@@ -3072,7 +3389,9 @@ mod tests {
         let rec_far = session
             .snapshot_material_use(mat_handle, DataVersion::new(3), Epoch::new(1), &far_bytes)
             .expect("far snapshot");
-        session.record_direct_draw(1, 0, 3, Some(rec_far)).expect("draw far in outer");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec_far))
+            .expect("draw far in outer");
         session.end_render_pass().expect("end resumed outer");
 
         // 5. Compile pass graph and verify segments
@@ -3082,7 +3401,9 @@ mod tests {
         // Prefix pass: must have StoreOp::Store for depth so nested pass doesn't clobber it
         let seg_prefix = &plan.segments()[0];
         assert_eq!(seg_prefix.name(), "outer_scene");
-        let prefix_depth = seg_prefix.depth_stencil_attachment().expect("prefix depth present");
+        let prefix_depth = seg_prefix
+            .depth_stencil_attachment()
+            .expect("prefix depth present");
         assert_eq!(prefix_depth.target_id, depth_target);
         assert_eq!(prefix_depth.depth_load_op, Some(LoadOp::Clear));
         assert_eq!(prefix_depth.depth_store_op, Some(StoreOp::Store));
@@ -3090,7 +3411,9 @@ mod tests {
         // Nested pass: independent depth target
         let seg_nested = &plan.segments()[1];
         assert_eq!(seg_nested.name(), "nested_shadow");
-        let nested_depth = seg_nested.depth_stencil_attachment().expect("nested depth present");
+        let nested_depth = seg_nested
+            .depth_stencil_attachment()
+            .expect("nested depth present");
         assert_eq!(nested_depth.target_id, shadow_depth_target);
         assert_eq!(nested_depth.depth_load_op, Some(LoadOp::Clear));
         assert_eq!(nested_depth.depth_store_op, Some(StoreOp::Store));
@@ -3098,13 +3421,17 @@ mod tests {
         // Resumed pass: LoadOp::Load and original final store intent (Discard)
         let seg_resumed = &plan.segments()[2];
         assert_eq!(seg_resumed.name(), "outer_scene_resumed");
-        let final_depth = seg_resumed.depth_stencil_attachment().expect("resumed depth present");
+        let final_depth = seg_resumed
+            .depth_stencil_attachment()
+            .expect("resumed depth present");
         assert_eq!(final_depth.target_id, depth_target);
         assert_eq!(final_depth.depth_load_op, Some(LoadOp::Load));
         assert_eq!(final_depth.depth_store_op, Some(StoreOp::Discard));
 
         // 6. Bridge lowering verification
-        let packet = session.build_submission_packet().expect("packet lowers cleanly");
+        let packet = session
+            .build_submission_packet()
+            .expect("packet lowers cleanly");
         let encoded = packet.encode().expect("encode packet");
         assert!(!encoded.is_empty());
     }
@@ -3132,9 +3459,15 @@ mod tests {
         readonly_depth.depth_store_op = None;
 
         session
-            .begin_render_pass_with_depth("readonly_pass", [0.0, 0.0, 0.0, 1.0], Some(readonly_depth))
+            .begin_render_pass_with_depth(
+                "readonly_pass",
+                [0.0, 0.0, 0.0, 1.0],
+                Some(readonly_depth),
+            )
             .expect("begin readonly pass");
-        session.record_direct_draw(1, 0, 3, Some(rec)).expect("draw in outer");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec))
+            .expect("draw in outer");
 
         // Execute nested render
         let nested_ctx = RenderContext::new_offscreen(target_b, 256, 256, Epoch::new(2));
@@ -3145,7 +3478,8 @@ mod tests {
                     .expect("snapshot 2");
                 s.begin_render_pass("nested_offscreen", [0.1, 0.1, 0.1, 1.0])
                     .expect("begin nested");
-                s.record_direct_draw(2, 0, 3, Some(rec2)).expect("draw nested");
+                s.record_direct_draw(2, 0, 3, Some(rec2))
+                    .expect("draw nested");
                 s.end_render_pass().expect("end nested");
                 Ok(())
             })
@@ -3161,7 +3495,9 @@ mod tests {
         assert_eq!(resumed_depth.depth_load_op, None);
         assert_eq!(resumed_depth.depth_store_op, None);
 
-        session.record_direct_draw(1, 0, 3, Some(rec)).expect("draw in resumed");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec))
+            .expect("draw in resumed");
         session.end_render_pass().expect("end resumed");
 
         let plan = session.pass_graph().compile(None).expect("compile");
@@ -3176,13 +3512,17 @@ mod tests {
 
         // Check resumed segment: load/store must be None
         let seg_resumed = &plan.segments()[2];
-        let r_depth = seg_resumed.depth_stencil_attachment().expect("resumed depth");
+        let r_depth = seg_resumed
+            .depth_stencil_attachment()
+            .expect("resumed depth");
         assert!(r_depth.depth_read_only);
         assert_eq!(r_depth.depth_load_op, None);
         assert_eq!(r_depth.depth_store_op, None);
 
         // Bridge lowering verification
-        let packet = session.build_submission_packet().expect("packet lowers cleanly");
+        let packet = session
+            .build_submission_packet()
+            .expect("packet lowers cleanly");
         let encoded = packet.encode().expect("encode packet");
         assert!(!encoded.is_empty());
     }
@@ -3203,8 +3543,12 @@ mod tests {
             .expect("snapshot");
 
         // Begin without depth (None) via begin_render_pass
-        session.begin_render_pass("no_depth_outer", [0.0, 0.0, 0.0, 1.0]).expect("begin outer");
-        session.record_direct_draw(1, 0, 3, Some(rec)).expect("draw in outer");
+        session
+            .begin_render_pass("no_depth_outer", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin outer");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec))
+            .expect("draw in outer");
 
         let nested_ctx = RenderContext::new_offscreen(target_b, 256, 256, Epoch::new(2));
         session
@@ -3212,8 +3556,10 @@ mod tests {
                 let rec2 = s
                     .snapshot_material_use(mat_handle, DataVersion::new(2), Epoch::new(2), &bytes)
                     .expect("snapshot 2");
-                s.begin_render_pass("nested_no_depth", [0.2, 0.2, 0.2, 1.0]).expect("begin nested");
-                s.record_direct_draw(2, 0, 3, Some(rec2)).expect("draw nested");
+                s.begin_render_pass("nested_no_depth", [0.2, 0.2, 0.2, 1.0])
+                    .expect("begin nested");
+                s.record_direct_draw(2, 0, 3, Some(rec2))
+                    .expect("draw nested");
                 s.end_render_pass().expect("end nested");
                 Ok(())
             })
@@ -3223,7 +3569,9 @@ mod tests {
         let active_resumed = session.active_pass.as_ref().unwrap();
         assert!(active_resumed.depth_stencil_attachment.is_none());
 
-        session.record_direct_draw(1, 0, 3, Some(rec)).expect("draw in resumed");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec))
+            .expect("draw in resumed");
         session.end_render_pass().expect("end resumed");
 
         let plan = session.pass_graph().compile(None).expect("compile");
@@ -3233,7 +3581,9 @@ mod tests {
         assert!(plan.segments()[1].depth_stencil_attachment().is_none());
         assert!(plan.segments()[2].depth_stencil_attachment().is_none());
 
-        let packet = session.build_submission_packet().expect("packet lowers cleanly");
+        let packet = session
+            .build_submission_packet()
+            .expect("packet lowers cleanly");
         let encoded = packet.encode().expect("encode packet");
         assert!(!encoded.is_empty());
     }
@@ -3261,9 +3611,15 @@ mod tests {
         malformed_readonly.depth_store_op = Some(StoreOp::Store);
 
         session
-            .begin_render_pass_with_depth("malformed_pass", [0.0, 0.0, 0.0, 1.0], Some(malformed_readonly))
+            .begin_render_pass_with_depth(
+                "malformed_pass",
+                [0.0, 0.0, 0.0, 1.0],
+                Some(malformed_readonly),
+            )
             .expect("begin");
-        session.record_direct_draw(1, 0, 3, Some(rec)).expect("draw");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec))
+            .expect("draw");
 
         let nested_ctx = RenderContext::new_offscreen(target_b, 256, 256, Epoch::new(2));
         session
@@ -3271,7 +3627,8 @@ mod tests {
                 let rec2 = s
                     .snapshot_material_use(mat_handle, DataVersion::new(2), Epoch::new(2), &bytes)
                     .expect("snapshot 2");
-                s.begin_render_pass("nested", [0.1, 0.1, 0.1, 1.0]).expect("begin");
+                s.begin_render_pass("nested", [0.1, 0.1, 0.1, 1.0])
+                    .expect("begin");
                 s.record_direct_draw(2, 0, 3, Some(rec2)).expect("draw");
                 s.end_render_pass().expect("end");
                 Ok(())
@@ -3284,11 +3641,20 @@ mod tests {
         assert_eq!(resumed_depth.depth_load_op, Some(LoadOp::Clear));
         assert_eq!(resumed_depth.depth_store_op, Some(StoreOp::Store));
 
-        session.record_direct_draw(1, 0, 3, Some(rec)).expect("draw in resumed");
+        session
+            .record_direct_draw(1, 0, 3, Some(rec))
+            .expect("draw in resumed");
         session.end_render_pass().expect("end");
 
         // Lowering validation must reject this malformed readonly descriptor with Clear!
-        let err = session.build_submission_packet().expect_err("must be rejected by lowering validation");
-        assert!(matches!(err, FrameError::PlanLowering(crate::gpu_host::PlanLoweringError::InvalidDepthAttachment { .. })));
+        let err = session
+            .build_submission_packet()
+            .expect_err("must be rejected by lowering validation");
+        assert!(matches!(
+            err,
+            FrameError::PlanLowering(
+                crate::gpu_host::PlanLoweringError::InvalidDepthAttachment { .. }
+            )
+        ));
     }
 }

@@ -67,8 +67,9 @@ use f3d_core::{
 };
 use f3d_graph::{
     CanvasEpochTracker, CanvasFormat, CanvasId, ComputeBufferBinding, CopyCommand, Dispatch, Draw,
-    DrawKind, ExecutionPlan, IndexFormat, LoadOp, Pass, PassGraph, PassId, PassKind, ResourceAccess,
-    ResourceId, ResourceKind, ResourceUse, StoreOp, SubresourceRange, TextureAspect,
+    DrawKind, ExecutionPlan, IndexFormat, LoadOp, Pass, PassGraph, PassId, PassKind,
+    ResourceAccess, ResourceId, ResourceKind, ResourceUse, StoreOp, SubresourceRange,
+    TextureAspect,
 };
 use f3d_math::{Matrix4, Quaternion, Vector3};
 
@@ -147,9 +148,16 @@ impl core::fmt::Display for NegotiationError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::MissingRequiredFeature { feature } => {
-                write!(f, "Required WebGPU feature '{feature}' is not supported by the adapter")
+                write!(
+                    f,
+                    "Required WebGPU feature '{feature}' is not supported by the adapter"
+                )
             }
-            Self::InsufficientLimit { limit_name, requested, available } => {
+            Self::InsufficientLimit {
+                limit_name,
+                requested,
+                available,
+            } => {
                 write!(
                     f,
                     "Insufficient limit for '{limit_name}': requested {requested}, available {available}"
@@ -198,7 +206,9 @@ impl GpuRequiredProfile {
         }
 
         // 2. Verify limits: maxima must be >= requested, minimum alignments must be <= requested
-        if (adapter_limits.max_texture_dimension_2d as u64) < (self.min_limits.max_texture_dimension_2d as u64) {
+        if (adapter_limits.max_texture_dimension_2d as u64)
+            < (self.min_limits.max_texture_dimension_2d as u64)
+        {
             return Err(NegotiationError::InsufficientLimit {
                 limit_name: String::from("maxTextureDimension2D"),
                 requested: self.min_limits.max_texture_dimension_2d as u64,
@@ -220,14 +230,18 @@ impl GpuRequiredProfile {
             });
         }
         // Alignments: an adapter requiring e.g. 512-byte alignment cannot satisfy code requiring 256
-        if adapter_limits.min_uniform_buffer_offset_alignment > self.min_limits.min_uniform_buffer_offset_alignment {
+        if adapter_limits.min_uniform_buffer_offset_alignment
+            > self.min_limits.min_uniform_buffer_offset_alignment
+        {
             return Err(NegotiationError::InsufficientLimit {
                 limit_name: String::from("minUniformBufferOffsetAlignment"),
                 requested: self.min_limits.min_uniform_buffer_offset_alignment as u64,
                 available: adapter_limits.min_uniform_buffer_offset_alignment as u64,
             });
         }
-        if adapter_limits.min_storage_buffer_offset_alignment > self.min_limits.min_storage_buffer_offset_alignment {
+        if adapter_limits.min_storage_buffer_offset_alignment
+            > self.min_limits.min_storage_buffer_offset_alignment
+        {
             return Err(NegotiationError::InsufficientLimit {
                 limit_name: String::from("minStorageBufferOffsetAlignment"),
                 requested: self.min_limits.min_storage_buffer_offset_alignment as u64,
@@ -295,7 +309,9 @@ impl ErrorScopeTracker {
     pub fn begin_scope(&mut self, operation_id: u64) -> Result<(), &'static str> {
         if let Some(active) = self.in_flight_operation {
             if active != operation_id {
-                return Err("error-scope serialization violation: concurrent operation attempted to interleave error scopes");
+                return Err(
+                    "error-scope serialization violation: concurrent operation attempted to interleave error scopes",
+                );
             }
         }
         self.active_depth += 1;
@@ -522,11 +538,23 @@ pub const PASS_FLAG_NEW_PASS: u32 = 1;
 /// Panics if target_kind > 2, load_op > 2, store_op > 1, or flags > 1.
 #[inline]
 pub const fn pack_target_type(target_kind: u32, load_op: u32, store_op: u32, flags: u32) -> u32 {
-    assert!(target_kind <= 2, "target_kind must be offscreen (0), canvas (1), or depth-only (2)");
-    assert!(load_op <= 2, "load_op must be 0 (Clear), 1 (Load), or 2 (DontCare)");
+    assert!(
+        target_kind <= 2,
+        "target_kind must be offscreen (0), canvas (1), or depth-only (2)"
+    );
+    assert!(
+        load_op <= 2,
+        "load_op must be 0 (Clear), 1 (Load), or 2 (DontCare)"
+    );
     assert!(store_op <= 1, "store_op must be 0 (Store) or 1 (Discard)");
-    assert!(flags <= 1, "pass_flags can only set bit 0 (PASS_FLAG_NEW_PASS)");
-    (target_kind & 0xFF) | ((load_op & 0xFF) << 8) | ((store_op & 0xFF) << 16) | ((flags & 0xFF) << 24)
+    assert!(
+        flags <= 1,
+        "pass_flags can only set bit 0 (PASS_FLAG_NEW_PASS)"
+    );
+    (target_kind & 0xFF)
+        | ((load_op & 0xFF) << 8)
+        | ((store_op & 0xFF) << 16)
+        | ((flags & 0xFF) << 24)
 }
 
 /// Validates that a raw 32-bit target_type integer contains only legal target kinds, load/store ops, and flags.
@@ -1389,13 +1417,25 @@ impl core::fmt::Display for PacketEncodeError {
                 write!(f, "Command count {count} exceeds u32::MAX")
             }
             Self::DataPayloadOverflow { offset, length } => {
-                write!(f, "Data payload overflow at offset {offset} with chunk length {length}")
+                write!(
+                    f,
+                    "Data payload overflow at offset {offset} with chunk length {length}"
+                )
             }
-            Self::CommandDataOverflow { command_index, length } => {
-                write!(f, "Command {command_index} data length {length} exceeds u32::MAX")
+            Self::CommandDataOverflow {
+                command_index,
+                length,
+            } => {
+                write!(
+                    f,
+                    "Command {command_index} data length {length} exceeds u32::MAX"
+                )
             }
             Self::TextureLengthMismatch { expected, actual } => {
-                write!(f, "Texture data length mismatch: expected {expected} (bytes_per_row * height), got {actual}")
+                write!(
+                    f,
+                    "Texture data length mismatch: expected {expected} (bytes_per_row * height), got {actual}"
+                )
             }
             Self::InvalidDimensions(msg) => {
                 write!(f, "Invalid dimensions or parameters: {msg}")
@@ -1434,8 +1474,10 @@ impl GpuSubmissionPacket {
 
     /// Serializes commands with a specified maximum data payload bound (for testing and defensive limits).
     pub fn encode_bounded(&self, max_payload_len: usize) -> Result<Vec<u8>, PacketEncodeError> {
-        let cmd_count = u32::try_from(self.commands.len()).map_err(|_| PacketEncodeError::CommandCountOverflow {
-            count: self.commands.len(),
+        let cmd_count = u32::try_from(self.commands.len()).map_err(|_| {
+            PacketEncodeError::CommandCountOverflow {
+                count: self.commands.len(),
+            }
         })?;
 
         let mut command_records = Vec::new();
@@ -1444,41 +1486,88 @@ impl GpuSubmissionPacket {
         for (cmd_idx, cmd) in self.commands.iter().enumerate() {
             match cmd {
                 GpuCommand::CreatePipelineMrt {
-                    pipeline_id, wgsl_code, color_targets, has_vertex_buffer,
-                    has_uniform_buffer, uniform_size, vertex_stride, depth_format,
-                    depth_write_enabled, depth_compare, cull_mode, front_face, sample_count,
+                    pipeline_id,
+                    wgsl_code,
+                    color_targets,
+                    has_vertex_buffer,
+                    has_uniform_buffer,
+                    uniform_size,
+                    vertex_stride,
+                    depth_format,
+                    depth_write_enabled,
+                    depth_compare,
+                    cull_mode,
+                    front_face,
+                    sample_count,
                 } => {
                     let count = u32::try_from(color_targets.len()).map_err(|_| {
-                        PacketEncodeError::InvalidDimensions("MRT target count exceeds u32::MAX".to_string())
+                        PacketEncodeError::InvalidDimensions(
+                            "MRT target count exceeds u32::MAX".to_string(),
+                        )
                     })?;
-                    if count == 0 || color_targets.iter().any(|target| target.format > 2 || target.write_mask > 15)
-                        || !matches!(*sample_count, 1 | 4) || *cull_mode > CULL_MODE_BACK || *front_face > FRONT_FACE_CW
+                    if count == 0
+                        || color_targets
+                            .iter()
+                            .any(|target| target.format > 2 || target.write_mask > 15)
+                        || !matches!(*sample_count, 1 | 4)
+                        || *cull_mode > CULL_MODE_BACK
+                        || *front_face > FRONT_FACE_CW
                         || match depth_format {
-                            Some(format) => !matches!(*format, TARGET_FORMAT_DEPTH24PLUS | TARGET_FORMAT_DEPTH32FLOAT)
-                                || !(1..=8).contains(depth_compare),
+                            Some(format) => {
+                                !matches!(
+                                    *format,
+                                    TARGET_FORMAT_DEPTH24PLUS | TARGET_FORMAT_DEPTH32FLOAT
+                                ) || !(1..=8).contains(depth_compare)
+                            }
                             None => *depth_write_enabled || *depth_compare != 0,
                         }
                     {
-                        return Err(PacketEncodeError::InvalidDimensions("Invalid MRT pipeline layout".to_string()));
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "Invalid MRT pipeline layout".to_string(),
+                        ));
                     }
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx, length: bytes.len(),
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
                     })?;
                     let offset = data_payload.len();
-                    if offset.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
-                        return Err(PacketEncodeError::DataPayloadOverflow { offset, length: bytes.len() });
+                    if offset
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
+                        return Err(PacketEncodeError::DataPayloadOverflow {
+                            offset,
+                            length: bytes.len(),
+                        });
                     }
-                    let code_offset = u32::try_from(offset).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset, length: bytes.len(),
+                    let code_offset = u32::try_from(offset).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset,
+                            length: bytes.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(bytes);
                     command_records.extend_from_slice(&OPCODE_CREATE_PIPELINE_MRT.to_le_bytes());
                     // 56-byte header, then ordered [format, write_mask] pairs.
-                    for value in [*pipeline_id, code_offset, code_len, count,
-                        u32::from(*has_vertex_buffer), u32::from(*has_uniform_buffer),
-                        *uniform_size, *vertex_stride, depth_format.unwrap_or(0),
-                        u32::from(*depth_write_enabled), *depth_compare, *cull_mode, *front_face, *sample_count] {
+                    for value in [
+                        *pipeline_id,
+                        code_offset,
+                        code_len,
+                        count,
+                        u32::from(*has_vertex_buffer),
+                        u32::from(*has_uniform_buffer),
+                        *uniform_size,
+                        *vertex_stride,
+                        depth_format.unwrap_or(0),
+                        u32::from(*depth_write_enabled),
+                        *depth_compare,
+                        *cull_mode,
+                        *front_face,
+                        *sample_count,
+                    ] {
                         command_records.extend_from_slice(&value.to_le_bytes());
                     }
                     for target in color_targets {
@@ -1487,65 +1576,128 @@ impl GpuSubmissionPacket {
                     }
                 }
                 GpuCommand::RenderPassMrt {
-                    color_attachments, depth_attachment, pipeline_id, vertex_buffer_id,
-                    vertex_count, uniform_dynamic_offset, uniform_buffer_id, pass_flags,
+                    color_attachments,
+                    depth_attachment,
+                    pipeline_id,
+                    vertex_buffer_id,
+                    vertex_count,
+                    uniform_dynamic_offset,
+                    uniform_buffer_id,
+                    pass_flags,
                 } => {
                     let count = u32::try_from(color_attachments.len()).map_err(|_| {
-                        PacketEncodeError::InvalidDimensions("MRT attachment count exceeds u32::MAX".to_string())
+                        PacketEncodeError::InvalidDimensions(
+                            "MRT attachment count exceeds u32::MAX".to_string(),
+                        )
                     })?;
-                    if count == 0 || *pass_flags > PASS_FLAG_NEW_PASS
-                        || color_attachments.iter().filter(|color| color.target_type == TARGET_CANVAS).count() > 1
+                    if count == 0
+                        || *pass_flags > PASS_FLAG_NEW_PASS
+                        || color_attachments
+                            .iter()
+                            .filter(|color| color.target_type == TARGET_CANVAS)
+                            .count()
+                            > 1
                         || color_attachments.iter().any(|color| {
-                            color.target_type > TARGET_CANVAS || color.load_op > LOAD_OP_DONT_CARE
+                            color.target_type > TARGET_CANVAS
+                                || color.load_op > LOAD_OP_DONT_CARE
                                 || color.store_op > STORE_OP_DISCARD
-                                || color.resolve_target_id.is_some_and(|id| id == 0 || id == color.target_id
-                                    || color.target_type != TARGET_OFFSCREEN)
+                                || color.resolve_target_id.is_some_and(|id| {
+                                    id == 0
+                                        || id == color.target_id
+                                        || color.target_type != TARGET_OFFSCREEN
+                                })
                         })
-                        || depth_attachment.is_some_and(|depth| depth.target_id == 0
-                            || depth.load_op > LOAD_OP_DONT_CARE || depth.store_op > STORE_OP_DISCARD
-                            || !depth.clear_value.is_finite() || !(0.0..=1.0).contains(&depth.clear_value)
-                            || depth.read_only && depth.load_op == LOAD_OP_CLEAR)
+                        || depth_attachment.is_some_and(|depth| {
+                            depth.target_id == 0
+                                || depth.load_op > LOAD_OP_DONT_CARE
+                                || depth.store_op > STORE_OP_DISCARD
+                                || !depth.clear_value.is_finite()
+                                || !(0.0..=1.0).contains(&depth.clear_value)
+                                || depth.read_only && depth.load_op == LOAD_OP_CLEAR
+                        })
                     {
-                        return Err(PacketEncodeError::InvalidDimensions("Invalid MRT attachment operations".to_string()));
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "Invalid MRT attachment operations".to_string(),
+                        ));
                     }
                     command_records.extend_from_slice(&OPCODE_RENDER_PASS_MRT.to_le_bytes());
                     // 40-byte header, then 28 bytes per color attachment. Zero depth ID means absent.
-                    for value in [*pass_flags, count, *pipeline_id, *vertex_buffer_id, *vertex_count,
-                        *uniform_dynamic_offset, *uniform_buffer_id,
+                    for value in [
+                        *pass_flags,
+                        count,
+                        *pipeline_id,
+                        *vertex_buffer_id,
+                        *vertex_count,
+                        *uniform_dynamic_offset,
+                        *uniform_buffer_id,
                         depth_attachment.map_or(0, |depth| depth.target_id),
-                        depth_attachment.map_or(0, |depth| pack_depth_ops(depth.load_op, depth.store_op, depth.read_only))] {
+                        depth_attachment.map_or(0, |depth| {
+                            pack_depth_ops(depth.load_op, depth.store_op, depth.read_only)
+                        }),
+                    ] {
                         command_records.extend_from_slice(&value.to_le_bytes());
                     }
-                    command_records.extend_from_slice(&depth_attachment.map_or(1.0, |depth| depth.clear_value).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &depth_attachment
+                            .map_or(1.0, |depth| depth.clear_value)
+                            .to_le_bytes(),
+                    );
                     for color in color_attachments {
-                        let packed = pack_target_type(color.target_type, color.load_op, color.store_op, 0);
+                        let packed =
+                            pack_target_type(color.target_type, color.load_op, color.store_op, 0);
                         command_records.extend_from_slice(&packed.to_le_bytes());
                         command_records.extend_from_slice(&color.target_id.to_le_bytes());
                         for value in color.clear_color {
                             command_records.extend_from_slice(&value.to_le_bytes());
                         }
-                        command_records.extend_from_slice(&color.resolve_target_id.unwrap_or(0).to_le_bytes());
+                        command_records
+                            .extend_from_slice(&color.resolve_target_id.unwrap_or(0).to_le_bytes());
                     }
                 }
                 GpuCommand::RecordBundleMrt {
-                    bundle_id, pipeline_id, vertex_buffer_id, vertex_count,
-                    uniform_dynamic_offset, uniform_buffer_id, target_formats, draw_count, dynamic_offset_stride,
+                    bundle_id,
+                    pipeline_id,
+                    vertex_buffer_id,
+                    vertex_count,
+                    uniform_dynamic_offset,
+                    uniform_buffer_id,
+                    target_formats,
+                    draw_count,
+                    dynamic_offset_stride,
                 } => {
                     let count = u32::try_from(target_formats.len()).map_err(|_| {
-                        PacketEncodeError::InvalidDimensions("MRT bundle target count exceeds u32::MAX".to_string())
+                        PacketEncodeError::InvalidDimensions(
+                            "MRT bundle target count exceeds u32::MAX".to_string(),
+                        )
                     })?;
                     if count == 0 || target_formats.iter().any(|format| *format > 2) {
-                        return Err(PacketEncodeError::InvalidDimensions("Invalid MRT bundle layout".to_string()));
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "Invalid MRT bundle layout".to_string(),
+                        ));
                     }
                     if *draw_count > 0 {
-                        (draw_count - 1).checked_mul(*dynamic_offset_stride)
+                        (draw_count - 1)
+                            .checked_mul(*dynamic_offset_stride)
                             .and_then(|span| uniform_dynamic_offset.checked_add(span))
-                            .ok_or_else(|| PacketEncodeError::InvalidDimensions("bundle dynamic offset overflow".to_string()))?;
+                            .ok_or_else(|| {
+                                PacketEncodeError::InvalidDimensions(
+                                    "bundle dynamic offset overflow".to_string(),
+                                )
+                            })?;
                     }
                     command_records.extend_from_slice(&OPCODE_RECORD_BUNDLE_MRT.to_le_bytes());
                     // 36-byte header, then one format code per ordered color target.
-                    for value in [*bundle_id, *pipeline_id, *vertex_buffer_id, *vertex_count,
-                        *uniform_dynamic_offset, *uniform_buffer_id, count, *draw_count, *dynamic_offset_stride] {
+                    for value in [
+                        *bundle_id,
+                        *pipeline_id,
+                        *vertex_buffer_id,
+                        *vertex_count,
+                        *uniform_dynamic_offset,
+                        *uniform_buffer_id,
+                        count,
+                        *draw_count,
+                        *dynamic_offset_stride,
+                    ] {
                         command_records.extend_from_slice(&value.to_le_bytes());
                     }
                     for format in target_formats {
@@ -1557,27 +1709,42 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&(*kind as u32).to_le_bytes());
                     command_records.extend_from_slice(&resource_id.to_le_bytes());
                 }
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     command_records.extend_from_slice(&OPCODE_CREATE_BUFFER.to_le_bytes());
                     command_records.extend_from_slice(&buffer_id.to_le_bytes());
                     command_records.extend_from_slice(&size.to_le_bytes());
                     command_records.extend_from_slice(&usage.to_le_bytes());
                 }
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
-                    let data_len = u32::try_from(data.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx,
-                        length: data.len(),
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
+                    let data_len = u32::try_from(data.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: data.len(),
+                        }
                     })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(data.len()).map_or(true, |sum| sum > max_payload_len) {
+                    if current_len
+                        .checked_add(data.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: data.len(),
                         });
                     }
-                    let data_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset: current_len,
-                        length: data.len(),
+                    let data_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: data.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(data);
 
@@ -1587,16 +1754,37 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&data_offset.to_le_bytes());
                     command_records.extend_from_slice(&data_len.to_le_bytes());
                 }
-                GpuCommand::CreateTexture { texture_id, width, height, format, usage }
-                | GpuCommand::CreateTextureMultisampled { texture_id, width, height, format, usage, .. } => {
+                GpuCommand::CreateTexture {
+                    texture_id,
+                    width,
+                    height,
+                    format,
+                    usage,
+                }
+                | GpuCommand::CreateTextureMultisampled {
+                    texture_id,
+                    width,
+                    height,
+                    format,
+                    usage,
+                    ..
+                } => {
                     let sample_count = match cmd {
-                        GpuCommand::CreateTextureMultisampled { sample_count, .. } => Some(*sample_count),
+                        GpuCommand::CreateTextureMultisampled { sample_count, .. } => {
+                            Some(*sample_count)
+                        }
                         _ => None,
                     };
                     if sample_count.is_some_and(|count| count != 1 && count != 4) {
-                        return Err(PacketEncodeError::InvalidDimensions("texture sample count must be 1 or 4".to_string()));
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "texture sample count must be 1 or 4".to_string(),
+                        ));
                     }
-                    let opcode = if sample_count.is_some() { OPCODE_CREATE_TEXTURE_MULTISAMPLED } else { OPCODE_CREATE_TEXTURE };
+                    let opcode = if sample_count.is_some() {
+                        OPCODE_CREATE_TEXTURE_MULTISAMPLED
+                    } else {
+                        OPCODE_CREATE_TEXTURE
+                    };
                     command_records.extend_from_slice(&opcode.to_le_bytes());
                     command_records.extend_from_slice(&texture_id.to_le_bytes());
                     command_records.extend_from_slice(&width.to_le_bytes());
@@ -1617,42 +1805,67 @@ impl GpuSubmissionPacket {
                     vertex_stride,
                 }
                 | GpuCommand::CreatePipelineMultisampled {
-                    pipeline_id, wgsl_code, target_format, has_vertex_buffer,
-                    has_uniform_buffer, uniform_size, vertex_stride, ..
+                    pipeline_id,
+                    wgsl_code,
+                    target_format,
+                    has_vertex_buffer,
+                    has_uniform_buffer,
+                    uniform_size,
+                    vertex_stride,
+                    ..
                 } => {
                     let sample_count = match cmd {
-                        GpuCommand::CreatePipelineMultisampled { sample_count, .. } => Some(*sample_count),
+                        GpuCommand::CreatePipelineMultisampled { sample_count, .. } => {
+                            Some(*sample_count)
+                        }
                         _ => None,
                     };
                     if sample_count.is_some_and(|count| count != 1 && count != 4) {
-                        return Err(PacketEncodeError::InvalidDimensions("pipeline sample count must be 1 or 4".to_string()));
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "pipeline sample count must be 1 or 4".to_string(),
+                        ));
                     }
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx,
-                        length: bytes.len(),
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
                     })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
+                    if current_len
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: bytes.len(),
                         });
                     }
-                    let code_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset: current_len,
-                        length: bytes.len(),
+                    let code_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(bytes);
 
-                    let opcode = if sample_count.is_some() { OPCODE_CREATE_PIPELINE_MULTISAMPLED } else { OPCODE_CREATE_PIPELINE };
+                    let opcode = if sample_count.is_some() {
+                        OPCODE_CREATE_PIPELINE_MULTISAMPLED
+                    } else {
+                        OPCODE_CREATE_PIPELINE
+                    };
                     command_records.extend_from_slice(&opcode.to_le_bytes());
                     command_records.extend_from_slice(&pipeline_id.to_le_bytes());
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
                     command_records.extend_from_slice(&code_len.to_le_bytes());
                     command_records.extend_from_slice(&target_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
+                    command_records.extend_from_slice(
+                        &(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&uniform_size.to_le_bytes());
                     command_records.extend_from_slice(&vertex_stride.to_le_bytes());
                     if let Some(count) = sample_count {
@@ -1673,20 +1886,41 @@ impl GpuSubmissionPacket {
                     pass_flags,
                 }
                 | GpuCommand::RenderPassResolve {
-                    target_type, target_id, clear_color, pipeline_id, vertex_buffer_id,
-                    vertex_count, uniform_dynamic_offset, uniform_buffer_id,
-                    load_op, store_op, pass_flags, ..
+                    target_type,
+                    target_id,
+                    clear_color,
+                    pipeline_id,
+                    vertex_buffer_id,
+                    vertex_count,
+                    uniform_dynamic_offset,
+                    uniform_buffer_id,
+                    load_op,
+                    store_op,
+                    pass_flags,
+                    ..
                 } => {
                     let resolve_target_id = match cmd {
-                        GpuCommand::RenderPassResolve { resolve_target_id, .. } => Some(*resolve_target_id),
+                        GpuCommand::RenderPassResolve {
+                            resolve_target_id, ..
+                        } => Some(*resolve_target_id),
                         _ => None,
                     };
-                    if resolve_target_id.is_some_and(|id| id == 0 || id == *target_id || *target_type != TARGET_OFFSCREEN) {
-                        return Err(PacketEncodeError::InvalidDimensions("resolve requires distinct offscreen source and destination textures".to_string()));
+                    if resolve_target_id.is_some_and(|id| {
+                        id == 0 || id == *target_id || *target_type != TARGET_OFFSCREEN
+                    }) {
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "resolve requires distinct offscreen source and destination textures"
+                                .to_string(),
+                        ));
                     }
-                    let opcode = if resolve_target_id.is_some() { OPCODE_RENDER_PASS_RESOLVE } else { OPCODE_RENDER_PASS };
+                    let opcode = if resolve_target_id.is_some() {
+                        OPCODE_RENDER_PASS_RESOLVE
+                    } else {
+                        OPCODE_RENDER_PASS
+                    };
                     command_records.extend_from_slice(&opcode.to_le_bytes());
-                    let packed_target = pack_target_type(*target_type, *load_op, *store_op, *pass_flags);
+                    let packed_target =
+                        pack_target_type(*target_type, *load_op, *store_op, *pass_flags);
                     command_records.extend_from_slice(&packed_target.to_le_bytes());
                     command_records.extend_from_slice(&target_id.to_le_bytes());
                     for c in clear_color {
@@ -1701,15 +1935,29 @@ impl GpuSubmissionPacket {
                         command_records.extend_from_slice(&id.to_le_bytes());
                     }
                 }
-                GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, epoch }
-                | GpuCommand::CopyTextureToBufferLayout { texture_id, buffer_id, width, height, epoch, .. } => {
-                    let layout = if let GpuCommand::CopyTextureToBufferLayout { bytes_per_row, .. } = cmd {
-                        validate_texture_buffer_layout(*width, *height, *bytes_per_row)
-                            .map_err(PacketEncodeError::InvalidDimensions)?;
-                        Some(*bytes_per_row)
-                    } else {
-                        None
-                    };
+                GpuCommand::CopyTextureToBuffer {
+                    texture_id,
+                    buffer_id,
+                    width,
+                    height,
+                    epoch,
+                }
+                | GpuCommand::CopyTextureToBufferLayout {
+                    texture_id,
+                    buffer_id,
+                    width,
+                    height,
+                    epoch,
+                    ..
+                } => {
+                    let layout =
+                        if let GpuCommand::CopyTextureToBufferLayout { bytes_per_row, .. } = cmd {
+                            validate_texture_buffer_layout(*width, *height, *bytes_per_row)
+                                .map_err(PacketEncodeError::InvalidDimensions)?;
+                            Some(*bytes_per_row)
+                        } else {
+                            None
+                        };
                     let opcode = if layout.is_some() {
                         OPCODE_COPY_TEXTURE_TO_BUFFER_LAYOUT
                     } else {
@@ -1727,7 +1975,13 @@ impl GpuSubmissionPacket {
                         command_records.extend_from_slice(&bytes_per_row.to_le_bytes());
                     }
                 }
-                GpuCommand::CopyBufferToTexture { buffer_id, texture_id, width, height, bytes_per_row } => {
+                GpuCommand::CopyBufferToTexture {
+                    buffer_id,
+                    texture_id,
+                    width,
+                    height,
+                    bytes_per_row,
+                } => {
                     validate_texture_buffer_layout(*width, *height, *bytes_per_row)
                         .map_err(PacketEncodeError::InvalidDimensions)?;
                     command_records.extend_from_slice(&OPCODE_COPY_BUFFER_TO_TEXTURE.to_le_bytes());
@@ -1736,16 +1990,32 @@ impl GpuSubmissionPacket {
                     }
                 }
                 GpuCommand::CopyTextureToTexture {
-                    source_texture_id, source_mip_level, source_array_layer,
-                    destination_texture_id, destination_mip_level, destination_array_layer, extent,
+                    source_texture_id,
+                    source_mip_level,
+                    source_array_layer,
+                    destination_texture_id,
+                    destination_mip_level,
+                    destination_array_layer,
+                    extent,
                 } => {
-                    validate_texture_copy_layers(*source_array_layer, *destination_array_layer, extent[2])
-                        .map_err(PacketEncodeError::InvalidDimensions)?;
-                    command_records.extend_from_slice(&OPCODE_COPY_TEXTURE_TO_TEXTURE.to_le_bytes());
+                    validate_texture_copy_layers(
+                        *source_array_layer,
+                        *destination_array_layer,
+                        extent[2],
+                    )
+                    .map_err(PacketEncodeError::InvalidDimensions)?;
+                    command_records
+                        .extend_from_slice(&OPCODE_COPY_TEXTURE_TO_TEXTURE.to_le_bytes());
                     for value in [
-                        source_texture_id, source_mip_level, source_array_layer,
-                        destination_texture_id, destination_mip_level, destination_array_layer,
-                        &extent[0], &extent[1], &extent[2],
+                        source_texture_id,
+                        source_mip_level,
+                        source_array_layer,
+                        destination_texture_id,
+                        destination_mip_level,
+                        destination_array_layer,
+                        &extent[0],
+                        &extent[1],
+                        &extent[2],
                     ] {
                         command_records.extend_from_slice(&value.to_le_bytes());
                     }
@@ -1769,21 +2039,38 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&target_format.to_le_bytes());
                 }
                 GpuCommand::RecordBundleBatch {
-                    bundle_id, pipeline_id, vertex_buffer_id, vertex_count,
-                    uniform_dynamic_offset, uniform_buffer_id, target_format,
-                    draw_count, dynamic_offset_stride,
+                    bundle_id,
+                    pipeline_id,
+                    vertex_buffer_id,
+                    vertex_count,
+                    uniform_dynamic_offset,
+                    uniform_buffer_id,
+                    target_format,
+                    draw_count,
+                    dynamic_offset_stride,
                 } => {
                     if *draw_count > 0 {
-                        (draw_count - 1).checked_mul(*dynamic_offset_stride)
+                        (draw_count - 1)
+                            .checked_mul(*dynamic_offset_stride)
                             .and_then(|span| uniform_dynamic_offset.checked_add(span))
-                            .ok_or_else(|| PacketEncodeError::InvalidDimensions(
-                                "bundle dynamic offset overflow".to_string(),
-                            ))?;
+                            .ok_or_else(|| {
+                                PacketEncodeError::InvalidDimensions(
+                                    "bundle dynamic offset overflow".to_string(),
+                                )
+                            })?;
                     }
                     command_records.extend_from_slice(&OPCODE_RECORD_BUNDLE_BATCH.to_le_bytes());
-                    for value in [bundle_id, pipeline_id, vertex_buffer_id, vertex_count,
-                        uniform_dynamic_offset, uniform_buffer_id, target_format,
-                        draw_count, dynamic_offset_stride] {
+                    for value in [
+                        bundle_id,
+                        pipeline_id,
+                        vertex_buffer_id,
+                        vertex_count,
+                        uniform_dynamic_offset,
+                        uniform_buffer_id,
+                        target_format,
+                        draw_count,
+                        dynamic_offset_stride,
+                    ] {
                         command_records.extend_from_slice(&value.to_le_bytes());
                     }
                 }
@@ -1839,12 +2126,24 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&first_instance.to_le_bytes());
                 }
                 GpuCommand::SetIndexedDrawParameters {
-                    index_buffer_id, index_format, index_offset, index_size,
-                    instance_count, first_index, base_vertex, first_instance,
+                    index_buffer_id,
+                    index_format,
+                    index_offset,
+                    index_size,
+                    instance_count,
+                    first_index,
+                    base_vertex,
+                    first_instance,
                 } => {
-                    validate_index_buffer_range(*index_buffer_id, *index_format, *index_offset, *index_size)
-                        .map_err(PacketEncodeError::InvalidDimensions)?;
-                    command_records.extend_from_slice(&OPCODE_SET_INDEXED_DRAW_PARAMETERS.to_le_bytes());
+                    validate_index_buffer_range(
+                        *index_buffer_id,
+                        *index_format,
+                        *index_offset,
+                        *index_size,
+                    )
+                    .map_err(PacketEncodeError::InvalidDimensions)?;
+                    command_records
+                        .extend_from_slice(&OPCODE_SET_INDEXED_DRAW_PARAMETERS.to_le_bytes());
                     command_records.extend_from_slice(&index_buffer_id.to_le_bytes());
                     command_records.extend_from_slice(&(*index_format as u32).to_le_bytes());
                     command_records.extend_from_slice(&index_offset.to_le_bytes());
@@ -1854,22 +2153,37 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&base_vertex.to_le_bytes());
                     command_records.extend_from_slice(&first_instance.to_le_bytes());
                 }
-                GpuCommand::SetIndirectDrawParameters { indirect_buffer_id, indirect_offset } => {
+                GpuCommand::SetIndirectDrawParameters {
+                    indirect_buffer_id,
+                    indirect_offset,
+                } => {
                     validate_indirect_buffer_range(*indirect_buffer_id, *indirect_offset, 16)
                         .map_err(PacketEncodeError::InvalidDimensions)?;
-                    command_records.extend_from_slice(&OPCODE_SET_INDIRECT_DRAW_PARAMETERS.to_le_bytes());
+                    command_records
+                        .extend_from_slice(&OPCODE_SET_INDIRECT_DRAW_PARAMETERS.to_le_bytes());
                     command_records.extend_from_slice(&indirect_buffer_id.to_le_bytes());
                     command_records.extend_from_slice(&indirect_offset.to_le_bytes());
                 }
                 GpuCommand::SetIndexedIndirectDrawParameters {
-                    index_buffer_id, index_format, index_offset, index_size,
-                    indirect_buffer_id, indirect_offset,
+                    index_buffer_id,
+                    index_format,
+                    index_offset,
+                    index_size,
+                    indirect_buffer_id,
+                    indirect_offset,
                 } => {
-                    validate_index_buffer_range(*index_buffer_id, *index_format, *index_offset, *index_size)
-                        .map_err(PacketEncodeError::InvalidDimensions)?;
+                    validate_index_buffer_range(
+                        *index_buffer_id,
+                        *index_format,
+                        *index_offset,
+                        *index_size,
+                    )
+                    .map_err(PacketEncodeError::InvalidDimensions)?;
                     validate_indirect_buffer_range(*indirect_buffer_id, *indirect_offset, 20)
                         .map_err(PacketEncodeError::InvalidDimensions)?;
-                    command_records.extend_from_slice(&OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS.to_le_bytes());
+                    command_records.extend_from_slice(
+                        &OPCODE_SET_INDEXED_INDIRECT_DRAW_PARAMETERS.to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&index_buffer_id.to_le_bytes());
                     command_records.extend_from_slice(&(*index_format as u32).to_le_bytes());
                     command_records.extend_from_slice(&index_offset.to_le_bytes());
@@ -1890,20 +2204,27 @@ impl GpuSubmissionPacket {
                     depth_compare,
                 } => {
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx,
-                        length: bytes.len(),
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
                     })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
+                    if current_len
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: bytes.len(),
                         });
                     }
-                    let code_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset: current_len,
-                        length: bytes.len(),
+                    let code_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(bytes);
 
@@ -1912,12 +2233,18 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
                     command_records.extend_from_slice(&code_len.to_le_bytes());
                     command_records.extend_from_slice(&target_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
+                    command_records.extend_from_slice(
+                        &(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&uniform_size.to_le_bytes());
                     command_records.extend_from_slice(&vertex_stride.to_le_bytes());
                     command_records.extend_from_slice(&depth_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *depth_write_enabled { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *depth_write_enabled { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&depth_compare.to_le_bytes());
                 }
                 GpuCommand::CreatePipelineCull {
@@ -1932,20 +2259,27 @@ impl GpuSubmissionPacket {
                     front_face,
                 } => {
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx,
-                        length: bytes.len(),
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
                     })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
+                    if current_len
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: bytes.len(),
                         });
                     }
-                    let code_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset: current_len,
-                        length: bytes.len(),
+                    let code_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(bytes);
 
@@ -1954,8 +2288,12 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
                     command_records.extend_from_slice(&code_len.to_le_bytes());
                     command_records.extend_from_slice(&target_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
+                    command_records.extend_from_slice(
+                        &(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&uniform_size.to_le_bytes());
                     command_records.extend_from_slice(&vertex_stride.to_le_bytes());
                     command_records.extend_from_slice(&cull_mode.to_le_bytes());
@@ -1976,34 +2314,48 @@ impl GpuSubmissionPacket {
                     front_face,
                 } => {
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx,
-                        length: bytes.len(),
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
                     })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
+                    if current_len
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: bytes.len(),
                         });
                     }
-                    let code_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset: current_len,
-                        length: bytes.len(),
+                    let code_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(bytes);
 
-                    command_records.extend_from_slice(&OPCODE_CREATE_PIPELINE_DEPTH_CULL.to_le_bytes());
+                    command_records
+                        .extend_from_slice(&OPCODE_CREATE_PIPELINE_DEPTH_CULL.to_le_bytes());
                     command_records.extend_from_slice(&pipeline_id.to_le_bytes());
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
                     command_records.extend_from_slice(&code_len.to_le_bytes());
                     command_records.extend_from_slice(&target_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
+                    command_records.extend_from_slice(
+                        &(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&uniform_size.to_le_bytes());
                     command_records.extend_from_slice(&vertex_stride.to_le_bytes());
                     command_records.extend_from_slice(&depth_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *depth_write_enabled { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *depth_write_enabled { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&depth_compare.to_le_bytes());
                     command_records.extend_from_slice(&cull_mode.to_le_bytes());
                     command_records.extend_from_slice(&front_face.to_le_bytes());
@@ -2024,33 +2376,54 @@ impl GpuSubmissionPacket {
                     write_mask,
                 }
                 | GpuCommand::CreatePipelineDepthMultisampled {
-                    pipeline_id, wgsl_code, target_format, has_vertex_buffer,
-                    has_uniform_buffer, uniform_size, vertex_stride, depth_format,
-                    depth_write_enabled, depth_compare, cull_mode, front_face,
-                    write_mask, ..
+                    pipeline_id,
+                    wgsl_code,
+                    target_format,
+                    has_vertex_buffer,
+                    has_uniform_buffer,
+                    uniform_size,
+                    vertex_stride,
+                    depth_format,
+                    depth_write_enabled,
+                    depth_compare,
+                    cull_mode,
+                    front_face,
+                    write_mask,
+                    ..
                 } => {
                     let sample_count = match cmd {
-                        GpuCommand::CreatePipelineDepthMultisampled { sample_count, .. } => Some(*sample_count),
+                        GpuCommand::CreatePipelineDepthMultisampled { sample_count, .. } => {
+                            Some(*sample_count)
+                        }
                         _ => None,
                     };
                     if sample_count.is_some_and(|count| count != 1 && count != 4) {
-                        return Err(PacketEncodeError::InvalidDimensions("pipeline sample count must be 1 or 4".to_string()));
+                        return Err(PacketEncodeError::InvalidDimensions(
+                            "pipeline sample count must be 1 or 4".to_string(),
+                        ));
                     }
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow {
-                        command_index: cmd_idx,
-                        length: bytes.len(),
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
                     })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
+                    if current_len
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: bytes.len(),
                         });
                     }
-                    let code_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-                        offset: current_len,
-                        length: bytes.len(),
+                    let code_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        }
                     })?;
                     data_payload.extend_from_slice(bytes);
 
@@ -2064,12 +2437,18 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
                     command_records.extend_from_slice(&code_len.to_le_bytes());
                     command_records.extend_from_slice(&target_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
+                    command_records.extend_from_slice(
+                        &(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&uniform_size.to_le_bytes());
                     command_records.extend_from_slice(&vertex_stride.to_le_bytes());
                     command_records.extend_from_slice(&depth_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *depth_write_enabled { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *depth_write_enabled { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&depth_compare.to_le_bytes());
                     command_records.extend_from_slice(&cull_mode.to_le_bytes());
                     command_records.extend_from_slice(&front_face.to_le_bytes());
@@ -2097,22 +2476,46 @@ impl GpuSubmissionPacket {
                     depth_read_only,
                 }
                 | GpuCommand::RenderPassDepthResolve {
-                    target_type, target_id, clear_color, pipeline_id, vertex_buffer_id,
-                    vertex_count, uniform_dynamic_offset, uniform_buffer_id,
-                    load_op, store_op, pass_flags, depth_target_id, depth_load_op,
-                    depth_store_op, depth_clear_value, depth_read_only, ..
+                    target_type,
+                    target_id,
+                    clear_color,
+                    pipeline_id,
+                    vertex_buffer_id,
+                    vertex_count,
+                    uniform_dynamic_offset,
+                    uniform_buffer_id,
+                    load_op,
+                    store_op,
+                    pass_flags,
+                    depth_target_id,
+                    depth_load_op,
+                    depth_store_op,
+                    depth_clear_value,
+                    depth_read_only,
+                    ..
                 } => {
                     let resolve_target_id = match cmd {
-                        GpuCommand::RenderPassDepthResolve { resolve_target_id, .. } => Some(*resolve_target_id),
+                        GpuCommand::RenderPassDepthResolve {
+                            resolve_target_id, ..
+                        } => Some(*resolve_target_id),
                         _ => None,
                     };
-                    if resolve_target_id.is_some_and(|id| id == 0 || id == *target_id
-                        || id == *depth_target_id || *target_type != TARGET_OFFSCREEN) {
+                    if resolve_target_id.is_some_and(|id| {
+                        id == 0
+                            || id == *target_id
+                            || id == *depth_target_id
+                            || *target_type != TARGET_OFFSCREEN
+                    }) {
                         return Err(PacketEncodeError::InvalidDimensions("resolve requires distinct offscreen color, depth and destination textures".to_string()));
                     }
-                    let opcode = if resolve_target_id.is_some() { OPCODE_RENDER_PASS_DEPTH_RESOLVE } else { OPCODE_RENDER_PASS_DEPTH };
+                    let opcode = if resolve_target_id.is_some() {
+                        OPCODE_RENDER_PASS_DEPTH_RESOLVE
+                    } else {
+                        OPCODE_RENDER_PASS_DEPTH
+                    };
                     command_records.extend_from_slice(&opcode.to_le_bytes());
-                    let packed_target = pack_target_type(*target_type, *load_op, *store_op, *pass_flags);
+                    let packed_target =
+                        pack_target_type(*target_type, *load_op, *store_op, *pass_flags);
                     command_records.extend_from_slice(&packed_target.to_le_bytes());
                     command_records.extend_from_slice(&target_id.to_le_bytes());
                     for c in clear_color {
@@ -2124,7 +2527,8 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&uniform_dynamic_offset.to_le_bytes());
                     command_records.extend_from_slice(&uniform_buffer_id.to_le_bytes());
                     command_records.extend_from_slice(&depth_target_id.to_le_bytes());
-                    let packed_depth = pack_depth_ops(*depth_load_op, *depth_store_op, *depth_read_only);
+                    let packed_depth =
+                        pack_depth_ops(*depth_load_op, *depth_store_op, *depth_read_only);
                     command_records.extend_from_slice(&packed_depth.to_le_bytes());
                     command_records.extend_from_slice(&depth_clear_value.to_le_bytes());
                     if let Some(id) = resolve_target_id {
@@ -2132,20 +2536,46 @@ impl GpuSubmissionPacket {
                     }
                 }
                 GpuCommand::WriteTexture {
-                    texture_id, width, height, bytes_per_row, data,
+                    texture_id,
+                    width,
+                    height,
+                    bytes_per_row,
+                    data,
                 } => {
-                    let expected_len = (*bytes_per_row as usize).checked_mul(*height as usize).ok_or(
-                        PacketEncodeError::CommandDataOverflow { command_index: cmd_idx, length: data.len() },
-                    )?;
+                    let expected_len = (*bytes_per_row as usize)
+                        .checked_mul(*height as usize)
+                        .ok_or(PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: data.len(),
+                        })?;
                     if data.len() != expected_len {
-                        return Err(PacketEncodeError::TextureLengthMismatch { expected: expected_len, actual: data.len() });
+                        return Err(PacketEncodeError::TextureLengthMismatch {
+                            expected: expected_len,
+                            actual: data.len(),
+                        });
                     }
-                    let data_len = u32::try_from(data.len()).map_err(|_| PacketEncodeError::CommandDataOverflow { command_index: cmd_idx, length: data.len() })?;
+                    let data_len = u32::try_from(data.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: data.len(),
+                        }
+                    })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(data.len()).map_or(true, |sum| sum > max_payload_len) {
-                        return Err(PacketEncodeError::DataPayloadOverflow { offset: current_len, length: data.len() });
+                    if current_len
+                        .checked_add(data.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
+                        return Err(PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: data.len(),
+                        });
                     }
-                    let data_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow { offset: current_len, length: data.len() })?;
+                    let data_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: data.len(),
+                        }
+                    })?;
                     data_payload.extend_from_slice(data);
 
                     command_records.extend_from_slice(&OPCODE_WRITE_TEXTURE.to_le_bytes());
@@ -2157,25 +2587,54 @@ impl GpuSubmissionPacket {
                     command_records.extend_from_slice(&data_len.to_le_bytes());
                 }
                 GpuCommand::CreatePipelineTextured {
-                    pipeline_id, wgsl_code, target_format, has_vertex_buffer, has_uniform_buffer,
-                    uniform_size, vertex_stride, texture_id, sampler_filter, address_mode,
+                    pipeline_id,
+                    wgsl_code,
+                    target_format,
+                    has_vertex_buffer,
+                    has_uniform_buffer,
+                    uniform_size,
+                    vertex_stride,
+                    texture_id,
+                    sampler_filter,
+                    address_mode,
                 } => {
                     let bytes = wgsl_code.as_bytes();
-                    let code_len = u32::try_from(bytes.len()).map_err(|_| PacketEncodeError::CommandDataOverflow { command_index: cmd_idx, length: bytes.len() })?;
+                    let code_len = u32::try_from(bytes.len()).map_err(|_| {
+                        PacketEncodeError::CommandDataOverflow {
+                            command_index: cmd_idx,
+                            length: bytes.len(),
+                        }
+                    })?;
                     let current_len = data_payload.len();
-                    if current_len.checked_add(bytes.len()).map_or(true, |sum| sum > max_payload_len) {
-                        return Err(PacketEncodeError::DataPayloadOverflow { offset: current_len, length: bytes.len() });
+                    if current_len
+                        .checked_add(bytes.len())
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
+                        return Err(PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        });
                     }
-                    let code_offset = u32::try_from(current_len).map_err(|_| PacketEncodeError::DataPayloadOverflow { offset: current_len, length: bytes.len() })?;
+                    let code_offset = u32::try_from(current_len).map_err(|_| {
+                        PacketEncodeError::DataPayloadOverflow {
+                            offset: current_len,
+                            length: bytes.len(),
+                        }
+                    })?;
                     data_payload.extend_from_slice(bytes);
 
-                    command_records.extend_from_slice(&OPCODE_CREATE_PIPELINE_TEXTURED.to_le_bytes());
+                    command_records
+                        .extend_from_slice(&OPCODE_CREATE_PIPELINE_TEXTURED.to_le_bytes());
                     command_records.extend_from_slice(&pipeline_id.to_le_bytes());
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
                     command_records.extend_from_slice(&code_len.to_le_bytes());
                     command_records.extend_from_slice(&target_format.to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes());
-                    command_records.extend_from_slice(&(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes());
+                    command_records.extend_from_slice(
+                        &(if *has_vertex_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
+                    command_records.extend_from_slice(
+                        &(if *has_uniform_buffer { 1u32 } else { 0u32 }).to_le_bytes(),
+                    );
                     command_records.extend_from_slice(&uniform_size.to_le_bytes());
                     command_records.extend_from_slice(&vertex_stride.to_le_bytes());
                     command_records.extend_from_slice(&texture_id.to_le_bytes());
@@ -2241,13 +2700,18 @@ impl GpuSubmissionPacket {
                     })?;
 
                     let current_len = data_payload.len();
-                    let needed_payload = code_bytes.len().checked_add(ep_bytes.len()).ok_or_else(|| {
-                        PacketEncodeError::DataPayloadOverflow {
-                            offset: current_len,
-                            length: code_bytes.len(),
-                        }
-                    })?;
-                    if current_len.checked_add(needed_payload).map_or(true, |sum| sum > max_payload_len) {
+                    let needed_payload =
+                        code_bytes
+                            .len()
+                            .checked_add(ep_bytes.len())
+                            .ok_or_else(|| PacketEncodeError::DataPayloadOverflow {
+                                offset: current_len,
+                                length: code_bytes.len(),
+                            })?;
+                    if current_len
+                        .checked_add(needed_payload)
+                        .map_or(true, |sum| sum > max_payload_len)
+                    {
                         return Err(PacketEncodeError::DataPayloadOverflow {
                             offset: current_len,
                             length: needed_payload,
@@ -2271,7 +2735,9 @@ impl GpuSubmissionPacket {
                     data_payload.extend_from_slice(ep_bytes);
 
                     let binding_count = u32::try_from(bindings.len()).map_err(|_| {
-                        PacketEncodeError::InvalidDimensions("binding count exceeds u32::MAX".to_string())
+                        PacketEncodeError::InvalidDimensions(
+                            "binding count exceeds u32::MAX".to_string(),
+                        )
                     })?;
 
                     for (i, b) in bindings.iter().enumerate() {
@@ -2291,7 +2757,8 @@ impl GpuSubmissionPacket {
                         }
                     }
 
-                    command_records.extend_from_slice(&OPCODE_CREATE_COMPUTE_PIPELINE.to_le_bytes());
+                    command_records
+                        .extend_from_slice(&OPCODE_CREATE_COMPUTE_PIPELINE.to_le_bytes());
                     command_records.extend_from_slice(&0u16.to_le_bytes()); // _pad0
                     command_records.extend_from_slice(&pipeline_id.to_le_bytes());
                     command_records.extend_from_slice(&code_offset.to_le_bytes());
@@ -2311,7 +2778,9 @@ impl GpuSubmissionPacket {
                 GpuCommand::DispatchCompute { bindings, .. }
                 | GpuCommand::DispatchComputeIndirect { bindings, .. } => {
                     let binding_count = u32::try_from(bindings.len()).map_err(|_| {
-                        PacketEncodeError::InvalidDimensions("binding count exceeds u32::MAX".to_string())
+                        PacketEncodeError::InvalidDimensions(
+                            "binding count exceeds u32::MAX".to_string(),
+                        )
                     })?;
 
                     for (i, b) in bindings.iter().enumerate() {
@@ -2357,9 +2826,14 @@ impl GpuSubmissionPacket {
 
                     match cmd {
                         GpuCommand::DispatchCompute {
-                            pipeline_id, workgroup_count_x, workgroup_count_y, workgroup_count_z, ..
+                            pipeline_id,
+                            workgroup_count_x,
+                            workgroup_count_y,
+                            workgroup_count_z,
+                            ..
                         } => {
-                            command_records.extend_from_slice(&OPCODE_DISPATCH_COMPUTE.to_le_bytes());
+                            command_records
+                                .extend_from_slice(&OPCODE_DISPATCH_COMPUTE.to_le_bytes());
                             command_records.extend_from_slice(&0u16.to_le_bytes()); // _pad0
                             command_records.extend_from_slice(&pipeline_id.to_le_bytes());
                             command_records.extend_from_slice(&workgroup_count_x.to_le_bytes());
@@ -2368,25 +2842,34 @@ impl GpuSubmissionPacket {
                             command_records.extend_from_slice(&binding_count.to_le_bytes());
                         }
                         GpuCommand::DispatchComputeIndirect {
-                            pipeline_id, indirect_buffer_id, indirect_offset, ..
+                            pipeline_id,
+                            indirect_buffer_id,
+                            indirect_offset,
+                            ..
                         } => {
                             if *pipeline_id == 0 {
                                 return Err(PacketEncodeError::InvalidDimensions(
                                     "Indirect dispatch pipeline ID must be non-zero".to_string(),
                                 ));
                             }
-                            validate_indirect_buffer_range(*indirect_buffer_id, *indirect_offset, 12)
-                                .map_err(PacketEncodeError::InvalidDimensions)?;
-                            if bindings.iter().any(|b| b.buffer_id == *indirect_buffer_id
-                                && b.binding_type == BINDING_TYPE_STORAGE_READ_WRITE)
-                            {
+                            validate_indirect_buffer_range(
+                                *indirect_buffer_id,
+                                *indirect_offset,
+                                12,
+                            )
+                            .map_err(PacketEncodeError::InvalidDimensions)?;
+                            if bindings.iter().any(|b| {
+                                b.buffer_id == *indirect_buffer_id
+                                    && b.binding_type == BINDING_TYPE_STORAGE_READ_WRITE
+                            }) {
                                 return Err(PacketEncodeError::InvalidDimensions(
                                     "Indirect argument buffer cannot also be writable in its dispatch".to_string(),
                                 ));
                             }
                             // Header: opcode/pad 0..4, pipeline 4..8, buffer 8..12,
                             // u64 offset 12..20, binding count 20..24.
-                            command_records.extend_from_slice(&OPCODE_DISPATCH_COMPUTE_INDIRECT.to_le_bytes());
+                            command_records
+                                .extend_from_slice(&OPCODE_DISPATCH_COMPUTE_INDIRECT.to_le_bytes());
                             command_records.extend_from_slice(&0u16.to_le_bytes());
                             command_records.extend_from_slice(&pipeline_id.to_le_bytes());
                             command_records.extend_from_slice(&indirect_buffer_id.to_le_bytes());
@@ -2410,9 +2893,11 @@ impl GpuSubmissionPacket {
             }
         }
 
-        let total_data_len = u32::try_from(data_payload.len()).map_err(|_| PacketEncodeError::DataPayloadOverflow {
-            offset: data_payload.len(),
-            length: 0,
+        let total_data_len = u32::try_from(data_payload.len()).map_err(|_| {
+            PacketEncodeError::DataPayloadOverflow {
+                offset: data_payload.len(),
+                length: 0,
+            }
         })?;
 
         let mut output = Vec::with_capacity(16 + command_records.len() + data_payload.len());
@@ -2464,7 +2949,11 @@ impl std::fmt::Display for PacketDecodeError {
                 "F3DP decode error at byte {} (opcode {op}): {}",
                 self.offset, self.reason
             ),
-            None => write!(f, "F3DP decode error at byte {}: {}", self.offset, self.reason),
+            None => write!(
+                f,
+                "F3DP decode error at byte {}: {}",
+                self.offset, self.reason
+            ),
         }
     }
 }
@@ -2504,7 +2993,9 @@ pub struct DecodedPacketSummary {
 /// Never panics or performs out-of-bounds reads on arbitrary or adversarial byte slices.
 /// Every offset, length, variable-length count, and payload slice is validated before any
 /// view could be formed or work submitted.
-pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSummary, PacketDecodeError> {
+pub fn decode_and_validate_packet_wire(
+    bytes: &[u8],
+) -> Result<DecodedPacketSummary, PacketDecodeError> {
     let err = |offset: usize, opcode: Option<u16>, reason: &str| PacketDecodeError {
         offset,
         opcode,
@@ -2538,7 +3029,11 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
     // Every command consumes at least 2 bytes (its u16 opcode). Reject impossible counts before allocating.
     let max_possible_cmds = (cmd_region_end - 16) / 2;
     if (command_count as usize) > max_possible_cmds {
-        return Err(err(8, None, "command_count exceeds remaining command bytes"));
+        return Err(err(
+            8,
+            None,
+            "command_count exceeds remaining command bytes",
+        ));
     }
 
     let read_u16 = |pos: usize, limit: usize, op: Option<u16>| -> Result<u16, PacketDecodeError> {
@@ -2569,20 +3064,27 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
         arr.copy_from_slice(&bytes[pos..end]);
         Ok(u64::from_le_bytes(arr))
     };
-    let check_payload_range = |pos: usize, op: u16, p_off: u32, p_len: u32| -> Result<(), PacketDecodeError> {
-        let end = (p_off as usize)
-            .checked_add(p_len as usize)
-            .ok_or_else(|| err(pos, Some(op), "payload offset + length overflow"))?;
-        if end > data_len_usize {
-            return Err(err(pos, Some(op), "payload range exceeds data_payload_len"));
-        }
-        Ok(())
-    };
+    let check_payload_range =
+        |pos: usize, op: u16, p_off: u32, p_len: u32| -> Result<(), PacketDecodeError> {
+            let end = (p_off as usize)
+                .checked_add(p_len as usize)
+                .ok_or_else(|| err(pos, Some(op), "payload offset + length overflow"))?;
+            if end > data_len_usize {
+                return Err(err(pos, Some(op), "payload range exceeds data_payload_len"));
+            }
+            Ok(())
+        };
     let advance = |cursor: usize, delta: usize, op: u16| -> Result<usize, PacketDecodeError> {
         let next = cursor
             .checked_add(delta)
             .filter(|&e| e <= cmd_region_end)
-            .ok_or_else(|| err(cursor, Some(op), "command record truncated past command region"))?;
+            .ok_or_else(|| {
+                err(
+                    cursor,
+                    Some(op),
+                    "command record truncated past command region",
+                )
+            })?;
         Ok(next)
     };
 
@@ -2678,7 +3180,11 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 let next = advance(cursor, 24, opcode)?;
                 let sample_count = read_u32(cursor + 20, next, Some(opcode))?;
                 if sample_count != 1 && sample_count != 4 {
-                    return Err(err(cmd_start, Some(opcode), "invalid multisample texture sample_count"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "invalid multisample texture sample_count",
+                    ));
                 }
                 cursor = next;
             }
@@ -2691,9 +3197,9 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
             OPCODE_EXECUTE_BUNDLES => {
                 let count = read_u32(cursor, cmd_region_end, Some(opcode))?;
                 cursor = advance(cursor, 4, opcode)?;
-                let ids_bytes = (count as usize)
-                    .checked_mul(4)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "bundle count byte-size overflow"))?;
+                let ids_bytes = (count as usize).checked_mul(4).ok_or_else(|| {
+                    err(cmd_start, Some(opcode), "bundle count byte-size overflow")
+                })?;
                 cursor = advance(cursor, ids_bytes, opcode)?;
             }
             OPCODE_SET_VIEWPORT => {
@@ -2716,8 +3222,13 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 };
                 let index_offset = read_u64(cursor + 8, next, Some(opcode))?;
                 let index_size = read_u64(cursor + 16, next, Some(opcode))?;
-                validate_index_buffer_range(index_buffer_id, index_format, index_offset, index_size)
-                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                validate_index_buffer_range(
+                    index_buffer_id,
+                    index_format,
+                    index_offset,
+                    index_size,
+                )
+                .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
                 cursor = next;
             }
             OPCODE_SET_INDIRECT_DRAW_PARAMETERS => {
@@ -2741,8 +3252,13 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 let index_size = read_u64(cursor + 16, next, Some(opcode))?;
                 let indirect_buffer_id = read_u32(cursor + 24, next, Some(opcode))?;
                 let indirect_offset = read_u64(cursor + 28, next, Some(opcode))?;
-                validate_index_buffer_range(index_buffer_id, index_format, index_offset, index_size)
-                    .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
+                validate_index_buffer_range(
+                    index_buffer_id,
+                    index_format,
+                    index_offset,
+                    index_size,
+                )
+                .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
                 validate_indirect_buffer_range(indirect_buffer_id, indirect_offset, 20)
                     .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
                 cursor = next;
@@ -2774,7 +3290,11 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 let dst_off = read_u64(cursor + 16, next, Some(opcode))?;
                 let size = read_u64(cursor + 24, next, Some(opcode))?;
                 if src_id == dst_id {
-                    return Err(err(cmd_start, Some(opcode), "CopyBufferToBuffer source == destination"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "CopyBufferToBuffer source == destination",
+                    ));
                 }
                 if src_off % 4 != 0 || dst_off % 4 != 0 || size % 4 != 0 {
                     return Err(err(
@@ -2784,7 +3304,11 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                     ));
                 }
                 if src_off.checked_add(size).is_none() || dst_off.checked_add(size).is_none() {
-                    return Err(err(cmd_start, Some(opcode), "CopyBufferToBuffer range overflow"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "CopyBufferToBuffer range overflow",
+                    ));
                 }
                 cursor = next;
             }
@@ -2797,17 +3321,25 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 let binding_count = read_u32(cursor + 22, hdr_end, Some(opcode))?;
                 check_payload_range(cmd_start, opcode, code_offset, code_len)?;
                 check_payload_range(cmd_start, opcode, ep_offset, ep_len)?;
-                let bindings_bytes = (binding_count as usize)
-                    .checked_mul(16)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "compute layout binding count overflow"))?;
+                let bindings_bytes = (binding_count as usize).checked_mul(16).ok_or_else(|| {
+                    err(
+                        cmd_start,
+                        Some(opcode),
+                        "compute layout binding count overflow",
+                    )
+                })?;
                 cursor = advance(hdr_end, bindings_bytes, opcode)?;
             }
             OPCODE_DISPATCH_COMPUTE => {
                 let hdr_end = advance(cursor, 22, opcode)?;
                 let binding_count = read_u32(cursor + 18, hdr_end, Some(opcode))?;
-                let bindings_bytes = (binding_count as usize)
-                    .checked_mul(48)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "compute dispatch binding count overflow"))?;
+                let bindings_bytes = (binding_count as usize).checked_mul(48).ok_or_else(|| {
+                    err(
+                        cmd_start,
+                        Some(opcode),
+                        "compute dispatch binding count overflow",
+                    )
+                })?;
                 cursor = advance(hdr_end, bindings_bytes, opcode)?;
             }
             OPCODE_DISPATCH_COMPUTE_INDIRECT => {
@@ -2817,13 +3349,21 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 let indirect_offset = read_u64(cursor + 10, hdr_end, Some(opcode))?;
                 let binding_count = read_u32(cursor + 18, hdr_end, Some(opcode))?;
                 if pipeline_id == 0 {
-                    return Err(err(cmd_start, Some(opcode), "indirect dispatch pipeline_id must be non-zero"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "indirect dispatch pipeline_id must be non-zero",
+                    ));
                 }
                 validate_indirect_buffer_range(indirect_buffer_id, indirect_offset, 12)
                     .map_err(|msg| err(cmd_start, Some(opcode), &msg))?;
-                let bindings_bytes = (binding_count as usize)
-                    .checked_mul(48)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "indirect dispatch binding count overflow"))?;
+                let bindings_bytes = (binding_count as usize).checked_mul(48).ok_or_else(|| {
+                    err(
+                        cmd_start,
+                        Some(opcode),
+                        "indirect dispatch binding count overflow",
+                    )
+                })?;
                 cursor = advance(hdr_end, bindings_bytes, opcode)?;
             }
             OPCODE_RELEASE_RESOURCE => {
@@ -2835,34 +3375,54 @@ pub fn decode_and_validate_packet_wire(bytes: &[u8]) -> Result<DecodedPacketSumm
                 let code_len = read_u32(cursor + 8, hdr_end, Some(opcode))?;
                 let target_count = read_u32(cursor + 12, hdr_end, Some(opcode))?;
                 if target_count == 0 {
-                    return Err(err(cmd_start, Some(opcode), "MRT pipeline target count must be non-zero"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "MRT pipeline target count must be non-zero",
+                    ));
                 }
                 check_payload_range(cmd_start, opcode, code_offset, code_len)?;
-                let targets_bytes = (target_count as usize)
-                    .checked_mul(8)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "MRT pipeline target count overflow"))?;
+                let targets_bytes = (target_count as usize).checked_mul(8).ok_or_else(|| {
+                    err(
+                        cmd_start,
+                        Some(opcode),
+                        "MRT pipeline target count overflow",
+                    )
+                })?;
                 cursor = advance(hdr_end, targets_bytes, opcode)?;
             }
             OPCODE_RENDER_PASS_MRT => {
                 let hdr_end = advance(cursor, 40, opcode)?;
                 let color_count = read_u32(cursor + 4, hdr_end, Some(opcode))?;
                 if color_count == 0 {
-                    return Err(err(cmd_start, Some(opcode), "MRT render pass color count must be non-zero"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "MRT render pass color count must be non-zero",
+                    ));
                 }
-                let colors_bytes = (color_count as usize)
-                    .checked_mul(28)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "MRT render pass color count overflow"))?;
+                let colors_bytes = (color_count as usize).checked_mul(28).ok_or_else(|| {
+                    err(
+                        cmd_start,
+                        Some(opcode),
+                        "MRT render pass color count overflow",
+                    )
+                })?;
                 cursor = advance(hdr_end, colors_bytes, opcode)?;
             }
             OPCODE_RECORD_BUNDLE_MRT => {
                 let hdr_end = advance(cursor, 36, opcode)?;
                 let target_count = read_u32(cursor + 24, hdr_end, Some(opcode))?;
                 if target_count == 0 {
-                    return Err(err(cmd_start, Some(opcode), "MRT bundle target count must be non-zero"));
+                    return Err(err(
+                        cmd_start,
+                        Some(opcode),
+                        "MRT bundle target count must be non-zero",
+                    ));
                 }
-                let targets_bytes = (target_count as usize)
-                    .checked_mul(4)
-                    .ok_or_else(|| err(cmd_start, Some(opcode), "MRT bundle target count overflow"))?;
+                let targets_bytes = (target_count as usize).checked_mul(4).ok_or_else(|| {
+                    err(cmd_start, Some(opcode), "MRT bundle target count overflow")
+                })?;
                 cursor = advance(hdr_end, targets_bytes, opcode)?;
             }
             _ => {
@@ -3056,14 +3616,20 @@ impl core::fmt::Display for PlanLoweringError {
                 )
             }
             Self::UnsupportedAttachmentView {
-                segment_name, target_id, attachment_aspect, view_subresource,
+                segment_name,
+                target_id,
+                attachment_aspect,
+                view_subresource,
             } => {
                 write!(
                     f,
                     "Render segment '{segment_name}' targets resource {target_id} with unsupported {attachment_aspect:?} attachment view {view_subresource:?}; bridge textures have one mip and one layer"
                 )
             }
-            Self::UnsupportedResolveTarget { segment_name, resolve_target } => {
+            Self::UnsupportedResolveTarget {
+                segment_name,
+                resolve_target,
+            } => {
                 write!(
                     f,
                     "Render segment '{segment_name}' resolves into texture {resolve_target}; this resolve combination is not supported by bridge lowering"
@@ -3081,7 +3647,10 @@ impl core::fmt::Display for PlanLoweringError {
                     "Render segment '{segment_name}' configures a stencil operation; stencil is not supported by bridge lowering"
                 )
             }
-            Self::InvalidDepthAttachment { segment_name, reason } => {
+            Self::InvalidDepthAttachment {
+                segment_name,
+                reason,
+            } => {
                 write!(
                     f,
                     "Render segment '{segment_name}' configures an invalid depth attachment: {reason}"
@@ -3100,19 +3669,37 @@ impl core::fmt::Display for PlanLoweringError {
                 )
             }
             Self::InvalidCopyCommand { reason } => {
+                write!(f, "Invalid copy command during bridge lowering: {reason}")
+            }
+            Self::InvalidIndexedDraw {
+                segment_name,
+                draw_id,
+                reason,
+            } => {
                 write!(
                     f,
-                    "Invalid copy command during bridge lowering: {reason}"
+                    "Render segment '{segment_name}' indexed draw {draw_id}: {reason}"
                 )
             }
-            Self::InvalidIndexedDraw { segment_name, draw_id, reason } => {
-                write!(f, "Render segment '{segment_name}' indexed draw {draw_id}: {reason}")
+            Self::InvalidIndirectDraw {
+                segment_name,
+                draw_id,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Render segment '{segment_name}' indirect draw {draw_id}: {reason}"
+                )
             }
-            Self::InvalidIndirectDraw { segment_name, draw_id, reason } => {
-                write!(f, "Render segment '{segment_name}' indirect draw {draw_id}: {reason}")
-            }
-            Self::InvalidIndirectDispatch { segment_name, dispatch_id, reason } => {
-                write!(f, "Compute segment '{segment_name}' indirect dispatch {dispatch_id}: {reason}")
+            Self::InvalidIndirectDispatch {
+                segment_name,
+                dispatch_id,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "Compute segment '{segment_name}' indirect dispatch {dispatch_id}: {reason}"
+                )
             }
             Self::UnspecifiedBindingSize {
                 segment_name,
@@ -3190,16 +3777,30 @@ fn validate_index_buffer_range(
     }
     // The host decodes GPUSize64 into JavaScript numbers. Validate the end as
     // well as each operand so neither conversion nor range addition loses bits.
-    if offset.checked_add(size).is_none_or(|end| end > (1u64 << 53) - 1) {
+    if offset
+        .checked_add(size)
+        .is_none_or(|end| end > (1u64 << 53) - 1)
+    {
         return Err("Index-buffer byte range exceeds JavaScript's exact integer range".to_string());
     }
     Ok(())
 }
 
-fn validate_indirect_buffer_range(buffer_id: u32, offset: u64, required_bytes: u64) -> Result<(), String> {
-    if buffer_id == 0 { return Err("Indirect-buffer ID must be non-zero".to_string()); }
-    if offset % 4 != 0 { return Err("Indirect-buffer offset must be four-byte aligned".to_string()); }
-    if offset.checked_add(required_bytes).is_none_or(|end| end > (1u64 << 53) - 1) {
+fn validate_indirect_buffer_range(
+    buffer_id: u32,
+    offset: u64,
+    required_bytes: u64,
+) -> Result<(), String> {
+    if buffer_id == 0 {
+        return Err("Indirect-buffer ID must be non-zero".to_string());
+    }
+    if offset % 4 != 0 {
+        return Err("Indirect-buffer offset must be four-byte aligned".to_string());
+    }
+    if offset
+        .checked_add(required_bytes)
+        .is_none_or(|end| end > (1u64 << 53) - 1)
+    {
         return Err("Indirect argument range exceeds JavaScript's exact integer range".to_string());
     }
     Ok(())
@@ -3209,24 +3810,42 @@ fn lower_draw_parameters(
     segment_name: &str,
     draw: &Draw,
 ) -> Result<Option<GpuCommand>, PlanLoweringError> {
-    let indirect = draw.indirect_buffer_use().map_err(|reason| PlanLoweringError::InvalidIndirectDraw {
-        segment_name: segment_name.to_string(), draw_id: draw.draw_id(), reason: reason.to_string(),
-    })?;
-    let DrawKind::Indexed { index_format, base_vertex, .. } = draw.kind() else {
+    let indirect =
+        draw.indirect_buffer_use()
+            .map_err(|reason| PlanLoweringError::InvalidIndirectDraw {
+                segment_name: segment_name.to_string(),
+                draw_id: draw.draw_id(),
+                reason: reason.to_string(),
+            })?;
+    let DrawKind::Indexed {
+        index_format,
+        base_vertex,
+        ..
+    } = draw.kind()
+    else {
         return Ok(indirect.map(|usage| GpuCommand::SetIndirectDrawParameters {
-            indirect_buffer_id: usage.resource_id.get(), indirect_offset: usage.byte_offset.unwrap_or(0),
+            indirect_buffer_id: usage.resource_id.get(),
+            indirect_offset: usage.byte_offset.unwrap_or(0),
         }));
     };
     let invalid = |reason: String| PlanLoweringError::InvalidIndexedDraw {
-        segment_name: segment_name.to_string(), draw_id: draw.draw_id(), reason,
+        segment_name: segment_name.to_string(),
+        draw_id: draw.draw_id(),
+        reason,
     };
-    let usage = draw.index_buffer_use().map_err(|reason| invalid(reason.to_string()))?;
-    let index_size = usage.byte_size
+    let usage = draw
+        .index_buffer_use()
+        .map_err(|reason| invalid(reason.to_string()))?;
+    let index_size = usage
+        .byte_size
         .ok_or_else(|| invalid("Index-buffer byte size must be explicit".to_string()))?;
     let index_offset = usage.byte_offset.unwrap_or(0);
     if let Some(arguments) = indirect {
         return Ok(Some(GpuCommand::SetIndexedIndirectDrawParameters {
-            index_buffer_id: usage.resource_id.get(), index_format, index_offset, index_size,
+            index_buffer_id: usage.resource_id.get(),
+            index_format,
+            index_offset,
+            index_size,
             indirect_buffer_id: arguments.resource_id.get(),
             indirect_offset: arguments.byte_offset.unwrap_or(0),
         }));
@@ -3234,11 +3853,18 @@ fn lower_draw_parameters(
     let required = (u64::from(draw.first_vertex()) + u64::from(draw.vertex_count()))
         * index_format.byte_width();
     if required > index_size {
-        return Err(invalid(format!("Indexed draw needs {required} bytes within a {index_size}-byte index range")));
+        return Err(invalid(format!(
+            "Indexed draw needs {required} bytes within a {index_size}-byte index range"
+        )));
     }
     Ok(Some(GpuCommand::SetIndexedDrawParameters {
-        index_buffer_id: usage.resource_id.get(), index_format, index_offset, index_size,
-        instance_count: draw.instance_count(), first_index: draw.first_vertex(), base_vertex,
+        index_buffer_id: usage.resource_id.get(),
+        index_format,
+        index_offset,
+        index_size,
+        instance_count: draw.instance_count(),
+        first_index: draw.first_vertex(),
+        base_vertex,
         first_instance: draw.first_instance(),
     }))
 }
@@ -3274,17 +3900,29 @@ fn validate_attachment_view(
 
 // The bridge's buffer-copy formats contain one four-byte texel per block.
 // Encoder row pitch is independent of queue.writeTexture's layout rules.
-fn validate_texture_buffer_layout(width: u32, height: u32, bytes_per_row: u32) -> Result<(), String> {
-    let row_bytes = width.checked_mul(4)
+fn validate_texture_buffer_layout(
+    width: u32,
+    height: u32,
+    bytes_per_row: u32,
+) -> Result<(), String> {
+    let row_bytes = width
+        .checked_mul(4)
         .ok_or_else(|| "Texture copy row byte length overflow".to_string())?;
     if bytes_per_row % 256 != 0 || bytes_per_row < row_bytes {
-        return Err(format!("Invalid texture copy layout: {width}x{height}, bytes_per_row={bytes_per_row}"));
+        return Err(format!(
+            "Invalid texture copy layout: {width}x{height}, bytes_per_row={bytes_per_row}"
+        ));
     }
     Ok(())
 }
 
-fn validate_texture_copy_layers(source_layer: u32, destination_layer: u32, layers: u32) -> Result<(), String> {
-    source_layer.checked_add(layers)
+fn validate_texture_copy_layers(
+    source_layer: u32,
+    destination_layer: u32,
+    layers: u32,
+) -> Result<(), String> {
+    source_layer
+        .checked_add(layers)
         .and_then(|_| destination_layer.checked_add(layers))
         .ok_or_else(|| "Texture copy layer range overflow".to_string())?;
     Ok(())
@@ -3318,7 +3956,9 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                 let depth_attachment = segment.depth_stencil_attachment();
                 if let Some(dsa) = depth_attachment {
                     validate_attachment_view(
-                        segment.name(), dsa.target_id(), &dsa.view_subresource,
+                        segment.name(),
+                        dsa.target_id(),
+                        &dsa.view_subresource,
                         TextureAspect::DepthOnly,
                     )?;
                     if dsa.target_id().get() == 0 {
@@ -3376,14 +4016,21 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                         segment_name: segment.name().to_string(),
                     });
                 }
-                let color_attachments = segment.color_attachments().iter().map(|ca| {
+                let color_attachments = segment
+                    .color_attachments()
+                    .iter()
+                    .map(|ca| {
                         validate_attachment_view(
-                            segment.name(), ca.target_id(), &ca.view_subresource, TextureAspect::Color,
+                            segment.name(),
+                            ca.target_id(),
+                            &ca.view_subresource,
+                            TextureAspect::Color,
                         )?;
                         let resolve_target_id = ca.resolve_target().map(|id| id.get());
                         if let Some(resolve_target) = resolve_target_id.filter(|_| ca.is_canvas()) {
                             return Err(PlanLoweringError::UnsupportedResolveTarget {
-                                segment_name: segment.name().to_string(), resolve_target,
+                                segment_name: segment.name().to_string(),
+                                resolve_target,
                             });
                         }
                         let load_op = match ca.load_op() {
@@ -3396,74 +4043,123 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                             StoreOp::Discard => STORE_OP_DISCARD,
                         };
                         Ok(GpuColorAttachment {
-                            target_type: if ca.is_canvas() { TARGET_CANVAS } else { TARGET_OFFSCREEN },
-                            target_id: ca.target_id().get(), clear_color: ca.clear_color(),
-                            load_op, store_op, resolve_target_id,
+                            target_type: if ca.is_canvas() {
+                                TARGET_CANVAS
+                            } else {
+                                TARGET_OFFSCREEN
+                            },
+                            target_id: ca.target_id().get(),
+                            clear_color: ca.clear_color(),
+                            load_op,
+                            store_op,
+                            resolve_target_id,
                         })
-                    }).collect::<Result<Vec<_>, PlanLoweringError>>()?;
+                    })
+                    .collect::<Result<Vec<_>, PlanLoweringError>>()?;
                 let is_mrt = color_attachments.len() > 1;
                 let (target_type, target_id, clear_color, load_op, store_op, resolve_target_id) =
                     if let Some(ca) = color_attachments.first() {
-                        (ca.target_type, ca.target_id, ca.clear_color, ca.load_op, ca.store_op, ca.resolve_target_id)
-                    } else {
-                        // Keep the fixed packet layout. Color fields have no effect in this mode.
-                        (TARGET_DEPTH_ONLY, 0, [0.0; 4], LOAD_OP_LOAD, STORE_OP_STORE, None)
-                    };
-
-                let (depth_target_id, depth_load_op, depth_store_op, depth_clear_value, depth_read_only) =
-                    if let Some(dsa) = depth_attachment {
-                        let d_read_only = dsa.depth_read_only();
-                        let d_load = match dsa.depth_load_op() {
-                            Some(LoadOp::Clear) => LOAD_OP_CLEAR,
-                            Some(LoadOp::Load) => LOAD_OP_LOAD,
-                            Some(LoadOp::DontCare) => LOAD_OP_DONT_CARE,
-                            None => {
-                                if d_read_only {
-                                    LOAD_OP_LOAD
-                                } else {
-                                    LOAD_OP_CLEAR
-                                }
-                            }
-                        };
-                        let d_store = match dsa.depth_store_op() {
-                            Some(StoreOp::Store) => STORE_OP_STORE,
-                            Some(StoreOp::Discard) => STORE_OP_DISCARD,
-                            None => STORE_OP_STORE,
-                        };
                         (
-                            dsa.target_id().get(),
-                            d_load,
-                            d_store,
-                            dsa.depth_clear_value(),
-                            d_read_only,
+                            ca.target_type,
+                            ca.target_id,
+                            ca.clear_color,
+                            ca.load_op,
+                            ca.store_op,
+                            ca.resolve_target_id,
                         )
                     } else {
-                        (0, LOAD_OP_CLEAR, STORE_OP_STORE, 1.0f32, false)
+                        // Keep the fixed packet layout. Color fields have no effect in this mode.
+                        (
+                            TARGET_DEPTH_ONLY,
+                            0,
+                            [0.0; 4],
+                            LOAD_OP_LOAD,
+                            STORE_OP_STORE,
+                            None,
+                        )
                     };
 
+                let (
+                    depth_target_id,
+                    depth_load_op,
+                    depth_store_op,
+                    depth_clear_value,
+                    depth_read_only,
+                ) = if let Some(dsa) = depth_attachment {
+                    let d_read_only = dsa.depth_read_only();
+                    let d_load = match dsa.depth_load_op() {
+                        Some(LoadOp::Clear) => LOAD_OP_CLEAR,
+                        Some(LoadOp::Load) => LOAD_OP_LOAD,
+                        Some(LoadOp::DontCare) => LOAD_OP_DONT_CARE,
+                        None => {
+                            if d_read_only {
+                                LOAD_OP_LOAD
+                            } else {
+                                LOAD_OP_CLEAR
+                            }
+                        }
+                    };
+                    let d_store = match dsa.depth_store_op() {
+                        Some(StoreOp::Store) => STORE_OP_STORE,
+                        Some(StoreOp::Discard) => STORE_OP_DISCARD,
+                        None => STORE_OP_STORE,
+                    };
+                    (
+                        dsa.target_id().get(),
+                        d_load,
+                        d_store,
+                        dsa.depth_clear_value(),
+                        d_read_only,
+                    )
+                } else {
+                    (0, LOAD_OP_CLEAR, STORE_OP_STORE, 1.0f32, false)
+                };
+
                 let emit_render_pass = |commands: &mut Vec<GpuCommand>,
-                                            pipeline_id: u32,
-                                            vertex_buffer_id: u32,
-                                            vertex_count: u32,
-                                            uniform_dynamic_offset: u32,
-                                            uniform_buffer_id: u32,
-                                            pass_flags: u32| {
+                                        pipeline_id: u32,
+                                        vertex_buffer_id: u32,
+                                        vertex_count: u32,
+                                        uniform_dynamic_offset: u32,
+                                        uniform_buffer_id: u32,
+                                        pass_flags: u32| {
                     if is_mrt {
                         commands.push(GpuCommand::RenderPassMrt {
                             color_attachments: color_attachments.clone(),
                             depth_attachment: depth_attachment.map(|_| GpuDepthAttachment {
-                                target_id: depth_target_id, load_op: depth_load_op, store_op: depth_store_op,
-                                clear_value: depth_clear_value, read_only: depth_read_only,
+                                target_id: depth_target_id,
+                                load_op: depth_load_op,
+                                store_op: depth_store_op,
+                                clear_value: depth_clear_value,
+                                read_only: depth_read_only,
                             }),
-                            pipeline_id, vertex_buffer_id, vertex_count, uniform_dynamic_offset,
-                            uniform_buffer_id, pass_flags,
+                            pipeline_id,
+                            vertex_buffer_id,
+                            vertex_count,
+                            uniform_dynamic_offset,
+                            uniform_buffer_id,
+                            pass_flags,
                         });
-                    } else if let (Some(_), Some(resolve_target_id)) = (depth_attachment, resolve_target_id) {
+                    } else if let (Some(_), Some(resolve_target_id)) =
+                        (depth_attachment, resolve_target_id)
+                    {
                         commands.push(GpuCommand::RenderPassDepthResolve {
-                            target_type, target_id, clear_color, pipeline_id, vertex_buffer_id,
-                            vertex_count, uniform_dynamic_offset, uniform_buffer_id,
-                            load_op, store_op, pass_flags, depth_target_id, depth_load_op,
-                            depth_store_op, depth_clear_value, depth_read_only, resolve_target_id,
+                            target_type,
+                            target_id,
+                            clear_color,
+                            pipeline_id,
+                            vertex_buffer_id,
+                            vertex_count,
+                            uniform_dynamic_offset,
+                            uniform_buffer_id,
+                            load_op,
+                            store_op,
+                            pass_flags,
+                            depth_target_id,
+                            depth_load_op,
+                            depth_store_op,
+                            depth_clear_value,
+                            depth_read_only,
+                            resolve_target_id,
                         });
                     } else if depth_attachment.is_some() {
                         commands.push(GpuCommand::RenderPassDepth {
@@ -3517,13 +4213,17 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                 };
 
                 if segment.draws().is_empty() {
-                    let has_color_clear = color_attachment.is_some_and(|ca| ca.load_op() == LoadOp::Clear);
+                    let has_color_clear =
+                        color_attachment.is_some_and(|ca| ca.load_op() == LoadOp::Clear);
                     let has_depth_clear = depth_attachment
                         .and_then(|d| d.depth_load_op())
                         .map_or(false, |op| op == LoadOp::Clear);
                     // Every MRT slot has explicit operations, including discard or a resolve
                     // confined to a secondary attachment. Preserve even an otherwise empty pass.
-                    if is_mrt || has_color_clear || has_depth_clear || resolve_target_id.is_some()
+                    if is_mrt
+                        || has_color_clear
+                        || has_depth_clear
+                        || resolve_target_id.is_some()
                         || color_attachment.is_none() && depth_attachment.is_some()
                     {
                         emit_render_pass(&mut commands, 0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS);
@@ -3543,7 +4243,10 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                 // pass opening command with vertex_count: 0 to open the render pass on the target
                 // with its clear color and load/store semantics. Subsequent bundle executes and direct draws
                 // occur inside this same pass without re-clearing.
-                if matches!(segment.draws().first().map(|d| d.kind()), Some(DrawKind::Bundle { .. })) {
+                if matches!(
+                    segment.draws().first().map(|d| d.kind()),
+                    Some(DrawKind::Bundle { .. })
+                ) {
                     emit_render_pass(&mut commands, 0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS);
                     is_first_command_in_segment = false;
                 }
@@ -3672,19 +4375,28 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                             bytes_per_row,
                         } => {
                             validate_texture_buffer_layout(*width, *height, *bytes_per_row)
-                                .map_err(|reason| PlanLoweringError::InvalidCopyCommand { reason })?;
+                                .map_err(|reason| PlanLoweringError::InvalidCopyCommand {
+                                    reason,
+                                })?;
                             let minimum_pitch = (u64::from(*width) * 4).div_ceil(256) * 256;
                             let epoch = plan.canvas_epoch().unwrap_or(Epoch::ZERO);
                             commands.push(if u64::from(*bytes_per_row) == minimum_pitch {
                                 // Retain the original ABI when it already represents this layout.
                                 GpuCommand::CopyTextureToBuffer {
-                                    texture_id: texture_id.get(), buffer_id: buffer_id.get(),
-                                    width: *width, height: *height, epoch,
+                                    texture_id: texture_id.get(),
+                                    buffer_id: buffer_id.get(),
+                                    width: *width,
+                                    height: *height,
+                                    epoch,
                                 }
                             } else {
                                 GpuCommand::CopyTextureToBufferLayout {
-                                    texture_id: texture_id.get(), buffer_id: buffer_id.get(),
-                                    width: *width, height: *height, bytes_per_row: *bytes_per_row, epoch,
+                                    texture_id: texture_id.get(),
+                                    buffer_id: buffer_id.get(),
+                                    width: *width,
+                                    height: *height,
+                                    bytes_per_row: *bytes_per_row,
+                                    epoch,
                                 }
                             });
                         }
@@ -3746,21 +4458,45 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                                 epoch: plan.canvas_epoch().unwrap_or(Epoch::ZERO),
                             });
                         }
-                        CopyCommand::BufferToTexture { buffer_id, texture_id, width, height, bytes_per_row } => {
+                        CopyCommand::BufferToTexture {
+                            buffer_id,
+                            texture_id,
+                            width,
+                            height,
+                            bytes_per_row,
+                        } => {
                             validate_texture_buffer_layout(*width, *height, *bytes_per_row)
-                                .map_err(|reason| PlanLoweringError::InvalidCopyCommand { reason })?;
+                                .map_err(|reason| PlanLoweringError::InvalidCopyCommand {
+                                    reason,
+                                })?;
                             commands.push(GpuCommand::CopyBufferToTexture {
-                                buffer_id: buffer_id.get(), texture_id: texture_id.get(),
-                                width: *width, height: *height, bytes_per_row: *bytes_per_row,
+                                buffer_id: buffer_id.get(),
+                                texture_id: texture_id.get(),
+                                width: *width,
+                                height: *height,
+                                bytes_per_row: *bytes_per_row,
                             });
                         }
-                        CopyCommand::TextureToTexture { src, src_mip, src_layer, dst, dst_mip, dst_layer, extent } => {
+                        CopyCommand::TextureToTexture {
+                            src,
+                            src_mip,
+                            src_layer,
+                            dst,
+                            dst_mip,
+                            dst_layer,
+                            extent,
+                        } => {
                             validate_texture_copy_layers(*src_layer, *dst_layer, extent[2])
-                                .map_err(|reason| PlanLoweringError::InvalidCopyCommand { reason })?;
+                                .map_err(|reason| PlanLoweringError::InvalidCopyCommand {
+                                    reason,
+                                })?;
                             commands.push(GpuCommand::CopyTextureToTexture {
-                                source_texture_id: src.get(), source_mip_level: *src_mip,
-                                source_array_layer: *src_layer, destination_texture_id: dst.get(),
-                                destination_mip_level: *dst_mip, destination_array_layer: *dst_layer,
+                                source_texture_id: src.get(),
+                                source_mip_level: *src_mip,
+                                source_array_layer: *src_layer,
+                                destination_texture_id: dst.get(),
+                                destination_mip_level: *dst_mip,
+                                destination_array_layer: *dst_layer,
                                 extent: *extent,
                             });
                         }
@@ -3769,12 +4505,13 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
             }
             PassKind::Compute => {
                 for dispatch in segment.dispatches() {
-                    let indirect = dispatch.indirect_buffer_use().map_err(|reason|
+                    let indirect = dispatch.indirect_buffer_use().map_err(|reason| {
                         PlanLoweringError::InvalidIndirectDispatch {
                             segment_name: segment.name().to_string(),
-                            dispatch_id: dispatch.dispatch_id, reason: reason.to_string(),
+                            dispatch_id: dispatch.dispatch_id,
+                            reason: reason.to_string(),
                         }
-                    )?;
+                    })?;
                     let mut lowered_bindings = Vec::with_capacity(dispatch.bindings.len());
                     for b in &dispatch.bindings {
                         if b.use_index >= dispatch.uses.len() {
@@ -3926,31 +4663,46 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {{\n\
 pub fn build_multisample_submission(mode: u32) -> Result<GpuSubmissionPacket, PacketEncodeError> {
     use f3d_graph::{ColorAttachment, DepthStencilAttachment, Draw};
     if mode > 4 {
-        return Err(PacketEncodeError::InvalidDimensions("multisample mode must be in 0..=4".to_string()));
+        return Err(PacketEncodeError::InvalidDimensions(
+            "multisample mode must be in 0..=4".to_string(),
+        ));
     }
     let has_depth = mode == 2 || mode == 3;
     let has_bundle = mode == 3 || mode == 4;
     let mut packet = GpuSubmissionPacket::new();
     packet.push(GpuCommand::CreateTextureMultisampled {
-        texture_id: 810, width: 64, height: 64, format: TARGET_FORMAT_RGBA8UNORM,
-        usage: TEXTURE_USAGE_RENDER_ATTACHMENT, sample_count: 4,
+        texture_id: 810,
+        width: 64,
+        height: 64,
+        format: TARGET_FORMAT_RGBA8UNORM,
+        usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+        sample_count: 4,
     });
     packet.push(GpuCommand::CreateTexture {
-        texture_id: 811, width: 64, height: 64, format: TARGET_FORMAT_RGBA8UNORM,
+        texture_id: 811,
+        width: 64,
+        height: 64,
+        format: TARGET_FORMAT_RGBA8UNORM,
         usage: TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC,
     });
     packet.push(GpuCommand::CreateBuffer {
-        buffer_id: 812, size: 256 * 64,
+        buffer_id: 812,
+        size: 256 * 64,
         usage: BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST,
     });
     if has_depth {
         packet.push(GpuCommand::CreateTextureMultisampled {
-            texture_id: 814, width: 64, height: 64, format: TARGET_FORMAT_DEPTH24PLUS,
-            usage: TEXTURE_USAGE_RENDER_ATTACHMENT, sample_count: 4,
+            texture_id: 814,
+            width: 64,
+            height: 64,
+            format: TARGET_FORMAT_DEPTH24PLUS,
+            usage: TEXTURE_USAGE_RENDER_ATTACHMENT,
+            sample_count: 4,
         });
     }
     if mode != 0 {
-        let wgsl_code = if has_depth { r#"
+        let wgsl_code = if has_depth {
+            r#"
 struct VertexOutput { @builtin(position) position: vec4f, @location(0) color: vec4f, }
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> VertexOutput {
     let positions = array<vec2f, 3>(vec2f(-0.5, -0.5), vec2f(0.5, -0.5), vec2f(0.0, 0.5));
@@ -3960,7 +4712,9 @@ struct VertexOutput { @builtin(position) position: vec4f, @location(0) color: ve
     return output;
 }
 @fragment fn fs_main(input: VertexOutput) -> @location(0) vec4f { return input.color; }
-"# } else { r#"
+"#
+        } else {
+            r#"
 @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     let positions = array<vec2<f32>, 3>(
         vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, -0.5), vec2<f32>(0.0, 0.5));
@@ -3969,65 +4723,115 @@ struct VertexOutput { @builtin(position) position: vec4f, @location(0) color: ve
 @fragment fn fs_main() -> @location(0) vec4<f32> {
     return vec4<f32>(1.0, 0.0, 0.0, 1.0);
 }
-"# }.to_string();
+"#
+        }
+        .to_string();
         packet.push(if has_depth {
             GpuCommand::CreatePipelineDepthMultisampled {
-                pipeline_id: 813, wgsl_code, target_format: TARGET_FORMAT_RGBA8UNORM,
-                has_vertex_buffer: false, has_uniform_buffer: false,
-                uniform_size: 0, vertex_stride: 0, depth_format: TARGET_FORMAT_DEPTH24PLUS,
-                depth_write_enabled: true, depth_compare: DEPTH_COMPARE_LESS,
-                cull_mode: CULL_MODE_NONE, front_face: FRONT_FACE_CCW,
-                write_mask: 0xf, sample_count: 4,
+                pipeline_id: 813,
+                wgsl_code,
+                target_format: TARGET_FORMAT_RGBA8UNORM,
+                has_vertex_buffer: false,
+                has_uniform_buffer: false,
+                uniform_size: 0,
+                vertex_stride: 0,
+                depth_format: TARGET_FORMAT_DEPTH24PLUS,
+                depth_write_enabled: true,
+                depth_compare: DEPTH_COMPARE_LESS,
+                cull_mode: CULL_MODE_NONE,
+                front_face: FRONT_FACE_CCW,
+                write_mask: 0xf,
+                sample_count: 4,
             }
         } else {
             GpuCommand::CreatePipelineMultisampled {
-                pipeline_id: 813, wgsl_code, target_format: TARGET_FORMAT_RGBA8UNORM,
-                has_vertex_buffer: false, has_uniform_buffer: false,
-                uniform_size: 0, vertex_stride: 0, sample_count: 4,
+                pipeline_id: 813,
+                wgsl_code,
+                target_format: TARGET_FORMAT_RGBA8UNORM,
+                has_vertex_buffer: false,
+                has_uniform_buffer: false,
+                uniform_size: 0,
+                vertex_stride: 0,
+                sample_count: 4,
             }
         });
         if has_bundle {
             packet.push(GpuCommand::RecordBundle {
-                bundle_id: 815, pipeline_id: 813, vertex_buffer_id: 0, vertex_count: 3,
-                uniform_dynamic_offset: 0, uniform_buffer_id: 0,
+                bundle_id: 815,
+                pipeline_id: 813,
+                vertex_buffer_id: 0,
+                vertex_count: 3,
+                uniform_dynamic_offset: 0,
+                uniform_buffer_id: 0,
                 target_format: TARGET_FORMAT_RGBA8UNORM,
             });
         }
     }
     let mut color = ColorAttachment::new_clear(
-        ResourceId::new(810), if mode == 0 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 0.0, 0.0, 1.0] },
+        ResourceId::new(810),
+        if mode == 0 {
+            [1.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        },
     );
     color.resolve_target = Some(ResourceId::new(811));
     color.store_op = StoreOp::Discard;
-    let mut render = Pass::new_render(PassId::new(1), "multisample_color")
-        .with_color_attachment(color);
+    let mut render =
+        Pass::new_render(PassId::new(1), "multisample_color").with_color_attachment(color);
     if has_depth {
         render.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(
-            ResourceId::new(814), 1.0,
+            ResourceId::new(814),
+            1.0,
         ));
     }
     if has_bundle {
         render.draws.push(Draw::new_bundle(0, 815, 813, Vec::new()));
-        render.draws.push(Draw::new(1, 813, 3, 0, Vec::new())
-            .with_range([3, 1, if has_depth { 3 } else { 0 }, 0]));
+        render
+            .draws
+            .push(Draw::new(1, 813, 3, 0, Vec::new()).with_range([
+                3,
+                1,
+                if has_depth { 3 } else { 0 },
+                0,
+            ]));
     } else if mode != 0 {
-        render.draws.push(Draw::new(0, 813, if has_depth { 6 } else { 3 }, 0, Vec::new()));
+        render.draws.push(Draw::new(
+            0,
+            813,
+            if has_depth { 6 } else { 3 },
+            0,
+            Vec::new(),
+        ));
     }
     let copy = Pass::new_copy(PassId::new(2), "resolved_readback")
         .with_dependency(render.id)
         .with_copy(CopyCommand::TextureToBuffer {
-            texture_id: ResourceId::new(811), buffer_id: ResourceId::new(812),
-            width: 64, height: 64, bytes_per_row: 256,
+            texture_id: ResourceId::new(811),
+            buffer_id: ResourceId::new(812),
+            width: 64,
+            height: 64,
+            bytes_per_row: 256,
         });
     let mut graph = PassGraph::new();
-    graph.add_pass(render).map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?;
-    graph.add_pass(copy).map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?;
-    let plan = graph.compile(None).map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?;
-    for command in lower_plan(&plan).map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))? {
+    graph
+        .add_pass(render)
+        .map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?;
+    graph
+        .add_pass(copy)
+        .map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?;
+    let plan = graph
+        .compile(None)
+        .map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?;
+    for command in
+        lower_plan(&plan).map_err(|e| PacketEncodeError::InvalidDimensions(e.to_string()))?
+    {
         packet.push(command);
     }
     with_global_resource_table(|table| {
-        for id in [810, 811, 812, 813, 814, 815] { table.register(id); }
+        for id in [810, 811, 812, 813, 814, 815] {
+            table.register(id);
+        }
     });
     Ok(packet)
 }
@@ -4036,14 +4840,17 @@ struct VertexOutput { @builtin(position) position: vec4f, @location(0) color: ve
 #[wasm_bindgen]
 /// Encode the offscreen MSAA resolve probe through the same path as native tests.
 pub fn f3d_build_multisample_packet(mode: u32) -> Result<Vec<u8>, JsValue> {
-    build_multisample_submission(mode).and_then(|packet| packet.encode())
+    build_multisample_submission(mode)
+        .and_then(|packet| packet.encode())
         .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
 /// Native entry point for the offscreen MSAA resolve probe.
 pub fn f3d_build_multisample_packet(mode: u32) -> Result<Vec<u8>, String> {
-    build_multisample_submission(mode).and_then(|packet| packet.encode()).map_err(|e| e.to_string())
+    build_multisample_submission(mode)
+        .and_then(|packet| packet.encode())
+        .map_err(|e| e.to_string())
 }
 
 /// Builds a real WGSL triangle submission packet using `f3d_core::layout::AffineRows`
@@ -4051,10 +4858,10 @@ pub fn f3d_build_multisample_packet(mode: u32) -> Result<Vec<u8>, String> {
 pub fn build_triangle_submission() -> GpuSubmissionPacket {
     // Register resource IDs in the generational slot table (§6.5, vqa.6)
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vertex_buffer_id
-        table.register(20);  // readback_buffer_id
-        table.register(10);  // target_texture_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vertex_buffer_id
+        table.register(20); // readback_buffer_id
+        table.register(10); // target_texture_id
         table.register(100); // offscreen pipeline_id
         table.register(101); // canvas pipeline_id
     });
@@ -4307,11 +5114,9 @@ pub fn build_affine_rows_storage_upload_frame_submission(
             AFFINE_ROWS_STORAGE_DST_SLOT_0, AFFINE_ROWS_STORAGE_DST_SLOT_1
         )));
     }
-    let expected_floats = (expected_records as usize)
-        .checked_mul(12)
-        .ok_or_else(|| {
-            PacketEncodeError::InvalidDimensions("expected_records * 12 overflow".to_string())
-        })?;
+    let expected_floats = (expected_records as usize).checked_mul(12).ok_or_else(|| {
+        PacketEncodeError::InvalidDimensions("expected_records * 12 overflow".to_string())
+    })?;
     if affine_rows.len() != expected_floats {
         return Err(PacketEncodeError::InvalidDimensions(format!(
             "record count mismatch: expected {expected_records} records ({expected_floats} floats), got {} floats",
@@ -4377,7 +5182,11 @@ pub fn map_storage_upload_submission_to_callback_ops(
     let mut ops = Vec::with_capacity(packet.commands().len());
     for cmd in packet.into_commands() {
         match cmd {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 ops.push(StorageUploadCallbackOp::WriteBuffer {
                     buffer_id,
                     offset,
@@ -4396,7 +5205,9 @@ pub fn map_storage_upload_submission_to_callback_ops(
                     PacketEncodeError::InvalidDimensions("source_offset exceeds u32".to_string())
                 })?;
                 let dst_off = u32::try_from(destination_offset).map_err(|_| {
-                    PacketEncodeError::InvalidDimensions("destination_offset exceeds u32".to_string())
+                    PacketEncodeError::InvalidDimensions(
+                        "destination_offset exceeds u32".to_string(),
+                    )
                 })?;
                 let copy_size = u32::try_from(size).map_err(|_| {
                     PacketEncodeError::InvalidDimensions("copy size exceeds u32".to_string())
@@ -4464,14 +5275,16 @@ fn affine_rows_batch_resources(
         ));
     }
 
-    let initial_uniforms = initial_rows.map(pack_affine_rows_uniform_bytes).transpose()?;
+    let initial_uniforms = initial_rows
+        .map(pack_affine_rows_uniform_bytes)
+        .transpose()?;
     let uniform_buffer_size = n_draws.checked_mul(256).ok_or_else(|| {
         PacketEncodeError::InvalidDimensions("uniform buffer size overflow".to_string())
     })?;
 
-    let unpadded_bytes_per_row = width.checked_mul(4).ok_or_else(|| {
-        PacketEncodeError::InvalidDimensions("width * 4 overflow".to_string())
-    })?;
+    let unpadded_bytes_per_row = width
+        .checked_mul(4)
+        .ok_or_else(|| PacketEncodeError::InvalidDimensions("width * 4 overflow".to_string()))?;
     let bytes_per_row = unpadded_bytes_per_row
         .checked_add(255)
         .map(|v| (v / 256) * 256)
@@ -4483,10 +5296,10 @@ fn affine_rows_batch_resources(
     })?;
 
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vertex_buffer_id
-        table.register(10);  // target_texture_id
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vertex_buffer_id
+        table.register(10); // target_texture_id
+        table.register(20); // readback_buffer_id
         table.register(100); // pipeline_id
     });
 
@@ -4596,7 +5409,11 @@ fn push_affine_rows_batch_draw_and_readback_commands(
             uniform_buffer_id: 1,
             load_op: if i == 0 { LOAD_OP_CLEAR } else { LOAD_OP_LOAD },
             store_op: STORE_OP_STORE,
-            pass_flags: if i == 0 { PASS_FLAG_NEW_PASS } else { PASS_FLAG_NONE },
+            pass_flags: if i == 0 {
+                PASS_FLAG_NEW_PASS
+            } else {
+                PASS_FLAG_NONE
+            },
         });
     }
 
@@ -4643,7 +5460,10 @@ pub fn build_affine_rows_batch_frame_submission(
 }
 
 fn affine_rows_frame_bytes(
-    affine_rows: &[f32], width: u32, height: u32, expected_draws: u32,
+    affine_rows: &[f32],
+    width: u32,
+    height: u32,
+    expected_draws: u32,
 ) -> Result<Vec<u8>, PacketEncodeError> {
     if width == 0 || height == 0 {
         return Err(PacketEncodeError::InvalidDimensions(
@@ -4670,9 +5490,9 @@ fn affine_rows_frame_bytes(
         )));
     }
 
-    let unpadded_bytes_per_row = width.checked_mul(4).ok_or_else(|| {
-        PacketEncodeError::InvalidDimensions("width * 4 overflow".to_string())
-    })?;
+    let unpadded_bytes_per_row = width
+        .checked_mul(4)
+        .ok_or_else(|| PacketEncodeError::InvalidDimensions("width * 4 overflow".to_string()))?;
     let bytes_per_row = unpadded_bytes_per_row
         .checked_add(255)
         .map(|v| (v / 256) * 256)
@@ -4693,8 +5513,12 @@ fn affine_rows_frame_bytes(
 /// bundle 200 once; otherwise its pipeline, buffers, draw count and offsets must
 /// still match the previous recording. Updating buffer contents does not rerecord it.
 pub fn build_affine_rows_bundle_submission(
-    affine_rows: &[f32], width: u32, height: u32, expected_draws: u32,
-    tail_draws: u32, record_bundle: bool,
+    affine_rows: &[f32],
+    width: u32,
+    height: u32,
+    expected_draws: u32,
+    tail_draws: u32,
+    record_bundle: bool,
 ) -> Result<GpuSubmissionPacket, PacketEncodeError> {
     if tail_draws == 0 || tail_draws >= expected_draws {
         return Err(PacketEncodeError::InvalidDimensions(
@@ -4704,28 +5528,52 @@ pub fn build_affine_rows_bundle_submission(
     let data = affine_rows_frame_bytes(affine_rows, width, height, expected_draws)?;
     let prefix = expected_draws - tail_draws;
     let mut packet = GpuSubmissionPacket::new();
-    packet.push(GpuCommand::WriteBuffer { buffer_id: 1, offset: 0, data });
+    packet.push(GpuCommand::WriteBuffer {
+        buffer_id: 1,
+        offset: 0,
+        data,
+    });
     if record_bundle {
         packet.push(affine_bundle_record(prefix));
     }
     // Open and clear the actual target before replay; zero vertices issue no draw.
     packet.push(GpuCommand::RenderPass {
-        target_type: TARGET_OFFSCREEN, target_id: 10, clear_color: [0.0, 0.0, 0.0, 1.0],
-        pipeline_id: 100, vertex_buffer_id: 2, vertex_count: 0,
-        uniform_dynamic_offset: 0, uniform_buffer_id: 1,
-        load_op: LOAD_OP_CLEAR, store_op: STORE_OP_STORE, pass_flags: PASS_FLAG_NEW_PASS,
+        target_type: TARGET_OFFSCREEN,
+        target_id: 10,
+        clear_color: [0.0, 0.0, 0.0, 1.0],
+        pipeline_id: 100,
+        vertex_buffer_id: 2,
+        vertex_count: 0,
+        uniform_dynamic_offset: 0,
+        uniform_buffer_id: 1,
+        load_op: LOAD_OP_CLEAR,
+        store_op: STORE_OP_STORE,
+        pass_flags: PASS_FLAG_NEW_PASS,
     });
-    packet.push(GpuCommand::ExecuteBundles { bundle_ids: vec![200] });
+    packet.push(GpuCommand::ExecuteBundles {
+        bundle_ids: vec![200],
+    });
     for index in prefix..expected_draws {
         packet.push(GpuCommand::RenderPass {
-            target_type: TARGET_OFFSCREEN, target_id: 10, clear_color: [0.0, 0.0, 0.0, 1.0],
-            pipeline_id: 100, vertex_buffer_id: 2, vertex_count: 3,
-            uniform_dynamic_offset: index * 256, uniform_buffer_id: 1,
-            load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE, pass_flags: PASS_FLAG_NONE,
+            target_type: TARGET_OFFSCREEN,
+            target_id: 10,
+            clear_color: [0.0, 0.0, 0.0, 1.0],
+            pipeline_id: 100,
+            vertex_buffer_id: 2,
+            vertex_count: 3,
+            uniform_dynamic_offset: index * 256,
+            uniform_buffer_id: 1,
+            load_op: LOAD_OP_LOAD,
+            store_op: STORE_OP_STORE,
+            pass_flags: PASS_FLAG_NONE,
         });
     }
     packet.push(GpuCommand::CopyTextureToBuffer {
-        texture_id: 10, buffer_id: 20, width, height, epoch: Epoch::ZERO,
+        texture_id: 10,
+        buffer_id: 20,
+        width,
+        height,
+        epoch: Epoch::ZERO,
     });
     Ok(packet)
 }
@@ -5309,12 +6157,18 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {\n\
     // Declare explicit execution dependency: readback copy pass (ID 1) depends on compute pass (ID 2).
     // Reversed pass IDs (compute ID 2 / copy ID 1) ensure that topological dependency sorting
     // governs execution order rather than incidental numerical PassId sorting (§6.1, root review).
-    graph.add_dependency(copy_pass_id, compute_pass_id).map_err(|e| {
-        PacketEncodeError::InvalidDimensions(alloc::format!("failed to add copy pass dependency on compute: {e}"))
-    })?;
+    graph
+        .add_dependency(copy_pass_id, compute_pass_id)
+        .map_err(|e| {
+            PacketEncodeError::InvalidDimensions(alloc::format!(
+                "failed to add copy pass dependency on compute: {e}"
+            ))
+        })?;
 
     let plan = graph.compile(None).map_err(|e| {
-        PacketEncodeError::InvalidDimensions(alloc::format!("failed to compile execution plan: {e}"))
+        PacketEncodeError::InvalidDimensions(alloc::format!(
+            "failed to compile execution plan: {e}"
+        ))
     })?;
 
     let lowered_commands = lower_plan(&plan).map_err(|e| {
@@ -5335,7 +6189,11 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {\n\
 #[must_use]
 pub(crate) fn cpu_transform_affine_point(affine_12: &[f32], point_4: &[f32]) -> [f32; 4] {
     assert_eq!(affine_12.len(), 12, "affine_12 must have exactly 12 floats");
-    assert_eq!(point_4.len(), 4, "point_4 must have exactly 4 floats [x, y, z, w]");
+    assert_eq!(
+        point_4.len(),
+        4,
+        "point_4 must have exactly 4 floats [x, y, z, w]"
+    );
     let x = point_4[0];
     let y = point_4[1];
     let z = point_4[2];
@@ -5344,7 +6202,6 @@ pub(crate) fn cpu_transform_affine_point(affine_12: &[f32], point_4: &[f32]) -> 
     let tz = affine_12[8] * x + affine_12[9] * y + affine_12[10] * z + affine_12[11];
     [tx, ty, tz, 1.0]
 }
-
 
 /// Builds a textured WGSL triangle submission packet using `f3d_core::layout::AffineRows`
 /// and sampling from a 2D texture (bead vqa.6).
@@ -5373,7 +6230,9 @@ pub fn build_textured_affine_triangle_packet(
     let expected_pixel_len = (tex_bytes_per_row as usize)
         .checked_mul(tex_h as usize)
         .ok_or_else(|| {
-            PacketEncodeError::InvalidDimensions("texture data size overflow (bytes_per_row * tex_h)".to_string())
+            PacketEncodeError::InvalidDimensions(
+                "texture data size overflow (bytes_per_row * tex_h)".to_string(),
+            )
         })?;
     if pixels.len() != expected_pixel_len {
         return Err(PacketEncodeError::TextureLengthMismatch {
@@ -5383,7 +6242,9 @@ pub fn build_textured_affine_triangle_packet(
     }
 
     let unpadded_target_row = target_w.checked_mul(4).ok_or_else(|| {
-        PacketEncodeError::InvalidDimensions("target row unpadded size overflow (target_w * 4)".to_string())
+        PacketEncodeError::InvalidDimensions(
+            "target row unpadded size overflow (target_w * 4)".to_string(),
+        )
     })?;
     let target_bytes_per_row = ((unpadded_target_row.checked_add(255).ok_or_else(|| {
         PacketEncodeError::InvalidDimensions("target row alignment padding overflow".to_string())
@@ -5393,7 +6254,9 @@ pub fn build_textured_affine_triangle_packet(
             PacketEncodeError::InvalidDimensions("target aligned row bytes overflow".to_string())
         })?;
     let readback_size = target_bytes_per_row.checked_mul(target_h).ok_or_else(|| {
-        PacketEncodeError::InvalidDimensions("target readback size overflow (bytes_per_row * target_h)".to_string())
+        PacketEncodeError::InvalidDimensions(
+            "target readback size overflow (bytes_per_row * target_h)".to_string(),
+        )
     })?;
 
     let uniform_buffer_id = 1;
@@ -5563,8 +6426,20 @@ pub fn build_red_a_blue_b_submission(per_use_versioned: bool) -> GpuSubmissionPa
     let mat_handle = Handle::<MaterialDomain>::from_raw(1, 1).expect("valid material handle");
     let mut byte_buf = PerUseByteBuffer::<MaterialDomain>::new(256).expect("alignment 256");
 
-    let red_bytes = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let blue_bytes = [0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+    let red_bytes = [
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let blue_bytes = [
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
 
     let rec_a = byte_buf
         .append_slice(mat_handle, DataVersion::new(1), Epoch::ZERO, &red_bytes)
@@ -5721,11 +6596,11 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 pub fn build_bundle_then_direct_draw_submission() -> GpuSubmissionPacket {
     // Register resource IDs in the generational slot table (§6.5, vqa.6)
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vb_bundle_id
-        table.register(3);   // vb_direct_id
-        table.register(10);  // target_texture_id
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vb_bundle_id
+        table.register(3); // vb_direct_id
+        table.register(10); // target_texture_id
+        table.register(20); // readback_buffer_id
         table.register(200); // pipeline_id
     });
 
@@ -5943,14 +6818,16 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 /// 9. Execute bundles: `[1]` if `!empty_bundle_list`, else `[]`.
 /// 10. Identical direct draw again: same pipeline, uniform, offset, vb, vertex_count and `PASS_FLAG_NONE`.
 /// 11. CopyTextureToBuffer, texture 10 -> buffer 20, 64x64.
-pub fn build_bundle_then_direct_warm_cache_submission(empty_bundle_list: bool) -> GpuSubmissionPacket {
+pub fn build_bundle_then_direct_warm_cache_submission(
+    empty_bundle_list: bool,
+) -> GpuSubmissionPacket {
     // Register resource IDs in the generational slot table (§6.5, vqa.6)
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vb_bundle_id
-        table.register(3);   // vb_direct_id
-        table.register(10);  // target_texture_id
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vb_bundle_id
+        table.register(3); // vb_direct_id
+        table.register(10); // target_texture_id
+        table.register(20); // readback_buffer_id
         table.register(200); // pipeline_id
     });
 
@@ -6191,10 +7068,10 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 pub fn build_affine_rows_transform_submission() -> GpuSubmissionPacket {
     // Register resource IDs in the generational slot table (§6.5, vqa.6)
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vertex_buffer_id
-        table.register(10);  // target_texture_id
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vertex_buffer_id
+        table.register(10); // target_texture_id
+        table.register(20); // readback_buffer_id
         table.register(200); // pipeline_id
     });
 
@@ -6370,10 +7247,10 @@ pub fn build_affine_rows_layout_counterexample_submission(
 ) -> GpuSubmissionPacket {
     // Register resource IDs in the generational slot table (§6.5, vqa.6)
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vertex_buffer_id
-        table.register(10);  // target_texture_id
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vertex_buffer_id
+        table.register(10); // target_texture_id
+        table.register(20); // readback_buffer_id
         table.register(200); // pipeline_id
     });
 
@@ -6478,7 +7355,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {\n\
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
     return vec4<f32>(0.0, 1.0, 0.0, 1.0);\n\
 }\n"
-                .to_string(),
+            .to_string(),
             64u32,
         )
     } else {
@@ -6575,12 +7452,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
 /// synthesis and encoding only, leaving frame submission to the bridge caller (Mail 7117).
 pub fn build_nested_pass_submission() -> GpuSubmissionPacket {
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vb1_id (tri1)
-        table.register(3);   // vb2_id (tri2)
-        table.register(10);  // target_texture_10_id
-        table.register(11);  // target_texture_11_id
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vb1_id (tri1)
+        table.register(3); // vb2_id (tri2)
+        table.register(10); // target_texture_10_id
+        table.register(11); // target_texture_11_id
+        table.register(20); // readback_buffer_id
         table.register(200); // pipeline_id
     });
 
@@ -6704,20 +7581,33 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
     });
 
     // 4. Build pass structure through FrameSession and lower_plan
-    let root_ctx = RenderContext::new_offscreen(
-        ResourceId::new(target_10),
-        64,
-        64,
-        Epoch::ZERO,
-    );
+    let root_ctx = RenderContext::new_offscreen(ResourceId::new(target_10), 64, 64, Epoch::ZERO);
     let mut session = FrameSession::new(root_ctx, 256)
         .expect("session init must succeed")
         .with_uniform_buffer_id(uniform_buffer_id);
 
     let mat_handle = Handle::<MaterialDomain>::from_raw(1, 1).expect("valid material handle");
-    let red_bytes = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let blue_bytes = [0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let green_bytes = [0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+    let red_bytes = [
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let blue_bytes = [
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let green_bytes = [
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
 
     // Snapshot order matches oracle_reference.js layout:
     // Offset 0: Red [1.0, 0.0, 0.0, 1.0] (Pass 1 - Target 10 left triangle)
@@ -6734,30 +7624,35 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
         .expect("green material snapshot");
 
     // Pass 1: Outer prefix pass on Target 10 with clear to Black and Red draw on left half (offset 0)
-    session.begin_render_pass("outer_prefix", [0.0, 0.0, 0.0, 1.0]).expect("begin outer prefix pass");
-    session.record_direct_draw(pipeline_id, vb1_id, 3, Some(rec_red)).expect("record red draw");
+    session
+        .begin_render_pass("outer_prefix", [0.0, 0.0, 0.0, 1.0])
+        .expect("begin outer prefix pass");
+    session
+        .record_direct_draw(pipeline_id, vb1_id, 3, Some(rec_red))
+        .expect("record red draw");
 
     // Pass 2: Nested inner pass on Target 11 with Green draw (offset 512, draws tri1 on target 11)
-    let nested_ctx = RenderContext::new_offscreen(
-        ResourceId::new(target_11),
-        64,
-        64,
-        Epoch::ZERO,
-    );
+    let nested_ctx = RenderContext::new_offscreen(ResourceId::new(target_11), 64, 64, Epoch::ZERO);
     session
         .with_nested_render(nested_ctx, |s| {
-            s.begin_render_pass("nested_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin nested pass");
-            s.record_direct_draw(pipeline_id, vb1_id, 3, Some(rec_green)).expect("record green draw");
+            s.begin_render_pass("nested_pass", [0.0, 0.0, 0.0, 1.0])
+                .expect("begin nested pass");
+            s.record_direct_draw(pipeline_id, vb1_id, 3, Some(rec_green))
+                .expect("record green draw");
             s.end_render_pass().expect("end nested pass");
             Ok(())
         })
         .expect("with_nested_render must succeed");
 
     // Pass 3: Outer resumed pass on Target 10 (with LoadOp::Load) and Blue draw on right half (offset 256, draws tri2 on target 10)
-    session.record_direct_draw(pipeline_id, vb2_id, 3, Some(rec_blue)).expect("record blue draw");
+    session
+        .record_direct_draw(pipeline_id, vb2_id, 3, Some(rec_blue))
+        .expect("record blue draw");
     session.end_render_pass().expect("end outer resumed pass");
 
-    let session_packet = session.build_submission_packet().expect("build session packet must succeed");
+    let session_packet = session
+        .build_submission_packet()
+        .expect("build session packet must succeed");
 
     for cmd in session_packet.into_commands() {
         packet.push(cmd);
@@ -6804,12 +7699,12 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 pub fn build_nested_canvas_pass_submission() -> GpuSubmissionPacket {
     // Register resource IDs in the generational slot table (§6.5, §8.5, vqa.6, 2v8.4)
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vb1_id (tri1)
-        table.register(3);   // vb2_id (tri2)
-        table.register(10);  // target_10 (canvas)
-        table.register(11);  // target_11 (offscreen)
-        table.register(20);  // readback_buffer_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vb1_id (tri1)
+        table.register(3); // vb2_id (tri2)
+        table.register(10); // target_10 (canvas)
+        table.register(11); // target_11 (offscreen)
+        table.register(20); // readback_buffer_id
         table.register(200); // pipeline_offscreen
         table.register(201); // pipeline_canvas
     });
@@ -6967,9 +7862,27 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
         .with_uniform_buffer_id(uniform_buffer_id);
 
     let mat_handle = Handle::<MaterialDomain>::from_raw(1, 1).expect("valid material handle");
-    let red_bytes = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let blue_bytes = [0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let green_bytes = [0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+    let red_bytes = [
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let blue_bytes = [
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let green_bytes = [
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
 
     // Snapshot order matches oracle_reference.js layout:
     // Offset 0: Red [1.0, 0.0, 0.0, 1.0] (Pass 1 - Canvas Target 10 left triangle)
@@ -6986,28 +7899,33 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
         .expect("green material snapshot");
 
     // Pass 1: Outer prefix pass on Canvas Target 10 with clear to Black and Red draw on left half (offset 0)
-    session.begin_render_pass("canvas_prefix", [0.0, 0.0, 0.0, 1.0]).expect("begin canvas prefix pass");
-    session.record_direct_draw(pipeline_canvas, vb1_id, 3, Some(rec_red)).expect("record red draw");
+    session
+        .begin_render_pass("canvas_prefix", [0.0, 0.0, 0.0, 1.0])
+        .expect("begin canvas prefix pass");
+    session
+        .record_direct_draw(pipeline_canvas, vb1_id, 3, Some(rec_red))
+        .expect("record red draw");
 
     // Pass 2: Nested inner pass on Offscreen Target 11 with Green draw (offset 512, draws tri1 on target 11)
-    let nested_ctx = RenderContext::new_offscreen(
-        ResourceId::new(target_11),
-        64,
-        64,
-        Epoch::ZERO,
-    );
+    let nested_ctx = RenderContext::new_offscreen(ResourceId::new(target_11), 64, 64, Epoch::ZERO);
     session
         .with_nested_render(nested_ctx, |s| {
-            s.begin_render_pass("nested_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin nested pass");
-            s.record_direct_draw(pipeline_offscreen, vb1_id, 3, Some(rec_green)).expect("record green draw");
+            s.begin_render_pass("nested_pass", [0.0, 0.0, 0.0, 1.0])
+                .expect("begin nested pass");
+            s.record_direct_draw(pipeline_offscreen, vb1_id, 3, Some(rec_green))
+                .expect("record green draw");
             s.end_render_pass().expect("end nested pass");
             Ok(())
         })
         .expect("with_nested_render must succeed");
 
     // Pass 3: Outer resumed pass on Canvas Target 10 (with LoadOp::Load) and Blue draw on right half (offset 256, draws tri2 on target 10)
-    session.record_direct_draw(pipeline_canvas, vb2_id, 3, Some(rec_blue)).expect("record blue draw");
-    session.end_render_pass().expect("end outer canvas resumed pass");
+    session
+        .record_direct_draw(pipeline_canvas, vb2_id, 3, Some(rec_blue))
+        .expect("record blue draw");
+    session
+        .end_render_pass()
+        .expect("end outer canvas resumed pass");
 
     let session_packet = session
         .build_submission_packet_with_tracker(Some(&tracker))
@@ -7060,13 +7978,13 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 /// - Pipeline: 200 (flat color pipeline)
 pub fn build_nested_viewport_scissor_submission() -> GpuSubmissionPacket {
     with_global_resource_table(|table| {
-        table.register(1);   // uniform_buffer_id
-        table.register(2);   // vb1_id (tri1)
-        table.register(3);   // vb2_id (tri2)
-        table.register(10);  // target_10
-        table.register(11);  // target_11
-        table.register(20);  // readback_buffer_10_id
-        table.register(21);  // readback_buffer_11_id
+        table.register(1); // uniform_buffer_id
+        table.register(2); // vb1_id (tri1)
+        table.register(3); // vb2_id (tri2)
+        table.register(10); // target_10
+        table.register(11); // target_11
+        table.register(20); // readback_buffer_10_id
+        table.register(21); // readback_buffer_11_id
         table.register(200); // pipeline_id
     });
 
@@ -7204,20 +8122,33 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
     });
 
     // 4. Build pass structure through FrameSession with with_nested_render (§6.7, §8.5)
-    let root_ctx = RenderContext::new_offscreen(
-        ResourceId::new(target_10),
-        64,
-        64,
-        Epoch::ZERO,
-    );
+    let root_ctx = RenderContext::new_offscreen(ResourceId::new(target_10), 64, 64, Epoch::ZERO);
     let mut session = FrameSession::new(root_ctx, 256)
         .expect("session init must succeed")
         .with_uniform_buffer_id(uniform_buffer_id);
 
     let mat_handle = Handle::<MaterialDomain>::from_raw(1, 1).expect("valid material handle");
-    let red_bytes = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let blue_bytes = [0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-    let green_bytes = [0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+    let red_bytes = [
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let blue_bytes = [
+        0.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
+    let green_bytes = [
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+        0.0f32.to_le_bytes(),
+        1.0f32.to_le_bytes(),
+    ]
+    .concat();
 
     // Snapshot order:
     // Slot 0 (offset 0): Red [1.0, 0.0, 0.0, 1.0] (Pass 1 - Target 10 left triangle)
@@ -7237,16 +8168,15 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
     session.set_viewport(0, 0, 64, 64);
     session.set_scissor(0, 0, 32, 64);
     session.set_scissor_test(true);
-    session.begin_render_pass("outer_prefix", [0.0, 0.0, 0.0, 1.0]).expect("begin outer prefix pass");
-    session.record_direct_draw(pipeline_id, vb1_id, 3, Some(rec_red)).expect("record red draw");
+    session
+        .begin_render_pass("outer_prefix", [0.0, 0.0, 0.0, 1.0])
+        .expect("begin outer prefix pass");
+    session
+        .record_direct_draw(pipeline_id, vb1_id, 3, Some(rec_red))
+        .expect("record red draw");
 
     // Pass 2: Nested inner pass on Target 11: Clear to Black, Viewport [16, 16, 32, 32], Scissor [16, 16, 32, 32]
-    let nested_ctx = RenderContext::new_offscreen(
-        ResourceId::new(target_11),
-        64,
-        64,
-        Epoch::ZERO,
-    );
+    let nested_ctx = RenderContext::new_offscreen(ResourceId::new(target_11), 64, 64, Epoch::ZERO);
     session
         .with_nested_render(nested_ctx, |s| {
             s.set_viewport(16, 16, 32, 32);
@@ -7261,7 +8191,9 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 
     // Pass 3: Outer resumed on Target 10: Viewport restored to [0, 0, 64, 64], set scissor to right half [32, 0, 32, 64]
     session.set_scissor(32, 0, 32, 64);
-    session.record_direct_draw(pipeline_id, vb2_id, 3, Some(rec_blue)).expect("record blue draw");
+    session
+        .record_direct_draw(pipeline_id, vb2_id, 3, Some(rec_blue))
+        .expect("record blue draw");
     session.end_render_pass().expect("end outer resumed pass");
 
     let session_packet = session
@@ -7301,9 +8233,9 @@ fn fs_main() -> @location(0) vec4<f32> {\n\
 /// - Pipeline: 200 (instanced color pipeline)
 pub fn build_draw_parameters_submission() -> GpuSubmissionPacket {
     with_global_resource_table(|table| {
-        table.register(2);   // vb2_id
-        table.register(10);  // target_10
-        table.register(20);  // readback_buffer_20_id
+        table.register(2); // vb2_id
+        table.register(10); // target_10
+        table.register(20); // readback_buffer_20_id
         table.register(200); // pipeline_id
     });
 
@@ -7411,14 +8343,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
     });
 
     // 2. Build pass structure through FrameSession with record_direct_draw_with_range (§6.7, §8.5, 2v8.5)
-    let root_ctx = RenderContext::new_offscreen(
-        ResourceId::new(target_10),
-        64,
-        64,
-        Epoch::ZERO,
-    );
-    let mut session = FrameSession::new(root_ctx, 256)
-        .expect("session init must succeed");
+    let root_ctx = RenderContext::new_offscreen(ResourceId::new(target_10), 64, 64, Epoch::ZERO);
+    let mut session = FrameSession::new(root_ctx, 256).expect("session init must succeed");
 
     session
         .begin_render_pass("draw_params_pass", [0.0, 0.0, 0.0, 1.0])
@@ -7640,7 +8566,11 @@ extern "C" {
     fn host_draw_call(draw_index: u32) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = f3dHost, js_name = writeBuffer, catch)]
-    fn host_write_buffer(buffer_id: u32, offset: u32, bytes: &js_sys::Uint8Array) -> Result<(), JsValue>;
+    fn host_write_buffer(
+        buffer_id: u32,
+        offset: u32,
+        bytes: &js_sys::Uint8Array,
+    ) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_namespace = f3dHost, js_name = copyBufferToBuffer, catch)]
     fn host_copy_buffer_to_buffer(
@@ -7656,23 +8586,45 @@ extern "C" {
 #[wasm_bindgen]
 /// Encode an affine bundle replay frame under the initialized scene's fixed resource contract.
 pub fn f3d_build_affine_rows_bundle_packet(
-    affine_rows: &[f32], width: u32, height: u32, expected_draws: u32,
-    tail_draws: u32, record_bundle: bool,
+    affine_rows: &[f32],
+    width: u32,
+    height: u32,
+    expected_draws: u32,
+    tail_draws: u32,
+    record_bundle: bool,
 ) -> Result<Vec<u8>, JsValue> {
     build_affine_rows_bundle_submission(
-        affine_rows, width, height, expected_draws, tail_draws, record_bundle,
-    ).and_then(|packet| packet.encode()).map_err(|e| JsValue::from_str(&e.to_string()))
+        affine_rows,
+        width,
+        height,
+        expected_draws,
+        tail_draws,
+        record_bundle,
+    )
+    .and_then(|packet| packet.encode())
+    .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
 /// Native entry point for the same bundle replay packet encoder used by Wasm.
 pub fn f3d_build_affine_rows_bundle_packet(
-    affine_rows: &[f32], width: u32, height: u32, expected_draws: u32,
-    tail_draws: u32, record_bundle: bool,
+    affine_rows: &[f32],
+    width: u32,
+    height: u32,
+    expected_draws: u32,
+    tail_draws: u32,
+    record_bundle: bool,
 ) -> Result<Vec<u8>, String> {
     build_affine_rows_bundle_submission(
-        affine_rows, width, height, expected_draws, tail_draws, record_bundle,
-    ).and_then(|packet| packet.encode()).map_err(|e| e.to_string())
+        affine_rows,
+        width,
+        height,
+        expected_draws,
+        tail_draws,
+        record_bundle,
+    )
+    .and_then(|packet| packet.encode())
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
@@ -7821,19 +8773,30 @@ pub fn f3d_bridge_callback_storage_upload_frame(
         affine_rows,
         expected_records,
         destination_slot,
-    ).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    )
+    .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
     let mut callback_count = 0u32;
     for op in ops {
         match op {
-            StorageUploadCallbackOp::WriteBuffer { buffer_id, offset, bytes } => {
+            StorageUploadCallbackOp::WriteBuffer {
+                buffer_id,
+                offset,
+                bytes,
+            } => {
                 let js_bytes = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
                 js_bytes.copy_from(&bytes);
                 drop(bytes);
                 host_write_buffer(buffer_id, offset, &js_bytes)?;
                 callback_count += 1;
             }
-            StorageUploadCallbackOp::CopyBufferToBuffer { src, src_off, dst, dst_off, size } => {
+            StorageUploadCallbackOp::CopyBufferToBuffer {
+                src,
+                src_off,
+                dst,
+                dst_off,
+                size,
+            } => {
                 host_copy_buffer_to_buffer(src, src_off, dst, dst_off, size)?;
                 callback_count += 1;
             }
@@ -7881,9 +8844,13 @@ pub fn f3d_build_affine_rows_storage_upload_frame_packet(
     expected_records: u32,
     destination_slot: u32,
 ) -> Result<Vec<u8>, wasm_bindgen::JsValue> {
-    build_affine_rows_storage_upload_frame_submission(affine_rows, expected_records, destination_slot)
-        .and_then(|packet| packet.encode())
-        .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))
+    build_affine_rows_storage_upload_frame_submission(
+        affine_rows,
+        expected_records,
+        destination_slot,
+    )
+    .and_then(|packet| packet.encode())
+    .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))
 }
 
 #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
@@ -7959,9 +8926,7 @@ pub fn f3d_pack_affine_rows_bytes(affine_rows: &[f32]) -> Result<Vec<u8>, String
 
 #[cfg(not(all(feature = "browser", target_arch = "wasm32")))]
 /// Native export for `f3d_pack_affine_rows_storage_bytes` for host verification and unit tests.
-pub fn f3d_pack_affine_rows_storage_bytes(
-    affine_rows: &[f32],
-) -> Result<Vec<u8>, String> {
+pub fn f3d_pack_affine_rows_storage_bytes(affine_rows: &[f32]) -> Result<Vec<u8>, String> {
     pack_affine_rows_storage_bytes(affine_rows).map_err(|e| e.to_string())
 }
 
@@ -7982,9 +8947,13 @@ pub fn f3d_build_affine_rows_storage_upload_frame_packet(
     expected_records: u32,
     destination_slot: u32,
 ) -> Result<Vec<u8>, String> {
-    build_affine_rows_storage_upload_frame_submission(affine_rows, expected_records, destination_slot)
-        .and_then(|packet| packet.encode())
-        .map_err(|e| e.to_string())
+    build_affine_rows_storage_upload_frame_submission(
+        affine_rows,
+        expected_records,
+        destination_slot,
+    )
+    .and_then(|packet| packet.encode())
+    .map_err(|e| e.to_string())
 }
 
 fn encode_textured_affine_triangle_helper(
@@ -8002,13 +8971,27 @@ fn encode_textured_affine_triangle_helper(
         )));
     }
     let affine = AffineRows::new(
-        [affine_data[0], affine_data[1], affine_data[2], affine_data[3]],
-        [affine_data[4], affine_data[5], affine_data[6], affine_data[7]],
-        [affine_data[8], affine_data[9], affine_data[10], affine_data[11]],
+        [
+            affine_data[0],
+            affine_data[1],
+            affine_data[2],
+            affine_data[3],
+        ],
+        [
+            affine_data[4],
+            affine_data[5],
+            affine_data[6],
+            affine_data[7],
+        ],
+        [
+            affine_data[8],
+            affine_data[9],
+            affine_data[10],
+            affine_data[11],
+        ],
     );
-    let packet = build_textured_affine_triangle_packet(
-        pixels, tex_w, tex_h, &affine, target_w, target_h,
-    )?;
+    let packet =
+        build_textured_affine_triangle_packet(pixels, tex_w, tex_h, &affine, target_w, target_h)?;
     packet.encode()
 }
 
@@ -8240,11 +9223,11 @@ pub fn f3d_build_draw_parameters_packet() -> Vec<u8> {
 ///   Pass 3 color Load, depth Load, draws Far (Red, z=0.8). Far passes depth test (< 1.0) and overwrites Near -> Red.
 pub fn build_overlapping_depth_submission(scenario: u32) -> GpuSubmissionPacket {
     with_global_resource_table(|table| {
-        table.register(2);   // vb_near_id
-        table.register(3);   // vb_far_id
-        table.register(10);  // color_target_texture_id
-        table.register(12);  // depth_target_texture_id
-        table.register(20);  // readback_buffer_id
+        table.register(2); // vb_near_id
+        table.register(3); // vb_far_id
+        table.register(10); // color_target_texture_id
+        table.register(12); // depth_target_texture_id
+        table.register(20); // readback_buffer_id
         table.register(100); // pipeline_id
         table.register(101); // pipeline_ro_id
     });
@@ -8263,9 +9246,8 @@ pub fn build_overlapping_depth_submission(scenario: u32) -> GpuSubmissionPacket 
     // 3 vertices * 7 floats (stride 28: pos vec3<f32> at offset 0 + color vec4<f32> at offset 12)
     let near_floats: [f32; 21] = [
         // x,     y,    z,    r,   g,   b,   a
-         0.0,   0.5,  0.2,  0.0, 1.0, 0.0, 1.0,
-        -0.5,  -0.5,  0.2,  0.0, 1.0, 0.0, 1.0,
-         0.5,  -0.5,  0.2,  0.0, 1.0, 0.0, 1.0,
+        0.0, 0.5, 0.2, 0.0, 1.0, 0.0, 1.0, -0.5, -0.5, 0.2, 0.0, 1.0, 0.0, 1.0, 0.5, -0.5, 0.2, 0.0,
+        1.0, 0.0, 1.0,
     ];
     let mut near_bytes = Vec::with_capacity(near_floats.len() * 4);
     for f in near_floats {
@@ -8286,9 +9268,8 @@ pub fn build_overlapping_depth_submission(scenario: u32) -> GpuSubmissionPacket 
     // 3 vertices * 7 floats (stride 28: pos vec3<f32> at offset 0 + color vec4<f32> at offset 12)
     let far_floats: [f32; 21] = [
         // x,     y,    z,    r,   g,   b,   a
-         0.0,   0.6,  0.8,  1.0, 0.0, 0.0, 1.0,
-        -0.6,  -0.6,  0.8,  1.0, 0.0, 0.0, 1.0,
-         0.6,  -0.6,  0.8,  1.0, 0.0, 0.0, 1.0,
+        0.0, 0.6, 0.8, 1.0, 0.0, 0.0, 1.0, -0.6, -0.6, 0.8, 1.0, 0.0, 0.0, 1.0, 0.6, -0.6, 0.8, 1.0,
+        0.0, 0.0, 1.0,
     ];
     let mut far_bytes = Vec::with_capacity(far_floats.len() * 4);
     for f in far_floats {
@@ -8395,8 +9376,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
 
     // 7. Build passes using f3d-graph's PassGraph and compile to ExecutionPlan
     use f3d_graph::{
-        pass::{ColorAttachment, DepthStencilAttachment, Draw, Pass, PassId},
         PassGraph, ResourceUse,
+        pass::{ColorAttachment, DepthStencilAttachment, Draw, Pass, PassId},
     };
 
     let mut graph = PassGraph::new();
@@ -8406,9 +9387,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
         pipeline_id,
         3,
         0,
-        vec![
-            ResourceUse::buffer_vertex(ResourceId::new(vb_near_id), DataVersion::INITIAL, Some(0), Some(near_bytes.len() as u64)),
-        ],
+        vec![ResourceUse::buffer_vertex(
+            ResourceId::new(vb_near_id),
+            DataVersion::INITIAL,
+            Some(0),
+            Some(near_bytes.len() as u64),
+        )],
     );
 
     let draw_far = Draw::new(
@@ -8416,9 +9400,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
         pipeline_id,
         3,
         0,
-        vec![
-            ResourceUse::buffer_vertex(ResourceId::new(vb_far_id), DataVersion::INITIAL, Some(0), Some(far_bytes.len() as u64)),
-        ],
+        vec![ResourceUse::buffer_vertex(
+            ResourceId::new(vb_far_id),
+            DataVersion::INITIAL,
+            Some(0),
+            Some(far_bytes.len() as u64),
+        )],
     );
 
     if scenario == 2 {
@@ -8439,9 +9426,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
         // Pass 2: Load color, Load depth (LoadOp::Load), Store depth, draw Far (Red, z=0.8)
         // Depth test rejects Far, preserving earlier Near (Green)
         let mut pass2 = Pass::new_render(PassId::new(2), "pass_far_load");
-        pass2.color_attachments.push(ColorAttachment::new_load(
-            ResourceId::new(target_color_id),
-        ));
+        pass2
+            .color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(target_color_id)));
         pass2.depth_stencil_attachment = Some(DepthStencilAttachment {
             target_id: ResourceId::new(target_depth_id),
             view_subresource: f3d_graph::resource::SubresourceRange::full_texture(),
@@ -8474,9 +9461,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
         // Pass 2: Color Load, Depth read-only (load_op=None, store_op=None, read_only=true)
         // Pipeline 101 has depth_write_enabled=false. Draw Far (Red, z=0.8). Discarded by depth test -> Green
         let mut pass2 = Pass::new_render(PassId::new(2), "pass_far_readonly");
-        pass2.color_attachments.push(ColorAttachment::new_load(
-            ResourceId::new(target_color_id),
-        ));
+        pass2
+            .color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(target_color_id)));
         pass2.depth_stencil_attachment = Some(DepthStencilAttachment {
             target_id: ResourceId::new(target_depth_id),
             view_subresource: f3d_graph::resource::SubresourceRange::full_texture(),
@@ -8494,9 +9481,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
             pipeline_ro_id,
             3,
             0,
-            vec![
-                ResourceUse::buffer_vertex(ResourceId::new(vb_far_id), DataVersion::INITIAL, Some(0), Some(far_bytes.len() as u64)),
-            ],
+            vec![ResourceUse::buffer_vertex(
+                ResourceId::new(vb_far_id),
+                DataVersion::INITIAL,
+                Some(0),
+                Some(far_bytes.len() as u64),
+            )],
         );
         pass2.draws.push(draw_far_ro);
         graph.add_pass(pass2).expect("add pass2");
@@ -8517,9 +9507,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
 
         // Pass 2: Color Load, Depth Clear (1.0), ZERO draws!
         let mut pass2 = Pass::new_render(PassId::new(2), "pass_empty_depth_clear");
-        pass2.color_attachments.push(ColorAttachment::new_load(
-            ResourceId::new(target_color_id),
-        ));
+        pass2
+            .color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(target_color_id)));
         pass2.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(
             ResourceId::new(target_depth_id),
             1.0,
@@ -8530,9 +9520,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {\n\
         // Pass 3: Color Load, Depth Load, draw Far (Red, z=0.8)
         // Because Pass 2 cleared depth back to 1.0, Far passes depth test (0.8 < 1.0) and overwrites Near -> Red
         let mut pass3 = Pass::new_render(PassId::new(3), "pass_far_after_clear");
-        pass3.color_attachments.push(ColorAttachment::new_load(
-            ResourceId::new(target_color_id),
-        ));
+        pass3
+            .color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(target_color_id)));
         pass3.depth_stencil_attachment = Some(DepthStencilAttachment {
             target_id: ResourceId::new(target_depth_id),
             view_subresource: f3d_graph::resource::SubresourceRange::full_texture(),
@@ -9063,7 +10053,9 @@ impl ResourceSlotTable {
                 capacity: self.slots.len() as u32,
             });
         }
-        let slot = self.slots[idx].as_mut().ok_or(HandleError::SlotVacant { index })?;
+        let slot = self.slots[idx]
+            .as_mut()
+            .ok_or(HandleError::SlotVacant { index })?;
         if !slot.active {
             return Err(HandleError::SlotVacant { index });
         }
@@ -9087,7 +10079,9 @@ impl ResourceSlotTable {
                 capacity: self.slots.len() as u32,
             });
         }
-        let slot = self.slots[idx].as_mut().ok_or(HandleError::SlotVacant { index })?;
+        let slot = self.slots[idx]
+            .as_mut()
+            .ok_or(HandleError::SlotVacant { index })?;
         slot.active = true;
         Ok(Handle::<GpuResourceDomain>::new(index, slot.generation))
     }
@@ -9263,17 +10257,13 @@ pub fn clear_borrowed_frame_packet() -> bool {
 /// Returns the linear memory address (pointer) of the global borrowed frame packet buffer, or 0 if empty.
 #[must_use]
 pub fn borrowed_frame_packet_ptr() -> u32 {
-    with_global_borrowed_frame_packet_ref(|slot| {
-        slot.map_or(0, |s| (s.as_ptr() as usize) as u32)
-    })
+    with_global_borrowed_frame_packet_ref(|slot| slot.map_or(0, |s| (s.as_ptr() as usize) as u32))
 }
 
 /// Returns the byte length of the global borrowed frame packet buffer, or 0 if empty.
 #[must_use]
 pub fn borrowed_frame_packet_len() -> u32 {
-    with_global_borrowed_frame_packet_ref(|slot| {
-        slot.map_or(0, |s| s.len() as u32)
-    })
+    with_global_borrowed_frame_packet_ref(|slot| slot.map_or(0, |s| s.len() as u32))
 }
 
 /// Returns the current accumulated borrowed view bytes from copy accounting (§6.6, §13.1).
@@ -9304,7 +10294,8 @@ pub fn build_affine_rows_batch_frame_packet_borrowed(
         Ok(())
     })?;
 
-    let packet = build_affine_rows_batch_frame_submission(affine_rows, width, height, expected_draws)?;
+    let packet =
+        build_affine_rows_batch_frame_submission(affine_rows, width, height, expected_draws)?;
     let encoded = packet.encode()?;
 
     let len = encoded.len();
@@ -9443,7 +10434,6 @@ mod tests {
     /// Tolerates lock poisoning across test failures.
     static TEST_BORROW_SCOPE_LOCK: Mutex<()> = Mutex::new(());
 
-
     #[test]
     fn mrt_lowering_preserves_empty_secondary_attachment_effects() {
         use f3d_graph::{ColorAttachment, DepthStencilAttachment};
@@ -9455,7 +10445,8 @@ mod tests {
             (LoadOp::Load, StoreOp::Store, false),
         ] {
             for read_only_depth in [false, true] {
-                let mut secondary = ColorAttachment::new_clear(ResourceId::new(20), [0.2, 0.4, 0.6, 0.8]);
+                let mut secondary =
+                    ColorAttachment::new_clear(ResourceId::new(20), [0.2, 0.4, 0.6, 0.8]);
                 secondary.load_op = load;
                 secondary.store_op = store;
                 secondary.resolve_target = resolve.then_some(ResourceId::new(21));
@@ -9463,7 +10454,8 @@ mod tests {
                     .with_color_attachment(ColorAttachment::new_load(ResourceId::new(10)))
                     .with_color_attachment(secondary);
                 if read_only_depth {
-                    let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(40), 0.25);
+                    let mut depth =
+                        DepthStencilAttachment::new_depth_clear(ResourceId::new(40), 0.25);
                     depth.depth_read_only = true;
                     depth.depth_load_op = None;
                     depth.depth_store_op = None;
@@ -9472,27 +10464,53 @@ mod tests {
                 let mut graph = PassGraph::new();
                 graph.add_pass(pass).unwrap();
                 let commands = lower_plan(&graph.compile(None).unwrap()).unwrap();
-                assert_eq!(commands, vec![GpuCommand::RenderPassMrt {
-                    color_attachments: vec![
-                        GpuColorAttachment {
-                            target_type: TARGET_OFFSCREEN, target_id: 10, clear_color: [0.0, 0.0, 0.0, 1.0],
-                            load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE, resolve_target_id: None,
-                        },
-                        GpuColorAttachment {
-                            target_type: TARGET_OFFSCREEN, target_id: 20, clear_color: [0.2, 0.4, 0.6, 0.8],
-                            load_op: match load { LoadOp::Clear => LOAD_OP_CLEAR, LoadOp::Load => LOAD_OP_LOAD, LoadOp::DontCare => LOAD_OP_DONT_CARE },
-                            store_op: if store == StoreOp::Discard { STORE_OP_DISCARD } else { STORE_OP_STORE },
-                            resolve_target_id: resolve.then_some(21),
-                        },
-                    ],
-                    depth_attachment: read_only_depth.then_some(GpuDepthAttachment {
-                        target_id: 40, load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE,
-                        clear_value: 0.25, read_only: true,
-                    }),
-                    pipeline_id: 0, vertex_buffer_id: 0, vertex_count: 0,
-                    uniform_dynamic_offset: 0, uniform_buffer_id: 0, pass_flags: PASS_FLAG_NEW_PASS,
-                }]);
-                GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+                assert_eq!(
+                    commands,
+                    vec![GpuCommand::RenderPassMrt {
+                        color_attachments: vec![
+                            GpuColorAttachment {
+                                target_type: TARGET_OFFSCREEN,
+                                target_id: 10,
+                                clear_color: [0.0, 0.0, 0.0, 1.0],
+                                load_op: LOAD_OP_LOAD,
+                                store_op: STORE_OP_STORE,
+                                resolve_target_id: None,
+                            },
+                            GpuColorAttachment {
+                                target_type: TARGET_OFFSCREEN,
+                                target_id: 20,
+                                clear_color: [0.2, 0.4, 0.6, 0.8],
+                                load_op: match load {
+                                    LoadOp::Clear => LOAD_OP_CLEAR,
+                                    LoadOp::Load => LOAD_OP_LOAD,
+                                    LoadOp::DontCare => LOAD_OP_DONT_CARE,
+                                },
+                                store_op: if store == StoreOp::Discard {
+                                    STORE_OP_DISCARD
+                                } else {
+                                    STORE_OP_STORE
+                                },
+                                resolve_target_id: resolve.then_some(21),
+                            },
+                        ],
+                        depth_attachment: read_only_depth.then_some(GpuDepthAttachment {
+                            target_id: 40,
+                            load_op: LOAD_OP_LOAD,
+                            store_op: STORE_OP_STORE,
+                            clear_value: 0.25,
+                            read_only: true,
+                        }),
+                        pipeline_id: 0,
+                        vertex_buffer_id: 0,
+                        vertex_count: 0,
+                        uniform_dynamic_offset: 0,
+                        uniform_buffer_id: 0,
+                        pass_flags: PASS_FLAG_NEW_PASS,
+                    }]
+                );
+                GpuSubmissionPacket::from_commands(commands)
+                    .encode()
+                    .unwrap();
             }
         }
     }
@@ -9508,7 +10526,8 @@ mod tests {
             second.resolve_target = Some(ResourceId::new(21));
             second.store_op = StoreOp::Discard;
             let mut pass = Pass::new_render(PassId::new(1), "mrt_split")
-                .with_color_attachment(first).with_color_attachment(second);
+                .with_color_attachment(first)
+                .with_color_attachment(second);
             let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(40), 0.5);
             depth.depth_store_op = Some(StoreOp::Discard);
             if read_only_depth {
@@ -9517,46 +10536,144 @@ mod tests {
                 depth.depth_store_op = None;
             }
             pass.depth_stencil_attachment = Some(depth);
-            pass.draws.push(Draw::new(0, 100, 3, 0, vec![
-                ResourceUse::buffer_uniform(ResourceId::new(55), DataVersion::new(1), Some(0), Some(256)),
-            ]).with_viewport_rect([1, 2, 6, 7]).with_scissor_rect([2, 3, 4, 5]));
-            pass.draws.push(Draw::new(1, 101, 3, 256, vec![
-                ResourceUse::buffer_storage_write(ResourceId::new(55), DataVersion::new(2), Some(256), Some(256)),
-            ]).with_rebind_required(false));
+            pass.draws.push(
+                Draw::new(
+                    0,
+                    100,
+                    3,
+                    0,
+                    vec![ResourceUse::buffer_uniform(
+                        ResourceId::new(55),
+                        DataVersion::new(1),
+                        Some(0),
+                        Some(256),
+                    )],
+                )
+                .with_viewport_rect([1, 2, 6, 7])
+                .with_scissor_rect([2, 3, 4, 5]),
+            );
+            pass.draws.push(
+                Draw::new(
+                    1,
+                    101,
+                    3,
+                    256,
+                    vec![ResourceUse::buffer_storage_write(
+                        ResourceId::new(55),
+                        DataVersion::new(2),
+                        Some(256),
+                        Some(256),
+                    )],
+                )
+                .with_rebind_required(false),
+            );
             let mut graph = PassGraph::new();
             graph.add_pass(pass).unwrap();
             let plan = graph.compile(None).unwrap();
             assert_eq!(plan.split_count(), 1);
             let commands = lower_plan(&plan).unwrap();
-            let passes: Vec<_> = commands.iter().filter_map(|command| match command {
-                GpuCommand::RenderPassMrt { color_attachments, depth_attachment, pipeline_id, vertex_count, pass_flags, .. } =>
-                    Some((color_attachments, depth_attachment, *pipeline_id, *vertex_count, *pass_flags)),
-                _ => None,
-            }).collect();
-            assert_eq!(passes.len(), 4, "each resumed raster state needs an opener before its draw");
+            let passes: Vec<_> = commands
+                .iter()
+                .filter_map(|command| match command {
+                    GpuCommand::RenderPassMrt {
+                        color_attachments,
+                        depth_attachment,
+                        pipeline_id,
+                        vertex_count,
+                        pass_flags,
+                        ..
+                    } => Some((
+                        color_attachments,
+                        depth_attachment,
+                        *pipeline_id,
+                        *vertex_count,
+                        *pass_flags,
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                passes.len(),
+                4,
+                "each resumed raster state needs an opener before its draw"
+            );
             for (index, (colors, depth, pipeline, count, flags)) in passes.iter().enumerate() {
                 let segment = index / 2;
-                assert_eq!((*pipeline, *count, *flags), if index % 2 == 0 {
-                    (0, 0, PASS_FLAG_NEW_PASS)
-                } else { (100 + segment as u32, 3, PASS_FLAG_NONE) });
-                assert_eq!(colors.iter().map(|color| color.target_id).collect::<Vec<_>>(), [10, 20]);
+                assert_eq!(
+                    (*pipeline, *count, *flags),
+                    if index % 2 == 0 {
+                        (0, 0, PASS_FLAG_NEW_PASS)
+                    } else {
+                        (100 + segment as u32, 3, PASS_FLAG_NONE)
+                    }
+                );
+                assert_eq!(
+                    colors
+                        .iter()
+                        .map(|color| color.target_id)
+                        .collect::<Vec<_>>(),
+                    [10, 20]
+                );
                 assert_eq!(colors[0].clear_color, [0.1, 0.2, 0.3, 1.0]);
                 assert_eq!(colors[1].clear_color, [0.0, 0.0, 0.0, 1.0]);
                 for (slot, color) in colors.iter().enumerate() {
-                    assert_eq!(color.load_op, if segment == 0 && slot == 0 { LOAD_OP_CLEAR } else { LOAD_OP_LOAD });
-                    assert_eq!(color.store_op, if segment == 0 { STORE_OP_STORE } else { STORE_OP_DISCARD });
-                    assert_eq!(color.resolve_target_id, (segment == 1).then_some(11 + slot as u32 * 10));
+                    assert_eq!(
+                        color.load_op,
+                        if segment == 0 && slot == 0 {
+                            LOAD_OP_CLEAR
+                        } else {
+                            LOAD_OP_LOAD
+                        }
+                    );
+                    assert_eq!(
+                        color.store_op,
+                        if segment == 0 {
+                            STORE_OP_STORE
+                        } else {
+                            STORE_OP_DISCARD
+                        }
+                    );
+                    assert_eq!(
+                        color.resolve_target_id,
+                        (segment == 1).then_some(11 + slot as u32 * 10)
+                    );
                 }
-                assert_eq!(depth.as_ref().unwrap(), &GpuDepthAttachment {
-                    target_id: 40,
-                    load_op: if read_only_depth || segment == 1 { LOAD_OP_LOAD } else { LOAD_OP_CLEAR },
-                    store_op: if read_only_depth || segment == 0 { STORE_OP_STORE } else { STORE_OP_DISCARD },
-                    clear_value: 0.5, read_only: read_only_depth,
-                });
+                assert_eq!(
+                    depth.as_ref().unwrap(),
+                    &GpuDepthAttachment {
+                        target_id: 40,
+                        load_op: if read_only_depth || segment == 1 {
+                            LOAD_OP_LOAD
+                        } else {
+                            LOAD_OP_CLEAR
+                        },
+                        store_op: if read_only_depth || segment == 0 {
+                            STORE_OP_STORE
+                        } else {
+                            STORE_OP_DISCARD
+                        },
+                        clear_value: 0.5,
+                        read_only: read_only_depth,
+                    }
+                );
             }
-            assert_eq!(commands.iter().filter(|command| matches!(command, GpuCommand::SetViewport { .. })).count(), 2);
-            assert_eq!(commands.iter().filter(|command| matches!(command, GpuCommand::SetScissorRect { .. })).count(), 2);
-            GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| matches!(command, GpuCommand::SetViewport { .. }))
+                    .count(),
+                2
+            );
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| matches!(command, GpuCommand::SetScissorRect { .. }))
+                    .count(),
+                2
+            );
+            GpuSubmissionPacket::from_commands(commands)
+                .encode()
+                .unwrap();
         }
     }
 
@@ -9565,57 +10682,188 @@ mod tests {
         use f3d_graph::ColorAttachment;
         for indexed_indirect in [false, true] {
             let mut pass = Pass::new_render(PassId::new(1), "mrt_draw_kinds")
-                .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(10), [0.0, 0.0, 1.0, 1.0]))
-                .with_color_attachment(ColorAttachment::new_clear(ResourceId::new(20), [1.0, 0.0, 0.0, 1.0]));
+                .with_color_attachment(ColorAttachment::new_clear(
+                    ResourceId::new(10),
+                    [0.0, 0.0, 1.0, 1.0],
+                ))
+                .with_color_attachment(ColorAttachment::new_clear(
+                    ResourceId::new(20),
+                    [1.0, 0.0, 0.0, 1.0],
+                ));
             pass.draws.push(Draw::new_bundle(0, 42, 100, Vec::new()));
-            pass.draws.push(Draw::new(1, 101, 3, 256, vec![
-                ResourceUse::buffer_vertex(ResourceId::new(55), DataVersion::INITIAL, Some(0), Some(96)),
-                ResourceUse::buffer_index(ResourceId::new(66), DataVersion::INITIAL, Some(8), Some(32)),
-                ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::INITIAL, Some(256), Some(48)),
-            ]).with_range([3, 2, 4, 5]).with_indexed(1, IndexFormat::Uint32, -7).with_rebind_required(true));
-            let mut indirect = Draw::new(2, 102, 0, 512, vec![
-                ResourceUse::buffer_indirect(ResourceId::new(88), DataVersion::INITIAL, Some(4), Some(20)),
-                ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::INITIAL, Some(512), Some(48)),
-                ResourceUse::buffer_index(ResourceId::new(66), DataVersion::INITIAL, Some(8), Some(32)),
-            ]).with_range([0, 0, u32::MAX, u32::MAX]).with_indirect_buffer(0);
-            if indexed_indirect { indirect = indirect.with_indexed(2, IndexFormat::Uint32, i32::MIN); }
+            pass.draws.push(
+                Draw::new(
+                    1,
+                    101,
+                    3,
+                    256,
+                    vec![
+                        ResourceUse::buffer_vertex(
+                            ResourceId::new(55),
+                            DataVersion::INITIAL,
+                            Some(0),
+                            Some(96),
+                        ),
+                        ResourceUse::buffer_index(
+                            ResourceId::new(66),
+                            DataVersion::INITIAL,
+                            Some(8),
+                            Some(32),
+                        ),
+                        ResourceUse::buffer_uniform(
+                            ResourceId::new(77),
+                            DataVersion::INITIAL,
+                            Some(256),
+                            Some(48),
+                        ),
+                    ],
+                )
+                .with_range([3, 2, 4, 5])
+                .with_indexed(1, IndexFormat::Uint32, -7)
+                .with_rebind_required(true),
+            );
+            let mut indirect = Draw::new(
+                2,
+                102,
+                0,
+                512,
+                vec![
+                    ResourceUse::buffer_indirect(
+                        ResourceId::new(88),
+                        DataVersion::INITIAL,
+                        Some(4),
+                        Some(20),
+                    ),
+                    ResourceUse::buffer_uniform(
+                        ResourceId::new(77),
+                        DataVersion::INITIAL,
+                        Some(512),
+                        Some(48),
+                    ),
+                    ResourceUse::buffer_index(
+                        ResourceId::new(66),
+                        DataVersion::INITIAL,
+                        Some(8),
+                        Some(32),
+                    ),
+                ],
+            )
+            .with_range([0, 0, u32::MAX, u32::MAX])
+            .with_indirect_buffer(0);
+            if indexed_indirect {
+                indirect = indirect.with_indexed(2, IndexFormat::Uint32, i32::MIN);
+            }
             pass.draws.push(indirect);
-            pass.draws.push(Draw::new(3, 103, 6, 0, vec![
-                ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::INITIAL, Some(0), Some(48)),
-            ]).with_range([6, 3, 2, 9]));
+            pass.draws.push(
+                Draw::new(
+                    3,
+                    103,
+                    6,
+                    0,
+                    vec![ResourceUse::buffer_uniform(
+                        ResourceId::new(77),
+                        DataVersion::INITIAL,
+                        Some(0),
+                        Some(48),
+                    )],
+                )
+                .with_range([6, 3, 2, 9]),
+            );
             let mut graph = PassGraph::new();
             graph.add_pass(pass).unwrap();
             let plan = graph.compile(None).unwrap();
             assert_eq!(plan.split_count(), 0);
             let commands = lower_plan(&plan).unwrap();
             assert_eq!(commands.len(), 8);
-            assert_eq!(commands[1], GpuCommand::ExecuteBundles { bundle_ids: vec![42] });
-            assert_eq!(commands[2], GpuCommand::SetIndexedDrawParameters {
-                index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 8, index_size: 32,
-                instance_count: 2, first_index: 4, base_vertex: -7, first_instance: 5,
-            });
-            assert_eq!(commands[4], if indexed_indirect {
-                GpuCommand::SetIndexedIndirectDrawParameters {
-                    index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 8, index_size: 32,
-                    indirect_buffer_id: 88, indirect_offset: 4,
+            assert_eq!(
+                commands[1],
+                GpuCommand::ExecuteBundles {
+                    bundle_ids: vec![42]
                 }
-            } else { GpuCommand::SetIndirectDrawParameters { indirect_buffer_id: 88, indirect_offset: 4 } });
-            assert_eq!(commands[6], GpuCommand::SetDrawParameters { instance_count: 3, first_vertex: 2, first_instance: 9 });
-            let passes: Vec<_> = commands.iter().filter_map(|command| match command {
-                GpuCommand::RenderPassMrt { color_attachments, pipeline_id, vertex_buffer_id, vertex_count,
-                    uniform_dynamic_offset, uniform_buffer_id, pass_flags, .. } => {
-                    assert_eq!(color_attachments.iter().map(|color| color.target_id).collect::<Vec<_>>(), [10, 20]);
-                    Some((*pipeline_id, *vertex_buffer_id, *vertex_count, *uniform_dynamic_offset, *uniform_buffer_id, *pass_flags))
-                },
-                _ => None,
-            }).collect();
-            assert_eq!(passes, [
-                (0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS),
-                (101, 55, 3, 256, 77, PASS_FLAG_NONE),
-                (102, 0, 0, 512, 77, PASS_FLAG_NONE),
-                (103, 0, 6, 0, 77, PASS_FLAG_NONE),
-            ]);
-            GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+            );
+            assert_eq!(
+                commands[2],
+                GpuCommand::SetIndexedDrawParameters {
+                    index_buffer_id: 66,
+                    index_format: IndexFormat::Uint32,
+                    index_offset: 8,
+                    index_size: 32,
+                    instance_count: 2,
+                    first_index: 4,
+                    base_vertex: -7,
+                    first_instance: 5,
+                }
+            );
+            assert_eq!(
+                commands[4],
+                if indexed_indirect {
+                    GpuCommand::SetIndexedIndirectDrawParameters {
+                        index_buffer_id: 66,
+                        index_format: IndexFormat::Uint32,
+                        index_offset: 8,
+                        index_size: 32,
+                        indirect_buffer_id: 88,
+                        indirect_offset: 4,
+                    }
+                } else {
+                    GpuCommand::SetIndirectDrawParameters {
+                        indirect_buffer_id: 88,
+                        indirect_offset: 4,
+                    }
+                }
+            );
+            assert_eq!(
+                commands[6],
+                GpuCommand::SetDrawParameters {
+                    instance_count: 3,
+                    first_vertex: 2,
+                    first_instance: 9
+                }
+            );
+            let passes: Vec<_> = commands
+                .iter()
+                .filter_map(|command| match command {
+                    GpuCommand::RenderPassMrt {
+                        color_attachments,
+                        pipeline_id,
+                        vertex_buffer_id,
+                        vertex_count,
+                        uniform_dynamic_offset,
+                        uniform_buffer_id,
+                        pass_flags,
+                        ..
+                    } => {
+                        assert_eq!(
+                            color_attachments
+                                .iter()
+                                .map(|color| color.target_id)
+                                .collect::<Vec<_>>(),
+                            [10, 20]
+                        );
+                        Some((
+                            *pipeline_id,
+                            *vertex_buffer_id,
+                            *vertex_count,
+                            *uniform_dynamic_offset,
+                            *uniform_buffer_id,
+                            *pass_flags,
+                        ))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                passes,
+                [
+                    (0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS),
+                    (101, 55, 3, 256, 77, PASS_FLAG_NONE),
+                    (102, 0, 0, 512, 77, PASS_FLAG_NONE),
+                    (103, 0, 6, 0, 77, PASS_FLAG_NONE),
+                ]
+            );
+            GpuSubmissionPacket::from_commands(commands)
+                .encode()
+                .unwrap();
         }
     }
 
@@ -9626,26 +10874,43 @@ mod tests {
         for bytes_per_row in [256, 512, 1024] {
             let pass = Pass::new_copy(PassId::new(1), "readback_layout").with_copy(
                 CopyCommand::TextureToBuffer {
-                    texture_id: ResourceId::new(10), buffer_id: ResourceId::new(20),
-                    width: 16, height: 2, bytes_per_row,
+                    texture_id: ResourceId::new(10),
+                    buffer_id: ResourceId::new(20),
+                    width: 16,
+                    height: 2,
+                    bytes_per_row,
                 },
             );
             let plan = ExecutionPlan {
-                segments: vec![PlanSegment::from_pass(&pass)], canvas_epoch: Some(epoch),
-                pass_count: 1, split_count: 0, split_reasons: Vec::new(),
+                segments: vec![PlanSegment::from_pass(&pass)],
+                canvas_epoch: Some(epoch),
+                pass_count: 1,
+                split_count: 0,
+                split_reasons: Vec::new(),
             };
             let commands = lower_plan(&plan).unwrap();
             let expected = if bytes_per_row == 256 {
                 GpuCommand::CopyTextureToBuffer {
-                    texture_id: 10, buffer_id: 20, width: 16, height: 2, epoch,
+                    texture_id: 10,
+                    buffer_id: 20,
+                    width: 16,
+                    height: 2,
+                    epoch,
                 }
             } else {
                 GpuCommand::CopyTextureToBufferLayout {
-                    texture_id: 10, buffer_id: 20, width: 16, height: 2, bytes_per_row, epoch,
+                    texture_id: 10,
+                    buffer_id: 20,
+                    width: 16,
+                    height: 2,
+                    bytes_per_row,
+                    epoch,
                 }
             };
             assert_eq!(commands, vec![expected]);
-            let bytes = GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+            let bytes = GpuSubmissionPacket::from_commands(commands)
+                .encode()
+                .unwrap();
             let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
             assert_eq!(word(18), 10);
             assert_eq!(word(22), 20);
@@ -9669,21 +10934,39 @@ mod tests {
     fn explicit_texture_readback_layout_rejects_invalid_stride() {
         use f3d_graph::{CopyCommand, Pass, PassId, PlanSegment, ResourceId};
         for (width, height, bytes_per_row) in [
-            (16, 2, 0), (16, 2, 64), (65, 2, 256), (16, 2, 257), (u32::MAX, 2, 256),
+            (16, 2, 0),
+            (16, 2, 64),
+            (65, 2, 256),
+            (16, 2, 257),
+            (u32::MAX, 2, 256),
         ] {
             let pass = Pass::new_copy(PassId::new(1), "invalid_readback").with_copy(
                 CopyCommand::TextureToBuffer {
-                    texture_id: ResourceId::new(10), buffer_id: ResourceId::new(20),
-                    width, height, bytes_per_row,
+                    texture_id: ResourceId::new(10),
+                    buffer_id: ResourceId::new(20),
+                    width,
+                    height,
+                    bytes_per_row,
                 },
             );
             let plan = ExecutionPlan {
-                segments: vec![PlanSegment::from_pass(&pass)], canvas_epoch: None,
-                pass_count: 1, split_count: 0, split_reasons: Vec::new(),
+                segments: vec![PlanSegment::from_pass(&pass)],
+                canvas_epoch: None,
+                pass_count: 1,
+                split_count: 0,
+                split_reasons: Vec::new(),
             };
-            assert!(matches!(lower_plan(&plan), Err(PlanLoweringError::InvalidCopyCommand { .. })));
+            assert!(matches!(
+                lower_plan(&plan),
+                Err(PlanLoweringError::InvalidCopyCommand { .. })
+            ));
             let command = GpuCommand::CopyTextureToBufferLayout {
-                texture_id: 10, buffer_id: 20, width, height, bytes_per_row, epoch: Epoch::ZERO,
+                texture_id: 10,
+                buffer_id: 20,
+                width,
+                height,
+                bytes_per_row,
+                epoch: Epoch::ZERO,
             };
             assert!(matches!(
                 GpuSubmissionPacket::from_commands(vec![command]).encode(),
@@ -9700,62 +10983,117 @@ mod tests {
         use f3d_graph::{CopyCommand, Pass, PassId, PlanSegment, ResourceId};
         let mut pass = Pass::new_copy(PassId::new(1), "texture_transfers");
         pass.copies.push(CopyCommand::BufferToTexture {
-            buffer_id: ResourceId::new(7), texture_id: ResourceId::new(8),
-            width: 16, height: 2, bytes_per_row: 512,
+            buffer_id: ResourceId::new(7),
+            texture_id: ResourceId::new(8),
+            width: 16,
+            height: 2,
+            bytes_per_row: 512,
         });
         pass.copies.push(CopyCommand::TextureToTexture {
-            src: ResourceId::new(8), src_mip: 2, src_layer: 3,
-            dst: ResourceId::new(9), dst_mip: 1, dst_layer: 5, extent: [4, 2, 2],
+            src: ResourceId::new(8),
+            src_mip: 2,
+            src_layer: 3,
+            dst: ResourceId::new(9),
+            dst_mip: 1,
+            dst_layer: 5,
+            extent: [4, 2, 2],
         });
         let plan = ExecutionPlan {
-            segments: vec![PlanSegment::from_pass(&pass)], canvas_epoch: None,
-            pass_count: 1, split_count: 0, split_reasons: Vec::new(),
+            segments: vec![PlanSegment::from_pass(&pass)],
+            canvas_epoch: None,
+            pass_count: 1,
+            split_count: 0,
+            split_reasons: Vec::new(),
         };
         let commands = lower_plan(&plan).unwrap();
-        assert_eq!(commands, vec![
-            GpuCommand::CopyBufferToTexture {
-                buffer_id: 7, texture_id: 8, width: 16, height: 2, bytes_per_row: 512,
-            },
-            GpuCommand::CopyTextureToTexture {
-                source_texture_id: 8, source_mip_level: 2, source_array_layer: 3,
-                destination_texture_id: 9, destination_mip_level: 1, destination_array_layer: 5,
-                extent: [4, 2, 2],
-            },
-        ]);
-        let bytes = GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+        assert_eq!(
+            commands,
+            vec![
+                GpuCommand::CopyBufferToTexture {
+                    buffer_id: 7,
+                    texture_id: 8,
+                    width: 16,
+                    height: 2,
+                    bytes_per_row: 512,
+                },
+                GpuCommand::CopyTextureToTexture {
+                    source_texture_id: 8,
+                    source_mip_level: 2,
+                    source_array_layer: 3,
+                    destination_texture_id: 9,
+                    destination_mip_level: 1,
+                    destination_array_layer: 5,
+                    extent: [4, 2, 2],
+                },
+            ]
+        );
+        let bytes = GpuSubmissionPacket::from_commands(commands)
+            .encode()
+            .unwrap();
         let word = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         assert_eq!(bytes.len(), 76);
-        assert_eq!(u16::from_le_bytes(bytes[16..18].try_into().unwrap()), OPCODE_COPY_BUFFER_TO_TEXTURE);
-        assert_eq!((0..5).map(|i| word(18 + i * 4)).collect::<Vec<_>>(), vec![7, 8, 16, 2, 512]);
-        assert_eq!(u16::from_le_bytes(bytes[38..40].try_into().unwrap()), OPCODE_COPY_TEXTURE_TO_TEXTURE);
-        assert_eq!((0..9).map(|i| word(40 + i * 4)).collect::<Vec<_>>(), vec![8, 2, 3, 9, 1, 5, 4, 2, 2]);
+        assert_eq!(
+            u16::from_le_bytes(bytes[16..18].try_into().unwrap()),
+            OPCODE_COPY_BUFFER_TO_TEXTURE
+        );
+        assert_eq!(
+            (0..5).map(|i| word(18 + i * 4)).collect::<Vec<_>>(),
+            vec![7, 8, 16, 2, 512]
+        );
+        assert_eq!(
+            u16::from_le_bytes(bytes[38..40].try_into().unwrap()),
+            OPCODE_COPY_TEXTURE_TO_TEXTURE
+        );
+        assert_eq!(
+            (0..9).map(|i| word(40 + i * 4)).collect::<Vec<_>>(),
+            vec![8, 2, 3, 9, 1, 5, 4, 2, 2]
+        );
     }
 
     #[test]
     fn texture_transfer_layer_ranges_are_checked_without_rejecting_empty_copies() {
         use f3d_graph::{CopyCommand, Pass, PassId, PlanSegment, ResourceId};
         for (source_layer, destination_layer, layers, valid) in [
-            (u32::MAX, 0, 1, false), (0, u32::MAX, 1, false),
-            (u32::MAX, u32::MAX, 0, true), (2, 3, 0, true), (2, 3, 4, true),
+            (u32::MAX, 0, 1, false),
+            (0, u32::MAX, 1, false),
+            (u32::MAX, u32::MAX, 0, true),
+            (2, 3, 0, true),
+            (2, 3, 4, true),
         ] {
             let pass = Pass::new_copy(PassId::new(1), "texture_layers").with_copy(
                 CopyCommand::TextureToTexture {
-                    src: ResourceId::new(8), src_mip: 0, src_layer: source_layer,
-                    dst: ResourceId::new(9), dst_mip: 0, dst_layer: destination_layer,
+                    src: ResourceId::new(8),
+                    src_mip: 0,
+                    src_layer: source_layer,
+                    dst: ResourceId::new(9),
+                    dst_mip: 0,
+                    dst_layer: destination_layer,
                     extent: [1, 1, layers],
                 },
             );
             let plan = ExecutionPlan {
-                segments: vec![PlanSegment::from_pass(&pass)], canvas_epoch: None,
-                pass_count: 1, split_count: 0, split_reasons: Vec::new(),
+                segments: vec![PlanSegment::from_pass(&pass)],
+                canvas_epoch: None,
+                pass_count: 1,
+                split_count: 0,
+                split_reasons: Vec::new(),
             };
             assert_eq!(lower_plan(&plan).is_ok(), valid);
             let command = GpuCommand::CopyTextureToTexture {
-                source_texture_id: 8, source_mip_level: 0, source_array_layer: source_layer,
-                destination_texture_id: 9, destination_mip_level: 0, destination_array_layer: destination_layer,
+                source_texture_id: 8,
+                source_mip_level: 0,
+                source_array_layer: source_layer,
+                destination_texture_id: 9,
+                destination_mip_level: 0,
+                destination_array_layer: destination_layer,
                 extent: [1, 1, layers],
             };
-            assert_eq!(GpuSubmissionPacket::from_commands(vec![command]).encode().is_ok(), valid);
+            assert_eq!(
+                GpuSubmissionPacket::from_commands(vec![command])
+                    .encode()
+                    .is_ok(),
+                valid
+            );
         }
     }
 
@@ -9765,7 +11103,10 @@ mod tests {
             required_features: vec![String::from("depth-clip-control")],
             min_limits: DeviceLimitsRecord::default(),
         };
-        let adapter_features = vec![String::from("depth-clip-control"), String::from("indirect-first-instance")];
+        let adapter_features = vec![
+            String::from("depth-clip-control"),
+            String::from("indirect-first-instance"),
+        ];
         let adapter_limits = DeviceLimitsRecord::default();
 
         let result = req.negotiate(
@@ -9779,7 +11120,10 @@ mod tests {
         assert!(result.is_ok());
         let prof = result.unwrap();
         assert_eq!(prof.adapter_vendor, "Apple");
-        assert_eq!(prof.enabled_features, vec![String::from("depth-clip-control")]);
+        assert_eq!(
+            prof.enabled_features,
+            vec![String::from("depth-clip-control")]
+        );
     }
 
     #[test]
@@ -9825,7 +11169,11 @@ mod tests {
             "bgra8unorm",
         );
         match result {
-            Err(NegotiationError::InsufficientLimit { limit_name, requested, available }) => {
+            Err(NegotiationError::InsufficientLimit {
+                limit_name,
+                requested,
+                available,
+            }) => {
                 assert_eq!(limit_name, "maxBufferSize");
                 assert_eq!(requested, 536870912);
                 assert_eq!(available, 268435456);
@@ -9852,7 +11200,11 @@ mod tests {
             "rgba8unorm",
         );
         match result {
-            Err(NegotiationError::InsufficientLimit { limit_name, requested, available }) => {
+            Err(NegotiationError::InsufficientLimit {
+                limit_name,
+                requested,
+                available,
+            }) => {
                 assert_eq!(limit_name, "minStorageBufferOffsetAlignment");
                 assert_eq!(requested, 256);
                 assert_eq!(available, 512);
@@ -9873,7 +11225,10 @@ mod tests {
 
         // Operation 2 attempts to interleave -> fails
         let conflict = tracker.begin_scope(2);
-        assert!(conflict.is_err(), "Concurrent task must not interleave error scopes");
+        assert!(
+            conflict.is_err(),
+            "Concurrent task must not interleave error scopes"
+        );
 
         // Operation 1 pops scopes
         assert_eq!(tracker.end_scope(1), Ok(false));
@@ -10124,7 +11479,9 @@ mod tests {
         assert_eq!(pub_state.published_epoch(), Some(Epoch::ZERO));
 
         // 2. Region epoch advances while async mapAsync was in flight
-        let next_epoch = region.publish(Author::Js, Epoch::ZERO).expect("advance epoch");
+        let next_epoch = region
+            .publish(Author::Js, Epoch::ZERO)
+            .expect("advance epoch");
         assert_eq!(region.current_epoch(), next_epoch);
         assert_ne!(next_epoch, Epoch::ZERO);
 
@@ -10159,14 +11516,21 @@ mod tests {
         for id in [0, 17, u32::MAX] {
             let mut packet = GpuSubmissionPacket::new();
             packet.push(GpuCommand::CreateBuffer {
-                buffer_id: id, size: 16, usage: BUFFER_USAGE_COPY_DST,
+                buffer_id: id,
+                size: 16,
+                usage: BUFFER_USAGE_COPY_DST,
             });
             for kind in kinds {
-                packet.push(GpuCommand::ReleaseResource { kind, resource_id: id });
+                packet.push(GpuCommand::ReleaseResource {
+                    kind,
+                    resource_id: id,
+                });
             }
             // Reallocation is a distinct residency even within the same packet.
             packet.push(GpuCommand::CreateBuffer {
-                buffer_id: id, size: 32, usage: BUFFER_USAGE_COPY_DST,
+                buffer_id: id,
+                size: 32,
+                usage: BUFFER_USAGE_COPY_DST,
             });
             let wire = packet.encode_bounded(0).unwrap();
             assert_eq!(u32::from_le_bytes(wire[8..12].try_into().unwrap()), 7);
@@ -10174,13 +11538,28 @@ mod tests {
             assert_eq!(wire.len(), 16 + 14 + kinds.len() * 10 + 14);
             for (namespace, _) in kinds.iter().enumerate() {
                 let start = 16 + 14 + namespace * 10;
-                assert_eq!(u16::from_le_bytes(wire[start..start + 2].try_into().unwrap()), 32);
-                assert_eq!(u32::from_le_bytes(wire[start + 2..start + 6].try_into().unwrap()), namespace as u32);
-                assert_eq!(u32::from_le_bytes(wire[start + 6..start + 10].try_into().unwrap()), id);
+                assert_eq!(
+                    u16::from_le_bytes(wire[start..start + 2].try_into().unwrap()),
+                    32
+                );
+                assert_eq!(
+                    u32::from_le_bytes(wire[start + 2..start + 6].try_into().unwrap()),
+                    namespace as u32
+                );
+                assert_eq!(
+                    u32::from_le_bytes(wire[start + 6..start + 10].try_into().unwrap()),
+                    id
+                );
             }
             let replacement = 16 + 14 + kinds.len() * 10;
-            assert_eq!(u16::from_le_bytes(wire[replacement..replacement + 2].try_into().unwrap()), OPCODE_CREATE_BUFFER);
-            assert_eq!(u32::from_le_bytes(wire[replacement + 6..replacement + 10].try_into().unwrap()), 32);
+            assert_eq!(
+                u16::from_le_bytes(wire[replacement..replacement + 2].try_into().unwrap()),
+                OPCODE_CREATE_BUFFER
+            );
+            assert_eq!(
+                u32::from_le_bytes(wire[replacement + 6..replacement + 10].try_into().unwrap()),
+                32
+            );
         }
     }
 
@@ -10189,34 +11568,64 @@ mod tests {
         for index_format in [IndexFormat::Uint16, IndexFormat::Uint32] {
             for base_vertex in [i32::MIN, -1, 0, i32::MAX] {
                 let command = GpuCommand::SetIndexedDrawParameters {
-                    index_buffer_id: 55, index_format,
-                    index_offset: 0x1_0000_0004, index_size: 0x1_0000_0003,
-                    instance_count: 7, first_index: 11, base_vertex, first_instance: 13,
+                    index_buffer_id: 55,
+                    index_format,
+                    index_offset: 0x1_0000_0004,
+                    index_size: 0x1_0000_0003,
+                    instance_count: 7,
+                    first_index: 11,
+                    base_vertex,
+                    first_instance: 13,
                 };
-                let wire = GpuSubmissionPacket::from_commands(vec![command]).encode().unwrap();
+                let wire = GpuSubmissionPacket::from_commands(vec![command])
+                    .encode()
+                    .unwrap();
                 assert_eq!(wire.len(), 16 + 2 + 40);
                 assert_eq!(u32::from_le_bytes(wire[8..12].try_into().unwrap()), 1);
                 assert_eq!(u16::from_le_bytes(wire[16..18].try_into().unwrap()), 31);
                 let body = &wire[18..];
                 assert_eq!(u32::from_le_bytes(body[0..4].try_into().unwrap()), 55);
-                assert_eq!(u32::from_le_bytes(body[4..8].try_into().unwrap()), index_format as u32);
-                assert_eq!(u64::from_le_bytes(body[8..16].try_into().unwrap()), 0x1_0000_0004);
-                assert_eq!(u64::from_le_bytes(body[16..24].try_into().unwrap()), 0x1_0000_0003);
+                assert_eq!(
+                    u32::from_le_bytes(body[4..8].try_into().unwrap()),
+                    index_format as u32
+                );
+                assert_eq!(
+                    u64::from_le_bytes(body[8..16].try_into().unwrap()),
+                    0x1_0000_0004
+                );
+                assert_eq!(
+                    u64::from_le_bytes(body[16..24].try_into().unwrap()),
+                    0x1_0000_0003
+                );
                 assert_eq!(u32::from_le_bytes(body[24..28].try_into().unwrap()), 7);
                 assert_eq!(u32::from_le_bytes(body[28..32].try_into().unwrap()), 11);
-                assert_eq!(i32::from_le_bytes(body[32..36].try_into().unwrap()), base_vertex);
+                assert_eq!(
+                    i32::from_le_bytes(body[32..36].try_into().unwrap()),
+                    base_vertex
+                );
                 assert_eq!(u32::from_le_bytes(body[36..40].try_into().unwrap()), 13);
             }
         }
         for (index_buffer_id, index_offset, index_size) in [
-            (0, 0, 4), (1, 2, 4), (1, (1u64 << 53) - 4, 4), (1, u64::MAX - 3, 4),
+            (0, 0, 4),
+            (1, 2, 4),
+            (1, (1u64 << 53) - 4, 4),
+            (1, u64::MAX - 3, 4),
         ] {
             let command = GpuCommand::SetIndexedDrawParameters {
-                index_buffer_id, index_format: IndexFormat::Uint32, index_offset, index_size,
-                instance_count: 1, first_index: 0, base_vertex: 0, first_instance: 0,
+                index_buffer_id,
+                index_format: IndexFormat::Uint32,
+                index_offset,
+                index_size,
+                instance_count: 1,
+                first_index: 0,
+                base_vertex: 0,
+                first_instance: 0,
             };
-            assert!(matches!(GpuSubmissionPacket::from_commands(vec![command]).encode(),
-                Err(PacketEncodeError::InvalidDimensions(_))));
+            assert!(matches!(
+                GpuSubmissionPacket::from_commands(vec![command]).encode(),
+                Err(PacketEncodeError::InvalidDimensions(_))
+            ));
         }
     }
 
@@ -10225,16 +11634,22 @@ mod tests {
         let encode = |command| GpuSubmissionPacket::from_commands(vec![command]).encode();
         let offset = 0x3_0000_0004;
         let direct = encode(GpuCommand::SetIndirectDrawParameters {
-            indirect_buffer_id: 55, indirect_offset: offset,
-        }).unwrap();
+            indirect_buffer_id: 55,
+            indirect_offset: offset,
+        })
+        .unwrap();
         assert_eq!(direct.len(), 16 + 2 + 12);
         assert_eq!(&direct[16..22], &[34, 0, 55, 0, 0, 0]);
         assert_eq!(&direct[22..30], &offset.to_le_bytes());
         let indexed = encode(GpuCommand::SetIndexedIndirectDrawParameters {
-            index_buffer_id: 66, index_format: IndexFormat::Uint32,
-            index_offset: 0x1_0000_0004, index_size: 0x2_0000_0007,
-            indirect_buffer_id: 55, indirect_offset: offset,
-        }).unwrap();
+            index_buffer_id: 66,
+            index_format: IndexFormat::Uint32,
+            index_offset: 0x1_0000_0004,
+            index_size: 0x2_0000_0007,
+            indirect_buffer_id: 55,
+            indirect_offset: offset,
+        })
+        .unwrap();
         assert_eq!(indexed.len(), 16 + 2 + 36);
         assert_eq!(&indexed[16..26], &[35, 0, 66, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(&indexed[26..34], &0x1_0000_0004u64.to_le_bytes());
@@ -10242,58 +11657,157 @@ mod tests {
         assert_eq!(&indexed[42..46], &55u32.to_le_bytes());
         assert_eq!(&indexed[46..54], &offset.to_le_bytes());
         for (id, offset) in [(0, 0), (55, 2), (55, (1u64 << 53) - 16), (55, u64::MAX - 3)] {
-            assert!(encode(GpuCommand::SetIndirectDrawParameters { indirect_buffer_id: id, indirect_offset: offset }).is_err());
-            assert!(encode(GpuCommand::SetIndexedIndirectDrawParameters {
-                index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 4, index_size: 0,
-                indirect_buffer_id: id, indirect_offset: offset,
-            }).is_err());
+            assert!(
+                encode(GpuCommand::SetIndirectDrawParameters {
+                    indirect_buffer_id: id,
+                    indirect_offset: offset
+                })
+                .is_err()
+            );
+            assert!(
+                encode(GpuCommand::SetIndexedIndirectDrawParameters {
+                    index_buffer_id: 66,
+                    index_format: IndexFormat::Uint32,
+                    index_offset: 4,
+                    index_size: 0,
+                    indirect_buffer_id: id,
+                    indirect_offset: offset,
+                })
+                .is_err()
+            );
         }
-        assert!(encode(GpuCommand::SetIndexedIndirectDrawParameters {
-            index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 2, index_size: 4,
-            indirect_buffer_id: 55, indirect_offset: 0,
-        }).is_err());
+        assert!(
+            encode(GpuCommand::SetIndexedIndirectDrawParameters {
+                index_buffer_id: 66,
+                index_format: IndexFormat::Uint32,
+                index_offset: 2,
+                index_size: 4,
+                indirect_buffer_id: 55,
+                indirect_offset: 0,
+            })
+            .is_err()
+        );
     }
 
     #[test]
     fn indirect_draw_lowering_preserves_pass_variants_and_ignores_cpu_counts() {
-        for depth in [false, true] { for resolve in [false, true] { for indexed in [false, true] {
-            for bundle_first in [false, true] { for count in [0, u32::MAX] {
-                let mut plan = attachment_view_test_plan(SubresourceRange::full_texture(), depth);
-                let segment = &mut plan.segments[0];
-                if resolve { segment.color_attachments[0].resolve_target = Some(ResourceId::new(11)); }
-                if bundle_first { segment.draws.push(Draw::new_bundle(6, 42, 100, Vec::new())); }
-                let size = if count == 0 { 0 } else { 7 };
-                let mut draw = Draw::new(7, 100, count, 0, vec![
-                    ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::new(9), Some(4), Some(20)),
-                    ResourceUse::buffer_index(ResourceId::new(66), DataVersion::new(8), Some(4), Some(size)),
-                ]).with_range([count, 0, u32::MAX, u32::MAX]).with_indirect_buffer(0);
-                if indexed { draw = draw.with_indexed(1, IndexFormat::Uint32, i32::MIN); }
-                if resolve { draw = draw.with_viewport_rect([1, 2, 3, 4]).with_scissor_rect([0, 0, 2, 3]); }
-                segment.draws.extend([draw, Draw::new(8, 100, 3, 0, Vec::new())]);
-                let commands = lower_plan(&plan).unwrap();
-                let expected = if indexed { GpuCommand::SetIndexedIndirectDrawParameters {
-                    index_buffer_id: 66, index_format: IndexFormat::Uint32, index_offset: 4, index_size: size,
-                    indirect_buffer_id: 55, indirect_offset: 4,
-                } } else { GpuCommand::SetIndirectDrawParameters { indirect_buffer_id: 55, indirect_offset: 4 } };
-                let position = commands.iter().position(|command| *command == expected).unwrap();
-                assert!(position > 0, "indirect arguments require an open pass");
-                let (variant, flags) = match commands[position + 1] {
-                    GpuCommand::RenderPass { pass_flags, .. } => (0, pass_flags),
-                    GpuCommand::RenderPassResolve { pass_flags, .. } => (1, pass_flags),
-                    GpuCommand::RenderPassDepth { pass_flags, .. } => (2, pass_flags),
-                    GpuCommand::RenderPassDepthResolve { pass_flags, .. } => (3, pass_flags),
-                    ref other => panic!("indirect setter must immediately precede its draw: {other:?}"),
-                };
-                assert_eq!((variant, flags), (2 * u32::from(depth) + u32::from(resolve), PASS_FLAG_NONE));
-                assert!(!commands.iter().any(|c| matches!(c, GpuCommand::SetDrawParameters { .. } | GpuCommand::SetIndexedDrawParameters { .. })));
-                GpuSubmissionPacket::from_commands(commands).encode().unwrap();
-            } }
-        } } }
+        for depth in [false, true] {
+            for resolve in [false, true] {
+                for indexed in [false, true] {
+                    for bundle_first in [false, true] {
+                        for count in [0, u32::MAX] {
+                            let mut plan =
+                                attachment_view_test_plan(SubresourceRange::full_texture(), depth);
+                            let segment = &mut plan.segments[0];
+                            if resolve {
+                                segment.color_attachments[0].resolve_target =
+                                    Some(ResourceId::new(11));
+                            }
+                            if bundle_first {
+                                segment.draws.push(Draw::new_bundle(6, 42, 100, Vec::new()));
+                            }
+                            let size = if count == 0 { 0 } else { 7 };
+                            let mut draw = Draw::new(
+                                7,
+                                100,
+                                count,
+                                0,
+                                vec![
+                                    ResourceUse::buffer_indirect(
+                                        ResourceId::new(55),
+                                        DataVersion::new(9),
+                                        Some(4),
+                                        Some(20),
+                                    ),
+                                    ResourceUse::buffer_index(
+                                        ResourceId::new(66),
+                                        DataVersion::new(8),
+                                        Some(4),
+                                        Some(size),
+                                    ),
+                                ],
+                            )
+                            .with_range([count, 0, u32::MAX, u32::MAX])
+                            .with_indirect_buffer(0);
+                            if indexed {
+                                draw = draw.with_indexed(1, IndexFormat::Uint32, i32::MIN);
+                            }
+                            if resolve {
+                                draw = draw
+                                    .with_viewport_rect([1, 2, 3, 4])
+                                    .with_scissor_rect([0, 0, 2, 3]);
+                            }
+                            segment
+                                .draws
+                                .extend([draw, Draw::new(8, 100, 3, 0, Vec::new())]);
+                            let commands = lower_plan(&plan).unwrap();
+                            let expected = if indexed {
+                                GpuCommand::SetIndexedIndirectDrawParameters {
+                                    index_buffer_id: 66,
+                                    index_format: IndexFormat::Uint32,
+                                    index_offset: 4,
+                                    index_size: size,
+                                    indirect_buffer_id: 55,
+                                    indirect_offset: 4,
+                                }
+                            } else {
+                                GpuCommand::SetIndirectDrawParameters {
+                                    indirect_buffer_id: 55,
+                                    indirect_offset: 4,
+                                }
+                            };
+                            let position = commands
+                                .iter()
+                                .position(|command| *command == expected)
+                                .unwrap();
+                            assert!(position > 0, "indirect arguments require an open pass");
+                            let (variant, flags) = match commands[position + 1] {
+                                GpuCommand::RenderPass { pass_flags, .. } => (0, pass_flags),
+                                GpuCommand::RenderPassResolve { pass_flags, .. } => (1, pass_flags),
+                                GpuCommand::RenderPassDepth { pass_flags, .. } => (2, pass_flags),
+                                GpuCommand::RenderPassDepthResolve { pass_flags, .. } => {
+                                    (3, pass_flags)
+                                }
+                                ref other => panic!(
+                                    "indirect setter must immediately precede its draw: {other:?}"
+                                ),
+                            };
+                            assert_eq!(
+                                (variant, flags),
+                                (2 * u32::from(depth) + u32::from(resolve), PASS_FLAG_NONE)
+                            );
+                            assert!(!commands.iter().any(|c| matches!(
+                                c,
+                                GpuCommand::SetDrawParameters { .. }
+                                    | GpuCommand::SetIndexedDrawParameters { .. }
+                            )));
+                            GpuSubmissionPacket::from_commands(commands)
+                                .encode()
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
         let mut invalid = attachment_view_test_plan(SubresourceRange::full_texture(), false);
-        invalid.segments[0].draws.push(Draw::new_bundle(7, 42, 100, vec![
-            ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::INITIAL, Some(0), Some(20)),
-        ]).with_indirect_buffer(0));
-        assert!(matches!(lower_plan(&invalid), Err(PlanLoweringError::InvalidIndirectDraw { draw_id: 7, .. })));
+        invalid.segments[0].draws.push(
+            Draw::new_bundle(
+                7,
+                42,
+                100,
+                vec![ResourceUse::buffer_indirect(
+                    ResourceId::new(55),
+                    DataVersion::INITIAL,
+                    Some(0),
+                    Some(20),
+                )],
+            )
+            .with_indirect_buffer(0),
+        );
+        assert!(matches!(
+            lower_plan(&invalid),
+            Err(PlanLoweringError::InvalidIndirectDraw { draw_id: 7, .. })
+        ));
     }
 
     #[test]
@@ -10302,7 +11816,8 @@ mod tests {
             for resolve in [false, true] {
                 for bundle_first in [false, true] {
                     for (count, first_index, size) in [(3, 4, 29), (0, 0, 0)] {
-                        let mut plan = attachment_view_test_plan(SubresourceRange::full_texture(), depth);
+                        let mut plan =
+                            attachment_view_test_plan(SubresourceRange::full_texture(), depth);
                         let segment = &mut plan.segments[0];
                         if resolve {
                             segment.color_attachments[0].resolve_target = Some(ResourceId::new(11));
@@ -10310,36 +11825,109 @@ mod tests {
                         if bundle_first {
                             segment.draws.push(Draw::new_bundle(0, 42, 100, Vec::new()));
                         }
-                        let mut draw = Draw::new(7, 100, count, 0, vec![
-                            ResourceUse::buffer_vertex(ResourceId::new(77), DataVersion::INITIAL, None, Some(64)),
-                            ResourceUse::buffer_index(ResourceId::new(55), DataVersion::new(9), Some(4), Some(size)),
-                        ]).with_range([count, 2, first_index, 5])
-                            .with_indexed(1, IndexFormat::Uint32, i32::MIN);
+                        let mut draw = Draw::new(
+                            7,
+                            100,
+                            count,
+                            0,
+                            vec![
+                                ResourceUse::buffer_vertex(
+                                    ResourceId::new(77),
+                                    DataVersion::INITIAL,
+                                    None,
+                                    Some(64),
+                                ),
+                                ResourceUse::buffer_index(
+                                    ResourceId::new(55),
+                                    DataVersion::new(9),
+                                    Some(4),
+                                    Some(size),
+                                ),
+                            ],
+                        )
+                        .with_range([count, 2, first_index, 5])
+                        .with_indexed(1, IndexFormat::Uint32, i32::MIN);
                         if resolve {
-                            draw = draw.with_viewport_rect([1, 2, 3, 4]).with_scissor_rect([0, 0, 2, 3]);
+                            draw = draw
+                                .with_viewport_rect([1, 2, 3, 4])
+                                .with_scissor_rect([0, 0, 2, 3]);
                         }
-                        segment.draws.extend([draw, Draw::new(8, 100, 3, 0, Vec::new())]);
+                        segment
+                            .draws
+                            .extend([draw, Draw::new(8, 100, 3, 0, Vec::new())]);
                         let commands = lower_plan(&plan).unwrap();
-                        let position = commands.iter().position(|command| matches!(command,
-                            GpuCommand::SetIndexedDrawParameters { .. })).unwrap();
+                        let position = commands
+                            .iter()
+                            .position(|command| {
+                                matches!(command, GpuCommand::SetIndexedDrawParameters { .. })
+                            })
+                            .unwrap();
                         assert!(position > 0, "indexed parameters require an open pass");
-                        assert_eq!(commands[position], GpuCommand::SetIndexedDrawParameters {
-                            index_buffer_id: 55, index_format: IndexFormat::Uint32,
-                            index_offset: 4, index_size: size, instance_count: 2,
-                            first_index, base_vertex: i32::MIN, first_instance: 5,
-                        });
+                        assert_eq!(
+                            commands[position],
+                            GpuCommand::SetIndexedDrawParameters {
+                                index_buffer_id: 55,
+                                index_format: IndexFormat::Uint32,
+                                index_offset: 4,
+                                index_size: size,
+                                instance_count: 2,
+                                first_index,
+                                base_vertex: i32::MIN,
+                                first_instance: 5,
+                            }
+                        );
                         let (variant, actual_count, flags) = match commands[position + 1] {
-                            GpuCommand::RenderPass { vertex_count, pass_flags, .. } => (0, vertex_count, pass_flags),
-                            GpuCommand::RenderPassResolve { vertex_count, pass_flags, .. } => (1, vertex_count, pass_flags),
-                            GpuCommand::RenderPassDepth { vertex_count, pass_flags, .. } => (2, vertex_count, pass_flags),
-                            GpuCommand::RenderPassDepthResolve { vertex_count, pass_flags, .. } => (3, vertex_count, pass_flags),
-                            ref other => panic!("indexed parameters must immediately precede a draw, got {other:?}"),
+                            GpuCommand::RenderPass {
+                                vertex_count,
+                                pass_flags,
+                                ..
+                            } => (0, vertex_count, pass_flags),
+                            GpuCommand::RenderPassResolve {
+                                vertex_count,
+                                pass_flags,
+                                ..
+                            } => (1, vertex_count, pass_flags),
+                            GpuCommand::RenderPassDepth {
+                                vertex_count,
+                                pass_flags,
+                                ..
+                            } => (2, vertex_count, pass_flags),
+                            GpuCommand::RenderPassDepthResolve {
+                                vertex_count,
+                                pass_flags,
+                                ..
+                            } => (3, vertex_count, pass_flags),
+                            ref other => panic!(
+                                "indexed parameters must immediately precede a draw, got {other:?}"
+                            ),
                         };
-                        assert_eq!((variant, actual_count, flags), (2 * u32::from(depth) + u32::from(resolve), count, PASS_FLAG_NONE));
-                        assert_eq!(commands.iter().filter(|c| matches!(c, GpuCommand::SetIndexedDrawParameters { .. })).count(), 1);
-                        assert!(!commands.iter().any(|c| matches!(c, GpuCommand::SetDrawParameters { .. })),
-                            "the following default direct draw must keep its original encoding");
-                        GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+                        assert_eq!(
+                            (variant, actual_count, flags),
+                            (
+                                2 * u32::from(depth) + u32::from(resolve),
+                                count,
+                                PASS_FLAG_NONE
+                            )
+                        );
+                        assert_eq!(
+                            commands
+                                .iter()
+                                .filter(|c| matches!(
+                                    c,
+                                    GpuCommand::SetIndexedDrawParameters { .. }
+                                ))
+                                .count(),
+                            1
+                        );
+                        assert!(
+                            !commands
+                                .iter()
+                                .any(|c| matches!(c, GpuCommand::SetDrawParameters { .. })),
+                            "the following default direct draw must keep its original encoding"
+                        );
+                        GpuSubmissionPacket::from_commands(commands)
+                            .encode()
+                            .unwrap();
                     }
                 }
             }
@@ -10348,43 +11936,104 @@ mod tests {
 
     #[test]
     fn indexed_draw_lowering_rejects_missing_or_invalid_declarations() {
-        let base = Draw::new(7, 100, 3, 0, vec![
-            ResourceUse::buffer_vertex(ResourceId::new(77), DataVersion::INITIAL, None, Some(64)),
-            ResourceUse::buffer_index(ResourceId::new(55), DataVersion::INITIAL, Some(4), Some(29)),
-        ]).with_range([3, 1, 4, 0]).with_indexed(1, IndexFormat::Uint32, -1);
+        let base = Draw::new(
+            7,
+            100,
+            3,
+            0,
+            vec![
+                ResourceUse::buffer_vertex(
+                    ResourceId::new(77),
+                    DataVersion::INITIAL,
+                    None,
+                    Some(64),
+                ),
+                ResourceUse::buffer_index(
+                    ResourceId::new(55),
+                    DataVersion::INITIAL,
+                    Some(4),
+                    Some(29),
+                ),
+            ],
+        )
+        .with_range([3, 1, 4, 0])
+        .with_indexed(1, IndexFormat::Uint32, -1);
         for case in 0..11 {
             let mut draw = base.clone();
             let expected = match case {
-                0 => { draw.uses.clear(); "outside" }
-                1 => { draw.kind = DrawKind::Indexed { index_use_index: 0, index_format: IndexFormat::Uint32, base_vertex: 0 }; "IndexBuffer" }
-                2 => { draw.uses[1].kind = ResourceKind::Texture; "IndexBuffer" }
-                3 => { draw.uses[1].subresource = SubresourceRange::full_texture(); "IndexBuffer" }
-                4 => { draw.uses[1].resource_id = ResourceId::new(0); "zero" }
-                5 => { draw.uses[1].byte_size = None; "explicit" }
-                6 => { draw.uses[1].byte_offset = Some(2); "aligned" }
-                7 => { draw.uses[1].byte_size = Some(27); "needs 28 bytes" }
-                8 => { draw.uses[1].byte_offset = Some((1u64 << 53) - 4); "exact integer" }
-                9 => { draw.uses[1].byte_offset = Some(u64::MAX - 3); "exact integer" }
-                _ => { draw.first_vertex = u32::MAX; draw.vertex_count = u32::MAX; "needs" }
+                0 => {
+                    draw.uses.clear();
+                    "outside"
+                }
+                1 => {
+                    draw.kind = DrawKind::Indexed {
+                        index_use_index: 0,
+                        index_format: IndexFormat::Uint32,
+                        base_vertex: 0,
+                    };
+                    "IndexBuffer"
+                }
+                2 => {
+                    draw.uses[1].kind = ResourceKind::Texture;
+                    "IndexBuffer"
+                }
+                3 => {
+                    draw.uses[1].subresource = SubresourceRange::full_texture();
+                    "IndexBuffer"
+                }
+                4 => {
+                    draw.uses[1].resource_id = ResourceId::new(0);
+                    "zero"
+                }
+                5 => {
+                    draw.uses[1].byte_size = None;
+                    "explicit"
+                }
+                6 => {
+                    draw.uses[1].byte_offset = Some(2);
+                    "aligned"
+                }
+                7 => {
+                    draw.uses[1].byte_size = Some(27);
+                    "needs 28 bytes"
+                }
+                8 => {
+                    draw.uses[1].byte_offset = Some((1u64 << 53) - 4);
+                    "exact integer"
+                }
+                9 => {
+                    draw.uses[1].byte_offset = Some(u64::MAX - 3);
+                    "exact integer"
+                }
+                _ => {
+                    draw.first_vertex = u32::MAX;
+                    draw.vertex_count = u32::MAX;
+                    "needs"
+                }
             };
             let mut plan = attachment_view_test_plan(SubresourceRange::full_texture(), false);
             plan.segments[0].draws.push(draw);
             match lower_plan(&plan) {
-                Err(PlanLoweringError::InvalidIndexedDraw { segment_name, draw_id, reason }) => {
+                Err(PlanLoweringError::InvalidIndexedDraw {
+                    segment_name,
+                    draw_id,
+                    reason,
+                }) => {
                     assert_eq!((segment_name.as_str(), draw_id), ("attachment_view", 7));
                     assert!(reason.contains(expected), "case {case}: {reason}");
                 }
-                other => panic!("case {case}: expected indexed declaration rejection, got {other:?}"),
+                other => {
+                    panic!("case {case}: expected indexed declaration rejection, got {other:?}")
+                }
             }
         }
     }
 
     fn attachment_view_test_plan(view: SubresourceRange, depth: bool) -> ExecutionPlan {
         use f3d_graph::{ColorAttachment, DepthStencilAttachment, PlanSegment};
-        let mut pass = Pass::new_render(PassId::new(1), "attachment_view")
-            .with_color_attachment(ColorAttachment::new_clear(
-                ResourceId::new(10), [0.2, 0.3, 0.4, 1.0],
-            ));
+        let mut pass = Pass::new_render(PassId::new(1), "attachment_view").with_color_attachment(
+            ColorAttachment::new_clear(ResourceId::new(10), [0.2, 0.3, 0.4, 1.0]),
+        );
         if depth {
             let mut attachment = DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 0.5);
             attachment.view_subresource = view;
@@ -10406,39 +12055,70 @@ mod tests {
         use f3d_graph::ColorAttachment;
         let mut plan = attachment_view_test_plan(SubresourceRange::full_texture(), false);
         plan.segments[0].color_attachments[0].target_id = ResourceId::new(0);
-        plan.segments[0].color_attachments.push(ColorAttachment::new_load(ResourceId::new(20)));
+        plan.segments[0]
+            .color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(20)));
         let commands = lower_plan(&plan).expect("valid MRT attachment views");
-        let [GpuCommand::RenderPassMrt { color_attachments, .. }] = commands.as_slice() else {
+        let [
+            GpuCommand::RenderPassMrt {
+                color_attachments, ..
+            },
+        ] = commands.as_slice()
+        else {
             panic!("expected one MRT attachment-only pass");
         };
-        assert_eq!(color_attachments.iter().map(|color| color.target_id).collect::<Vec<_>>(), [0, 20]);
-        GpuSubmissionPacket::from_commands(commands).encode().expect("color ID zero is not an absence sentinel");
+        assert_eq!(
+            color_attachments
+                .iter()
+                .map(|color| color.target_id)
+                .collect::<Vec<_>>(),
+            [0, 20]
+        );
+        GpuSubmissionPacket::from_commands(commands)
+            .encode()
+            .expect("color ID zero is not an absence sentinel");
 
         let view = SubresourceRange::single_mip_layer(1, 0, TextureAspect::Color);
         plan.segments[0].color_attachments[1].view_subresource = view.clone();
-        assert_eq!(lower_plan(&plan), Err(PlanLoweringError::UnsupportedAttachmentView {
-            segment_name: "attachment_view".to_string(), target_id: 20,
-            attachment_aspect: TextureAspect::Color, view_subresource: view,
-        }));
+        assert_eq!(
+            lower_plan(&plan),
+            Err(PlanLoweringError::UnsupportedAttachmentView {
+                segment_name: "attachment_view".to_string(),
+                target_id: 20,
+                attachment_aspect: TextureAspect::Color,
+                view_subresource: view,
+            })
+        );
     }
 
     #[test]
     fn lower_plan_rejects_unrepresentable_attachment_views() {
         use f3d_graph::Draw;
         for depth in [false, true] {
-            let aspect = if depth { TextureAspect::DepthOnly } else { TextureAspect::Color };
-            let wrong_aspect = if depth { TextureAspect::Color } else { TextureAspect::DepthOnly };
+            let aspect = if depth {
+                TextureAspect::DepthOnly
+            } else {
+                TextureAspect::Color
+            };
+            let wrong_aspect = if depth {
+                TextureAspect::Color
+            } else {
+                TextureAspect::DepthOnly
+            };
             let mut invalid_views = vec![
                 SubresourceRange::WholeBuffer,
                 SubresourceRange::single_mip_layer(0, 0, wrong_aspect),
                 SubresourceRange::single_mip_layer(0, 0, TextureAspect::StencilOnly),
             ];
-            for (mip, mips, layer, layers) in [
-                (1, 1, 0, 1), (0, 2, 0, 1), (0, 1, 1, 1), (0, 1, 0, 2),
-            ] {
+            for (mip, mips, layer, layers) in
+                [(1, 1, 0, 1), (0, 2, 0, 1), (0, 1, 1, 1), (0, 1, 0, 2)]
+            {
                 invalid_views.push(SubresourceRange::TextureRange {
-                    mip_level_start: mip, mip_level_count: mips,
-                    array_layer_start: layer, array_layer_count: layers, aspect,
+                    mip_level_start: mip,
+                    mip_level_count: mips,
+                    array_layer_start: layer,
+                    array_layer_count: layers,
+                    aspect,
                 });
             }
             for view in invalid_views {
@@ -10455,12 +12135,15 @@ mod tests {
                         }
                     }
                     // Clear-only, bundle-first, and resolve-only passes all validate views.
-                    assert_eq!(lower_plan(&plan), Err(PlanLoweringError::UnsupportedAttachmentView {
-                        segment_name: "attachment_view".to_string(),
-                        target_id: if depth { 99 } else { 10 },
-                        attachment_aspect: aspect,
-                        view_subresource: view.clone(),
-                    }));
+                    assert_eq!(
+                        lower_plan(&plan),
+                        Err(PlanLoweringError::UnsupportedAttachmentView {
+                            segment_name: "attachment_view".to_string(),
+                            target_id: if depth { 99 } else { 10 },
+                            attachment_aspect: aspect,
+                            view_subresource: view.clone(),
+                        })
+                    );
                 }
             }
         }
@@ -10470,16 +12153,28 @@ mod tests {
     fn lower_plan_equivalent_attachment_views_preserve_packet_bytes() {
         for depth in [false, true] {
             let encode = |plan: &ExecutionPlan| {
-                GpuSubmissionPacket::from_commands(lower_plan(plan).unwrap()).encode().unwrap()
+                GpuSubmissionPacket::from_commands(lower_plan(plan).unwrap())
+                    .encode()
+                    .unwrap()
             };
-            let expected = encode(&attachment_view_test_plan(SubresourceRange::full_texture(), depth));
-            let required_aspect = if depth { TextureAspect::DepthOnly } else { TextureAspect::Color };
+            let expected = encode(&attachment_view_test_plan(
+                SubresourceRange::full_texture(),
+                depth,
+            ));
+            let required_aspect = if depth {
+                TextureAspect::DepthOnly
+            } else {
+                TextureAspect::Color
+            };
             for mips in [0, 1] {
                 for layers in [0, 1] {
                     for aspect in [TextureAspect::All, required_aspect] {
                         let view = SubresourceRange::TextureRange {
-                            mip_level_start: 0, mip_level_count: mips,
-                            array_layer_start: 0, array_layer_count: layers, aspect,
+                            mip_level_start: 0,
+                            mip_level_count: mips,
+                            array_layer_start: 0,
+                            array_layer_count: layers,
+                            aspect,
                         };
                         assert_eq!(encode(&attachment_view_test_plan(view, depth)), expected);
                     }
@@ -10493,19 +12188,26 @@ mod tests {
         for depth in [false, true] {
             let mut plan = attachment_view_test_plan(SubresourceRange::full_texture(), depth);
             assert!(lower_plan(&plan).is_ok());
-            let aspect = if depth { TextureAspect::DepthOnly } else { TextureAspect::Color };
+            let aspect = if depth {
+                TextureAspect::DepthOnly
+            } else {
+                TextureAspect::Color
+            };
             let view = SubresourceRange::single_mip_layer(1, 0, aspect);
             let mut later = attachment_view_test_plan(view.clone(), depth).segments[0].clone();
             later.pass_id = PassId::new(2);
             later.name = "later_attachment_view".to_string();
             plan.segments.push(later);
             plan.pass_count = 2;
-            assert_eq!(lower_plan(&plan), Err(PlanLoweringError::UnsupportedAttachmentView {
-                segment_name: "later_attachment_view".to_string(),
-                target_id: if depth { 99 } else { 10 },
-                attachment_aspect: aspect,
-                view_subresource: view,
-            }));
+            assert_eq!(
+                lower_plan(&plan),
+                Err(PlanLoweringError::UnsupportedAttachmentView {
+                    segment_name: "later_attachment_view".to_string(),
+                    target_id: if depth { 99 } else { 10 },
+                    attachment_aspect: aspect,
+                    view_subresource: view,
+                })
+            );
         }
     }
 
@@ -10536,7 +12238,8 @@ mod tests {
         use f3d_graph::{ColorAttachment, Pass, PassId, ResourceId};
 
         let mut p = Pass::new_render(PassId::new(1), "no_draws_pass");
-        p.color_attachments.push(ColorAttachment::new_load(ResourceId::new(10)));
+        p.color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(10)));
         let seg = f3d_graph::PlanSegment::from_pass(&p);
         let plan = ExecutionPlan {
             segments: vec![seg],
@@ -10788,7 +12491,9 @@ mod tests {
         let (zero_hi, zero_lo) = Epoch::ZERO.to_words();
         assert_eq!(zero_hi, 0);
         assert_eq!(zero_lo, 0);
-        assert!(gpu_bridge_try_publish_readback(zero_hi, zero_lo, zero_hi, zero_lo));
+        assert!(gpu_bridge_try_publish_readback(
+            zero_hi, zero_lo, zero_hi, zero_lo
+        ));
         assert!(try_publish_readback_words(0, 0, 0, 0));
 
         // 2. Arbitrary multi-word epoch reconstruction and round-trip
@@ -10815,18 +12520,26 @@ mod tests {
         let handle = Handle::<MaterialDomain>::from_raw(1, 1).expect("valid handle");
         let mut region = RegionState::new(handle);
         let (reg_hi0, reg_lo0) = region.current_epoch().to_words();
-        assert!(gpu_bridge_try_publish_readback(reg_hi0, reg_lo0, reg_hi0, reg_lo0));
+        assert!(gpu_bridge_try_publish_readback(
+            reg_hi0, reg_lo0, reg_hi0, reg_lo0
+        ));
 
         // Advance epoch via region.publish
-        let next_epoch = region.publish(Author::Js, Epoch::ZERO).expect("advance epoch");
+        let next_epoch = region
+            .publish(Author::Js, Epoch::ZERO)
+            .expect("advance epoch");
         let (reg_hi1, reg_lo1) = next_epoch.to_words();
         assert_ne!((reg_hi0, reg_lo0), (reg_hi1, reg_lo1));
 
         // Stale readback (reg_hi0, reg_lo0) against advanced region (reg_hi1, reg_lo1) -> rejected
-        assert!(!gpu_bridge_try_publish_readback(reg_hi0, reg_lo0, reg_hi1, reg_lo1));
+        assert!(!gpu_bridge_try_publish_readback(
+            reg_hi0, reg_lo0, reg_hi1, reg_lo1
+        ));
 
         // Fresh readback (reg_hi1, reg_lo1) against advanced region (reg_hi1, reg_lo1) -> accepted
-        assert!(gpu_bridge_try_publish_readback(reg_hi1, reg_lo1, reg_hi1, reg_lo1));
+        assert!(gpu_bridge_try_publish_readback(
+            reg_hi1, reg_lo1, reg_hi1, reg_lo1
+        ));
     }
 
     #[test]
@@ -11001,7 +12714,9 @@ mod tests {
             other => panic!("expected CopyTextureToBuffer at command 14, got {other:?}"),
         }
 
-        let positive_bytes = positive_packet.encode().expect("encode bundle positive packet");
+        let positive_bytes = positive_packet
+            .encode()
+            .expect("encode bundle positive packet");
         assert!(!positive_bytes.is_empty());
         let exported_bytes = gpu_bridge_build_bundle_direct_draw_packet();
         assert_eq!(positive_bytes, exported_bytes);
@@ -11021,7 +12736,11 @@ mod tests {
 
             // Command 0: CreateBuffer uniform (id 1, size 512, UNIFORM | COPY_DST)
             match &commands[0] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 1);
                     assert_eq!(*size, 512);
                     assert_eq!(*usage, BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST);
@@ -11031,7 +12750,11 @@ mod tests {
 
             // Command 1: WriteBuffer uniform (512 bytes)
             match &commands[1] {
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
                     assert_eq!(*buffer_id, 1);
                     assert_eq!(*offset, 0);
                     assert_eq!(data.len(), 512);
@@ -11041,7 +12764,11 @@ mod tests {
 
             // Command 2: CreateBuffer vb1 (Triangle 1, bundle, id 2)
             match &commands[2] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 2);
                     assert_eq!(*size, (3 * VertexPosUv::BYTE_SIZE) as u32);
                     assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -11051,7 +12778,11 @@ mod tests {
 
             // Command 3: WriteBuffer vb1 (60 bytes)
             match &commands[3] {
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
                     assert_eq!(*buffer_id, 2);
                     assert_eq!(*offset, 0);
                     assert_eq!(data.len(), 3 * VertexPosUv::BYTE_SIZE);
@@ -11061,7 +12792,11 @@ mod tests {
 
             // Command 4: CreateBuffer vb2 (Triangle 2, direct, id 3)
             match &commands[4] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 3);
                     assert_eq!(*size, (3 * VertexPosUv::BYTE_SIZE) as u32);
                     assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -11071,7 +12806,11 @@ mod tests {
 
             // Command 5: WriteBuffer vb2 (60 bytes)
             match &commands[5] {
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
                     assert_eq!(*buffer_id, 3);
                     assert_eq!(*offset, 0);
                     assert_eq!(data.len(), 3 * VertexPosUv::BYTE_SIZE);
@@ -11081,19 +12820,32 @@ mod tests {
 
             // Command 6: CreateTexture target (id 10, 64x64 RGBA8Unorm)
             match &commands[6] {
-                GpuCommand::CreateTexture { texture_id, width, height, format, usage } => {
+                GpuCommand::CreateTexture {
+                    texture_id,
+                    width,
+                    height,
+                    format,
+                    usage,
+                } => {
                     assert_eq!(*texture_id, 10);
                     assert_eq!(*width, 64);
                     assert_eq!(*height, 64);
                     assert_eq!(*format, TARGET_FORMAT_RGBA8UNORM);
-                    assert_eq!(*usage, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC);
+                    assert_eq!(
+                        *usage,
+                        TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC
+                    );
                 }
                 other => panic!("expected CreateTexture at index 6, got {other:?}"),
             }
 
             // Command 7: CreateBuffer readback (id 20, 256 * 64)
             match &commands[7] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 20);
                     assert_eq!(*size, 256 * 64);
                     assert_eq!(*usage, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
@@ -11103,7 +12855,13 @@ mod tests {
 
             // Command 8: CreatePipeline (flat color shader, id 200)
             match &commands[8] {
-                GpuCommand::CreatePipeline { pipeline_id, target_format, has_vertex_buffer, has_uniform_buffer, .. } => {
+                GpuCommand::CreatePipeline {
+                    pipeline_id,
+                    target_format,
+                    has_vertex_buffer,
+                    has_uniform_buffer,
+                    ..
+                } => {
                     assert_eq!(*pipeline_id, 200);
                     assert_eq!(*target_format, TARGET_FORMAT_RGBA8UNORM);
                     assert!(*has_vertex_buffer);
@@ -11192,7 +12950,9 @@ mod tests {
                     assert_eq!(*store_op, STORE_OP_STORE);
                     assert_eq!(*pass_flags, PASS_FLAG_NONE);
                 }
-                other => panic!("expected RenderPass pre-bundle direct draw at index 11, got {other:?}"),
+                other => {
+                    panic!("expected RenderPass pre-bundle direct draw at index 11, got {other:?}")
+                }
             }
 
             // Command 12: ExecuteBundles ([1] if !empty_bundles else [])
@@ -11235,7 +12995,9 @@ mod tests {
                     assert_eq!(*store_op, STORE_OP_STORE);
                     assert_eq!(*pass_flags, PASS_FLAG_NONE);
                 }
-                other => panic!("expected RenderPass post-bundle direct draw at index 13, got {other:?}"),
+                other => {
+                    panic!("expected RenderPass post-bundle direct draw at index 13, got {other:?}")
+                }
             }
 
             // Command 14: CopyTextureToBuffer, texture 10 -> buffer 20, 64x64
@@ -11304,7 +13066,10 @@ mod tests {
             // Encode succeeds and encoded opcode sequence matches the command list
             let encoded = packet.encode().expect("encode must succeed");
             assert!(!encoded.is_empty());
-            assert_eq!(encoded, f3d_build_bundle_direct_warm_cache_packet(empty_bundles));
+            assert_eq!(
+                encoded,
+                f3d_build_bundle_direct_warm_cache_packet(empty_bundles)
+            );
 
             let cmd_count = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) as usize;
             assert_eq!(cmd_count, 15);
@@ -11325,7 +13090,9 @@ mod tests {
                     OPCODE_COPY_TEXTURE_TO_BUFFER => cursor += 24,
                     OPCODE_RECORD_BUNDLE => cursor += 28,
                     OPCODE_EXECUTE_BUNDLES => {
-                        let count = u32::from_le_bytes(encoded[cursor..cursor + 4].try_into().unwrap()) as usize;
+                        let count =
+                            u32::from_le_bytes(encoded[cursor..cursor + 4].try_into().unwrap())
+                                as usize;
                         cursor += 4 + count * 4;
                     }
                     other => panic!("unknown opcode {other}"),
@@ -11377,7 +13144,9 @@ mod tests {
 
         let mut graph = PassGraph::new();
         graph.add_pass(pass).expect("add pass");
-        let plan = graph.compile(None).expect("compile plan with bundle then direct draw");
+        let plan = graph
+            .compile(None)
+            .expect("compile plan with bundle then direct draw");
 
         let commands = lower_plan(&plan).expect("lower plan with bundle then direct draw");
         // Single-pass command shape: pass opener (vertex_count: 0) -> execute bundles -> direct draw
@@ -11498,7 +13267,13 @@ mod tests {
 
         // Command 14: CopyTextureToBuffer
         match &commands[14] {
-            GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, .. } => {
+            GpuCommand::CopyTextureToBuffer {
+                texture_id,
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*width, 64);
@@ -11663,7 +13438,10 @@ mod tests {
         // Out of bounds release_and_advance yields IndexOutOfBounds with exact capacity (peer review 6524)
         assert_eq!(
             table.release_and_advance(999),
-            Err(HandleError::IndexOutOfBounds { index: 999, capacity: 43 })
+            Err(HandleError::IndexOutOfBounds {
+                index: 999,
+                capacity: 43
+            })
         );
 
         // Reset global table to clean state upon test completion
@@ -11745,7 +13523,9 @@ mod tests {
         let current_gen = gpu_bridge_borrow_growth_generation();
         let panic_result = std::panic::catch_unwind(|| {
             with_global_borrow_scope(|_scope| {
-                panic!("simulated panic to test poisoned mutex recovery in with_global_borrow_scope");
+                panic!(
+                    "simulated panic to test poisoned mutex recovery in with_global_borrow_scope"
+                );
             });
         });
         assert!(panic_result.is_err());
@@ -11761,8 +13541,14 @@ mod tests {
         for &idx in &[0, 5, 10, 15] {
             valid_64[idx * 4..(idx + 1) * 4].copy_from_slice(&1.0f32.to_le_bytes());
         }
-        assert_eq!(gpu_bridge_validate_affine_rows(valid_64.clone()), LAYOUT_VALIDATION_OK);
-        assert_eq!(f3d_validate_affine_rows(valid_64.clone()), LAYOUT_VALIDATION_OK);
+        assert_eq!(
+            gpu_bridge_validate_affine_rows(valid_64.clone()),
+            LAYOUT_VALIDATION_OK
+        );
+        assert_eq!(
+            f3d_validate_affine_rows(valid_64.clone()),
+            LAYOUT_VALIDATION_OK
+        );
         assert_eq!(validate_affine_rows(&valid_64), Ok(()));
 
         // 2. Valid 64-byte matrix with non-zero translation (tx=12.5, ty=-4.0, tz=100.0 at e[12..15]): passes (0)
@@ -11770,8 +13556,14 @@ mod tests {
         valid_64_trans[12 * 4..13 * 4].copy_from_slice(&12.5f32.to_le_bytes());
         valid_64_trans[13 * 4..14 * 4].copy_from_slice(&(-4.0f32).to_le_bytes());
         valid_64_trans[14 * 4..15 * 4].copy_from_slice(&100.0f32.to_le_bytes());
-        assert_eq!(gpu_bridge_validate_affine_rows(valid_64_trans.clone()), LAYOUT_VALIDATION_OK);
-        assert_eq!(f3d_validate_affine_rows(valid_64_trans.clone()), LAYOUT_VALIDATION_OK);
+        assert_eq!(
+            gpu_bridge_validate_affine_rows(valid_64_trans.clone()),
+            LAYOUT_VALIDATION_OK
+        );
+        assert_eq!(
+            f3d_validate_affine_rows(valid_64_trans.clone()),
+            LAYOUT_VALIDATION_OK
+        );
         assert_eq!(validate_affine_rows(&valid_64_trans), Ok(()));
 
         // 3. Non-affine 64-byte matrix with perspective term at e[3]: rejected with code 2 (NonAffineMatrix)
@@ -11827,8 +13619,14 @@ mod tests {
         for &idx in &[0, 5, 10] {
             valid_48[idx * 4..(idx + 1) * 4].copy_from_slice(&1.0f32.to_le_bytes());
         }
-        assert_eq!(gpu_bridge_validate_affine_rows(valid_48.clone()), LAYOUT_VALIDATION_OK);
-        assert_eq!(f3d_validate_affine_rows(valid_48.clone()), LAYOUT_VALIDATION_OK);
+        assert_eq!(
+            gpu_bridge_validate_affine_rows(valid_48.clone()),
+            LAYOUT_VALIDATION_OK
+        );
+        assert_eq!(
+            f3d_validate_affine_rows(valid_48.clone()),
+            LAYOUT_VALIDATION_OK
+        );
         assert_eq!(validate_affine_rows(&valid_48), Ok(()));
 
         // 8. Valid 48-byte AffineRows wire record with non-zero translation (tx=12.5 at float 3, ty=-4.0 at float 7, tz=100.0 at float 11): MUST pass (0)
@@ -11836,8 +13634,14 @@ mod tests {
         valid_48_trans[3 * 4..4 * 4].copy_from_slice(&12.5f32.to_le_bytes());
         valid_48_trans[7 * 4..8 * 4].copy_from_slice(&(-4.0f32).to_le_bytes());
         valid_48_trans[11 * 4..12 * 4].copy_from_slice(&100.0f32.to_le_bytes());
-        assert_eq!(gpu_bridge_validate_affine_rows(valid_48_trans.clone()), LAYOUT_VALIDATION_OK);
-        assert_eq!(f3d_validate_affine_rows(valid_48_trans.clone()), LAYOUT_VALIDATION_OK);
+        assert_eq!(
+            gpu_bridge_validate_affine_rows(valid_48_trans.clone()),
+            LAYOUT_VALIDATION_OK
+        );
+        assert_eq!(
+            f3d_validate_affine_rows(valid_48_trans.clone()),
+            LAYOUT_VALIDATION_OK
+        );
         assert_eq!(validate_affine_rows(&valid_48_trans), Ok(()));
 
         // 9. Non-affine 48-byte AffineRows wire record with NaN translation element: rejected with code 2 (NonAffineMatrix)
@@ -11860,7 +13664,10 @@ mod tests {
         );
         assert_eq!(
             validate_affine_rows(&too_small),
-            Err(LayoutError::BufferTooSmall { required: 48, provided: 32 })
+            Err(LayoutError::BufferTooSmall {
+                required: 48,
+                provided: 32
+            })
         );
 
         // 11. Intermediate invalid length (48 < len < 64): rejected with code 1 (BufferTooSmall for 64)
@@ -11871,7 +13678,10 @@ mod tests {
         );
         assert_eq!(
             validate_affine_rows(&mid_len),
-            Err(LayoutError::BufferTooSmall { required: 64, provided: 56 })
+            Err(LayoutError::BufferTooSmall {
+                required: 64,
+                provided: 56
+            })
         );
 
         // 12. Incompatible oversized buffer (> 64 bytes): rejected with code 4 (IncompatibleTargetLayout)
@@ -11882,7 +13692,10 @@ mod tests {
         );
         assert_eq!(
             validate_affine_rows(&oversized),
-            Err(LayoutError::IncompatibleTargetLayout { target_size: 64, source_size: 72 })
+            Err(LayoutError::IncompatibleTargetLayout {
+                target_size: 64,
+                source_size: 72
+            })
         );
     }
 
@@ -11897,7 +13710,11 @@ mod tests {
 
         // Command 0: Create uniform buffer 1 (size 256)
         match &packet.commands[0] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*size, 256);
                 assert_eq!(*usage, BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST);
@@ -11907,7 +13724,11 @@ mod tests {
 
         // Command 1: Write uniform buffer 1 (offset 0, 256 bytes, first 48 bytes are AffineRows)
         match &packet.commands[1] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 256);
@@ -11927,7 +13748,11 @@ mod tests {
 
         // Command 2: Create vertex buffer 2
         match &packet.commands[2] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 2);
                 assert_eq!(*size, 60); // 3 * 20 bytes
                 assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -11937,7 +13762,11 @@ mod tests {
 
         // Command 3: Write vertex buffer 2
         match &packet.commands[3] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 2);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 60);
@@ -11947,7 +13776,13 @@ mod tests {
 
         // Command 4: Create target texture 10 (64x64 RGBA8Unorm)
         match &packet.commands[4] {
-            GpuCommand::CreateTexture { texture_id, width, height, format, .. } => {
+            GpuCommand::CreateTexture {
+                texture_id,
+                width,
+                height,
+                format,
+                ..
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*width, 64);
                 assert_eq!(*height, 64);
@@ -11958,7 +13793,9 @@ mod tests {
 
         // Command 5: Create readback buffer 20 (size 16384)
         match &packet.commands[5] {
-            GpuCommand::CreateBuffer { buffer_id, size, .. } => {
+            GpuCommand::CreateBuffer {
+                buffer_id, size, ..
+            } => {
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*size, 16384);
             }
@@ -11967,7 +13804,13 @@ mod tests {
 
         // Command 6: Create pipeline 200 with uniform_size 48 and vertex_stride 20
         match &packet.commands[6] {
-            GpuCommand::CreatePipeline { pipeline_id, uniform_size, vertex_stride, wgsl_code, .. } => {
+            GpuCommand::CreatePipeline {
+                pipeline_id,
+                uniform_size,
+                vertex_stride,
+                wgsl_code,
+                ..
+            } => {
                 assert_eq!(*pipeline_id, 200);
                 assert_eq!(*uniform_size, 48);
                 assert_eq!(*vertex_stride, 20);
@@ -11981,7 +13824,16 @@ mod tests {
 
         // Command 7: RenderPass drawing 3 vertices
         match &packet.commands[7] {
-            GpuCommand::RenderPass { target_id, pipeline_id, vertex_buffer_id, vertex_count, uniform_buffer_id, uniform_dynamic_offset, clear_color, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                pipeline_id,
+                vertex_buffer_id,
+                vertex_count,
+                uniform_buffer_id,
+                uniform_dynamic_offset,
+                clear_color,
+                ..
+            } => {
                 assert_eq!(*target_id, 10);
                 assert_eq!(*pipeline_id, 200);
                 assert_eq!(*vertex_buffer_id, 2);
@@ -11995,7 +13847,13 @@ mod tests {
 
         // Command 8: CopyTextureToBuffer
         match &packet.commands[8] {
-            GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, .. } => {
+            GpuCommand::CopyTextureToBuffer {
+                texture_id,
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*width, 64);
@@ -12050,7 +13908,11 @@ mod tests {
 
             // Command 0: CreateBuffer uniform 1 (size 256, UNIFORM | COPY_DST)
             match &commands[0] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 1);
                     assert_eq!(*size, 256);
                     assert_eq!(*usage, BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST);
@@ -12060,7 +13922,11 @@ mod tests {
 
             // Command 1: WriteBuffer uniform 1 (256 bytes, first 48 bytes are AffineRows, MUST BE IDENTICAL for both variants)
             match &commands[1] {
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
                     assert_eq!(*buffer_id, 1);
                     assert_eq!(*offset, 0);
                     assert_eq!(data.len(), 256);
@@ -12077,7 +13943,11 @@ mod tests {
 
             // Command 2: CreateBuffer vb 2 (size 60, VERTEX | COPY_DST)
             match &commands[2] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 2);
                     assert_eq!(*size, 60);
                     assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -12087,7 +13957,11 @@ mod tests {
 
             // Command 3: WriteBuffer vb 2 (60 bytes)
             match &commands[3] {
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
                     assert_eq!(*buffer_id, 2);
                     assert_eq!(*offset, 0);
                     assert_eq!(data.len(), 60);
@@ -12097,19 +13971,32 @@ mod tests {
 
             // Command 4: CreateTexture target 10 (64x64 RGBA8Unorm)
             match &commands[4] {
-                GpuCommand::CreateTexture { texture_id, width, height, format, usage } => {
+                GpuCommand::CreateTexture {
+                    texture_id,
+                    width,
+                    height,
+                    format,
+                    usage,
+                } => {
                     assert_eq!(*texture_id, 10);
                     assert_eq!(*width, 64);
                     assert_eq!(*height, 64);
                     assert_eq!(*format, TARGET_FORMAT_RGBA8UNORM);
-                    assert_eq!(*usage, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC);
+                    assert_eq!(
+                        *usage,
+                        TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC
+                    );
                 }
                 other => panic!("expected CreateTexture at index 4, got {other:?}"),
             }
 
             // Command 5: CreateBuffer readback 20 (size 16384)
             match &commands[5] {
-                GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+                GpuCommand::CreateBuffer {
+                    buffer_id,
+                    size,
+                    usage,
+                } => {
                     assert_eq!(*buffer_id, 20);
                     assert_eq!(*size, 16384);
                     assert_eq!(*usage, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
@@ -12143,7 +14030,9 @@ mod tests {
                         assert_eq!(*uniform_size, 48);
                         assert!(wgsl_code.contains("struct AffineRows"));
                         assert!(wgsl_code.contains("var<uniform> transform: AffineRows;"));
-                        assert!(wgsl_code.contains("transform_affine_point(transform, in.position)"));
+                        assert!(
+                            wgsl_code.contains("transform_affine_point(transform, in.position)")
+                        );
                     }
                 }
                 other => panic!("expected CreatePipeline at index 6, got {other:?}"),
@@ -12181,7 +14070,13 @@ mod tests {
 
             // Command 8: CopyTextureToBuffer
             match &commands[8] {
-                GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, epoch } => {
+                GpuCommand::CopyTextureToBuffer {
+                    texture_id,
+                    buffer_id,
+                    width,
+                    height,
+                    epoch,
+                } => {
                     assert_eq!(*texture_id, 10);
                     assert_eq!(*buffer_id, 20);
                     assert_eq!(*width, 64);
@@ -12194,7 +14089,10 @@ mod tests {
             // Binary packet encoding assertions and opcode walker bounded by cmd_count
             let encoded = packet.encode().expect("encode must succeed");
             assert!(!encoded.is_empty());
-            assert_eq!(encoded, f3d_build_affine_rows_layout_counterexample_packet(wrong_mat4x3));
+            assert_eq!(
+                encoded,
+                f3d_build_affine_rows_layout_counterexample_packet(wrong_mat4x3)
+            );
 
             let cmd_count = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) as usize;
             assert_eq!(cmd_count, 9);
@@ -12215,7 +14113,9 @@ mod tests {
                     OPCODE_COPY_TEXTURE_TO_BUFFER => cursor += 24,
                     OPCODE_RECORD_BUNDLE => cursor += 28,
                     OPCODE_EXECUTE_BUNDLES => {
-                        let count = u32::from_le_bytes(encoded[cursor..cursor + 4].try_into().unwrap()) as usize;
+                        let count =
+                            u32::from_le_bytes(encoded[cursor..cursor + 4].try_into().unwrap())
+                                as usize;
                         cursor += 4 + count * 4;
                     }
                     other => panic!("unknown opcode {other}"),
@@ -12282,8 +14182,12 @@ mod tests {
         assert!(f3d_build_affine_rows_batch_packet(&[1.0; 12], u32::MAX / 4, 1).is_err());
 
         // 2. Distinct 2-transform batch upload & padding proof
-        let row0 = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-        let row1 = [0.5f32, 0.0, 0.0, 0.25, 0.0, 0.5, 0.0, -0.25, 0.0, 0.0, 1.0, 0.0];
+        let row0 = [
+            1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let row1 = [
+            0.5f32, 0.0, 0.0, 0.25, 0.0, 0.5, 0.0, -0.25, 0.0, 0.0, 1.0, 0.0,
+        ];
         let mut row0_bytes = [0u8; 48];
         for (j, &val) in row0.iter().enumerate() {
             row0_bytes[j * 4..j * 4 + 4].copy_from_slice(&val.to_le_bytes());
@@ -12296,27 +14200,44 @@ mod tests {
         two_rows.extend_from_slice(&row0);
         two_rows.extend_from_slice(&row1);
 
-        let packet = build_affine_rows_batch_submission(&two_rows, 64, 64).expect("valid 2-row batch");
+        let packet =
+            build_affine_rows_batch_submission(&two_rows, 64, 64).expect("valid 2-row batch");
         assert_eq!(packet.commands.len(), 7 + 2 + 1); // 7 setup + 2 draws + 1 copy = 10 commands
 
         // Check uniform buffer upload: exact LE bytes for each row and zero padding
         match &packet.commands[1] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 2 * 256);
                 // Exact LE bytes serialization match for each input row
                 assert_eq!(&data[0..48], &row0_bytes[..]);
                 assert_eq!(&data[256..304], &row1_bytes[..]);
-                assert!(data[48..256].iter().all(|&b| b == 0), "slot 0 padding must be zero");
-                assert!(data[304..512].iter().all(|&b| b == 0), "slot 1 padding must be zero");
+                assert!(
+                    data[48..256].iter().all(|&b| b == 0),
+                    "slot 0 padding must be zero"
+                );
+                assert!(
+                    data[304..512].iter().all(|&b| b == 0),
+                    "slot 1 padding must be zero"
+                );
             }
             other => panic!("expected WriteBuffer for uniform, got {other:?}"),
         }
 
         // Check draws: single render pass, pipeline 100, dynamic offsets
         match &packet.commands[7] {
-            GpuCommand::RenderPass { pipeline_id, uniform_dynamic_offset, pass_flags, load_op, .. } => {
+            GpuCommand::RenderPass {
+                pipeline_id,
+                uniform_dynamic_offset,
+                pass_flags,
+                load_op,
+                ..
+            } => {
                 assert_eq!(*pipeline_id, 100);
                 assert_eq!(*uniform_dynamic_offset, 0);
                 assert_eq!(*pass_flags, PASS_FLAG_NEW_PASS);
@@ -12325,7 +14246,13 @@ mod tests {
             other => panic!("expected RenderPass draw 0, got {other:?}"),
         }
         match &packet.commands[8] {
-            GpuCommand::RenderPass { pipeline_id, uniform_dynamic_offset, pass_flags, load_op, .. } => {
+            GpuCommand::RenderPass {
+                pipeline_id,
+                uniform_dynamic_offset,
+                pass_flags,
+                load_op,
+                ..
+            } => {
                 assert_eq!(*pipeline_id, 100);
                 assert_eq!(*uniform_dynamic_offset, 256);
                 assert_eq!(*pass_flags, PASS_FLAG_NONE);
@@ -12340,7 +14267,8 @@ mod tests {
             let offset = i * 12;
             four_thousand_rows[offset..offset + 12].copy_from_slice(&row0);
         }
-        let packet_4000 = build_affine_rows_batch_submission(&four_thousand_rows, 256, 256).expect("valid 4000-row batch");
+        let packet_4000 = build_affine_rows_batch_submission(&four_thousand_rows, 256, 256)
+            .expect("valid 4000-row batch");
         assert_eq!(packet_4000.commands.len(), 7 + 4000 + 1); // 4008 commands
 
         match &packet_4000.commands[0] {
@@ -12370,7 +14298,12 @@ mod tests {
 
         // 2. Packing default values produces identical raw integer values
         assert_eq!(
-            pack_target_type(TARGET_OFFSCREEN, LOAD_OP_CLEAR, STORE_OP_STORE, PASS_FLAG_NONE),
+            pack_target_type(
+                TARGET_OFFSCREEN,
+                LOAD_OP_CLEAR,
+                STORE_OP_STORE,
+                PASS_FLAG_NONE
+            ),
             0
         );
         assert_eq!(
@@ -12379,7 +14312,12 @@ mod tests {
         );
 
         // 3. Packing explicit LoadOp::Load, StoreOp::Store, and PASS_FLAG_NEW_PASS round-trips exactly
-        let packed = pack_target_type(TARGET_OFFSCREEN, LOAD_OP_LOAD, STORE_OP_STORE, PASS_FLAG_NEW_PASS);
+        let packed = pack_target_type(
+            TARGET_OFFSCREEN,
+            LOAD_OP_LOAD,
+            STORE_OP_STORE,
+            PASS_FLAG_NEW_PASS,
+        );
         assert_eq!(unpack_target_kind(packed), TARGET_OFFSCREEN);
         assert_eq!(unpack_load_op(packed), LOAD_OP_LOAD);
         assert_eq!(unpack_store_op(packed), STORE_OP_STORE);
@@ -12387,7 +14325,12 @@ mod tests {
         assert_ne!(packed, 0);
 
         // 4. Packing DontCare and Discard flags round-trips
-        let packed_discard = pack_target_type(TARGET_CANVAS, LOAD_OP_DONT_CARE, STORE_OP_DISCARD, PASS_FLAG_NONE);
+        let packed_discard = pack_target_type(
+            TARGET_CANVAS,
+            LOAD_OP_DONT_CARE,
+            STORE_OP_DISCARD,
+            PASS_FLAG_NONE,
+        );
         assert_eq!(unpack_target_kind(packed_discard), TARGET_CANVAS);
         assert_eq!(unpack_load_op(packed_discard), LOAD_OP_DONT_CARE);
         assert_eq!(unpack_store_op(packed_discard), STORE_OP_DISCARD);
@@ -12400,9 +14343,15 @@ mod tests {
         assert!(validate_target_type(packed_discard));
 
         assert!(validate_target_type(TARGET_DEPTH_ONLY));
-        assert_eq!(unpack_target_kind(pack_target_type(
-            TARGET_DEPTH_ONLY, LOAD_OP_LOAD, STORE_OP_STORE, PASS_FLAG_NEW_PASS,
-        )), TARGET_DEPTH_ONLY);
+        assert_eq!(
+            unpack_target_kind(pack_target_type(
+                TARGET_DEPTH_ONLY,
+                LOAD_OP_LOAD,
+                STORE_OP_STORE,
+                PASS_FLAG_NEW_PASS,
+            )),
+            TARGET_DEPTH_ONLY
+        );
         assert!(!validate_target_type(3)); // target_kind > 2
         assert!(!validate_target_type(0x0300)); // load_op > 2
         assert!(!validate_target_type(0x020000)); // store_op > 1
@@ -12436,7 +14385,9 @@ mod tests {
 
         // Pass 2: Resumed pass on Target 10 with LoadOp::Load, containing 2 draws
         let mut pass2 = Pass::new_render(PassId::new(3), "outer_resumed");
-        pass2.color_attachments.push(ColorAttachment::new_load(ResourceId::new(10)));
+        pass2
+            .color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(10)));
         pass2.draws.push(Draw::new(3, 100, 3, 0, Vec::new()));
         pass2.draws.push(Draw::new(4, 100, 3, 256, Vec::new()));
 
@@ -12563,8 +14514,10 @@ mod tests {
         let check_cmd = |offset: usize| -> (u32, u32) {
             let opcode = u16::from_le_bytes([encoded[offset], encoded[offset + 1]]);
             assert_eq!(opcode, OPCODE_RENDER_PASS);
-            let raw_target_type = u32::from_le_bytes(encoded[offset + 2..offset + 6].try_into().unwrap());
-            let target_id = u32::from_le_bytes(encoded[offset + 6..offset + 10].try_into().unwrap());
+            let raw_target_type =
+                u32::from_le_bytes(encoded[offset + 2..offset + 6].try_into().unwrap());
+            let target_id =
+                u32::from_le_bytes(encoded[offset + 6..offset + 10].try_into().unwrap());
             (raw_target_type, target_id)
         };
 
@@ -12629,13 +14582,37 @@ mod tests {
         };
 
         let commands = lower_plan(&plan).expect("MRT plan lowers");
-        let [GpuCommand::RenderPassMrt { color_attachments, depth_attachment, pipeline_id,
-            vertex_count, pass_flags, .. }] = commands.as_slice() else { panic!("Expected one MRT draw"); };
-        assert_eq!(color_attachments.iter().map(|color| color.target_id).collect::<Vec<_>>(), vec![10, 11]);
+        let [
+            GpuCommand::RenderPassMrt {
+                color_attachments,
+                depth_attachment,
+                pipeline_id,
+                vertex_count,
+                pass_flags,
+                ..
+            },
+        ] = commands.as_slice()
+        else {
+            panic!("Expected one MRT draw");
+        };
+        assert_eq!(
+            color_attachments
+                .iter()
+                .map(|color| color.target_id)
+                .collect::<Vec<_>>(),
+            vec![10, 11]
+        );
         assert_eq!(color_attachments[1].clear_color, [1.0, 0.0, 0.0, 1.0]);
-        assert_eq!((*pipeline_id, *vertex_count, *pass_flags), (100, 3, PASS_FLAG_NEW_PASS));
+        assert_eq!(
+            (*pipeline_id, *vertex_count, *pass_flags),
+            (100, 3, PASS_FLAG_NEW_PASS)
+        );
         assert!(depth_attachment.is_none());
-        assert!(GpuSubmissionPacket::from_commands(commands).encode().is_ok());
+        assert!(
+            GpuSubmissionPacket::from_commands(commands)
+                .encode()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -12650,9 +14627,8 @@ mod tests {
         // multisampled source is discarded after resolving.
         for with_draw in [false, true] {
             for store_op in [StoreOp::Store, StoreOp::Discard] {
-                let mut attachment = ColorAttachment::new_clear(
-                    ResourceId::new(10), [1.0, 0.0, 0.0, 1.0],
-                );
+                let mut attachment =
+                    ColorAttachment::new_clear(ResourceId::new(10), [1.0, 0.0, 0.0, 1.0]);
                 attachment.resolve_target = Some(ResourceId::new(11));
                 attachment.store_op = store_op;
                 let mut pass = Pass::new_render(PassId::new(1), "resolve_pass")
@@ -12683,7 +14659,8 @@ mod tests {
             let packet = build_multisample_submission(mode).unwrap();
             let bytes = packet.encode().unwrap();
             let u32_at = |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-            let opcode_at = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
+            let opcode_at =
+                |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
             assert_eq!(u32_at(8), if mode == 0 { 5 } else { 6 });
             assert_eq!(opcode_at(16), OPCODE_CREATE_TEXTURE_MULTISAMPLED);
             assert_eq!(u32_at(18), 810);
@@ -12691,7 +14668,9 @@ mod tests {
             assert_eq!(opcode_at(42), OPCODE_CREATE_TEXTURE);
             assert_eq!(u32_at(44), 811);
             assert_eq!(opcode_at(64), OPCODE_CREATE_BUFFER);
-            let render_start = if mode == 0 { 78 } else {
+            let render_start = if mode == 0 {
+                78
+            } else {
                 assert_eq!(opcode_at(78), OPCODE_CREATE_PIPELINE_MULTISAMPLED);
                 assert_eq!(u32_at(112), 4);
                 116
@@ -12717,19 +14696,31 @@ mod tests {
                 let mut command = packet.commands()[index].clone();
                 match &mut command {
                     GpuCommand::CreateTextureMultisampled { sample_count, .. }
-                    | GpuCommand::CreatePipelineMultisampled { sample_count, .. } => *sample_count = count,
+                    | GpuCommand::CreatePipelineMultisampled { sample_count, .. } => {
+                        *sample_count = count
+                    }
                     _ => panic!("expected multisampled allocation"),
                 }
-                assert!(GpuSubmissionPacket::from_commands(vec![command]).encode().is_err());
+                assert!(
+                    GpuSubmissionPacket::from_commands(vec![command])
+                        .encode()
+                        .is_err()
+                );
             }
         }
         for destination in [0, 810] {
             let mut command = packet.commands()[4].clone();
             match &mut command {
-                GpuCommand::RenderPassResolve { resolve_target_id, .. } => *resolve_target_id = destination,
+                GpuCommand::RenderPassResolve {
+                    resolve_target_id, ..
+                } => *resolve_target_id = destination,
                 _ => panic!("expected resolve command"),
             }
-            assert!(GpuSubmissionPacket::from_commands(vec![command]).encode().is_err());
+            assert!(
+                GpuSubmissionPacket::from_commands(vec![command])
+                    .encode()
+                    .is_err()
+            );
         }
     }
 
@@ -12744,11 +14735,12 @@ mod tests {
                 ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4])
             };
             color.resolve_target = Some(ResourceId::new(11));
-            let mut pass = Pass::new_render(PassId::new(1), combination)
-                .with_color_attachment(color);
+            let mut pass =
+                Pass::new_render(PassId::new(1), combination).with_color_attachment(color);
             if combination.contains("depth") {
                 pass.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(
-                    ResourceId::new(12), 1.0,
+                    ResourceId::new(12),
+                    1.0,
                 ));
             }
             if combination.contains("bundle") {
@@ -12762,28 +14754,50 @@ mod tests {
                 split_reasons: Vec::new(),
             };
             if combination == "canvas" {
-                assert_eq!(lower_plan(&plan), Err(PlanLoweringError::UnsupportedResolveTarget {
-                    segment_name: combination.to_string(), resolve_target: 11,
-                }));
+                assert_eq!(
+                    lower_plan(&plan),
+                    Err(PlanLoweringError::UnsupportedResolveTarget {
+                        segment_name: combination.to_string(),
+                        resolve_target: 11,
+                    })
+                );
                 continue;
             }
             let commands = lower_plan(&plan).unwrap();
             if combination.contains("depth") {
-                assert!(matches!(commands[0], GpuCommand::RenderPassDepthResolve {
-                    target_id: 10, depth_target_id: 12, resolve_target_id: 11,
-                    depth_load_op: LOAD_OP_CLEAR, depth_store_op: STORE_OP_STORE,
-                    vertex_count: 0, pass_flags: PASS_FLAG_NEW_PASS, ..
-                }));
+                assert!(matches!(
+                    commands[0],
+                    GpuCommand::RenderPassDepthResolve {
+                        target_id: 10,
+                        depth_target_id: 12,
+                        resolve_target_id: 11,
+                        depth_load_op: LOAD_OP_CLEAR,
+                        depth_store_op: STORE_OP_STORE,
+                        vertex_count: 0,
+                        pass_flags: PASS_FLAG_NEW_PASS,
+                        ..
+                    }
+                ));
             } else {
-                assert!(matches!(commands[0], GpuCommand::RenderPassResolve {
-                    target_id: 10, resolve_target_id: 11, vertex_count: 0,
-                    pass_flags: PASS_FLAG_NEW_PASS, ..
-                }));
+                assert!(matches!(
+                    commands[0],
+                    GpuCommand::RenderPassResolve {
+                        target_id: 10,
+                        resolve_target_id: 11,
+                        vertex_count: 0,
+                        pass_flags: PASS_FLAG_NEW_PASS,
+                        ..
+                    }
+                ));
             }
             if combination.contains("bundle") {
-                assert!(matches!(&commands[1], GpuCommand::ExecuteBundles { bundle_ids } if bundle_ids == &[100]));
+                assert!(
+                    matches!(&commands[1], GpuCommand::ExecuteBundles { bundle_ids } if bundle_ids == &[100])
+                );
             }
-            GpuSubmissionPacket::from_commands(commands).encode().unwrap();
+            GpuSubmissionPacket::from_commands(commands)
+                .encode()
+                .unwrap();
         }
     }
 
@@ -12793,57 +14807,117 @@ mod tests {
             let packet = build_multisample_submission(mode).unwrap();
             let bytes = packet.encode().unwrap();
             assert_eq!(f3d_build_multisample_packet(mode).unwrap(), bytes);
-            let depth_pipeline = packet.commands().iter().find(|command|
-                matches!(command, GpuCommand::CreatePipelineDepthMultisampled { .. }));
+            let depth_pipeline = packet.commands().iter().find(|command| {
+                matches!(command, GpuCommand::CreatePipelineDepthMultisampled { .. })
+            });
             assert_eq!(depth_pipeline.is_some(), mode != 4);
             if let Some(pipeline) = depth_pipeline {
-                let pipeline_bytes = GpuSubmissionPacket::from_commands(vec![pipeline.clone()]).encode().unwrap();
-                assert_eq!(u16::from_le_bytes(pipeline_bytes[16..18].try_into().unwrap()), OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED);
-                assert_eq!(u32::from_le_bytes(pipeline_bytes[74..78].try_into().unwrap()), 4);
+                let pipeline_bytes = GpuSubmissionPacket::from_commands(vec![pipeline.clone()])
+                    .encode()
+                    .unwrap();
+                assert_eq!(
+                    u16::from_le_bytes(pipeline_bytes[16..18].try_into().unwrap()),
+                    OPCODE_CREATE_PIPELINE_DEPTH_MULTISAMPLED
+                );
+                assert_eq!(
+                    u32::from_le_bytes(pipeline_bytes[74..78].try_into().unwrap()),
+                    4
+                );
                 for invalid in [0, 2, 8] {
                     let mut pipeline = pipeline.clone();
-                    if let GpuCommand::CreatePipelineDepthMultisampled { sample_count, .. } = &mut pipeline {
+                    if let GpuCommand::CreatePipelineDepthMultisampled { sample_count, .. } =
+                        &mut pipeline
+                    {
                         *sample_count = invalid;
                     }
-                    assert!(GpuSubmissionPacket::from_commands(vec![pipeline]).encode().is_err());
+                    assert!(
+                        GpuSubmissionPacket::from_commands(vec![pipeline])
+                            .encode()
+                            .is_err()
+                    );
                 }
             }
             let commands = packet.commands();
-            let resolve_index = commands.iter().position(|command| matches!(command,
-                GpuCommand::RenderPassDepthResolve { .. } | GpuCommand::RenderPassResolve { .. }
-            )).unwrap();
+            let resolve_index = commands
+                .iter()
+                .position(|command| {
+                    matches!(
+                        command,
+                        GpuCommand::RenderPassDepthResolve { .. }
+                            | GpuCommand::RenderPassResolve { .. }
+                    )
+                })
+                .unwrap();
             if mode != 4 {
                 let resolve = commands[resolve_index].clone();
-                assert!(matches!(resolve, GpuCommand::RenderPassDepthResolve {
-                    target_id: 810, depth_target_id: 814, resolve_target_id: 811,
-                    depth_load_op: LOAD_OP_CLEAR, depth_store_op: STORE_OP_STORE,
-                    store_op: STORE_OP_DISCARD, depth_clear_value: 1.0,
-                    depth_read_only: false, ..
-                }));
-                let wire = GpuSubmissionPacket::from_commands(vec![resolve.clone()]).encode().unwrap();
+                assert!(matches!(
+                    resolve,
+                    GpuCommand::RenderPassDepthResolve {
+                        target_id: 810,
+                        depth_target_id: 814,
+                        resolve_target_id: 811,
+                        depth_load_op: LOAD_OP_CLEAR,
+                        depth_store_op: STORE_OP_STORE,
+                        store_op: STORE_OP_DISCARD,
+                        depth_clear_value: 1.0,
+                        depth_read_only: false,
+                        ..
+                    }
+                ));
+                let wire = GpuSubmissionPacket::from_commands(vec![resolve.clone()])
+                    .encode()
+                    .unwrap();
                 assert_eq!(wire.len(), 16 + 2 + 60);
-                assert_eq!(u16::from_le_bytes(wire[16..18].try_into().unwrap()), OPCODE_RENDER_PASS_DEPTH_RESOLVE);
+                assert_eq!(
+                    u16::from_le_bytes(wire[16..18].try_into().unwrap()),
+                    OPCODE_RENDER_PASS_DEPTH_RESOLVE
+                );
                 assert_eq!(u32::from_le_bytes(wire[74..78].try_into().unwrap()), 811);
                 for invalid in [0, 810, 814] {
                     let mut resolve = resolve.clone();
-                    if let GpuCommand::RenderPassDepthResolve { resolve_target_id, .. } = &mut resolve {
+                    if let GpuCommand::RenderPassDepthResolve {
+                        resolve_target_id, ..
+                    } = &mut resolve
+                    {
                         *resolve_target_id = invalid;
                     }
-                    assert!(GpuSubmissionPacket::from_commands(vec![resolve]).encode().is_err());
+                    assert!(
+                        GpuSubmissionPacket::from_commands(vec![resolve])
+                            .encode()
+                            .is_err()
+                    );
                 }
             }
             if mode == 3 || mode == 4 {
-                assert!(matches!(&commands[resolve_index + 1], GpuCommand::ExecuteBundles { bundle_ids } if bundle_ids == &[815]));
+                assert!(
+                    matches!(&commands[resolve_index + 1], GpuCommand::ExecuteBundles { bundle_ids } if bundle_ids == &[815])
+                );
             }
             if mode == 3 {
-                assert!(matches!(commands[resolve_index + 2], GpuCommand::SetDrawParameters {
-                    instance_count: 1, first_vertex: 3, first_instance: 0,
-                }));
-                assert!(matches!(commands[resolve_index + 3], GpuCommand::RenderPassDepthResolve {
-                    vertex_count: 3, pass_flags: PASS_FLAG_NONE, ..
-                }));
+                assert!(matches!(
+                    commands[resolve_index + 2],
+                    GpuCommand::SetDrawParameters {
+                        instance_count: 1,
+                        first_vertex: 3,
+                        first_instance: 0,
+                    }
+                ));
+                assert!(matches!(
+                    commands[resolve_index + 3],
+                    GpuCommand::RenderPassDepthResolve {
+                        vertex_count: 3,
+                        pass_flags: PASS_FLAG_NONE,
+                        ..
+                    }
+                ));
             }
-            assert!(matches!(commands.last(), Some(GpuCommand::CopyTextureToBuffer { texture_id: 811, .. })));
+            assert!(matches!(
+                commands.last(),
+                Some(GpuCommand::CopyTextureToBuffer {
+                    texture_id: 811,
+                    ..
+                })
+            ));
         }
     }
 
@@ -12857,15 +14931,22 @@ mod tests {
         depth.depth_read_only = true;
         depth.depth_load_op = None;
         depth.depth_store_op = None;
-        let mut pass = Pass::new_render(PassId::new(1), "resolve_loaded_samples")
-            .with_color_attachment(color);
+        let mut pass =
+            Pass::new_render(PassId::new(1), "resolve_loaded_samples").with_color_attachment(color);
         pass.depth_stencil_attachment = Some(depth);
         let mut graph = PassGraph::new();
         graph.add_pass(pass).unwrap();
-        assert!(matches!(lower_plan(&graph.compile(None).unwrap()).unwrap().as_slice(),
+        assert!(matches!(
+            lower_plan(&graph.compile(None).unwrap())
+                .unwrap()
+                .as_slice(),
             [GpuCommand::RenderPassDepthResolve {
-                vertex_count: 0, load_op: LOAD_OP_LOAD, store_op: STORE_OP_DISCARD,
-                depth_read_only: true, resolve_target_id: 11, ..
+                vertex_count: 0,
+                load_op: LOAD_OP_LOAD,
+                store_op: STORE_OP_DISCARD,
+                depth_read_only: true,
+                resolve_target_id: 11,
+                ..
             }]
         ));
     }
@@ -12883,23 +14964,44 @@ mod tests {
                 let mut graph = PassGraph::new();
                 graph.add_pass(pass).unwrap();
                 let commands = lower_plan(&graph.compile(None).unwrap()).unwrap();
-                assert!(matches!(commands.as_slice(), [GpuCommand::RenderPassDepth {
-                    target_type: TARGET_DEPTH_ONLY, target_id: 0, vertex_count: 0,
-                    pipeline_id: 0, depth_target_id: 99, depth_clear_value: 0.25,
-                    depth_read_only: false, pass_flags: PASS_FLAG_NEW_PASS, ..
-                }]));
-                let bytes = GpuSubmissionPacket::from_commands(commands).encode().unwrap();
-                assert_eq!(bytes.len(), 16 + 58, "existing depth packet layout is retained");
+                assert!(matches!(
+                    commands.as_slice(),
+                    [GpuCommand::RenderPassDepth {
+                        target_type: TARGET_DEPTH_ONLY,
+                        target_id: 0,
+                        vertex_count: 0,
+                        pipeline_id: 0,
+                        depth_target_id: 99,
+                        depth_clear_value: 0.25,
+                        depth_read_only: false,
+                        pass_flags: PASS_FLAG_NEW_PASS,
+                        ..
+                    }]
+                ));
+                let bytes = GpuSubmissionPacket::from_commands(commands)
+                    .encode()
+                    .unwrap();
+                assert_eq!(
+                    bytes.len(),
+                    16 + 58,
+                    "existing depth packet layout is retained"
+                );
                 let ops = u32::from_le_bytes(bytes[66..70].try_into().unwrap());
-                assert_eq!(unpack_depth_load_op(ops), match load {
-                    LoadOp::Clear => LOAD_OP_CLEAR,
-                    LoadOp::Load => LOAD_OP_LOAD,
-                    LoadOp::DontCare => LOAD_OP_DONT_CARE,
-                });
-                assert_eq!(unpack_depth_store_op(ops), match store {
-                    StoreOp::Store => STORE_OP_STORE,
-                    StoreOp::Discard => STORE_OP_DISCARD,
-                });
+                assert_eq!(
+                    unpack_depth_load_op(ops),
+                    match load {
+                        LoadOp::Clear => LOAD_OP_CLEAR,
+                        LoadOp::Load => LOAD_OP_LOAD,
+                        LoadOp::DontCare => LOAD_OP_DONT_CARE,
+                    }
+                );
+                assert_eq!(
+                    unpack_depth_store_op(ops),
+                    match store {
+                        StoreOp::Store => STORE_OP_STORE,
+                        StoreOp::Discard => STORE_OP_DISCARD,
+                    }
+                );
             }
         }
         let mut pass = Pass::new_render(PassId::new(1), "depth_only_readonly");
@@ -12910,9 +15012,18 @@ mod tests {
         pass.depth_stencil_attachment = Some(depth);
         let mut graph = PassGraph::new();
         graph.add_pass(pass).unwrap();
-        assert!(matches!(lower_plan(&graph.compile(None).unwrap()).unwrap().as_slice(),
-            [GpuCommand::RenderPassDepth { target_type: TARGET_DEPTH_ONLY, target_id: 0,
-                vertex_count: 0, depth_read_only: true, depth_load_op: LOAD_OP_LOAD, .. }]
+        assert!(matches!(
+            lower_plan(&graph.compile(None).unwrap())
+                .unwrap()
+                .as_slice(),
+            [GpuCommand::RenderPassDepth {
+                target_type: TARGET_DEPTH_ONLY,
+                target_id: 0,
+                vertex_count: 0,
+                depth_read_only: true,
+                depth_load_op: LOAD_OP_LOAD,
+                ..
+            }]
         ));
     }
 
@@ -13008,8 +15119,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(
-                    *depth_load_op,
-                    LOAD_OP_LOAD,
+                    *depth_load_op, LOAD_OP_LOAD,
                     "depth_read_only=true with None load_op must resolve to LOAD_OP_LOAD (1)"
                 );
                 assert!(*depth_read_only, "depth_read_only must be true");
@@ -13019,7 +15129,9 @@ mod tests {
 
         let mut packet = GpuSubmissionPacket::new();
         packet.push(commands[0].clone());
-        let bytes = packet.encode().expect("binary packet encoding must succeed");
+        let bytes = packet
+            .encode()
+            .expect("binary packet encoding must succeed");
         // Header is 16 bytes. Command 0 opcode is u16 at 16..18 (2 bytes).
         // Command 0 payload fields start at byte 18.
         // packed_depth_ops is at payload offset 48, which is byte 66..70.
@@ -13028,7 +15140,10 @@ mod tests {
         assert!(unpack_depth_read_only(packed_depth));
         // Byte 66: depth_load_op (u8) = 1 (LOAD_OP_LOAD).
         // Byte 68: depth_read_only (u8) = 1.
-        assert_eq!(bytes[66], LOAD_OP_LOAD as u8, "byte 66 (depth_load_op) must be LOAD_OP_LOAD = 1");
+        assert_eq!(
+            bytes[66], LOAD_OP_LOAD as u8,
+            "byte 66 (depth_load_op) must be LOAD_OP_LOAD = 1"
+        );
         assert_eq!(bytes[68], 1u8, "byte 68 (depth_read_only) must be 1");
     }
 
@@ -13083,15 +15198,15 @@ mod tests {
             resource::ResourceId,
         };
 
-        for (read_only, depth_only) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (read_only, depth_only) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             for bundle_first in [false, true] {
                 let mut pass = Pass::new_render(PassId::new(1), "depth_bundle_pass");
                 if !depth_only {
                     pass.color_attachments
                         .push(ColorAttachment::new_load(ResourceId::new(10)));
                 }
-                let mut depth =
-                    DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 0.5);
+                let mut depth = DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 0.5);
                 if read_only {
                     depth.depth_read_only = true;
                     depth.depth_load_op = None;
@@ -13114,9 +15229,17 @@ mod tests {
                 };
                 let commands = lower_plan(&plan).expect("depth bundle lowering");
                 let expected_pass = |vertex_count, pass_flags| GpuCommand::RenderPassDepth {
-                    target_type: if depth_only { TARGET_DEPTH_ONLY } else { TARGET_OFFSCREEN },
+                    target_type: if depth_only {
+                        TARGET_DEPTH_ONLY
+                    } else {
+                        TARGET_OFFSCREEN
+                    },
                     target_id: if depth_only { 0 } else { 10 },
-                    clear_color: if depth_only { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] },
+                    clear_color: if depth_only {
+                        [0.0; 4]
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    },
                     pipeline_id: if vertex_count == 0 { 0 } else { 100 },
                     vertex_buffer_id: 0,
                     vertex_count,
@@ -13126,7 +15249,11 @@ mod tests {
                     store_op: STORE_OP_STORE,
                     pass_flags,
                     depth_target_id: 99,
-                    depth_load_op: if read_only { LOAD_OP_LOAD } else { LOAD_OP_CLEAR },
+                    depth_load_op: if read_only {
+                        LOAD_OP_LOAD
+                    } else {
+                        LOAD_OP_CLEAR
+                    },
                     depth_store_op: STORE_OP_STORE,
                     depth_clear_value: 0.5,
                     depth_read_only: read_only,
@@ -13137,7 +15264,9 @@ mod tests {
                     commands,
                     vec![
                         expected_pass(if bundle_first { 0 } else { 3 }, PASS_FLAG_NEW_PASS),
-                        GpuCommand::ExecuteBundles { bundle_ids: vec![42] },
+                        GpuCommand::ExecuteBundles {
+                            bundle_ids: vec![42]
+                        },
                         expected_pass(3, PASS_FLAG_NONE),
                     ]
                 );
@@ -13157,13 +15286,23 @@ mod tests {
                     );
                 }
                 let packed_target = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
-                assert_eq!(unpack_target_kind(packed_target),
-                    if depth_only { TARGET_DEPTH_ONLY } else { TARGET_OFFSCREEN });
+                assert_eq!(
+                    unpack_target_kind(packed_target),
+                    if depth_only {
+                        TARGET_DEPTH_ONLY
+                    } else {
+                        TARGET_OFFSCREEN
+                    }
+                );
                 let packed_depth = u32::from_le_bytes(bytes[66..70].try_into().unwrap());
                 assert_eq!(unpack_depth_read_only(packed_depth), read_only);
                 assert_eq!(
                     unpack_depth_load_op(packed_depth),
-                    if read_only { LOAD_OP_LOAD } else { LOAD_OP_CLEAR }
+                    if read_only {
+                        LOAD_OP_LOAD
+                    } else {
+                        LOAD_OP_CLEAR
+                    }
                 );
             }
         }
@@ -13178,7 +15317,8 @@ mod tests {
         };
 
         let mut p = Pass::new_render(PassId::new(1), "empty_draw_depth_clear");
-        p.color_attachments.push(ColorAttachment::new_load(ResourceId::new(10)));
+        p.color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(10)));
         p.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(
             ResourceId::new(12),
             1.0,
@@ -13194,7 +15334,8 @@ mod tests {
             split_reasons: Vec::new(),
         };
 
-        let commands = lower_plan(&plan).expect("empty draw with depth clear must lower successfully");
+        let commands =
+            lower_plan(&plan).expect("empty draw with depth clear must lower successfully");
         assert_eq!(commands.len(), 1);
         match &commands[0] {
             GpuCommand::RenderPassDepth {
@@ -13235,8 +15376,12 @@ mod tests {
 
         // Case 1: Target ID 0
         let mut p1 = Pass::new_render(PassId::new(1), "invalid_target_0");
-        p1.color_attachments.push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
-        p1.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(ResourceId::new(0), 1.0));
+        p1.color_attachments
+            .push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
+        p1.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(
+            ResourceId::new(0),
+            1.0,
+        ));
         p1.draws.push(Draw::new(1, 100, 3, 0, Vec::new()));
         let plan1 = ExecutionPlan {
             segments: vec![PlanSegment::from_pass(&p1)],
@@ -13252,8 +15397,12 @@ mod tests {
 
         // Case 2: Depth clear value out of range (1.5)
         let mut p2 = Pass::new_render(PassId::new(2), "invalid_clear_val");
-        p2.color_attachments.push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
-        p2.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(ResourceId::new(12), 1.5));
+        p2.color_attachments
+            .push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
+        p2.depth_stencil_attachment = Some(DepthStencilAttachment::new_depth_clear(
+            ResourceId::new(12),
+            1.5,
+        ));
         p2.draws.push(Draw::new(1, 100, 3, 0, Vec::new()));
         let plan2 = ExecutionPlan {
             segments: vec![PlanSegment::from_pass(&p2)],
@@ -13269,7 +15418,8 @@ mod tests {
 
         // Case 3: Read-only depth attachment specifying LoadOp::Clear
         let mut p3 = Pass::new_render(PassId::new(3), "readonly_clear");
-        p3.color_attachments.push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
+        p3.color_attachments
+            .push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
         p3.depth_stencil_attachment = Some(DepthStencilAttachment {
             target_id: ResourceId::new(12),
             view_subresource: f3d_graph::resource::SubresourceRange::full_texture(),
@@ -13297,7 +15447,8 @@ mod tests {
 
         // Case 4: Color load + Depth load with empty draws (neither clears, no draws -> MissingDrawCommand)
         let mut p4 = Pass::new_render(PassId::new(4), "color_load_depth_load_no_draws");
-        p4.color_attachments.push(ColorAttachment::new_load(ResourceId::new(10)));
+        p4.color_attachments
+            .push(ColorAttachment::new_load(ResourceId::new(10)));
         p4.depth_stencil_attachment = Some(DepthStencilAttachment {
             target_id: ResourceId::new(12),
             view_subresource: f3d_graph::resource::SubresourceRange::full_texture(),
@@ -13333,7 +15484,8 @@ mod tests {
         };
 
         let mut p = Pass::new_render(PassId::new(1), "readonly_truth_pass");
-        p.color_attachments.push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
+        p.color_attachments
+            .push(ColorAttachment::new_clear(ResourceId::new(10), [0.0; 4]));
         p.depth_stencil_attachment = Some(DepthStencilAttachment {
             target_id: ResourceId::new(12),
             view_subresource: f3d_graph::resource::SubresourceRange::full_texture(),
@@ -13400,16 +15552,28 @@ mod tests {
 
         let encoded = packet.encode().expect("encoding CreatePipelineDepth");
         assert_eq!(&encoded[0..4], &PACKET_MAGIC);
-        assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), PACKET_VERSION);
+        assert_eq!(
+            u16::from_le_bytes(encoded[4..6].try_into().unwrap()),
+            PACKET_VERSION
+        );
         assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), 1); // cmd_count = 1
 
         let op = u16::from_le_bytes(encoded[16..18].try_into().unwrap());
         assert_eq!(op, OPCODE_CREATE_PIPELINE_DEPTH);
         assert_eq!(u32::from_le_bytes(encoded[18..22].try_into().unwrap()), 100); // pipeline_id
-        assert_eq!(u32::from_le_bytes(encoded[30..34].try_into().unwrap()), TARGET_FORMAT_RGBA8UNORM);
-        assert_eq!(u32::from_le_bytes(encoded[50..54].try_into().unwrap()), TARGET_FORMAT_DEPTH32FLOAT);
+        assert_eq!(
+            u32::from_le_bytes(encoded[30..34].try_into().unwrap()),
+            TARGET_FORMAT_RGBA8UNORM
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[50..54].try_into().unwrap()),
+            TARGET_FORMAT_DEPTH32FLOAT
+        );
         assert_eq!(u32::from_le_bytes(encoded[54..58].try_into().unwrap()), 1); // depth_write_enabled = true
-        assert_eq!(u32::from_le_bytes(encoded[58..62].try_into().unwrap()), DEPTH_COMPARE_LESS);
+        assert_eq!(
+            u32::from_le_bytes(encoded[58..62].try_into().unwrap()),
+            DEPTH_COMPARE_LESS
+        );
 
         // 2. Test RenderPassDepth binary encoding (56 bytes payload)
         let mut pass_packet = GpuSubmissionPacket::new();
@@ -13482,7 +15646,12 @@ mod tests {
             .filter(|c| matches!(c, GpuCommand::RenderPassDepth { .. }))
             .collect();
         assert_eq!(pass_cmds_2.len(), 2);
-        if let GpuCommand::RenderPassDepth { depth_load_op, load_op, .. } = pass_cmds_2[1] {
+        if let GpuCommand::RenderPassDepth {
+            depth_load_op,
+            load_op,
+            ..
+        } = pass_cmds_2[1]
+        {
             assert_eq!(*depth_load_op, LOAD_OP_LOAD);
             assert_eq!(*load_op, LOAD_OP_LOAD);
         } else {
@@ -13495,7 +15664,12 @@ mod tests {
             .iter()
             .find(|c| matches!(c, GpuCommand::CreatePipelineDepth { .. }))
             .expect("pipeline in scenario 3");
-        if let GpuCommand::CreatePipelineDepth { depth_write_enabled, depth_compare, .. } = pipeline_3 {
+        if let GpuCommand::CreatePipelineDepth {
+            depth_write_enabled,
+            depth_compare,
+            ..
+        } = pipeline_3
+        {
             assert!(!*depth_write_enabled);
             assert_eq!(*depth_compare, DEPTH_COMPARE_ALWAYS);
         } else {
@@ -13509,9 +15683,18 @@ mod tests {
             .filter(|c| matches!(c, GpuCommand::RenderPassDepth { .. }))
             .collect();
         assert_eq!(pass_cmds_4.len(), 2);
-        if let GpuCommand::RenderPassDepth { depth_read_only, depth_load_op, pipeline_id, .. } = pass_cmds_4[1] {
+        if let GpuCommand::RenderPassDepth {
+            depth_read_only,
+            depth_load_op,
+            pipeline_id,
+            ..
+        } = pass_cmds_4[1]
+        {
             assert!(*depth_read_only);
-            assert_eq!(*depth_load_op, LOAD_OP_LOAD, "Scenario 4 pass 2 must emit depth_load_op LOAD_OP_LOAD (1)");
+            assert_eq!(
+                *depth_load_op, LOAD_OP_LOAD,
+                "Scenario 4 pass 2 must emit depth_load_op LOAD_OP_LOAD (1)"
+            );
             assert_eq!(*pipeline_id, 101);
         } else {
             panic!("Expected RenderPassDepth for pass 2 in scenario 4");
@@ -13519,9 +15702,22 @@ mod tests {
         let pipeline_ro_4 = packet_4
             .commands()
             .iter()
-            .find(|c| matches!(c, GpuCommand::CreatePipelineDepth { pipeline_id: 101, .. }))
+            .find(|c| {
+                matches!(
+                    c,
+                    GpuCommand::CreatePipelineDepth {
+                        pipeline_id: 101,
+                        ..
+                    }
+                )
+            })
             .expect("pipeline 101 in scenario 4");
-        if let GpuCommand::CreatePipelineDepth { depth_write_enabled, depth_compare, .. } = pipeline_ro_4 {
+        if let GpuCommand::CreatePipelineDepth {
+            depth_write_enabled,
+            depth_compare,
+            ..
+        } = pipeline_ro_4
+        {
             assert!(!*depth_write_enabled);
             assert_eq!(*depth_compare, DEPTH_COMPARE_LESS);
         } else {
@@ -13535,16 +15731,33 @@ mod tests {
             .filter(|c| matches!(c, GpuCommand::RenderPassDepth { .. }))
             .collect();
         assert_eq!(pass_cmds_5.len(), 3);
-        if let GpuCommand::RenderPassDepth { vertex_count, depth_load_op, .. } = pass_cmds_5[0] {
+        if let GpuCommand::RenderPassDepth {
+            vertex_count,
+            depth_load_op,
+            ..
+        } = pass_cmds_5[0]
+        {
             assert_eq!(*vertex_count, 3);
             assert_eq!(*depth_load_op, LOAD_OP_CLEAR);
         }
-        if let GpuCommand::RenderPassDepth { vertex_count, load_op, depth_load_op, .. } = pass_cmds_5[1] {
+        if let GpuCommand::RenderPassDepth {
+            vertex_count,
+            load_op,
+            depth_load_op,
+            ..
+        } = pass_cmds_5[1]
+        {
             assert_eq!(*vertex_count, 0);
             assert_eq!(*load_op, LOAD_OP_LOAD);
             assert_eq!(*depth_load_op, LOAD_OP_CLEAR);
         }
-        if let GpuCommand::RenderPassDepth { vertex_count, load_op, depth_load_op, .. } = pass_cmds_5[2] {
+        if let GpuCommand::RenderPassDepth {
+            vertex_count,
+            load_op,
+            depth_load_op,
+            ..
+        } = pass_cmds_5[2]
+        {
             assert_eq!(*vertex_count, 3);
             assert_eq!(*load_op, LOAD_OP_LOAD);
             assert_eq!(*depth_load_op, LOAD_OP_LOAD);
@@ -13571,7 +15784,10 @@ mod tests {
 
         // Verify header
         assert_eq!(&wasm_bytes[0..4], &PACKET_MAGIC);
-        assert_eq!(u16::from_le_bytes(wasm_bytes[4..6].try_into().unwrap()), PACKET_VERSION);
+        assert_eq!(
+            u16::from_le_bytes(wasm_bytes[4..6].try_into().unwrap()),
+            PACKET_VERSION
+        );
         let cmd_count = u32::from_le_bytes(wasm_bytes[8..12].try_into().unwrap());
 
         // Verify structured commands
@@ -13581,7 +15797,11 @@ mod tests {
 
         // Verify resource creations
         match &commands[0] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*size, 768);
                 assert_eq!(*usage, BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST);
@@ -13703,10 +15923,22 @@ mod tests {
         }
 
         // Verify strict relative source order: draw0 < draw1 < draw2 < copy
-        let draw0_idx = commands.iter().position(|cmd| std::ptr::eq(cmd, render_draws[0])).unwrap();
-        let draw1_idx = commands.iter().position(|cmd| std::ptr::eq(cmd, render_draws[1])).unwrap();
-        let draw2_idx = commands.iter().position(|cmd| std::ptr::eq(cmd, render_draws[2])).unwrap();
-        let copy_idx = commands.iter().position(|cmd| std::ptr::eq(cmd, copy_cmd)).unwrap();
+        let draw0_idx = commands
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_draws[0]))
+            .unwrap();
+        let draw1_idx = commands
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_draws[1]))
+            .unwrap();
+        let draw2_idx = commands
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, render_draws[2]))
+            .unwrap();
+        let copy_idx = commands
+            .iter()
+            .position(|cmd| std::ptr::eq(cmd, copy_cmd))
+            .unwrap();
         assert!(draw0_idx < draw1_idx);
         assert!(draw1_idx < draw2_idx);
         assert!(draw2_idx < copy_idx);
@@ -13728,18 +15960,32 @@ mod tests {
                 OPCODE_SET_SCISSOR_RECT => cursor += 16,
                 OPCODE_SET_DRAW_PARAMETERS => cursor += 12,
                 OPCODE_EXECUTE_BUNDLES => {
-                    let bundle_count = u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    let bundle_count =
+                        u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap())
+                            as usize;
                     cursor += 4 + bundle_count * 4;
                 }
                 OPCODE_RENDER_PASS => {
                     // Exactly 44-byte record
-                    let packed_target = u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap());
-                    let target_id = u32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
-                    let pipeline_id = u32::from_le_bytes(wasm_bytes[cursor + 24..cursor + 28].try_into().unwrap());
-                    let vertex_buffer_id = u32::from_le_bytes(wasm_bytes[cursor + 28..cursor + 32].try_into().unwrap());
-                    let vertex_count = u32::from_le_bytes(wasm_bytes[cursor + 32..cursor + 36].try_into().unwrap());
-                    let dynamic_offset = u32::from_le_bytes(wasm_bytes[cursor + 36..cursor + 40].try_into().unwrap());
-                    let uniform_buffer_id = u32::from_le_bytes(wasm_bytes[cursor + 40..cursor + 44].try_into().unwrap());
+                    let packed_target =
+                        u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap());
+                    let target_id =
+                        u32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
+                    let pipeline_id = u32::from_le_bytes(
+                        wasm_bytes[cursor + 24..cursor + 28].try_into().unwrap(),
+                    );
+                    let vertex_buffer_id = u32::from_le_bytes(
+                        wasm_bytes[cursor + 28..cursor + 32].try_into().unwrap(),
+                    );
+                    let vertex_count = u32::from_le_bytes(
+                        wasm_bytes[cursor + 32..cursor + 36].try_into().unwrap(),
+                    );
+                    let dynamic_offset = u32::from_le_bytes(
+                        wasm_bytes[cursor + 36..cursor + 40].try_into().unwrap(),
+                    );
+                    let uniform_buffer_id = u32::from_le_bytes(
+                        wasm_bytes[cursor + 40..cursor + 44].try_into().unwrap(),
+                    );
 
                     assert!(validate_target_type(packed_target));
 
@@ -13863,7 +16109,10 @@ mod tests {
 
         // Header verification: Magic F3DP, version 1, command count matching packet (Root 7734)
         assert_eq!(&wasm_bytes[0..4], &PACKET_MAGIC);
-        assert_eq!(u16::from_le_bytes(wasm_bytes[4..6].try_into().unwrap()), PACKET_VERSION);
+        assert_eq!(
+            u16::from_le_bytes(wasm_bytes[4..6].try_into().unwrap()),
+            PACKET_VERSION
+        );
         assert_eq!(u16::from_le_bytes(wasm_bytes[6..8].try_into().unwrap()), 0); // flags
         let cmd_count = u32::from_le_bytes(wasm_bytes[8..12].try_into().unwrap());
         assert_eq!(cmd_count, packet.commands().len() as u32);
@@ -13878,7 +16127,11 @@ mod tests {
 
         // Commands 0..4: Buffers
         match &packet.commands()[0] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*size, 768);
                 assert_eq!(*usage, BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST);
@@ -13886,7 +16139,11 @@ mod tests {
             other => panic!("expected CreateBuffer at 0, got {other:?}"),
         }
         match &packet.commands()[1] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 2);
                 assert_eq!(*size, 60);
                 assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -13894,7 +16151,11 @@ mod tests {
             other => panic!("expected CreateBuffer at 1, got {other:?}"),
         }
         match &packet.commands()[2] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 2);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 60);
@@ -13902,7 +16163,11 @@ mod tests {
             other => panic!("expected WriteBuffer at 2, got {other:?}"),
         }
         match &packet.commands()[3] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 3);
                 assert_eq!(*size, 60);
                 assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -13910,7 +16175,11 @@ mod tests {
             other => panic!("expected CreateBuffer at 3, got {other:?}"),
         }
         match &packet.commands()[4] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 3);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 60);
@@ -13920,19 +16189,32 @@ mod tests {
 
         // Command 5: Offscreen texture Target 11 (Canvas Target 10 is NOT created as an offscreen texture)
         match &packet.commands()[5] {
-            GpuCommand::CreateTexture { texture_id, width, height, format, usage } => {
+            GpuCommand::CreateTexture {
+                texture_id,
+                width,
+                height,
+                format,
+                usage,
+            } => {
                 assert_eq!(*texture_id, 11);
                 assert_eq!(*width, 64);
                 assert_eq!(*height, 64);
                 assert_eq!(*format, TARGET_FORMAT_RGBA8UNORM);
-                assert_eq!(*usage, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC);
+                assert_eq!(
+                    *usage,
+                    TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC
+                );
             }
             other => panic!("expected CreateTexture at 5, got {other:?}"),
         }
 
         // Command 6: Readback buffer 20 for Target 11
         match &packet.commands()[6] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*size, 16384);
                 assert_eq!(*usage, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
@@ -13942,7 +16224,11 @@ mod tests {
 
         // Command 7: Pipeline 200 for offscreen target (RGBA8Unorm)
         match &packet.commands()[7] {
-            GpuCommand::CreatePipeline { pipeline_id, target_format, .. } => {
+            GpuCommand::CreatePipeline {
+                pipeline_id,
+                target_format,
+                ..
+            } => {
                 assert_eq!(*pipeline_id, 200);
                 assert_eq!(*target_format, TARGET_FORMAT_RGBA8UNORM);
             }
@@ -13951,7 +16237,11 @@ mod tests {
 
         // Command 8: Pipeline 201 for canvas target (PREFERRED_CANVAS)
         match &packet.commands()[8] {
-            GpuCommand::CreatePipeline { pipeline_id, target_format, .. } => {
+            GpuCommand::CreatePipeline {
+                pipeline_id,
+                target_format,
+                ..
+            } => {
                 assert_eq!(*pipeline_id, 201);
                 assert_eq!(*target_format, TARGET_FORMAT_PREFERRED_CANVAS);
             }
@@ -13960,7 +16250,11 @@ mod tests {
 
         // Command 9: WriteBuffer (uniform arena from FrameSession)
         match &packet.commands()[9] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 528);
@@ -14101,13 +16395,25 @@ mod tests {
                 OPCODE_CREATE_PIPELINE => cursor += 32,
                 OPCODE_COPY_TEXTURE_TO_BUFFER => cursor += 24,
                 OPCODE_RENDER_PASS => {
-                    let packed_target = u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap());
-                    let target_id = u32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
-                    let pipeline_id = u32::from_le_bytes(wasm_bytes[cursor + 24..cursor + 28].try_into().unwrap());
-                    let vertex_buffer_id = u32::from_le_bytes(wasm_bytes[cursor + 28..cursor + 32].try_into().unwrap());
-                    let vertex_count = u32::from_le_bytes(wasm_bytes[cursor + 32..cursor + 36].try_into().unwrap());
-                    let dynamic_offset = u32::from_le_bytes(wasm_bytes[cursor + 36..cursor + 40].try_into().unwrap());
-                    let uniform_buffer_id = u32::from_le_bytes(wasm_bytes[cursor + 40..cursor + 44].try_into().unwrap());
+                    let packed_target =
+                        u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap());
+                    let target_id =
+                        u32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
+                    let pipeline_id = u32::from_le_bytes(
+                        wasm_bytes[cursor + 24..cursor + 28].try_into().unwrap(),
+                    );
+                    let vertex_buffer_id = u32::from_le_bytes(
+                        wasm_bytes[cursor + 28..cursor + 32].try_into().unwrap(),
+                    );
+                    let vertex_count = u32::from_le_bytes(
+                        wasm_bytes[cursor + 32..cursor + 36].try_into().unwrap(),
+                    );
+                    let dynamic_offset = u32::from_le_bytes(
+                        wasm_bytes[cursor + 36..cursor + 40].try_into().unwrap(),
+                    );
+                    let uniform_buffer_id = u32::from_le_bytes(
+                        wasm_bytes[cursor + 40..cursor + 44].try_into().unwrap(),
+                    );
 
                     assert!(validate_target_type(packed_target));
                     assert_eq!(vertex_count, 3);
@@ -14184,9 +16490,27 @@ mod tests {
             .with_uniform_buffer_id(1);
 
         let mat_handle = Handle::<MaterialDomain>::from_raw(1, 1).expect("valid handle");
-        let red_bytes = [1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-        let blue_bytes = [0.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
-        let green_bytes = [0.0f32.to_le_bytes(), 1.0f32.to_le_bytes(), 0.0f32.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+        let red_bytes = [
+            1.0f32.to_le_bytes(),
+            0.0f32.to_le_bytes(),
+            0.0f32.to_le_bytes(),
+            1.0f32.to_le_bytes(),
+        ]
+        .concat();
+        let blue_bytes = [
+            0.0f32.to_le_bytes(),
+            0.0f32.to_le_bytes(),
+            1.0f32.to_le_bytes(),
+            1.0f32.to_le_bytes(),
+        ]
+        .concat();
+        let green_bytes = [
+            0.0f32.to_le_bytes(),
+            1.0f32.to_le_bytes(),
+            0.0f32.to_le_bytes(),
+            1.0f32.to_le_bytes(),
+        ]
+        .concat();
 
         let rec_red = session
             .snapshot_material_use(mat_handle, DataVersion::new(1), Epoch::ZERO, &red_bytes)
@@ -14198,28 +16522,35 @@ mod tests {
             .snapshot_material_use(mat_handle, DataVersion::new(3), Epoch::ZERO, &green_bytes)
             .expect("snapshot green");
 
-        session.begin_render_pass("canvas_prefix", [0.0, 0.0, 0.0, 1.0]).expect("begin canvas prefix");
-        session.record_direct_draw(201, 2, 3, Some(rec_red)).expect("draw red");
+        session
+            .begin_render_pass("canvas_prefix", [0.0, 0.0, 0.0, 1.0])
+            .expect("begin canvas prefix");
+        session
+            .record_direct_draw(201, 2, 3, Some(rec_red))
+            .expect("draw red");
 
-        let nested_ctx = RenderContext::new_offscreen(
-            ResourceId::new(target_11),
-            64,
-            64,
-            Epoch::ZERO,
-        );
+        let nested_ctx =
+            RenderContext::new_offscreen(ResourceId::new(target_11), 64, 64, Epoch::ZERO);
         session
             .with_nested_render(nested_ctx, |s| {
-                s.begin_render_pass("nested_pass", [0.0, 0.0, 0.0, 1.0]).expect("begin nested pass");
-                s.record_direct_draw(200, 2, 3, Some(rec_green)).expect("draw green");
+                s.begin_render_pass("nested_pass", [0.0, 0.0, 0.0, 1.0])
+                    .expect("begin nested pass");
+                s.record_direct_draw(200, 2, 3, Some(rec_green))
+                    .expect("draw green");
                 s.end_render_pass().expect("end nested pass");
                 Ok(())
             })
             .expect("nested render");
 
-        session.record_direct_draw(201, 3, 3, Some(rec_blue)).expect("draw blue");
+        session
+            .record_direct_draw(201, 3, 3, Some(rec_blue))
+            .expect("draw blue");
         session.end_render_pass().expect("end resumed pass");
 
-        let plan = session.pass_graph().compile(Some(&tracker)).expect("compile plan");
+        let plan = session
+            .pass_graph()
+            .compile(Some(&tracker))
+            .expect("compile plan");
         assert_eq!(plan.canvas_epoch(), Some(canvas_output.epoch));
         assert_eq!(plan.segment_count(), 3);
 
@@ -14317,7 +16648,10 @@ mod tests {
 
         // 1. Verify packet binary header
         assert_eq!(&wasm_bytes[0..4], &PACKET_MAGIC);
-        assert_eq!(u16::from_le_bytes(wasm_bytes[4..6].try_into().unwrap()), PACKET_VERSION);
+        assert_eq!(
+            u16::from_le_bytes(wasm_bytes[4..6].try_into().unwrap()),
+            PACKET_VERSION
+        );
         let cmd_count = u32::from_le_bytes(wasm_bytes[8..12].try_into().unwrap());
         assert_eq!(cmd_count, 25);
 
@@ -14327,24 +16661,110 @@ mod tests {
         assert_eq!(commands.len(), 25);
 
         // Setup commands: 0-9
-        assert!(matches!(&commands[0], GpuCommand::CreateBuffer { buffer_id: 1, size: 768, .. }));
-        assert!(matches!(&commands[1], GpuCommand::CreateBuffer { buffer_id: 2, size: 60, .. }));
-        assert!(matches!(&commands[2], GpuCommand::WriteBuffer { buffer_id: 2, offset: 0, .. }));
-        assert!(matches!(&commands[3], GpuCommand::CreateBuffer { buffer_id: 3, size: 60, .. }));
-        assert!(matches!(&commands[4], GpuCommand::WriteBuffer { buffer_id: 3, offset: 0, .. }));
-        assert!(matches!(&commands[5], GpuCommand::CreateTexture { texture_id: 10, width: 64, height: 64, .. }));
-        assert!(matches!(&commands[6], GpuCommand::CreateTexture { texture_id: 11, width: 64, height: 64, .. }));
-        assert!(matches!(&commands[7], GpuCommand::CreateBuffer { buffer_id: 20, size: 16384, .. }));
-        assert!(matches!(&commands[8], GpuCommand::CreateBuffer { buffer_id: 21, size: 16384, .. }));
-        assert!(matches!(&commands[9], GpuCommand::CreatePipeline { pipeline_id: 200, target_format: TARGET_FORMAT_RGBA8UNORM, .. }));
+        assert!(matches!(
+            &commands[0],
+            GpuCommand::CreateBuffer {
+                buffer_id: 1,
+                size: 768,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[1],
+            GpuCommand::CreateBuffer {
+                buffer_id: 2,
+                size: 60,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[2],
+            GpuCommand::WriteBuffer {
+                buffer_id: 2,
+                offset: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[3],
+            GpuCommand::CreateBuffer {
+                buffer_id: 3,
+                size: 60,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[4],
+            GpuCommand::WriteBuffer {
+                buffer_id: 3,
+                offset: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[5],
+            GpuCommand::CreateTexture {
+                texture_id: 10,
+                width: 64,
+                height: 64,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[6],
+            GpuCommand::CreateTexture {
+                texture_id: 11,
+                width: 64,
+                height: 64,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[7],
+            GpuCommand::CreateBuffer {
+                buffer_id: 20,
+                size: 16384,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[8],
+            GpuCommand::CreateBuffer {
+                buffer_id: 21,
+                size: 16384,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[9],
+            GpuCommand::CreatePipeline {
+                pipeline_id: 200,
+                target_format: TARGET_FORMAT_RGBA8UNORM,
+                ..
+            }
+        ));
 
         // Command 10: WriteBuffer for uniform buffer 1 (768 bytes, emitted by FrameSession)
-        assert!(matches!(&commands[10], GpuCommand::WriteBuffer { buffer_id: 1, offset: 0, .. }));
+        assert!(matches!(
+            &commands[10],
+            GpuCommand::WriteBuffer {
+                buffer_id: 1,
+                offset: 0,
+                ..
+            }
+        ));
 
         // Pass 1 (Outer prefix on Target 10):
         // Command 11: Opener with vertex_count: 0 and clear color [0, 0, 0, 1]
         match &commands[11] {
-            GpuCommand::RenderPass { target_id, clear_color, vertex_count, pass_flags, load_op, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                clear_color,
+                vertex_count,
+                pass_flags,
+                load_op,
+                ..
+            } => {
                 assert_eq!(*target_id, 10);
                 assert_eq!(*clear_color, [0.0, 0.0, 0.0, 1.0]);
                 assert_eq!(*vertex_count, 0);
@@ -14356,7 +16776,14 @@ mod tests {
 
         // Command 12: SetViewport [0, 0, 64, 64]
         match &commands[12] {
-            GpuCommand::SetViewport { x, y, width, height, min_depth, max_depth } => {
+            GpuCommand::SetViewport {
+                x,
+                y,
+                width,
+                height,
+                min_depth,
+                max_depth,
+            } => {
                 assert_eq!(*x, 0.0);
                 assert_eq!(*y, 0.0);
                 assert_eq!(*width, 64.0);
@@ -14369,7 +16796,12 @@ mod tests {
 
         // Command 13: SetScissorRect [0, 0, 32, 64] (left half)
         match &commands[13] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 0);
                 assert_eq!(*y, 0);
                 assert_eq!(*width, 32);
@@ -14380,7 +16812,15 @@ mod tests {
 
         // Command 14: Direct draw red tri1
         match &commands[14] {
-            GpuCommand::RenderPass { target_id, pipeline_id, vertex_buffer_id, vertex_count, uniform_dynamic_offset, pass_flags, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                pipeline_id,
+                vertex_buffer_id,
+                vertex_count,
+                uniform_dynamic_offset,
+                pass_flags,
+                ..
+            } => {
                 assert_eq!(*target_id, 10);
                 assert_eq!(*pipeline_id, 200);
                 assert_eq!(*vertex_buffer_id, 2);
@@ -14394,7 +16834,13 @@ mod tests {
         // Pass 2 (Nested inner pass on Target 11):
         // Command 15: Opener with vertex_count: 0
         match &commands[15] {
-            GpuCommand::RenderPass { target_id, vertex_count, pass_flags, load_op, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                vertex_count,
+                pass_flags,
+                load_op,
+                ..
+            } => {
                 assert_eq!(*target_id, 11);
                 assert_eq!(*vertex_count, 0);
                 assert_eq!(*pass_flags, PASS_FLAG_NEW_PASS);
@@ -14405,7 +16851,13 @@ mod tests {
 
         // Command 16: SetViewport [16, 16, 32, 32]
         match &commands[16] {
-            GpuCommand::SetViewport { x, y, width, height, .. } => {
+            GpuCommand::SetViewport {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*x, 16.0);
                 assert_eq!(*y, 16.0);
                 assert_eq!(*width, 32.0);
@@ -14416,7 +16868,12 @@ mod tests {
 
         // Command 17: SetScissorRect [16, 16, 32, 32]
         match &commands[17] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 16);
                 assert_eq!(*y, 16);
                 assert_eq!(*width, 32);
@@ -14427,7 +16884,15 @@ mod tests {
 
         // Command 18: Direct draw green tri1
         match &commands[18] {
-            GpuCommand::RenderPass { target_id, pipeline_id, vertex_buffer_id, vertex_count, uniform_dynamic_offset, pass_flags, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                pipeline_id,
+                vertex_buffer_id,
+                vertex_count,
+                uniform_dynamic_offset,
+                pass_flags,
+                ..
+            } => {
                 assert_eq!(*target_id, 11);
                 assert_eq!(*pipeline_id, 200);
                 assert_eq!(*vertex_buffer_id, 2);
@@ -14441,7 +16906,13 @@ mod tests {
         // Pass 3 (Outer resumed pass on Target 10 with LoadOp::Load):
         // Command 19: Opener with LoadOp::Load
         match &commands[19] {
-            GpuCommand::RenderPass { target_id, vertex_count, pass_flags, load_op, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                vertex_count,
+                pass_flags,
+                load_op,
+                ..
+            } => {
                 assert_eq!(*target_id, 10);
                 assert_eq!(*vertex_count, 0);
                 assert_eq!(*pass_flags, PASS_FLAG_NEW_PASS);
@@ -14452,7 +16923,13 @@ mod tests {
 
         // Command 20: SetViewport [0, 0, 64, 64] (restored outer viewport!)
         match &commands[20] {
-            GpuCommand::SetViewport { x, y, width, height, .. } => {
+            GpuCommand::SetViewport {
+                x,
+                y,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*x, 0.0);
                 assert_eq!(*y, 0.0);
                 assert_eq!(*width, 64.0);
@@ -14463,7 +16940,12 @@ mod tests {
 
         // Command 21: SetScissorRect [32, 0, 32, 64] (resumed right-half scissor!)
         match &commands[21] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 32);
                 assert_eq!(*y, 0);
                 assert_eq!(*width, 32);
@@ -14474,7 +16956,15 @@ mod tests {
 
         // Command 22: Direct draw blue tri2
         match &commands[22] {
-            GpuCommand::RenderPass { target_id, pipeline_id, vertex_buffer_id, vertex_count, uniform_dynamic_offset, pass_flags, .. } => {
+            GpuCommand::RenderPass {
+                target_id,
+                pipeline_id,
+                vertex_buffer_id,
+                vertex_count,
+                uniform_dynamic_offset,
+                pass_flags,
+                ..
+            } => {
                 assert_eq!(*target_id, 10);
                 assert_eq!(*pipeline_id, 200);
                 assert_eq!(*vertex_buffer_id, 3);
@@ -14487,7 +16977,13 @@ mod tests {
 
         // Command 23: Copy Texture 10 to Buffer 20
         match &commands[23] {
-            GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, .. } => {
+            GpuCommand::CopyTextureToBuffer {
+                texture_id,
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*width, 64);
@@ -14498,7 +16994,13 @@ mod tests {
 
         // Command 24: Copy Texture 11 to Buffer 21
         match &commands[24] {
-            GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, .. } => {
+            GpuCommand::CopyTextureToBuffer {
+                texture_id,
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, 11);
                 assert_eq!(*buffer_id, 21);
                 assert_eq!(*width, 64);
@@ -14523,11 +17025,19 @@ mod tests {
                 OPCODE_COPY_TEXTURE_TO_BUFFER => cursor += 24,
                 OPCODE_SET_VIEWPORT => {
                     let x = f32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap());
-                    let y = f32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
-                    let w = f32::from_le_bytes(wasm_bytes[cursor + 8..cursor + 12].try_into().unwrap());
-                    let h = f32::from_le_bytes(wasm_bytes[cursor + 12..cursor + 16].try_into().unwrap());
-                    let min_d = f32::from_le_bytes(wasm_bytes[cursor + 16..cursor + 20].try_into().unwrap());
-                    let max_d = f32::from_le_bytes(wasm_bytes[cursor + 20..cursor + 24].try_into().unwrap());
+                    let y =
+                        f32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
+                    let w =
+                        f32::from_le_bytes(wasm_bytes[cursor + 8..cursor + 12].try_into().unwrap());
+                    let h = f32::from_le_bytes(
+                        wasm_bytes[cursor + 12..cursor + 16].try_into().unwrap(),
+                    );
+                    let min_d = f32::from_le_bytes(
+                        wasm_bytes[cursor + 16..cursor + 20].try_into().unwrap(),
+                    );
+                    let max_d = f32::from_le_bytes(
+                        wasm_bytes[cursor + 20..cursor + 24].try_into().unwrap(),
+                    );
                     assert!(w > 0.0 && h > 0.0);
                     assert_eq!(min_d, 0.0);
                     assert_eq!(max_d, 1.0);
@@ -14536,9 +17046,13 @@ mod tests {
                 }
                 OPCODE_SET_SCISSOR_RECT => {
                     let x = u32::from_le_bytes(wasm_bytes[cursor..cursor + 4].try_into().unwrap());
-                    let y = u32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
-                    let w = u32::from_le_bytes(wasm_bytes[cursor + 8..cursor + 12].try_into().unwrap());
-                    let h = u32::from_le_bytes(wasm_bytes[cursor + 12..cursor + 16].try_into().unwrap());
+                    let y =
+                        u32::from_le_bytes(wasm_bytes[cursor + 4..cursor + 8].try_into().unwrap());
+                    let w =
+                        u32::from_le_bytes(wasm_bytes[cursor + 8..cursor + 12].try_into().unwrap());
+                    let h = u32::from_le_bytes(
+                        wasm_bytes[cursor + 12..cursor + 16].try_into().unwrap(),
+                    );
                     assert!(w > 0 && h > 0);
                     let _ = (x, y);
                     cursor += 16;
@@ -14602,7 +17116,7 @@ mod tests {
         // Target 11: Centered sub-rect scissor [16, 16, 32, 32]
         let inner_scissor = [16, 16, 32, 32];
         assert!(in_rect(24, 32, inner_scissor)); // Green pixel inside centered scissor
-        assert!(!in_rect(8, 8, inner_scissor));   // Untouched background outside centered scissor
+        assert!(!in_rect(8, 8, inner_scissor)); // Untouched background outside centered scissor
         assert!(!in_rect(56, 32, inner_scissor)); // Right-half background outside centered scissor
     }
 
@@ -14680,16 +17194,90 @@ mod tests {
         // 9: Draw 3 (vertex_count: 3, no scissor emitted)
         assert_eq!(commands.len(), 10);
 
-        assert!(matches!(&commands[0], GpuCommand::RenderPass { vertex_count: 0, pass_flags: PASS_FLAG_NEW_PASS, .. }));
-        assert!(matches!(&commands[1], GpuCommand::SetViewport { width: 100.0, height: 100.0, .. }));
-        assert!(matches!(&commands[2], GpuCommand::SetScissorRect { x: 0, width: 50, .. }));
-        assert!(matches!(&commands[3], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
-        assert!(matches!(&commands[4], GpuCommand::SetScissorRect { x: 50, width: 50, .. }));
-        assert!(matches!(&commands[5], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
-        assert!(matches!(&commands[6], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
-        assert!(matches!(&commands[7], GpuCommand::RenderPass { target_id: 20, vertex_count: 0, pass_flags: PASS_FLAG_NEW_PASS, .. }));
-        assert!(matches!(&commands[8], GpuCommand::SetViewport { x: 10.0, y: 10.0, width: 40.0, height: 40.0, .. }));
-        assert!(matches!(&commands[9], GpuCommand::RenderPass { target_id: 20, vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[0],
+            GpuCommand::RenderPass {
+                vertex_count: 0,
+                pass_flags: PASS_FLAG_NEW_PASS,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[1],
+            GpuCommand::SetViewport {
+                width: 100.0,
+                height: 100.0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[2],
+            GpuCommand::SetScissorRect {
+                x: 0,
+                width: 50,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[3],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[4],
+            GpuCommand::SetScissorRect {
+                x: 50,
+                width: 50,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[5],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[6],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[7],
+            GpuCommand::RenderPass {
+                target_id: 20,
+                vertex_count: 0,
+                pass_flags: PASS_FLAG_NEW_PASS,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[8],
+            GpuCommand::SetViewport {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 40.0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[9],
+            GpuCommand::RenderPass {
+                target_id: 20,
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -14773,7 +17361,12 @@ mod tests {
 
         // Command 0: Draw 0 directly opens pass
         match &commands[0] {
-            GpuCommand::RenderPass { vertex_count, pass_flags, load_op, .. } => {
+            GpuCommand::RenderPass {
+                vertex_count,
+                pass_flags,
+                load_op,
+                ..
+            } => {
                 assert_eq!(*vertex_count, 3);
                 assert_eq!(*pass_flags, PASS_FLAG_NEW_PASS);
                 assert_eq!(*load_op, LOAD_OP_CLEAR);
@@ -14783,7 +17376,14 @@ mod tests {
 
         // Command 1: Explicit zero viewport
         match &commands[1] {
-            GpuCommand::SetViewport { x, y, width, height, min_depth, max_depth } => {
+            GpuCommand::SetViewport {
+                x,
+                y,
+                width,
+                height,
+                min_depth,
+                max_depth,
+            } => {
                 assert_eq!(*x, 0.0);
                 assert_eq!(*y, 0.0);
                 assert_eq!(*width, 0.0);
@@ -14795,7 +17395,14 @@ mod tests {
         }
 
         // Command 2: Draw 1
-        assert!(matches!(&commands[2], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[2],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
 
         // Command 3: SetViewport 800x600
         match &commands[3] {
@@ -14808,7 +17415,12 @@ mod tests {
 
         // Command 4: SetScissorRect clipping box
         match &commands[4] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 10);
                 assert_eq!(*y, 20);
                 assert_eq!(*width, 100);
@@ -14818,11 +17430,23 @@ mod tests {
         }
 
         // Command 5: Draw 2
-        assert!(matches!(&commands[5], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[5],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
 
         // Command 6: SetScissorRect full attachment restore
         match &commands[6] {
-            GpuCommand::SetScissorRect { x, y, width, height } => {
+            GpuCommand::SetScissorRect {
+                x,
+                y,
+                width,
+                height,
+            } => {
                 assert_eq!(*x, 0);
                 assert_eq!(*y, 0);
                 assert_eq!(*width, 800);
@@ -14832,7 +17456,14 @@ mod tests {
         }
 
         // Command 7: Draw 3
-        assert!(matches!(&commands[7], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[7],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
 
         // Command 8: ExecuteBundles
         match &commands[8] {
@@ -14851,7 +17482,11 @@ mod tests {
 
         // Command 0: CreateBuffer vb2 (120 bytes)
         match &commands[0] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 2);
                 assert_eq!(*size, 120);
                 assert_eq!(*usage, BUFFER_USAGE_VERTEX | BUFFER_USAGE_COPY_DST);
@@ -14861,7 +17496,11 @@ mod tests {
 
         // Command 1: WriteBuffer vb2
         match &commands[1] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 2);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 120);
@@ -14871,19 +17510,32 @@ mod tests {
 
         // Command 2: CreateTexture target 10
         match &commands[2] {
-            GpuCommand::CreateTexture { texture_id, width, height, format, usage } => {
+            GpuCommand::CreateTexture {
+                texture_id,
+                width,
+                height,
+                format,
+                usage,
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*width, 64);
                 assert_eq!(*height, 64);
                 assert_eq!(*format, TARGET_FORMAT_RGBA8UNORM);
-                assert_eq!(*usage, TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC);
+                assert_eq!(
+                    *usage,
+                    TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_COPY_SRC
+                );
             }
             other => panic!("expected CreateTexture at 2, got {other:?}"),
         }
 
         // Command 3: CreateBuffer readback 20
         match &commands[3] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*size, 16384);
                 assert_eq!(*usage, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
@@ -14973,7 +17625,13 @@ mod tests {
 
         // Command 8: CopyTextureToBuffer (10 -> 20)
         match &commands[8] {
-            GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, .. } => {
+            GpuCommand::CopyTextureToBuffer {
+                texture_id,
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*width, 64);
@@ -15001,7 +17659,10 @@ mod tests {
             GpuCommand::CreatePipeline { wgsl_code, .. } => wgsl_code.as_bytes(),
             other => panic!("expected shader input, got {other:?}"),
         };
-        assert_eq!(total_data_len as usize, vertex_bytes.len() + shader_bytes.len());
+        assert_eq!(
+            total_data_len as usize,
+            vertex_bytes.len() + shader_bytes.len()
+        );
 
         // Iterate through wire records and inspect the exact bytes for opcode 11
         let mut cursor = 16usize;
@@ -15019,13 +17680,18 @@ mod tests {
                 OPCODE_SET_SCISSOR_RECT => cursor += 16,
                 OPCODE_RENDER_PASS => cursor += 44,
                 OPCODE_EXECUTE_BUNDLES => {
-                    let count = u32::from_le_bytes(wire_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    let count =
+                        u32::from_le_bytes(wire_bytes[cursor..cursor + 4].try_into().unwrap())
+                            as usize;
                     cursor += 4 + count * 4;
                 }
                 OPCODE_SET_DRAW_PARAMETERS => {
-                    let instance_count = u32::from_le_bytes(wire_bytes[cursor..cursor + 4].try_into().unwrap());
-                    let first_vertex = u32::from_le_bytes(wire_bytes[cursor + 4..cursor + 8].try_into().unwrap());
-                    let first_instance = u32::from_le_bytes(wire_bytes[cursor + 8..cursor + 12].try_into().unwrap());
+                    let instance_count =
+                        u32::from_le_bytes(wire_bytes[cursor..cursor + 4].try_into().unwrap());
+                    let first_vertex =
+                        u32::from_le_bytes(wire_bytes[cursor + 4..cursor + 8].try_into().unwrap());
+                    let first_instance =
+                        u32::from_le_bytes(wire_bytes[cursor + 8..cursor + 12].try_into().unwrap());
                     assert_eq!(instance_count, 2);
                     assert_eq!(first_vertex, 3);
                     assert_eq!(first_instance, 5);
@@ -15035,7 +17701,10 @@ mod tests {
                 other => panic!("unexpected opcode {other} at cursor {cursor}"),
             }
         }
-        assert!(found_draw_parameters, "wire stream must contain opcode 11 SetDrawParameters");
+        assert!(
+            found_draw_parameters,
+            "wire stream must contain opcode 11 SetDrawParameters"
+        );
         assert_eq!(cursor + total_data_len as usize, wire_bytes.len());
         let shader_start = cursor + vertex_bytes.len();
         assert_eq!(&wire_bytes[cursor..shader_start], vertex_bytes);
@@ -15066,20 +17735,68 @@ mod tests {
         let tri_inst6_v2 = [0.5f32, 0.5f32];
 
         // Pixel (16, 32): Inside Instance 5 (Red), outside Instance 6
-        assert!(point_in_tri(16, 32, tri_inst5_v0, tri_inst5_v1, tri_inst5_v2));
-        assert!(!point_in_tri(16, 32, tri_inst6_v0, tri_inst6_v1, tri_inst6_v2));
+        assert!(point_in_tri(
+            16,
+            32,
+            tri_inst5_v0,
+            tri_inst5_v1,
+            tri_inst5_v2
+        ));
+        assert!(!point_in_tri(
+            16,
+            32,
+            tri_inst6_v0,
+            tri_inst6_v1,
+            tri_inst6_v2
+        ));
 
         // Pixel (48, 32): Inside Instance 6 (Green), outside Instance 5
-        assert!(!point_in_tri(48, 32, tri_inst5_v0, tri_inst5_v1, tri_inst5_v2));
-        assert!(point_in_tri(48, 32, tri_inst6_v0, tri_inst6_v1, tri_inst6_v2));
+        assert!(!point_in_tri(
+            48,
+            32,
+            tri_inst5_v0,
+            tri_inst5_v1,
+            tri_inst5_v2
+        ));
+        assert!(point_in_tri(
+            48,
+            32,
+            tri_inst6_v0,
+            tri_inst6_v1,
+            tri_inst6_v2
+        ));
 
         // Pixel (32, 32) [screen center]: Outside both instances -> Black
-        assert!(!point_in_tri(32, 32, tri_inst5_v0, tri_inst5_v1, tri_inst5_v2));
-        assert!(!point_in_tri(32, 32, tri_inst6_v0, tri_inst6_v1, tri_inst6_v2));
+        assert!(!point_in_tri(
+            32,
+            32,
+            tri_inst5_v0,
+            tri_inst5_v1,
+            tri_inst5_v2
+        ));
+        assert!(!point_in_tri(
+            32,
+            32,
+            tri_inst6_v0,
+            tri_inst6_v1,
+            tri_inst6_v2
+        ));
 
         // Pixel (2, 2) [top-left corner]: Outside both instances -> Black
-        assert!(!point_in_tri(2, 2, tri_inst5_v0, tri_inst5_v1, tri_inst5_v2));
-        assert!(!point_in_tri(2, 2, tri_inst6_v0, tri_inst6_v1, tri_inst6_v2));
+        assert!(!point_in_tri(
+            2,
+            2,
+            tri_inst5_v0,
+            tri_inst5_v1,
+            tri_inst5_v2
+        ));
+        assert!(!point_in_tri(
+            2,
+            2,
+            tri_inst6_v0,
+            tri_inst6_v1,
+            tri_inst6_v2
+        ));
     }
 
     #[test]
@@ -15116,7 +17833,11 @@ mod tests {
         // SetDrawParameters is omitted; dummy opener is omitted.
         assert_eq!(commands.len(), 1);
         match &commands[0] {
-            GpuCommand::RenderPass { vertex_count, pass_flags, .. } => {
+            GpuCommand::RenderPass {
+                vertex_count,
+                pass_flags,
+                ..
+            } => {
                 assert_eq!(*vertex_count, 3);
                 assert_eq!(*pass_flags, PASS_FLAG_NEW_PASS);
             }
@@ -15157,16 +17878,34 @@ mod tests {
         // 1: SetDrawParameters (instance_count: 0, preserved, not coerced to 1!)
         // 2: RenderPass draw (vertex_count: 3, pass_flags: PASS_FLAG_NONE)
         assert_eq!(commands.len(), 3);
-        assert!(matches!(&commands[0], GpuCommand::RenderPass { vertex_count: 0, pass_flags: PASS_FLAG_NEW_PASS, .. }));
+        assert!(matches!(
+            &commands[0],
+            GpuCommand::RenderPass {
+                vertex_count: 0,
+                pass_flags: PASS_FLAG_NEW_PASS,
+                ..
+            }
+        ));
         match &commands[1] {
-            GpuCommand::SetDrawParameters { instance_count, first_vertex, first_instance } => {
+            GpuCommand::SetDrawParameters {
+                instance_count,
+                first_vertex,
+                first_instance,
+            } => {
                 assert_eq!(*instance_count, 0);
                 assert_eq!(*first_vertex, 0);
                 assert_eq!(*first_instance, 0);
             }
             other => panic!("expected SetDrawParameters at 1, got {other:?}"),
         }
-        assert!(matches!(&commands[2], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[2],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -15209,10 +17948,38 @@ mod tests {
         // 2: Draw 0 direct draw (pass_flags: PASS_FLAG_NONE)
         // 3: Draw 1 direct draw (pass_flags: PASS_FLAG_NONE) -- NO SetDrawParameters emitted for Draw 1!
         assert_eq!(commands.len(), 4);
-        assert!(matches!(&commands[0], GpuCommand::RenderPass { vertex_count: 0, pass_flags: PASS_FLAG_NEW_PASS, .. }));
-        assert!(matches!(&commands[1], GpuCommand::SetDrawParameters { instance_count: 4, first_vertex: 10, first_instance: 2 }));
-        assert!(matches!(&commands[2], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
-        assert!(matches!(&commands[3], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[0],
+            GpuCommand::RenderPass {
+                vertex_count: 0,
+                pass_flags: PASS_FLAG_NEW_PASS,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[1],
+            GpuCommand::SetDrawParameters {
+                instance_count: 4,
+                first_vertex: 10,
+                first_instance: 2
+            }
+        ));
+        assert!(matches!(
+            &commands[2],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[3],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -15254,9 +18021,30 @@ mod tests {
         // 1: SetDrawParameters { 3, 6, 1 }
         // 2: Draw 1 direct draw (pass_flags: PASS_FLAG_NONE)
         assert_eq!(commands.len(), 3);
-        assert!(matches!(&commands[0], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NEW_PASS, .. }));
-        assert!(matches!(&commands[1], GpuCommand::SetDrawParameters { instance_count: 3, first_vertex: 6, first_instance: 1 }));
-        assert!(matches!(&commands[2], GpuCommand::RenderPass { vertex_count: 3, pass_flags: PASS_FLAG_NONE, .. }));
+        assert!(matches!(
+            &commands[0],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NEW_PASS,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &commands[1],
+            GpuCommand::SetDrawParameters {
+                instance_count: 3,
+                first_vertex: 6,
+                first_instance: 1
+            }
+        ));
+        assert!(matches!(
+            &commands[2],
+            GpuCommand::RenderPass {
+                vertex_count: 3,
+                pass_flags: PASS_FLAG_NONE,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -15264,16 +18052,26 @@ mod tests {
         let mut packet = GpuSubmissionPacket::new();
         let pixel_data = vec![10u8, 20, 30, 40, 50, 60, 70, 80];
         packet.push(GpuCommand::WriteTexture {
-            texture_id: 11, width: 2, height: 1, bytes_per_row: 8, data: pixel_data.clone(),
+            texture_id: 11,
+            width: 2,
+            height: 1,
+            bytes_per_row: 8,
+            data: pixel_data.clone(),
         });
         let encoded = packet.encode().expect("encoding WriteTexture must succeed");
         assert_eq!(&encoded[0..4], &PACKET_MAGIC);
-        assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), PACKET_VERSION);
+        assert_eq!(
+            u16::from_le_bytes(encoded[4..6].try_into().unwrap()),
+            PACKET_VERSION
+        );
         assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(encoded[12..16].try_into().unwrap()), 8);
 
         // Opcode 17 record: 26 bytes (offset 16..42)
-        assert_eq!(u16::from_le_bytes(encoded[16..18].try_into().unwrap()), OPCODE_WRITE_TEXTURE);
+        assert_eq!(
+            u16::from_le_bytes(encoded[16..18].try_into().unwrap()),
+            OPCODE_WRITE_TEXTURE
+        );
         assert_eq!(u32::from_le_bytes(encoded[18..22].try_into().unwrap()), 11);
         assert_eq!(u32::from_le_bytes(encoded[22..26].try_into().unwrap()), 2);
         assert_eq!(u32::from_le_bytes(encoded[26..30].try_into().unwrap()), 1);
@@ -15287,28 +18085,58 @@ mod tests {
         let wgsl_code = "@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }";
         let code_bytes = wgsl_code.as_bytes();
         pipe_packet.push(GpuCommand::CreatePipelineTextured {
-            pipeline_id: 100, wgsl_code: wgsl_code.to_string(), target_format: TARGET_FORMAT_RGBA8UNORM,
-            has_vertex_buffer: true, has_uniform_buffer: true, uniform_size: 48, vertex_stride: 20,
-            texture_id: 11, sampler_filter: SAMPLER_FILTER_NEAREST, address_mode: ADDRESS_MODE_CLAMP_TO_EDGE,
+            pipeline_id: 100,
+            wgsl_code: wgsl_code.to_string(),
+            target_format: TARGET_FORMAT_RGBA8UNORM,
+            has_vertex_buffer: true,
+            has_uniform_buffer: true,
+            uniform_size: 48,
+            vertex_stride: 20,
+            texture_id: 11,
+            sampler_filter: SAMPLER_FILTER_NEAREST,
+            address_mode: ADDRESS_MODE_CLAMP_TO_EDGE,
         });
-        let enc_pipe = pipe_packet.encode().expect("encoding CreatePipelineTextured must succeed");
+        let enc_pipe = pipe_packet
+            .encode()
+            .expect("encoding CreatePipelineTextured must succeed");
         assert_eq!(&enc_pipe[0..4], &PACKET_MAGIC);
         assert_eq!(u32::from_le_bytes(enc_pipe[8..12].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(enc_pipe[12..16].try_into().unwrap()), code_bytes.len() as u32);
+        assert_eq!(
+            u32::from_le_bytes(enc_pipe[12..16].try_into().unwrap()),
+            code_bytes.len() as u32
+        );
 
         // Opcode 18 record: 46 bytes (offset 16..62)
-        assert_eq!(u16::from_le_bytes(enc_pipe[16..18].try_into().unwrap()), OPCODE_CREATE_PIPELINE_TEXTURED);
-        assert_eq!(u32::from_le_bytes(enc_pipe[18..22].try_into().unwrap()), 100);
+        assert_eq!(
+            u16::from_le_bytes(enc_pipe[16..18].try_into().unwrap()),
+            OPCODE_CREATE_PIPELINE_TEXTURED
+        );
+        assert_eq!(
+            u32::from_le_bytes(enc_pipe[18..22].try_into().unwrap()),
+            100
+        );
         assert_eq!(u32::from_le_bytes(enc_pipe[22..26].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(enc_pipe[26..30].try_into().unwrap()), code_bytes.len() as u32);
-        assert_eq!(u32::from_le_bytes(enc_pipe[30..34].try_into().unwrap()), TARGET_FORMAT_RGBA8UNORM);
+        assert_eq!(
+            u32::from_le_bytes(enc_pipe[26..30].try_into().unwrap()),
+            code_bytes.len() as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(enc_pipe[30..34].try_into().unwrap()),
+            TARGET_FORMAT_RGBA8UNORM
+        );
         assert_eq!(u32::from_le_bytes(enc_pipe[34..38].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(enc_pipe[38..42].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(enc_pipe[42..46].try_into().unwrap()), 48);
         assert_eq!(u32::from_le_bytes(enc_pipe[46..50].try_into().unwrap()), 20);
         assert_eq!(u32::from_le_bytes(enc_pipe[50..54].try_into().unwrap()), 11);
-        assert_eq!(u32::from_le_bytes(enc_pipe[54..58].try_into().unwrap()), SAMPLER_FILTER_NEAREST);
-        assert_eq!(u32::from_le_bytes(enc_pipe[58..62].try_into().unwrap()), ADDRESS_MODE_CLAMP_TO_EDGE);
+        assert_eq!(
+            u32::from_le_bytes(enc_pipe[54..58].try_into().unwrap()),
+            SAMPLER_FILTER_NEAREST
+        );
+        assert_eq!(
+            u32::from_le_bytes(enc_pipe[58..62].try_into().unwrap()),
+            ADDRESS_MODE_CLAMP_TO_EDGE
+        );
         assert_eq!(&enc_pipe[62..62 + code_bytes.len()], code_bytes);
     }
 
@@ -15316,9 +18144,16 @@ mod tests {
     fn test_write_texture_length_mismatch_error() {
         let mut packet = GpuSubmissionPacket::new();
         packet.push(GpuCommand::WriteTexture {
-            texture_id: 11, width: 2, height: 2, bytes_per_row: 8, data: vec![0u8; 12],
+            texture_id: 11,
+            width: 2,
+            height: 2,
+            bytes_per_row: 8,
+            data: vec![0u8; 12],
         });
-        match packet.encode().expect_err("encode must fail on length mismatch") {
+        match packet
+            .encode()
+            .expect_err("encode must fail on length mismatch")
+        {
             PacketEncodeError::TextureLengthMismatch { expected, actual } => {
                 assert_eq!(expected, 16);
                 assert_eq!(actual, 12);
@@ -15332,21 +18167,37 @@ mod tests {
         let pixels = [10u8, 20, 30, 40, 50, 60, 70, 80];
         let affine = AffineRows::identity();
         for (tex_w, tex_h, target_w, target_h) in [
-            (0, 1, 65, 3), (2, 0, 65, 3), (2, 1, 0, 3), (2, 1, 65, 0),
-            (u32::MAX, 1, 65, 3), (2, 1, u32::MAX, 3),
-            (2, 1, u32::MAX / 4, 3), (2, 1, 64, u32::MAX),
+            (0, 1, 65, 3),
+            (2, 0, 65, 3),
+            (2, 1, 0, 3),
+            (2, 1, 65, 0),
+            (u32::MAX, 1, 65, 3),
+            (2, 1, u32::MAX, 3),
+            (2, 1, u32::MAX / 4, 3),
+            (2, 1, 64, u32::MAX),
         ] {
-            assert!(matches!(
-                build_textured_affine_triangle_packet(&pixels, tex_w, tex_h, &affine, target_w, target_h),
-                Err(PacketEncodeError::InvalidDimensions(_))
-            ), "accepted invalid dimensions {tex_w}x{tex_h} -> {target_w}x{target_h}");
+            assert!(
+                matches!(
+                    build_textured_affine_triangle_packet(
+                        &pixels, tex_w, tex_h, &affine, target_w, target_h
+                    ),
+                    Err(PacketEncodeError::InvalidDimensions(_))
+                ),
+                "accepted invalid dimensions {tex_w}x{tex_h} -> {target_w}x{target_h}"
+            );
         }
         assert!(matches!(
             build_textured_affine_triangle_packet(&pixels[..4], 2, 1, &affine, 65, 3),
-            Err(PacketEncodeError::TextureLengthMismatch { expected: 8, actual: 4 })
+            Err(PacketEncodeError::TextureLengthMismatch {
+                expected: 8,
+                actual: 4
+            })
         ));
         for len in [0, 11, 13] {
-            assert!(f3d_build_textured_affine_triangle_packet(&pixels, 2, 1, &vec![0.0; len], 65, 3).is_err());
+            assert!(
+                f3d_build_textured_affine_triangle_packet(&pixels, 2, 1, &vec![0.0; len], 65, 3)
+                    .is_err()
+            );
         }
     }
 
@@ -15355,21 +18206,47 @@ mod tests {
         // Inputs intentionally differ from the browser's 2x2/64x64 fixture.
         // A 65-pixel target requires 512-byte padded readback rows.
         let pixels = [10u8, 20, 30, 40, 50, 60, 70, 80];
-        let affine_data = [1.0f32, 0.0, 0.0, 7.0, 0.0, 2.0, 0.0, -3.0, 0.0, 0.0, 1.0, 0.0];
-        let affine = AffineRows::new([1.0, 0.0, 0.0, 7.0], [0.0, 2.0, 0.0, -3.0], [0.0, 0.0, 1.0, 0.0]);
+        let affine_data = [
+            1.0f32, 0.0, 0.0, 7.0, 0.0, 2.0, 0.0, -3.0, 0.0, 0.0, 1.0, 0.0,
+        ];
+        let affine = AffineRows::new(
+            [1.0, 0.0, 0.0, 7.0],
+            [0.0, 2.0, 0.0, -3.0],
+            [0.0, 0.0, 1.0, 0.0],
+        );
         let packet = build_textured_affine_triangle_packet(&pixels, 2, 1, &affine, 65, 3).unwrap();
         let cmds = packet.commands();
         assert!(matches!(&cmds[1], GpuCommand::WriteBuffer { data, .. }
             if data.as_slice() == affine.to_bytes()));
-        assert!(matches!(&cmds[4], GpuCommand::CreateTexture { width: 65, height: 3, .. }));
-        assert!(matches!(&cmds[5], GpuCommand::CreateBuffer { size: 1536, .. }));
+        assert!(matches!(
+            &cmds[4],
+            GpuCommand::CreateTexture {
+                width: 65,
+                height: 3,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &cmds[5],
+            GpuCommand::CreateBuffer { size: 1536, .. }
+        ));
         assert!(matches!(&cmds[7], GpuCommand::WriteTexture {
             width: 2, height: 1, bytes_per_row: 8, data, ..
         } if data.as_slice() == pixels));
-        assert!(matches!(&cmds[10], GpuCommand::CopyTextureToBuffer { width: 65, height: 3, .. }));
+        assert!(matches!(
+            &cmds[10],
+            GpuCommand::CopyTextureToBuffer {
+                width: 65,
+                height: 3,
+                ..
+            }
+        ));
         let encoded = packet.encode().unwrap();
-        let native = f3d_build_textured_affine_triangle_packet(&pixels, 2, 1, &affine_data, 65, 3).unwrap();
-        let alias = gpu_bridge_build_textured_affine_triangle_packet(&pixels, 2, 1, &affine_data, 65, 3).unwrap();
+        let native =
+            f3d_build_textured_affine_triangle_packet(&pixels, 2, 1, &affine_data, 65, 3).unwrap();
+        let alias =
+            gpu_bridge_build_textured_affine_triangle_packet(&pixels, 2, 1, &affine_data, 65, 3)
+                .unwrap();
         assert_eq!(encoded, native);
         assert_eq!(native, alias);
     }
@@ -15392,8 +18269,14 @@ mod tests {
         let floats2: Vec<f32> = (0..24).map(|i| (i + 1) as f32).collect();
         let packed2 = pack_affine_rows_uniform_bytes(&floats2).expect("packing 2 transforms");
         assert_eq!(packed2.len(), 512);
-        let expected_row0: Vec<u8> = floats2[0..12].iter().flat_map(|f| f.to_le_bytes()).collect();
-        let expected_row1: Vec<u8> = floats2[12..24].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let expected_row0: Vec<u8> = floats2[0..12]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let expected_row1: Vec<u8> = floats2[12..24]
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
         assert_eq!(&packed2[0..48], expected_row0.as_slice());
         assert_eq!(&packed2[256..304], expected_row1.as_slice());
         for &b in &packed2[48..256] {
@@ -15423,7 +18306,11 @@ mod tests {
 
         // Command 0: WriteBuffer to uniform buffer 1, offset 0
         match &cmds[0] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, 1);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 512); // 2 * 256
@@ -15437,8 +18324,16 @@ mod tests {
         for (i, cmd) in cmds[1..3].iter().enumerate() {
             match cmd {
                 GpuCommand::RenderPass {
-                    target_type, target_id, pipeline_id, vertex_buffer_id, vertex_count,
-                    uniform_buffer_id, uniform_dynamic_offset, load_op, pass_flags, ..
+                    target_type,
+                    target_id,
+                    pipeline_id,
+                    vertex_buffer_id,
+                    vertex_count,
+                    uniform_buffer_id,
+                    uniform_dynamic_offset,
+                    load_op,
+                    pass_flags,
+                    ..
                 } => {
                     assert_eq!(*target_type, TARGET_OFFSCREEN);
                     assert_eq!(*target_id, 10);
@@ -15448,7 +18343,14 @@ mod tests {
                     assert_eq!(*uniform_buffer_id, 1);
                     assert_eq!(*uniform_dynamic_offset, (i as u32) * 256);
                     assert_eq!(*load_op, if i == 0 { LOAD_OP_CLEAR } else { LOAD_OP_LOAD });
-                    assert_eq!(*pass_flags, if i == 0 { PASS_FLAG_NEW_PASS } else { PASS_FLAG_NONE });
+                    assert_eq!(
+                        *pass_flags,
+                        if i == 0 {
+                            PASS_FLAG_NEW_PASS
+                        } else {
+                            PASS_FLAG_NONE
+                        }
+                    );
                 }
                 other => panic!("expected RenderPass, got {other:?}"),
             }
@@ -15456,7 +18358,13 @@ mod tests {
 
         // Command 3: CopyTextureToBuffer 10 -> 20
         match &cmds[3] {
-            GpuCommand::CopyTextureToBuffer { texture_id, buffer_id, width, height, .. } => {
+            GpuCommand::CopyTextureToBuffer {
+                texture_id,
+                buffer_id,
+                width,
+                height,
+                ..
+            } => {
                 assert_eq!(*texture_id, 10);
                 assert_eq!(*buffer_id, 20);
                 assert_eq!(*width, 64);
@@ -15491,17 +18399,25 @@ mod tests {
     #[test]
     fn bundle_batch_wire_offsets_and_overflow() {
         let make = |count, base, stride| GpuCommand::RecordBundleBatch {
-            bundle_id: 200, pipeline_id: 100, vertex_buffer_id: 2, vertex_count: 3,
-            uniform_dynamic_offset: base, uniform_buffer_id: 1, target_format: 2,
-            draw_count: count, dynamic_offset_stride: stride,
+            bundle_id: 200,
+            pipeline_id: 100,
+            vertex_buffer_id: 2,
+            vertex_count: 3,
+            uniform_dynamic_offset: base,
+            uniform_buffer_id: 1,
+            target_format: 2,
+            draw_count: count,
+            dynamic_offset_stride: stride,
         };
         let mut packet = GpuSubmissionPacket::new();
         packet.push(make(3996, 0, 256));
         let bytes = packet.encode().unwrap();
         assert_eq!(bytes.len(), 16 + 38);
         assert_eq!(&bytes[16..18], &19u16.to_le_bytes());
-        let fields: Vec<u32> = bytes[18..].chunks_exact(4)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let fields: Vec<u32> = bytes[18..]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
         assert_eq!(fields, [200, 100, 2, 3, 0, 1, 2, 3996, 256]);
         for (count, base, stride) in [(2, u32::MAX, 1), (3, 0, u32::MAX)] {
             let mut invalid = GpuSubmissionPacket::new();
@@ -15553,34 +18469,70 @@ mod tests {
         let packet = build_affine_rows_bundle_submission(&rows, 256, 256, 4000, 4, true).unwrap();
         let commands = packet.commands();
         assert_eq!(commands.len(), 9);
-        assert!(matches!(&commands[0], GpuCommand::WriteBuffer { buffer_id: 1, offset: 0, data }
-            if *data == pack_affine_rows_uniform_bytes(&rows).unwrap()));
-        assert!(matches!(commands[1], GpuCommand::RecordBundleBatch {
-            bundle_id: 200, draw_count: 3996, dynamic_offset_stride: 256, ..
-        }));
-        assert!(matches!(commands[2], GpuCommand::RenderPass {
-            vertex_count: 0, target_id: 10, load_op: LOAD_OP_CLEAR,
-            pass_flags: PASS_FLAG_NEW_PASS, ..
-        }));
-        assert!(matches!(&commands[3], GpuCommand::ExecuteBundles { bundle_ids }
-            if bundle_ids == &[200]));
+        assert!(
+            matches!(&commands[0], GpuCommand::WriteBuffer { buffer_id: 1, offset: 0, data }
+            if *data == pack_affine_rows_uniform_bytes(&rows).unwrap())
+        );
+        assert!(matches!(
+            commands[1],
+            GpuCommand::RecordBundleBatch {
+                bundle_id: 200,
+                draw_count: 3996,
+                dynamic_offset_stride: 256,
+                ..
+            }
+        ));
+        assert!(matches!(
+            commands[2],
+            GpuCommand::RenderPass {
+                vertex_count: 0,
+                target_id: 10,
+                load_op: LOAD_OP_CLEAR,
+                pass_flags: PASS_FLAG_NEW_PASS,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&commands[3], GpuCommand::ExecuteBundles { bundle_ids }
+            if bundle_ids == &[200])
+        );
         for (i, command) in commands[4..8].iter().enumerate() {
             assert!(matches!(command, GpuCommand::RenderPass {
                 vertex_count: 3, uniform_dynamic_offset, load_op: LOAD_OP_LOAD,
                 pass_flags: PASS_FLAG_NONE, ..
             } if *uniform_dynamic_offset == (3996 + i as u32) * 256));
         }
-        assert!(matches!(commands[8], GpuCommand::CopyTextureToBuffer {
-            texture_id: 10, buffer_id: 20, width: 256, height: 256, ..
-        }));
-        assert_eq!(packet.encode().unwrap(),
-            f3d_build_affine_rows_bundle_packet(&rows, 256, 256, 4000, 4, true).unwrap());
+        assert!(matches!(
+            commands[8],
+            GpuCommand::CopyTextureToBuffer {
+                texture_id: 10,
+                buffer_id: 20,
+                width: 256,
+                height: 256,
+                ..
+            }
+        ));
+        assert_eq!(
+            packet.encode().unwrap(),
+            f3d_build_affine_rows_bundle_packet(&rows, 256, 256, 4000, 4, true).unwrap()
+        );
         let replay = build_affine_rows_bundle_submission(&rows, 256, 256, 4000, 4, false).unwrap();
         assert_eq!(replay.commands().len(), 8);
-        assert!(!replay.commands().iter().any(|c| matches!(c, GpuCommand::RecordBundleBatch { .. })));
-        for (w, h, count, tail) in [(0, 256, 4000, 4), (256, 0, 4000, 4),
-            (u32::MAX, 1, 4000, 4), (256, u32::MAX, 4000, 4),
-            (256, 256, 3999, 4), (256, 256, 4000, 0), (256, 256, 4000, 4000)] {
+        assert!(
+            !replay
+                .commands()
+                .iter()
+                .any(|c| matches!(c, GpuCommand::RecordBundleBatch { .. }))
+        );
+        for (w, h, count, tail) in [
+            (0, 256, 4000, 4),
+            (256, 0, 4000, 4),
+            (u32::MAX, 1, 4000, 4),
+            (256, u32::MAX, 4000, 4),
+            (256, 256, 3999, 4),
+            (256, 256, 4000, 0),
+            (256, 256, 4000, 4000),
+        ] {
             assert!(build_affine_rows_bundle_submission(&rows, w, h, count, tail, false).is_err());
         }
         assert!(build_affine_rows_bundle_submission(&[], 1, 1, 2, 1, false).is_err());
@@ -15599,24 +18551,35 @@ mod tests {
             epoch: Epoch::from_words(0x1234_5678, 0x9ABC_DEF0),
         });
 
-        let encoded = packet.encode().expect("encoding CopyBufferToBuffer must succeed");
+        let encoded = packet
+            .encode()
+            .expect("encoding CopyBufferToBuffer must succeed");
         // Header: 16 bytes (magic 4, ver 2, flags 2, cmd_count 4, data_len 4)
         assert_eq!(&encoded[0..4], &PACKET_MAGIC);
-        assert_eq!(u16::from_le_bytes(encoded[4..6].try_into().unwrap()), PACKET_VERSION);
+        assert_eq!(
+            u16::from_le_bytes(encoded[4..6].try_into().unwrap()),
+            PACKET_VERSION
+        );
         assert_eq!(u16::from_le_bytes(encoded[6..8].try_into().unwrap()), 0); // flags
         assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), 1); // cmd_count
         assert_eq!(u32::from_le_bytes(encoded[12..16].try_into().unwrap()), 0); // data_len
 
         // Command record: 42 bytes (offset 16..58)
         assert_eq!(encoded.len(), 58);
-        assert_eq!(u16::from_le_bytes(encoded[16..18].try_into().unwrap()), OPCODE_COPY_BUFFER_TO_BUFFER);
+        assert_eq!(
+            u16::from_le_bytes(encoded[16..18].try_into().unwrap()),
+            OPCODE_COPY_BUFFER_TO_BUFFER
+        );
         assert_eq!(u32::from_le_bytes(encoded[18..22].try_into().unwrap()), 610);
         assert_eq!(u64::from_le_bytes(encoded[22..30].try_into().unwrap()), 16);
         assert_eq!(u32::from_le_bytes(encoded[30..34].try_into().unwrap()), 611);
         assert_eq!(u64::from_le_bytes(encoded[34..42].try_into().unwrap()), 32);
         assert_eq!(u64::from_le_bytes(encoded[42..50].try_into().unwrap()), 64);
         let expected_epoch = ((0x1234_5678u64) << 32) | (0x9ABC_DEF0u64);
-        assert_eq!(u64::from_le_bytes(encoded[50..58].try_into().unwrap()), expected_epoch);
+        assert_eq!(
+            u64::from_le_bytes(encoded[50..58].try_into().unwrap()),
+            expected_epoch
+        );
 
         // Zero-size copy is legal when alignment, distinct handles, and bounds are valid
         let mut zero_copy_packet = GpuSubmissionPacket::new();
@@ -15666,7 +18629,10 @@ mod tests {
                 epoch: Epoch::ZERO,
             });
             assert!(
-                matches!(packet.encode(), Err(PacketEncodeError::InvalidDimensions(_))),
+                matches!(
+                    packet.encode(),
+                    Err(PacketEncodeError::InvalidDimensions(_))
+                ),
                 "expected encode failure for ({src_off}, {dst_off}, {size})"
             );
         }
@@ -15756,7 +18722,10 @@ mod tests {
                 split_reasons: vec![],
             };
             assert!(
-                matches!(lower_plan(&invalid_plan), Err(PlanLoweringError::InvalidCopyCommand { .. })),
+                matches!(
+                    lower_plan(&invalid_plan),
+                    Err(PlanLoweringError::InvalidCopyCommand { .. })
+                ),
                 "expected InvalidCopyCommand for ({src_off}, {dst_off}, {size})"
             );
         }
@@ -15851,7 +18820,11 @@ mod tests {
         );
 
         match &cmds[1] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data: payload } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data: payload,
+            } => {
                 assert_eq!(*buffer_id, 610);
                 assert_eq!(*offset, 0);
                 assert_eq!(payload.as_slice(), &data[..]);
@@ -15927,7 +18900,11 @@ mod tests {
         );
 
         match &cmds[1] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data: payload } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data: payload,
+            } => {
                 assert_eq!(*buffer_id, 610);
                 assert_eq!(*offset, 0);
                 assert_eq!(payload.as_slice(), &data[..]);
@@ -15978,8 +18955,8 @@ mod tests {
         assert!(matches!(cmds[4], GpuCommand::CopyBufferToBuffer { .. }));
 
         let encoded = packet.encode().expect("encoding packet must succeed");
-        let exported = f3d_build_render_then_copy_packet(&data, 0, 4, 8)
-            .expect("export must succeed");
+        let exported =
+            f3d_build_render_then_copy_packet(&data, 0, 4, 8).expect("export must succeed");
         assert_eq!(encoded, exported);
     }
 
@@ -15991,19 +18968,24 @@ mod tests {
 
         // 3 distinct records (36 floats)
         let record0 = [
-            1.0f32, 0.0, 0.0, neg_zero,
-            0.0, 1.0, 0.0, 2.5,
-            0.0, 0.0, 1.0, -10.0,
+            1.0f32, 0.0, 0.0, neg_zero, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0, -10.0,
         ];
         let record1 = [
-            2.0f32, 0.0, 0.0, 0.0,
-            0.0, 3.0, 0.0, nan_payload,
-            0.0, 0.0, 4.0, 0.0,
+            2.0f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            3.0,
+            0.0,
+            nan_payload,
+            0.0,
+            0.0,
+            4.0,
+            0.0,
         ];
         let record2 = [
-            5.0f32, 6.0, 7.0, 8.0,
-            9.0, 10.0, 11.0, 12.0,
-            13.0, 14.0, 15.0, 16.0,
+            5.0f32, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
         ];
 
         let mut three_records = Vec::with_capacity(36);
@@ -16074,7 +19056,8 @@ mod tests {
             [1.0, 1.0, 1.0, 1.0],
             [1.0, 1.0, 1.0, 1.0],
             [1.0, 1.0, 1.0, 1.0],
-        ).to_bytes();
+        )
+        .to_bytes();
         for chunk in large_packed.chunks_exact(48) {
             assert_eq!(chunk, &expected_single_record);
         }
@@ -16086,19 +19069,24 @@ mod tests {
         let nan_payload = f32::from_bits(0x7fc0_1234);
 
         let record0 = [
-            1.0f32, 0.0, 0.0, neg_zero,
-            0.0, 1.0, 0.0, 2.5,
-            0.0, 0.0, 1.0, -10.0,
+            1.0f32, 0.0, 0.0, neg_zero, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0, -10.0,
         ];
         let record1 = [
-            2.0f32, 0.0, 0.0, 0.0,
-            0.0, 3.0, 0.0, nan_payload,
-            0.0, 0.0, 4.0, 0.0,
+            2.0f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            3.0,
+            0.0,
+            nan_payload,
+            0.0,
+            0.0,
+            4.0,
+            0.0,
         ];
         let record2 = [
-            5.0f32, 6.0, 7.0, 8.0,
-            9.0, 10.0, 11.0, 12.0,
-            13.0, 14.0, 15.0, 16.0,
+            5.0f32, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
         ];
 
         let mut three_records = Vec::with_capacity(36);
@@ -16113,7 +19101,11 @@ mod tests {
         assert_eq!(init_cmds.len(), 3);
 
         match &init_cmds[0] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                 assert_eq!(*size, 3 * 48);
                 assert_eq!(*usage, BUFFER_USAGE_COPY_SRC | BUFFER_USAGE_COPY_DST);
@@ -16121,7 +19113,11 @@ mod tests {
             other => panic!("expected CreateBuffer for slot 610, got {other:?}"),
         }
         match &init_cmds[1] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_DST_SLOT_0);
                 assert_eq!(*size, 3 * 48);
                 assert_eq!(*usage, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
@@ -16129,7 +19125,11 @@ mod tests {
             other => panic!("expected CreateBuffer for slot 611, got {other:?}"),
         }
         match &init_cmds[2] {
-            GpuCommand::CreateBuffer { buffer_id, size, usage } => {
+            GpuCommand::CreateBuffer {
+                buffer_id,
+                size,
+                usage,
+            } => {
                 assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_DST_SLOT_1);
                 assert_eq!(*size, 3 * 48);
                 assert_eq!(*usage, BUFFER_USAGE_MAP_READ | BUFFER_USAGE_COPY_DST);
@@ -16138,24 +19138,34 @@ mod tests {
         }
 
         // Init export parity
-        let init_encoded = init_packet.encode().expect("encoding init packet must succeed");
-        let init_exported = f3d_build_affine_rows_storage_upload_init_packet(3)
-            .expect("init export must succeed");
+        let init_encoded = init_packet
+            .encode()
+            .expect("encoding init packet must succeed");
+        let init_exported =
+            f3d_build_affine_rows_storage_upload_init_packet(3).expect("init export must succeed");
         assert_eq!(init_encoded, init_exported);
 
         // 2. Frame packet tests for both slots: slot 611 and slot 612
         let expected_packed = pack_affine_rows_storage_bytes(&three_records)
             .expect("pack_affine_rows_storage_bytes must succeed");
 
-        for &dest_slot in &[AFFINE_ROWS_STORAGE_DST_SLOT_0, AFFINE_ROWS_STORAGE_DST_SLOT_1] {
-            let frame_packet = build_affine_rows_storage_upload_frame_submission(&three_records, 3, dest_slot)
-                .expect("build_affine_rows_storage_upload_frame_submission must succeed");
+        for &dest_slot in &[
+            AFFINE_ROWS_STORAGE_DST_SLOT_0,
+            AFFINE_ROWS_STORAGE_DST_SLOT_1,
+        ] {
+            let frame_packet =
+                build_affine_rows_storage_upload_frame_submission(&three_records, 3, dest_slot)
+                    .expect("build_affine_rows_storage_upload_frame_submission must succeed");
             let frame_cmds = frame_packet.commands();
             assert_eq!(frame_cmds.len(), 2);
 
             // Command 0: WriteBuffer to 610
             match &frame_cmds[0] {
-                GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+                GpuCommand::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    data,
+                } => {
                     assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                     assert_eq!(*offset, 0);
                     assert_eq!(data.len(), 3 * 48);
@@ -16188,9 +19198,12 @@ mod tests {
             }
 
             // Frame export parity
-            let frame_encoded = frame_packet.encode().expect("encoding frame packet must succeed");
-            let frame_exported = f3d_build_affine_rows_storage_upload_frame_packet(&three_records, 3, dest_slot)
-                .expect("frame export must succeed");
+            let frame_encoded = frame_packet
+                .encode()
+                .expect("encoding frame packet must succeed");
+            let frame_exported =
+                f3d_build_affine_rows_storage_upload_frame_packet(&three_records, 3, dest_slot)
+                    .expect("frame export must succeed");
             assert_eq!(frame_encoded, frame_exported);
         }
 
@@ -16200,7 +19213,11 @@ mod tests {
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         assert!(matches!(
-            build_affine_rows_storage_upload_frame_submission(&three_records, 0, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_frame_submission(
+                &three_records,
+                0,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         // Invalid destination slots (not 611 or 612)
@@ -16215,15 +19232,27 @@ mod tests {
         }
         // Count/length mismatch
         assert!(matches!(
-            build_affine_rows_storage_upload_frame_submission(&three_records, 2, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_frame_submission(
+                &three_records,
+                2,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         assert!(matches!(
-            build_affine_rows_storage_upload_frame_submission(&three_records, 4, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_frame_submission(
+                &three_records,
+                4,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         assert!(matches!(
-            build_affine_rows_storage_upload_frame_submission(&[], 1, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_frame_submission(
+                &[],
+                1,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
 
@@ -16232,7 +19261,9 @@ mod tests {
             .expect("init with 4000 records must succeed");
         assert_eq!(large_init.commands().len(), 3);
         match &large_init.commands()[0] {
-            GpuCommand::CreateBuffer { buffer_id, size, .. } => {
+            GpuCommand::CreateBuffer {
+                buffer_id, size, ..
+            } => {
                 assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                 assert_eq!(*size, 192_000);
             }
@@ -16248,10 +19279,15 @@ mod tests {
             &large_input,
             4000,
             AFFINE_ROWS_STORAGE_DST_SLOT_1,
-        ).expect("frame with 4000 records must succeed");
+        )
+        .expect("frame with 4000 records must succeed");
         assert_eq!(large_frame.commands().len(), 2);
         match &large_frame.commands()[0] {
-            GpuCommand::WriteBuffer { buffer_id, offset, data } => {
+            GpuCommand::WriteBuffer {
+                buffer_id,
+                offset,
+                data,
+            } => {
                 assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                 assert_eq!(*offset, 0);
                 assert_eq!(data.len(), 192_000);
@@ -16260,7 +19296,11 @@ mod tests {
             other => panic!("expected WriteBuffer, got {other:?}"),
         }
         match &large_frame.commands()[1] {
-            GpuCommand::CopyBufferToBuffer { size, destination_buffer_id, .. } => {
+            GpuCommand::CopyBufferToBuffer {
+                size,
+                destination_buffer_id,
+                ..
+            } => {
                 assert_eq!(*size, 192_000);
                 assert_eq!(*destination_buffer_id, AFFINE_ROWS_STORAGE_DST_SLOT_1);
             }
@@ -16274,19 +19314,24 @@ mod tests {
         let nan_payload = f32::from_bits(0x7fc0_1234);
 
         let record0 = [
-            1.0f32, 0.0, 0.0, neg_zero,
-            0.0, 1.0, 0.0, 2.5,
-            0.0, 0.0, 1.0, -10.0,
+            1.0f32, 0.0, 0.0, neg_zero, 0.0, 1.0, 0.0, 2.5, 0.0, 0.0, 1.0, -10.0,
         ];
         let record1 = [
-            2.0f32, 0.0, 0.0, 0.0,
-            0.0, 3.0, 0.0, nan_payload,
-            0.0, 0.0, 4.0, 0.0,
+            2.0f32,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            3.0,
+            0.0,
+            nan_payload,
+            0.0,
+            0.0,
+            4.0,
+            0.0,
         ];
         let record2 = [
-            5.0f32, 6.0, 7.0, 8.0,
-            9.0, 10.0, 11.0, 12.0,
-            13.0, 14.0, 15.0, 16.0,
+            5.0f32, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
         ];
 
         let mut three_records = Vec::with_capacity(36);
@@ -16298,9 +19343,13 @@ mod tests {
             .expect("pack_affine_rows_storage_bytes must succeed");
 
         // 1. Test for both destination slots: 611 and 612
-        for &dest_slot in &[AFFINE_ROWS_STORAGE_DST_SLOT_0, AFFINE_ROWS_STORAGE_DST_SLOT_1] {
-            let bulk_frame = build_affine_rows_storage_upload_frame_submission(&three_records, 3, dest_slot)
-                .expect("bulk frame submission must succeed");
+        for &dest_slot in &[
+            AFFINE_ROWS_STORAGE_DST_SLOT_0,
+            AFFINE_ROWS_STORAGE_DST_SLOT_1,
+        ] {
+            let bulk_frame =
+                build_affine_rows_storage_upload_frame_submission(&three_records, 3, dest_slot)
+                    .expect("bulk frame submission must succeed");
             let ops = build_affine_rows_storage_upload_callback_ops(&three_records, 3, dest_slot)
                 .expect("build_affine_rows_storage_upload_callback_ops must succeed");
 
@@ -16309,7 +19358,11 @@ mod tests {
 
             // Op 0: WriteBuffer(buffer_id=610, offset=0, bytes)
             match &ops[0] {
-                StorageUploadCallbackOp::WriteBuffer { buffer_id, offset, bytes } => {
+                StorageUploadCallbackOp::WriteBuffer {
+                    buffer_id,
+                    offset,
+                    bytes,
+                } => {
                     assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                     assert_eq!(*offset, 0);
                     assert_eq!(bytes.len(), 3 * 48);
@@ -16329,7 +19382,13 @@ mod tests {
 
             // Op 1: CopyBufferToBuffer(src=610, src_off=0, dst=dest_slot, dst_off=0, size=3*48)
             match &ops[1] {
-                StorageUploadCallbackOp::CopyBufferToBuffer { src, src_off, dst, dst_off, size } => {
+                StorageUploadCallbackOp::CopyBufferToBuffer {
+                    src,
+                    src_off,
+                    dst,
+                    dst_off,
+                    size,
+                } => {
                     assert_eq!(*src, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                     assert_eq!(*src_off, 0);
                     assert_eq!(*dst, dest_slot);
@@ -16359,7 +19418,11 @@ mod tests {
 
         // 2. Guard rejections: same as bulk frame by construction
         assert!(matches!(
-            build_affine_rows_storage_upload_callback_ops(&three_records, 0, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_callback_ops(
+                &three_records,
+                0,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         for bad_slot in [0, 610, 613, 999] {
@@ -16372,11 +19435,19 @@ mod tests {
             );
         }
         assert!(matches!(
-            build_affine_rows_storage_upload_callback_ops(&three_records, 2, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_callback_ops(
+                &three_records,
+                2,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         assert!(matches!(
-            build_affine_rows_storage_upload_callback_ops(&three_records, 4, AFFINE_ROWS_STORAGE_DST_SLOT_0),
+            build_affine_rows_storage_upload_callback_ops(
+                &three_records,
+                4,
+                AFFINE_ROWS_STORAGE_DST_SLOT_0
+            ),
             Err(PacketEncodeError::InvalidDimensions(_))
         ));
         assert!(matches!(
@@ -16392,17 +19463,23 @@ mod tests {
             &large_input,
             4000,
             AFFINE_ROWS_STORAGE_DST_SLOT_0,
-        ).expect("bulk frame for 4000 records must succeed");
+        )
+        .expect("bulk frame for 4000 records must succeed");
 
         let large_ops = build_affine_rows_storage_upload_callback_ops(
             &large_input,
             4000,
             AFFINE_ROWS_STORAGE_DST_SLOT_0,
-        ).expect("callback ops for 4000 records must succeed");
+        )
+        .expect("callback ops for 4000 records must succeed");
 
         assert_eq!(large_ops.len(), 2);
         match &large_ops[0] {
-            StorageUploadCallbackOp::WriteBuffer { buffer_id, offset, bytes } => {
+            StorageUploadCallbackOp::WriteBuffer {
+                buffer_id,
+                offset,
+                bytes,
+            } => {
                 assert_eq!(*buffer_id, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                 assert_eq!(*offset, 0);
                 assert_eq!(bytes.len(), 192_000);
@@ -16417,7 +19494,13 @@ mod tests {
             other => panic!("expected WriteBuffer op, got {other:?}"),
         }
         match &large_ops[1] {
-            StorageUploadCallbackOp::CopyBufferToBuffer { src, src_off, dst, dst_off, size } => {
+            StorageUploadCallbackOp::CopyBufferToBuffer {
+                src,
+                src_off,
+                dst,
+                dst_off,
+                size,
+            } => {
                 assert_eq!(*src, AFFINE_ROWS_STORAGE_SRC_BUFFER_ID);
                 assert_eq!(*src_off, 0);
                 assert_eq!(*dst, AFFINE_ROWS_STORAGE_DST_SLOT_0);
@@ -16447,9 +19530,21 @@ mod tests {
         let [ptr, len] = f3d_build_affine_rows_batch_frame_packet_borrowed(&floats, 64, 64, 2)
             .expect("borrowed frame packet build must succeed");
         assert_ne!(ptr, 0, "borrowed packet pointer must be non-zero");
-        assert_eq!(len as usize, owned.len(), "borrowed packet length must match owned length");
-        assert_eq!(f3d_borrowed_frame_packet_ptr(), ptr, "scalar getter ptr must match returned ptr");
-        assert_eq!(f3d_borrowed_frame_packet_len(), len, "scalar getter len must match returned len");
+        assert_eq!(
+            len as usize,
+            owned.len(),
+            "borrowed packet length must match owned length"
+        );
+        assert_eq!(
+            f3d_borrowed_frame_packet_ptr(),
+            ptr,
+            "scalar getter ptr must match returned ptr"
+        );
+        assert_eq!(
+            f3d_borrowed_frame_packet_len(),
+            len,
+            "scalar getter len must match returned len"
+        );
         assert_eq!(
             borrow_scope_bytes_view(),
             view_bytes_0 + (len as u64),
@@ -16458,7 +19553,11 @@ mod tests {
 
         // 2. Reading bytes from the borrowed slot produces the exact same bytes as owned export
         with_global_borrowed_frame_packet_ref(|slice| {
-            assert_eq!(slice, Some(owned.as_slice()), "borrowed slot bytes must equal owned packet bytes");
+            assert_eq!(
+                slice,
+                Some(owned.as_slice()),
+                "borrowed slot bytes must equal owned packet bytes"
+            );
         });
 
         // 3. Enter borrow scope: active borrow guard
@@ -16529,7 +19628,10 @@ mod tests {
         );
 
         // 8. Exit with correct token succeeds
-        assert!(f3d_borrow_exit(token), "exit with matching token must succeed");
+        assert!(
+            f3d_borrow_exit(token),
+            "exit with matching token must succeed"
+        );
 
         // 9. After exit: rebuild succeeds and borrow_scope_bytes_view increases by exactly len
         let view_bytes_before_rebuild = borrow_scope_bytes_view();
@@ -16736,7 +19838,9 @@ mod tests {
             ],
         });
 
-        let encoded = packet.encode().expect("compute packet encoding must succeed");
+        let encoded = packet
+            .encode()
+            .expect("compute packet encoding must succeed");
 
         // 1. Validate packet header (16 bytes)
         assert_eq!(&encoded[0..4], b"F3DP");
@@ -16770,49 +19874,136 @@ mod tests {
         cur += 32;
 
         // Descriptors (2 * 16 bytes)
-        assert_eq!(u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()), 0); // binding_index
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), BINDING_TYPE_STORAGE_READ);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()), 48); // min_binding_size
-        assert_eq!(u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()), 0); // pad
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()),
+            0
+        ); // binding_index
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            BINDING_TYPE_STORAGE_READ
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()),
+            48
+        ); // min_binding_size
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()),
+            0
+        ); // pad
         cur += 16;
 
-        assert_eq!(u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()), 1); // binding_index
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), BINDING_TYPE_STORAGE_READ_WRITE);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()), 16); // min_binding_size
-        assert_eq!(u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()), 0); // pad
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()),
+            1
+        ); // binding_index
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            BINDING_TYPE_STORAGE_READ_WRITE
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()),
+            16
+        ); // min_binding_size
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()),
+            0
+        ); // pad
         cur += 16;
 
         // 3. Validate Command 1: DispatchCompute (Opcode 22)
         let op1 = u16::from_le_bytes([encoded[cur], encoded[cur + 1]]);
         assert_eq!(op1, OPCODE_DISPATCH_COMPUTE);
         assert_eq!(u16::from_le_bytes([encoded[cur + 2], encoded[cur + 3]]), 0); // pad0
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), 300); // pipeline_id
-        assert_eq!(u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()), 4); // wg_x
-        assert_eq!(u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()), 1); // wg_y
-        assert_eq!(u32::from_le_bytes(encoded[cur + 16..cur + 20].try_into().unwrap()), 1); // wg_z
-        assert_eq!(u32::from_le_bytes(encoded[cur + 20..cur + 24].try_into().unwrap()), 2); // binding_count
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            300
+        ); // pipeline_id
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()),
+            4
+        ); // wg_x
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()),
+            1
+        ); // wg_y
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 16..cur + 20].try_into().unwrap()),
+            1
+        ); // wg_z
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 20..cur + 24].try_into().unwrap()),
+            2
+        ); // binding_count
         cur += 24;
 
         // Binding record 0 (48 bytes)
-        assert_eq!(u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()), 0); // index
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), 701); // buffer_id
-        assert_eq!(u64::from_le_bytes(encoded[cur + 8..cur + 16].try_into().unwrap()), 0); // offset
-        assert_eq!(u64::from_le_bytes(encoded[cur + 16..cur + 24].try_into().unwrap()), 48); // size
-        assert_eq!(u32::from_le_bytes(encoded[cur + 24..cur + 28].try_into().unwrap()), BINDING_TYPE_STORAGE_READ);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 28..cur + 32].try_into().unwrap()), 0); // pad
-        assert_eq!(u64::from_le_bytes(encoded[cur + 32..cur + 40].try_into().unwrap()), 100); // epoch
-        assert_eq!(u64::from_le_bytes(encoded[cur + 40..cur + 48].try_into().unwrap()), 1); // data_version
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()),
+            0
+        ); // index
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            701
+        ); // buffer_id
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 8..cur + 16].try_into().unwrap()),
+            0
+        ); // offset
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 16..cur + 24].try_into().unwrap()),
+            48
+        ); // size
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 24..cur + 28].try_into().unwrap()),
+            BINDING_TYPE_STORAGE_READ
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 28..cur + 32].try_into().unwrap()),
+            0
+        ); // pad
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 32..cur + 40].try_into().unwrap()),
+            100
+        ); // epoch
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 40..cur + 48].try_into().unwrap()),
+            1
+        ); // data_version
         cur += 48;
 
         // Binding record 1 (48 bytes)
-        assert_eq!(u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()), 1); // index
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), 702); // buffer_id
-        assert_eq!(u64::from_le_bytes(encoded[cur + 8..cur + 16].try_into().unwrap()), 256); // offset
-        assert_eq!(u64::from_le_bytes(encoded[cur + 16..cur + 24].try_into().unwrap()), 64); // size
-        assert_eq!(u32::from_le_bytes(encoded[cur + 24..cur + 28].try_into().unwrap()), BINDING_TYPE_STORAGE_READ_WRITE);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 28..cur + 32].try_into().unwrap()), 0); // pad
-        assert_eq!(u64::from_le_bytes(encoded[cur + 32..cur + 40].try_into().unwrap()), 200); // epoch
-        assert_eq!(u64::from_le_bytes(encoded[cur + 40..cur + 48].try_into().unwrap()), 2); // data_version
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur..cur + 4].try_into().unwrap()),
+            1
+        ); // index
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            702
+        ); // buffer_id
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 8..cur + 16].try_into().unwrap()),
+            256
+        ); // offset
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 16..cur + 24].try_into().unwrap()),
+            64
+        ); // size
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 24..cur + 28].try_into().unwrap()),
+            BINDING_TYPE_STORAGE_READ_WRITE
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 28..cur + 32].try_into().unwrap()),
+            0
+        ); // pad
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 32..cur + 40].try_into().unwrap()),
+            200
+        ); // epoch
+        assert_eq!(
+            u64::from_le_bytes(encoded[cur + 40..cur + 48].try_into().unwrap()),
+            2
+        ); // data_version
         cur += 48;
 
         // 4. Validate Data Payload
@@ -16847,8 +20038,16 @@ mod tests {
             wgsl_code: "fn main() {}".to_string(),
             entry_point: "main".to_string(),
             bindings: alloc::vec![
-                GpuComputeBindingLayout { binding_index: 0, binding_type: 0, min_binding_size: 0 },
-                GpuComputeBindingLayout { binding_index: 0, binding_type: 1, min_binding_size: 0 },
+                GpuComputeBindingLayout {
+                    binding_index: 0,
+                    binding_type: 0,
+                    min_binding_size: 0
+                },
+                GpuComputeBindingLayout {
+                    binding_index: 0,
+                    binding_type: 1,
+                    min_binding_size: 0
+                },
             ],
         });
         assert!(p2.encode().is_err());
@@ -16861,7 +20060,10 @@ mod tests {
             entry_point: "main".to_string(),
             bindings: alloc::vec![],
         });
-        assert!(matches!(p3.encode_bounded(5), Err(PacketEncodeError::DataPayloadOverflow { .. })));
+        assert!(matches!(
+            p3.encode_bounded(5),
+            Err(PacketEncodeError::DataPayloadOverflow { .. })
+        ));
 
         // 4. DispatchCompute: buffer_id == 0
         let mut p4 = GpuSubmissionPacket::new();
@@ -17078,12 +20280,18 @@ mod tests {
             epoch: Epoch::ZERO,
         });
 
-        let encoded = packet.encode().expect("mixed render-compute packet encoding must succeed");
+        let encoded = packet
+            .encode()
+            .expect("mixed render-compute packet encoding must succeed");
         assert_eq!(packet.commands().len(), 4);
 
         // Command 0 is RenderPass (opcode 4) with STORE_OP_STORE and PASS_FLAG_NEW_PASS
         match &packet.commands()[0] {
-            GpuCommand::RenderPass { store_op, pass_flags, .. } => {
+            GpuCommand::RenderPass {
+                store_op,
+                pass_flags,
+                ..
+            } => {
                 assert_eq!(*store_op, STORE_OP_STORE);
                 assert_eq!(*pass_flags, PASS_FLAG_NEW_PASS);
             }
@@ -17091,23 +20299,44 @@ mod tests {
         }
 
         // Command 1 is CreateComputePipeline (opcode 21)
-        assert!(matches!(&packet.commands()[1], GpuCommand::CreateComputePipeline { .. }));
+        assert!(matches!(
+            &packet.commands()[1],
+            GpuCommand::CreateComputePipeline { .. }
+        ));
 
         // Command 2 is DispatchCompute (opcode 22)
-        assert!(matches!(&packet.commands()[2], GpuCommand::DispatchCompute { .. }));
+        assert!(matches!(
+            &packet.commands()[2],
+            GpuCommand::DispatchCompute { .. }
+        ));
 
         // Command 3 is CopyBufferToBuffer (opcode 20)
-        assert!(matches!(&packet.commands()[3], GpuCommand::CopyBufferToBuffer { .. }));
+        assert!(matches!(
+            &packet.commands()[3],
+            GpuCommand::CopyBufferToBuffer { .. }
+        ));
 
         // Verify encoded byte opcodes in sequence
         let mut cur = 16;
-        assert_eq!(u16::from_le_bytes([encoded[cur], encoded[cur + 1]]), OPCODE_RENDER_PASS);
+        assert_eq!(
+            u16::from_le_bytes([encoded[cur], encoded[cur + 1]]),
+            OPCODE_RENDER_PASS
+        );
         cur += 46;
-        assert_eq!(u16::from_le_bytes([encoded[cur], encoded[cur + 1]]), OPCODE_CREATE_COMPUTE_PIPELINE);
+        assert_eq!(
+            u16::from_le_bytes([encoded[cur], encoded[cur + 1]]),
+            OPCODE_CREATE_COMPUTE_PIPELINE
+        );
         cur += 32;
-        assert_eq!(u16::from_le_bytes([encoded[cur], encoded[cur + 1]]), OPCODE_DISPATCH_COMPUTE);
+        assert_eq!(
+            u16::from_le_bytes([encoded[cur], encoded[cur + 1]]),
+            OPCODE_DISPATCH_COMPUTE
+        );
         cur += 24;
-        assert_eq!(u16::from_le_bytes([encoded[cur], encoded[cur + 1]]), OPCODE_COPY_BUFFER_TO_BUFFER);
+        assert_eq!(
+            u16::from_le_bytes([encoded[cur], encoded[cur + 1]]),
+            OPCODE_COPY_BUFFER_TO_BUFFER
+        );
     }
 
     #[test]
@@ -17179,8 +20408,14 @@ mod tests {
 
         // Decode CreateComputePipeline
         let mut cur = 16;
-        assert_eq!(u16::from_le_bytes([encoded[cur], encoded[cur + 1]]), OPCODE_CREATE_COMPUTE_PIPELINE);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), 300);
+        assert_eq!(
+            u16::from_le_bytes([encoded[cur], encoded[cur + 1]]),
+            OPCODE_CREATE_COMPUTE_PIPELINE
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            300
+        );
         let b_count = u32::from_le_bytes(encoded[cur + 24..cur + 28].try_into().unwrap()) as usize;
         assert_eq!(b_count, 3);
         cur += 32;
@@ -17196,11 +20431,26 @@ mod tests {
         }
 
         // Decode DispatchCompute
-        assert_eq!(u16::from_le_bytes([encoded[cur], encoded[cur + 1]]), OPCODE_DISPATCH_COMPUTE);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()), 300);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()), 1);
-        assert_eq!(u32::from_le_bytes(encoded[cur + 16..cur + 20].try_into().unwrap()), 1);
+        assert_eq!(
+            u16::from_le_bytes([encoded[cur], encoded[cur + 1]]),
+            OPCODE_DISPATCH_COMPUTE
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 4..cur + 8].try_into().unwrap()),
+            300
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 8..cur + 12].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 12..cur + 16].try_into().unwrap()),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes(encoded[cur + 16..cur + 20].try_into().unwrap()),
+            1
+        );
         let d_count = u32::from_le_bytes(encoded[cur + 20..cur + 24].try_into().unwrap()) as usize;
         assert_eq!(d_count, 3);
         cur += 24;
@@ -17233,9 +20483,7 @@ mod tests {
         // Row 1: [0.0, 3.0, 0.0, 20.0]
         // Row 2: [0.0, 0.0, 4.0, 30.0]
         let affine_floats = [
-            2.0f32, 0.0, 0.0, 10.0,
-            0.0, 3.0, 0.0, 20.0,
-            0.0, 0.0, 4.0, 30.0,
+            2.0f32, 0.0, 0.0, 10.0, 0.0, 3.0, 0.0, 20.0, 0.0, 0.0, 4.0, 30.0,
         ];
         let point = [1.0f32, 2.0, 3.0, 1.0];
 
@@ -17251,9 +20499,18 @@ mod tests {
         );
         let p3 = [1.0f32, 2.0, 3.0];
         let p4 = [p3[0], p3[1], p3[2], 1.0];
-        let dot_r0 = affine.r0[0] * p4[0] + affine.r0[1] * p4[1] + affine.r0[2] * p4[2] + affine.r0[3] * p4[3];
-        let dot_r1 = affine.r1[0] * p4[0] + affine.r1[1] * p4[1] + affine.r1[2] * p4[2] + affine.r1[3] * p4[3];
-        let dot_r2 = affine.r2[0] * p4[0] + affine.r2[1] * p4[1] + affine.r2[2] * p4[2] + affine.r2[3] * p4[3];
+        let dot_r0 = affine.r0[0] * p4[0]
+            + affine.r0[1] * p4[1]
+            + affine.r0[2] * p4[2]
+            + affine.r0[3] * p4[3];
+        let dot_r1 = affine.r1[0] * p4[0]
+            + affine.r1[1] * p4[1]
+            + affine.r1[2] * p4[2]
+            + affine.r1[3] * p4[3];
+        let dot_r2 = affine.r2[0] * p4[0]
+            + affine.r2[1] * p4[1]
+            + affine.r2[2] * p4[2]
+            + affine.r2[3] * p4[3];
         assert_eq!([dot_r0, dot_r1, dot_r2, 1.0], oracle_out);
 
         // Build submission packet and verify structure
@@ -17264,10 +20521,21 @@ mod tests {
         // Verify WGSL code in CreateComputePipeline contains schema WGSL_AFFINE_ROWS_DECLARATION
         let mut found_pipeline = false;
         for cmd in packet.commands() {
-            if let GpuCommand::CreateComputePipeline { wgsl_code, entry_point, .. } = cmd {
+            if let GpuCommand::CreateComputePipeline {
+                wgsl_code,
+                entry_point,
+                ..
+            } = cmd
+            {
                 found_pipeline = true;
-                assert!(wgsl_code.contains(WGSL_AFFINE_ROWS_DECLARATION), "shader must contain schema declaration");
-                assert!(wgsl_code.contains("transform_affine_point"), "shader must call transform_affine_point");
+                assert!(
+                    wgsl_code.contains(WGSL_AFFINE_ROWS_DECLARATION),
+                    "shader must contain schema declaration"
+                );
+                assert!(
+                    wgsl_code.contains("transform_affine_point"),
+                    "shader must call transform_affine_point"
+                );
                 assert_eq!(entry_point, "main");
             }
         }
@@ -17289,15 +20557,11 @@ mod tests {
         // Real GPU execution proof of independent outputs on WebGPU requires browser execution.
         // Matrix A: Scale (2.0, 2.0, 2.0), Translation (1.0, 0.0, 0.0) -> r0=[2,0,0,1], r1=[0,2,0,0], r2=[0,0,2,0]
         let matrix_a_floats = [
-            2.0f32, 0.0, 0.0, 1.0,
-            0.0, 2.0, 0.0, 0.0,
-            0.0, 0.0, 2.0, 0.0,
+            2.0f32, 0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0,
         ];
         // Matrix B: Scale (0.5, 0.5, 0.5), Translation (0.0, 5.0, 0.0) -> r0=[0.5,0,0,0], r1=[0,0.5,0,5], r2=[0,0,0.5,0]
         let matrix_b_floats = [
-            0.5f32, 0.0, 0.0, 0.0,
-            0.0, 0.5, 0.0, 5.0,
-            0.0, 0.0, 0.5, 0.0,
+            0.5f32, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 5.0, 0.0, 0.0, 0.5, 0.0,
         ];
 
         let point = [2.0f32, 2.0, 2.0, 1.0];
@@ -17307,22 +20571,35 @@ mod tests {
         let out_b = cpu_transform_affine_point(&matrix_b_floats, &point);
         assert_eq!(out_a, [5.0f32, 4.0, 4.0, 1.0]);
         assert_eq!(out_b, [1.0f32, 6.0, 1.0, 1.0]);
-        assert_ne!(out_a, out_b, "Independent dispatches must yield distinct oracle outputs");
+        assert_ne!(
+            out_a, out_b,
+            "Independent dispatches must yield distinct oracle outputs"
+        );
 
         // 1. Independent dispatches with per-use versioned slices
-        let packet = build_two_dispatch_affine_compute_submission(&matrix_a_floats, &matrix_b_floats, &point, false)
-            .expect("two-dispatch submission must succeed");
-        let encoded = packet.encode().expect("two-dispatch packet encoding must succeed");
+        let packet = build_two_dispatch_affine_compute_submission(
+            &matrix_a_floats,
+            &matrix_b_floats,
+            &point,
+            false,
+        )
+        .expect("two-dispatch submission must succeed");
+        let encoded = packet
+            .encode()
+            .expect("two-dispatch packet encoding must succeed");
         assert!(!encoded.is_empty());
 
-        let dispatches: Vec<&GpuCommand> = packet.commands().iter()
+        let dispatches: Vec<&GpuCommand> = packet
+            .commands()
+            .iter()
             .filter(|c| matches!(c, GpuCommand::DispatchCompute { .. }))
             .collect();
         assert_eq!(dispatches.len(), 2);
         if let (
             GpuCommand::DispatchCompute { bindings: b1, .. },
             GpuCommand::DispatchCompute { bindings: b2, .. },
-        ) = (dispatches[0], dispatches[1]) {
+        ) = (dispatches[0], dispatches[1])
+        {
             assert_eq!(b1[0].offset, 0);
             assert_eq!(b1[0].data_version, DataVersion::new(1));
             assert_eq!(b2[0].offset, 256);
@@ -17351,24 +20628,40 @@ mod tests {
         );
 
         // 2. Aliased dispatches demonstrating input aliasing counterexample
-        let aliased_packet = build_two_dispatch_affine_compute_submission(&matrix_a_floats, &matrix_b_floats, &point, true)
-            .expect("aliased submission must succeed");
-        let dispatches_aliased: Vec<&GpuCommand> = aliased_packet.commands().iter()
+        let aliased_packet = build_two_dispatch_affine_compute_submission(
+            &matrix_a_floats,
+            &matrix_b_floats,
+            &point,
+            true,
+        )
+        .expect("aliased submission must succeed");
+        let dispatches_aliased: Vec<&GpuCommand> = aliased_packet
+            .commands()
+            .iter()
             .filter(|c| matches!(c, GpuCommand::DispatchCompute { .. }))
             .collect();
         assert_eq!(dispatches_aliased.len(), 2);
         if let (
             GpuCommand::DispatchCompute { bindings: b1, .. },
             GpuCommand::DispatchCompute { bindings: b2, .. },
-        ) = (dispatches_aliased[0], dispatches_aliased[1]) {
+        ) = (dispatches_aliased[0], dispatches_aliased[1])
+        {
             assert_eq!(b1[0].offset, 0);
-            assert_eq!(b2[0].offset, 0, "aliased dispatch must reuse slice A offset 0");
+            assert_eq!(
+                b2[0].offset, 0,
+                "aliased dispatch must reuse slice A offset 0"
+            );
             assert_eq!(b1[0].data_version, b2[0].data_version);
         }
 
         // 3. Verify native export
-        let exported = f3d_build_two_dispatch_affine_compute_packet(&matrix_a_floats, &matrix_b_floats, &point, false)
-            .expect("export must succeed");
+        let exported = f3d_build_two_dispatch_affine_compute_packet(
+            &matrix_a_floats,
+            &matrix_b_floats,
+            &point,
+            false,
+        )
+        .expect("export must succeed");
         assert_eq!(&exported[0..4], b"F3DP");
     }
 
@@ -17408,26 +20701,46 @@ mod tests {
     #[test]
     fn indirect_compute_wire_reuses_bindings_and_preserves_direct_header() {
         let binding = GpuBufferBinding {
-            binding_index: 5, buffer_id: 77, offset: 256, size: 64,
+            binding_index: 5,
+            buffer_id: 77,
+            offset: 256,
+            size: 64,
             binding_type: BINDING_TYPE_STORAGE_READ,
-            epoch: Epoch::new(0x1122334455667788), data_version: DataVersion::new(0x8877665544332211),
+            epoch: Epoch::new(0x1122334455667788),
+            data_version: DataVersion::new(0x8877665544332211),
         };
         let direct = GpuSubmissionPacket::from_commands(alloc::vec![GpuCommand::DispatchCompute {
-            pipeline_id: 300, workgroup_count_x: 7, workgroup_count_y: 2, workgroup_count_z: 0,
+            pipeline_id: 300,
+            workgroup_count_x: 7,
+            workgroup_count_y: 2,
+            workgroup_count_z: 0,
             bindings: alloc::vec![binding],
-        }]).encode().unwrap();
-        let indirect = GpuSubmissionPacket::from_commands(alloc::vec![GpuCommand::DispatchComputeIndirect {
-            pipeline_id: 300, indirect_buffer_id: 55, indirect_offset: 0x1_0000_0004,
-            bindings: alloc::vec![binding],
-        }]).encode().unwrap();
+        }])
+        .encode()
+        .unwrap();
+        let indirect =
+            GpuSubmissionPacket::from_commands(alloc::vec![GpuCommand::DispatchComputeIndirect {
+                pipeline_id: 300,
+                indirect_buffer_id: 55,
+                indirect_offset: 0x1_0000_0004,
+                bindings: alloc::vec![binding],
+            }])
+            .encode()
+            .unwrap();
         assert_eq!(indirect.len(), 16 + 24 + 48);
         assert_eq!(&direct[..16], &indirect[..16]);
-        assert_eq!(&direct[16..40], &[
-            22, 0, 0, 0, 44, 1, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
-        ]);
-        assert_eq!(&indirect[16..40], &[
-            33, 0, 0, 0, 44, 1, 0, 0, 55, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
-        ]);
+        assert_eq!(
+            &direct[16..40],
+            &[
+                22, 0, 0, 0, 44, 1, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+            ]
+        );
+        assert_eq!(
+            &indirect[16..40],
+            &[
+                33, 0, 0, 0, 44, 1, 0, 0, 55, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+            ]
+        );
         assert_eq!(&direct[40..], &indirect[40..]);
         assert_eq!(&indirect[40..48], &[5, 0, 0, 0, 77, 0, 0, 0]);
         assert_eq!(&indirect[48..56], &256u64.to_le_bytes());
@@ -17441,27 +20754,62 @@ mod tests {
 
     #[test]
     fn lower_plan_indirect_dispatch_resolves_canonical_use_and_rechecks_invalid_plans() {
-        let dispatch = Dispatch::new_with_bindings(7, 300, [7, 2, 1], alloc::vec![
-            ResourceUse::buffer_uniform(ResourceId::new(77), DataVersion::new(9), Some(16), Some(64)),
-            ResourceUse::buffer_indirect(ResourceId::new(55), DataVersion::new(10), Some(0x1_0000_0004), Some(13)),
-        ], alloc::vec![ComputeBufferBinding::new(5, 0)]).with_indirect_buffer(1);
+        let dispatch = Dispatch::new_with_bindings(
+            7,
+            300,
+            [7, 2, 1],
+            alloc::vec![
+                ResourceUse::buffer_uniform(
+                    ResourceId::new(77),
+                    DataVersion::new(9),
+                    Some(16),
+                    Some(64)
+                ),
+                ResourceUse::buffer_indirect(
+                    ResourceId::new(55),
+                    DataVersion::new(10),
+                    Some(0x1_0000_0004),
+                    Some(13)
+                ),
+            ],
+            alloc::vec![ComputeBufferBinding::new(5, 0)],
+        )
+        .with_indirect_buffer(1);
         let mut graph = PassGraph::new();
-        graph.add_pass(Pass::new_compute(PassId::new(1), "indirect").with_dispatch(dispatch)).unwrap();
+        graph
+            .add_pass(Pass::new_compute(PassId::new(1), "indirect").with_dispatch(dispatch))
+            .unwrap();
         let plan = graph.compile(None).unwrap();
         let bindings = alloc::vec![GpuBufferBinding {
-            binding_index: 5, buffer_id: 77, offset: 16, size: 64,
-            binding_type: BINDING_TYPE_UNIFORM, epoch: Epoch::ZERO, data_version: DataVersion::new(9),
+            binding_index: 5,
+            buffer_id: 77,
+            offset: 16,
+            size: 64,
+            binding_type: BINDING_TYPE_UNIFORM,
+            epoch: Epoch::ZERO,
+            data_version: DataVersion::new(9),
         }];
-        assert_eq!(lower_plan(&plan).unwrap(), alloc::vec![GpuCommand::DispatchComputeIndirect {
-            pipeline_id: 300, indirect_buffer_id: 55, indirect_offset: 0x1_0000_0004,
-            bindings: bindings.clone(),
-        }]);
+        assert_eq!(
+            lower_plan(&plan).unwrap(),
+            alloc::vec![GpuCommand::DispatchComputeIndirect {
+                pipeline_id: 300,
+                indirect_buffer_id: 55,
+                indirect_offset: 0x1_0000_0004,
+                bindings: bindings.clone(),
+            }]
+        );
         let mut direct = plan.clone();
         direct.segments[0].dispatches[0].indirect_use_index = None;
-        assert_eq!(lower_plan(&direct).unwrap(), alloc::vec![GpuCommand::DispatchCompute {
-            pipeline_id: 300, workgroup_count_x: 7, workgroup_count_y: 2, workgroup_count_z: 1,
-            bindings,
-        }]);
+        assert_eq!(
+            lower_plan(&direct).unwrap(),
+            alloc::vec![GpuCommand::DispatchCompute {
+                pipeline_id: 300,
+                workgroup_count_x: 7,
+                workgroup_count_y: 2,
+                workgroup_count_z: 1,
+                bindings,
+            }]
+        );
         for case in 0..5 {
             let mut invalid = plan.clone();
             let dispatch = &mut invalid.segments[0].dispatches[0];
@@ -17472,9 +20820,10 @@ mod tests {
                 3 => dispatch.uses[1].byte_offset = Some(2),
                 _ => dispatch.uses[1].byte_offset = Some(u64::MAX - 3),
             }
-            assert!(matches!(lower_plan(&invalid), Err(PlanLoweringError::InvalidIndirectDispatch {
-                dispatch_id: 7, ..
-            })));
+            assert!(matches!(
+                lower_plan(&invalid),
+                Err(PlanLoweringError::InvalidIndirectDispatch { dispatch_id: 7, .. })
+            ));
         }
     }
 
@@ -17482,29 +20831,86 @@ mod tests {
     fn indirect_compute_packets_reject_invalid_ranges_and_writable_aliases() {
         let encode = |pipeline_id, indirect_buffer_id, indirect_offset, bindings| {
             GpuSubmissionPacket::from_commands(alloc::vec![GpuCommand::DispatchComputeIndirect {
-                pipeline_id, indirect_buffer_id, indirect_offset, bindings,
-            }]).encode()
+                pipeline_id,
+                indirect_buffer_id,
+                indirect_offset,
+                bindings,
+            }])
+            .encode()
         };
         for (pipeline, buffer, offset) in [
-            (0, 55, 0), (300, 0, 0), (300, 55, 2),
-            (300, 55, u64::MAX - 3), (300, 55, (1u64 << 53) - 12),
+            (0, 55, 0),
+            (300, 0, 0),
+            (300, 55, 2),
+            (300, 55, u64::MAX - 3),
+            (300, 55, (1u64 << 53) - 12),
         ] {
-            assert!(matches!(encode(pipeline, buffer, offset, Vec::new()), Err(PacketEncodeError::InvalidDimensions(_))));
+            assert!(matches!(
+                encode(pipeline, buffer, offset, Vec::new()),
+                Err(PacketEncodeError::InvalidDimensions(_))
+            ));
         }
-        assert_eq!(encode(300, 55, (1u64 << 53) - 16, Vec::new()).unwrap().len(), 40);
+        assert_eq!(
+            encode(300, 55, (1u64 << 53) - 16, Vec::new())
+                .unwrap()
+                .len(),
+            40
+        );
         let binding = GpuBufferBinding {
-            binding_index: 0, buffer_id: 55, offset: 256, size: 4,
+            binding_index: 0,
+            buffer_id: 55,
+            offset: 256,
+            size: 4,
             binding_type: BINDING_TYPE_STORAGE_READ_WRITE,
-            epoch: Epoch::ZERO, data_version: DataVersion::INITIAL,
+            epoch: Epoch::ZERO,
+            data_version: DataVersion::INITIAL,
         };
-        assert!(matches!(encode(300, 55, 0, alloc::vec![binding]), Err(PacketEncodeError::InvalidDimensions(_))));
+        assert!(matches!(
+            encode(300, 55, 0, alloc::vec![binding]),
+            Err(PacketEncodeError::InvalidDimensions(_))
+        ));
         for binding_type in [BINDING_TYPE_UNIFORM, BINDING_TYPE_STORAGE_READ] {
-            encode(300, 55, 0, alloc::vec![GpuBufferBinding { binding_type, ..binding }]).unwrap();
+            encode(
+                300,
+                55,
+                0,
+                alloc::vec![GpuBufferBinding {
+                    binding_type,
+                    ..binding
+                }],
+            )
+            .unwrap();
         }
-        encode(300, 55, 0, alloc::vec![GpuBufferBinding { buffer_id: 77, ..binding }]).unwrap();
-        let readonly = GpuBufferBinding { binding_type: BINDING_TYPE_STORAGE_READ, ..binding };
-        assert!(encode(300, 55, 0, alloc::vec![readonly, readonly]).is_err(), "Shared binding validation rejects duplicates");
-        assert!(encode(300, 55, 0, alloc::vec![GpuBufferBinding { size: 0, ..readonly }]).is_err());
+        encode(
+            300,
+            55,
+            0,
+            alloc::vec![GpuBufferBinding {
+                buffer_id: 77,
+                ..binding
+            }],
+        )
+        .unwrap();
+        let readonly = GpuBufferBinding {
+            binding_type: BINDING_TYPE_STORAGE_READ,
+            ..binding
+        };
+        assert!(
+            encode(300, 55, 0, alloc::vec![readonly, readonly]).is_err(),
+            "Shared binding validation rejects duplicates"
+        );
+        assert!(
+            encode(
+                300,
+                55,
+                0,
+                alloc::vec![GpuBufferBinding {
+                    size: 0,
+                    ..readonly
+                }]
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -17575,28 +20981,72 @@ mod tests {
     fn mrt_wire_preserves_ordered_layout_operations_and_payload_bounds() {
         let shader = "// MRT shader payload";
         let pipeline = GpuCommand::CreatePipelineMrt {
-            pipeline_id: 100, wgsl_code: shader.to_string(),
-            color_targets: alloc::vec![GpuColorTarget { format: 2, write_mask: 15 }, GpuColorTarget { format: 1, write_mask: 9 }],
-            has_vertex_buffer: false, has_uniform_buffer: true, uniform_size: 32, vertex_stride: 0,
-            depth_format: Some(4), depth_write_enabled: true, depth_compare: 2,
-            cull_mode: 0, front_face: 0, sample_count: 4,
+            pipeline_id: 100,
+            wgsl_code: shader.to_string(),
+            color_targets: alloc::vec![
+                GpuColorTarget {
+                    format: 2,
+                    write_mask: 15
+                },
+                GpuColorTarget {
+                    format: 1,
+                    write_mask: 9
+                }
+            ],
+            has_vertex_buffer: false,
+            has_uniform_buffer: true,
+            uniform_size: 32,
+            vertex_stride: 0,
+            depth_format: Some(4),
+            depth_write_enabled: true,
+            depth_compare: 2,
+            cull_mode: 0,
+            front_face: 0,
+            sample_count: 4,
         };
         let pass = GpuCommand::RenderPassMrt {
             color_attachments: alloc::vec![
-                GpuColorAttachment { target_type: 0, target_id: 10, clear_color: [0.25, 0.5, 0.75, 1.0],
-                    load_op: LOAD_OP_LOAD, store_op: STORE_OP_STORE, resolve_target_id: Some(11) },
-                GpuColorAttachment { target_type: 0, target_id: 20, clear_color: [1.0, 0.0, 0.5, 1.0],
-                    load_op: LOAD_OP_CLEAR, store_op: STORE_OP_DISCARD, resolve_target_id: Some(21) },
+                GpuColorAttachment {
+                    target_type: 0,
+                    target_id: 10,
+                    clear_color: [0.25, 0.5, 0.75, 1.0],
+                    load_op: LOAD_OP_LOAD,
+                    store_op: STORE_OP_STORE,
+                    resolve_target_id: Some(11)
+                },
+                GpuColorAttachment {
+                    target_type: 0,
+                    target_id: 20,
+                    clear_color: [1.0, 0.0, 0.5, 1.0],
+                    load_op: LOAD_OP_CLEAR,
+                    store_op: STORE_OP_DISCARD,
+                    resolve_target_id: Some(21)
+                },
             ],
-            depth_attachment: Some(GpuDepthAttachment { target_id: 99, load_op: LOAD_OP_LOAD,
-                store_op: STORE_OP_STORE, clear_value: 0.75, read_only: true }),
-            pipeline_id: 100, vertex_buffer_id: 0, vertex_count: 3, uniform_dynamic_offset: 512,
-            uniform_buffer_id: 1, pass_flags: PASS_FLAG_NEW_PASS,
+            depth_attachment: Some(GpuDepthAttachment {
+                target_id: 99,
+                load_op: LOAD_OP_LOAD,
+                store_op: STORE_OP_STORE,
+                clear_value: 0.75,
+                read_only: true,
+            }),
+            pipeline_id: 100,
+            vertex_buffer_id: 0,
+            vertex_count: 3,
+            uniform_dynamic_offset: 512,
+            uniform_buffer_id: 1,
+            pass_flags: PASS_FLAG_NEW_PASS,
         };
         let bundle = GpuCommand::RecordBundleMrt {
-            bundle_id: 42, pipeline_id: 100, vertex_buffer_id: 0, vertex_count: 3,
-            uniform_dynamic_offset: 256, uniform_buffer_id: 1, target_formats: alloc::vec![2, 1],
-            draw_count: 2, dynamic_offset_stride: 256,
+            bundle_id: 42,
+            pipeline_id: 100,
+            vertex_buffer_id: 0,
+            vertex_count: 3,
+            uniform_dynamic_offset: 256,
+            uniform_buffer_id: 1,
+            target_formats: alloc::vec![2, 1],
+            draw_count: 2,
+            dynamic_offset_stride: 256,
         };
         let packet = GpuSubmissionPacket::from_commands(alloc::vec![pipeline, pass, bundle]);
         let bytes = packet.encode_bounded(shader.len()).unwrap();
@@ -17604,47 +21054,132 @@ mod tests {
         let opcode = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
         assert_eq!(word(8), 3);
         assert_eq!(opcode(16), OPCODE_CREATE_PIPELINE_MRT);
-        assert_eq!([word(18), word(22), word(26), word(30)], [100, 0, shader.len() as u32, 2]);
+        assert_eq!(
+            [word(18), word(22), word(26), word(30)],
+            [100, 0, shader.len() as u32, 2]
+        );
         assert_eq!([word(50), word(54), word(58), word(70)], [4, 1, 2, 4]);
         assert_eq!([word(74), word(78), word(82), word(86)], [2, 15, 1, 9]);
         assert_eq!(opcode(90), OPCODE_RENDER_PASS_MRT);
         assert_eq!([word(92), word(96), word(112), word(120)], [1, 2, 512, 99]);
-        assert_eq!(word(124), pack_depth_ops(LOAD_OP_LOAD, STORE_OP_STORE, true));
+        assert_eq!(
+            word(124),
+            pack_depth_ops(LOAD_OP_LOAD, STORE_OP_STORE, true)
+        );
         assert_eq!(f32::from_bits(word(128)), 0.75);
         assert_eq!([word(132), word(136), word(156)], [0x100, 10, 11]);
         assert_eq!([word(160), word(164), word(184)], [0x10000, 20, 21]);
         assert_eq!(opcode(188), OPCODE_RECORD_BUNDLE_MRT);
-        assert_eq!([word(190), word(214), word(218), word(222), word(226), word(230)], [42, 2, 2, 256, 2, 1]);
+        assert_eq!(
+            [
+                word(190),
+                word(214),
+                word(218),
+                word(222),
+                word(226),
+                word(230)
+            ],
+            [42, 2, 2, 256, 2, 1]
+        );
         assert_eq!(&bytes[234..], shader.as_bytes());
-        assert!(matches!(packet.encode_bounded(shader.len() - 1), Err(PacketEncodeError::DataPayloadOverflow { .. })));
+        assert!(matches!(
+            packet.encode_bounded(shader.len() - 1),
+            Err(PacketEncodeError::DataPayloadOverflow { .. })
+        ));
     }
 
     #[test]
     fn mrt_encoder_rejects_empty_layouts_invalid_ops_and_bundle_offset_overflow() {
         let pass = |colors, depth| GpuCommand::RenderPassMrt {
-            color_attachments: colors, depth_attachment: depth, pipeline_id: 0, vertex_buffer_id: 0,
-            vertex_count: 0, uniform_dynamic_offset: 0, uniform_buffer_id: 0, pass_flags: PASS_FLAG_NEW_PASS,
+            color_attachments: colors,
+            depth_attachment: depth,
+            pipeline_id: 0,
+            vertex_buffer_id: 0,
+            vertex_count: 0,
+            uniform_dynamic_offset: 0,
+            uniform_buffer_id: 0,
+            pass_flags: PASS_FLAG_NEW_PASS,
         };
-        let color = GpuColorAttachment { target_type: TARGET_OFFSCREEN, target_id: 10,
-            clear_color: [0.0; 4], load_op: LOAD_OP_CLEAR, store_op: STORE_OP_STORE, resolve_target_id: None };
+        let color = GpuColorAttachment {
+            target_type: TARGET_OFFSCREEN,
+            target_id: 10,
+            clear_color: [0.0; 4],
+            load_op: LOAD_OP_CLEAR,
+            store_op: STORE_OP_STORE,
+            resolve_target_id: None,
+        };
         let invalid = alloc::vec![
             pass(alloc::vec![], None),
-            pass(alloc::vec![GpuColorAttachment { resolve_target_id: Some(0), ..color }], None),
-            pass(alloc::vec![GpuColorAttachment { resolve_target_id: Some(10), ..color }], None),
-            pass(alloc::vec![GpuColorAttachment { load_op: 256, ..color }], None),
-            pass(alloc::vec![GpuColorAttachment { target_type: TARGET_DEPTH_ONLY, ..color }], None),
-            pass(alloc::vec![color], Some(GpuDepthAttachment { target_id: 99, load_op: LOAD_OP_CLEAR,
-                store_op: STORE_OP_STORE, clear_value: 1.0, read_only: true })),
+            pass(
+                alloc::vec![GpuColorAttachment {
+                    resolve_target_id: Some(0),
+                    ..color
+                }],
+                None
+            ),
+            pass(
+                alloc::vec![GpuColorAttachment {
+                    resolve_target_id: Some(10),
+                    ..color
+                }],
+                None
+            ),
+            pass(
+                alloc::vec![GpuColorAttachment {
+                    load_op: 256,
+                    ..color
+                }],
+                None
+            ),
+            pass(
+                alloc::vec![GpuColorAttachment {
+                    target_type: TARGET_DEPTH_ONLY,
+                    ..color
+                }],
+                None
+            ),
+            pass(
+                alloc::vec![color],
+                Some(GpuDepthAttachment {
+                    target_id: 99,
+                    load_op: LOAD_OP_CLEAR,
+                    store_op: STORE_OP_STORE,
+                    clear_value: 1.0,
+                    read_only: true
+                })
+            ),
         ];
         for command in invalid {
-            assert!(matches!(GpuSubmissionPacket::from_commands(alloc::vec![command]).encode(), Err(PacketEncodeError::InvalidDimensions(_))));
+            assert!(matches!(
+                GpuSubmissionPacket::from_commands(alloc::vec![command]).encode(),
+                Err(PacketEncodeError::InvalidDimensions(_))
+            ));
         }
-        let bundle = |count| GpuCommand::RecordBundleMrt { bundle_id: 42, pipeline_id: 100,
-            vertex_buffer_id: 0, vertex_count: 3, uniform_dynamic_offset: u32::MAX - 255,
-            uniform_buffer_id: 1, target_formats: alloc::vec![2, 1], draw_count: count, dynamic_offset_stride: 256 };
-        assert!(GpuSubmissionPacket::from_commands(alloc::vec![bundle(0)]).encode().is_ok());
-        assert!(GpuSubmissionPacket::from_commands(alloc::vec![bundle(1)]).encode().is_ok());
-        assert!(matches!(GpuSubmissionPacket::from_commands(alloc::vec![bundle(2)]).encode(), Err(PacketEncodeError::InvalidDimensions(_))));
+        let bundle = |count| GpuCommand::RecordBundleMrt {
+            bundle_id: 42,
+            pipeline_id: 100,
+            vertex_buffer_id: 0,
+            vertex_count: 3,
+            uniform_dynamic_offset: u32::MAX - 255,
+            uniform_buffer_id: 1,
+            target_formats: alloc::vec![2, 1],
+            draw_count: count,
+            dynamic_offset_stride: 256,
+        };
+        assert!(
+            GpuSubmissionPacket::from_commands(alloc::vec![bundle(0)])
+                .encode()
+                .is_ok()
+        );
+        assert!(
+            GpuSubmissionPacket::from_commands(alloc::vec![bundle(1)])
+                .encode()
+                .is_ok()
+        );
+        assert!(matches!(
+            GpuSubmissionPacket::from_commands(alloc::vec![bundle(2)]).encode(),
+            Err(PacketEncodeError::InvalidDimensions(_))
+        ));
     }
 
     #[test]
@@ -17653,15 +21188,27 @@ mod tests {
         let mut pass_none = Pass::new_compute(PassId::new(1), "compute_none_size_pass");
         let buf = ResourceId::new(701);
 
-        let uses_none = alloc::vec![
-            ResourceUse::buffer_storage_read(buf, DataVersion::INITIAL, Some(0), None),
-        ];
+        let uses_none = alloc::vec![ResourceUse::buffer_storage_read(
+            buf,
+            DataVersion::INITIAL,
+            Some(0),
+            None
+        ),];
         let bindings = alloc::vec![ComputeBufferBinding::new(0, 0)];
-        pass_none.dispatches.push(Dispatch::new_with_bindings(0, 300, [1, 1, 1], uses_none, bindings));
+        pass_none.dispatches.push(Dispatch::new_with_bindings(
+            0,
+            300,
+            [1, 1, 1],
+            uses_none,
+            bindings,
+        ));
         graph_none.add_pass(pass_none).expect("add_pass succeeds");
         let plan_none = graph_none.compile(None).expect("compile succeeds");
         let err_none = lower_plan(&plan_none).expect_err("lower_plan must reject byte_size None");
-        assert!(matches!(err_none, PlanLoweringError::UnspecifiedBindingSize { .. }));
+        assert!(matches!(
+            err_none,
+            PlanLoweringError::UnspecifiedBindingSize { .. }
+        ));
     }
 
     #[test]
@@ -17670,11 +21217,20 @@ mod tests {
         let mut pass = Pass::new_compute(PassId::new(1), "compute_zero_buf_pass");
         let zero_buf = ResourceId::new(0);
 
-        let uses = alloc::vec![
-            ResourceUse::buffer_storage_read(zero_buf, DataVersion::INITIAL, Some(0), Some(64)),
-        ];
+        let uses = alloc::vec![ResourceUse::buffer_storage_read(
+            zero_buf,
+            DataVersion::INITIAL,
+            Some(0),
+            Some(64)
+        ),];
         let bindings = alloc::vec![ComputeBufferBinding::new(0, 0)];
-        pass.dispatches.push(Dispatch::new_with_bindings(0, 300, [1, 1, 1], uses, bindings));
+        pass.dispatches.push(Dispatch::new_with_bindings(
+            0,
+            300,
+            [1, 1, 1],
+            uses,
+            bindings,
+        ));
         graph.add_pass(pass).expect("add_pass succeeds");
         let plan = graph.compile(None).expect("compile succeeds");
         let err = lower_plan(&plan).expect_err("lower_plan must reject buffer_id 0");
@@ -17687,13 +21243,24 @@ mod tests {
         let mut pass_zero = Pass::new_compute(PassId::new(1), "compute_zero_size_pass");
         let buf = ResourceId::new(701);
 
-        let uses_zero = alloc::vec![
-            ResourceUse::buffer_storage_read(buf, DataVersion::INITIAL, Some(0), Some(0)),
-        ];
+        let uses_zero = alloc::vec![ResourceUse::buffer_storage_read(
+            buf,
+            DataVersion::INITIAL,
+            Some(0),
+            Some(0)
+        ),];
         let bindings = alloc::vec![ComputeBufferBinding::new(0, 0)];
-        pass_zero.dispatches.push(Dispatch::new_with_bindings(0, 300, [1, 1, 1], uses_zero, bindings));
+        pass_zero.dispatches.push(Dispatch::new_with_bindings(
+            0,
+            300,
+            [1, 1, 1],
+            uses_zero,
+            bindings,
+        ));
         graph_zero.add_pass(pass_zero).expect("add_pass succeeds");
-        let err = graph_zero.compile(None).expect_err("graph compilation must reject byte_size Some(0)");
+        let err = graph_zero
+            .compile(None)
+            .expect_err("graph compilation must reject byte_size Some(0)");
         match err {
             GraphError::Hazard(HazardError::UnspecifiedBindingSize {
                 dispatch_id,
@@ -17714,13 +21281,24 @@ mod tests {
         let mut pass = Pass::new_compute(PassId::new(1), "compute_incompatible_pass");
         let buf = ResourceId::new(701);
 
-        let uses = alloc::vec![
-            ResourceUse::buffer_vertex(buf, DataVersion::INITIAL, Some(0), Some(64)),
-        ];
+        let uses = alloc::vec![ResourceUse::buffer_vertex(
+            buf,
+            DataVersion::INITIAL,
+            Some(0),
+            Some(64)
+        ),];
         let bindings = alloc::vec![ComputeBufferBinding::new(0, 0)];
-        pass.dispatches.push(Dispatch::new_with_bindings(0, 300, [1, 1, 1], uses, bindings));
+        pass.dispatches.push(Dispatch::new_with_bindings(
+            0,
+            300,
+            [1, 1, 1],
+            uses,
+            bindings,
+        ));
         graph.add_pass(pass).expect("add_pass succeeds");
-        let err = graph.compile(None).expect_err("graph compilation must reject incompatible compute access");
+        let err = graph
+            .compile(None)
+            .expect_err("graph compilation must reject incompatible compute access");
         match err {
             GraphError::Hazard(HazardError::IncompatibleAccess {
                 dispatch_id,

@@ -212,7 +212,11 @@ fn sqrt_f64(x: f64) -> f64 {
 #[inline]
 fn exp_f64(x: f64) -> f64 {
     if !x.is_finite() {
-        return if x.is_sign_positive() { f64::INFINITY } else { 0.0 };
+        return if x.is_sign_positive() {
+            f64::INFINITY
+        } else {
+            0.0
+        };
     }
     if x < -700.0 {
         return 0.0;
@@ -261,8 +265,7 @@ fn cos_f64(angle: f64) -> f64 {
     let x2 = x * x;
     sign * (1.0
         - x2 * (0.5
-            - x2 * (1.0 / 24.0
-                - x2 * (1.0 / 720.0 - x2 * (1.0 / 40_320.0 - x2 / 3_628_800.0)))))
+            - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40_320.0 - x2 / 3_628_800.0)))))
 }
 
 #[inline]
@@ -388,9 +391,21 @@ pub fn generate_penner_sss_lut_64x64() -> Vec<u8> {
                     }
                 }
                 [
-                    if den[0] > 1e-12 { (num[0] / den[0]).clamp(0.0, 1.0) } else { 0.0 },
-                    if den[1] > 1e-12 { (num[1] / den[1]).clamp(0.0, 1.0) } else { 0.0 },
-                    if den[2] > 1e-12 { (num[2] / den[2]).clamp(0.0, 1.0) } else { 0.0 },
+                    if den[0] > 1e-12 {
+                        (num[0] / den[0]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    if den[1] > 1e-12 {
+                        (num[1] / den[1]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                    if den[2] > 1e-12 {
+                        (num[2] / den[2]).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                 ]
             };
 
@@ -672,9 +687,8 @@ fn fs_sss(
 }}
 "#
         );
-        let module = naga::front::wgsl::parse_str(&module_src).unwrap_or_else(|e| {
-            panic!("Naga parse failed:\n{}", e.emit_to_string(&module_src))
-        });
+        let module = naga::front::wgsl::parse_str(&module_src)
+            .unwrap_or_else(|e| panic!("Naga parse failed:\n{}", e.emit_to_string(&module_src)));
         let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
         validator.validate(&module).unwrap_or_else(|e| {
             panic!("Naga validation failed:\n{}", e.emit_to_string(&module_src))

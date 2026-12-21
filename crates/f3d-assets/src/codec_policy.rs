@@ -395,7 +395,9 @@ pub fn verify_dedupe_isolation(loads: &[DeduplicatedLoadInstance]) -> Result<usi
             ));
             continue;
         }
-        *backing_groups.entry(inst.backing_digest_hex.as_str()).or_insert(0) += 1;
+        *backing_groups
+            .entry(inst.backing_digest_hex.as_str())
+            .or_insert(0) += 1;
         if !seen_objects.insert(inst.scene_object_id) {
             violations.push(format!(
                 "load #{idx} ('{}') shares mutable scene_object_id={} across deduplicated loads",
@@ -698,8 +700,10 @@ pub fn compute_runtime_codec_closure(input: &CodecClosureInput) -> CodecClosureR
         let id = String::from(loader.runtime_item_id());
         let is_reachable = reachable_set.contains(&loader);
         let is_static_used = static_set.contains(&loader);
-        let is_transcoded_texture =
-            matches!(loader, ReachableLoaderKind::Ktx2 | ReachableLoaderKind::Basis);
+        let is_transcoded_texture = matches!(
+            loader,
+            ReachableLoaderKind::Ktx2 | ReachableLoaderKind::Basis
+        );
 
         let include_reason = if accepts_unseen_inputs && is_reachable {
             Some(format!(

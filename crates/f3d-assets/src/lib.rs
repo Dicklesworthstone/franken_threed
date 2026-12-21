@@ -35,10 +35,10 @@ pub use codec_policy::{
 };
 pub use gi_pack::{
     F3GI_ALL_KNOWN_FLAGS, F3GI_FLAG_BENT_NORMALS, F3GI_FLAG_MULTI_BOUNCE_AO,
-    F3GI_FLAG_SKY_EXPOSURE, F3GI_HEADER_BYTES, F3GI_MAGIC, F3GI_SCHEMA_VERSION,
-    F3giContainer, F3giError, F3giHeader, F3giStorageMode, F3giView, MAX_F3GI_ATLAS_DIM,
-    MAX_F3GI_ELEMENTS, decode_f3gi_v1, derive_channel_a_cache_unit, encode_f3gi_for_preset,
-    encode_f3gi_v1, format_f3gi_hash_hex128, hash_geometry_for_f3gi,
+    F3GI_FLAG_SKY_EXPOSURE, F3GI_HEADER_BYTES, F3GI_MAGIC, F3GI_SCHEMA_VERSION, F3giContainer,
+    F3giError, F3giHeader, F3giStorageMode, F3giView, MAX_F3GI_ATLAS_DIM, MAX_F3GI_ELEMENTS,
+    decode_f3gi_v1, derive_channel_a_cache_unit, encode_f3gi_for_preset, encode_f3gi_v1,
+    format_f3gi_hash_hex128, hash_geometry_for_f3gi,
 };
 pub use glb::{
     AssetError, GLB_CHUNK_TYPE_BIN, GLB_CHUNK_TYPE_JSON, GLB_HEADER_BYTES, GLB_MAGIC,
@@ -53,14 +53,6 @@ pub use mesh_opt::{
     decode_octahedral_normal_snorm16, encode_octahedral_normal_snorm16,
     optimize_vertex_cache_forsyth, pack_octahedral_normals, remap_vertex_fetch,
 };
-pub use texture_conditioning::{
-    KaiserMipConfig, MaterialTextureBinding, MipChain, RgbaImage, ToksvigBindingVerdict,
-    UvTransformKey, bessel_i0, decode_tangent_normal_u8, downsample_kaiser_once,
-    fold_toksvig_normal_variance_mips, fold_toksvig_roughness_scalar,
-    generate_coverage_preserving_alpha_mips, generate_kaiser_srgb_mips, hash_mip_chain_hex128,
-    kaiser_sinc_weight, linear_f32_to_srgb_u8, linear_to_srgb_f32, measure_alpha_coverage,
-    next_mip_dim, srgb_to_linear_f32, srgb_u8_to_linear_f32, validate_toksvig_material_bindings,
-};
 pub use packer::{
     ArtifactCategoryBytes, CspPolicy, DEFAULT_BASE64_CHUNK_BYTES, DeploymentDecision,
     DeploymentMode, EmbeddedBinaryAsset, IsolationHeaderManifest, PackError, PackagingRequest,
@@ -70,4 +62,12 @@ pub use packer::{
     encode_script_safe_json_string, escape_html_attr, escape_html_text, evaluate_packaging_request,
     select_deployment_mode, validate_emitted_html_scripts, validate_inline_script_source,
     verify_isolation_headers, verify_standalone_notices,
+};
+pub use texture_conditioning::{
+    KaiserMipConfig, MaterialTextureBinding, MipChain, RgbaImage, ToksvigBindingVerdict,
+    UvTransformKey, bessel_i0, decode_tangent_normal_u8, downsample_kaiser_once,
+    fold_toksvig_normal_variance_mips, fold_toksvig_roughness_scalar,
+    generate_coverage_preserving_alpha_mips, generate_kaiser_srgb_mips, hash_mip_chain_hex128,
+    kaiser_sinc_weight, linear_f32_to_srgb_u8, linear_to_srgb_f32, measure_alpha_coverage,
+    next_mip_dim, srgb_to_linear_f32, srgb_u8_to_linear_f32, validate_toksvig_material_bindings,
 };

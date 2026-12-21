@@ -3030,6 +3030,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
           return roomProfile;
         };
         captured = captureThreeNodeScene(THREE, sceneRef, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
+          webgpuMaps: studioRoom,
           selectRoomPanel: studioRoom ? object => roomProfile !== null && isRoomPanel(object, this._roomShapes) && Boolean(room()) : null,
           selectRoomSky: studioRoom && backgroundMesh ? sky => {
             if (!independentRoomSky(sky)) return false;

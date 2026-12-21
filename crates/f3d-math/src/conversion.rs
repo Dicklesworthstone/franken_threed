@@ -9,7 +9,6 @@ use crate::matrix4::Matrix4;
 use crate::narrowing::{NarrowingError, NarrowingTolerance};
 use f3d_core::layout::{AffineRows, LayoutError, ProjectiveMat4};
 
-
 impl Matrix4 {
     /// Converts this `f64` matrix into a 48-byte packed `AffineRows` GPU wire record.
     ///
@@ -133,4 +132,3 @@ impl Matrix4 {
         Ok(ProjectiveMat4::from_elements(e_f32))
     }
 }
-

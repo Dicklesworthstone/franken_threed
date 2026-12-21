@@ -1,9 +1,9 @@
 //! 2D vector primitive with `f64` public semantics matching Three.js r186 `Vector2`.
 
-use core::fmt;
 use crate::jsnum::{js_max, js_min, js_round, js_trunc};
 use crate::matrix3::Matrix3;
-use crate::narrowing::{check_narrow_f64, NarrowingError, NarrowingTolerance};
+use crate::narrowing::{NarrowingError, NarrowingTolerance, check_narrow_f64};
+use core::fmt;
 
 /// Clamps value between `min` and `max` matching Three.js `MathUtils.clamp`.
 #[inline]
@@ -438,8 +438,13 @@ impl Vector2 {
     #[inline]
     pub fn clamp_length(&mut self, min: f64, max: f64) -> &mut Self {
         let length = self.length();
-        let denom = if length == 0.0 || length.is_nan() { 1.0 } else { length };
-        self.divide_scalar(denom).multiply_scalar(clamp(length, min, max))
+        let denom = if length == 0.0 || length.is_nan() {
+            1.0
+        } else {
+            length
+        };
+        self.divide_scalar(denom)
+            .multiply_scalar(clamp(length, min, max))
     }
 
     /// Rounds components down to the nearest integer.

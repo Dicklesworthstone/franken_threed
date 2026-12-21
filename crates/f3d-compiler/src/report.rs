@@ -245,10 +245,12 @@ fn unlock_hint_for_site_reason(reason: SiteRouteReason) -> (BarrierCategory, &'s
             BarrierCategory::OptimizationBarrier,
             "Avoid passing the renderer or its canvas to opaque plugins that may read native GL state.",
         ),
-        SiteRouteReason::UnknownRendererSubclass | SiteRouteReason::PrototypeMutationOnRenderer => (
-            BarrierCategory::HostOrSourceLimitation,
-            "Use standard `WebGPURenderer` / `WebGLRenderer` without prototype mutation to unlock new-backend routing.",
-        ),
+        SiteRouteReason::UnknownRendererSubclass | SiteRouteReason::PrototypeMutationOnRenderer => {
+            (
+                BarrierCategory::HostOrSourceLimitation,
+                "Use standard `WebGPURenderer` / `WebGLRenderer` without prototype mutation to unlock new-backend routing.",
+            )
+        }
         SiteRouteReason::ClosedNewBackendEligible => (
             BarrierCategory::OptimizationBarrier,
             "Site is already eligible for the new WebGPU backend.",
@@ -445,10 +447,7 @@ impl BuildReport {
             self.header.upstream_release, self.header.upstream_commit
         ));
         out.push_str(&format!("  Entry        : {}\n", self.header.entry_path));
-        out.push_str(&format!(
-            "  IR summary   : {}\n",
-            self.header.ir_summary
-        ));
+        out.push_str(&format!("  IR summary   : {}\n", self.header.ir_summary));
         out.push_str(&format!(
             "  Preset       : {} (allow_parity_benchmark_claim={})\n",
             self.header.visual_preset.as_str(),

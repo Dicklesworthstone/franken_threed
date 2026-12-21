@@ -10,13 +10,13 @@
 //! - Per-call snapshot isolation
 
 use f3d_core::layout::{
-    aligned_bytes_per_row, DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT, VERTEX_POS_UV_STRIDE,
-    VertexPosUv,
+    DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT, VERTEX_POS_UV_STRIDE, VertexPosUv,
+    aligned_bytes_per_row,
 };
 use f3d_runtime::{
-    build_mesh_submission, f3d_build_mesh_packet, generate_mesh_wgsl,
+    DynamicMeshInput, MeshPacketError, build_mesh_submission, f3d_build_mesh_packet,
+    generate_mesh_wgsl,
     gpu_host::{GpuCommand, GpuSubmissionPacket, PACKET_MAGIC},
-    DynamicMeshInput, MeshPacketError,
 };
 
 /// 1. Perspective Depth Clip Remapping Analytical Ground Truth
@@ -206,11 +206,7 @@ fn uniform_buffer_layout_and_alignment() {
 #[test]
 fn geometry_validation_and_index_bounds_rejection() {
     // Valid 3-vertex triangle (1 triangle, 9 floats)
-    let valid_positions = [
-        0.0_f32, 0.5, 0.0,
-        -0.5, -0.5, 0.0,
-        0.5, -0.5, 0.0,
-    ];
+    let valid_positions = [0.0_f32, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
     let vertex_count = valid_positions.len() / 3; // 3 vertices: indices 0, 1, 2
     assert_eq!(vertex_count, 3);
 
@@ -263,9 +259,9 @@ fn deindexing_expansion_exactness() {
     // 4 quad vertices (indices 0..3)
     let positions = [
         -1.0_f32, -1.0, 0.0, // 0: bottom-left
-        1.0, -1.0, 0.0,      // 1: bottom-right
-        1.0, 1.0, 0.0,       // 2: top-right
-        -1.0, 1.0, 0.0,      // 3: top-left
+        1.0, -1.0, 0.0, // 1: bottom-right
+        1.0, 1.0, 0.0, // 2: top-right
+        -1.0, 1.0, 0.0, // 3: top-left
     ];
     // 2 triangles: [0, 1, 2] and [0, 2, 3]
     let indices = [0_u32, 1, 2, 0, 2, 3];
@@ -275,12 +271,12 @@ fn deindexing_expansion_exactness() {
 
     // Triangle 1
     assert_eq!(&expanded[0..3], &[-1.0, -1.0, 0.0]); // index 0
-    assert_eq!(&expanded[3..6], &[1.0, -1.0, 0.0]);  // index 1
-    assert_eq!(&expanded[6..9], &[1.0, 1.0, 0.0]);   // index 2
+    assert_eq!(&expanded[3..6], &[1.0, -1.0, 0.0]); // index 1
+    assert_eq!(&expanded[6..9], &[1.0, 1.0, 0.0]); // index 2
 
     // Triangle 2
     assert_eq!(&expanded[9..12], &[-1.0, -1.0, 0.0]); // index 0
-    assert_eq!(&expanded[12..15], &[1.0, 1.0, 0.0]);  // index 2
+    assert_eq!(&expanded[12..15], &[1.0, 1.0, 0.0]); // index 2
     assert_eq!(&expanded[15..18], &[-1.0, 1.0, 0.0]); // index 3
 }
 
@@ -429,10 +425,7 @@ fn end_to_end_mesh_packet_builder_success() {
     let positions = [0.0_f32, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
     let indices: [u32; 0] = [];
     let identity_m4 = [
-        1.0_f64, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0_f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     let color = [1.0_f32, 0.0, 0.0, 1.0];
 
@@ -445,10 +438,18 @@ fn end_to_end_mesh_packet_builder_success() {
         64,
         64,
         true,
-    ).expect("valid dynamic mesh packet construction");
+    )
+    .expect("valid dynamic mesh packet construction");
 
-    assert!(packet_bytes.len() > 16, "Packet must have header and payload");
-    assert_eq!(&packet_bytes[0..4], &PACKET_MAGIC, "Header must begin with 'F3DP'");
+    assert!(
+        packet_bytes.len() > 16,
+        "Packet must have header and payload"
+    );
+    assert_eq!(
+        &packet_bytes[0..4],
+        &PACKET_MAGIC,
+        "Header must begin with 'F3DP'"
+    );
     let version = u16::from_le_bytes([packet_bytes[4], packet_bytes[5]]);
     assert_eq!(version, 1, "Packet version must be 1");
 }
@@ -461,17 +462,11 @@ fn end_to_end_mesh_packet_builder_success() {
 #[test]
 fn end_to_end_mesh_packet_builder_indexed_deindexing() {
     let positions = [
-        -1.0_f32, -1.0, 0.0,
-        1.0, -1.0, 0.0,
-        1.0, 1.0, 0.0,
-        -1.0, 1.0, 0.0,
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
     ];
     let indices = [0_u32, 1, 2, 0, 2, 3];
     let identity_m4 = [
-        1.0_f64, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0_f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     let color = [0.0_f32, 1.0, 0.0]; // 3-element color
 
@@ -484,7 +479,8 @@ fn end_to_end_mesh_packet_builder_indexed_deindexing() {
         64,
         64,
         false,
-    ).expect("valid input");
+    )
+    .expect("valid input");
 
     let submission = build_mesh_submission(&input).expect("successful submission");
     let commands = submission.commands();
@@ -495,8 +491,13 @@ fn end_to_end_mesh_packet_builder_indexed_deindexing() {
 
     for cmd in commands {
         match cmd {
-            GpuCommand::CreateBuffer { buffer_id: 2, size, .. } => {
-                assert_eq!(*size, 120, "Indexed 6-element quad must allocate 120 vertex bytes");
+            GpuCommand::CreateBuffer {
+                buffer_id: 2, size, ..
+            } => {
+                assert_eq!(
+                    *size, 120,
+                    "Indexed 6-element quad must allocate 120 vertex bytes"
+                );
                 found_vertex_create = true;
             }
             GpuCommand::CreatePipeline {
@@ -516,7 +517,10 @@ fn end_to_end_mesh_packet_builder_indexed_deindexing() {
         }
     }
 
-    assert!(found_vertex_create, "Must find CreateBuffer for vertex buffer");
+    assert!(
+        found_vertex_create,
+        "Must find CreateBuffer for vertex buffer"
+    );
     assert!(found_pipeline_create, "Must find CreatePipeline command");
 }
 
@@ -532,43 +536,94 @@ fn end_to_end_mesh_packet_builder_input_rejections() {
 
     // Zero dimensions
     let err = f3d_build_mesh_packet(
-        &valid_positions, &valid_indices, &valid_m4, &valid_m4, &valid_color, 0, 64, false,
-    ).unwrap_err();
-    assert!(err.contains("dimensions") || err.contains("zero"), "Error: {err}");
+        &valid_positions,
+        &valid_indices,
+        &valid_m4,
+        &valid_m4,
+        &valid_color,
+        0,
+        64,
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("dimensions") || err.contains("zero"),
+        "Error: {err}"
+    );
 
     // Out of bounds index with empty positions
     let empty_pos: [f32; 0] = [];
     let err = f3d_build_mesh_packet(
-        &empty_pos, &valid_indices, &valid_m4, &valid_m4, &valid_color, 64, 64, false,
-    ).unwrap_err();
+        &empty_pos,
+        &valid_indices,
+        &valid_m4,
+        &valid_m4,
+        &valid_color,
+        64,
+        64,
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("out of bounds"), "Error: {err}");
 
     // Misaligned positions
     let misaligned_pos = [0.0_f32; 8];
     let err = f3d_build_mesh_packet(
-        &misaligned_pos, &valid_indices, &valid_m4, &valid_m4, &valid_color, 64, 64, false,
-    ).unwrap_err();
+        &misaligned_pos,
+        &valid_indices,
+        &valid_m4,
+        &valid_m4,
+        &valid_color,
+        64,
+        64,
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("multiple of 3"), "Error: {err}");
 
     // Out of bounds index
     let oob_indices = [0_u32, 1, 99];
     let err = f3d_build_mesh_packet(
-        &valid_positions, &oob_indices, &valid_m4, &valid_m4, &valid_color, 64, 64, false,
-    ).unwrap_err();
+        &valid_positions,
+        &oob_indices,
+        &valid_m4,
+        &valid_m4,
+        &valid_color,
+        64,
+        64,
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("out of bounds"), "Error: {err}");
 
     // Wrong matrix length
     let bad_matrix = [1.0_f64; 15];
     let err = f3d_build_mesh_packet(
-        &valid_positions, &valid_indices, &bad_matrix, &valid_m4, &valid_color, 64, 64, false,
-    ).unwrap_err();
+        &valid_positions,
+        &valid_indices,
+        &bad_matrix,
+        &valid_m4,
+        &valid_color,
+        64,
+        64,
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("16 elements"), "Error: {err}");
 
     // Wrong color length
     let bad_color = [1.0_f32; 2];
     let err = f3d_build_mesh_packet(
-        &valid_positions, &valid_indices, &valid_m4, &valid_m4, &bad_color, 64, 64, false,
-    ).unwrap_err();
+        &valid_positions,
+        &valid_indices,
+        &valid_m4,
+        &valid_m4,
+        &bad_color,
+        64,
+        64,
+        false,
+    )
+    .unwrap_err();
     assert!(err.contains("3 or 4"), "Error: {err}");
 }
 
@@ -598,10 +653,7 @@ fn end_to_end_readback_buffer_non_multiple_of_64() {
     let positions = [0.0_f32, 0.5, 0.0, -0.5, -0.5, 0.0, 0.5, -0.5, 0.0];
     let indices: [u32; 0] = [];
     let identity_m4 = [
-        1.0_f64, 0.0, 0.0, 0.0,
-        0.0, 1.0, 0.0, 0.0,
-        0.0, 0.0, 1.0, 0.0,
-        0.0, 0.0, 0.0, 1.0,
+        1.0_f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
     let color = [1.0_f32, 1.0, 1.0, 1.0];
 
@@ -615,12 +667,18 @@ fn end_to_end_readback_buffer_non_multiple_of_64() {
         65,
         64,
         false,
-    ).expect("valid input");
+    )
+    .expect("valid input");
 
     let submission = build_mesh_submission(&input).expect("submission");
     let mut found_readback_create = false;
     for cmd in submission.commands() {
-        if let GpuCommand::CreateBuffer { buffer_id: 20, size, .. } = cmd {
+        if let GpuCommand::CreateBuffer {
+            buffer_id: 20,
+            size,
+            ..
+        } = cmd
+        {
             assert_eq!(
                 *size, 32768,
                 "Readback buffer for width 65, height 64 must be 32768 bytes (not naive 16640)"
@@ -654,10 +712,17 @@ fn counterexample_forged_dynamic_mesh_input_safety() {
         64,
         64,
         false,
-    ).unwrap_err();
+    )
+    .unwrap_err();
 
     assert!(
-        matches!(err, MeshPacketError::IndexOutOfBounds { index: 999, vertex_count: 3 }),
+        matches!(
+            err,
+            MeshPacketError::IndexOutOfBounds {
+                index: 999,
+                vertex_count: 3
+            }
+        ),
         "Gateway must catch out of bounds index before construction, got: {err:?}"
     );
 }
@@ -677,9 +742,16 @@ fn counterexample_empty_geometry_zero_draw_clear_readback() {
     let empty_indices: [u32; 0] = [];
 
     // 1. Verifying geometry contract helper allows empty positions for zero-draw clear
-    let (vertex_count, buffer_size) = calculate_vertex_buffer_dimensions(&empty_positions, &empty_indices);
-    assert_eq!(vertex_count, 0, "Empty geometry must execute 0 vertex draws");
-    assert_eq!(buffer_size, 4, "Buffer allocation must be at least 4 bytes to satisfy WebGPU minimum buffer size");
+    let (vertex_count, buffer_size) =
+        calculate_vertex_buffer_dimensions(&empty_positions, &empty_indices);
+    assert_eq!(
+        vertex_count, 0,
+        "Empty geometry must execute 0 vertex draws"
+    );
+    assert_eq!(
+        buffer_size, 4,
+        "Buffer allocation must be at least 4 bytes to satisfy WebGPU minimum buffer size"
+    );
 
     // 2. End-to-end zero-draw submission packet construction
     let identity = [1.0_f64; 16];
@@ -693,7 +765,8 @@ fn counterexample_empty_geometry_zero_draw_clear_readback() {
         64,
         64,
         false,
-    ).expect("empty positions with empty indices is a valid zero-draw clear input");
+    )
+    .expect("empty positions with empty indices is a valid zero-draw clear input");
 
     let submission = build_mesh_submission(&input).expect("zero-draw clear submission builds");
     let commands = submission.commands();
@@ -702,18 +775,28 @@ fn counterexample_empty_geometry_zero_draw_clear_readback() {
     // Vertex buffer allocation size must be minimum 4 bytes
     assert!(matches!(
         &commands[1],
-        GpuCommand::CreateBuffer { buffer_id: 2, size: 4, .. }
+        GpuCommand::CreateBuffer {
+            buffer_id: 2,
+            size: 4,
+            ..
+        }
     ));
 
     // Render pass must record vertex_count = 0
     assert!(matches!(
         &commands[7],
-        GpuCommand::RenderPass { vertex_buffer_id: 2, vertex_count: 0, .. }
+        GpuCommand::RenderPass {
+            vertex_buffer_id: 2,
+            vertex_count: 0,
+            ..
+        }
     ));
 
     // 3. Proving the JS adapter hazard:
     // Non-empty positions with empty indices would be treated as unindexed!
-    let quad_positions = [-1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0];
+    let quad_positions = [
+        -1.0_f32, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0,
+    ];
     let (unindexed_count, _) = calculate_vertex_buffer_dimensions(&quad_positions, &empty_indices);
     assert_eq!(
         unindexed_count, 4,
@@ -732,15 +815,24 @@ fn counterexample_non_divisible_by_3_index_tail_dropping() {
     // 4 indices: triangle (0, 1, 2) + trailing index 0 (incomplete triangle)
     let indices_with_tail = [0_u32, 1, 2, 0];
     let total_triangles = indices_with_tail.len() / 3;
-    assert_eq!(total_triangles, 1, "4 indices must yield 1 complete triangle");
+    assert_eq!(
+        total_triangles, 1,
+        "4 indices must yield 1 complete triangle"
+    );
 
     let effective_index_count = total_triangles * 3;
-    assert_eq!(effective_index_count, 3, "Incomplete tail index (4th) must be dropped");
+    assert_eq!(
+        effective_index_count, 3,
+        "Incomplete tail index (4th) must be dropped"
+    );
 
     // 5 indices: triangle (0, 1, 2) + trailing indices 0, 1 (incomplete triangle)
     let indices_5 = [0_u32, 1, 2, 0, 1];
     let total_triangles_5 = indices_5.len() / 3;
-    assert_eq!(total_triangles_5, 1, "5 indices must yield 1 complete triangle");
+    assert_eq!(
+        total_triangles_5, 1,
+        "5 indices must yield 1 complete triangle"
+    );
     assert_eq!(total_triangles_5 * 3, 3);
 }
 

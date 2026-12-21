@@ -51,10 +51,19 @@ fn t10_2_context_aware_encoder_reparse_validator_and_chunked_base64() {
             assert!(c.len() <= 84);
         }
     }
-    assert!(matches!(decode_base64("abc"), Err(PackError::InvalidBase64(_))));
-    assert!(matches!(decode_base64("ab=c"), Err(PackError::InvalidBase64(_))));
+    assert!(matches!(
+        decode_base64("abc"),
+        Err(PackError::InvalidBase64(_))
+    ));
+    assert!(matches!(
+        decode_base64("ab=c"),
+        Err(PackError::InvalidBase64(_))
+    ));
     // Non-canonical trailing padding bits MUST be rejected:
-    assert!(matches!(decode_base64("AB=="), Err(PackError::InvalidBase64(_))));
+    assert!(matches!(
+        decode_base64("AB=="),
+        Err(PackError::InvalidBase64(_))
+    ));
 
     // Reparse validator catches stray </script> or extra injected <script> elements:
     assert_eq!(
@@ -103,9 +112,16 @@ fn t10_2_emit_standalone_html_survives_hostile_shader_publishes_csp_and_memory_a
     // and decodeAsset MUST guard against Object.prototype lookups (e.g. 'toString'):
     assert!(out.html.contains("if (!f3dDecodedWasm)"));
     assert!(out.html.contains("if (!rec._decoded)"));
-    assert!(out.html.contains("Object.prototype.hasOwnProperty.call(F3D_PACK_ASSETS, uri)"));
+    assert!(
+        out.html
+            .contains("Object.prototype.hasOwnProperty.call(F3D_PACK_ASSETS, uri)")
+    );
     // Escaped CSS encoded_bytes reflects the added escape backslash accurately:
-    let css_cat = out.composition.iter().find(|c| c.category == "css").unwrap();
+    let css_cat = out
+        .composition
+        .iter()
+        .find(|c| c.category == "css")
+        .unwrap();
     assert_eq!(css_cat.encoded_bytes, css_cat.raw_bytes + 1);
     // Transient chunk memory is clamped to actual max payload (8 bytes raw + 12 Base64 = 20 B, not 153 KiB):
     assert_eq!(out.memory.max_chunk_transient_bytes, 8 + 12);
@@ -119,7 +135,11 @@ fn t10_2_emit_standalone_html_survives_hostile_shader_publishes_csp_and_memory_a
     assert_eq!(out.memory.decoded_asset_bytes, 7);
     assert_eq!(out.memory.download_bytes, out.html.len());
     assert!(out.memory.estimated_peak_startup_bytes > out.memory.download_bytes);
-    assert!(out.composition.iter().any(|c| c.category == "wasm" && c.raw_bytes == 8));
+    assert!(
+        out.composition
+            .iter()
+            .any(|c| c.category == "wasm" && c.raw_bytes == 8)
+    );
 
     // Open closure MUST refuse standalone HTML emission:
     let open = StrictClosureReport {
@@ -217,7 +237,10 @@ fn t10_5_packaging_interceptor_allows_only_hash_verified_frozen_document_and_che
     );
     assert!(nav_ok.allowed);
     assert_eq!(nav_ok.hash_match, Some(true));
-    assert_eq!(nav_ok.url, "/h1.standalone.html?backend=webgl&count=4000&bundle=0");
+    assert_eq!(
+        nav_ok.url,
+        "/h1.standalone.html?backend=webgl&count=4000&bundle=0"
+    );
 
     // Any subresource fetch/Wasm/asset request after load MUST BE DENIED:
     let sub_denied = evaluate_packaging_request(

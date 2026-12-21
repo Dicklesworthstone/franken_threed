@@ -169,7 +169,10 @@ pub fn validate_wgsl_module(
             if g >= limit {
                 return Err(ShaderError::BindGroupLimitExceeded { group: g, limit });
             }
-            let slot = BindingSlot { group: g, binding: b };
+            let slot = BindingSlot {
+                group: g,
+                binding: b,
+            };
             if bindings.contains(&slot) {
                 return Err(ShaderError::DuplicateBinding {
                     group: g,
@@ -180,10 +183,7 @@ pub fn validate_wgsl_module(
         }
 
         if let Some(wg) = parse_workgroup_size(line) {
-            let total = wg
-                .x
-                .saturating_mul(wg.y)
-                .saturating_mul(wg.z);
+            let total = wg.x.saturating_mul(wg.y).saturating_mul(wg.z);
             let max_inv: u32 = 256;
             if wg.x == 0
                 || wg.y == 0
@@ -226,7 +226,9 @@ fn parse_workgroup_size(line: &str) -> Option<WorkgroupSize> {
     let start = line.find(prefix)? + prefix.len();
     let rest = &line[start..];
     let end = rest.find(')')?;
-    let mut parts = rest[..end].split(',').map(|s| s.trim().trim_end_matches('u'));
+    let mut parts = rest[..end]
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('u'));
     let x = parts.next()?.parse::<u32>().ok()?;
     let y = match parts.next() {
         Some(s) if !s.is_empty() => s.parse::<u32>().ok()?,
@@ -276,7 +278,8 @@ mod tests {
         let limits = DeviceLimits::default_webgpu_limits();
 
         // Depth-only early-Z pre-pass strips fragment shader & material uniforms completely.
-        let depth = emit_specialized_pbr_wgsl(MaterialFeatureFlags::DEPTH_ONLY_PREPASS, &limits).unwrap();
+        let depth =
+            emit_specialized_pbr_wgsl(MaterialFeatureFlags::DEPTH_ONLY_PREPASS, &limits).unwrap();
         assert!(!depth.wgsl.contains("fs_main"));
         assert!(!depth.wgsl.contains("material:"));
         assert_eq!(depth.validation.stages, alloc::vec![ShaderStage::Vertex]);
@@ -312,7 +315,10 @@ mod tests {
         let dup = "@group(0) @binding(0) var<uniform> a: vec4<f32>;\n@group(0) @binding(0) var<uniform> b: vec4<f32>;\n@compute @workgroup_size(8) fn main() {}";
         assert_eq!(
             validate_wgsl_module(dup, &limits),
-            Err(ShaderError::DuplicateBinding { group: 0, binding: 0 })
+            Err(ShaderError::DuplicateBinding {
+                group: 0,
+                binding: 0
+            })
         );
 
         let big_wg = "@compute @workgroup_size(64, 64, 1) fn main() {}";
@@ -337,7 +343,13 @@ mod tests {
         // and out-of-range @group returns BindGroupLimitExceeded (not InterStageLimitExceeded).
         let with_comment = "/* { unclosed in comment */\n@group(0)\n@binding(0) var<uniform> u: vec4<f32>;\n@compute @workgroup_size(8) fn main() {}";
         let rep = validate_wgsl_module(with_comment, &limits).unwrap();
-        assert_eq!(rep.bindings, alloc::vec![BindingSlot { group: 0, binding: 0 }]);
+        assert_eq!(
+            rep.bindings,
+            alloc::vec![BindingSlot {
+                group: 0,
+                binding: 0
+            }]
+        );
 
         let bad_group = "@group(9) @binding(0) var<uniform> u: vec4<f32>;\n@compute @workgroup_size(8) fn main() {}";
         assert_eq!(
@@ -352,10 +364,19 @@ mod tests {
             .union(MaterialFeatureFlags::VERTEX_COLORS)
             .union(MaterialFeatureFlags::INSTANCING);
         let full = emit_specialized_pbr_wgsl(full_flags, &limits).unwrap();
-        assert!(full.wgsl.contains("out.world_tangent = vec4<f32>(normalize(t_world), input.tangent.w);"));
-        assert!(full.wgsl.contains("textureSample(normal_map, normal_sampler"));
+        assert!(
+            full.wgsl
+                .contains("out.world_tangent = vec4<f32>(normalize(t_world), input.tangent.w);")
+        );
+        assert!(
+            full.wgsl
+                .contains("textureSample(normal_map, normal_sampler")
+        );
         assert!(full.wgsl.contains("out.vertex_color = input.color;"));
-        assert!(full.wgsl.contains("out.instance_id = input.instance_index;"));
+        assert!(
+            full.wgsl
+                .contains("out.instance_id = input.instance_index;")
+        );
 
         // UV1 reads distinct @location(5) uv1 attribute instead of aliasing input.uv.
         let uv1 = emit_specialized_pbr_wgsl(MaterialFeatureFlags::UV1, &limits).unwrap();

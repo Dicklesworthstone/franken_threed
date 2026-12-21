@@ -77,7 +77,8 @@ fn test_ray_distance_sq_to_segment_parallel_and_anti_parallel() {
     // Parallel opposite direction
     let v0_anti = Vector3::new(3.0, 4.0, 6.0);
     let v1_anti = Vector3::new(3.0, 4.0, 1.0);
-    let d2_anti = ray.distance_sq_to_segment(&v0_anti, &v1_anti, Some(&mut pt_ray), Some(&mut pt_seg));
+    let d2_anti =
+        ray.distance_sq_to_segment(&v0_anti, &v1_anti, Some(&mut pt_ray), Some(&mut pt_seg));
     assert_eq!(d2_anti, 25.0);
     assert_eq!(pt_ray, Vector3::new(0.0, 0.0, 6.0));
     assert_eq!(pt_seg, Vector3::new(3.0, 4.0, 6.0));

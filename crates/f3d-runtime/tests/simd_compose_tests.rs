@@ -8,8 +8,8 @@
 //! 3. Length mismatch error handling for truncated or non-multiple slice inputs.
 
 use f3d_runtime::simd_compose::{
-    batch_compose_f64_scalar, batch_compose_f64_simd, f3d_batch_compose_scalar,
-    f3d_batch_compose_simd, SimdComposeError,
+    SimdComposeError, batch_compose_f64_scalar, batch_compose_f64_simd, f3d_batch_compose_scalar,
+    f3d_batch_compose_simd,
 };
 
 /// Deterministic float generator covering standard floats, negative values,
@@ -26,9 +26,9 @@ fn deterministic_test_float(index: usize, component: usize) -> f64 {
         6 => f64::NAN,
         7 => f64::INFINITY,
         8 => f64::NEG_INFINITY,
-        9 => f64::from_bits(1),           // smallest positive subnormal (5e-324)
-        10 => -f64::from_bits(1),         // smallest negative subnormal
-        11 => f64::MIN_POSITIVE * 0.5,    // subnormal
+        9 => f64::from_bits(1),        // smallest positive subnormal (5e-324)
+        10 => -f64::from_bits(1),      // smallest negative subnormal
+        11 => f64::MIN_POSITIVE * 0.5, // subnormal
         12 => 2.0,
         13 => -0.25,
         14 => 0.1,
@@ -118,22 +118,50 @@ fn test_simd_compose_parity_over_tail_lengths() {
 fn test_simd_compose_special_values_exact_parity() {
     // Explicit vector testing -0.0, quiet NaN, +/-Inf, subnormals, non-unit quaternions, negative scale
     let positions = vec![
-        -0.0, 0.0, -0.0,                           // item 0: signed zeros
-        10.0, 20.0, 30.0,                           // item 1: normal
-        f64::NAN, f64::INFINITY, f64::NEG_INFINITY, // item 2: NaN and Inf
-        f64::from_bits(1), f64::MIN_POSITIVE * 0.5, -f64::from_bits(1), // item 3: subnormals
+        -0.0,
+        0.0,
+        -0.0, // item 0: signed zeros
+        10.0,
+        20.0,
+        30.0, // item 1: normal
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY, // item 2: NaN and Inf
+        f64::from_bits(1),
+        f64::MIN_POSITIVE * 0.5,
+        -f64::from_bits(1), // item 3: subnormals
     ];
     let quaternions = vec![
-        0.1, 0.2, 0.3, 0.4,                         // item 0: non-unit quaternion (0.1^2 + 0.2^2 + 0.3^2 + 0.4^2 != 1)
-        -0.0, 0.0, 1.0, -0.0,                       // item 1: signed zeros
-        f64::NAN, 0.0, 0.0, 1.0,                    // item 2: NaN
-        f64::from_bits(1), 0.0, 0.0, 1.0,           // item 3: subnormal
+        0.1,
+        0.2,
+        0.3,
+        0.4, // item 0: non-unit quaternion (0.1^2 + 0.2^2 + 0.3^2 + 0.4^2 != 1)
+        -0.0,
+        0.0,
+        1.0,
+        -0.0, // item 1: signed zeros
+        f64::NAN,
+        0.0,
+        0.0,
+        1.0, // item 2: NaN
+        f64::from_bits(1),
+        0.0,
+        0.0,
+        1.0, // item 3: subnormal
     ];
     let scales = vec![
-        -1.5, -2.0, -0.5,                           // item 0: negative scale
-        1.0, 1.0, 1.0,                              // item 1: unit scale
-        f64::INFINITY, -0.0, 2.0,                   // item 2: Inf and -0.0
-        f64::from_bits(1), 1.0, -1.0,               // item 3: subnormal and negative
+        -1.5,
+        -2.0,
+        -0.5, // item 0: negative scale
+        1.0,
+        1.0,
+        1.0, // item 1: unit scale
+        f64::INFINITY,
+        -0.0,
+        2.0, // item 2: Inf and -0.0
+        f64::from_bits(1),
+        1.0,
+        -1.0, // item 3: subnormal and negative
     ];
 
     let scalar_out = f3d_batch_compose_scalar(&positions, &quaternions, &scales)
@@ -148,20 +176,31 @@ fn test_simd_compose_special_values_exact_parity() {
 fn test_simd_compose_length_mismatch_errors() {
     // 1. positions not multiple of 3
     let err_pos = batch_compose_f64_scalar(&[1.0, 2.0], &[0.0, 0.0, 0.0, 1.0], &[1.0, 1.0, 1.0]);
-    assert_eq!(err_pos, Err(SimdComposeError::PositionsNotMultipleOf3 { len: 2 }));
+    assert_eq!(
+        err_pos,
+        Err(SimdComposeError::PositionsNotMultipleOf3 { len: 2 })
+    );
     let err_pos_simd = batch_compose_f64_simd(&[1.0, 2.0], &[0.0, 0.0, 0.0, 1.0], &[1.0, 1.0, 1.0]);
     assert_eq!(err_pos, err_pos_simd);
 
     // 2. quaternions not multiple of 4
     let err_quat = batch_compose_f64_scalar(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0]);
-    assert_eq!(err_quat, Err(SimdComposeError::QuaternionsNotMultipleOf4 { len: 3 }));
-    let err_quat_simd = batch_compose_f64_simd(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0]);
+    assert_eq!(
+        err_quat,
+        Err(SimdComposeError::QuaternionsNotMultipleOf4 { len: 3 })
+    );
+    let err_quat_simd =
+        batch_compose_f64_simd(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0], &[1.0, 1.0, 1.0]);
     assert_eq!(err_quat, err_quat_simd);
 
     // 3. scales not multiple of 3
     let err_scale = batch_compose_f64_scalar(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0, 1.0], &[1.0, 1.0]);
-    assert_eq!(err_scale, Err(SimdComposeError::ScalesNotMultipleOf3 { len: 2 }));
-    let err_scale_simd = batch_compose_f64_simd(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0, 1.0], &[1.0, 1.0]);
+    assert_eq!(
+        err_scale,
+        Err(SimdComposeError::ScalesNotMultipleOf3 { len: 2 })
+    );
+    let err_scale_simd =
+        batch_compose_f64_simd(&[1.0, 2.0, 3.0], &[0.0, 0.0, 0.0, 1.0], &[1.0, 1.0]);
     assert_eq!(err_scale, err_scale_simd);
 
     // 4. Count mismatch between positions and quaternions

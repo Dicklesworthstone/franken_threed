@@ -103,13 +103,13 @@ impl fmt::Display for CliError {
                 if *failed == 0 {
                     write!(f, "equivalence verification failed: {report}")
                 } else {
-                    write!(
-                        f,
-                        "{failed} verification checkpoint(s) diverged:\n{report}"
-                    )
+                    write!(f, "{failed} verification checkpoint(s) diverged:\n{report}")
                 }
             }
-            Self::ConformanceFailed { failed, report_json } => {
+            Self::ConformanceFailed {
+                failed,
+                report_json,
+            } => {
                 write!(f, "{failed} conformance check(s) failed:\n{report_json}")
             }
         }
@@ -203,9 +203,7 @@ fn run_inspect_graph(args: &[String]) -> Result<String, CliError> {
         match args[i].as_str() {
             "--format" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from(
-                        "--format requires json|text",
-                    )));
+                    return Err(CliError::Usage(String::from("--format requires json|text")));
                 };
                 if val != "json" && val != "text" {
                     return Err(CliError::Usage(format!(
@@ -354,7 +352,10 @@ fn run_check_closure(args: &[String]) -> Result<String, CliError> {
                     v.kind, sp.file, sp.line, sp.column, v.detail, v.hint
                 ));
             } else {
-                out.push_str(&format!("  - [{}] {} (hint: {})\n", v.kind, v.detail, v.hint));
+                out.push_str(&format!(
+                    "  - [{}] {} (hint: {})\n",
+                    v.kind, v.detail, v.hint
+                ));
             }
         }
         out
@@ -387,14 +388,18 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
             }
             "--closure" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from("--closure requires a closure JSON path")));
+                    return Err(CliError::Usage(String::from(
+                        "--closure requires a closure JSON path",
+                    )));
                 };
                 closure_path = Some(val.clone());
                 i += 2;
             }
             "--report" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from("--report requires a file path")));
+                    return Err(CliError::Usage(String::from(
+                        "--report requires a file path",
+                    )));
                 };
                 report_path = Some(val.clone());
                 i += 2;
@@ -416,8 +421,9 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
     };
     let raw = fs::read_to_string(&in_p)
         .map_err(|e| CliError::AssetFailed(format!("failed to read '{in_p}': {e}")))?;
-    let spec: StandalonePackInput = serde_json::from_str(&raw)
-        .map_err(|e| CliError::AssetFailed(format!("invalid standalone pack JSON '{in_p}': {e}")))?;
+    let spec: StandalonePackInput = serde_json::from_str(&raw).map_err(|e| {
+        CliError::AssetFailed(format!("invalid standalone pack JSON '{in_p}': {e}"))
+    })?;
     let (closure_checked, closed) = if let Some(ref cp) = closure_path {
         let craw = fs::read_to_string(cp)
             .map_err(|e| CliError::AssetFailed(format!("failed to read closure '{cp}': {e}")))?;
@@ -453,13 +459,16 @@ fn run_pack_standalone(args: &[String]) -> Result<String, CliError> {
             },
         )
     };
-    let packed = emit_standalone_html(&spec, &closed)
-        .map_err(|e| CliError::AssetFailed(format!("{e}")))?;
+    let packed =
+        emit_standalone_html(&spec, &closed).map_err(|e| CliError::AssetFailed(format!("{e}")))?;
     if let Some(parent) = Path::new(&out_p).parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent).map_err(|e| {
-            CliError::AssetFailed(format!("failed to create output dir '{}': {e}", parent.display()))
+            CliError::AssetFailed(format!(
+                "failed to create output dir '{}': {e}",
+                parent.display()
+            ))
         })?;
     }
     fs::write(&out_p, &packed.html)
@@ -502,14 +511,18 @@ fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
         match args[i].as_str() {
             "--manifest" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from("--manifest requires a JSON path")));
+                    return Err(CliError::Usage(String::from(
+                        "--manifest requires a JSON path",
+                    )));
                 };
                 manifest_path = Some(val.clone());
                 i += 2;
             }
             "--inputs" => {
                 let Some(val) = args.get(i + 1) else {
-                    return Err(CliError::Usage(String::from("--inputs requires a JSON path")));
+                    return Err(CliError::Usage(String::from(
+                        "--inputs requires a JSON path",
+                    )));
                 };
                 inputs_path = Some(val.clone());
                 i += 2;
@@ -561,7 +574,8 @@ fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
         UpstreamVerifyInputs::default()
     };
 
-    let (_transitions, updater_violations) = apply_lane_evidence(&mut manifest, &inputs.lane_evidence);
+    let (_transitions, updater_violations) =
+        apply_lane_evidence(&mut manifest, &inputs.lane_evidence);
     let mut report = verify_upstream_manifest(&manifest, &inputs);
     if !updater_violations.is_empty() {
         for v in updater_violations {
@@ -572,10 +586,11 @@ fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
         report.passed = false;
     }
 
-    let report_json = serde_json::to_string_pretty(&report).map_err(|e| CliError::VerifyFailed {
-        failed: 0,
-        report: format!("serialization error: {e}"),
-    })?;
+    let report_json =
+        serde_json::to_string_pretty(&report).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("serialization error: {e}"),
+        })?;
     if let Some(op) = out_path {
         if let Some(parent) = Path::new(&op).parent()
             && !parent.as_os_str().is_empty()
@@ -664,7 +679,9 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
     let mut shaders = BTreeMap::new();
     shaders.insert(
         String::from("toon_dotted.wgsl"),
-        String::from("@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.2,0.8,0.4,1.0); }"),
+        String::from(
+            "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.2,0.8,0.4,1.0); }",
+        ),
     );
     let pack_spec = StandalonePackInput {
         title: String::from("H1 Cache & Determinism Probe"),
@@ -840,7 +857,10 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent).map_err(|e| {
-                CliError::CompilerFailed(format!("failed to create dir '{}': {e}", parent.display()))
+                CliError::CompilerFailed(format!(
+                    "failed to create dir '{}': {e}",
+                    parent.display()
+                ))
             })?;
         }
         fs::write(&op, format!("{json}\n")).map_err(|e| {
@@ -922,9 +942,9 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
                         "--max-channel-diff requires an integer 0..=255",
                     )));
                 };
-                opts.tolerances.max_channel_diff = val.parse::<u8>().map_err(|_| {
-                    CliError::Usage(format!("invalid --max-channel-diff '{val}'"))
-                })?;
+                opts.tolerances.max_channel_diff = val
+                    .parse::<u8>()
+                    .map_err(|_| CliError::Usage(format!("invalid --max-channel-diff '{val}'")))?;
                 i += 2;
             }
             "--max-exceeding-fraction" => {
@@ -945,9 +965,9 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
                         "--max-mean-abs-diff requires a non-negative float",
                     )));
                 };
-                opts.tolerances.max_mean_abs_diff = val.parse::<f64>().map_err(|_| {
-                    CliError::Usage(format!("invalid --max-mean-abs-diff '{val}'"))
-                })?;
+                opts.tolerances.max_mean_abs_diff = val
+                    .parse::<f64>()
+                    .map_err(|_| CliError::Usage(format!("invalid --max-mean-abs-diff '{val}'")))?;
                 i += 2;
             }
             "--max-edge-mismatch" => {
@@ -956,9 +976,9 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
                         "--max-edge-mismatch requires a float in [0.0, 1.0]",
                     )));
                 };
-                opts.tolerances.max_edge_mismatch_fraction = val.parse::<f64>().map_err(|_| {
-                    CliError::Usage(format!("invalid --max-edge-mismatch '{val}'"))
-                })?;
+                opts.tolerances.max_edge_mismatch_fraction = val
+                    .parse::<f64>()
+                    .map_err(|_| CliError::Usage(format!("invalid --max-edge-mismatch '{val}'")))?;
                 i += 2;
             }
             "--unscored" => {
@@ -990,12 +1010,11 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
             failed: 0,
             report: format!("invalid VerifyDataset JSON '{path}': {e}"),
         })?;
-    let summary = run_equivalence_verification(&dataset, &opts).map_err(|e| {
-        CliError::VerifyFailed {
+    let summary =
+        run_equivalence_verification(&dataset, &opts).map_err(|e| CliError::VerifyFailed {
             failed: 0,
             report: format!("{e}"),
-        }
-    })?;
+        })?;
 
     let mut jsonl = String::new();
     for ev in &summary.events {
@@ -1006,10 +1025,11 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
         jsonl.push_str(&line);
         jsonl.push('\n');
     }
-    let summary_json = serde_json::to_string_pretty(&summary).map_err(|e| CliError::VerifyFailed {
-        failed: 0,
-        report: format!("summary serialization error: {e}"),
-    })?;
+    let summary_json =
+        serde_json::to_string_pretty(&summary).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("summary serialization error: {e}"),
+        })?;
 
     if let Some(dir) = out_dir {
         let dir_path = Path::new(&dir);
@@ -1047,7 +1067,10 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
 fn load_shader_chunks_dir(dir: &Path) -> Result<ChunkTable, CliError> {
     let mut table = ChunkTable::new();
     let entries = fs::read_dir(dir).map_err(|e| {
-        CliError::ShaderFailed(format!("failed to read --chunks-dir '{}': {e}", dir.display()))
+        CliError::ShaderFailed(format!(
+            "failed to read --chunks-dir '{}': {e}",
+            dir.display()
+        ))
     })?;
     let mut paths = Vec::new();
     for entry in entries {
@@ -1204,7 +1227,9 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
                     opts.defines.insert(k.trim().to_string(), v.to_string());
                 } else {
                     if val.trim().is_empty() {
-                        return Err(CliError::Usage(String::from("--define key cannot be empty")));
+                        return Err(CliError::Usage(String::from(
+                            "--define key cannot be empty",
+                        )));
                     }
                     opts.defines.insert(val.trim().to_string(), String::new());
                 }
@@ -1315,10 +1340,12 @@ fn run_compile_essl(args: &[String]) -> Result<String, CliError> {
 
     let (vert_src, frag_src) = match source_pair {
         Ok((ref vert_path, ref frag_path)) => {
-            let v = fs::read_to_string(vert_path)
-                .map_err(|e| CliError::ShaderFailed(format!("failed to read '{vert_path}': {e}")))?;
-            let f = fs::read_to_string(frag_path)
-                .map_err(|e| CliError::ShaderFailed(format!("failed to read '{frag_path}': {e}")))?;
+            let v = fs::read_to_string(vert_path).map_err(|e| {
+                CliError::ShaderFailed(format!("failed to read '{vert_path}': {e}"))
+            })?;
+            let f = fs::read_to_string(frag_path).map_err(|e| {
+                CliError::ShaderFailed(format!("failed to read '{frag_path}': {e}"))
+            })?;
             (v, f)
         }
         Err(ref lib_path) => {
@@ -1447,15 +1474,19 @@ fn run_lower_toon(args: &[String]) -> Result<String, CliError> {
     spec.output_srgb = output_srgb;
     spec.double_sided = double_sided;
     if !output_srgb {
-        spec.nodes.retain(|n| !matches!(n, ToonNodeKind::LinearToSrgbOutput));
+        spec.nodes
+            .retain(|n| !matches!(n, ToonNodeKind::LinearToSrgbOutput));
     }
     if !double_sided {
-        spec.nodes.retain(|n| !matches!(n, ToonNodeKind::DoubleSideNormalFlip));
+        spec.nodes
+            .retain(|n| !matches!(n, ToonNodeKind::DoubleSideNormalFlip));
     }
     for cls in custom_nodes {
         spec.nodes.push(ToonNodeKind::CustomOrUnsupported {
             node_class: cls,
-            reason: String::from("outside H1 static toon slice (routed to retained upstream WGSLNodeBuilder)"),
+            reason: String::from(
+                "outside H1 static toon slice (routed to retained upstream WGSLNodeBuilder)",
+            ),
         });
     }
 
@@ -1476,7 +1507,11 @@ fn run_lower_toon(args: &[String]) -> Result<String, CliError> {
 }
 
 fn parse_feature_list(raw: &str) -> Result<MaterialFeatureFlags, CliError> {
-    let tokens: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let tokens: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if tokens.is_empty() {
         return Err(CliError::Usage(String::from(
             "--features cannot be empty (use 'none' for unlit baseline)",
@@ -1532,13 +1567,19 @@ where
     match cmd {
         "--help" | "-h" | "help" => {
             if items.len() > 1 {
-                return Err(CliError::Usage(format!("unexpected argument '{}'", items[1])));
+                return Err(CliError::Usage(format!(
+                    "unexpected argument '{}'",
+                    items[1]
+                )));
             }
             Ok(help_text())
         }
         "--version" | "-V" => {
             if items.len() > 1 {
-                return Err(CliError::Usage(format!("unexpected argument '{}'", items[1])));
+                return Err(CliError::Usage(format!(
+                    "unexpected argument '{}'",
+                    items[1]
+                )));
             }
             Ok(format!("f3d {}", env!("CARGO_PKG_VERSION")))
         }
@@ -1586,7 +1627,9 @@ where
             while i < items.len() {
                 if items[i] == "--features" {
                     let Some(val) = items.get(i + 1) else {
-                        return Err(CliError::Usage(String::from("--features requires a comma list")));
+                        return Err(CliError::Usage(String::from(
+                            "--features requires a comma list",
+                        )));
                     };
                     flags = parse_feature_list(val)?;
                     i += 2;
@@ -1609,7 +1652,9 @@ where
         }
         "inspect-glb" => {
             if items.len() != 2 {
-                return Err(CliError::Usage(String::from("usage: f3d inspect-glb <path.glb>")));
+                return Err(CliError::Usage(String::from(
+                    "usage: f3d inspect-glb <path.glb>",
+                )));
             }
             let path = &items[1];
             let data = fs::read(path)
@@ -1707,9 +1752,9 @@ where
                                 "--bootstrap requires an integer >= 100",
                             )));
                         };
-                        bootstrap = val.parse::<usize>().map_err(|_| {
-                            CliError::Usage(format!("invalid --bootstrap '{val}'"))
-                        })?;
+                        bootstrap = val
+                            .parse::<usize>()
+                            .map_err(|_| CliError::Usage(format!("invalid --bootstrap '{val}'")))?;
                         i += 2;
                     }
                     "--seed" => {
@@ -1736,8 +1781,9 @@ where
             }
             let raw = fs::read_to_string(path)
                 .map_err(|e| CliError::BenchFailed(format!("failed to read '{path}': {e}")))?;
-            let dataset: PairedBenchDataset = serde_json::from_str(&raw)
-                .map_err(|e| CliError::BenchFailed(format!("invalid dataset JSON '{path}': {e}")))?;
+            let dataset: PairedBenchDataset = serde_json::from_str(&raw).map_err(|e| {
+                CliError::BenchFailed(format!("invalid dataset JSON '{path}': {e}"))
+            })?;
             let report = analyze_paired_dataset(&dataset, &batch_label, bootstrap, seed)
                 .map_err(|e| CliError::BenchFailed(format!("{e}")))?;
             if format == "markdown" {
@@ -1762,7 +1808,8 @@ fn validate_protocol_for_batch(proto_path: &str, batch_label: &str) -> Result<()
     let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
         CliError::BenchFailed(format!("invalid --protocol JSON '{proto_path}': {e}"))
     })?;
-    if val.get("schema").and_then(serde_json::Value::as_str) != Some("f3d-performance-protocol-v1") {
+    if val.get("schema").and_then(serde_json::Value::as_str) != Some("f3d-performance-protocol-v1")
+    {
         return Err(CliError::BenchFailed(format!(
             "protocol '{proto_path}' must declare schema 'f3d-performance-protocol-v1'"
         )));
@@ -1926,13 +1973,26 @@ mod tests {
         fs::write(&path, sample).expect("write temp bench json");
         let p = path.to_str().unwrap();
 
-        assert!(matches!(run_cli(["bench", "analyze", p]), Err(CliError::Usage(_))));
+        assert!(matches!(
+            run_cli(["bench", "analyze", p]),
+            Err(CliError::Usage(_))
+        ));
         assert!(matches!(
             run_cli(["bench", "analyze", p, "--batch", "scored-v1"]),
             Err(CliError::BenchFailed(_))
         ));
-        let json = run_cli(["bench", "analyze", p, "--batch", "diag-v1", "--bootstrap", "500", "--seed", "7"])
-            .expect("json analysis ok");
+        let json = run_cli([
+            "bench",
+            "analyze",
+            p,
+            "--batch",
+            "diag-v1",
+            "--bootstrap",
+            "500",
+            "--seed",
+            "7",
+        ])
+        .expect("json analysis ok");
         let parsed: f3d_conformance::BenchAnalysisReport =
             serde_json::from_str(&json).expect("valid report JSON");
         assert_eq!(parsed.cells[0].verdict, f3d_conformance::CellVerdict::Pass);
@@ -1942,8 +2002,18 @@ mod tests {
             "tight ~2.5x batch below 3.0x target must report BELOW_TARGET"
         );
         assert!(json.contains("\"metric_event\""));
-        let md = run_cli(["bench", "analyze", p, "--batch", "diag-v1", "--format", "markdown", "--bootstrap", "500"])
-            .expect("markdown analysis ok");
+        let md = run_cli([
+            "bench",
+            "analyze",
+            p,
+            "--batch",
+            "diag-v1",
+            "--format",
+            "markdown",
+            "--bootstrap",
+            "500",
+        ])
+        .expect("markdown analysis ok");
         assert!(md.contains("# Paired Benchmark Analysis") && md.contains("`BELOW_TARGET`"));
         let _ = fs::remove_file(&path);
     }
@@ -1976,7 +2046,10 @@ mod tests {
         assert_eq!(parsed.verdict, f3d_conformance::StratumVerdict::BelowTarget);
         let c = &parsed.cells[0];
         assert_eq!(c.block_count, 5);
-        assert!(!c.order_balanced, "all-ref-first diagnostic blocks must report unbalanced order");
+        assert!(
+            !c.order_balanced,
+            "all-ref-first diagnostic blocks must report unbalanced order"
+        );
         assert!(c.geomean_ratio.unwrap() > 0.9 && c.geomean_ratio.unwrap() < 1.1);
         let md = run_cli([
             "bench",
@@ -2036,8 +2109,11 @@ mod tests {
         assert!(out.contains("@fragment"));
 
         // Missing chunk fails with structured provenance error.
-        fs::write(&fpath, "#include <no_such_chunk_xyz>\nvoid main(){ gl_FragColor = vec4(1.0); }\n")
-            .expect("write bad frag");
+        fs::write(
+            &fpath,
+            "#include <no_such_chunk_xyz>\nvoid main(){ gl_FragColor = vec4(1.0); }\n",
+        )
+        .expect("write bad frag");
         let err = run_cli([
             "compile-essl",
             vpath.to_str().unwrap(),
@@ -2303,9 +2379,18 @@ mod tests {
         assert_eq!(h1_val["header"]["ir_summary"]["module_count"], 44);
         assert_eq!(h1_val["header"]["ir_summary"]["dynamic_import_count"], 1);
         assert_eq!(h1_val["header"]["analysis_only"], true);
-        assert_eq!(h1_val["ownership"]["renderer_sites"][0]["classification"], "ExactRequired");
-        assert_eq!(h1_val["ownership"]["renderer_sites"][0]["route"], "ExactBackend");
-        assert!(h1_val["measurements"].is_null(), "measurements must stay null without bench");
+        assert_eq!(
+            h1_val["ownership"]["renderer_sites"][0]["classification"],
+            "ExactRequired"
+        );
+        assert_eq!(
+            h1_val["ownership"]["renderer_sites"][0]["route"],
+            "ExactBackend"
+        );
+        assert!(
+            h1_val["measurements"].is_null(),
+            "measurements must stay null without bench"
+        );
         assert_eq!(h1_val["estimates"]["structural_estimate_only"], true);
 
         let h2_json = run_cli(["inspect-graph", h2.to_str().unwrap(), "--codegen"])
@@ -2317,12 +2402,19 @@ mod tests {
             h2_val["ownership"]["renderer_sites"][0]["classification"],
             "NewBackendEligible"
         );
-        assert_eq!(h2_val["ownership"]["renderer_sites"][0]["route"], "GeneralWebGpu");
+        assert_eq!(
+            h2_val["ownership"]["renderer_sites"][0]["route"],
+            "GeneralWebGpu"
+        );
         assert_eq!(h2_val["generated_code"]["contains_unsafe"], false);
-        assert_eq!(h2_val["generated_code"]["contains_eval_or_new_function"], false);
+        assert_eq!(
+            h2_val["generated_code"]["contains_eval_or_new_function"],
+            false
+        );
 
         // Write report to temp file and render through `f3d explain`.
-        let rep_path = std::env::temp_dir().join(format!("f3d_report_test_{}.json", std::process::id()));
+        let rep_path =
+            std::env::temp_dir().join(format!("f3d_report_test_{}.json", std::process::id()));
         fs::write(&rep_path, &h2_json).expect("write temp report");
         let explained = run_cli(["explain", rep_path.to_str().unwrap()]).expect("f3d explain ok");
         let _ = fs::remove_file(&rep_path);
@@ -2339,10 +2431,7 @@ mod tests {
             run_cli(["inspect-graph"]),
             Err(CliError::Usage(_))
         ));
-        assert!(matches!(
-            run_cli(["explain"]),
-            Err(CliError::Usage(_))
-        ));
+        assert!(matches!(run_cli(["explain"]), Err(CliError::Usage(_))));
         assert!(matches!(
             run_cli(["inspect-graph", h2.to_str().unwrap(), "--format", "xml"]),
             Err(CliError::Usage(_))
@@ -2404,7 +2493,8 @@ mod tests {
             }]
         });
 
-        let tmp_dir = std::env::temp_dir().join(format!("f3d_verify_cli_test_{}", std::process::id()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("f3d_verify_cli_test_{}", std::process::id()));
         let ds_path = tmp_dir.join("dataset_pass.json");
         let out_dir = tmp_dir.join("out");
         fs::create_dir_all(&tmp_dir).unwrap();
@@ -2524,8 +2614,13 @@ mod tests {
         });
         let closed_path = tmp_dir.join("closed.json");
         fs::write(&closed_path, serde_json::to_string(&closed_json).unwrap()).unwrap();
-        let ok = run_cli(["check-closure", closed_path.to_str().unwrap(), "--format", "text"])
-            .expect("closed package must pass");
+        let ok = run_cli([
+            "check-closure",
+            closed_path.to_str().unwrap(),
+            "--format",
+            "text",
+        ])
+        .expect("closed package must pass");
         assert!(ok.contains("closure=CLOSED"));
 
         let mut open_json = closed_json;
@@ -2537,7 +2632,12 @@ mod tests {
         }]);
         let open_path = tmp_dir.join("open.json");
         fs::write(&open_path, serde_json::to_string(&open_json).unwrap()).unwrap();
-        let err = run_cli(["check-closure", open_path.to_str().unwrap(), "--format", "text"]);
+        let err = run_cli([
+            "check-closure",
+            open_path.to_str().unwrap(),
+            "--format",
+            "text",
+        ]);
         assert!(
             matches!(err, Err(CliError::AssetFailed(ref msg)) if msg.contains("path_traversal") && msg.contains("app/main.js:42:7")),
             "expected path_traversal and source span failure, got {err:?}"
@@ -2654,8 +2754,8 @@ mod tests {
         );
 
         // 3. Verify against the real pinned 3,647-record compatibility/three-r186.json when present:
-        let real_manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../compatibility/three-r186.json");
+        let real_manifest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../compatibility/three-r186.json");
         if real_manifest.exists() {
             let real_out = tmp_dir.join("r186_report.json");
             let real_err = run_cli([

@@ -1,9 +1,9 @@
 //! 3D Triangle matching Three.js r186 `Triangle`.
 
-use core::fmt;
 use crate::box3::Box3;
 use crate::plane::Plane;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// A geometric triangle in 3D space defined by three corner points `(a, b, c)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,7 +95,12 @@ impl Triangle {
     /// Coordinates sum to 1: `point = u_a * a + u_b * b + u_c * c`.
     /// Returns `None` if the triangle is degenerate (collinear or singular).
     /// Matches Three.js r186 `Triangle.getBarycoord(point, a, b, c, target)`.
-    pub fn get_barycoord_of(point: &Vector3, a: &Vector3, b: &Vector3, c: &Vector3) -> Option<Vector3> {
+    pub fn get_barycoord_of(
+        point: &Vector3,
+        a: &Vector3,
+        b: &Vector3,
+        c: &Vector3,
+    ) -> Option<Vector3> {
         let mut v0 = *c;
         v0.sub(a);
         let mut v1 = *b;

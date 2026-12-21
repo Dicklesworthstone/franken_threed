@@ -217,8 +217,10 @@ pub fn evaluate_island_cost(
     let unpack_us = (inputs.unpack_bytes as f64) / constants.unpack_bytes_per_us.max(1.0);
     let estimated_facade_transfer_us = pack_us + unpack_us;
     let estimated_kernel_us = items * constants.wasm_kernel_per_item_us;
-    let estimated_total_specialized_us =
-        estimated_guard_us + estimated_crossing_us + estimated_facade_transfer_us + estimated_kernel_us;
+    let estimated_total_specialized_us = estimated_guard_us
+        + estimated_crossing_us
+        + estimated_facade_transfer_us
+        + estimated_kernel_us;
 
     let ratio = if estimated_total_specialized_us > 0.0 {
         estimated_js_us / estimated_total_specialized_us
@@ -334,17 +336,32 @@ pub fn synthesize_guard_plan(
     let mut guards = Vec::new();
     for g in &candidate.answers.invalidation_guards {
         let (kind, target) = if g.contains("prototype") || g.contains("shape") {
-            (GuardKind::PrototypeIdentity, String::from("Object3D.prototype"))
+            (
+                GuardKind::PrototypeIdentity,
+                String::from("Object3D.prototype"),
+            )
         } else if g.contains("method") {
             (GuardKind::MethodIdentity, String::from("updateMatrixWorld"))
         } else if g.contains("array") || g.contains("membership") {
-            (GuardKind::ArrayIdentityAndLength, String::from("islandObjects[]"))
+            (
+                GuardKind::ArrayIdentityAndLength,
+                String::from("islandObjects[]"),
+            )
         } else if g.contains("callback") || g.contains("inspector") {
-            (GuardKind::CallbackIdentity, String::from("onBeforeRender/Inspector"))
+            (
+                GuardKind::CallbackIdentity,
+                String::from("onBeforeRender/Inspector"),
+            )
         } else if g.contains("MarchingCubes") || g.contains("addon") {
-            (GuardKind::PinnedAddonFingerprint, String::from("MarchingCubes.js@r186"))
+            (
+                GuardKind::PinnedAddonFingerprint,
+                String::from("MarchingCubes.js@r186"),
+            )
         } else {
-            (GuardKind::MaterialIdentityAndKey, String::from("material.key"))
+            (
+                GuardKind::MaterialIdentityAndKey,
+                String::from("material.key"),
+            )
         };
         guards.push(GuardCheck {
             kind,

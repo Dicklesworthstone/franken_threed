@@ -172,7 +172,8 @@ impl AttributeHistory {
     /// Mirrors Three.js r186 `BufferAttribute.addUpdateRange(start, count)` (in bytes).
     pub fn add_update_range(&mut self, byte_offset: usize, byte_size: usize) {
         if byte_size > 0 {
-            self.update_ranges.push(ByteRange::new(byte_offset, byte_size));
+            self.update_ranges
+                .push(ByteRange::new(byte_offset, byte_size));
         }
     }
 
@@ -204,7 +205,9 @@ impl AttributeHistory {
 
     /// Returns the `onUpload` callback fire count for `replica_id`.
     pub fn replica_on_upload_count(&self, replica_id: u32) -> u64 {
-        self.replicas.get(&replica_id).map_or(0, |r| r.on_upload_count)
+        self.replicas
+            .get(&replica_id)
+            .map_or(0, |r| r.on_upload_count)
     }
 
     /// Plans and commits GPU uploads for `replica_id`, enforcing:

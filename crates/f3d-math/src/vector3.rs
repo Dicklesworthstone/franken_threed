@@ -1,19 +1,18 @@
 //! 3D vector primitive with `f64` public semantics matching Three.js r186 `Vector3`.
 
-use core::fmt;
 use crate::color::Color;
 use crate::euler::Euler;
 use crate::jsnum::{js_max, js_min, js_round, js_trunc};
 use crate::matrix3::Matrix3;
 use crate::matrix4::Matrix4;
-use crate::narrowing::{check_narrow_f64, NarrowingError, NarrowingTolerance};
+use crate::narrowing::{NarrowingError, NarrowingTolerance, check_narrow_f64};
 use crate::quaternion::Quaternion;
+use core::fmt;
 
 #[inline]
 fn js_clamp(value: f64, min: f64, max: f64) -> f64 {
     js_max(min, js_min(max, value))
 }
-
 
 /// A 3D vector represented by double-precision `f64` components `(x, y, z)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,13 +36,21 @@ impl Vector3 {
     /// Constructs a zero `Vector3` `(0.0, 0.0, 0.0)`.
     #[inline]
     pub const fn zero() -> Self {
-        Self { x: 0.0, y: 0.0, z: 0.0 }
+        Self {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        }
     }
 
     /// Constructs a vector filled with ones `(1.0, 1.0, 1.0)`.
     #[inline]
     pub const fn one() -> Self {
-        Self { x: 1.0, y: 1.0, z: 1.0 }
+        Self {
+            x: 1.0,
+            y: 1.0,
+            z: 1.0,
+        }
     }
 
     /// Sets the components of this vector.
@@ -162,9 +169,18 @@ impl Vector3 {
     /// Matches Three.js r186 `Vector3.setFromMatrixScale(m)`.
     #[inline]
     pub fn set_from_matrix_scale(&mut self, m: &Matrix4) -> &mut Self {
-        let sx = (m.elements[0] * m.elements[0] + m.elements[1] * m.elements[1] + m.elements[2] * m.elements[2]).sqrt();
-        let sy = (m.elements[4] * m.elements[4] + m.elements[5] * m.elements[5] + m.elements[6] * m.elements[6]).sqrt();
-        let sz = (m.elements[8] * m.elements[8] + m.elements[9] * m.elements[9] + m.elements[10] * m.elements[10]).sqrt();
+        let sx = (m.elements[0] * m.elements[0]
+            + m.elements[1] * m.elements[1]
+            + m.elements[2] * m.elements[2])
+            .sqrt();
+        let sy = (m.elements[4] * m.elements[4]
+            + m.elements[5] * m.elements[5]
+            + m.elements[6] * m.elements[6])
+            .sqrt();
+        let sz = (m.elements[8] * m.elements[8]
+            + m.elements[9] * m.elements[9]
+            + m.elements[10] * m.elements[10])
+            .sqrt();
         self.x = sx;
         self.y = sy;
         self.z = sz;
@@ -469,7 +485,11 @@ impl Vector3 {
     /// Preserves the `length || 1` zero-division guard matching upstream.
     pub fn clamp_length(&mut self, min: f64, max: f64) -> &mut Self {
         let length = self.length();
-        let denom = if length == 0.0 || length.is_nan() { 1.0 } else { length };
+        let denom = if length == 0.0 || length.is_nan() {
+            1.0
+        } else {
+            length
+        };
         let clamped = js_clamp(length, min, max);
         self.divide_scalar(denom).multiply_scalar(clamped)
     }
@@ -677,7 +697,11 @@ impl Vector3 {
     /// Matches Three.js r186 `Vector3.project(camera)`:
     /// `this.applyMatrix4(camera.matrixWorldInverse).applyMatrix4(camera.projectionMatrix)`.
     #[inline]
-    pub fn project(&mut self, matrix_world_inverse: &Matrix4, projection_matrix: &Matrix4) -> &mut Self {
+    pub fn project(
+        &mut self,
+        matrix_world_inverse: &Matrix4,
+        projection_matrix: &Matrix4,
+    ) -> &mut Self {
         self.apply_matrix4(matrix_world_inverse);
         self.apply_matrix4(projection_matrix);
         self
@@ -689,7 +713,11 @@ impl Vector3 {
     /// Matches Three.js r186 `Vector3.unproject(camera)`:
     /// `this.applyMatrix4(camera.projectionMatrixInverse).applyMatrix4(camera.matrixWorld)`.
     #[inline]
-    pub fn unproject(&mut self, projection_matrix_inverse: &Matrix4, matrix_world: &Matrix4) -> &mut Self {
+    pub fn unproject(
+        &mut self,
+        projection_matrix_inverse: &Matrix4,
+        matrix_world: &Matrix4,
+    ) -> &mut Self {
         self.apply_matrix4(projection_matrix_inverse);
         self.apply_matrix4(matrix_world);
         self
@@ -795,7 +823,11 @@ impl Vector3 {
     /// Constructs a `Vector3` from a fixed-size 3-element array.
     #[inline]
     pub const fn from_array(a: [f64; 3]) -> Self {
-        Self { x: a[0], y: a[1], z: a[2] }
+        Self {
+            x: a[0],
+            y: a[1],
+            z: a[2],
+        }
     }
 
     /// Checks strict per-component equality with `v`.
@@ -881,7 +913,6 @@ impl Vector3 {
         Ok([x, y, z])
     }
 }
-
 
 impl fmt::Display for Vector3 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -1,12 +1,12 @@
 //! 3D axis-aligned bounding box (AABB) with `f64` public semantics matching Three.js r186 `Box3`.
 
-use core::fmt;
 use crate::jsnum::{js_max, js_min};
 use crate::matrix4::Matrix4;
 use crate::plane::Plane;
 use crate::sphere::Sphere;
 use crate::triangle::Triangle;
 use crate::vector3::Vector3;
+use core::fmt;
 
 /// Axis-aligned bounding box (AABB) represented by minimum and maximum corner points.
 ///
@@ -121,8 +121,16 @@ impl Box3 {
     #[inline]
     pub fn set_from_center_and_size(&mut self, center: &Vector3, size: &Vector3) -> &mut Self {
         let half_size = Vector3::new(size.x * 0.5, size.y * 0.5, size.z * 0.5);
-        self.min = Vector3::new(center.x - half_size.x, center.y - half_size.y, center.z - half_size.z);
-        self.max = Vector3::new(center.x + half_size.x, center.y + half_size.y, center.z + half_size.z);
+        self.min = Vector3::new(
+            center.x - half_size.x,
+            center.y - half_size.y,
+            center.z - half_size.z,
+        );
+        self.max = Vector3::new(
+            center.x + half_size.x,
+            center.y + half_size.y,
+            center.z + half_size.z,
+        );
         self
     }
 
@@ -233,15 +241,27 @@ impl Box3 {
         }
 
         let (min_val, max_val) = if plane.normal.y > 0.0 {
-            (min_val + plane.normal.y * self.min.y, max_val + plane.normal.y * self.max.y)
+            (
+                min_val + plane.normal.y * self.min.y,
+                max_val + plane.normal.y * self.max.y,
+            )
         } else {
-            (min_val + plane.normal.y * self.max.y, max_val + plane.normal.y * self.min.y)
+            (
+                min_val + plane.normal.y * self.max.y,
+                max_val + plane.normal.y * self.min.y,
+            )
         };
 
         let (min_val, max_val) = if plane.normal.z > 0.0 {
-            (min_val + plane.normal.z * self.min.z, max_val + plane.normal.z * self.max.z)
+            (
+                min_val + plane.normal.z * self.min.z,
+                max_val + plane.normal.z * self.max.z,
+            )
         } else {
-            (min_val + plane.normal.z * self.max.z, max_val + plane.normal.z * self.min.z)
+            (
+                min_val + plane.normal.z * self.max.z,
+                max_val + plane.normal.z * self.min.z,
+            )
         };
 
         min_val <= -plane.constant && max_val >= -plane.constant
@@ -488,7 +508,13 @@ fn clamp_scalar(value: f64, min: f64, max: f64) -> f64 {
 }
 
 #[inline]
-fn sat_for_axis(axis: &Vector3, v0: &Vector3, v1: &Vector3, v2: &Vector3, extents: &Vector3) -> bool {
+fn sat_for_axis(
+    axis: &Vector3,
+    v0: &Vector3,
+    v1: &Vector3,
+    v2: &Vector3,
+    extents: &Vector3,
+) -> bool {
     let r = extents.x * axis.x.abs() + extents.y * axis.y.abs() + extents.z * axis.z.abs();
     let p0 = v0.dot(axis);
     let p1 = v1.dot(axis);

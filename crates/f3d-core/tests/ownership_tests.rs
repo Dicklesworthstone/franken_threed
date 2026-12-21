@@ -5,9 +5,8 @@
 use core::num::NonZeroU32;
 use f3d_core::handle::{Handle, MaterialDomain, RegionDomain};
 use f3d_core::ownership::{
-    Author, BorrowScope, BorrowState, BorrowToken, DataVersion, Epoch, OwnerMode,
-    OwnershipError, PerUseByteBuffer, PerUseSnapshotStore, RegionAuthorshipDump, RegionState,
-    UseRecord,
+    Author, BorrowScope, BorrowState, BorrowToken, DataVersion, Epoch, OwnerMode, OwnershipError,
+    PerUseByteBuffer, PerUseSnapshotStore, RegionAuthorshipDump, RegionState, UseRecord,
 };
 
 #[test]
@@ -78,7 +77,9 @@ fn legal_js_to_wasm_publish_and_transfer() {
     assert_eq!(state.mode(), OwnerMode::Wasm);
 
     // Wasm records a mutation
-    let v3 = state.record_write(Author::Wasm).expect("Wasm write succeeds");
+    let v3 = state
+        .record_write(Author::Wasm)
+        .expect("Wasm write succeeds");
     assert_eq!(v3.get(), 3);
     assert_eq!(state.unpublished_writes(), 1);
 
@@ -93,12 +94,7 @@ fn legal_js_to_wasm_publish_and_transfer() {
 #[test]
 fn legal_mirrored_mode_transitions() {
     let handle = Handle::<RegionDomain>::new(2, NonZeroU32::new(1).unwrap());
-    let mut state = RegionState::with_mode(
-        handle,
-        OwnerMode::Mirrored {
-            author: Author::Js,
-        },
-    );
+    let mut state = RegionState::with_mode(handle, OwnerMode::Mirrored { author: Author::Js });
 
     assert!(state.mode().is_mirrored());
     assert_eq!(state.author(), Author::Js);
@@ -217,12 +213,7 @@ fn region_state_authorship_dump_reflects_transfer() {
         .transfer_authority(Author::Wasm, Author::Js, Epoch::new(3))
         .expect("transfer mirrored to JS succeeds");
     let d5 = state.authorship_dump();
-    assert_eq!(
-        d5.mode,
-        OwnerMode::Mirrored {
-            author: Author::Js
-        }
-    );
+    assert_eq!(d5.mode, OwnerMode::Mirrored { author: Author::Js });
     assert_eq!(d5.author, Author::Js);
     assert_eq!(d5.current_epoch, Epoch::new(4));
     assert_eq!(d5.published_epoch, Epoch::new(1));
@@ -241,8 +232,8 @@ fn red_v1_and_blue_v2_survive_same_submission() {
     let mut region = RegionState::new(reg_handle);
 
     // Alignment 256 for WebGPU uniform buffer slices
-    let mut store = PerUseSnapshotStore::<MaterialDomain, [f32; 4]>::new(256)
-        .expect("valid alignment");
+    let mut store =
+        PerUseSnapshotStore::<MaterialDomain, [f32; 4]>::new(256).expect("valid alignment");
 
     let red_color = [1.0f32, 0.0, 0.0, 1.0];
     let blue_color = [0.0f32, 0.0, 1.0, 1.0];
@@ -274,8 +265,12 @@ fn red_v1_and_blue_v2_survive_same_submission() {
     assert_eq!(use_b.version(), v2);
 
     // Assert that both slices coexist in the same submission schedule
-    let slice_a = store.get_use(&use_a).expect("lookup slice A via use record");
-    let slice_b = store.get_use(&use_b).expect("lookup slice B via use record");
+    let slice_a = store
+        .get_use(&use_a)
+        .expect("lookup slice A via use record");
+    let slice_b = store
+        .get_use(&use_b)
+        .expect("lookup slice B via use record");
 
     // Slice A is STILL Red, slice B is Blue - no overwrite occurred
     assert_eq!(*slice_a.data(), red_color);
@@ -390,7 +385,12 @@ fn record_offset_tampering_rejected() {
     let mut byte_buf = PerUseByteBuffer::<MaterialDomain>::new(256).expect("buf ok");
 
     let rec = byte_buf
-        .append_slice(mat_handle, DataVersion::new(1), Epoch::ZERO, &[10, 20, 30, 40])
+        .append_slice(
+            mat_handle,
+            DataVersion::new(1),
+            Epoch::ZERO,
+            &[10, 20, 30, 40],
+        )
         .expect("append ok");
 
     // Tamper with byte_offset
@@ -425,10 +425,7 @@ fn align_up_overflow_does_not_panic() {
     let err = store
         .record_use(mat_handle, DataVersion::new(1), Epoch::ZERO, 42, u64::MAX)
         .expect_err("u64::MAX byte length must overflow next offset");
-    assert_eq!(
-        err,
-        OwnershipError::VersionOverflow { current: 0 }
-    );
+    assert_eq!(err, OwnershipError::VersionOverflow { current: 0 });
 }
 
 #[test]
@@ -525,7 +522,12 @@ fn dedup_rejects_inconsistent_snapshot_metadata() {
 
     // Inconsistent epoch rejected
     let err_epoch = byte_buf
-        .append_slice(mat_handle, DataVersion::new(1), Epoch::new(1), &[1, 2, 3, 4])
+        .append_slice(
+            mat_handle,
+            DataVersion::new(1),
+            Epoch::new(1),
+            &[1, 2, 3, 4],
+        )
         .expect_err("inconsistent epoch rejected");
     assert_eq!(
         err_epoch,
@@ -537,7 +539,12 @@ fn dedup_rejects_inconsistent_snapshot_metadata() {
 
     // Inconsistent byte length rejected
     let err_len = byte_buf
-        .append_slice(mat_handle, DataVersion::new(1), Epoch::ZERO, &[1, 2, 3, 4, 5])
+        .append_slice(
+            mat_handle,
+            DataVersion::new(1),
+            Epoch::ZERO,
+            &[1, 2, 3, 4, 5],
+        )
         .expect_err("inconsistent length rejected");
     assert_eq!(
         err_len,
@@ -687,12 +694,7 @@ fn double_writer_detection_in_mirrored_mode_strictly_rejected() {
     // "A mirror is not a license for two writers. Authority transfers must be ordered,
     // versioned, and tested. The general fallback is JavaScript ownership." (§5.3, §6.2)
     let handle = Handle::<RegionDomain>::new(50, NonZeroU32::new(1).unwrap());
-    let mut state = RegionState::with_mode(
-        handle,
-        OwnerMode::Mirrored {
-            author: Author::Js,
-        },
-    );
+    let mut state = RegionState::with_mode(handle, OwnerMode::Mirrored { author: Author::Js });
 
     assert!(state.mode().is_mirrored());
     assert_eq!(state.author(), Author::Js);
@@ -811,7 +813,9 @@ fn double_writer_detection_in_mirrored_mode_strictly_rejected() {
     );
 
     // Wasm writes and publishes successfully
-    let v3 = state.record_write(Author::Wasm).expect("Wasm write succeeds");
+    let v3 = state
+        .record_write(Author::Wasm)
+        .expect("Wasm write succeeds");
     assert_eq!(v3.get(), 3);
     let ep3 = state
         .publish(Author::Wasm, Epoch::new(2))
@@ -819,16 +823,12 @@ fn double_writer_detection_in_mirrored_mode_strictly_rejected() {
     assert_eq!(ep3, Epoch::new(3));
 }
 
-
 #[test]
 fn counter_overflow_checked() {
     // Epoch overflow
     let max_epoch = Epoch::new(u64::MAX);
     let err_ep = max_epoch.checked_next().expect_err("overflow epoch");
-    assert_eq!(
-        err_ep,
-        OwnershipError::EpochOverflow { current: u64::MAX }
-    );
+    assert_eq!(err_ep, OwnershipError::EpochOverflow { current: u64::MAX });
 
     // DataVersion overflow
     let max_version = DataVersion::new(u64::MAX);
@@ -842,8 +842,8 @@ fn counter_overflow_checked() {
 #[test]
 fn late_mutation_corrupting_first_snapshot_fails() {
     let mat_handle = Handle::<MaterialDomain>::new(30, NonZeroU32::new(1).unwrap());
-    let mut store = PerUseSnapshotStore::<MaterialDomain, [f32; 4]>::new(16)
-        .expect("valid alignment");
+    let mut store =
+        PerUseSnapshotStore::<MaterialDomain, [f32; 4]>::new(16).expect("valid alignment");
 
     let red = [1.0, 0.0, 0.0, 1.0];
     let green = [0.0, 1.0, 0.0, 1.0];
@@ -879,12 +879,9 @@ fn late_mutation_corrupting_first_snapshot_fails() {
 
 #[test]
 fn invalid_alignment_rejected() {
-    let err_zero = PerUseSnapshotStore::<MaterialDomain, u32>::new(0)
-        .expect_err("alignment 0 must fail");
-    assert_eq!(
-        err_zero,
-        OwnershipError::InvalidAlignment { alignment: 0 }
-    );
+    let err_zero =
+        PerUseSnapshotStore::<MaterialDomain, u32>::new(0).expect_err("alignment 0 must fail");
+    assert_eq!(err_zero, OwnershipError::InvalidAlignment { alignment: 0 });
 
     let err_non_pow2 = PerUseByteBuffer::<MaterialDomain>::new(15)
         .expect_err("non-power of two alignment must fail");
@@ -936,12 +933,7 @@ fn borrow_scope_reentry_strictly_rejected() {
 
     // Reentrant enter attempt fails with typed error containing active token
     let err = scope.enter().expect_err("reentrant enter must fail");
-    assert_eq!(
-        err,
-        OwnershipError::BorrowScopeReentry {
-            active_token: 1,
-        }
-    );
+    assert_eq!(err, OwnershipError::BorrowScopeReentry { active_token: 1 });
 
     // Scope remains borrowed
     assert_eq!(scope.state(), BorrowState::Borrowed);
@@ -970,7 +962,9 @@ fn borrow_scope_growth_during_borrow_strictly_rejected() {
     let token = scope.enter().expect("enter ok");
 
     // Attempting linear memory growth while borrowed is strictly rejected
-    let err = scope.record_growth(1).expect_err("growth while borrowed must fail");
+    let err = scope
+        .record_growth(1)
+        .expect_err("growth while borrowed must fail");
     assert_eq!(
         err,
         OwnershipError::LinearMemoryGrowthBlocked {
@@ -1072,7 +1066,9 @@ fn borrow_scope_exact_copy_accounting_counters() {
     // Enter borrow and record view bytes
     let token = scope.enter().expect("enter ok");
     scope.record_view_bytes(1024).expect("record view ok");
-    scope.record_view_bytes(2048).expect("record second view ok");
+    scope
+        .record_view_bytes(2048)
+        .expect("record second view ok");
     scope.exit(token).expect("exit ok");
 
     // Record copies (which can happen outside or inside borrows)
@@ -1419,14 +1415,8 @@ fn property_test_region_state_transition_sequences() {
                             "error mismatch for seed {SEED:#018x} at iter {i} step {step}\nrecent transitions:\n{ring}"
                         );
                     } else {
-                        let new_epoch = unwrap_ok_with_ring(
-                            res,
-                            "authorized publish",
-                            SEED,
-                            i,
-                            step,
-                            &ring,
-                        );
+                        let new_epoch =
+                            unwrap_ok_with_ring(res, "authorized publish", SEED, i, step, &ring);
                         assert_eq!(
                             new_epoch,
                             prev_epoch.checked_next().unwrap(),
@@ -1474,14 +1464,8 @@ fn property_test_region_state_transition_sequences() {
                     }
 
                     if from == to {
-                        let err = expect_err_with_ring(
-                            res,
-                            "same author transfer",
-                            SEED,
-                            i,
-                            step,
-                            &ring,
-                        );
+                        let err =
+                            expect_err_with_ring(res, "same author transfer", SEED, i, step, &ring);
                         assert_eq!(
                             err,
                             OwnershipError::SameAuthorTransfer { author: from },
@@ -1661,14 +1645,8 @@ fn property_test_region_state_transition_sequences() {
                             "error mismatch for seed {SEED:#018x} at iter {i} step {step}\nrecent transitions:\n{ring}"
                         );
                     } else {
-                        let new_epoch = unwrap_ok_with_ring(
-                            res,
-                            "valid transition_mode",
-                            SEED,
-                            i,
-                            step,
-                            &ring,
-                        );
+                        let new_epoch =
+                            unwrap_ok_with_ring(res, "valid transition_mode", SEED, i, step, &ring);
                         assert_eq!(
                             new_epoch,
                             prev_epoch.checked_next().unwrap(),
@@ -1711,8 +1689,8 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
     let mut rng = TestLcg::new(SEED);
 
     for iter in 0..ITERATIONS {
-        let mut store: PerUseSnapshotStore<MaterialDomain, [f32; 4]> =
-            PerUseSnapshotStore::new(16).unwrap_or_else(|e| {
+        let mut store: PerUseSnapshotStore<MaterialDomain, [f32; 4]> = PerUseSnapshotStore::new(16)
+            .unwrap_or_else(|e| {
                 panic!("store init failed for seed {SEED:#018x} at iter {iter}: {e:?}")
             });
         let mut scope = BorrowScope::new();
@@ -1732,7 +1710,8 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
                 0 => {
                     // 1. Snapshot publish
                     let mat_index = rng.next_u32() % 8;
-                    let handle = Handle::<MaterialDomain>::new(mat_index, NonZeroU32::new(1).unwrap());
+                    let handle =
+                        Handle::<MaterialDomain>::new(mat_index, NonZeroU32::new(1).unwrap());
                     let version_val = (rng.next_u32() % 4) as u64 + 1;
                     let version = DataVersion::new(version_val);
                     let epoch = Epoch::new(rng.next_u32() as u64 % 3);
@@ -1765,7 +1744,9 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
                             // Conflicting metadata/data provided for already recorded version; sound rejection
                         }
                         Err(other) => {
-                            panic!("unexpected error on record_use for seed {SEED:#018x} at iter {iter} step {step}: {other:?}");
+                            panic!(
+                                "unexpected error on record_use for seed {SEED:#018x} at iter {iter} step {step}: {other:?}"
+                            );
                         }
                     }
                 }
@@ -1797,7 +1778,8 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
                     }
 
                     // Slot reuse: immediately allocate in new generation at slice_id 0
-                    let reuse_handle = Handle::<MaterialDomain>::new(100, NonZeroU32::new(1).unwrap());
+                    let reuse_handle =
+                        Handle::<MaterialDomain>::new(100, NonZeroU32::new(1).unwrap());
                     let reuse_color = [1.0, 1.0, 1.0, 1.0];
                     let new_rec = store
                         .record_use(reuse_handle, DataVersion::new(1), Epoch::ZERO, reuse_color, 16)
@@ -1821,7 +1803,8 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
                     if stale_records.is_empty() {
                         // Populate a stale record by recording and resetting if empty
                         if current_records.is_empty() {
-                            let init_h = Handle::<MaterialDomain>::new(1, NonZeroU32::new(1).unwrap());
+                            let init_h =
+                                Handle::<MaterialDomain>::new(1, NonZeroU32::new(1).unwrap());
                             let init_rec = store
                                 .record_use(init_h, DataVersion::new(1), Epoch::ZERO, [0.5, 0.5, 0.5, 1.0], 16)
                                 .unwrap_or_else(|e| {
@@ -2075,18 +2058,15 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
                     // INVARIANT: CopyAccounting counters equal the exact number of accepted copies
                     let acct = scope.accounting();
                     assert_eq!(
-                        acct.bytes_view,
-                        expected_view_bytes,
+                        acct.bytes_view, expected_view_bytes,
                         "bytes_view counter mismatch for seed {SEED:#018x} at iter {iter} step {step}"
                     );
                     assert_eq!(
-                        acct.bytes_copied_write_buffer,
-                        expected_wb_copies,
+                        acct.bytes_copied_write_buffer, expected_wb_copies,
                         "bytes_copied_write_buffer counter mismatch for seed {SEED:#018x} at iter {iter} step {step}"
                     );
                     assert_eq!(
-                        acct.bytes_copied_staging,
-                        expected_staging_copies,
+                        acct.bytes_copied_staging, expected_staging_copies,
                         "bytes_copied_staging counter mismatch for seed {SEED:#018x} at iter {iter} step {step}"
                     );
                     assert_eq!(
@@ -2206,5 +2186,3 @@ fn property_test_snapshot_store_and_borrow_scope_interleavings() {
         }
     }
 }
-
-
