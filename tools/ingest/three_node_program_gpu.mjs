@@ -41,7 +41,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   const pipelineEntries = new Map();
   const validated = validatedByDevice.get(device) ?? new Map();
   validatedByDevice.set(device, validated);
-  const bufferUsages = new Map();
+  const bufferUsages = new Map(), geometryReads = new Map();
+  let hasStorageWrites = false;
   const maxResourceGroups = maxDraws * maxBindGroups;
   let pendingGroups = [], stagedDraws = 0, nextResourceId = 0;
   if (!Array.isArray(colorFormats) || (colorFormats[0] ?? null) !== format)
@@ -59,7 +60,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     for (const record of records) record.disposed = true;
     for (const entry of pipelineEntries.values()) releaseShared(entry);
-    pendingGroups = []; resourceGroups.clear(); pipelineEntries.clear(); bufferUsages.clear();
+    pendingGroups = []; resourceGroups.clear(); pipelineEntries.clear(); bufferUsages.clear(); geometryReads.clear();
     records.clear(); for (const arena of arenas.values()) arena.dispose(); arenas.clear();
   }
   function live() { if (stoppedError) throw stoppedError; }
@@ -220,6 +221,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   function validateCommands(commands, count) {
     // Fixed and ESSL commands share the native draw's render pass. A buffer is
     // one usage-scope subresource even when vertex/index ranges are disjoint.
+    if (!hasStorageWrites) return;
     for (let i = 0; i < count; i++) {
       for (const buffer of commands[i].vertexBuffers ?? []) checkBufferUsage(buffer, false);
       if (commands[i].indexBuffer) checkBufferUsage(commands[i].indexBuffer, false);
@@ -486,10 +488,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       checkBufferUsage(buffer, false, buffers);
       indirect = Object.freeze({buffer, offsets: Object.freeze(offsets.slice()), skip});
     }
-    // Vertex, index and indirect uses are all reads. Check them directly
-    // against this draw's storage ranges and the previously accepted draws.
-    for (const buffer of geometry.vertexBuffers) checkBufferUsage(buffer, false, buffers);
-    if (geometry.indexBuffer) checkBufferUsage(geometry.indexBuffer, false, buffers);
+    // A frozen vertex list and its index buffer stay read-only for this pass.
+    // Once registered, any later writer (including one on this very draw)
+    // must pass the storage check against those reads below.
+    const newReads = geometryReads.get(geometry.vertexBuffers) !== geometry.indexBuffer;
+    if (newReads && (hasStorageWrites || buffers)) {
+      for (const buffer of geometry.vertexBuffers) checkBufferUsage(buffer, false, buffers);
+      if (geometry.indexBuffer) checkBufferUsage(geometry.indexBuffer, false, buffers);
+    }
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const groups = record.groups.map((group, index) => {
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms) : null;
@@ -504,9 +510,15 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       return output;
     });
     // Publish only after the entire draw has staged successfully.
-    if (buffers) for (const [buffer, uses] of buffers) bufferUsages.set(buffer, uses[0].writable);
-    for (const buffer of geometry.vertexBuffers) bufferUsages.set(buffer, false);
-    if (geometry.indexBuffer) bufferUsages.set(geometry.indexBuffer, false);
+    if (buffers) for (const [buffer, uses] of buffers) {
+      bufferUsages.set(buffer, uses[0].writable);
+      if (uses[0].writable) hasStorageWrites = true;
+    }
+    if (newReads) {
+      for (const buffer of geometry.vertexBuffers) bufferUsages.set(buffer, false);
+      if (geometry.indexBuffer) bufferUsages.set(geometry.indexBuffer, false);
+      geometryReads.set(geometry.vertexBuffers, geometry.indexBuffer);
+    }
     if (indirect) bufferUsages.set(indirect.buffer, false);
     stagedDraws++;
     Object.assign(command, {record, first, count: Math.max(0, end - first),
@@ -525,7 +537,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       live();
       initialDraws = Math.max(initialDraws, count);
     },
-    begin() { live(); pendingGroups = []; stagedDraws = 0; bufferUsages.clear(); for (const arena of arenas.values()) arena.begin(); },
+    begin() {
+      live(); pendingGroups = []; stagedDraws = 0;
+      bufferUsages.clear(); geometryReads.clear(); hasStorageWrites = false;
+      for (const arena of arenas.values()) arena.begin();
+    },
     write() { live(); for (const arena of arenas.values()) arena.write(); },
     remove(record) {
       if (records.delete(record)) { record.disposed = true; releasePipeline(record.pipelineEntry); }

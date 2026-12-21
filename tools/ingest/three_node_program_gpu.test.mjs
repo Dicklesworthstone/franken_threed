@@ -606,6 +606,35 @@ test('geometry and indirect reads reject writable storage without publishing fai
   assert.equal(f.owner.uniformDiagnostics.draws, 1);
 });
 
+test('repeated geometry skips the read-only pass scan without hiding a writer in either order', async t => {
+  const f = rig(t), plain = await f.add([16]);
+  const other = createGpuProgramGeometry(f.device, f.source,
+    [{name: 'position', location: 0, locations: 1, components: 3, scalar: 'float'}]);
+  try {
+    const writer = await f.owner.add(other, {nodeProgram: storageProgram(f, {writable: true, minBindingSize: 4}),
+      raster: f.raster});
+    const first = f.stage(plain);
+    for (const buffer of [first.vertexBuffers[0], first.indexBuffer]) {
+      buffer.usage |= 128;
+      const write = () => f.stage(writer, [1], {nodeResources: storageResource(buffer, 0, 4)});
+      f.owner.begin();
+      const a = f.stage(plain, [2]), b = f.stage(plain, [3]);
+      assert.equal(a.vertexBuffers, b.vertexBuffers);
+      assert.equal(a.indexBuffer, b.indexBuffer);
+      assert.throws(write, /cannot mix writable storage/);
+      let reads = 0;
+      const commands = [{get vertexBuffers() { reads++; return [buffer]; }}];
+      f.owner.validateCommands(commands, 1);
+      assert.equal(reads, 0, 'a refused writer must not trigger the mixed-pass scan');
+      f.owner.begin();
+      write();
+      assert.throws(() => f.stage(plain), /cannot mix writable storage/);
+      assert.throws(() => f.owner.validateCommands(commands, 1), /cannot mix writable storage/);
+      assert.equal(reads, 1);
+    }
+  } finally { other.dispose(); }
+});
+
 test('storage layout and per-stage limits are separate from uniform limits', async t => {
   const f = rig(t), before = f.buffers.length;
   for (const buffer of [{type: 'storage'}, {type: 'read-only-storage', hasDynamicOffset: true},
