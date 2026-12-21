@@ -390,7 +390,7 @@ function createStudioMask(device) {
 // Gather the hemisphere above the visible tangent plane. Perspective depth
 // is affine on a plane. The nearer of the two one-sided derivatives usually
 // stays on the receiver even where a silhouette cuts across the pixel quad.
-function contactWgsl(samples, studioShadows, cachedSky) {
+function contactWgsl(samples, studioShadows, cachedSky, quadContact) {
   return /* wgsl */ `
 @group(0) @binding(7) var contact_z: texture_depth_${samples === 4 ? "multisampled_" : ""}2d;
 ${studioShadows ? `
@@ -425,16 +425,16 @@ fn studio_key_shadow(uv:vec2f) -> f32 {
   let coverage=textureSampleLevel(studio_mask,studio_filter,st,0.0);
   return smoothstep(0.0,0.9,dot(coverage,vec4f(1)));
 }` : ""}
-${contactGatherWgsl(samples)}
-${contactSurfacesWgsl(studioShadows,samples,cachedSky)}`;
+${contactGatherWgsl(samples,false,quadContact)}
+${contactSurfacesWgsl(studioShadows,samples,cachedSky,quadContact)}`;
 }
 
 // The same local hemisphere is available when a Three.js composition
 // already samples a pass with a depth buffer. Keep bindings with
 // the caller so the two paths agree on slopes, rejection and color bleed.
-function contactGatherWgsl(samples, composition = false) {
+function contactGatherWgsl(samples, composition = false, quadContact = false) {
   const depthType=samples===4?'texture_depth_multisampled_2d':'texture_depth_2d';
-  return /* wgsl */ `
+  return /* wgsl */ `${quadContact ? "var<private> contact_break:vec2f;" : ""}
 // A nonzero side points to the preferred neighbour when both sides fit.
 struct F3dContactSlope { value:f32, alternate:f32, side:i32 }
 fn f3d_slope(zbuf:${depthType}, p:vec2i, axis:vec2i, last:vec2i, z:f32, scale:f32) -> F3dContactSlope {
@@ -450,7 +450,8 @@ fn f3d_slope(zbuf:${depthType}, p:vec2i, axis:vec2i, last:vec2i, z:f32, scale:f3
   let db=z-b;
   let tolerance=2.0/16777216.0;
   if(left && right && abs(da-db)<=tolerance){return F3dContactSlope((a-b)*0.5,0.0,0);}
-  let take_a=left && (!right || abs(da)<abs(db));
+  ${quadContact ? `if(left && right){contact_break+=vec2f(axis)*abs((da-db)*scale);}
+  ` : ""}let take_a=left && (!right || abs(da)<abs(db));
   let preferred=F3dContactSlope(select(db,da,take_a),0.0,0);
   // At a diagonal crease the flatter differences can come from different
   // faces. Only check a bend larger than a quarter projected pixel. Trust
@@ -536,7 +537,11 @@ fn f3d_gather(zbuf:${depthType},image:texture_2d<f32>,contact:vec2f,lens:vec3f,
   let phase=dot(floor(vec2f(p)*0.5),vec2f(0.41421356,0.73205081));
   let angle=6.2831853*fract(phase+0.5*f32(p.x & 1)+0.25*f32(p.y & 1));
   var dir=vec2f(cos(angle),sin(angle));
-  let basis=f3d_contact_basis(ray);
+  ${quadContact ? `// Preserve gradients near a contact. Disregard subpixel bends and
+  // depth jumps beyond the reach of the gather.
+  contact_break=smoothstep(vec2f(0.25),vec2f(1),contact_break)*
+                (1.0-smoothstep(vec2f(0.5),vec2f(1),contact_break/radius));
+  ` : ""}let basis=f3d_contact_basis(ray);
   let level=f3d_bounce_level(receiver);
   var blocked=0.0;
   var returned=vec3f(0);
@@ -623,7 +628,7 @@ fn f3dPassLight(beauty: vec4f, image: texture_2d<f32>, zbuf: texture_depth_2d, c
 }
 ${contactGatherWgsl(1,true)}`;
 
-function contactSurfacesWgsl(studioShadows,samples,cachedSky) {
+function contactSurfacesWgsl(studioShadows,samples,cachedSky,quadContact) {
   return /* wgsl */ `
 fn studio_shadow(local:vec2f,lift:f32) -> f32 {
   let soft=(local-vec2f(0.4,-0.24)*(1.0+lift))/(1.0+0.55*lift);
@@ -1273,7 +1278,12 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
   let agreement=f3d_contact_agreement(view_normal);
-  if(info.contact.w==4.0 && alpha>=0.999){color+=lamp_halo(p);}
+  ${quadContact ? `// The fourth lane covers the missing quadrant. Exchange estimates
+  // before any lane exits and check for a bend on either side of a pair.
+  let diag=quadSwapDiagonal(value)-value;
+  let nd=quadSwapDiagonal(view_normal)-view_normal;
+  let across=max(contact_break,vec2f(quadSwapX(contact_break.x),quadSwapY(contact_break.y)));
+  ` : ""}if(info.contact.w==4.0 && alpha>=0.999){color+=lamp_halo(p);}
   if(info.contact.w==5.0 && alpha>=0.999 && z==select(1.0,0.0,info.contact.x<0.0)){
     return catcher_light(p,color);
   }
@@ -1312,9 +1322,16 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   }
   if(!valid){return color;}
   let gap=vec2f(dx.w,dy.w)*(abs(info.contact.x)*f32(textureDimensions(contact_z).y)/max(inv,1e-7));
-  let blend=0.83*agreement*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
-  let weight=blend/(1.0+blend.x+blend.y)*(1.0-2.0*vec2f(p & vec2i(1)));
-  let filtered=blocked+weight.x*dx.xyz+weight.y*dy.xyz;
+  let blend=${quadContact ? "mix(vec2f(0.83),vec2f(0.5),across)" : "0.83"}*agreement*(1.0-smoothstep(vec2f(1.0),vec2f(5.0),abs(gap)));
+  ${quadContact ? `// The diagonal must agree directly and through both axial neighbours.
+  // Allow sqrt(2) times the axial depth change over its longer baseline.
+  let diagonalDepth=abs(diag.w)*(abs(info.contact.x)*f32(textureDimensions(contact_z).y)/max(inv,1e-7));
+  let sameDepth=1.0-smoothstep(1.414,7.071,diagonalDepth);
+  let w=blend.x*blend.y*sameDepth*(1.0-smoothstep(0.04,0.32,dot(nd,nd)));
+  let norm=1.0/(1.0+blend.x+blend.y+w);
+  let weight=norm*blend*(1.0-2.0*vec2f(p & vec2i(1)));
+  let filtered=blocked+weight.x*dx.xyz+weight.y*dy.xyz+diag.xyz*(w*norm);` : `let weight=blend/(1.0+blend.x+blend.y)*(1.0-2.0*vec2f(p & vec2i(1)));
+  let filtered=blocked+weight.x*dx.xyz+weight.y*dy.xyz;`}
   // Protect self-luminous pixels and keep lens glare outside the AO.
   let peak=max(color.r,max(color.g,color.b));
   let occlusion=clamp(1.0-exp2(-0.82*filtered),vec3f(0),vec3f(0.82));
@@ -1454,6 +1471,7 @@ export function buildAnimationOutputWgsl({
   dither = "none",
   autoExposure = false,
   contactSamples = 0,
+  quadContact = false,
   cachedSky = false,
   studioShadows = false,
   sensorGlare = false,
@@ -1623,11 +1641,12 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
   ]
     .filter(Boolean)
     .join("\n  ");
-  return (localExposure ? BILATERAL_LOCAL_EXPOSURE_WGSL : "") +
+  return (contactSamples && quadContact ? "enable subgroups;\n" : "") +
+    (localExposure ? BILATERAL_LOCAL_EXPOSURE_WGSL : "") +
     (punchy ? AGX_PUNCHY_SHADOW_WGSL : "") +
     (applyDither ? ANIMATION_OUTPUT_DITHER_WGSL : "") +
     (sensorGlare ? sensorGlareWgsl : "") +
-    (contactSamples ? contactWgsl(contactSamples,studioShadows,cachedSky) : "") +
+    (contactSamples ? contactWgsl(contactSamples,studioShadows,cachedSky,quadContact) : "") +
     base
       .replace(
         "output_alpha: u32 }",
@@ -1838,6 +1857,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
     // The native renderer retains RenderOutputNode's signed RGB and exact
     // source transfer and tone-expression grouping. The explicit helper keeps its
     // original nonnegative-radiance profile unless that source mode is chosen.
+    const quadContact=!!contactSamples && !bloomWgsl && device.features?.has?.('subgroups') === true;
     const outputSource = cachedSky => buildAnimationOutputWgsl({
       format,
       outputColorSpace,
@@ -1847,6 +1867,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       dither,
       autoExposure,
       contactSamples,
+      quadContact,
       cachedSky,
       studioShadows,
       sensorGlare: Boolean(glareAtlas),

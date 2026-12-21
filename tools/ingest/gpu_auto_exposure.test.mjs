@@ -173,11 +173,11 @@ test('contact sectors have uniform local azimuth and occlusion preserves the vis
   }finally{await session.close();}
 });
 
-test('forward contact light rejects depth breaks and transparent donors and tracks reversed Z',async()=>{
-  const session=await launchChromeWebGpuSession();
-  try{
+test('forward contact light rejects depth breaks and transparent donors and tracks reversed Z',async t=>{
+  const session=await launchChromeWebGpuSession({requiredFeatures:['subgroups']});
+  async function measure(quadContact){
     const codes=[1,4].map(contactSamples=>buildAnimationOutputWgsl({
-      format:'rgba8unorm',outputColorSpace:'linear',contactSamples,studioShadows:true,
+      format:'rgba8unorm',outputColorSpace:'linear',contactSamples,studioShadows:true,quadContact,
     }));
     codes.push(PASS_CONTACT_WGSL+`
       @group(0) @binding(0) var source:texture_2d<f32>;
@@ -419,7 +419,10 @@ test('forward contact light rejects depth breaks and transparent donors and trac
                   even+=data[4*(256*y+x)+1];
                   odd+=data[4*(256*(y+1)+x)+1];
                 }
-                steps.push({count,sign,active,x,mean:(even+odd)/96,band:(even-odd)/48});
+                const mean=(even+odd)/96;
+                let variance=0;
+                for(let y=16;y<112;y++)variance+=(data[4*(256*y+x)+1]-mean)**2;
+                steps.push({count,sign,active,x,mean,band:(even-odd)/48,variance:variance/96});
               }
             }
             if(axis==='diagonal'){
@@ -650,6 +653,16 @@ test('forward contact light rejects depth breaks and transparent donors and trac
       assert.ok(Math.abs(green-(160+crease)/2)<=1,'half-weight contact in both depth directions and sample counts');
     }
     for(const i of [0,8])assert.deepEqual(values.slice(i,i+4),values.slice(i+4,i+8));
+    // The flat steps have constant irradiance down each column. Compare
+    // both filters on this GPU, excluding the separate composition shader.
+    return gpu.result.steps.filter(s=>s.active===0).reduce((v,s)=>v+s.variance,0);
+  }
+  try{
+    const portable=await measure(false);
+    if(session.features.includes('subgroups')){
+      const quad=await measure(true);
+      assert.ok(quad<portable,JSON.stringify({quad,portable}));
+    }else t.diagnostic('Subgroups unavailable, exercised portable contact only');
   }finally{await session.close();}
 });
 
