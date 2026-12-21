@@ -205,6 +205,33 @@ const counts = (d) => [
   d.submissions.length,
   d.groups.length,
 ];
+test("deferred Studio keeps both windings through relighting with a pending fixed palette", async t => {
+  const d = device(), map = await env(d);
+  const r = await createGpuAnimationRenderer(d, {
+    deferDrawArena: true, visualQuality: {forwardStudio: true}, fixedMaterials: [{phong: true}],
+    shadows: true, environment: true, maxDraws: 2,
+  });
+  t.after(() => { r.dispose(); map.dispose(); });
+  const before = d.pipelines.length;
+  const mesh = await r.addMesh(gpu(), {shading: "metallic-roughness"});
+  const reflected = I(), snapshot = snapshotShadow();
+  reflected[0] = -1;
+  const shadow = {map: {sample: () => snapshot, whenIdle: async () => {}}};
+  for (const ambient of [null, map]) for (const projected of [null, shadow]) {
+    r.render(frame(mesh, ambient, {
+      draws: [mesh, {mesh, worldMatrix: reflected}], shadow: projected,
+      lighting: {cameraPosition: [0, 0, 3], lights: [{type: "directional"}]},
+    }));
+    const pair = draws(d).map(draw => draw.pipeline);
+    assert.deepEqual(pair.map(p => p.primitive.frontFace), ["ccw", "cw"]);
+    for (const p of pair) {
+      assert.equal(p.label.includes("environment-"), !!ambient);
+      assert.equal(p.label.includes("shadow-"), !!projected);
+    }
+  }
+  assert.equal(d.pipelines.length - before, 8);
+});
+
 test("Studio keeps the authored PBR reflection and restores reflected cards when the map leaves", async () => {
   const d = device(), map = await env(d);
   const renderer = await createGpuAnimationRenderer(d, {

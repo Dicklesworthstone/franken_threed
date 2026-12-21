@@ -1160,6 +1160,30 @@ function normalGpu() {
   });
 }
 const lighting = (lights = []) => ({ cameraPosition: [0, 0, 5], lights });
+test("Studio deformed meshes compile both opaque windings and keep later blend and side choices distinct", async t => {
+  const d = deviceSpy();
+  const r = await createGpuAnimationRenderer(d, {deferDrawArena: true, visualQuality: {forwardStudio: true}});
+  t.after(() => r.dispose());
+  const g = normalGpu(), material = {shading: "lambert"};
+  const [a, b] = await Promise.all([r.addMesh(g, material), r.addMesh(g, material)]);
+  assert.equal(d.pipelines.length, 2);
+  const reflected = identity();
+  reflected[0] = -1;
+  const two = await r.addMesh(g, {...material, doubleSided: true});
+  const glass = await r.addMesh(g, {...material, alphaMode: "BLEND"});
+  const count = d.pipelines.length;
+  const again = await r.addMesh(g, material);
+  r.render(frame([a, {mesh: b, worldMatrix: reflected}, {mesh: two, worldMatrix: reflected}, glass, again],
+    {lighting: lighting()}));
+  const draws = d.passes.at(-1).draws.map(draw => draw.pipeline);
+  assert.deepEqual(draws.map(p => [p.primitive.frontFace, p.primitive.cullMode, !!p.fragment.targets[0].blend]), [
+    ["ccw", "back", false], ["cw", "back", false], ["cw", "none", false],
+    ["ccw", "back", true], ["ccw", "back", false],
+  ]);
+  assert.equal(draws[0], draws[4]);
+  assert.equal(d.pipelines.length, count);
+});
+
 test("lit registration reuses deformed normals and creates light storage only on demand", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d, { maxDraws: 2 });

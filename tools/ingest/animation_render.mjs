@@ -4000,7 +4000,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       if (rasterStates.size >= maxMeshes) fail("ANIMATION_RENDER_LIMIT", "Fixed-function material state capacity exceeded");
       rasterId = rasterStates.size + 1; rasterIds.set(raster.key, rasterId); rasterStates.set(rasterId, raster);
     }
-    const opaqueFront = hasPalette && lit && mutable && !raster.key && side === "front" && alphaMode === "OPAQUE";
+    // A reflected transform can reverse winding. Blend and side stay fixed
+    // for this registration, including when a deformer supplies the vertices.
+    const opaqueFront = lit && !raster.key && side === "front" && alphaMode === "OPAQUE" &&
+      ((hasPalette && Boolean(mutable)) || (deferFixed && visualQuality?.forwardStudio === true));
     const prefix =
       (lit ? "lit-" : "") +
       (opaqueFront ? "opaque-front-" : "") +
@@ -4221,7 +4224,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         fail("ANIMATION_RENDER_GEOMETRY", "Instance layout changed during material registration");
       // Use the validated layout and this owner's attachments. Later
       // registrations still compute their full key and await validation.
-      if (fixedMaterials.length && geometryLayoutIds.size < maxMeshes && opaqueFront && mutable.channels.normal &&
+      if (fixedMaterials.length && geometryLayoutIds.size < maxMeshes && opaqueFront && mutable?.channels.normal &&
           !instances && !topologyKey && !flat && !toon && !matcap && !coated && !derivative && !channelKey && !coordinateMask) {
         preparePalette(mutable, prefix);
       }
