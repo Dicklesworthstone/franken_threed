@@ -4570,10 +4570,17 @@ function skyResolution(image){
   return image.width>=SKY_DETAIL && image.height>=SKY_DETAIL/2?SKY_DETAIL:SKY_BASE;
 }
 
-// Only ordinary data panoramas can accompany a native sky draw without
-// taking a node, texture callback or partial-upload history away from it.
+// WebGPUTextureUtils writes a typed base image in full. Neither the
+// WebGL row list nor external-image premultiplication alters those bytes.
+function wholeSkyUpload(tex,webgl){
+  return !(tex.updateRanges?.length || tex.premultiplyAlpha) ||
+    !webgl && tex.isDataTexture && !tex.mipmaps?.length && tex.onUpdate==null;
+}
+
+// Only ordinary data panoramas can accompany a native WebGPU sky draw
+// without taking a node, texture callback or partial-upload history away from it.
 export function independentRoomSky(tex){
-  if(!tex?.isDataTexture || tex.onUpdate!=null || tex.updateRanges?.length || tex.premultiplyAlpha)return false;
+  if(!tex?.isDataTexture || tex.onUpdate!=null || !wholeSkyUpload(tex,false))return false;
   const image=panoramaSource(tex);
   return !!image && (tex.type!==1009 || image.data instanceof Uint8Array &&
     image.width>0 && image.height>0 && image.data.length===image.width*image.height*4);
@@ -4830,10 +4837,9 @@ function publishedSky(skies,tex){
 
 // The size belongs to the publication too. Replacing texture.image alone
 // must not switch the shader stride or expose the new CPU pixels.
-export function captureRoomSky(skies,tex,width,remaining=Infinity){
+export function captureRoomSky(skies,tex,width,remaining=Infinity,webgl=true){
   const image=panoramaSource(tex);
-  if(!image || !(tex.version>0) || tex.source?.dataReady===false ||
-     tex.updateRanges?.length || tex.premultiplyAlpha)return null;
+  if(!image || !(tex.version>0) || tex.source?.dataReady===false || !wholeSkyUpload(tex,webgl))return null;
   const record=publishedSky(skies,tex);
   width??=record?.width??skyResolution(image);
   if(record?.width===width){
@@ -6209,7 +6215,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   // The optional showroom reflector uses its own fixed low-resolution copy.
   if(singlePlane)skies=new WeakMap();
   let skyRecord=null,skyUpload=false,transformUpload=false;
-  function updateExterior(background,matrix,environment,acceptedSky) {
+  function updateExterior(background,matrix,environment,acceptedSky,webgl) {
     const tex=background?.background;
     const map=environment?.map;
     const shared=!!tex && (map?.source===tex || map?.autoIblSource==='scene.background');
@@ -6219,7 +6225,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     // both use the same sky, its lighting controls may differ from the
     // visible backdrop (e.g. a dim backdrop behind a bright window).
     if(!authored || shared || water){
-      record=acceptedSky===undefined?captureRoomSky(skies,tex,skyWidth):acceptedSky;
+      record=acceptedSky===undefined?captureRoomSky(skies,tex,skyWidth,Infinity,webgl):acceptedSky;
     }
     if(!record?.pixels)record=null;
     if(record!==skyRecord){
@@ -6309,7 +6315,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
   function update(meshes,lights,eye,point,time,roomPanels,background,matrix,environment,useRanges=true,materialFor,masks,acceptedSky) {
     reflectors.length=0;
     poolBaked=false;
-    if(water || panorama)updateExterior(background,matrix,environment,acceptedSky);
+    if(water || panorama)updateExterior(background,matrix,environment,acceptedSky,useRanges);
     waterDrawn=false;
     boxes[0]=boxes[1]=boxes[2]=0;
     supportCount=0;

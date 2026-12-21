@@ -387,6 +387,8 @@ version reuse its pixels with their own UVs. Set `needsUpdate` after
 changing the image. An emission map uses the uploaded RGB. WebGL applies
 requested alpha premultiplication to RGBA8 data before sRGB decoding.
 WebGPU reads tightly packed data rows and leaves their RGB unchanged.
+For ordinary RGBA data maps, WebGPU uploads the whole image and
+leaves WebGL `updateRanges` intact.
 In the WebGPU path, cloned maps can share CPU data and publish different
 pixels. A new material can select its own wrapping and filtering over the
 same resident pixels. Set the texture’s `needsUpdate` flag to change those

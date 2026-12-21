@@ -1134,6 +1134,20 @@ test('room sky pixels and dimensions share a publication and a pending byte rese
   assert.equal(sky.version,2);
 });
 
+test('only typed WebGPU sky uploads can disregard WebGL unpack hints',()=>{
+  const skies=new WeakMap(),sky=new THREE.DataTexture(Uint8Array.of(255,0,0,0,255,0,0,0),2,1);
+  sky.mapping=THREE.EquirectangularReflectionMapping;
+  sky.addUpdateRange(0,4);sky.premultiplyAlpha=true;sky.needsUpdate=true;
+  const read=webgl=>captureRoomSky(skies,sky,undefined,Infinity,webgl);
+  assert.equal(read(true),null);
+  assert.equal(read(false).pixels[4*511],255);
+  assert.deepEqual(sky.updateRanges,[{start:0,count:4}]);
+  sky.onUpdate=()=>{};
+  assert.equal(read(false),null);
+  sky.onUpdate=null;sky.mipmaps.push(sky.image);
+  assert.equal(read(false),null);
+});
+
 test('a hot sky texel between four lighting samples shares its energy across all four',()=>{
   const pixels=new Float32Array(768*384*4),skies=new WeakMap();
   const sky=new THREE.DataTexture(pixels,768,384,THREE.RGBAFormat,THREE.FloatType);

@@ -1502,7 +1502,15 @@ test(`automatic Studio preserves queued daylight in packaged ${webgl?'WebGL':'We
       try{
         for(const [channel,publish] of [[0,true],[1,false],[1,true],[2,true],[0,false],[0,true]]){
           src.fill(0);
-          for(let i=0;i<src.length;i+=4)src[i+channel]=src[i+3]=0x3c00;
+          for(let i=0;i<src.length;i+=4){
+            src[i+channel]=0x3c00;
+            if(${webgl}||channel!==2)src[i+3]=0x3c00;
+          }
+          if(${!webgl}&&publish){
+            if(channel===1)sky.addUpdateRange(0,4);
+            else sky.clearUpdateRanges();
+            sky.premultiplyAlpha=channel===2;
+          }
           if(publish)sky.needsUpdate=true;
           if(!queued&&channel===0&&sky.version===1)await renderer.compileAsync(scene,camera);
           renderer.render(scene,camera);

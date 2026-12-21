@@ -45,6 +45,16 @@ const dataProperty = (object, key) => {
   }
 };
 
+// The Studio WebGPU owner uploads the full image and leaves WebGL
+// row hints alone, just like r186 WebGPUTextureUtils. Switching to
+// sampled history here would also drop the room on every later draw.
+function studioPixelMap(three, material, texture) {
+  return Object.getPrototypeOf(texture) === three.DataTexture.prototype &&
+    texture.format === three.RGBAFormat && (texture.type === three.UnsignedByteType ||
+      texture.type === three.HalfFloatType || texture.type === three.FloatType) &&
+    (dataProperty(material, 'map') === texture || dataProperty(material, 'emissiveMap') === texture);
+}
+
 // Additional source material features use the retained native shader builder.
 // Users must not add a dummy TSL slot to reach an existing implementation.
 // Keep admission separate: every selected material is checked before updates.
@@ -177,13 +187,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !texture.isFramebufferTexture && !texture.isExternalTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
     if (!hasThreeNativeTexture(material, sampled2D)) return false;
-    // The Studio WebGPU owner uploads the full image and leaves WebGL
-    // row hints alone, just like r186 WebGPUTextureUtils. Switching to
-    // sampled history here would also drop the room on every later draw.
-    const studioPixels = texture => webgpuMaps && Object.getPrototypeOf(texture) === three.DataTexture.prototype &&
-      texture.format === three.RGBAFormat && (texture.type === three.UnsignedByteType ||
-        texture.type === three.HalfFloatType || texture.type === three.FloatType) &&
-      (dataProperty(material, 'map') === texture || dataProperty(material, 'emissiveMap') === texture);
     if (preferFixedVisualPipeline && !hasThreeNativeTexture(material, texture =>
         sampled2D(texture) && (
           copied?.(texture) ||
@@ -196,7 +199,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           texture.format === three.RGIntegerFormat ||
           texture.format === three.RedIntegerFormat ||
           (texture.mipmaps?.length ?? 0) > 0 ||
-          (texture.updateRanges?.length ?? 0) > 0 && !studioPixels(texture)
+          (texture.updateRanges?.length ?? 0) > 0 && !(webgpuMaps && studioPixelMap(three, material, texture))
         ))) {
       return false;
     }

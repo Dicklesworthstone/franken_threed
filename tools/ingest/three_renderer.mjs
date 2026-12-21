@@ -3595,7 +3595,7 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
         const environment = Object.hasOwn(background, 'environment') ? background.environment : request.scene.environment;
         if (selected && !selected.singlePlane && (selected.water || !environment || environment === sky)) {
           // Repeated cameras on one published version share its reservation.
-          const record = captureRoomSky(this._roomSkies, sky, undefined, captured?.remaining ?? remaining);
+          const record = captureRoomSky(this._roomSkies, sky, undefined, captured?.remaining ?? remaining, this._shaderEncodedOutput === true);
           if (record === false) fail('LIMIT', 'Pending room panoramas exceed the capture byte budget');
           frame.roomSky = record?.pixels ? record : null;
           if (frame.roomSky && record.pending++ === 0) this._nodeCaptureBytes += record.pixels.byteLength;
