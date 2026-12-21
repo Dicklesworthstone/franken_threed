@@ -125,28 +125,33 @@ receive clear, written permission before deleting a file or folder of any kind.
 
 ---
 
-## Git Branch: ONLY Use `main`, NEVER `master`
+## Git Branch: Work only on `main`
 
 The default branch is `main`.
 
 - All work happens on `main`.
 - Never create, switch to, or push feature branches unless the user explicitly
   overrides this file.
-- Never reference `master` in code or docs. If you see it, treat it as a bug.
+- `master` is a compatibility mirror only. Never check it out or commit to it.
+  When publishing, fast-forward both remote refs to the same verified `main`
+  commit and keep the local mirror at that commit. If either ref has unique
+  history, reconcile it on `main` first. Never force-push the mirror.
 
 ---
 
 ## RULE 2: NO GIT BRANCHES. NO GIT WORKTREES. EVER.
 
-`main` is the one and only branch. There is no "temporary" branch, no per-agent
-branch, no per-task branch, and no scratch worktree.
+Use only the primary checkout on `main`. **Never create, reuse, or work in
+any linked Git worktree for any reason.** This includes detached, temporary,
+per-agent, test, build, review, and recovery worktrees. Disable automatic
+worktree creation in tools and run them from the primary checkout.
 
 ### FORBIDDEN
 
 - `git branch <anything-other-than-main>`
 - `git checkout -b <foo>` or `git switch -c <foo>`
 - `git worktree add ...`
-- Pushing non-main refs to `origin`
+- Pushing any branch other than `main` and its identical compatibility mirror
 - Creating pull requests or draft PRs from feature branches
 - Working in scratch clones at paths like `/tmp/franken_threed-*` or
   `~/projects/franken_threed-*` to isolate work
@@ -1278,7 +1283,7 @@ git status              # Check what changed
 git add <files>         # Stage code changes
 br sync --flush-only    # Export beads changes to JSONL
 git commit -m "..."     # Commit everything
-git push                # Push to remote
+git push --atomic origin main:main main:master  # Publish both from main
 ```
 
 <!-- end-bv-agent-instructions -->
