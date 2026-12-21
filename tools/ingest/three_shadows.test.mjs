@@ -123,6 +123,34 @@ test('frozen maps retain their last real snapshot even after core pose dependenc
   o.render(f,[]);assert.equal(o.sample(h.device),old);assert.equal(count(h,'render'),1);
   h.controls.stale=false;h.light.shadow.needsUpdate=true;o.render(o.capture(),[]);assert.notEqual(o.sample(h.device),old);o.dispose();
 });
+test('queued single-map refresh belongs to its captured frame and failed publication disarms hits', async () => {
+  const h = setup(), owner = await create(h, {staticCache: true});
+  const shadow = h.light.shadow;
+  try {
+    const initial = owner.capture();
+    shadow.needsUpdate = true;
+    owner.render(initial, []);
+    assert.equal(shadow.needsUpdate, true, 'an older render cannot consume a later request');
+    const refresh = owner.capture();
+    shadow.needsUpdate = false;
+    owner.render(refresh, []);
+    assert.equal(owner.renderCount, 2);
+    owner.render(owner.capture(), []);
+    assert.equal(owner.cachedHitCount, 1);
+    shadow.autoUpdate = false;
+    owner.render(owner.capture(), []);
+    assert.equal(owner.renderCount, 2);
+    shadow.needsUpdate = true;
+    h.controls.stale = true;
+    assert.throws(() => owner.render(owner.capture(), []), /became stale/);
+    assert.equal(shadow.needsUpdate, true);
+    shadow.autoUpdate = true;
+    shadow.needsUpdate = h.controls.stale = false;
+    owner.render(owner.capture(), []);
+    assert.equal(owner.renderCount, 3, 'write before sample failure invalidates the prior key');
+    assert.equal(owner.cachedHitCount, 1);
+  } finally { owner.dispose(); }
+});
 test('frozen frames reject submitted casters, and unknown or consumed frames reject',async()=>{
   const h=setup(),o=await create(h),f=o.capture();assert.throws(()=>o.render({},[]),code('FRAME'));o.render(f,[]);
   assert.throws(()=>o.render(f,[]),code('FRAME'));h.light.shadow.autoUpdate=false;
@@ -350,6 +378,27 @@ test('F3D-VQ2.1: buildStaticShadowSignature invalidates on geometry/pose/instanc
     buildStaticShadowSignature(cFrameB, [baseDraw()], resolveMeta),
     'static shadow signature MUST invalidate when cascade viewport changes',
   );
+});
+
+test('tiled projections, implicit caster matrices and mobility keys retain sub-f32 edits', () => {
+  const viewProjection = identity(), worldMatrix = identity();
+  const frame = {cascades: [{viewProjection, viewport: [0,0,32,32]}]};
+  const mesh = {}, gpu = {worldMatrix};
+  const meta = key => key === mesh ? {gpu, solidDepth: true} : null;
+  viewProjection[12] = -(2 ** 24);
+  worldMatrix[12] = 2 ** 24;
+  const read = old => buildStaticShadowSignature(frame, [mesh], meta, old);
+  const original = Object.freeze(read());
+  viewProjection[12] -= .5;
+  assert.notEqual(read(original), original);
+  viewProjection[12] += .5;
+  assert.equal(read(original), original);
+  const explicit = [{mesh, worldMatrix}];
+  const mobility = buildStaticShadowSignature({}, explicit, meta);
+  worldMatrix[12] += .5;
+  assert.notEqual(read(original), original);
+  assert.notDeepEqual(buildStaticShadowSignature({}, explicit, meta), mobility);
+  assert.notDeepEqual(buildStaticShadowSignature(frame, [{mesh}], meta), original);
 });
 
 test('Static shadow hits share only complete signatures and a failed replacement leaves the prior map valid', () => {

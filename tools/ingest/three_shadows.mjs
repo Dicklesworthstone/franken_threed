@@ -428,9 +428,15 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
     }
     parts[index++] = value;
   }
+  // The depth renderer multiplies light and world matrices in JS before
+  // packing the result. Rounding the operands here loses relative motion
+  // when their large translations cancel. Keep the same rule for mobility.
+  function transform(matrix) {
+    for (let i = 0; i < 16; i++) append(matrix[i]);
+  }
   if (frame.cascades) {
     for (const c of frame.cascades) {
-      for (let i = 0; i < 16; i++) append(Math.fround(c.viewProjection[i]));
+      transform(c.viewProjection);
       if (c.viewport) {
         if (Array.isArray(c.viewport) || ArrayBuffer.isView(c.viewport)) {
           for (let i = 0; i < Math.min(c.viewport.length, 4); i++) append(Math.fround(c.viewport[i]));
@@ -443,13 +449,14 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
       }
     }
   } else if (frame.viewProjection) {
-    for (let i = 0; i < 16; i++) append(Math.fround(frame.viewProjection[i]));
+    transform(frame.viewProjection);
   }
   append(draws.length);
   let previousGpu, previousDiagnostics;
   for (let i = 0; i < draws.length; i++) {
     const d = draws[i];
-    const resolved = typeof resolveMeta === 'function' ? resolveMeta(d.mesh) : (d.gpu ?? null);
+    const mesh = d.mesh ?? d;
+    const resolved = typeof resolveMeta === 'function' ? resolveMeta(mesh) : (d.gpu ?? null);
     const gpu = resolved && typeof resolved === 'object' && 'gpu' in resolved ? resolved.gpu : resolved;
     const instances = resolved && typeof resolved === 'object' && 'instances' in resolved ? resolved.instances : null;
     const baseTex = resolved && typeof resolved === 'object' && 'baseColorTexture' in resolved ? resolved.baseColorTexture : null;
@@ -463,7 +470,7 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
     const gpuPoseVer = gpuDiag ? gpuDiag.generation : (gpu?.poseVersion ?? -1);
     const instDiag = instances?.diagnostics;
     const instContentVer = instDiag ? (instDiag.sharedAttributes > 0 ? instances.version : instDiag.uploads) : (instances?.version ?? -1);
-    append(d.mesh);
+    append(mesh);
     append(gpuContentVer);
     append(gpuPoseVer);
     append(instContentVer);
@@ -477,9 +484,9 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
     append(d.hashedAlpha === true ? 1 : 0);
     append(d.alphaCutoff ?? -1);
     append(d.clipIntersection === true ? 1 : 0);
-    const m = d.worldMatrix ?? d.modelMatrix ?? d.matrix;
+    const m = d.worldMatrix ?? d.modelMatrix ?? d.matrix ?? gpu?.worldMatrix;
     if (m && m.length >= 16) {
-      for (let k = 0; k < 16; k++) append(Math.fround(m[k]));
+      transform(m);
     } else {
       append(null);
     }
@@ -1471,7 +1478,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         frames.add(frame);
         return frame;
       }
-      const {shadow, camera} = shape, update = shadow.autoUpdate || shadow.needsUpdate;
+      const {shadow, camera} = shape, needsUpdate = shadow.needsUpdate, update = shadow.autoUpdate || needsUpdate;
       if (!update && !snapshot) fail('UNRENDERED', 'A manual shadow needs needsUpdate=true before its first frame');
       let viewProjection = null, frustum = null, cascades;
       if (useCsm3) {
@@ -1538,7 +1545,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
             cascade: Object.freeze([d.x, d.y, d.z, d.w])});
         }));
         viewProjection = cascades[0].viewProjection;
-        const frame = Object.freeze({update: true, viewProjection, frustum: null, cascades, bias: -shadow.bias,
+        const frame = Object.freeze({update: true, needsUpdate, viewProjection, frustum: null, cascades, bias: -shadow.bias,
           normalBias: shadow.normalBias, strength: shadow.intensity, radius: shadow.radius});
         frames.add(frame); return frame;
       }
@@ -1589,7 +1596,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       const receiverPlane = defaults && autoSun && shadow.normalBias === 0;
       const receivers=fitted && update && receiverPlane && shadow.autoUpdate && captureOptions.receiverClip
         ? shadowReceiverPlanes(three,captureOptions.receiverClip,viewProjection,Math.min(effWidth,effHeight),Math.max(3,shadow.radius)) : null;
-      const frame = Object.freeze({update, viewProjection, frustum,
+      const frame = Object.freeze({update, needsUpdate, viewProjection, frustum,
         ...(receivers ? {receivers:Object.freeze(receivers)} : {}),
         ...(fitted ? {fitted, fitState} : {}),
         bias: defaults ? (autoSun ? 0 : -stagedBias) : -shadow.bias,
@@ -1807,7 +1814,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
           frames.delete(frame); renderedFrame = frame; live(); return owner;
         }
         if (frame.update) {
-          const canReuseStatic = staticCache && snapshot !== null && !shape.shadow.needsUpdate;
+          const canReuseStatic = staticCache && snapshot !== null && !frame.needsUpdate;
           const sig = staticCache ? buildStaticShadowSignature(frame, draws, resolveCasterMeta, canReuseStatic ? lastStaticSig : null) : null;
           const unchanged=canReuseStatic && lastStaticSig && lastStaticSig === sig;
           const covered=!cachedReceivers || (frame.receivers &&
@@ -1828,6 +1835,9 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
               return n>512 && n*d.count>=32768;
             })
               ? frame.receivers.map((v,i)=>i%3===2?v+0.04:v) : null;
+            // A later tile or sample can fail after writing the shared map.
+            // Only a fully published replacement may authorize another hit.
+            lastStaticSig = null;
             if (frame.cascades) map.render({cascades: frame.cascades.map(c => ({viewProjection: c.viewProjection, viewport: c.viewport})), draws: cleanNonCsmDraws});
             else map.render({viewProjection: frame.viewProjection, draws: cleanNonCsmDraws,receiverPlanes:planes});
             const next = map.sample(device); live();
@@ -1835,7 +1845,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
             lastStaticSig = sig;
             cachedReceivers=planes;
             guardBandStates[0] = frame.fitState ?? null;
-            shape.shadow.needsUpdate = false;
+            if (frame.needsUpdate) shape.shadow.needsUpdate = false;
           }
         } else if (draws.length) fail('FRAME', 'A frozen shadow frame does not accept new caster draws');
         frames.delete(frame); renderedFrame = frame; live(); return owner;

@@ -22,6 +22,7 @@ import {projectedCsm3PcssWgsl, projectedShadowWgsl, packCsm3Shadow, CSM3_SHADOW_
 import {resolveVisualPreset, resolveVisualStaging} from './visual_preset.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 import {createGpuBufferGeometry,createGpuInstanceAttributes} from './gpu_buffer_geometry.mjs';
+import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 function createMockShadowDevice() {
   let depthSubmits = 0;
@@ -450,6 +451,49 @@ test('a fitted map leaving the cached receiver area restores full coverage once'
     return owner.renderCount;
   }
   assert.deepEqual([render(2),render(2),render(.02),render(.01)],[1,1,2,2]);
+});
+
+test('static shadow cache compares both transforms before large translations cancel', async t => {
+  for (const moveLight of [false, true]) for (const x of [0, 2 ** 24]) {
+    const d = geometryDevice(), light = new THREE.DirectionalLight();
+    d.limits.maxTextureDimension2D = 8192;
+    d.createTexture = desc => ({...desc, createView: view => view, destroy() {}});
+    d.createSampler = desc => desc;
+    const owner = await createGpuThreeShadow(d, light, {three: THREE, staticCache: true,
+      filter: 'pcss', texelSnap: true, maxDraws: 4});
+    const gpu = createGpuBufferGeometry(d, new THREE.BoxGeometry());
+    t.after(() => { owner.dispose(); gpu.dispose(); });
+    const mesh = await owner.addMesh(gpu, {alphaMode: 'OPAQUE'});
+    const world = new THREE.Matrix4();
+    function render(delta, force = false) {
+      const a = moveLight ? x + delta : x;
+      light.position.set(a, 0, 5);
+      light.target.position.set(a, 0, 0);
+      light.updateMatrixWorld();
+      light.target.updateMatrixWorld();
+      light.shadow.needsUpdate = force;
+      world.makeTranslation(moveLight ? x : x + delta, 0, 0);
+      owner.render(owner.capture(), [{mesh, worldMatrix: world.elements, first: 0, count: 36}]);
+      const draw = d.snapshots.at(-1)[0];
+      const buffer = draw.groups.get(0).group.entries[0].resource.buffer;
+      return new Float32Array(draw.contents.get(buffer).buffer).slice(0, 16);
+    }
+    let prior = render(0);
+    for (const delta of [.5, -.5, 2]) {
+      const renders = owner.renderCount, hits = owner.cachedHitCount;
+      const moved = render(delta);
+      const again = render(delta);
+      const forced = render(delta, true);
+      const label = `${moveLight ? 'light' : 'caster'} at ${x} + ${delta}`;
+      assert.notEqual(forced[12], prior[12], label);
+      assert.deepEqual(moved, forced, label);
+      assert.deepEqual(again, forced, label);
+      assert.equal(owner.renderCount, renders + 2, label);
+      assert.equal(owner.cachedHitCount, hits + 1, label);
+      prior = forced;
+    }
+    await owner.whenIdle();
+  }
 });
 
 test('createGpuThreeShadow standard staticCache (non-CSM3) still skips redundant depth passes', async () => {
