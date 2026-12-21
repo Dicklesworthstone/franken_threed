@@ -264,7 +264,10 @@ function studioTextureHistory() {
     }
   }
   const maps = new PanelHistory(), skies = new LightingHistory(), shapes = new WeakMap();
-  return {maps, skies, shapes, pending, watch, dispose() {
+  const textures = {watchMap: watch, bindings: new Map()};
+  return {maps, skies, shapes, pending, watch, textures, dispose() {
+    textures.owner?.dispose();
+    textures.bindings.clear();
     for (const ref of refs) {
       ref.deref()?.removeEventListener('dispose', retire);
       collected.unregister(ref);
@@ -659,12 +662,11 @@ export function createWebGPURendererClass(THREE, classOptions = {}) {
             const env = sourceScene ? environmentProfile(scene, passOptions?.backgroundState) : 0;
             const backgroundLighting = env === skyLighting && enhance && (!room || room.singlePlane);
             const surfaceLight = room ? createSurfaceLight(device,room,owner._roomMaps,owner._roomSkies,owner._roomShapes) : null;
-            // Canvas preparations are serialized. Carry the published textures
-            // across a pipeline change only within this device and scene.
-            const textureState = enhance && forwardStudio && sourceScene ? previous?.textureState ?? {
-              watchMap: owner._studioTextures.watch,
-              rememberEmitter: rememberPanelEmission.bind(null, owner._roomMaps, owner._roomShapes, owner._shaderEncodedOutput),
-            } : undefined;
+            // A second scene can use the same Texture without asking Three
+            // to publish new pixels. Only the renderer owns that history.
+            const textureState = enhance && forwardStudio && sourceScene ? owner._studioTextures.textures : undefined;
+            if (textureState) textureState.rememberEmitter ??=
+              rememberPanelEmission.bind(null, owner._roomMaps, owner._roomShapes, owner._shaderEncodedOutput);
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
               // Geometry/mesh-count caps follow the binding capacity; the byte budgets

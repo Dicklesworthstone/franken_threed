@@ -1519,13 +1519,55 @@ test(`Studio retains published ${webgl?'WebGL':'WebGPU'} pixels across a room pi
   assert.notEqual(writes[2].texture,writes[0].texture);
   const other=new TC.Scene();
   other.add(wall.clone());
-  await compile(other);
-  assert.notEqual(writes[3].texture,writes[2].texture);
+  data.set([0,255,0,255]); // No new version for the first renderer.
+  const alternate=await compile(other);
+  assert.equal(writes.length,3);
+  assert.equal(alternate.textureState.owner.nativeTexture(map),writes[2].texture);
   renderer._dispatcher.retire(other);
+  assert.equal(writes[2].texture.destroyed,false);
+  // Even on one device, a separate renderer needs its own first upload.
+  const second=new Renderer({canvas:canvasFixture().canvas,device});
+  t.after(()=>second.dispose());
+  await second.init();
+  await second.compileAsync(other,camera);
+  assert.equal(writes.length,4);
+  assert.deepEqual(writes[3].rgba,[0,255,0,255]);
+  assert.notEqual(writes[3].texture,writes[2].texture);
+  await second.dispose();
   assert.equal(writes[3].texture.destroyed,true);
   assert.equal(writes[2].texture.destroyed,false);
   await renderer.dispose();
   assert.equal(writes[2].texture.destroyed,true);
+});
+
+for(const webgl of [true,false])
+test(`Studio keeps the other scene's ${webgl?'WebGL':'WebGPU'} normal binding until that scene retires`,async t=>{
+  const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  t.after(()=>renderer.dispose());
+  const camera=new TC.PerspectiveCamera(50,1,.1,20),a=new TC.Scene(),b=new TC.Scene();
+  camera.position.z=2;
+  const maps=[a,b].map(scene=>{
+    const normalMap=new TC.DataTexture(Uint8Array.of(128,128),1,1,TC.RGFormat);
+    normalMap.needsUpdate=true;
+    scene.add(new TC.Mesh(new TC.PlaneGeometry(3,3),new TC.MeshPhongMaterial({normalMap})));
+    return normalMap;
+  });
+  await renderer.init();
+  await renderer.compileAsync(a,camera);
+  const owner=renderer._dispatcher.entry(a).textureState.owner,first=owner.nativeTexture(maps[0]);
+  await renderer.compileAsync(b,camera);
+  const second=owner.nativeTexture(maps[1]);
+  await renderer.compileAsync(a,camera);
+  assert.equal(owner.diagnostics.uploads,2);
+  assert.equal(owner.nativeTexture(maps[0]),first);
+  assert.equal(second.destroyed,false);
+  renderer._dispatcher.retire(b);
+  assert.equal(second.destroyed,true);
+  assert.equal(first.destroyed,false);
+  renderer._dispatcher.retire(a);
+  assert.equal(first.destroyed,true);
 });
 
 for(const webgl of [true,false])

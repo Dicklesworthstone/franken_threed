@@ -1735,13 +1735,15 @@ export function createGpuThreeTextures(device,{
         if(validation){pending=Promise.all([pending,validation]).then(()=>{}).catch(error=>{throw stop(error);});pending.catch(()=>{});}
       }
     },
-    retain(input){
+    retain(input,otherBindings){
       live();if(busy)fail('REENTRANT','Cannot evict during upload');
       const keep=new Set(input);
-      for(const r of residents){
+      resident:for(const r of residents){
         if(watchMap && r.lifetime && r.version>0)continue;
         const t=target(r);
-        if(!keep.has(t))drop(t,r);
+        if(keep.has(t))continue;
+        if(otherBindings)for(const owned of otherBindings.values())if(owned.has(t))continue resident;
+        drop(t,r);
       }
     },
     get disposed(){return disposed;},get failed(){return terminal!==null;},

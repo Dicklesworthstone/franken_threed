@@ -446,7 +446,14 @@ const drawable=object=>object.isMesh||object.isSprite||object.isPoints||(object.
 
 // The texture owner may outlive a bridge. Keep its lookup independent of
 // any one scene closure and expose only the active request's private inputs.
-const queuedMap=state=>texture=>state.inputs?.get(texture);
+const textureReaders=(state,conditioned)=>({
+  queuedDataMap:t=>state.current?.inputs?.get(t),
+  ...(conditioned?{
+    conditioningHints:{get:t=>state.current?.hints.get(t)},
+    roughnessSources:{has:s=>state.current?.roughness?.has(s)},
+    cutoutSources:{has:s=>state.current?.cutouts.has(s),get:s=>state.current?.cutouts.get(s)},
+  }:{}),
+});
 
 export async function createGpuThreeScene(device,scene,{
   three, textures=new Map(), autoTextures=true, texture:textureOptions={}, textureState={}, renderer:renderOptions={}, geometry:geometryOptions={},
@@ -719,10 +726,17 @@ export async function createGpuThreeScene(device,scene,{
     return box;
   }
   const pendingDeformations=new Set(),deformationLifetime=new AbortController();
-  // Preserve published pixels across changes to the room layout. The old
-  // bridge remains alive until its replacement has successfully prepared.
+  // The camera's scenes share residency, but each keeps its own bindings.
+  // Leave a prior bridge's set intact until its replacement succeeds.
   let textureOwner=textureState.owner,textureScan=null,frameTextures=null;
-  let retainedTextures=textureState.retained??new Set(),usingTextures=false;
+  const bridgeTextures=textureState.bindings;
+  let retainedTextures=new Set(),usingTextures=false;
+  if(bridgeTextures)for(const [prepared,owned] of bridgeTextures)if(prepared.scene===root)retainedTextures=owned;
+  function retainTextures(owned){
+    retainedTextures=owned;
+    bridgeTextures?.set(bridge,owned);
+    textureOwner?.retain(owned,bridgeTextures);
+  }
   const batchHistoryBuffers=new Map();
   let batchHistoryBytes=0,batchHistoryValidation=Promise.resolve(),passBatchHistory=null;
   let programShadowMode=false,programShadowSticky=false,preparedShadowMode=false,programShadowOwner=null,programLightMode=false,nativeLightMode=false;
@@ -730,14 +744,19 @@ export async function createGpuThreeScene(device,scene,{
   let programTransmissionMode=false,transmissionOwner=null,programViewportSize=null,transmissionCamera=null,transmissionView=null;
   let waterTransmission=null;
   let opaqueTransmission=null;
-  const conditioningHints=textureOptions.visualConditioning===true?(textureState.hints??=new Map()):null;
+  const conditioningHints=textureOptions.visualConditioning===true?new Map():null;
   const separateVariance=!!conditioningHints && renderOptions.visualQuality?.forwardStudio===true &&
     renderOptions.visualQuality.specularAA==='kaplanyan-hill' && !renderOptions.mrtGbuffer;
   // A normal can arrive later, or two materials can start agreeing on
   // its strength. Record alpha eligibility at upload, independently of
   // whether the current consumers agree to use the derived mips.
-  const roughnessSources=separateVariance?(textureState.roughness??=new Set()):null;
-  const cutoutSources=conditioningHints&&(textureState.cutouts??=new Map());
+  const roughnessSources=separateVariance?new Set():null;
+  const cutoutSources=conditioningHints&&new Map();
+  const textureUses={hints:conditioningHints,roughness:roughnessSources,cutouts:cutoutSources,inputs:null};
+  function selectTextures(frame){
+    textureUses.inputs=frame?.dataMaps;
+    textureState.current=textureUses;
+  }
   // One Source can back several public maps. Incompatible uses must agree
   // on ordinary mip generation, regardless of material traversal order.
   const conditioningSources=conditioningHints&&new Map();
@@ -816,9 +835,7 @@ export async function createGpuThreeScene(device,scene,{
   const studioMaps=renderOptions.visualQuality?.forwardStudio===true;
   const webgpuMaps=studioMaps&&!programSupport;
   const ownedTextures=()=>textureOwner??=textureState.owner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,
-    queuedDataMap:queuedMap(textureState),watchMap:textureState.watchMap,
-    webgpuMaps,
-    ...(conditioningHints?{conditioningHints,roughnessSources,cutoutSources}:{})});
+    ...textureReaders(textureState,conditioningHints),watchMap:textureState.watchMap,webgpuMaps});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
     get textureScan(){return textureScan;},
@@ -915,9 +932,10 @@ export async function createGpuThreeScene(device,scene,{
     for(const gpu of instances.values())gpu.dispose();instances.clear();renderer?.dispose();
     if(usingTextures){
       usingTextures=false;
-      if(--textureState.users===0){
-        resetConditioningUses();
-        textureState.inputs=textureState.retained=null;
+      resetConditioningUses();
+      if(bridgeTextures?.delete(bridge)&&textureOwner&&!textureOwner.disposed&&!textureOwner.failed)
+        textureOwner.retain([],bridgeTextures);
+      if(--textureState.users===0&&!bridgeTextures){
         textureState.owner?.dispose();
         textureState.owner=null;
       }
@@ -2415,7 +2433,7 @@ export async function createGpuThreeScene(device,scene,{
   }
   async function prepareOnce(selectedOverride,observeLiveOverride){
     live();if(busy)fail('REENTRANT','A source-scene operation is already running');busy=true;preparing=true;
-    textureState.inputs=passMaterialFrame?.dataMaps;
+    selectTextures(passMaterialFrame);
     passOverride=selectedOverride;
     const created=[],added=[],addedInstances=[],createdDeformations=[],nextDeformations=new Map(),createdCasters=[];
     let nextShadow=shadowOwner,nextEnvironment=environmentOwner,nextAutoIbl=autoIblOwner,nextAutoIblBgSignature=autoIblBgSignature,nextBackground=backgroundOwner;
@@ -2451,7 +2469,7 @@ export async function createGpuThreeScene(device,scene,{
         await Promise.race([programShadows().prepare(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer()),stopped]).catch(shadowBoundary);live();
       }
       if(passMaterialFrame?.shadowOnly){
-        textureOwner?.update(owned);textureState.retained=retainedTextures=owned;textureOwner?.retain(owned);
+        textureOwner?.update(owned);retainTextures(owned);
         preparedShadowOnly=true;prepareVersion++;return bridge;
       }
       // PMREM sources are owned textures now; generate their cube-UV targets
@@ -2826,7 +2844,7 @@ export async function createGpuThreeScene(device,scene,{
         }
       }
       publish(next,nextRetired,usedGeometry,usedInstances);
-      textureState.retained=retainedTextures=owned;textureOwner?.retain(owned);
+      retainTextures(owned);
       preparedShadowOnly=false;prepareVersion++;return bridge;
     }catch(error){
       if(nextBackground!==backgroundOwner)nextBackground?.dispose();pendingBackground=null;
@@ -2839,9 +2857,9 @@ export async function createGpuThreeScene(device,scene,{
       for(const gpu of createdDeformations){gpu.dispose();pendingDeformations.delete(gpu);}
       for(const g of added){geometries.get(g)?.dispose();geometries.delete(g);}
       for(const source of addedInstances){instances.get(source)?.dispose();instances.delete(source);}
-      if(!textureOwner?.disposed&&!textureOwner?.failed)textureOwner?.retain(retainedTextures);
+      if(!textureOwner?.disposed&&!textureOwner?.failed)textureOwner?.retain(retainedTextures,bridgeTextures);
       return failed(error);
-    }finally{busy=false;preparing=false;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;passExcludedObjects=null;textureState.inputs=null;}
+    }finally{busy=false;preparing=false;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;passExcludedObjects=null;textureState.current=textureUses.inputs=null;}
   }
   function checkCamera(camera){
     if(!(camera instanceof three.Camera)||(!camera.isPerspectiveCamera&&!camera.isOrthographicCamera)||(camera.reversedDepth&&!nativeLightMode&&!programRoute()))
@@ -2918,6 +2936,7 @@ export async function createGpuThreeScene(device,scene,{
     const publicRenderer=programRoute()?shadowRenderer():null;
     const passProgram=programSupport?.state?.(),passState=passProgram?.passState??null;
     const previousDrawContext=publicRenderer?._programDrawContext;
+    const previousTextures=textureState.current;
     const finishGeometrySubmission=instanceHistory?.beginPrivateSubmission?.();
     try{
       if(!frame||typeof frame!=='object')fail('FRAME','Supply borrowed render attachments');
@@ -2944,7 +2963,7 @@ export async function createGpuThreeScene(device,scene,{
       passNodeFrame=options.nodeFrame??null;
       passBackgroundState=options.backgroundState;
       passMaterialFrame=options.materialFrame??null;
-      textureState.inputs=passMaterialFrame?.dataMaps;
+      selectTextures(passMaterialFrame);
       passExcludedObjects=options.excludedObjects??null;
       if(passMaterialFrame?.shadowOnly){
         frameTextures=new Set();frameSkeletons=new Set();programCamera=camera;programSupport.beginFrame?.();
@@ -4706,7 +4725,7 @@ export async function createGpuThreeScene(device,scene,{
     }finally{
       if(publicRenderer)publicRenderer._programDrawContext=previousDrawContext;
       finishGeometrySubmission?.();
-      textureState.inputs=null;
+      textureState.current=previousTextures;textureUses.inputs=null;
       busy=false;frameTextures=null;passNodeFrame=null;passBackgroundState=undefined;passMaterialFrame=null;passExcludedObjects=null;passBatchHistory=null;if(disposed||terminal)release();
     }
   }
@@ -4767,7 +4786,7 @@ export async function createGpuThreeScene(device,scene,{
     // Source validation precedes even the renderer's uniform allocation.
     textureState.users=(textureState.users??0)+1;
     usingTextures=true;
-    textureState.inputs=initialMaterialFrame?.dataMaps;
+    selectTextures(initialMaterialFrame);
     signal?.addEventListener('abort',onAbort,{once:true});if(signal?.aborted)onAbort();live();
     scanWithShadowRoute();
     const construction=createGpuAnimationRenderer(device,{...renderOptions,shadowPalette,textureTransforms,alphaMaps,alphaTextureComponent:programRoute()?'g':'r',clipping:clippingEnabled,...(backgroundEnabled?{format:renderOptions.format??'rgba8unorm',sampleCount:renderOptions.sampleCount??1}:{}),...(shadowEnabled?{shadows:true,...(shadowCsm3?{shadowMode:'csm3'}:shadowSpotLayers?{shadowMode:'spots'}:{})}:{}),...(environmentEnabled?{environment:true}:{}),...(fogEnabled?{fog:true}:{}),indirectLights:true,threeLights:true,maxMeshes:2*maxBindings}).then(value=>{
@@ -4780,5 +4799,5 @@ export async function createGpuThreeScene(device,scene,{
       return renderer;
     });
     await Promise.race([construction,stopped]);live();await prepare({...(initialOverride===undefined?{}:{overrideMaterial:initialOverride}),nodeFrame:initialNodeFrame,backgroundState:initialBackgroundState,materialFrame:initialMaterialFrame,excludedObjects:initialExcludedObjects});return bridge;
-  }catch(error){textureState.inputs=null;disposed=true;release();throw error;}
+  }catch(error){textureState.current=textureUses.inputs=null;disposed=true;release();throw error;}
 }

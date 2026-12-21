@@ -396,6 +396,9 @@ In the WebGPU path, cloned maps can share CPU data and publish different
 pixels. A new material can select its own wrapping and filtering over the
 same resident pixels. Set the texture’s `needsUpdate` flag to change those
 settings on an existing binding.
+Scenes that display the same ordinary texture on one Studio canvas share
+its published pixels. Each renderer keeps its own uploads, even when two
+renderers use the same device.
 Glass can filter light across several panes. The shader varies finish below
 windows and metal fittings and breaks up reflections on dark tile seams.
 With glazing and a directional light, a 256×256 field (512 KiB) caches
