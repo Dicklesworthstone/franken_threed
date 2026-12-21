@@ -1662,6 +1662,112 @@ test(`automatic Studio lights RG and RGB Phong normals alike in packaged ${webgl
   assert.ok(frames[1][1]>frames[0][1]+40,JSON.stringify(frames));
 });
 
+test('automatic Studio keeps projected shadow depth and PCSS current across large translations', {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a = app(`
+    import * as T from 'three/legacy';
+    const renderer = new T.WebGLRenderer(), scene = new T.Scene();
+    renderer.setSize(192,144);
+    renderer.toneMappingExposure = 1.1;
+    const eye = new T.PerspectiveCamera(45,4/3,.1,30), other = eye.clone();
+    const box = new T.Mesh(new T.BoxGeometry(),new T.MeshStandardMaterial({color:0x374263}));
+    const wall = new T.Mesh(new T.PlaneGeometry(10,8),new T.MeshStandardMaterial());
+    const sun = new T.DirectionalLight(0xffffff,2);
+    scene.add(box,wall,sun,sun.target,new T.AmbientLight(0xffffff,.2));
+    export function draw(x,dx,light,force=false,second=false) {
+      const camera=second?other:eye, p=light?x+dx:x;
+      wall.position.x=x; box.position.set(light?x:x+dx,0,1.5);
+      sun.position.set(p,0,5); sun.target.position.x=p;
+      camera.position.set(x+(second?-3:3),1,6); camera.lookAt(x,0,0);
+      sun.shadow.needsUpdate=force;
+      renderer.render(scene,camera);
+      return renderer.waitForGPU();
+    }
+    export {sun};
+    export const stats=()=>renderer.info.f3d;
+  `);
+  const result = await buildApplication(a.entry, a.out);
+  assert.equal(result.rendererRoute.routed, true, result.rendererRoute.reason);
+  assert.equal(result.visualPreset.pipeline, 'forward-studio');
+  const browser = await openStudioApp(t,a.out);
+  const shot = await browser.evaluate(`(async()=>{
+    const {draw,stats,sun}=await import('./main.js');
+    const ctx=new OffscreenCanvas(192,144).getContext('2d');
+    const create=GPUDevice.prototype.createTexture, submit=GPUQueue.prototype.submit;
+    const acquire=GPUCanvasContext.prototype.getCurrentTexture, compute=GPUCommandEncoder.prototype.beginComputePass;
+    const errors=[],views=new WeakSet(),render=GPUCommandEncoder.prototype.beginRenderPass;
+    let device,map,canvas,depths=0,tiles=0,presented=0;
+    GPUCanvasContext.prototype.getCurrentTexture=function(){canvas=this.canvas;return acquire.call(this)};
+    GPUQueue.prototype.submit=function(commands){
+      submit.call(this,commands);
+      if(canvas){ctx.drawImage(canvas,0,0);canvas=null;presented++;}
+    };
+    GPUDevice.prototype.createTexture=function(d){
+      const tex=create.call(this,d);
+      if(d.label==='f3d-three-shadow'){
+        device=this;map=tex;
+        device.addEventListener('uncapturederror',e=>errors.push(e.error.message));
+        tex.createView=(...args)=>{const v=GPUTexture.prototype.createView.apply(tex,args);views.add(v);return v;};
+      }
+      return tex;
+    };
+    GPUCommandEncoder.prototype.beginRenderPass=function(d){
+      if(views.has(d.depthStencilAttachment?.view))depths++;
+      return render.call(this,d);
+    };
+    GPUCommandEncoder.prototype.beginComputePass=function(d){
+      if(d?.label==='F3D shadow depth bounds')tiles++;
+      return compute.call(this,d);
+    };
+    await draw(0,0,false);
+    if(!map)throw Error('Missing single shadow map '+JSON.stringify(stats().visualPreset));
+    // Single-map depth has TEXTURE_BINDING usage only for reads.
+    const size=map.width*map.height*4;
+    const data=device.createBuffer({size,usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
+    const read=device.createBuffer({size,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+    const code='@group(0) @binding(0) var z:texture_depth_2d; @group(0) @binding(1) var<storage,read_write> a:array<f32>; '+
+      '@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) p:vec3u){let n=textureDimensions(z);'+
+      'if(all(p.xy<n)){a[p.y*n.x+p.x]=textureLoad(z,vec2i(p.xy),0);}}';
+    const pipe=device.createComputePipeline({layout:'auto',compute:{module:device.createShaderModule({code}),entryPoint:'main'}});
+    async function frame(...args){
+      const before=depths, count=presented;
+      await draw(...args);
+      if(presented!==count+1)throw Error('expected one display per frame');
+      const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
+      pass.setPipeline(pipe);pass.setBindGroup(0,device.createBindGroup({layout:pipe.getBindGroupLayout(0),
+        entries:[{binding:0,resource:map.createView()},{binding:1,resource:{buffer:data}}]}));
+      pass.dispatchWorkgroups(Math.ceil(map.width/8),Math.ceil(map.height/8));pass.end();
+      enc.copyBufferToBuffer(data,0,read,0,size);device.queue.submit([enc.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const z=new Float32Array(read.getMappedRange()).slice();read.unmap();
+      return {passes:depths-before,z,rgb:ctx.getImageData(0,0,192,144).data};
+    }
+    const diff=(a,b)=>{let n=0;for(let i=0;i<a.length;i++)if(a[i]!==b[i])n++;return n};
+    const rows=[];
+    for(const x of [0,2**24])for(const light of [false,true]){
+      const base=await frame(x,0,light,true);
+      for(const dx of [.5,-.5,2]){
+        const a=await frame(x,dx,light), b=await frame(x,dx,light,true), c=await frame(x,dx,light);
+        rows.push({x,dx,light,passes:[a.passes,b.passes,c.passes],motion:diff(base.z,a.z),image:diff(base.rgb,a.rgb),
+          errors:[diff(a.z,b.z),diff(a.z,c.z),diff(a.rgb,b.rgb),diff(a.rgb,c.rgb)]});
+      }
+    }
+    data.destroy();read.destroy();
+    return {rows,errors,tiles,route:stats().route,pipeline:stats().visualPreset.pipeline,width:map.width,meta:stats().visualPreset};
+  })()`);
+  t.diagnostic(JSON.stringify(shot));
+  assert.equal(shot.route,'general-webgpu');
+  assert.equal(shot.pipeline,'forward-studio');
+  assert.deepEqual(shot.errors,[]);
+  assert.equal(shot.rows.length,12);
+  for(const row of shot.rows){
+    assert.deepEqual(row.passes,[1,1,0]);
+    assert.ok(row.motion>0);
+    assert.deepEqual(row.errors,[0,0,0,0]);
+  }
+});
+
 test('automatic Studio doorway keeps the forward path through moving light and camera changes', {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {
