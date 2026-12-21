@@ -1736,6 +1736,37 @@ test('forward studio reports target transitions and keeps display lighting acros
   } finally { rt.dispose(); renderer.dispose(); }
 });
 
+test('queued WebGL draws keep the accepted sky and environment in both loading directions', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset:'studio', forwardStudio:true});
+  const device = recordingDevice(), renderer = new Renderer({canvas:canvasFixture().canvas, device});
+  const sky = new TC.DataTexture(new Float32Array(8 * 4 * 4).fill(1), 8, 4, TC.RGBAFormat, TC.FloatType);
+  sky.mapping = TC.EquirectangularReflectionMapping;
+  sky.needsUpdate = true;
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 2, 0.1, 10);
+  const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshStandardMaterial());
+  camera.position.z = 3;
+  const uploads = () => device.textures.filter(t => t.label === 'f3d-source-environment').length;
+  try {
+    await renderer.init();
+    const empty = renderer.renderAsync(scene, camera);
+    scene.background = scene.environment = sky;
+    scene.backgroundBlurriness = 0.35;
+    scene.add(mesh);
+    await empty;
+    assert.equal(uploads(), 0, 'no early panorama upload on the accepted empty scene');
+    const lit = renderer.renderAsync(scene, camera);
+    scene.background = scene.environment = null;
+    scene.environmentIntensity = 0;
+    await lit;
+    assert.equal(uploads(), 1, 'the accepted lit draw still owns its environment');
+    assert.equal(scene.environment, null);
+    assert.equal(scene.background, null);
+    await renderer.renderAsync(scene, camera);
+    assert.equal(uploads(), 1);
+  } finally { renderer.dispose(); sky.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); }
+});
+
 test('only the Studio display borrows a panorama for lighting and never writes scene.environment', async () => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 2, 0.1, 10);
@@ -2690,6 +2721,37 @@ test('WebGL mid-pass clearStencil inside onAfterRender executes on the active pa
       p.desc.colorAttachments[0]?.loadOp === 'load' && p.desc.depthStencilAttachment?.stencilLoadOp === 'clear');
     assert.ok(stencilClearPass, 'expected mid-pass stencil clear pass on active attachment');
   } finally { renderer.dispose(); }
+});
+
+test('WebGL queued empty scene cannot draw a mesh that finishes loading during preparation', async () => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const scene = new TC.Scene(), group = new TC.Group(), camera = new TC.PerspectiveCamera(50, 1, 0.1, 20);
+  camera.position.z = 5;
+  scene.add(group);
+  const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial());
+  mesh.position.x = 0.5;
+  let calls = 0;
+  mesh.onBeforeRender = () => { calls++; };
+  const draws = () => device.passes.flatMap(p => p.draws).filter(d => d.indexed).map(d => d.args[0]);
+  try {
+    await renderer.init();
+    const empty = renderer.renderAsync(scene, camera);
+    group.add(mesh);
+    scene.background = new TC.Color(0x225588);
+    await empty;
+    assert.deepEqual(draws(), []);
+    assert.equal(calls, 0);
+    assert.equal(mesh.matrixWorld.elements[12], 0, 'the earlier request cannot project a later child');
+    const {f3d} = renderer.info;
+    assert.equal(f3d.presentedRenders, 1);
+    await renderer.renderAsync(scene, camera);
+    assert.deepEqual(draws(), [36]);
+    assert.equal(calls, 1);
+    assert.equal(mesh.matrixWorld.elements[12], 0.5);
+    assert.equal(f3d.presentedRenders, 2);
+  } finally { renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); }
 });
 
 test('WebGL _drainPending retries cleanly when scene structure changes during async prepare (THREE_SCENE_CHANGED)', async () => {

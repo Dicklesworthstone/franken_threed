@@ -115,9 +115,9 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         if (skinned) skeletonSources.add(source.skeleton);
       }
     }
-    // A required empty pass still owns its accepted hierarchy. A loader may
-    // add the first mesh while an earlier sky or clear frame is preparing.
-    if (!candidates.size && (!required || frame.objects.size)) return null;
+    // Any admitted empty pass owns its hierarchy. A loader may add the first
+    // mesh while an ordinary sky or clear frame is still preparing.
+    if (!candidates.size && frame.objects.size) return null;
     const refuse = message => { if (required) fail(message); return null; };
     if (frame.lods?.size && !frame.cameraSafe()) return refuse('Automatic LOD source state changed before pass capture');
     // Attribute uploads precede Skeleton.update in WebGLObjects. Shared palette

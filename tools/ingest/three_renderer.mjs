@@ -483,7 +483,8 @@ function createRendererClass(THREE, classOptions, onConstruct) {
   }
   const sceneLighting = 1, skyLighting = 2;
   function environmentProfile(scene, backgroundState) {
-    const environment = backgroundState && Object.hasOwn(backgroundState, 'environment') ? backgroundState.environment : scene.environment;
+    const environment = backgroundState && Object.hasOwn(backgroundState, 'environment')
+      ? backgroundState.environment : (backgroundState?.webglScene ?? scene).environment;
     if (environment || resolvedAutoIbl !== 'none') return sceneLighting;
     // Only the display bridge can borrow the backdrop. Keep this key distinct
     // so a target prepared without lighting can later acquire an explicit map.
@@ -3096,7 +3097,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     }
     _captureMaterialFrame({scene, camera, nodeFrame, overrideMaterial, selectionOnly = false, copyMaterialValues = false}) {
       const captured = captureThreeMaterialState(THREE, scene, {nodeFrame, overrideMaterial, camera, selectionOnly, copyMaterialValues, allowInstances: selectionOnly,
-        maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
+        allowEmpty: selectionOnly, maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
         maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
       if (captured) this._materialCaptureValues += captured.values;
       return captured;
@@ -3212,6 +3213,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         camera = webglSourceCamera;
         this._dropInstanceFrame(materialFrame, programFrame);
       }
+      // An empty captured pass updated its matrices at acceptance. Walking the
+      // live root here would also update children added while it was queued.
+      if (materialFrame?.instanceFrame && !materialFrame.objects.size) matricesUpdated = true;
       if (initializeOutputDepth) {
         this._targets.assertCurrent(initializeOutputDepth);
         if (this._targetDepthInitialized.has(initializeOutputDepth)) return;
@@ -3610,7 +3614,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       if (sky?.mapping === THREE.EquirectangularReflectionMapping && !background.backgroundNode &&
           (!request.nodeFrame || request.nodeFrame.fixedGeometries?.size)) {
         const selected = room();
-        const environment = Object.hasOwn(background, 'environment') ? background.environment : request.scene.environment;
+        const environment = Object.hasOwn(background, 'environment') ? background.environment : (background.webglScene ?? request.scene).environment;
         if (selected && !selected.singlePlane && (selected.water || !environment || environment === sky)) {
           // Repeated cameras on one published version share its reservation.
           const record = captureRoomSky(this._roomSkies, sky, undefined, captured?.remaining ?? remaining, this._shaderEncodedOutput === true);
@@ -3688,6 +3692,16 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           const capture = request._captureWebglForDefer;
           request._captureWebglForDefer = null;
           capture();
+        }
+        // A loader can publish or remove a panorama before setup resumes.
+        // The same selection must drive the bridge key, IBL and shader paths.
+        // Keep WebGL's optional sky borrowing distinct from a native null.
+        if (this._shaderEncodedOutput && request.materialFrame?.instanceFrame && request.scene.isScene === true) {
+          const {scene, backgroundState, overrideMaterial} = request;
+          const {environment, environmentIntensity, environmentRotation: r, fog} = scene;
+          const webglScene = Object.freeze({...backgroundState, environment, environmentIntensity, fog, overrideMaterial,
+            environmentRotation: r?.isEuler ? new THREE.Euler(r.x, r.y, r.z, r.order) : r});
+          request.backgroundState = Object.freeze({...backgroundState, webglScene});
         }
         // Draw hooks keep their live objects. WebGL selects lights before
         // those hooks, even when a hook prevents a full instance snapshot.

@@ -490,7 +490,8 @@ export async function createGpuThreeScene(device,scene,{
   // the source Scene itself and its callback identity remain untouched.
   let passBackgroundState=initialBackgroundState;
   const backgroundScene=()=>passBackgroundState??scene;
-  const sourceEnvironment=()=>passBackgroundState&&Object.hasOwn(passBackgroundState,'environment')?passBackgroundState.environment:scene.environment;
+  const programScene=()=>passBackgroundState?.webglScene??scene;
+  const sourceEnvironment=()=>passBackgroundState&&Object.hasOwn(passBackgroundState,'environment')?passBackgroundState.environment:programScene().environment;
   // Fixed materials use per-request value views, while caches, disposal and
   // source-visible draw identities continue to use the original materials.
   let passMaterialFrame=initialMaterialFrame;
@@ -1532,7 +1533,7 @@ export async function createGpuThreeScene(device,scene,{
     return fits?sky:null;
   }
   function environmentDescriptor(owner){
-    if(!owner||!borrowSky||sourceEnvironment()!=null)return environmentApi.threeEnvironmentDescriptor(owner,scene,three);
+    if(!owner||!borrowSky||sourceEnvironment()!=null)return environmentApi.threeEnvironmentDescriptor(owner,programScene(),three);
     const bg=backgroundScene();
     return environmentApi.threeEnvironmentDescriptor(owner,{
       environmentIntensity:bg.backgroundIntensity??1,environmentRotation:bg.backgroundRotation,
@@ -1661,6 +1662,7 @@ export async function createGpuThreeScene(device,scene,{
   let bgRotation=null,bgFlip=null;
   let surfaceBackdrop;
   function programBackground(opaque,transparent,nodes){
+    const scene=programScene();
     const c=scene.background;
     if(programRoute() && c?.isColor && !passOverride && !passNodeFrame){
       const state=programSupport.state?.(), owner=state?.renderer;
@@ -1681,6 +1683,7 @@ export async function createGpuThreeScene(device,scene,{
     return programToneMapping()?toneMappedProgram(programBackgroundMesh):programBackgroundMesh();
   }
   function programBackgroundMesh(){
+    const scene=programScene();
     bgRotation??=new three.Matrix4();bgFlip??=new three.Matrix3().set(-1,0,0,0,1,0,0,0,1);
     let background=scene.background;
     if(!background?.isTexture)return null;
@@ -1772,7 +1775,7 @@ export async function createGpuThreeScene(device,scene,{
     if(programSupport.needsLights(m)&&shadows&&!programShadowMode)
       fail('PROGRAM_SHADOW','Programs receiving shadow-casting lights read the program shadow map');
     const epoch=trackMaterial(m);
-    const activeScene=direct?(direct.scene??null):scene;
+    const activeScene=direct?(direct.scene??null):programScene();
     const {envMap,envMapRotation}=programEnvironment(m,activeScene);
     const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
     const fog=activeScene?.fog??null;
@@ -4173,10 +4176,10 @@ export async function createGpuThreeScene(device,scene,{
       // environment supplies no directional light record. Align the sky
       // with the existing Studio softbox. Never add a light to the graph.
       const field=sky&&!lightSources.length&&!lighting.fixtures?.length&&sourceEnvironment()?.isTexture&&
-        scene.environmentIntensity>0&&opaque.length===1&&opaque[0].object.isInstancedMesh&&
+        programScene().environmentIntensity>0&&opaque.length===1&&opaque[0].object.isInstancedMesh&&
         opaque[0].object.count>=64&&opaque[0].material.isMeshStandardMaterial;
       const daylight=sky||neutral?daylightProjection(opaque,camera,clear,lighting.lights,three,sky,
-        field?scene.environmentIntensity:0):null;
+        field?programScene().environmentIntensity:0):null;
       const sun=allowSky&&!studio&&!daylight&&!lightSources.length&&phase==='all'&&!passOverride&&
         !fogFrame&&!arrayViews&&!clippingFrame?.planes.length&&!shadowFrame&&!drawCallbacksRan&&
         clearPolicy.loadOp!=='load'&&clearPolicy.depthLoadOp!=='load'&&sourceEnvironment()?.isTexture
