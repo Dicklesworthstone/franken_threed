@@ -573,13 +573,14 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField,executeUpdate,executeReset;
+  let executeField,executeFieldReset,executeUpdate,executeReset;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
     await wasm.default({module_or_path:await fs.readFile(path.join(pkg,'f3d_runtime_bg.wasm'))});
     assert.equal(typeof wasm.f3d_marching_cubes_field,'function');
     executeField=wasm.f3d_marching_cubes_field;
+    executeFieldReset=wasm.f3d_marching_cubes_field_reset;
     executeUpdate=wasm.f3d_marching_cubes_update;
     executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
@@ -595,15 +596,18 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
       const result=new Float32Array(f.length+p.length);result.set(f);result.set(p,f.length);return result;
     };
   }
-  let calls=0,mode='normal',last;
-  const entry=(...args)=>{
+  if(!process.env.F3D_TEST_RUNTIME_PACKAGE)executeFieldReset=(f,p,...rest)=>
+    executeField(new Float32Array(f),new Float32Array(p),...rest);
+  let calls=0,fieldResets=0,mode='normal',last;
+  const invoke=(fn,args)=>{
     calls++;last=args;
-    const result=executeField(...args);
+    const result=fn(...args);
     if(mode==='throw')throw new Error('failed after private field computation');
     if(mode==='short')return result.subarray(1);
     if(mode==='shared')return new Float32Array(new SharedArrayBuffer(result.byteLength));
     return result;
   };
+  const entry=(...args)=>invoke(executeField,args);
   const [warm,warmReference]=pair(12);
   actual.select(warm,'shiny');expected.select(warmReference,'shiny');
   update(warm,warmReference,.1,5,true);
@@ -631,9 +635,42 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     }
     return result;
   };
+  if(executeFieldReset)runtime.f3d_marching_cubes_field_reset=(...args)=>{
+    fieldResets++;return invoke(executeFieldReset,args);
+  };
   actual.installRustField(runtime);
+  await t.test('only positive-zero windows can be rebuilt from lengths after reset',()=>{
+    const [a,b]=pair(40),before=fieldResets;
+    for(const {effect} of [a,b])for(const key of ['field','palette']){
+      const n=effect[key].length,storage=new Float32Array(n+19).fill(-1);
+      effect[key]=new Float32Array(storage.buffer,12,n+3);
+    }
+    let hooks=0;
+    const length=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int32Array.prototype),'length').get;
+    Object.defineProperty(Int32Array.prototype,'length',{configurable:true,get(){
+      if(this.buffer===a.effect.field.buffer || this.buffer===a.effect.palette.buffer)hooks++;
+      return length.call(this);
+    }});
+    try{update(a,b,0,1);}finally{delete Int32Array.prototype.length;}
+    assert.equal(hooks,0,'private reset checks must not call application getters');
+    assert.equal(fieldResets-before,executeFieldReset?1:0);
+    const lengths=last.slice(0,2).map(v=>v.length??v);
+    const resetA=a.effect.reset,resetB=b.effect.reset;
+    for(const [i,key,value] of [[0,'field',-0],[1,'palette',.25]]){
+      const end=last[5+i]+lengths[i]-1;
+      for(const {effect} of [a,b]){
+        const reset=effect.reset;
+        effect.reset=function(){reset.call(this);this[key][end]=value;};
+      }
+      update(a,b,0,1);
+      assert.ok(last[i] instanceof Float32Array);
+      assert.equal(a.effect[key][end],value);
+      a.effect.reset=resetA;b.effect.reset=resetB;
+    }
+    assert.equal(fieldResets-before,executeFieldReset?1:0);
+  });
   await t.test('polygonization preserves live caches, material edits and tails across runtime adoption',()=>{
-    const a=warm.effect,b=warmReference.effect;
+    const a=warm.effect,b=warmReference.effect,before=polygonCalls;
     for(const effect of [a,b]){
       effect.material.flatShading=true;
       effect.enableColors=false;effect.enableUvs=true;
@@ -643,7 +680,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
       effect.positionArray[effect.positionArray.length-1]=17;
     }
     a.update();b.update();equal(a,b);
-    assert.equal(polygonCalls,1);
+    assert.equal(polygonCalls,before+1);
     assert.equal(paletteFloats,0);
     assert.equal(actual.diagnostics(a).rustWasmCalls,executeUpdate?1:0);
     // Only edge zero is recomputed in this single cell. The edited triangle
@@ -718,7 +755,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
 
   await t.test('all material selectors, all wall masks and current OBJ export',()=>{
     const [a,b]=pair(12),field=a.effect.field,palette=a.effect.palette;
-    const before=resetCalls;
+    const before=resetCalls,fieldBefore=fieldResets;
     let expectedCalls=0,expectedPlanes=0;
     for(const material of Object.keys(a.materials)){
       actual.select(a,material);expected.select(b,material);
@@ -732,6 +769,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     const stats=actual.diagnostics(a.effect).ballLoops;
     assert.equal(actual.diagnostics(a.effect).rustWasmCalls,executeUpdate?expectedCalls:0);
     assert.equal(resetCalls-before,executeReset?expectedCalls:0);
+    assert.equal(fieldResets-fieldBefore,executeFieldReset?expectedCalls:0);
     assert.equal(stats.rustWasmCalls,expectedCalls);assert.equal(stats.rustPlanes,expectedPlanes);
     assert.equal(stats.fallbackCalls,0);assert.equal(stats.implementationOwner,'rust-wasm-f3d-scene');
     assert.equal(a.effect.field,field);assert.equal(a.effect.palette,palette);

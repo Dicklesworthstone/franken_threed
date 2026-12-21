@@ -61,7 +61,8 @@ const ballOwners=privateMap(),ballColors=privateMap(),ballManagements=privateMap
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
-let rustMarchingCubesField=null,rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
+let rustMarchingCubesField=null,rustMarchingCubesFieldReset=null;
+let rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -611,13 +612,16 @@ export function attachMarchingCubesBallBatch(token,base64,resolveMath,maxMemoryP
 export function installRustMarchingCubesField(wasm) {
   const entry=wasm?.f3d_marching_cubes_field;
   if(typeof entry!=='function')return false;
+  const fieldReset=wasm.f3d_marching_cubes_field_reset;
   const update=wasm.f3d_marching_cubes_update;
   const reset=wasm.f3d_marching_cubes_update_reset;
   if(rustMarchingCubesField && rustMarchingCubesField!==entry ||
+     rustMarchingCubesFieldReset && rustMarchingCubesFieldReset!==fieldReset ||
      rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update ||
      rustMarchingCubesUpdateReset && rustMarchingCubesUpdateReset!==reset)
     throw new Error('MARCHING_CUBES_RUNTIME: one application runtime must own field execution');
   rustMarchingCubesField=entry;
+  if(typeof fieldReset==='function')rustMarchingCubesFieldReset=fieldReset;
   if(typeof update==='function')rustMarchingCubesUpdate=update;
   if(typeof reset==='function')rustMarchingCubesUpdateReset=reset;
   return true;
@@ -769,6 +773,19 @@ function stageBallSlices(kernel,input,windows,balls,count,planes,planeCount,budg
   return {field,palette};
 }
 
+// The application can edit either window after reset(). Check every bit of
+// the selected ranges, including -0, without looking at unrelated tails.
+function positiveZeroWindow(view) {
+  const n=apply(typedLength,view,[]),words=new I32(view.buffer,view.byteOffset,n);
+  let i=0;
+  for(;i+8<=n;i+=8){
+    if(words[i]|words[i+1]|words[i+2]|words[i+3]|
+       words[i+4]|words[i+5]|words[i+6]|words[i+7])return false;
+  }
+  for(;i<n;i++)if(words[i])return false;
+  return true;
+}
+
 function runRustBallField(record,input,windows,balls,planes) {
   const {field,palette,fieldBase,paletteBase}=windows;
   // These private subviews have already passed native-slot checks for fixed,
@@ -777,14 +794,16 @@ function runRustBallField(record,input,windows,balls,planes) {
   if(field.buffer===palette.buffer && field.byteOffset<palette.byteOffset+palette.byteLength &&
     palette.byteOffset<field.byteOffset+field.byteLength)throw new Error('MARCHING_CUBES_FIELD_ALIAS');
   const elements=field.length+palette.length;
-  // Owned Vec inputs plus concatenated output can coexist during allocation.
-  // Charge that transient transport, not just the final output byte length.
+  // Peak storage includes the owned reply and its JS copy even when the
+  // initial contents can be constructed directly in the Rust result.
   const bytes=elements*8+balls.byteLength+planes.byteLength+256;
   if(!isInteger(record.byteBudget)||bytes>record.byteBudget ||
     !isInteger(record.maxIterations)||record.maxIterations<1||record.maxIterations>1000000000)
     throw new Error('MARCHING_CUBES_FIELD_BUDGET');
-  const result=apply(rustMarchingCubesField,undefined,[field,palette,input.size,balls,planes,
-    fieldBase,paletteBase,record.maxIterations]);
+  const reset=rustMarchingCubesFieldReset!==null && positiveZeroWindow(field) && positiveZeroWindow(palette);
+  const result=apply(reset?rustMarchingCubesFieldReset:rustMarchingCubesField,undefined,
+    [reset?field.length:field,reset?palette.length:palette,input.size,balls,planes,
+      fieldBase,paletteBase,record.maxIterations]);
   // wasm-bindgen returns owned storage. Check both destinations before the
   // first public write; malformed output or a thrown Rust error replays source.
   if(apply(typedLength,result,[])!==elements ||

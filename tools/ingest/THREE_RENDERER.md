@@ -94,15 +94,24 @@ their identities, offsets, untouched bytes and synchronous visibility.
 
 The runtime checks grid dimensions, record shapes, cell bounds and the source
 loop budget. The host checks transport memory, independent writable windows and
-the complete owned return before publishing either output. A failed transaction
-or a NaN store retains original source execution, preserving observable NaN
-payloads. Pre-initialization updates and packages lacking the
-export keep the source-derived numeric Wasm path. Polygonization, geometry
-publication and upload versions retain their existing owners.
+the complete owned return before publishing either output. If every bit of both
+live windows is zero, `f3d_marching_cubes_field_reset` can build them directly in
+the Rust result. Even a single negative zero requires the original input bytes.
+A failed field transaction or a NaN store replays the source synchronously.
 
-The build report exposes `rustCore.marchingCubesFields`; the private
-`marchingCubesDiagnostics(...).ballLoops` counters distinguish successful
-`rustWasmCalls`, `rustBalls` and `rustPlanes`. The H2 ball-loop application suite
+The polygonizer reads the live grid independently at `update()`. When all normal
+cache X values compare equal to zero, `f3d_marching_cubes_update_reset` keeps two
+planes of gradients and returns a mask of touched points. The adapter rebuilds
+only those public triples. Edited X values require the full cache through
+`f3d_marching_cubes_update`. Packages without the optional reset exports use
+the full inputs. Before initialization or when a kernel is unavailable, the
+source-derived Wasm or original JavaScript runs. JavaScript still publishes
+the geometry, draw range and attribute updates in source order.
+
+The build report lists `rustCore.marchingCubesFields` and
+`rustCore.marchingCubesPolygonization` separately. In `marchingCubesDiagnostics`,
+`rustWasmCalls` counts successful polygonizations and `ballLoops.rustWasmCalls`
+counts field transactions alongside `rustBalls` and `rustPlanes`. The H2 ball-loop application suite
 checks all material selectors, wall combinations and current OBJ exports. Set
 `F3D_TEST_RUNTIME_PACKAGE` to a generated package to exercise the real export;
 the default package fixture tests the host contract. This connection establishes

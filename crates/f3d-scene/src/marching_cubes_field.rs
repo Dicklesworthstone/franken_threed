@@ -135,8 +135,60 @@ fn add_to_window(
 /// stores, loop budget exhaustion and allocation failure without a partial result.
 #[allow(clippy::too_many_arguments)]
 pub fn marching_cubes_field(
-    mut field: Vec<f32>,
-    mut palette: Vec<f32>,
+    field: Vec<f32>,
+    palette: Vec<f32>,
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+) -> Result<Vec<f32>, MarchingCubesError> {
+    accumulate(
+        Windows::Live(field, palette),
+        size,
+        balls,
+        planes,
+        field_base,
+        palette_base,
+        max_iterations,
+    )
+}
+
+/// Evaluate the same additions in one result allocation when both live windows
+/// have been checked to contain only positive zero, including the sign bit.
+///
+/// # Errors
+/// As for [`marching_cubes_field`]. Reset windows must fit inside the grid.
+#[allow(clippy::too_many_arguments)]
+pub fn marching_cubes_field_reset(
+    field_len: u32,
+    palette_len: u32,
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+) -> Result<Vec<f32>, MarchingCubesError> {
+    accumulate(
+        Windows::Reset(field_len as usize, palette_len as usize),
+        size,
+        balls,
+        planes,
+        field_base,
+        palette_base,
+        max_iterations,
+    )
+}
+
+enum Windows {
+    Live(Vec<f32>, Vec<f32>),
+    Reset(usize, usize),
+}
+
+fn accumulate(
+    windows: Windows,
     size: u32,
     balls: &[f64],
     planes: &[f64],
@@ -172,9 +224,31 @@ pub fn marching_cubes_field(
     if palette_base > size3 * 3 {
         return Err(MarchingCubesError::Window("palette"));
     }
-    field
-        .try_reserve_exact(palette.len())
-        .map_err(|_| MarchingCubesError::Allocation)?;
+    let (mut output, split) = match windows {
+        Windows::Live(mut field, mut palette) => {
+            let split = field.len();
+            field
+                .try_reserve_exact(palette.len())
+                .map_err(|_| MarchingCubesError::Allocation)?;
+            field.append(&mut palette);
+            (field, split)
+        }
+        Windows::Reset(f, p) => {
+            if f > size3 - field_base {
+                return Err(MarchingCubesError::Window("field"));
+            }
+            if p > 3 * size3 - palette_base {
+                return Err(MarchingCubesError::Window("palette"));
+            }
+            let mut output = Vec::new();
+            output
+                .try_reserve_exact(f + p)
+                .map_err(|_| MarchingCubesError::Allocation)?;
+            output.resize(f + p, 0.0);
+            (output, f)
+        }
+    };
+    let (field, palette) = output.split_at_mut(split);
     let mut remaining = max_iterations;
     let size_number = size as f64;
 
@@ -216,29 +290,23 @@ pub fn marching_cubes_field(
                     let val = strength / (0.000001 + fx * fx + fy2 + fz2) - subtract;
                     if val > 0.0 {
                         let index = y_offset + x;
-                        add_to_window(&mut field, field_base, index, val * sign, "field")?;
+                        add_to_window(field, field_base, index, val * sign, "field")?;
                         let dx = x as f64 - xs;
                         let dy = y as f64 - ys;
                         let dz = z as f64 - zs;
                         let ratio = (dx * dx + dy * dy + dz * dz).sqrt() / radius;
                         let contrib =
                             1.0 - ratio * ratio * ratio * (ratio * (ratio * 6.0 - 15.0) + 10.0);
+                        add_to_window(palette, palette_base, index * 3, red * contrib, "palette")?;
                         add_to_window(
-                            &mut palette,
-                            palette_base,
-                            index * 3,
-                            red * contrib,
-                            "palette",
-                        )?;
-                        add_to_window(
-                            &mut palette,
+                            palette,
                             palette_base,
                             index * 3 + 1,
                             green * contrib,
                             "palette",
                         )?;
                         add_to_window(
-                            &mut palette,
+                            palette,
                             palette_base,
                             index * 3 + 2,
                             blue * contrib,
@@ -277,7 +345,7 @@ pub fn marching_cubes_field(
                         } else {
                             (size2 * coordinate + row * size) + column
                         };
-                        add_to_window(&mut field, field_base, index, val, "field")?;
+                        add_to_window(field, field_base, index, val, "field")?;
                     }
                 }
             }
@@ -285,8 +353,7 @@ pub fn marching_cubes_field(
         }
     }
 
-    field.append(&mut palette);
-    Ok(field)
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -307,6 +374,29 @@ mod tests {
             1_000_000,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn reset_windows_match_live_additions_and_reject_missing_or_excess_cells() {
+        let balls = [0.5, 0.5, 0.5, 0.8, 8.0, 0.2, 0.4, 0.6];
+        let planes = [1.0, 2.0, 12.0];
+        let reset = |f, p, fuel| marching_cubes_field_reset(f, p, 8, &balls, &planes, 0, 192, fuel);
+        let live = run(8, &balls, &planes);
+        let expected = live[..512]
+            .iter()
+            .chain(&live[512 + 192..])
+            .map(|v| v.to_bits());
+        let actual = reset(512, 1344, 1_000_000).unwrap();
+        assert!(actual.into_iter().map(f32::to_bits).eq(expected));
+        assert_eq!(reset(512, 1344, 1), Err(MarchingCubesError::IterationLimit));
+        for (f, p, name) in [
+            (513, 1344, "field"),
+            (512, u32::MAX, "palette"),
+            (512, 1, "palette"),
+        ] {
+            let result = reset(f, p, 1_000_000);
+            assert_eq!(result, Err(MarchingCubesError::Window(name)));
+        }
     }
 
     #[test]
