@@ -194,7 +194,7 @@ struct VOut {
 
 @fragment fn fs_main(inp: VOut) -> @location(0) vec4<f32> {
   let n = normalize(inp.world_n);
-  let curv = f3d_sss_surface_curvature(n, inp.world_p, 0.45);
+  let curv = f3d_sss_surface_curvature(n, inp.world_p, obj.sss_tint.w);
   let l = normalize(scene.light_dir.xyz);
   let v = normalize(scene.cam_pos.xyz - inp.world_p);
   let ndotl = dot(n, l);
@@ -345,7 +345,8 @@ struct VOut {
     {
       name: 'organicSphere',
       geo: makeInterleaved(organicSphereRaw),
-      mat: { metalness: 0.0, thickness: 0.5, attenuationDistance: 0.45, attenuationColor: [1.0, 0.38, 0.22] },
+      // As translucent for its size as a 5 mm fingertip: 0.72 / 1.87 = 5 mm / 13 mm.
+      mat: { metalness: 0.0, thickness: 0.5, attenuationDistance: 1.87, attenuationColor: [1.0, 0.38, 0.22] },
       albedo: [0.90, 0.72, 0.60],
     },
     {
@@ -537,9 +538,51 @@ struct VOut {
     if (d > parityMaxPixelDiff) parityMaxPixelDiff = d;
   }
 
+  // 4. Skin balls of known radius, seen from close up, must select the table row for 1/R in 1/mm
+  // whether the scene is measured in metres or in centimetres.
+  async function skinCurvatureRows() {
+    const N = 64;
+    const module = device.createShaderModule({ code: emitPennerSssWgsl(1, 0, 1) + \`
+@group(0) @binding(0) var<uniform> ball: vec4<f32>; // radius, attenuation distance
+struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
+@vertex fn vs_ball(@builtin(vertex_index) i: u32) -> BallOut {
+  let c = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u)) * 2.0 - 1.0;
+  return BallOut(vec4<f32>(c, 0.0, 1.0), c * 0.25);
+}
+@fragment fn fs_ball(v: BallOut) -> @location(0) vec4<f32> {
+  let n = vec3<f32>(v.uv, sqrt(1.0 - dot(v.uv, v.uv)));
+  return vec4<f32>(f3d_sss_surface_curvature(n, n * ball.x, ball.y), 0.0, 0.0, 1.0);
+}\` });
+    const pipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs_ball' },
+      fragment: { module, entryPoint: 'fs_ball', targets: [{ format: 'r32float' }] },
+    });
+    const target = device.createTexture({ size: [N, N, 1], format: 'r32float', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+    const uniform = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const back = device.createBuffer({ size: 256 * N, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniform } }] });
+    const rows = [];
+    for (const [unit, perMetre] of [['m', 1], ['cm', 100]]) for (const radiusMm of [5, 20, 80, 300]) {
+      device.queue.writeBuffer(uniform, 0, new Float32Array([radiusMm / 1000 * perMetre, 0.013 * perMetre, 0, 0]));
+      const e = device.createCommandEncoder();
+      const p = e.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
+      p.setPipeline(pipeline); p.setBindGroup(0, group); p.draw(3); p.end();
+      e.copyTextureToBuffer({ texture: target }, { buffer: back, bytesPerRow: 256, rowsPerImage: N }, [N, N, 1]);
+      device.queue.submit([e.finish()]);
+      await back.mapAsync(GPUMapMode.READ);
+      const curvature = new Float32Array(back.getMappedRange())[(N / 2) * 64 + N / 2];
+      back.unmap();
+      rows.push({ unit, radiusMm, curvature, expected: 1 / radiusMm });
+    }
+    return rows;
+  }
+  const skinRows = await skinCurvatureRows();
+
   const report = {
     ok: true,
     gpuErrors,
+    skinRows,
     weakMapSingleAlloc,
     wedge: { wedgeThin, wedgeMid, wedgeThick },
     foliage: { foliageStudio, foliageParity },
@@ -634,6 +677,10 @@ async function main() {
   assert.equal(report.ok, true, report.error ?? 'E2E failed');
   assert.deepEqual(report.gpuErrors, [], `GPU errors: ${report.gpuErrors.join('; ')}`);
   assert.equal(report.weakMapSingleAlloc, true, 'Penner LUT must allocate once per GPUDevice (16 KB) and return null under parity');
+  assert.equal(report.skinRows.length, 8);
+  for (const { unit, radiusMm, curvature, expected } of report.skinRows) {
+    assert.ok(Math.abs(curvature / expected - 1) < 0.05, `${radiusMm} mm skin ball in ${unit}: curvature ${curvature}, expected ${expected} per mm`);
+  }
   assert.ok(
     report.wedge.wedgeThin.luma > report.wedge.wedgeMid.luma + 20 &&
     report.wedge.wedgeMid.luma > report.wedge.wedgeThick.luma + 10 &&

@@ -305,10 +305,12 @@ export function emitPennerSssWgsl(group, lutBinding, samplerBinding) {
 @group(${group}) @binding(${lutBinding}) var f3d_penner_sss_lut: texture_2d<f32>;
 @group(${group}) @binding(${samplerBinding}) var f3d_penner_sss_sampler: sampler;
 
-fn f3d_sss_surface_curvature(world_n: vec3<f32>, world_p: vec3<f32>, scale: f32) -> f32 {
+// The table's rows are 1/R in 1/mm of skin. Skin's attenuation distance is about 13 mm, so the
+// material's own distance carries the scale of the scene, whatever its unit.
+fn f3d_sss_surface_curvature(world_n: vec3<f32>, world_p: vec3<f32>, attenuation_dist: f32) -> f32 {
   let dn = length(fwidth(world_n));
-  let dp = max(length(fwidth(world_p)), 1e-4);
-  return clamp((dn / dp) * scale, 0.0, 1.0);
+  let dp = max(length(fwidth(world_p)), 1e-7);
+  return clamp((dn / dp) * attenuation_dist / 13.0, 0.0, 1.0);
 }
 
 fn f3d_penner_wrapped_diffuse(

@@ -550,9 +550,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // The enhanced canvas has its own previous-position streams. Only select
   // them for ordinary draws the fixed owner can admit from their first use.
   // Node features, callbacks and existing upload owners keep their precedence.
+  // The fixed physical path shades clearcoat and authored IOR and specular.
+  // Every other physical feature, and any value it rejects, stays native.
+  const fixedPhysical = m => m.isMeshPhysicalMaterial !== true || !nativeMaterialFeatures(m) &&
+    m.ior > 0 && m.specularIntensity >= 0 && m.clearcoat >= 0 && m.clearcoat <= 1;
   const visualMotion = (object, materials) => {
     if (!preferFixedVisualPipeline || !object.isMesh || object.isBatchedMesh || object.morphTexture ||
-        materials.some(m => !m?.isMeshStandardMaterial || m.isMeshPhysicalMaterial || m.wireframe ||
+        materials.some(m => !m?.isMeshStandardMaterial || !fixedPhysical(m) || m.wireframe ||
           m.transparent || m.isNodeMaterial) ||
         attributeOwners(object).some(owner => bundles?.hasGeometryHistory?.(owner) ||
           owner.isStorageBufferAttribute || owner.isStorageInstancedBufferAttribute)) return false;

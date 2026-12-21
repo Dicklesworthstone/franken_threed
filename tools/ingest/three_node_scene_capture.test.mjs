@@ -1011,6 +1011,32 @@ test('WebGPU Studio keeps ranged surface maps on the fixed owner without consumi
   for (const lease of frame.bundleGeometries) lease.release();
 });
 
+test('Studio keeps skinned skin, wet eyes and enamel on the fixed owner and leaves other physical features native', t => {
+  // The fixed owner holds skin scattering and skinned motion vectors. One
+  // coated eye used to move a whole person onto the native pipeline.
+  const drawnBy = parameters => {
+    const f = rig(t);
+    f.renderer.isWebGPURenderer = true;
+    f.renderer.backend.capabilities = {getUniformBufferLimit: () => 65536};
+    const geometry = new THREE.PlaneGeometry(), count = geometry.attributes.position.count;
+    geometry.setAttribute('skinIndex', new THREE.Uint16BufferAttribute(new Uint16Array(4 * count), 4));
+    geometry.setAttribute('skinWeight', new THREE.Float32BufferAttribute(
+      Array.from({length: 4 * count}, (_, i) => i % 4 ? 0 : 1), 4));
+    const mesh = new THREE.SkinnedMesh(geometry, new THREE.MeshPhysicalMaterial(parameters)), bone = new THREE.Bone();
+    mesh.add(bone); f.scene.add(mesh); mesh.bind(new THREE.Skeleton([bone]));
+    let native = false;
+    const frame = f.capture({preferFixedVisualPipeline: true, webgpuMaps: true, bundles: f.bundles,
+      renderLists: {opaque: true, transparent: true}, getPrograms() { native = true; return f.owner; }});
+    for (const lease of frame?.bundleGeometries ?? []) lease.release();
+    return native ? 'native' : 'fixed';
+  };
+  for (const parameters of [{ior: 1.397, thickness: .0025, attenuationDistance: .013},
+    {ior: 1.376, clearcoat: .31, clearcoatRoughness: .15}, {clearcoat: .19}, {specularIntensity: .5}])
+    assert.equal(drawnBy(parameters), 'fixed', JSON.stringify(parameters));
+  for (const parameters of [{sheen: 1}, {iridescence: 1}, {retroreflectivity: .5}, {clearcoat: 2}, {ior: 0}])
+    assert.equal(drawnBy(parameters), 'native', JSON.stringify(parameters));
+});
+
 test('ready ordinary 2D maps select the native sampled owner on their first compile and retain companion history', t => {
   const f = rig(t), map = new THREE.DataTexture(new Uint8Array(16).fill(128), 2, 2);
   map.needsUpdate = true; f.renderer.isWebGPURenderer = true;
