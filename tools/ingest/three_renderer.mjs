@@ -1010,7 +1010,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       this._activeCubeFace = 0;
       this._activeMipmapLevel = 0;
       this._targetLifetime = new AbortController();
-      this._targets = createThreeRenderTargets(THREE, {getDevice: () => this._device, flipY: targetTextureFlipY});
+      this._targets = createThreeRenderTargets(THREE, {getDevice: () => this._device, flipY: targetTextureFlipY, info: this.info});
       this._passSnapshots = createThreePassSnapshots(THREE, {targets: this._targets});
       this._passInstances = createThreePassInstances(THREE, {maxBytes: sceneLimits.maxInstanceBytes ?? 128 * 1024 * 1024,
         maxMeshes: sceneLimits.maxInstanceMeshes ?? Math.min(maxBindings, 4096)});
@@ -2087,7 +2087,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     initRenderTarget(target) {
       if (this._initialized === false)
         throw new Error('THREE.Renderer: .initRenderTarget() called before the backend is initialized. Use "await renderer.init();" before using this method.');
-      this._targets.ensure(this._targets.capture(target, {initialize: true}));
+      const entry = this._targets.capture(target, {initialize: true});
+      this._targets.updateSourceTextures(entry);
+      this._targets.ensure(entry);
     }
     setRenderTarget(renderTarget, activeCubeFace = 0, activeMipmapLevel = 0) {
       if (renderTarget !== null) inspectThreeRenderTargetMip(this._targets.capture(renderTarget).shape,
@@ -2988,6 +2990,8 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       backgroundState, canvasTarget = this.getCanvasTarget(), sourceTarget = destination === this ? null : destination.target,
       mipLevel = 0, face = 0, sourceFace = face, sourceCanvasOutput = false, onBeginRender = null}) {
       const target = destination === this ? null : destination.target;
+      // compileAsync updates attachment identities without beginning a pass.
+      if (target && !captureCameras) this._targets.updateSourceTextures(destination);
       const stencilAttachment = target ? destination.shape.depthAttachment && destination.shape.depthFormat?.endsWith('-stencil8') === true : this.stencil;
       let sourceRaster = this._nodeRaster.get(stencilAttachment);
       if (!sourceRaster) { sourceRaster = createThreeSceneRaster(THREE, {stencilAttachment, fail}).program; this._nodeRaster.set(stencilAttachment, sourceRaster); }
@@ -3577,7 +3581,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         if (this._shaderEncodedOutput) memory.geometries = d.geometryCount;
         memory.attributesSize = d.geometryBytes + d.instanceBytes + d.deformationBytes;
         memory.uniformBuffersSize = d.rendererBytes;
-        memory.renderTargets = this._targets.size;
+        memory.renderTargets = this._shaderEncodedOutput ? this._targets.size : this._targets.initializedCount;
         memory.total = memory.attributesSize + memory.uniformBuffersSize + this._targets.allocatedBytes + memory.readbackBuffersSize +
           memory.indexAttributesSize + memory.storageAttributesSize + memory.indirectStorageAttributesSize;
       }

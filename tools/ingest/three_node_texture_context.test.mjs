@@ -164,6 +164,19 @@ test('texture context chains retain source child precedence and reject unsupport
   assert.throws(()=>inspectThreeLightingContext(T,N.context(data)),{code:'THREE_NODE_PROGRAM_GRAPH'});assert.equal(calls,0);
 });
 
+test('renderer context keys preserve lazy UUIDs across inspection, replacement and version changes',()=>{
+  const empty=N.context(),child=N.context({getUV:()=>N.vec2(0)}),parent=N.context(child);
+  assert.equal(inspectThreeLightingContext(T,empty),null);
+  const cacheKey=node=>inspectThreeLightingContext(T,node,'GRAPH',false);
+  assert.notEqual(cacheKey(empty),cacheKey(N.context()));
+  const before=cacheKey(parent);
+  assert.equal(cacheKey(parent),before);
+  assert.notEqual(cacheKey(N.context(child)),before);
+  child.needsUpdate=true;
+  assert.notEqual(cacheKey(parent),before);
+  for(const node of [empty,parent,child])assert.equal(node._uuid,null);
+});
+
 test('native PassNode admission retains its source texture context and versioned composition owner',t=>{
   const f=fixture(t),pass=N.pass(f.scene,f.camera),context=N.context({getUV:()=>N.vec2(.25,.75),getTextureLevel:()=>N.float(1),forceUVContext:true});
   pass.contextNode=context;t.after(()=>pass.dispose());

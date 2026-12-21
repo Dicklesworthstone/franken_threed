@@ -135,7 +135,9 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
           !(property === 'value' && index === 'modelViewMatrix' && childNode === three.TSL?.highpModelViewMatrix) &&
           !(property === 'value' && index === 'modelNormalViewMatrix' && childNode === three.TSL?.highpModelNormalViewMatrix))
         fail('Native lighting contexts cannot carry additional context graphs', code);
-    signature.push([node.uuid, node.version, hooks]);
+    // RenderObject keys the numeric node ID. Reading the lazy UUID here would
+    // advance the application's random stream even for an empty context.
+    signature.push([node.id, node.version, hooks]);
     node = child;
   }
   // Source RenderObject keys renderer context identity/version, not these

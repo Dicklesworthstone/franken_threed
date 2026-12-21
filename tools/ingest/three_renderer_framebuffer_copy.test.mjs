@@ -7,6 +7,7 @@ import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {RectAreaLightTexturesLib} from './fixtures/three_rect_area_light.mjs';
 import SourceTextures from '../../upstream/three.js/src/renderers/common/Textures.js';
+import SourceInfo from '../../upstream/three.js/src/renderers/common/Info.js';
 const N = THREE.TSL;
 
 async function fixture(t, options = {}, initialize = true) {
@@ -72,6 +73,52 @@ const sampled = draw => [...draw.groups.values()].flatMap(({group}) => group.ent
   .map(entry => entry.resource?.texture).filter(Boolean);
 const uniformValues = draw => [...draw.contents.values()].flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
 
+
+test('ordinary target color versions and implicit depth follow pinned Inspector state at render boundaries', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+  const mesh = f.mesh(new THREE.MeshBasicNodeMaterial());
+  const source = new SourceInfo();
+  const textures = new SourceTextures({}, {createTexture() {}, destroyTexture() {}, delete() {}}, source);
+  const snapshot = (info, target) => [target.texture.version, target.texture.source.version,
+    info.memory.renderTargets, info.memory.textures, info.memory.texturesSize, info.memoryMap.get(target.texture)];
+  const unused = new THREE.RenderTarget(8, 8);
+  renderer.setRenderTarget(unused);
+  t.after(() => unused.dispose());
+  for (const options of [{type: THREE.HalfFloatType, samples: 4}, {stencilBuffer: true}, {depthBuffer: false}]) {
+    const target = new THREE.RenderTarget(16, 16, options), reference = new THREE.RenderTarget(16, 16, options);
+    renderer.setRenderTarget(target);
+    let before, during;
+    scene.onBeforeRender = () => { before = snapshot(renderer.info, target); };
+    mesh.onBeforeRender = () => { during = snapshot(renderer.info, target); };
+    for (const width of [16, 16, 9]) {
+      for (const rt of [reference, target]) rt.setSize(width, 16);
+      const expectedBefore = snapshot(source, reference);
+      textures.updateRenderTarget(reference);
+      renderer.render(scene, camera);
+      assert.deepEqual(before, expectedBefore);
+      assert.deepEqual(during, snapshot(source, reference));
+      assert.equal(target.depthTexture, null);
+      await renderer.waitForGPU();
+      assert.deepEqual(snapshot(renderer.info, target), during);
+    }
+    renderer.setRenderTarget(null);
+    reference.dispose(); target.dispose();
+    assert.deepEqual(snapshot(renderer.info, target), snapshot(source, reference));
+    for (let i = 0; i < 2; i++) {
+      textures.updateRenderTarget(reference);
+      renderer.initRenderTarget(target);
+      assert.deepEqual(snapshot(renderer.info, target), snapshot(source, reference));
+    }
+    reference.dispose(); target.dispose();
+    renderer.setRenderTarget(target);
+    textures.updateRenderTarget(reference);
+    await renderer.compileAsync(scene, camera);
+    assert.deepEqual(snapshot(renderer.info, target), snapshot(source, reference));
+    renderer.setRenderTarget(null);
+    reference.dispose(); target.dispose();
+  }
+});
 
 test('cold public canvas copy stays between producer and sampled consumer', async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;

@@ -433,7 +433,7 @@ const DEPTH_FLIP_WGSL = (flipY, comparison = false) => `
 }`;
 
 /** getDevice is lazy so selecting a target before renderer.init() performs no GPU work. */
-export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, maxBytes = 512 * 1024 * 1024, flipY = true} = {}) {
+export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, maxBytes = 512 * 1024 * 1024, flipY = true, info = null} = {}) {
   if (typeof getDevice !== 'function' || !positive(maxTargets) || !positive(maxBytes) || typeof flipY !== 'boolean')
     fail('OPTIONS', 'Invalid target owner options');
   const entries = new Map(), pipelines = new Map(), preserved = new Set(), retiring = new Set(), nativeResizes = new WeakMap();
@@ -492,6 +492,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   function retire(entry) {
     if (!entry.alive) return;
+    forgetSourceTextures(entry);
     entry.alive = false;
     entry.lifetime.abort(new ThreeRenderTargetError('STALE', 'Source render target disposed or replaced'));
     entry.target.removeEventListener('dispose', entry.onDispose);
@@ -549,6 +550,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           shape.depthFormat === entry.shape.depthFormat &&
           shape.sampleCount === entry.shape.sampleCount && (entry.historyGroup || shape.generateMipmaps === entry.shape.generateMipmaps)) {
         resize.event = event;
+        forgetSourceTextures(entry);
         // Capture leases can end before submitted GPU validation/fence
         // observers. Keep their generation alive until collect() has awaited
         // both owners, even when no queued consumer still retains a lease.
@@ -864,10 +866,59 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // The classic WebGL renderer instead always resolves its render() colors.
   function captureResolvePolicy(entry, {mipLevel = 0, face = 0} = {}) {
     assertCurrent(entry); inspectThreeRenderTargetMip(entry.shape, mipLevel, face);
+    updateSourceTextures(entry);
     if (flipY || entry.shape.sampleCount === 1) return true;
     const key = `${face}/${mipLevel}`;
     if (!entry.resolvePolicies.has(key)) entry.resolvePolicies.set(key, entry.target.resolveColorBuffer === true);
     return entry.resolvePolicies.get(key);
+  }
+  // r186 Textures.updateRenderTarget runs after scene hooks and sorting, before
+  // object callbacks. The source descriptors belong to this dispose epoch even
+  // when the underlying WebGPU allocation outlives it for queued readers.
+  function updateSourceTextures(entry) {
+    if (!info || flipY || entry.sourceTextures) return;
+    const {shape, target} = entry;
+    if (preserved.has(entry) || entry.historyGroup || nativePasses.has(target) ||
+        shape.cube || shape.volume || shape.array || shape.depthTexture || shape.colors.length !== 1 ||
+        shape.generateMipmaps || shape.authoredMipLevelCount || shape.mipLevelCount !== 1) return;
+    const {texture, width, height, baseColorBytes} = shape;
+    let depth = null;
+    if (shape.depthAttachment) {
+      depth = new three.DepthTexture();
+      depth.format = target.stencilBuffer ? three.DepthStencilFormat : three.DepthFormat;
+      depth.type = target.stencilBuffer ? three.UnsignedInt248Type : three.UnsignedIntType;
+      depth.renderTarget = target;
+      depth.isArrayTexture = false;
+      Object.assign(depth.image, {width, height, depth: 1});
+      // Initial size and initial sample count each invalidate source depth.
+      depth.needsUpdate = true;
+      depth.needsUpdate = true;
+    }
+    texture.needsUpdate = true;
+    shape.colors[0].sourceVersion = shape.sourceVersion = texture.version;
+    // Info counts the source images once, independently of MSAA storage.
+    const {memory, memoryMap} = info;
+    const bytes = baseColorBytes + (depth ? width * height * 4 : 0);
+    memoryMap.set(texture, baseColorBytes);
+    if (depth) memoryMap.set(depth, bytes - baseColorBytes);
+    memory.renderTargets++;
+    memory.textures += depth ? 2 : 1;
+    memory.texturesSize += bytes;
+    memory.total += bytes;
+    entry.sourceTextures = {memoryMap, texture, depth, bytes};
+  }
+  function forgetSourceTextures(entry) {
+    const images = entry.sourceTextures;
+    if (!images) return;
+    entry.sourceTextures = null;
+    const {memory, memoryMap} = info;
+    if (images.memoryMap !== memoryMap) return; // Info.dispose already reset it.
+    memoryMap.delete(images.texture);
+    if (images.depth) memoryMap.delete(images.depth);
+    memory.renderTargets--;
+    memory.textures -= images.depth ? 2 : 1;
+    memory.texturesSize -= images.bytes;
+    memory.total -= images.bytes;
   }
   function budget(bytes) {
     if (bytes > maxBytes - allocatedBytes) fail('BUDGET', 'Render targets exceed their shared byte budget');
@@ -1471,7 +1522,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     }
   }
   return {
-    capture, ensure, assertCurrent, bindingsFor, retainGeneration, registerNativePass, captureResolvePolicy,
+    capture, ensure, assertCurrent, bindingsFor, retainGeneration, registerNativePass, captureResolvePolicy, updateSourceTextures,
     markDepthInitialized(entry) {
       assertCurrent(entry);
       // Source depth initialization belongs to the target's dispose epoch,
@@ -1745,6 +1796,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     },
     copyDepth(source, destination, options = {}) { return copyTarget(source, destination, options, true); },
     get allocatedBytes() { return allocatedBytes; }, get size() { return allEntries().size; },
+    // A selection alone and older, still-queued resize generations are not
+    // separate live targets in the source Inspector.
+    get initializedCount() {
+      let count = 0;
+      for (const entry of entries.values()) if (entry.sourceTextures || entry.storage) count++;
+      return count;
+    },
     render(entry, callback, {mipLevel = 0, face = 0, generateMipmaps = false, generateColorMipmaps = null, resolveColor = captureResolvePolicy(entry, {mipLevel, face})} = {}) {
       assertCurrent(entry); inspectThreeRenderTargetMip(entry.shape, mipLevel, face);
       if (typeof resolveColor !== 'boolean') fail('OPTIONS', 'Color resolution requires a captured boolean');
