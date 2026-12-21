@@ -1669,9 +1669,12 @@ test('automatic Studio keeps projected shadow depth and PCSS current across larg
     import * as T from 'three/legacy';
     const renderer = new T.WebGLRenderer(), scene = new T.Scene();
     renderer.setSize(192,144);
+    document.body.appendChild(renderer.domElement);
     renderer.toneMappingExposure = 1.1;
     const eye = new T.PerspectiveCamera(45,4/3,.1,30), other = eye.clone();
-    const box = new T.Mesh(new T.BoxGeometry(),new T.MeshStandardMaterial({color:0x374263}));
+    // A subdivided box is a prop. Two architectural panels would also
+    // accumulate progressive room light between the otherwise equal frames.
+    const box = new T.Mesh(new T.BoxGeometry(1,1,1,2),new T.MeshStandardMaterial({color:0x374263}));
     const wall = new T.Mesh(new T.PlaneGeometry(10,8),new T.MeshStandardMaterial());
     const sun = new T.DirectionalLight(0xffffff,2);
     scene.add(box,wall,sun,sun.target,new T.AmbientLight(0xffffff,.2));
@@ -1682,9 +1685,9 @@ test('automatic Studio keeps projected shadow depth and PCSS current across larg
       camera.position.set(x+(second?-3:3),1,6); camera.lookAt(x,0,0);
       sun.shadow.needsUpdate=force;
       renderer.render(scene,camera);
-      return renderer.waitForGPU();
+      return renderer.waitForGPU?.();
     }
-    export {sun};
+    export {sun,eye,other};
     export const stats=()=>renderer.info.f3d;
   `);
   const result = await buildApplication(a.entry, a.out);
@@ -1692,16 +1695,17 @@ test('automatic Studio keeps projected shadow depth and PCSS current across larg
   assert.equal(result.visualPreset.pipeline, 'forward-studio');
   const browser = await openStudioApp(t,a.out);
   const shot = await browser.evaluate(`(async()=>{
-    const {draw,stats,sun}=await import('./main.js');
+    const {draw,stats,sun,eye,other}=await import('./main.js');
     const ctx=new OffscreenCanvas(192,144).getContext('2d');
     const create=GPUDevice.prototype.createTexture, submit=GPUQueue.prototype.submit;
     const acquire=GPUCanvasContext.prototype.getCurrentTexture, compute=GPUCommandEncoder.prototype.beginComputePass;
     const errors=[],views=new WeakSet(),render=GPUCommandEncoder.prototype.beginRenderPass;
-    let device,map,canvas,depths=0,tiles=0,presented=0;
+    let device,map,canvas,depths=0,tiles=0,presented=0,queued;
+    const pixels=()=>ctx.getImageData(0,0,192,144).data;
     GPUCanvasContext.prototype.getCurrentTexture=function(){canvas=this.canvas;return acquire.call(this)};
     GPUQueue.prototype.submit=function(commands){
       submit.call(this,commands);
-      if(canvas){ctx.drawImage(canvas,0,0);canvas=null;presented++;}
+      if(canvas){ctx.drawImage(canvas,0,0);canvas=null;presented++;queued?.push(pixels());}
     };
     GPUDevice.prototype.createTexture=function(d){
       const tex=create.call(this,d);
@@ -1731,7 +1735,7 @@ test('automatic Studio keeps projected shadow depth and PCSS current across larg
       'if(all(p.xy<n)){a[p.y*n.x+p.x]=textureLoad(z,vec2i(p.xy),0);}}';
     const pipe=device.createComputePipeline({layout:'auto',compute:{module:device.createShaderModule({code}),entryPoint:'main'}});
     async function frame(...args){
-      const before=depths, count=presented;
+      const before=depths, count=presented, reductions=tiles;
       await draw(...args);
       if(presented!==count+1)throw Error('expected one display per frame');
       const enc=device.createCommandEncoder(),pass=enc.beginComputePass();
@@ -1741,31 +1745,98 @@ test('automatic Studio keeps projected shadow depth and PCSS current across larg
       enc.copyBufferToBuffer(data,0,read,0,size);device.queue.submit([enc.finish()]);
       await read.mapAsync(GPUMapMode.READ);
       const z=new Float32Array(read.getMappedRange()).slice();read.unmap();
-      return {passes:depths-before,z,rgb:ctx.getImageData(0,0,192,144).data};
+      return {passes:depths-before,tiles:tiles-reductions,z,rgb:pixels()};
     }
     const diff=(a,b)=>{let n=0;for(let i=0;i<a.length;i++)if(a[i]!==b[i])n++;return n};
-    const rows=[];
+    const rows=[],controls=[];
+    const crop=(a,b)=>{
+      let x0=192,x1=-1,y0=144,y1=-1,max=0;
+      for(let i=0;i<a.length;i++)if(a[i]!==b[i]){
+        const x=(i>>2)%192,y=Math.floor(i/768);
+        x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
+        max=Math.max(max,Math.abs(a[i]-b[i]));
+      }
+      return {rect:[x0,y0,x1,y1],max};
+    };
     for(const x of [0,2**24])for(const light of [false,true]){
       const base=await frame(x,0,light,true);
       for(const dx of [.5,-.5,2]){
         const a=await frame(x,dx,light), b=await frame(x,dx,light,true), c=await frame(x,dx,light);
-        rows.push({x,dx,light,passes:[a.passes,b.passes,c.passes],motion:diff(base.z,a.z),image:diff(base.rgb,a.rgb),
+        rows.push({x,dx,light,passes:[a.passes,b.passes,c.passes],tiles:[a.tiles,b.tiles,c.tiles],
+          motion:diff(base.z,a.z),image:diff(base.rgb,a.rgb),
           errors:[diff(a.z,b.z),diff(a.z,c.z),diff(a.rgb,b.rgb),diff(a.rgb,c.rgb)]});
       }
+      if(light)continue;
+      // Same geometry on screen, only the old vs new depth can change
+      // the pixels. The second camera must see its own pose in queue order.
+      sun.shadow.autoUpdate=false;
+      const old=await frame(x,0,false,true), frozen=await frame(x,.5,false);
+      sun.shadow.autoUpdate=true;
+      const fresh=await frame(x,.5,false), forced=await frame(x,.5,false,true);
+      const otherView=await frame(x,-.5,false,true,true);
+      queued=[];
+      const start=depths;
+      await Promise.all([draw(x,.5,false),draw(x,-.5,false,false,true)]);
+      const images=queued,passes=depths-start;
+      queued=null;
+      const matrices=[eye,other,sun.shadow.camera].map(c=>c.matrixWorldInverse.elements.slice());
+      const empty=await frame(x,20,true);
+      controls.push({x,receiver:crop(frozen.rgb,fresh.rgb),hold:[old.passes,frozen.passes,fresh.passes],
+        queue:[passes,images.length],matrices,
+        errors:[diff(old.z,frozen.z),diff(fresh.z,forced.z),diff(fresh.rgb,forced.rgb),
+          diff(images[0],forced.rgb),diff(images[1],otherView.rgb)],clear:empty.z.every(z=>z===1)});
     }
     data.destroy();read.destroy();
-    return {rows,errors,tiles,route:stats().route,pipeline:stats().visualPreset.pipeline,width:map.width,meta:stats().visualPreset};
+    const {pipeline,shadowFilter,staging,exposureLocked}=stats().visualPreset;
+    return {rows,controls,errors,route:stats().route,pipeline,width:map.width,shadowFilter,exposureLocked,staging};
   })()`);
   t.diagnostic(JSON.stringify(shot));
   assert.equal(shot.route,'general-webgpu');
   assert.equal(shot.pipeline,'forward-studio');
+  assert.equal(shot.shadowFilter,'pcss');
+  assert.equal(shot.staging.shadows.synthesized,true);
+  assert.equal(shot.staging.shadows.cascades,1);
+  assert.equal(shot.exposureLocked,true);
+  assert.equal(shot.width,1024);
   assert.deepEqual(shot.errors,[]);
   assert.equal(shot.rows.length,12);
   for(const row of shot.rows){
     assert.deepEqual(row.passes,[1,1,0]);
+    assert.deepEqual(row.tiles,[0,0,1]);
     assert.ok(row.motion>0);
+    if(!row.light)assert.ok(row.image>0);
     assert.deepEqual(row.errors,[0,0,0,0]);
   }
+  assert.equal(shot.controls.length,2);
+  for(const row of shot.controls){
+    assert.deepEqual(row.hold,[1,0,1]);
+    assert.deepEqual(row.queue,[2,2]);
+    assert.ok(row.receiver.max>10);
+    assert.equal(row.clear,true);
+    assert.deepEqual(row.errors,[0,0,0,0,0]);
+  }
+  // Pinned WebGL, with no synthetic shadow. Check the public scene really
+  // resolves these translations, independently of our depth and output.
+  const out=path.join(a.dir,'parity');
+  const parity=await buildApplication(a.entry,out,{visualPreset:'parity'});
+  assert.equal(parity.rendererRoute,undefined);
+  const native=await openStudioApp(t,out);
+  const control=await native.evaluate(`(async()=>{
+    const {draw,stats}=await import('./main.js');
+    const gl=document.querySelector('canvas').getContext('webgl2');
+    const read=(x,dx)=>{
+      draw(x,dx,false);
+      const pixels=new Uint8Array(192*144*4);
+      gl.readPixels(0,0,192,144,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+      return pixels;
+    };
+    const changes=[0,2**24].map(x=>{
+      const base=read(x,0);
+      return [.5,-.5,2].map(dx=>read(x,dx).some((v,i)=>v!==base[i]));
+    });
+    return {native:gl instanceof WebGL2RenderingContext && !stats(),changes,error:gl.getError()};
+  })()`);
+  assert.deepEqual(control,{native:true,changes:[[true,true,true],[true,true,true]],error:0});
 });
 
 test('automatic Studio doorway keeps the forward path through moving light and camera changes', {
