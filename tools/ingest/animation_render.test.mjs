@@ -209,10 +209,13 @@ const frame = (draws, overrides = {}) => ({
   ...overrides,
 });
 
-test("deferred plain pipelines share first use and retry a rejected variant without publishing a mesh", async t => {
+for (const visualQuality of [null, {forwardStudio: true}])
+test(`deferred plain pipelines share first use and retry an unpublished variant (${visualQuality ? "Studio" : "parity"})`, async t => {
   const d = deviceSpy(), create = d.createRenderPipelineAsync;
-  const r = await createGpuAnimationRenderer(d, {deferDrawArena: true});
+  const r = await createGpuAnimationRenderer(d, {deferDrawArena: true, visualQuality});
   t.after(() => r.dispose());
+  r.render(frame([]));
+  assert.equal(d.buffers.length, 0);
   assert.equal(d.pipelines.length, 0);
   const failure = deferred();
   d.createRenderPipelineAsync = desc => {
@@ -220,6 +223,7 @@ test("deferred plain pipelines share first use and retry a rejected variant with
     return d.pipelines.length === 1 ? failure.promise : pipeline;
   };
   const waiting = [r.addMesh(gpu()), r.addMesh(gpu())];
+  assert.equal(d.buffers.length, 1);
   assert.equal(d.pipelines.length, 6);
   failure.reject(new Error("first pipeline failed"));
   await Promise.all(waiting.map(p => assert.rejects(p, /first pipeline failed/)));
@@ -228,7 +232,7 @@ test("deferred plain pipelines share first use and retry a rejected variant with
   assert.equal(d.pipelines.length, 12);
   r.render(frame([{mesh: a}, {mesh: b}]));
   await r.whenIdle();
-  assert.equal(d.passes[0].draws.length, 2);
+  assert.deepEqual(d.passes.map(p => p.draws.length), [0, 2]);
   assert.equal(d.scopes.length, 0);
 });
 

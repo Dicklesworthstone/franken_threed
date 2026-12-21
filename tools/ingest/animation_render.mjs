@@ -3142,7 +3142,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     if (terminal) throw terminal;
   }
   const motionPipelines = mrtGbuffer ? new WeakSet() : null;
-  const deferFixed = deferDrawArena && visualQuality === null;
+  // Forward Studio can start with only a sky or program draws. These use
+  // their own bindings. Aerial MRT still binds the fixed arena per frame.
+  const deferFixed = deferDrawArena && (visualQuality === null || (visualQuality.forwardStudio === true && !aerialBlendEnabled));
   const hasPalette = fixedMaterials.length > 0;
   function compilePipelines(variantKey) {
     const [variant, geometryKey] = variantKey.split("~");
