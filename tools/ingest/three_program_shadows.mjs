@@ -576,7 +576,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   /** WebGLShadowMap.render for this frame: source-visible effects (shadow cameras,
    * matrices, modelViewMatrix, callbacks, needsUpdate flags) happen now; the
    * returned function submits the recorded depth passes (after texture uploads). */
-  function render(lights, scene, camera, settings, renderer, {passState = null} = {}) {
+  function render(lights, scene, camera, settings, renderer, {passState = null, countSource} = {}) {
     live();
     if (settings.enabled === false) return null;
     if (settings.autoUpdate === false && settings.needsUpdate === false) return null;
@@ -633,7 +633,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
           const geometry = object.geometry;
           object.onBeforeShadow(renderer, object, camera, shadowCamera, geometry, depthMaterial, group);
           // renderBufferDirect(shadowCamera, null, geometry, depthMaterial, object, group)
-          pass.commands.push(...draw(object, depthMaterial, group, shadowCamera, [map.width, map.height, rect[2], rect[3]], passState));
+          pass.commands.push(...draw(object, depthMaterial, group, shadowCamera, [map.width, map.height, rect[2], rect[3]], passState, countSource));
           object.onAfterShadow(renderer, object, camera, shadowCamera, geometry, depthMaterial, group);
         });
         passes.push(pass);
@@ -654,6 +654,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
         fullScreenMesh.material = shadowMaterialHorizontal;
         passes.push({color: m.map.createView(), view: map.faces[0], ...passClear(true, passState), rect: [0, 0, map.width, map.height],
           commands: [blurCommand(blurRecordSync(shadowMaterialHorizontal), shadowMaterialHorizontal, camera, map.width, map.height, passState)]});
+        // WebGLShadowMap draws the same full-screen triangle for each axis.
+        countSource?.('triangles', null, 0, 3, 1, false, 2);
       }
       shadow.needsUpdate = false;
     }
@@ -680,8 +682,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     }
     return ranges;
   }
-  function draw(object, depthMaterial, group, shadowCamera, targetSize, passState) {
-    const entry = recordForSync(depthMaterial, object);
+  function draw(object, depthMaterial, group, shadowCamera, targetSize, passState, countSource) {
+    const {entry, geometry} = recordForSync(depthMaterial, object);
     const record = passRecord(entry, depthMaterial, meshes, passState, false);
     const reflection = record.reflection;
     const uniforms = refresh(depthMaterial);
@@ -709,6 +711,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       meshes.stage(record, {programUniforms: bytes, first, count, programRangeCaptured: batch,
         ...(batch && group ? {programRangeGroup: {start: group.start * rangeFactor, count: group.count * rangeFactor}} : {}),
         frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0, instanceCount}, command);
+      countSource?.(entry.options.topology, geometry, first, count, instanceCount, batch);
       if (batch && commands.length === 0) command.encodeBatch = encodeBatch;
       commands.push(command);
     }
@@ -730,7 +733,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const entry = recordsByProgram.get(compiled.key)?.get(key);
     if (!entry) fail('PREPARE', 'A shadow caster program or binding changed; call prepare()');
     entry.textures = textures;
-    return entry;
+    return {entry, geometry};
   }
   function submit(passes, depthClearValue) {
     updated.clear();

@@ -1708,6 +1708,47 @@ test('Studio retires pool and filtered room bindings when a scene becomes dry or
   }finally{renderer.dispose();}
 });
 
+test('a Studio pool retains opaque replay counts and observable callbacks only while visible',async()=>{
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice();
+  device.limits.maxStorageTexturesPerShaderStage=4;
+  device.createComputePipeline=desc=>({...desc,getBindGroupLayout:()=>({})});
+  const encode=device.createCommandEncoder,work=[];
+  device.createCommandEncoder=()=>({...encode(),copyTextureToBuffer(source){work.push(source.texture.label);},beginComputePass:()=>({
+    setPipeline(p){work.push(p.label);},setBindGroup(){},dispatchWorkgroups(){},end(){}
+  })});
+  const renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(60,2,.1,100);
+  const geometry=new TC.PlaneGeometry(6,6),opaque=new TC.MeshStandardMaterial();
+  const water=new TC.MeshPhysicalMaterial({transmission:1,ior:1.333});
+  const wall=new TC.Mesh(geometry,opaque),pool=new TC.Mesh(geometry,water);
+  pool.rotation.x=-Math.PI/2;
+  camera.position.set(0,1,4);camera.lookAt(0,0,0);
+  scene.add(wall,pool,new TC.DirectionalLight());
+  const trace=[];
+  const draw=async(calls,events)=>{
+    trace.length=0;
+    await renderer.renderAsync(scene,camera);
+    assert.deepEqual([renderer.info.render.calls,renderer.info.render.triangles],[calls,2*calls]);
+    assert.deepEqual(trace,events);
+  };
+  try{
+    await renderer.init();
+    await draw(3,[]);
+    assert.ok(renderer._dispatcher.entry(scene).room.water);
+    assert.ok(work.length>0);
+    opaque.onBeforeRender=r=>trace.push(r.getRenderTarget()?'offscreen':'main');
+    await draw(3,['offscreen','main']);
+    opaque.onBeforeRender=TC.Material.prototype.onBeforeRender;
+    wall.onBeforeRender=r=>trace.push(r.getRenderTarget()?'offscreen':'main');
+    wall.onAfterRender=()=>trace.push('after');
+    await draw(3,['offscreen','after','main','after']);
+    pool.visible=false;
+    await draw(1,['main','after']);
+  }finally{renderer.dispose();geometry.dispose();opaque.dispose();water.dispose();}
+});
+
 test('forward studio reports target transitions and keeps display lighting across data passes', async () => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const Renderer = createWebGLRendererClass(TC, {visualPreset: 'studio', forwardStudio: true});
@@ -2650,6 +2691,62 @@ test('WebGL source counts use accepted ranges and all instances before any Studi
       assert.equal(renderer.info.render.calls,3);
     }finally{line.dispose();points.dispose();}
   }finally{renderer.dispose();boxes.dispose();geometry.dispose();material.dispose();}
+});
+
+test('WebGL counts requested caster draws across shadow reuse and excludes private Studio passes', async () => {
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(45,2,.1,100);
+  const box=new TC.Mesh(new TC.BoxGeometry(),new TC.MeshStandardMaterial()),sun=new TC.DirectionalLight();
+  camera.position.z=4;sun.position.set(1,2,3);
+  box.castShadow=box.receiveShadow=sun.castShadow=true;
+  scene.add(box,sun);
+  const draw=async()=>{
+    await renderer.renderAsync(scene,camera);
+    const {calls,triangles}=renderer.info.render;
+    return [calls,triangles];
+  };
+  try{
+    await renderer.init();
+    renderer.shadowMap.enabled=true;
+    const depthPasses=()=>device.passes.filter(p=>p.desc.label==='f3d-three-shadow').length;
+    renderer.shadowMap.autoUpdate=false;
+    sun.shadow.needsUpdate=true;
+    assert.deepEqual(await draw(),[1,12],'a frozen first frame has no published depth');
+    assert.equal(depthPasses(),0);
+    assert.equal(sun.shadow.needsUpdate,true);
+    sun.shadow.autoUpdate=sun.shadow.needsUpdate=false;
+    renderer.shadowMap.needsUpdate=true;
+    assert.deepEqual(await draw(),[1,12],'an idle light can skip the first renderer refresh');
+    assert.equal(depthPasses(),0);
+    assert.equal(renderer.shadowMap.needsUpdate,false);
+    renderer.shadowMap.autoUpdate=sun.shadow.autoUpdate=true;
+    assert.deepEqual(await draw(),[2,24]);
+    assert.deepEqual(await draw(),[2,24],'a physical cache hit is still a source shadow update');
+    const before=depthPasses();
+    renderer.shadowMap.autoUpdate=false;
+    box.position.x=.25;
+    sun.shadow.needsUpdate=true;
+    assert.deepEqual(await draw(),[1,12]);
+    assert.equal(depthPasses(),before);
+    assert.equal(sun.shadow.needsUpdate,true,'a global freeze leaves the light request pending');
+    renderer.shadowMap.needsUpdate=true;
+    assert.deepEqual(await draw(),[2,24]);
+    assert.equal(depthPasses(),before+1);
+    assert.equal(renderer.shadowMap.needsUpdate,false);
+    assert.equal(sun.shadow.needsUpdate,false);
+    assert.deepEqual(await draw(),[1,12]);
+    renderer.shadowMap.autoUpdate=true;
+    sun.shadow.autoUpdate=false;
+    assert.deepEqual(await draw(),[1,12]);
+    sun.shadow.needsUpdate=true;
+    assert.deepEqual(await draw(),[2,24]);
+    assert.deepEqual(await draw(),[1,12]);
+    sun.shadow.autoUpdate=true;
+    renderer.shadowMap.enabled=false;
+    assert.deepEqual(await draw(),[1,12],'private Studio shadow work stays outside WebGLInfo');
+  }finally{renderer.dispose();sun.shadow.dispose();box.geometry.dispose();box.material.dispose();}
 });
 
 test('Studio projects distinct poses once per caster change and skips authored lighting',async()=>{

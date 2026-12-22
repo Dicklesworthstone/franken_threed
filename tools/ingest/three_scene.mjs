@@ -1155,13 +1155,22 @@ export async function createGpuThreeScene(device,scene,{
       // the original transmission path, including their opaque replay.
       const surfaces=activeNodes.filter(hasTransmission);
       const o=surfaces[0],m=sourceMaterial(o);
+      // Opaque hooks observe the offscreen target and can change the next
+      // draw. Keep the original replay whenever those effects are possible.
+      const hooked=m=>m && materialState(m).onBeforeRender!==three.Material.prototype.onBeforeRender;
+      const needsReplay=other=>{
+        if(other===o)return false;
+        const material=roomMaterial(other);
+        return programHooked.has(other) || (Array.isArray(material)?material.some(hooked):hooked(material)) ||
+          surfaceLight.waterPlane(other,material);
+      };
       if(surfaces.length===1 && m?.isMeshPhysicalMaterial && m.side===three.FrontSide &&
           m.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
           m.onBeforeRender===three.Material.prototype.onBeforeRender &&
           m.customProgramCacheKey===three.Material.prototype.customProgramCacheKey &&
           !programHooked.has(o) && !programDeformed.has(o) && m.blending===three.NormalBlending &&
           surfaceLight.waterPlane(o,materialState(m)) &&
-          !activeNodes.some(other=>other!==o && surfaceLight.waterPlane(other,roomMaterial(other)))){
+          !activeNodes.some(needsReplay)){
         waterTransmission=o;
         programTransmissionMode=false;
         if(materialDescription(m,clippingState(),'triangles',o).some(d=>d.program)){
@@ -3041,8 +3050,8 @@ export async function createGpuThreeScene(device,scene,{
       const taaResetFrame=(temporalShadow??options).taaResetFrame===true;
       // Evaluate non-mutating auto-staging plan AFTER root.updateMatrixWorld() has run!
       let frameStagingPlan=null;
+      const liveShadowMap=options.rendererShadowMapEnabled??passBackgroundState?.shadowMapEnabled??shadowRendererMapEnabled;
       if(shadowEnabled&&shadowStagingMode!=='none'){
-        const liveShadowMap=options.rendererShadowMapEnabled??passBackgroundState?.shadowMapEnabled??shadowRendererMapEnabled;
         let frameSel=resolveShadowSelection(nodes,camera,liveShadowMap);
         if(frameSel.plan&&!frameSel.plan.cameraInsideCasterBounds&&interiorOcclusionGuardActive){
           interiorOcclusionGuardActive=false;
@@ -3362,6 +3371,10 @@ export async function createGpuThreeScene(device,scene,{
       const lightIndex=shadowOwner?lightSources.indexOf(shadowLightSource):-1;
       const reuseOpaqueShadow=phase==='transparent'&&shadowOwner&&lightIndex>=0&&
         lastOpaqueShadowFrame?.owner===shadowOwner&&lastOpaqueShadowFrame?.lightIndex===lightIndex;
+      // WebGLShadowMap checks the renderer before consulting individual lights.
+      // A private Studio shadow has no source update request to consume.
+      const sourceMap=lightIndex>=0&&programSupport&&liveShadowMap&&!frameStagingPlan?.synthesized?shadowControls():null;
+      const refreshRequested=sourceMap?.needsUpdate===true;
       const worldBounds=(object,conservative=false,box=null,slot=0)=>{
         const g=sourceGeometry(object);
         const bounds=object.boundingSphere!==undefined?object:g;
@@ -3410,10 +3423,10 @@ export async function createGpuThreeScene(device,scene,{
         if(box.min[0]<=box.max[0])casterBounds=box;
       }
       const shadowFrame=lightIndex<0?null:reuseOpaqueShadow?lastOpaqueShadowFrame.frame:shadowOwner.csm3Active
-        ? shadowOwner.capture(camera,{frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame,casterBounds,receiverFar})
+        ? shadowOwner.capture(camera,{sourceMap,frameIndex:options.temporalFrameIndex??0,taaEnabled:options.taaEnabled!==false,taaResetFrame,casterBounds,receiverFar})
         : shadowSpotLayers?shadowOwner.capture(camera,{spots:frameStagingPlan.spots.map(source=>({source,lightIndex:lightSources.indexOf(source)}))})
         : shadowOwner.capture(camera,{
-            stagingPlan:frameStagingPlan,casterBounds,
+            stagingPlan:frameStagingPlan,casterBounds,sourceMap,
             fitSunDistance,
             fitSunNear:camera.isOrthographicCamera?receiverRange?.near:undefined,
             // The full camera depth range can sample the fitted map, even
@@ -3617,9 +3630,13 @@ export async function createGpuThreeScene(device,scene,{
           }
         }
       }
+      // Accumulate privately until the complete source draw succeeds. Auxiliary
+      // source passes count even when the backend reuses their physical work.
+      const primitives=programSupport?{calls:0,triangles:0,lines:0,points:0}:null;
       let submitShadows=null;
       if(programShadowMode){
-        try{submitShadows=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer(),{passState});}catch(error){shadowBoundary(error);}
+        try{submitShadows=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer(),
+          {passState,countSource:phase==='transparent'?null:countSource});}catch(error){shadowBoundary(error);}
         programSupport.setLights(programLightList(camera));programSupport.setLightsView(camera);
       }
       textureOwner?.update(frameTextures);
@@ -3639,7 +3656,7 @@ export async function createGpuThreeScene(device,scene,{
         // replay their effects or an already-submitted transmission prefix.
         backgroundSubmitted=true;
         try{transmission().render(pass.passItems,pass.transmissiveItems,pass.child,{width,height,prepared:pass.prepared,
-          background:backgroundScene().background,renderer:shadowRenderer(),sourceScene:root,passState})();}
+          background:backgroundScene().background,renderer:shadowRenderer(),sourceScene:root,passState,countSource})();}
         catch(error){if(error?.code==='THREE_PROGRAM_TRANSMISSION_PREPARE')fail('PREPARE',error.message);throw error;}
         if(batchHistory?.latest.size)restoreBatchHistory([...batchHistory.latest.values()]);
       }
@@ -3650,15 +3667,15 @@ export async function createGpuThreeScene(device,scene,{
       // WebGLInfo counts the original range, before per-view instance trimming,
       // point expansion, bundling or synthetic shadow/output passes. Use only
       // accepted snapshots. A failed attempt must not publish a partial count.
-      const primitives=programSupport?{calls:0,triangles:0,lines:0,points:0}:null;
-      function countSource(topology,shape,first,count,instances,batch=false){
-        const range=shape.drawRange;
+      function countSource(topology,shape,first,count,instances,batch=false,copies=1){
+        const range=shape?.drawRange;
         if(range&&!batch)count=Math.min(first+count,range.first+range.count)-Math.max(first,range.first);
-        if(shape.instanced)instances=Math.min(instances,shape.instanceCapacity);
+        if(shape?.instanced)instances=Math.min(instances,shape.instanceCapacity);
         // r186 still dispatches an empty range, but renderInstances skips
         // zero instances. Negative group intersections never reach WebGL.
         if(count<0||!instances)return;
-        primitives.calls++;
+        primitives.calls+=copies;
+        instances*=copies;
         if(topology==='points')primitives.points+=instances*count;
         else if(topology==='lines')primitives.lines+=instances*(count/2);
         else if(topology==='line-strip')primitives.lines+=instances*(count-1);
@@ -3726,12 +3743,15 @@ export async function createGpuThreeScene(device,scene,{
         if(environmentEnabled)prepared.environment=environmentFrame;
         if(shadowEnabled){
           prepared.shadow=null;
+          if(!shadowSubmitted){
+            if(shadowFrame){shadowOwner.render(shadowFrame,shadowDraws);live();}
+            shadowSubmitted=true;
+            // r186 acknowledges the renderer even if every light was idle.
+            if(refreshRequested)sourceMap.needsUpdate=false;
+            if(phase==='opaque')lastOpaqueShadowFrame=shadowFrame?{owner:shadowOwner,frame:shadowFrame,lightIndex}:null;
+            else if(phase==='all')lastOpaqueShadowFrame=null;
+          }
           if(shadowFrame){
-            if(!shadowSubmitted){
-              shadowOwner.render(shadowFrame,shadowDraws);shadowSubmitted=true;live();
-              if(phase==='opaque')lastOpaqueShadowFrame={owner:shadowOwner,frame:shadowFrame,lightIndex};
-              else if(phase==='all')lastOpaqueShadowFrame=null;
-            }
             const shadowDesc=shadowOwner.descriptor(shadowFrame,lightIndex,lighting.lights.length);
             const glShadowHeight=programRoute()&&!renderOptions.glRows?(programTargetSize?.[1]??programViewportSize?.[1]??0):0;
             prepared.shadow=glShadowHeight>0?{...shadowDesc,glFragHeight:glShadowHeight}:shadowDesc;
@@ -3912,7 +3932,13 @@ export async function createGpuThreeScene(device,scene,{
       const temporalHashedNow=hashedAlphaEnabled&&options.taaEnabled!==false&&hashedAlphaTaaActive&&!taaResetFrame;
       const temporalHashFrame=(options.temporalFrameIndex??0)%64;
       let hashedAlphaMaskDraws=0,hashedAlphaBimodalDraws=0;
+      // The room water shader replaces r186's opaque replay. Only the visible
+      // pool triggers it. Casters precede that opaque prefix in executions().
+      let replay=waterTransmission&&phase!=='transparent'&&transparent.some(item=>item.object===waterTransmission)
+        ? opaque.length : 0;
       for(const {item,view} of executions()){
+        const copies=replay>0&&!item.shadowPass?2:1;
+        if(copies===2)replay--;
         const drawCamera=item.shadowPass?shadowLightSource.shadow.camera:view?.camera??camera;
         if(item.nodeProgram){
           const gpu=item.bindings[0].programGeometry;
@@ -4032,7 +4058,7 @@ export async function createGpuThreeScene(device,scene,{
               }
               // Programs evaluate fog/lighting in their own source; never core receivers.
               if(programArray)drawObjects.push({object,material:item.material,view});
-              countSource(d.options.topology,shape,sub?sub.first:start,sub?sub.count:count,instanceCount,!!sub);
+              countSource(d.options.topology,shape,sub?sub.first:start,sub?sub.count:count,instanceCount,!!sub,copies);
               draws.push({mesh,first:sub?sub.first:start,count:sub?sub.count:count,programUniforms:bytes,frontFaceCW,instanceCount,source:item,
                 ...(sub?{programRangeCaptured:true}:{}),
                 ...(sub&&item.group?{programRangeGroup:{start:item.group.start*(item.material.wireframe?2:1),count:item.group.count*(item.material.wireframe?2:1)}}:{}),
@@ -4154,6 +4180,7 @@ export async function createGpuThreeScene(device,scene,{
           if(!item.shadowPass&&item.desc[i].coat)item.bindings[i].mesh.setClearcoat(item.desc[i].coat);
           // With receiver-plane bias we can store the entry surface.
           // Exit depths detach a curved caster from the ground at contact.
+          if(item.shadowPass&&sourceMap)countSource(item.desc[i].options.topology,shape,first,count,sourceInstances);
           if(item.shadowPass)shadowDraws.push({mesh:casters.get(item.bindings[i]),...common,baseColor:values.baseColor,
             ...(shadowFrame.fitted&&shadowFrame.receiverPlane&&item.desc[i].options.side==='front'&&
                 materialState(item.material).shadowSide==null?{flipShadowSide:true}:{}),
@@ -4167,7 +4194,7 @@ export async function createGpuThreeScene(device,scene,{
             const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
             const bimodalResetFallback=hk==='bimodal-blend'&&!temporalHashedNow;
             for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
-              if(primitives)countSource(item.desc[i].options.topology,shape,first,count,sourceInstances);
+              if(primitives)countSource(item.desc[i].options.topology,shape,first,count,sourceInstances,false,copies);
               if(drawHashedFrame!==null){if(hk==='mask')hashedAlphaMaskDraws++;else if(hk==='bimodal-blend')hashedAlphaBimodalDraws++;}
               drawObjects.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
               ...(drawHashedFrame!==null?{hashedAlphaFrame:drawHashedFrame}:bimodalResetFallback?{alphaCutoff:0.5}:{}),

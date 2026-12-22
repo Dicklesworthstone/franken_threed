@@ -1485,7 +1485,12 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         frames.add(frame);
         return frame;
       }
-      const {shadow, camera} = shape, needsUpdate = shadow.needsUpdate, update = shadow.autoUpdate || needsUpdate;
+      const {shadow, camera} = shape, needsUpdate = shadow.needsUpdate;
+      const {sourceMap} = captureOptions;
+      const update = (sourceMap?.autoUpdate !== false || sourceMap.needsUpdate) && (shadow.autoUpdate || needsUpdate);
+      // WebGLShadowMap skips a frozen light even before it has a map. Direct
+      // shadow owner callers still require an explicit first publication.
+      if (sourceMap && !update && !snapshot) return null;
       if (!update && !snapshot) fail('UNRENDERED', 'A manual shadow needs needsUpdate=true before its first frame');
       let viewProjection = null, frustum = null, cascades;
       if (useCsm3) {
@@ -1532,6 +1537,11 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       }
       if (shape.sun) {
         if (!(viewCamera instanceof three.Camera)) fail('CAMERA', 'Sun shadows follow the viewing camera');
+        if (sourceMap && !update) {
+          const frame = Object.freeze({...renderedFrame, update: false, bias: -shadow.bias,
+            normalBias: shadow.normalBias, strength: shadow.intensity, radius: shadow.radius});
+          frames.add(frame); return frame;
+        }
         // Cascades depend on the viewing camera: refit every frame, as upstream.
         shadow.updateMatrices(light, viewCamera); check();
         const {tileWidth, tileHeight} = shape.sun;

@@ -127,6 +127,8 @@ test(`${pointLight ? 'point' : 'directional'} light retains ${indexed ? 'indexed
   object.onAfterShadow = () => trace.push('after');
   await f.render();
   const faces = pointLight ? 6 : 1, perFace = indexed ? [[6, 2, 0, 1], [6, 1, 0, 1]] : [[6, 3, 0, 1]];
+  const info = f.renderer.info.render;
+  assert.deepEqual([info.calls, info.points, info.triangles], [faces + 1, (faces + 1) * 3, 0]);
   assert.deepEqual(f.shadowDraws().map(draw => draw.args), Array.from({length: faces}, () => perFace).flat());
   assert.deepEqual(trace, Array.from({length: faces}, () => ['before', 'after']).flat());
   for (const draw of f.shadowDraws()) {
@@ -154,6 +156,8 @@ test(`${indexed ? 'indexed' : 'nonindexed'} ${instanced ? 'instanced' : 'ordinar
   assert.deepEqual(draws.map(draw => [draw.pipeline.primitive.topology, ...draw.args.slice(0, 3)]),
     [['line-list', 4, instanced ? 2 : 1, 2], ['line-list', 4, instanced ? 2 : 1, 6]]);
   assert.deepEqual(groups, geometry.groups);
+  assert.equal(f.renderer.info.render.calls, 4);
+  assert.equal(f.renderer.info.render.lines, instanced ? 16 : 8);
   const first = draws[0], data = new Uint16Array(first.index.buffer.data);
   assert.deepEqual([...data].slice(0, 12), indexed ? [0, 2, 2, 1, 1, 0, 2, 3, 3, 1, 1, 2] : [0, 1, 1, 2, 2, 0, 3, 4, 4, 5, 5, 3]);
   assert.equal(first.pipeline.primitive.cullMode, 'none');
@@ -209,6 +213,8 @@ test('shadow, VSM blur and transmission draws consume renderer-owned uniform all
   opaque.position.z = -1; opaque.frustumCulled = false; f.scene.add(opaque);
   t.after(() => { opaque.geometry.dispose(); opaque.material.dispose(); });
   await f.render();
+  // Two scene planes, one shadow caster, two VSM triangles and the opaque replay.
+  assert.deepEqual([f.renderer.info.render.calls, f.renderer.info.render.triangles], [6, 10]);
   const draws = f.device.snapshots.flat();
   for (const label of ['f3d-program-shadows/program-uniforms', 'f3d-program-shadows/vsm/program-uniforms',
     'f3d-program-transmission/program-uniforms']) {

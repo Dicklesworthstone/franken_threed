@@ -179,7 +179,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
   /** renderTransmissionPass for this frame. Source-visible effects (target size,
    * callbacks, side/needsUpdate toggles) happen now; the returned function
    * submits the pass (after this frame's uploads, before the main pass). */
-  function render(opaqueItems, transmissiveItems, camera, {width, height, background, renderer, sourceScene, prepared = null, passState = null}) {
+  function render(opaqueItems, transmissiveItems, camera, {width, height, background, renderer, sourceScene, prepared = null, passState = null, countSource}) {
     live();
     prepared ??= preflight(opaqueItems, transmissiveItems, camera, {width, height});
     if (!prepared) fail('PREPARE', 'Transmission pass programs need prepare()');
@@ -213,7 +213,8 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
         fail('LIMIT', 'Transmission batch subdraws exceed their source storage or draw budget');
       // Batch starts use the selected source index, including generated
       // wireframe edges, before any GPU residency index-format promotion.
-      const selectedIndex = support.geometrySnapshot(item.gpu, device).source.index;
+      const shape = support.geometrySnapshot(item.gpu, device);
+      const selectedIndex = shape.source.index;
       const bytesPerElement = selectedIndex ? selectedIndex.array.BYTES_PER_ELEMENT : 1;
       const ranges = Array.from({length: drawCount}, (_, id) => {
         const first = batch ? object._multiDrawStarts[id] / bytesPerElement : item.group?.start ?? 0;
@@ -236,6 +237,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
           ...(batch && item.group ? {programRangeGroup: {start: item.group.start * (item.material.wireframe ? 2 : 1),
             count: item.group.count * (item.material.wireframe ? 2 : 1)}} : {}),
           frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0, instanceCount}, command);
+        countSource?.(item.topology, shape, ranges[id].first, ranges[id].count, instanceCount, batch);
         if (id === 0 && encodeBatch) command.encodeBatch = encodeBatch;
         commands.push(command); stagedDraws++;
       }
