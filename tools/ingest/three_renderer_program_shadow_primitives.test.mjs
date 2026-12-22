@@ -76,6 +76,41 @@ test(`manual ${Light.name} before first update preserves r186 sampler behavior, 
   assert.deepEqual(await frame(), cold, 'replacement shadow has no prior publication');
 });
 
+test('disabling shadow updates keeps only previously compiled fixed receivers on their published map', async t => {
+  const subject = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
+  subject.receiveShadow = true;
+  const f = await fixture(t, subject), settings = f.renderer.shadowMap;
+  settings.type = T.PCFShadowMap;
+  const frame = async () => {
+    const before = f.device.snapshots.length;
+    await f.render();
+    const colors = f.device.snapshots.slice(before).flat().filter(d => d.pipeline.fragment?.targets.length);
+    return [f.shadowDraws().length, f.renderer.info.render.calls,
+      colors.filter(d => d.pipeline.fragment.module.code.includes('fn projected_shadow(')).length];
+  };
+  assert.deepEqual(await frame(), [1, 2, 1]);
+  const depth = f.device.submissions.flat(2).find(p => !p.desc.colorAttachments.length).desc.depthStencilAttachment.view.texture;
+  settings.enabled = false; settings.needsUpdate = true; f.light.shadow.needsUpdate = true;
+  f.camera.position.x = .5; f.camera.lookAt(0, 0, 0);
+  assert.deepEqual(await frame(), [1, 1, 1], 'camera change reuses the material program');
+  assert.ok(!depth.destroyed && settings.needsUpdate && f.light.shadow.needsUpdate);
+  const added = new T.Mesh(subject.geometry, new T.MeshStandardMaterial());
+  added.receiveShadow = true; f.scene.add(added);
+  t.after(() => added.material.dispose());
+  assert.deepEqual(await frame(), [1, 2, 1], 'the new material compiled without shadows');
+  subject.material.needsUpdate = true;
+  assert.deepEqual(await frame(), [1, 2, 0], 'a material update replaces the old program');
+  settings.enabled = true; subject.material.needsUpdate = true;
+  assert.deepEqual(await frame(), [2, 3, 1], 'one requested update, only the recompiled material receives it');
+  assert.ok(!settings.needsUpdate && !f.light.shadow.needsUpdate);
+  settings.enabled = false;
+  const other = new T.PointLight();
+  other.castShadow = true; f.scene.add(other);
+  t.after(() => other.shadow.dispose());
+  assert.deepEqual(await frame(), [2, 2, 0], 'changing light counts replaces the program while both maps are dormant');
+  assert.equal(other.shadow.map, null);
+});
+
 test('forward Studio fits a depthless shadow receiver and drops stale reflections on edits', async t => {
   const subject = new T.Mesh(new T.BoxGeometry(),new T.MeshStandardMaterial());
   const f = await fixture(t,subject,false,{visualPreset:'studio',forwardStudio:true});

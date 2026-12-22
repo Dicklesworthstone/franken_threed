@@ -696,7 +696,7 @@ export function webglLights(T, {floatLinear = () => false} = {}) {
       else if (light.isHemisphereLight) { const u = state.hemi[hemiLength++]; u.direction.setFromMatrixPosition(light.matrixWorld); u.direction.transformDirection(viewMatrix); }
     }
   }
-  return {setup, setupView, state};
+  return {setup, setupView, state, get signature() { return signature; }};
 }
 
 // ---- WebGLPrograms.getUniforms + WebGLMaterials ------------------------------

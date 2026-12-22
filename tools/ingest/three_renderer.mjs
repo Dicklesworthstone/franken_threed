@@ -501,13 +501,13 @@ function createRendererClass(THREE, classOptions, onConstruct) {
        sky.isCubeTexture && sky.mapping === THREE.CubeReflectionMapping) ? skyLighting : 0;
   }
   /** Cheap, per-frame profile of scene-level features that select bridge options. */
-  function sceneKey(renderer, scene, backgroundState) {
+  function sceneKey(renderer, scene, backgroundState, shadowOverride) {
     const isScene = scene.isScene === true;
     if (backgroundState?.nativeSceneProfile) return backgroundState.nativeSceneProfile.key;
     const selected = backgroundState ? backgroundState.background : scene.background;
     const background = isScene && selected !== null && selected !== undefined && !selected.isColor;
     const env = isScene ? environmentProfile(scene, backgroundState) : 0;
-    const explicitShadowOn = Boolean(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled);
+    const explicitShadowOn = shadowOverride ?? Boolean(backgroundState?.shadowMapEnabled ?? renderer.shadowMap.enabled);
     const stagingShadowOn = !resolvedVisualPreset.isParity && resolvedVisualStaging !== 'none' && isScene;
     const shadowOn = explicitShadowOn || stagingShadowOn;
     const csm3Tag = usesCsm3Shadow(scene, explicitShadowOn, backgroundState) ? ':csm3' : '';
@@ -671,11 +671,17 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             const room = enhance && forwardStudio && sourceScene && typeof device.createComputePipeline === 'function' &&
               device.limits?.maxStorageBuffersPerShaderStage >= 2 && (profile === undefined
                 ? roomCandidate(scene, selectedBackground, device.limits, acceptedSky, {shapes: owner._roomShapes}) : profile);
-            if (previous && previous.key === key && previous.internalReversedZ === internalReversedZ &&
+            // r186 stops updating a disabled map but keeps the last texture
+            // for materials whose compiled program still samples it.
+            const shadowToggle = previous && previous.key !== key && !enhance && owner._shaderEncodedOutput &&
+              previous.key === sceneKey(owner, scene, state, !(state?.shadowMapEnabled ?? owner.shadowMap.enabled)) &&
+              previous.bridge.hasFixedShadowMap;
+            if (previous && (previous.key === key || shadowToggle) && previous.internalReversedZ === internalReversedZ &&
                 previous.glRows === glRows && (previous.clipping || !clipping) &&
                 fitsRoom(previous.room, room) && !previous.bridge.failed) {
               const {privateSnapshot, canvasFrameToken, ...bridgeOptions} = passOptions ?? {};
               await previous.bridge.prepare(passOptions ? bridgeOptions : undefined);
+              if (shadowToggle) previous.key = key;
               continue;
             }
             // A changed feature profile selects different bridge pipelines.

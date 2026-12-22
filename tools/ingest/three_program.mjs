@@ -639,6 +639,7 @@ void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
     setLights(list) { lightList = [...list]; lights.setup(lightList); return lights.state.version; },
     setLightsView(camera) { lights.setupView(lightList, camera); },
     get lightsVersion() { return lights.state.version; },
+    get lightsLayout() { return lights.signature; },
     raster: (material, options) => threeProgramRaster(T, material, {...options, reversedDepthBuffer: state().reversedDepthBuffer === true}),
     /** options.material: lit materials read shadow maps from the light state. */
     pack: (reflection, uniforms, object, camera, bytes, {material = null, ...options} = {}) => {

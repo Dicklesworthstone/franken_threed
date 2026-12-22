@@ -1236,7 +1236,8 @@ export async function createGpuThreeScene(device,scene,{
   // require a texture that the source shadow owner never rendered.
   function sourceShadowMaps(){
     return shadowEnabled && (passMaterialFrame?.shadowFrame ||
-      (passBackgroundState?.shadowMapEnabled ?? shadowRendererMapEnabled));
+      (passBackgroundState?.shadowMapEnabled ?? (programSupport && shadowStagingMode==='none'
+        ? shadowControls().enabled : shadowRendererMapEnabled)));
   }
   function wantsProgramShadows(nodes,lights){
     if(!sourceShadowMaps()||!programRoute()||!programSupport.createShadows)return false;
@@ -1265,6 +1266,10 @@ export async function createGpuThreeScene(device,scene,{
     if(programShadowMode||nativeLightMode)return {light:null,plan:null};
     if(shadowStagingMode==='none'){
       const lights=nodes.filter(o=>!excludedNodeObject(o)&&o.isLight&&o.castShadow);
+      if(programSupport&&!sourceShadowMaps()){
+        const prior=shadowOwner?.source;
+        return {light:prior&&lights.includes(prior)?prior:null,plan:null};
+      }
       if(lights.length>1)fail('SHADOW','Only one source projected shadow light is admitted');
       return {light:lights[0]??null,plan:null};
     }
@@ -1297,7 +1302,7 @@ export async function createGpuThreeScene(device,scene,{
     source=passNodeFrame?.fixedScene?.lights.get(source)??passMaterialFrame?.instanceFrame?.lights?.get(source)??source;
     if(!shadowDisabled&&source.castShadow){
       if(!shadowEnabled)fail('SHADOW','A source shadow light cannot silently become an unshadowed light');
-      shadowApi.inspectThreeShadow(source,three);
+      if(!programSupport||sourceShadowMaps())shadowApi.inspectThreeShadow(source,three);
     }
     let type;
     if(source.isAmbientLight)type='ambient';else if(source.isHemisphereLight)type='hemisphere';
@@ -3394,7 +3399,12 @@ export async function createGpuThreeScene(device,scene,{
         lastOpaqueShadowFrame?.owner===shadowOwner&&lastOpaqueShadowFrame?.lightIndex===lightIndex;
       // WebGLShadowMap checks the renderer before consulting individual lights.
       // A private Studio shadow has no source update request to consume.
-      const sourceMap=lightIndex>=0&&programSupport&&liveShadowMap&&!frameStagingPlan?.synthesized?shadowControls():null;
+      const fixedWebGL=programSupport&&shadowStagingMode==='none'&&lightIndex>=0;
+      const sourceMap=fixedWebGL&&!liveShadowMap?{enabled:false,autoUpdate:false,needsUpdate:false}:
+        lightIndex>=0&&programSupport&&liveShadowMap&&!frameStagingPlan?.synthesized?shadowControls():null;
+      // A renderer toggle alone is not a WebGL program change. Light counts
+      // are local to this scene, independent of intervening views of other scenes.
+      const lightLayout=fixedWebGL?programSupport.lightsLayout:null;
       const refreshRequested=sourceMap?.needsUpdate===true;
       const worldBounds=(object,conservative=false,box=null,slot=0)=>{
         const g=sourceGeometry(object);
@@ -4230,8 +4240,18 @@ export async function createGpuThreeScene(device,scene,{
             ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),
             ...(values.alphaCutoff!==undefined?{alphaCutoff:values.alphaCutoff}:{})});
           else {
-            // Preserve hooks and public draw statistics, but no color or depth writes.
-            if(unboundPcf&&programSupport.needsLights(item.material))common.count=0;
+            let receiveShadow=shadowEnabled&&(frameStagingPlan?.synthesized?frameStagingPlan.receivers.has(item.object):item.object.receiveShadow);
+            if(fixedWebGL&&programSupport.needsLights(item.material)){
+              const state=materials.get(item.material),version=materialState(item.material).version;
+              if(state.shadowVersion!==version||state.lightLayout!==lightLayout||state.shadowEpoch!==state.epoch){
+                state.shadowVersion=version;
+                state.shadowEpoch=state.epoch;
+                state.lightLayout=lightLayout;
+                state.shadowProgram=liveShadowMap;
+              }
+              if(!state.shadowProgram)receiveShadow=false;
+              else if(unboundPcf)common.count=0;
+            }else if(unboundPcf&&programSupport.needsLights(item.material))common.count=0;
             const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
             const bimodalResetFallback=hk==='bimodal-blend'&&!temporalHashedNow;
             for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
@@ -4241,7 +4261,7 @@ export async function createGpuThreeScene(device,scene,{
               ...(drawHashedFrame!==null?{hashedAlphaFrame:drawHashedFrame}:bimodalResetFallback?{alphaCutoff:0.5}:{}),
               ...(clipped?{clippingPlanes:clipped.clippingPlanes,clipIntersection:clipped.clipIntersection}:{}),
               ...(fogEnabled?{receiveFog:item.desc[i].receiveFog}:{}),
-              ...(shadowEnabled?{receiveShadow:frameStagingPlan?.synthesized?frameStagingPlan.receivers.has(item.object):item.object.receiveShadow}:{}),
+              ...(shadowEnabled?{receiveShadow}:{}),
               ...(environmentEnabled?{receiveEnvironment:item.desc[i].options.shading==='metallic-roughness'||(foldAmbientActive&&['lambert','phong','toon'].includes(item.desc[i].options.shading))}:{})});
             }
           }
@@ -4863,6 +4883,9 @@ export async function createGpuThreeScene(device,scene,{
       return entry?renderer.getShader(entry.mesh):null;
     },
     get disposed(){return disposed;},get failed(){return terminal!==null||resourceFailed();},
+    get hasFixedShadowMap(){
+      return !!programSupport&&shadowStagingMode==='none'&&shadowOwner?.version>0&&shadowOwner.matches();
+    },
     get lastRenderMetadata(){return lastRenderMetadata;},
     get diagnostics(){return Object.freeze({prepareVersion,sourceDraws,sourcePrimitives,logicalDraws,
       surfaceLight:surfaceLight?.diagnostics??null,
