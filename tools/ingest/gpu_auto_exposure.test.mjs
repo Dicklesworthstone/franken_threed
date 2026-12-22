@@ -57,14 +57,141 @@ test('studio and cinematic meter HDR while parity keeps the original output shad
   assert.equal(typeof createGpuAutoExposure, 'function');
 });
 
-test('forward daylight switches from analytic clouds to a shared integer lattice without changing the sky',async()=>{
+function outputTestUrl(){
   const url=text=>'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
   const source=file=>readFileSync(new URL(file,import.meta.url),'utf8');
-  const moduleUrl=url(source('./animation_output.mjs')
+  return url((source('./animation_output.mjs')+'\nexport {createStudioMask};')
     .replace('./gpu_device_loss.mjs',url(source('./gpu_device_loss.mjs')))
     .replace('./visual_preset.mjs',url(source('./visual_preset.mjs')))
     .replace('./gpu_auto_exposure.mjs',url(source('./gpu_auto_exposure.mjs')
       .replace('./gpu_visual_bindings.mjs',url(source('./gpu_visual_bindings.mjs'))))));
+}
+
+// Test-only cost trial. Keep the renderer's full clears and normal filter area
+// until completed-frame measurements justify enabling a narrower rectangle.
+function studioBlurRects(shadow,size){
+  const {casters,poses}=shadow;
+  if(!casters.length||poses.length!==12*casters.length)return null;
+  const lo=[size,size],hi=[0,0];
+  for(let i=0;i<casters.length;i++){
+    const {x,y,z,dx,dy,dz,primaryRevision,index,indexRevision}=casters[i];
+    if(primaryRevision===undefined||(index&&indexRevision===undefined)||
+        !(dx>=0&&dy>=0&&dz>=0&&Math.max(Math.abs(x),Math.abs(y),Math.abs(z),dx,dy,dz)<2**80))return null;
+    // project_key flips clip Y and the viewport flips it back. Bound both
+    // dot products from the actual f32 rows, including cancellation error.
+    for(let axis=0;axis<2;axis++){
+      const k=12*i+4*axis,a=poses[k],b=poses[k+1],c=poses[k+2],d=poses[k+3];
+      const radius=Math.abs(a)*dx+Math.abs(b)*dy+Math.abs(c)*dz;
+      const magnitude=Math.abs(a*x)+Math.abs(b*y)+Math.abs(c*z)+Math.abs(d)+radius;
+      if(!(Math.max(Math.abs(a),Math.abs(b),Math.abs(c))<2**80&&magnitude<2**20))return null;
+      const center=a*x+b*y+c*z+d;
+      const extent=radius+(1+magnitude)*2**-20;
+      lo[axis]=Math.min(lo[axis],Math.floor((1+center-extent)*size*.5)-1);
+      hi[axis]=Math.max(hi[axis],Math.ceil((1+center+extent)*size*.5)+1);
+    }
+  }
+  // The horizontal pass changes only X. The vertical pass reads its whole
+  // expansion. Both targets still clear in full, including on disjoint moves.
+  const x=Math.max(0,lo[0]-18),w=Math.min(size,hi[0]+18)-x;
+  const rectangles=[0,18].map(pad=>{
+    const y=Math.max(0,lo[1]-pad);
+    return [x,y,w,Math.min(size,hi[1]+pad)-y];
+  });
+  return rectangles.every(r=>r[2]>0&&r[3]>0)&&rectangles.some(r=>r[2]*r[3]<size*size)?rectangles:null;
+}
+
+test('Studio blur bounds enclose projected corners and both filter axes',()=>{
+  const b={x:.05,y:-.08,z:.3,dx:.7,dy:.05,dz:.01,primaryRevision:1};
+  const shape=(poses,box=b)=>({casters:[box],poses:new Float32Array(poses)});
+  for(const tx of [-.9,0,.9])for(const ty of [-.82,.23,.82])for(const scale of [.001,.51,1]){
+    const s=shape([.6*scale,.4,-.2,tx,.4*scale,-.6,.2,ty,0,0,1,.1]),p=s.poses;
+    const rects=studioBlurRects(s,320);
+    assert.ok(rects);
+    for(const x of [b.x-b.dx,b.x+b.dx])for(const y of [b.y-b.dy,b.y+b.dy])for(const z of [b.z-b.dz,b.z+b.dz]){
+      const project=k=>Math.floor(160*(1+p[k]*x+p[k+1]*y+p[k+2]*z+p[k+3]));
+      const clamp=x=>Math.max(0,Math.min(319,x));
+      for(const dx of [-18,18])for(const dy of [-18,18]){
+        for(const [i,[l,t,w,h]] of rects.entries()){
+          const u=clamp(project(0)+dx),v=clamp(project(4)+(i?dy:0));
+          assert.ok(l<=u&&u<l+w&&t<=v&&v<t+h);
+        }
+      }
+    }
+  }
+  for(const v of [NaN,Infinity,2**25])assert.equal(studioBlurRects(shape([1,0,0,v,0,1,0,0,0,0,1,0]),320),null);
+  assert.equal(studioBlurRects({casters:[],poses:[]},320),null);
+});
+
+test('Studio key projection and both 37-tap filters agree across disjoint, grazing and cached poses',async()=>{
+  const session=await launchChromeWebGpuSession();
+  try{
+    const r=await session.runGpuScript(`async ({device},url)=>{
+      ${studioBlurRects}
+      const {createStudioMask}=await import(url);
+      const original=device.createTexture,targets=[];
+      device.createTexture=function(d){
+        const t=original.call(this,{...d,usage:d.usage|GPUTextureUsage.COPY_SRC});
+        targets.push(t);return t;
+      };
+      const owners=[createStudioMask(device),createStudioMask(device)];
+      const vertex=device.createBuffer({size:36,usage:40});
+      device.queue.writeBuffer(vertex,0,new Float32Array([-1,-1,0,1,-1,0,0,1,0]));
+      const caster={vertex,count:3,stride:12,offset:0,primaryRevision:1,x:0,y:0,z:0,dx:1,dy:1,dz:0};
+      const bytes=1280*320,read=device.createBuffer({size:6*bytes,usage:9});
+      const frames=[];
+      try{
+        for(const [x,y,w,h] of [[0,0,1.3,1.3],[-.7,.8,.18,.12],[.8,-.8,.14,.13],
+            [.8,-.8,.14,.13],[.8,-.8,.14,.13],[28.5/160,59.5/160,.003,.003],[.9,.6,.8,.011]]){
+          const poses=new Float32Array([w,h*.25,0,x,-w*.42,h,0,y,0,0,0,.4]);
+          const shadow={poses,casters:[{...caster}]};
+          const calls=[0,0];let bounded=0;
+          for(const [i,owner] of owners.entries()){
+            const enc=device.createCommandEncoder(),begin=enc.beginRenderPass.bind(enc);
+            let rects;
+            enc.beginRenderPass=d=>{
+              const pass=begin(d);
+              if(d.label==='Studio shadow blur'){
+                if(i&&!calls[i])rects=studioBlurRects(shadow,320);
+                const axis=calls[i]++,rect=rects?.[axis];
+                if(rect){pass.setScissorRect(...rect);bounded++;}
+              }
+              return pass;
+            };
+            owner.encode(enc,shadow);
+            for(let k=3*i;k<3*i+3;k++)enc.copyTextureToBuffer({texture:targets[k]},
+              {buffer:read,bytesPerRow:1280,offset:k*bytes},[320,320]);
+            device.queue.submit([enc.finish()]);
+          }
+          await read.mapAsync(GPUMapMode.READ);
+          const data=new Uint8Array(read.getMappedRange());
+          let diff=-1;
+          for(let j=0;j<3*bytes;j++){
+            if(j>=2*bytes && j%1280>=640)continue; // r16float row padding
+            if(data[j]!==data[j+3*bytes]){diff=j;break;}
+          }
+          frames.push({calls,bounded,diff,lit:data.subarray(bytes,2*bytes).some(v=>v!==0)});
+          read.unmap();
+          if(frames.length===4)caster.primaryRevision++;
+        }
+        return frames;
+      }finally{
+        device.createTexture=original;read.destroy();vertex.destroy();
+        for(const owner of owners)owner.dispose();
+      }
+    }`,outputTestUrl(),{fresh:true});
+    assert.equal(r.ok,true,r.thrown);
+    assert.deepEqual(r.gpuErrors,[]);
+    assert.deepEqual(r.result.map(f=>f.bounded),[0,2,2,0,2,2,2]);
+    for(const [i,f] of r.result.entries()){
+      assert.deepEqual(f.calls,i===3?[0,0]:[2,2]);
+      assert.equal(f.diff,-1,JSON.stringify({i,f}));
+      assert.ok(f.lit,JSON.stringify({i,f}));
+    }
+  }finally{await session.close();}
+});
+
+test('forward daylight switches from analytic clouds to a shared integer lattice without changing the sky',async()=>{
+  const moduleUrl=outputTestUrl();
   const session=await launchChromeWebGpuSession();
   try{
     const r=await session.runGpuScript(`async ({device},url)=>{
