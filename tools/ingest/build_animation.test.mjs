@@ -51,6 +51,8 @@ for (const kind of ["gltf", "glb"])
       "animation.mjs",
       "animation_controller.mjs",
       "animation_deformer.mjs",
+      "animation_markers.mjs",
+      "animation_root_motion.mjs",
       "animation_runtime.mjs",
       "manifest.json",
       "playback.mjs",

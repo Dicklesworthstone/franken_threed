@@ -271,9 +271,12 @@ export function buildAnimation(
       }
       if (url.protocol !== "file:")
         fail("GLTF_ANIMATION_NETWORK", "Animation build does not fetch network resources");
-      bytes = read(fileURLToPath(url));
-      logical =
-        path.relative(root, fileURLToPath(url)).split(path.sep).join("/") + url.search + url.hash;
+      const file = fileURLToPath(url);
+      bytes = read(file);
+      // read() checks the canonical target. Preserve the logical URL under
+      // the root spelling it used, including aliases such as /var on macOS.
+      const base = inside(resolvedRoot, file) ? resolvedRoot : root;
+      logical = path.relative(base, file).split(path.sep).join("/") + url.search + url.hash;
     }
     if (bytes.length > maxBytes) fail("GLTF_ANIMATION_LIMIT", "Decoded buffer exceeds byte budget");
     loaded.set(index, bytes);

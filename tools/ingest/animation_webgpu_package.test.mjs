@@ -91,6 +91,8 @@ test("default CPU builds retain their exact file list and no GPU dependency edge
     "animation.mjs",
     "animation_controller.mjs",
     "animation_deformer.mjs",
+    "animation_markers.mjs",
+    "animation_root_motion.mjs",
     "animation_runtime.mjs",
     "manifest.json",
     "playback.mjs",
@@ -130,7 +132,11 @@ test("GPU packages are deterministic across source/output roots", () => {
   const a = fixture(),
     b = fixture();
   const built = buildAnimation(a.entry, a.out, { webgpu: true });
-  buildAnimation(b.entry, b.out, { webgpu: true });
+  assert.deepEqual(built.dependencies.map(d => d.uri), ["clip data.bin"]);
+  // Exercise both root spellings even on hosts without a /var symlink.
+  const alias = path.join(a.dir, "other-root");
+  fs.symlinkSync(b.dir, alias, "junction");
+  buildAnimation(path.join(alias, path.basename(b.entry)), b.out, { webgpu: true });
   for (const file of built.emittedFiles)
     assert.deepEqual(
       fs.readFileSync(path.join(a.out, file)),
@@ -211,7 +217,7 @@ test("CLI help advertises the opt-in animation GPU flag", () => {
 
 test('optional source-scene package relocates and renders a retained Three scene',async()=>{
   const f=fixture(),built=buildAnimation(f.entry,f.out,{webgpu:true,threeScene:true});
-  assert.match(built.gpuThreeScene,/explicit-r186-rigid-scene/);
+  assert.match(built.gpuThreeScene,/^explicit-r186-scene; native source instances and GPU skin\/morph deformation;/);
   const record=built.artifacts.find(a=>a.file==='three_scene.mjs');assert.ok(record);
   const source=fs.readFileSync(new URL('./three_scene.mjs',import.meta.url));
   assert.equal(record.sha256,hash(source));assert.equal(record.bytes,source.length);
