@@ -9,6 +9,55 @@ const root=process.env.F3D_THREE_ROOT??path.resolve('upstream/three.js');
 const T=await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const {WebGLAttributes}=await import(pathToFileURL(path.join(root,'src/renderers/webgl/WebGLAttributes.js')));
 const source=(n=4)=>new T.InstancedMesh(new T.BufferGeometry(),new T.MeshBasicMaterial(),n);
+test('growing instance ranges reuse resident blocks and retest every view including interior islands',t=>{
+  const d=geometryDevice(),s=source(3072),m=s.instanceMatrix;
+  s.geometry=new T.BoxGeometry();
+  const x=i=>16*i+12,clip=new T.Matrix4().elements;
+  for(let i=0;i<s.count;i++)m.array[x(i)]=8;
+  const g=createGpuBufferGeometry(d,s.geometry),shape=bufferGeometrySnapshot(g,d);
+  const owner=createGpuInstanceAttributes(d,s),other=createGpuInstanceAttributes(d,s);
+  t.after(()=>{owner.dispose();other.dispose();g.dispose();});
+  function range(n,view=clip,stream=owner){
+    s.count=n;
+    return instanceAttributesSnapshot(stream,d).visibleInstances(shape,view,0,n)??{first:0,count:n};
+  }
+  for(let i=1;i<=24;i++)assert.equal(range(i*128).count,0);
+  assert.equal(owner.diagnostics.instanceRefits,24);
+  assert.equal(owner.shadowBytes-owner.bufferBytes,24*49);
+  assert.equal(range(3072,new T.Matrix4().makeTranslation(-8,0,0).elements).count,3072);
+  assert.equal(owner.diagnostics.instanceRefits,24);
+  function publish(...ids){
+    for(const i of ids)m.addUpdateRange(x(i),1);
+    m.needsUpdate=true;owner.update();
+  }
+  for(const block of [0,9,23])for(let i=0;i<128;i++)m.array[x(block*128+i)]=0;
+  for(const block of [0,9,23])m.addUpdateRange(block*128*16,128*16);
+  publish();
+  assert.equal(range(3072).count,3072);
+  assert.equal(range(3072,clip,other).count,0);
+  // Expose each block as the last block to ask the real visibility
+  // predicate directly. Missing all three probes cannot exclude block 9.
+  for(const [block,end] of [[4,128],[12,1280],[20,1280],[23,3072]])
+    assert.equal(range((block+1)*128).count,end);
+  assert.equal(range(513).count,128);
+  m.array[x(512)]=0;owner.update();
+  assert.equal(range(513).count,128);
+  publish(513);assert.equal(range(513).count,128);
+  publish(512);assert.equal(range(513).count,513);
+  assert.equal(range(512).count,128);
+  assert.equal(range(640).count,640);
+  assert.equal(range(3072).count,3072);
+  assert.equal(range(3072,clip,other).count,0);
+  const limited=createGpuInstanceAttributes(d,s,{maxBytes:3072*64+3*49});
+  t.after(()=>limited.dispose());
+  assert.equal(range(256,clip,limited).count,128);
+  assert.equal(range(384,clip,limited).count,128);
+  assert.equal(limited.shadowBytes-limited.bufferBytes,3*49);
+  assert.equal(range(512,clip,limited).count,512,'decline when another block would exceed the budget');
+  assert.equal(range(384,clip,limited).count,128);
+  assert.equal(limited.diagnostics.instanceRefits,3);
+});
+
 test('instance block bounds follow resident matrix and position bytes, including partial writes',()=>{
   const d=geometryDevice(), s=source(513);
   s.geometry=new T.BoxGeometry();

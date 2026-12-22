@@ -373,6 +373,7 @@ function rigidBounds(p,offset,stride,count,index,upX,upY,upZ,previous){
 // Keep the GPU's original instance indices. Only blocks at the ends
 // need inspection, and a camera change never invalidates their local boxes.
 const INSTANCE_BLOCK = 128;
+const BLOCK_BYTES = 6*Float64Array.BYTES_PER_ELEMENT + Uint8Array.BYTES_PER_ELEMENT;
 function fitInstanceBlock(m, first, end, box, bounds, k) {
   const {x,y,z,dx,dy,dz} = box;
   let l=Infinity, r=-Infinity, d=Infinity, u=-Infinity, n=Infinity, f=-Infinity;
@@ -464,8 +465,8 @@ function createResidency(device, geometry, {
     if (ranges?.record!==record || ranges.step!==step || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
         ranges.vertexCount!==shape.vertexCount || ranges.indexCount!==shape.indexCount ||
         ranges.layout!==shape.signature || ranges.positions!==shape.primaryRevision ||
-        ranges.indices!==shape.indexRevision || ranges.lengths.length<blocks) {
-      const size=blocks*49;
+        ranges.indices!==shape.indexRevision) {
+      const size=blocks*BLOCK_BYTES;
       if (allocatedBytes+size>maxBytes) return null;
       const local=shape.positionBounds(0,1,0);
       if (!local) return null;
@@ -477,6 +478,17 @@ function createResidency(device, geometry, {
       ranges={record,step,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
         vertexCount:shape.vertexCount,indexCount:shape.indexCount,positions:shape.primaryRevision,indices:shape.indexRevision,box,
         matrices:new Float32Array(record.shadow.buffer),bounds:new Float64Array(blocks*6),lengths:new Uint8Array(blocks)};
+    }else if(ranges.lengths.length<blocks){
+      // Growing mesh.count reveals more of the same resident matrix buffer.
+      // Preserve the fitted prefix. A short final block refits on length change.
+      const capacity=Math.min(Math.ceil(record.logicalBytes/(64*step)),Math.floor((maxBytes-allocatedBytes)/BLOCK_BYTES),
+        Math.max(blocks,2*ranges.lengths.length));
+      if(capacity<blocks)return null;
+      const bounds=new Float64Array(capacity*6),lengths=new Uint8Array(capacity);
+      bounds.set(ranges.bounds);
+      lengths.set(ranges.lengths);
+      ranges.bounds=bounds;
+      ranges.lengths=lengths;
     }
     const {matrices,bounds,lengths,box}=ranges;
     function outside(block) {
