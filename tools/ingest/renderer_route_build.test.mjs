@@ -1085,20 +1085,21 @@ test('capture ownership requires the imported r186 room constructor at the use s
   }
 });
 
-async function openStudioApp(t, out) {
+async function openStudioApp(t, out, page) {
   const {startApplicationServer} = await import('./serve_application.mjs');
   const {launchChromeWebGpuSession} = await import('../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs');
   const server = await startApplicationServer(out, {port:0});
   t.after(() => server.close());
   const browser = await launchChromeWebGpuSession({requireHardware:true});
   t.after(() => browser.close());
-  await browser.navigate(server.url);
+  const url=page?new URL(page,server.url).href:server.url;
+  await browser.navigate(url);
   // Navigation can return while the previous execution context is retiring.
   for (let i=0; i<100; ++i) {
-    if (await browser.evaluate('location.href').catch(() => '') === server.url) break;
+    if (await browser.evaluate('location.href').catch(() => '') === url) break;
     await new Promise(resolve => setTimeout(resolve, 25));
   }
-  assert.equal(await browser.evaluate('location.href'), server.url);
+  assert.equal(await browser.evaluate('location.href'), url);
   return browser;
 }
 
@@ -1946,6 +1947,100 @@ test('automatic lighting admits the pinned Sky with a shared box and rejects raw
   assert.equal(raw.rendererRoute.routed, false);
   assert.equal(raw.rendererRoute.surfaceEnhancement, undefined);
   assert.ok(!raw.chunks.some(c=>fs.readFileSync(path.join(a.out,c.fileName),'utf8').includes('f3dSurfaceBend')));
+});
+
+test('automatic Sky keeps the packaged keyframes ground and horizon continuous in both directions', {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const out=fs.mkdtempSync(path.join(tmpdir(),'f3d_sunset_'));
+  const city=await buildApplication(path.resolve(upstreamBuild,'../examples/webgl_animation_keyframes.html'),out);
+  assert.equal(city.visualPreset.pipeline,'forward-studio');
+  // Use a document in the original asset directory. Install the clock and
+  // presentation observer before loading the unmodified application module.
+  const browser=await openStudioApp(t,out,'main.css');
+  const sweeps=[
+    [.12005,.12003,.12001,.11999,.11997,.11995],
+    [.03005,.03003,.03001,.02999,.02997,.02995],
+    [.0003,.0002,.0001,0,-.0001,-.0002,-.0003],
+  ].flatMap(ys=>[ys,ys.toReversed()]);
+  async function replay(entry,sweeps){
+    let now=1000,renderer,scene,camera,canvas,frames=0,samples;
+    performance.now=()=>now;
+    const container=document.createElement('div');container.id='container';document.body.replaceChildren(container);
+    const ctx=new OffscreenCanvas(800,450).getContext('2d',{willReadFrequently:true});
+    const acquire=GPUCanvasContext.prototype.getCurrentTexture,submit=GPUQueue.prototype.submit;
+    GPUCanvasContext.prototype.getCurrentTexture=function(){
+      if(this.canvas===renderer?.domElement)canvas=this.canvas;
+      return acquire.call(this);
+    };
+    GPUQueue.prototype.submit=function(commands){
+      submit.call(this,commands);
+      if(canvas){ctx.drawImage(canvas,0,0);canvas=null;frames++;}
+    };
+    const create=GPUDevice.prototype.createTexture;
+    GPUDevice.prototype.createTexture=function(d){
+      const tex=create.call(this,d);
+      if(tex.width===800 && tex.height===450 && tex.format.startsWith('depth'))samples=tex.sampleCount;
+      return tex;
+    };
+    window.__THREE_DEVTOOLS__=new EventTarget();
+    const loaded=new Promise((resolve,reject)=>{
+      window.addEventListener('error',e=>reject(e.error??Error(e.message)));
+      window.addEventListener('unhandledrejection',e=>reject(e.reason));
+      setTimeout(()=>reject(Error('Littlest Tokyo did not start')),30000);
+      window.__THREE_DEVTOOLS__.addEventListener('observe',({detail:r})=>{
+        if(!r?.isF3DRenderer)return;
+        renderer=r;
+        const draw=r.render;
+        r.render=function(s,c,...args){scene=s;camera=c;return draw.call(this,s,c,...args);};
+        r.setAnimationLoop=step=>{if(step)resolve(step);};
+      });
+    });
+    await import(entry);
+    const step=await loaded;
+    renderer.setPixelRatio(1);renderer.setSize(800,450);
+    step();await renderer.waitForGPU();
+    const environment=scene.environment,sky=scene.children.find(o=>o.isSky);
+    const pose=()=>{const m=[];scene.traverse(o=>{if(o.isMesh && o!==sky)m.push(...o.matrixWorld.elements);});return m;};
+    const first=pose();
+    camera.aspect=800/450;camera.updateProjectionMatrix();
+    now+=420;step();await renderer.waitForGPU();
+    const poseAfter=pose();
+    if(!environment || !first.some((v,i)=>v!==poseAfter[i]))throw Error('Missing animated pose');
+    const sun=sky.material.uniforms.sunPosition.value,azimuth=Math.atan2(sun.z,sun.x);
+    const rows=[];
+    for(const ys of sweeps){
+      const sweep=[];let previous;
+      for(const y of ys){
+        const h=Math.sqrt(1-y*y),before=frames;
+        sun.set(Math.cos(azimuth)*h,y,Math.sin(azimuth)*h);
+        renderer.render(scene,camera);await renderer.waitForGPU();
+        const info=renderer.info.f3d;
+        if(frames!==before+1 || info.visualPreset.pipeline!=='forward-studio' || info.route!=='general-webgpu' ||
+           scene.environment!==environment || samples!==4 || info.visualPreset.studioSweep!==(y>.03))
+          throw Error('Unexpected sunset route, fit or attachment at '+y);
+        const data=ctx.getImageData(0,0,800,450).data;
+        let peak=0,changed=0,alpha=0;
+        if(previous)for(let i=0;i<data.length;i+=4){
+          const d=Math.max(Math.abs(data[i]-previous[i]),Math.abs(data[i+1]-previous[i+1]),Math.abs(data[i+2]-previous[i+2]));
+          peak=Math.max(peak,d);changed+=d>=10;alpha+=previous[i+3]!==data[i+3];
+        }
+        sweep.push({y,frames,peak,changed,alpha});previous=data;
+      }
+      rows.push(sweep);
+    }
+    return rows;
+  }
+  const rows=await browser.evaluate('('+replay.toString()+')("/'+city.entryFiles[0]+'",'+JSON.stringify(sweeps)+')');
+  assert.deepEqual(rows.map(s=>s.map(v=>v.y)),sweeps);
+  for(const sweep of rows){
+    const outer=[...sweep.slice(1,3),...sweep.slice(-2)];
+    const middle=sweep.slice(3,-2);
+    assert.ok(sweep.every(v=>v.alpha===0),JSON.stringify(sweep));
+    for(const key of ['peak','changed']){
+      assert.ok(Math.max(...middle.map(v=>v[key]))<=Math.max(...outer.map(v=>v[key])),JSON.stringify(sweep));
+    }
+  }
 });
 
 test('split composer viewports retain synchronous presentation and get material shading', async () => {
