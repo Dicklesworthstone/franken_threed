@@ -137,7 +137,9 @@ export function createThreeProgramShadowState({three: T}) {
     }
   }
   return {
-    maps, colorBindings, previousType: T.PCFShadowMap,
+    // A fixed map is private. Its first successful update still belongs to
+    // the source LightShadow across scene and render-target bridge changes.
+    maps, colorBindings, fixedPublications: new WeakSet(), previousType: T.PCFShadowMap,
     get disposed() { return disposed; },
     binding: texture => maps.get(texture)?.binding ?? colorBindings.get(texture),
     destroy,

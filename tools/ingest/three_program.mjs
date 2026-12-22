@@ -631,6 +631,7 @@ void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
     /** r186 WebGLShadowMap port (three_program_shadows.mjs) when injected. */
     createShadows: shadows ? (device, options) => shadows({three: T, device, support, shadowState, ...options}) : null,
     shadowBinding: texture => shadowState?.binding(texture),
+    fixedShadowPublications: shadowState?.fixedPublications ?? new WeakSet(),
     /** r186 renderTransmissionPass port (three_program_transmission.mjs) when injected. */
     createTransmission: transmission ? (device, options) => transmission({three: T, device, support, ...options}) : null,
     get lightList() { return lightList; }, shaderLibMaterial: m => SHADER_IDS[m?.type] !== undefined,

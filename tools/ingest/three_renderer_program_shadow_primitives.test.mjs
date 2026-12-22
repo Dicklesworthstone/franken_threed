@@ -38,6 +38,44 @@ async function fixture(t, object, pointLight = false, classOptions = {}) {
   return {device, renderer, scene, camera, light, render, shadowDraws};
 }
 
+for (const Light of [T.DirectionalLight, T.SpotLight]) for (const type of [T.PCFShadowMap, T.BasicShadowMap])
+test(`manual ${Light.name} before first update preserves r186 sampler behavior, type=${type}`, async t => {
+  const subject = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
+  const f = await fixture(t, subject);
+  f.scene.remove(f.light);
+  const light = new Light(), marker = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial());
+  light.position.set(0, 0, 3); light.castShadow = true; light.shadow.mapSize.set(64, 64);
+  f.scene.add(light, light.target, marker);
+  t.after(() => { marker.geometry.dispose(); marker.material.dispose(); light.shadow.dispose(); });
+  const settings = f.renderer.shadowMap;
+  settings.type = type; settings.autoUpdate = false;
+  const frame = async () => {
+    const first = f.device.submissions.length;
+    await f.render();
+    const indices = f.device.submissions.slice(first).flat(2).filter(pass => pass.desc.colorAttachments.length)
+      .flatMap(pass => pass.draws).filter(draw => draw.index && draw.args[0]).map(draw => draw.args[0]);
+    return [f.renderer.info.render.calls, f.renderer.info.render.triangles, indices.sort((a, b) => a - b)];
+  };
+  const cold = [2, 14, type === T.PCFShadowMap ? [6] : [6, 36]];
+  assert.deepEqual(await frame(), cold, 'renderer frozen, lit mesh has receiveShadow=false');
+  settings.autoUpdate = true; light.shadow.autoUpdate = false;
+  assert.deepEqual(await frame(), cold, 'light frozen');
+  light.shadow.needsUpdate = true;
+  assert.deepEqual(await frame(), [3, 26, [6, 36]], 'first publication');
+  assert.deepEqual(await frame(), [2, 14, [6, 36]], 'reuse published map');
+  settings.enabled = false;
+  assert.deepEqual(await frame(), [2, 14, [6, 36]], 'disabled');
+  settings.enabled = true;
+  assert.deepEqual(await frame(), [2, 14, [6, 36]], 'frozen after rebuilding the scene bridge');
+  settings.enabled = false;
+  await frame();
+  const published = light.shadow;
+  light.shadow = published.clone(); light.shadow.autoUpdate = false;
+  t.after(() => published.dispose());
+  settings.enabled = true;
+  assert.deepEqual(await frame(), cold, 'replacement shadow has no prior publication');
+});
+
 test('forward Studio fits a depthless shadow receiver and drops stale reflections on edits', async t => {
   const subject = new T.Mesh(new T.BoxGeometry(),new T.MeshStandardMaterial());
   const f = await fixture(t,subject,false,{visualPreset:'studio',forwardStudio:true});

@@ -3455,6 +3455,13 @@ export async function createGpuThreeScene(device,scene,{
             receiverClip:fitSun && !arrayViews && !occlusion && !passNodeFrame &&
               casterObjects.some(o=>o.isInstancedMesh && o.count>512) ? clip.elements : null,
           });
+      // Before the first manual update r186 binds an ordinary empty texture
+      // to sampler2DShadow. WebGL rejects draws using that sampler, even if
+      // receiveShadow is false. Native error queries stay on the exact route.
+      const sourceShadow=sourceMap?.enabled?shadowLightSource.shadow:null;
+      const unboundPcf=sourceShadow&&!shadowFrame&&sourceMap.type===three.PCFShadowMap&&
+        (shadowLightSource.isDirectionalLight||shadowLightSource.isSpotLight)&&sourceShadow.map===null&&
+        !programSupport.fixedShadowPublications.has(sourceShadow);
       // Fitted automatic maps can see many more objects than the camera.
       // Avoid describing a color program for each depth draw. The normal
       // execution loop still owns buffer updates, matrix publication, draw
@@ -3771,7 +3778,10 @@ export async function createGpuThreeScene(device,scene,{
         if(shadowEnabled){
           prepared.shadow=null;
           if(!shadowSubmitted){
-            if(shadowFrame){shadowOwner.render(shadowFrame,shadowDraws);live();}
+            if(shadowFrame){
+              shadowOwner.render(shadowFrame,shadowDraws);live();
+              if(sourceShadow&&shadowFrame.update)programSupport.fixedShadowPublications.add(sourceShadow);
+            }
             shadowSubmitted=true;
             // r186 acknowledges the renderer even if every light was idle.
             if(refreshRequested)sourceMap.needsUpdate=false;
@@ -4220,6 +4230,8 @@ export async function createGpuThreeScene(device,scene,{
             ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),
             ...(values.alphaCutoff!==undefined?{alphaCutoff:values.alphaCutoff}:{})});
           else {
+            // Preserve hooks and public draw statistics, but no color or depth writes.
+            if(unboundPcf&&programSupport.needsLights(item.material))common.count=0;
             const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
             const bimodalResetFallback=hk==='bimodal-blend'&&!temporalHashedNow;
             for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
