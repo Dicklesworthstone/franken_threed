@@ -467,7 +467,9 @@ function createResidency(device, geometry, {
     for (let i=0;i<16;i++) if (!(Math.abs(clip[offset+i])<1e12)) return null;
     // Reuse fine blocks on later color passes instead of repeatedly
     // dropping the residency's GPU-visible bounds between views.
-    const step=receivers ? 16 : ranges?.step??INSTANCE_BLOCK;
+    // A small bank can fit entirely inside a single coarse block. Choose
+    // by capacity so changing mesh.count never switches the cached layout.
+    const step=receivers || record.logicalBytes<=512*64 ? 16 : ranges?.step??INSTANCE_BLOCK;
     const blocks=Math.ceil(count/step);
     if (ranges?.record!==record || ranges.step!==step || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
         ranges.vertexCount!==shape.vertexCount || ranges.indexCount!==shape.indexCount ||

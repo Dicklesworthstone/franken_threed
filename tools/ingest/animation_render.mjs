@@ -2410,6 +2410,12 @@ function keys(object, allowed, label) {
     if (isSet ? !allowed.has(key) : !allowed.includes(key))
       fail("ANIMATION_RENDER_OPTIONS", `Unsupported ${label} field: ${key}`);
 }
+// A few hundred detailed parts can cost more vertex work than thousands
+// of boxes. Use the staged draw count, including any range or group cut.
+function trimInstanceEnds(instances, count) {
+  return instances > 512 || (instances >= 64 && instances * count >= 131072);
+}
+
 // A translated stock GL vertex shader rounds after both matrix products.
 // Read its actual packed f32 values and bound error before cancellation.
 function programInstanceRange(record, input, geometry, count) {
@@ -4911,10 +4917,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         // Use this pass's actual f32 clip matrix (including jitter and Z
         // convention) only for the fixed, direct vertex-fetch command.
         command.firstInstance = 0;
-        if (instances?.instanceCount > 512 && input.trimInstances === true && count > 0 &&
+        if (instances && input.trimInstances === true && count > 0 && trimInstanceEnds(instances.instanceCount, count) &&
             !frame.occlusion && !frame.hizCull?.objectBounds?.[i] &&
             (!frame.operations || frame.operations.canEncodeDirectly?.())) {
-          const receivers=format===null && count*instances.instanceCount>=32768 ? frame.receiverPlanes : null;
+          const receivers=format===null && instances.instanceCount>512 && count*instances.instanceCount>=32768 ? frame.receiverPlanes : null;
           const trialCount = trialInstanceGaps && record.alphaMode === "OPAQUE" && record.hizCompare &&
             !record.alphaTest && !record.blended && !record.raster.key && !input.clippingPlanes?.length ? count : 0;
           const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount, receivers, trialCount);

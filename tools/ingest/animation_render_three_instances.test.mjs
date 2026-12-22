@@ -54,6 +54,43 @@ test(`live InstancedMesh scene submits one packet for 1024 source instances (${i
   assert.equal(f.mesh.instanceMatrix,sourceMatrix);assert.equal(b.diagnostics.instanceBytes,0);
 });
 
+test('Studio trims detailed instance banks using only published matrices and the active draw range',async t=>{
+  const f=fixture(384,new T.MeshStandardMaterial({metalness:.95,roughness:.17}));
+  const profile=[[0,-.08],[.16,-.08],[.16,.08],[.14,.1],[0,.1]];
+  const g=f.mesh.geometry=new T.LatheGeometry(profile.map(([x,y])=>new T.Vector2(x,y)),24);
+  f.mesh.frustumCulled=true;
+  for(let i=0;i<f.mesh.count;i++){
+    f.mesh.setMatrixAt(i,new T.Matrix4().makeTranslation(10*(Math.floor(i/16)-8),0,0));
+    f.mesh.setColorAt(i,new T.Color(i/384,1,0));
+  }
+  const bridge=await create(f,{renderer:{renderBundles:true,visualQuality:{forwardStudio:true}}});
+  t.after(()=>bridge.dispose());
+  const draw=()=>{
+    bridge.render(f.camera,frame());
+    assert.equal(f.mesh.count,384);
+    assert.equal(bridge.diagnostics.logicalDraws,1);
+    const [d]=f.d.snapshots.at(-1);
+    const first=d.args[4];
+    assert.equal(words(d,attribute(d,9))[first*3],Math.fround(first/384));
+    return [first,d.args[1]];
+  };
+  assert.deepEqual(draw(),[128,16]);
+  f.camera.position.x=10;
+  assert.deepEqual(draw(),[144,16]);
+  f.mesh.setMatrixAt(2,new T.Matrix4().makeTranslation(10,0,0));
+  const m=f.mesh.instanceMatrix;
+  m.addUpdateRange(16*3,16);m.needsUpdate=true;
+  assert.deepEqual(draw(),[144,16],'a different upload must leave the first block outside');
+  m.addUpdateRange(16*2,16);m.needsUpdate=true;
+  assert.deepEqual(draw(),[0,160],'a single visible instance keeps its block and the gap');
+  g.setDrawRange(0,36);
+  assert.deepEqual(draw(),[0,384],'cheap subranges skip the bounds test');
+  g.setDrawRange(0,Infinity);
+  f.mesh.frustumCulled=false;
+  assert.deepEqual(draw(),[0,384]);
+  await bridge.whenIdle();
+});
+
 for(const renderBundles of [false,true])for(const indexed of [false,true])
 test(`Studio trims only invisible end blocks and tracks camera changes (${renderBundles}/${indexed})`,async t=>{
   const f=fixture(768);
