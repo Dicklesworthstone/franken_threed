@@ -6422,6 +6422,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     for(const [key,c] of contacts)if(c.seen!==stepId)contacts.delete(key);
   }
   let flux,skyFlux,inlineFocus,sharedFocus,waveGrid,waterFrames=0;
+  let wavesDirty=true,sunFocusDirty=true,windowFocusDirty=true;
   let sunPipeline,sunGroup,sunUpdates=0;
   let buffer, pipeline, group, module, beamPipeline, beamGroup, areaPipeline, areaGroup;
   let linkPipeline,linkGroup,pairPipeline,pairGroup;
@@ -6971,6 +6972,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       chartData[23]=0;
       directTexels=dry && hasEmission && !otherEmission && !fill && !hasHemisphere && !sun && !glass?directOnly():0;
       if(!singlePlane && skyRecord?.caps)skyChances(next,count,exterior,skyRecord.caps,chances);
+      const oldWindow=chartData[7],oldSubmerged=chartData[10],oldShelter=boxes[3];
       chartData[10]=0;
       if(waterId>=0 && hasEmission){
         const y=next[33+32*waterId];
@@ -6980,6 +6982,15 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       chartData[7]=Number(chartData[10] || (waterId>=0 && glass>0 && (!!skyRecord || next[11]>0)));
       boxes[3]=count && waterId>=0?poolShelter(next,32+32*waterId,count):0;
+      // focusShader projects unit flux. The receiving shader applies the
+      // room's colors and light intensities after looking up the pattern.
+      if(waterId>=0){
+        const n=32+32*waterId+12;
+        wavesDirty ||= moved || oldShelter!==boxes[3] || next[n]!==previous[n] ||
+          next[n+1]!==previous[n+1] || next[n+2]!==previous[n+2];
+        sunFocusDirty ||= next[4]!==previous[4] || next[5]!==previous[5] || next[6]!==previous[6];
+        windowFocusDirty ||= oldWindow!==chartData[7] || oldSubmerged!==chartData[10];
+      }
     }
     // Each path can test every chart on every bounce. Bound the total
     // intersections instead of guessing GPU speed from a texture limit.
@@ -7053,20 +7064,29 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
     if(waveGrid && (spareBytes<WAVE_BYTES || !optics[0]))dropWaves();
     const available=spareBytes-(waveGrid?WAVE_BYTES:0);
     optics[2]=mirror?.encode(encoder,buffer,relight||gainDirty,dirty,boxes[1]===0,view,available,sunGainDirty,chartData)?1:0;
-    const wavesChanged=dirty || optics[1]!==uploaded[1] || optics[0]!==uploaded[0];
-    if(!optics.every((v,i)=>v===uploaded[i])){
+    // A replacement pool can clear wakes at the same clock reading. Only
+    // the shadow residency flag (z) is independent of the wave projection.
+    const changed=!optics.every((v,i)=>i===2 || v===uploaded[i]);
+    if(changed || optics[2]!==uploaded[2]){
       device.queue.writeBuffer(buffer,BYTES,optics);
       uploaded.set(optics);
     }
+    wavesDirty ||= changed;
     if(rimDirty){
       device.queue.writeBuffer(buffer,rimOffset,rimWater);
       rimDirty=false;
     }
-    if(!wavesChanged || !optics[0] || (previous[5]<=0 && !chartData[7]))return;
+    const projectSun=previous[5]>0 && (wavesDirty || sunFocusDirty);
+    const projectWindow=chartData[7] && (wavesDirty || windowFocusDirty);
+    if(!optics[0] || !(projectSun || projectWindow))return;
     // Reuse the slope across strip turns, depths and light sources. Keep
     // normalization and ray bends together in the vertex stage.
     // Float contraction across the stage boundary can move a caustic edge.
     const shared=spareBytes-(mirror?.cacheBytes??0)>=WAVE_BYTES;
+    // An inline update must not leave an older grid available when the
+    // mirror later returns the space and only the sun has moved.
+    if(!shared && waveGrid)dropWaves();
+    const buildGrid=shared && (!waveGrid || wavesDirty || (projectWindow && windowFocusDirty));
     const state=shared?(sharedFocus??=causticPipeline(true)):(inlineFocus??=causticPipeline(false));
     if(!state.focusGroup){
       const entries=[{binding:0,resource:{buffer}}];
@@ -7078,13 +7098,13 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       }
       state.focusGroup=device.createBindGroup({layout:state.focus.getBindGroupLayout(0),entries});
     }
-    if(shared){
+    if(buildGrid){
       const pass=encoder.beginComputePass({label:'F3D caustic slopes'});
       pass.setPipeline(state.build);pass.setBindGroup(0,state.buildGroup);
       pass.dispatchWorkgroups(Math.ceil(WAVE_POINTS/64));pass.end();
     }
     const {focus,focusGroup}=state;
-    if(previous[5]>0){
+    if(projectSun){
       const pass=encoder.beginRenderPass({label:'F3D water caustics',colorAttachments:[
         {view:flux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
       pass.setPipeline(focus);
@@ -7092,7 +7112,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       pass.draw(STRIP*WATER_GRID,4);
       pass.end();
     }
-    if(chartData[7]){
+    if(projectWindow){
       const sky=encoder.beginRenderPass({label:'F3D window caustics',colorAttachments:[
         {view:skyFlux,loadOp:'clear',clearValue:[0,0,0,0],storeOp:'store'}]});
       sky.setPipeline(focus);
@@ -7100,6 +7120,7 @@ const SKY_WIDTH=${skyWidth}i; const SKY_ROUGH=${SKY_ROUGH}i;\n`;
       sky.draw(STRIP*WATER_GRID,chartData[10]?4:3,0,4);
       sky.end();
     }
+    wavesDirty=sunFocusDirty=windowFocusDirty=false;
     waterFrames++;
   }
 

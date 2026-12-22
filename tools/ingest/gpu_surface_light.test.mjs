@@ -322,6 +322,62 @@ test('virtual camera uses uploaded bounds while underwater capture follows the p
   assert.equal(view(),true);
 });
 
+test('paused pool light follows the wave field, sun direction and active window layers',()=>{
+  const {device,encoder,calls}=roomCommands(),{floor,wall}=interior(THREE);
+  encoder.copyTextureToBuffer=()=>{};
+  const pool=floor.clone(), pane=wall.clone();
+  pool.material=new THREE.MeshStandardMaterial({transparent:true,opacity:.6});
+  pool.name='Water';pool.position.y=1;
+  pane.material=new THREE.MeshStandardMaterial({transparent:true,opacity:.45});
+  pane.position.z=3;pane.rotation.y=Math.PI;
+  const ball=new THREE.Mesh(new THREE.SphereGeometry(.36),floor.material);
+  ball.geometry.computeBoundingSphere();ball.position.y=1;
+  const sun={type:'directional',direction:[.2,-1,.1],intensity:3,color:[1,1,1]};
+  const owner=createSurfaceLight(device,{water:true,glazing:true});
+  owner.allocate(x=>x);
+  const grid='wave_grid',beam='F3D water caustics',window='F3D window caustics';
+  let surface=pool;
+  function draw(time=.4){
+    calls.length=0;
+    const objects=[floor,wall,pane,surface,ball];
+    for(const o of objects)o.updateMatrixWorld();
+    owner.update(objects,[sun],[0,2,3],null,time);
+    owner.encode(encoder,null,193*193*24);
+    owner.encode(encoder,null,193*193*24);
+    return calls.filter(c=>c===grid||c===beam||c===window);
+  }
+  assert.deepEqual(draw(0),[grid,beam,window]);
+  ball.position.x=.28;
+  draw(.2);draw();
+  assert.equal(owner.diagnostics.wakeCount,1);
+  assert.deepEqual(draw(),[]);
+  surface=pool.clone();
+  assert.deepEqual(draw(),[grid,beam,window],'new pool clears the old wake at the same time');
+  sun.intensity=5;
+  wall.material.color.setHex(0x777749);
+  assert.deepEqual(draw(),[],'room radiance does not bend rays');
+  sun.direction[0]*=-1;
+  assert.deepEqual(draw(),[beam]);
+  pane.material.transparent=false;
+  assert.deepEqual(draw(),[]);
+  pane.material.transparent=true;
+  assert.deepEqual(draw(),[grid,window]);
+  surface.scale.x=.95;
+  assert.deepEqual(draw(),[grid,beam,window]);
+  owner.dropCache();
+  sun.direction[0]=.3;
+  assert.deepEqual(draw(),[grid,beam],'a retired slope grid must be populated before reuse');
+  floor.position.y=.35;
+  assert.deepEqual(draw(),[grid,beam,window],'a raised bed changes the focal depths');
+  wall.rotation.x=Math.PI/2;
+  wall.position.set(0,3,0);
+  assert.deepEqual(draw(),[grid,beam,window],'overhead cover changes the waves');
+  sun.intensity=0;
+  assert.deepEqual(draw(.5),[]);
+  sun.intensity=3;
+  assert.deepEqual(draw(.5),[grid,beam,window],'the clock advanced while the lights were off');
+});
+
 test('mirror culling follows the selected slot when collection order reverses',t=>{
   const {device,encoder,reflected}=roomCommands(),{floor}=interior(THREE);
   const owner=createSurfaceLight(device,{singlePlane:true});
