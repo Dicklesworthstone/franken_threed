@@ -4090,6 +4090,9 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       roof.scale.x=0.05;
       roof.position.x=2.97;scene.updateMatrixWorld();
       const bentPane=(await underwater()).slice(20,23);
+      roof.material.opacity=.6;
+      area.dimPane=(await underwater()).slice(20,23);
+      roof.material.opacity=.2;
       roof.position.x=3.25;scene.updateMatrixWorld();
       const straightPane=(await underwater()).slice(20,23);
       scene.remove(roof);
@@ -4598,6 +4601,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.ok(pool[76]>0 && pool[76]<=1,'an exposed part of the rim carries a thin film');
     assert.deepEqual(pool.slice(77),[0,0,0],'the film excludes elevated surfaces, the water and distant ground');
     assert.ok(pool[2]>roof[2]+0.001,'a solid roof blocks the underwater sun shaft '+[pool[2],roof[2]]);
+    assert.deepEqual(roof.slice(20,23),[0,0,0],'opaque cover blocks all wavelengths');
     assert.ok(pool[4]-pool[0]<pool[6]-pool[2],'red attenuates more than blue');
     assert.ok(a.wetMirror[0].every(v=>v>0));
     assert.deepEqual(a.wetMirror[1],a.wetMirror[0],'the reflected wet segment is filtered only by water_column');
@@ -4641,6 +4645,8 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       assert.ok(Math.abs(hit[2]-Math.hypot(0.1,0.5,2)*f/(1-f))<0.04,'second water segment stops at the prop');
     }
     assert.ok(result.bentPane[0]>0 && result.bentPane[2]===0,'the refracted ray crosses the red pane');
+    assert.ok(Math.abs(a.dimPane[0]/result.bentPane[0]-.5)<1e-5,'half the red transmission still reaches the bed');
+    assert.deepEqual(a.dimPane.slice(1),[0,0]);
     assert.ok(result.straightPane[2]>0,'a pane on the straight continuation misses the refracted ray');
     const [sx,sy,sz,path,flux,edge,outside,below,up,side,tilted,air]=result.oblique;
     assert.ok(Math.abs(sx-Math.SQRT1_2/1.333)<1e-5 && Math.abs(Math.hypot(sx,sy,sz)-1)<1e-6);

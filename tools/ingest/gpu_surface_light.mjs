@@ -2848,8 +2848,11 @@ fn pool_sun(x:vec3f,ray:vec4f) -> vec3f {
   let q=transpose(sun_frame())*(top-room.bounds.xyz-2.0*room.bounds.w)/(7.0*room.bounds.w);
   let code=pool_column(q.xy+0.5).a;
   if(code>0.0 && code<1.0 && depth/(-p.n.w)>pool_reach(code)+0.005){return vec3f(0);}
-  // The cached light volume resolves blockers. Exact pane UV starts at entry.
-  let tint=room_visibility(top,room.sun.xyz,1e8)*(1.0-water_fresnel(room.sun.y,0.75019));
+  // Keep room_visibility's pane test at the refracted entry. An opaque
+  // blocker ends the whole beam before any of the three flux lookups.
+  let panes=pane_visibility(top,room.sun.xyz,1e8);
+  if(all(panes==vec3f(0))){return vec3f(0);}
+  let tint=panes*wet_filter(top,room.sun.xyz*1e8)*(1.0-water_fresnel(room.sun.y,0.75019));
   let flux=pool_focus(uv,depth);
   // Separate wavelengths along the projected sun in the panel's own axes.
   let spread=vec2f(dot(room.sun.xyz,p.u.xyz)/p.u.w,dot(room.sun.xyz,p.v.xyz)/p.v.w)*(0.0034*depth);
