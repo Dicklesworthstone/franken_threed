@@ -1949,9 +1949,88 @@ test('automatic lighting admits the pinned Sky with a shared box and rejects raw
   assert.ok(!raw.chunks.some(c=>fs.readFileSync(path.join(a.out,c.fileName),'utf8').includes('f3dSurfaceBend')));
 });
 
+test('automatic Studio replays partial instance publication from the original buffer', {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  t.diagnostic("F3D_SURFACE_GPU=1 node --test --test-name-pattern='automatic Studio replays partial' tools/ingest/renderer_route_build.test.mjs");
+  const a=app(`
+    import * as T from 'three/legacy';
+    const renderer=new T.WebGLRenderer(),scene=new T.Scene(),eye=new T.PerspectiveCamera(42,4/3,.1,40);
+    renderer.setSize(192,144);renderer.toneMappingExposure=1.1;
+    eye.position.z=6;
+    const boxes=new T.InstancedMesh(new T.BoxGeometry(.2,.2,.2,2,2,2),new T.MeshStandardMaterial(),3072);
+    const m=boxes.instanceMatrix,sun=new T.DirectionalLight(0xffffff,2);
+    for(let i=0;i<boxes.count;i++){
+      const x=[0,9,23].includes(i>>7)?0:8;
+      boxes.setMatrixAt(i,new T.Matrix4().makeTranslation(x,i===512?1:i===0?-1:0,1));
+    }
+    boxes.setColorAt(0,new T.Color(0xff0000));
+    sun.position.set(6,0,4);
+    scene.add(boxes,sun,sun.target,new T.AmbientLight(0xffffff,.25));
+    export async function step(i){
+      if(i===1){
+        m.array[512*16+12]=0;
+        boxes.setColorAt(0,new T.Color(0x00ff00));
+        boxes.instanceColor.addUpdateRange(0,3);boxes.instanceColor.needsUpdate=true;
+      }
+      if(i>=2){m.addUpdateRange((i===2?513:512)*16+12,1);m.needsUpdate=true;}
+      renderer.render(scene,eye);await renderer.waitForGPU();
+      const {route,visualPreset}=renderer.info.f3d;
+      return {route,pipeline:visualPreset.pipeline,cpu:m.array[512*16+12],version:m.version};
+    }
+  `);
+  const result=await buildApplication(a.entry,a.out);
+  assert.equal(result.visualPreset.pipeline,'forward-studio');
+  const browser=await openStudioApp(t,a.out);
+  async function replay(){
+    const {step}=await import('./main.js');
+    let device,matrix,canvas,frames=0;
+    const create=GPUDevice.prototype.createBuffer,acquire=GPUCanvasContext.prototype.getCurrentTexture;
+    const submit=GPUQueue.prototype.submit,ctx=new OffscreenCanvas(192,144).getContext('2d');
+    GPUDevice.prototype.createBuffer=function(d){
+      const b=create.call(this,d);
+      if(d.label==='f3d-source-instances' && b.size===3072*64){device=this;matrix=b;}
+      return b;
+    };
+    GPUCanvasContext.prototype.getCurrentTexture=function(){canvas=this.canvas;return acquire.call(this);};
+    GPUQueue.prototype.submit=function(commands){
+      submit.call(this,commands);
+      if(canvas){ctx.drawImage(canvas,0,0);canvas=null;frames++;}
+    };
+    const rows=[];
+    for(let i=0;i<4;i++){
+      const observed=await step(i);
+      if(!matrix || frames!==i+1)throw Error('Missing resident matrix or presentation at step '+i);
+      const read=device.createBuffer({size:4,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+      const enc=device.createCommandEncoder();
+      enc.copyBufferToBuffer(matrix,512*64+48,read,0,4);
+      submit.call(device.queue,[enc.finish()]);
+      await read.mapAsync(GPUMapMode.READ);
+      const resident=new Float32Array(read.getMappedRange())[0];
+      read.unmap();read.destroy();
+      const image=await crypto.subtle.digest('SHA-256',ctx.getImageData(0,0,192,144).data);
+      rows.push({...observed,resident,image:new Uint8Array(image).toHex()});
+    }
+    return rows;
+  }
+  const rows=await browser.evaluate('('+replay.toString()+')()');
+  // Reconstructing from the final CPU array would lose the transient mismatch.
+  const first=rows.findIndex(r=>r.cpu!==r.resident);
+  t.diagnostic(JSON.stringify({firstCpuDivergence:first,rows}));
+  assert.equal(first,1);
+  assert.ok(rows.every(r=>r.route==='general-webgpu' && r.pipeline==='forward-studio'));
+  assert.deepEqual(rows.map(r=>r.version),[0,0,1,2]);
+  assert.deepEqual(rows.map(r=>r.cpu),[8,0,0,0]);
+  assert.deepEqual(rows.map(r=>r.resident),[8,8,8,0]);
+  assert.notEqual(rows[0].image,rows[1].image,'published RGB');
+  assert.equal(rows[1].image,rows[2].image,'unrelated range');
+  assert.notEqual(rows[2].image,rows[3].image,'published translation');
+});
+
 test('automatic Sky keeps the packaged keyframes ground and horizon continuous in both directions', {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {
+  t.diagnostic("F3D_SURFACE_GPU=1 node --test --test-name-pattern='automatic Sky keeps the packaged' tools/ingest/renderer_route_build.test.mjs");
   const out=fs.mkdtempSync(path.join(tmpdir(),'f3d_sunset_'));
   const city=await buildApplication(path.resolve(upstreamBuild,'../examples/webgl_animation_keyframes.html'),out);
   assert.equal(city.visualPreset.pipeline,'forward-studio');
@@ -2025,7 +2104,7 @@ test('automatic Sky keeps the packaged keyframes ground and horizon continuous i
           const d=Math.max(Math.abs(data[i]-previous[i]),Math.abs(data[i+1]-previous[i+1]),Math.abs(data[i+2]-previous[i+2]));
           peak=Math.max(peak,d);changed+=d>=10;alpha+=previous[i+3]!==data[i+3];
         }
-        sweep.push({y,frames,peak,changed,alpha});previous=data;
+        sweep.push({y,frames,peak,changed,alpha,ground:info.visualPreset.studioSweep});previous=data;
       }
       rows.push(sweep);
     }
@@ -2033,6 +2112,9 @@ test('automatic Sky keeps the packaged keyframes ground and horizon continuous i
   }
   const rows=await browser.evaluate('('+replay.toString()+')("/'+city.entryFiles[0]+'",'+JSON.stringify(sweeps)+')');
   assert.deepEqual(rows.map(s=>s.map(v=>v.y)),sweeps);
+  const first=rows[0].findIndex(r=>r.ground!==(r.y>.12));
+  t.diagnostic(JSON.stringify({poseMs:420,firstOldCutoffDivergence:first,pair:rows[0].slice(first-1,first+1)}));
+  assert.equal(first,3);
   for(const sweep of rows){
     const outer=[...sweep.slice(1,3),...sweep.slice(-2)];
     const middle=sweep.slice(3,-2);
