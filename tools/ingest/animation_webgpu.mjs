@@ -392,7 +392,7 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
   let disposed = false, terminal = null, busy = false, version = -1, poseVersion = -1, completion = Promise.resolve();
   let releaseDeviceLoss = null;
   const buffers = [];
-  let alternate = null, presented = null, current = null, encoded = null;
+  let alternate = null, presented = null, current = null, encoded = null, vertexVersion = -1;
   const release = () => {
     // Animation/scene replacement retires meshes while their borrowed device
     // remains healthy. Release the pose and CPU input graph along with buffers.
@@ -548,6 +548,9 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       live(); return result;
     },
     get version() { return version; }, get poseVersion() { return poseVersion; },
+    // A held pose still publishes a new world matrix and source version.
+    // This counter tracks only submitted updates to the local vertex stream.
+    get vertexVersion() { return vertexVersion; },
     get disposed() { return disposed; }, get failed() { return terminal !== null; },
     dispose() { if (busy) fail('ANIMATION_REENTRANT', 'Cannot dispose during GPU submission'); if (!disposed) { disposed = true; release(); } },
   });
@@ -575,7 +578,7 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       // Intermediate updates may reuse the unpublished output. Never touch
       // the presented pose until another main frame has taken its place.
       const other = presented === buffers[5] ? alternate : null;
-      if (paired) encoded = other?.buffer ?? buffers[5];
+      encoded = other?.buffer ?? buffers[5];
       const pass = encoder.beginComputePass({label});
       pass.setPipeline(pipeline); pass.setBindGroup(0, other?.group ?? bindGroup); pass.dispatchWorkgroups(groupsX, groupsY); pass.end();
       if (flatNormals) {
@@ -589,15 +592,18 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       if (targetCount) device.queue.writeBuffer(buffers[4], 0, weights);
     },
     publish(nextVersion, submitted) {
-      if (encoded) { current = encoded; encoded = null; }
+      // A shared batch completion can include meshes that issued no work.
+      if (encoded) {
+        current = encoded; encoded = null; vertexVersion++;
+        lastPalette.set(paletteWords.subarray(0, lastPalette.length));
+        lastMorphs.set(morphWords.subarray(0, lastMorphs.length));
+      }
       // A later batch must not hide an earlier unresolved error scope.
       if (submitted !== null) {
         completion = waitForGpuWork(Promise.all([completion, submitted]), lost)
           .then(() => { if (terminal) throw terminal; }, error => { terminal ??= error; throw terminal; });
         completion.catch(() => {});
       }
-      lastPalette.set(paletteWords.subarray(0, lastPalette.length));
-      lastMorphs.set(morphWords.subarray(0, lastMorphs.length));
       copyWorld(worldMatrix, nextWorld); poseVersion = nextVersion; version++;
     },
     reject(error) { terminal ??= error; release(); },

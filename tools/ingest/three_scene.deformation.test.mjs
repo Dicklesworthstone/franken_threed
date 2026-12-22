@@ -10,7 +10,7 @@ const key='__f3d_animated_scene_test__';
 // the device overrides against the source modules' actual directory.
 const data=s=>'data:text/javascript,'+encodeURIComponent(s.replace(/from '(\.\/[\w-]+\.mjs)'/g,
   (_,name)=>'from '+JSON.stringify(new URL(name,import.meta.url).href)));
-const core=data(`export const createGpuAnimationDeformer=(...a)=>globalThis.${key}.create(...a); export const updateGpuAnimationDeformers=a=>globalThis.${key}.update(a); export const createGpuAnimationDeformerCache=()=>({bytes:0});`);
+const core=data(`export const createGpuAnimationDeformer=(...a)=>globalThis.${key}.create(...a); export const updateGpuAnimationDeformers=(...a)=>globalThis.${key}.update(...a); export const createGpuAnimationDeformerCache=()=>({bytes:0});`);
 const deformation=data((await fs.readFile(new URL('./three_deformation.mjs',import.meta.url),'utf8'))
   .replace("'./animation_webgpu.mjs'",JSON.stringify(core))
   .replaceAll("'./three_deformation_binding.mjs'",JSON.stringify(new URL('./three_deformation_binding.mjs',import.meta.url).href)));
@@ -47,7 +47,7 @@ function setup(list=[fixture({skin:true,morph:true})]) {
         whenIdle(){return controls.idle?.promise??Promise.resolve();}};
       calls.push(['deformer',gpu]);if(controls.compile)await controls.compile.promise;return gpu;
     },
-    update(gpus){calls.push(['deform',gpus]);for(const gpu of gpus)assert.equal(gpu.disposed,false);},
+    update(gpus,options){assert.equal(options.skipUnchanged,true);calls.push(['deform',gpus]);for(const gpu of gpus)assert.equal(gpu.disposed,false);},
     async renderer(){calls.push(['renderer']);return resource;},
     geometry(d,g){const gpu={bufferBytes:100,failed:false,shape:{signature:g,indexBuffer:g.index,indexCount:g.index?.count??0,vertexCount:g.attributes.position.count},
       update(){},whenIdle(){return Promise.resolve();},dispose(){calls.push(['geometry-dispose',gpu]);}};calls.push(['geometry',gpu]);return gpu;},

@@ -101,7 +101,7 @@ export async function createGpuThreeDeformation(device, source, options = {}) {
  * No CPU vertex loop occurs here. Different meshes sharing geometry retain
  * distinct palettes/morph weights; material groups share their mesh's owner.
  */
-export function updateGpuThreeDeformations(owners) {
+export function updateGpuThreeDeformations(owners, {skipUnchanged = false} = {}) {
   if (!Array.isArray(owners) || owners.length > 65536) fail('OPTIONS', 'Expected a bounded source deformation batch');
   const seen = new Set(), batch = [];
   for (const owner of owners) {
@@ -115,7 +115,7 @@ export function updateGpuThreeDeformations(owners) {
     for (const state of batch) { state.enter(); entered.push(state); }
     for (const state of batch) state.capture();
     for (const state of batch) state.live();
-    if (batch.length) updateGpuAnimationDeformers(batch.map(state => state.native()));
+    if (batch.length) updateGpuAnimationDeformers(batch.map(state => state.native()), {skipUnchanged});
   } catch (error) {
     for (const state of batch) state.failed(error);
     throw error;

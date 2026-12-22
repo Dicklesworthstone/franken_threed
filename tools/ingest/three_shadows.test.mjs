@@ -401,6 +401,21 @@ test('tiled projections, implicit caster matrices and mobility keys retain sub-f
   assert.notDeepEqual(buildStaticShadowSignature(frame, [{mesh}], meta), original);
 });
 
+test('a held actor pose can reuse depth only while submitted vertices and world both match',()=>{
+  const frame={viewProjection:identity()},mesh={};
+  const gpu={version:0,poseVersion:1,vertexVersion:0,worldMatrix:identity()};
+  const read=(prev,sceneDeformer=false)=>buildStaticShadowSignature(frame,[{mesh}],()=>({gpu,sceneDeformer}),prev);
+  const standalone=read(null),held=read(null,true);
+  gpu.version++;gpu.poseVersion++;
+  assert.equal(read(held,true),held);
+  assert.notEqual(read(standalone),standalone,'unowned outputs keep the conservative key');
+  gpu.worldMatrix[12]=2;
+  assert.notEqual(read(held,true),held,'world-only movement');
+  gpu.worldMatrix[12]=0;
+  gpu.vertexVersion++;
+  assert.notEqual(read(held,true),held,'same matrix with a changed palette or morph');
+});
+
 test('Static shadow hits share only complete signatures and a failed replacement leaves the prior map valid', () => {
   const frame = {viewProjection: identity()};
   const gpu = {version: 1}, meta = {gpu, solidDepth: true};

@@ -150,6 +150,7 @@ test('unchanged inputs advance all world snapshots without a write, encoder, sub
   assert.deepEqual(stats,{meshes:64,dispatchedMeshes:0,skippedMeshes:64,submissions:0,dispatches:0,bufferWrites:0,uploadedBytes:0});
   assert.equal(d.encoders,0);assert.equal(d.acks,0);assert.equal(d.writes.length,0);assert.equal(d.submissions.length,0);
   assert.ok(meshes.every(m=>m.poseVersion===1&&m.version===1));assert.equal(meshes[63].worldMatrix[12],352);
+  assert.ok(meshes.every(m=>m.vertexVersion===0));
   assert.ok(meshes.every(m=>m.inputCacheBytes===68));await drain(meshes);
 });
 
@@ -158,7 +159,9 @@ test('a changed subset alone is dispatched while unchanged members acknowledge t
   const stats=batch(meshes,{skipUnchanged:true});assert.equal(stats.dispatchedMeshes,2);assert.equal(stats.skippedMeshes,62);
   assert.equal(stats.submissions,1);assert.equal(stats.uploadedBytes,136);
   assert.deepEqual(d.submissions[0].map(p=>p.label),['mesh-17','mesh-49']);assert.ok(meshes.every(m=>m.poseVersion===1));
+  assert.ok(meshes.every((m,i)=>m.vertexVersion===Number(i===17||i===49)));
   d.clear();p.version++;assert.equal(batch(meshes,{skipUnchanged:true}).dispatches,0);await drain(meshes);
+  assert.ok(meshes.every((m,i)=>m.vertexVersion===Number(i===17||i===49)));
 });
 
 test('word comparisons retain signed zero changes but ignore differences lost in f32 conversion',async t=>{
@@ -204,11 +207,14 @@ test('motion preserves presented output through multiple updates and skips until
   p.morphWeights[0]=.5;
   mesh.update();
   assert.equal(mesh.presentOutput(),next);
+  const submitted=mesh.vertexVersion;
   assert.equal(batch([mesh],{skipUnchanged:true}).dispatches,0);
   assert.equal(mesh.vertexBuffer,next);
+  assert.equal(mesh.vertexVersion,submitted);
   p.morphWeights[0]=.75;
   mesh.update();
   assert.equal(mesh.vertexBuffer,first);
+  assert.equal(mesh.vertexVersion,submitted+1);
   assert.equal(d.buffers.length,allocated);
   await mesh.whenIdle();
 });

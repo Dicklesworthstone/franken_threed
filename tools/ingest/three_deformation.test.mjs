@@ -7,7 +7,7 @@ import fs from 'node:fs/promises';
 import {fixture, THREE, deferred} from './fixtures/animation/three_deformation_fixture.mjs';
 import {claimWebGLGeometrySnapshot, retainWebGLGeometryAttributes} from './gpu_buffer_geometry.mjs';
 const key = '__f3d_source_deformation_test__';
-const stub = 'data:text/javascript,' + encodeURIComponent(`export const createGpuAnimationDeformer=(...a)=>globalThis.${key}.create(...a); export const updateGpuAnimationDeformers=a=>globalThis.${key}.update(a); export const createGpuAnimationDeformerCache=()=>({bytes:0});`);
+const stub = 'data:text/javascript,' + encodeURIComponent(`export const createGpuAnimationDeformer=(...a)=>globalThis.${key}.create(...a); export const updateGpuAnimationDeformers=(...a)=>globalThis.${key}.update(...a); export const createGpuAnimationDeformerCache=()=>({bytes:0});`);
 const source = (await fs.readFile(new URL('./three_deformation.mjs', import.meta.url), 'utf8'))
   .replace("'./animation_webgpu.mjs'", JSON.stringify(stub))
   .replaceAll("'./three_deformation_binding.mjs'", JSON.stringify(new URL('./three_deformation_binding.mjs',import.meta.url).href))
@@ -24,7 +24,7 @@ function setup() {
       calls.push(['create',gpu,d]); if(controls.ready)await controls.ready.promise;
       if(controls.fail)throw controls.fail; return gpu;
     },
-    update(gpus){calls.push(['update',gpus]);for(const g of gpus)assert.equal(g.pose.disposed,false);},
+    update(gpus,options){assert.equal(options.skipUnchanged,false);calls.push(['update',gpus]);for(const g of gpus)assert.equal(g.pose.disposed,false);},
   };
   return {calls,controls,device};
 }

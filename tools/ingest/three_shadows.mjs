@@ -466,8 +466,11 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
     const gpuDiag = gpu && previousGpu === gpu ? previousDiagnostics : gpu?.diagnostics;
     previousGpu = gpu;
     previousDiagnostics = gpuDiag;
-    const gpuContentVer = gpuDiag ? (gpuDiag.sharedAttributes > 0 ? gpu.version : gpuDiag.uploads) : (gpu?.version ?? -1);
-    const gpuPoseVer = gpuDiag ? gpuDiag.generation : (gpu?.poseVersion ?? -1);
+    // A scene-owned deformer may acknowledge a capture without writing any
+    // vertices. The exact per-use world matrix remains part of the key below.
+    const vertices = resolved?.sceneDeformer ? gpu.vertexVersion : undefined;
+    const gpuContentVer = gpuDiag ? (gpuDiag.sharedAttributes > 0 ? gpu.version : gpuDiag.uploads) : (vertices ?? gpu?.version ?? -1);
+    const gpuPoseVer = gpuDiag ? gpuDiag.generation : vertices === undefined ? (gpu?.poseVersion ?? -1) : 'deformed';
     const instDiag = instances?.diagnostics;
     const instContentVer = instDiag ? (instDiag.sharedAttributes > 0 ? instances.version : instDiag.uploads) : (instances?.version ?? -1);
     const solid = resolved?.solidDepth && !d.clippingPlanes?.length && !d.hashedAlpha && !d.mapTransforms && !d.uvTransform;
@@ -1432,13 +1435,13 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       }) : null;
     },
     matches() { live(); return same(shape.signature, inspectThreeShadow(light, three).signature); }, check,
-    async addMesh(gpu, material) {
+    async addMesh(gpu, material, sceneDeformer = false) {
       check();
       const constructing = map.addMesh(gpu, material).then(mesh => {
         if (disposed || terminal) { mesh.dispose(); throw terminal ?? new ThreeShadowError('DISPOSED', 'Source shadows are disposed'); }
         if (mesh && typeof mesh === 'object') {
           casterMetaByMesh.set(mesh, {
-            gpu,
+            gpu, sceneDeformer,
             solidDepth: material?.alphaMode === 'OPAQUE' && !material.alphaTest &&
               !material.baseColorTexture && !material.alphaTexture,
             deformed: Boolean(gpu?.deformer || gpu?.skeleton || gpu?.morphTargetInfluences),

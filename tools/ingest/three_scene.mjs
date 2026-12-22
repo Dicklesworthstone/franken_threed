@@ -2652,7 +2652,7 @@ export async function createGpuThreeScene(device,scene,{
               ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),...surface,
               ...(coverage&&textureTransforms&&entry.deformation?uvApi.threeDeformedMapCoordinates(baseChannels,entry.deformation.surface):{}),
               ...(entry.instanceSource?{instances:instances.get(entry.instanceSource)}:{})};
-            caster=await Promise.race([nextShadow.addMesh(gpu,depth),stopped]);createdCasters.push(caster);live();
+            caster=await Promise.race([nextShadow.addMesh(gpu,depth,Boolean(entry.deformation)),stopped]);createdCasters.push(caster);live();
           }
           // A solid rigid caster has no texture, lighting or paint inputs to
           // depth. Keep just the fixed side and binding for the shadow pass.
@@ -3708,7 +3708,12 @@ export async function createGpuThreeScene(device,scene,{
       };
       const preparedFrame=()=>{
         const added=[...activeDeformations].filter(owner=>!preparedDeformations.has(owner));
-        if(added.length){live();updateGpuThreeDeformations(added);live();for(const owner of added)preparedDeformations.add(owner);}
+        if(added.length){
+          // Scene-owned output buffers have a single writer. Keep capture and
+          // validation even when the submitted palette and weights match.
+          live();updateGpuThreeDeformations(added,{skipUnchanged:true});live();
+          for(const owner of added)preparedDeformations.add(owner);
+        }
         const revDepthClear=internalReversedZ&&!camera.reversedDepth&&!camera.isArrayCamera&&!passNodeFrame?.draws?.length;
         const prepared={...frame,...clearPolicy,viewProjection:clip.elements,lighting,draws,
           ...(revDepthClear?{clearDepth:1-(clearPolicy.clearDepth??frame.clearDepth??1)}:{}),
