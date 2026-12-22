@@ -3885,7 +3885,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           let d=normalize(vec3f(0.1,-0.5,-2));
           let hit=water_mirror(p,p.center.xyz,d,uv);
           samples[8]=vec4f(mirror_fraction(uv,-1.0),length(hit.xy-uv),hit.z,
-            water_gloss(-under,-under,-under,0.0008));
+            water_gloss(-under,-under,-under,0.0008,0.0));
           let critical=sqrt(1.0-1.0/(1.333*1.333));
           let layers=textureSampleLevel(pool_flux,mirror_sampler,uv,0,0.0);
           let depth=room.optics.w;
@@ -3902,9 +3902,11 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
           let wide=capillary(st,mat2x2f(0.1,0,0,0.1),1);
           let across=capillary(st,mat2x2f(0.1,0,0,0),1);
           let along=capillary(st,mat2x2f(0,0,0,0.1),1);
-          samples[13]=vec4f(tiny,water_gloss(-under,-under,-under,0.00022+tiny.z));
-          samples[14]=vec4f(wide,water_gloss(-under,-under,-under,0.00022+wide.z));
-          samples[15]=vec4f(across,along.z);
+          samples[13]=vec4f(tiny.xyz,water_gloss(-under,-under,-under,0.00022+tiny.z,tiny.w));
+          samples[14]=vec4f(wide.xyz,water_gloss(-under,-under,-under,0.00022+wide.z,wide.w));
+          samples[15]=vec4f(across.xyz,along.z);
+          let close=capillary(st,mat2x2f(0.01,0,0,0.01),1);
+          samples[24]=vec4f(close.zw,wide.w,water_gloss(-under,-under,-under,0.00005+wide.z,wide.w));
           // The lifetime counter keeps advancing across rewinds. Only one
           // contact is live here, but it rotates through the four slots.
           var slot=0u;
@@ -3950,6 +3952,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
       }
       const clearPool=await underwater();
       area.probes=detail.slice(8,12);
+      area.glint=detail.slice(16,20);
       const originalPool=pool.material;
       const physical=pool.material=new T.MeshPhysicalMaterial({transmission:1,ior:1.333,thickness:1,
         attenuationColor:new T.Color(.25,.5,0),attenuationDistance:1});
@@ -4596,6 +4599,23 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU transport preserves daylight, 
     assert.deepEqual([wx,wy],[0,0]);
     const energy=0.5*(0.027**2+0.024**2+0.025**2+0.018**2);
     assert.ok(Math.abs(wide-energy)<1e-8 && Math.abs(along-wide)<1e-8,'unresolved bands transfer their slope variance');
+    const [box,closeLoss,unresolved,glint]=result.area.glint;
+    assert.ok(box>0 && closeLoss===0 && unresolved===wide,'only unresolved ripples need a cap correction');
+    // Integrate the capped projected lobe by midpoint quadrature. Use
+    // u=sin(theta) to sample the narrow peak densely at normal incidence.
+    const scale=((1-0.75019)/(1+0.75019))**2/(4*Math.PI);
+    const glintIntegral=width=>{
+      let sum=0;
+      for(let j=0;j<4096;j++){
+        const u=(j+0.5)/4096;
+        sum+=2*u*Math.min(12,scale*width/(width+(1-width)*u*u)**2);
+      }
+      return sum/4096;
+    };
+    const filteredWidth=0.00005+wide;
+    assert.ok(Math.abs(glint*filteredWidth/scale-glintIntegral(0.00005)/glintIntegral(filteredWidth))<0.001,
+      'transferring slope variance cannot recover light removed by the glint cap');
+    assert.ok(Math.abs(broad*(0.00022+wide)/scale-1)<0.001,'an unclipped lobe keeps its energy');
     // Elongate only along U. The (9,-72) band remains resolved across V.
     assert.ok(across>0 && across<wide && Math.abs(ay/ax+8)<1e-4);
     for(const [active,paused,expired] of result.trails){

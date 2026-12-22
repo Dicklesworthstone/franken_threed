@@ -622,7 +622,10 @@ axis to avoid reading the same stripe twice on a reflected railing.
 
 The renderer filters each short ripple along both axes of the pixel.
 Resolved ripples break up the reflected image and sun glints. Smaller
-ripples broaden the highlights. Underwater, direct shading and prop
+ripples broaden the highlights. When a sun or lamp glint reaches the
+brightness cap, Studio estimates how much light the cap removes before
+and after filtering. This keeps distant glints from gaining that light
+as the ripples shrink below a pixel. Underwater, direct shading and prop
 shadows follow the refracted sunlight through the same point on the
 surface. The calculation preserves the incident flux on a level floor
 before reflection and absorption. Shadow projection bends at vertices,

@@ -2312,7 +2312,7 @@ fn deck_film(p:Panel,uv:vec2f,x:vec3f,rough:f32) -> vec3f {
   let chalk=(1.0-smoothstep(0.01,0.045+width,mark))*(1.0-smoothstep(0.025,0.16,width));
   return vec3f(film,damp,falloff*(1.0-damp)*drops*(0.47*joint+0.28*chalk));
 }
-fn capillary(st:vec2f,pixel:mat2x2f,exposure:f32) -> vec3f {
+fn capillary(st:vec2f,pixel:mat2x2f,exposure:f32) -> vec4f {
   let kx=vec4f(62,-46,9,113);
   let ky=vec4f(33,94,-72,-38);
   let dx=kx*pixel[0].x+ky*pixel[0].y;
@@ -2320,14 +2320,18 @@ fn capillary(st:vec2f,pixel:mat2x2f,exposure:f32) -> vec3f {
   let spread=dx*dx+dy*dy;
   // Box average to second order, tapered to zero at the sampling limit.
   // Each sinusoid contributes half its squared amplitude to slope variance.
-  let keep=(1.0-smoothstep(vec4f(2.25),vec4f(9.87),spread))/(1.0+spread/24.0);
+  let taper=smoothstep(vec4f(2.25),vec4f(9.87),spread);
+  let keep=(1.0-taper)/(1.0+spread/24.0);
   let amp=vec4f(0.027,0.024,0.025,0.018)*exposure;
-  let variance=0.5*dot(amp*amp,1.0-keep*keep);
-  if(all(keep==vec4f(0))){return vec3f(0,0,variance);}
+  // z broadens the lobe. w isolates the part lost at the sampling limit
+  // so box averaging a still-resolved wave leaves its brightness alone.
+  let lost=1.0-keep*keep;
+  let variance=0.5*vec2f(dot(amp*amp,lost),dot(amp*amp,lost*taper));
+  if(all(keep==vec4f(0))){return vec4f(0,0,variance);}
   let k=sqrt(kx*kx+ky*ky);
   let phase=kx*st.x+ky*st.y+vec4f(1.9,3.7,0.7,2.4)-sqrt(9.81*k)*room.optics.y;
   let tilt=cos(phase)*(amp/k)*keep;
-  return vec3f(dot(tilt,kx),dot(tilt,ky),variance);
+  return vec4f(dot(tilt,kx),dot(tilt,ky),variance);
 }
 // The prop pass stores 1 - 0.5*h/(h+eyeH) in alpha. Reproject
 // the tilted ray at that height, then refine once at the displaced point.
@@ -2411,9 +2415,17 @@ fn mirror_kernel(x:vec3f,n:vec3f,d:vec3f,path:f32,r:f32)->mat2x2f {
   let b=mirror_axis(water_pixel[1],n,d,ratio,clip);
   return mirror_ellipse(a,b,r);
 }
+// Fraction of the projected GGX distribution left by the glint cap.
+// Integrate min(width/(1-(1-width)*s)^2, 1/limit) over s=cos²(theta).
+fn water_energy(width:f32,limit:f32) -> f32 {
+  if(width>=limit){return 1.0;}
+  if(width*limit>=1.0){return 1.0/limit;}
+  let t=sqrt(width/limit);
+  return (t*(2.0-t)-width)/(1.0-width);
+}
 // GGX with a finite angular footprint to keep glints bounded on a
 // polished surface. The incident irradiance already includes N.L.
-fn water_gloss(n:vec3f,v:vec3f,l:vec3f,variance:f32) -> f32 {
+fn water_gloss(n:vec3f,v:vec3f,l:vec3f,variance:f32,unresolved:f32) -> f32 {
   let nl=dot(n,l);
   let nv=dot(n,v);
   if(min(nl,nv)<=0.0){return 0.0;}
@@ -2422,7 +2434,13 @@ fn water_gloss(n:vec3f,v:vec3f,l:vec3f,variance:f32) -> f32 {
   let denom=1.0-(1.0-variance)*nh*nh;
   let density=variance*0.31830989/(denom*denom);
   let visibility=0.5/(nl*sqrt(nv*nv+variance*(1.0-nv*nv))+nv*sqrt(nl*nl+variance*(1.0-nl*nl)));
-  return min(12.0,density*visibility*water_fresnel(dot(v,h),0.75019));
+  let fresnel=water_fresnel(dot(v,h),0.75019);
+  let peak=min(12.0,density*visibility*fresnel);
+  // Broadening a clipped highlight recovers light already removed by the
+  // cap. Keep its projected energy at locally fixed visibility and Fresnel.
+  let limit=visibility*fresnel*(0.31830989/12.0);
+  if(unresolved<=0.0 || variance-unresolved>=limit){return peak;}
+  return peak*water_energy(variance-unresolved,limit)/water_energy(variance,limit);
 }
 fn pool_column(uv:vec2f) -> vec4f {
   let ij=vec2u(clamp(uv*${SUN_GRID}.0,vec2f(0),vec2f(${SUN_GRID-1})));
@@ -3363,7 +3381,7 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
   var planar=vec4f(0);
   var tint=vec3f(1);
   var reflectedN=n;
-  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var froth=0.0; var film=0.0;":""}
+  ${water?"var waterFace=false; var reflectedPath=1e8; var sparkleN=n; var subpixel=0.0; var unresolved=0.0; var froth=0.0; var film=0.0;":""}
   var contact=1.0;
   var region:ProbeRegion;
   if(id<0){
@@ -3422,7 +3440,9 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
       subpixel=fine.z;
       let medium=circulation(st,false);
       let resolvedBand=1.0-smoothstep(0.028,0.095,max(length(pixel[0]),length(pixel[1])));
-      subpixel+=dot(medium,medium)*(1.0-resolvedBand)*0.5;
+      let lost=dot(medium,medium)*(1.0-resolvedBand)*0.5;
+      subpixel+=lost;
+      unresolved=fine.w+lost;
       let detail=axes*(fine.xy+medium*resolvedBand*rim);
       let wave=mix(up,swell,rim);
       // Let the large reflected image and transmitted bed follow just the
@@ -3722,12 +3742,12 @@ fn surface_light(id:i32,x:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,rough:f32,f
     }
     let variance=0.000045+subpixel+finish*finish*finish*finish;
     let solar=surface_sun(origin,sparkleN);
-    var glints=solar*water_gloss(sparkleN,v,room.sun.xyz,variance);
+    var glints=solar*water_gloss(sparkleN,v,room.sun.xyz,variance,unresolved);
     var foamLight=analytic_sky(room.sky.rgb,sparkleN,1)+solar*0.31830989;
     let delta=room.lamp.xyz-origin;
     if(delta.y>0.0 && any(room.lampColor.rgb>vec3f(0))){
       let lamp=lamp_flux(origin,sparkleN);
-      glints+=lamp*water_gloss(sparkleN,v,normalize(delta),variance+0.0016);
+      glints+=lamp*water_gloss(sparkleN,v,normalize(delta),variance+0.0016,unresolved);
       foamLight+=lamp*0.31830989;
     }
     water_reflection=max(fresnel,froth);
