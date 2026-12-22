@@ -91,6 +91,48 @@ test('ArrayCamera submits objects then views, with one clear and immutable child
   assert.equal(h.renderer.info.render.drawCalls, 4); assert.equal(h.renderer.info.f3d.nativeDrawCalls, 4);
 });
 
+test('opt-in native batches preserve each disjoint child’s layer-selected uniform bytes and order', async t => {
+  const scene = new T.Scene(), camera = cameras();
+  camera.layers.enable(1); camera.cameras[1].layers.enable(1);
+  for (const [i, color] of [0xff0000, 0x00ff00, 0x0000ff].entries()) {
+    const object = mesh(scene, 0, i, new T.MeshBasicMaterial({color, alphaHash: true}));
+    object.position.x = i * .125;
+    if (i === 1) object.layers.set(1);
+  }
+  const render = async batchDisjointViews => {
+    const h = fixture({}, createWebGPURendererClass(T, {scene: {batchDisjointViews}}));
+    t.after(() => h.renderer.dispose());
+    h.renderer.outputColorSpace = T.LinearSRGBColorSpace;
+    h.renderer.setPixelRatio(2);
+    await h.renderer.init(); h.renderer.render(scene, camera); await flush(h.renderer);
+    assert.equal(h.renderer.info.render.drawCalls, 5);
+    assert.equal(h.renderer.info.f3d.nativeDrawCalls, 5);
+    assert.equal(h.device.passes.filter(p => p.desc.colorAttachments[0].loadOp === 'clear').length, 1);
+    return h.device;
+  };
+  const bytes = draw => {
+    assert.equal(draw.pipeline.vertex.entryPoint, 'main');
+    const blocks = [];
+    for (const {group, offsets} of draw.groups.values()) {
+      let dynamic = 0;
+      for (const entry of group.layout.entries) if (entry.buffer?.type === 'uniform') {
+        const {buffer, offset = 0, size} = group.entries.find(e => e.binding === entry.binding).resource;
+        const start = offset + (entry.buffer.hasDynamicOffset ? offsets[dynamic++] : 0);
+        blocks.push(draw.contents.get(buffer).slice(start, start + size));
+      }
+    }
+    assert.ok(blocks.length);
+    return blocks;
+  };
+  const reference = snapshots(await render(false)).map(bytes), grouped = await render(true);
+  assert.deepEqual(drawPasses(grouped).map(p => p.viewport), [[0, 0, 60, 80, 0, 1], [60, 0, 60, 80, 0, 1]]);
+  assert.deepEqual(snapshots(grouped).map(bytes), [0, 3, 1, 2, 4].map(i => reference[i]));
+  camera.cameras[1].viewport.x = 29.5; // A single physical pixel overlaps.
+  assert.deepEqual(snapshots(await render(true)).map(bytes), reference);
+  camera.cameras[1].viewport = undefined;
+  assert.equal(drawPasses(await render(true)).length, 5);
+});
+
 test('default sRGB output converts the two child views once after resolving their shared target', async t => {
   const h = fixture({antialias: true}, Renderer, true), scene = new T.Scene(), camera = cameras();
   t.after(() => h.renderer.dispose());

@@ -481,10 +481,40 @@ const textureReaders=(state,conditioned)=>({
   }:{}),
 });
 
+// Only independent pixel rectangles commute. Each child keeps its ordered
+// subsequence of the captured draws, including both sides of transparent
+// meshes. Never infer a missing viewport or repeat live layer selection.
+function disjointNodeBatches(views,draws,pixelRatio,three){
+  if(!views||views.length<2||draws.length<2)return null;
+  const batches=[];
+  for(const {viewport} of views){
+    if(!viewport||!viewport[2]||!viewport[3])return null;
+    const [x,y,w,h]=viewport;
+    for(const {viewport:[u,v,a,b]} of batches)
+      if(x<u+a&&u<x+w&&y<v+b&&v<y+h)return null;
+    batches.push({viewport,draws:[]});
+  }
+  for(const draw of draws){
+    const item=draw.source;
+    if(!item.nodeProgram||!item.nodeViews||item.nodeBundle||item.nodeIndirect||item.occlusionTest||
+       item.nodeStorage?.length||item.nodeVertexStorage?.length||item.listMaterial.transmission>0||
+       item.desc[0].options.topology!=='triangles'||Object.getPrototypeOf(item.object)!==three.Mesh.prototype||
+       Object.hasOwn(item.object,'onBeforeRender')||Object.hasOwn(item.object,'onAfterRender'))return null;
+    for(const {index,viewport,uniforms} of item.nodeViews){
+      const batch=batches[index];
+      // Capture precedes submission. A callback can change a child viewport
+      // between two objects even when the final camera rectangles are disjoint.
+      if(!batch||!viewport||viewport.some((n,k)=>Math.floor(n*pixelRatio)!==batch.viewport[k]))return null;
+      batch.draws.push({...draw,nodeUniforms:uniforms});
+    }
+  }
+  return batches;
+}
+
 export async function createGpuThreeScene(device,scene,{
   three, textures=new Map(), autoTextures=true, texture:textureOptions={}, textureState={}, renderer:renderOptions={}, geometry:geometryOptions={},
   maxNodes=16384,maxGeometries=256,maxBindings=1024,maxGeometryBytes=128*1024*1024,sortObjects=true,
-  maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,
+  maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,batchDisjointViews=false,
   deformation:deformationOptions={},maxDeformedMeshes=256,maxDeformationBytes=128*1024*1024,shadow=null,environment=null,background=null,fog=null,clipping=null,textureTransforms=false,alphaMaps=false,signal,
   program:programSupport=null,overrideMaterial:initialOverride=undefined,nodeFrame:initialNodeFrame=null,backgroundState:initialBackgroundState=undefined,
   materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,fullscreenPass=false,
@@ -4415,7 +4445,14 @@ export async function createGpuThreeScene(device,scene,{
             else copy(copies);
           }
         };
-        for(let i=0;i<draws.length;){
+        const batches=batchDisjointViews===true&&!occlusion&&!framebufferCopies.length&&
+          disjointNodeBatches(arrayViews,draws,arrayProfile.pixelRatio??1,three);
+        if(batches){
+          for(const batch of batches)if(batch.draws.length){
+            renderer.render({...loaded,...batch,...(fogEnabled?{fog:null}:{})});
+            geometrySubmitted=true;logical+=renderer.drawCount;calls+=renderer.drawCallCount;passes+=renderer.colorPassCount??1;live();
+          }
+        }else for(let i=0;i<draws.length;){
           copyAt(i);
           const {object,material,native,views:nativeViews}=drawObjects[i];
           const repetitions=object.isSprite&&!native?spriteCount(object):1;
