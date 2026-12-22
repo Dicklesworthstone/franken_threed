@@ -1231,6 +1231,10 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         if (!adapter) fail('UNAVAILABLE', 'No WebGPU adapter is available');
         // As r186 WebGPUBackend: request every GPUFeatureName the adapter supports.
         const requiredFeatures = [...new Set([...R186_GPU_FEATURES.filter(f => adapter.features?.has?.(f)), ...(p.requiredFeatures ?? [])])];
+        // WebGL RGB DXT1 needs opaque alpha even on BC1's transparent codeword.
+        if (this.isWebGLRenderer && requiredFeatures.includes('texture-compression-bc') &&
+            adapter.features?.has?.('texture-component-swizzle') && !requiredFeatures.includes('texture-component-swizzle'))
+          requiredFeatures.push('texture-component-swizzle');
         // Under opt-in visual presets, request up to 64 B/sample color-attachment budget when supported
         // so 6-attachment extended Thin-MRT v1.5 (rg11b10ufloat emissive) activates on Chrome & Safari.
         const requiredLimits = {...(p.requiredLimits ?? {})};

@@ -135,7 +135,7 @@ test('webglProgramSources parameter cache invalidates on prefix ShaderChunk and 
   assert.equal(threeProgramSources(T, mat, object, ctx).key, first.key);
 });
 
-test('program refresh forwards scene.environmentIntensity and flips 6-face CompressedTexture cubemaps', () => {
+test('program refresh forwards scene.environmentIntensity and uses the r186 cube flag for reflection orientation', () => {
   const support = createThreeProgramSupport({three: T, state: () => ({toneMapping: T.NoToneMapping, outputColorSpace: T.SRGBColorSpace, pixelRatio: 1, height: 1})});
   const std = new T.MeshStandardMaterial({envMapIntensity: 0.25});
   const lambert = new T.MeshLambertMaterial({envMapIntensity: 0.4});
@@ -146,15 +146,20 @@ test('program refresh forwards scene.environmentIntensity and flips 6-face Compr
   assert.equal(support.refresh(lambert, {environmentIntensity: 0.75}).envMapIntensity.value, 0.75);
   assert.equal(support.refresh(phong, {environmentIntensity: 2.25}).envMapIntensity.value, 2.25);
 
-  // When material.envMap is set, material.envMapIntensity wins over scene.environmentIntensity,
-  // and 6-face CompressedTexture cubemaps receive the same X-flip as CubeTextures.
+  // DDSLoader puts six faces on a CompressedTexture without setting isCubeTexture.
+  // WebGLMaterials.refreshUniformsCommon still uses the material's intensity.
   const cubeCompressed = new T.CompressedTexture([], 4, 4, T.RGBA_S3TC_DXT5_Format);
   cubeCompressed.image = Array.from({length: 6}, () => ({width: 4, height: 4, mipmaps: []}));
   cubeCompressed.mapping = T.CubeReflectionMapping;
   std.envMap = cubeCompressed;
   const refreshed = support.refresh(std, {envMap: cubeCompressed, environmentIntensity: 1.5});
   assert.equal(refreshed.envMapIntensity.value, 0.25);
-  assert.equal(refreshed.envMapRotation.value.elements[0], -1, '6-face CompressedTexture cubemap applies WebGL envMapRotation X-flip');
+  assert.equal(refreshed.envMapRotation.value.elements[0], 1, 'a DDS face array keeps the source orientation');
+  const cube = new T.CompressedCubeTexture(cubeCompressed.image, cubeCompressed.format);
+  const basic = new T.MeshBasicMaterial({envMap: cube});
+  assert.equal(support.refresh(basic, {envMap: cube}).envMapRotation.value.elements[0], -1, 'CompressedCubeTexture flips X');
+  cube.isRenderTargetTexture = true;
+  assert.equal(support.refresh(basic, {envMap: cube}).envMapRotation.value.elements[0], 1, 'render target keeps its orientation');
 
   // Custom ShaderMaterial envMapIntensity uniforms must never be clobbered by scene.environmentIntensity.
   const customShader = new T.ShaderMaterial({uniforms: {envMapIntensity: {value: 0.77}}});

@@ -284,6 +284,7 @@ function textureInspector(T,{
   // Pinned r186 compressed formats. Block geometry belongs to storage, never
   // to unpackAlignment. BC6H/RGTC/EAC do not have an sRGB view variant.
   const compressedFormats=new Map([
+    ['RGB_S3TC_DXT1_Format','bc1-rgba-unorm',4,4,8,'bc',true],
     ['RGBA_S3TC_DXT1_Format','bc1-rgba-unorm',4,4,8,'bc',true],
     ['RGBA_S3TC_DXT3_Format','bc2-rgba-unorm',4,4,16,'bc',true],
     ['RGBA_S3TC_DXT5_Format','bc3-rgba-unorm',4,4,16,'bc',true],
@@ -386,9 +387,13 @@ function textureInspector(T,{
       layerUpdates=[...t.layerUpdates];for(const layer of layerUpdates)integer(layer,0,layers-1,'updated layer');
     }
     const viewFormat=srgbColor&&srgb?format+'-srgb':format,viewDimension=cube?'cube':array?'2d-array':'2d';
+    // r186 WebGPU uses RGBA BC1 for both DXT1 variants. WebGL RGB must
+    // sample opaque black even for selector 3 in a three-color block.
+    const rgbBC1=!nativeMedia&&t.format===T.RGB_S3TC_DXT1_Format;
+    const swizzle=rgbBC1&&features.has('texture-component-swizzle')?'rgb1':undefined;
     const key=JSON.stringify(['compressed',t.format,width,height,layers,levels,format,viewFormat,viewDimension,sampler,family?null:nativeMedia?1:t.unpackAlignment]);
     return {source:t.source,width,height,layers,levels,cube,array,layered:array,volume:false,blockUploads:true,nativeUpload:nativeMedia,
-      compressed:family!==null,bytes,format,viewFormat,viewDimension,sampler,key,data:true,manual:true,
+      compressed:family!==null,bytes,format,viewFormat,viewDimension,sampler,key,data:true,manual:true,rgbBC1,swizzle,
       uploads,images:uploads.map(u=>u.image),layerUpdates,sampleType:'float',blockWidth,blockHeight,blockBytes};
   }
   function dimensions(image,data,video=false,volume=false){
@@ -913,9 +918,34 @@ export function createGpuThreeTextures(device,{
     }
     return sampler;
   }
+  // Without a constant-alpha view, admit the original BC1 blocks only
+  // when their visible texels agree. Inspect only a requested publication.
+  function checkRgbBlocks(t,d){
+    const tex=queuedDataMap?.(t)?.view??t;
+    if(!tex.version||match(t,d)?.version===tex.version||sources.get(d.source)?.get(d.key)?.sourceVersion===tex.source.version)return;
+    const selected=d.layerUpdates?.length?d.layerUpdates:null;
+    for(const {image,bytesPerRow,sliceBytes,depth} of d.uploads){
+      const {data,width,height}=image;
+      for(let j=0;j<(selected?.length??depth);j++){
+        const view=new DataView(data.buffer,data.byteOffset+(selected?.[j]??j)*sliceBytes,sliceBytes);
+        for(let i=0;i<sliceBytes;i+=8){
+          if(view.getUint16(i,true)>view.getUint16(i+2,true))continue;
+          const code=view.getUint32(i+4,true),black=code&(code>>>1)&0x55555555;
+          if(!black)continue;
+          const x=4*(i%bytesPerRow/8),y=4*Math.floor(i/bytesPerRow);
+          for(let k=0;k<16;k++)if((black&(1<<(2*k)))&&x+k%4<width&&y+(k>>2)<height)
+            fail('FEATURE','Opaque black RGB DXT1 selectors require texture-component-swizzle');
+        }
+      }
+    }
+  }
   function plans(input,{initialize=false}={}){
     live();const list=[];for(const t of input){if(list.length>=maxTextures)fail('LIMIT','Requested texture count exceeds capacity');list.push(t);}
-    return [...new Set(list)].map(t=>({t,d:inspect(t,{initialize:initialize||records.has(t)})}));
+    return [...new Set(list)].map(t=>{
+      const d=inspect(t,{initialize:initialize||records.has(t)});
+      if(d.rgbBC1&&!d.swizzle)checkRgbBlocks(t,d);
+      return {t,d};
+    });
   }
   // Mark normals needed for a new typed pair before either map uploads.
   function planPair(t,d){
@@ -1615,7 +1645,8 @@ export function createGpuThreeTextures(device,{
             // Own immediately so a subsequent native view/sampler failure retires it.
             let keys=sources.get(d.source);if(!keys)sources.set(d.source,keys=new Map());keys.set(d.key,resource);textureBytes+=d.bytes;
             try{
-              resource.view=native(()=>texture.createView({format:d.viewFormat,...(d.cube||d.layered?{dimension:d.viewDimension}:{})}));
+              resource.view=native(()=>texture.createView({format:d.viewFormat,...(d.swizzle?{swizzle:d.swizzle}:{}),
+                ...(d.cube||d.layered?{dimension:d.viewDimension}:{})}));
               // Integer cubemaps are read through typed textureLoad after cube
               // projection. This is another view of the same six owned layers,
               // with the same upload history and disposal, not a copied image.

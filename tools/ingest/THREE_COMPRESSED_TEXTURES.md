@@ -41,7 +41,7 @@ await owner.whenIdle();
 
 ## Native formats and capabilities
 
-The admitted format families are RGBA DXT1/3/5 (BC1/2/3), signed and unsigned
+The admitted format families are RGB DXT1 and RGBA DXT1/3/5 (BC1/2/3), signed and unsigned
 RGTC R/RG (BC4/5), signed and unsigned BPTC HDR RGB (BC6H), BPTC RGBA (BC7),
 ETC1-compatible ETC2 RGB, ETC2 RGB/RGBA, EAC R11/RG11 signed/unsigned, and all
 14 r186 ASTC block footprints from 4x4 through 12x12. RGBA8 authored-mip output
@@ -52,6 +52,14 @@ BC, ETC/EAC and ASTC require their enabled `texture-compression-bc`,
 respectively. Inspection accepts `features: device.features`; allocation uses
 the actual device features automatically. The code never assumes that an adapter
 feature was enabled on the supplied device.
+
+Pinned WebGPU samples both DXT1 formats as BC1 RGBA. WebGL RGB DXT1 instead
+returns opaque black for selector 3 in a three-color block. The WebGL bridge
+requests `texture-component-swizzle` when available and samples RGB DXT1
+through an `rgb1` view. Without that feature the owner checks the selected
+blocks before upload. It accepts unchanged BC1 bytes when every visible
+texel has the required alpha and rejects an ambiguous upload before writing.
+Unused texels in partial blocks and unrequested array layers do not count.
 
 NoColorSpace and LinearSRGBColorSpace use the native linear format. SRGBColorSpace
 uses the corresponding sRGB sampling view without rewriting blocks. Native
@@ -102,8 +110,8 @@ complete version-zero compressed sources without consuming pending layer updates
 
 This native path does not admit PVRTC, compressed 3D textures, arbitrary internal
 format overrides, CPU block flipping/premultiplication, or generated compressed
-mips. Legacy **RGB** DXT1 is deliberately not mapped to BC1 **RGBA**: their alpha
-semantics differ for transparent codewords. RGBA DXT1 is supported. These are
+mips. WebGL RGB DXT1 containing an opaque black codeword still needs a fallback
+on devices without component swizzles. These are
 remaining native implementation boundaries, not declarations of permanent product
 feature exclusions. Validating every decoder and exact-backend route is separate.
 

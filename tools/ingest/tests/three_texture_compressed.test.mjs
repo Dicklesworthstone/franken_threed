@@ -177,8 +177,61 @@ test('partial mip chains clamp LOD, and versionless CPU edits remain GPU-stale',
   t.needsUpdate=true;owner.update([t]);assert.ok(n.levels[0].every(v=>v===55));assert.equal(owner.binding(t).sampler.lodMaxClamp,1);owner.dispose();
 });
 
+test('RGB DXT1 preserves WebGL opaque black and the native r186 BC1 view separately',()=>{
+  const t=make(profiles[0],{w:4,h:4,levels:1});
+  t.format=T.RGB_S3TC_DXT1_Format;t.colorSpace=T.SRGBColorSpace;
+  const data=t.mipmaps[0].data;
+  data.set([1,0,0,0,255,255,255,255]); // Four-color block. Selector 3 is opaque.
+  const d=gpu(),owner=pool(d,{webglVersioning:true});
+  owner.prepare([t]);
+  assert.equal(owner.binding(t).view.format,'bc1-rgba-unorm-srgb');
+  assert.deepEqual(owner.nativeTexture(t).levels[0],data);
+  data[0]=0; // Equal endpoints. The same selectors now mean transparent black in BC1.
+  owner.update([t]);
+  assert.equal(d.textureWrites.length,1);
+  assert.equal(owner.nativeTexture(t).levels[0][0],1);
+  t.needsUpdate=true;
+  assert.throws(()=>owner.update([t]),{code:'THREE_TEXTURE_FEATURE'});
+  assert.equal(d.textureWrites.length,1);
+  owner.dispose();
+  for(const nativeMedia of [false,true]){
+    const p=pool(gpu([...allFeatures,'texture-component-swizzle']),{nativeMedia});
+    p.prepare([t]);
+    assert.equal(p.binding(t).view.swizzle,nativeMedia?undefined:'rgb1');
+    assert.deepEqual(p.nativeTexture(t).levels[0],data);
+    p.dispose();
+  }
+});
+
+test('RGB DXT1 checks the selected layers, visible mip tails and every cube face before upload',()=>{
+  const d=gpu(),owner=pool(d),t=make(profiles[0],{w:4,h:4,layers:2});
+  t.format=T.RGB_S3TC_DXT1_Format;
+  for(const m of t.mipmaps)m.data.fill(0);
+  const tail=t.mipmaps.at(-1).data;
+  tail.fill(255,4,8);tail[4]=252; // Selector 3 only outside the 1x1 image.
+  owner.prepare([t]);
+  tail[12]=3;t.addLayerUpdate(0);t.needsUpdate=true;
+  owner.update([t]);
+  assert.equal(owner.nativeTexture(t).levels.at(-1)[12],0);
+  const writes=d.textureWrites.length;
+  t.addLayerUpdate(1);t.needsUpdate=true;
+  assert.throws(()=>owner.update([t]),{code:'THREE_TEXTURE_FEATURE'});
+  assert.deepEqual([...t.layerUpdates],[1]);
+  const cube=make(profiles[0],{cube:true});
+  cube.format=T.RGB_S3TC_DXT1_Format;
+  for(const face of cube.image)for(const m of face.mipmaps)m.data.fill(0);
+  const last=cube.image[5].mipmaps[0].data;
+  last[last.length-1]=192;
+  assert.throws(()=>owner.prepare([cube]),{code:'THREE_TEXTURE_FEATURE'});
+  assert.equal(d.textureWrites.length,writes);
+  last[last.length-1]=0;
+  owner.prepare([cube]);
+  assert.equal(owner.binding(cube).view.dimension,'cube');
+  owner.dispose();
+});
+
 test('all sources and mip extents preflight before device effects',()=>{
-  for(const edit of [t=>t.format=T.RGB_PVRTC_4BPPV1_Format,t=>t.format=T.RGB_S3TC_DXT1_Format,
+  for(const edit of [t=>t.format=T.RGB_PVRTC_4BPPV1_Format,t=>{t.format=T.RGB_S3TC_DXT1_Format;t.mipmaps.at(-1).data[4]=3;},
     t=>t.flipY=true,t=>t.premultiplyAlpha=true,t=>t.generateMipmaps=true,t=>t.internalFormat='BC1',
     t=>t.mipmaps[1].width++,t=>t.mipmaps[1].data=new Uint8Array(1),t=>t.mipmaps[0].data=new Uint8Array(new SharedArrayBuffer(32)),
     t=>t.updateRanges.push({start:0,count:4}),t=>t.magFilter=T.LinearMipmapLinearFilter,t=>t.anisotropy=17,
