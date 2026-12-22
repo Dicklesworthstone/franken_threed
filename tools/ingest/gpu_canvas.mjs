@@ -6,7 +6,8 @@
  * borrowing depth does not present color.
  * Canvas textures are reacquired on every use, never retained across host turns.
  * Optional frameHistory retains owned attachments for one non-null frameToken;
- * a new token starts a fresh buffer, while null keeps direct canvas borrowing.
+ * a new token starts a fresh buffer. Direct conversions use the lifetime of
+ * the current canvas texture instead.
  * Straight-alpha presentation keeps encoded drawing-buffer texels separate
  * from the premultiplied page image, including framebuffer-copy sources.
  */
@@ -100,6 +101,10 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   let disposed = false, terminal = null, busy = false, version = 0, frames = 0;
   let validation = Promise.resolve(), rejectStopped, releaseDeviceLoss = null;
   let presentationPipeline;
+  // Reflecting vertices before MSAA mirrors the subpixel sample pattern.
+  // Rasterize encoded WebGL draws bottom-up and reflect the resolved image,
+  // including outside setAnimationLoop. Single-sample draws can use the canvas.
+  const directConversion = premultiplyPresentation || glHistoryRows && sampleCount > 1;
   // getCurrentTexture returns the same object until browser presentation or
   // replacement. Weak keys identify direct drawing-buffer lifetimes without
   // retaining a swapchain texture or view across host turns.
@@ -211,7 +216,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     if (canvas.width !== width || canvas.height !== height)
       fail('SIZE_CHANGED', 'Canvas dimensions changed outside the target; call resize() first');
     if (!width || !height) return false;
-    const history = preserveDrawingBuffer || frameHistory && frameToken !== null || premultiplyPresentation;
+    const history = preserveDrawingBuffer || frameHistory && frameToken !== null || directConversion;
     let presentation, canvasTexture, views = null, historyToken = frameToken, borrowing = true;
     const checkBorrow = () => {
       if (!borrowing) fail('FRAME_EXPIRED', 'Canvas frame accessors are valid only inside their synchronous draw callback');
@@ -254,7 +259,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     const acquire = (needView = true) => {
       checkBorrow();
       if (!needView && presentation) return;
-      if (premultiplyPresentation && !preserveDrawingBuffer && frameToken === null && !views) {
+      if (directConversion && !preserveDrawingBuffer && frameToken === null && !views) {
         allocationBytes(); // A refused allocation must not acquire a page image.
         canvasTexture = checked(() => context.getCurrentTexture());
         historyToken = presentationTokens.get(canvasTexture) ?? {};
@@ -298,7 +303,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       // A direct depth-only borrow has no presentation lifetime to observe.
       // As on the direct canvas path, it never acquires a color image. Public
       // framebuffer copies use a full borrow and therefore resolve its epoch.
-      if (!premultiplyPresentation || preserveDrawingBuffer || frameToken !== null) initialize();
+      if (!directConversion || preserveDrawingBuffer || frameToken !== null) initialize();
       current.used = true; return current.depth;
     };
     try {
@@ -335,7 +340,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
           const pass = encoder.beginRenderPass({label, colorAttachments: [{
             view: target.createView({format: canvasFormat}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
           pass.setPipeline(presentationPipeline); pass.setBindGroup(0, current.presentationGroup); pass.draw(3); pass.end();
-          if (premultiplyPresentation) presentationTokens.set(target, historyToken);
+          if (directConversion) presentationTokens.set(target, historyToken);
         } else encoder.copyTextureToTexture({texture: current.preserved}, {texture: target}, [width, height, 1]);
         device.queue.submit([encoder.finish()]);
       });

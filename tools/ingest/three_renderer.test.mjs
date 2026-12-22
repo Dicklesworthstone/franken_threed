@@ -843,6 +843,30 @@ test('WebGLRenderer surface: synchronous construction, frames before init are de
   renderer.dispose();
 });
 
+test('direct WebGL MSAA rasterizes in GL rows and flips the resolved color only at presentation', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: c.canvas, device, antialias: true});
+  const scene = new TC.Scene(), mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial());
+  const camera = new TC.PerspectiveCamera(50, 2, .1, 10);
+  camera.position.z = 3; scene.add(mesh);
+  t.after(() => { renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); });
+  renderer.setViewport(10, 5, 40, 20);
+  renderer.setScissor(12, 7, 20, 10); renderer.setScissorTest(true);
+  await renderer.renderAsync(scene, camera);
+  const draw = device.passes.find(p => p.desc.label === 'f3d-animation-draw' && p.draws.length);
+  assert.deepEqual(draw.viewport, [10, 5, 40, 20, 0, 1]);
+  assert.deepEqual(draw.scissor, [12, 7, 20, 10]);
+  const {view, resolveTarget} = draw.desc.colorAttachments[0];
+  assert.equal(view.attachment.sampleCount, 4);
+  assert.equal(resolveTarget.attachment.label, 'f3d-canvas-preserved');
+  const present = device.outputPasses.at(-1);
+  assert.equal(present.desc.label, 'f3d-canvas-gl-rows');
+  assert.equal(present.group.entries[0].resource.attachment, resolveTarget.attachment);
+  assert.equal(c.acquired(), 1);
+  assert.equal(renderer.info.render.calls, 1);
+});
+
 test('straight-alpha WebGL clears match the pinned Background and State and remain encoded until presentation', async () => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const {WebGLBackground} = await import(pathToFileURL(path.join(root, 'src/renderers/webgl/WebGLBackground.js')));

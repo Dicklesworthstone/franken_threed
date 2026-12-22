@@ -1820,11 +1820,12 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         owner.release(lease);
       }};
     }
-    // Direct swapchain views, HDR intermediates and explicit render targets
-    // stay top-down. Only an owned WebGL drawing buffer has a presentation step.
+    // Match the owned buffers in gpu_canvas. Direct WebGL MSAA also needs
+    // GL rows during rasterization to keep the source sample locations.
     _glHistoryRows(hdr, token) {
       return this._shaderEncodedOutput === true && !hdr &&
-        (token !== null || this.preserveDrawingBuffer === true || this._straightAlphaCanvas === true);
+        (token !== null || this.preserveDrawingBuffer === true || this._straightAlphaCanvas === true ||
+          this.antialias || this.samples > 0);
     }
     _framebufferBindings(retained = new Map()) {
       if (!(retained instanceof Map)) fail('OPTIONS', 'Expected a Map of borrowed texture bindings');

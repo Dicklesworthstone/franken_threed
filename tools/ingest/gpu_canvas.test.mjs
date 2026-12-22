@@ -35,7 +35,7 @@ function fixture() {
       const commands = [];
       return {
         beginRenderPass(descriptor) {
-          const state = {}, kind = descriptor.label === 'f3d-canvas-premultiply' ? 'present' : 'initialize';
+          const state = {}, kind = ['f3d-canvas-premultiply', 'f3d-canvas-gl-rows'].includes(descriptor.label) ? 'present' : 'initialize';
           commands.push([kind, descriptor, state]);
           return {setPipeline(value) { state.pipeline = value; }, setBindGroup(index, group) { state.group = group; },
             draw(...args) { state.draw = args; }, end() {}};
@@ -188,11 +188,16 @@ for (const format of ['rgba8unorm', 'bgra8unorm']) for (const sampleCount of [1,
     target.dispose(); assert.ok(f.textures.every(t => t.destroyed === 1));
   });
 
-test('straight-alpha direct calls share history until the actual browser drawing buffer expires', () => {
+for (const [label, options] of [
+  ['straight-alpha', {alphaMode: 'premultiplied', premultiplyPresentation: true}],
+  ['WebGL MSAA', {frameHistory: true, glHistoryRows: true, sampleCount: 4}],
+]) test(`${label} direct calls share history until the actual browser drawing buffer expires`, () => {
   const f = fixture(), nativeAcquire = f.context.getCurrentTexture;
   let current;
   f.context.getCurrentTexture = () => { f.calls.push(['direct-acquire']); return current ??= nativeAcquire(); };
-  const target = createGpuCanvasTarget(f.device, f.canvas, {srgbView: false, alphaMode: 'premultiplied', premultiplyPresentation: true});
+  const target = createGpuCanvasTarget(f.device, f.canvas, {srgbView: false, ...options});
+  target.withFrame((_views, _color, depth) => assert.ok(depth()), {lazy: true});
+  assert.equal(count(f, 'direct-acquire'), 0);
   target.withFrame(() => {}); target.withFrame(() => {});
   assert.equal(count(f, 'initialize'), 1); assert.equal(count(f, 'direct-acquire'), 2);
   current = null; target.withFrame(() => {});
@@ -202,6 +207,7 @@ test('straight-alpha direct calls share history until the actual browser drawing
   target.withFrame(() => {}); assert.equal(count(f, 'initialize'), 3, 'direct calls retain the just-presented callback contents');
   current = null; target.withFrame(() => {}, {frameToken});
   assert.equal(count(f, 'initialize'), 3, 'accepted callback work survives deferred browser presentations');
+  assert.equal(count(f, 'present'), 6);
   target.dispose();
 });
 
