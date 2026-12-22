@@ -192,6 +192,7 @@ export function evaluateSssActivation(material = {}, visualPreset = 'parity') {
     backlitPower: 4,
     normalDistortion: 0.35,
     transmissionTint: [0, 0, 0],
+    unmeasuredThickness: 0.5,
     isFoliageThinSheet: false,
   });
 
@@ -241,12 +242,13 @@ export function evaluateSssActivation(material = {}, visualPreset = 'parity') {
         Math.min(1, Math.max(0, baseRgb[1] * 1.10)),
         Math.min(1, Math.max(0, baseRgb[2] * 0.55)),
       ],
+      unmeasuredThickness: 0.125,
       isFoliageThinSheet: true,
     };
   }
 
   const attenDist = hasAtten
-    ? Math.max(0.01, Math.min(50, attenNum))
+    ? Math.min(50, attenNum)
     : hasThickness
       ? Math.max(0.02, Math.min(20, thickness))
       : 0.5;
@@ -261,6 +263,8 @@ export function evaluateSssActivation(material = {}, visualPreset = 'parity') {
     backlitPower: 4.0,
     normalDistortion: 0.35,
     transmissionTint: attenRgb.map((c) => Math.max(0, Math.min(1, c))),
+    // How far light travels inside the body when no shadow map can tell.
+    unmeasuredThickness: hasThickness ? thickness : attenDist * 0.5,
     isFoliageThinSheet: isFoliage,
   };
 }
@@ -305,12 +309,12 @@ export function emitPennerSssWgsl(group, lutBinding, samplerBinding) {
 @group(${group}) @binding(${lutBinding}) var f3d_penner_sss_lut: texture_2d<f32>;
 @group(${group}) @binding(${samplerBinding}) var f3d_penner_sss_sampler: sampler;
 
-// The table's rows are 1/R in 1/mm of skin. Skin's attenuation distance is about 13 mm, so the
-// material's own distance carries the scale of the scene, whatever its unit.
+// The table's rows are 1/R in 1/mm of skin. Red light in that skin (Jensen et al. 2001) fades to
+// 1/e in 3.67 mm, so the material's own distance carries the scale of the scene, whatever its unit.
 fn f3d_sss_surface_curvature(world_n: vec3<f32>, world_p: vec3<f32>, attenuation_dist: f32) -> f32 {
   let dn = length(fwidth(world_n));
   let dp = max(length(fwidth(world_p)), 1e-7);
-  return clamp((dn / dp) * attenuation_dist / 13.0, 0.0, 1.0);
+  return clamp((dn / dp) * attenuation_dist / 3.67, 0.0, 1.0);
 }
 
 fn f3d_penner_wrapped_diffuse(

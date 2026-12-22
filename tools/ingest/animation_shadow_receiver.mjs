@@ -434,6 +434,34 @@ fn sun_cascade_shadow(clip_from_world: mat4x4<f32>, tile: vec4<f32>, shifted: ve
 `;
 }
 
+/**
+ * How far light travels between entering a body and reaching `position`, in world units, from the
+ * nearest surface in the map of `projectedShadowWgsl`. Negative where that map cannot tell.
+ * The caster must draw the side that faces the light: far sides only show where light leaves.
+ */
+export function shadowThicknessWgsl(spots = false) {
+  return /* wgsl */ `
+fn shadow_thickness(position: vec3<f32>, light_position: vec3<f32>${spots ? ", layer: i32" : ""}) -> f32 {${spots ? "\n  let shadow_info = spot_layers[layer];" : ""}
+  // Two cascades share an atlas that this single projection does not address.
+  if (shadow_info.texel.w == 2.0) { return -1.0; }
+  let clip = shadow_info.clip_from_world * vec4<f32>(position, 1.0);
+  if (clip.w <= 0.0) { return -1.0; }
+  let ndc = clip.xyz / clip.w;
+  if (any(abs(ndc.xy) > vec2<f32>(1.0)) || ndc.z < 0.0 || ndc.z > 1.0) { return -1.0; }
+  let dims = vec2<f32>(textureDimensions(shadow_depth));
+  let cell = min(vec2<i32>(vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5) * dims), vec2<i32>(dims) - 1);
+  let depth = min(textureLoad(shadow_depth, cell, ${spots ? "layer, " : ""}0), ndc.z);
+  let rows = transpose(shadow_info.clip_from_world);
+  let along = dot(rows[3].xyz, rows[3].xyz);
+  if (along < 1e-12) { return (ndc.z - depth) / length(rows[2].xyz); }
+  // Depth is a + b / w. Along a ray from the lamp, distance grows with w.
+  let a = dot(rows[2].xyz, rows[3].xyz) / along;
+  let b = clip.z - a * clip.w;
+  return max(1.0 - b / ((depth - a) * clip.w), 0.0) * length(light_position - position);
+}
+`;
+}
+
 /** Snapshot a current map before any receiver GPU work, using its owning device. */
 export function packProjectedShadow(device, input, lighting, output, fail, spots = false) {
   if (spots) {

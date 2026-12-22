@@ -61,6 +61,12 @@ test('Author-hint SSS filter blocks steel, stone, and parity; activates on thick
   assert.equal(sMarble.allowParityBenchmarkClaim, false);
   assert.ok(sMarble.wrappedSssStrength > 0.5 && sMarble.backlitStrength > 0.5);
 
+  // Skin in a scene measured in metres keeps its own short distance.
+  const skin = evaluateSssActivation({ metalness: 0, thickness: 0.1, attenuationDistance: 0.0018 }, 'studio');
+  assert.equal(skin.attenuationDistance, 0.0018);
+  assert.equal(skin.unmeasuredThickness, 0.1);
+  assert.equal(evaluateSssActivation({ metalness: 0, attenuationDistance: 0.0018 }, 'studio').unmeasuredThickness, 0.0009);
+
   const sVelvet = evaluateSssActivation(velvet, 'studio');
   assert.equal(sVelvet.active, true);
 

@@ -345,8 +345,8 @@ struct VOut {
     {
       name: 'organicSphere',
       geo: makeInterleaved(organicSphereRaw),
-      // As translucent for its size as a 5 mm fingertip: 0.72 / 1.87 = 5 mm / 13 mm.
-      mat: { metalness: 0.0, thickness: 0.5, attenuationDistance: 1.87, attenuationColor: [1.0, 0.38, 0.22] },
+      // As translucent for its size as a 5 mm fingertip: 0.72 / 0.53 = 5 mm / 3.67 mm.
+      mat: { metalness: 0.0, thickness: 0.5, attenuationDistance: 0.53, attenuationColor: [1.0, 0.38, 0.22] },
       albedo: [0.90, 0.72, 0.60],
     },
     {
@@ -564,7 +564,7 @@ struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: { buffer: uniform } }] });
     const rows = [];
     for (const [unit, perMetre] of [['m', 1], ['cm', 100]]) for (const radiusMm of [5, 20, 80, 300]) {
-      device.queue.writeBuffer(uniform, 0, new Float32Array([radiusMm / 1000 * perMetre, 0.013 * perMetre, 0, 0]));
+      device.queue.writeBuffer(uniform, 0, new Float32Array([radiusMm / 1000 * perMetre, 0.00367 * perMetre, 0, 0]));
       const e = device.createCommandEncoder();
       const p = e.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 0 } }] });
       p.setPipeline(pipeline); p.setBindGroup(0, group); p.draw(3); p.end();
@@ -579,10 +579,86 @@ struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
   }
   const skinRows = await skinCurvatureRows();
 
+  // 5. Black slabs with one lamp behind them, through the whole renderer. Only light that crossed the
+  // slab reaches the camera, so brightness must follow Beer-Lambert over the thickness of the slab.
+  async function lightThroughSlabs() {
+    const N = 64, canvas = document.createElement('canvas');
+    canvas.width = canvas.height = N;
+    document.body.appendChild(canvas);
+    const RendererClass = createWebGPURendererClass(THREE, { visualPreset: 'studio', forwardStudio: true, skinScattering: true });
+    const renderer = new RendererClass({ canvas, antialias: false });
+    await renderer.init();
+    renderer.setPixelRatio(1);
+    renderer.setSize(N, N, false);
+    renderer.toneMapping = THREE.LinearToneMapping;
+    renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+    renderer.shadowMap.enabled = true;
+    // As photographs do: a scissor skips the screen-space passes.
+    renderer.setScissor(0, 0, N - 1, N - 1);
+    renderer.setScissorTest(true);
+    const dev = renderer._device, submit = dev.queue.submit.bind(dev.queue);
+    const context = canvas.getContext('webgpu'), acquire = context.getCurrentTexture.bind(context);
+    const back = dev.createBuffer({ size: 256 * N, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    let target = null;
+    dev.addEventListener('uncapturederror', (e) => gpuErrors.push(e.error?.message ?? String(e.error)));
+    context.getCurrentTexture = () => (target = acquire());
+    dev.queue.submit = (commands) => {
+      submit(commands);
+      if (!target) return;
+      const e = dev.createCommandEncoder();
+      e.copyTextureToBuffer({ texture: target }, { buffer: back, bytesPerRow: 256, rowsPerImage: N }, [N, N, 1]);
+      submit([e.finish()]);
+    };
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0);
+    const material = new THREE.MeshPhysicalMaterial({ color: 0, roughness: 1, attenuationDistance: 0.013, attenuationColor: 0xffffff });
+    const slab = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material);
+    slab.castShadow = slab.receiveShadow = true;
+    const spot = new THREE.SpotLight(0xffffff, 1, 0, 0.3), bulb = new THREE.PointLight(0xffffff, 1);
+    for (const lamp of [spot, bulb]) lamp.position.set(0, 0, -2);
+    spot.castShadow = true;
+    spot.shadow.mapSize.set(512, 512);
+    spot.shadow.camera.near = 1;
+    spot.shadow.camera.far = 4;
+    scene.add(slab, spot, spot.target, bulb);
+    const camera = new THREE.PerspectiveCamera(10, 1, 0.1, 10);
+    camera.position.set(0, 0, 3);
+    async function centre(lamp, thicknessMm, side, authoredMm) {
+      slab.scale.set(1, 1, thicknessMm / 1000);
+      slab.position.z = -thicknessMm / 2000;
+      material.shadowSide = side;
+      material.thickness = authoredMm / 1000;
+      material.needsUpdate = true;
+      spot.intensity = lamp === spot ? 2.4 : 0;
+      bulb.intensity = lamp === bulb ? 2.4 : 0;
+      for (let i = 0; i < 3; i++) {
+        target = null;
+        await renderer.renderAsync(scene, camera);
+      }
+      await dev.queue.onSubmittedWorkDone();
+      await back.mapAsync(GPUMapMode.READ);
+      const green = new Uint8Array(back.getMappedRange())[256 * (N / 2) + 4 * (N / 2) + 1];
+      back.unmap();
+      return green;
+    }
+    const front = THREE.FrontSide, dark = await centre(null, 8, front, 100);
+    const rows = [];
+    for (const [name, lamp, mm, side, authored] of [
+      ['reference', spot, 1, front, 100], ['measured', spot, 8, front, 100], ['measured', spot, 24, front, 100],
+      ['measured', spot, 200, front, 100], ['authored', spot, 24, null, 100], ['authored', spot, 24, null, 8],
+      ['authored', bulb, 24, front, 100], ['authored', bulb, 24, front, 8],
+    ]) rows.push({ name, lamp: lamp.type, mm: name === 'authored' ? authored : mm, light: await centre(lamp, mm, side, authored) - dark });
+    renderer.dispose();
+    canvas.remove();
+    return rows;
+  }
+  const slabs = await lightThroughSlabs();
+
   const report = {
     ok: true,
     gpuErrors,
     skinRows,
+    slabs,
     weakMapSingleAlloc,
     wedge: { wedgeThin, wedgeMid, wedgeThick },
     foliage: { foliageStudio, foliageParity },
@@ -680,6 +756,14 @@ async function main() {
   assert.equal(report.skinRows.length, 8);
   for (const { unit, radiusMm, curvature, expected } of report.skinRows) {
     assert.ok(Math.abs(curvature / expected - 1) < 0.05, `${radiusMm} mm skin ball in ${unit}: curvature ${curvature}, expected ${expected} per mm`);
+  }
+  const through = (mm) => Math.exp(-mm / 13);
+  const [reference, ...slabs] = report.slabs;
+  assert.ok(reference.light > 100 && reference.light < 250, `reference slab: ${reference.light} of 255`);
+  assert.equal(slabs.length, 7);
+  for (const { name, lamp, mm, light } of slabs) {
+    const expected = reference.light * through(mm) / through(reference.mm);
+    assert.ok(Math.abs(light - expected) < 3, `${name} ${mm} mm behind a ${lamp}: ${light}, expected ${expected.toFixed(1)}`);
   }
   assert.ok(
     report.wedge.wedgeThin.luma > report.wedge.wedgeMid.luma + 20 &&
