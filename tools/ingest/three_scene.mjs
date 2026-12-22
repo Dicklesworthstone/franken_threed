@@ -57,6 +57,18 @@ function programGroupRange(group,wire){
   return {start:integer(start,0,Number.MAX_SAFE_INTEGER,'group start')*factor,
     count:count===Infinity?0xffffffff:integer(count,0,Number.MAX_SAFE_INTEGER,'group count')*factor};
 }
+// renderBufferDirect selects drawRange after the hooks. A derived edge
+// index predates those hooks and onAfterRender may restore the source range
+// before a queued command is staged. Capture only this use's selectors.
+function programDrawShape(item,shape){
+  const {start,count}=(item.sourceGeometry??item.geometry).drawRange,factor=item.wire?2:1;
+  const extent=shape.indexBuffer?shape.indexCount:shape.vertexCount;
+  const begin=integer(start,0,Number.MAX_SAFE_INTEGER,'draw-range start')*factor;
+  const length=count===Infinity?Infinity:integer(count,0,Number.MAX_SAFE_INTEGER,'draw-range count')*factor;
+  const first=Math.min(begin,extent);
+  return {drawRange:{first,count:Math.min(length,extent-first)},drawRangePastEnd:begin>extent,
+    instanced:shape.instanced,instanceCapacity:shape.instanceCapacity};
+}
 const finite=(n,label)=>{if(typeof n!=='number'||!Number.isFinite(n))fail('VALUE',`Invalid ${label}`);return n;};
 function same(a,b){
   if(a===b)return true;
@@ -3592,6 +3604,10 @@ export async function createGpuThreeScene(device,scene,{
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           return {object,material:m,group:item.group,side,gpu,sourceObject:object,topology:d.options.topology,stripIndexFormat:d.options.stripIndexFormat,
             drawGroup:()=>programGroupRange(item.group,item.wire),
+            drawShape:(shape,hooked)=>{
+              if(hooked)drawCallbacksRan=true;
+              return drawCallbacksRan?programDrawShape(item,shape):shape;
+            },
             compile:()=>programSupport.compile(m,object,{...d.compileOptions,side,renderTarget:true}),
             refresh:()=>programSupport.refresh(m,d.refreshOptions),
             pack:(bytes,cam,size,reflection,drawId=null)=>{
@@ -3996,6 +4012,7 @@ export async function createGpuThreeScene(device,scene,{
             drawCallbacksRan=true;item.material.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,object,item.group);
           }
           const span=programGroupRange(item.group,item.wire),start=span?.start??0,count=span?.count??0xffffffff;
+          const drawShape=drawCallbacksRan&&!object.isBatchedMesh?programDrawShape(item,shape):shape;
           const frontFaceCW=(object.isMesh===true&&object.matrixWorld.determinant()<0)!==(renderOptions.glRows===true);
           const g=object.geometry;
           const instanceCount=object.isInstancedMesh?integer(object.count,0,0xffffffff,'instance count'):g.isInstancedBufferGeometry?Math.min(g.instanceCount,0xffffffff):1;
@@ -4066,9 +4083,9 @@ export async function createGpuThreeScene(device,scene,{
               }
               // Programs evaluate fog/lighting in their own source; never core receivers.
               if(programArray)drawObjects.push({object,material:item.material,view});
-              countSource(d.options.topology,shape,sub?sub.first:start,sub?sub.count:count,instanceCount,!!sub,copies);
+              countSource(d.options.topology,drawShape,sub?sub.first:start,sub?sub.count:count,instanceCount,!!sub,copies);
               draws.push({mesh,first:sub?sub.first:start,count:sub?sub.count:count,programUniforms:bytes,frontFaceCW,instanceCount,source:item,
-                ...(sub?{programRangeCaptured:true}:{}),
+                ...(sub?{programRangeCaptured:true}:{programDrawRange:drawShape.drawRange}),
                 ...(sub&&span?{programRangeGroup:span}:{}),
                 ...(fogEnabled?{receiveFog:false}:{}),...(shadowEnabled?{receiveShadow:false}:{}),...(environmentEnabled?{receiveEnvironment:false}:{})});
             }

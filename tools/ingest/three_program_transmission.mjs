@@ -195,7 +195,8 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       if (hooked) object.onBeforeRender(renderer, sourceScene, camera, geometry, item.material, item.group);
       object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, object.matrixWorld);
       object.normalMatrix.getNormalMatrix(object.modelViewMatrix);
-      if (item.material.onBeforeRender !== T.Material.prototype.onBeforeRender) item.material.onBeforeRender(renderer, sourceScene, camera, geometry, object, item.group);
+      const materialHook = item.material.onBeforeRender !== T.Material.prototype.onBeforeRender;
+      if (materialHook) item.material.onBeforeRender(renderer, sourceScene, camera, geometry, object, item.group);
       const raster = applyThreePassMaterial(passState, item.material, r.entry.options.raster);
       let record = r.entry.record;
       if (raster !== r.entry.options.raster) {
@@ -217,6 +218,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       const selectedIndex = shape.source.index;
       const bytesPerElement = selectedIndex ? selectedIndex.array.BYTES_PER_ELEMENT : 1;
       const group = item.drawGroup();
+      const drawShape = batch ? shape : item.drawShape(shape, hooked || materialHook);
       const ranges = Array.from({length: drawCount}, (_, id) => {
         const first = batch ? object._multiDrawStarts[id] / bytesPerElement : group?.start ?? 0;
         const count = batch ? object._multiDrawCounts[id] : group?.count ?? 0xffffffff;
@@ -235,9 +237,10 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
         if (current.some((t, k) => (t ?? null) !== r.entry.textures[k].texture)) fail('PREPARE', 'Transmission pass textures changed; call prepare()');
         const command = {};
         meshes.stage(record, {programUniforms: bytes, ...ranges[id], programRangeCaptured: batch,
+          ...(!batch ? {programDrawRange: drawShape.drawRange} : {}),
           ...(batch && group ? {programRangeGroup: group} : {}),
           frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0, instanceCount}, command);
-        countSource?.(item.topology, shape, ranges[id].first, ranges[id].count, instanceCount, batch);
+        countSource?.(item.topology, drawShape, ranges[id].first, ranges[id].count, instanceCount, batch);
         if (id === 0 && encodeBatch) command.encodeBatch = encodeBatch;
         commands.push(command); stagedDraws++;
       }

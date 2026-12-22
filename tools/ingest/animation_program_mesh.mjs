@@ -242,10 +242,18 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     if (!(bytes instanceof Uint8Array) || bytes.byteLength !== size) fail('ANIMATION_RENDER_VALUE', 'Program draws need their packed uniform bytes');
     const geometry = programGeometrySnapshot(record.gpu, device);
     if (geometry.signature !== record.geometrySignature) fail('ANIMATION_RENDER_GEOMETRY', 'Program geometry layout changed; register it again');
-    // Capture indexed point order before consuming the uniform slice. Rejected
-    // expansion/range requests leave both per-frame budgets available for retry.
-    const pointPlan = record.points ? snapshotProgramPointRuns(geometry, input, maxPointDraws - pointDraws, fail) : null;
     const extent = geometry.indexBuffer ? geometry.indexCount : geometry.vertexCount;
+    let range = geometry.drawRange;
+    if (input.programDrawRange !== undefined) {
+      range = input.programDrawRange;
+      if (input.programRangeCaptured || !range || !Number.isSafeInteger(range.first) || range.first < 0 ||
+          !Number.isSafeInteger(range.count) || range.count < 0 || range.first + range.count > extent)
+        fail('ANIMATION_RENDER_OPTIONS', 'Captured program draw range must fit the selected geometry');
+    }
+    // Point expansion uses the same captured interval as indexed draws.
+    // Reject requests before consuming either the point or uniform budget.
+    const pointPlan = record.points ? snapshotProgramPointRuns(range === geometry.drawRange ? geometry :
+      {...geometry, drawRange: range}, input, maxPointDraws - pointDraws, fail) : null;
     if (input.programRangeCaptured !== undefined && typeof input.programRangeCaptured !== 'boolean')
       fail('ANIMATION_RENDER_OPTIONS', 'programRangeCaptured must be boolean');
     const group = input.programRangeGroup;
@@ -257,7 +265,6 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     // Zero intersection admits batches, but a negative source draw count
     // returns before drawing. The snapshot clamps both to zero, so retain
     // the original geometry/group intersection for this admission check.
-    let range = geometry.drawRange;
     if (input.programRangeCaptured === true) {
       const source = geometry.source.drawRange ?? {start: 0, count: Infinity};
       const start = Math.max(source.start, group?.start ?? 0);

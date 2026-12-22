@@ -4602,7 +4602,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           continue;
         }
         if (programRecord?.program) {
-          keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programRangeCaptured", "programRangeGroup", "source"], "program draw");
+          keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programDrawRange", "programRangeCaptured", "programRangeGroup", "source"], "program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
           const geometry = programs.stage(programRecord, input, command);
           if (input.source?.trimProgramInstances && command.instanceCount > 512 && command.count > 0 &&

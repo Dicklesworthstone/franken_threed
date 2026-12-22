@@ -224,6 +224,51 @@ for (const wireframe of [false, true]) test(`transmission and main draws read or
   assert.deepEqual(draws.map(d => d.args.slice(0, 3)), [[n, 1, n], [n, 1, n], [n, 1, n]]);
 });
 
+for (const wireframe of [false, true]) test(`each transmission and camera draw retains its callback range, wireframe=${wireframe}`, async t => {
+  const geometry = new T.PlaneGeometry(), material = new T.MeshBasicMaterial({wireframe});
+  geometry.addGroup(0, 3, 0); geometry.addGroup(3, Infinity, 0);
+  const mesh = new T.Mesh(geometry, [material]), glass = new T.Mesh(new T.PlaneGeometry(),
+    new T.MeshPhysicalMaterial({transmission: .6, thickness: .2}));
+  const f = await fixture(t, mesh);
+  f.renderer.shadowMap.enabled = false; f.scene.add(glass);
+  t.after(() => { glass.geometry.dispose(); glass.material.dispose(); });
+  mesh.onBeforeRender = (r, s, c, g) => {
+    if (r.getRenderTarget()) g.setDrawRange(3, 3);
+  };
+  material.onBeforeRender = (r, s, c, g, o, group) => {
+    if (!r.getRenderTarget()) g.setDrawRange(group.start === 0 ? 9 : 0, 3);
+  };
+  for (const initial of [0, 9]) {
+    geometry.setDrawRange(initial, Infinity);
+    mesh.onAfterRender = (r, s, c, g) => g.setDrawRange(initial, Infinity);
+    const before = f.device.submissions.length;
+    await f.render();
+    const {calls, lines, triangles} = f.renderer.info.render;
+    // Two touching ranges count, one disjoint range does not. Only the
+    // replay's second group and the final glass draw produce triangles.
+    assert.deepEqual([calls, lines, triangles], wireframe ? [4, 3, 2] : [4, 0, 3]);
+    const n = wireframe ? 6 : 3;
+    const draws = f.device.submissions.slice(before).flat(2).flatMap(p => p.draws).filter(d => d.index && d.args[0]);
+    assert.deepEqual(draws.map(d => d.args.slice(0, 3)), [[n, 1, n], [6, 1, 0]]);
+    assert.deepEqual(geometry.drawRange, {start: initial, count: Infinity});
+  }
+});
+
+test('point expansion reads the callback range before onAfterRender restores the index span', async t => {
+  const geometry = new T.BufferGeometry();
+  geometry.setAttribute('position', new T.Float32BufferAttribute([-1, 0, 0, -.5, 0, 0, 0, 0, 0, .5, 0, 0], 3));
+  geometry.setIndex([3, 1, 2, 1]);
+  const object = new T.Points(geometry, new T.PointsMaterial({size: 3}));
+  const f = await fixture(t, object);
+  f.renderer.shadowMap.enabled = false;
+  object.onBeforeRender = () => geometry.setDrawRange(1, 2);
+  object.onAfterRender = () => geometry.setDrawRange(0, Infinity);
+  await f.render();
+  assert.equal(f.renderer.info.render.points, 2);
+  const draws = f.device.submissions.flat(2).flatMap(p => p.draws);
+  assert.deepEqual(draws.map(d => d.args), [[6, 2, 0, 1]]);
+});
+
 test('shadow, VSM blur and transmission draws consume renderer-owned uniform allocations', async t => {
   const planners = [];
   const runtime = {WasmUniformPageAllocator: class {
