@@ -40,8 +40,13 @@ Build records the path and selected field names without baking values into code.
 
 `build --visual-preset parity|studio|cinematic` passes the same normalized
 selection to emission and compiler analysis. The optional
-`application.visual_preset` records the requested mode even on a retained
-route. `inspect` uses `--preset`. The default remains parity.
+`application.visual_preset` records the selected mode even on a retained
+route. `inspect` uses `--preset` and defaults to parity. With no preset or
+route flags, eligible browser builds use Forward Studio. Use
+`--visual-preset parity` to preserve the source look. An explicit route
+flag without a preset also selects parity. For an automatic build, check
+`application.renderer_route` for `visualFallback` and `surfaceEnhancement`
+when the application controls the final image.
 On browser builds, Studio and Cinematic request both eligible renderer
 routes when neither route flag is present. Explicit route flags limit the
 request to those constructors. Substitution requires a real construction

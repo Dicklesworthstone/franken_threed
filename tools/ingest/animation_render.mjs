@@ -4966,7 +4966,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           const receivers = large && format === null && count * instances.instanceCount >= 32768 ? frame.receiverPlanes : null;
           const trialCount = large && trialInstanceGaps && record.alphaMode === "OPAQUE" && record.hizCompare &&
             !record.alphaTest && !record.blended && !record.raster.key && !input.clippingPlanes?.length ? count : 0;
-          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount, receivers, trialCount);
+          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount, receivers, trialCount, !large);
           if (span) {
             command.instanceSpans=span.spans;
             command.firstInstance = span.count ? span.first : instances.instanceCount;

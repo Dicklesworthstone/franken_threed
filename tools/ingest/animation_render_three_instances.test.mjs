@@ -54,20 +54,24 @@ test(`live InstancedMesh scene submits one packet for 1024 source instances (${i
   assert.equal(f.mesh.instanceMatrix,sourceMatrix);assert.equal(b.diagnostics.instanceBytes,0);
 });
 
-test('Studio trims detailed instance banks using only published matrices and the active draw range',async t=>{
-  const f=fixture(384,new T.MeshStandardMaterial({metalness:.95,roughness:.17}));
+for(const capacity of [384,1024])
+test(`Studio trims detailed instance banks using only published matrices and the active draw range (${capacity} slots)`,async t=>{
+  const f=fixture(capacity,new T.MeshStandardMaterial({metalness:.95,roughness:.17}));
   const profile=[[0,-.08],[.16,-.08],[.16,.08],[.14,.1],[0,.1]];
   const g=f.mesh.geometry=new T.LatheGeometry(profile.map(([x,y])=>new T.Vector2(x,y)),24);
   f.mesh.frustumCulled=true;
-  for(let i=0;i<f.mesh.count;i++){
+  for(let i=0;i<capacity;i++){
     f.mesh.setMatrixAt(i,new T.Matrix4().makeTranslation(10*(Math.floor(i/16)-8),0,0));
     f.mesh.setColorAt(i,new T.Color(i/384,1,0));
   }
+  if(capacity>512)f.mesh.setMatrixAt(512,new T.Matrix4());
+  f.mesh.count=384;
   const bridge=await create(f,{renderer:{renderBundles:true,visualQuality:{forwardStudio:true}}});
   t.after(()=>bridge.dispose());
-  const draw=()=>{
+  const draw=(active=384)=>{
+    f.mesh.count=active;
     bridge.render(f.camera,frame());
-    assert.equal(f.mesh.count,384);
+    assert.equal(f.mesh.count,active);
     assert.equal(bridge.diagnostics.logicalDraws,1);
     const [d]=f.d.snapshots.at(-1);
     const first=d.args[4];
@@ -75,6 +79,12 @@ test('Studio trims detailed instance banks using only published matrices and the
     return [first,d.args[1]];
   };
   assert.deepEqual(draw(),[128,16]);
+  if(capacity>512){
+    // Block 4 keeps length 16 while its members change from 64–79 to 512–527.
+    assert.deepEqual(draw(528),[128,400],'the newly visible tail must refit');
+    assert.deepEqual(draw(capacity),[128,512],'large draws keep whole coarse blocks');
+    assert.deepEqual(draw(),[128,16],'shrinking the active range restores fine bounds');
+  }
   f.camera.position.x=10;
   assert.deepEqual(draw(),[144,16]);
   f.mesh.setMatrixAt(2,new T.Matrix4().makeTranslation(10,0,0));

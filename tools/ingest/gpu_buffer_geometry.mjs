@@ -460,18 +460,18 @@ function createResidency(device, geometry, {
   // One cache per matrix residency. A changed geometry invalidates every
   // box. The byte per block records its fitted length (including a tail).
   let ranges=null;
-  function visibleInstances(record, shape, clip, offset, count, projectionError=0, receivers=null, trialVertices=0) {
+  function visibleInstances(record, shape, clip, offset, count, projectionError=0, receivers=null, trialVertices=0, preferFine=false) {
     if (!shape?.positionBounds || shape.primaryRevision===undefined || !count ||
         !record || record.shadowStale || record.closed || record.borrowed || busy ||
         !Number.isInteger(count) || count<0 || count*64>record.logicalBytes || disposed || terminal) return null;
     for (let i=0;i<16;i++) if (!(Math.abs(clip[offset+i])<1e12)) return null;
-    // Reuse fine blocks on later color passes instead of repeatedly
-    // dropping the residency's GPU-visible bounds between views.
-    // A small bank can fit entirely inside a single coarse block. Choose
-    // by capacity so changing mesh.count never switches the cached layout.
-    const step=receivers || record.logicalBytes<=512*64 ? 16 : ranges?.step??INSTANCE_BLOCK;
+    // Keep receiver blocks across color passes. A detailed draw with spare
+    // slots only needs fine blocks while its active count remains small.
+    const receiverBlocks=!!receivers || (ranges?.record===record && ranges.receiverBlocks);
+    const fine=preferFine && Math.ceil(count/16)*BLOCK_BYTES<=maxBytes-allocatedBytes;
+    const step=receiverBlocks || fine || record.logicalBytes<=512*64 ? 16 : INSTANCE_BLOCK;
     const blocks=Math.ceil(count/step);
-    if (ranges?.record!==record || ranges.step!==step || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
+    if (ranges?.record!==record || ranges.vertex!==shape.vertexBuffers[0] || ranges.index!==shape.indexBuffer ||
         ranges.vertexCount!==shape.vertexCount || ranges.indexCount!==shape.indexCount ||
         ranges.layout!==shape.signature || ranges.positions!==shape.primaryRevision ||
         ranges.indices!==shape.indexRevision) {
@@ -484,7 +484,7 @@ function createResidency(device, geometry, {
         const extent='d'+key;
         box[extent]+=1e-6*(1+Math.abs(box[key])+box[extent]);
       }
-      ranges={record,step,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
+      ranges={record,step,receiverBlocks,vertex:shape.vertexBuffers[0],index:shape.indexBuffer,layout:shape.signature,
         vertexCount:shape.vertexCount,indexCount:shape.indexCount,positions:shape.primaryRevision,indices:shape.indexRevision,box,
         matrices:new Float32Array(record.shadow.buffer),bounds:new Float64Array(blocks*6),lengths:new Uint8Array(blocks)};
     }else if(ranges.lengths.length<blocks){
@@ -499,6 +499,10 @@ function createResidency(device, geometry, {
       ranges.bounds=bounds;
       ranges.lengths=lengths;
     }
+    // Changing block width changes which matrices each cached box covers.
+    // Keep the geometry bounds and storage, but refit blocks on demand.
+    if (ranges.step!==step) { ranges.lengths.fill(0); ranges.step=step; }
+    ranges.receiverBlocks=receiverBlocks;
     const {matrices,bounds,lengths,box}=ranges;
     function outside(block) {
       const first=block*step, end=Math.min(count,first+step);
@@ -1089,9 +1093,9 @@ function createResidency(device, geometry, {
             const record = records.get(primary.owner);
             return record?.buffer === vertexBuffers[0] ? record.lastUpload : undefined;
           },
-          visibleInstances(shape, clip, offset, count, receivers, trialVertices) {
+          visibleInstances(shape, clip, offset, count, receivers, trialVertices, preferFine) {
             const record=records.get(primary.owner);
-            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count, 0, receivers, trialVertices) : null;
+            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count, 0, receivers, trialVertices, preferFine) : null;
           },
         } : {}),
         copyPrimaryFloats: packed ? destination => {
