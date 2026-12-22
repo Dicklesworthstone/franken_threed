@@ -49,6 +49,24 @@ const draw = (overrides = {}) => ({pipeline: {}, first: 0, count: 3,
 const parameters = () => ({format: 'rgba8unorm', depthFormat: 'depth32float', sampleCount: 1,
   bindGroup: {}, stride: 256, instancing: false});
 
+test('a changed interior instance ordinal invalidates the recorded bundle even with shared scratch',()=>{
+  for(const indexed of [true,false])for(const reuse of [true,false]){
+    const d=bundleDevice(),cache=createAnimationRenderBundleCache(d,parameters());
+    const command=draw({instanceCount:832,instanceBindGroup:{},instanceSpans:[0,64,320,64,768,64],
+      ...(indexed?{indexBuffer:{},indexFormat:'uint16'}:{})});
+    for(const middle of [320,448,448,320]){
+      if(!reuse)command.instanceSpans=command.instanceSpans.slice();
+      command.instanceSpans[2]=middle;
+      const pass=d.pass();
+      cache.execute(pass,[command],1,null);
+      assert.deepEqual(pass.record.draws.map(d=>d.args.at(-1)),[0,middle,768]);
+    }
+    assert.equal(d.encoders.length,2);
+    assert.equal(cache.diagnostics.reuses,2);
+    cache.dispose();
+  }
+});
+
 for (const instancing of [false, true])
 test(`only unchanged fixed state is shared within a span (instancing=${instancing})`, () => {
   const device = bundleDevice(), pass = device.pass(), lightGroup = {}, pipeline = {}, textureGroup = {};

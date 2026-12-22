@@ -143,7 +143,9 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
 function snapshot(command, lightGroup) {
   return {pipeline: command.pipeline, first: command.first, count: command.count,
     instanceCount: command.instanceCount, instanceBindGroup: command.instanceBindGroup,
-    instanceSpans:command.instanceSpans??null,
+    // firstInstance and count are baked into every draw. A mutable span
+    // array reused for another view must not rewrite the cache key.
+    instanceSpans:command.instanceSpans?.slice()??null,
     uniformOffset: command.uniformOffset ?? null,
     vertexBuffers: command.vertexBuffers.slice(), indexBuffer: command.indexBuffer,
     indexFormat: command.indexFormat, surfaceBuffer: command.record.surfaceBuffer,
