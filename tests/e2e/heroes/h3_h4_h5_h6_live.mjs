@@ -12,7 +12,7 @@
  *     `gpuSubmits >= 3`, `gpuErrors === []`, `scopedGpuErrors === []`, `pageErrors === []`,
  *     and `consoleErrors === []`.
  *  3. Runs unmodified upstream Three.js r186 on Chrome WebGL2 (`webglContextCalls >= 1`,
- *     `webgpuContextCalls === 0`, `gpuSubmits === 0`) with identical seeded `Math.random`
+ *     `webgpuContextCalls === 0`, `gpuSubmits === 0`) with separate seeded scene and UUID streams
  *     and synchronized logical clock, comparing Candidate WebGPU vs Reference WebGL2 frames
  *     via 48x32 RGB grid MAE, RMSE, and mean RGB delta.
  *
@@ -41,7 +41,6 @@ const HEROES = {
     bead: 'f3d-13-animation-math-geometry-closure-3cr.8',
     settleMs: 1200,
     interactiveCheck: 'h3_shared_skeleton',
-    pixelMode: 'exact',
   },
   H4: {
     tag: 'H4',
@@ -49,7 +48,7 @@ const HEROES = {
     bead: 'f3d-17-passes-effects-histories-readbacks-0gf.6',
     settleMs: 1800,
     interactiveCheck: null,
-    pixelMode: 'distribution',
+    randomizedScene: true,
   },
   H5: {
     tag: 'H5',
@@ -57,7 +56,7 @@ const HEROES = {
     bead: 'f3d-13-animation-math-geometry-closure-3cr.8',
     settleMs: 1000,
     interactiveCheck: null,
-    pixelMode: 'distribution',
+    randomizedScene: true,
   },
   H6: {
     tag: 'H6',
@@ -65,7 +64,6 @@ const HEROES = {
     bead: 'f3d-17-passes-effects-histories-readbacks-0gf.6',
     settleMs: 1400,
     interactiveCheck: null,
-    pixelMode: 'exact',
   },
 };
 
@@ -107,14 +105,19 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
   const GRID_W = 48;
   const GRID_H = 32;
 
-  // Deterministic PRNG (Mulberry32) so randomized hero scenes (e.g. H5 InstancedMesh)
-  // generate identical geometry/colors across Reference WebGL2 and Candidate WebGPU.
-  let seed = 0x12345678;
-  Math.random = () => {
+  // Match the flagship runner. Different helper allocations consume UUIDs
+  // before the application chooses the first instance color or motion seed.
+  const random = {scene: 0, uuid: 0};
+  const stream = seed => () => {
     seed = (seed + 0x6d2b79f5) >>> 0;
     let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const sceneRandom = stream(0x12345678), uuidRandom = stream(0x9e3779b9);
+  Math.random = () => {
+    if (new Error().stack?.includes('generateUUID')) { random.uuid++; return uuidRandom(); }
+    random.scene++; return sceneRandom();
   };
 
   const obs = {
@@ -132,7 +135,6 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
     device: null,
     gl: null,
     curTex: null,
-    curTexCaptured: false,
     lastFormat: null,
     captureBuf: null,
     captureW: 0,
@@ -141,6 +143,7 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
     captureMapped: false,
     wantCapture: false,
     captureFrameNum: null,
+    captureSubmits: 0,
     origCreateEnc: null,
     origSub: null,
     origPushScope: null,
@@ -191,18 +194,36 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
   performance.now = () => virtualTimeMs;
   Date.now = () => 1700000000000 + Math.floor(virtualTimeMs);
   const origRaf = window.requestAnimationFrame.bind(window);
-  window.requestAnimationFrame = (cb) => origRaf(() => {
+  function beginFrame() {
     obs.framesRendered += 1;
     if (MODE === 'candidate' && obs.wantCapture && !obs.captureMapped) {
-      if (obs.captureFrameNum === null || !obs.curTexCaptured) {
+      if (obs.captureFrameNum === null) {
         obs.captureFrameNum = obs.framesRendered;
       } else {
-        // Next rAF frame started BEFORE its callback runs: all sync + microtask passes
-        // for obs.captureFrameNum are now 100% finished!
         obs.wantCapture = false;
         obs.captureFrameNum = null;
       }
     }
+  }
+  if (MODE === 'candidate') {
+    // A browser tick can arrive while the previous application callback is
+    // still draining. End the capture at the next actual animation callback,
+    // after all four H6 composers have submitted their quadrants.
+    const events = window.__THREE_DEVTOOLS__ = new EventTarget();
+    events.addEventListener('observe', function observe({detail: renderer}) {
+      if (!renderer?.isF3DRenderer) return;
+      events.removeEventListener('observe', observe);
+      const setLoop = renderer.setAnimationLoop;
+      renderer.setAnimationLoop = function (cb) {
+        return setLoop.call(this, cb && function (...args) {
+          beginFrame();
+          return cb.apply(this, args);
+        });
+      };
+    });
+  }
+  window.requestAnimationFrame = (cb) => origRaf(() => {
+    if (MODE === 'reference') beginFrame();
     cb(virtualTimeMs);
   });
 
@@ -238,7 +259,7 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
       dev.queue.submit = (cmds) => {
         obs.gpuSubmits += 1;
         origSub(cmds);
-        // Copy EVERY swapchain submit belonging to the single latched rAF frame obs.captureFrameNum
+        // Copy every swapchain submit belonging to the latched application frame
         // (covers sync + microtask multi-pass frames like H4 clear+render and H6 4-quadrant EffectComposers).
         if (MODE === 'candidate' && obs.wantCapture && obs.captureFrameNum === obs.framesRendered && obs.curTex && obs.device && !obs.captureMapped) {
           const w = obs.curTex.width;
@@ -266,7 +287,7 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
             origPopScope().then((err) => {
               if (err) obs.gpuErrors.push('[capture] ' + String(err.message ?? err));
             });
-            obs.curTexCaptured = true;
+            obs.captureSubmits++;
           }
         }
       };
@@ -316,6 +337,7 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
     while (obs.framesRendered - start < n && origPerfNow() < deadline) {
       await new Promise((r) => setTimeout(r, 20));
     }
+    if (obs.framesRendered - start < n) throw new Error('Timed out waiting for animation callbacks');
   }
 
   function summarizePixels(raw, w, h, bpr, isBgra, flipY) {
@@ -397,16 +419,15 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
       gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, raw);
       return summarizePixels(raw, w, h, w * 4, false, true);
     }
-    obs.curTexCaptured = false;
+    obs.captureSubmits = 0;
     obs.captureFrameNum = null;
     obs.wantCapture = true;
     const capDeadline = origPerfNow() + 15000;
     while (obs.wantCapture && origPerfNow() < capDeadline) {
       await waitFrames(1);
     }
-    obs.wantCapture = false;
-    obs.captureFrameNum = null;
-    if (!obs.curTexCaptured || !obs.device || !obs.captureBuf || obs.captureW === 0 || obs.captureH === 0) {
+    if (obs.wantCapture) throw new Error('Timed out waiting for a complete animation frame');
+    if (!obs.captureSubmits || !obs.device || !obs.captureBuf || obs.captureW === 0 || obs.captureH === 0) {
       return { width: 0, height: 0, nonZeroPixels: 0, lumaStdDev: 0, meanRgb: [0, 0, 0], grid: [] };
     }
     await obs.device.queue.onSubmittedWorkDone();
@@ -415,7 +436,8 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
     try {
       const raw = new Uint8Array(obs.captureBuf.getMappedRange());
       const isBgra = obs.lastFormat === 'bgra8unorm' || obs.lastFormat === 'bgra8unorm-srgb';
-      return summarizePixels(raw, obs.captureW, obs.captureH, obs.captureBpr, isBgra, false);
+      return { ...summarizePixels(raw, obs.captureW, obs.captureH, obs.captureBpr, isBgra, false),
+        submits: obs.captureSubmits };
     } finally {
       obs.captureBuf.unmap();
       obs.captureMapped = false;
@@ -431,6 +453,7 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
       while ((!ready() || (origPerfNow() - loadStart) < SETTLE_MS) && origPerfNow() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
+      if (!ready()) throw new Error('Timed out waiting for scene readiness');
       await waitFrames(3);
       // Advance logical time by +500ms once so animated models/instances settle at identical pose
       virtualTimeMs = 1500;
@@ -468,6 +491,7 @@ function buildHarnessScript(mode, settleMs, interactiveCheck) {
         body: JSON.stringify({
           ok: true,
           mode: MODE,
+          random,
           userAgent: navigator.userAgent,
           webgpuContextCalls: obs.webgpuContextCalls,
           webglContextCalls: obs.webglContextCalls,
@@ -690,14 +714,16 @@ async function runHero(hero) {
     assert.equal(ref.ok, true, ref.error ?? `${hero.tag} reference WebGL2 failed`);
     assert.equal(ref.webgpuContextCalls, 0);
     assert.ok(ref.webglContextCalls >= 1);
+    if (hero.randomizedScene) {
+      assert.ok(cand.random.uuid > 0 && ref.random.uuid > 0, `${hero.tag} UUID stream was not isolated`);
+      assert.ok(ref.random.scene > 0, `${hero.tag} reference scene did not consume randomness`);
+      assert.equal(cand.random.scene, ref.random.scene, `${hero.tag} scene random streams diverged`);
+    }
     for (const [label, diff] of [['frame1', frame1Diff], ['frame2', frame2Diff]]) {
       assert.equal(diff.comparable, true, `${hero.tag} ${label} missing comparable grid`);
-      if (hero.pixelMode === 'exact') {
-        assert.ok(diff.mae <= 8.0, `${hero.tag} ${label} MAE too high vs upstream WebGL2: ${diff.mae}/255`);
-        assert.ok(diff.rmse <= 16.0, `${hero.tag} ${label} RMSE too high vs upstream WebGL2: ${diff.rmse}/255`);
-      } else {
-        // Scenes calling Math.random() after renderer/PMREM/shadow initialization have UUID-shifted seeds;
-        // verify tight mean-RGB and contrast-distribution equivalence against upstream WebGL2.
+      assert.ok(diff.mae <= 8.0, `${hero.tag} ${label} MAE too high vs upstream WebGL2: ${diff.mae}/255`);
+      assert.ok(diff.rmse <= 16.0, `${hero.tag} ${label} RMSE too high vs upstream WebGL2: ${diff.rmse}/255`);
+      if (hero.randomizedScene) {
         const maxMeanDelta = Math.max(
           Math.abs(diff.refMeanRgb[0] - diff.candMeanRgb[0]),
           Math.abs(diff.refMeanRgb[1] - diff.candMeanRgb[1]),
