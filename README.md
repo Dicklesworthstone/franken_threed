@@ -540,9 +540,11 @@ Slow or vertical motion sends out rings. Faster horizontal motion also
 sheds two angled crests with patches of foam. The last four impulses
 retain their original directions through turns. This uses the prop’s
 bounding sphere and speed relative to the pool size, so an irregular hull
-can leave a wider wake than its outline suggests. Moving or resizing the
-pool clears the wake history. `waterFrames` counts caustic passes and
-`wakeCount` counts emitted ripples.
+can leave a wider wake than its outline suggests. Moving, resizing or
+replacing the pool clears the wake and its projected light pattern, even
+when the clock is paused. `wakeCount` is the cumulative number of emitted
+ripples. `waterFrames` advances once when the renderer refreshes one or
+both caustic layers.
 
 Several changes draw on [Afterlight’s La Renverse](https://afterlight-piscine-des-ormes.openai.chatgpt.site/?start=renverse).
 Near an edge, a wake can wet the adjoining deck. The surface film dries
@@ -552,11 +554,14 @@ tracks 33 points per side and clears this history when the pool changes
 or the clock rewinds.
 
 With 893,976 spare bytes, a compute pass evaluates the wave slopes at
-193×193 points once per caustic update. The sun, window and submerged
-light passes reuse the slopes at their original focal depths. Under memory
-pressure each vertex evaluates the waves directly. Rounding between shader
-stages can shift individual caustic edges. Both paths use the same grid
-and two 512×512 RGBA16F layers.
+193×193 points. The sun, window and submerged light passes share those
+slopes. With the waves held still, turning the sun reuses the grid and
+updates only the sunlight layer. Changing the brightness of the same
+active sun reuses the pattern. Under memory pressure each vertex evaluates
+the waves directly. Both paths use the same grid and two 512×512 RGBA16F
+layers. Rounding between shader stages can shift individual caustic edges.
+On Apple Metal, repeated draws with identical inputs have also produced
+different brightness values at some texels within the same path.
 
 The bottom depth is estimated from the nearest horizontal panel beneath
 the center. Flat, intact Three.js grids up to 262,144 cells can share a
