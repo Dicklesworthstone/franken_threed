@@ -2599,6 +2599,59 @@ test('Studio infers shop rows from resident glazing and restricts shades to matc
   }
 });
 
+test('WebGL source counts use accepted ranges and all instances before any Studio trimming', async () => {
+  const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
+  const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});
+  const device=recordingDevice(), renderer=new Renderer({canvas:canvasFixture().canvas,device});
+  const scene=new TC.Scene(),camera=new TC.PerspectiveCamera(45,2,.1,100);
+  camera.position.z=4;
+  const geometry=new TC.BoxGeometry(),material=new TC.MeshStandardMaterial();
+  const boxes=new TC.InstancedMesh(geometry,material,1024);
+  for(let i=0;i<boxes.count;i++)boxes.setMatrixAt(i,new TC.Matrix4().makeTranslation(i<128?0:60,0,0));
+  scene.add(boxes);
+  const draw=async()=>{
+    await renderer.renderAsync(scene,camera);
+    const {triangles,lines,points}=renderer.info.render;
+    return [triangles,lines,points];
+  };
+  try{
+    await renderer.init();
+    assert.deepEqual(await draw(),[12*1024,0,0]);
+    geometry.setDrawRange(3,12);
+    assert.deepEqual(await draw(),[4*1024,0,0]);
+    assert.equal(renderer.info.render.calls,1);
+    boxes.count=513;
+    boxes.frustumCulled=false;
+    assert.deepEqual(await draw(),[4*513,0,0]);
+    renderer.info.autoReset=false;
+    assert.deepEqual(await draw(),[8*513,0,0]);
+    assert.equal(renderer.info.render.calls,2);
+    renderer.info.reset();
+    assert.equal(renderer.info.render.calls,0);
+    let before=0,after=0;
+    boxes.onBeforeRender=()=>before++;
+    boxes.onAfterRender=()=>after++;
+    assert.deepEqual(await draw(),[4*513,0,0]);
+    assert.deepEqual([before,after],[1,1]);
+    renderer.info.autoReset=true;
+    boxes.count=0;
+    assert.deepEqual(await draw(),[0,0,0]);
+    assert.equal(renderer.info.render.calls,0);
+    boxes.count=2;
+    boxes.material=geometry.groups.map(()=>material);
+    geometry.setDrawRange(3,9); // 3 corners from group zero and 6 from group one
+    assert.deepEqual(await draw(),[6,0,0]);
+    scene.remove(boxes);
+    const line=new TC.LineBasicMaterial(),points=new TC.PointsMaterial();
+    try{
+      geometry.setDrawRange(0,6);
+      scene.add(new TC.LineSegments(geometry,line),new TC.Line(geometry,line),new TC.Points(geometry,points));
+      assert.deepEqual(await draw(),[0,3+5,6]);
+      assert.equal(renderer.info.render.calls,3);
+    }finally{line.dispose();points.dispose();}
+  }finally{renderer.dispose();boxes.dispose();geometry.dispose();material.dispose();}
+});
+
 test('Studio projects distinct poses once per caster change and skips authored lighting',async()=>{
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

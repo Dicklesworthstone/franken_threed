@@ -613,6 +613,17 @@ function createRendererClass(THREE, classOptions, onConstruct) {
               isCompositedAlpha: temporalShadow.isCompositedAlpha === true,
             } : {})}, temporalShadow?.continueScene, temporalShadow);
           entry.lastDiagnostics = entry.bridge.diagnostics;
+          // Split HDR phases share one private frame. The source submitted
+          // both sets of primitives in the same render call.
+          const counts = entry.lastDiagnostics.sourcePrimitives;
+          if (counts && phase === 'opaque' && temporalShadow) temporalShadow.opaquePrimitives = counts;
+          if (counts && phase === 'transparent' && temporalShadow?.opaquePrimitives) {
+            const opaque = temporalShadow.opaquePrimitives;
+            entry.lastDiagnostics = {...entry.lastDiagnostics, sourcePrimitives: {
+              calls: opaque.calls + counts.calls, triangles: opaque.triangles + counts.triangles,
+              lines: opaque.lines + counts.lines, points: opaque.points + counts.points,
+            }};
+          }
           return entry;
         },
         async prepare() {
@@ -885,6 +896,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       }
       const nativeGeometries = new Set();
       const resetPendingInfo = () => {
+        if (this._shaderEncodedOutput) this.info.render.calls = 0;
         // A manual reset before the FIFO drains starts a new counting window
         // for outstanding work. Never carry it across animation frames.
         for (const request of this._pending) {
@@ -2334,7 +2346,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       if (this._initialized) normalizeNativeShadowMap(this);
       this._beforeRender();
       this.info.calls++;
-      this.info.render.calls++;
+      // WebGPU counts render calls here. WebGL counts the source draws
+      // that survive group, geometry and instance range selection.
+      if (!this._shaderEncodedOutput) this.info.render.calls++;
       this.info.render.frameCalls++;
       // Source timestamp UID shape `<call id>:f<frame>` (Inspector groups by call id).
       const uid = `render:${++this._renderUid}:f${this.info.frame}`, previousTimestamp = this._timestampScope,
@@ -3505,6 +3519,14 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         // Source node draws were accounted synchronously, before preparation
         // and any retries. Other paths still report their draws at submission.
         this.info.render.drawCalls += d.sourceDraws - (nodeFrame?.countedNativeDraws ?? 0);
+        if (this._shaderEncodedOutput) {
+          const render = this.info.render;
+          if (this.info.autoReset === true) render.calls = render.triangles = render.lines = render.points = 0;
+          render.calls += d.sourcePrimitives?.calls ?? d.sourceDraws;
+          render.triangles += d.sourcePrimitives?.triangles ?? 0;
+          render.lines += d.sourcePrimitives?.lines ?? 0;
+          render.points += d.sourcePrimitives?.points ?? 0;
+        }
         if (resetFrame === this._nodes.nodeFrame.frameId) {
           // Packets already contain the accepted subdraw ranges. Restore only
           // their counters, without invoking object hooks or acquiring geometry.
@@ -4525,7 +4547,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
           // The first effect renders its own scene. The outer call still
           // updates public matrices and counts the logical API call.
           this._updateNativeMatrices(scene, camera); this._beforeRender();
-          this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
+          this.info.calls++; this.info.render.frameCalls++;
         }
       } catch (error) {
         // A rejected source capture never reaches output.end().

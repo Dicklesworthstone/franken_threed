@@ -875,6 +875,7 @@ export async function createGpuThreeScene(device,scene,{
   let programTargetSize=null;
   // Native node draws the last preparation left out, kept for later passes: entry -> preparations since drawn.
   let retired=new Map();
+  let sourcePrimitives=null;
   let entries=[],lookup=new Map(),renderer,meshOwner,disposed=false,terminal=null,busy=false,preparing=false,prepareVersion=0,sourceDraws=0,logicalDraws=0,drawCalls=0,lastRenderMetadata=null,lastOpaqueShadowFrame=null;
   let nativeBundleBindings=new WeakMap();
   // End the owner's wait without claiming to cancel already-issued GPU work.
@@ -3644,6 +3645,23 @@ export async function createGpuThreeScene(device,scene,{
       // child's entire list. Pack uniforms and run callbacks in that same order;
       // overlapping views and shared mutable uniforms make it observable.
       let programSourceDraws=0;
+      // WebGLInfo counts the original range, before per-view instance trimming,
+      // point expansion, bundling or synthetic shadow/output passes. Use only
+      // accepted snapshots. A failed attempt must not publish a partial count.
+      const primitives=programSupport?{calls:0,triangles:0,lines:0,points:0}:null;
+      function countSource(topology,shape,first,count,instances,batch=false){
+        const range=shape.drawRange;
+        if(range&&!batch)count=Math.min(first+count,range.first+range.count)-Math.max(first,range.first);
+        if(shape.instanced)instances=Math.min(instances,shape.instanceCapacity);
+        // r186 still dispatches an empty range, but renderInstances skips
+        // zero instances. Negative group intersections never reach WebGL.
+        if(count<0||!instances)return;
+        primitives.calls++;
+        if(topology==='points')primitives.points+=instances*count;
+        else if(topology==='lines')primitives.lines+=instances*(count/2);
+        else if(topology==='line-strip')primitives.lines+=instances*(count-1);
+        else primitives.triangles+=instances*(count/3);
+      }
       const preparedDeformations=new Set();
       let shadowSubmitted=reuseOpaqueShadow;
       // GL clears before material selection. Resolve its masks once now, while
@@ -3832,7 +3850,8 @@ export async function createGpuThreeScene(device,scene,{
               account:geometryAccount,maxInitialBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
             byKey.set(desc.program.attributesKey,held(geometryAccount,gpu));
           }else gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});
-          const signature=programSignature(programSupport.geometrySnapshot(gpu,device),false,topology);
+          const shape=programSupport.geometrySnapshot(gpu,device);
+          const signature=programSignature(shape,false,topology);
           let entry=entries.find(record=>record.direct&&!record.mesh.disposed&&record.material===material&&record.programGeometry===gpu&&
             record.signature===signature&&same(record.structural,desc.structural)&&samePassRaster(record.passRaster,raster));
           if(!entry){
@@ -3852,6 +3871,7 @@ export async function createGpuThreeScene(device,scene,{
             geometry.isInstancedBufferGeometry?Math.min(geometry.instanceCount,0xffffffff):1;
           draws.push({mesh:entry.mesh,first,count,programUniforms:bytes,frontFaceCW,instanceCount,source:boundary.last,
             ...(fogEnabled?{receiveFog:false}:{}),...(shadowEnabled?{receiveShadow:false}:{}),...(environmentEnabled?{receiveEnvironment:false}:{})});
+          countSource(topology,shape,first,count,instanceCount);
           boundary.direct++;flush();
         }};
       }
@@ -4005,6 +4025,7 @@ export async function createGpuThreeScene(device,scene,{
               }
               // Programs evaluate fog/lighting in their own source; never core receivers.
               if(programArray)drawObjects.push({object,material:item.material,view});
+              countSource(d.options.topology,shape,sub?sub.first:start,sub?sub.count:count,instanceCount,!!sub);
               draws.push({mesh,first:sub?sub.first:start,count:sub?sub.count:count,programUniforms:bytes,frontFaceCW,instanceCount,source:item,
                 ...(sub?{programRangeCaptured:true}:{}),
                 ...(sub&&item.group?{programRangeGroup:{start:item.group.start*(item.material.wireframe?2:1),count:item.group.count*(item.material.wireframe?2:1)}}:{}),
@@ -4048,10 +4069,12 @@ export async function createGpuThreeScene(device,scene,{
           if(studioFootprint&&!item.shadowPass&&(opaque.length<=64||item.desc[0].paving||item.desc[0].repeated))item.studioShape=shape;
         }
         const instanceSource=item.bindings[0].instanceSource;
+        let sourceInstances=1;
         if(instanceSource){
           const native=instances.get(instanceSource);
           if(!updated.has(native)){native.update({maxAdditionalBytes:Math.max(0,maxInstanceBytes-instanceBytes())});updated.add(native);}
           const snapshot=instanceAttributesSnapshot(native,device);
+          sourceInstances=snapshot.instanceCount;
           if(options.hizCuller&&!item.shadowPass)item.hizInstances=snapshot;
           if(item.desc[0].paving||item.desc[0].repeated||item.desc[0].backlit)item.studioInstance=snapshot;
           if(item.bindings.some(e=>e.instanceSignature!==snapshot.signature))
@@ -4137,6 +4160,7 @@ export async function createGpuThreeScene(device,scene,{
             const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
             const bimodalResetFallback=hk==='bimodal-blend'&&!temporalHashedNow;
             for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
+              if(primitives)countSource(item.desc[i].options.topology,shape,first,count,sourceInstances);
               if(drawHashedFrame!==null){if(hk==='mask')hashedAlphaMaskDraws++;else if(hk==='bimodal-blend')hashedAlphaBimodalDraws++;}
               drawObjects.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
               ...(drawHashedFrame!==null?{hashedAlphaFrame:drawHashedFrame}:bimodalResetFallback?{alphaCutoff:0.5}:{}),
@@ -4479,6 +4503,7 @@ export async function createGpuThreeScene(device,scene,{
       if(backgroundEnabled)backgroundColorPasses=passes+backgroundPasses;
       }
       if(!programArray&&batchHistory?.latest.size)restoreBatchHistory([...batchHistory.latest.values()]);
+      sourcePrimitives=primitives&&Object.freeze(primitives);
       shadowStats=shadowFrame?Object.freeze({lightIndex,casters:shadowDraws.length,
         mapVersion:shadowOwner.version,updated:shadowFrame.update,
         ...(shadowFrame.spots?{spotLightIndices:Object.freeze(shadowFrame.spots.map(s=>s.lightIndex))}:{}),
@@ -4764,7 +4789,7 @@ export async function createGpuThreeScene(device,scene,{
     },
     get disposed(){return disposed;},get failed(){return terminal!==null||resourceFailed();},
     get lastRenderMetadata(){return lastRenderMetadata;},
-    get diagnostics(){return Object.freeze({prepareVersion,sourceDraws,logicalDraws,
+    get diagnostics(){return Object.freeze({prepareVersion,sourceDraws,sourcePrimitives,logicalDraws,
       surfaceLight:surfaceLight?.diagnostics??null,
       drawCalls,geometryCount:geometries.size,geometryBytes:geometryBytes(),
       instanceMeshCount:instances.size,instanceBytes:instanceBytes(),
