@@ -231,6 +231,12 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             'if(x>=36 && x<68){z=1.0-(256.0-floor((x+floor(p.y))*0.375))/16777216.0;} '+
             'if((x>=96 && x<128) || x>=224){z-=0.015625;} if(x>=160 && x<192){z-=0.375;} '+
             (sign===1?'return z;}':'return 1.0-z;}')+
+            // Each row has one of the 16 coverage masks. Include a depth
+            // crease behind it so a different quad contribution is visible.
+            '@fragment fn masks(@builtin(position) p:vec4f'+(count===4?',@builtin(sample_index) s:u32':'')+')->@builtin(frag_depth) f32 {'+
+            'if((u32(p.y)&(1u<<'+(count===4?'s':'0u')+'))==0u && u32(p.x)%4u<2u){discard;}'+
+            'let z=select(.5,.484375,p.x>=96 && p.x<128);'+
+            (sign===1?'return z;}':'return 1.0-z;}')+
             // A thin foreground strip is too far away in view space to
             // occlude the receiver locally, yet cuts the red return.
             '@fragment fn strip(@builtin(position) p:vec4f)->@builtin(frag_depth) f32 {'+
@@ -292,6 +298,11 @@ test('forward contact light rejects depth breaks and transparent donors and trac
           const panGroup=device.createBindGroup({layout:pan.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:info}}]});
           // No pool, covering water, water behind the wall, water off to one side.
           const cases=[[0,0,0],[0,0,0,null,null,'fade'],[1,.6,0],[1,.4,0],[1,.6,2]];
+          const masks=await depthPass('masks');
+          let ordinary;
+          for(let i=0;i<=8;i++){
+            cases.push([0,i/8,0,null,masks,'horizon'],[9,i/8,1,null,masks,'horizon']);
+          }
           const strip=await depthPass('strip');
           cases.push([0,0,0,null,fill,'transfer'],[0,0,0,null,strip,'transfer'],[0,0,0,null,strip,'translucent']);
           for(const k of [0,1])cases.push([0,0,0,null,await depthPass('diagonal'+k),'diagonal']);
@@ -377,7 +388,9 @@ test('forward contact light rejects depth breaks and transparent donors and trac
             if(bands)device.queue.writeTexture({texture:mask},new Uint8Array(bands),{},[1,1]);
             if(active===7)device.queue.writeTexture({texture:heights},
               new Uint16Array(32*32).fill(depthScale),{bytesPerRow:64},[32,32]);
-            device.queue.writeBuffer(info,0,new Float32Array(active===9?
+            device.queue.writeBuffer(info,0,new Float32Array(axis==='horizon'?
+              [1,0,0,0,sign,0,0,active?3:0,.5,0,0,active?0:depthScale,1,0,0,1,0,1,0,.5,1,.000001,0,1,1,.000001,0,1,1,.5,.25,1,depthScale,0]:
+              active===9?
               [1,0,0,0,sign,0,0,3,.5,0,0,0,1,0,0,1,0,1,0,.5,0,.6,.8,offset,0,.6,.8,offset,1,.5,depthScale,0,0,0]:
               active===8?
               [1,0,0,0,sign,0,0,3,.5,0,dy/128,.1,0,-.8,-5,.1,0,1,0,2,1,0,0,1,0,.6,-.8,depthScale,depthScale,depthScale,0,0,0,1]:
@@ -425,7 +438,14 @@ test('forward contact light rejects depth breaks and transparent donors and trac
                 steps.push({count,sign,active,x,mean,band:(even-odd)/48,variance:variance/96});
               }
             }
-            if(axis==='diagonal'){
+            if(axis==='horizon'){
+              if(!active)ordinary=data.slice();
+              else{
+                const i=data.findIndex((value,i)=>value!==ordinary[i]);
+                if(i!==-1)throw Error('Neutral sky mismatch '+JSON.stringify({count,sign,depthScale,
+                  x:(i>>2)%256,y:i>>10,mask:(i>>10)&15,channel:i%4,expected:ordinary[i],actual:data[i]}));
+              }
+            }else if(axis==='diagonal'){
               // Compare the same untextured surface on successive pixels
               // along the join. A fabricated third normal draws a dark line.
               let first=0,second=0;

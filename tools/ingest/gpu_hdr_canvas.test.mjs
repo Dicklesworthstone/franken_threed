@@ -544,7 +544,12 @@ test('forward budget waits for sustained completion pressure and recovers withou
       const active = owner.diagnostics.renderer.contactActive;
       assert.equal(packet.getFloat32(bytes.byteLength-240,true)!==0,active,
         'the glare fade must not enable an unreported depth gather');
-      contacts.push(active ? 1-packet.getFloat32(bytes.byteLength-240+28,true) : 0);
+      const sun=f.source.bridge?.lastRenderMetadata?.contactSun;
+      if(sun){
+        assert.equal(active,true);
+        assert.equal(packet.getFloat32(bytes.byteLength-240+108,true),.5);
+      }
+      contacts.push(active ? 1-packet.getFloat32(bytes.byteLength-240+(sun?112:28),true) : 0);
       lens.push(packet.getFloat32(bytes.byteLength-240+8,true));
     }
     if (previous!==owner.diagnostics.renderer.forwardBudget) {
@@ -570,6 +575,8 @@ test('forward budget waits for sustained completion pressure and recovers withou
     // Failed upgrades double the earliest retry interval, capped at
     // 24 valid samples. Every transition must still follow the fade above.
     for (const recovery of [12,24,24]) {
+      f.source.bridge={lastRenderMetadata:recovery===12?
+        {contactSun:new Float32Array([1,0,0,0,0,1,0,0,1,.015,0,1])}:{}};
       for (let i=0;i<3;i++) assert.equal(await sample(25),'standard');
       for (let i=0;i<recovery;i++) assert.equal(await sample(8),'frame-pressure');
       assert.equal(await sample(16),'standard');
@@ -665,6 +672,15 @@ test('fallback adapter protects daylight and manual exposure, including after a 
       await Promise.resolve();
     }
     assert.equal(owner.diagnostics.renderer.budgetSamples,0);
+    const contactSun=new Float32Array([1,0,0,0,0,1,0,0,1,.015,0,1]);
+    f.source.bridge.lastRenderMetadata={contactSun};
+    for(const [y,twilight,pressure] of [[.015,.5,1],[1e-6,1,1],[.19,0,0]]){
+      contactSun[9]=y;
+      owner.render({camera});
+      const bytes=f.calls.writes.at(-1).bytes;
+      const p=new Float32Array(bytes.buffer,bytes.byteOffset+bytes.byteLength-240);
+      assert.deepEqual([p[3],p[27],p[28]],[3,twilight,pressure]);
+    }
     for(const [name,value,mode] of [
       ['contactCatcher',[0,1,0,2,1,0,0,0,0,0,1,0,.1,0,0,0],5],
       ['contactLamp',[.5,.5,.02,.25,1,.9,.5,0],4],

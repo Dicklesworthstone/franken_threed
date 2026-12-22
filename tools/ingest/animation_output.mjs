@@ -1197,6 +1197,11 @@ fn sky_light(p:vec2i,color:vec3f,inv:f32,normal:vec3f,uncovered:f32,beam:ptr<fun
   }
   let fill=mix(vec3f(0.52,0.68,0.87),vec3f(0.76,0.81,0.88),info.lifts.z);
   let direct=solar*(ndl*transmission*(1.0-shade)*0.94);
+  if(info.lifts.w>0.0){
+    // Fade only the added light. The source already shaded the Sky.
+    let weight=1.0-info.lifts.w;
+    return sky_diffuse(color,mix(vec3f(1),fill,weight),direct*weight,beam);
+  }
   return sky_diffuse(color,fill,direct,beam);
 }
 fn catcher_light(p:vec2i,base:vec3f) -> vec3f {
@@ -1263,14 +1268,16 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   if(info.contact.x==0.0){return input_rgb;}
   var color=input_rgb;
   var z=textureLoad(contact_z,p,0);
-  ${samples===4 ? `var uncovered=0.0;
+  let twilight=select(0.0,info.lifts.w,info.contact.w==3.0);
+  ${samples===4 ? `let clear_z=select(1.0,0.0,info.contact.x<0.0);
+  let clear_first=z==clear_z;
+  var uncovered=0.0;
   var floor_color=vec3f(0);
   if((info.contact.w<0.0 || info.contact.w==2.0 || info.contact.w==3.0) && alpha>=0.999){
-    let clear_z=select(1.0,0.0,info.contact.x<0.0);
     let depths=vec4f(z,textureLoad(contact_z,p,1),textureLoad(contact_z,p,2),textureLoad(contact_z,p,3));
     uncovered=dot(vec4f(0.25),select(vec4f(0),vec4f(1),depths==vec4f(clear_z)));
     // Take depth from a covered sample even when sample zero is clear.
-    if(z==clear_z){z=select(depths.y,select(depths.z,depths.w,depths.z==clear_z),depths.y==clear_z);}
+    if(clear_first && twilight<1.0){z=select(depths.y,select(depths.z,depths.w,depths.z==clear_z),depths.y==clear_z);}
   }` : ""}
   let inv=select(1.0-z,z,info.contact.x<0.0)+info.contact.y;
   var valid=z>0.0 && z<1.0 && alpha>=0.999 && all(p<vec2i(textureDimensions(contact_z)));
@@ -1286,7 +1293,14 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
   // Share estimates between adjacent lanes of the raster quad. Weight
   // against relative depth as in a bilateral upsample, so sky and distant
   // silhouettes cannot contaminate a surface. Derivatives stay uniform.
-  let value=vec4f(blocked,select(-1.0,inv,valid));
+  var value=vec4f(blocked,select(-1.0,inv,valid));
+  ${samples===4 ? `// Ordinary contact reads sample zero. Fade a replacement sample out
+  // of the quad too, before the neighbouring pixels take derivatives.
+  if(clear_first && twilight>0.0){
+    value=mix(value,vec4f(0,0,0,-1),twilight);
+    view_normal*=1.0-twilight;
+    ${quadContact ? "contact_break*=1.0-twilight;" : ""}
+  }` : ""}
   let dx=dpdxFine(value);
   let dy=dpdyFine(value);
   let agreement=f3d_contact_agreement(view_normal);
@@ -1300,10 +1314,19 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
     return catcher_light(p,color);
   }
   var beam=vec3f(0);
+  var strength=select(1.0,1.0-info.lens.w,info.contact.w==0.0);
   if(info.contact.w==3.0 && alpha>=0.999){
     let sky=${samples===4 ? 'uncovered' : 'select(0.0,1.0,z==select(1.0,0.0,info.contact.x<0.0))'};
-    if(sky>0.0 || valid){color=sky_light(p,color,inv,view_normal,sky,&beam);}
-    if(sky>0.0){return color;}
+    if(twilight<1.0 && (sky>0.0 || valid)){color=sky_light(p,color,inv,view_normal,sky,&beam);}
+    if(sky>0.0){
+      ${samples===4 ? `if(twilight==0.0 || clear_first){return color;}
+      // A partly covered source pixel bypasses daylight contact. Its
+      // covered first sample receives ordinary contact by the horizon.
+      strength=twilight*(1.0-info.supports[0][0].x);
+      uncovered=0.0;` : "return color;"}
+    }else{
+      strength=1.0-twilight*info.supports[0][0].x;
+    }
   }
   if(info.contact.w==2.0 && alpha>=0.999){
     ${samples===4 ? "if(uncovered>0.0){return daylight(p,color,inv,uncovered,view_normal);}" :
@@ -1364,9 +1387,6 @@ fn contact_light(p:vec2i,input_rgb:vec3f,alpha:f32) -> vec3f {
     }
   }` : ""}
   ${samples===4 ? `if(uncovered>0.0){return mix(lit,floor_color,uncovered);}` : ""}
-  // Only ordinary contact uses lens.w for a pressure fade. Daylight and
-  // studio shadows own the slot in their respective projection modes.
-  let strength=select(1.0,1.0-info.lens.w,info.contact.w==0.0);
   let visibility=1.0-strength*occlusion/(1.0+0.25*peak*peak);
   lit=contact_visibility(lit,beam,visibility);
   if(info.contact.w==2.0){return daylight(p,lit,inv,0.0,view_normal);}
@@ -2093,10 +2113,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
             const ground=frame.contactSun && !(studioMask && frame.studioShadow) ? null : frame.contactGround;
             const surface=frame.contactWater??ground??frame.contactSky??frame.contactSun;
             const extra=frame.contactCatcher??frame.contactLamp;
-            if(contactSamples && !surface && !extra && frame.contactFade!==undefined){
+            if(contactSamples && ((!surface && !extra) || frame.contactSun) && frame.contactFade!==undefined){
               const fade=frame.contactFade;
               if(!Number.isFinite(fade) || fade<0 || fade>1)fail("OPTIONS","Invalid contact fade");
-              data.setFloat32(contactOffset+28,fade,true);
+              data.setFloat32(contactOffset+(frame.contactSun?112:28),fade,true);
             }
             if(contactSamples && !surface && extra && projection[2]>0){
               const floor=Boolean(frame.contactCatcher);
@@ -2140,6 +2160,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
                 for(let i=0;i<4;i++)data.setFloat32(contactOffset+80+i*4,sun[8+i],true);
                 data.setFloat32(contactOffset+96,sun[3],true);
                 data.setFloat32(contactOffset+100,sun[7],true);
+                data.setFloat32(contactOffset+108,1-smoothUnit(sun[9]/.03),true);
                 if(shadow){
                   // Keep every previously supported fit at full strength.
                   // As the sun sets, long shadows cover fewer texels per

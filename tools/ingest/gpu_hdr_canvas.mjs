@@ -816,7 +816,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
               const staged = renderMeta?.contactWater || ground || renderMeta?.contactSky || sun ||
                 renderMeta?.contactCatcher || (authoredExposure && renderMeta?.contactLamp);
               // Share the pressure ramp, including on views with no glare.
-              // Stage lighting stays at full strength throughout.
+              // Stage lighting stays at full strength. The ordinary
+              // contact mixed back in at sunset follows the same ramp.
               const nextLevel = pressure ? Math.max(0, effectLevel - 1/8) : Math.min(1, effectLevel + 1/8);
               contactActive = singleLens && Boolean(contactSamples) &&
                 (Boolean(staged) || (!fallbackAdapter && nextLevel > 0));
@@ -893,7 +894,8 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 ...(plainStage && !daylightSky && sun ? {contactSun: sun} : {}),
                 ...(plainStage && authoredExposure && renderMeta?.contactLamp ? {contactLamp: renderMeta.contactLamp} : {}),
                 ...(plainStage && renderMeta?.contactCatcher ? {contactCatcher: renderMeta.contactCatcher} : {}),
-                ...(contactActive && !staged && nextLevel < 1 ? {contactFade: 1-nextLevel} : {}),
+                ...(contactActive && (!staged || (plainStage && sun && sun[9]<.03)) && (fallbackAdapter || nextLevel<1)
+                  ? {contactFade: fallbackAdapter ? 1 : 1-nextLevel} : {}),
                 ...(contactActive || sensorGlare ? {contactProjection:
                   // A zero depth scale disables contact_light. In that case
                   // the lens alone uses the spare depth offset for its focal length.

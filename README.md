@@ -157,6 +157,10 @@ a small halo. The center of the lamp must be bright at the selected
 exposure and match the visible depth.
 The meter and glare extraction ignore non-finite color components so a
 malformed highlight cannot drive exposure for the entire frame.
+The meter also marks which parts of the current image can scatter light.
+Where the whole filter footprint is dark, the lens skips 16 texture
+samples. A bright source elsewhere can still cast a diffraction streak
+across that part of the image.
 
 For a neutral, untextured Phong floor that receives a directional shadow
 with depth writes disabled, Forward Studio shapes the light across the
@@ -661,7 +665,12 @@ depth buffer. Occluders outside the view cannot contribute to those
 shadows. When one rigid assembly dominates a compact model, Studio
 also projects that assembly onto a matte ground plane. Moving details
 with separate transforms stay out of the projection. Rotating the
-camera reuses the cached silhouette.
+camera reuses the cached silhouette. Below about 6.9° of solar elevation,
+the inferred floor, reflection and projected shadow fade together. Long
+shadows with fewer texels across the model fade earlier. Over the last
+1.7° above the horizon, the extra fill and sunlight give way to ordinary
+contact shading. The fade leaves the original sky and the captured
+environment intact.
 
 On eligible physical glass in Forward Studio, narrow, roughness-filtered
 reflections enter the material's specular term. The source shader still
