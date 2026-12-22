@@ -3678,6 +3678,7 @@ export async function createGpuThreeScene(device,scene,{
       // point expansion, bundling or synthetic shadow/output passes. Use only
       // accepted snapshots. A failed attempt must not publish a partial count.
       function countSource(topology,shape,first,count,instances,batch=false,copies=1){
+        if(shape?.drawRangePastEnd)return;
         const range=shape?.drawRange;
         if(range&&!batch)count=Math.min(first+count,range.first+range.count)-Math.max(first,range.first);
         if(shape?.instanced)instances=Math.min(instances,shape.instanceCapacity);
@@ -4125,7 +4126,9 @@ export async function createGpuThreeScene(device,scene,{
         const start=item.group?integer(item.group.start,0,Number.MAX_SAFE_INTEGER,'group start'):0;
         const length=item.group?.count??Infinity;
         if(length!==Infinity)integer(length,0,Number.MAX_SAFE_INTEGER,'group count');
-        let first=Math.min(start,extent),count=Math.min(length,extent-first);
+        // Source counts use the signed intersection. A clamped shadow or
+        // deformation command alone cannot distinguish disjoint ranges.
+        let first=Math.min(start,extent),count=Math.min(length,extent-first),sourceCount=length;
         if(item.shadowPass&&shape.drawRange){
           // Static shadow lookup happens before the GPU renderer intersects
           // drawRange. Include the effective span even without a buffer write.
@@ -4137,8 +4140,10 @@ export async function createGpuThreeScene(device,scene,{
           const range=item.geometry.drawRange;
           const rangeStart=integer(range?.start,0,Number.MAX_SAFE_INTEGER,'draw range start'),rangeCount=range.count;
           if(rangeCount!==Infinity)integer(rangeCount,0,Number.MAX_SAFE_INTEGER,'draw range count');
-          first=Math.min(Math.max(start,rangeStart),extent);
-          count=Math.max(0,Math.min(start+length,rangeStart+rangeCount,extent)-first);
+          first=Math.max(start,rangeStart);
+          sourceCount=Math.min(start+length,rangeStart+rangeCount,extent)-first;
+          first=Math.min(first,extent);
+          count=Math.max(0,sourceCount);
         }
         // Array-camera nodes use private arrays of model-view/normal matrices;
         // they do not overwrite the object's public single-camera caches.
@@ -4187,7 +4192,7 @@ export async function createGpuThreeScene(device,scene,{
           if(!item.shadowPass&&item.desc[i].coat)item.bindings[i].mesh.setClearcoat(item.desc[i].coat);
           // With receiver-plane bias we can store the entry surface.
           // Exit depths detach a curved caster from the ground at contact.
-          if(item.shadowPass&&sourceMap)countSource(item.desc[i].options.topology,shape,first,count,sourceInstances);
+          if(item.shadowPass&&sourceMap)countSource(item.desc[i].options.topology,shape,start,sourceCount,sourceInstances);
           if(item.shadowPass)shadowDraws.push({mesh:casters.get(item.bindings[i]),...common,baseColor:values.baseColor,
             ...(shadowFrame.fitted&&shadowFrame.receiverPlane&&item.desc[i].options.side==='front'&&
                 materialState(item.material).shadowSide==null?{flipShadowSide:true}:{}),
@@ -4201,7 +4206,7 @@ export async function createGpuThreeScene(device,scene,{
             const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
             const bimodalResetFallback=hk==='bimodal-blend'&&!temporalHashedNow;
             for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
-              if(primitives)countSource(item.desc[i].options.topology,shape,first,count,sourceInstances,false,copies);
+              if(primitives)countSource(item.desc[i].options.topology,shape,start,sourceCount,sourceInstances,false,copies);
               if(drawHashedFrame!==null){if(hk==='mask')hashedAlphaMaskDraws++;else if(hk==='bimodal-blend')hashedAlphaBimodalDraws++;}
               drawObjects.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
               ...(drawHashedFrame!==null?{hashedAlphaFrame:drawHashedFrame}:bimodalResetFallback?{alphaCutoff:0.5}:{}),

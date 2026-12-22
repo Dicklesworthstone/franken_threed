@@ -513,7 +513,15 @@ test('draw ranges are read at consumption time without uploading CPU arrays',()=
   g.setDrawRange(-0,Infinity);
   assert.ok(Object.is(bufferGeometrySnapshot(gpu,d).drawRange.first,-0));
   g.setDrawRange(1,1);assert.deepEqual(bufferGeometrySnapshot(gpu,d).drawRange,{first:1,count:1});
-  g.setDrawRange(7,Infinity);assert.deepEqual(bufferGeometrySnapshot(gpu,d).drawRange,{first:3,count:0});
+  g.setDrawRange(7,Infinity);
+  const disjoint=bufferGeometrySnapshot(gpu,d);
+  assert.deepEqual(disjoint.drawRange,{first:3,count:0});
+  g.setDrawRange(3,Infinity);
+  const touching=bufferGeometrySnapshot(gpu,d);
+  assert.deepEqual(touching.drawRange,disjoint.drawRange);
+  assert.equal(disjoint.drawRangePastEnd,true);
+  assert.equal(touching.drawRangePastEnd,false);
+  assert.equal(bufferGeometrySnapshot(gpu,d),touching);
   assert.deepEqual(before.drawRange,{first:0,count:3});
   assert.equal(d.writes.length,1);gpu.dispose();
 });

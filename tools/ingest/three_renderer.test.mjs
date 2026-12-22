@@ -2717,6 +2717,33 @@ test('WebGL source counts use accepted ranges and all instances before any Studi
   }finally{renderer.dispose();boxes.dispose();geometry.dispose();material.dispose();}
 });
 
+test('WebGL counts touching groups but excludes disjoint color and shadow ranges', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset: 'studio', forwardStudio: true});
+  const renderer = new Renderer({canvas: canvasFixture().canvas, device: recordingDevice()});
+  const scene = new TC.Scene(), camera = new TC.PerspectiveCamera(50, 2, .1, 20);
+  const geometry = new TC.BoxGeometry(), material = new TC.MeshStandardMaterial();
+  const mesh = new TC.Mesh(geometry, geometry.groups.map(() => material)), sun = new TC.DirectionalLight();
+  camera.position.z = 4; sun.position.set(1, 2, 3);
+  mesh.castShadow = mesh.receiveShadow = sun.castShadow = true;
+  sun.shadow.mapSize.set(16, 8); scene.add(mesh, sun);
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = TC.BasicShadowMap;
+  t.after(() => { renderer.dispose(); geometry.dispose(); material.dispose(); sun.shadow.dispose(); });
+  const draw = async start => {
+    geometry.setDrawRange(start, 6);
+    await renderer.renderAsync(scene, camera);
+    const {calls, triangles} = renderer.info.render;
+    return [calls, triangles];
+  };
+  assert.deepEqual(await draw(13), [4, 4]);
+  assert.deepEqual(await draw(12), [6, 4]);
+  assert.deepEqual(await draw(36), [2, 0]);
+  assert.deepEqual(await draw(37), [0, 0]);
+  renderer.shadowMap.autoUpdate = false;
+  assert.deepEqual(await draw(12), [3, 2]);
+  assert.deepEqual(await draw(37), [0, 0]);
+});
+
 test('WebGL counts requested caster draws across shadow reuse and excludes private Studio passes', async () => {
   const TC=await import(pathToFileURL(path.join(root,'build/three.module.js')));
   const Renderer=createWebGLRendererClass(TC,{visualPreset:'studio',forwardStudio:true});

@@ -259,13 +259,22 @@ function describe(geometry, device) {
   return {owners, streams, layouts: Object.freeze(layouts), signature: JSON.stringify(layouts), channels,
     vertexCount, indexOwner, indexFormat, indexCount};
 }
-function range(geometry, extent, previous) {
+function range(geometry, extent, draw, previous) {
   const source = geometry.drawRange ?? {start: 0, count: Infinity};
   const start = integer(source.start, 0, Number.MAX_SAFE_INTEGER, 'draw-range start');
-  const count = source.count === Infinity ? Infinity : integer(source.count, 0, Number.MAX_SAFE_INTEGER, 'draw-range count');
+  const length = source.count;
+  const count = length === Infinity ? Infinity : integer(length, 0, Number.MAX_SAFE_INTEGER, 'draw-range count');
+  if (!draw && !previous) return; // Residency admission only validates the range.
   const first = Math.min(start, extent), remaining = Math.min(count, extent - first);
-  if (previous && Object.is(previous.first, first) && Object.is(previous.count, remaining)) return previous;
-  return Object.freeze({first, count: remaining});
+  // A range starting exactly at the end still dispatches in WebGL. Keep
+  // that distinction before clamping both cases to the same safe GPU range.
+  const pastEnd = start > extent;
+  const same = previous && Object.is(previous.drawRange.first, first) && Object.is(previous.drawRange.count, remaining);
+  if (!draw && same && previous.drawRangePastEnd === pastEnd) return previous;
+  draw ??= {...previous};
+  draw.drawRange = same ? previous.drawRange : Object.freeze({first, count: remaining});
+  draw.drawRangePastEnd = pastEnd;
+  return draw;
 }
 function checkRanges(owner, length, sourceAttributeCallbacks) {
   if (!Array.isArray(owner.updateRanges) || typeof owner.clearUpdateRanges !== 'function' ||
@@ -309,10 +318,8 @@ export function bufferGeometrySnapshot(handle, device) {
     previous.indexRevision === snapshot.indexRevision;
   // Snapshot the revisions before reading a potentially effectful drawRange.
   const draw = unchanged ? null : {...snapshot, source: state.geometry};
-  const drawRange = range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount, previous?.drawRange);
-  if (unchanged && drawRange === previous.drawRange) return previous;
-  const result = draw ?? {...previous};
-  result.drawRange = drawRange;
+  const result = range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount, draw, previous);
+  if (result === previous) return previous;
   drawSnapshots.set(snapshot, result);
   return Object.freeze(result);
 }
@@ -1428,7 +1435,7 @@ export function programGeometrySnapshot(handle, device) {
     // The live program layout always includes instance capacity. Copy it
     // directly instead of enumerating this frozen record for every caster.
     // Read the revision and corner getters *now*, even on a shared buffer.
-    return {
+    return range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount, {
       assertCurrent:snapshot.assertCurrent, primaryRevision:snapshot.primaryRevision,
       positionBounds:snapshot.positionBounds, samplePositionSpan:snapshot.samplePositionSpan,
       copyPrimaryFloats:snapshot.copyPrimaryFloats, programInstances:snapshot.programInstances, shared:snapshot.shared,
@@ -1437,14 +1444,14 @@ export function programGeometrySnapshot(handle, device) {
       vertexBuffers:snapshot.vertexBuffers, vertexCount:snapshot.vertexCount, indexBuffer:snapshot.indexBuffer,
       indexFormat:snapshot.indexFormat, indexCount:snapshot.indexCount, generation:snapshot.generation,
       instanceCapacity:snapshot.instanceCapacity, instanced:snapshot.instanced,
-      source:state.geometry, drawRange:range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount),
-    };
+      source:state.geometry,
+    });
   }
   // A settled immutable source has one snapshot per accepted residency state.
   let settled = settledSnapshots.get(snapshot);
   if (!settled) {
-    settled = Object.freeze({...snapshot, source: state.geometry,
-      drawRange: Object.freeze(range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount))});
+    settled = Object.freeze(range(state.geometry, snapshot.indexBuffer ? snapshot.indexCount : snapshot.vertexCount,
+      {...snapshot, source: state.geometry}));
     settledSnapshots.set(snapshot, settled);
   }
   return settled;
