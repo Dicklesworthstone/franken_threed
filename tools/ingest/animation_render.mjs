@@ -263,6 +263,7 @@ import {
   packProjectedShadow,
   projectedCsm3PcssWgsl,
   projectedShadowWgsl,
+  shadowThicknessWgsl,
   SHADOW_UNIFORM_BYTES,
   SUN_SHADOW_EXTRA_BYTES,
   TILED_SHADOW_BYTES,
@@ -1386,7 +1387,7 @@ ${exterior ? DAYLIGHT_SKY_WGSL + EXTERIOR_WGSL : ""}
 struct Lighting { camera: vec4<f32>, light_params: vec4<f32>, lights: array<Light, ${clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS}>${threeLights ? ", view_x: vec4<f32>, view_y: vec4<f32>, view_z: vec4<f32>" : ""} }
 @group(${textured ? 2 : 1}) @binding(0) var<uniform> lighting: Lighting;${(threeLights || useMultiScatterDirect) && !matcap ? animationDfgWgsl() : ""}${useKaplanyanAA ? "\n" + KAPLANYAN_HILL_SPECULAR_AA_WGSL : ""}${useMultiScatterDirect ? "\n" + MULTI_SCATTERING_GGX_WGSL : ""}${useEonDiffuse ? "\n" + EON_DIFFUSE_WGSL : ""}${useHorizonSpec ? "\n" + HORIZON_SPECULAR_OCCLUSION_WGSL : ""}${shadowTerminatorStrength > 0 ? "\n" + SHADOW_TERMINATOR_OFFSET_WGSL : ""}
 ${solarDisc ? SOLAR_DISC_WGSL : ""}
-${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows, visualQuality?.shadowTiles)) : ""}${environmentCode ? "\n" + environmentCode : ""}
+${bulbs ? BULB_SPECULAR_WGSL : ""}${compact ? clusters.forwardClusterWgsl(textured ? 2 : 1) : ""}${shadowed ? (csm3Shadow ? projectedCsm3PcssWgsl(textured ? 2 : 1, true) : projectedShadowWgsl(textured ? 2 : 1, threeLights && !spotShadows, glRows, spotShadows, visualQuality?.shadowTiles) + (usePennerSss ? shadowThicknessWgsl(spotShadows) : "")) : ""}${environmentCode ? "\n" + environmentCode : ""}
 ${mrtDeferredEligible ? "var<private> f3d_contact_owner: u32;\n" : ""}${contactPairs ? `var<private> f3d_contact_second: u32;
 var<private> f3d_first_rgb: vec3f;
 var<private> f3d_second_rgb: vec3f;
@@ -1621,7 +1622,12 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
     ${roomLighting ? "let before_window = result;" : ""}
     ${mrtDeferredEligible ? "let before_light = result;\n    " : ""}result += light.radiance.rgb * ${usePennerSss ? "(brdf * nl + f3d_sss_wrapped) * attenuation" : "brdf * (nl * attenuation)"} ${shadowed ? "* visibility" : lensLighting ? "* lens_key" : ""};${usePennerSss ? `
     if (f3d_sss_back_on) {
-      let f3d_thick = ${csm3Shadow ? "select(draw_info.sss_params.z * 0.5, f3d_last_shadow_thickness, f3d_last_shadow_thickness > 0.0)" : "draw_info.sss_params.z * 0.5"};
+      var f3d_thick = draw_info.sss_body.x;${!shadowed ? "" : csm3Shadow ? `
+      if (i == u32(csm3_info.texel.w) && f3d_last_shadow_thickness > 0.0) { f3d_thick = f3d_last_shadow_thickness; }` : `
+      if (draw_info.sss_body.y > 0.0 && ${spotShadows ? "light.vector.w > 0.0" : "i == u32(shadow_info.options.x)"}) {
+        let through = shadow_thickness(position, light.vector.xyz${spotShadows ? ", i32(light.vector.w) - 1" : ""});
+        if (through >= 0.0) { f3d_thick = through; }
+      }`}
       result += light.radiance.rgb * f3d_backlit_translucency(f3d_thick, draw_info.sss_params.z, draw_info.sss_tint.rgb, view, incoming, normal, draw_info.sss_params.w, draw_info.sss_tint.w, draw_info.sss_params.y) * attenuation;
     }` : ""}${roomLighting ? `
     if (room.state.x > 0.0 && any(result != before_window) &&
@@ -1788,7 +1794,7 @@ ${matcap ? "" : `fn illuminate(base: vec3<f32>, position: vec3<f32>, normal: vec
   return /* wgsl */ `
 ${phong ? "// Matrix padding at words 51/55/59: AO strength, specular G, specular B.\nstruct PhongNormal { x: vec3<f32>, strength: f32, y: vec3<f32>, specular_g: f32, z: vec3<f32>, specular_b: f32 }\n" : occluded || normalMapped ? "// Same 48-byte layout as mat3x3; column paddings hold AO strength (51) and normal scale Y (55).\nstruct OcclusionNormal { x: vec3<f32>, strength: f32, y: vec3<f32>, pad0: f32, z: vec3<f32>, pad1: f32 }\n" : ""}struct DrawInfo {
   clip_from_local: mat4x4<f32>, color: vec4<f32>, options: vec4<f32>, uv_x: vec4<f32>, uv_y: vec4<f32>,
-  world_from_local: mat4x4<f32>, normal_from_local: ${phong ? "PhongNormal" : occluded || normalMapped ? "OcclusionNormal" : "mat3x3<f32>"}, emission_roughness: vec4<f32>${clippingCapacity ? animationClippingFields(clippingCapacity) : ""}${textureTransforms ? animationUvFields(uvSlots) : ""}${threeLights ? ", physical_specular_color: vec4<f32>, physical_specular_params: vec4<f32>" : ""}${mrtActive ? ", motion_current: mat4x4<f32>, motion_previous: mat4x4<f32>" : ""}${pennerSssFields ? ", sss_params: vec4<f32>, sss_tint: vec4<f32>" : ""}
+  world_from_local: mat4x4<f32>, normal_from_local: ${phong ? "PhongNormal" : occluded || normalMapped ? "OcclusionNormal" : "mat3x3<f32>"}, emission_roughness: vec4<f32>${clippingCapacity ? animationClippingFields(clippingCapacity) : ""}${textureTransforms ? animationUvFields(uvSlots) : ""}${threeLights ? ", physical_specular_color: vec4<f32>, physical_specular_params: vec4<f32>" : ""}${mrtActive ? ", motion_current: mat4x4<f32>, motion_previous: mat4x4<f32>" : ""}${pennerSssFields ? ", sss_params: vec4<f32>, sss_tint: vec4<f32>, sss_body: vec4<f32>" : ""}
 }
 ${
   instanceStride
@@ -2687,7 +2693,7 @@ export async function createGpuAnimationRenderer(
     typeof device.createTexture === "function" && typeof device.createSampler === "function" &&
     typeof device.queue?.writeTexture === "function";
   const sssOffset = motionOffset + (mrtGbuffer ? 128 : 0);
-  const packetBytes = sssOffset + (pennerSssEnabled ? 32 : 0);
+  const packetBytes = sssOffset + (pennerSssEnabled ? 48 : 0);
   const limits = device.limits;
   const limit = (name, needed) => {
     if (!Number.isSafeInteger(limits[name]) || limits[name] < needed)
@@ -4770,10 +4776,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         if (pennerSssEnabled) {
           const sp = input.sssParams;
           const sBase = offset + sssOffset / 4;
-          if (sp && sp.length === 8) staged.set(sp, sBase);
+          if (sp && sp.length === 12) staged.set(sp, sBase);
           else {
             staged[sBase] = 0; staged[sBase + 1] = 0; staged[sBase + 2] = 1; staged[sBase + 3] = 0.35;
             staged[sBase + 4] = 0; staged[sBase + 5] = 0; staged[sBase + 6] = 0; staged[sBase + 7] = 4;
+            staged.fill(0, sBase + 8, sBase + 12);
           }
         }
         if (record.lit) {

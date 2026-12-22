@@ -2057,6 +2057,8 @@ export async function createGpuThreeScene(device,scene,{
           values.sssParams=[
             sss.wrappedSssStrength,sss.backlitStrength,sss.attenuationDistance,sss.normalDistortion,
             sss.transmissionTint[0],sss.transmissionTint[1],sss.transmissionTint[2],sss.backlitPower,
+            // A map of far sides shows where light leaves the body, not where it entered.
+            sss.unmeasuredThickness,shadowEnabled&&object?.castShadow&&(m.shadowSide??(m.side===2?2:1))!==1?1:0,0,0,
           ];
         }
       }
