@@ -1073,6 +1073,13 @@ function createResidency(device, geometry, {
           },
         } : {}),
         ...(registry === instanceStates && packed ? {
+          // Follow the selected buffer, including a queued attribute handed
+          // back to the live mesh. Reads of the CPU array would expose edits
+          // outside the ranges that have actually reached the GPU.
+          matrixUpload() {
+            const record = records.get(primary.owner);
+            return record?.buffer === vertexBuffers[0] ? record.lastUpload : undefined;
+          },
           visibleInstances(shape, clip, offset, count, receivers, trialVertices) {
             const record=records.get(primary.owner);
             return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count, 0, receivers, trialVertices) : null;
@@ -1234,7 +1241,12 @@ function createResidency(device, geometry, {
     get poseVersion() { return version; },
     get bufferBytes() { return allocatedBytes; },
     get shadowBytes() { return allocatedBytes + (ranges ? ranges.bounds.byteLength+ranges.lengths.byteLength : 0); },
-    get diagnostics() { return Object.freeze({...stats, generation, residentAttributes: records.size + detached.size, sharedAttributes: current?.shared.length ?? 0}); },
+    get diagnostics() {
+      const values = {...stats, generation, residentAttributes: records.size + detached.size,
+        sharedAttributes: current?.shared.length ?? 0};
+      if (registry === instanceStates) values.matrixUpload = current?.matrixUpload?.();
+      return Object.freeze(values);
+    },
     get disposed() { return disposed; },
     get failed() { return terminal !== null; },
     worldMatrix,

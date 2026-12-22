@@ -470,10 +470,14 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
     const gpuPoseVer = gpuDiag ? gpuDiag.generation : (gpu?.poseVersion ?? -1);
     const instDiag = instances?.diagnostics;
     const instContentVer = instDiag ? (instDiag.sharedAttributes > 0 ? instances.version : instDiag.uploads) : (instances?.version ?? -1);
+    const solid = resolved?.solidDepth && !d.clippingPlanes?.length && !d.hashedAlpha && !d.mapTransforms && !d.uvTransform;
+    // Only an owned native matrix stream and a solid depth shader can
+    // ignore RGB uploads. Distinguish the two revision domains explicitly.
+    const matrixUpload = solid && instDiag?.sharedAttributes === 0 ? instDiag.matrixUpload : undefined;
     append(mesh);
     append(gpuContentVer);
     append(gpuPoseVer);
-    append(instContentVer);
+    append(matrixUpload ?? instContentVer);
     append(instances?.activeCount ?? instances?.instanceCount ?? -1);
     append(baseTex?.version ?? -1);
     append(alphaTex?.version ?? -1);
@@ -490,10 +494,10 @@ export function buildStaticShadowSignature(frame, draws, resolveMeta = null, pre
     } else {
       append(null);
     }
-    if (resolved?.solidDepth && !d.clippingPlanes?.length && !d.hashedAlpha && !d.mapTransforms && !d.uvTransform) {
+    if (solid) {
       // The registered opaque depth shader has no color/UV coverage test.
       // Its transform, geometry, side and effective draw range still matter.
-      append('solid');
+      append(matrixUpload === undefined ? 'solid' : 'solid-matrix');
       continue;
     }
     if (d.baseColor && d.baseColor.length >= 4) {
