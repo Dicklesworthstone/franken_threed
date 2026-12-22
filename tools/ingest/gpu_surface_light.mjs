@@ -926,6 +926,68 @@ fn coverage(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u) -> Cover {
   }
   return result;
 }
+// Free probes can see a narrow doorway between three opaque panels.
+// Return the visible rectangle and one cutout, in light coordinates.
+// Negative width leaves non-rectangular projections on the sampled path.
+fn probe_opening(x:vec3f,p:vec3f,u:vec3f,v:vec3f,mask:vec2u)->array<vec4f,2> {
+  let unknown=array(vec4f(1,1,-1,-1),vec4f(0));
+  let full=vec4f(-1,-1,1,1);
+  let forward=normalize(cross(u,v))*sign(dot(cross(u,v),p));
+  var open=full;
+  var cut=vec4f(0);
+  var count=0u;
+  for(var word=0u;word<2u;word++){
+    for(var bits=mask[word];bits!=0u;bits&=bits-1u){
+      let b=room.panels[32u*word+firstTrailingBit(bits)];
+      let delta=b.center.xyz-x;
+      let depth=dot(b.n.xyz,delta);
+      let n=b.n.xyz*sign(depth);
+      let h=abs(depth);
+      if(dot(n,p)+abs(dot(n,u))+abs(dot(n,v))<=h){continue;}
+      if(h<=room.state.z || b.color.w>0.0 || dot(p-delta,forward)<=panel_radius(b,forward)+room.state.z){return unknown;}
+      // For ray r=p+s*u+t*v, W=dot(n,r) must exceed h. Substituting
+      // x+r*h/W in the four edge tests gives linear cuts in (s,t).
+      var box=full;
+      for(var j=0u;j<5u;j++){
+        var plane=n;
+        var offset=h;
+        if(j>0u){
+          let edge=select(b.u,b.v,j>2u);
+          let a=select(edge.xyz,-edge.xyz,(j&1u)==0u);
+          plane=(edge.w+dot(delta,a))*n-h*a;
+          offset=0.0;
+        }
+        let d=dot(plane,p)-offset;
+        let slope=vec2f(dot(plane,u),dot(plane,v));
+        let l=box.xy*slope;let r=box.zw*slope;
+        if(d+dot(min(l,r),vec2f(1))>=0.0){continue;}
+        if(d+dot(max(l,r),vec2f(1))<=0.0){box=vec4f(0);break;}
+        let k=u32(slope.y!=0.0);
+        if(slope[1u-k]!=0.0 || slope[k]==0.0){return unknown;}
+        box[k+select(0u,2u,slope[k]<0.0)]=clamp(-d/slope[k],box[k],box[k+2u]);
+      }
+      if(any(box.xy>=box.zw)){continue;}
+      if(count==3u){return unknown;}
+      count++;
+      // Each jamb spanning the original light trims an edge inward,
+      // independently of the order in which panels were encountered.
+      let lo=box.xy==full.xy;
+      let hi=box.zw==full.zw;
+      let spans=(lo&hi).yx;
+      if(any(spans&(lo|hi))){
+        open=vec4f(select(open.xy,max(open.xy,box.zw),spans&lo),
+          select(open.zw,min(open.zw,box.xy),spans&hi));
+        if(any(open.xy>=open.zw)){return array(vec4f(0),vec4f(0));}
+      }else{
+        if(any(cut!=vec4f(0))){return unknown;}
+        cut=box;
+      }
+    }
+  }
+  // A lintel can leave a gap on either side. Subtract only the part
+  // of its shadow inside the remaining opening.
+  return array(open,vec4f(max(open.xy,cut.xy),min(open.zw,cut.zw)));
+}
 // Preserve the regular two- or four-way subdivision and merge both
 // sorted pairs of projected edges. Shared edges enter the grid once.
 struct PatchGrid { edge:array<f32,9>, count:u32 }
@@ -1034,8 +1096,23 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
         direction+=normalize(full.aim)*power(rgb);
         continue;
       }
-      let cover=coverage(x,toLight,u,v,mask);
+      var cover=coverage(x,toLight,u,v,mask);
       if(all(cover.tint==vec3f(0))){continue;}
+      var origin=toLight;
+      var span=vec2f(1);
+      if(idx>=end && !mapped && any(cover.refine!=vec2u(0)) && all(cover.loss==vec3f(0))){
+        let pair=probe_opening(x,toLight,u,v,cover.refine);
+        let open=pair[0];
+        if(open.z>=open.x){
+          if(any(open.xy>=open.zw)){continue;}
+          let center=(open.xy+open.zw)*0.5;
+          origin+=u*center.x+v*center.y;
+          span=(open.zw-open.xy)*0.5;
+          cover.box=pair[1];
+          cover.loss=vec3f(1);
+          cover.refine=vec2u(0);
+        }
+      }
       let halfSize=(cover.box.zw-cover.box.xy)*0.5;
       let mid=(cover.box.xy+cover.box.zw)*0.5;
       let shadowCenter=toLight+u*mid.x+v*mid.y;
@@ -1055,7 +1132,7 @@ fn area_main(@builtin(global_invocation_id) gid: vec3u) {
         flux+=received;
         direction+=axis*min(1.0,power(received)/max(length(axis),1e-12));
       }else if(!refine){
-        let full=angular_flux(toLight,u,v);
+        let full=angular_flux(origin,u*span.x,v*span.y);
         var lost:array<f32,6>;
         if(all(halfSize>vec2f(0))){
           lost=angular_flux(shadowCenter,u*halfSize.x,v*halfSize.y);

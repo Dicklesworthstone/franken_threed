@@ -354,8 +354,12 @@ testing individual paths. For a single aligned rectangular shadow it
 integrates the blocked solid angle, including the tint of a transparent
 screen. Each probe hemisphere gets its own overlap. When subdividing
 the light, Studio keeps the edges of up to two aligned rectangular
-shadows. More complex overlaps, angled screens and texture maps use
-sampled visibility and remain approximate.
+shadows. For a probe looking through a doorway at a uniform light,
+Studio can also integrate the opening between up to three opaque
+panels. This works when their projections trim the light's edges
+and leave at most one rectangular cutout. A tilted screen qualifies
+if its visible edge still aligns with the light. Diagonal cuts, more
+complex overlaps and textured emission use sampled visibility.
 For mutually selected, unobstructed diffuse faces, Studio integrates
 each field’s minimum first-bounce contribution over the visible
 rectangle. The rays carry the remaining variation, so this contribution

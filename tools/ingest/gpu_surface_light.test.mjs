@@ -2681,10 +2681,43 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
       const beforeBox=await sample(0,two);
       box.material.emissiveIntensity*=.5;
       const afterBox=await sample(0,two),boxSamples=owner.diagnostics.samples;
+      // Uncharted receiver at (0,1,0). Black surfaces isolate the panel
+      // contribution in the two opposed directions returned by sample_room.
+      const room=(${interior})(T);
+      room.floor.material.color.set(0);
+      room.wall.material.color.set(0);
+      room.wall.material.emissive.set(0xff8844);
+      const g=new T.SphereGeometry(.3),n=g.attributes.position.count;
+      const weights=new T.Float32BufferAttribute(new Float32Array(4*n),4);
+      for(let i=0;i<n;i++)weights.setX(i,1);
+      g.setAttribute('skinWeight',weights);
+      g.setAttribute('skinIndex',new T.Uint16BufferAttribute(new Uint16Array(4*n),4));
+      const actor=new T.SkinnedMesh(g,new T.MeshStandardMaterial()),bone=new T.Bone();
+      actor.position.y=1;actor.add(bone);actor.bind(new T.Skeleton([bone]));
+      function screen(x,y,z,w,h,angle=0){
+        const p=new T.Mesh(new T.PlaneGeometry(w,h),room.floor.material);
+        p.position.set(x,y,z);p.rotation.y=angle;p.updateMatrixWorld();return p;
+      }
+      const door=[screen(-1.7,2,-1.25,2.6,4),screen(1.7,2,-1.25,2.6,4),screen(0,3,-1.25,.8,2)];
+      const openings=[];
+      const bare=[room.floor,room.wall,actor];
+      await sample(0,bare);
+      bone.position.x=.45;actor.updateMatrixWorld();actor.skeleton.update();
+      await sample(0,bare);
+      const heldSamples=owner.diagnostics.samples;
+      bone.position.x=0;actor.updateMatrixWorld();actor.skeleton.update();
+      for(const panels of [[],door,door.slice().reverse(),[door[0],door[1],screen(0,3,-1.25,.799,2)],
+        [screen(-1.25,2,-1.4,3.5,4,.4)],[screen(1.25,2,-1.4,3.5,4,-.4)],[screen(0,2,-1.25,6,4)]]){
+        const rgb=await sample(0,[...bare,...panels]);
+        openings.push([rgb[8],rgb[9],owner.chart(actor),owner.diagnostics.supportCount]);
+      }
+      room.wall.material.emissive.set(0);
+      const dark=(await sample(0,bare)).slice(8,10);
       results.destroy();sweep.destroy();
       output.destroy();read.destroy();for(const resource of resources)resource.destroy();
       return {pairs,values,changed,bad,times,narrow,oblique,heights,positions,deficits,hemispheres,daylight,pressureSamples,
-        mixed,restarted,filtered,fades,freshFade,warm,warmSamples,isolated,combined,ordered,reversed,beforeBox,afterBox,boxSamples};
+        mixed,restarted,filtered,fades,freshFade,warm,warmSamples,isolated,combined,ordered,reversed,beforeBox,afterBox,boxSamples,
+        openings,heldSamples,dark};
     }`);
     assert.ok(result.ok,result.error);
     const {pairs,values,changed,bad,times,narrow}=result.result;
@@ -2708,6 +2741,28 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.ok(beforeBox[0]>0 && beforeBox[2]>0);
     assert.equal(afterBox[0],beforeBox[0]*.5);
     assert.equal(afterBox[2],beforeBox[2]);
+    // Independently integrate cos(receiver)*cos(light)/(pi*r^2) on
+    // the 6x4 source. The jambs and lintel are 1.25 units from the actor.
+    function integral(left,right,bottom=-1,top=3){
+      let sum=0;
+      for(let i=0;i<256;i++)for(let j=0;j<256;j++){
+        const x=left+(right-left)*(i+.5)/256,y=bottom+(top-bottom)*(j+.5)/256;
+        sum+=9/(x*x+y*y+9)**2;
+      }
+      return sum*(right-left)*(top-bottom)/(Math.PI*256**2);
+    }
+    const scale=3/1.25,jamb=.4*scale,lintel=.3995*scale;
+    const door=integral(-jamb,jamb,-1,scale);
+    const tilted=integral(3*(-1.25+1.75*Math.cos(.4))/(1.4+1.75*Math.sin(.4)),3);
+    const source=[integral(-3,3),door,door,integral(-jamb,jamb)-integral(-lintel,lintel,scale),tilted,tilted,0];
+    assert.equal(result.result.heldSamples,16,'moving the bone must not restart the room bake');
+    assert.deepEqual(result.result.dark,[0,0]);
+    assert.equal(result.result.openings.length,source.length);
+    for(const [i,[toward,away,chart,support]] of result.result.openings.entries()){
+      assert.deepEqual([away,chart,support],[0,-1,0]);
+      assert.ok(Math.abs(toward-source[i])<.01,JSON.stringify({i,toward,expected:source[i]}));
+    }
+    assert.equal(result.result.openings.at(-1)[0],0);
     const {ordered,reversed}=result.result;
     for(const i of [0,2]){
       assert.ok(ordered[i]>0 && Math.abs(ordered[i]-reversed[i])<1e-6,JSON.stringify({i,ordered,reversed}));
@@ -2782,7 +2837,7 @@ if(process.env.F3D_SURFACE_GPU==='1')test('WebGPU lamp gain keeps panel energy i
     assert.equal(axis,1);
     const ramp=(Math.cos(.0000875)-Math.cos(.0001))/(Math.cos(.000075)-Math.cos(.0001));
     assert.ok(Math.abs(penumbra-ramp*ramp*(3-2*ramp))<1e-5);
-    t.diagnostic(JSON.stringify({changed,bad,times,hemispheres:result.result.hemispheres}));
+    t.diagnostic(JSON.stringify({changed,bad,times,hemispheres:result.result.hemispheres,openings:result.result.openings}));
     assert.equal(bad,0);
     assert.ok(changed>0);
     let index=0;
