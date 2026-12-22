@@ -1434,11 +1434,12 @@ test("a glazed room can mix unlit and shaded draws without a dangling sun shader
   } finally { r.dispose(); }
 });
 
-if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw shaders with the dry and water room bindings", async () => {
+if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw shaders with the dry and water room bindings and anchors solid grain", async () => {
   const { launchChromeWebGpuSession } = await import("../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs");
   const chrome = await launchChromeWebGpuSession({requireHardware:true});
   try {
     const modules = [];
+    let solid;
     for (const water of [false, true]) {
       const d = deviceSpy();
       d.createTexture = desc => ({...desc, createView:view=>({view}), destroy(){}});
@@ -1455,14 +1456,19 @@ if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw sha
         assert.match(code, /fn surface_finish/);
         assert.match(code, /fn filtered_axis/);
         modules.push({name:water?"pool":"dry",code});
+        if (!water) {
+          const metal = await r.addMesh(normalGpu(), {shading:"metallic-roughness"});
+          r.render(frame([metal], {lighting:lighting()}));
+          solid = d.passes.flatMap(p=>p.draws).at(-1).pipeline.fragment.module.code;
+          assert.match(solid, /fn solid_finish/);
+          modules.push({name:"metal",code:solid});
+        }
       } finally { r.dispose(); }
     }
     const result = await chrome.verifyWgslModules(modules);
     assert.ok(result.ok, result.error);
     for (const mod of result.result) assert.ok(mod.ok, JSON.stringify(mod));
-    // A grazing pan sees two tile rows per pixel but resolves the other
-    // axis. Reversing and rotating its UVs must preserve the joint.
-    const sample = await chrome.runGpuScript(`async ({device}, code) => {
+    const probe = (code, body) => chrome.runGpuScript(`async ({device}, code) => {
       const module=device.createShaderModule({code});
       const pipeline=await device.createRenderPipelineAsync({layout:'auto',
         vertex:{module,entryPoint:'strip'},fragment:{module,entryPoint:'tile',targets:[{format:'rgba16float'}]}});
@@ -1475,11 +1481,16 @@ if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw sha
       device.queue.submit([enc.finish()]);await read.mapAsync(1);
       const row=Array.from(new Float16Array(read.getMappedRange()));
       read.unmap();read.destroy();texture.destroy();return row;
-    }`, modules[0].code+`
+    }`, code+`
       @vertex fn strip(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
         return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1);
       }
       @fragment fn tile(@builtin(position) p:vec4f)->@location(0) vec4f {
+        ${body}
+      }`);
+    // A grazing pan sees two tile rows per pixel but resolves the other
+    // axis. Reversing and rotating its UVs must preserve the joint.
+    const sample = await probe(modules[0].code, `
         let uv=vec2f((p.x-0.5)/32.0,p.y*2.0);
         let n=vec3f(0,1,0);
         let w=vec3f(p.x,0,p.y);
@@ -1489,7 +1500,7 @@ if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw sha
         let offset=vec2f((p.x-0.5)/(32.0*512.0),0);
         let fit=compact_mirror(vec2f(0.5)+offset,select(axis,axis+axis.yx,p.y>1.0),axis.yx);
         return vec4f(a.w,b.w,glaze_albedo,f32(fit));
-      }`);
+    `);
     assert.ok(sample.ok, sample.error);
     const row=sample.result;
     assert.ok(row[0]>.7 && Math.abs(row[64]-.41)<.002);
@@ -1498,6 +1509,38 @@ if (process.env.F3D_SURFACE_GPU === "1") test("Studio compiles textured draw sha
       assert.equal(row[4*i+2],1,"authored joints keep their original albedo");
       assert.equal(row[4*i+3],Number(i<8 || (i>24 && i<32)),"rotated and boundary taps keep four samples");
     }
+    // The same point moves from one pixel quad to the next. Both slope
+    // components must travel with the metal, including across cell edges.
+    const pan = await probe(solid, `
+      let w=vec3f(p.xy,0)/512.0;
+      let local=w+vec3f(-0.03125,0.125,0.25);
+      let n=vec3f(0,0,1);
+      let a=solid_finish(n,local,w,0.24,1.0,true);
+      let b=solid_finish(n,local-vec3f(1.0/512.0,0,0),w,0.24,1.0,true);
+      return vec4f(a.xy,b.xy);
+    `);
+    assert.ok(pan.ok, pan.error);
+    const g=pan.result;
+    assert.ok(Math.max(...g)-Math.min(...g) > 0.01, "the finish must still have relief");
+    for (let i=0;i<64;i++) if (i%32!==31)
+      assert.deepEqual(g.slice(4*i,4*i+2),g.slice(4*i+6,4*i+8),`grain moved at sample ${i}`);
+    // The integrated derivative must equal the endpoint height difference
+    // divided by width, even across a negative lattice coordinate.
+    const slopes = await probe(solid, `
+      let q=vec3f(p.x-16.0,8.0-p.x,p.x-11.0)/8.0;
+      let h=vec3f(0.5,0.25,1.0)/p.y*0.5;
+      let a=solid_grain(q,h);
+      let z=vec3f(0);
+      let x=vec3f(h.x,0,0)*0.5;
+      let y=vec3f(0,h.y,0)*0.5;
+      let t=vec3f(0,0,h.z)*0.5;
+      let delta=vec3f(solid_grain(q+x,z).w-solid_grain(q-x,z).w,
+                      solid_grain(q+y,z).w-solid_grain(q-y,z).w,
+                      solid_grain(q+t,z).w-solid_grain(q-t,z).w);
+      return vec4f(a.xyz-delta/h,a.w-solid_grain(q,z).w);
+    `);
+    assert.ok(slopes.ok, slopes.error);
+    assert.ok(slopes.result.every(e=>Math.abs(e)<1e-5), "integrated slopes and scalar height agree");
   } finally { await chrome.close(); }
 });
 

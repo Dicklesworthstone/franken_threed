@@ -847,39 +847,79 @@ fn surface_finish(n:vec3f, w:vec3f, map_uv:vec2f, paint:vec3f, rough:f32, mode:f
 // translation. No UV seams or screen-space noise in the specular lobe.
 const SOLID_FINISH_WGSL = /* wgsl */ `
 var<private> finish_albedo=vec3f(1);
-fn solid_grain(p:vec3f) -> f32 {
-  let i=vec3u(vec3i(floor(p)));
-  let f=smoothstep(vec3f(0),vec3f(1),fract(p));
-  let code=(i.x+vec4u(0,1,0,1))*1597334677u+(i.y+vec4u(0,0,1,1))*3812015801u+i.z*2798796415u;
-  let top=code+2798796415u;
+fn solid_corners(code:vec4u)->vec4f {
   let a=(code^(code>>vec4u(16)))*2246822519u;
-  let b=(top^(top>>vec4u(16)))*2246822519u;
-  let plane=mix(vec4f(a>>vec4u(8)),vec4f(b>>vec4u(8)),f.z)*(1.0/16777216.0);
+  return vec4f(a>>vec4u(8))*(1.0/16777216.0);
+}
+// Four more corners complete the cell across this face. Its other
+// four are already the low or high face of the current cell.
+fn solid_adjacent_slope(code:vec4u,stride:u32,low:vec4f,high:vec4f,f:vec2f,side:bool)->f32 {
+  let ext=solid_corners(code+select(0u-stride,stride+stride,side));
+  let v=select(low-ext,ext-high,side);
+  let row=mix(v.xz,v.yw,f.x);
+  return mix(row.x,row.y,f.y);
+}
+// xyz is the slope in lattice units and w is the original scalar field.
+fn solid_grain(p:vec3f,h:vec3f) -> vec4f {
+  let i=vec3u(vec3i(floor(p)));
+  let u=fract(p);
+  let f=smoothstep(vec3f(0),vec3f(1),u);
+  let stride=vec3u(1597334677u,3812015801u,2798796415u);
+  let code=(i.x+vec4u(0,1,0,1))*stride.x+(i.y+vec4u(0,0,1,1))*stride.y+i.z*stride.z;
+  let top=code+stride.z;
+  let lo=solid_corners(code);
+  let hi=solid_corners(top);
+  let plane=mix(lo,hi,f.z);
   let row=mix(plane.xz,plane.yw,f.x);
-  return mix(row.x,row.y,f.y)-0.5;
+  let z=hi-lo;
+  let dz=mix(z.xz,z.yw,f.x);
+  let slope=vec3f(mix(plane.y-plane.x,plane.w-plane.z,f.y),row.y-row.x,mix(dz.x,dz.y,f.y));
+  let d=6.0*u*(1.0-u);
+  var gradient=slope*d;
+  if(any(h>vec3f(0))) {
+    // The mean derivative of smoothstep over width h is d - h²/2
+    // inside a cell. Replace the overhang e with the adjacent cubic.
+    // h <= 1, so at most one face per axis can be crossed.
+    let e=max(vec3f(0),0.5*h-min(u,1.0-u));
+    let area=e*e/max(vec3f(1e-7),h);
+    var other=vec3f(0);
+    if(e.x>0.0){other.x=solid_adjacent_slope(vec4u(code.xz,top.xz),stride.x,vec4f(lo.xz,hi.xz),vec4f(lo.yw,hi.yw),f.yz,u.x>0.5);}
+    if(e.y>0.0){other.y=solid_adjacent_slope(vec4u(code.xy,top.xy),stride.y,vec4f(lo.xy,hi.xy),vec4f(lo.zw,hi.zw),f.xz,u.y>0.5);}
+    if(e.z>0.0){other.z=solid_adjacent_slope(code,stride.z,lo,hi,f.xy,u.z>0.5);}
+    gradient=slope*(d-0.5*h*h+area*(3.0+2.0*e))+other*(area*(3.0-2.0*e));
+  }
+  return vec4f(gradient,mix(row.x,row.y,f.y)-0.5);
 }
 fn solid_finish(n:vec3f,p:vec3f,w:vec3f,rough:f32,metal:f32,allow:bool) -> vec4f {
   let dx=dpdx(w);
   let dy=dpdy(w);
-  let span=max(length(dpdx(p)),length(dpdy(p)));
+  let px=dpdx(p);
+  let py=dpdy(p);
+  let span=max(length(px),length(py));
   let det=dot(n,cross(dx,dy));
   let amount=select(0.0,smoothstep(0.055,0.24,rough),allow);
-  // Average increasingly fine grains to the source finish before they
-  // become subpixel. The same height field modulates polish and relief.
-  let levels=(1.0-smoothstep(vec3f(0.24),vec3f(0.88),span*vec3f(5,46,240)))*amount;
-  var body=0.0;
-  var grain=0.0;
-  var pore=0.0;
-  if(levels.x>0.0){body=levels.x*solid_grain(p*5.0);}
-  if(levels.y>0.0){grain=levels.y*solid_grain(p*46.0);}
-  if(levels.z>0.0){pore=levels.z*solid_grain(p*240.0);}
-  let matte=smoothstep(0.55,0.96,rough)*(1.0-metal);
-  let height=(body*0.00085+grain*0.00049+pore*0.00043)*(0.5+1.51*matte);
-  let grad=cross(dy,n)*dpdx(height)+cross(n,dx)*dpdy(height);
   if(amount==0.0 || abs(det)<1e-16){return vec4f(n,rough);}
+  // The finest slope is already filtered over the pixel footprint.
+  // Ease its fade without extending the cutoff for unresolved pores.
+  let fade=smoothstep(vec3f(0.24),vec3f(0.88),span*vec3f(5,46,240));
+  let levels=(1.0-vec3f(fade.xy,fade.z*fade.z))*amount;
+  var body=vec4f(0);
+  var grain=vec4f(0);
+  var pore=vec4f(0);
+  if(levels.x>0.0){body=levels.x*solid_grain(p*5.0,vec3f(0));}
+  if(levels.y>0.0){grain=levels.y*solid_grain(p*46.0,vec3f(0));}
+  if(levels.z>0.0){
+    let width=min(vec3f(1),240.0*sqrt(px*px+py*py));
+    pore=levels.z*solid_grain(p*240.0,width);
+  }
+  let matte=smoothstep(0.55,0.96,rough)*(1.0-metal);
+  // Differentiate the field at the fragment. Differencing heights
+  // across a 2x2 quad would move the glints when pixel parity changes.
+  let slopeP=(body.xyz*(5.0*0.00085)+grain.xyz*(46.0*0.00049)+pore.xyz*(240.0*0.00043))*(0.5+1.51*matte);
+  let grad=cross(dy,n)*dot(slopeP,px)+cross(n,dx)*dot(slopeP,py);
   let slope=grad*(span/(max(length(dx),length(dy))*det));
-  finish_albedo=vec3f(1.0+(body*0.054+grain*0.14+pore*0.42)*(0.42+matte));
-  let polish=rough-(0.11*body+0.14*grain+0.09*pore);
+  finish_albedo=vec3f(1.0+(body.w*0.054+grain.w*0.14+pore.w*0.42)*(0.42+matte));
+  let polish=rough-(0.11*body.w+0.14*grain.w+0.09*pore.w);
   return vec4f(normalize(n-slope*inverseSqrt(1.0+9.0*dot(slope,slope))),clamp(polish,0.045,1.0));
 }
 `;

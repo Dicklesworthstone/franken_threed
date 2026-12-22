@@ -221,6 +221,14 @@ If the camera leaves the cached region on an otherwise unchanged map,
 Studio restores full coverage once. This trades extra draws for less
 geometry in some views.
 
+Close views of repeated parts can put most of the vertices offscreen.
+For rigid `InstancedMesh` draws on Studio's fixed shader path, 64 to 512
+instances qualify for end trimming when the active draw range covers at
+least 131,072 index or vertex references across the batch. Studio checks
+bounds from the uploaded matrices and keeps one contiguous range in
+source order. This preserves instance colors, IDs and public render
+counts. Set `frustumCulled = false` to keep the whole batch.
+
 The default path also adapts three techniques from [Open Water](https://github.com/ivanfioravanti/open-water-webgpu/tree/71bd9234e783cbd370a34e573dfc6aca80f278c8).
 On eligible full-frame perspective views the HDR meter packs four scales
 of highlights into a 432 KiB texture. The output shader uses a cubic
@@ -240,6 +248,14 @@ apart, it reads the area-weighted sky grid already prepared for broad
 reflections. This reduces stray bright squares around small lights such
 as the sun. Mirror level zero, cubemaps and panoramas without a grid
 keep their original sampling.
+
+The brass filings in [The Answering Machine](https://ask-and-train-the-answering-machine.netlify.app/)
+inspired a change to Studio's finish on untextured solids. On eligible
+opaque standard materials, grain follows the moving object. The shader
+computes the slope at each surface point and averages the finest slopes
+across the pixel footprint, so a one-pixel pan no longer swaps the
+neighbors used for relief. The finest layer fades out at a distance.
+Authored normal and bump maps keep their own shading.
 
 In forward studio lighting, an opaque standard material with a repeating
 color map can pick up fine relief from the texture itself. Use
