@@ -581,11 +581,12 @@ struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
 
   // 5. Black slabs with one lamp behind them, through the whole renderer. Only light that crossed the
   // slab reaches the camera, so brightness must follow Beer-Lambert over the thickness of the slab.
-  async function lightThroughSlabs() {
+  // Then a white ball with a lamp on its right, seen just past the edge of the light and on the bright side.
+  async function lightThroughSlabs(skinScattering) {
     const N = 64, canvas = document.createElement('canvas');
     canvas.width = canvas.height = N;
     document.body.appendChild(canvas);
-    const RendererClass = createWebGPURendererClass(THREE, { visualPreset: 'studio', forwardStudio: true, skinScattering: true });
+    const RendererClass = createWebGPURendererClass(THREE, { visualPreset: 'studio', forwardStudio: true, skinScattering });
     const renderer = new RendererClass({ canvas, antialias: false });
     await renderer.init();
     renderer.setPixelRatio(1);
@@ -623,6 +624,19 @@ struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
     scene.add(slab, spot, spot.target, bulb);
     const camera = new THREE.PerspectiveCamera(10, 1, 0.1, 10);
     camera.position.set(0, 0, 3);
+    /** The brightest colour of one pixel in the middle row. */
+    async function look(column) {
+      for (let i = 0; i < 3; i++) {
+        target = null;
+        await renderer.renderAsync(scene, camera);
+      }
+      await dev.queue.onSubmittedWorkDone();
+      await back.mapAsync(GPUMapMode.READ);
+      const at = 256 * (N / 2) + 4 * column;
+      const light = Math.max(...new Uint8Array(back.getMappedRange()).slice(at, at + 3));
+      back.unmap();
+      return light;
+    }
     async function centre(lamp, thicknessMm, side, authoredMm) {
       slab.scale.set(1, 1, thicknessMm / 1000);
       slab.position.z = -thicknessMm / 2000;
@@ -631,15 +645,7 @@ struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
       material.needsUpdate = true;
       spot.intensity = lamp === spot ? 2.4 : 0;
       bulb.intensity = lamp === bulb ? 2.4 : 0;
-      for (let i = 0; i < 3; i++) {
-        target = null;
-        await renderer.renderAsync(scene, camera);
-      }
-      await dev.queue.onSubmittedWorkDone();
-      await back.mapAsync(GPUMapMode.READ);
-      const green = new Uint8Array(back.getMappedRange())[256 * (N / 2) + 4 * (N / 2) + 1];
-      back.unmap();
-      return green;
+      return look(N / 2);
     }
     const front = THREE.FrontSide, dark = await centre(null, 8, front, 100);
     const rows = [];
@@ -648,17 +654,30 @@ struct BallOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> }
       ['measured', spot, 200, front, 100], ['authored', spot, 24, null, 100], ['authored', spot, 24, null, 8],
       ['authored', bulb, 24, front, 100], ['authored', bulb, 24, front, 8],
     ]) rows.push({ name, lamp: lamp.type, mm: name === 'authored' ? authored : mm, light: await centre(lamp, mm, side, authored) - dark });
+    const ball = new THREE.Mesh(new THREE.SphereGeometry(0.2, 64, 48),
+      new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 1, attenuationDistance: 0.5, attenuationColor: 0xffffff }));
+    slab.visible = false;
+    scene.add(ball);
+    bulb.position.set(2, 0, 0);
+    bulb.intensity = 0;
+    const unlit = await look(N / 2 - 3);
+    bulb.intensity = 12;
+    const dusk = await look(N / 2 - 3) - unlit, day = await look(N / 2 + 12) - unlit;
     renderer.dispose();
     canvas.remove();
-    return rows;
+    return { rows, dusk, day };
   }
-  const slabs = await lightThroughSlabs();
+  const { rows: slabs, ...ball } = await lightThroughSlabs(true);
+  const { rows: slabsThrough, ...ballThrough } = await lightThroughSlabs('through');
 
   const report = {
     ok: true,
     gpuErrors,
     skinRows,
     slabs,
+    slabsThrough,
+    ball,
+    ballThrough,
     weakMapSingleAlloc,
     wedge: { wedgeThin, wedgeMid, wedgeThick },
     foliage: { foliageStudio, foliageParity },
@@ -765,6 +784,11 @@ async function main() {
     const expected = reference.light * through(mm) / through(reference.mm);
     assert.ok(Math.abs(light - expected) < 3, `${name} ${mm} mm behind a ${lamp}: ${light}, expected ${expected.toFixed(1)}`);
   }
+  // 'through' keeps the light from behind and leaves the light in front unspread.
+  assert.deepEqual(report.slabsThrough, report.slabs);
+  assert.ok(report.ball.dusk > 10, `No light past its edge on a scattering ball (${JSON.stringify(report.ball)})`);
+  assert.equal(report.ballThrough.dusk, 0, `Light past its edge on a plain ball (${JSON.stringify(report.ballThrough)})`);
+  assert.ok(report.ballThrough.day > 40, `The bright side stays lit (${JSON.stringify(report.ballThrough)})`);
   assert.ok(
     report.wedge.wedgeThin.luma > report.wedge.wedgeMid.luma + 20 &&
     report.wedge.wedgeMid.luma > report.wedge.wedgeThick.luma + 10 &&

@@ -315,8 +315,10 @@ function createRendererClass(THREE, classOptions, onConstruct) {
   if (foldFlatAmbient !== undefined && typeof foldFlatAmbient !== 'boolean') fail('OPTIONS', 'Expected boolean foldFlatAmbient');
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
   const forwardStudio = classOptions.forwardStudio === true && resolvedVisualPreset.name === 'studio';
-  // Ordinary builds skip light that scatters inside skin, wax and leaves. A portrait asks for it.
-  const skinScattering = classOptions.skinScattering === true;
+  // Ordinary builds skip light that scatters inside skin, wax and leaves. A portrait asks for it, or
+  // only for the light that comes 'through' from behind if it spreads the light in front by itself.
+  const scatterThrough = classOptions.skinScattering === 'through';
+  const skinScattering = scatterThrough || classOptions.skinScattering === true;
   const surface = classOptions.surfaceLighting === true && resolvedVisualPreset.isParity ? {
     lensLighting: true,
     specularAA: 'kaplanyan-hill', specularAAVariance: 0.08, specularAAThreshold: 0.0081,
@@ -337,7 +339,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         agxLook: resolvedAgxLook,
         renderScale: resolvedRenderScale,
         idleRefine: resolvedIdleRefine,
-        skinScattering: !forwardStudio || skinScattering,
+        skinScattering: scatterThrough ? 'through' : !forwardStudio || skinScattering,
         ...(resolvedDof ? {dof: resolvedDof} : {}),
       });
   // Budgets of the native node program owner (see createThreeNodePrograms).
@@ -728,7 +730,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
                   ...(forwardStudio && resolvedVisualStaging === 'full' && !owner.alpha
                     ? {daylightSky: !room?.water, ...(!room ? {studioFootprint:createStudioFootprint()} : {})} : {}),
                   ...(surfaceLight ? {surfaceLight} : {}),
-                  pennerSss: !forwardStudio || skinScattering,
+                  pennerSss: !forwardStudio || skinScattering, scatterThrough,
                   internalReversedZ,
                   bulbHighlights: true,
                   spotLayers: passOptions?.backgroundState?.spotLayers === true,
