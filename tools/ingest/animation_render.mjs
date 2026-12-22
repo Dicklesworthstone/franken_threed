@@ -2607,6 +2607,8 @@ export async function createGpuAnimationRenderer(
   // shading models such as MeshNormalMaterial. Other profiles keep 544 bytes.
   const clusters = threeLights ? visualQuality?.clusters : null;
   const surfaceLight = threeLights ? visualQuality?.surfaceLight : null;
+  // Internal ablation only. Ordinary builds keep the existing color trim.
+  const trialInstanceGaps = visualQuality?.trialInstanceGaps === true && format !== null && !mrtGbuffer;
   let surfaceEntries = [];
   const lightCapacity = clusters?.FORWARD_LIGHTS ?? MAX_LIGHTS;
   const lightBytes = LIGHT_BYTES + (lightCapacity - MAX_LIGHTS) * 64 + (threeLights ? 48 : 0);
@@ -4906,7 +4908,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             !frame.occlusion && !frame.hizCull?.objectBounds?.[i] &&
             (!frame.operations || frame.operations.canEncodeDirectly?.())) {
           const receivers=format===null && count*instances.instanceCount>=32768 ? frame.receiverPlanes : null;
-          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount, receivers);
+          const trialCount = trialInstanceGaps && record.alphaMode === "OPAQUE" && record.hizCompare &&
+            !record.alphaTest && !record.blended && !record.raster.key && !input.clippingPlanes?.length ? count : 0;
+          const span = instances.visibleInstances?.(geometry, staged, offset, instances.instanceCount, receivers, trialCount);
           if (span) {
             command.instanceSpans=span.spans;
             command.firstInstance = span.count ? span.first : instances.instanceCount;

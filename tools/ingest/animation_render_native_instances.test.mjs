@@ -79,6 +79,38 @@ for(const renderBundles of [false,true])test(`native instance streams retain sou
   r.dispose();assert.equal(freed,1);
 });
 
+test('native color trial charges submitted vertices and keeps original ordinals across a split',async t=>{
+  for(const indexed of [false,true])for(const renderBundles of [false,true]){
+    const d=geometryDevice(),g=new T.BufferGeometry(),xyz=[-.2,-.3,.5,.2,-.3,.5,0,.3,.5];
+    g.setAttribute('position',new T.Float32BufferAttribute(indexed?xyz:Array(300).fill(xyz).flat(),3));
+    if(indexed)g.setIndex(Array(300).fill([0,1,2]).flat());
+    const s=new T.InstancedMesh(g,new T.MeshBasicMaterial(),3072);
+    s.setColorAt(0,new T.Color());
+    for(let i=0;i<s.count;i++)s.instanceMatrix.array[i*16+12]=[0,9,23].includes(i>>>7)?0:8;
+    const gpu=createGpuBufferGeometry(d,g),instances=createGpuInstanceAttributes(d,s);
+    const r=await createGpuAnimationRenderer(d,{renderBundles,visualQuality:{trialInstanceGaps:true}});
+    t.after(()=>{r.dispose();gpu.dispose();instances.dispose();});
+    const mesh=await r.addMesh(gpu,{instances});
+    const draw=(trimInstances=true,count=900)=>{
+      r.render(frame([{mesh,trimInstances,count}]));
+      assert.equal(r.drawCount,1);
+      return d.snapshots.at(-1).map(d=>d.args);
+    };
+    const args=(base,n=128,first=0,count=900)=>indexed?[count,n,first,0,base]:[count,n,first,base];
+    const expected=[args(0),args(1152),args(2944)];
+    assert.deepEqual(draw(),expected);
+    assert.deepEqual(draw(),expected);
+    if(renderBundles)assert.equal(r.bundleDiagnostics.reuses,1);
+    assert.deepEqual(draw(false),[args(0,3072)]);
+    assert.deepEqual(draw(true,144),[args(0,3072,0,144)]);
+    g.setDrawRange(6,144);gpu.update();
+    assert.deepEqual(draw(),[args(0,3072,6,144)]);
+    g.setDrawRange(6,894);gpu.update();
+    assert.deepEqual(draw(),[0,1152,2944].map(first=>args(first,128,6,894)));
+    await r.whenIdle();
+  }
+});
+
 test('fitted sun bounds preserve original ordinals, partial GPU uploads and bundle identity',async t=>{
   const {d,s,gpu,instances}=fixture(12288,true);
   const depth=await createGpuAnimationRenderer(d,{format:null,renderBundles:true});

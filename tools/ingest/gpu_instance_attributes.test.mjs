@@ -58,6 +58,66 @@ test('growing instance ranges reuse resident blocks and retest every view includ
   assert.equal(limited.diagnostics.instanceRefits,3);
 });
 
+test('interior range trial never infers a missing block from a probe or a stale view',t=>{
+  const d=geometryDevice(),s=source(300*128),m=s.instanceMatrix;
+  s.geometry=new T.BoxGeometry();
+  const g=createGpuBufferGeometry(d,s.geometry),shape=bufferGeometrySnapshot(g,d);
+  const owner=createGpuInstanceAttributes(d,s),eye=new T.Matrix4().elements;
+  t.after(()=>{owner.dispose();g.dispose();});
+  function field(n,visible){
+    s.count=n;
+    for(let i=0;i<n;i++)m.array[16*i+12]=visible.includes(i>>>7)?0:8;
+    m.needsUpdate=true;owner.update();
+  }
+  function select(vertices=2901,clip=eye){
+    return instanceAttributesSnapshot(owner,d).visibleInstances(shape,clip,0,s.count,null,vertices);
+  }
+  field(3072,[0,9,23]);
+  assert.equal(select(144),null);
+  assert.deepEqual(select().spans,[0,128,1152,128,2944,128]);
+  assert.deepEqual(select(2901,new T.Matrix4().makeTranslation(-8,0,0).elements),{first:128,count:2816});
+  for(const count of [NaN,Infinity,-1,.5,Number.MAX_SAFE_INTEGER])assert.equal(select(count),null);
+  field(3072,[0,4,9,12,20,23]);
+  const before=owner.diagnostics.instanceRefits;
+  assert.equal(select(),null);
+  assert.equal(owner.diagnostics.instanceRefits-before,5,'dense probes stop after both ends and three samples');
+  field(1024,[0,3,4,5,6,7]);
+  assert.equal(select(1024),null);
+  assert.deepEqual(select(1025).spans,[0,128,384,640]);
+  field(1025,[0,3,4,5,6,7,8]);
+  assert.equal(select(),null,'less than one quarter saved');
+  field(1024,[0,2,3,4,5,6,7]);
+  assert.equal(select(),null,'keep one-block holes');
+  field(3072,[10,13,14,15,16,17]);
+  assert.deepEqual(select(1024),{first:1280,count:1024},'charge after end trimming');
+  field(3072,[]);
+  assert.deepEqual(select(),{first:0,count:0});
+  field(3072,[3]);
+  assert.deepEqual(select(),{first:384,count:128});
+  field(3071,[0,4,9,14,18,23]);
+  assert.deepEqual(select().spans,[0,128,512,128,1152,128,1792,1279]);
+  field(300*128,[0,210,288,299]);
+  assert.deepEqual(select().spans,[0,128,210*128,90*128],'a scan cap keeps the tail');
+  m.array[16*12*128+12]=NaN;
+  m.needsUpdate=true;owner.update();
+  assert.equal(select(),null);
+  let seed=211;
+  for(let run=0;run<48;run++){
+    const visible=[];
+    for(let i=0;i<32;i++)if((seed=(Math.imul(seed,1664525)+1013904223)>>>0)<0x50000000)visible.push(i);
+    field(4095-run,visible);
+    const choice=select();
+    if(!choice)continue;
+    const spans=choice.spans??[choice.first,choice.count];
+    assert.ok(spans.length<=8 && spans.length%2===0);
+    for(let i=0;i<spans.length;i+=2){
+      assert.ok(spans[i]>=(i?spans[i-2]+spans[i-1]:0) && spans[i]+spans[i+1]<=s.count);
+    }
+    for(const b of visible)for(let j=b*128;j<Math.min(s.count,(b+1)*128);j++)
+      assert.ok(spans.some((x,i)=>!(i%2) && j>=x && j<x+spans[i+1]));
+  }
+});
+
 test('instance block bounds follow resident matrix and position bytes, including partial writes',()=>{
   const d=geometryDevice(), s=source(513);
   s.geometry=new T.BoxGeometry();

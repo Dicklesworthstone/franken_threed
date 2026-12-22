@@ -453,7 +453,7 @@ function createResidency(device, geometry, {
   // One cache per matrix residency. A changed geometry invalidates every
   // box. The byte per block records its fitted length (including a tail).
   let ranges=null;
-  function visibleInstances(record, shape, clip, offset, count, projectionError=0, receivers=null) {
+  function visibleInstances(record, shape, clip, offset, count, projectionError=0, receivers=null, trialVertices=0) {
     if (!shape?.positionBounds || shape.primaryRevision===undefined || !count ||
         !record || record.shadowStale || record.closed || record.borrowed || busy ||
         !Number.isInteger(count) || count<0 || count*64>record.logicalBytes || disposed || terminal) return null;
@@ -515,28 +515,48 @@ function createResidency(device, geometry, {
       hi--;
     }
     const first=lo*step, end=Math.min(count,hi*step);
-    if(receivers && hi-lo>3){
+    const trimmed=first===0 && hi===blocks ? null : {first,count:end-first};
+    if(!receivers && !trialVertices)return trimmed;
+    if(hi-lo>3){
+      if(!receivers){
+        // Color ablation only. A probe can veto a scan, never a draw.
+        // Charge the actual draw range after both ends have been trimmed.
+        if(!Number.isSafeInteger(trialVertices))return trimmed;
+        const references=trialVertices*(end-first);
+        if(!Number.isSafeInteger(references) || references<=2**20)return trimmed;
+        const n=hi-lo;
+        let scan=false;
+        for(let k=1;k<=5;k+=2){
+          const skip=outside(lo+Math.floor(k*n/6));
+          if(skip===null)return trimmed;
+          if(skip){scan=true;break;}
+        }
+        if(!scan)return trimmed;
+      }
       // Only split at substantial gaps, with at most four native draws.
       // Preserve firstInstance and order, including per-instance colors.
       const spans=[];
-      let start=first,gap=0;
-      for(let j=lo+1;j<hi;j++){
+      let start=first,gap=0,omitted=0;
+      // A gap is excluded only after it ends. Keep the unexamined tail.
+      const limit=receivers?hi:Math.min(hi,lo+257);
+      for(let j=lo+1;j<limit;j++){
         const skip=outside(j);
-        if(skip===null)return null;
+        if(skip===null)return receivers?null:trimmed;
         if(skip){gap++;continue;}
         if(gap>=2){
           spans.push(start,(j-gap)*step-start);
+          omitted+=gap*step;
           start=j*step;
           if(spans.length===6)break;
         }
         gap=0;
       }
-      if(spans.length){
+      if(spans.length && (receivers || 4*omitted>=end-first)){
         spans.push(start,end-start);
         return {first,count:end-first,spans};
       }
     }
-    return first===0 && hi===blocks ? null : {first,count:end-first};
+    return trimmed;
   }
   const detached = new Map();
   const worldMatrix = new Float64Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
@@ -1053,9 +1073,9 @@ function createResidency(device, geometry, {
           },
         } : {}),
         ...(registry === instanceStates && packed ? {
-          visibleInstances(shape, clip, offset, count, receivers) {
+          visibleInstances(shape, clip, offset, count, receivers, trialVertices) {
             const record=records.get(primary.owner);
-            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count, 0, receivers) : null;
+            return record?.buffer===vertexBuffers[0] ? visibleInstances(record, shape, clip, offset, count, 0, receivers, trialVertices) : null;
           },
         } : {}),
         copyPrimaryFloats: packed ? destination => {
