@@ -48,6 +48,15 @@ const fail=(code,message)=>{throw new ThreeSceneError(code,message);};
 const integer=(n,min,max,label)=>{
   if(!Number.isSafeInteger(n)||n<min||n>max)fail('LIMIT',`Invalid ${label}`);return n;
 };
+// r186 renderBufferDirect reads the group after both before-render hooks.
+// Only the submitted range uses edge indices. Callbacks retain the source
+// object, including an unbounded count until clipping to the uint32 extent.
+function programGroupRange(group,wire){
+  if(!group)return null;
+  const {start,count}=group,factor=wire?2:1;
+  return {start:integer(start,0,Number.MAX_SAFE_INTEGER,'group start')*factor,
+    count:count===Infinity?0xffffffff:integer(count,0,Number.MAX_SAFE_INTEGER,'group count')*factor};
+}
 const finite=(n,label)=>{if(typeof n!=='number'||!Number.isFinite(n))fail('VALUE',`Invalid ${label}`);return n;};
 function same(a,b){
   if(a===b)return true;
@@ -3224,7 +3233,6 @@ export async function createGpuThreeScene(device,scene,{
               const wire=object.isMesh&&wireframeMaterial(material);
               if(wire&&shadowPass)fail('SHADOW','Wireframe shadow casters are not admitted');
               const selected=fixed?.geometry??projectedGeometry(source),g=wire?wireframeGeometry(selected):selected;
-              const group=wire&&sourceGroup?{start:sourceGroup.start*2,count:sourceGroup.count*2,materialIndex:sourceGroup.materialIndex}:sourceGroup;
               // Resolve the live selectors once per group. Program variants
               // and implicit flat shading inspect the original streams, even
               // when the actual draw uses a derived wireframe index.
@@ -3237,10 +3245,11 @@ export async function createGpuThreeScene(device,scene,{
                 if(opaque.length+transmissive.length+transparent.length>=(renderOptions.maxDraws??1024))fail('LIMIT','Source draw list exceeds capacity');
                 updateObject(object);
                 // WebGLRenderList.push: transmission > 0 joins the transmissive list.
-                (originalState.transmission>0?transmissive:originalState.transparent?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group,groupOrder,z,desc,bindings,shadowPass:false,program:true,
+                (originalState.transmission>0?transmissive:originalState.transparent?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group:sourceGroup,wire,groupOrder,z,desc,bindings,shadowPass:false,program:true,
                   sourceGeometry:source,sourceGroup,renderOrder:sourceOrder(object)});
                 return;
               }
+              const group=wire&&sourceGroup?{start:sourceGroup.start*2,count:sourceGroup.count*2,materialIndex:sourceGroup.materialIndex}:sourceGroup;
               const instanceSource=!fixed&&object.isInstancedMesh?executionInstance(object):null;
               const instanceSignature=instanceSource?instanceAdmission(instanceSource).signature:null;
               const deformationSource=!fixed&&hasThreeDeformation(object)?object:null;
@@ -3582,6 +3591,7 @@ export async function createGpuThreeScene(device,scene,{
           const gpu=item.bindings[i].programGeometry,m=item.material,object=item.object;
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           return {object,material:m,group:item.group,side,gpu,sourceObject:object,topology:d.options.topology,stripIndexFormat:d.options.stripIndexFormat,
+            drawGroup:()=>programGroupRange(item.group,item.wire),
             compile:()=>programSupport.compile(m,object,{...d.compileOptions,side,renderTarget:true}),
             refresh:()=>programSupport.refresh(m,d.refreshOptions),
             pack:(bytes,cam,size,reflection,drawId=null)=>{
@@ -3892,8 +3902,7 @@ export async function createGpuThreeScene(device,scene,{
             entry={key:programKeyOf(sourceObject),geometry,material,programGeometry:gpu,programSource:source,topology,signature,
               structural:desc.structural,mesh,direct:true,passRaster:raster};entries.push(entry);
           }
-          const factor=wire?2:1,first=group===null?0:integer(group.start,0,Number.MAX_SAFE_INTEGER,'direct group start')*factor;
-          const count=group===null?0xffffffff:integer(group.count,0,Number.MAX_SAFE_INTEGER,'direct group count')*factor;
+          const span=programGroupRange(group,wire),first=span?.start??0,count=span?.count??0xffffffff;
           const instanceCount=object.isInstancedMesh?integer(object.count,0,0xffffffff,'direct instance count'):
             geometry.isInstancedBufferGeometry?Math.min(geometry.instanceCount,0xffffffff):1;
           draws.push({mesh:entry.mesh,first,count,programUniforms:bytes,frontFaceCW,instanceCount,source:boundary.last,
@@ -3964,10 +3973,7 @@ export async function createGpuThreeScene(device,scene,{
           const shape=programSupport.geometrySnapshot(gpu,device);
           if(item.bindings.some(e=>e.signature!=='program:'+shape.signature))
             fail('PREPARE','Program geometry layout changed; call prepare() before drawing it');
-          const object=item.object,start=item.group?integer(item.group.start,0,Number.MAX_SAFE_INTEGER,'group start'):0;
-          // Geometry extents are bounded to uint32. Point expansion validates
-          // the request before clipping it to the live geometry draw range.
-          const count=item.group?integer(item.group.count,0,Number.MAX_SAFE_INTEGER,'group count'):0xffffffff;
+          const object=item.object;
           // renderObject: onBeforeRender, matrices, draw (uniforms packed now), onAfterRender.
           const hasBeforeRender=object.onBeforeRender!==three.Object3D.prototype.onBeforeRender;
           const hasAfterRender=object.onAfterRender!==three.Object3D.prototype.onAfterRender;
@@ -3988,6 +3994,7 @@ export async function createGpuThreeScene(device,scene,{
               publicRenderer._programDrawContext.flush();
             drawCallbacksRan=true;item.material.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,object,item.group);
           }
+          const span=programGroupRange(item.group,item.wire),start=span?.start??0,count=span?.count??0xffffffff;
           const frontFaceCW=(object.isMesh===true&&object.matrixWorld.determinant()<0)!==(renderOptions.glRows===true);
           const g=object.geometry;
           const instanceCount=object.isInstancedMesh?integer(object.count,0,0xffffffff,'instance count'):g.isInstancedBufferGeometry?Math.min(g.instanceCount,0xffffffff):1;
@@ -4061,7 +4068,7 @@ export async function createGpuThreeScene(device,scene,{
               countSource(d.options.topology,shape,sub?sub.first:start,sub?sub.count:count,instanceCount,!!sub,copies);
               draws.push({mesh,first:sub?sub.first:start,count:sub?sub.count:count,programUniforms:bytes,frontFaceCW,instanceCount,source:item,
                 ...(sub?{programRangeCaptured:true}:{}),
-                ...(sub&&item.group?{programRangeGroup:{start:item.group.start*(item.material.wireframe?2:1),count:item.group.count*(item.material.wireframe?2:1)}}:{}),
+                ...(sub&&span?{programRangeGroup:span}:{}),
                 ...(fogEnabled?{receiveFog:false}:{}),...(shadowEnabled?{receiveShadow:false}:{}),...(environmentEnabled?{receiveEnvironment:false}:{})});
             }
             if(programArray&&item.material.isShaderMaterial&&item.material.uniformsNeedUpdate===true)item.material.uniformsNeedUpdate=false;

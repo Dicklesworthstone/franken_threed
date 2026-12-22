@@ -187,6 +187,43 @@ test('indexed point color and shadow passes retain original IDs and requested po
   assert.deepEqual(positions(initial), original, 'earlier submitted bytes remain independently observable');
 });
 
+for (const wireframe of [false, true]) test(`transmission and main draws read original groups after both hooks, wireframe=${wireframe}`, async t => {
+  const geometry = new T.PlaneGeometry(), material = new T.MeshBasicMaterial({wireframe});
+  geometry.addGroup(0, 3, 0); geometry.addGroup(3, Infinity, 0);
+  const mesh = new T.Mesh(geometry, [material]), glass = new T.Mesh(new T.PlaneGeometry(),
+    new T.MeshPhysicalMaterial({transmission: .6, thickness: .2}));
+  const f = await fixture(t, mesh);
+  f.renderer.shadowMap.enabled = false;
+  f.scene.add(glass);
+  t.after(() => { glass.geometry.dispose(); glass.material.dispose(); });
+  const trace = [], first = geometry.groups[0];
+  const record = (hook, group) => trace.push([hook, !!f.renderer.getRenderTarget(),
+    geometry.groups.indexOf(group), group.start, group.count]);
+  mesh.onBeforeRender = (r, s, c, g, m, group) => {
+    record('before', group);
+    if (group === first && r.getRenderTarget()) group.count = 0;
+  };
+  material.onBeforeRender = (r, s, c, g, o, group) => {
+    record('material', group);
+    if (group === first && !r.getRenderTarget()) group.start = 3;
+  };
+  mesh.onAfterRender = (r, s, c, g, m, group) => {
+    record('after', group);
+    if (group === first) { group.start = 0; group.count = 3; }
+  };
+  await f.render();
+  assert.deepEqual(trace, [true, false].flatMap(replay => [
+    ['before', replay, 0, 0, 3], ['material', replay, 0, 0, replay ? 0 : 3],
+    ['after', replay, 0, replay ? 0 : 3, replay ? 0 : 3],
+    ...['before', 'material', 'after'].map(hook => [hook, replay, 1, 3, Infinity]),
+  ]));
+  const {calls, lines, triangles} = f.renderer.info.render;
+  assert.deepEqual([calls, lines, triangles], wireframe ? [5, 9, 2] : [5, 0, 5]);
+  const n = wireframe ? 6 : 3;
+  const draws = f.device.submissions.flat(2).flatMap(p => p.draws).filter(d => d.index && d.args[2] > 0);
+  assert.deepEqual(draws.map(d => d.args.slice(0, 3)), [[n, 1, n], [n, 1, n], [n, 1, n]]);
+});
+
 test('shadow, VSM blur and transmission draws consume renderer-owned uniform allocations', async t => {
   const planners = [];
   const runtime = {WasmUniformPageAllocator: class {

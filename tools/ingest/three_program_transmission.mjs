@@ -70,7 +70,7 @@ function scoped(device, operation) {
   return {value, error, errors};
 }
 
-/** items given to prepare/render: {object, material, group, side, gpu, compile(), refresh(), pack(bytes, camera, size)}
+/** items given to prepare/render: {object, material, group, drawGroup(), side, gpu, compile(), refresh(), pack(bytes, camera, size)}
  * where compile() returns the render-target program variant for (material, object, side),
  * gpu is the program geometry residency it reads, and bindingOf(texture) resolves samplers. */
 export function createThreeProgramTransmission({three: T, device, support, bindingOf, captureBatch = null, scene = null, label = 'f3d-program-transmission', maxDraws = 4096, createUniformPageAllocator}) {
@@ -216,9 +216,10 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       const shape = support.geometrySnapshot(item.gpu, device);
       const selectedIndex = shape.source.index;
       const bytesPerElement = selectedIndex ? selectedIndex.array.BYTES_PER_ELEMENT : 1;
+      const group = item.drawGroup();
       const ranges = Array.from({length: drawCount}, (_, id) => {
-        const first = batch ? object._multiDrawStarts[id] / bytesPerElement : item.group?.start ?? 0;
-        const count = batch ? object._multiDrawCounts[id] : item.group?.count ?? Number.MAX_SAFE_INTEGER;
+        const first = batch ? object._multiDrawStarts[id] / bytesPerElement : group?.start ?? 0;
+        const count = batch ? object._multiDrawCounts[id] : group?.count ?? 0xffffffff;
         if (!Number.isSafeInteger(first) || first < 0 || !Number.isSafeInteger(count) || count < 0)
           fail('RANGE', 'Transmission subdraws require nonnegative aligned source ranges');
         return {first, count};
@@ -234,8 +235,7 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
         if (current.some((t, k) => (t ?? null) !== r.entry.textures[k].texture)) fail('PREPARE', 'Transmission pass textures changed; call prepare()');
         const command = {};
         meshes.stage(record, {programUniforms: bytes, ...ranges[id], programRangeCaptured: batch,
-          ...(batch && item.group ? {programRangeGroup: {start: item.group.start * (item.material.wireframe ? 2 : 1),
-            count: item.group.count * (item.material.wireframe ? 2 : 1)}} : {}),
+          ...(batch && group ? {programRangeGroup: group} : {}),
           frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0, instanceCount}, command);
         countSource?.(item.topology, shape, ranges[id].first, ranges[id].count, instanceCount, batch);
         if (id === 0 && encodeBatch) command.encodeBatch = encodeBatch;
