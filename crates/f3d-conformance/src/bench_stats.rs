@@ -197,7 +197,7 @@ pub struct PairedBenchDataset {
     /// Maximum allowed regression fraction for control cases (default `0.05` = 5%).
     #[cfg_attr(feature = "serde", serde(default = "default_max_control_regression"))]
     pub max_control_regression_fraction: f64,
-    /// Whether this batch is diagnostic (recorded verbatim; does not relax mismatch/failure rules).
+    /// Caller-declared diagnostic intent. False cannot certify the evidence.
     #[cfg_attr(feature = "serde", serde(default))]
     pub diagnostic: bool,
     /// Per-cell paired run bundles.
@@ -258,7 +258,7 @@ impl CellVerdict {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "SCREAMING_SNAKE_CASE"))]
 pub enum StratumVerdict {
-    /// All required cells passed floor AND stratum geometric mean meets target with CI low >= floor.
+    /// All required cells passed and the stratum mean meets target with CI low strictly above floor.
     Pass,
     /// No failed cells, point estimate >= floor, but uncertainty keeps CI below gate.
     Inconclusive,
@@ -291,9 +291,9 @@ pub struct CellMetricEvent {
     pub stratum: String,
     /// Median paired candidate/reference throughput ratio (`None` for failed cells).
     pub median_ratio: Option<f64>,
-    /// Lower bound of paired 95% block-bootstrap CI (`None` for failed cells).
+    /// Lower bound of paired 95% block-bootstrap CI on the median.
     pub ci_low: Option<f64>,
-    /// Upper bound of paired 95% block-bootstrap CI (`None` for failed cells).
+    /// Upper bound of paired 95% block-bootstrap CI on the median.
     pub ci_high: Option<f64>,
     /// Per-cell verdict.
     pub verdict: CellVerdict,
@@ -325,6 +325,10 @@ pub struct CellAnalysis {
     pub cand_median_fps: Option<f64>,
     /// Median paired candidate/reference throughput ratio.
     pub median_ratio: Option<f64>,
+    /// Lower endpoint of the paired block-bootstrap 95% interval on the median.
+    pub median_ci_low: Option<f64>,
+    /// Upper endpoint of the paired block-bootstrap 95% interval on the median.
+    pub median_ci_high: Option<f64>,
     /// Geometric mean of paired candidate/reference throughput ratios.
     pub geomean_ratio: Option<f64>,
     /// 95% block-bootstrap lower bound on the cell's geometric-mean ratio (log-space).
@@ -355,7 +359,7 @@ pub struct StratumAggregate {
     pub ci_low: Option<f64>,
     /// Stratified block-bootstrap 95% upper bound (`None` when any required cell has `< 2` blocks).
     pub ci_high: Option<f64>,
-    /// Whether `ci_low >= cell_floor_multiplier` (`false` when CI cannot be estimated).
+    /// Whether `ci_low > cell_floor_multiplier` (`false` when CI cannot be estimated).
     pub floor_met: bool,
     /// Whether `geomean_ratio >= stratum_geomean_target`.
     pub target_met: bool,
@@ -371,8 +375,14 @@ pub struct BenchAnalysisReport {
     pub batch_label: String,
     /// Stratum identifier.
     pub stratum: String,
-    /// Diagnostic indicator copied verbatim from input dataset.
+    /// Standalone timing data is always diagnostic.
     pub diagnostic: bool,
+    /// Raw paired statistics cannot establish a production score.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub scored_eligible: bool,
+    /// Reasons the statistical verdict cannot be used for a product gate.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub score_blockers: Vec<String>,
     /// Number of bootstrap resamples performed.
     pub bootstrap_samples: usize,
     /// Deterministic PRNG seed used for bootstrap resampling.
@@ -387,13 +397,17 @@ pub struct BenchAnalysisReport {
     pub max_control_regression_fraction: f64,
     /// Fixed required headline cell count.
     pub required_cell_count: usize,
-    /// Required cells passing `ci_low >= floor`.
+    /// Required cells passing the median and median CI floor.
     pub passed_cell_count: usize,
     /// Required cells that failed or were missing (never excluded from denominator).
     pub failed_cell_count: usize,
     /// Required cells with point estimate `>= floor` but `ci_low < floor`.
     pub inconclusive_cell_count: usize,
-    /// Stratum verdict.
+    /// Statistical verdict for this input denominator only.
+    #[cfg_attr(
+        feature = "serde",
+        serde(rename = "statistical_verdict", alias = "verdict")
+    )]
     pub verdict: StratumVerdict,
     /// Stratum log-space aggregate (`None` whenever any required cell is `FAILED_CELL`).
     pub stratum_geomean: Option<StratumAggregate>,
@@ -560,6 +574,8 @@ fn failed_cell_analysis(
         ref_median_fps: None,
         cand_median_fps: None,
         median_ratio: None,
+        median_ci_low: None,
+        median_ci_high: None,
         geomean_ratio: None,
         ci_low: None,
         ci_high: None,
@@ -715,19 +731,33 @@ fn analyze_single_cell(
     let cand_med = quantile(&sorted_copy(&cand_fps), 0.5);
 
     // A single block has zero degrees of freedom: never emit a fake zero-width 95% CI or Pass.
-    let (ci_low, ci_high) = if n < 2 {
-        (None, None)
+    let (ci_low, ci_high, median_ci_low, median_ci_high) = if n < 2 {
+        (None, None, None, None)
     } else {
         let mut boot = Vec::with_capacity(bootstrap_samples);
+        let mut medians = Vec::with_capacity(bootstrap_samples);
+        let mut sample = Vec::with_capacity(n);
         for _ in 0..bootstrap_samples {
             let mut sum = 0.0;
+            sample.clear();
             for _ in 0..n {
-                sum += log_ratios[rng.next_index(n)];
+                // Both statistics use the same whole pairs and PRNG stream.
+                let index = rng.next_index(n);
+                sum += log_ratios[index];
+                sample.push(ratios[index]);
             }
             boot.push((sum / (n as f64)).exp());
+            sample.sort_unstable_by(f64::total_cmp);
+            medians.push(quantile(&sample, 0.5));
         }
         boot.sort_by(f64::total_cmp);
-        (Some(quantile(&boot, 0.025)), Some(quantile(&boot, 0.975)))
+        medians.sort_unstable_by(f64::total_cmp);
+        (
+            Some(quantile(&boot, 0.025)),
+            Some(quantile(&boot, 0.975)),
+            Some(quantile(&medians, 0.025)),
+            Some(quantile(&medians, 0.975)),
+        )
     };
 
     let order_balanced = cell.blocks.len() >= 2
@@ -755,7 +785,7 @@ fn analyze_single_cell(
             }
             CellVerdict::ControlPass
         }
-    } else if ci_low.is_some_and(|lo| lo >= floor) && median_ratio >= floor {
+    } else if median_ci_low.is_some_and(|lo| lo >= floor) && median_ratio >= floor {
         CellVerdict::Pass
     } else if median_ratio >= floor || geomean >= floor {
         if n < 2 {
@@ -780,6 +810,8 @@ fn analyze_single_cell(
         ref_median_fps: Some(ref_med),
         cand_median_fps: Some(cand_med),
         median_ratio: Some(median_ratio),
+        median_ci_low,
+        median_ci_high,
         geomean_ratio: Some(geomean),
         ci_low,
         ci_high,
@@ -790,12 +822,66 @@ fn analyze_single_cell(
             cell: cell.cell_id.clone(),
             stratum: stratum.to_string(),
             median_ratio: Some(median_ratio),
-            ci_low,
-            ci_high,
+            ci_low: median_ci_low,
+            ci_high: median_ci_high,
             verdict,
         },
     };
     (analysis, Some(log_ratios))
+}
+
+// The timing input has no verified application, device or campaign records.
+// Describe useful discrepancies without promoting a matching shape to proof.
+fn diagnostic_reasons(ds: &PairedBenchDataset, samples: usize, seed: u64) -> Vec<String> {
+    let mut reasons = alloc::vec![
+        String::from("Application equivalence, submission and completion are unverified"),
+        String::from("Reservation, reference selection and held-out campaign are unverified"),
+        String::from("Tail, thermal, startup and memory gates require separate measurements"),
+    ];
+    let has_cell = |id: &str, control| {
+        ds.cells
+            .iter()
+            .any(|c| c.cell_id == id && c.is_control == control)
+    };
+    if !has_cell("H1", false) || !has_cell("H2", false) {
+        reasons
+            .push("First product requires dynamic H1 and H2 on phone and both Mac browsers".into());
+    }
+    if !(1..=8).all(|i| has_cell(&format!("H{i}"), false)) || ds.required_cells.len() != 8 {
+        reasons.push("Launch requires H1 through H8 per primary stratum".into());
+    }
+    if !has_cell("C1", true) || !has_cell("C2", true) {
+        reasons.push("Missing C1 or C2 control".into());
+    }
+    if samples != DEFAULT_BOOTSTRAP_SAMPLES || seed != DEFAULT_BOOTSTRAP_SEED {
+        reasons.push("Bootstrap differs from frozen sample count or seed".into());
+    }
+    if ds.cell_floor_multiplier != 2.0
+        || ds.stratum_geomean_target != 3.0
+        || ds.max_control_regression_fraction != 0.05
+    {
+        reasons.push("User thresholds differ from frozen gates".into());
+    }
+    for c in &ds.cells {
+        if c.reference_config.upstream_commit != f3d_core::PINNED_UPSTREAM_COMMIT {
+            reasons.push(format!("{} uses a different upstream commit", c.cell_id));
+        }
+        if c.reference_config.max_in_flight > 2
+            || c.blocks.len() != 8
+            || c.blocks.iter().enumerate().any(|(i, b)| {
+                b.block_index.checked_sub(c.blocks[0].block_index) != Some(i as u32)
+                    || c.blocks[0].block_index > 1
+                    || b.order != ["ref-first", "cand-first"][i % 2]
+                    || b.warmup_frames != 60
+                    || b.ref_completed_frames != 240
+                    || b.cand_completed_frames != 240
+                    || b.cand_failed
+            })
+        {
+            reasons.push(format!("{} requires eight alternating completed pairs, 60 warmup, 240 measured and at most two in flight", c.cell_id));
+        }
+    }
+    reasons
 }
 
 /// Analyzes a raw paired benchmark dataset with strict batch, configuration, and denominator rules.
@@ -985,7 +1071,7 @@ pub fn analyze_paired_dataset(
             geomean_ratio,
             ci_low,
             ci_high,
-            floor_met: ci_low.is_some_and(|lo| lo >= dataset.cell_floor_multiplier),
+            floor_met: ci_low.is_some_and(|lo| lo > dataset.cell_floor_multiplier),
             target_met: geomean_ratio >= dataset.stratum_geomean_target,
         })
     } else {
@@ -1014,10 +1100,12 @@ pub fn analyze_paired_dataset(
     };
 
     Ok(BenchAnalysisReport {
-        schema_version: String::from("1.0.0"),
+        schema_version: String::from("1.1.0"),
         batch_label: dataset.batch_label.clone(),
         stratum: dataset.stratum.clone(),
-        diagnostic: dataset.diagnostic,
+        diagnostic: true,
+        scored_eligible: false,
+        score_blockers: diagnostic_reasons(dataset, bootstrap_samples, seed),
         bootstrap_samples,
         seed,
         confidence_level: 0.95,
@@ -1048,14 +1136,15 @@ pub fn render_markdown_report(report: &BenchAnalysisReport) -> String {
         sanitize_md_code(&report.stratum),
         sanitize_md_code(&report.batch_label)
     ));
-    out.push_str(&format!(
-        "- **Verdict:** `{}`{}\n",
-        report.verdict.as_str(),
-        if report.diagnostic {
-            " *(diagnostic batch)*"
-        } else {
-            ""
+    if !report.scored_eligible || report.diagnostic {
+        out.push_str("**Diagnostic only. No product score.**\n\n");
+        for reason in &report.score_blockers {
+            out.push_str(&format!("- {}\n", sanitize_md_code(reason)));
         }
+    }
+    out.push_str(&format!(
+        "- **Statistical verdict** `{}`\n",
+        report.verdict.as_str()
     ));
     out.push_str(&format!(
         "- **Denominator:** {}/{} required cells passed ({} inconclusive, {} failed)\n",
@@ -1086,27 +1175,28 @@ pub fn render_markdown_report(report: &BenchAnalysisReport) -> String {
         );
     }
     out.push_str(
-        "\n## Required Cells\n\n| Cell | Blocks | Ref Med FPS | Cand Med FPS | Med Ratio | Geomean | 95% CI | Balanced Order | Verdict |\n| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |\n",
+        "\n## Required Cells\n\n| Cell | Blocks | Ref Med FPS | Cand Med FPS | Med Ratio | Median 95% CI | Geomean | Geomean 95% CI | Balanced Order | Verdict |\n| --- | ---: | ---: | ---: | ---: | --- | ---: | --- | --- | --- |\n",
     );
     let fmt_opt = |v: Option<f64>, suffix: &str| match v {
         Some(x) => format!("{x:.4}{suffix}"),
         None => String::from("FAILED"),
     };
+    let interval = |lo: Option<f64>, hi: Option<f64>| match (lo, hi) {
+        (Some(lo), Some(hi)) => format!("[{lo:.4}x, {hi:.4}x]"),
+        _ => String::from("n/a"),
+    };
     for c in &report.cells {
-        let ci = match (c.ci_low, c.ci_high) {
-            (Some(lo), Some(hi)) => format!("[{lo:.4}x, {hi:.4}x]"),
-            _ => String::from("n/a"),
-        };
         out.push_str(&format!(
-            "| `{}` | {} ({} fail) | {} | {} | {} | {} | {} | {} | `{}` |\n",
+            "| `{}` | {} ({} fail) | {} | {} | {} | {} | {} | {} | {} | `{}` |\n",
             sanitize_md_code(&c.cell_id),
             c.block_count,
             c.failed_blocks,
             fmt_opt(c.ref_median_fps, ""),
             fmt_opt(c.cand_median_fps, ""),
             fmt_opt(c.median_ratio, "x"),
+            interval(c.median_ci_low, c.median_ci_high),
             fmt_opt(c.geomean_ratio, "x"),
-            ci,
+            interval(c.ci_low, c.ci_high),
             if c.order_balanced { "yes" } else { "no" },
             c.verdict.as_str()
         ));
@@ -1116,16 +1206,12 @@ pub fn render_markdown_report(report: &BenchAnalysisReport) -> String {
             "\n## Control Cases (Separate From Headline Geomean)\n\n| Control | Blocks | Geomean | 95% CI | Verdict |\n| --- | ---: | ---: | --- | --- |\n",
         );
         for c in &report.controls {
-            let ci = match (c.ci_low, c.ci_high) {
-                (Some(lo), Some(hi)) => format!("[{lo:.4}x, {hi:.4}x]"),
-                _ => String::from("n/a"),
-            };
             out.push_str(&format!(
                 "| `{}` | {} | {} | {} | `{}` |\n",
                 sanitize_md_code(&c.cell_id),
                 c.block_count,
                 fmt_opt(c.geomean_ratio, "x"),
-                ci,
+                interval(c.ci_low, c.ci_high),
                 c.verdict.as_str()
             ));
         }
@@ -1293,6 +1379,66 @@ mod tests {
         assert_eq!(rep.verdict, StratumVerdict::Inconclusive);
         let md = render_markdown_report(&rep);
         assert!(md.contains("`H1`") && md.contains("`INCONCLUSIVE`"));
+    }
+
+    #[test]
+    fn cell_median_and_stratum_geomean_have_distinct_intervals_and_floors() {
+        let mut ds = PairedBenchDataset {
+            batch_label: "fixture".into(),
+            stratum: "invented".into(),
+            required_cells: alloc::vec!["H2".into()],
+            cell_floor_multiplier: 2.0,
+            stratum_geomean_target: 3.0,
+            max_control_regression_fraction: 0.05,
+            diagnostic: false,
+            cells: alloc::vec![CellRunInput {
+                cell_id: "H2".into(),
+                is_control: false,
+                reference_config: cfg("webgl2"),
+                candidate_config: cfg("general-webgpu"),
+                blocks: Vec::new(),
+                companion: None,
+            }],
+        };
+        for low in [199, 200, 201, 190] {
+            ds.cells[0].blocks = (0..8)
+                .map(|i| {
+                    let r = match (low, i) {
+                        (190, 3..) => 450,
+                        (_, 6..) => 1600,
+                        _ => low,
+                    };
+                    PairedBlockInput {
+                        warmup_frames: 60,
+                        ref_completed_frames: 240,
+                        cand_completed_frames: 240,
+                        ..block(i, f64::from(r), 100.0)
+                    }
+                })
+                .collect();
+            let report = analyze_paired_dataset(
+                &ds,
+                "fixture",
+                DEFAULT_BOOTSTRAP_SAMPLES,
+                DEFAULT_BOOTSTRAP_SEED,
+            )
+            .unwrap();
+            assert!(report.diagnostic && !report.scored_eligible);
+            let cell = &report.cells[0];
+            let agg = report.stratum_geomean.unwrap();
+            assert_eq!(cell.median_ci_low, Some(f64::from(low) / 100.0));
+            assert_eq!(cell.verdict == CellVerdict::Pass, low >= 200);
+            if low == 190 {
+                assert_eq!(cell.median_ratio, Some(4.5));
+                assert!(cell.ci_low.unwrap() > 2.35);
+                assert_eq!(cell.verdict, CellVerdict::Inconclusive);
+            } else {
+                assert_eq!(agg.floor_met, low > 200);
+                if low == 200 {
+                    assert_eq!(agg.ci_low, Some(2.0));
+                }
+            }
+        }
     }
 
     #[test]
