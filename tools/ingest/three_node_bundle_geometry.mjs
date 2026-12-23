@@ -219,10 +219,49 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     captureIndexAttribute(attribute, view, true).install();
     return inspect(view);
   }
+  // The common mesh already has the exact immutable selection for its shader.
+  // Match its public layout and upload owners in place. Interleaved, generated,
+  // storage and ranged updates still use the full selection below.
+  function residentView(geometry, names, renderId) {
+    const state = geometries.get(geometry);
+    if (!state) return null;
+    const attributes = geometry.attributes, index = geometry.index, range = geometry.drawRange;
+    if (!range) return null;
+    variants: for (const view of state.variants.values()) {
+      const prior = view.geometry;
+      if (view.selected.length !== names.length + (index ? 1 : 0) ||
+          prior.drawRange.start !== range.start || prior.drawRange.count !== range.count ||
+          prior.isInstancedBufferGeometry !== (geometry.isInstancedBufferGeometry === true) ||
+          prior.vertexCount !== (attributes.position?.count ?? geometry.vertexCount)) continue;
+      for (let i = 0; i < view.selected.length; i++) {
+        const source = view.selected[i], name = i < names.length ? names[i] : null;
+        const a = name === null ? index : attributes[name], shape = source.shape;
+        if (name !== source.name || source.gpu || source.interleaved || a !== source.owner ||
+            a.isInterleavedBufferAttribute || a.isStorageBufferAttribute || a.isStorageInstancedBufferAttribute ||
+            a.array !== source.array || !a.array.byteLength || a.count !== shape[0] || a.itemSize !== shape[1] ||
+            a.normalized !== shape[4] || a.gpuType !== shape[5] || (a.isFloat16BufferAttribute === true) !== shape[6] ||
+            (a.isInstancedBufferAttribute === true) !== shape[7] || a.isInstancedInterleavedBuffer || a.meshPerAttribute !== shape[9] ||
+            a.usage === three.DynamicDrawUsage || !Array.isArray(a.updateRanges) || a.updateRanges.length) continue variants;
+        const record = owners.get(a);
+        if (record?.generation !== source.generation || record.version !== a.version ||
+            record.type !== a.array.constructor || record.length !== a.array.length) continue variants;
+      }
+      // Mark the whole selection only after every attribute matched. A later
+      // draw in this render must still see this upload if the CPU edits a slot.
+      for (const source of view.selected) owners.get(source.owner).renderId = renderId;
+      if (state.variants.size > 1) rememberView(view);
+      return lease(view);
+    }
+    return null;
+  }
   function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null) {
     live();
     if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
       reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
+    if (Array.isArray(attributeNames)) {
+      const resident = residentView(geometry, attributeNames, renderId);
+      if (resident) return resident;
+    }
     // Geometries.updateAttributes uploads only the RenderObject's shader inputs.
     // An unused attribute must remain fresh until its first selected draw; one
     // selected interleaved view still uploads its complete shared owner.

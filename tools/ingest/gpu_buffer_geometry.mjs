@@ -1133,10 +1133,15 @@ function createResidency(device, geometry, {
       return handle;
     } finally { busy = false; }
   }
+  // Preflight, draw lookup and commit can all see the same pair of private
+  // immutable views. A different settled snapshot invalidates the whole plan.
+  let replacementPlans;
   function planImmutableReplacement(nextGeometry) {
     if (!immutable || settled === null || settled !== current || !settledShape ||
         disposed || terminal || busy || sourceAttributeCallbacks || !sceneOwnedBuffers ||
         !immutableSources.has(nextGeometry) || nextGeometry === geometry) return null;
+    const planned = replacementPlans?.get(nextGeometry);
+    if (planned?.previous === settled) return planned;
     let nextShape;
     try { nextShape = describeSource(nextGeometry, device); } catch { return null; }
     if (nextShape.signature !== current.signature || nextShape.vertexCount !== current.vertexCount ||
@@ -1158,7 +1163,7 @@ function createResidency(device, geometry, {
       if (existing) return existing.record === record;
       if (mappedPrev.has(prevOwner)) return false;
       mappedPrev.add(prevOwner);
-      mapping.set(nextEntry.owner, {record, entry: nextEntry});
+      mapping.set(nextEntry.owner, {record, entry: nextEntry, sameArray: nextEntry.array === settledShape.owners.get(prevOwner).array});
       return true;
     };
     for (let i = 0; i < settledShape.streams.length; i++) {
@@ -1168,7 +1173,9 @@ function createResidency(device, geometry, {
       if (!matchEntry(settledShape.indexOwner, nextShape.owners.get(nextShape.indexOwner))) return null;
     }
     if (mappedPrev.size !== records.size) return null;
-    return {nextShape, mapping};
+    const plan = {previous: settled, nextShape, mapping};
+    (replacementPlans ??= new WeakMap()).set(nextGeometry, plan);
+    return plan;
   }
   function arrayMatchesShadow(array, record) {
     if (record.shadowStale || record.conversion || record.divisor !== 1) return false;
@@ -1185,13 +1192,14 @@ function createResidency(device, geometry, {
     busy = true;
     try {
       const nextRecords = new Map();
-      for (const [newOwner, {record, entry}] of mapping) {
-        // A vertex update can replace the view while retaining its immutable
-        // index array. The plan checked the conversion, so the widened GPU
-        // indices still match even though their bytes differ from the source.
-        const sameIndex = newOwner === nextShape.indexOwner && !record.shadowStale &&
-          entry.array === settledShape.owners.get(settledShape.indexOwner).array;
-        if (!sameIndex && !arrayMatchesShadow(entry.array, record)) write(record, entry.array, 0, entry.array.length, true);
+      for (const [newOwner, {record, entry, sameArray}] of mapping) {
+        // New positions can share immutable indices, normals, colors and UVs.
+        // The plan already compared the GPU conversion for each source array.
+        // Large float streams perform an exact word comparison in write().
+        const array = entry.array;
+        if ((!sameArray || record.shadowStale) &&
+            (array instanceof Float32Array && array.byteLength >= 64 * 1024 || !arrayMatchesShadow(array, record)))
+          write(record, array, 0, array.length, true);
         record.version = newOwner.version;
         nextRecords.set(newOwner, record);
       }

@@ -111,8 +111,8 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
 /** State never crosses a span, executeBundles, or an observed draw. Only
  * adjacent commands of the same kind and pipeline can share bindings. */
 export function encodeAnimationDraws(encoder, commands, length, parameters) {
-  const {instancing, stride, start = 0, operations = null, onlyCullIndirect = false} = parameters;
-  let calls = 0, previous = null;
+  const {instancing, stride, start = 0, operations = null, onlyCullIndirect = false, drawViewports} = parameters;
+  let calls = 0, previous = null, viewport = null;
   const end = start + length;
   for (let i = start; i < end;) {
     const command = commands[i];
@@ -124,6 +124,10 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
     // zero-count draws and observable program operations unchanged.
     if (!command.nodeProgram && !command.program?.pointRuns && command.instanceCount === 0 && command.firstInstance > 0) {
       i++; continue;
+    }
+    if (drawViewports && !sameSequence(viewport, drawViewports[i])) {
+      viewport = drawViewports[i];
+      encoder.setViewport(...viewport);
     }
     let instances = 1;
     if (!command.nodeProgram && !command.program && !command.cullIndirect && instancing && command.instanceCount == null && !blended(command.record))

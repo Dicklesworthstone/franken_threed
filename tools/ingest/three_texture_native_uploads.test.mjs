@@ -169,6 +169,39 @@ test('native ImageBitmap copies preserve source orientation and alpha flags with
   }
 });
 
+test('warm draws leave the texture pool alone and a late rejected upload restores the previous version', t => {
+  const {pool} = nativePool(t);
+  let sweeps = 0;
+  const counted = Object.create(pool, {retain: {value(textures) { sweeps++; return pool.retain(textures); }}});
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => counted});
+  t.after(() => owner.dispose());
+  const texture = new T.DataTexture(new Uint8Array(16).fill(11), 2, 2);
+  texture.needsUpdate = true;
+  const capture = () => owner.captureBinding({texture, isSampledTexture: true});
+  const first = owner.captureDispatch(capture), initial = owner.resolve(first);
+  const before = sweeps;
+  for (let i = 0; i < 3; i++) owner.captureDispatch(() => {
+    const warm = capture();
+    assert.equal(owner.resolve(warm), initial);
+    owner.release(warm);
+  });
+  assert.equal(sweeps, before);
+  assert.throws(() => owner.captureDispatch(() => {
+    const warm = capture();
+    texture.image.data.fill(33); texture.needsUpdate = true;
+    const changed = capture();
+    owner.release(warm); owner.release(changed);
+    throw new Error('later draw failed');
+  }), /later draw failed/);
+  assert.equal(owner.resolve(first).texture.levels[0][0], 11);
+  assert.equal(owner.diagnostics.snapshotBytes, 16);
+  texture.image.data.fill(55);
+  const retry = owner.captureDispatch(capture);
+  assert.equal(owner.resolve(retry).texture.levels[0][0], 55);
+  owner.release(first); owner.release(retry); texture.dispose();
+  assert.equal(owner.diagnostics.snapshotBytes, 0);
+});
+
 test('identical native clones share frozen bytes but own upload callbacks and later refreshes', t => {
   const {gpu, pool} = nativePool(t);
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());

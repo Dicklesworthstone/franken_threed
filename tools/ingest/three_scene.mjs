@@ -512,10 +512,39 @@ function disjointNodeBatches(views,draws,pixelRatio,three){
   return batches;
 }
 
+// A native ArrayCamera already captured one immutable packet per selected
+// child. Keep object/side/view order (even for overlapping rectangles) unless
+// the caller explicitly selected the existing disjoint view-major order.
+function nativeViewPass(draws,batches,capacity,pixelRatio,viewport){
+  let count=0;
+  for(const {source:item} of draws){
+    if(!item?.nodeProgram||!item.nodeDirect||!item.nodeViews||item.nodeBundle||item.nodeIndirect||
+       item.occlusionTest||item.nodeStorage?.length||item.nodeVertexStorage?.length||item.listMaterial.transmission>0)return null;
+    count+=item.nodeViews.length;
+    if(count>capacity)return null;
+  }
+  if(!count)return null;
+  const expanded=[],drawViewports=[];
+  if(batches){
+    for(const batch of batches)for(const draw of batch.draws){
+      expanded.push(draw);drawViewports.push(batch.viewport);
+    }
+  }else for(const draw of draws)for(const view of draw.source.nodeViews){
+    // Missing rectangles inherit earlier state. Keep the original span path
+    // for those and for zero-area views, which issue no draw.
+    if(!view.viewport)return null;
+    const physical=view.viewport.map(n=>Math.floor(n*pixelRatio));
+    if(!physical[2]||!physical[3])return null;
+    physical.push(viewport?.[4]??0,viewport?.[5]??1);
+    expanded.push({...draw,nodeUniforms:view.uniforms});drawViewports.push(physical);
+  }
+  return {draws:expanded,drawViewports,renderBundles:false};
+}
+
 export async function createGpuThreeScene(device,scene,{
   three, textures=new Map(), autoTextures=true, texture:textureOptions={}, textureState={}, renderer:renderOptions={}, geometry:geometryOptions={},
   maxNodes=16384,maxGeometries=256,maxBindings=1024,maxGeometryBytes=128*1024*1024,sortObjects=true,
-  maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,batchDisjointViews=false,
+  maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,batchDisjointViews,
   deformation:deformationOptions={},maxDeformedMeshes=256,maxDeformationBytes=128*1024*1024,shadow=null,environment=null,background=null,fog=null,clipping=null,textureTransforms=false,alphaMaps=false,signal,
   program:programSupport=null,overrideMaterial:initialOverride=undefined,nodeFrame:initialNodeFrame=null,backgroundState:initialBackgroundState=undefined,
   materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,fullscreenPass=false,
@@ -4391,7 +4420,18 @@ export async function createGpuThreeScene(device,scene,{
           item.daylight=daylight;
         }
       }
-      if(programArray){
+      const nativeArray=!programArray&&arrayViews?.length&&!occlusion&&!framebufferCopies.length;
+      const batches=nativeArray&&batchDisjointViews===true&&disjointNodeBatches(arrayViews,draws,arrayProfile.pixelRatio??1,three);
+      const viewPass=nativeArray&&batchDisjointViews!==false&&!arrayViews.some(view=>view.background)&&
+        (!prepared.operations||prepared.operations.canCombinePasses?.())&&
+        nativeViewPass(draws,batches,meshOwner.nodeDrawCapacity,arrayProfile.pixelRatio??1,frame.viewport);
+      if(viewPass){
+        // A single pass clears, resolves and applies source stores just once.
+        renderer.render({...prepared,...viewPass,...(fogEnabled?{fog:null}:{})});backgroundSubmitted=true;live();
+        logicalDraws=renderer.drawCount;drawCalls=renderer.drawCallCount;
+        sourceDraws=items.reduce((n,item)=>n+(item.instanceCount===0?0:item.nodeViews.length),0);
+        backgroundPasses=0;backgroundColorPasses=renderer.colorPassCount??1;
+      }else if(programArray){
         // Clear once, then submit each camera's span with immutable packed
         // uniforms. Empty arrays still clear, but never fall back to the parent.
         renderer.render({...prepared,draws:[]});backgroundSubmitted=true;live();
@@ -4462,8 +4502,6 @@ export async function createGpuThreeScene(device,scene,{
             else copy(copies);
           }
         };
-        const batches=batchDisjointViews===true&&!occlusion&&!framebufferCopies.length&&
-          disjointNodeBatches(arrayViews,draws,arrayProfile.pixelRatio??1,three);
         if(batches){
           for(const batch of batches)if(batch.draws.length){
             renderer.render({...loaded,...batch,...(fogEnabled?{fog:null}:{})});

@@ -33,6 +33,59 @@ function rig(t, options = {}) {
 }
 const floats = packets => packets.flatMap(bytes => Array.from(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)));
 
+for (const Material of [THREE.MeshStandardMaterial, THREE.MeshPhysicalMaterial])
+test(`${Material.name} retains ordinary scene draws, with live uniforms and source invalidation`, t => {
+  const {owner, renderer, object, context} = rig(t);
+  const material = object.material = new Material({roughness: .4375});
+  const lights = [new THREE.DirectionalLight()];
+  if (Material === THREE.MeshPhysicalMaterial)
+    context.camera = new THREE.ArrayCamera([context.camera, context.camera.clone()]);
+  Object.assign(context, {material, lights, sourceLightsNode: N.lights(lights), scenePMREM: null});
+  function draw() {
+    context.frameId = context.renderId = ++renderer.info.calls;
+    const descriptor = owner.compile(material, object, context);
+    const retained = owner.retainedHit;
+    const packet = owner.captureDraw(descriptor, {...context, retained});
+    return {descriptor, retained, values: floats(packet.uniforms)};
+  }
+  const first = draw();
+  assert.ok(first.values.includes(.4375));
+  assert.equal(first.retained, false);
+  assert.equal(owner.retained(material, object, context), true);
+  material.roughness = .8125;
+  const second = draw();
+  assert.equal(second.retained, true);
+  assert.equal(second.descriptor, first.descriptor);
+  assert.ok(second.values.includes(.8125));
+  material.needsUpdate = true;
+  assert.equal(draw().retained, false);
+  assert.equal(draw().retained, true);
+  if (context.camera.isArrayCamera) {
+    context.camera.cameras.push(context.camera.cameras[0].clone());
+    const expanded = draw();
+    assert.equal(expanded.retained, false);
+    assert.notEqual(expanded.descriptor, first.descriptor);
+    assert.equal(draw().retained, true);
+  }
+  lights.push(new THREE.AmbientLight());
+  context.sourceLightsNode.setLights(lights);
+  const lit = draw();
+  assert.equal(lit.retained, false);
+  assert.notEqual(lit.descriptor.fragment, first.descriptor.fragment);
+  assert.equal(draw().retained, true);
+  object.receiveShadow = true;
+  assert.equal(draw().retained, false);
+  material.dispose();
+  assert.equal(owner.retained(material, object, context), false);
+  assert.equal(draw().retained, false);
+  let keys = 0;
+  material.customProgramCacheKey = () => 'authored-' + ++keys;
+  material.needsUpdate = true;
+  assert.equal(owner.retained(material, object, context), false);
+  assert.equal(draw().retained, false);
+  assert.equal(keys, 2, 'source comparison and replacement both run');
+});
+
 for (const Material of [THREE.SpriteMaterial, THREE.SpriteNodeMaterial])
 for (const perspective of [false, true]) test(`${Material.name} retains authored sprite WGSL and live billboard uniforms with perspective=${perspective}`, t => {
   const f = rig(t), material = new Material(), object = new THREE.Sprite(material);
@@ -2857,6 +2910,34 @@ test('public matrix attributes reject unsupported layouts and replaced arrays be
   assert.throws(() => f.owner.captureDraw(descriptor, f.context), {code: 'THREE_NODE_PROGRAM_ATTRIBUTE'});
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_ATTRIBUTE'}); assert.equal(updates, 0);
 });
+test('shared shadow material keeps per-caster packets across source alphaTest transitions', t => {
+  const f = rig(t), material = new THREE.NodeMaterial();
+  material.colorNode = N.vec4(0, 0, 0, 1);
+  material.isShadowPassMaterial = true;
+  material.blending = THREE.NoBlending;
+  material.fog = false;
+  const opaque = f.object, cutout = new THREE.Mesh(opaque.geometry, new THREE.MeshStandardMaterial({alphaTest: .5}));
+  const draw = object => {
+    f.renderer._currentSourceMaterial = object.material;
+    material.alphaTest = object.material.alphaTest;
+    return f.owner.compile(material, object, {...f.context, object, material});
+  };
+  const a = draw(opaque), b = draw(cutout);
+  assert.doesNotMatch(a.fragment, /discard/);
+  assert.match(b.fragment, /discard/);
+  for (const [object, descriptor] of [[opaque, a], [cutout, b], [opaque, a]]) {
+    assert.equal(draw(object), descriptor);
+    assert.equal(f.owner.retainedHit, true);
+  }
+  cutout.material.alphaTest = 0;
+  const changed = draw(cutout);
+  assert.equal(f.owner.retainedHit, false);
+  assert.doesNotMatch(changed.fragment, /discard/);
+  material.toneMapped = !material.toneMapped;
+  material.needsUpdate = true;
+  assert.notEqual(draw(opaque), a);
+});
+
 for (const override of ['shadow', 'scene'])
 test(`a ${override} override whose alphaTest crosses zero and back between draws keeps each draw program`, t => {
   // r186 copies each caster's alphaTest onto the shared override and does not

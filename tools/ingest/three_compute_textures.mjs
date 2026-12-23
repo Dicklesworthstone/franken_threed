@@ -62,6 +62,27 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     return {canvas, image};
   }
   let captureState = null;
+  // Most draws only lease already resident textures. Until the first change
+  // the live records are the rollback set, including for releaseLease().
+  function preserveCapture() {
+    const before = captureState;
+    if (!before || before.current) return;
+    before.current = new Map(current);
+    before.records = new Set(records);
+    before.uploaded = new Set();
+    before.copyDestinations = new Set();
+    before.histories = new Map();
+    // A history-only payload must remain charged through rollback even if
+    // an uploading alias disposes the previous residency during a callback.
+    for (const [source, group] of histories) {
+      before.histories.set(source, new Map(group));
+      for (const pixels of group.values()) retainPixels(source, pixels);
+    }
+  }
+  function addRecord(record) {
+    preserveCapture();
+    records.add(record);
+  }
   let targetInputs = null;
   let framebufferInputs = null;
   let depthInputs = null;
@@ -331,6 +352,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   function retire(record) {
     if (!record.alive) return;
+    preserveCapture();
     retiringReads.delete(record);
     record.alive = false; records.delete(record);
     releasePixels(record.source, record.pixels);
@@ -349,6 +371,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   function watch(original) {
     if (watches.has(original)) return;
     const listener = () => {
+      preserveCapture();
       htmlTextures.delete(original);
       if (listener.samplerLifetime) listener.samplerLifetime.disposed = true;
       if (nativeRetirements.has(original)) {
@@ -633,6 +656,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (record.privateDestination || record.nativeUpload ? record.uploaded : pixels.uploaded) return;
       record.uploaded = true;
       pixels.uploaded = true;
+      preserveCapture();
       captureState?.uploaded.add(record);
       // Acknowledging an older queued upload must not erase a newer request,
       // including a request mutated without a version bump inside user code.
@@ -812,7 +836,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         if (replacement.partialRanges) replacement.texture.updateRanges = replacement.partialRanges.map(range => ({...range}));
         if (replacement.partialLayers) replacement.texture.layerUpdates = new Set(replacement.partialLayers);
       }
-      records.add(replacement);
+      addRecord(replacement);
       if (sharesHistory(replacement)) setHistory(replacement.source, replacement.key, pixels);
       current.set(original, replacement);
       if (record && record.refs === 0 && !captureState?.records.has(record)) { retire(record); syncPool(); }
@@ -869,7 +893,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       return lease;
     }
     const markDestination = () => {
-      if (!copyDestinations.has(texture)) { copyDestinations.add(texture); captureState?.copyDestinations.add(texture); }
+      if (!copyDestinations.has(texture)) {
+        preserveCapture();
+        copyDestinations.add(texture); captureState?.copyDestinations.add(texture);
+      }
     };
     if (previous.privateDestination) { markDestination(); return lease; }
     try {
@@ -881,7 +908,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         privateDestination: true, copyBase: previous, copyOnly: true};
       // Transfer this lease's reference into the GPU seed dependency; no CPU
       // pixel copy and no extra source callback accompany the private detach.
-      retainPixels(record.source, record.pixels); records.add(record);
+      retainPixels(record.source, record.pixels); addRecord(record);
       current.set(texture, record); lease.record = record;
       markDestination();
       return lease;
@@ -957,7 +984,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // is made here, and a later queued capture cannot replace this selection.
       record = {...previous, texture: resident.texture, pixels, sourceVersion: resident.sourceVersion, acknowledge: resident.acknowledge,
         refs: 0, alive: true, binding: resident.binding};
-      retainPixels(record.source, pixels); records.add(record);
+      retainPixels(record.source, pixels); addRecord(record);
     }
     record.refs++;
     const lease = {record, layout: snapshot.layout, sampler: false, released: false};
@@ -974,6 +1001,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         // Earlier draws may still hold this private image until submission.
         const record = current.get(texture);
         if (!record) return;
+        preserveCapture();
         current.delete(texture);
         if (!record.refs && !captureState?.records.has(record)) { retire(record); syncPool(); }
       };
@@ -1072,7 +1100,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         // descriptor used by later versions. Both descriptors share one pool.
         privateTexture.onUpdate = () => accepted.acknowledge(callback);
         const record = {...accepted, texture: privateTexture, original: Object.freeze({}), detached: true, refs: 1, binding: null};
-        retainPixels(record.source, record.pixels); records.add(record);
+        retainPixels(record.source, record.pixels); addRecord(record);
         const lease = {record, layout: captured.layout, sampler: false, released: false};
         leases.add(lease); return lease;
       } finally { releaseLease(captured); }
@@ -1252,11 +1280,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       live();
       if (captureState || resolving) fail('REENTRY', 'Cannot nest a compute texture capture transaction');
       if (typeof run !== 'function') fail('OPTIONS', 'Expected a synchronous capture callback');
-      const before = {current: new Map(current), records: new Set(records), uploaded: new Set(), copyDestinations: new Set(),
-        histories: new Map([...histories].map(([source, group]) => [source, new Map(group)]))};
-      // Pin history-only payloads too: disposing an uploading alias must not
-      // make rollback resurrect an uncharged or already-retired baseline.
-      for (const [source, group] of before.histories) for (const pixels of group.values()) retainPixels(source, pixels);
+      const before = {records};
       captureState = before;
       try {
         const result = run();
@@ -1267,6 +1291,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         if (before.samplers) for (const [identity, history] of before.samplers) samplerHistories.set(identity, history);
         return result;
       } catch (error) {
+        if (!before.current) throw error;
         // Admission is reversible; a completed native upload is not. In
         // particular onUpdate may throw AFTER the pool acknowledges its source.
         // Preserve those versions without replaying callbacks on a later retry.
@@ -1285,9 +1310,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         throw error;
       } finally {
         captureState = null;
-        for (const record of records) if (record.refs === 0 && current.get(record.original) !== record) retire(record);
-        for (const [source, group] of before.histories) for (const pixels of group.values()) releasePixels(source, pixels);
-        pruneHistories(); syncPool();
+        // A draw can also release the final lease of a superseded version.
+        let changed = !!before.current;
+        for (const record of records) if (record.refs === 0 && current.get(record.original) !== record) {
+          retire(record); changed = true;
+        }
+        if (before.histories) for (const [source, group] of before.histories)
+          for (const pixels of group.values()) releasePixels(source, pixels);
+        if (changed) { pruneHistories(); syncPool(); }
       }
     },
     sampleData(texture) {

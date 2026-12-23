@@ -16,6 +16,9 @@ class ThreeBackendOperations {
     return Object.freeze({backend, context, frame,
       // Check at the draw, since Timeline can attach after frame capture.
       canEncodeDirectly() { return backend.draw === nativeDraw && backend._drawObject === nativeDrawObject; },
+      canCombinePasses() {
+        return backend.beginRender === nativeBeginRender && backend.finishRender === nativeFinishRender && this.canEncodeDirectly();
+      },
       run(operation) {
         // GPU preparation may finish in a later animation frame. Enter only the
         // accepted diagnostic context, without replaying Inspector/source hooks.
@@ -74,4 +77,6 @@ class ThreeBackendOperations {
 
 const nativeDraw = ThreeBackendOperations.prototype.draw;
 const nativeDrawObject = ThreeBackendOperations.prototype._drawObject;
+const nativeBeginRender = ThreeBackendOperations.prototype.beginRender;
+const nativeFinishRender = ThreeBackendOperations.prototype.finishRender;
 export function createThreeBackendOperations(renderer) { return new ThreeBackendOperations(renderer); }

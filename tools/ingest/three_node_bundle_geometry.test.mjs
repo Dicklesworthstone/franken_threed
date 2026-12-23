@@ -53,6 +53,33 @@ test('the single geometry variant still distinguishes live attribute layouts and
   for (const packet of [initial, normal, first, changed]) packet.release();
 });
 
+test('resident shader inputs retain the first upload of a render across shadow and color selections', t => {
+  const owner = histories(t), source = geometry().setIndex([0, 1, 2]), position = source.attributes.position;
+  source.setAttribute('normal', position.clone());
+  const shadow = ['position'], color = ['position', 'normal'];
+  const first = owner.capture(source, 1, shadow), lit = owner.capture(source, 1, color);
+  const warm = owner.capture(source, 2, shadow);
+  assert.equal(warm.geometry, first.geometry);
+  position.array[0] = 3; position.needsUpdate = true;
+  const later = owner.capture(source, 2, color);
+  assert.equal(later.geometry, lit.geometry);
+  assert.equal(later.geometry.attributes.position.array[0], 0);
+  const updated = owner.capture(source, 3, color);
+  assert.equal(updated.geometry.attributes.position.array[0], 3);
+  assert.equal(updated.takeUploadedBytes(), position.array.byteLength);
+  source.index.needsUpdate = true;
+  source.index.array[0] = 2;
+  const indexed = owner.capture(source, 4, color);
+  assert.equal(indexed.geometry.index.array[0], 2);
+  assert.equal(updated.geometry.index.array[0], 0);
+  position.normalized = true;
+  const edited = owner.capture(source, 5, color);
+  assert.equal(edited.geometry.attributes.position.normalized, true);
+  position.addUpdateRange(0, position.array.length + 1);
+  assert.throws(() => owner.capture(source, 6, color), {code: 'THREE_NODE_BUNDLE_GEOMETRY_ATTRIBUTE'});
+  for (const lease of [first, lit, warm, later, updated, indexed, edited]) lease.release();
+});
+
 test('a capture reports only the bytes it uploaded, once; resident generations report nothing', t => {
   const owner = histories(t), source = geometry();
   const first = owner.capture(source, 1);
@@ -726,6 +753,31 @@ test('moving vertices keep the captured widened triangle indices until the sourc
   assert.equal(last.indexRevision, initial.indexRevision + 1);
   assert.equal(last.readIndex(1), 0xffffffff);
   changed.release();
+});
+
+test('moving positions preserve converted color residency and honor a later color upload', t => {
+  const owner = histories(t), source = geometry(), device = geometryDevice();
+  const color = new T.Uint8BufferAttribute([255, 0, 0, 0, 255, 0, 0, 0, 255], 3, true);
+  source.setAttribute('color', color);
+  const program = [...positionProgram, {...positionProgram[0], name: 'color', location: 1}];
+  const first = owner.capture(source, 1);
+  const gpu = createGpuProgramGeometry(device, first.geometry, program, {attributeTypes: 'webgpu', sceneOwnedBuffers: true});
+  t.after(() => gpu.dispose());
+  first.release();
+  color.array[0] = 0;
+  source.attributes.position.setX(0, 2); source.attributes.position.needsUpdate = true;
+  const second = owner.capture(source, 2), writes = device.writes.length;
+  assert.ok(canReplaceImmutableProgramGeometry(gpu, device, second.geometry));
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, second.geometry));
+  assert.equal(device.writes.length, writes + 1);
+  assert.equal(second.geometry.attributes.color.array[0], 255);
+  second.release();
+  color.needsUpdate = true;
+  const third = owner.capture(source, 3);
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, third.geometry));
+  assert.equal(device.writes.length, writes + 2);
+  assert.equal(new Float32Array(device.writes.at(-1).input.buffer)[0], 0);
+  third.release();
 });
 
 test('retired same-residency bundle replacements update GPU buffers in place without reallocating or aliasing live leases', t => {

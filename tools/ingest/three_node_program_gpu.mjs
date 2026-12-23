@@ -542,6 +542,11 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     return geometry;
   }
   return Object.freeze({add, stage, prepare, validateCommands,
+    get drawCapacity() {
+      let count = maxDraws;
+      for (const arena of arenas.values()) count = Math.min(count, arena.drawCapacity);
+      return count;
+    },
     async reserveDraws(count) {
       live();
       if (!Number.isSafeInteger(count) || count < 1 || count > maxDraws) limit('Invalid native draw reservation');

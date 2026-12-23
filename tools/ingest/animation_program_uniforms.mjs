@@ -41,7 +41,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
     fail('ANIMATION_RENDER_OPTIONS', 'Uniform page allocator must be a factory');
   const pages = [], resources = new Set(), bindings = new Map();
   const preparedLayouts = new Map();
-  let reserved = initialDraws;
+  let reserved = initialDraws, largestPacket = 0, drawCapacity = 0;
   let lastShared = null, allocator = null, runEnd = 0, runLimit = maxDraws;
   let allocatedBytes = 0, draws = 0, stoppedError = null, serial = Promise.resolve(), rejectStopped;
   let registering = 0, validation = Promise.resolve(), releaseDeviceLoss = null;
@@ -201,7 +201,12 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       allocator = candidate;
     }
     for (const {binding, page, group} of groups) binding.groups.set(page, group);
-    pages.push(...added); bindings.set(key, issued.value); return issued.value;
+    pages.push(...added); bindings.set(key, issued.value);
+    // A byte cap can admit fewer slices than reserved. Count only slots
+    // guaranteed to fit any registered packet, including alignment gaps.
+    largestPacket = Math.max(largestPacket, issued.value.size);
+    drawCapacity = Math.min(maxDraws, pages.reduce((n, page) => n + slots(page.size, largestPacket), 0));
+    return issued.value;
   }
   async function prepare(size, packet, capacity = reserved) {
     live();
@@ -241,6 +246,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
   }
   return Object.freeze({
     checkSize, checkPacketSize, prepareLayout, live, stopped,
+    get drawCapacity() { return drawCapacity; },
     reserveDraws(count) {
       if (!Number.isSafeInteger(count) || count < 1 || count > maxDraws) limit('Invalid uniform draw reservation');
       return enqueue(async () => {

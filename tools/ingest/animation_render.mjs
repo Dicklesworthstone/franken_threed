@@ -2412,6 +2412,12 @@ function array(value, length, label) {
   for (let i = 0; i < length; i++) finite(value[i], label);
   return value;
 }
+function validateViewport(value) {
+  array(value, 6, "Viewport");
+  if (value[0] < 0 || value[1] < 0 || value[2] < 0 || value[3] < 0 ||
+      value[4] < 0 || value[5] > 1 || value[4] > value[5])
+    fail("ANIMATION_RENDER_RANGE", "Invalid viewport");
+}
 function color(value, signed = false) {
   array(value, 4, "Linear RGBA color");
   for (let i = 0; i < 4; i++)
@@ -2498,7 +2504,7 @@ const RENDER_FRAME_KEYS = new Set([
   "viewProjection", "draws", "receiverPlanes", "loadOp", "loadOps", "storeOp", "depthLoadOp", "depthStoreOp",
   "clearColor", "clearColors", "clearDepth",
   "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
-  "clearAttachmentsBeforeScissor", "viewport", "scissor", "lighting", "shadow", "hizCull",
+  "clearAttachmentsBeforeScissor", "viewport", "drawViewports", "scissor", "lighting", "shadow", "hizCull",
   "environment", "fog", "aerialPerspective", "mipLodBias", "renderBundles", "clippingPlanes", "occlusion", "timestamp", "operations",
 ]);
 /** A private 16-byte clearcoat material snapshot. No GPU work or source ownership.
@@ -4445,6 +4451,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         clearStencilMask = 0xff,
         clearAttachmentsBeforeScissor = false,
         viewport = null,
+        drawViewports,
         scissor = null,
         lighting = null,
         shadow = null,
@@ -4508,18 +4515,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       array(viewProjection, 16, "View-projection matrix");
       if (!Array.isArray(draws) || draws.length > maxDraws)
         fail("ANIMATION_RENDER_LIMIT", "Draw list exceeds capacity");
-      if (viewport !== null) {
-        array(viewport, 6, "Viewport");
-        if (
-          viewport[0] < 0 ||
-          viewport[1] < 0 ||
-          viewport[2] < 0 ||
-          viewport[3] < 0 ||
-          viewport[4] < 0 ||
-          viewport[5] > 1 ||
-          viewport[4] > viewport[5]
-        )
-          fail("ANIMATION_RENDER_RANGE", "Invalid viewport");
+      if (viewport !== null) validateViewport(viewport);
+      if (drawViewports !== undefined) {
+        if (useBundles || !Array.isArray(drawViewports) || drawViewports.length !== draws.length)
+          fail("ANIMATION_RENDER_OPTIONS", "Per-draw viewports require one viewport per direct draw");
+        for (const value of drawViewports) validateViewport(value);
       }
       if (scissor !== null) {
         array(scissor, 4, "Scissor");
@@ -4650,6 +4650,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         usedCommands = i + 1;
         command.source = input?.source;
         command.cullIndirect = null;
+        if (drawViewports && !programRecord?.nodeProgram)
+          fail("ANIMATION_RENDER_OPTIONS", "Per-draw viewports require native node draws");
         if (programRecord?.nodeProgram) {
           keys(input, ["mesh", "first", "count", "instanceCount", "firstInstance", "nodeUniforms", "nodeResources", "nodeIndirect", "frontFaceCW", "nodeRangeCaptured", "source"], "node program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
@@ -5275,7 +5277,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         // Bundle keys record structural inputs only. Live uploads still precede
         // the consuming submit, including when presentation finishes this pass.
         submittedDrawCalls = encodeAnimationRenderSpans(pass, commands, draws.length, {
-          bindGroup: frameBindGroup, lightGroup: frameLightGroup, stride, instancing, queryIndices: queryPlan?.indices, operations: frame.operations,
+          bindGroup: frameBindGroup, lightGroup: frameLightGroup, stride, instancing, drawViewports, queryIndices: queryPlan?.indices, operations: frame.operations,
         }, useBundles && !aerialFrame && !hizCullPlan ? bundleCache : null);
         if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, pass);
         else pass.end();
@@ -5485,6 +5487,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     },
     get drawCount() {
       return drawCount;
+    },
+    get nodeDrawCapacity() {
+      return nodePrograms?.drawCapacity ?? 0;
     },
     get meshCount() {
       return records.size;
