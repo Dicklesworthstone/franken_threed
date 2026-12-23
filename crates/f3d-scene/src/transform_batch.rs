@@ -1,9 +1,8 @@
 //! Synchronous numeric transaction for guarded Three.js r186 descendant updates.
 //!
 //! The host retains object identity, alias checks, callback barriers and public
-//! publication. This module consumes its existing 51-double row layout, evaluates
-//! parent-before-child state, and returns owned results without touching public
-//! host objects.
+//! publication. Both row layouts evaluate parents before children and return
+//! owned results without touching public host objects.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -13,10 +12,13 @@ use f3d_math::{Matrix4, Quaternion, Vector3};
 /// Number of f64 values in one guarded transform row.
 pub const TRANSFORM_BATCH_STRIDE: usize = 51;
 
+/// Position, quaternion, scale and parent row for an automatic update.
+pub const AUTOMATIC_TRANSFORM_STRIDE: usize = 11;
+
 /// A malformed transaction; no partial result is returned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransformBatchError {
-    /// The state length is not a multiple of the row stride.
+    /// The state is malformed or its result does not fit in memory.
     StateLength {
         /// Observed number of f64 values.
         length: usize,
@@ -43,10 +45,7 @@ pub enum TransformBatchError {
 impl fmt::Display for TransformBatchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::StateLength { length } => write!(
-                f,
-                "transform state length {length} is not a multiple of {TRANSFORM_BATCH_STRIDE}"
-            ),
+            Self::StateLength { length } => write!(f, "invalid transform batch length {length}"),
             Self::ParentLength { length } => {
                 write!(f, "parent matrix needs 16 values, got {length}")
             }
@@ -66,6 +65,53 @@ fn matrix(values: &[f64]) -> Matrix4 {
     let mut elements = [0.0; 16];
     elements.copy_from_slice(values);
     Matrix4::from_elements(elements)
+}
+
+fn compose(trs: &[f64]) -> Matrix4 {
+    let mut local = Matrix4::identity();
+    local.compose(
+        &Vector3::new(trs[0], trs[1], trs[2]),
+        &Quaternion::new(trs[3], trs[4], trs[5], trs[6]),
+        &Vector3::new(trs[7], trs[8], trs[9]),
+    );
+    local
+}
+
+/// Evaluates complete automatic, pivot-free subtrees. The caller proves both
+/// automatic flags. Composition always marks the world dirty, so the incoming
+/// force and previous matrices have no effect on any row.
+///
+/// Each input has XYZ, XYZW, XYZ and an earlier row index (-1 for the external
+/// parent). Each result has 16 local then 16 world elements, both column-major.
+/// No affine assumption is made about the external parent.
+pub fn update_automatic_transforms(
+    state: &[f64],
+    parent: &[f64],
+) -> Result<Vec<f64>, TransformBatchError> {
+    const STRIDE: usize = AUTOMATIC_TRANSFORM_STRIDE;
+    validate_rows(state, parent, STRIDE, 10)?;
+    let count = state.len() / STRIDE;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(count * 32)
+        .map_err(|_| TransformBatchError::StateLength {
+            length: state.len(),
+        })?;
+    for row in state.chunks_exact(STRIDE) {
+        let local = compose(row);
+        let p = row[10];
+        let parent = if p < 0.0 {
+            matrix(parent)
+        } else {
+            let offset = p as usize * 32 + 16;
+            matrix(&output[offset..offset + 16])
+        };
+        let mut world = Matrix4::zero();
+        world.multiply_matrices(&parent, &local);
+        output.extend_from_slice(&local.elements);
+        output.extend_from_slice(&world.elements);
+    }
+    Ok(output)
 }
 
 /// Evaluates the numeric portion of pinned `updateMatrixWorld` / `updateWorldMatrix`.
@@ -104,7 +150,16 @@ pub fn update_transform_batch_owned(
 }
 
 fn validate(state: &[f64], parent: &[f64]) -> Result<(), TransformBatchError> {
-    if state.len() % TRANSFORM_BATCH_STRIDE != 0 {
+    validate_rows(state, parent, TRANSFORM_BATCH_STRIDE, 45)
+}
+
+fn validate_rows(
+    state: &[f64],
+    parent: &[f64],
+    stride: usize,
+    parent_field: usize,
+) -> Result<(), TransformBatchError> {
+    if state.len() % stride != 0 {
         return Err(TransformBatchError::StateLength {
             length: state.len(),
         });
@@ -114,13 +169,15 @@ fn validate(state: &[f64], parent: &[f64]) -> Result<(), TransformBatchError> {
             length: parent.len(),
         });
     }
-    for (row, values) in state.chunks_exact(TRANSFORM_BATCH_STRIDE).enumerate() {
-        for field in [0, 1, 2, 46, 47] {
-            if values[field] != 0.0 && values[field] != 1.0 {
-                return Err(TransformBatchError::Flag { row, field });
+    for (row, values) in state.chunks_exact(stride).enumerate() {
+        if stride == TRANSFORM_BATCH_STRIDE {
+            for field in [0, 1, 2, 46, 47] {
+                if values[field] != 0.0 && values[field] != 1.0 {
+                    return Err(TransformBatchError::Flag { row, field });
+                }
             }
         }
-        let p = values[45];
+        let p = values[parent_field];
         if p != -1.0 && (!p.is_finite() || p < 0.0 || p as usize >= row || (p as usize) as f64 != p)
         {
             return Err(TransformBatchError::Parent { row });
@@ -139,17 +196,7 @@ fn evaluate(mut output: Vec<f64>, parent: &[f64], force: bool) -> Vec<f64> {
         };
         let mut child_force = parent_base.map_or(force, |offset| output[offset + 46] == 1.0);
         if output[base] == 1.0 {
-            let mut local = Matrix4::identity();
-            local.compose(
-                &Vector3::new(output[base + 3], output[base + 4], output[base + 5]),
-                &Quaternion::new(
-                    output[base + 6],
-                    output[base + 7],
-                    output[base + 8],
-                    output[base + 9],
-                ),
-                &Vector3::new(output[base + 10], output[base + 11], output[base + 12]),
-            );
+            let mut local = compose(&output[base + 3..base + 13]);
             if output[base + 47] == 1.0 {
                 let [px, py, pz] = [output[base + 48], output[base + 49], output[base + 50]];
                 let te = &mut local.elements;
@@ -200,6 +247,47 @@ mod tests {
 
     fn bits(values: &[f64]) -> Vec<u64> {
         values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    #[test]
+    fn automatic_matrices_match_full_rows_with_projective_parent_and_siblings() {
+        let mut parent = translation(-1.0, 4.0, 0.5);
+        parent[3] = -0.25;
+        parent[15] = 2.0;
+        for x in [-0.0, -5.0, 1e16, f64::INFINITY, f64::NAN] {
+            let mut rows = [row(-1.0), row(0.0), row(0.0), row(1.0), row(-1.0)];
+            rows[0][3..13].copy_from_slice(&[x, -0.0, 3.0, 1.0, -0.3, 0.0, 2.0, -1.0, 0.0, 1.5]);
+            rows[1][4] = -3.0;
+            rows[2][3] = 2.0;
+            let mut packed = Vec::new();
+            for row in &rows {
+                packed.extend_from_slice(&row[3..13]);
+                packed.push(row[45]);
+            }
+            let matrices = update_automatic_transforms(&packed, &parent).unwrap();
+            for force in [false, true] {
+                let full = update_transform_batch(&rows.concat(), &parent, force).unwrap();
+                for (i, row) in full.chunks_exact(TRANSFORM_BATCH_STRIDE).enumerate() {
+                    assert_eq!(bits(&row[13..45]), bits(&matrices[i * 32..(i + 1) * 32]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_transform_layout_rejects_invalid_tail_and_forward_parent() {
+        let mut rows = [0.0; 22];
+        rows[10] = -1.0;
+        let parent = [0.0; 16];
+        assert!(update_automatic_transforms(&rows[..21], &parent).is_err());
+        assert!(update_automatic_transforms(&rows, &parent[..15]).is_err());
+        for p in [-2.0, 0.5, 1.0, f64::NAN, f64::INFINITY] {
+            rows[21] = p;
+            assert_eq!(
+                update_automatic_transforms(&rows, &parent),
+                Err(TransformBatchError::Parent { row: 1 })
+            );
+        }
     }
 
     #[test]
