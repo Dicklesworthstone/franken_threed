@@ -7,7 +7,7 @@
 - **Total manifest symbol records:** 3647
 - **Mapped records:** 3647
 - **Unmapped (blocking):** 0
-- **Intrinsic native-backend records:** 129
+- **Intrinsic native-backend records:** 32
 - **Vendored `examples/jsm/libs/` entries:** 18
 - **External CDN import-map packages in examples:** 25
 
@@ -25,8 +25,8 @@
 | `materials-render-state` | 16 | 33 | 0 | 14 / 19 | `general-webgpu` | webgpu-or-webgl2 |
 | `physical-shading-color` | 8 | 18 | 0 | 15 / 3 | `general-webgpu` | webgpu-or-webgl2 |
 | `lights-environments-shadows` | 53 | 63 | 0 | 12 / 51 | `general-webgpu` | webgpu-or-webgl2 |
-| `textures-media` | 21 | 28 | 0 | 15 / 13 | `general-webgpu` | dom-canvas, gpu-compressed-texture-format, html-media-decode, image-or-video-decode, webgpu-or-webgl2 |
-| `webgl-renderer-contract` | 46 | 47 | 47 | 7 / 40 | `exact-backend-when-native-observed` | webgl2 |
+| `textures-media` | 21 | 28 | 1 | 15 / 13 | `general-webgpu` | dom-canvas, gpu-compressed-texture-format, html-media-decode, image-or-video-decode, webgl2, webgpu-or-webgl2 |
+| `webgl-renderer-contract` | 46 | 47 | 26 | 7 / 40 | `exact-backend-when-native-observed` | webgl2 |
 | `modern-renderer-backends` | 108 | 166 | 0 | 0 / 166 | `general-or-specialized-webgpu` | webgpu |
 | `tsl-nodes-compute` | 311 | 1094 | 0 | 3 / 1091 | `general-webgpu` | webgpu |
 | `legacy-dynamic-shaders` | 187 | 224 | 0 | 6 / 218 | `general-webgpu-program-or-exact-backend` | webgpu-or-webgl2 |
@@ -38,9 +38,9 @@
 | `controls-interaction` | 15 | 17 | 0 | 0 / 17 | `retained-js` | dom-pointer-keyboard-events |
 | `alternate-renderers` | 4 | 13 | 0 | 0 / 13 | `retained-js` | dom-css-or-svg |
 | `audio-live-media` | 6 | 6 | 0 | 5 / 1 | `retained-js` | network-or-file-input, optional-media-devices, webaudio-activation |
-| `webxr-ar-vr` | 17 | 20 | 16 | 0 / 20 | `retained-js-and-exact-backend-fallback` | secure-context, webxr-device |
+| `webxr-ar-vr` | 17 | 20 | 4 | 0 / 20 | `retained-js-and-exact-backend-fallback` | secure-context, webgl2, webxr-device |
 | `misc-addons-physics` | 59 | 117 | 0 | 20 / 97 | `retained-js-or-specialized-wasm` | none |
-| `inspector-tooling-editor` | 51 | 116 | 65 | 0 / 116 | `retained-js-with-observer-hooks` | dom-ui |
+| `inspector-tooling-editor` | 51 | 116 | 0 | 0 / 116 | `retained-js-with-observer-hooks` | dom-canvas, dom-ui |
 | `deployment-workers-env` | 5 | 5 | 0 | 0 / 5 | `retained-js-or-browser-adapter` | optional-shared-array-buffer, optional-worker-offscreen-canvas, worker-or-offscreen-canvas |
 
 ## 2. Vendored Libraries (`examples/jsm/libs/`)
