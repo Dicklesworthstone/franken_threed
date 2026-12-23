@@ -204,7 +204,8 @@ test("inspect locates guarded update candidates without claiming emission or exe
     label: ${rotate}
     ${rotate.replaceAll("root.", "globalList.")}
     ${rotate.replace("0.25;", "0.25;observe(obj);")}
-  }</script><script type="module">function opaque(root){${rotate} eval("x");}</script>`;
+  }</script><script type="module">function opaque(root){${rotate} eval("x");}</script>
+  <script type="module">function intercepted(root){root.updateMatrixWorld=hook; ${rotate}}</script>`;
   fs.writeFileSync(path.join(cwd, "app.html"), source);
   const report = JSON.parse(run(cwd, ["inspect", ...args]));
   assert.equal(report.header.analysis_only, true);
@@ -222,12 +223,20 @@ test("inspect locates guarded update candidates without claiming emission or exe
   assert.equal(b.line, 2);
   assert.equal(b.column, 4);
   assert.equal(b.fallback, "original-loop-before-publication");
-  assert.match(run(cwd, ["inspect", "app.html"]), /Guarded update candidates[\s\S]*euler[\s\S]*instanced-matrix/);
+  const [hit] = report.update_refusals;
+  assert.equal(report.update_refusals.length, 1);
+  assert.equal(hit.reason, "replaced-method");
+  assert.equal(source.slice(hit.start, hit.end), "root.updateMatrixWorld=hook");
+  assert.equal(hit.loop_start, source.lastIndexOf(rotate));
+  const summary = run(cwd, ["inspect", "app.html"]);
+  assert.match(summary, /Guarded update candidates[\s\S]*euler[\s\S]*instanced-matrix/);
+  assert.match(summary, /euler loop at offset \d+ stays in JavaScript \(replaced-method\)/);
   const {application, ...analysis} = JSON.parse(run(cwd, ["build", ...args, "--out", "dist"]));
   assert.deepEqual(analysis, report);
   assert.equal(application.runtime_execution, "unobserved");
-  assert.deepEqual(JSON.parse(run(cwd, ["explain", application.report, "--format", "json"])).update_candidates,
-    report.update_candidates);
+  const explained = JSON.parse(run(cwd, ["explain", application.report, "--format", "json"]));
+  assert.deepEqual(explained.update_candidates, report.update_candidates);
+  assert.deepEqual(explained.update_refusals, report.update_refusals);
 });
 
 test("inspection and emission use the same erasable TypeScript sources", async () => {
