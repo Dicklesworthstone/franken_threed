@@ -4,15 +4,36 @@
  * (Plan §15.3–§15.6, §16.6; Bead F3D-03.3).
  */
 import { createHash } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findChromeBinary } from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
+import { buildInstrumentedExample } from '../../tests/e2e/webgpu_renderer/offscreen_lane_validate.mjs';
+import { validateH2State } from '../../tests/e2e/webgpu_renderer/h2_reference_probe.mjs';
+import { findInspectorControl } from '../../tests/e2e/h1/h1_interaction_helper.mjs';
+import { acquireReservedDeviceLock, evaluateReservedDevicePolicy } from './reserved_device_check.mjs';
+import { probeChromeCapabilities } from './probe_capabilities_cdp.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const COMMIT = '148ef33ecb6d2502ff796d4554abd1549c95d519';
+
+function headline(repoRoot) {
+  const text = fs.readFileSync(path.join(repoRoot, 'benchmarks/headline.toml'), 'utf8');
+  if (!text.includes(`upstream_source_commit = "${COMMIT}"`)) throw new Error('Wrong r186 source pin');
+  const byId = new Map();
+  for (const section of text.split(/^\[\[cases\]\]$/m).slice(1)) {
+    const {id, entry, blob_sha1} = Object.fromEntries([...section.matchAll(/^(id|entry|blob_sha1) = "([^"]+)"$/gm)]
+      .map(([, key, value]) => [key, value]));
+    if (!/^H[1-8]$/.test(id) || byId.has(id) || !entry || !blob_sha1) throw new Error('Invalid headline case');
+    byId.set(id, {entry, blob_sha1});
+  }
+  if (byId.size !== 8) throw new Error('Expected all eight frozen headline cases');
+  return byId;
+}
 
 export const ALLOWED_R1_TRANSFORMS = Object.freeze([
   'compile-warmup',
@@ -46,8 +67,11 @@ export function gitBlobSha1(bytes) {
 export function validateManifestObject(manifest, { repoRoot = REPO_ROOT } = {}) {
   const errors = [];
   if (!manifest || typeof manifest !== 'object') return ['manifest must be an object'];
-  if (!['H1', 'H2', 'H7', 'H8'].includes(manifest.case_id)) {
+  const expected = headline(repoRoot).get(manifest.case_id);
+  if (!expected) {
     errors.push(`unexpected case_id: ${manifest.case_id}`);
+  } else if (expected.entry !== manifest.r0_entry || expected.blob_sha1 !== manifest.r0_blob_sha1) {
+    errors.push(`R0 entry or pin differs from the frozen corpus for ${manifest.case_id}`);
   }
   const r0Abs = manifest.r0_entry ? path.resolve(repoRoot, manifest.r0_entry) : null;
   if (!r0Abs || !fs.existsSync(r0Abs)) {
@@ -97,18 +121,23 @@ export function validateManifestObject(manifest, { repoRoot = REPO_ROOT } = {}) 
   return errors;
 }
 
-export function validateReferenceManifests({ repoRoot = REPO_ROOT } = {}) {
-  const cases = ['H1', 'H2', 'H7', 'H8'];
+export function validateReferenceManifests({ repoRoot = REPO_ROOT, caseIds } = {}) {
+  const corpus = headline(repoRoot);
+  const cases = caseIds ?? [...corpus.keys()];
+  if (!cases.length || new Set(cases).size !== cases.length || cases.some(id => !corpus.has(id)))
+    throw new Error('Expected unique case IDs from benchmarks/headline.toml');
   const results = [];
   const allErrors = [];
+  const missing = [];
   for (const id of cases) {
     const manifestPath = path.join(repoRoot, 'benchmarks/references', id, 'r1.manifest.json');
     if (!fs.existsSync(manifestPath)) {
-      allErrors.push(`missing manifest: ${manifestPath}`);
+      missing.push(id);
       continue;
     }
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
     const errors = validateManifestObject(manifest, { repoRoot });
+    if (manifest.case_id !== id) errors.push(`Expected ${id} in ${manifestPath}`);
     const r0Abs = path.resolve(repoRoot, manifest.r0_entry);
     const r1Abs = manifest.r1_entry ? path.resolve(repoRoot, manifest.r1_entry) : null;
     results.push({
@@ -121,7 +150,8 @@ export function validateReferenceManifests({ repoRoot = REPO_ROOT } = {}) {
     });
     allErrors.push(...errors);
   }
-  return { valid: allErrors.length === 0, errors: allErrors, cases: results };
+  return { valid: allErrors.length === 0, complete: !missing.length && !allErrors.length,
+    missing, errors: allErrors, cases: results };
 }
 
 /**
@@ -132,7 +162,9 @@ export function validateReferenceManifests({ repoRoot = REPO_ROOT } = {}) {
  */
 export function selectReferenceConfiguration(candidates) {
   const tierRank = { R0: 0, R1: 1, R2: 2 };
-  const eligible = candidates.filter(c => c.eligible === true && Number.isFinite(c.median_fps) && Number.isFinite(c.ci_low) && Number.isFinite(c.ci_high));
+  const eligible = candidates.filter(c => Object.hasOwn(tierRank, c.tier) && c.eligible === true &&
+    [c.median_fps, c.ci_low, c.ci_high].every(n => Number.isFinite(n) && n > 0) &&
+    c.ci_low <= c.median_fps && c.median_fps <= c.ci_high);
   if (eligible.length === 0) {
     return { selected: null, reason: 'No eligible configuration passed equivalence & timing.' };
   }
@@ -149,7 +181,8 @@ export function selectReferenceConfiguration(candidates) {
       reason: `${best.tier} (${best.median_fps} fps, 95% CI [${best.ci_low}, ${best.ci_high}]) strictly exceeds runner-up ${runnerUp.tier} (${runnerUp.median_fps} fps, 95% CI [${runnerUp.ci_low}, ${runnerUp.ci_high}]) with non-overlapping 95% CIs.`,
     };
   }
-  const simplest = [...eligible].sort((a, b) => (tierRank[a.tier] ?? 9) - (tierRank[b.tier] ?? 9))[0];
+  const simplest = eligible.filter(c => c.ci_high >= best.ci_low)
+    .sort((a, b) => tierRank[a.tier] - tierRank[b.tier])[0];
   return {
     selected: simplest.tier,
     reason: `95% CIs overlap (${best.tier} [${best.ci_low}, ${best.ci_high}] vs ${runnerUp.tier} [${runnerUp.ci_low}, ${runnerUp.ci_high}]); tie-breaking to simpler configuration ${simplest.tier} per calibration-v1.md.`,
@@ -162,7 +195,7 @@ function median(arr) {
   return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
 }
 
-function bootstrapMedianCI(values, resamples = 1000) {
+function bootstrapMedianCI(values, resamples = 4000) {
   if (values.length === 0) return { median: null, ci_low: null, ci_high: null };
   let seed = 0x1337c0de;
   const rand = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 0x100000000; };
@@ -174,108 +207,108 @@ function bootstrapMedianCI(values, resamples = 1000) {
   }
   meds.sort((a, b) => a - b);
   return {
-    median: +median(values).toFixed(2),
-    ci_low: +meds[Math.floor(0.025 * resamples)].toFixed(2),
-    ci_high: +meds[Math.floor(0.975 * resamples)].toFixed(2),
+    median_fps: median(values),
+    ci_low: meds[Math.floor(0.025 * resamples)],
+    ci_high: meds[Math.floor(0.975 * resamples)],
   };
 }
 
-const DETERMINISTIC_PRELOAD = `(() => {
-  let state = 0x51a7f3d >>> 0;
-  Math.random = () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(state ^ (state >>> 15), 1 | state);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-  const realNow = performance.now.bind(performance);
-  const startRealNow = realNow();
-  window.__f3dRealNow = realNow;
-  let pendingFetches = 0;
-  let lastFetchDoneAt = 0;
-  const origFetch = window.fetch.bind(window);
-  window.fetch = (...args) => {
-    pendingFetches++;
-    return origFetch(...args).finally(() => {
-      pendingFetches = Math.max(0, pendingFetches - 1);
-      if (pendingFetches === 0) lastFetchDoneAt = realNow();
-    });
-  };
-  let appMs = 0;
-  let frameCount = 0;
-  window.__f3dFrameCount = () => frameCount;
-  window.__f3dFreezeAtFrame = 0;
-  const origRaf = window.requestAnimationFrame.bind(window);
-  Object.defineProperty(performance, 'now', { configurable: true, writable: true, value: () => appMs });
-  Date.now = () => Math.floor(1700000000000 + appMs);
-  window.requestAnimationFrame = (cb) => {
-    const tick = () => {
-      if (window.__f3dFreezeAtFrame > 0 && frameCount >= window.__f3dFreezeAtFrame) return;
-      const now = realNow();
-      const settled = (now - startRealNow) >= 3500
-        && pendingFetches === 0
-        && (lastFetchDoneAt === 0 || (now - lastFetchDoneAt) >= 1200)
-        && Boolean(document.querySelector('canvas'));
-      if (!settled) {
-        origRaf(tick);
-        return;
-      }
-      frameCount++;
-      appMs = frameCount * (1000 / 60);
-      cb(appMs);
-    };
-    return origRaf(tick);
-  };
-})();`;
+// Runs inside the pinned application. Its clock is deterministic. Elapsed
+// time must come from the real clock captured by the offscreen lane.
+async function runHalf(id, check, findControl, validateH2) {
+  const {measureCompletedFrames, completeWebGPU, completeWebGL2} = await import('/__lane__/completion_lane.mjs');
+  const app = window.__laneApp ?? window.h2Reference;
+  const {renderer, THREE} = app;
+  await (app.ready ?? app.assets);
+  if (document.hidden) throw new Error('Hidden reference document');
+  const {width, height} = renderer.domElement;
+  if (width !== 640 || height !== 480) throw new Error('Unexpected reference dimensions');
+  const gpu = id !== 'H2';
+  if (gpu) await renderer.init();
+  const device = renderer.backend?.device;
+  const gl = gpu ? null : renderer.getContext();
+  const errors = [];
+  if (gpu) {
+    if (!device || device.adapterInfo?.isFallbackAdapter !== false) throw new Error('Unconfirmed hardware WebGPU device');
+    device.addEventListener('uncapturederror', e => errors.push(e.error.message));
+  } else if (!(gl instanceof WebGL2RenderingContext)) throw new Error('Missing WebGL2');
+  const debug = gl?.getExtension('WEBGL_debug_renderer_info');
+  const adapter = gpu ? [device.adapterInfo.vendor, device.adapterInfo.architecture]
+    : [debug && gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)];
+  if (!adapter[0] || /swiftshader|llvmpipe|software/i.test(adapter[0])) throw new Error('Unconfirmed hardware adapter');
+  const target = gpu ? new THREE.RenderTarget(width, height, {
+    colorSpace: THREE.NoColorSpace, samples: renderer.samples || 0, depthBuffer: true, stencilBuffer: false,
+  }) : app.offscreen();
+  if (gpu) renderer.setOutputRenderTarget(target);
+  const controls = id === 'H1' ? ['dynamic', 'render bundle', 'webgpu'].map(label => {
+    const input = findControl(document, label).checkbox;
+    if (!input) throw new Error('Missing Inspector control ' + label);
+    if (label === 'dynamic' && !input.checked) input.click();
+    if (!input.checked) throw new Error('Inactive Inspector control ' + label);
+    return label;
+  }) : Array.from(document.querySelectorAll('.lil-gui button, .lil-gui .name, .list-item-row'), e => e.textContent.trim());
+  const initial = id === 'H1' ? app.state() : null;
+  const complete = () => gpu ? completeWebGPU(device) : completeWebGL2(gl);
+  let frames = 0;
+  const update = () => { window.__f3dClock.advance(); app.step(); frames++; };
+  const checkpoints = [];
+  const lane = {update, complete, now: window.__f3dClock.realNow, api: gpu ? 'webgpu' : 'webgl2'};
+  let measured, warmup;
+  if (check) {
+    for (let f = 1; f <= 4; f++) {
+      update();
+      await complete();
+      if (f === 3) continue;
+      const data = new Uint8Array(width * height * 4);
+      if (gpu) data.set(new Uint8Array(await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height)));
+      else await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height, data);
+      let binary = '';
+      for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
+      checkpoints.push({frame: f, pixels: btoa(binary), state: app.state()});
+    }
+  } else {
+    warmup = await measureCompletedFrames({...lane, frames: 16, checkOnly: true});
+    measured = await measureCompletedFrames({...lane, frames: 60, trace: true});
+  }
+  const state = app.state();
+  if (id === 'H2') validateH2(state, frames);
+  if (id === 'H1' && (!state.dynamic || !state.webgpu || !state.renderBundle || state.count !== 4000 ||
+      state.rotations.length !== 4000 || state.rotations.some((r, i) => r[0] === initial.rotations[i][0]) ||
+      !state.instances.some((v, i) => v !== initial.instances[i]))) throw new Error('H1 did not advance the dynamic workload');
+  if (errors.length || gl?.isContextLost() || (gl && gl.getError() !== gl.NO_ERROR)) throw new Error('GPU failure ' + errors);
+  return {frames, width, height, adapter, controls, dynamic: state.dynamic, warmup, measured, checkpoints};
+}
 
-async function comparePngBase64InChrome(send, pngA, pngB, channelTol = 4) {
-  const ev = await send('Runtime.evaluate', {
-    expression: `(async () => {
-      const load = b64 => new Promise((res, rej) => {
-        const img = new Image();
-        img.onload = () => res(img);
-        img.onerror = rej;
-        img.src = 'data:image/png;base64,' + b64;
-      });
-      const [a, b] = await Promise.all([load(${JSON.stringify(pngA)}), load(${JSON.stringify(pngB)})]);
-      if (a.width !== b.width || a.height !== b.height) return { ok: false, reason: 'size mismatch', a: [a.width, a.height], b: [b.width, b.height] };
-      const c = document.createElement('canvas'); c.width = a.width; c.height = a.height;
-      const ctx = c.getContext('2d');
-      ctx.drawImage(a, 0, 0); const da = ctx.getImageData(0, 0, a.width, a.height).data;
-      ctx.clearRect(0, 0, a.width, a.height);
-      ctx.drawImage(b, 0, 0); const db = ctx.getImageData(0, 0, a.width, a.height).data;
-      let maxDiff = 0, overTol = 0, sumDiff = 0, nonZero = 0;
-      const pixels = a.width * a.height;
-      for (let i = 0; i < da.length; i += 4) {
-        if (da[i] || da[i+1] || da[i+2]) nonZero++;
-        const d = Math.max(Math.abs(da[i]-db[i]), Math.abs(da[i+1]-db[i+1]), Math.abs(da[i+2]-db[i+2]));
-        if (d > maxDiff) maxDiff = d;
-        if (d > ${channelTol}) overTol++;
-        sumDiff += d;
-      }
-      return {
-        ok: nonZero > 0 && (overTol / pixels) <= 0.001,
-        width: a.width, height: a.height, pixels, nonZero,
-        maxChannelDiff: maxDiff,
-        pixelsOverTol: overTol,
-        fractionOverTol: +(overTol / pixels).toFixed(6),
-        meanChannelDiff: +(sumDiff / pixels).toFixed(4),
-      };
-    })()`,
-    awaitPromise: true,
-    returnByValue: true,
+export function compareReferenceChecks(a, b) {
+  const n = a.width * a.height;
+  const checkpoints = [1, 2, 4].map((frame, i) => {
+    const x = a.checkpoints[i], y = b.checkpoints[i];
+    if (x?.frame !== frame || y?.frame !== frame) return {frame, ok: false, reason: 'missing checkpoint'};
+    const left = Buffer.from(x.pixels, 'base64'), right = Buffer.from(y.pixels, 'base64');
+    if (left.length !== n * 4 || right.length !== n * 4) return {frame, ok: false, reason: 'size mismatch'};
+    let over = 0, max = 0;
+    const colors = new Set();
+    for (let p = 0; p < left.length; p += 4) {
+      if (colors.size < 8) colors.add(left.readUIntLE(p, 3));
+      const diff = Math.max(...[0, 1, 2, 3].map(k => Math.abs(left[p + k] - right[p + k])));
+      if (diff > 4) over++;
+      max = Math.max(max, diff);
+    }
+    const state = isDeepStrictEqual(x.state, y.state);
+    return {frame, state, pixels_over_4: over, max_channel_diff: max,
+      ok: state && colors.size >= 8 && over / n <= 0.001};
   });
-  return ev.result?.value;
+  const controls = isDeepStrictEqual(a.controls, b.controls);
+  return {checkpoints, controls, ok: controls && a.width === b.width && a.height === b.height &&
+    isDeepStrictEqual(a.adapter, b.adapter) && checkpoints.every(c => c.ok)};
 }
 
-async function runExampleInChrome({ baseUrl, urlPath, query = '', blocks = 3, framesPerBlock = 20, deterministicEquivFrame = 0 }) {
+async function withChrome(work) {
   const chromeBin = findChromeBinary();
   const profileDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'f3d_refcal_'));
-  const targetUrl = `${baseUrl}${urlPath}${query}`;
   const proc = spawn(chromeBin, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profileDir}`,
-    '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu',
-    '--window-size=320,240', 'about:blank',
+    '--no-first-run', '--no-default-browser-check', '--window-size=640,480', 'about:blank',
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
   let browserWs;
   try {
@@ -317,71 +350,30 @@ async function runExampleInChrome({ baseUrl, urlPath, query = '', blocks = 3, fr
     await send('Page.enable');
     await send('Runtime.enable');
     await send('Emulation.setDeviceMetricsOverride', { width: 640, height: 480, deviceScaleFactor: 1, mobile: false });
-    if (deterministicEquivFrame > 0) {
-      await send('Page.addScriptToEvaluateOnNewDocument', {
-        source: `${DETERMINISTIC_PRELOAD}\nwindow.__f3dFreezeAtFrame = ${deterministicEquivFrame};`,
-      });
-    }
-    await send('Page.navigate', { url: targetUrl });
-    if (deterministicEquivFrame > 0) {
-      await send('Runtime.evaluate', {
-        expression: `new Promise((resolve, reject) => {
-          const deadline = window.__f3dRealNow() + 20000;
-          const poll = () => {
-            if (window.__f3dFrameCount() >= ${deterministicEquivFrame}) return setTimeout(() => resolve(true), 120);
-            if (window.__f3dRealNow() > deadline) return reject(new Error('deterministic checkpoint timeout'));
-            setTimeout(poll, 30);
-          };
-          poll();
-        })`,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-      const shot = await send('Page.captureScreenshot', { format: 'png' });
-      ws.close();
-      return { ok: errors.length === 0 && Boolean(shot?.data), errors, pngBase64: shot?.data ?? null };
-    }
-    // Wait for canvas mount & warmup
-    await new Promise(r => setTimeout(r, 1400));
-    const blockFps = [];
-    for (let b = 0; b < blocks; b++) {
-      const ev = await send('Runtime.evaluate', {
-        expression: `new Promise(resolve => {
-          const t0 = performance.now();
-          let n = 0;
-          function tick(now) {
-            n++;
-            if (n >= ${framesPerBlock}) {
-              const ms = Math.max(now - t0, 0.1);
-              resolve({ frames: n, elapsedMs: ms, fps: +(n * 1000 / ms).toFixed(2), canvasCount: document.querySelectorAll('canvas').length });
-            } else {
-              requestAnimationFrame(tick);
-            }
-          }
-          requestAnimationFrame(tick);
-        })`,
-        awaitPromise: true,
-        returnByValue: true,
-      });
-      const v = ev.result?.value;
-      if (v && Number.isFinite(v.fps)) blockFps.push(v.fps);
-    }
-    const metaEv = await send('Runtime.evaluate', {
-      expression: `(() => {
-        const c = document.querySelector('canvas');
-        return { hasCanvas: Boolean(c), width: c?.width ?? 0, height: c?.height ?? 0 };
-      })()`,
-      returnByValue: true,
-    });
-    ws.close();
-    const stats = bootstrapMedianCI(blockFps);
-    return {
-      ok: errors.length === 0 && Boolean(metaEv.result?.value?.hasCanvas) && blockFps.length === blocks,
-      errors,
-      canvas: metaEv.result?.value ?? null,
-      block_fps: blockFps,
-      ...stats,
+    const run = async (id, url, check) => {
+      errors.length = 0;
+      const nav = await send('Page.navigate', {url});
+      if (nav.errorText) throw new Error(nav.errorText);
+      const deadline = Date.now() + 60_000;
+      for (;;) {
+        const ev = await send('Runtime.evaluate', {returnByValue: true,
+          expression: `location.href === ${JSON.stringify(url)} && Boolean(window.__laneApp ?? window.h2Reference)`});
+        if (errors.length) throw new Error(errors.join('\n'));
+        if (ev.result?.value) break;
+        if (Date.now() > deadline) throw new Error('Timed out waiting for ' + url);
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+      const ev = await send('Runtime.evaluate', {awaitPromise: true, returnByValue: true,
+        expression: `(${runHalf})(${JSON.stringify(id)}, ${check}, ${findInspectorControl}, ${validateH2State})`});
+      if (ev.exceptionDetails) throw new Error(ev.exceptionDetails.exception?.description ?? ev.exceptionDetails.text);
+      if (errors.length) throw new Error(errors.join('\n'));
+      return ev.result.value;
     };
+    try {
+      return await work(run, (await send('Browser.getVersion')).product);
+    } finally {
+      ws.close();
+    }
   } finally {
     try { browserWs?.send(JSON.stringify({ id: 9999, method: 'Browser.close', params: {} })); } catch {}
     try { browserWs?.close(); } catch {}
@@ -391,59 +383,107 @@ async function runExampleInChrome({ baseUrl, urlPath, query = '', blocks = 3, fr
   }
 }
 
-async function diffPngPair(pngA, pngB) {
-  const chromeBin = findChromeBinary();
-  const profileDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'f3d_refdiff_'));
-  const proc = spawn(chromeBin, [
-    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profileDir}`,
-    '--no-first-run', '--no-default-browser-check', 'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let browserWs;
-  try {
-    const wsUrl = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Chrome diff timeout')), 15000); t.unref();
-      let buf = '';
-      proc.stderr.on('data', c => { buf += c.toString(); const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/); if (m) { clearTimeout(t); resolve(m[1]); } });
-    });
-    const port = new URL(wsUrl).port;
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const page = targets.find(t => t.type === 'page');
-    browserWs = new WebSocket(wsUrl);
-    await new Promise((r, j) => { browserWs.onopen = r; browserWs.onerror = j; });
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-    let seq = 1; const pend = new Map();
-    ws.onmessage = ev => { const m = JSON.parse(ev.data); if (m.id && pend.has(m.id)) { const { res, rej } = pend.get(m.id); pend.delete(m.id); if (m.error) rej(new Error(m.error.message)); else res(m.result); } };
-    const send = (method, params = {}) => new Promise((res, rej) => { const id = seq++; pend.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params })); });
-    await send('Runtime.enable');
-    const diff = await comparePngBase64InChrome(send, pngA, pngB, 4);
-    ws.close();
-    return diff;
-  } finally {
-    try { browserWs?.send(JSON.stringify({ id: 9999, method: 'Browser.close', params: {} })); } catch {}
-    try { browserWs?.close(); } catch {}
-    if (proc.exitCode === null) proc.kill('SIGTERM');
-    proc.unref();
-  }
+function pairedInterval(c, browser, stratum, pairs) {
+  const config = {width: 640, height: 480, dpr_x100: 100, max_in_flight: 2, browser,
+    upstream_commit: COMMIT, example_blob: c.r0_sha1, visual_preset: 'parity', is_fallback_adapter: false};
+  const blocks = pairs.map(({index, order, halves: [a, b]}) => {
+    const [ref, alt] = order === 'ref-first' ? [a, b] : [b, a];
+    return {block_index: index, order, warmup_frames: 16,
+      ref_completed_frames: ref.measured.completedFrames, ref_elapsed_ms: ref.measured.elapsedMs,
+      cand_completed_frames: alt.measured.completedFrames, cand_elapsed_ms: alt.measured.elapsedMs};
+  });
+  const batch_label = 'reference-only-calibration';
+  const dataset = {diagnostic: true, batch_label, stratum, required_cells: [c.case_id],
+    cells: [{cell_id: c.case_id, blocks, reference_config: {...config, route: 'R0'},
+      candidate_config: {...config, route: pairs[0].halves[1].tier}}]};
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-ref-pairs-')), 'pairs.json');
+  fs.writeFileSync(file, JSON.stringify(dataset), {flag: 'wx'});
+  const proc = spawnSync(process.env.F3D_BIN || 'f3d', ['bench', 'analyze', file, '--batch', batch_label],
+    {encoding: 'utf8', timeout: 30000});
+  if (proc.error || proc.status !== 0) throw proc.error ?? new Error(proc.stderr);
+  const result = JSON.parse(proc.stdout, (k, v, ctx) => k === 'seed' ? ctx.source : v);
+  const {median_ratio, median_ci_low, median_ci_high} = result.cells[0];
+  if (![median_ratio, median_ci_low, median_ci_high].every(n => Number.isFinite(n) && n > 0))
+    throw new Error('Expected the paired median interval from the current f3d binary');
+  return {median_ratio, median_ci_low, median_ci_high, seed: result.seed, resamples: result.bootstrap_samples};
 }
 
-export async function runCalibrationChrome({ blocks = 3, framesPerBlock = 20 } = {}) {
-  const validation = validateReferenceManifests();
+export async function calibrateReference(c, run, browser, stratum, checkOnly = false) {
+  const {case_id: id, manifest: m} = c;
+  const configs = [{tier: 'R0', entry: m.r0_entry, sha1: c.r0_sha1, eligible: false, block_fps: []}];
+  if (m.r1_status === 'authored') configs.push({tier: 'R1', entry: m.r1_entry, sha1: c.r1_sha1,
+    applied_transforms: m.applied_transforms.map(t => t.id), eligible: false, block_fps: []});
+  const result = {name: m.name, r1_status: m.r1_status, r2_status: m.r2_status, r2_reason: m.r2_reason,
+    published_configurations: configs, pairs: [], selected_reference: null};
+  try {
+    const base = await run('R0', true);
+    result.controls = base.controls;
+    result.adapter = base.adapter;
+    result.dynamic = base.dynamic;
+    for (const config of configs) {
+      const check = config.tier === 'R0' ? base : await run(config.tier, true);
+      config.equivalence_vs_r0 = compareReferenceChecks(base, check);
+      if (!config.equivalence_vs_r0.ok) throw new Error(config.tier + ' failed equivalence');
+    }
+    if (checkOnly) return result;
+    const other = configs.at(-1);
+    for (let i = 0; i < 5; i++) {
+      const pair = {index: i, order: i % 2 ? 'cand-first' : 'ref-first', halves: []};
+      result.pairs.push(pair);
+      for (const variant of i % 2 ? [other, configs[0]] : [configs[0], other]) {
+        const half = {tier: variant.tier};
+        pair.halves.push(half);
+        Object.assign(half, await run(variant.tier, false));
+        const {measured, warmup} = half;
+        if (!isDeepStrictEqual(half.adapter, base.adapter) || !isDeepStrictEqual(half.controls, base.controls) ||
+            half.frames !== 76 || warmup.completedFrames !== 16 || measured.completedFrames !== 60 ||
+            measured.maxObservedInFlight !== 2 || !(measured.elapsedMs > 0 && Number.isFinite(measured.elapsedMs)))
+          throw new Error(`${id} incomplete or mismatched ${variant.tier} half`);
+        variant.block_fps.push(60000 / measured.elapsedMs);
+      }
+    }
+    result.paired = pairedInterval(c, browser, stratum, result.pairs);
+    for (const v of configs) Object.assign(v, bootstrapMedianCI(v.block_fps), {eligible: true});
+    const choice = selectReferenceConfiguration(configs);
+    if (other.tier !== 'R0' && other.median_fps > configs[0].median_fps && result.paired.median_ci_low > 1) {
+      choice.selected = other.tier;
+      choice.reason = 'Higher median and paired median ratio lower bound above one';
+    }
+    result.provisional_reference = choice.selected;
+    result.selection_reason = choice.reason;
+  } catch (e) {
+    result.error = String(e.message);
+  }
+  return result;
+}
+
+export async function runCalibrationChrome({caseIds, stratum = null, companion, checkOnly = false,
+  lockPath = path.resolve('.f3d-bench-device.lock')} = {}) {
+  const validation = validateReferenceManifests({caseIds});
   if (!validation.valid) {
     throw new Error(`Reference manifest validation failed:\n${validation.errors.join('\n')}`);
   }
   const serveRoot = path.resolve(REPO_ROOT, 'upstream/three.js');
-  const r1Map = new Map();
+  const pages = new Map();
   for (const c of validation.cases) {
-    if (c.manifest.r1_entry) {
-      r1Map.set(`/examples/__f3d_r1_${c.case_id}.html`, path.resolve(REPO_ROOT, c.manifest.r1_entry));
+    for (const tier of ['R0', 'R1']) {
+      const entry = c.manifest[tier.toLowerCase() + '_entry'];
+      if (!entry) continue;
+      const source = fs.readFileSync(path.resolve(REPO_ROOT, entry), 'utf8');
+      if (gitBlobSha1(Buffer.from(source)) !== c[tier.toLowerCase() + '_sha1']) throw new Error('Source changed: ' + entry);
+      pages.set(`/examples/${c.case_id}-${tier}.html`, buildInstrumentedExample(c.case_id, source));
     }
   }
+  const lane = fs.readFileSync(path.join(REPO_ROOT, 'tests/e2e/webgpu_renderer/completion_lane.mjs'));
   const server = http.createServer((req, res) => {
-    const clean = decodeURIComponent((req.url || '/').split('?')[0]);
-    const file = r1Map.get(clean) ?? path.resolve(serveRoot, '.' + clean);
-    const allowed = r1Map.has(clean) || file.startsWith(serveRoot);
-    if (!allowed || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+    const clean = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (pages.has(clean) || clean === '/__lane__/completion_lane.mjs') {
+      res.writeHead(200, {'Content-Type': MIME[path.extname(clean)]});
+      res.end(pages.get(clean) ?? lane);
+      return;
+    }
+    const file = path.resolve(serveRoot, '.' + clean);
+    if (!file.startsWith(serveRoot + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
       res.writeHead(404); res.end('Not found'); return;
     }
     const ext = path.extname(file).toLowerCase();

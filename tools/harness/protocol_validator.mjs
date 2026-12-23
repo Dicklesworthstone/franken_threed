@@ -6,8 +6,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const frozenText = fs.readFileSync(path.join(REPO_ROOT, 'benchmarks/protocol-v1.json'), 'utf8');
+const frozen = JSON.parse(frozenText);
 
 export const REQUIRED_SECTION_16_6_GATE_ROWS = Object.freeze([
   'equivalence_first',
@@ -28,7 +31,11 @@ export const REQUIRED_SECTION_16_6_GATE_ROWS = Object.freeze([
 
 export function validateProtocolV1(proto, { repoRoot = REPO_ROOT } = {}) {
   const errors = [];
-  if (!proto || typeof proto !== 'object') return { valid: false, errors: ['protocol must be an object'] };
+  if (!proto || typeof proto !== 'object') return { valid: false, scored_run_allowed: false, errors: ['protocol must be an object'] };
+  if (!isDeepStrictEqual(proto, frozen)) errors.push('protocol differs from frozen v1');
+  if (proto.protocol_version !== '1.0.0' || proto.frozen_before_candidate !== true ||
+      proto.upstream_release !== 'r186' || proto.upstream_source_commit !== '148ef33ecb6d2502ff796d4554abd1549c95d519')
+    errors.push('version or source pin differs from frozen v1');
   if (proto.schema !== 'f3d-performance-protocol-v1') errors.push(`unexpected schema: ${proto.schema}`);
   if (proto.required_visual_preset !== 'parity') errors.push('required_visual_preset must be parity');
 
@@ -41,14 +48,18 @@ export function validateProtocolV1(proto, { repoRoot = REPO_ROOT } = {}) {
   if (tg.h7_h8_required !== true) errors.push('h7_h8_required must be true');
   if (tg.control_max_sustained_regression_fraction !== 0.05) errors.push('control_max_sustained_regression_fraction must be 0.05');
 
-  const weights = Object.values(tg.cell_weights || {});
-  if (weights.length !== 8 || Math.abs(weights.reduce((a, b) => a + b, 0) - 1.0) > 1e-9) {
+  const ids = Array.from({length: 8}, (_, i) => 'H' + (i + 1));
+  if (!isDeepStrictEqual(tg.required_headline_cells, ids) || Object.keys(tg.cell_weights ?? {}).length !== 8 ||
+      ids.some(id => tg.cell_weights[id] !== 1 / 8)) {
     errors.push('cell_weights must define 8 equal weights summing to 1.0');
   }
 
   const sb = proto.sampling_and_bootstrap || {};
-  if (!(sb.paired_blocks_per_cell >= 5)) errors.push('paired_blocks_per_cell must be >= 5');
-  if (!(sb.bootstrap_resamples >= 1000)) errors.push('bootstrap_resamples must be >= 1000');
+  if (sb.paired_blocks_per_cell !== 8 || sb.warmup_frames_discarded !== 60 ||
+      sb.measured_frames_per_half_block !== 240 || sb.max_in_flight_frames !== 2 ||
+      !isDeepStrictEqual(sb.alternation_order, ['ref-first', 'cand-first']))
+    errors.push('v1 requires eight alternating 60/240-frame pairs with two credits');
+  if (sb.bootstrap_resamples !== 4000) errors.push('bootstrap_resamples must be 4000');
   if (sb.bootstrap_unit !== 'paired-block') errors.push('bootstrap_unit must be paired-block');
 
   const ifp = proto.infrastructure_failure_policy || {};
@@ -66,10 +77,14 @@ export function validateProtocolV1(proto, { repoRoot = REPO_ROOT } = {}) {
   }
 
   const strata = Object.keys(proto.tail_and_responsiveness_budgets_per_stratum || {});
-  if (strata.length < 4) errors.push('tail_and_responsiveness_budgets_per_stratum must cover >= 4 strata');
+  if (strata.length !== 5 || !['ios-iphone-17-pro-max-safari', 'macos-apple-m5-ultra-chrome',
+    'macos-apple-m5-ultra-safari', 'windows-amd-discrete-chrome', 'windows-nvidia-discrete-chrome']
+    .every(id => strata.includes(id))) errors.push('missing or different v1 tail budget strata');
   for (const s of strata) {
-    const b = proto.tail_and_responsiveness_budgets_per_stratum[s];
-    if (!(b.p95_frame_time_ms_max > 0 && b.p99_frame_time_ms_max >= b.p95_frame_time_ms_max && b.input_to_frame_response_p95_ms_max > 0)) {
+    const b = proto.tail_and_responsiveness_budgets_per_stratum[s] ?? {};
+    if (![b.p95_frame_time_ms_max, b.p99_frame_time_ms_max, b.input_to_frame_response_p95_ms_max,
+      b.target_frame_ms, b.missed_deadline_fraction_max].every(n => Number.isFinite(n) && n > 0) ||
+        b.p99_frame_time_ms_max < b.p95_frame_time_ms_max || b.missed_deadline_fraction_max > 1) {
       errors.push(`invalid tail budget numbers for stratum ${s}`);
     }
   }
@@ -83,31 +98,40 @@ export function validateProtocolV1(proto, { repoRoot = REPO_ROOT } = {}) {
 
   const mem = proto.artifact_size_and_memory_budgets || {};
   const unsetBudgets = [];
-  for (const [cls, spec] of Object.entries(mem.classes || {})) {
-    for (const [k, v] of Object.entries(spec || {})) {
-      if (v === null || v === undefined) unsetBudgets.push(`${cls}.${k}`);
+  const classes = ['small_closed_scene', 'headline_artifact', 'runtime_extensible_app'];
+  const limits = ['deployed_bytes_gzip_max', 'peak_js_wasm_heap_bytes_max', 'peak_gpu_bytes_max'];
+  if (Object.keys(mem.classes ?? {}).length !== classes.length) errors.push('expected exactly three budget classes');
+  for (const cls of classes) {
+    const spec = mem.classes?.[cls] ?? {};
+    if (Object.keys(spec).length !== limits.length) errors.push(`expected three byte limits for ${cls}`);
+    for (const k of limits) {
+      const v = spec[k];
+      if (v == null) unsetBudgets.push(`${cls}.${k}`);
+      if (v !== null && (!Number.isSafeInteger(v) || v <= 0)) errors.push(`invalid byte limit ${cls}.${k}`);
     }
   }
-  const scoredAllowed = mem.scored_run_allowed_while_unset === true || unsetBudgets.length === 0;
-  if (unsetBudgets.length > 0 && mem.scored_run_allowed_while_unset !== false) {
-    errors.push('protocol with unset artifact budgets must set scored_run_allowed_while_unset=false');
+  if (mem.scored_run_allowed_while_unset !== false || mem.status !== 'pending-protocol-v1.1-from-10.2' ||
+      unsetBudgets.length !== 9) {
+    errors.push('frozen v1 has nine unset byte limits and forbids scoring until a versioned addendum');
   }
 
   // Verify corpus manifest v1 references protocol-v1.json
   const headlinePath = path.join(repoRoot, 'benchmarks/headline.toml');
   if (fs.existsSync(headlinePath)) {
     const toml = fs.readFileSync(headlinePath, 'utf8');
-    if (!toml.includes('benchmarks/protocol-v1.json')) {
+    if (!/^protocol = "benchmarks\/protocol-v1\.json"$/m.test(toml)) {
       errors.push('benchmarks/headline.toml must reference benchmarks/protocol-v1.json');
     }
-  }
+  } else errors.push('missing benchmarks/headline.toml');
 
   return {
     valid: errors.length === 0,
     errors,
     gate_row_count: REQUIRED_SECTION_16_6_GATE_ROWS.length,
     unset_budget_fields: unsetBudgets,
-    scored_run_allowed: scoredAllowed,
+    // Validating this frozen input never admits a batch. It predates the
+    // artifact budgets and contains no evidence about a candidate.
+    scored_run_allowed: false,
   };
 }
 
@@ -162,6 +186,7 @@ export function buildRefVsRefDryRunDataset(selection) {
   return {
     schema_version: 1,
     batch_label: 'dry-run-ref-vs-ref',
+    diagnostic: true,
     stratum: selection?.stratum || 'macos-apple-m5-ultra-chrome',
     required_cells,
     cells,
@@ -169,8 +194,12 @@ export function buildRefVsRefDryRunDataset(selection) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const protoPath = path.join(REPO_ROOT, 'benchmarks/protocol-v1.json');
-  const proto = JSON.parse(fs.readFileSync(protoPath, 'utf8'));
+  // Read the u64 from the original decimal token, never a rounded Number.
+  const proto = JSON.parse(frozenText, (k, v, context) => {
+    if (k === 'bootstrap_seed_u64' && context.source !== String(0x4633445f53544154n))
+      throw new Error('unexpected v1 bootstrap seed');
+    return v;
+  });
   const res = validateProtocolV1(proto);
   console.log(JSON.stringify(res, null, 2));
   if (!res.valid) process.exit(1);

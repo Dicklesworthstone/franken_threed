@@ -14,6 +14,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { probeChromeCapabilities, probeSafariCapabilities } from './probe_capabilities_cdp.mjs';
 
+const {primary} = JSON.parse(fs.readFileSync(new URL('../../benchmarks/devices-v2.json', import.meta.url)));
+
+function checkIdentity(reasons, target, record) {
+  const adapter = record?.webgpu?.adapter_info;
+  const product = record?.browser?.product;
+  const nonblank = value => typeof value === 'string' && value.trim().length > 0;
+  if (!nonblank(record?.physical_device_id)) reasons.push('Missing physical asset label (F3D_DEVICE_ID)');
+  if (record?.os?.platform !== target.platform || !nonblank(record?.os?.build_version))
+    reasons.push(`Expected a pinned ${target.platform} build`);
+  if (!nonblank(product) || !new RegExp('^' + target.browser + '/[0-9]+(?:[.][0-9]+)*$').test(product))
+    reasons.push(`Expected a pinned ${target.browser} browser`);
+  if (target.model === 'MacBook' ? !/^MacBook(?: Pro| Air)?$/.test(record?.hardware_model) :
+      target.model && (record?.hardware_model !== target.model || record?.is_physical !== true))
+    reasons.push(`Expected a physical ${target.model}`);
+  if (target.cpu && record?.cpu_brand !== target.cpu) reasons.push(`Expected ${target.cpu}`);
+  if (target.vendor && (!nonblank(adapter?.vendor) || adapter.vendor.toLowerCase() !== target.vendor || adapter.type !== target.adapter_type))
+    reasons.push(`Expected a confirmed ${target.vendor} ${target.adapter_type} adapter`);
+}
+
 function safeExec(cmd) {
   try { return execSync(cmd, { encoding: 'utf8', timeout: 5000 }).trim(); }
   catch { return null; }
@@ -95,7 +114,7 @@ export function sampleActiveProcesses() {
   };
 }
 
-export function evaluateReservedDevicePolicy({ loadAvg1m, cpuCount, maxLoad1m, capability }) {
+export function evaluateReservedDevicePolicy({ loadAvg1m, cpuCount, maxLoad1m, capability, stratum, companion }) {
   const effectiveMaxLoad = maxLoad1m === undefined && Number.isSafeInteger(cpuCount) && cpuCount > 0
     ? Math.max(4, cpuCount * 0.25) : maxLoad1m;
   const loadKnown = Number.isFinite(loadAvg1m) && loadAvg1m >= 0 &&
@@ -107,11 +126,34 @@ export function evaluateReservedDevicePolicy({ loadAvg1m, cpuCount, maxLoad1m, c
   if (fallbackAdapter) reasons.push('Scoring requires a confirmed hardware WebGPU adapter');
   if (!loadKnown) reasons.push('Missing or invalid host load or threshold');
   if (contended) reasons.push(`Host 1m load (${loadAvg1m}) exceeds uncontended threshold (${effectiveMaxLoad})`);
+  // A clean host can run a diagnostic without qualifying for a primary cell.
+  const hostReady = reasons.length === 0;
+  if (typeof stratum !== 'string' || !Object.hasOwn(primary, stratum)) {
+    reasons.push('Select a primary device with --stratum');
+  } else {
+    const target = primary[stratum];
+    checkIdentity(reasons, target, capability);
+    if (target.same_device_as && !companion) {
+      reasons.push(`Missing --companion capability record for ${target.same_device_as}`);
+    } else if (target.same_device_as) {
+      checkIdentity(reasons, primary[target.same_device_as], companion);
+      if (companion.physical_device_id !== capability?.physical_device_id ||
+          companion.os?.build_version !== capability?.os?.build_version ||
+          companion.hardware_model !== capability?.hardware_model)
+        reasons.push('The paired browsers must use the same physical MacBook and OS build');
+      if (companion.webgpu?.available !== true || companion.webgpu.is_fallback_adapter !== false)
+        reasons.push('The paired browser requires a hardware adapter');
+      const load = companion.load_avg_1m_5m_15m?.[0];
+      if (!Number.isFinite(load) || load < 0 || load > effectiveMaxLoad)
+        reasons.push('Missing or contended paired browser load sample');
+    }
+  }
   return {
     max_load_1m_threshold: effectiveMaxLoad,
     load_avg_1m: loadAvg1m,
     contended,
     fallback_adapter: fallbackAdapter,
+    host_ready: hostReady,
     scored_eligible: reasons.length === 0,
     reasons,
   };
@@ -123,10 +165,14 @@ export async function runReservedDeviceCheck({
   maxLoad1m = undefined,
   skipProbe = false,
   capabilityOverride = null,
+  stratum = null,
+  companion = null,
 } = {}) {
+  if (!['chrome', 'safari'].includes(browser)) throw new Error('--browser must be chrome or safari');
   const lock = acquireReservedDeviceLock(lockPath, { holder: `reserved-device-check:${browser}` });
   try {
-    const loadAvg = os.loadavg().map(v => +v.toFixed(2));
+    // Node's os.loadavg() always returns zeros on Windows.
+    const loadAvg = process.platform === 'win32' ? [null, null, null] : os.loadavg();
     const cpuCount = os.cpus().length || 1;
     const capability = capabilityOverride ?? (skipProbe
       ? null
@@ -138,12 +184,20 @@ export async function runReservedDeviceCheck({
       cpuCount,
       maxLoad1m,
       capability,
+      stratum,
+      companion,
     });
+    if (capabilityOverride) {
+      policy.scored_eligible = false;
+      policy.reasons.push('A supplied capability fixture is diagnostic only');
+    }
     return {
       schema_version: '1.0.0',
       recorded_at: new Date().toISOString(),
       bead: 'f3d-03-reference-profiles-and-bridge-tmt.7',
       browser,
+      requested_stratum: stratum,
+      capability_source: capabilityOverride ? 'fixture' : skipProbe ? 'skipped' : browser === 'chrome' ? 'cdp' : 'safari',
       lock_file: lock.path,
       lock_acquired: true,
       uptime: safeExec('uptime'),
@@ -154,6 +208,10 @@ export async function runReservedDeviceCheck({
       policy,
       capability_summary: capability
         ? {
+            physical_device_id: capability.physical_device_id ?? null,
+            hardware_model: capability.hardware_model ?? null,
+            cpu_brand: capability.cpu_brand ?? null,
+            os: capability.os ?? null,
             browser_product: capability.browser?.product ?? null,
             is_fallback_adapter: capability.webgpu?.is_fallback_adapter ?? null,
             adapter_info: capability.webgpu?.adapter_info ?? null,
@@ -179,10 +237,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const maxLoadRaw = argVal('--max-load', null);
   const requireUncontended = args.includes('--require-uncontended');
   const requireHardware = !args.includes('--allow-fallback');
+  const companion = argVal('--companion');
 
   const report = await runReservedDeviceCheck({
     browser,
     lockPath,
+    stratum: argVal('--stratum'),
+    companion: companion && JSON.parse(fs.readFileSync(companion, 'utf8')),
     maxLoad1m: maxLoadRaw !== null ? Number(maxLoadRaw) : undefined,
   });
   const text = JSON.stringify(report, null, 2) + '\n';

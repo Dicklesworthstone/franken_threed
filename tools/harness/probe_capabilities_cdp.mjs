@@ -58,9 +58,11 @@ const PROBE_EXPR = `(async () => {
             webgpu = {
               available: true,
               is_fallback_adapter: isFallback,
-              valid_for_scored_benchmark: isFallback === false,
+              // The adapter alone cannot establish the device or its load.
+              hardware_adapter_confirmed: isFallback === false,
               adapter_info: {
                 vendor: strOrNull(rawInfo.vendor),
+                type: strOrNull(rawInfo.type),
                 architecture: strOrNull(rawInfo.architecture),
                 device: strOrNull(rawInfo.device),
                 description: strOrNull(rawInfo.description),
@@ -152,13 +154,19 @@ function hostEnvelope(browserMeta, { host, webgpu, webgl2 }) {
       platform: os.platform(),
       release: os.release(),
       arch: os.arch(),
-      product_version: safeExec('sw_vers -productVersion'),
-      build_version: safeExec('sw_vers -buildVersion'),
+      product_version: process.platform === 'darwin' ? safeExec('sw_vers -productVersion') : os.release(),
+      build_version: process.platform === 'darwin' ? safeExec('sw_vers -buildVersion') : os.version(),
     },
-    cpu_brand: safeExec('sysctl -n machdep.cpu.brand_string') ?? os.cpus()[0]?.model ?? null,
+    // The lab supplies a stable, non-secret physical asset label. A chip
+    // name or a privacy-redacted GPU description cannot identify a machine.
+    physical_device_id: process.env.F3D_DEVICE_ID?.trim() || null,
+    hardware_model: process.platform === 'darwin'
+      ? safeExec('system_profiler SPHardwareDataType -json | plutil -extract SPHardwareDataType.0.machine_name raw -o - -')
+      : null,
+    cpu_brand: os.cpus()[0]?.model ?? null,
     total_memory_bytes: os.totalmem(),
     uptime_seconds: Math.floor(os.uptime()),
-    load_avg_1m_5m_15m: os.loadavg().map(v => +v.toFixed(2)),
+    load_avg_1m_5m_15m: process.platform === 'win32' ? null : os.loadavg(),
     thermal_state: null,
     thermal_unknown_reason: 'Not queried without privileged powermetrics; recorded as null.',
     browser: browserMeta,
