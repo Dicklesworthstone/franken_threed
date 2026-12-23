@@ -11,6 +11,7 @@ export const WORKLOAD_B_MEASURE_WARMUP = 16;
 export const WORKLOAD_B_MEASURE_MEASURED = 240;
 export const WORKLOAD_B_RECORD_COUNT = 4000;
 export const WORKLOAD_B_EXPECTED_BYTES = 192000; // 4000 records * 48 bytes
+const generatedOwner = "Rust/Wasm storage packing with generated JS WebGPU submission";
 
 function generateDistinctAffineRows(recordCount, uploadIndex) {
   const buffer = new ArrayBuffer(recordCount * 12 * 4);
@@ -202,13 +203,14 @@ export function scopedUpload(host, submit) {
  * Creates an execution wrapper for one of the four workload (b) variants.
  * Handles persistent buffer allocation, per-frame submission, readback, and destruction.
  */
-function createVariant(
+export function createWorkloadBRunner(
   key,
   host,
   wasmExports,
-  recordCount = WORKLOAD_B_RECORD_COUNT,
-  expectedBytes = WORKLOAD_B_EXPECTED_BYTES,
+  loadPacked = () => import("/out/browser-probe/static_packed_upload_4000.js"),
 ) {
+  const recordCount = WORKLOAD_B_RECORD_COUNT;
+  const expectedBytes = WORKLOAD_B_EXPECTED_BYTES;
   switch (key) {
     case "workload_b_bulk_packet": {
       return {
@@ -397,13 +399,15 @@ function createVariant(
 
     case "workload_b_generated_js": {
       let genRunner = null;
+      const pack = wasmExports?.f3d_pack_affine_rows_storage_bytes;
       return {
         name: "workload_b_generated_js",
-        implementation_owner: "Generated JS WebGPU submission",
+        implementation_owner: generatedOwner,
         init: async () => {
+          if (typeof pack !== "function") throw new Error("Missing f3d_pack_affine_rows_storage_bytes");
           let genMod;
           try {
-            genMod = await import("/out/browser-probe/static_packed_upload_4000.js");
+            genMod = await loadPacked();
           } catch (importErr) {
             throw new Error(
               `Failed to load /out/browser-probe/static_packed_upload_4000.js: ${importErr.message}`,
@@ -422,7 +426,8 @@ function createVariant(
           const buffers = genMod.initStaticPackedBuffers4000(host.device);
           genRunner = genMod.createStaticPackedUploadRunner4000(host.device, buffers);
         },
-        submitFrame: scopedUpload(host, (floats, slot) => genRunner.submitFrame(floats, null, slot)),
+        // Include packing in the submitted frame, as in the packet and callback variants.
+        submitFrame: scopedUpload(host, (floats, slot) => genRunner.submitFrame(pack(floats), null, slot)),
         readback: async (slot) => {
           return genRunner.readback(slot);
         },
@@ -561,10 +566,10 @@ export async function testWorkloadBVariants(host, wasmExports) {
 
   const uploads = buildUploadFrames(8);
 
-  const bulkVariant = createVariant("workload_b_bulk_packet", host, wasmExports);
-  const cbVariant = createVariant("workload_b_wasm_callbacks", host, wasmExports);
-  const directVariant = createVariant("workload_b_direct_js", host, wasmExports);
-  const genVariant = createVariant("workload_b_generated_js", host, wasmExports);
+  const bulkVariant = createWorkloadBRunner("workload_b_bulk_packet", host, wasmExports);
+  const cbVariant = createWorkloadBRunner("workload_b_wasm_callbacks", host, wasmExports);
+  const directVariant = createWorkloadBRunner("workload_b_direct_js", host, wasmExports);
+  const genVariant = createWorkloadBRunner("workload_b_generated_js", host, wasmExports);
 
   const variants = {
     workload_b_bulk_packet: await runVariantCreditLoop(bulkVariant, uploads),
@@ -672,18 +677,14 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
       };
     }
 
-    if (typeof wasmExports?.f3d_build_affine_rows_storage_upload_frame_packet === "function") {
-      countingWasmExports.f3d_build_affine_rows_storage_upload_frame_packet = function (...args) {
+    for (const name of ["f3d_build_affine_rows_storage_upload_frame_packet", "f3d_pack_affine_rows_storage_bytes"]) {
+      if (typeof wasmExports?.[name] !== "function") continue;
+      countingWasmExports[name] = function (...args) {
         currentStats.wasm_boundary_calls++;
-        currentStats.js_bytes_copied += args[0].byteLength; // wasm-bindgen copies affine_rows into Wasm.
-        const packet = wasmExports.f3d_build_affine_rows_storage_upload_frame_packet.apply(
-          this,
-          args,
-        );
-        if (packet && packet.byteLength) {
-          currentStats.js_bytes_copied += packet.byteLength;
-        }
-        return packet;
+        // wasm-bindgen copies the input f32 slice and returns an owned byte array.
+        const bytes = wasmExports[name].apply(this, args);
+        currentStats.js_bytes_copied += args[0].byteLength + bytes.byteLength;
+        return bytes;
       };
     }
 
@@ -695,7 +696,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
       };
     }
 
-    const variant = createVariant(vKey, host, countingWasmExports, recordCount, expectedBytes);
+    const variant = createWorkloadBRunner(vKey, host, countingWasmExports);
     let origHostWrite;
     let origHostCopy;
 
@@ -851,7 +852,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
     };
 
     for (const vKey of passOrder) {
-      const vInit = createVariant(vKey, host, wasmExports, recordCount, expectedBytes);
+      const vInit = createWorkloadBRunner(vKey, host, wasmExports);
       try {
         const tInit0 = performance.now();
         await vInit.init();
@@ -910,7 +911,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
 
     for (let orderIdx = 0; orderIdx < roundOrder.length; orderIdx++) {
       const vKey = roundOrder[orderIdx];
-      const variant = createVariant(vKey, host, wasmExports, recordCount, expectedBytes);
+      const variant = createWorkloadBRunner(vKey, host, wasmExports);
 
       try {
         await variant.init();
@@ -981,7 +982,7 @@ export async function testWorkloadBMeasurementMode(host, wasmExports,
       workload_b_bulk_packet: "Rust/Wasm packer and packet encoder; JavaScript WebGPU adapter",
       workload_b_wasm_callbacks: "Rust/Wasm callback loop; JavaScript WebGPU adapter",
       workload_b_direct_js: "Direct JS WebGPU",
-      workload_b_generated_js: "Generated JS WebGPU submission",
+      workload_b_generated_js: generatedOwner,
     }[vKey];
 
     const countsEntry = countsMap[vKey];

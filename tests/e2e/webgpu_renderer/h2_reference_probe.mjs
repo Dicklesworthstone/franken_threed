@@ -45,6 +45,24 @@ export function validateH2State(state, expectedFrame) {
   }
 }
 
+/** Capture every public stream before the first yield. A completion fence or
+ * even one digest await could hide a deferred write to another attribute. */
+export async function captureH2Geometry({effect, camera}) {
+  const {start, count} = effect.geometry.drawRange;
+  if (start !== 0 || count !== effect.count) throw Error('H2 draw range differs from the published mesh');
+  const view = camera.matrixWorld.toArray(), transform = effect.matrixWorld.toArray();
+  const entries = ['position', 'normal', 'uv', 'color'].map(async name => {
+    const {array, itemSize, version} = effect.geometry.getAttribute(name);
+    const bytes = array.subarray(0, itemSize * count);
+    const length = bytes.length;
+    if (length !== itemSize * count) throw Error('H2 attribute too short: ' + name);
+    // SubtleCrypto copies the input bytes on entry.
+    const hash = await crypto.subtle.digest('SHA-256', bytes);
+    return [name, [version, length, ...new Uint8Array(hash)]];
+  });
+  return {attributes: Object.fromEntries(await Promise.all(entries)), camera: view, transform};
+}
+
 /** Upstream H2 RGB tolerances. Both GL readbacks use the same bottom-left origin. */
 export function compareH2Pixels(reference, candidate, width, height) {
   const count = width * height;

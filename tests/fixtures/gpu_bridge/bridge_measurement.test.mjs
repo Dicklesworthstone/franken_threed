@@ -9,7 +9,7 @@ import {
   testWorkloadAMeasurementMode,
 } from "./workload_ac_measure.js";
 import {
-  buildUploadFrames, scopedUpload, WORKLOAD_B_MEASURE_WARMUP, WORKLOAD_B_MEASURE_MEASURED,
+  buildUploadFrames, createWorkloadBRunner, scopedUpload, WORKLOAD_B_MEASURE_WARMUP, WORKLOAD_B_MEASURE_MEASURED,
 } from "./workload_b_test.js";
 
 test("bulk runner setup requests only persistent resources before the first frame", async () => {
@@ -63,6 +63,32 @@ test("neither upload slot can pass final readback with bytes from an earlier fra
       }
     }
   }
+});
+
+test("generated storage submissions consume the Wasm packer's output on every frame", async () => {
+  const host = { device: {}, withErrorScopes: (_, run) => run() };
+  const packed = [], submitted = [];
+  const wasm = {
+    f3d_pack_affine_rows_storage_bytes(rows) {
+      const bytes = new Uint8Array(rows.buffer.slice(0));
+      packed.push(bytes);
+      return bytes;
+    },
+  };
+  const create = exports => createWorkloadBRunner("workload_b_generated_js", host, exports, async () => ({
+    initStaticPackedBuffers4000: () => ({}),
+    createStaticPackedUploadRunner4000: () => ({
+      submitFrame(bytes, _, slot) { submitted.push({bytes, slot}); },
+    }),
+  }));
+  const runner = create(wasm), {frames} = buildUploadFrames(2);
+  await runner.init();
+  await runner.submitFrame(frames[0], 611);
+  await runner.submitFrame(frames[1], 612);
+  assert.equal(packed.length, 2);
+  assert.deepEqual(submitted.map(frame => frame.slot), [611, 612]);
+  for (const [i, frame] of submitted.entries()) assert.equal(frame.bytes, packed[i]);
+  await assert.rejects(create({}).init(), /f3d_pack_affine_rows_storage_bytes/);
 });
 
 test("a completed upload still fails on delayed validation, with both scopes popped before yielding", async () => {
