@@ -3,20 +3,19 @@
  * Reference recipe validator and R0/R1/R2 equivalence + calibration runner
  * (Plan §15.3–§15.6, §16.6; Bead F3D-03.3).
  */
-import { createHash } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findChromeBinary } from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
-import { buildInstrumentedExample } from '../../tests/e2e/webgpu_renderer/offscreen_lane_validate.mjs';
+import { buildInstrumentedExample, runBrowser } from '../../tests/e2e/webgpu_renderer/offscreen_lane_validate.mjs';
 import { validateH2State } from '../../tests/e2e/webgpu_renderer/h2_reference_probe.mjs';
 import { findInspectorControl } from '../../tests/e2e/h1/h1_interaction_helper.mjs';
 import { acquireReservedDeviceLock, evaluateReservedDevicePolicy } from './reserved_device_check.mjs';
-import { probeChromeCapabilities } from './probe_capabilities_cdp.mjs';
+import { probeChromeCapabilities, probeSafariCapabilities } from './probe_capabilities_cdp.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const COMMIT = '148ef33ecb6d2502ff796d4554abd1549c95d519';
@@ -108,9 +107,16 @@ export function validateManifestObject(manifest, { repoRoot = REPO_ROOT } = {}) 
     }
   } else if (manifest.r1_status !== 'identical-to-r0-already-optimized') {
     errors.push(`invalid r1_status: ${manifest.r1_status}`);
+  } else if (manifest.r1_entry || manifest.applied_transforms?.length || !manifest.r1_reason?.trim()) {
+    errors.push('An identical R1 requires a reason and cannot discard an authored variant or transforms');
   }
   if (!['same-as-r0-already-webgpu', 'missing-reference', 'authored'].includes(manifest.r2_status)) {
     errors.push(`invalid r2_status: ${manifest.r2_status}`);
+  } else if (manifest.r2_status === 'authored' || manifest.r2_entry) {
+    // No independent R2 in the current corpus. Never select over an unevaluated migration.
+    errors.push(`independent R2 needs its matched driver before calibrating ${manifest.case_id}`);
+  } else if (manifest.case_id === 'H2' && manifest.r2_status === 'same-as-r0-already-webgpu') {
+    errors.push('H2 R0 is a WebGL renderer');
   }
   if (!manifest.r2_reason || typeof manifest.r2_reason !== 'string') {
     errors.push(`missing r2_reason on ${manifest.case_id}`);
@@ -215,7 +221,7 @@ function bootstrapMedianCI(values, resamples = 4000) {
 
 // Runs inside the pinned application. Its clock is deterministic. Elapsed
 // time must come from the real clock captured by the offscreen lane.
-async function runHalf(id, check, findControl, validateH2) {
+async function runHalf(id, check, findControl, validateH2, staticGL) {
   const {measureCompletedFrames, completeWebGPU, completeWebGL2} = await import('/__lane__/completion_lane.mjs');
   const app = window.__laneApp ?? window.h2Reference;
   const {renderer, THREE} = app;
@@ -223,8 +229,8 @@ async function runHalf(id, check, findControl, validateH2) {
   if (document.hidden) throw new Error('Hidden reference document');
   const {width, height} = renderer.domElement;
   if (width !== 640 || height !== 480) throw new Error('Unexpected reference dimensions');
-  const gpu = id !== 'H2';
-  if (gpu) await renderer.init();
+  const gpu = id !== 'H2' && !staticGL;
+  if (id !== 'H2') await renderer.init();
   const device = renderer.backend?.device;
   const gl = gpu ? null : renderer.getContext();
   const errors = [];
@@ -236,22 +242,33 @@ async function runHalf(id, check, findControl, validateH2) {
   const adapter = gpu ? [device.adapterInfo.vendor, device.adapterInfo.architecture]
     : [debug && gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)];
   if (!adapter[0] || /swiftshader|llvmpipe|software/i.test(adapter[0])) throw new Error('Unconfirmed hardware adapter');
-  const target = gpu ? new THREE.RenderTarget(width, height, {
+  const target = id !== 'H2' ? new THREE.RenderTarget(width, height, {
     colorSpace: THREE.NoColorSpace, samples: renderer.samples || 0, depthBuffer: true, stencilBuffer: false,
   }) : app.offscreen();
-  if (gpu) renderer.setOutputRenderTarget(target);
+  if (id !== 'H2') renderer.setOutputRenderTarget(target);
   const controls = id === 'H1' ? ['dynamic', 'render bundle', 'webgpu'].map(label => {
     const input = findControl(document, label).checkbox;
     if (!input) throw new Error('Missing Inspector control ' + label);
-    if (label === 'dynamic' && !input.checked) input.click();
-    if (!input.checked) throw new Error('Inactive Inspector control ' + label);
+    if (label === 'dynamic' && !staticGL && !input.checked) input.click();
+    if (input.checked !== (label === 'render bundle' || !staticGL)) throw new Error('Unexpected Inspector control ' + label);
     return label;
-  }) : Array.from(document.querySelectorAll('.lil-gui button, .lil-gui .name, .list-item-row'), e => e.textContent.trim());
+  }) : Array.from(document.querySelectorAll('.lil-gui .controller .name, .list-item-row:has(input)'), e => e.textContent.trim());
   const initial = id === 'H1' ? app.state() : null;
   const complete = () => gpu ? completeWebGPU(device) : completeWebGL2(gl);
   let frames = 0;
   const update = () => { window.__f3dClock.advance(); app.step(); frames++; };
   const checkpoints = [];
+  // Check public data synchronously at the update boundary, outside the timed halves.
+  const h2Geometry = async () => {
+    const {effect, camera} = app.inspect();
+    const attributes = {};
+    for (const name of ['position', 'normal', 'uv', 'color']) {
+      const {array, itemSize, version} = effect.geometry.getAttribute(name);
+      const bytes = array.slice(0, itemSize * effect.count);
+      attributes[name] = [version, bytes.length, ...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))];
+    }
+    return {attributes, camera: camera.matrixWorld.toArray(), transform: effect.matrixWorld.toArray()};
+  };
   const lane = {update, complete, now: window.__f3dClock.realNow, api: gpu ? 'webgpu' : 'webgl2'};
   let measured, warmup;
   if (check) {
@@ -260,11 +277,12 @@ async function runHalf(id, check, findControl, validateH2) {
       await complete();
       if (f === 3) continue;
       const data = new Uint8Array(width * height * 4);
-      if (gpu) data.set(new Uint8Array(await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height)));
+      if (id !== 'H2') data.set(new Uint8Array(await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height)));
       else await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height, data);
       let binary = '';
       for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
-      checkpoints.push({frame: f, pixels: btoa(binary), state: app.state()});
+      checkpoints.push({frame: f, pixels: btoa(binary), state: app.state(),
+        geometry: id === 'H2' ? await h2Geometry() : undefined});
     }
   } else {
     warmup = await measureCompletedFrames({...lane, frames: 16, checkOnly: true});
@@ -272,11 +290,43 @@ async function runHalf(id, check, findControl, validateH2) {
   }
   const state = app.state();
   if (id === 'H2') validateH2(state, frames);
-  if (id === 'H1' && (!state.dynamic || !state.webgpu || !state.renderBundle || state.count !== 4000 ||
-      state.rotations.length !== 4000 || state.rotations.some((r, i) => r[0] === initial.rotations[i][0]) ||
-      !state.instances.some((v, i) => v !== initial.instances[i]))) throw new Error('H1 did not advance the dynamic workload');
+  if (id === 'H1' && (state.dynamic !== !staticGL || state.webgpu !== !staticGL ||
+      state.groupStatic !== staticGL || !state.renderBundle || state.count !== 4000 || state.children !== 4001 ||
+      state.rotations.length !== 4000 || state.rotations.some((r, i) => (r[0] === initial.rotations[i][0]) !== staticGL) ||
+      state.instanceVersion !== initial.instanceVersion + (staticGL ? 0 : frames) || state.instances.length !== 160 ||
+      Array.from({length: 10}, (_, i) => state.instances.slice(i * 16, i * 16 + 16)
+        .every((v, j) => v === initial.instances[i * 16 + j])).some(unchanged => unchanged !== staticGL)))
+    throw new Error('Unexpected H1 dynamic, static or instance updates');
+  const interactions = [];
+  if (id === 'H2' && check) {
+    const buttons = new Map(Array.from(document.querySelectorAll('.lil-gui button'), b => [b.textContent.trim(), b]));
+    for (const label of ['shiny', 'chrome', 'liquid', 'matte', 'flat', 'textured', 'colors', 'multiColors',
+      'plastic', 'toon1', 'toon2', 'hatching', 'dotted']) {
+      buttons.get(label).click();
+      update();
+      await complete();
+      if (app.state()[2] !== label) throw new Error('Inactive H2 material ' + label);
+      interactions.push([label, app.state(), await h2Geometry()]);
+    }
+    for (const [label, value] of Object.entries({speed: 2, numBlobs: 16, resolution: 40, isolation: 110,
+        floor: false, wallx: true, wallz: true})) {
+      const input = Array.from(document.querySelectorAll('.lil-gui .controller'))
+        .find(el => el.querySelector('.name')?.textContent.trim() === label).querySelector('input');
+      if (typeof value === 'boolean') input.click();
+      else {
+        input.focus();
+        input.value = String(value);
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        input.blur();
+      }
+      if (app.inspect().effectController[label] !== value) throw new Error('Inactive H2 control ' + label);
+      update();
+      await complete();
+      interactions.push([label, value, app.state(), await h2Geometry()]);
+    }
+  }
   if (errors.length || gl?.isContextLost() || (gl && gl.getError() !== gl.NO_ERROR)) throw new Error('GPU failure ' + errors);
-  return {frames, width, height, adapter, controls, dynamic: state.dynamic, warmup, measured, checkpoints};
+  return {frames, width, height, adapter, controls, interactions, dynamic: state.dynamic, warmup, measured, checkpoints};
 }
 
 export function compareReferenceChecks(a, b) {
@@ -294,93 +344,121 @@ export function compareReferenceChecks(a, b) {
       if (diff > 4) over++;
       max = Math.max(max, diff);
     }
-    const state = isDeepStrictEqual(x.state, y.state);
+    const state = x.state != null && isDeepStrictEqual(x.state, y.state) && isDeepStrictEqual(x.geometry, y.geometry);
     return {frame, state, pixels_over_4: over, max_channel_diff: max,
       ok: state && colors.size >= 8 && over / n <= 0.001};
   });
-  const controls = isDeepStrictEqual(a.controls, b.controls);
-  return {checkpoints, controls, ok: controls && a.width === b.width && a.height === b.height &&
+  const controls = isDeepStrictEqual(a.controls, b.controls) && isDeepStrictEqual(a.interactions, b.interactions);
+  const staticGL = a.staticGL && compareReferenceChecks(a.staticGL, b.staticGL);
+  return {checkpoints, controls, staticGL, ok: (!staticGL || staticGL.ok) && controls &&
+    a.width === b.width && a.height === b.height &&
     isDeepStrictEqual(a.adapter, b.adapter) && checkpoints.every(c => c.ok)};
 }
 
-async function withChrome(work) {
-  const chromeBin = findChromeBinary();
-  const profileDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'f3d_refcal_'));
-  const proc = spawn(chromeBin, [
-    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profileDir}`,
-    '--no-first-run', '--no-default-browser-check', '--window-size=640,480', 'about:blank',
-  ], { stdio: ['ignore', 'pipe', 'pipe'] });
-  let browserWs;
-  try {
-    const wsUrl = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('Chrome CDP startup timeout')), 15000);
-      t.unref();
-      let buf = '';
-      proc.stderr.on('data', c => {
-        buf += c.toString();
-        const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
-        if (m) { clearTimeout(t); resolve(m[1]); }
-      });
-      proc.on('exit', code => { clearTimeout(t); reject(new Error(`Chrome exited ${code}`)); });
-    });
-    const port = new URL(wsUrl).port;
-    const targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-    const page = targets.find(t => t.type === 'page');
-    browserWs = new WebSocket(wsUrl);
-    await new Promise((r, j) => { browserWs.onopen = r; browserWs.onerror = j; });
-    const ws = new WebSocket(page.webSocketDebuggerUrl);
-    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j; });
-    let seq = 1;
-    const pend = new Map();
-    const errors = [];
-    ws.onmessage = ev => {
-      const m = JSON.parse(ev.data);
-      if (m.method === 'Runtime.exceptionThrown') {
-        const d = m.params?.exceptionDetails;
-        errors.push(d?.exception?.description ?? d?.text ?? 'exception');
-      }
-      if (m.id && pend.has(m.id)) {
-        const { res, rej } = pend.get(m.id); pend.delete(m.id);
-        if (m.error) rej(new Error(m.error.message)); else res(m.result);
-      }
-    };
-    const send = (method, params = {}) => new Promise((res, rej) => {
-      const id = seq++; pend.set(id, { res, rej }); ws.send(JSON.stringify({ id, method, params }));
-    });
-    await send('Page.enable');
-    await send('Runtime.enable');
-    await send('Emulation.setDeviceMetricsOverride', { width: 640, height: 480, deviceScaleFactor: 1, mobile: false });
-    const run = async (id, url, check) => {
-      errors.length = 0;
-      const nav = await send('Page.navigate', {url});
-      if (nav.errorText) throw new Error(nav.errorText);
-      const deadline = Date.now() + 60_000;
+// The browser owns one fixed-size frame. Control traffic runs strictly between
+// halves. The parent keeps its real clock while the child sees deterministic time.
+async function driveReferences(findControl) {
+  const frame = document.querySelector('iframe');
+  const version = await navigator.userAgentData?.getHighEntropyValues(['fullVersionList']);
+  const chrome = version?.fullVersionList?.find(b => b.brand === 'Google Chrome') ??
+    version?.fullVersionList?.find(b => b.brand === 'Chromium');
+  const safari = navigator.userAgent.match(/Version\/([\d.]+).*Safari\//);
+  const product = chrome ? 'Chrome/' + chrome.version : safari ? 'Safari/' + safari[1] : null;
+  let reply = {seq: 0, product};
+  for (;;) {
+    const response = await fetch(location.pathname, {method: 'POST', body: JSON.stringify(reply)});
+    if (response.status === 204) { frame.src = 'about:blank'; return; }
+    if (!response.ok) throw new Error('Calibration exchange failed');
+    const {seq, id, entry, check} = await response.json();
+    const measure = async staticGL => {
+      const url = entry + (staticGL ? '?backend=webgl&renderBundle=true&count=4000' : '?run=' + seq);
+      if (staticGL) findControl(frame.contentDocument, 'webgpu').checkbox.click();
+      else frame.src = url;
+      const deadline = Date.now() + 60000;
       for (;;) {
-        const ev = await send('Runtime.evaluate', {returnByValue: true,
-          expression: `location.href === ${JSON.stringify(url)} && Boolean(window.__laneApp ?? window.h2Reference)`});
-        if (errors.length) throw new Error(errors.join('\n'));
-        if (ev.result?.value) break;
-        if (Date.now() > deadline) throw new Error('Timed out waiting for ' + url);
+        const win = frame.contentWindow;
+        if (win.location.href === url) {
+          if (win.__referenceErrors?.length) throw Error(win.__referenceErrors.join('\n'));
+          if (win.__laneApp ?? win.h2Reference) {
+            const result = await win.__measureReference(id, check, staticGL);
+            if (win.__referenceErrors.length) throw Error(win.__referenceErrors.join('\n'));
+            return result;
+          }
+        }
+        if (Date.now() > deadline) throw Error('Timed out waiting for ' + url);
         await new Promise(resolve => setTimeout(resolve, 40));
       }
-      const ev = await send('Runtime.evaluate', {awaitPromise: true, returnByValue: true,
-        expression: `(${runHalf})(${JSON.stringify(id)}, ${check}, ${findInspectorControl}, ${validateH2State})`});
-      if (ev.exceptionDetails) throw new Error(ev.exceptionDetails.exception?.description ?? ev.exceptionDetails.text);
-      if (errors.length) throw new Error(errors.join('\n'));
-      return ev.result.value;
     };
     try {
-      return await work(run, (await send('Browser.getVersion')).product);
-    } finally {
-      ws.close();
+      const result = await measure(false);
+      if (id === 'H1' && check) result.staticGL = await measure(true);
+      reply = {seq, result};
+    } catch (error) {
+      reply = {seq, error: String(error.message ?? error)};
     }
-  } finally {
-    try { browserWs?.send(JSON.stringify({ id: 9999, method: 'Browser.close', params: {} })); } catch {}
-    try { browserWs?.close(); } catch {}
-    try { proc.stdout?.destroy(); proc.stderr?.destroy(); } catch {}
-    if (proc.exitCode === null) proc.kill('SIGTERM');
-    proc.unref();
   }
+}
+
+// Chrome can suppress client hints. Safari has no separate launch endpoint.
+export function verifyBrowserProduct(expected, reported, observed = reported) {
+  if (!observed || observed !== expected)
+    throw Error(`Probed ${expected} but the reference ran in ${observed ?? 'an unidentified browser'}`);
+  if (reported && reported !== observed) throw Error(`Reference page reported ${reported} in ${observed}`);
+  return observed;
+}
+
+// Each POST supplies exactly one result and waits for the next half. This
+// keeps equivalence checks and the paired-block decision in the Node caller.
+function referenceDriver() {
+  let seq = 0, waiting;
+  const next = () => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('Reference browser timed out')), 180000);
+    timer.unref();
+    waiting = (data, res) => { clearTimeout(timer); waiting = null; resolve({data, res}); };
+  });
+  return {
+    path: '/__reference__/' + randomUUID(),
+    async serve(req, res) {
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.method === 'GET') {
+        res.writeHead(200, {'Content-Type': MIME['.html']});
+        return res.end(`<!doctype html><iframe width="640" height="480" style="border:none"></iframe>
+          <script type="module">await (${driveReferences})(${findInspectorControl});</script>`);
+      }
+      try {
+        if (req.method !== 'POST' || req.headers.origin !== 'http://' + req.headers.host) throw Error();
+        let body = '';
+        req.setEncoding('utf8');
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 32000000) throw Error();
+        }
+        const data = JSON.parse(body);
+        if (!waiting || data.seq !== seq) throw Error();
+        waiting(data, res);
+      } catch { res.writeHead(400).end(); }
+    },
+    async start(browser, baseUrl, work) {
+      const session = async readProduct => {
+        let cursor = await next();
+        try {
+          const run = async (id, entry, check) => {
+            if (!cursor) throw Error('Browser disconnected');
+            const result = next();
+            cursor.res.writeHead(200, {'Content-Type': MIME['.json']}).end(JSON.stringify({seq: ++seq, id, entry, check}));
+            cursor = null;
+            cursor = await result;
+            if (cursor.data.error) throw Error(cursor.data.error);
+            return cursor.data.result;
+          };
+          return await work(run, cursor.data.product, await readProduct?.());
+        } finally {
+          cursor?.res.writeHead(204).end();
+        }
+      };
+      return runBrowser(browser, baseUrl + this.path, session, 3600000);
+    },
+  };
 }
 
 function pairedInterval(c, browser, stratum, pairs) {
@@ -416,12 +494,19 @@ export async function calibrateReference(c, run, browser, stratum, checkOnly = f
   const result = {name: m.name, r1_status: m.r1_status, r2_status: m.r2_status, r2_reason: m.r2_reason,
     published_configurations: configs, pairs: [], selected_reference: null};
   try {
+    if (c.errors?.length || m.r2_status === 'authored' || m.r2_entry) throw new Error('Unvalidated reference recipe');
     const base = await run('R0', true);
     result.controls = base.controls;
     result.adapter = base.adapter;
     result.dynamic = base.dynamic;
+    result.interactions = base.interactions?.map(([label]) => label);
+    result.static_gl_adapter = base.staticGL?.adapter;
     for (const config of configs) {
       const check = config.tier === 'R0' ? base : await run(config.tier, true);
+      if (id === 'H1' && (check.dynamic !== true || check.staticGL?.dynamic !== false))
+        throw new Error('H1 requires both dynamic WebGPU and the static WebGL reload');
+      if (id === 'H2' && check.interactions?.length !== 20)
+        throw new Error('H2 requires 13 materials and seven controls');
       config.equivalence_vs_r0 = compareReferenceChecks(base, check);
       if (!config.equivalence_vs_r0.ok) throw new Error(config.tier + ' failed equivalence');
     }
@@ -436,15 +521,28 @@ export async function calibrateReference(c, run, browser, stratum, checkOnly = f
         Object.assign(half, await run(variant.tier, false));
         const {measured, warmup} = half;
         if (!isDeepStrictEqual(half.adapter, base.adapter) || !isDeepStrictEqual(half.controls, base.controls) ||
-            half.frames !== 76 || warmup.completedFrames !== 16 || measured.completedFrames !== 60 ||
-            measured.maxObservedInFlight !== 2 || !(measured.elapsedMs > 0 && Number.isFinite(measured.elapsedMs)))
+            half.width !== base.width || half.height !== base.height || half.dynamic !== base.dynamic ||
+            half.frames !== 76 || warmup?.completedFrames !== 16 || warmup.maxObservedInFlight !== 2 ||
+            measured?.completedFrames !== 60 || measured.maxObservedInFlight !== 2 ||
+            !(measured.elapsedMs > 0 && Number.isFinite(measured.elapsedMs)) ||
+            measured.api !== (id === 'H2' ? 'webgl2' : 'webgpu') || measured.events?.length !== 60 ||
+            measured.events.some(({frame, api, submit_ts, ack_ts, credits}, n) => frame !== n || api !== measured.api ||
+              credits !== (n === 59 ? 2 : 1) || !Number.isFinite(submit_ts) || !Number.isFinite(ack_ts) ||
+              submit_ts < 0 || ack_ts < submit_ts || ack_ts > measured.elapsedMs ||
+              (n >= 2 && measured.events[n - 2].ack_ts > submit_ts)))
           throw new Error(`${id} incomplete or mismatched ${variant.tier} half`);
-        variant.block_fps.push(60000 / measured.elapsedMs);
+        if (configs.length > 1) variant.block_fps.push(60000 / measured.elapsedMs);
+      }
+      // An R0/R0 control contributes one independent block, even though
+      // alternating the run order still exercises two fresh documents.
+      if (configs.length === 1) {
+        const elapsed = pair.halves.reduce((sum, h) => sum + h.measured.elapsedMs, 0);
+        configs[0].block_fps.push(120000 / elapsed);
       }
     }
     result.paired = pairedInterval(c, browser, stratum, result.pairs);
-    for (const v of configs) Object.assign(v, bootstrapMedianCI(v.block_fps), {eligible: true});
-    const choice = selectReferenceConfiguration(configs);
+    for (const v of configs) Object.assign(v, bootstrapMedianCI(v.block_fps));
+    const choice = selectReferenceConfiguration(configs.map(v => ({...v, eligible: true})));
     if (other.tier !== 'R0' && other.median_fps > configs[0].median_fps && result.paired.median_ci_low > 1) {
       choice.selected = other.tier;
       choice.reason = 'Higher median and paired median ratio lower bound above one';
@@ -457,25 +555,54 @@ export async function calibrateReference(c, run, browser, stratum, checkOnly = f
   return result;
 }
 
-export async function runCalibrationChrome({caseIds, stratum = null, companion, checkOnly = false,
-  lockPath = path.resolve('.f3d-bench-device.lock')} = {}) {
+const DEVICE_LOCK = path.join(REPO_ROOT, '.f3d-bench-device.lock');
+
+export function runCalibrationChrome(options) {
+  return runCalibration({...options, browser: 'chrome'});
+}
+
+export async function runCalibration({browser = 'chrome', caseIds, stratum = null, companion, checkOnly = false,
+  lockPath = DEVICE_LOCK} = {}) {
+  if (!['chrome', 'safari'].includes(browser)) throw Error('--browser must be chrome or safari');
+  if (stratum === 'iphone-17-pro-max-safari') throw Error('Desktop browsers cannot calibrate physical iPhone Safari');
+  if (stratum && !stratum.endsWith('-' + browser)) throw Error('Browser does not match the requested stratum');
   const validation = validateReferenceManifests({caseIds});
   if (!validation.valid) {
     throw new Error(`Reference manifest validation failed:\n${validation.errors.join('\n')}`);
   }
+  if (!validation.cases.length) throw new Error('Missing reference recipes for ' + validation.missing.join(', '));
+  const lock = acquireReservedDeviceLock(lockPath, {holder: 'reference-calibration'});
+  try {
+    return await calibrateLocked({lock, validation, browser, stratum, companion, checkOnly});
+  } finally {
+    lock.release();
+  }
+}
+
+async function calibrateLocked({lock, validation, browser, stratum, companion, checkOnly}) {
   const serveRoot = path.resolve(REPO_ROOT, 'upstream/three.js');
   const pages = new Map();
+  const driver = referenceDriver();
+  const observation = `<script>
+    window.__referenceErrors = [];
+    addEventListener('error', e => __referenceErrors.push(e.message || String(e.error)));
+    addEventListener('unhandledrejection', e => __referenceErrors.push(String(e.reason)));
+    window.__measureReference = (id, check, gl) => (${runHalf})(id, check, ${findInspectorControl}, ${validateH2State}, gl);
+  </script>`;
   for (const c of validation.cases) {
     for (const tier of ['R0', 'R1']) {
       const entry = c.manifest[tier.toLowerCase() + '_entry'];
       if (!entry) continue;
       const source = fs.readFileSync(path.resolve(REPO_ROOT, entry), 'utf8');
       if (gitBlobSha1(Buffer.from(source)) !== c[tier.toLowerCase() + '_sha1']) throw new Error('Source changed: ' + entry);
-      pages.set(`/examples/${c.case_id}-${tier}.html`, buildInstrumentedExample(c.case_id, source));
+      const html = buildInstrumentedExample(c.case_id, source);
+      if (!html.includes('<head>')) throw Error('Missing document head in ' + entry);
+      pages.set(`/examples/${c.case_id}-${tier}.html`, html.replace('<head>', () => '<head>' + observation));
     }
   }
   const lane = fs.readFileSync(path.join(REPO_ROOT, 'tests/e2e/webgpu_renderer/completion_lane.mjs'));
   const server = http.createServer((req, res) => {
+    if (req.url === driver.path) return driver.serve(req, res);
     const clean = new URL(req.url, 'http://127.0.0.1').pathname;
     if (pages.has(clean) || clean === '/__lane__/completion_lane.mjs') {
       res.writeHead(200, {'Content-Type': MIME[path.extname(clean)]});
@@ -490,118 +617,103 @@ export async function runCalibrationChrome({caseIds, stratum = null, companion, 
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
     fs.createReadStream(file).pipe(res);
   });
-  await new Promise(r => server.listen(0, '127.0.0.1', r));
-  const baseUrl = `http://127.0.0.1:${server.address().port}`;
   try {
-    const load1m = +os.loadavg()[0].toFixed(2);
-    const contended = load1m > Math.max(4, os.cpus().length * 0.25);
+    await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const capability = await (browser === 'safari' ? probeSafariCapabilities() : probeChromeCapabilities());
+    const checkHost = () => evaluateReservedDevicePolicy({capability, stratum, companion,
+      loadAvg1m: process.platform === 'win32' ? null : os.loadavg()[0], cpuCount: os.cpus().length});
+    const before = checkHost();
     const perCase = {};
-    for (const c of validation.cases) {
-      const r0Url = '/' + path.relative(serveRoot, path.resolve(REPO_ROOT, c.manifest.r0_entry)).split(path.sep).join('/');
-      const r0Run = await runExampleInChrome({ baseUrl, urlPath: r0Url, blocks, framesPerBlock });
-      const candidates = [{
-        tier: 'R0',
-        entry: c.manifest.r0_entry,
-        sha1: c.r0_sha1,
-        eligible: r0Run.ok,
-        median_fps: r0Run.median,
-        ci_low: r0Run.ci_low,
-        ci_high: r0Run.ci_high,
-        block_fps: r0Run.block_fps,
-        errors: r0Run.errors,
-      }];
-      if (c.manifest.r1_status === 'authored') {
-        const r1Url = `/examples/__f3d_r1_${c.case_id}.html`;
-        const r1Run = await runExampleInChrome({ baseUrl, urlPath: r1Url, blocks, framesPerBlock });
-        const eq0 = await runExampleInChrome({ baseUrl, urlPath: r0Url, deterministicEquivFrame: 8 });
-        const eq1 = await runExampleInChrome({ baseUrl, urlPath: r1Url, deterministicEquivFrame: 8 });
-        const equiv = eq0.ok && eq1.ok
-          ? await diffPngPair(eq0.pngBase64, eq1.pngBase64)
-          : { ok: false, reason: 'deterministic capture failed', r0Errors: eq0.errors, r1Errors: eq1.errors };
-        candidates.push({
-          tier: 'R1',
-          entry: c.manifest.r1_entry,
-          sha1: c.r1_sha1,
-          applied_transforms: c.manifest.applied_transforms.map(t => t.id),
-          equivalence_vs_r0: equiv,
-          eligible: r1Run.ok && equiv.ok === true,
-          median_fps: r1Run.median,
-          ci_low: r1Run.ci_low,
-          ci_high: r1Run.ci_high,
-          block_fps: r1Run.block_fps,
-          errors: r1Run.errors,
-        });
+    const product = await driver.start(browser, baseUrl, async (run, reported, launched) => {
+      const observed = verifyBrowserProduct(capability.browser.product, reported, launched);
+      for (const c of validation.cases) {
+        const id = c.case_id;
+        perCase[id] = await calibrateReference(c,
+          (tier, check) => run(id, `${baseUrl}/examples/${id}-${tier}.html`, check),
+          observed, before.scored_eligible ? stratum : 'diagnostic-' + browser, checkOnly);
       }
-      const selection = selectReferenceConfiguration(candidates);
-      perCase[c.case_id] = {
-        name: c.manifest.name,
-        r1_status: c.manifest.r1_status,
-        r2_status: c.manifest.r2_status,
-        r2_reason: c.manifest.r2_reason,
-        selected_reference: selection.selected,
-        selection_reason: selection.reason,
-        published_configurations: candidates,
-      };
-    }
-    const variantEvents = [];
-    for (const [caseId, entry] of Object.entries(perCase)) {
-      for (const cfg of entry.published_configurations) {
-        variantEvents.push({
-          case: caseId,
-          variant: cfg.tier,
-          stratum: 'macos-apple-m5-ultra-chrome',
-          throughput: cfg.median_fps,
-          ci_low: cfg.ci_low,
-          ci_high: cfg.ci_high,
-          equivalence: cfg.tier === 'R0' ? 'pass' : (cfg.equivalence_vs_r0?.ok ? 'pass' : 'fail'),
-        });
-      }
+      return observed;
+    });
+    const after = checkHost();
+    let held = false;
+    try { held = isDeepStrictEqual(JSON.parse(fs.readFileSync(lock.path, 'utf8')), lock.payload); } catch {}
+    const adapter = capability.webgpu?.adapter_info;
+    const gl = [capability.webgl2?.unmasked_renderer];
+    const matched = product === capability.browser.product && Object.entries(perCase).every(([id, entry]) =>
+      isDeepStrictEqual(entry.adapter, id === 'H2' ? gl : [adapter?.vendor, adapter?.architecture ?? '']) &&
+      (id !== 'H1' || isDeepStrictEqual(entry.static_gl_adapter, gl)));
+    const reserved = lock.path === DEVICE_LOCK && held && matched && before.scored_eligible && after.scored_eligible;
+    const eligible = reserved && !checkOnly && validation.complete &&
+      Object.values(perCase).every(entry => entry.provisional_reference && !entry.error);
+    for (const entry of Object.values(perCase)) {
+      if (eligible) entry.selected_reference = entry.provisional_reference;
+      for (const cfg of entry.published_configurations) cfg.eligible = eligible;
     }
     return {
-      schema_version: '1.0.0',
+      schema_version: '2.0.0',
       recorded_at: new Date().toISOString(),
-      bead: 'f3d-03-reference-profiles-and-bridge-tmt.3',
-      stratum: 'macos-apple-m5-ultra-chrome',
-      provisional_contended: contended,
-      scored_eligible: !contended,
-      host_load_avg_1m: load1m,
+      upstream_commit: COMMIT, requested_stratum: stratum,
+      stratum: reserved ? stratum : null,
+      capability, browser: product, reservation: {before, after, held, matched, shared: lock.path === DEVICE_LOCK,
+        acquired_at: lock.payload.acquired_at},
+      provisional_contended: before.contended || after.contended,
+      scored_eligible: false,
+      calibration_eligible: eligible,
+      check_only: checkOnly,
+      missing_cases: validation.missing,
       protocol: 'benchmarks/calibration-v1.md',
       recipe: 'benchmarks/r1-recipe-v1.md',
-      note: contended
-        ? 'Executed on contended multi-agent host (provisional selection); re-run under uncontended reserved-device lock on each physical stratum before Kill Gate 3.'
-        : 'Executed on uncontended reserved device.',
       cases: perCase,
-      variant_events: variantEvents,
     };
   } finally {
-    server.closeAllConnections?.();
-    await new Promise(r => server.close(r));
+    if (server.listening) {
+      server.closeAllConnections?.();
+      await new Promise(r => server.close(r));
+    }
   }
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2);
+  function option(name) {
+    const i = args.indexOf(name);
+    if (i < 0) return undefined;
+    if (!args[i + 1] || args[i + 1].startsWith('--')) throw new Error(name + ' needs a value');
+    return args[i + 1];
+  }
+  const caseIds = option('--cases')?.split(',');
   if (args.includes('--calibrate')) {
-    const report = await runCalibrationChrome();
-    const outEvidence = path.join(REPO_ROOT, 'evidence/03.3/reference_calibration_chrome.json');
-    const outSelection = path.join(REPO_ROOT, 'benchmarks/references/selection-v1.json');
-    fs.mkdirSync(path.dirname(outEvidence), { recursive: true });
-    fs.mkdirSync(path.dirname(outSelection), { recursive: true });
-    const text = JSON.stringify(report, null, 2) + '\n';
-    fs.writeFileSync(outEvidence, text);
-    fs.writeFileSync(outSelection, text);
+    const browser = option('--browser') ?? 'chrome';
+    if (!['chrome', 'safari'].includes(browser)) throw Error('--browser must be chrome or safari');
+    const out = option('--out') ?? path.join(REPO_ROOT, 'evidence/03.3', `reference-${browser}-${Date.now()}.json`);
+    if (fs.existsSync(out)) throw new Error('Refusing to replace an existing calibration: ' + out);
+    const peer = option('--companion');
+    let report;
+    try {
+      report = await runCalibration({browser, caseIds, checkOnly: args.includes('--check-only'),
+        stratum: option('--stratum'), companion: peer && JSON.parse(fs.readFileSync(peer, 'utf8'))});
+    } catch (err) {
+      report = {recorded_at: new Date().toISOString(), requested_cases: caseIds, cases: {}, error: err.message,
+        scored_eligible: false, calibration_eligible: false};
+    }
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, JSON.stringify(report, null, 2) + '\n', {flag: 'wx'});
     console.log(JSON.stringify({
+      out, error: report.error, missing: report.missing_cases, calibration_eligible: report.calibration_eligible,
       provisional_contended: report.provisional_contended,
-      host_load_avg_1m: report.host_load_avg_1m,
       selections: Object.fromEntries(Object.entries(report.cases).map(([k, v]) => [k, {
-        selected: v.selected_reference,
+        selected: v.selected_reference, provisional: v.provisional_reference, error: v.error,
         r2: v.r2_status,
-        configs: v.published_configurations.map(c => ({ tier: c.tier, ok: c.eligible, med: c.median_fps, ci: [c.ci_low, c.ci_high] })),
+        configs: v.published_configurations.map(c => ({ tier: c.tier, eligible: c.eligible,
+          equivalent: c.equivalence_vs_r0?.ok, med: c.median_fps, ci: [c.ci_low, c.ci_high] })),
       }])),
     }, null, 2));
+    if (report.error || report.missing_cases?.length || Object.values(report.cases).some(c => c.error)) process.exitCode = 1;
+    else if (!report.check_only && !report.calibration_eligible) process.exitCode = 3;
   } else {
-    const res = validateReferenceManifests();
-    console.log(JSON.stringify({ valid: res.valid, errors: res.errors, count: res.cases.length }, null, 2));
-    if (!res.valid) process.exit(1);
+    const res = validateReferenceManifests({caseIds});
+    console.log(JSON.stringify({ valid: res.valid, errors: res.errors, missing: res.missing, count: res.cases.length }, null, 2));
+    if (!res.valid || (caseIds && !res.complete)) process.exitCode = 1;
   }
 }

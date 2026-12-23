@@ -233,7 +233,7 @@ export async function probeChromeCapabilities() {
   const probeUrl = `http://127.0.0.1:${server.address().port}/`;
   const proc = spawn(chromeBin, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profileDir}`,
-    '--no-first-run', '--no-default-browser-check', '--enable-unsafe-webgpu',
+    '--no-first-run', '--no-default-browser-check',
     '--window-size=640,480', probeUrl,
   ], { stdio: ['ignore', 'pipe', 'pipe'] });
 

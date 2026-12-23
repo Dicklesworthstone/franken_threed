@@ -1,23 +1,50 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { measureCompletedFrames } from '../../tests/e2e/webgpu_renderer/completion_lane.mjs';
 import {
   ALLOWED_R1_TRANSFORMS,
+  calibrateReference,
+  runCalibration,
   selectReferenceConfiguration,
   validateManifestObject,
   validateReferenceManifests,
+  verifyBrowserProduct,
 } from './reference_calibration.mjs';
+
+test('reference identity allows absent Chrome hints only with a matching launch and rejects contradictions', () => {
+  const chrome = 'Chrome/159.0.8154.113';
+  assert.equal(verifyBrowserProduct(chrome, null, chrome), chrome);
+  assert.equal(verifyBrowserProduct('Safari/27.0', 'Safari/27.0'), 'Safari/27.0');
+  assert.throws(() => verifyBrowserProduct(chrome, null), /unidentified/);
+  assert.throws(() => verifyBrowserProduct(chrome, chrome, 'Chrome/158'), /ran in Chrome\/158/);
+  assert.throws(() => verifyBrowserProduct(chrome, 'Chrome/158', chrome), /reported Chrome\/158/);
+});
+
+test('desktop reference calibration rejects browser substitutions before taking a reservation', async () => {
+  await assert.rejects(runCalibration({browser: 'webkit'}), /chrome or safari/);
+  await assert.rejects(runCalibration({browser: 'safari', stratum: 'm5-macbook-chrome'}), /does not match/);
+  await assert.rejects(runCalibration({browser: 'chrome', stratum: 'm5-macbook-safari'}), /does not match/);
+  await assert.rejects(runCalibration({browser: 'safari', stratum: 'iphone-17-pro-max-safari'}), /physical iPhone/);
+});
 
 test('all H1/H2/H7/H8 reference manifests satisfy the bounded R1 recipe allowlist and match pinned R0 SHA1s', () => {
   const res = validateReferenceManifests();
   assert.equal(res.valid, true, `manifest errors: ${res.errors.join('; ')}`);
   assert.equal(res.cases.length, 4);
+  assert.equal(res.complete, false);
+  assert.deepEqual(res.missing, ['H3', 'H4', 'H5', 'H6']);
+  assert.equal(validateReferenceManifests({caseIds: ['H1', 'H2']}).complete, true);
+  for (const caseIds of [[], ['H1', 'H1'], ['H9']]) assert.throws(() => validateReferenceManifests({caseIds}));
   const byId = Object.fromEntries(res.cases.map(c => [c.case_id, c]));
   assert.equal(byId.H1.manifest.r1_status, 'authored');
   assert.equal(byId.H1.manifest.r2_status, 'same-as-r0-already-webgpu');
   assert.equal(byId.H2.manifest.r1_status, 'authored');
   assert.equal(byId.H2.manifest.r2_status, 'missing-reference');
+  assert.match(validateManifestObject({...byId.H2.manifest, r2_status: 'authored'}).join(), /matched driver/);
   assert.equal(byId.H7.manifest.r1_status, 'authored');
   assert.equal(byId.H8.manifest.r1_status, 'identical-to-r0-already-optimized');
+  assert.match(validateManifestObject({...byId.H1.manifest, r1_status: byId.H8.manifest.r1_status})
+    .join(), /cannot discard/);
   for (const c of res.cases) {
     assert.ok(c.r0_sha1 && c.r0_sha1.length === 40, `expected 40-char git blob SHA1 on ${c.case_id}`);
     for (const t of c.manifest.applied_transforms) {
@@ -68,4 +95,78 @@ test('selectReferenceConfiguration picks non-overlapping higher median and tie-b
     { tier: 'R1', eligible: false, median_fps: 200, ci_low: 190, ci_high: 210 },
   ]);
   assert.equal(ineligibleIgnored.selected, 'R0');
+  assert.equal(selectReferenceConfiguration([{tier: 'R1', eligible: true, median_fps: 8, ci_low: 9, ci_high: 10}]).selected, null);
 });
+
+const h1 = validateReferenceManifests({caseIds: ['H1']}).cases[0];
+
+// Deterministic CPU fixture for the pair driver. Only the live browser may publish a selection.
+async function half(tier, check) {
+  const common = {controls: ['dynamic', 'render bundle', 'webgpu'], dynamic: true, width: 8, height: 1, adapter: ['fixture']};
+  if (check) {
+    const pixels = Buffer.from(Array.from({length: 32}, (_, i) => i)).toString('base64');
+    const checkpoints = [1, 2, 4].map(frame => ({frame, pixels, state: {frame}}));
+    return {...common, checkpoints, staticGL: {...common, dynamic: false, checkpoints: structuredClone(checkpoints)}};
+  }
+  let clock = 0, frames = 0;
+  const lane = {api: 'webgpu', now: () => clock, update() { frames++; clock += tier === 'R0' ? 2 : 1; }, complete() {}};
+  const warmup = await measureCompletedFrames({...lane, frames: 16, checkOnly: true});
+  const measured = await measureCompletedFrames({...lane, frames: 60, trace: true});
+  return {...common, frames, warmup, measured};
+}
+
+test('a changed control, static workload, readback, state or GL reload blocks selection before timing', async () => {
+  for (const mutate of [h => h.controls.pop(), h => h.dynamic = false, h => h.checkpoints[0].pixels = '',
+    h => h.checkpoints[1].state.frame++, h => h.staticGL.checkpoints.pop(), h => h.adapter = ['fallback']]) {
+    const result = await calibrateReference(h1, async (tier, check) => {
+      const data = await half(tier, check);
+      if (tier === 'R1') mutate(data);
+      return data;
+    });
+    assert.match(result.error, /equivalence|dynamic/);
+    assert.equal(result.pairs.length, 0);
+    assert.equal(result.selected_reference, null);
+  }
+});
+
+test('incomplete fences or a display-only trace retain the failed half without a selection', async () => {
+  for (const mutate of [h => h.measured.events.pop(), h => h.measured.api = 'raf',
+    h => h.warmup.completedFrames--, h => h.measured.events[1].ack_ts = 60, h => h.dynamic = false]) {
+    const result = await calibrateReference(h1, async (tier, check) => {
+      const data = await half(tier, check);
+      if (tier === 'R1' && !check) mutate(data);
+      return data;
+    });
+    assert.match(result.error, /incomplete/);
+    assert.equal(result.pairs[0].halves.length, 2);
+    assert.equal(result.selected_reference, null);
+  }
+});
+
+test('five alternating reference pairs reach f3d bench and remain provisional without a reservation',
+  {skip: !process.env.F3D_BIN && 'requires F3D_BIN'}, async () => {
+    const result = await calibrateReference(h1, half, 'test-fixture', 'diagnostic-chrome');
+    assert.equal(result.error, undefined);
+    assert.deepEqual(result.pairs.map(p => p.halves.map(h => h.tier).join()), ['R0,R1','R1,R0','R0,R1','R1,R0','R0,R1']);
+    assert.equal(result.paired.median_ci_low, 2);
+    assert.equal(result.paired.resamples, 4000);
+    assert.equal(result.provisional_reference, 'R1');
+    assert.equal(result.selected_reference, null);
+    assert.ok(result.published_configurations.every(c => !c.eligible && c.block_fps.length === 5));
+  });
+
+test('an unchanged R0/R0 pilot keeps both halves and one throughput sample per pair',
+  {skip: !process.env.F3D_BIN && 'requires F3D_BIN'}, async () => {
+    const h8 = validateReferenceManifests({caseIds: ['H8']}).cases[0];
+    let i = 0;
+    const result = await calibrateReference(h8, async (tier, check) => {
+      assert.equal(tier, 'R0');
+      return half(check || i++ % 2 ? 'R0' : 'R1', check);
+    }, 'test-fixture', 'diagnostic-chrome');
+    assert.equal(result.error, undefined);
+    assert.equal(result.published_configurations.length, 1);
+    assert.equal(i, 10);
+    assert.deepEqual(result.published_configurations[0].block_fps, Array(5).fill(120000 / 180));
+    assert.equal(result.provisional_reference, 'R0');
+    assert.equal(result.selected_reference, null);
+  });

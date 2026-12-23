@@ -928,7 +928,7 @@ async function runChromeProfileSession({ baseUrl, urlPath, postWarmupScript = nu
 
     if (traceOutPath) {
       fs.mkdirSync(path.dirname(traceOutPath), { recursive: true });
-      fs.writeFileSync(traceOutPath, JSON.stringify({ traceEvents: traceChunks }) + '\n');
+      fs.writeFileSync(traceOutPath, JSON.stringify({ traceEvents: traceChunks }) + '\n', {flag: 'wx'});
     }
 
     const v8Attr = parseV8CpuProfileAttribution(profile);
@@ -1135,8 +1135,8 @@ function renderCaseMarkdown(parentCase, entries, hostMeta) {
     `# ${parentCase} Reference Critical-Path Decomposition (Structural Estimate)`,
     '',
     `- **Bead:** \`f3d-03-reference-profiles-and-bridge-tmt.4\``,
-    `- **Stratum:** \`${hostMeta.stratum}\` (provisional contended host: \`load_1m=${hostMeta.host_load_avg_1m}\`, \`scored_eligible=false\`)`,
-    `- **Selected Reference:** \`${entries[0].selected_reference}\` (from \`benchmarks/references/selection-v1.json\`)`,
+    `- Diagnostic Chrome session on ${hostMeta.cpu_brand}, load ${hostMeta.host_load_avg_1m}, ineligible for scoring.`,
+    '- The profiler loaded pinned R0 directly. This run did not select a reference.',
     `- **Caveat:** Every implied speedup below is a **structural estimate** (\`1 / ((1 - p) + p/k + h)\` bounded by any irreducible GPU floor), **NOT** a measured FrankenThreeD speedup.`,
     '',
   ];
@@ -1173,8 +1173,9 @@ function renderCaseMarkdown(parentCase, entries, hostMeta) {
 
 export async function runAllReferenceProfilesChrome({ targetFrames = 50 } = {}) {
   const serveRoot = path.resolve(REPO_ROOT, 'upstream/three.js');
-  const selectionPath = path.join(REPO_ROOT, 'benchmarks/references/selection-v1.json');
-  const selection = fs.existsSync(selectionPath) ? JSON.parse(fs.readFileSync(selectionPath, 'utf8')) : { cases: {} };
+  const dir = path.join(REPO_ROOT, 'evidence/03.4');
+  fs.mkdirSync(dir, {recursive: true});
+  const outDir = fs.mkdtempSync(path.join(dir, 'chrome-'));
 
   const server = http.createServer((req, res) => {
     const clean = decodeURIComponent((req.url || '/').split('?')[0]);
@@ -1192,9 +1193,9 @@ export async function runAllReferenceProfilesChrome({ targetFrames = 50 } = {}) 
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
-  const stratum = 'macos-apple-m5-ultra-chrome';
-  const load1m = +os.loadavg()[0].toFixed(2);
-  const contended = load1m > Math.max(4, os.cpus().length * 0.25);
+  const stratum = 'diagnostic-chrome';
+  const load1m = process.platform === 'win32' ? null : os.loadavg()[0];
+  const contended = load1m === null ? null : load1m > Math.max(4, os.cpus().length * 0.25);
 
   try {
     const entries = [];
@@ -1202,7 +1203,7 @@ export async function runAllReferenceProfilesChrome({ targetFrames = 50 } = {}) 
     for (const c of CASES) {
       const sessions = [];
       for (let s = 1; s <= 2; s++) {
-        const traceOut = path.join(REPO_ROOT, `evidence/03.4/traces/${c.id}_s${s}.trace.json`);
+        const traceOut = path.join(outDir, `traces/${c.id}_s${s}.trace.json`);
         const res = await runChromeProfileSession({
           baseUrl,
           urlPath: c.urlPath,
@@ -1239,7 +1240,8 @@ export async function runAllReferenceProfilesChrome({ targetFrames = 50 } = {}) 
       entries.push({
         id: c.id,
         parent_case: c.parent_case,
-        selected_reference: selection.cases?.[c.parent_case]?.selected_reference ?? 'R0',
+        profiled_reference: 'R0',
+        selected_reference: null,
         sessions,
         repeatability: { cpu_s1_ms: cpu1, cpu_s2_ms: cpu2, cpu_delta_pct: cpuDeltaPct },
         counts_median: {
@@ -1260,22 +1262,22 @@ export async function runAllReferenceProfilesChrome({ targetFrames = 50 } = {}) 
       bead: 'f3d-03-reference-profiles-and-bridge-tmt.4',
       stratum,
       provisional_contended: contended,
-      scored_eligible: !contended,
+      scored_eligible: false,
+      output: path.relative(REPO_ROOT, outDir),
+      cpu_brand: os.cpus()[0]?.model ?? 'unknown',
+      platform: os.platform(),
       host_load_avg_1m: load1m,
       f3d_core_capability_record: capabilityRecord,
-      outstanding_strata: ['ios-iphone-17-pro-max-safari', 'macos-apple-m5-ultra-safari-uncontended'],
       structural_caveat: 'All removable-fraction p and implied best-case speedups are structural estimates from reference profiling, NOT measured candidate speedups.',
       cases: entries,
       metric_events: entries.flatMap(e => e.model.metric_events),
     };
 
-    const outDir = path.join(REPO_ROOT, 'evidence/03.4');
-    fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join(outDir, 'reference_profile_decomp_m5_chrome.json'), JSON.stringify(report, null, 2) + '\n');
+    fs.writeFileSync(path.join(outDir, 'reference_profile_decomp.json'), JSON.stringify(report, null, 2) + '\n', {flag: 'wx'});
 
     for (const parent of ['H1', 'H2', 'H7', 'H8']) {
       const sub = entries.filter(e => e.parent_case === parent);
-      fs.writeFileSync(path.join(outDir, `${parent}_decomposition.md`), renderCaseMarkdown(parent, sub, report) + '\n');
+      fs.writeFileSync(path.join(outDir, `${parent}_decomposition.md`), renderCaseMarkdown(parent, sub, report) + '\n', {flag: 'wx'});
     }
 
     return report;
@@ -1288,6 +1290,7 @@ export async function runAllReferenceProfilesChrome({ targetFrames = 50 } = {}) 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const report = await runAllReferenceProfilesChrome();
   console.log(JSON.stringify({
+    output: report.output,
     stratum: report.stratum,
     provisional_contended: report.provisional_contended,
     host_load_avg_1m: report.host_load_avg_1m,
