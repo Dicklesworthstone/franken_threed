@@ -402,13 +402,24 @@ export async function launchChromeWebGpuSession(options = {}) {
     await new Promise((resolve) => server.close(() => resolve()));
   }
 
+  let documentScript;
   return {
     chromePath,
     adapterInfo: probe.adapterInfo,
     features: probe.features,
     limits: probe.limits,
     userAgent: probe.userAgent,
-    async navigate(url, {offline = false} = {}) {
+    async navigate(url, {offline = false, onNewDocument} = {}) {
+      if (documentScript) {
+        await cdp.send('Page.removeScriptToEvaluateOnNewDocument', {identifier: documentScript});
+        documentScript = undefined;
+      }
+      if (onNewDocument) {
+        const script = await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+          source: `(${onNewDocument})();`,
+        });
+        documentScript = script.identifier;
+      }
       await cdp.send('Network.enable');
       await cdp.send('Network.emulateNetworkConditions', {
         offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1,

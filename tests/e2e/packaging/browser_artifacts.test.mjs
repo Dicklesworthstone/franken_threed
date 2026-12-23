@@ -14,6 +14,8 @@ import {launchChromeWebGpuSession} from '../webgpu_renderer/chrome_gpu_verify.mj
 const root = fileURLToPath(new URL('../../../upstream/three.js/', import.meta.url));
 const cli = fileURLToPath(new URL('../../../tools/ingest/cli.mjs', import.meta.url));
 const room = 'webgpu_materials_lightmap', bundles = 'webgpu_performance_renderbundle';
+const rustPackage = process.env.F3D_TEST_RUNTIME_PACKAGE;
+const packedH1 = process.env.F3D_TEST_H1_HTML;
 const artifacts = new Map();
 function build(name) {
   if (artifacts.has(name)) return artifacts.get(name);
@@ -21,7 +23,10 @@ function build(name) {
   const out = path.join(dir, 'app'), report = path.join(dir, 'report.json'), single = path.join(dir, 'offline.html');
   const args = [cli, '--entry', path.join(root, 'examples', name + '.html'), '--build-app', out,
     '--package-root', root, '--document-root', root, '--output', report];
-  if (name === bundles) args.push('--route-webgpu-renderer');
+  if (name === bundles) {
+    args.push('--route-webgpu-renderer');
+    if (rustPackage) args.push('--specialize-numeric', '--specialize-rust-core', '--rust-wasm-pkg', rustPackage);
+  }
   if (name === 'webgl_geometry_cube') args.push('--pack-html', single);
   const result = spawnSync(process.execPath, args, {encoding: 'utf8', timeout: 90_000});
   assert.ifError(result.error);
@@ -36,8 +41,19 @@ function build(name) {
 }
 
 async function serve(t, name) {
-  const {manifest, moved} = build(name);
-  const host = await startApplicationServer(path.join(moved, manifest.htmlFile), {documentRoot: moved, port: 0});
+  let entry, root;
+  if (packedH1 && name === bundles) {
+    // Exercise the CLI document in isolation. An adjacent toolkit or build
+    // directory must never supply a missing module, Inspector extension or Wasm.
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-packed-h1-'));
+    entry = path.join(root, 'index.html');
+    fs.copyFileSync(packedH1, entry, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+  } else {
+    const {manifest, moved} = build(name);
+    root = moved;
+    entry = path.join(moved, manifest.htmlFile);
+  }
+  const host = await startApplicationServer(entry, {documentRoot: root, port: 0});
   t.after(() => host.close());
   return host.url;
 }
@@ -58,10 +74,64 @@ async function waitFor(step, expression, matches = Boolean) {
   }
   assert.fail(`${step} did not complete, last observation ${JSON.stringify(last, (k, v) => k === 'samples' ? undefined : v)}`);
 }
-async function open(url, offline = false) {
+function observeH1() {
+  window.observedScenes = [];
+  // Embedded bytes have no external Wasm request. Count completed application
+  // instances by the allocator export, excluding source-derived numeric kernels.
+  window.observedCores = new Set();
+  for (const name of ['instantiate', 'instantiateStreaming']) {
+    const native = WebAssembly[name];
+    if (!native) continue;
+    WebAssembly[name] = function (...args) {
+      const pending = Reflect.apply(native, this, args);
+      pending.then(value => {
+        const instance = value.instance ?? value;
+        if (typeof instance.exports.wasmuniformpageallocator_new === 'function') window.observedCores.add(instance);
+      }, () => {});
+      return pending;
+    };
+  }
+  window.__THREE_DEVTOOLS__ = new EventTarget();
+  window.__THREE_DEVTOOLS__.addEventListener('observe', ({detail}) => {
+    if (detail?.isWebGPURenderer) window.observedRenderer = detail;
+    if (detail?.isScene) window.observedScenes.push(detail);
+  });
+}
+async function open(url, offline = false, onNewDocument) {
   chrome ??= await launchChromeWebGpuSession({requireHardware: true});
-  await chrome.navigate(url, {offline});
+  await chrome.navigate(url, {offline, onNewDocument});
   await waitFor(url, `location.href === ${JSON.stringify(url)} && document.readyState === 'complete'`);
+}
+
+function readH1Updates() {
+  for (const scene of window.observedScenes) {
+    const group = scene.children.find(o => o.children.length === 4001);
+    if (!group) continue;
+    const info = window.observedRenderer.info.f3d, instances = group.children[4000];
+    const roots = [info.transformBatchDiagnostics(scene), info.transformBatchDiagnostics(group)];
+    return {
+      angle: group.children[0].rotation.x, version: instances.instanceMatrix.version,
+      rotations: info.eulerUpdateDiagnostics(group), matrices: info.instancedMatrixUpdateDiagnostics(instances),
+      rustObjects: roots.reduce((n, r) => n + (r.rustObjects ?? 0), 0), roots,
+    };
+  }
+}
+
+async function checkRuntime(webgpu) {
+  const expectsCore = webgpu && !!rustPackage;
+  const observed = await chrome.evaluate(`(() => {
+    const renderer = window.observedRenderer;
+    const loads = performance.getEntriesByType('resource').filter(e =>
+      new URL(e.name).pathname.endsWith('/f3d_runtime_bg.wasm')).length;
+    return {routed: !!renderer.isF3DRenderer, core: renderer.info.f3d?.rustCore, loads, instances: window.observedCores.size};
+  })()`);
+  assert.equal(observed.routed, webgpu);
+  assert.equal(observed.loads, expectsCore && !packedH1 ? 1 : 0);
+  assert.equal(observed.instances, expectsCore ? 1 : 0);
+  if (!expectsCore) return assert.equal(observed.core, undefined);
+  assert.equal(observed.core.implementationOwner, 'rust-wasm-f3d-runtime');
+  assert.ok(observed.core.initialized && observed.core.liveAllocators > 0);
+  assert.ok(observed.core.wasmCalls > 0 && observed.core.allocations > 0);
 }
 
 // Read the native canvas after the application's own animation callback.
@@ -157,8 +227,10 @@ async function toggle(name, reload = true) {
 }
 
 test('Inspector switches real WebGPU bundle replay to direct drawing', async t => {
-  await open(await serve(t, bundles));
+  await open(await serve(t, bundles), false, observeH1);
   const first = await frame('bundle scene');
+  const updates = `(${readH1Updates})()`;
+  const before = rustPackage && await waitFor('static group', updates);
   // Count successful browser calls without substituting GPU results or handles.
   const observe = async method => {
     await chrome.evaluate(`(() => {
@@ -174,6 +246,25 @@ test('Inspector switches real WebGPU bundle replay to direct drawing', async t =
   };
   await toggle('dynamic', false);
   await observe('executeBundles');
+  await checkRuntime(true);
+  if (rustPackage) {
+    const moving = await waitFor('Rust transform publications after dynamic toggle', updates, value =>
+      value?.version > before.version && value.angle !== before.angle && value.rustObjects >= before.rustObjects + 4000);
+    if (fs.readFileSync(path.join(rustPackage, 'f3d_runtime.js'), 'utf8').includes('export function f3d_update_automatic_transforms(')) {
+      const automatic = frame => frame.roots.reduce((n, r) => n + (r.rustAutomaticObjects ?? 0), 0);
+      assert.ok(automatic(moving) - automatic(before) >= 4000, 'dynamic H1 must publish the compact Rust subtree');
+    }
+    assert.ok(moving.roots.some(r => r.implementationOwner === 'rust-wasm-f3d-scene'));
+    // Each source update requests exactly one upload after both generated
+    // loops. Neither a rendered frame nor a Rust allocation proves they ran.
+    const updatesRun = moving.version - before.version;
+    assert.equal(moving.rotations.objects - before.rotations.objects, 4000 * updatesRun);
+    assert.equal(moving.matrices.instances - before.matrices.instances, 10 * updatesRun);
+    for (const loop of ['rotations', 'matrices']) {
+      assert.ok(moving[loop].wasmCalls > before[loop].wasmCalls);
+      assert.equal(moving[loop].fallbackCalls, before[loop].fallbackCalls);
+    }
+  }
   await frame('moving bundle scene', 'webgpu', next =>
     next.samples.filter((x, i) => Math.abs(x - first.samples[i]) > 10).length > first.samples.length * 0.05);
   await toggle('render bundle');
@@ -181,19 +272,24 @@ test('Inspector switches real WebGPU bundle replay to direct drawing', async t =
   assert.match(await chrome.evaluate('location.search'), /renderBundle=false/);
   assert.match(await chrome.evaluate('location.search'), /count=4000(?:&|$)/);
   await observe('drawIndexed');
+  await checkRuntime(true);
 });
 
 test('saved Inspector choice forces native WebGL across reload then returns to WebGPU', async t => {
   const url = (await serve(t, bundles)) + '?backend=webgpu&count=128';
-  await open(url);
+  await open(url, false, observeH1);
   await frame('explicit WebGPU');
+  await checkRuntime(true);
   await toggle('force webgl');
   await frame('forced WebGL', 'webgl2');
+  await checkRuntime(false);
   const origin = await chrome.evaluate('performance.timeOrigin');
   await chrome.evaluate('location.reload()');
   await waitFor('native reload', `performance.timeOrigin !== ${origin} && document.readyState === 'complete'`);
   assert.equal(await chrome.evaluate('location.href'), url, 'saved Inspector setting must override an explicit WebGPU URL');
   await frame('persisted WebGL', 'webgl2');
+  await checkRuntime(false);
   await toggle('force webgl');
   await frame('restored WebGPU');
+  await checkRuntime(true);
 });

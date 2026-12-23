@@ -145,6 +145,9 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   assert.equal(retained.rust_core_wasm_bytes, 0);
   assert.equal(retained.rust_core.input_wasm_bytes, bytes.length);
   assert.equal(retained.rust_core.initialization, "not-injected");
+  assert.equal(retained.rust_core.package_selection, "explicit");
+  assert.equal(retained.rust_core.loader_injected, false);
+  assert.equal(retained.rust_core.instance_scope, undefined);
   assert.equal(retained.single_html.startupMemory.payload.decodedWasmAssetBytes, bytes.length);
   const json = run(cwd, [...args("studio"), "--standalone", "--route-webgpu-renderer", "--out", "studio.html"]);
   const {application: app, header} = JSON.parse(json);
@@ -152,6 +155,9 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   assert.equal(app.renderer_route.routed, true);
   assert.equal(app.rust_core_wasm_bytes, bytes.length);
   assert.equal(app.rust_core.initialization, "renderer-init");
+  assert.equal(app.rust_core.loader_injected, true);
+  assert.equal(app.rust_core.instance_scope, "routed-renderers");
+  assert.equal(app.rust_core.marching_cubes_fields, undefined);
   assert.equal(app.runtime_execution, "unobserved");
   assert.equal(app.single_html.startupMemory.payload.decodedWasmAssetBytes, 2 * bytes.length);
   assert.ok(app.single_html.cspSources["script-src"].includes("'wasm-unsafe-eval'"));
@@ -187,6 +193,41 @@ test("source inspection resolves dependencies without executing modules or writi
   assert.equal(JSON.parse(run(cwd, [...args, "--preset", "cinematic"])).header.visual_preset, "Cinematic");
   assert.equal(JSON.parse(run(cwd, ["inspect"])).is_parity, true);
   assert.deepEqual(fs.readdirSync(cwd).sort(), ["app.mjs", "plugin.mjs"]);
+});
+
+test("inspect locates guarded update candidates without claiming emission or execution", () => {
+  const cwd = fixture(), args = ["app.html", "--format", "json"];
+  const rotate = "for(let i=0;i<root.children.length;i++){const obj=root.children[i]; obj.rotation.y+=0.25;}";
+  const matrices = "for(let j=0;j<mesh.count;j++){mesh.getMatrixAt(j,tmp);tmp.multiply(delta);mesh.setMatrixAt(j,tmp);}";
+  const source = `<p>🏁</p><script type="module">export function step(root,mesh,tmp,delta){${rotate}
+    ${matrices}
+    label: ${rotate}
+    ${rotate.replaceAll("root.", "globalList.")}
+    ${rotate.replace("0.25;", "0.25;observe(obj);")}
+  }</script><script type="module">function opaque(root){${rotate} eval("x");}</script>`;
+  fs.writeFileSync(path.join(cwd, "app.html"), source);
+  const report = JSON.parse(run(cwd, ["inspect", ...args]));
+  assert.equal(report.header.analysis_only, true);
+  assert.equal(report.generated_code, null);
+  assert.equal(report.ownership.specialized_webgpu_islands, 0);
+  assert.deepEqual(report.update_candidates.map(s => source.slice(s.start, s.end)), [rotate, matrices]);
+  const [a,b] = report.update_candidates;
+  assert.equal(a.line, 1);
+  assert.equal(a.column, source.indexOf(rotate));
+  assert.deepEqual(a.inputs, ["root"]);
+  assert.deepEqual(a.writes, ["rotation.y", "quaternion"]);
+  assert.equal(a.fallback, "original-loop-from-first-unpublished-index");
+  assert.deepEqual(b.inputs, ["mesh", "delta", "tmp"]);
+  assert.deepEqual(b.writes, ["tmp.elements", "mesh.instanceMatrix.array"]);
+  assert.equal(b.line, 2);
+  assert.equal(b.column, 4);
+  assert.equal(b.fallback, "original-loop-before-publication");
+  assert.match(run(cwd, ["inspect", "app.html"]), /Guarded update candidates[\s\S]*euler[\s\S]*instanced-matrix/);
+  const {application, ...analysis} = JSON.parse(run(cwd, ["build", ...args, "--out", "dist"]));
+  assert.deepEqual(analysis, report);
+  assert.equal(application.runtime_execution, "unobserved");
+  assert.deepEqual(JSON.parse(run(cwd, ["explain", application.report, "--format", "json"])).update_candidates,
+    report.update_candidates);
 });
 
 test("inspection and emission use the same erasable TypeScript sources", async () => {

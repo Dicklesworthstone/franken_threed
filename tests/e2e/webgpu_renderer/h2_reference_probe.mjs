@@ -25,6 +25,7 @@ export function instrumentH2(source, {compiled = false} = {}) {
         animate();
       },
       state() { return [logicalFrame, time, current_material, effect.count, effect.geometry.drawRange.count]; },
+      inspect() { return {effect, camera, effectController}; },
       offscreen() {
         const target = new ${compiled ? '__f3dH2Target' : 'THREE.WebGLRenderTarget'}(renderer.domElement.width, renderer.domElement.height,
           {colorSpace: renderer.outputColorSpace, samples: 0, depthBuffer: true, stencilBuffer: false});

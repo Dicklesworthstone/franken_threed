@@ -91,7 +91,8 @@ export function buildInstrumentedExample(id, source) {
         state() {
           return { ...api, groupStatic: group.static, children: group.children.length,
             rotations: group.children.slice(0, api.count).map(m => m.rotation.toArray()),
-            instances: Array.from(instancedMesh.instanceMatrix.array), camera: camera.matrixWorld.toArray() };
+            instances: Array.from(instancedMesh.instanceMatrix.array), instanceVersion: instancedMesh.instanceMatrix.version,
+            camera: camera.matrixWorld.toArray() };
         }
       };`, 'H1');
     return html;
@@ -551,21 +552,42 @@ runAll().catch(err => post({ok: false, error: String(err?.stack ?? err)}));
 </script></body></html>`;
 }
 
-async function runBrowser(browser, url, waitResult) {
-  let proc = null;
+export async function runBrowser(browser, url, waitResult, timeoutMs = 120000) {
+  if (browser !== 'chrome' && browser !== 'safari') throw new Error('Expected chrome or safari');
+  let proc = null, readProduct;
   if (browser === 'chrome') {
     const prof = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'f3d_lane_chrome_'));
+    // A custom User-Agent can suppress the version hints seen inside the
+    // reference page. Identify this launch independently, before measuring it.
+    if (typeof waitResult === 'function') readProduct = async () => {
+      const [port, endpoint] = fs.readFileSync(path.join(prof, 'DevToolsActivePort'), 'utf8').trim().split(/\r?\n/);
+      if (!/^\d+$/.test(port) || !endpoint?.startsWith('/devtools/browser/')) throw Error('Invalid Chrome launch endpoint');
+      const response = await fetch(`http://127.0.0.1:${port}/json/version`, {redirect: 'error', signal: AbortSignal.timeout(5000)});
+      if (!response.ok) throw Error('Could not identify launched Chrome');
+      const version = await response.json();
+      if (new URL(version.webSocketDebuggerUrl).pathname !== endpoint || !version.Browser)
+        throw Error('Chrome version endpoint does not match the launched profile');
+      return version.Browser;
+    };
     proc = spawn(findChromeBinary(), [
       '--headless=new', '--no-first-run', '--no-default-browser-check',
-      '--enable-unsafe-webgpu', `--user-data-dir=${prof}`, url,
+      ...(readProduct ? ['--remote-debugging-port=0'] : []),
+      `--user-data-dir=${prof}`, url,
     ], {stdio: 'ignore'});
   } else {
     proc = spawn('open', ['-a', 'Safari', url], {stdio: 'ignore'});
   }
   try {
     return await Promise.race([
-      waitResult,
-      new Promise((_, rej) => { const t = setTimeout(() => rej(new Error(`Timeout waiting for ${browser}`)), 120000); t.unref(); }),
+      typeof waitResult === 'function' ? waitResult(readProduct) : waitResult,
+      new Promise((_, rej) => {
+        proc.once('error', rej);
+        proc.once('exit', code => {
+          if (browser === 'chrome' || code !== 0) rej(new Error(`${browser} exited with code ${code}`));
+        });
+        const t = setTimeout(() => rej(new Error(`Timeout waiting for ${browser}`)), timeoutMs);
+        t.unref();
+      }),
     ]);
   } finally {
     if (browser === 'chrome' && proc && proc.exitCode === null) {
@@ -577,7 +599,7 @@ async function runBrowser(browser, url, waitResult) {
   }
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && fs.existsSync(process.argv[1]) && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 const browser = process.argv[2] ?? 'chrome';
 assert.ok(['chrome', 'safari'].includes(browser));
 

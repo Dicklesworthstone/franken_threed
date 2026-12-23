@@ -535,6 +535,13 @@ function buildHarnessScript(mode) {
       const liveExports = [];
       const mesh = scenes.flatMap(s => s.children).find(o => typeof o.addBall === 'function');
       if (!mesh) throw new Error('H2 live MarchingCubes mesh missing from observed scenes');
+      const publications = () => {
+        const stats = observedRenderer?.info.f3d?.marchingCubesDiagnostics?.(mesh);
+        if (!stats) return;
+        const read = ({wasmCalls, rustWasmCalls, fallbackCalls}) => ({wasmCalls, rustWasmCalls, fallbackCalls});
+        return {grid: read(stats), batch: read(stats.ballLoops)};
+      };
+      const beforeExports = publications();
       // Hash entire allocations, including the GPU-visible tail beyond drawRange.
       // Keep readback submissions out of the candidate work counters.
       async function residentStreams(names) {
@@ -623,6 +630,7 @@ function buildHarnessScript(mode) {
         const { attributes, drawRange: { start, count } } = mesh.geometry;
         const positions = await hash(attributes.position.array.subarray(start * 3, (start + count) * 3));
         controlResults.push({
+          publications: publications(),
           control, found: true, value: input.type === 'checkbox' ? input.checked : Number(input.value),
           count, positions, resident: await residentStreams(['position', 'normal', 'uv']), resolution: mesh.resolution, isolation: mesh.isolation,
           submitsDelta: obs.gpuSubmits - before,
@@ -652,6 +660,7 @@ function buildHarnessScript(mode) {
           initialProgramPipelines,
           initialFixedPipelines,
           pretranslatedShaders: observedRenderer?.info.f3d?.pretranslatedShaders ?? [],
+          beforeExports,
           liveExports,
           controlResults,
         }),
@@ -1230,6 +1239,20 @@ try {
   assert.equal(report.renamedCopyAntiCheat.equivalentMarchingCubes, true, 'Renamed copy must get identical MarchingCubes specialization');
 
   assert.equal(liveSweep.ok, true, liveSweep.error ?? 'Live H2 artifact sweep failed');
+  // Read the application's own mesh across controls. The separate export
+  // comparison below constructs its own polygonizer and cannot prove this.
+  let previousCalls = liveSweep.beforeExports;
+  assert.ok(previousCalls, 'missing live numeric adapter');
+  for (const {control, publications} of liveSweep.controlResults) {
+    for (const stage of ['grid', 'batch']) {
+      const now = publications[stage], prior = previousCalls[stage];
+      const calls = now.wasmCalls - prior.wasmCalls;
+      assert.ok(calls > 0, control + ' did not publish ' + stage);
+      assert.equal(now.rustWasmCalls - prior.rustWasmCalls, rustPackage ? calls : 0, control + ' ' + stage);
+      assert.equal(now.fallbackCalls, prior.fallbackCalls, control + ' ' + stage);
+    }
+    previousCalls = publications;
+  }
   const legacy = ['ToonShader1', 'ToonShader2', 'ToonShaderDotted', 'ToonShaderHatching'];
   const environment = ['MeshStandardMaterial.cubeUV', 'MeshLambertMaterial.CubeReflectionMapping',
     'MeshLambertMaterial.CubeRefractionMapping'];
