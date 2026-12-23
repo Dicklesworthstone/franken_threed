@@ -1328,6 +1328,23 @@ failures get published alongside the wins.
 | NVIDIA discrete GPU | Chrome on supported Windows; Linux as a separate lane |
 | AMD discrete GPU | Chrome on supported Windows; Linux as a separate lane |
 
+[`devices-v2.json`](benchmarks/devices-v2.json) uses the five primary IDs in
+the frozen corpus. The historical M5 Ultra captures stay separate. Both M5
+MacBook targets need fresh calibration. Set `F3D_DEVICE_ID` to the same
+non-secret lab asset label for both captures on one MacBook. For example,
+on that machine, save the Safari probe and check the Chrome target with
+
+```sh
+node tools/harness/probe_capabilities_cdp.mjs --browser safari --out safari-probe.json
+node tools/harness/reserved_device_check.mjs --browser chrome --stratum m5-macbook-chrome \
+  --companion safari-probe.json --require-uncontended
+```
+
+Reverse the browsers for the Safari check. The check covers host readiness
+and device identity. A benchmark still needs its own reservation, reference
+calibration and completed workload. Missing load data or a hidden discrete
+adapter type leaves the corresponding check unresolved.
+
 Physical devices, not emulation. No fictional "Safari on Windows NVIDIA" target.
 The upstream screenshot lane selects a software Vulkan ICD and special launch
 flags — it is a regression oracle and can never substantiate a hardware speedup
