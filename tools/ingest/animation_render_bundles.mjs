@@ -286,6 +286,7 @@ export function createAnimationRenderBundleCache(device, {
   const idOf = createObjectIdTable();
   const lru = new Set();
   const buckets = new Map();
+  let recent = null;
   let disposed = false, cachedDraws = 0;
   let builds = 0, reuses = 0, executions = 0, evictions = 0, encodedDrawCalls = 0;
   const parameters = {bindGroup, stride, instancing, lightGroup: null};
@@ -311,13 +312,16 @@ export function createAnimationRenderBundleCache(device, {
       // Empty frames still run attachment load/store operations in the caller.
       // They do not allocate a bundle or disturb the pass's binding state.
       if (length === 0) return 0;
-      const hash = hashBundleKey(commands, length, lightGroup, start, idOf);
-      const bucket = buckets.get(hash);
-      let hit = null;
+      // Repeated frames need one exact comparison. Only hash the schedule
+      // when a different recording might be needed.
+      let hit = recent?.start === start && matches(recent.commands, commands, length, lightGroup, start)
+        ? recent : null;
+      const hash = hit ? hit.hash : hashBundleKey(commands, length, lightGroup, start, idOf);
+      const bucket = !hit && buckets.get(hash);
       if (bucket) {
         for (let i = bucket.length - 1; i >= 0; i--) {
           const cand = bucket[i];
-          if (cand.start === start && matches(cand.commands, commands, length, lightGroup, start)) {
+          if (cand !== recent && cand.start === start && matches(cand.commands, commands, length, lightGroup, start)) {
             hit = cand;
             break;
           }
@@ -326,7 +330,7 @@ export function createAnimationRenderBundleCache(device, {
       if (hit) {
         if (operations) operations.backend.addBundle(operations.context, hit.bundle, pass);
         else pass.executeBundles([hit.bundle]);
-        lru.delete(hit); lru.add(hit);
+        if (hit !== recent && lru.delete(hit)) { lru.add(hit); recent = hit; }
         reuses++; executions++;
         return hit.drawCalls;
       }
@@ -351,15 +355,17 @@ export function createAnimationRenderBundleCache(device, {
         evictions++;
       }
       const entry = {hash, commands: recorded, bundle, drawCalls, start};
-      lru.add(entry);
-      if (bucket) bucket.push(entry);
+      lru.add(entry); recent = entry;
+      // Eviction can remove the final member of this very bucket.
+      const live = buckets.get(hash);
+      if (live) live.push(entry);
       else buckets.set(hash, [entry]);
       cachedDraws += recorded.length;
       builds++; executions++; encodedDrawCalls += drawCalls;
       return drawCalls;
     },
-    clear() { lru.clear(); buckets.clear(); cachedDraws = 0; },
-    dispose() { disposed = true; lru.clear(); buckets.clear(); cachedDraws = 0; },
+    clear() { recent = null; lru.clear(); buckets.clear(); cachedDraws = 0; },
+    dispose() { disposed = true; recent = null; lru.clear(); buckets.clear(); cachedDraws = 0; },
     get diagnostics() {
       return Object.freeze({builds, reuses, executions, evictions, encodedDrawCalls,
         cachedBundles: lru.size,

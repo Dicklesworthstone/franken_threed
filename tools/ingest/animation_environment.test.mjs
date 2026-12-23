@@ -390,6 +390,21 @@ test("partial allocation failure destroys only owned textures", async () => {
   assert.equal(g.textures[0].destroyed, 1);
   assert.equal(source.destroyed, 0);
 });
+test("a failed filter scope rejects before compilation and the other scope settle", async () => {
+  const compilation = deferred(),
+    stalled = deferred(),
+    g = environmentGpu({ compilation }),
+    source = g.texture();
+  g.scopes.push(Promise.resolve({ message: "filter refused" }), stalled.promise);
+  const pending = createGpuAnimationEnvironment(g.device, source, small).catch((error) => error);
+  const result = await Promise.race([pending, tick()]);
+  stalled.reject(new Error("late scope"));
+  compilation.reject(new Error("late compilation"));
+  assert.equal(result?.code, "ANIMATION_ENVIRONMENT_GPU");
+  assert.equal(g.depth, 0);
+  assert.equal(g.textures.length, 0);
+  assert.equal(source.destroyed, 0);
+});
 test("driver validation errors reject without publishing invalid environment views", async () => {
   const g = environmentGpu();
   g.scopes.push(

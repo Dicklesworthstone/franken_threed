@@ -32,7 +32,8 @@ import {hasAnimationStencil, snapshotAnimationRaster} from './animation_raster.m
 import {createProgramIndexLowering} from './animation_program_indices.mjs';
 import {snapshotProgramPointRuns} from './animation_program_points.mjs';
 import {createProgramUniformArena} from './animation_program_uniforms.mjs';
-import {gpuProgramModule} from './gpu_program_modules.mjs';
+import {gpuProgramModule, programWindingPair} from './gpu_program_modules.mjs';
+import {waitForGpuWork} from './gpu_device_loss.mjs';
 
 const VERTEX = 1, FRAGMENT = 2;
 
@@ -155,7 +156,7 @@ export function createProgramMeshes({device, format, colorFormats = format === n
         ...(depthFormat ? {depthStencil: {format: depthFormat, depthWriteEnabled: raster.depthWriteEnabled, depthCompare: raster.depthCompare,
           depthBias: raster.depthBias ?? 0, depthBiasSlopeScale: raster.depthBiasSlopeScale ?? 0, ...stencil}} : {}),
         multisample: {count: sampleCount, alphaToCoverageEnabled: raster.alphaToCoverage === true && sampleCount > 1 && format !== null}});
-      const pair = [pipeline(raster.frontFace), pipeline(raster.frontFace === 'ccw' ? 'cw' : 'ccw')];
+      const pair = programWindingPair(pipeline, raster.frontFace);
       const ready = immediate ? pair : Promise.all(pair);
       if (!immediate) ready.catch(() => {});
       return {textureGroup, ready, modulesReady, key: cacheable ? key : null, textureLayout};
@@ -168,8 +169,8 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       variants.unshift({key: entry.key, textureLayout: entry.textureLayout, pipelines});
       if (variants.length > 64) variants.pop();
     };
-    const validated = allocation => Promise.race([Promise.all([allocation.value?.ready, allocation.errors,
-      allocation.value?.modulesReady]), uniforms.stopped]);
+    const validated = allocation => waitForGpuWork(Promise.all([allocation.value?.ready, allocation.errors,
+      allocation.value?.modulesReady]), uniforms.stopped);
     function warm() {
       if (!preparedPrograms.length || topology !== 'triangles' || points || raster.blend || !preparedPrograms.includes(program)) return;
       // Only a real draw of a source-matched program supplies the geometry
@@ -305,7 +306,11 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     addImmediate(gpu, options) { return add(gpu, options, true); },
     begin() { if (validationError) throw validationError; uniforms.begin(); pointDraws = 0; indices.begin(); },
     write() { uniforms.write(); },
-    async whenIdle() { await validation; await uniforms.whenIdle(); if (validationError) throw validationError; },
+    async whenIdle() {
+      await waitForGpuWork(validation, uniforms.stopped);
+      await uniforms.whenIdle();
+      if (validationError) throw validationError;
+    },
     get uniformDiagnostics() { return uniforms.diagnostics; },
     dispose() { variants.length = 0; uniforms.dispose(); constant?.destroy(); constant = null; indices.dispose(); },
   };

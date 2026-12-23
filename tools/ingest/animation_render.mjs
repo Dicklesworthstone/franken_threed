@@ -250,7 +250,7 @@ import {animationClippingBytes, animationClippingFields, animationClippingWgsl,
 import {createAnimationRenderBundleCache, encodeAnimationRenderSpans} from "./animation_render_bundles.mjs";
 import {createProgramMeshes} from "./animation_program_mesh.mjs";
 import {createThreeNodeProgramMeshes} from "./three_node_program_gpu.mjs";
-import {subscribeGpuDeviceLoss} from "./gpu_device_loss.mjs";
+import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
 import {createAnimationColorTargetProfile} from "./animation_color_target.mjs";
 import {inspectGpuRenderTargetColors} from "./gpu_render_target.mjs";
 import {snapshotAnimationRaster, snapshotAnimationRasterUse, hasAnimationStencil,
@@ -2556,20 +2556,27 @@ export function snapshotAnimationClearcoat(input, normalMapped, previous, fail =
 }
 
 function scoped(device, operation) {
-  device.pushErrorScope("validation");
-  device.pushErrorScope("out-of-memory");
-  let value, error;
+  let value, error, depth = 0;
+  const reports = [];
   try {
+    device.pushErrorScope("validation"); depth++;
+    device.pushErrorScope("out-of-memory"); depth++;
     value = operation();
   } catch (caught) {
     error = caught;
+    reports.push(Promise.reject(caught));
+  } finally {
+    // Close only the scopes this call opened, before yielding the shared device.
+    while (depth-- > 0) {
+      try { reports.push(Promise.resolve(device.popErrorScope())); }
+      catch (caught) { reports.push(Promise.reject(caught)); }
+    }
   }
-  // Pop before awaiting anything: the device scope stack is shared by callers.
-  const errors = Promise.all([device.popErrorScope(), device.popErrorScope()]).then((values) => {
-    if (error) throw error;
-    const reported = values.find(Boolean);
+  // A GPUError is a fulfilled scope result. Reject it on arrival so a stalled
+  // sibling cannot mask a known failure. Success still requires every report.
+  const errors = Promise.all(reports.map(report => report.then(reported => {
     if (reported) fail("ANIMATION_RENDER_DEVICE", reported.message || "WebGPU operation failed");
-  });
+  }))).then(() => {});
   return { value, error, errors };
 }
 function deformerShape(gpu, device) {
@@ -3386,8 +3393,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     // A back-side depth key is never selected by a double-sided draw.
     const windings = opaqueFront || (format === null && backSide) ? ["ccw", "cw"]
       : lit ? ["ccw", "cw", "none", "none-cw"] : ["ccw", "cw", "none"];
-    for (const blend of blendModes)
-      for (const winding of windings) {
+    try {
+      for (const blend of blendModes) for (const winding of windings) {
         const key = `${variantKey}/${blend}:${winding}`;
         const blendState = raster?.blend !== undefined ? raster.blend : blend
           ? raster?.premultipliedAlpha ? {color: {...ANIMATION_NORMAL_BLEND.color, srcFactor: "one"}, alpha: ANIMATION_NORMAL_BLEND.alpha}
@@ -3436,6 +3443,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             }),
         );
       }
+    } catch (error) {
+      // A later descriptor can throw before the batch reaches Promise.all.
+      // Observe already issued work without delaying or replacing that error.
+      for (const pending of created) pending.catch(() => {});
+      throw error;
+    }
     shaderSources.set(variantKey, {vertex: code, fragment: code});
     return Promise.all(created);
   }
@@ -3569,7 +3582,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       });
     }
     const built = scoped(device, () => compilePipelines(variant));
-    const ready = Promise.race([Promise.all([built.value, built.errors]), stopped]).then(publishPipelines);
+    const ready = waitForGpuWork(Promise.all([built.value, built.errors]), stopped).then(publishPipelines);
     const entry = {ready, predict};
     variants.set(variant, entry);
     ready.then(() => { entry.predict = false; }, () => variants.delete(variant));
@@ -4269,8 +4282,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             }
           }
         });
-        await Promise.race([Promise.all([allocated.errors, ready, lightsReady, drawArenaReady]), stopped]);
-      } else if (drawArenaReady) await Promise.race([drawArenaReady, stopped]);
+        await waitForGpuWork(Promise.all([allocated.errors, ready, lightsReady, drawArenaReady]), stopped);
+      } else if (drawArenaReady) await waitForGpuWork(drawArenaReady, stopped);
       live();
       const latest = deformerShape(gpu, device);
       if (mutable && latest.signature !== mutable.signature)
@@ -4367,7 +4380,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               issued = scoped(device, () => device.queue.writeBuffer(textureLease?.coatBuffer ?? coatBuffer, 0, next));
               if (issued.error) throw issued.error;
               const work = [completion, issued.errors, device.queue.onSubmittedWorkDone()];
-              completion = Promise.race([Promise.all(work), lost]).then(
+              completion = waitForGpuWork(Promise.all(work), lost).then(
                 () => { if (terminal) throw terminal; },
                 error => { terminal ??= error; bundleCache?.clear(); throw terminal; },
               );
@@ -5385,7 +5398,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         throw terminal;
       }
       const encodedGrid = usesLighting && clusterGrid;
-      completion = Promise.race([Promise.all(work), lost]).then(
+      completion = waitForGpuWork(Promise.all(work), lost).then(
         () => {
           if (terminal) throw terminal;
           if (encodedGrid) encodedGrid.confirmBuild();
@@ -5484,7 +5497,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     },
     async whenIdle() {
       live();
-      await Promise.race([completion, stopped]);
+      await waitForGpuWork(completion, stopped);
       live();
       return renderer;
     },

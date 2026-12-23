@@ -13,6 +13,45 @@ test("help exposes normal-build numeric specialization", () => {
   const result = run(["--help"]);
   assert.equal(result.status, 0);
   assert.match(result.stdout, /--specialize-numeric/);
+  assert.match(result.stdout, /--specialize-rust-core/);
+  assert.match(result.stdout, /--rust-wasm-pkg/);
+});
+test("a requested Rust package cannot silently turn into a host-only application", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-rust-cli-"));
+  const input = path.join(root, "app.mjs"), output = path.join(root, "dist");
+  fs.writeFileSync(input, "export const answer = 42;", {flag: "wx"});
+  const pkg = ["--rust-wasm-pkg", root], build = ["--build-app", output];
+  for (const [args, reason] of [
+    [[...build, "--specialize-rust-core", ...pkg], /RUST_CORE_WASM_MISSING/],
+    [[...build, ...pkg], /requires --specialize-rust-core/],
+    [["--specialize-rust-core"], /requires --build-app/],
+  ]) {
+    const failed = run(["--entry", input, ...args]);
+    assert.equal(failed.status, 1, failed.stdout);
+    assert.match(failed.stderr, reason);
+    assert.equal(fs.existsSync(output), false);
+  }
+  fs.writeFileSync(path.join(root, "f3d_runtime.js"), "export default function init() {}", {flag: "wx"});
+  fs.writeFileSync(path.join(root, "f3d_runtime_bg.wasm"), Buffer.from("0061736d01000000", "hex"), {flag: "wx"});
+  const report = path.join(root, "report.json");
+  const ok = run(["--entry", input, ...build, "--specialize-rust-core", ...pkg, "--output", report]);
+  assert.equal(ok.status, 0, ok.stderr);
+  const {rustCore} = JSON.parse(fs.readFileSync(report));
+  assert.equal(rustCore.packageSelection, "explicit");
+  assert.equal(rustCore.wasmBytes, 8);
+  assert.equal(rustCore.runtimeIntegrated, false);
+});
+test("the Rust core must be a valid module before publishing an application", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-invalid-wasm-"));
+  const input = path.join(root, "app.mjs"), output = path.join(root, "dist");
+  fs.writeFileSync(input, "export const answer = 42;", {flag: "wx"});
+  fs.writeFileSync(path.join(root, "f3d_runtime.js"), "throw Error('must not evaluate');", {flag: "wx"});
+  // Correct preamble, malformed type section. Header checks alone accept it.
+  fs.writeFileSync(path.join(root, "f3d_runtime_bg.wasm"), Buffer.from("0061736d010000000101ff", "hex"), {flag: "wx"});
+  const result = run(["--entry", input, "--build-app", output, "--specialize-rust-core", "--rust-wasm-pkg", root]);
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /RUST_CORE_WASM_INVALID.*f3d_runtime_bg\.wasm/);
+  assert.equal(fs.existsSync(output), false);
 });
 test("numeric specialization needs an application build", () => {
   for (const args of [[], ["--build-kernel", "/not-created", "--parameter-types", "f64[]"]]) {

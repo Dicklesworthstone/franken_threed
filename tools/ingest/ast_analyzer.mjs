@@ -9,6 +9,9 @@ import * as acorn from "acorn";
 import * as walk from "acorn-walk";
 import { IngestionParseError } from "./types.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
+import { numericLoopScopeBindings } from "./numeric_loop_islands.mjs";
+import { eulerUpdateCandidate, EULER_FALLBACK } from "./euler_update_specialization.mjs";
+import { instancedMatrixCandidate, INSTANCE_FALLBACK } from "./instanced_matrix_update_specialization.mjs";
 
 /**
  * @typedef {Object} SourceLocationPoint
@@ -3443,10 +3446,38 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   const classifyImport = createDynamicImportClassifier(ast, resolveImportedString);
   const inspectorImports = verifiedInspectorExtensionImports(code, ast);
   const rendererResources = analyzeRendererResourceEscapes(ast, offsets, consumerContract);
+  // Reuse the emitter's shape and scope proofs on this parse. Object identities,
+  // live methods, numeric storage and aliases still need the synchronous guards.
+  const updateCandidates = [], bindings = numericLoopScopeBindings();
+  const rotations = code.includes("rotation"), matrices = code.includes("getMatrixAt") && code.includes("setMatrixAt");
+  let directEval = false;
   let constructsBundleGroup = false;
   const bundleConstructors = consumerContract?.inspectorUI && new Set(staticImports.flatMap(edge =>
     edge.imported_bindings.filter(binding => binding.imported === 'BundleGroup').map(binding => binding.local)));
   walk.ancestor(ast, {
+    ForStatement(node, ancestors) {
+      const euler = rotations && eulerUpdateCandidate(node, ancestors, bindings);
+      const matrix = !euler && matrices && instancedMatrixCandidate(node, ancestors, bindings);
+      if (!euler && !matrix) return;
+      const {start, end} = toSourceSpan(node, offsets);
+      const candidate = euler || matrix;
+      const writes = [];
+      if (euler) {
+        for (const [i, axis] of ["x", "y", "z"].entries())
+          if (euler.constants?.[i] !== null) writes.push("rotation." + axis);
+        writes.push("quaternion");
+      } else {
+        const [mesh, , rotation, scratch] = matrix.captures;
+        if (matrix.mode === "euler") writes.push(rotation + ".elements");
+        writes.push(scratch + ".elements", mesh + (matrix.mode === "indexed" ? "._matricesTexture" : ".instanceMatrix.array"));
+      }
+      updateCandidates.push({
+        kind: euler ? "euler" : "instanced-matrix", module: moduleUrl,
+        line: start.line, column: start.column, start: start.offset, end: end.offset,
+        inputs: candidate.captures.filter(name => name !== null), writes,
+        fallback: euler ? EULER_FALLBACK : INSTANCE_FALLBACK,
+      });
+    },
     ImportExpression(node) {
       const classified = inspectorImports.get(node.start) ?? classifyImport(node.source);
       const span = toSourceSpan(node, offsets);
@@ -3594,6 +3625,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
     },
 
     CallExpression(node) {
+      if (node.callee.type === "Identifier" && node.callee.name === "eval") directEval = true;
       const names = staticPropertyNames(node.callee);
       if (!names) return;
       if (names.includes("getContext")) {
@@ -3660,6 +3692,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
 
   return {
     staticImports,
+    updateCandidates: directEval ? [] : updateCandidates,
     staticExports,
     dynamicImports,
     assetReferences,

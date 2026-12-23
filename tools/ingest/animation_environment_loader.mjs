@@ -12,6 +12,7 @@ import {
 } from "./animation_environment.mjs";
 import { AnimationHdrError, decodeAnimationHdr } from "./animation_hdr.mjs";
 import { decodeAnimationExr, inspectAnimationExr } from "./animation_exr.mjs";
+import { checkedGpuOperation } from "./gpu_device_loss.mjs";
 
 const fail = (code, message) => {
   throw new AnimationHdrError("ANIMATION_HDR_" + code, message);
@@ -309,10 +310,7 @@ export async function loadGpuAnimationEnvironment(device, source, options = {}) 
       peakTextureBytes,
     });
     check();
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    let uploadError;
-    try {
+    const uploadValidation = checkedGpuOperation(device, () => {
       uploadTexture = device.createTexture({
         label: "Animation HDR panorama",
         size: [image.width, image.height, 1],
@@ -330,17 +328,8 @@ export async function loadGpuAnimationEnvironment(device, source, options = {}) 
         { offset: 0, bytesPerRow: image.width * 8, rowsPerImage: image.height },
         [image.width, image.height, 1],
       );
-    } catch (error) {
-      uploadError = error;
-    }
+    }, (error) => fail("GPU", error.message ?? "HDR upload failed"));
     image = null;
-    const uploadValidation = Promise.all([device.popErrorScope(), device.popErrorScope()]).then(
-      (errors) => {
-        if (uploadError) throw uploadError;
-        const error = errors.find(Boolean);
-        if (error) fail("GPU", error.message ?? "HDR upload failed");
-      },
-    );
     await wait(uploadValidation);
     check();
     const filtering = createGpuAnimationEnvironment(device, uploadTexture, {

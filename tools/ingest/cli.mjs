@@ -27,6 +27,8 @@ Options:
                        With --build-app, embeds discovered pinned Three.js loader resources
   --networked-imports   With --pack-html, keep live absolute URL imports and source import maps
   --specialize-numeric Discover and compile guarded numeric updates in --build-app
+  --specialize-rust-core  Package the application Rust core in --build-app (requires a built Wasm pair)
+  --rust-wasm-pkg <dir>  Select an explicit package for --specialize-rust-core
   --marching-cubes-kernels LIST  With --specialize-numeric, select polygonize,fields,batch (default all) or none
   --specialize-library-all  Also scan compiler-runtime/pinned-Three chunks in --specialize-numeric
   --route-webgpu-renderer Route WebGPURenderer to the general new WebGPU backend in --build-app
@@ -165,7 +167,7 @@ async function main() {
     } else if (arg === "--specialize-rust-core") {
       specializeRustCore = true;
     } else if (arg === "--rust-wasm-pkg") {
-      if (i + 1 >= args.length || args[i + 1].startsWith("-")) {
+      if (!args[i + 1] || args[i + 1].startsWith("-")) {
         console.error("Error: --rust-wasm-pkg requires a directory path containing f3d_runtime.js and f3d_runtime_bg.wasm.");
         process.exit(1);
       }
@@ -386,6 +388,14 @@ async function main() {
     process.exit(1);
   }
 
+  if (rustWasmPkgDir && !specializeRustCore) {
+    console.error("Error: --rust-wasm-pkg requires --specialize-rust-core.");
+    process.exit(1);
+  }
+  if (specializeRustCore && !buildAppDir) {
+    console.error("Error: --specialize-rust-core requires --build-app.");
+    process.exit(1);
+  }
   if ((routeWebGPURenderer || routeWebGLRenderer) && !buildAppDir) {
     console.error("Error: --route-webgpu-renderer/--route-webgl-renderer require --build-app.");
     process.exit(1);
@@ -636,6 +646,7 @@ async function main() {
           ? { maxMemoryPages, ...(specializeLibraryAll ? { includeLibraryChunks: true } : {}) }
           : false,
         specializeRustCore,
+        requireRustWasm: specializeRustCore,
         ...(rustWasmPkgDir ? { rustWasmPkgDir } : {}),
         routeWebGPURenderer,
         routeWebGLRenderer,
@@ -671,6 +682,10 @@ async function main() {
       console.log(
         `Entry files: ${appResult.entryFiles.join(", ")} (multi-chunk: ${appResult.isMultiChunk})`,
       );
+      if (appResult.rustCore) {
+        const core = appResult.rustCore;
+        console.log(`Rust package ${core.packageSelection}, ${core.wasmBytes} Wasm bytes in directory, loader ${core.initialization}.`);
+      }
       if (appResult.numericSpecialization) {
         const report = appResult.numericSpecialization;
         console.log(

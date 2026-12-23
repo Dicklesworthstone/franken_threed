@@ -7,9 +7,38 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { rollup } from "rollup";
 import { buildApplication, inferReachableLibraryKernels } from "./build_application.mjs";
+import { bundleWithRollup } from "./bundler.mjs";
 import { numericApplicationSettings } from "./numeric_specialization.mjs";
 import { numericKernelRollupPlugin } from "./numeric_rollup.mjs";
 import { marchingCubesRollupPlugin, numericRuntimeModules } from "./marching_cubes_rollup.mjs";
+
+test("library loops in HTML name the exact document range only for unchanged inline code", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-loop-offsets-"));
+  const entry = path.join(dir, "demo.html");
+  const loop = "for(let i=0;i<group.children.length;i++){const child=group.children[i];child.rotation.x+=0.25;}";
+  const html = ['<title>🌐</title>', '<script type="module" data-x=">">export function tick(group){' + loop + '}</script>',
+    '<script type="module">export function step(group){', '  ' + loop + '}</script>'].join("\n");
+  fs.writeFileSync(entry, html, {flag: "wx"});
+  const build = async transformModule => {
+    const result = await bundleWithRollup(entry, {specializeNumeric: true, transformModule});
+    const report = result.numericSpecialization;
+    assert.deepEqual(JSON.parse(result.files[report.reportFile]), report);
+    const modules = report.libraryKernels.eulerUpdates.modules;
+    return modules.sort((a, b) => a.id.localeCompare(b.id)).map(m => m.loops[0]);
+  };
+  const loops = await build();
+  assert.equal(loops.length, 2);
+  for (const [index, {sourceSpan, documentSpan}] of loops.entries()) {
+    const start = index ? html.lastIndexOf(loop) : html.indexOf(loop);
+    assert.equal(sourceSpan.line, index + 1);
+    assert.deepEqual(documentSpan, {url: pathToFileURL(entry).href, start, end: start + loop.length,
+      line: index ? 4 : 2, column: start - html.lastIndexOf("\n", start) - 1});
+  }
+  const [changed, unchanged] = await build(code => code.startsWith("export function tick") ? "\n" + code : code);
+  assert.equal(changed.sourceSpan.line, 2);
+  assert.equal(changed.documentSpan, undefined);
+  assert.deepEqual(unchanged.documentSpan, loops[1].documentSpan);
+});
 
 test("numeric graph and emitted ESM share private adapters without admitting unknown IDs", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-kernel-graph-"));
@@ -422,6 +451,27 @@ test("an imported adapter stays direct while an imported application function re
     assert.equal(app.run(a),true);
     assert.deepEqual([...a],[0,3]);
   } finally { await bundle.close(); }
+});
+
+test("the injected Wasm binding stays intact without excluding an application file of the same name", () => {
+  const binding = "file:///pkg/f3d_runtime.js";
+  const other = "file:///src/f3d_runtime.js";
+  const glue = "export function write(view, buf) { view.set(buf); }";
+  const app = "export function step(a) { for (let i = 0; i < a.length; i++) a[i] += 1; }";
+  for (const includeLibraryChunks of [false, true]) {
+    const plugin = numericKernelRollupPlugin({includeLibraryChunks}, binding);
+    plugin.renderStart();
+    const transform = (code, modules) => plugin.renderChunk.call({emitFile() {}}, code, {
+      name: "runtime", fileName: "f3d_runtime.js", modules, imports: [], importedBindings: {},
+    }, {format: "es"});
+    assert.ok(transform(glue, {[binding]: {code: glue}}) === null);
+    assert.ok(transform(glue + "\n" + app, {[binding]: {}, [other]: {code: app}}) === null);
+    assert.ok(transform(glue, {[other]: {code: glue}})?.code.includes("registerNumericDispatch"));
+    const mixed = transform(glue + "\n" + app, {[binding]: {code: glue}, [other]: {code: app}});
+    assert.ok(mixed.code.includes(glue));
+    assert.ok(mixed.code.includes("registerNumericDispatch"));
+    assert.equal((mixed.code.match(/= __f3d_numeric_create_\d+\(/g) ?? []).length, 1);
+  }
 });
 
 test("numericKernelRollupPlugin skips pure compiler-runtime chunks by default and compiles user chunks", () => {

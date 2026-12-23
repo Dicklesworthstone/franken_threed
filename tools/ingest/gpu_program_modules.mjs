@@ -6,6 +6,18 @@
  */
 const devices = new WeakMap(), MAX_MODULES = 256, MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 
+// Issue both windings inside the caller's device scopes. If the second
+// call throws, the usual Promise.all never sees the first compilation.
+export function programWindingPair(create, frontFace) {
+  const first = create(frontFace);
+  try {
+    return [first, create(frontFace === 'ccw' ? 'cw' : 'ccw')];
+  } catch (error) {
+    Promise.resolve(first).catch(() => {});
+    throw error;
+  }
+}
+
 function failure(message) {
   const error = new Error(`GPU_PROGRAM_MODULE_DEVICE: ${message}`);
   error.code = 'GPU_PROGRAM_MODULE_DEVICE';

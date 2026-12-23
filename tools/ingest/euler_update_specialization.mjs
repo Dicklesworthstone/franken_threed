@@ -197,6 +197,16 @@ function shape(loop) {
   return null;
 }
 
+export const EULER_FALLBACK='original-loop-from-first-unpublished-index';
+export function eulerUpdateCandidate(node,ancestors,bindings) {
+  if(ancestors.at(-2)?.type==='LabeledStatement')return null;
+  const candidate=shape(node);if(!candidate)return null;
+  const scopes=ancestors.slice(0,-1).reverse();
+  const owner=name=>scopes.find(scope=>bindings(scope,node).has(name));
+  if(candidate.captures.some(name=>name==='arguments' || !owner(name)))return null;
+  return {...candidate,owner};
+}
+
 /** Application spelling is irrelevant. Admission requires the exact ordinary
  * loop/call shape, declarative captures, then runtime allocation/alias/method
  * proofs. Unknown source, getters, callbacks and coercions keep the original. */
@@ -217,16 +227,14 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
   const bindings=numericLoopScopeBindings(),edits=[],plans=[],literalRegistrations=new Set();
   const create=localName('create_plan'),attempt=localName('try_loop'),register=localName('literal');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
-    if(node.type!=='ForStatement' || plans.length>=maxLoops || ancestors.at(-2)?.type==='LabeledStatement')return;
-    const candidate=shape(node);if(!candidate)return;
-    const scopes=ancestors.slice(0,-1),owner=name=>[...scopes].reverse().find(scope=>bindings(scope,node).has(name));
-    if(candidate.captures.some(name=>name==='arguments' || !owner(name)))return;
+    if(node.type!=='ForStatement' || plans.length>=maxLoops)return;
+    const candidate=eulerUpdateCandidate(node,ancestors,bindings);if(!candidate)return;
     const serial=plans.length,token=localName('plan_'+serial),args=localName('inputs_'+serial);
     // The source API/control object remains ordinary and keeps its identity.
     // Only its literal allocation is witnessed; a proxy or rebound unregistered
     // object can never acquire the witness by shape or prototype imitation.
     function witness(name,type){
-      const scope=owner(name);
+      const scope=candidate.owner(name);
       for(const statement of scope?.body instanceof Array?scope.body:[]){
         const value=statement.declaration??statement;
         if(value.type!=='VariableDeclaration')continue;
@@ -256,5 +264,5 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     plans.map(plan=>'var '+plan.token+'='+create+'('+JSON.stringify(plan.metadata)+');').join('\n')+'\n',
     report:{kind:'source-euler-update-loops',compiledLoops:plans.length,sourceDerived:true,accelerationClaim:false,
       loops:plans.map(({sourceSpan,metadata})=>({sourceSpan,...metadata,retainedMath:['cos','sin'],
-        ownership:'synchronous-copying-transaction',fallback:'original-loop-from-first-unpublished-index'}))}};
+        ownership:'synchronous-copying-transaction',fallback:EULER_FALLBACK}))}};
 }

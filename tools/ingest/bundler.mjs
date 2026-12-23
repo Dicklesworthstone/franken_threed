@@ -1295,6 +1295,7 @@ const RENDERER_FACTORIES = {
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
   rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
+  eulerUpdates = false, instancedMatrixUpdates = false, marchingCubes = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
   probeAdapter = false, surfaceLighting = false }) {
   const runtime = "./" + RUST_CORE_ENTRY;
@@ -1432,6 +1433,12 @@ export function loadRustCore() {
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" : "";
+      const counters = [];
+      if (rustTransformBatches) counters.push(['transformBatchDiagnostics', 'transform-batch']);
+      if (eulerUpdates) counters.push(['eulerUpdateDiagnostics', 'euler-update']);
+      if (instancedMatrixUpdates) counters.push(['instancedMatrixUpdateDiagnostics', 'instanced-matrix-update']);
+      if (marchingCubes) counters.push(['marchingCubesDiagnostics', 'marching-cubes']);
+      const counterArgs = counters.map(([read]) => read + ', ').join('');
       const probe = probeAdapter && name === "WebGLRenderer";
       return (
         (codec && name === "WebGLRenderer" ? `import { inflateSync } from ${JSON.stringify(codecId)};\n` : "") +
@@ -1439,10 +1446,11 @@ export function loadRustCore() {
         `import * as F3D_THREE from ${upstream};\n` +
         `import { ${factory}, createPMREMGeneratorClass } from ${JSON.stringify(THREE_RENDERER_URL)};\n` +
         (rustCoreModuleUrl ? `import { loadRustCore as F3D_LOAD_RUST_CORE } from ${JSON.stringify(RUST_CORE_LOADER_ID)};\n` : "") +
+        counters.map(([read, adapter]) => `import { ${read} } from "\\u0000f3d-${adapter}-adapter";\n`).join('') +
         (probe ? `import { probeWebGLHost } from ${JSON.stringify(THREE_RENDERER_URL)};
 const firstAdapter = await probeWebGLHost();
 ` : "") +
-        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
+        `export const ${name} = ${probe ? "firstAdapter === null ? F3D_THREE.WebGLRenderer : " : ""}${factory}(F3D_THREE, { ${probe ? "firstAdapter, " : ""}${counterArgs}exactBackend: F3D_THREE.${name}, scene: { texture: { maxTextureBytes: 1024 * 1024 * 1024 } }${presetArg}${rustArg}${runtimeArg}${shaderArg} });\n` +
         // PMREM needs renderer internals; new-backend renderers get the
         // environment-capture substitute, any other renderer the upstream class.
         `export const PMREMGenerator = createPMREMGeneratorClass(F3D_THREE, { exactBackend: F3D_THREE.PMREMGenerator });\n`
@@ -1463,10 +1471,11 @@ export async function bundleWithRollup(entryPath, options = {}) {
   const specialization = options.specializeNumeric;
   if (options.marchingCubesKernels !== undefined && !specialization)
     throw new TypeError("marchingCubesKernels requires specializeNumeric");
+  const rustCoreModule = options.rendererRoute?.rustCoreModuleUrl;
   const numericPlugin =
     specialization === undefined || specialization === false
       ? null
-      : numericKernelRollupPlugin(specialization === true ? {} : specialization);
+      : numericKernelRollupPlugin(specialization === true ? {} : specialization, rustCoreModule);
   const workerNumericUnits = options._workerNumericUnits ?? new Map();
   const withWorkerReport = report => {
     if (!numericPlugin || !workerNumericUnits.size) return report;
@@ -1489,6 +1498,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
       })
     : null;
   const resourceSourceSnapshots = new Map();
+  const inlineOrigins = new Map();
   const asynchronousModules = new Set();
   compilerResourceSnapshots.add(resourceSourceSnapshots);
   if (marchingPlugin) {
@@ -1497,6 +1507,9 @@ export async function bundleWithRollup(entryPath, options = {}) {
       // These source transforms add ESM imports. Keep opaque CJS intact until
       // its compiler has established wrappers and require initialization.
       if (id.startsWith('file:') && commonjsFormat(id, moduleSources) !== 'module') return null;
+      // A project transform or earlier plugin can move code within a script.
+      // Only the exact inline input has a known offset in the HTML document.
+      if (inlineOrigins.has(id) && inlineOrigins.get(id).inlineContent !== code) inlineOrigins.delete(id);
       const preserve = result => {
         if (isHtml && typeof result?.code === 'string' && result.code !== code)
           resourceSourceSnapshots.set(id, {before: code, after: result.code});
@@ -1563,6 +1576,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
     for (const s of localModuleScripts) {
       if (s.inlineContent !== null) {
         inlineModules.set(s.id, s.inlineContent);
+        if (marchingPlugin) inlineOrigins.set(s.id, s);
       }
       orderedEntryIds.push(s.id);
     }
@@ -1604,11 +1618,17 @@ export async function bundleWithRollup(entryPath, options = {}) {
     orderedEntryIds.push(entryUrl);
   }
 
-  const rustCoreModule = options.rendererRoute?.rustCoreModuleUrl;
+  const includesKernel = name => Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has(name)));
+  const cubeStages = includesKernel('marchingCubes') ? marchingPlugin.api.getReport().requestedStages : [];
   const routePlugin = options.rendererRoute ? rendererRoutePlugin({...options.rendererRoute,
-    rustTransformBatches: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('transformBatches'))),
-    rustMarchingCubesFields: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('marchingCubes'))),
-    rustSkeletonPalettes: Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has('skeletonUpdates'))),
+    rustTransformBatches: includesKernel('transformBatches'),
+    // Individual field methods use source-derived Wasm. Only a batch or
+    // the grid update can call the application's Rust exports.
+    marchingCubes: cubeStages.length > 0,
+    rustMarchingCubesFields: cubeStages.includes('batch') || cubeStages.includes('polygonize'),
+    rustSkeletonPalettes: includesKernel('skeletonUpdates'),
+    eulerUpdates: includesKernel('eulerUpdates'),
+    instancedMatrixUpdates: includesKernel('instancedMatrixUpdates'),
   }) : null;
   const publicPeers = new Map();
   if (options.networkedImports && isHtml) {
@@ -1781,6 +1801,18 @@ export async function bundleWithRollup(entryPath, options = {}) {
           eulerUpdates: marchingPlugin.api.getEulerUpdatesReport(),
           instancedMatrixUpdates: marchingPlugin.api.getInstancedMatrixUpdatesReport() },
       };
+      const {eulerUpdates, instancedMatrixUpdates, marchingCubes} = numericReport.libraryKernels;
+      for (const unit of [...eulerUpdates.modules, ...instancedMatrixUpdates.modules, ...marchingCubes.ballLoopModules]) {
+        const script = inlineOrigins.get(unit.id);
+        if (!script) continue;
+        for (const loop of unit.loops ?? []) {
+          const {start, end, line, column} = loop.sourceSpan;
+          loop.documentSpan = {
+            url: entryUrl, start: script.startOffset + start, end: script.startOffset + end,
+            line: script.startLine + line - 1, column: line === 1 ? script.startColumn + column - 1 : column,
+          };
+        }
+      }
       const reportAsset = output.find(
         (item) => item.type === "asset" && item.fileName === numericReport.reportFile,
       );

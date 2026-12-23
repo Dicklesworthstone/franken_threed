@@ -163,6 +163,15 @@ function shape(loop) {
   return {captures,mode,reverse:property(multiply.callee)==='premultiply'};
 }
 
+export const INSTANCE_FALLBACK='original-loop-before-publication';
+export function instancedMatrixCandidate(node,ancestors,bindings) {
+  if(ancestors.at(-2)?.type==='LabeledStatement')return null;
+  const candidate=shape(node);if(!candidate)return null;
+  const scopes=ancestors.slice(0,-1).reverse();
+  if(candidate.captures.some(name=>name!==null&&(name==='arguments'||!scopes.some(scope=>bindings(scope,node).has(name)))))return null;
+  return candidate;
+}
+
 export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
   if(!source.includes('getMatrixAt')||!source.includes('setMatrixAt'))return unchanged;
@@ -175,10 +184,8 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
   if(evalCall)return unchanged;
   const bindings=numericLoopScopeBindings(),edits=[],loops=[],attempt=local('try_loop'),register=local('array');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
-    if(node.type!=='ForStatement'||loops.length>=maxLoops||ancestors.at(-2)?.type==='LabeledStatement')return;
-    const candidate=shape(node);if(!candidate)return;
-    const scopes=ancestors.slice(0,-1);
-    if(candidate.captures.some(name=>name!==null&&(name==='arguments'||![...scopes].reverse().some(scope=>bindings(scope,node).has(name)))))return;
+    if(node.type!=='ForStatement'||loops.length>=maxLoops)return;
+    const candidate=instancedMatrixCandidate(node,ancestors,bindings);if(!candidate)return;
     const inputs=local('inputs_'+loops.length);
     loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},mode:candidate.mode,reverse:candidate.reverse});
     edits.push({start:node.start,end:node.end,text:'{let '+inputs+';try{'+inputs+'=['+candidate.captures.map(name=>name??'null').join(',')+'];}catch{}\n'+
@@ -195,5 +202,5 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
   return {changed:true,edits,header:'import {tryInstancedMatrixLoop as '+attempt+',registerInstancedMatrixArray as '+register+
     '} from '+JSON.stringify(runtimeModule)+';\n',report:{kind:'source-instanced-matrix-loops',compiledLoops:loops.length,
       sourceDerived:true,accelerationClaim:false,loops:loops.map(loop=>({...loop,retainedMath:loop.mode==='euler'?['cos','sin']:[],
-        ownership:'synchronous-copying-transaction',fallback:'original-loop-before-publication'}))}};
+        ownership:'synchronous-copying-transaction',fallback:INSTANCE_FALLBACK}))}};
 }

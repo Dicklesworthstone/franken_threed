@@ -541,6 +541,27 @@ for (const options of [
       assert.equal(g.depth, 0);
     },
   );
+test("a failed upload scope retires the panorama before the other scope settles", async () => {
+  const uploadScope = deferred(),
+    g = gpu({ uploadScope }),
+    pop = g.device.popErrorScope.bind(g.device);
+  let pops = 0;
+  g.device.popErrorScope = () => {
+    const report = pop();
+    return ++pops === 2 ? Promise.resolve({ message: "upload refused" }) : report;
+  };
+  const pending = loadGpuAnimationEnvironment(g.device, hdr(), small);
+  try {
+    await assertPrompt(pending, errorCode("ANIMATION_HDR_GPU"));
+    assert.equal(g.depth, 0);
+    assert.equal(g.textures.length, 1);
+    assert.equal(g.textures[0].destroyed, 1);
+  } finally {
+    uploadScope.reject(new Error("late scope"));
+  }
+  await tick();
+  assert.equal(g.textures[0].destroyed, 1);
+});
 test("GPU validation and completion errors reject rather than publishing a broken environment", async () => {
   const uploadScope = deferred(),
     g = gpu({ uploadScope }),

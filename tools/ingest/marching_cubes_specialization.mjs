@@ -13,8 +13,13 @@ export const MARCHING_CUBES_SOURCE_BLOB='29a405be3eae30a7e2b1ff04827068921d31d5d
 export const EVENT_DISPATCHER_SOURCE_BLOB='ac793ea9081486b1b1e834c9df2480d18fb90e0c';
 export const COLOR_SOURCE_BLOB='f42d664478a6952dd1889eebc9a16736a2c614ab';
 export const COLOR_MANAGEMENT_SOURCE_BLOB='b4c1bd94f81a5852e83b01ae9557f1944e55068e';
-const MATERIAL_SOURCE_BLOB='fe5bca948033d5f3fa5f8125d9ea2752430acde7';
-const SHADER_MATERIAL_SOURCE_BLOB='f557ef1aa2250b4c721c0dda132406b897ecc3ae';
+// These materials can legitimately inherit an absent flatShading property.
+// Register the exact class prototype, never an application-supplied instance.
+const MATERIAL_PROTOTYPES=new Map([
+  ['fe5bca948033d5f3fa5f8125d9ea2752430acde7','Material'],
+  ['f557ef1aa2250b4c721c0dda132406b897ecc3ae','ShaderMaterial'],
+  ['eb11ed13b5e4139c839d9889030ded731a7f3961','MeshBasicMaterial'],
+]);
 // Checked-in pinned build, also recorded in evidence/01.1/build_sha256.txt.
 const CORE_BUILD_SHA256='9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6';
 export function sourceBlob(source) {
@@ -156,9 +161,8 @@ export function specializeMarchingCubesBase(source,{
   const core=defaultPin && createHash('sha256').update(source).digest('hex')===CORE_BUILD_SHA256;
   const colorSource=defaultPin && hash===COLOR_SOURCE_BLOB;
   const managementSource=defaultPin && hash===COLOR_MANAGEMENT_SOURCE_BLOB;
-  const materialSource=defaultPin && hash===MATERIAL_SOURCE_BLOB;
-  const shaderSource=defaultPin && hash===SHADER_MATERIAL_SOURCE_BLOB;
-  if (hash!==expectedBlob && !core && !colorSource && !managementSource && !materialSource && !shaderSource) return {changed:false,code:source};
+  const materialClass=defaultPin && MATERIAL_PROTOTYPES.get(hash);
+  if (hash!==expectedBlob && !core && !colorSource && !managementSource && !materialClass) return {changed:false,code:source};
   // Ordinary transform/Euler batches need the fresh EventDispatcher identity
   // even when no MarchingCubes kernel or material/color support is reachable.
   if (allocationOnly && hash!==expectedBlob && !core) return {changed:false,code:source};
@@ -167,11 +171,11 @@ export function specializeMarchingCubesBase(source,{
   const color=(core||colorSource)&&(batch||stages.includes('fields'));
   const management=(core||managementSource)&&batch;
   if ((!allocationOnly && !stages.length) || (colorSource&&!color) || (managementSource&&!management) ||
-      ((materialSource||shaderSource)&&!polygonize)) return {changed:false,code:source};
+      (materialClass&&!polygonize)) return {changed:false,code:source};
   const ast=parse(source),register=fresh(source,'register'),registerPrototype=fresh(source,'material_prototype');
   const registerBallColor=fresh(source,'ball_color'),registerManagement=fresh(source,'color_management');
   const edits=[],registeredClasses=[],registeredPrototypes=[];
-  if (!colorSource && !managementSource && !materialSource && !shaderSource) {
+  if (!colorSource && !managementSource && !materialClass) {
     const base=ast.body.find(node=>node.type==='ClassDeclaration' && node.id?.name==='EventDispatcher');
     if (!base || base.superClass || base.body.body.some(node=>node.kind==='constructor')) throw new TypeError('Expected verified default base constructor');
     edits.push({at:base.body.start+1,text:`\nconstructor() { ${register}(this); }\n`});
@@ -194,8 +198,8 @@ export function specializeMarchingCubesBase(source,{
     if(literal?.type!=='ObjectExpression')throw new TypeError('Missing verified ColorManagement allocation');
     edits.push({at:literal.start,text:`${registerManagement}(`},{at:literal.end,text:')'});
   }
-  const prototypeClasses=!polygonize?[]:core?['EventDispatcher','Material','ShaderMaterial']:
-    materialSource?['Material']:shaderSource?['ShaderMaterial']:
+  const prototypeClasses=!polygonize?[]:core?['EventDispatcher',...MATERIAL_PROTOTYPES.values()]:
+    materialClass?[materialClass]:
       defaultPin && hash===EVENT_DISPATCHER_SOURCE_BLOB?['EventDispatcher']:[];
   for(const name of prototypeClasses) {
     const declaration=ast.body.find(node=>node.type==='ClassDeclaration' && node.id?.name===name);

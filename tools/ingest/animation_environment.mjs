@@ -7,7 +7,7 @@
  * Cubemap face order is WebGPU +X,-X,+Y,-Y,+Z,-Z. Panoramas use atan2(z,x)
  * horizontally and acos(y) vertically, with repeat-U/clamp-V; no guessed flip.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {checkedGpuOperation,subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
 export class AnimationEnvironmentError extends Error {
   constructor(code, message) {
@@ -429,23 +429,12 @@ export async function createGpuAnimationEnvironment(device, source, options = {}
   signal?.addEventListener("abort", onAbort, { once: true });
   async function checked(operation) {
     live();
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    let value, error;
-    try {
-      value = operation();
-    } catch (cause) {
-      error = cause;
-    }
-    const v = device.popErrorScope(),
-      m = device.popErrorScope();
-    const work = Promise.all([value, v, m]).then(([result, invalid, oom]) => {
-      if (error) throw error;
-      if (invalid || oom) fail("GPU", (invalid || oom).message ?? "Environment GPU failure");
-      live();
-      return result;
-    });
-    return Promise.race([work, stopped]);
+    const work = checkedGpuOperation(device, operation, (error) =>
+      fail("GPU", error.message ?? "Environment GPU failure"),
+    );
+    const value = await Promise.race([work, stopped]);
+    live();
+    return value;
   }
   try {
     let layout;

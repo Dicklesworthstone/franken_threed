@@ -6,7 +6,7 @@ import {Worker} from 'node:worker_threads';
 import {pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {parse} from 'acorn';
-import {buildApplication} from './build_application.mjs';
+import {buildApplication, resolveRustWasmPackage} from './build_application.mjs';
 import {packHtml} from './pack_html.mjs';
 import {packedModules} from './fixtures/packed_modules.mjs';
 
@@ -15,6 +15,26 @@ const deviceFixture = new URL('./fixtures/gpu_geometry_device.mjs', import.meta.
 const referenceCore = pathToFileURL(path.join(upstream, 'build/three.core.js')).href;
 const referenceMarchingCubes = pathToFileURL(path.join(upstream, 'examples/jsm/objects/MarchingCubes.js')).href;
 const dataUrl = (code, mime = 'text/javascript') => `data:${mime};base64,${Buffer.from(code).toString('base64')}`;
+
+test('default Rust package prefers a complete application pair and respects an explicit directory', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-rust-selection-'));
+  const app = path.join(root, 'browser-application'), probe = path.join(root, 'browser-probe');
+  fs.mkdirSync(app); fs.mkdirSync(probe);
+  fs.writeFileSync(path.join(app, 'f3d_runtime.js'), 'app');
+  fs.writeFileSync(path.join(probe, 'f3d_runtime_bg.wasm'), 'probe');
+  assert.equal(resolveRustWasmPackage(undefined, root), null);
+  fs.writeFileSync(path.join(probe, 'f3d_runtime.js'), 'probe');
+  assert.equal(resolveRustWasmPackage(undefined, root).selection, 'browser-probe');
+  assert.equal(resolveRustWasmPackage(app, root), null);
+  fs.writeFileSync(path.join(app, 'f3d_runtime_bg.wasm'), 'app');
+  const selected = resolveRustWasmPackage(undefined, root);
+  assert.equal(selected.selection, 'browser-application');
+  assert.equal(selected.js.toString(), 'app');
+  assert.equal(selected.binary.toString(), 'app');
+  assert.equal(resolveRustWasmPackage(probe, root).selection, 'explicit');
+  assert.equal(resolveRustWasmPackage(probe, root).binary.toString(), 'probe');
+});
+
 const runner = new URL(dataUrl(`
 import fs from 'node:fs';
 import {parentPort,workerData} from 'node:worker_threads';
@@ -276,13 +296,21 @@ for(const tree of [actual,reference]){
   tree.root.updateMatrixWorld();
 }
 capture();calls.push(host.transformCalls);
-export const observed={calls,returns:host.transformReturns,rows:host.transformRows,snapshots,
+export const observed={calls,returns:host.transformReturns,rows:host.transformRows.slice(),snapshots,
+  transforms:second.info.f3d.transformBatchDiagnostics?.(actual.root),
+  fresh:second.info.f3d.transformBatchDiagnostics?.(fresh.root),
   identityPreserved:actual.branch.children[0].matrix.elements===local&&actual.branch.children[0].matrixWorld.elements===world,
   firstDisposed:first.info.f3d.rustCore.disposed,secondInitialized:second.info.f3d.rustCore.initialized};
+for(const value of [actual,reference]){
+  value.branch.pivot=null;
+  value.root.updateMatrixWorld();
+}
+capture();
+observed.automatic=second.info.f3d.transformBatchDiagnostics?.(actual.root).rustAutomaticObjects;
 second.dispose();
 `;
 
-function assertTransforms(actual, {rust, compiled = false, protocol}) {
+function assertTransforms(actual, {rust, compiled = false, numeric = true, protocol}) {
   assert.equal(actual.ok, true, actual.message);
   assert.deepEqual(actual.before.fetches, [], 'warming transforms and constructing renderers do not load the runtime');
   assert.deepEqual(actual.fetches, [protocol], 'concurrent renderer initialization loads one runtime asset');
@@ -294,6 +322,15 @@ function assertTransforms(actual, {rust, compiled = false, protocol}) {
   assert.deepEqual(actual.observed.calls, rust ? [0, 0, 1, 2, 3, 5] : [0, 0, 0, 0, 0, 0]);
   assert.equal(actual.observed.returns, rust ? 5 : 0, 'successful ABI returns cannot be replaced by trapped-call fallback');
   assert.deepEqual(actual.observed.rows, rust ? [5, 5, 5, 5, 1] : []);
+  const {transforms, fresh} = actual.observed;
+  assert.equal(!!transforms, numeric);
+  assert.equal(!!fresh, numeric);
+  if (numeric) {
+    assert.ok(transforms.wasmCalls > 0 && fresh.wasmCalls > 0);
+    assert.equal((transforms.rustWasmCalls ?? 0) + (fresh.rustWasmCalls ?? 0), rust ? 5 : 0);
+    assert.equal((transforms.rustObjects ?? 0) + (fresh.rustObjects ?? 0), rust ? 21 : 0);
+    assert.equal(transforms.implementationOwner, rust ? 'rust-wasm-f3d-scene' : undefined);
+  }
   assert.equal(actual.observed.identityPreserved, true);
   assert.equal(actual.observed.firstDisposed, true);
   assert.equal(actual.observed.secondInitialized, true);
@@ -325,22 +362,24 @@ for (const [name, transformBatch, specializeNumeric] of [
   const relocated = path.join(f.root, 'relocated');fs.renameSync(f.out, relocated);
   const rust = transformBatch && specializeNumeric;
   assertTransforms(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true}),
-    {rust, protocol: 'file:'});
+    {rust, numeric: specializeNumeric, protocol: 'file:'});
   fs.renameSync(relocated, path.join(f.root, 'output-unavailable'));
-  assertTransforms(await execute(standalone), {rust, protocol: 'data:'});
+  assertTransforms(await execute(standalone), {rust, numeric: specializeNumeric, protocol: 'data:'});
 });
 
 test('generated Rust transform export executes warm and fresh scene batches in a relocated emitted application',
   {skip: !process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'}, async () => {
   const f = fixture(TRANSFORM_PROGRAM, {runtimePackage: process.env.F3D_TEST_RUNTIME_PACKAGE, transformBatch: true});
+  const compact = fs.readFileSync(path.join(f.pkg,'f3d_runtime.js'),'utf8').includes('export function f3d_update_automatic_transforms(');
   const result = await build(f, {specializeNumeric: true});
   assert.equal(result.rustCore.runtimeIntegrated, true);
   assert.ok(result.rustCore.wasmBytes > 10000, 'use the compiled runtime package');
   fs.renameSync(f.sourceDir, path.join(f.root, 'source-unavailable'));
   fs.renameSync(f.pkg, path.join(f.root, 'package-unavailable'));
   const relocated = path.join(f.root, 'relocated');fs.renameSync(f.out, relocated);
-  assertTransforms(await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true}),
-    {rust: true, compiled: true, protocol: 'file:'});
+  const actual = await execute({url: pathToFileURL(path.join(relocated, result.entryFiles[0])).href, gated: true});
+  assertTransforms(actual, {rust: true, compiled: true, protocol: 'file:'});
+  assert.equal(actual.observed.automatic, compact ? 5 : undefined);
 });
 
 const FIELD_PROGRAM=`import {MeshBasicMaterial,WebGPURenderer} from 'three/webgpu';
@@ -374,9 +413,39 @@ capture(.3,7,false,true);
 const identities=effect.field===field&&effect.palette===palette;
 effect.init(12);reference.init(12);capture(.6,9,true,true);
 first.dispose();capture(.9,11,false,false);
-export const observed={calls,matches,identities,returns:host.fieldReturns};
+const counters=second.info.f3d.marchingCubesDiagnostics?.(effect);
+export const observed={calls,matches,identities,returns:host.fieldReturns,publications:counters&&[
+  counters.wasmCalls,counters.rustWasmCalls,counters.ballLoops.wasmCalls,counters.ballLoops.rustWasmCalls,
+]};
 second.dispose();
 `;
+
+test('generated Rust H2 publishes both field and grid updates after shared initialization',
+  {skip: !process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'}, async () => {
+  const f = fixture(FIELD_PROGRAM, {runtimePackage: process.env.F3D_TEST_RUNTIME_PACKAGE});
+  const result = await build(f, {specializeNumeric: true});
+  assert.ok(result.rustCore.wasmBytes > 10000, 'use the compiled runtime package');
+  const actual = await execute({url: pathToFileURL(path.join(f.out, result.entryFiles[0])).href, gated: true});
+  assert.equal(actual.ok, true, actual.message);
+  assert.deepEqual(actual.before.fetches, []);
+  assert.deepEqual(actual.fetches, ['file:']);
+  assert.deepEqual(actual.observed.publications, [4, 3, 4, 3]);
+  assert.deepEqual(actual.observed.matches, [true, true, true, true]);
+  assert.equal(actual.observed.identities, true);
+});
+
+for(const stage of ['none','fields','polygonize','batch'])
+test(`routed H2 selects only the requested Rust stages for ${stage}`,async()=>{
+  const f=fixture(FIELD_PROGRAM,{marchingCubesField:true});
+  const result=await build(f,{specializeNumeric:true,marchingCubesKernels:stage,inMemory:true});
+  assert.equal(result.rustCore.runtimeIntegrated,true);
+  assert.equal(!!result.rustCore.marchingCubesFields,stage==='batch');
+  assert.equal(!!result.rustCore.marchingCubesPolygonization,stage==='polygonize');
+  const adapter=result.chunks.some(c=>c.modules.includes('\0f3d-marching-cubes-adapter'));
+  assert.equal(adapter,stage!=='none');
+  assert.equal(result.chunks.some(c=>c.code.includes('installRustMarchingCubesField(')),
+    stage==='polygonize'||stage==='batch');
+});
 
 for(const [name,marchingCubesField,specializeNumeric]of[
   ['optional field export',true,true],['older runtime without field export',false,true],
@@ -408,6 +477,7 @@ for(const [name,marchingCubesField,specializeNumeric]of[
     assert.equal(result.evaluations,1);assert.equal(result.initializations,1);
     assert.equal(result.fetches.length,1);
     assert.deepEqual(result.observed.calls,rust?[0,0,1,2,3]:[0,0,0,0,0]);
+    assert.deepEqual(result.observed.publications,specializeNumeric?[4,0,4,rust?3:0]:undefined);
     assert.equal(result.observed.returns,rust?3:0);
     assert.deepEqual(result.observed.matches,[true,true,true,true]);
     assert.equal(result.observed.identities,true);

@@ -25,6 +25,13 @@ const typedArray = Object.getPrototypeOf(Float64Array.prototype);
 const typedArrayKind = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
 const typedArrayLength = Object.getOwnPropertyDescriptor(typedArray, 'length').get;
 
+// This bridge is shipped as a standalone module. Keep native promise reactions
+// outside its scope so retirement can detach both paths from the Wasm owner.
+function observeUntilRetired(promise, fulfill, reject) {
+  promise.then(value => fulfill?.(value), reason => reject?.(reason));
+  return () => { fulfill = reject = null; };
+}
+
 function uint(value, name, maximum = 0xffffffff, minimum = 0) {
   if (!Number.isSafeInteger(value) || value < minimum || value > maximum)
     throw new RangeError(`RUST_CORE_VALUE: ${name} is outside its integer range`);
@@ -104,6 +111,7 @@ export function createRustCoreWebGpuBridge({
   let pendingWrite = null;
   let transformCopies = [], retiredBuffers = [];
   const pendingFrames = new Map();
+  let releaseLoss;
   let completedEpoch = 0n;
   let framesSubmitted = 0;
   let stagingUploadsTotal = 0;
@@ -124,8 +132,10 @@ export function createRustCoreWebGpuBridge({
   function dispose() {
     if (disposed) return;
     disposed = true;
+    releaseLoss?.();
     const error = terminalError ?? new Error('RUST_CORE_DISPOSED: RustCoreWebGpuBridge has been disposed');
     for (const frame of pendingFrames.values()) {
+      frame.release?.();
       frame.reject(error);
       for (const buffer of frame.retired) buffer.destroy();
     }
@@ -143,7 +153,11 @@ export function createRustCoreWebGpuBridge({
     terminalError = reason instanceof Error ? reason : new Error(String(reason));
     dispose();
   }
-  device.lost?.then(info => stop(new Error(`RUST_CORE_DEVICE_LOST: ${info?.message ?? 'WebGPU device lost'}`)), stop);
+  try {
+    const lost = device.lost;
+    if (lost) releaseLoss = observeUntilRetired(lost,
+      info => stop(new Error(`RUST_CORE_DEVICE_LOST: ${info?.message ?? 'WebGPU device lost'}`)), stop);
+  } catch (error) { dispose(); throw error; }
 
   function acknowledge(epoch) {
     // A later queue acknowledgement covers all earlier submissions. Late
@@ -155,6 +169,7 @@ export function createRustCoreWebGpuBridge({
     for (const [prior, frame] of pendingFrames) {
       if (prior > epoch) break;
       pendingFrames.delete(prior);
+      frame.release?.();
       for (const buffer of frame.retired) buffer.destroy();
       frame.resolve(prior);
     }
@@ -390,7 +405,8 @@ export function createRustCoreWebGpuBridge({
         });
         retiredBuffers = [];
         completionPromise.catch(() => {});
-        device.queue.onSubmittedWorkDone().then(() => acknowledge(epoch), stop);
+        pendingFrames.get(epoch).release = observeUntilRetired(
+          device.queue.onSubmittedWorkDone(), () => acknowledge(epoch), stop);
         return {epoch, slot, bytesUsed, completionPromise};
       } catch (error) {
         // Submission was already accepted. Its slot cannot be cancelled or

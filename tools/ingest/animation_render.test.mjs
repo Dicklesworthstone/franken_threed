@@ -664,6 +664,71 @@ test("reentrant frame getters cannot dispose or submit during snapshotting", asy
   r.dispose();
 });
 
+for (const phase of ["init", "submit"]) for (const reported of ["validation", "out-of-memory"])
+test(`${phase} rejects a known ${reported} error while the sibling scope is pending`, async t => {
+  const d = deviceSpy(), stalled = deferred();
+  const renderer = phase === "submit" ? await createGpuAnimationRenderer(d) : null;
+  const mesh = renderer && await renderer.addMesh(gpu());
+  t.after(() => { stalled.resolve(null); renderer?.dispose(); });
+  d.popErrorScope = () => d.scopes.pop() === reported ?
+    Promise.resolve({message: "refused " + phase}) : stalled.promise;
+  if (renderer) renderer.render(frame([mesh]));
+  const pending = renderer ? renderer.whenIdle() : createGpuAnimationRenderer(d);
+  assert.deepEqual(d.scopes, []);
+  const error = await Promise.race([pending.catch(e => e), new Promise(resolve => setImmediate(resolve))]);
+  assert.equal(error?.code, "ANIMATION_RENDER_DEVICE");
+  assert.ok(error.message.includes("refused " + phase));
+  assert.equal(d.submissions.length, renderer ? 1 : 0);
+  if (renderer) {
+    assert.equal(renderer.failed, true);
+    assert.throws(() => renderer.render(frame([mesh])), e => e === error);
+  } else {
+    assert.ok(d.buffers.length > 0 && d.buffers.every(b => b.destroyed));
+  }
+  stalled.reject(new Error("late scope rejection"));
+  await assert.rejects(pending, e => e === error);
+});
+
+test("renderer setup preserves a synchronous creation error while scope reports stall", async t => {
+  const d = deviceSpy(), stalled = deferred(), failure = new Error("creation failed");
+  t.after(() => stalled.resolve(null));
+  d.createShaderModule = () => { throw failure; };
+  d.popErrorScope = () => { d.scopes.pop(); return stalled.promise; };
+  const pending = createGpuAnimationRenderer(d).catch(e => e);
+  assert.equal(await Promise.race([pending, new Promise(resolve => setImmediate(resolve))]), failure);
+  assert.deepEqual(d.scopes, []);
+  assert.ok(d.buffers.every(b => b.destroyed));
+  stalled.reject(new Error("late validation failure"));
+});
+
+test("a synchronous winding failure still observes an earlier pipeline rejection", async () => {
+  const d = deviceSpy(), early = deferred(), failure = new Error("second winding");
+  let issued = 0;
+  d.createRenderPipelineAsync = () => {
+    if (++issued === 1) return early.promise;
+    throw failure;
+  };
+  await assert.rejects(createGpuAnimationRenderer(d), e => e === failure);
+  assert.equal(issued, 2);
+  assert.deepEqual(d.scopes, []);
+  assert.ok(d.buffers.every(b => b.destroyed));
+  early.reject(new Error("late first winding"));
+  await new Promise(resolve => setImmediate(resolve));
+});
+
+test("opening the second device scope cannot strand the first or pop the caller's scope", async () => {
+  const d = deviceSpy(), failure = new Error("scope unavailable");
+  d.pushErrorScope("validation");
+  d.pushErrorScope = kind => {
+    if (kind === "out-of-memory") throw failure;
+    d.scopes.push(kind);
+  };
+  await assert.rejects(createGpuAnimationRenderer(d), e => e === failure);
+  assert.deepEqual(d.scopes, ["validation"]);
+  assert.equal(d.buffers.length, 0);
+  await d.popErrorScope();
+});
+
 test("whenIdle includes earlier error scopes despite later successful queue completion", async () => {
   const d = deviceSpy(),
     r = await createGpuAnimationRenderer(d),

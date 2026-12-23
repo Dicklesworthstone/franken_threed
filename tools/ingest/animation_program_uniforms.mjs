@@ -9,7 +9,7 @@
  * frame's submission. Stable page/group/offset choices remain bundle-cacheable.
  * A tight byte budget may admit fewer than maxDraws; stage fails, never truncates.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 // Compare representations, including NaN payloads and signed zero. A caller
 // may reuse and mutate the same Uint8Array between two logical draws.
@@ -126,7 +126,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
     checkSize(size);
     if (bindings.has(size) || preparedLayouts.has(size)) return layoutFor(size);
     const issued = scoped(device, () => layoutFor(size));
-    await Promise.race([issued.errors, stopped]);
+    await waitForGpuWork(issued.errors, stopped);
     live();
     if (!bindings.has(size) && !preparedLayouts.has(size)) preparedLayouts.set(size, issued.value);
     return layoutFor(size);
@@ -208,7 +208,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
     const key = keyOf(size, packet);
     if (bindings.has(key) && capacity <= reserved) return bindings.get(key);
     const allocation = allocate(size, packet, capacity);
-    try { await Promise.race([allocation.issued.errors, stopped]); return publish(allocation); }
+    try { await waitForGpuWork(allocation.issued.errors, stopped); return publish(allocation); }
     catch (error) { for (const page of allocation.added) destroy(page); throw error; }
   }
   function registerImmediate(size) {
@@ -343,7 +343,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       }
     },
     dispose() { stop(error('ANIMATION_RENDER_DISPOSED', 'Program uniform arena is disposed')); },
-    async whenIdle() { await Promise.race([validation, stopped]); live(); },
+    async whenIdle() { await waitForGpuWork(validation, stopped); live(); },
     get diagnostics() { return Object.freeze({allocatedBytes, shadowBytes: allocatedBytes, pages: pages.length,
       bindings: bindings.size, draws, maxDraws, maxBytes, alignment}); },
   });

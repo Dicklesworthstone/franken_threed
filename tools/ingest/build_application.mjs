@@ -72,6 +72,18 @@ import { transformThreeGpuComputation } from "./gpu_computation_contracts.mjs";
 import { normalizeDocumentRoot, resolveDocumentUrl, documentRelativePath, isRootRelativeDocumentUrl } from "./document_urls.mjs";
 import { resolveVisualPreset, resolveVisualStaging, resolveAgxLook, resolveVisualDofOption, resolveRenderScale, resolveVisualIdleRefine, visualPresetProvenance } from "./visual_preset.mjs";
 
+/** Keep the generated binding paired with its own Wasm. Never fall back from an explicit package. */
+export function resolveRustWasmPackage(directory, outputRoot = fileURLToPath(new URL("../../out/", import.meta.url))) {
+  const selections = directory == null ? ["browser-application", "browser-probe"] : ["explicit"];
+  for (const selection of selections) {
+    const root = directory == null ? path.join(outputRoot, selection) : path.resolve(directory);
+    const js = path.join(root, "f3d_runtime.js"), binary = path.join(root, "f3d_runtime_bg.wasm");
+    if (fs.existsSync(js) && fs.existsSync(binary))
+      return {selection, moduleUrl: pathToFileURL(js).href, js: fs.readFileSync(js), binary: fs.readFileSync(binary)};
+  }
+  return null;
+}
+
 /**
  * Recomputes Subresource Integrity (SRI) string for modified or bundled content,
  * matching the algorithm(s) specified in the original integrity attribute.
@@ -1608,15 +1620,17 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   }
   let rustWasmPackage = null;
   if (options.specializeRustCore) {
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-    const pkgDir = path.resolve(options.rustWasmPkgDir ?? path.join(repoRoot, "out", "browser-probe"));
-    const jsPath = path.join(pkgDir, "f3d_runtime.js"), binaryPath = path.join(pkgDir, "f3d_runtime_bg.wasm");
-    if (fs.existsSync(jsPath) && fs.existsSync(binaryPath)) {
-      rustWasmPackage = {moduleUrl: pathToFileURL(jsPath).href,
-        js: fs.readFileSync(jsPath), binary: fs.readFileSync(binaryPath)};
-    } else if (options.requireRustWasm) {
+    rustWasmPackage = resolveRustWasmPackage(options.rustWasmPkgDir);
+    // Check our own binary before publication without evaluating the binding.
+    // The renderer still checks the actual JS ABI at lazy initialization.
+    if (rustWasmPackage && !WebAssembly.validate(rustWasmPackage.binary)) {
+      const binary = fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustWasmPackage.moduleUrl));
+      throw new Error(`RUST_CORE_WASM_INVALID: ${binary} failed WebAssembly validation on the build host`);
+    }
+    if (!rustWasmPackage && options.requireRustWasm) {
+      const location = options.rustWasmPkgDir ?? "out/browser-application or out/browser-probe";
       throw new Error(
-        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${pkgDir}`,
+        `RUST_CORE_WASM_MISSING: --specialize-rust-core requires built f3d_runtime.js and f3d_runtime_bg.wasm in ${location}`,
       );
     }
   }
@@ -1790,6 +1804,8 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           chunk.facadeModuleId === rustWasmPackage.moduleUrl)) publish(RUST_CORE_ENTRY, rustWasmPackage.js);
       publish(RUST_CORE_BINARY, rustWasmPackage.binary);
     }
+    const kernels = bundleResult.numericSpecialization?.libraryKernels;
+    const cubes = kernels?.marchingCubes;
     rustCoreReport = {
       enabled: true,
       wasmBundled: Boolean(rustWasmPackage),
@@ -1797,24 +1813,22 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       initialization: integrateRustCore ? "renderer-init" : "not-injected",
       singleWasmInstance: integrateRustCore,
       ...(integrateRustCore ? {instanceScope: "routed-renderers", component: "program-uniform-allocation"} : {}),
-      ...(integrateRustCore && options.specializeNumeric &&
-        (!enabledLibraryKernels || enabledLibraryKernels.has("transformBatches")) ? {transformBatches: {
+      ...(integrateRustCore && kernels?.transformBatches?.compiledModules > 0 ? {transformBatches: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
-      ...(integrateRustCore && options.specializeNumeric &&
-        (!enabledLibraryKernels || enabledLibraryKernels.has("marchingCubes")) ? {marchingCubesFields: {
+      ...(integrateRustCore && cubes?.compiledBallLoops > 0 &&
+        cubes.modules.some(m => m.compiledBallBatch) ? {marchingCubesFields: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
           operation: "ordered-ball-and-plane-field-transaction",
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
-      ...(integrateRustCore && bundleResult.numericSpecialization?.libraryKernels?.marchingCubes?.compiledPolygonizers > 0
+      ...(integrateRustCore && cubes?.compiledPolygonizers > 0
         ? {marchingCubesPolygonization: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
           operation: "guarded-live-grid-update", fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
-      ...(integrateRustCore && options.specializeNumeric &&
-        (!enabledLibraryKernels || enabledLibraryKernels.has("skeletonUpdates")) ? {skeletonPalettes: {
+      ...(integrateRustCore && kernels?.skeletonUpdates?.compiledModules > 0 ? {skeletonPalettes: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-runtime-when-export-present",
           operation: "float32-bone-palette", fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
@@ -1823,6 +1837,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       bridgeEntry: "f3d_rust_core_bridge.mjs",
       ...(rustWasmPackage
         ? {
+            packageSelection: rustWasmPackage.selection,
             wasmEntry: RUST_CORE_ENTRY,
             wasmBinary: RUST_CORE_BINARY,
             wasmBytes: rustWasmPackage.binary.byteLength,

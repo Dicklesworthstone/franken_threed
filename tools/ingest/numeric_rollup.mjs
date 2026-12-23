@@ -32,7 +32,7 @@ const relativeImport = (from, to) => {
 };
 
 /** @returns {import('rollup').Plugin} */
-export function numericKernelRollupPlugin(options = {}) {
+export function numericKernelRollupPlugin(options = {}, rustCoreModuleUrl = null) {
   // Application specialization is already opt-in. Connect its separate output
   // chunks by default; explicit false retains the old within-chunk behavior.
   // Explicit legacy crossModule:false also preserves its old defaults unless
@@ -42,6 +42,11 @@ export function numericKernelRollupPlugin(options = {}) {
   // The standalone source-transform API keeps its own conservative defaults.
   // Validate budgets even for applications with no candidates.
   const settings = numericApplicationSettings(options);
+  // wasm-bindgen's encoder uses view.set(buf). Rewriting the binding itself
+  // would inject a second dispatcher into the code that initializes the core.
+  const isBinding = id => rustCoreModuleUrl != null && id === rustCoreModuleUrl;
+  const retainedModule = id => isBinding(id) ||
+    (!settings.includeLibraryChunks && isCompilerOrLibraryModule(id));
   let units, assets, finalReport;
 
   function runtime(context) {
@@ -106,11 +111,11 @@ export function numericKernelRollupPlugin(options = {}) {
             },
           },
         };
-      } else if (!settings.includeLibraryChunks && moduleIds.length > 0 && moduleIds.every(isCompilerOrLibraryModule)) {
+      } else if (moduleIds.length > 0 && moduleIds.every(retainedModule)) {
         // Skip generic speculative AST loop compilation on pure FrankenThreeD
         // renderer-runtime and pinned monolithic Three.js library chunks.
         // Proven Three.js library kernels run through marchingCubesRollupPlugin;
-        // opt-in `includeLibraryChunks: true` (--specialize-library-all) re-enables full scan.
+        // --specialize-library-all still preserves the injected Wasm binding.
         result = {
           changed: false,
           report: {
@@ -133,12 +138,12 @@ export function numericKernelRollupPlugin(options = {}) {
         // qualify here, since other plugins can also emit user code.
         const retainedSpans = [];
         for (const id of moduleIds) {
-          const pinned = this?.getModuleInfo?.(id)?.meta?.f3dMarchingCubes;
+          const pinned = isBinding(id) || this?.getModuleInfo?.(id)?.meta?.f3dMarchingCubes;
           if (!pinned && (settings.includeLibraryChunks || !isCompilerOrLibraryModule(id) ||
               (id.startsWith("\0") && !id.startsWith("\0f3d-")))) continue;
           const body = chunk.modules?.[id]?.code?.trim();
-          if (!body) continue;
-          const start = code.indexOf(body);
+          if (!body && (!pinned || chunk.modules?.[id]?.renderedLength === 0)) continue;
+          const start = body ? code.indexOf(body) : -1;
           if (start < 0 || code.indexOf(body, start + 1) !== -1) {
             if (!pinned) continue;
             // Another render hook may have edited the module. Keep the
@@ -152,9 +157,9 @@ export function numericKernelRollupPlugin(options = {}) {
         // direct imports into those chunks as ordinary JS calls, including
         // private adapter calls in otherwise mixed application chunks.
         const retainedImports = new Set();
-        if (!settings.includeLibraryChunks) for (const name of chunk.imports ?? []) {
+        for (const name of chunk.imports ?? []) {
           const ids = meta?.chunks?.[name]?.moduleIds;
-          if (ids?.length && ids.every(isCompilerOrLibraryModule))
+          if (ids?.length && ids.every(retainedModule))
             retainedImports.add(relativeImport(chunk.fileName, name));
         }
         result = specializeNumericModule(code, {

@@ -466,6 +466,7 @@ export async function buildModuleGraph(entryPath, options = {}) {
       dynamic_imports: resolvedDynamicImports,
       asset_references: analysis.assetReferences,
       classes: analysis.classDeclarations,
+      ...(analysis.updateCandidates.length ? {update_candidates: analysis.updateCandidates} : {}),
       prototype_writes: analysis.prototypeWrites,
       has_top_level_side_effects: commonJS || analysis.hasTopLevelSideEffects,
       has_live_bindings: analysis.hasLiveBindings,

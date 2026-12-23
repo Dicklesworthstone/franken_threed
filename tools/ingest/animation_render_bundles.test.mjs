@@ -315,6 +315,43 @@ test('all state is rebound for direct draws after both a bundle and an empty exe
   assert.equal(pass.record.draws[1].index.buffer,b.indexBuffer);
 });
 
+test('a replacement span remains reachable after it evicts the last schedule in its bucket', () => {
+  const device = bundleDevice(), cache = createAnimationRenderBundleCache(device, {...parameters(), maxBundles: 2});
+  const spans = [0, 3, 8, 2], a = draw({instanceCount: 20, instanceBindGroup: {}, instanceSpans: spans});
+  const b = {...a, pipeline: {}};
+  for (const [command, middle] of [[a, 8], [b, 13], [a, 13], [b, 13], [a, 13]]) {
+    spans[2] = middle;
+    const pass = device.pass();
+    cache.execute(pass, [command], 1);
+    assert.deepEqual(pass.record.draws.map(d => d.args.at(-1)), [0, middle]);
+  }
+  assert.equal(cache.diagnostics.builds, 3);
+  assert.equal(cache.diagnostics.evictions, 1);
+  assert.equal(cache.diagnostics.reuses, 2);
+});
+
+test('a repeated bundle checks each pipeline once and still detects a late dynamic offset change', () => {
+  const device = bundleDevice(), cache = createAnimationRenderBundleCache(device, {...parameters(), maxDraws: 4096});
+  const pass = device.pass(), pipeline = {}, group = {}, vertex = {};
+  let reads = 0;
+  const commands = Array.from({length: 4001}, (_, i) => {
+    const command = draw({vertexBuffers: [vertex], instanceCount: i === 4000 ? 10 : 1,
+      nodeProgram: {groups: [{group, offsets: [i * 256]}]}});
+    Object.defineProperty(command, 'pipeline', {get() { reads++; return pipeline; }});
+    return command;
+  });
+  cache.execute(pass, commands, commands.length);
+  reads = 0;
+  assert.equal(cache.execute(pass, commands, commands.length), 4001);
+  assert.equal(reads, commands.length);
+  commands[4000].nodeProgram.groups[0].offsets[0] = 0;
+  assert.equal(cache.execute(pass, commands, commands.length), 4001);
+  assert.equal(pass.record.draws.length, 12003);
+  assert.deepEqual(pass.record.draws[8001].groups.get(0).offsets, [4000 * 256]);
+  assert.deepEqual(pass.record.draws.at(-1).groups.get(0).offsets, [0]);
+  assert.equal(device.encoders.length, 2);
+});
+
 test('cache is bounded, least-recently-used entries evict, and retirement drops borrowed resources', () => {
   const device=bundleDevice(),cache=createAnimationRenderBundleCache(device,{...parameters(),maxBundles:2,maxDraws:2}),
     pass=device.pass(),a=draw(),b=draw(),c=draw();

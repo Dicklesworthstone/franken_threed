@@ -110,9 +110,20 @@ test('own and witnessed inherited flatShading data use the exact strict-true sou
   }
 });
 
+test('pinned MeshBasicMaterial keeps absent and inherited flatShading without adding an own property',()=>{
+  for(const T of fixtures) {
+    const [actual,expected]=pair(T,new T.MeshBasicMaterial(),new Reference.MeshBasicMaterial());
+    update(actual,expected);
+    withProperty(T.MeshBasicMaterial.prototype,'flatShading',{value:true},()=>
+      withProperty(Reference.MeshBasicMaterial.prototype,'flatShading',{value:true},()=>update(actual,expected)));
+    assert.equal(Object.hasOwn(actual.material,'flatShading'),false);
+    assert.equal(T.diagnostics(actual).wasmCalls,2);
+  }
+});
+
 test('inherited material accessors retain the original reads and numeric body',()=>{
-  for(const T of fixtures)for(const name of ['ShaderMaterial','Material']) {
-    const [actual,expected]=pair(T);let actualReads=0,expectedReads=0;
+  for(const T of fixtures)for(const name of ['ShaderMaterial','Material','MeshBasicMaterial']) {
+    const [actual,expected]=pair(T,new T[name](),new Reference[name]());let actualReads=0,expectedReads=0;
     withProperty(T[name].prototype,'flatShading',{get(){actualReads++;return true;}},()=>
       withProperty(Reference[name].prototype,'flatShading',{get(){expectedReads++;return true;}},()=>update(actual,expected)));
     assert.ok(actualReads>0);assert.equal(actualReads,expectedReads);
@@ -169,7 +180,7 @@ test('late WeakSet mutation cannot forge the instance or prototype witness',()=>
 });
 
 test('changed source material definitions keep the original execution path',async()=>{
-  for(const name of ['Material','ShaderMaterial']) {
+  for(const name of ['Material','ShaderMaterial','MeshBasicMaterial']) {
     const source=fs.readFileSync(path.join(upstream,'src/materials',name+'.js'),'utf8');
     assert.equal(specializeMarchingCubesBase(source).changed,true);
     assert.equal(specializeMarchingCubesBase(source+'\n// changed').changed,false);

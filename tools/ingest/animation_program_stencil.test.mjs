@@ -127,6 +127,32 @@ test('a disabled stencil material has no stencil state and cannot write the atta
   assert.equal(record.stencilReference, null);
   for (const d of f.descriptors) assert.equal(d.depthStencil.stencilFront, undefined);
 });
+test('disposal releases immediate program idle even if shader diagnostics never resolve', async t => {
+  const f = fixture(t);
+  f.device.createShaderModule = () => ({getCompilationInfo: () => new Promise(() => {})});
+  const record = f.owner.addImmediate(f.gpu, {program: f.program, raster: raster()});
+  assert.ok(record.pipelines.normal);
+  const idle = f.owner.whenIdle();
+  f.owner.dispose();
+  await assert.rejects(Promise.race([idle, new Promise(resolve => setImmediate(resolve))]),
+    {code: 'ANIMATION_RENDER_DISPOSED'});
+});
+
+test('a second winding throw cannot orphan a rejected first pipeline', async t => {
+  const f = fixture(t), fail = Error('second winding'), create = f.device.createRenderPipelineAsync;
+  let reject, calls = 0;
+  f.device.createRenderPipelineAsync = () => {
+    if (++calls === 2) throw fail;
+    return new Promise((_, r) => { reject = r; });
+  };
+  await assert.rejects(f.add(), e => e === fail);
+  assert.equal(calls, 2);
+  reject(Error('late first winding'));
+  await new Promise(resolve => setImmediate(resolve));
+  f.device.createRenderPipelineAsync = create;
+  assert.ok((await f.add()).pipelines.flipped);
+});
+
 test('native pipeline rejection is propagated instead of accepting a stencil mesh', async t => {
   const f = fixture(t), error = Error('native validation failed'); f.failPipeline(error);
   await assert.rejects(f.add(), e => e === error);

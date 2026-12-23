@@ -174,7 +174,11 @@ async function application(command, args) {
     ...(Object.keys(visual).length ? {visual_options: visual} : {}),
     ...(rustCore ? {rust_core_wasm_bytes: rustCoreBytes, rust_core: {
       input_wasm_bytes: app.rustCore.wasmBytes, initialization: app.rustCore.initialization,
-      component: app.rustCore.component,
+      package_selection: app.rustCore.packageSelection, loader_injected: app.rustCore.runtimeIntegrated,
+      component: app.rustCore.component, instance_scope: app.rustCore.instanceScope,
+      transform_batches: app.rustCore.transformBatches, skeleton_palettes: app.rustCore.skeletonPalettes,
+      marching_cubes_fields: app.rustCore.marchingCubesFields,
+      marching_cubes_polygonization: app.rustCore.marchingCubesPolygonization,
     }} : {}),
     numeric_kernels: app.numericSpecialization?.compiledKernels ?? 0,
     library_kernels: app.numericSpecialization?.libraryKernels,
@@ -186,8 +190,11 @@ async function application(command, args) {
 const [command, format, ...args] = process.argv.slice(2);
 try {
   if (command === "serve") await serveApplicationCommand(args, { format });
-  else if (command === "build" || command === "inspect")
-    process.stdout.write(JSON.stringify(await application(command, args)));
+  else if (command === "build" || command === "inspect") {
+    const result = await application(command, args);
+    result.update_candidates = Object.values(result.graph.modules).flatMap(node => node.update_candidates ?? []);
+    process.stdout.write(JSON.stringify(result));
+  }
   else throw new Error("Expected build, inspect or serve");
 } catch (error) {
   const message = error.message.slice(0, 4096);

@@ -301,6 +301,11 @@ test('uniforms preserve u64 versions, copy typed-array subviews and reject lossy
 test('partial construction failure releases both GPU buffers and the Wasm owner', () => {
   const f = fixture({defer: true, failAllocation: 2}); assert.throws(f.create, /allocation failed/);
   assert.equal(f.buffers[0].destroyed, 1); assert.equal(f.core.freed, 1);
+  const loss = fixture({defer: true});
+  Object.defineProperty(loss.device, 'lost', {get() { throw new Error('loss observer failed'); }});
+  assert.throws(loss.create, /loss observer failed/);
+  assert.equal(loss.core.freed, 1);
+  assert.ok(loss.buffers.every(buffer => buffer.destroyed === 1));
 });
 
 function submitGrowingTable(f) {
@@ -314,7 +319,8 @@ function submitGrowingTable(f) {
   return {old, ...f.bridge.finishFrame()};
 }
 
-test('a queue acknowledgement retires every earlier submission and no later ones', {timeout: 2000}, async () => {
+for (const late of ['resolve', 'reject'])
+test(`queue acknowledgement retires earlier submissions despite late ${late}`, {timeout: 2000}, async () => {
   const f = fixture(), first = submitGrowingTable(f);
   f.bridge.beginFrame(); f.device.queue.submit([]); const second = f.bridge.finishFrame();
   f.bridge.beginFrame(); f.device.queue.submit([]); const third = f.bridge.finishFrame();
@@ -325,7 +331,8 @@ test('a queue acknowledgement retires every earlier submission and no later ones
   assert.equal(first.old.destroyed, 1); assert.equal(await first.completionPromise, 1n);
   assert.equal(f.bridge.retireCompletedEpoch(2), 0);
   assert.throws(() => f.bridge.retireCompletedEpoch(3n), /RUST_CORE_UNACKNOWLEDGED/);
-  f.completions[0].resolve(); await Promise.resolve();
+  f.completions[0][late](new Error('stale queue callback')); await Promise.resolve();
+  assert.equal(f.core.freed, 0);
   assert.equal(f.core.calls, 1); assert.equal(first.old.destroyed, 1);
   f.completions[2].resolve(); assert.equal(await third.completionPromise, 3n);
   assert.equal(f.core.calls, 2); f.bridge.dispose();

@@ -50,6 +50,29 @@ export function subscribeGpuDeviceLoss(lost, fulfill, reject) {
   };
 }
 
+/** Issue one operation synchronously and pop all its device-wide scopes before
+ * awaiting anything. Each report can independently reject via failOnError,
+ * including while the operation or another report is still pending. */
+export async function checkedGpuOperation(device, operation, failOnError) {
+  let value, depth = 0;
+  const reports = [];
+  try {
+    device.pushErrorScope('out-of-memory'); depth++;
+    device.pushErrorScope('validation'); depth++;
+    value = operation();
+  } catch (error) { value = Promise.reject(error); }
+  finally {
+    while (depth-- > 0) {
+      try { reports.push(Promise.resolve(device.popErrorScope())); }
+      catch (error) { reports.push(Promise.reject(error)); }
+    }
+  }
+  const [result] = await Promise.all([value, ...reports.map(report => report.then(error => {
+    if (error) failOnError(error);
+  }))]);
+  return result;
+}
+
 /** Wait for one GPU operation while a longer-lived loss or shutdown promise
  * remains pending. A plain Promise.race installs a permanent reaction on that
  * promise on every frame. Share its native reaction and retire this operation's

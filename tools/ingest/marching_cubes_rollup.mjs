@@ -134,7 +134,8 @@ export function marchingCubesRollupPlugin(options={}) {
       }
       const edits=[],headers=[];let tail='';
       if (kernelEnabled('marchingCubes') && (code.includes('class EventDispatcher') || code.includes('class Color') ||
-          code.includes('class Material') || code.includes('class ShaderMaterial') || code.includes('function createColorManagement'))) {
+          code.includes('class Material') || code.includes('class ShaderMaterial') || code.includes('class MeshBasicMaterial') ||
+          code.includes('function createColorManagement'))) {
         const base=specializeMarchingCubesBase(code,{runtimeModule:ADAPTER,marchingCubesKernels});
         if (base.changed) {
           if (base.registeredClasses.includes('EventDispatcher')) registrations++;
