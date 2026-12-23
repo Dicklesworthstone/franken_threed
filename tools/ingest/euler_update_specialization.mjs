@@ -223,9 +223,6 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
   try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true,onToken(token){
     if(token.type===acorn.tokTypes.name && token.value.startsWith('__f3d_euler_'))identifiers.add(token.value);
   }});}catch{return unchanged;}
-  let evalCall=false;
-  walk.simple(ast,{CallExpression(node){if(identifier(node.callee,'eval'))evalCall=true;}});
-  if(evalCall)return unchanged;
   const bindings=numericLoopScopeBindings(),edits=[],plans=[],literalRegistrations=new Set();
   const create=localName('create_plan'),attempt=localName('try_loop'),register=localName('literal');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{

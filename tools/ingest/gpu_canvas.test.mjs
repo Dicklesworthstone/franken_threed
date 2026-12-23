@@ -499,6 +499,38 @@ test('thenable draw results are rejected, without pretending to cancel caller wo
   await tick(); assert.equal(t.diagnostics.frames, 0); t.dispose();
 });
 
+test('canvas dimension setters run after the renderer pops its own error scopes', async () => {
+  const f = fixture(), observed = [];
+  for (const key of ['width', 'height']) {
+    let size = f.canvas[key];
+    Object.defineProperty(f.canvas, key, {get: () => size, set(value) {
+      observed.push([key, value, ...f.scopes]); size = value;
+    }});
+  }
+  f.device.pushErrorScope('validation');
+  const target = createGpuCanvasTarget(f.device, f.canvas);
+  target.resize(32, 24);
+  assert.deepEqual(observed, [['width', 16, 'validation'], ['height', 8, 'validation'],
+    ['width', 32, 'validation'], ['height', 24, 'validation']]);
+  assert.equal(await f.device.popErrorScope(), null);
+  await target.whenIdle();
+  target.dispose();
+});
+
+test('a throwing canvas setter releases both generations without publishing the resize', async () => {
+  for (const reason of [new Error('setter'), null]) {
+    const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {sampleCount: 4});
+    Object.defineProperty(f.canvas, 'height', {set() { throw reason; }});
+    assert.throws(() => target.resize(32, 24), error => error === reason);
+    assert.deepEqual([target.width, target.height, target.failed], [16, 8, true]);
+    assert.deepEqual(f.textures.map(t => t.destroyed), [1, 1, 1, 1]);
+    assert.deepEqual(f.scopes, []);
+    await assert.rejects(target.whenIdle(), error => error === reason);
+    target.dispose();
+    assert.equal(count(f, 'unconfigure'), 1);
+  }
+});
+
 test('synchronous allocation failure destroys partially created replacement resources', () => {
   const f = fixture(), t = createGpuCanvasTarget(f.device, f.canvas, {sampleCount: 4});
   f.allocationFailsAt(3); // replacement color succeeds, then replacement depth fails

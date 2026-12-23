@@ -1186,7 +1186,12 @@ function createResidency(device, geometry, {
     try {
       const nextRecords = new Map();
       for (const [newOwner, {record, entry}] of mapping) {
-        if (!arrayMatchesShadow(entry.array, record)) write(record, entry.array, 0, entry.array.length, true);
+        // A vertex update can replace the view while retaining its immutable
+        // index array. The plan checked the conversion, so the widened GPU
+        // indices still match even though their bytes differ from the source.
+        const sameIndex = newOwner === nextShape.indexOwner && !record.shadowStale &&
+          entry.array === settledShape.owners.get(settledShape.indexOwner).array;
+        if (!sameIndex && !arrayMatchesShadow(entry.array, record)) write(record, entry.array, 0, entry.array.length, true);
         record.version = newOwner.version;
         nextRecords.set(newOwner, record);
       }

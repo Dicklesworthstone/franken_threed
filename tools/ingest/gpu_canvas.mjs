@@ -128,13 +128,14 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   }
   function stop(error) {
     if (disposed || terminal) return;
-    terminal = error;
+    // Application setters may throw any JS value, including null.
+    terminal = {error};
     release();
     rejectStopped(error);
   }
   function live() {
     if (disposed) fail('DISPOSED', 'Canvas target is disposed');
-    if (terminal) throw terminal;
+    if (terminal) throw terminal.error;
   }
   function exclusive(operation) {
     live();
@@ -145,8 +146,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   function checked(operation) {
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
-    let result, thrown;
-    try { result = operation(); } catch (error) { thrown = error; }
+    let result, failure;
+    try { result = operation(); } catch (error) { failure = {error}; }
     const invalid = device.popErrorScope(), oom = device.popErrorScope();
     // A known error must stop this owner even when its sibling scope or an
     // earlier native operation never finishes validation.
@@ -155,7 +156,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     }));
     validation = Promise.all([validation, ...checks]).then(() => {});
     validation.catch(stop);
-    if (thrown) { stop(thrown); throw thrown; }
+    if (failure) { stop(failure.error); throw failure.error; }
     return result;
   }
   function allocatePreserved(allocation, w, h) {
@@ -178,8 +179,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       fail('BUDGET', 'Resize exceeds the attachment budget including in-flight old targets');
     const next = {color: null, depth: null, depthView: null, colorView: null,
       preserved: null, preservedView: null, initialized: false, frameToken: null, bytes: cost, used: false};
-    checked(() => {
-      try {
+    try {
+      checked(() => {
         const descriptor = {size: [w, h], sampleCount, usage: RENDER_ATTACHMENT};
         if (w && h) {
           if (sampleCount > 1) {
@@ -193,9 +194,11 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
           }
           if (preserveDrawingBuffer) allocatePreserved(next, w, h);
         }
-        canvas.width = w; canvas.height = h;
-      } catch (error) { destroy(next); throw error; }
-    });
+      });
+      // A supplied canvas can run application code from either setter.
+      // Pop the device scopes before those writes, but keep resize exclusive.
+      canvas.width = w; canvas.height = h;
+    } catch (error) { destroy(next); stop(error); throw error; }
     const previous = current;
     current = next; width = w; height = h; version++;
     if (previous?.used) {

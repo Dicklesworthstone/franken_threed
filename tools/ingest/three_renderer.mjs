@@ -1210,8 +1210,20 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     init() {
       if (retainedInitReceivers.has(this)) return exactInit.call(this);
       if (this._initPromise) return this._initPromise;
-      this._initPromise = this._init();
-      return this._initPromise;
+      // Publish the pending initialization before any synchronous host hook
+      // can reenter. Start the adapter request in the caller's turn.
+      let resolve, reject;
+      const pending = this._initPromise = new Promise((yes, no) => { resolve = yes; reject = no; });
+      try { resolve(this._init()); }
+      catch (error) {
+        // A foreign receiver or synchronous override can throw before a
+        // promise is returned. Preserve the throw and settle any nested caller.
+        this._initPromise = null;
+        pending.catch(() => {});
+        reject(error);
+        throw error;
+      }
+      return pending;
     }
     async _init() {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');

@@ -695,6 +695,39 @@ test('source bundle capture forwards the index upload owner after generated attr
   retained.release();
 });
 
+test('moving vertices keep the captured widened triangle indices until the source requests an index update', t => {
+  const owner = histories(t), source = geometry().setIndex([0, 1, 2]), device = geometryDevice();
+  const first = owner.capture(source, 1);
+  const gpu = createGpuProgramGeometry(device, first.geometry, positionProgram,
+    {attributeTypes: 'webgpu', topology: 'triangles', sceneOwnedBuffers: true});
+  t.after(() => gpu.dispose());
+  const initial = programGeometrySnapshot(gpu, device), writes = device.writes.length;
+  assert.equal(initial.indexFormat, 'uint32');
+  first.release();
+
+  source.index.array[1] = 0xffff; // Still CPU-only.
+  source.attributes.position.setX(0, 5);
+  source.attributes.position.needsUpdate = true;
+  const moved = owner.capture(source, 2);
+  assert.ok(isSameResidencyBundleReplacement(first.geometry, moved.geometry));
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, moved.geometry));
+  const next = programGeometrySnapshot(gpu, device);
+  assert.equal(next.readIndex(1), 1);
+  assert.equal(device.writes.length, writes + 1, 'only position requires a queue write');
+  assert.equal(next.indexRevision, initial.indexRevision);
+  moved.release();
+
+  source.index.needsUpdate = true;
+  const changed = owner.capture(source, 3);
+  assert.ok(isSameResidencyBundleReplacement(moved.geometry, changed.geometry));
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, changed.geometry));
+  const last = programGeometrySnapshot(gpu, device);
+  assert.equal(device.writes.length, writes + 2);
+  assert.equal(last.indexRevision, initial.indexRevision + 1);
+  assert.equal(last.readIndex(1), 0xffffffff);
+  changed.release();
+});
+
 test('retired same-residency bundle replacements update GPU buffers in place without reallocating or aliasing live leases', t => {
   const owner = histories(t), source = geometry(), device = geometryDevice();
   source.setAttribute('color', new T.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0, 1], 3));

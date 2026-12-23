@@ -96,6 +96,7 @@ const mutableParts = new Set(['position', 'rotation', 'quaternion', 'scale', 'ma
   'instanceMatrix', 'elements']);
 function indexUpdateHazards(program, bindings) {
   const scopes = new Map();
+  let directEval;
   const property = node => node?.type !== 'MemberExpression' ? null :
     node.computed ? node.property.value : node.property.name;
   function binding(name, stack, at) {
@@ -113,6 +114,27 @@ function indexUpdateHazards(program, bindings) {
     while (node?.type === 'MemberExpression') node = node.object;
     if (node?.type === 'Identifier') return binding(node.name, stack, node);
   }
+  function alias(source, left, stack, part, site) {
+    if (!source || !left) return;
+    if (left.type === 'AssignmentPattern') return alias(source, left.left, stack, part, site);
+    if (left.type === 'ObjectPattern') {
+      for (const prop of left.properties) if (prop.type === 'Property')
+        alias(source, prop.value, stack, prop.computed ? prop.key.value : prop.key.name ?? prop.key.value, prop);
+      return;
+    }
+    if (left.type === 'ArrayPattern') {
+      for (const item of left.elements) alias(source, item, stack, null, item);
+      return;
+    }
+    // Destructuring only the scalar x of position does not capture position.
+    if (mutableParts.has(part)) source.hazards.push({reason:'captured-mutable-alias', node:site});
+    if (left.type !== 'Identifier' || (part !== null && part !== 'children')) return;
+    const target = root(left, stack);
+    if (target) {
+      source.aliases.add(target);
+      target.aliases.add(source);
+    }
+  }
   function assign(node, stack) {
     const left = node.id ?? node.left, right = node.init ?? node.right;
     if (!right) return;
@@ -120,17 +142,19 @@ function indexUpdateHazards(program, bindings) {
     if (updateMethods.has(property(left))) target?.hazards.push({reason:'replaced-method', node});
     if (right.type === 'NewExpression' && right.callee.name === 'Proxy' && !root(right.callee, stack))
       target?.hazards.push({reason:'proxy-wrapper', node:right});
-    if (left.type !== 'Identifier') return;
-    const source = root(right, stack);
-    if (mutableParts.has(property(right))) source?.hazards.push({reason:'captured-mutable-alias', node:right});
-    if (source && target && (right.type === 'Identifier' || property(right) === 'children' ||
-        (right.computed && property(right.object) === 'children'))) {
-      source.aliases.add(target);
-      target.aliases.add(source);
-    }
+    const part = property(right);
+    const indexed = right.computed && typeof part !== 'string' &&
+      (property(right.object) === 'children' || right.object.type === 'Identifier');
+    alias(root(right, stack), left, stack, indexed ? null : part, right);
   }
   walk.ancestor(program, {VariableDeclarator:assign, AssignmentExpression:assign,
     CallExpression(node, stack) {
+      // Direct eval can observe generated bindings without a lexical reference.
+      // Keep the existing module-wide veto, including calls after the loop.
+      if (node.callee.type === 'Identifier' && node.callee.name === 'eval')
+        directEval ??= {reason:'opaque-eval', node};
+      for (const arg of node.arguments) if (mutableParts.has(property(arg)))
+        root(arg, stack)?.hazards.push({reason:'captured-mutable-alias', node:arg});
       const receiver = node.callee.object;
       if (receiver?.type !== 'Identifier' || (receiver.name !== 'Reflect' && !(receiver.name === 'Object' &&
           ['defineProperty', 'defineProperties', 'setPrototypeOf', 'assign'].includes(property(node.callee))))) return;
@@ -139,6 +163,7 @@ function indexUpdateHazards(program, bindings) {
     },
   });
   return (loop, stack, names) => {
+    if (directEval) return directEval;
     const reachable = new Set(names.filter(Boolean).map(name => binding(name, stack, loop)));
     let first = null;
     for (const item of reachable) {

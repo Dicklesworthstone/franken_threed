@@ -3450,7 +3450,6 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   // live methods, numeric storage and aliases still need the synchronous guards.
   const updateCandidates = [], updateRefusals = [], bindings = numericLoopScopeBindings();
   const rotations = code.includes("rotation"), matrices = code.includes("getMatrixAt") && code.includes("setMatrixAt");
-  let directEval = false;
   let constructsBundleGroup = false;
   const bundleConstructors = consumerContract?.inspectorUI && new Set(staticImports.flatMap(edge =>
     edge.imported_bindings.filter(binding => binding.imported === 'BundleGroup').map(binding => binding.local)));
@@ -3630,7 +3629,6 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
     },
 
     CallExpression(node) {
-      if (node.callee.type === "Identifier" && node.callee.name === "eval") directEval = true;
       const names = staticPropertyNames(node.callee);
       if (!names) return;
       if (names.includes("getContext")) {
@@ -3697,7 +3695,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
 
   return {
     staticImports,
-    updateCandidates: directEval ? [] : updateCandidates,
+    updateCandidates,
     updateRefusals,
     staticExports,
     dynamicImports,

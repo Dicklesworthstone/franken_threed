@@ -324,6 +324,34 @@ test('WebGL disposal remains synchronous while native cleanup failures are await
   await assert.rejects(failed._disposePromise, error => error === marker);
 });
 
+test('synchronous adapter reentry shares one initialization and one owned device during core load', async () => {
+  const c = canvasFixture(), loading = deferred(), core = deferred(), retired = [];
+  let nested, requests = 0, devices = 0, loads = 0;
+  const Renderer = createWebGPURendererClass(T, {
+    gpu: {requestAdapter() {
+      if (++requests === 1) nested = renderer.init();
+      return Promise.resolve({requestDevice() {
+        const device = recordingDevice(), id = ++devices;
+        device.destroy = () => retired.push(id);
+        return Promise.resolve(device);
+      }});
+    }},
+    loadRustCore() { loads++; loading.resolve(); return core.promise; },
+  });
+  const renderer = new Renderer({canvas: c.canvas}), init = renderer.init();
+  assert.ok(nested, 'the host request starts before init returns');
+  const results = Promise.allSettled([init, nested]);
+  await loading.promise;
+  await renderer.dispose();
+  core.resolve(null);
+  for (const result of await results) assert.equal(result.reason?.code, 'F3D_RENDERER_DISPOSED');
+  assert.deepEqual([requests, devices, loads], [1, 1, 1]);
+  assert.equal(nested, init);
+  assert.deepEqual(retired, [1]);
+  assert.deepEqual(c.calls, []);
+  assert.equal(renderer.initialized, false);
+});
+
 test('initialization disposal rejects a pending adapter without requesting a late device or canvas', async () => {
   const adapter = deferred(), c = canvasFixture(), device = recordingDevice();
   let requests = 0, destroyed = 0, rejected;

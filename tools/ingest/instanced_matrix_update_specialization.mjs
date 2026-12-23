@@ -182,8 +182,6 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
   let ast;try{ast=acorn.parse(source,{ecmaVersion:'latest',sourceType:'module',locations:true,onToken(token){
     if(token.type===acorn.tokTypes.name && token.value.startsWith('__f3d_instance_update_'))identifiers.add(token.value);
   }});}catch{return unchanged;}
-  let evalCall=false;walk.simple(ast,{CallExpression(node){if(identifier(node.callee,'eval'))evalCall=true;}});
-  if(evalCall)return unchanged;
   const bindings=numericLoopScopeBindings(),edits=[],loops=[],attempt=local('try_loop'),register=local('array');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
     if(node.type!=='ForStatement'||loops.length>=maxLoops)return;
