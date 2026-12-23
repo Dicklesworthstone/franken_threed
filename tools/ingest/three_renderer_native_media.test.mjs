@@ -11,10 +11,10 @@ import {hasThreeNodeProgram} from './three_node_program.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const N = T.TSL, Renderer = createWebGPURendererClass(T);
-function platform(t, {frames = true, defer = false} = {}) {
-  const keys = ['HTMLVideoElement', 'VideoFrame', 'ImageBitmap', 'createImageBitmap', 'structuredClone'];
+function platform(t, {frames = true} = {}) {
+  const keys = ['HTMLVideoElement', 'VideoFrame', 'createImageBitmap'];
   const saved = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-  const owned = [], bitmaps = [], pending = [];
+  const owned = [];
   class VideoElement {
     constructor(callbacks = true) {
       Object.assign(this, {videoWidth: 4, videoHeight: 2, width: 800, height: 600, readyState: 2, HAVE_CURRENT_DATA: 2,
@@ -33,7 +33,7 @@ function platform(t, {frames = true, defer = false} = {}) {
       if (source.tainted) throw new DOMException('Cross-origin video', 'SecurityError');
       this.pixels = source instanceof Uint8Array ? source.slice() : source.pixels.slice();
       this.width = init.codedWidth ?? source.width; this.height = init.codedHeight ?? source.height;
-      if (source instanceof VideoElement) { this.width = source.videoWidth; this.height = source.videoHeight; }
+      if (source instanceof VideoElement) { this.width = source.frameWidth ?? source.videoWidth; this.height = source.videoHeight; }
       this.closeCalls = 0; this.closed = false; owned.push(this);
     }
     get displayWidth() { return this.closed ? 0 : this.width; }
@@ -41,25 +41,12 @@ function platform(t, {frames = true, defer = false} = {}) {
     clone() { return new VideoFrame(this); }
     close() { this.closeCalls++; this.closed = true; }
   }
-  class ImageBitmap {
-    constructor(source) { this.pixels = source.pixels.slice(); this.width = source.videoWidth ?? source.width;
-      this.height = source.videoHeight ?? source.height; this.closeCalls = 0; bitmaps.push(this); }
-    close() { this.closeCalls++; this.width = this.height = 0; }
-  }
-  Object.assign(globalThis, {HTMLVideoElement: VideoElement, VideoFrame: frames ? VideoFrame : undefined, ImageBitmap,
-    structuredClone: image => new ImageBitmap(image),
-    createImageBitmap(source, options) {
-      assert.deepEqual(options, {premultiplyAlpha: 'none', colorSpaceConversion: 'default'});
-      if (source.tainted) return Promise.reject(new DOMException('Cross-origin video', 'SecurityError'));
-      const image = new ImageBitmap(source);
-      if (!defer) return Promise.resolve(image);
-      return new Promise((resolve, reject) => pending.push({image, resolve, reject}));
-    }});
+  Object.assign(globalThis, {HTMLVideoElement: VideoElement, VideoFrame: frames ? VideoFrame : undefined,
+    createImageBitmap() { assert.fail('Video must not pass through bitmap color conversion'); }});
   t.after(() => { for (const [key, descriptor] of saved) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
   }});
-  return {VideoElement, VideoFrame, owned, bitmaps, pending,
-    settle() { for (const item of pending.splice(0)) item.resolve(item.image); }};
+  return {VideoElement, VideoFrame, owned};
 }
 function fixture(t, hostOptions = {}, Material = T.MeshBasicNodeMaterial) {
   const host = platform(t, hostOptions), device = geometryDevice(), copies = [], textures = [], captures = [];
@@ -74,6 +61,7 @@ function fixture(t, hostOptions = {}, Material = T.MeshBasicNodeMaterial) {
   };
   device.createSampler = desc => ({...desc}); device.queue.writeTexture = () => {};
   device.queue.copyExternalImageToTexture = (source, destination, size) => {
+    if (source.source.tainted) throw new DOMException('Cross-origin video', 'SecurityError');
     assert.notEqual(source.source.closed, true);
     const pixels = source.source.pixels.slice(); destination.texture.pixels = pixels;
     copies.push({source: {...source}, destination: {...destination}, size: [...size], pixels});
@@ -317,10 +305,21 @@ test('native video pauses acknowledge each request without capturing the unavail
   assert.equal(f.host.owned.length, 2); assert.equal(texture.image, image);
 });
 
-test('VideoFrameTexture reserves decoded dimensions during a pause and retains them until disposal', async t => {
+for (const reject of [false, true])
+test(`VideoFrameTexture keeps its allocation when the host ${reject ? 'rejects' : 'accepts'} a smaller frame`, async t => {
   const f = fixture(t), {texture, frame} = frameTexture(t, f);
   const seeds = [], encode = f.device.createCommandEncoder;
-  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) { seeds.push([from.texture, to.texture]); }});
+  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) {
+    seeds.push([from.texture, to.texture]); to.texture.pixels = from.texture.pixels?.slice();
+  }});
+  let attempts = 0, updates = 0;
+  texture.onUpdate = () => updates++;
+  const copy = f.device.queue.copyExternalImageToTexture;
+  f.device.queue.copyExternalImageToTexture = (source, destination, size) => {
+    attempts++;
+    if (reject && source.source.displayWidth < size[0]) throw new DOMException('Source too small', 'OperationError');
+    copy(source, destination, size);
+  };
   texture.source.dataReady = false; sample(f, texture); await f.renderer.init();
   f.renderer.render(f.scene, f.camera); frame.close();
   assert.equal(f.host.owned.length, 1);
@@ -335,7 +334,9 @@ test('VideoFrameTexture reserves decoded dimensions during a pause and retains t
   const native = draws(f).map(draw => view(draw).texture);
   assert.deepEqual(native.map(image => [image.width, image.height]), [[4, 2], [4, 2], [4, 2], [2, 2]]);
   assert.deepEqual(seeds, [[native[1], native[2]]]);
-  assert.deepEqual(f.copies.map(copy => [copy.size, copy.pixels[0]]), [[[4, 2], 34], [[2, 2], 77]]);
+  assert.equal(attempts, 3); assert.equal(updates, 4);
+  assert.deepEqual(native.slice(1).map(image => image.pixels[0]), [34, reject ? 34 : 51, 77]);
+  assert.deepEqual(f.copies.map(copy => copy.size), reject ? [[4, 2], [2, 2]] : [[4, 2], [4, 2], [2, 2]]);
   f.renderer.dispose(); assert.ok(f.host.owned.every(frame => frame.closeCalls === 1));
 });
 
@@ -386,8 +387,11 @@ test('a temporarily starved native video retains its captured image across ackno
   assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17, 93]);
 });
 
-test('HTML video without WebCodecs snapshots at call time and waits only for bitmap readiness', async t => {
-  const f = fixture(t, {frames: false, defer: true}), texture = video(t, f); sample(f, texture); await f.renderer.init();
+for (const frames of [false, true])
+test(`HTML video with ${frames ? 'a narrower WebCodecs frame' : 'no WebCodecs'} snapshots directly and acknowledges in FIFO order`, async t => {
+  const f = fixture(t, {frames}), texture = video(t, f); sample(f, texture); await f.renderer.init();
+  if (frames) texture.image.frameWidth = 3;
+  const callbacks = []; texture.onUpdate = () => callbacks.push(texture);
   const sampler = new SourceSampler('video', {value: texture});
   assert.equal(sampler.update(), true);
   f.renderer.render(f.scene, f.camera); texture.image.pixels.fill(53); texture.wrapS = T.RepeatWrapping;
@@ -395,25 +399,35 @@ test('HTML video without WebCodecs snapshots at call time and waits only for bit
   f.renderer.render(f.scene, f.camera); texture.image.frame(91);
   assert.equal(sampler.update(), true);
   f.renderer.render(f.scene, f.camera);
-  texture.image.pixels.fill(127); assert.equal(f.host.pending.length, 2); assert.equal(f.copies.length, 0);
-  f.host.settle(); await f.renderer.waitForGPU();
+  texture.image.pixels.fill(127);
+  assert.deepEqual(f.copies.map(copy => copy.pixels[0]), [17, 91]);
+  assert.ok(f.copies.every(copy => copy.source.source === texture.image));
+  assert.ok(f.host.owned.every(frame => frame.closeCalls === 1));
+  assert.equal(f.renderer._getSampledTextureInputs().diagnostics.snapshotBytes, 0);
+  assert.equal(callbacks.length, 0);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(callbacks, [texture, texture]);
   assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17, 91]);
   assert.equal(f.copies.length, 2, 'a sampler edit cannot upload another video frame');
   assert.deepEqual(draws(f).map(draw => entries(draw).find(entry => entry.resource?.addressModeU).resource.addressModeU),
     ['clamp-to-edge', 'clamp-to-edge', 'repeat']);
-  f.renderer.dispose(); assert.ok(f.host.bitmaps.every(image => image.closeCalls === 1));
+  f.renderer.dispose(); assert.ok(f.copies.every(copy => copy.destination.texture.destroyed));
 });
 
-test('starved requests retain the previous immutable video while its bitmap is still preparing', async t => {
-  const f = fixture(t, {frames: false, defer: true}), texture = video(t, f), updates = [];
+test('a starved request without WebCodecs seeds from the previous GPU frame without reading the live video', async t => {
+  const f = fixture(t, {frames: false}), texture = video(t, f), updates = [];
+  const encode = f.device.createCommandEncoder;
+  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) {
+    to.texture.pixels = from.texture.pixels.slice();
+  }});
   texture.onUpdate = () => updates.push(texture); sample(f, texture); await f.renderer.init();
   f.renderer.render(f.scene, f.camera);
   texture.image.readyState = 1; texture.image.pixels.fill(67); texture.needsUpdate = true;
-  f.renderer.render(f.scene, f.camera); assert.equal(f.host.pending.length, 1);
-  f.host.settle(); await f.renderer.waitForGPU();
-  assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17]);
+  f.renderer.render(f.scene, f.camera); assert.equal(f.copies.length, 1);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(draws(f).map(draw => view(draw).texture.pixels[0]), [17, 17]);
   assert.deepEqual(updates, [texture, texture]); f.renderer.dispose();
-  assert.ok(f.host.bitmaps.every(image => image.closeCalls === 1));
+  assert.equal(texture.image.cancellations, 0);
 });
 
 test('rejected capture rolls back owned frames without closing the application source', async t => {
@@ -425,11 +439,40 @@ test('rejected capture rolls back owned frames without closing the application s
   assert.equal(frame.closeCalls, 0); assert.equal(f.host.owned[1].closeCalls, 1); assert.equal(owner.diagnostics.snapshotBytes, 0);
 });
 
-test('disposing a renderer closes late bitmap captures exactly once without touching playback', async t => {
-  const f = fixture(t, {frames: false, defer: true}), texture = video(t, f); sample(f, texture); await f.renderer.init();
+test('disposing a renderer retires the direct video copy without touching playback or publishing it', async t => {
+  const f = fixture(t, {frames: false}), texture = video(t, f); sample(f, texture); await f.renderer.init();
+  let calls = 0; texture.onUpdate = () => calls++;
   f.renderer.render(f.scene, f.camera); const idle = f.renderer.waitForGPU(); f.renderer.dispose();
-  f.host.settle(); await assert.rejects(idle); await Promise.resolve();
-  assert.ok(f.host.bitmaps.every(image => image.closeCalls === 1)); assert.equal(texture.image.cancellations, 0); assert.equal(f.copies.length, 0);
+  await assert.rejects(idle);
+  assert.equal(calls, 0); assert.equal(texture.image.cancellations, 0); assert.equal(f.copies.length, 1);
+  assert.equal(f.copies[0].destination.texture.destroyed, true);
+});
+
+test('rejecting a draw retires its GPU video snapshot and retries the same version from current pixels', async t => {
+  const f = fixture(t, {frames: false}), texture = video(t, f); sample(f, texture); await f.renderer.init();
+  const owner = f.renderer._getSampledTextureInputs(), sentinel = new Error('rejected draw');
+  let calls = 0; texture.onUpdate = () => calls++;
+  assert.throws(() => owner.captureDispatch(() => {
+    owner.captureBinding({texture, isSampledTexture: true}); throw sentinel;
+  }), error => error === sentinel);
+  assert.equal(f.copies[0].destination.texture.destroyed, true);
+  assert.equal(owner.diagnostics.versions, 0); assert.equal(calls, 0);
+  texture.image.pixels.fill(61);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  assert.deepEqual(f.copies.map(copy => copy.pixels[0]), [17, 61]);
+  assert.equal(calls, 1);
+});
+
+test('a detached video read retains the captured GPU image through disposal before resolution', async t => {
+  const f = fixture(t, {frames: false}), texture = video(t, f); await f.renderer.init();
+  const owner = f.renderer._getSampledTextureInputs(), lease = owner.captureDetachedBinding(texture);
+  const target = f.copies[0].destination.texture;
+  texture.dispose(); texture.image.pixels.fill(93);
+  assert.notEqual(target.destroyed, true);
+  assert.equal(owner.resolve(lease).texture, target);
+  assert.equal(target.pixels[0], 17); assert.equal(f.copies.length, 1);
+  owner.release(lease);
+  assert.equal(target.destroyed, true);
 });
 
 test('renderer teardown cancels a disposed queued map without closing its caller frame', async t => {
@@ -443,11 +486,14 @@ test('renderer teardown cancels a disposed queued map without closing its caller
   assert.equal(inputs.diagnostics.snapshotBytes, 0); frame.close();
 });
 
-for (const frames of [true, false]) test(`native ${frames ? 'VideoFrame' : 'ImageBitmap'} capture preserves cross-origin refusal`, async t => {
+for (const frames of [true, false]) test(`native ${frames ? 'VideoFrame' : 'direct video'} capture preserves cross-origin refusal`, async t => {
   const f = fixture(t, {frames}), texture = video(t, f); texture.image.tainted = true; sample(f, texture); await f.renderer.init();
   const owner = f.renderer._getSampledTextureInputs();
   await assert.rejects(f.renderer.renderAsync(f.scene, f.camera), {name: 'SecurityError'});
   assert.equal(f.copies.length, 0); assert.equal(draws(f).length, 0);
+  texture.image.tainted = false; texture.image.frame(73);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(f.copies[0].pixels[0], 73);
   texture.dispose(); assert.equal(owner.diagnostics.snapshotBytes, 0);
 });
 

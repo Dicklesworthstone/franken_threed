@@ -193,6 +193,7 @@ try {
   else if (command === "build" || command === "inspect") {
     const result = await application(command, args);
     result.update_candidates = Object.values(result.graph.modules).flatMap(node => node.update_candidates ?? []);
+    result.update_refusals = Object.values(result.graph.modules).flatMap(node => node.update_refusals ?? []);
     process.stdout.write(JSON.stringify(result));
   }
   else throw new Error("Expected build, inspect or serve");

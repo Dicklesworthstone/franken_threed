@@ -7,7 +7,9 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {before,test} from 'node:test';
 import {rollup} from 'rollup';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
-import {specializeEulerUpdateBase,eulerUpdateSourceRole} from './euler_update_specialization.mjs';
+import {specializeEulerUpdateBase,eulerUpdateSourceRole,specializeEulerUpdateLoops} from './euler_update_specialization.mjs';
+import {specializeInstancedMatrixLoops} from './instanced_matrix_update_specialization.mjs';
+import {analyzeModuleAst} from './ast_analyzer.mjs';
 import {buildApplication} from './build_application.mjs';
 import * as reference from '../../upstream/three.js/src/Three.Core.js';
 
@@ -18,6 +20,36 @@ const loop=`for(let i=0;i<group.children.length;i++){
   child.rotation.set(child.rotation.x+speed.x,child.rotation.y+speed.y,child.rotation.z+speed.z);
 }`;
 const updateReference=new Function('group',loop);
+test('inspection and both emitters retain updates with visible capture hazards',()=>{
+  const matrices='for(let j=0;j<mesh.count;j++){mesh.getMatrixAt(j,tmp);tmp.multiply(delta);mesh.setMatrixAt(j,tmp);}';
+  for(const [kind,body,emit] of [['euler',loop,specializeEulerUpdateLoops],['instanced-matrix',matrices,specializeInstancedMatrixLoops]]){
+    const update=body.replaceAll(kind==='euler'?'group':'mesh','subject');
+    for(const [setup,reason,site] of [
+      ['const subject=new Proxy(raw,{});','proxy-wrapper','new Proxy(raw,{})'],
+      ['const subject=raw; subject.updateMatrixWorld=hook;','replaced-method','subject.updateMatrixWorld=hook'],
+      ['const subject=raw; const p=subject.children[0]["position"];publish(p);','captured-mutable-alias','subject.children[0]["position"]'],
+      ['const subject=raw; Reflect.get(subject,key);','reflective-access','Reflect.get(subject,key)'],
+      ['const subject=raw; const other=subject; Object.defineProperty(other,"set",desc);','reflective-access','Object.defineProperty(other,"set",desc)'],
+      ['const subject=raw; function f(subject){subject.updateMatrixWorld=hook;} {const subject=new Proxy(raw,{});}'],
+    ]){
+      const code='function step(raw,tmp,delta){'+setup+update+'}';
+      const facts=analyzeModuleAst(code,'file:///step.js');
+      const result=emit(code,{runtimeModule:'host'});
+      assert.equal(result.changed,!reason,kind+' '+setup);
+      assert.equal(facts.updateCandidates.length,reason?0:1);
+      assert.equal(facts.updateRefusals.length,reason?1:0);
+      if(!reason)continue;
+      const [hit]=facts.updateRefusals;
+      assert.deepEqual([hit.kind,hit.reason,code.slice(hit.start,hit.end),hit.loop_start],[kind,reason,site,code.indexOf(update)]);
+      assert.deepEqual(result.edits,[]);
+    }
+  }
+  const html=fs.readFileSync(path.join(upstream,'examples/webgpu_performance_renderbundle.html'),'utf8');
+  const script=html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const facts=analyzeModuleAst(script,'file:///h1.js');
+  assert.deepEqual(facts.updateCandidates.map(site=>site.kind),['euler','instanced-matrix']);
+  assert.deepEqual(facts.updateRefusals,[]);
+});
 let serial=0;
 async function fixture({modified=null,maxIterations,withCore=false}={}) {
   const entry='\0source-euler-update',plugin=marchingCubesRollupPlugin(maxIterations===undefined?{}:{maxIterations});

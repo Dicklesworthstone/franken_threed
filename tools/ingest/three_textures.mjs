@@ -616,13 +616,13 @@ function textureInspector(T,{
     const base=nativeAllocation==='default'?[{width:1,height:1}]:cube
       ?nativeAllocation?[t.image[0]?.image??t.image[0]]:t.image.map(unwrap):[unwrap(t.image)];
     if(nativeAllocation==='unready'&&(!base[0]||!cube&&base[0].complete===false))fail('NOT_READY','Source image is unavailable or incomplete');
-    // WebGPUTextureUtils copies the original storage extent, even across a
-    // stream resize. A smaller frame cannot fill that rectangle and r186
-    // catches the failed copy, leaving the previous image intact.
+    // WebGPUTextureUtils copies the original storage extent. Hosts differ
+    // on whether a smaller VideoFrame fills that rectangle or throws.
     const decoded=video&&nativeMedia&&!mediaDefault?media?.decoded??dimensions(base[0],false,true):null;
     const allocation=decoded&&(media??(mediaExtent&&dimensions(mediaExtent,true)));
-    if(allocation&&(!videoReady||decoded.width<allocation.width||decoded.height<allocation.height))
-      nativeAllocation='unready';
+    const smaller=allocation&&(decoded.width<allocation.width||decoded.height<allocation.height);
+    const smallerFrame=frame&&videoReady&&smaller;
+    if(allocation&&(!videoReady||smaller&&!frame))nativeAllocation='unready';
     const {width,height}=allocation||decoded||(nativeAllocation==='default'?{width:1,height:1}:html
       ?{width:integer((t.image?.offsetWidth??t.image?.width)||1,1,maxDimension,'element width'),
         height:integer((t.image?.offsetHeight??t.image?.height)||1,1,maxDimension,'element height')}
@@ -752,7 +752,7 @@ function textureInspector(T,{
     // can depend on the wrap and filtering of a conditioned mip chain.
     const storageSampler=fixedMap&&levels===1?null:sampler;
     const key=JSON.stringify([width,height,levels,format,viewFormat,storageSampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
-    return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,decoded,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
+    return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,decoded,smallerFrame,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
       native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,fixedMap,
       imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
@@ -1616,10 +1616,21 @@ export function createGpuThreeTextures(device,{
           }
         }
       }else if(!d.video||d.videoReady)for(const {image,level,layer,decodedBitmap} of d.uploads){
-        native(()=>device.queue.copyExternalImageToTexture({source:image,flipY:!decodedBitmap&&d.flipY},
-          {texture:a.texture,colorSpace:'srgb',premultipliedAlpha:!decodedBitmap&&d.premultiplyAlpha,mipLevel:level,
-            ...(d.cube?{origin:[0,0,layer]}:{})},
-          [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]));stats.externalCopies++;
+        // A live video's synchronous source error (for example a cross-origin
+        // frame) must not poison later frames. GPU scope failures stay terminal.
+        const copy=d.nativeMedia&&instance(image,'HTMLVideoElement')?checked:native;
+        copy(()=>{
+          try {
+            device.queue.copyExternalImageToTexture({source:image,flipY:!decodedBitmap&&d.flipY},
+              {texture:a.texture,colorSpace:'srgb',premultipliedAlpha:!decodedBitmap&&d.premultiplyAlpha,mipLevel:level,
+                ...(d.cube?{origin:[0,0,layer]}:{})},
+              [Math.max(1,d.width>>level),Math.max(1,d.height>>level)]);
+            stats.externalCopies++;
+          } catch(error) {
+            // A rejected rectangle leaves the preceding GPU image intact.
+            if(!d.smallerFrame||error?.name!=='OperationError')throw error;
+          }
+        });
       }
       if(!d.data&&(inspectAlpha||keepMask)){
         const image=d.uploads[0].image;

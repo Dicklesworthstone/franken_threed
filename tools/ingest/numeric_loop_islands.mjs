@@ -86,6 +86,76 @@ export function numericLoopScopeBindings() {
   };
 }
 
+// Index explicit hazards once per candidate-bearing module. Resolve each use
+// at its own scope, including references from other callbacks. Anything that
+// is only knowable from the live objects still requires the runtime guards.
+const updateHazards = new WeakMap();
+const updateMethods = new Set(['updateMatrixWorld', 'updateMatrix', 'set', 'setFromEuler',
+  'makeRotationFromEuler', 'multiply', 'premultiply', 'multiplyMatrices', 'getMatrixAt', 'setMatrixAt']);
+const mutableParts = new Set(['position', 'rotation', 'quaternion', 'scale', 'matrix', 'matrixWorld',
+  'instanceMatrix', 'elements']);
+function indexUpdateHazards(program, bindings) {
+  const scopes = new Map();
+  const property = node => node?.type !== 'MemberExpression' ? null :
+    node.computed ? node.property.value : node.property.name;
+  function binding(name, stack, at) {
+    const scope = stack.findLast(node => {
+      const kind = bindings(node, at).get(name);
+      return kind && (kind !== 'var' || FUNCTIONS.has(node.type) || node.type === 'Program' || node.type === 'StaticBlock');
+    });
+    if (!scope) return;
+    if (!scopes.has(scope)) scopes.set(scope, new Map());
+    const names = scopes.get(scope);
+    if (!names.has(name)) names.set(name, {aliases:new Set(), hazards:[]});
+    return names.get(name);
+  }
+  function root(node, stack) {
+    while (node?.type === 'MemberExpression') node = node.object;
+    if (node?.type === 'Identifier') return binding(node.name, stack, node);
+  }
+  function assign(node, stack) {
+    const left = node.id ?? node.left, right = node.init ?? node.right;
+    if (!right) return;
+    const target = root(left, stack);
+    if (updateMethods.has(property(left))) target?.hazards.push({reason:'replaced-method', node});
+    if (right.type === 'NewExpression' && right.callee.name === 'Proxy' && !root(right.callee, stack))
+      target?.hazards.push({reason:'proxy-wrapper', node:right});
+    if (left.type !== 'Identifier') return;
+    const source = root(right, stack);
+    if (mutableParts.has(property(right))) source?.hazards.push({reason:'captured-mutable-alias', node:right});
+    if (source && target && (right.type === 'Identifier' || property(right) === 'children' ||
+        (right.computed && property(right.object) === 'children'))) {
+      source.aliases.add(target);
+      target.aliases.add(source);
+    }
+  }
+  walk.ancestor(program, {VariableDeclarator:assign, AssignmentExpression:assign,
+    CallExpression(node, stack) {
+      const receiver = node.callee.object;
+      if (receiver?.type !== 'Identifier' || (receiver.name !== 'Reflect' && !(receiver.name === 'Object' &&
+          ['defineProperty', 'defineProperties', 'setPrototypeOf', 'assign'].includes(property(node.callee))))) return;
+      if (!root(receiver, stack))
+        root(node.arguments[0], stack)?.hazards.push({reason:'reflective-access', node});
+    },
+  });
+  return (loop, stack, names) => {
+    const reachable = new Set(names.filter(Boolean).map(name => binding(name, stack, loop)));
+    let first = null;
+    for (const item of reachable) {
+      for (const alias of item.aliases) reachable.add(alias);
+      for (const hit of item.hazards)
+        if (!contains(loop, hit.node) && (!first || hit.node.start < first.node.start)) first = hit;
+    }
+    return first;
+  };
+}
+
+export function visibleUpdateHazard(loop, ancestors, bindings, captures) {
+  const program = ancestors[0];
+  if (!updateHazards.has(program)) updateHazards.set(program, indexUpdateHazards(program, bindings));
+  return updateHazards.get(program)(loop, ancestors.slice(0, -1), captures);
+}
+
 function capturesFor(loop, ancestors, bindings, helperDeclarations) {
   const locals = new Set(), references = [], arrays = new Set(), assigned = new Set();
   const varInitializers = [], varNames = new Set();

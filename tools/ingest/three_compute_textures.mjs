@@ -148,18 +148,18 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       input.mipmaps = accepted.texture.mipmaps;
     }
     const previous = t.isVideoTexture === true ? current.get(t) : null;
-    if (previous?.alive && previous.source === t.source && (
+    if (previous?.alive && previous.source === t.source && mediaSnapshots.get(previous.pixels.source.data)?.image && (
         instance(t.image, 'VideoFrame') && !(t.image.displayWidth > 0 && t.image.displayHeight > 0) ||
         instance(t.image, 'HTMLVideoElement') && t.image.readyState < 2)) {
       // Even on a requested upload, a closed or starved frame cannot erase
-      // the previous image. Validate the new sampler against that image.
+      // the previous image. Reuse the owned frame when available. A GPU-only
+      // video instead follows the existing unready texture copy path.
       input = privateDescriptor(t); input.source = {...t.source, data: previous.pixels.source.data};
       input.mipmaps = t.mipmaps;
     }
     const mediaExtent = previous?.alive && previous.nativeAllocation !== 'default' ? previous : undefined;
     const shape = sourcePool().inspect(input, {initialize, mediaExtent});
     if (t.isVideoTexture === true && shape.nativeMedia !== true) fail('SOURCE', 'Queued media requires the native WebGPU upload profile');
-    if (shape.nativeMedia && input !== t) shape.previousMedia = previous.pixels;
     if (!shape.data && !shape.nativeMedia && !shape.nativeAllocation && (!Array.isArray(shape.images) || !shape.images.length || !shape.images.every(image => decodedImage(image) || mutableImage(image))))
       fail('SOURCE', 'Compute image inputs require ImageData, ImageBitmap, HTML images or canvases');
     updatePlan(t, shape);
@@ -449,61 +449,43 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         fail('RANGES', 'Upload a complete compressed mip chain before partial layer updates');
       // Copy only image/mip records. Never traverse arbitrary application
       // objects attached to textures.
-      const copies = new Map(), images = new Map(), bitmaps = new Set(), pendingImages = [], mediaDependencies = new Set();
+      const copies = new Map(), images = new Map(), bitmaps = new Set(), pendingImages = [];
       let bytes = 0, retired = false;
       const disposeImages = () => {
         retired = true;
         for (const bitmap of bitmaps) bitmap.close(); bitmaps.clear();
-        for (const previous of mediaDependencies) releasePixels(source, previous);
-        mediaDependencies.clear();
       };
       function copyMedia() {
         const image = {}, captured = {image: null, width: shape.width, height: shape.height, decoded: shape.decoded,
           ready: shape.videoReady && !shape.nativeAllocation};
         mediaSnapshots.set(image, captured);
         if (!captured.ready) return image;
+        const input = shape.images[0];
+        if (typeof globalThis.VideoFrame !== 'function') {
+          // ImageBitmap can convert video colors differently from the pinned
+          // direct WebGPU copy. Borrow the video only until prepare below.
+          captured.image = input;
+          return image;
+        }
         // A cropped upload still owns a complete decoded frame until use.
         const decoded = shape.decoded, size = decoded.width * decoded.height * 4;
         if (!positive(size) || size > maxSnapshotBytes - snapshotBytes - bytes)
           fail('BUDGET', 'Captured media pixels exceed maxSnapshotBytes');
-        bytes += size;
-        const accept = value => {
-          if (!(instance(value, 'VideoFrame') || instance(value, 'ImageBitmap')))
-            fail('SOURCE', 'The host did not capture an immutable media frame');
-          const width = instance(value, 'VideoFrame') ? value.displayWidth : value.width;
-          const height = instance(value, 'VideoFrame') ? value.displayHeight : value.height;
-          if (width !== decoded.width || height !== decoded.height) {
-            value.close(); fail('SOURCE', 'Captured media dimensions differ from the source frame');
+        const value = instance(input, 'VideoFrame') ? globalThis.VideoFrame.prototype.clone.call(input)
+          : new globalThis.VideoFrame(input);
+        if (!instance(value, 'VideoFrame')) fail('SOURCE', 'The host did not capture an immutable media frame');
+        if (value.displayWidth !== decoded.width || value.displayHeight !== decoded.height) {
+          value.close();
+          // WebCodecs can expose a narrower coded image than the video's
+          // presentation size. Use the element for the same copy as r186.
+          if (instance(input, 'HTMLVideoElement')) {
+            captured.image = input;
+            return image;
           }
-          if (retired) { value.close(); return; }
-          bitmaps.add(value); captured.image = value;
-        };
-        const capture = sourceImage => {
-          if (instance(sourceImage, 'VideoFrame')) return accept(globalThis.VideoFrame.prototype.clone.call(sourceImage));
-          if (instance(sourceImage, 'ImageBitmap') && typeof globalThis.structuredClone === 'function') return accept(globalThis.structuredClone(sourceImage));
-          if (typeof globalThis.VideoFrame === 'function') return accept(new globalThis.VideoFrame(sourceImage));
-          if (typeof globalThis.createImageBitmap !== 'function')
-            fail('SOURCE', 'Queued video requires VideoFrame or createImageBitmap for immutable capture');
-          // HTML copies the current video frame before queuing bitmap promise
-          // resolution. No playback update, resize or canvas conversion occurs.
-          return Promise.resolve(globalThis.createImageBitmap(sourceImage,
-            {premultiplyAlpha: 'none', colorSpaceConversion: 'default'})).then(accept);
-        };
-        const previous = shape.previousMedia;
-        let pending;
-        if (previous?.readyState === 'pending') {
-          // A starved version can retain an earlier immutable frame whose
-          // bitmap has not arrived yet. Pin that capture, never the live video.
-          retainPixels(source, previous); mediaDependencies.add(previous);
-          pending = previous.ready.then(() => {
-            if (!retired) return capture(mediaSnapshots.get(previous.source.data).image);
-          }).finally(() => {
-            if (mediaDependencies.delete(previous)) releasePixels(source, previous);
-          });
-        } else pending = capture(shape.images[0]);
-        if (pending) {
-          pending.catch(() => {}); pendingImages.push(pending);
+          fail('SOURCE', 'Captured media dimensions differ from the source frame');
         }
+        bytes += size;
+        bitmaps.add(value); captured.image = value;
         return image;
       }
       const copyData = (data, image) => {
@@ -632,6 +614,19 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     }
     let record;
     texture.source = pixels.source; texture.mipmaps = pixels.mipmaps;
+    // The private descriptor has no onUpdate yet. Snapshot into its final
+    // residency synchronously, then acknowledge this version once in resolve.
+    const media = shape.nativeMedia && mediaSnapshots.get(pixels.source.data);
+    if (media?.image && instance(media.image, 'HTMLVideoElement')) {
+      try {
+        sourcePool().prepare([texture]);
+        pixels.uploaded = true;
+        // A detached read can outlive this descriptor before it first
+        // resolves. Its only immutable copy is already in the pool.
+        pixels.detachedTexture = texture;
+      } catch (error) { syncPool(); throw error; }
+      finally { media.image = null; }
+    }
     const acknowledge = callback => {
       // A source history can outlive the alias that first uploaded it. Recreate
       // native residency as needed without replaying that version's callback.
@@ -791,7 +786,11 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       if (element) replacement.element = {...element, requested: record?.element?.requested};
       const pixels = replacement.pixels;
       try { watch(original); }
-      catch (error) { if (pixels.refs === 0) pixels.disposeImages?.(); throw error; }
+      catch (error) {
+        if (pixels.refs === 0) pixels.disposeImages?.();
+        if (pixels.detachedTexture) syncPool();
+        throw error;
+      }
       retainPixels(replacement.source, pixels);
       if (privateDestination) {
         replacement.privateDestination = true;
@@ -800,13 +799,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // After a no-data version or GPU copy the CPU shadow cannot supply the
       // other layers. Seed each partial update from the last accepted GPU image
       // until a full upload makes the CPU shadow complete again.
-      const unready = shape.nativeAllocation === 'unready' && record?.alive && record.nativeAllocation !== 'default';
+      const preserveImage = (shape.nativeAllocation === 'unready' || shape.smallerFrame) &&
+        record?.alive && record.nativeAllocation !== 'default';
       const gpuLayers = replacement.nativeArray && replacement.partialLayers && sameStorage &&
         record.nativeAllocation !== 'default' && (!arrayBase || record.privateDestination);
       // A full layered upload only writes level zero. Keep GPU-authored mips.
       const preserveMips = shape.nativeAllocation !== 'target' && shape.reservedMips > 1 && sameStorage;
       const partial = seeded && (replacement.partialRanges || replacement.partialLayers);
-      if (partialPaint || unready || gpuLayers || privateDestination && record?.privateDestination && (partial || preserveMips)) {
+      if (partialPaint || preserveImage || gpuLayers || privateDestination && record?.privateDestination && (partial || preserveMips)) {
         replacement.copyBase = record; record.refs++;
         if (gpuLayers) replacement.gpuLayers = true;
         if (replacement.partialRanges) replacement.texture.updateRanges = replacement.partialRanges.map(range => ({...range}));

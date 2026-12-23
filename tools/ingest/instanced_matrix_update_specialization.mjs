@@ -5,7 +5,7 @@ import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import {normalClasses,normalMethod} from './geometry_normals_compile.mjs';
 import {compileNumericKernel} from './numeric_kernel.mjs';
-import {numericLoopScopeBindings} from './numeric_loop_islands.mjs';
+import {numericLoopScopeBindings,visibleUpdateHazard} from './numeric_loop_islands.mjs';
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 
 const CORE_HASH='9edde002b066a9a05676a6127f67735b62baf399bdea529f2f7e31657da769e6';
@@ -164,11 +164,13 @@ function shape(loop) {
 }
 
 export const INSTANCE_FALLBACK='original-loop-before-publication';
-export function instancedMatrixCandidate(node,ancestors,bindings) {
+export function instancedMatrixCandidate(node,ancestors,bindings,onRefusal) {
   if(ancestors.at(-2)?.type==='LabeledStatement')return null;
   const candidate=shape(node);if(!candidate)return null;
   const scopes=ancestors.slice(0,-1).reverse();
   if(candidate.captures.some(name=>name!==null&&(name==='arguments'||!scopes.some(scope=>bindings(scope,node).has(name)))))return null;
+  const hazard=visibleUpdateHazard(node,ancestors,bindings,candidate.captures);
+  if(hazard){onRefusal?.(hazard);return null;}
   return candidate;
 }
 

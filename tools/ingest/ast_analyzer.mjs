@@ -3448,7 +3448,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   const rendererResources = analyzeRendererResourceEscapes(ast, offsets, consumerContract);
   // Reuse the emitter's shape and scope proofs on this parse. Object identities,
   // live methods, numeric storage and aliases still need the synchronous guards.
-  const updateCandidates = [], bindings = numericLoopScopeBindings();
+  const updateCandidates = [], updateRefusals = [], bindings = numericLoopScopeBindings();
   const rotations = code.includes("rotation"), matrices = code.includes("getMatrixAt") && code.includes("setMatrixAt");
   let directEval = false;
   let constructsBundleGroup = false;
@@ -3456,8 +3456,13 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
     edge.imported_bindings.filter(binding => binding.imported === 'BundleGroup').map(binding => binding.local)));
   walk.ancestor(ast, {
     ForStatement(node, ancestors) {
-      const euler = rotations && eulerUpdateCandidate(node, ancestors, bindings);
-      const matrix = !euler && matrices && instancedMatrixCandidate(node, ancestors, bindings);
+      const refuse = (kind, {reason, node:site}) => {
+        const {start, end} = toSourceSpan(site, offsets);
+        updateRefusals.push({kind, module:moduleUrl, reason, line:start.line, column:start.column,
+          start:start.offset, end:end.offset, loop_start:toSourceSpan(node, offsets).start.offset});
+      };
+      const euler = rotations && eulerUpdateCandidate(node, ancestors, bindings, hit => refuse("euler", hit));
+      const matrix = !euler && matrices && instancedMatrixCandidate(node, ancestors, bindings, hit => refuse("instanced-matrix", hit));
       if (!euler && !matrix) return;
       const {start, end} = toSourceSpan(node, offsets);
       const candidate = euler || matrix;
@@ -3693,6 +3698,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   return {
     staticImports,
     updateCandidates: directEval ? [] : updateCandidates,
+    updateRefusals,
     staticExports,
     dynamicImports,
     assetReferences,
