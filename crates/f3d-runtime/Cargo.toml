@@ -16,11 +16,12 @@ workspace = true
 [features]
 default = []
 visual-telemetry = ["f3d-gpu/telemetry"]
-browser = [
+# The routed renderer loads the scene bridge and numerical kernels. Keep the
+# complete browser host, direct bindings and probes available as a superset.
+browser = ["browser-app", "dep:wasm-bindgen-futures", "dep:web-sys"]
+browser-app = [
     "dep:wasm-bindgen",
     "dep:js-sys",
-    "dep:wasm-bindgen-futures",
-    "dep:web-sys",
     "asupersync/wasm-browser-minimal",
 ]
 # Optional dynamic shader translation via Naga (Plan §9.5, Bead 7k8.5); OFF by default so

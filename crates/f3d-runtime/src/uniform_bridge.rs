@@ -6,7 +6,7 @@
 
 use f3d_gpu::UniformPageAllocator;
 
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 use wasm_bindgen::prelude::*;
 
 /// Host-independent form of the uniform allocator's Wasm ABI.
@@ -57,13 +57,13 @@ impl UniformPageBridge {
 }
 
 /// Browser wrapper in the existing, single `f3d_runtime` Wasm instance.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen]
 pub struct WasmUniformPageAllocator {
     inner: UniformPageBridge,
 }
 
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen]
 impl WasmUniformPageAllocator {
     /// Accepts exact BigInt alignment and capacity from the checked host adapter.

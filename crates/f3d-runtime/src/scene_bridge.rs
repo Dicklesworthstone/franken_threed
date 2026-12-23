@@ -13,7 +13,7 @@ use f3d_gpu::StagingRing;
 use f3d_math::{Quaternion, Sphere, Vector3};
 use f3d_scene::{AffineDeltaRecord, SceneState};
 
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 use wasm_bindgen::prelude::*;
 
 struct PendingStagingUpload {
@@ -387,7 +387,7 @@ impl SceneCoreBridge {
 
 /// Query the post chain's two permitted scratch pairs at allocation time.
 /// The caller owns the initialized application Wasm instance and GPU textures.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen]
 pub fn f3d_visual_scratch_reuse(width: u32, height: u32) -> Result<u32, JsValue> {
     f3d_gpu::aliasing::visual_scratch_reuse(width, height)
@@ -397,7 +397,7 @@ pub fn f3d_visual_scratch_reuse(width: u32, height: u32) -> Result<u32, JsValue>
 /// Per-renderer visual diagnostics. Source logical counters remain separate.
 #[cfg(all(
     feature = "visual-telemetry",
-    feature = "browser",
+    feature = "browser-app",
     target_arch = "wasm32"
 ))]
 #[wasm_bindgen]
@@ -405,7 +405,7 @@ pub struct WasmVisualTelemetry(f3d_gpu::TelemetryRing<16>);
 
 #[cfg(all(
     feature = "visual-telemetry",
-    feature = "browser",
+    feature = "browser-app",
     target_arch = "wasm32"
 ))]
 #[wasm_bindgen]
@@ -444,13 +444,13 @@ impl WasmVisualTelemetry {
 
 /// Browser `wasm-bindgen` wrapper over [`SceneCoreBridge`] for single-instance
 /// `f3d_runtime_bg.wasm` execution.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen]
 pub struct WasmSceneCoreBridge {
     inner: SceneCoreBridge,
 }
 
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen]
 impl WasmSceneCoreBridge {
     /// Creates a new browser Wasm scene + 3-frame staging ring bridge.

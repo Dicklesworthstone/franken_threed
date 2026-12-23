@@ -22,16 +22,16 @@ pub mod skeleton;
 pub mod transform_batch;
 pub mod uniform_bridge;
 
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 pub use marching_cubes::f3d_marching_cubes_field;
 pub use marching_cubes::{MarchingCubesError, marching_cubes_field};
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 pub use transform_batch::f3d_update_transform_batch;
 pub use transform_batch::{
     TransformBatchError, update_transform_batch, update_transform_batch_owned,
 };
 pub use uniform_bridge::UniformPageBridge;
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 pub use uniform_bridge::WasmUniformPageAllocator;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
@@ -42,7 +42,7 @@ pub use regions::{
     StarvationProbeSummary, TurnMetric, WorkChunk, WorkerJobRegion, run_starvation_stress,
 };
 pub use scene_bridge::SceneCoreBridge;
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 pub use scene_bridge::WasmSceneCoreBridge;
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
@@ -59,7 +59,7 @@ pub use marching_cubes::{
     MarchingCubesUpdateReport, MarchingCubesUploadFrame, MarchingCubesUploadPlanner,
     MarchingCubesUploadPolicy,
 };
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 pub use skeleton::f3d_batch_skeleton_palette;
 pub use skeleton::{
     HierarchyGeometry, HierarchySkinning, SkeletonError, batch_skeleton_palette_f32,
@@ -159,7 +159,7 @@ pub use deformation::{
 
 /// Optional runtime GLSL -> validated WGSL entry point (Bead `7k8.5`, OFF by default).
 #[cfg(all(
-    feature = "browser",
+    feature = "browser-app",
     feature = "runtime-shader-naga",
     target_arch = "wasm32"
 ))]

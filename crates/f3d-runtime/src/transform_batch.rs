@@ -9,7 +9,7 @@ pub use f3d_scene::transform_batch::{
 
 /// Evaluates a guarded transform batch in the application's shared Rust runtime.
 /// The owned input is validated, updated and returned without a second Rust copy.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn f3d_update_transform_batch(
     state: Vec<f64>,

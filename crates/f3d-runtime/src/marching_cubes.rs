@@ -228,7 +228,7 @@ pub use f3d_scene::marching_cubes::{MarchingCubesError, marching_cubes_field};
 
 /// Run a private polygonization transaction. Even an empty surface has a cache
 /// and edge history, so a zero-length reply unambiguously means refusal.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn f3d_marching_cubes_update(
@@ -260,7 +260,7 @@ pub fn f3d_marching_cubes_update(
 
 /// Polygonize a grid whose public cache X sentinels were all checked as zero.
 /// Return the compact endpoint and touch mask prefix instead of a dense cache.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn f3d_marching_cubes_update_reset(
@@ -291,7 +291,7 @@ pub fn f3d_marching_cubes_update_reset(
 
 /// Copy both completed windows into one private JS result without first
 /// concatenating them in linear memory. No public grid is touched here.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn f3d_marching_cubes_field_windows(
@@ -329,7 +329,7 @@ pub fn f3d_marching_cubes_field_windows(
 
 /// Evaluates an admitted ball/plane span, returning field then palette values.
 /// Inputs and the output are owned copies, never borrowed Wasm memory views.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
 pub fn f3d_marching_cubes_field(

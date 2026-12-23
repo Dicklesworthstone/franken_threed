@@ -249,7 +249,7 @@ pub fn build_hierarchy_mesh_submission(
 }
 
 /// Coarse Wasm boundary for retained Three.js skeletons, with no JS math copy.
-#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub fn f3d_batch_skeleton_palette(
     worlds: &[f64],
