@@ -208,6 +208,27 @@ test('F3D-18a.2: strict QUnit harness enforces assertion counts, setup/unhandled
   assert.equal(rDefault.results[0].status, 'candidate-skip-fail');
 });
 
+test('F3D-18a.2: reconcile dynamic tests, duplicate names and assertion counts against the source run', () => {
+  const file = 'cases.tests.js';
+  const results = [1, 2, 3].map(assertionsExecuted => ({
+    file, module: 'nested', name: 'generated', kind: 'test', assertionsExecuted, expectedAssertions: null,
+  }));
+  const reference = {ok: true, results, registrations: results};
+  const check = (testResults, registrations = testResults, changes = {}) => reconcileSuiteInventory({
+    expectedFiles: [file], loadedFiles: [file], setupErrors: [], testResults, registrations, reference, ...changes,
+  });
+  assert.equal(check(results.toReversed()).ok, true);
+  assert.equal(check(results.slice(1)).ok, false);
+  assert.equal(check(results.slice(1), results).ok, false);
+  assert.equal(check(results, results.slice(1)).ok, false);
+  assert.equal(check([...results, results[0]]).ok, false);
+  for (const change of [{assertionsExecuted: 1}, {kind: 'skip'}, {module: 'other'}, {expectedAssertions: 2}]) {
+    assert.equal(check(results.with(1, {...results[1], ...change})).ok, false, JSON.stringify(change));
+  }
+  assert.equal(check(results, results, {setupErrors: [{file}]}).ok, false);
+  assert.equal(check(results, results, {reference: {...reference, ok: false}}).ok, false);
+});
+
 test('F3D-18a.2: inventory reconciliation detects missing files, silent empty active files, and runtime owner attribution', () => {
   const recBad = reconcileSuiteInventory({
     expectedFiles: ['a.tests.js', 'b.tests.js'],

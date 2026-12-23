@@ -39,6 +39,7 @@ import { analyzeUnitTestSource } from './test_inventory.mjs';
 
 const require = createRequire(new URL('../package.json', import.meta.url));
 const acorn = require('acorn');
+const walk = require('acorn-walk');
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -179,16 +180,29 @@ export function classifyFileOwner(fileRel, resolutionLog, helperImports = [], ru
   return 'retained-upstream-js';
 }
 
-/**
- * Reconciles executed test files against the expected upstream registry inventory
- * to prove zero test files silently disappeared.
- */
+// QUnit modules can register data-dependent tests with duplicate names.
+// Compare multisets so a surviving sibling or extra assertion in a different
+// case cannot hide a missing test or assertion.
+function inventoryDifferences(source, candidate, executed) {
+  const counts = new Map();
+  for (const [tests, delta] of [[source, 1], [candidate, -1]]) for (const t of tests) {
+    const key = JSON.stringify([t.file, t.module, t.name, t.kind,
+      ...(executed ? [t.assertionsExecuted, t.expectedAssertions] : [])]);
+    counts.set(key, (counts.get(key) ?? 0) + delta);
+  }
+  return [...counts].filter(([, delta]) => delta !== 0).map(([key, delta]) => ({
+    test: JSON.parse(key), missing: Math.max(0, delta), extra: Math.max(0, -delta),
+  }));
+}
+
 export function reconcileSuiteInventory({
   expectedFiles,
   loadedFiles,
   testResults,
   setupErrors,
   expectations = null,
+  registrations = [],
+  reference = null,
   dryRun = false,
   filtered = false,
 }) {
@@ -209,8 +223,13 @@ export function reconcileSuiteInventory({
       }
     }
   }
+  const registrationDiff = reference ? inventoryDifferences(reference.registrations ?? [], registrations, false) : [];
+  const executionDiff = reference ? inventoryDifferences(reference.results ?? [], testResults, true) : [];
   return {
-    ok: missingFiles.length === 0 && emptyActiveFiles.length === 0,
+    ok: !setupErrors.length && !missingFiles.length && !emptyActiveFiles.length &&
+      (!reference || reference.ok === true && !registrationDiff.length && !executionDiff.length),
+    registrationDiff,
+    executionDiff,
     expectedFileCount: expectedFiles.length,
     loadedFileCount: loadedSet.size,
     missingFiles,
@@ -220,7 +239,7 @@ export function reconcileSuiteInventory({
   };
 }
 
-function buildRunnerHtml({ suite, helpers, testFiles, upstreamSkipKeys, dryRun, filter, timeoutMs }) {
+function buildRunnerHtml({ suite, helpers, testFiles, upstreamSkipKeys, dryRun, filter, timeoutMs }, reference) {
   const configJson = JSON.stringify({
     suite,
     helpers,
@@ -229,6 +248,7 @@ function buildRunnerHtml({ suite, helpers, testFiles, upstreamSkipKeys, dryRun, 
     dryRun,
     filter: filter ?? null,
     timeoutMs,
+    reference,
   }).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   return `<!doctype html>
 <html lang="en">
@@ -240,10 +260,12 @@ function buildRunnerHtml({ suite, helpers, testFiles, upstreamSkipKeys, dryRun, 
 <body>
 <div id="qunit"></div>
 <div id="qunit-fixture"></div>
+${reference ? '<script type="importmap">{"imports":{"three":"/src/Three.js","three/webgpu":"/src/Three.WebGPU.js","three/tsl":"/src/Three.TSL.js"}}</script>' : ''}
 <script type="module">
 import { createStrictQUnitHarness } from '/tools/upstream/qunit_strict_harness.mjs';
 
 const CFG = ${configJson};
+const base = CFG.reference ? '/' : '/@f3d-test/';
 const harness = createStrictQUnitHarness({
   upstreamSkipKeys: CFG.upstreamSkipKeys,
   dryRun: CFG.dryRun,
@@ -265,7 +287,7 @@ async function run() {
   for (const helper of CFG.helpers) {
     harness.setCurrentFile(helper);
     try {
-      await import('/@f3d-test/' + helper);
+      await import(base + helper);
     } catch (err) {
       harness.recordSetupError(helper, err);
     }
@@ -274,7 +296,7 @@ async function run() {
   if (!CFG.helpers.includes('test/unit/utils/qunit-utils.js')) {
     harness.setCurrentFile('test/unit/utils/qunit-utils.js');
     try {
-      await import('/@f3d-test/test/unit/utils/qunit-utils.js');
+      await import(base + 'test/unit/utils/qunit-utils.js');
     } catch (err) {
       harness.recordSetupError('test/unit/utils/qunit-utils.js', err);
     }
@@ -283,7 +305,7 @@ async function run() {
   for (const rel of CFG.testFiles) {
     harness.setCurrentFile(rel);
     try {
-      await import('/@f3d-test/' + rel);
+      await import(base + rel);
       loadedFiles.push(rel);
     } catch (err) {
       harness.recordSetupError(rel, err);
@@ -296,31 +318,22 @@ async function run() {
     userAgent: navigator.userAgent,
     hasWebGPU: Boolean(navigator.gpu),
     loadedFiles,
-    registeredTests: harness.getRegisteredTests().length,
+    registrations: harness.getRegisteredTests(),
     ...report,
   };
 }
 
-run().then((payload) => {
-  fetch('/__f3d_report', {
+run().catch(err => ({
+  ok: false, suite: CFG.suite, loadedFiles: [], results: [],
+  setupErrors: [{ file: '__runner__', message: String(err?.stack ?? err) }],
+})).then(async payload => {
+  await fetch(CFG.reference ? '/__f3d_reference' : '/__f3d_report', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload),
   });
-}).catch((err) => {
-  fetch('/__f3d_report', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      ok: false,
-      suite: CFG.suite,
-      loadedFiles: [],
-      counts: { totalRegistered: 0, executed: 0, passed: 0, failed: 1, setupErrors: 1, unhandledErrors: 0 },
-      results: [],
-      setupErrors: [{ file: '__runner__', message: String(err?.stack ?? err) }],
-      unhandledErrors: [],
-    }),
-  });
+  // A new document keeps source modules, state and hooks out of the candidate.
+  if (CFG.reference) location.replace('/?candidate');
 });
 </script>
 </body>
@@ -354,7 +367,8 @@ export async function runUpstreamUnitSuite({
   let resolveReport;
   const reportPromise = new Promise((res) => { resolveReport = res; });
 
-  const html = buildRunnerHtml({
+  let reference;
+  const runner = {
     suite,
     helpers,
     testFiles,
@@ -362,7 +376,7 @@ export async function runUpstreamUnitSuite({
     dryRun,
     filter,
     timeoutMs,
-  });
+  };
 
   const server = http.createServer((req, res) => {
     let urlPath;
@@ -374,20 +388,23 @@ export async function runUpstreamUnitSuite({
       return;
     }
 
-    if (req.method === 'POST' && urlPath === '/__f3d_report') {
+    if (req.method === 'POST' && (urlPath === '/__f3d_report' || urlPath === '/__f3d_reference')) {
       let body = '';
       req.on('data', (c) => (body += c));
       req.on('end', () => {
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end('{"ok":true}');
-        try { resolveReport(JSON.parse(body)); } catch (e) { resolveReport({ ok: false, error: String(e) }); }
+        try {
+          if (urlPath === '/__f3d_reference') reference = JSON.parse(body);
+          else resolveReport(JSON.parse(body));
+        } catch (e) { resolveReport({ ok: false, error: String(e) }); }
       });
       return;
     }
 
     if (urlPath === '/' || urlPath === '/index.html') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(html);
+      res.end(buildRunnerHtml(runner, req.url !== '/?candidate'));
       return;
     }
 
@@ -576,6 +593,8 @@ export async function runUpstreamUnitSuite({
       expectedFiles: testFiles,
       loadedFiles: rawReport.loadedFiles ?? [],
       testResults: rawReport.results ?? [],
+      registrations: rawReport.registrations ?? [],
+      reference: reference ?? {ok: false},
       setupErrors: rawReport.setupErrors ?? [],
       expectations,
       dryRun,
@@ -634,6 +653,8 @@ export async function runUpstreamUnitSuite({
       userAgent: rawReport.userAgent ?? null,
       hasWebGPU: Boolean(rawReport.hasWebGPU),
       counts: rawReport.counts ?? {},
+      reference: {ok: reference?.ok === true, counts: reference?.counts, setupErrors: reference?.setupErrors,
+        unhandledErrors: reference?.unhandledErrors, failures: reference?.results?.filter(r => r.status === 'fail')},
       byOwner,
       oracleAudit: {
         ok: oracleAudit.ok,
