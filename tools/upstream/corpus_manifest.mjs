@@ -246,6 +246,7 @@ export function buildHeadlineToml(repoRoot = REPO_ROOT) {
     '',
     'version = 1',
     'schema = "f3d-benchmark-corpus-v1"',
+    'protocol = "benchmarks/protocol-v1.json"',
     'upstream_release = "r186"',
     'upstream_source_commit = "148ef33ecb6d2502ff796d4554abd1549c95d519"',
     'upstream_tag_object_hash = "819fadd6b663b74d828c6af72a543024f74d3877"',
