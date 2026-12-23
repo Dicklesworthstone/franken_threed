@@ -1,0 +1,31 @@
+{
+  "schema_version": "2.0.0",
+  "corpus": "benchmarks/headline.toml",
+  "historical_matrix": "benchmarks/devices-v1.json",
+  "notice": "Targets for the next calibration. A null v1 budget means fresh reference calibration is required. No v1 observation fills a new target.",
+  "primary": {
+    "iphone-17-pro-max-safari": {
+      "platform": "ios", "model": "iPhone 17 Pro Max", "browser": "Safari",
+      "v1_budget": "ios-iphone-17-pro-max-safari"
+    },
+    "m5-macbook-safari": {
+      "platform": "darwin", "model": "MacBook", "cpu": "Apple M5", "browser": "Safari",
+      "same_device_as": "m5-macbook-chrome", "v1_budget": null
+    },
+    "m5-macbook-chrome": {
+      "platform": "darwin", "model": "MacBook", "cpu": "Apple M5", "browser": "Chrome",
+      "same_device_as": "m5-macbook-safari", "v1_budget": null
+    },
+    "windows-nvidia-chrome": {
+      "platform": "win32", "vendor": "nvidia", "adapter_type": "discrete-gpu", "browser": "Chrome",
+      "v1_budget": "windows-nvidia-discrete-chrome"
+    },
+    "windows-amd-chrome": {
+      "platform": "win32", "vendor": "amd", "adapter_type": "discrete-gpu", "browser": "Chrome",
+      "v1_budget": "windows-amd-discrete-chrome"
+    }
+  },
+  "supplemental": ["ios-iphone-17-pro-max-chrome", "macos-apple-m4-chrome", "macos-apple-m4-safari", "ipados-ipad-pro-m4-chrome", "ipados-ipad-pro-m4-safari"],
+  "optional": ["linux-nvidia-discrete-chrome", "linux-amd-discrete-chrome"],
+  "historical_diagnostics": ["macos-apple-m5-ultra-chrome", "macos-apple-m5-ultra-safari"]
+}
