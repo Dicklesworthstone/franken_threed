@@ -180,7 +180,6 @@ fn evaluate(mut output: Vec<f64>, parent: &[f64], force: bool) -> Vec<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     fn row(parent: f64) -> [f64; TRANSFORM_BATCH_STRIDE] {
         let mut values = [0.0; TRANSFORM_BATCH_STRIDE];
@@ -370,9 +369,10 @@ mod tests {
             update_transform_batch(&valid, &[0.0; 15], false),
             Err(TransformBatchError::ParentLength { length: 15 })
         ));
-        assert_eq!(
-            update_transform_batch(&[], &[0.0; 16], false).unwrap(),
-            vec![]
+        assert!(
+            update_transform_batch(&[], &[0.0; 16], false)
+                .unwrap()
+                .is_empty()
         );
     }
 }

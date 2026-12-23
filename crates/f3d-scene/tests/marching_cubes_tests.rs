@@ -266,10 +266,27 @@ fn bit_exact_differential_scenario_1_h2_res28_uv_color_walls() {
     mc.isolation = oracle.isolation;
     mc.reset();
 
-    let numblobs = 10usize;
-    let time = 1.25_f64;
+    // Inputs from tests/e2e/h2/marching_cubes_wasm.html at time=1.25.
+    // The application evaluates Math.sin/cos in JavaScript. Host libm can
+    // differ by one ulp, enough to change palette bytes before polygonization.
+    let centers = [
+        [0.6804252321023743, 0.6825931091826632, 0.7676768930491545],
+        [0.4329768395347702, 0.21364373187787353, 0.6068808410186625],
+        [0.2483773515106658, 0.3836206198798565, 0.3519023606392536],
+        [0.26928133639243734, 0.7463562334744435, 0.23026335918726865],
+        [0.46357812562319145, 0.6546177860904118, 0.3269601355089341],
+        [0.6802361864500516, 0.1583669355007605, 0.5586759470447742],
+        [0.769988822738394, 0.44236434292921245, 0.7467316729760499],
+        [0.6786997533390968, 0.7638972207806534, 0.7298458865250019],
+        [0.46991844103103253, 0.5769087520547678, 0.5007361371344031],
+        [
+            0.28032345089823696,
+            0.017768608053234318,
+            0.26528924330847514,
+        ],
+    ];
     let subtract = 12.0_f64;
-    let strength = 1.2 / (((numblobs as f64).sqrt() - 1.0) / 4.0 + 1.0);
+    let strength = 1.2 / (((centers.len() as f64).sqrt() - 1.0) / 4.0 + 1.0);
     let rainbow: [[f64; 3]; 6] = [
         [1.0, 0.0, 0.0],
         [1.0, 0.5, 0.0],
@@ -279,14 +296,7 @@ fn bit_exact_differential_scenario_1_h2_res28_uv_color_walls() {
         [0.5, 0.0, 1.0],
     ];
 
-    for i in 0..numblobs {
-        let i_f = i as f64;
-        let ballx = (i_f + 1.26 * time * (1.03 + 0.5 * (0.21 * i_f).cos())).sin() * 0.27 + 0.5;
-        let bally = (i_f + 1.12 * time * (1.22 + 0.1424 * i_f).cos())
-            .cos()
-            .abs()
-            * 0.77;
-        let ballz = (i_f + 1.32 * time * 0.1 * (0.92 + 0.53 * i_f).sin()).cos() * 0.27 + 0.5;
+    for (i, [ballx, bally, ballz]) in centers.into_iter().enumerate() {
         let color = if i % 3 == 0 {
             None
         } else {
