@@ -1776,16 +1776,20 @@ where
                     "f3d bench analyze requires explicit --batch <label> (never mix tuning and scored batches)",
                 )));
             };
-            if let Some(proto_path) = protocol_path {
-                validate_protocol_for_batch(&proto_path, &batch_label)?;
-            }
             let raw = fs::read_to_string(path)
                 .map_err(|e| CliError::BenchFailed(format!("failed to read '{path}': {e}")))?;
             let dataset: PairedBenchDataset = serde_json::from_str(&raw).map_err(|e| {
                 CliError::BenchFailed(format!("invalid dataset JSON '{path}': {e}"))
             })?;
-            let report = analyze_paired_dataset(&dataset, &batch_label, bootstrap, seed)
+            let protocol_reason = if let Some(proto_path) = protocol_path {
+                validate_protocol_for_batch(&proto_path, &dataset)?;
+                "Frozen protocol v1 has nine unset artifact and memory budgets"
+            } else {
+                "No frozen protocol supplied"
+            };
+            let mut report = analyze_paired_dataset(&dataset, &batch_label, bootstrap, seed)
                 .map_err(|e| CliError::BenchFailed(format!("{e}")))?;
+            report.score_blockers.insert(0, protocol_reason.into());
             if format == "markdown" {
                 Ok(render_markdown_report(&report))
             } else {
@@ -1797,51 +1801,37 @@ where
     }
 }
 
-/// Validates a frozen `protocol-v1.json` file against the requested `--batch` label.
-/// Per Plan §16.6 / Bead F3D-03.6, `f3d bench` refuses any scored batch against a protocol
-/// with unset (`null`) deployed-byte or peak-memory budgets; dry-run reference checks
-/// (`dry-run*`) are permitted so reference-vs-reference validation can execute before 10.2.
-fn validate_protocol_for_batch(proto_path: &str, batch_label: &str) -> Result<(), CliError> {
+/// V1 permits diagnostics only. Pin the entire frozen value, including its
+/// u64 seed, instead of accepting a schema string and caller-selected gates.
+fn validate_protocol_for_batch(proto_path: &str, ds: &PairedBenchDataset) -> Result<(), CliError> {
     let raw = fs::read_to_string(proto_path).map_err(|e| {
         CliError::BenchFailed(format!("failed to read --protocol '{proto_path}': {e}"))
     })?;
     let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
         CliError::BenchFailed(format!("invalid --protocol JSON '{proto_path}': {e}"))
     })?;
-    if val.get("schema").and_then(serde_json::Value::as_str) != Some("f3d-performance-protocol-v1")
-    {
+    let frozen: serde_json::Value =
+        serde_json::from_str(include_str!("../../../benchmarks/protocol-v1.json"))
+            .map_err(|e| CliError::BenchFailed(format!("invalid embedded protocol v1: {e}")))?;
+    if val != frozen {
         return Err(CliError::BenchFailed(format!(
-            "protocol '{proto_path}' must declare schema 'f3d-performance-protocol-v1'"
+            "protocol '{proto_path}' differs from frozen f3d-performance-protocol-v1"
         )));
     }
-    let is_dry_run = batch_label.starts_with("dry-run");
-    if !is_dry_run {
-        let mem = val.get("artifact_size_and_memory_budgets");
-        let classes = mem
-            .and_then(|m| m.get("classes"))
-            .and_then(serde_json::Value::as_object);
-        let mut unset = Vec::new();
-        if let Some(map) = classes {
-            for (cls, spec) in map {
-                if let Some(fields) = spec.as_object() {
-                    for (k, v) in fields {
-                        if v.is_null() {
-                            unset.push(format!("{cls}.{k}"));
-                        }
-                    }
-                }
-            }
-        }
-        let explicitly_blocked = mem
-            .and_then(|m| m.get("scored_run_allowed_while_unset"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(false);
-        if !unset.is_empty() || explicitly_blocked {
-            return Err(CliError::BenchFailed(format!(
-                "refusing scored batch '{batch_label}' against protocol '{proto_path}': unset artifact budgets [{}] (freeze protocol-v1.1 from 10.2 before scored runs)",
-                unset.join(", ")
-            )));
-        }
+    // Historical reference-only fixtures predate the diagnostic flag.
+    let legacy_reference = ds.batch_label == "dry-run-ref-vs-ref"
+        && ds.cells.iter().all(|cell| {
+            cell.reference_config.route == "reference-r0"
+                && matches!(
+                    cell.candidate_config.route.as_str(),
+                    "reference-r0" | "reference-r0-dry-run"
+                )
+        });
+    if !ds.diagnostic && !legacy_reference {
+        return Err(CliError::BenchFailed(format!(
+            "refusing scored batch '{}' against protocol '{proto_path}': unset artifact budgets in v1. Use diagnostic=true for statistics only",
+            ds.batch_label
+        )));
     }
     Ok(())
 }
@@ -2002,6 +1992,8 @@ mod tests {
             "tight ~2.5x batch below 3.0x target must report BELOW_TARGET"
         );
         assert!(json.contains("\"metric_event\""));
+        assert!(parsed.diagnostic && !parsed.scored_eligible);
+        assert!(json.contains("\"statistical_verdict\""));
         let md = run_cli([
             "bench",
             "analyze",
@@ -2015,6 +2007,7 @@ mod tests {
         ])
         .expect("markdown analysis ok");
         assert!(md.contains("# Paired Benchmark Analysis") && md.contains("`BELOW_TARGET`"));
+        assert!(md.contains("Diagnostic only") && md.contains("Median 95% CI"));
         let _ = fs::remove_file(&path);
     }
 
@@ -2270,6 +2263,12 @@ mod tests {
             matches!(&err, CliError::BenchFailed(msg) if msg.contains("refusing scored batch") && msg.contains("unset artifact budgets")),
             "unexpected error: {err}"
         );
+        let mut false_dry_run: PairedBenchDataset = serde_json::from_value(dataset).unwrap();
+        false_dry_run.batch_label = "dry-run-not-a-reference".into();
+        assert!(validate_protocol_for_batch(proto.to_str().unwrap(), &false_dry_run).is_err());
+        false_dry_run.diagnostic = true;
+        assert!(validate_protocol_for_batch(proto.to_str().unwrap(), &false_dry_run).is_ok());
+        assert!(validate_protocol_for_batch(ds_path.to_str().unwrap(), &false_dry_run).is_err());
         let _ = fs::remove_file(&ds_path);
     }
 
@@ -2349,6 +2348,8 @@ mod tests {
         let _ = fs::remove_file(&ds_path);
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
         let gm = &parsed["stratum_geomean"];
+        assert_eq!(parsed["diagnostic"], true);
+        assert_eq!(parsed["scored_eligible"], false);
         let gm_lo = gm["ci_low"].as_f64().unwrap();
         let gm_hi = gm["ci_high"].as_f64().unwrap();
         assert!(
