@@ -296,19 +296,21 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   }
   async function add(gpu, {nodeProgram, raster, topology = 'triangles', stripIndexFormat}) {
     live();
-    if (nodeProgram?.nodeProgram !== true || typeof nodeProgram.vertex !== 'string' ||
-        typeof nodeProgram.fragment !== 'string' || !Array.isArray(nodeProgram.groups) ||
-        nodeProgram.groups.length > maxBindGroups)
+    // Accessors can change between validation and registration. Build the
+    // key and both winding pipelines from the exact inputs checked here.
+    const {vertex, fragment, groups: sourceGroups} = nodeProgram?.nodeProgram === true ? nodeProgram : {};
+    if (typeof vertex !== 'string' || typeof fragment !== 'string' ||
+        !Array.isArray(sourceGroups) || sourceGroups.length > maxBindGroups)
       fail('ANIMATION_RENDER_OPTIONS', 'Expected a native node graphics program');
-    const instanceCapacity = nodeProgram.instanceCapacity ?? Infinity;
-    if (nodeProgram.instanceCapacity !== undefined &&
+    const capacity = nodeProgram.instanceCapacity, instanceCapacity = capacity ?? Infinity;
+    if (capacity !== undefined &&
         (!Number.isSafeInteger(instanceCapacity) || instanceCapacity < 0 || instanceCapacity > 0xffffffff))
       fail('ANIMATION_RENDER_OPTIONS', 'Native node instance capacity must be a nonnegative 32-bit integer');
     const primitiveTopology = {triangles: 'triangle-list', lines: 'line-list', 'line-strip': 'line-strip', points: 'point-list'}[topology];
     if (typeof primitiveTopology !== 'string' || stripIndexFormat !== undefined &&
         (topology !== 'line-strip' || !['uint16', 'uint32'].includes(stripIndexFormat)))
       fail('ANIMATION_RENDER_OPTIONS', 'Native node graphics require a supported primitive topology and matching strip index format');
-    const groups = nodeProgram.groups.map(groupDescriptor);
+    const groups = sourceGroups.map(groupDescriptor);
     if (groups.reduce((count, group) => count + group.dynamicCount, 0) >
         (device.limits.maxDynamicUniformBuffersPerPipelineLayout ?? 8))
       limit('Native node bindings exceed maxDynamicUniformBuffersPerPipelineLayout');
@@ -320,7 +322,6 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       [entry => entry.texture, 'maxSampledTexturesPerShaderStage', 16]])
       if (groups.reduce((count, group) => count + group.entries.filter(entry => matches(entry) && (entry.visibility & stage)).length, 0) > (device.limits[name] ?? fallback))
         limit(`Native node bindings exceed ${name}`);
-    const vertex = nodeProgram.vertex, fragment = nodeProgram.fragment;
     const colorCount = nodeProgram.colorCount ?? 1;
     if (!Number.isSafeInteger(colorCount) || colorCount < 1 || colorCount > Math.max(1, colorFormats.length))
       fail('ANIMATION_RENDER_OPTIONS', 'Native fragment outputs exceed the active color attachment layout');

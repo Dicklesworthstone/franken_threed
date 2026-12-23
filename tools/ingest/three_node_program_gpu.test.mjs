@@ -967,6 +967,23 @@ test('consecutive equivalent registrations serialize a single WGSL pair while ke
   assert.notEqual((await add()).pipelines.normal, a.pipelines.normal);
 });
 
+test('pipeline keys use the same shader and layout snapshot that passed validation', async t => {
+  const f = rig(t), original = {...f.program([16]), instanceCapacity: 4}, changed = f.program([32]);
+  changed.fragment += '\n// changed';
+  const reads = {vertex: 0, fragment: 0, groups: 0, instanceCapacity: 0};
+  const nodeProgram = {nodeProgram: true};
+  for (const name of Object.keys(reads))
+    Object.defineProperty(nodeProgram, name, {get: () => (reads[name]++ ? changed : original)[name]});
+  const first = await f.add([], {nodeProgram});
+  assert.deepEqual(reads, {vertex: 1, fragment: 1, groups: 1, instanceCapacity: 1});
+  assert.equal(first.instanceCapacity, 4);
+  assert.equal(first.pipelines.normal, (await f.add([], {nodeProgram: original})).pipelines.normal);
+  const next = await f.add([], {nodeProgram});
+  assert.equal(next.instanceCapacity, Infinity);
+  assert.notEqual(first.pipelines.normal, next.pipelines.normal);
+  assert.equal(next.pipelines.normal, (await f.add([], {nodeProgram: changed})).pipelines.normal);
+});
+
 test('native pipeline keys normalize binding order but distinguish shader and pipeline state', async t => {
   const f = rig(t, {sampleCount: 4}), base = await f.add([], {nodeProgram: texturedProgram(f)});
   const reordered = texturedProgram(f); reordered.groups[0].entries.reverse();

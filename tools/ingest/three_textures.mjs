@@ -738,8 +738,10 @@ function textureInspector(T,{
     // r186's cube default helper constructs an ordinary byte CubeTexture; its
     // format argument keys the cache but is not forwarded to createTexture.
     const cubeDefault=cube&&nativeAllocation==='default';
+    // External video conversion rounds into the destination format. An sRGB
+    // sampling view over linear storage cannot undo that earlier rounding.
     const viewFormat=cubeDefault?'rgba8unorm':srgbColor&&srgbView?'rgba8unorm-srgb':baseFormat,
-      format=nativeAllocation==='default'?viewFormat:baseFormat;
+      format=nativeAllocation==='default'||(nativeMedia&&video)?viewFormat:baseFormat;
     const sampler=mapSampler(t,levels,controls,anisotropy,filterable);
     if(layered)sampler.addressModeW=wraps.get(wrapR);
     const viewDimension=volume?'3d':array?'2d-array':cube?'cube':'2d';
@@ -1647,9 +1649,9 @@ export function createGpuThreeTextures(device,{
           if(!ordinary)waiting.set(t,{a,d,shape:a.filterShape,old,changed});
         }else refreshPair(t,d,a,hint,roughness,!reuse&&!ordinary,old,changed);
       }else if(old||!matchedBase){
-        // An identical full write leaves ordinary levels valid on this
-        // residency. Leaving a conditioned role still needs a fresh chain.
-        downsample(a,d);
+        // A changed base or a former conditioned role needs a fresh chain.
+        // Paused video already has all levels, zeroed or copied from its prior image.
+        if(!d.nativeMedia||(d.videoReady&&!d.nativeAllocation))downsample(a,d);
       }
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=input.source.version;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.

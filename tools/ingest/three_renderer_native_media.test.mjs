@@ -312,6 +312,7 @@ test('native video pauses acknowledge each request without capturing the unavail
   const native = draws(f).map(draw => view(draw).texture);
   assert.equal(calls, 3); assert.equal(native[1], native[2]);
   assert.deepEqual(seeds, [[native[0], native[1]]]);
+  assert.deepEqual(native.map(texture => texture.format), Array(4).fill('rgba8unorm-srgb'));
   assert.deepEqual(f.copies.map(copy => copy.pixels[0]), [17, 93]);
   assert.equal(f.host.owned.length, 2); assert.equal(texture.image, image);
 });
@@ -353,6 +354,28 @@ for (const generate of [true, false]) test(`native video with mip filtering keep
   const mips = f.device.snapshots.flat().filter(draw => draw.pipeline.label?.endsWith('/mips'));
   assert.equal(mips.length, generate ? 4 : 0);
   assert.equal(texture.generateMipmaps, generate);
+});
+
+test('paused VideoFrameTexture preserves every generated mip without processing detached frames', async t => {
+  const f = fixture(t), {texture, frame} = frameTexture(t, f);
+  texture.generateMipmaps = true; texture.minFilter = T.LinearMipmapLinearFilter;
+  const levels = [], encode = f.device.createCommandEncoder;
+  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) { levels.push([from.mipLevel, to.mipLevel]); }});
+  f.device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
+  let updates = 0; texture.onUpdate = () => updates++;
+  sample(f, texture); await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); frame.close();
+  texture.source.dataReady = false; texture.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  texture.source.dataReady = true; f.renderer.render(f.scene, f.camera);
+  const next = new f.host.VideoFrame(new Uint8Array(32).fill(93), {codedWidth: 4, codedHeight: 2});
+  texture.setFrame(next); f.renderer.render(f.scene, f.camera); next.close();
+  await f.renderer.waitForGPU();
+  assert.equal(updates, 3);
+  assert.deepEqual(levels, [[0, 0], [1, 1], [2, 2]]);
+  assert.deepEqual(f.copies.map(copy => copy.pixels[0]), [17, 93]);
+  assert.equal(f.device.snapshots.flat().filter(draw => draw.pipeline.label?.endsWith('/mips')).length, 4);
+  f.renderer.dispose(); assert.ok(f.host.owned.every(frame => frame.closeCalls === 1));
 });
 
 test('a temporarily starved native video retains its captured image across acknowledged requests', async t => {
