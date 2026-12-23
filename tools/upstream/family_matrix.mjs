@@ -42,7 +42,13 @@ export const FAMILIES = [
   { id: 'deployment-workers-env', title: 'Deployment, workers, capabilities & environment utilities', default_owner_route: 'retained-js-or-browser-adapter', host_prerequisites: ['optional-worker-offscreen-canvas', 'optional-shared-array-buffer'], intrinsic_native_backend_contracts: ['WebGL/WebGPU capability detection reflects actual host'], proof_obligations: ['Offline/self-contained & networked/worker bundle checks'] },
 ];
 
-const FAMILY_MAP = new Map(FAMILIES.map(f => [f.id, f]));
+// An export can have both obligations. For instance, ordinary rendering with
+// WebGLRenderer is portable, but getContext() exposes the original GL context.
+const RENDER_FAMILIES = new Set([
+  'geometry-attributes', 'cameras-views-output', 'animation-deformation', 'materials-render-state',
+  'physical-shading-color', 'lights-environments-shadows', 'textures-media', 'modern-renderer-backends',
+  'tsl-nodes-compute', 'legacy-dynamic-shaders', 'postprocessing-effects',
+]);
 
 const TEXTURE_LOADERS = new Set([
   'DDSLoader.js', 'EXRLoader.js', 'HDRCubeTextureLoader.js', 'HDRLoader.js', 'IESLoader.js',
@@ -106,6 +112,11 @@ export function classifyRecord(record) {
     family = 'lights-environments-shadows';
   } else if (p.startsWith('src/textures/') || p.startsWith('examples/jsm/textures/')) {
     family = 'textures-media';
+    if (base === 'ExternalTexture.js') {
+      intrinsicNative = true;
+      nativeReason = 'An externally supplied WebGLTexture is bound to its original context';
+      prereqs.add('webgl2');
+    }
     if (base.includes('Video')) prereqs.add('html-media-decode');
     if (base.includes('Canvas') || base.includes('HTML')) prereqs.add('dom-canvas');
     if (base.includes('Compressed')) prereqs.add('gpu-compressed-texture-format');
@@ -122,26 +133,34 @@ export function classifyRecord(record) {
     else if (base === 'ObjectLoader.js' || base === 'MaterialLoader.js' || base === 'BufferGeometryLoader.js' || base === 'AnimationLoader.js') family = 'exporters-serialization';
     else if (base === 'AudioLoader.js') { family = 'audio-live-media'; prereqs.add('webaudio-activation'); }
     else family = 'model-geometry-loaders';
-    prereqs.add('network-or-file-input');
+    if (base !== 'LoadingManager.js' && base !== 'Cache.js') prereqs.add('network-or-file-input');
+    if (/^(ImageBitmap|Image|Texture|CubeTexture)Loader\.js$/.test(base)) prereqs.add('image-or-video-decode');
   } else if (p.startsWith('src/nodes/') || p.startsWith('examples/jsm/tsl/')) {
     family = 'tsl-nodes-compute';
-    prereqs.add('webgpu');
   } else if (p.startsWith('src/renderers/shaders/') || p.startsWith('examples/jsm/shaders/')) {
     family = 'legacy-dynamic-shaders';
   } else if (p.startsWith('src/renderers/webxr/') || p.startsWith('examples/jsm/webxr/')) {
     family = 'webxr-ar-vr';
     prereqs.add('secure-context');
     prereqs.add('webxr-device');
-    intrinsicNative = true;
-    nativeReason = 'Requires WebXR device session & layer integration';
+    if (['WebXRManager', 'WebXRDepthSensing', 'XREstimatedLight', 'setupWebGLXRFallback'].includes(sym)) {
+      intrinsicNative = true;
+      nativeReason = 'WebGL XR layer, depth texture, reflection binding or explicit GL fallback';
+      prereqs.add('webgl2');
+    }
   } else if (p.startsWith('src/renderers/webgl/') || p.startsWith('src/renderers/webgl-fallback/') || /^src\/renderers\/WebGL/.test(p)) {
     family = 'webgl-renderer-contract';
-    prereqs.add('webgl2');
-    intrinsicNative = true;
-    nativeReason = 'WebGL2 renderer / internal state / fallback backend surface';
+    // Render target descriptors, list sorting, properties, caches and GLSL
+    // construction can be observed without acquiring a native context.
+    if (/^WebGL(?:Renderer|Backend|Attributes?|AttributeUtils|BindingStates|BufferRenderer|Capabilities|Extensions|Geometries|IndexedBufferRenderer|Objects|Programs?|Shader|State|Textures|TextureUtils|TimestampQueryPool|Uniforms|UniformsGroups|Utils)\.js$/.test(base)) {
+      prereqs.add('webgl2');
+      intrinsicNative = true;
+      nativeReason = 'GL context, bindings, native resources or extension calls';
+    }
   } else if (p.startsWith('src/renderers/webgpu/') || p.startsWith('src/renderers/common/') || /^src\/renderers\/WebGPU/.test(p)) {
     family = 'modern-renderer-backends';
-    prereqs.add('webgpu');
+    if (p.startsWith('src/renderers/webgpu/') && !p.includes('/descriptors/') && base !== 'WebGPUConstants.js')
+      prereqs.add('webgpu');
   } else if (p.startsWith('src/renderers/')) {
     family = 'modern-renderer-backends';
   } else if (p.startsWith('examples/jsm/postprocessing/') || p.startsWith('examples/jsm/effects/')) {
@@ -154,13 +173,11 @@ export function classifyRecord(record) {
     prereqs.add('dom-pointer-keyboard-events');
   } else if (p.startsWith('examples/jsm/renderers/')) {
     family = 'alternate-renderers';
-    prereqs.add('dom-css-or-svg');
+    if (base !== 'Projector.js') prereqs.add('dom-css-or-svg');
   } else if (p.startsWith('examples/jsm/inspector/') || p.startsWith('examples/jsm/transpiler/')) {
     family = 'inspector-tooling-editor';
-    if (p.startsWith('examples/jsm/inspector/')) {
-      intrinsicNative = true;
-      nativeReason = 'Mutates/observes renderer & backend debug hooks';
-    }
+    if (p.startsWith('examples/jsm/inspector/') && !['LUTMath.js', 'utils.js'].includes(base)) prereqs.add('dom-ui');
+    if (sym === 'exportLUTCanvas') prereqs.add('dom-canvas');
   } else if (p.startsWith('examples/jsm/capabilities/') || p.startsWith('examples/jsm/offscreen/')) {
     family = 'deployment-workers-env';
     if (p.startsWith('examples/jsm/offscreen/')) prereqs.add('worker-or-offscreen-canvas');
@@ -190,13 +207,17 @@ export function classifyRecord(record) {
     family = 'physical-shading-color';
   }
 
-  const def = FAMILY_MAP.get(family);
-  if (def) {
-    for (const h of def.host_prerequisites) prereqs.add(h);
-  }
+  // Family-wide prerequisites are the union for planning a suite. They do
+  // not make e.g. CPU geometry construction conditional on a GPU.
+  const portable = (RENDER_FAMILIES.has(family) && sym !== 'GLBufferAttribute') ||
+    p.startsWith('src/objects/') || p.startsWith('src/scenes/') || p.startsWith('examples/jsm/objects/') ||
+    p.startsWith('examples/jsm/helpers/') || p.startsWith('src/helpers/') ||
+    /^src\/renderers\/WebGL.*\.js$/.test(p) || base === 'WebGLBackend.js' ||
+    (family === 'webxr-ar-vr' && !intrinsicNative);
 
   return {
     family,
+    portable_rendering: portable,
     intrinsic_native_backend: intrinsicNative,
     native_contract_reason: nativeReason,
     host_prerequisites: [...prereqs].sort(),
@@ -301,6 +322,7 @@ export function buildFamilyMatrix({ upstreamDir, manifest, testInventory = null 
       source_path: rec.source_path,
       symbol: rec.symbol,
       family: c.family,
+      portable_rendering: c.portable_rendering,
       intrinsic_native_backend: c.intrinsic_native_backend,
       ...(c.native_contract_reason ? { native_contract_reason: c.native_contract_reason } : {}),
       host_prerequisites: c.host_prerequisites,

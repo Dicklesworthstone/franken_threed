@@ -16,6 +16,7 @@ import { fileURLToPath } from 'node:url';
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import { reconcilePackage } from './reconcile_package.mjs';
+import { classifyRecord } from './family_matrix.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -310,39 +311,6 @@ export function parseModuleSurface(source, relPath) {
   return { exports, reexports, star_reexports: starReexports, registrations };
 }
 
-function classifyHint(relPath) {
-  if (relPath.startsWith('src/materials/') || relPath.includes('/materials/')) return 'material';
-  if (relPath.startsWith('src/nodes/') || relPath.includes('/nodes/') || relPath.includes('/tsl/')) return 'tsl-node';
-  if (relPath.startsWith('src/renderers/webgpu/')) return 'webgpu-renderer';
-  if (relPath.startsWith('src/renderers/webgl/')) return 'webgl-renderer';
-  if (relPath.startsWith('src/renderers/shaders/')) return 'shader-chunk';
-  if (relPath.startsWith('src/renderers/') || relPath.includes('/renderers/')) return 'renderer';
-  if (relPath.startsWith('src/math/') || relPath.includes('/math/')) return 'math';
-  if (relPath.startsWith('src/geometries/') || relPath.includes('/geometries/')) return 'geometry';
-  if (relPath.startsWith('src/animation/') || relPath.includes('/animation/')) return 'animation';
-  if (relPath.startsWith('src/audio/')) return 'audio';
-  if (relPath.startsWith('src/cameras/') || relPath.includes('/cameras/')) return 'camera';
-  if (relPath.startsWith('src/lights/') || relPath.includes('/lights/')) return 'light';
-  if (relPath.startsWith('src/textures/') || relPath.includes('/textures/')) return 'texture';
-  if (relPath.startsWith('src/loaders/') || relPath.includes('/loaders/')) return 'loader';
-  if (relPath.includes('/exporters/')) return 'exporter';
-  if (relPath.includes('/controls/')) return 'controls';
-  if (relPath.includes('/postprocessing/')) return 'postprocessing';
-  if (relPath.includes('/webxr/')) return 'webxr';
-  if (relPath.includes('/physics/')) return 'physics';
-  if (relPath.includes('/inspector/')) return 'inspector';
-  if (relPath.includes('/environments/')) return 'environment';
-  if (relPath.includes('/shaders/')) return 'addon-shader';
-  if (relPath.includes('/misc/')) return 'misc-addon';
-  if (relPath.includes('/utils/')) return 'utils';
-  if (relPath.startsWith('src/core/')) return 'core';
-  if (relPath.startsWith('src/objects/') || relPath.includes('/objects/')) return 'object';
-  if (relPath.startsWith('src/scenes/')) return 'scene';
-  if (relPath.startsWith('src/extras/')) return 'extras';
-  if (relPath.startsWith('build/')) return 'package-bundle';
-  return 'other';
-}
-
 async function collectExportAliases(packageDir) {
   const rec = await reconcilePackage({ packageDir });
   const byTarget = new Map();
@@ -448,12 +416,12 @@ export async function generateSymbolCensus({
     }
 
     const aliases = [...(byTarget.get(relPath) ?? [])].sort();
-    const family = classifyHint(relPath);
+    const moduleFamily = classifyRecord({source_path: relPath}).family;
     moduleSummaries.push({
       source_path: relPath,
       blob_sha1: blobSha1,
       module_kind: 'esm',
-      family_hint: family,
+      family_hint: moduleFamily,
       export_aliases: aliases,
       export_count: parsed.exports.length,
       reexport_count: parsed.reexports.length,
@@ -467,12 +435,9 @@ export async function generateSymbolCensus({
 
     for (const exp of parsed.exports) {
       const id = `${relPath}#${exp.name}`;
+      const c = classifyRecord({source_path: relPath, symbol: exp.name});
+      const family = c.family;
       perFamily[family] = (perFamily[family] ?? 0) + 1;
-      const intrinsicNative =
-        relPath.startsWith('src/renderers/webgl/') ||
-        relPath === 'src/renderers/WebGLRenderer.js' ||
-        relPath === 'src/renderers/WebGLCubeRenderTarget.js' ||
-        relPath === 'src/core/GLBufferAttribute.js';
 
       records.push({
         id,
@@ -489,8 +454,10 @@ export async function generateSymbolCensus({
         owner_route: 'unresolved',
         functional_status: 'unclassified',
         new_webgpu_status: 'unclassified',
-        intrinsic_native_backend: intrinsicNative,
-        host_prerequisites: [],
+        portable_rendering: c.portable_rendering,
+        intrinsic_native_backend: c.intrinsic_native_backend,
+        ...(c.native_contract_reason ? {native_contract_reason: c.native_contract_reason} : {}),
+        host_prerequisites: c.host_prerequisites,
         implementation_refs: [],
         test_refs: [],
       });

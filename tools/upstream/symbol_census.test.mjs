@@ -110,6 +110,9 @@ test('generateSymbolCensus is deterministic byte-for-byte, tracks aliases & CJS,
 
   const demo = a.records.find((r) => r.id === 'examples/jsm/loaders/DemoLoader.js#default');
   assert.ok(demo);
+  assert.equal(demo.family_hint, 'model-geometry-loaders');
+  assert.deepEqual(demo.host_prerequisites, ['network-or-file-input']);
+  assert.equal(demo.portable_rendering, false);
   assert.deepEqual(demo.export_aliases, [
     'three/addons/loaders/DemoLoader.js',
     'three/examples/jsm/loaders/DemoLoader.js',
