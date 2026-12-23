@@ -74,7 +74,13 @@ struct Application {
     visual_options: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rust_core_wasm_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rust_core: Option<Value>,
     numeric_kernels: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    library_kernels: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime_execution: Option<String>,
     profile: Option<Value>,
     require_accelerated_webgpu: bool,
 }
@@ -95,7 +101,7 @@ impl Application {
             "files"
         };
         let mut summary = format!(
-            "{} ({}, {} {files})\nOutput {}\nReport {}\n{renderer}. Compiled {} numeric kernels. No acceleration verified.",
+            "{} ({}, {} {files})\nOutput {}\nReport {}\n{renderer}. Compiled {} generic numeric kernels. No acceleration verified.",
             self.deployment,
             self.target,
             self.file_count,
@@ -103,7 +109,19 @@ impl Application {
             self.report,
             self.numeric_kernels
         );
-        if let Some(preset) = &self.visual_preset {
+        if let Some(route) = &self.renderer_route
+            && let Some(pipeline) = route["visualPipeline"].as_str()
+        {
+            if route["visualRequest"] == "automatic" {
+                summary.push_str("\nAutomatic visual selection.");
+            } else if let Some(preset) = &self.visual_preset {
+                summary.push_str(&format!("\nRequested visual preset {preset}."));
+            }
+            summary.push_str(&format!(" Selected pipeline {pipeline}."));
+            if let Some(surface) = route["surfaceEnhancement"].as_str() {
+                summary.push_str(&format!(" Material enhancement on {surface}."));
+            }
+        } else if let Some(preset) = &self.visual_preset {
             summary.push_str(&format!("\nRequested visual preset {preset}."));
         }
         if let Some(options) = &self.visual_options {
@@ -115,6 +133,29 @@ impl Application {
                 summary.push_str(&format!("\nPackaged {bytes} bytes of Rust core Wasm."))
             }
             None => {}
+        }
+        if let Some(core) = &self.rust_core
+            && let Some(init) = core["initialization"].as_str()
+        {
+            summary.push_str(&format!(" Rust loader policy {init}."));
+        }
+        if let Some(libraries) = self.library_kernels.as_ref().and_then(Value::as_object) {
+            for (name, library) in libraries {
+                if name == "marchingCubes"
+                    && library["modules"].as_array().is_some_and(|m| !m.is_empty())
+                {
+                    summary.push_str(&format!(
+                        "\nMarchingCubes compilation (polygonizers={}, field kernels={}, ball loops={}).",
+                        library["compiledPolygonizers"], library["compiledFieldKernels"], library["compiledBallLoops"]
+                    ));
+                } else if let Some(n) = library["compiledModules"].as_u64().filter(|n| *n > 0) {
+                    let unit = if n == 1 { "module" } else { "modules" };
+                    summary.push_str(&format!("\n{name} compiled in {n} {unit}."));
+                }
+            }
+        }
+        if self.runtime_execution.as_deref() == Some("unobserved") {
+            summary.push_str("\nRuntime execution was not observed during the build.");
         }
         summary
     }
@@ -270,6 +311,21 @@ mod tests {
             "{}",
             app.summary()
         );
+    }
+
+    #[test]
+    fn compiled_library_work_is_separate_from_generic_kernels_and_execution() {
+        let app = application(
+            r#", "runtime_execution": "unobserved", "library_kernels": {
+                "marchingCubes": {"modules":[{}], "compiledPolygonizers":1, "compiledFieldKernels":6, "compiledBallLoops":1},
+                "transformBatches": {"compiledModules":1}
+            }"#,
+        );
+        let text = app.summary();
+        assert!(text.contains("0 generic numeric kernels"));
+        assert!(text.contains("polygonizers=1, field kernels=6, ball loops=1"));
+        assert!(text.contains("transformBatches compiled in 1 module."));
+        assert!(text.contains("Runtime execution was not observed"));
     }
 
     #[test]
