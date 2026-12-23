@@ -5,7 +5,25 @@ owns futures, task admission, polling, wakeups, and the nonreentrant worker pump
 The static JavaScript fixture supplies timer/MessageChannel callbacks and records
 observations. It does not simulate task completion or implement an executor.
 
-`browser` enables the wasm32 probe exports. Native builds re-export the admitted
+`browser-app` exposes the synchronous application ABI for wasm32. It includes
+the uniform page allocator, scene bridge, visual scratch reuse, transforms,
+MarchingCubes and skeleton palettes. The renderer owns one lazy initialization
+promise per routed graph. The bindings check the allocator ABI at init.
+Optional numerical exports run only when installed and admitted by their
+guards. The JavaScript adapters publish successful results to the existing
+public objects. They retain the source path on refusal. The generated
+binding itself is excluded from generic numeric rewriting.
+
+`f3d_update_automatic_transforms` accepts a complete, dense, pivot-free batch
+with local and world updates enabled for every row. It returns 32 owned
+doubles per row. The adapter checks the entire result before publishing.
+Sparse updates, callback-separated spans, manual updates and older packages
+continue through `f3d_update_transform_batch`.
+
+`browser` includes `browser-app` plus the async browser host, direct bindings
+and probe exports. Use it for foundation and cancellation checks. A successful
+application build alone establishes no asynchronous execution.
+Native builds re-export the admitted
 runtime entry points and provide native unit tests. Native unit tests use manual pump
 stepping as a fake host with controllable delays and establish scheduler ordering
 only, not browser execution. The Rust code uses
