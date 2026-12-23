@@ -38,6 +38,9 @@ test("build, explain and serve a nested application with a real module and query
   assert.equal(app.compat, "full");
   assert.equal(header.visual_preset, "Parity");
   assert.ok(!("visual_preset" in app) && !("rust_core_wasm_bytes" in app));
+  assert.equal(app.renderer_route.visualRequest, "automatic");
+  assert.equal(app.renderer_route.visualPipeline, "source");
+  assert.equal(app.runtime_execution, "unobserved");
   assert.equal(app.deployment, "standalone");
   assert.equal(app.file_count, 1);
   assert.equal(app.single_html.moduleCount, 1);
@@ -89,8 +92,20 @@ test("build and inspect agree on the requested preset even on a retained route",
     assert.deepEqual(analysis, JSON.parse(run(cwd, ["inspect", "app.html", "--preset", preset, "--format", "json"])));
     assert.equal(analysis.header.allow_parity_benchmark_claim, false);
     assert.equal(application.visual_preset, preset);
-    assert.equal(application.renderer_route, null);
-    assert.match(run(cwd, ["explain", application.report]), new RegExp("Requested visual preset " + preset));
+    const text = run(cwd, ["explain", application.report]);
+    assert.match(text, new RegExp("Requested visual preset " + preset));
+    if (preset === "parity") {
+      assert.equal(application.renderer_route, null);
+    } else {
+      const route = application.renderer_route;
+      assert.equal(route.routed, false);
+      assert.deepEqual(route.reason.split(",").sort(),
+        ["no-webgl-renderer-construction", "no-webgpu-renderer-construction"]);
+      assert.deepEqual(route.decisions, []);
+      assert.equal(route.visualRequest, preset);
+      assert.equal(route.visualPipeline, "source");
+      assert.match(text, /Selected pipeline source/);
+    }
   }
   for (const [options, error] of [
     [["--visual-preset", "unknown"], /Unknown visual preset/],
@@ -128,12 +143,16 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   const retained = JSON.parse(run(cwd, [...args("parity"), "--standalone", "--out", "source.html"])).application;
   assert.equal(retained.renderer_route, null);
   assert.equal(retained.rust_core_wasm_bytes, 0);
+  assert.equal(retained.rust_core.input_wasm_bytes, bytes.length);
+  assert.equal(retained.rust_core.initialization, "not-injected");
   assert.equal(retained.single_html.startupMemory.payload.decodedWasmAssetBytes, bytes.length);
   const json = run(cwd, [...args("studio"), "--standalone", "--route-webgpu-renderer", "--out", "studio.html"]);
   const {application: app, header} = JSON.parse(json);
   assert.equal(header.visual_preset, "Studio");
   assert.equal(app.renderer_route.routed, true);
   assert.equal(app.rust_core_wasm_bytes, bytes.length);
+  assert.equal(app.rust_core.initialization, "renderer-init");
+  assert.equal(app.runtime_execution, "unobserved");
   assert.equal(app.single_html.startupMemory.payload.decodedWasmAssetBytes, 2 * bytes.length);
   assert.ok(app.single_html.cspSources["script-src"].includes("'wasm-unsafe-eval'"));
   assert.equal(run(cwd, ["explain", app.report, "--format", "json"]), json);
