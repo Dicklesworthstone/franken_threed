@@ -2382,6 +2382,7 @@ export async function createGpuTextureVisualPipeline(device, {
       // Merges off-screen interior reflections cleanly under SSR so composite stays <=16 sampled textures.
       let compSsrTex = r.ssrFull;
       let ssrPreScaled = false;
+      let reflectionGeometry = null;
       if (useMrtV15 && hasDepth && activeNormals && reflectionProbes && !reflectionProbes.disposed && deferredIndirect?.probeGiScene) {
         const reflCap = reflectionProbes.encodeCaptureIfNeeded(commandEncoder, {
           probeGiScene: deferredIndirect.probeGiScene,
@@ -2390,6 +2391,7 @@ export async function createGpuTextureVisualPipeline(device, {
         });
         passes += reflCap.passesDispatched;
         if (reflCap.active) {
+          reflectionGeometry = reflectionProbes.borrowGeometry;
           const outReflTex = r.ssrWithProbes();
           const reflRes = reflectionProbes.encodeResolve(commandEncoder, {
             width: inW,
@@ -2477,6 +2479,7 @@ export async function createGpuTextureVisualPipeline(device, {
         if (probeGi && !probeGi.disposed && deferredIndirect?.probeGiScene) {
           const giRes = probeGi.encodeFrame(commandEncoder, {
             ...deferredIndirect.probeGiScene,
+            reflectionGeometry,
             probeBudgetScale: governorKnobs?.probeBudgetScale ?? 1,
             envDiffuseView: hasEnv ? envSnap.diffuseView : null,
             envIntensity: deferredIndirect?.environmentFrame?.intensity ?? 1.0,

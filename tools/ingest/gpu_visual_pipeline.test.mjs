@@ -1784,6 +1784,32 @@ test('extractVisualCameraAndLightParams resets on accepted visibility changes ev
   assert.equal(cut([1, 4]), false);
 });
 
+test('ArrayCamera depth uses the shared drawing projection while the parent keeps its own lens', async () => {
+  const T = await import('../../upstream/three.js/build/three.core.js');
+  for (const reversed of [false, true]) {
+    const views = [19, 3.6, 5.3, 3.2].map(fov => new T.PerspectiveCamera(fov, 1, 0.062, 12));
+    const camera = new T.ArrayCamera(views);
+    camera.fov = 76;
+    for (const view of [camera, ...views]) {
+      view.coordinateSystem = T.WebGPUCoordinateSystem;
+      view._reversedDepth = reversed;
+      view.updateProjectionMatrix();
+    }
+    const history = {};
+    const read = () => extractVisualCameraAndLightParams({camera}, history);
+    const {near, far, fovYRadians} = read();
+    assert.ok(Math.abs(near - 0.062) < 1e-12 && Math.abs(far - 12) < 1e-10);
+    assert.equal(fovYRadians, 76 * Math.PI / 180);
+    assert.deepEqual([camera.near, camera.far], [0.1, 2000]);
+    views[0].near = 0.2;
+    assert.equal(read().resetHistory, false, 'an uncommitted lens edit leaves the depth mapping unchanged');
+    views[0].updateProjectionMatrix();
+    const mixed = read();
+    assert.equal(mixed.resetHistory, true);
+    assert.deepEqual([mixed.near, mixed.far], [camera.near, camera.far]);
+  }
+});
+
 test('camera history distinguishes a smooth roll or crop from a new view on the same camera', async () => {
   const {PerspectiveCamera, OrthographicCamera} = await import('../../upstream/three.js/build/three.core.js');
   for (const camera of [new PerspectiveCamera(50, 2, 0.1, 100), new OrthographicCamera(-2, 2, 1, -1)]) {

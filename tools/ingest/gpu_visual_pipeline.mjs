@@ -599,15 +599,36 @@ export function packVisualCompositeUniforms({
   return buf;
 }
 
+// ArrayCamera uses the parent for culling. A single screen-space depth
+// decoder can follow the drawing views when they agree on clip Z and W.
+// Read the captured matrices since a near/far edit may still be pending.
+function sharedPerspectiveDepth(camera) {
+  const views = camera.cameras, first = views?.[0]?.projectionMatrix?.elements;
+  if (!Array.isArray(views) || !first) return null;
+  const reversed = camera.reversedDepth === true;
+  const c = first[10], d = first[14];
+  for (const view of views) {
+    const m = view?.projectionMatrix?.elements;
+    // r186 WebGPUCoordinateSystem uses NDC depth in [0, 1].
+    if (!view?.isPerspectiveCamera || view.coordinateSystem !== 2001 || (view.reversedDepth === true) !== reversed ||
+        !m || m[2] !== 0 || m[6] !== 0 || m[10] !== c || m[14] !== d ||
+        m[3] !== 0 || m[7] !== 0 || m[11] !== -1 || m[15] !== 0) return null;
+  }
+  // With positive view distance z, depth = d / z - c.
+  const near = d / (reversed ? c + 1 : c), far = d / (reversed ? c : c + 1);
+  return near > 0 && far > near && Number.isFinite(far) ? {near, far} : null;
+}
+
 // Forward exposure only needs the lens and pose, without traversing the
 // scene for lights or constructing the matrices used for TAA reprojection.
 // Read pose from the captured camera and identity from its live source.
 export function captureVisualCameraHistory(camera, identity, pm, mw, previous, next, forwardMeter = false) {
   const orthographic = Boolean(camera?.isOrthographicCamera ||
     (!camera?.isPerspectiveCamera && pm && pm.length >= 16 && pm[15] === 1 && pm[11] === 0));
-  const rawNear = Number(camera?.near);
+  const depth = camera?.isArrayCamera && !orthographic ? sharedPerspectiveDepth(camera) : null;
+  const rawNear = Number(depth?.near ?? camera?.near);
   const near = Number.isFinite(rawNear) && rawNear > 0 ? Math.max(rawNear, 1e-4) : 0.1;
-  const rawFar = Number(camera?.far);
+  const rawFar = Number(depth?.far ?? camera?.far);
   const far = Number.isFinite(rawFar) && rawFar > near ? rawFar : Math.max(100.0, near + 1.0);
   const hasMw = Boolean(mw && mw.length >= 16 && Number.isFinite(mw[12]));
   const px = hasMw ? mw[12] : 0;

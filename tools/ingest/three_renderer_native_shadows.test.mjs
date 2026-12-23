@@ -879,7 +879,7 @@ test('native shadow refresh preserves source callback identity, alpha cutoff and
   map.minFilter = map.magFilter = T.NearestFilter; map.needsUpdate = true;
   f.casterMaterial.map = map; f.casterMaterial.alphaTest = .5;
   const callback = kind => function (...args) {
-    events.push({kind, object: this, args});
+    events.push({kind, object: this, args, cutoff: args[5].alphaTest, version: args[5].version});
     f.deformation.value = kind === 'before' ? .3125 : .8125;
   };
   f.caster.onBeforeShadow = callback('before'); f.caster.onAfterShadow = callback('after');
@@ -913,8 +913,14 @@ test('native shadow refresh preserves source callback identity, alpha cutoff and
   f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 2);
   assert.deepEqual(events.map(event => event.kind), ['before', 'after', 'before', 'after']);
+  assert.deepEqual(events.map(e => [e.cutoff, e.version]), [[0, 0], [.5, 1], [.5, 1], [.5, 1]],
+    'only the source renderObject cutoff transition advances the shared shadow material version');
   assert.equal(f.light.shadow.needsUpdate, false); assert.equal(f.caster.material, f.casterMaterial);
   assert.equal(receiverDraws(f.device).length, 3); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  f.casterMaterial.alphaTest = 0; f.light.shadow.needsUpdate = true;
+  f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.deepEqual(events.slice(4).map(e => [e.cutoff, e.version]), [[.5, 1], [0, 2]]);
+  assert.doesNotMatch(shader(targetPasses(f.device).flatMap(pass => pass.draws).at(-1)), /discard/);
 });
 
 test('throwing source shadow callbacks restore the parent renderer, scene and camera state', async t => {

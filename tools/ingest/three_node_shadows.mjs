@@ -194,20 +194,25 @@ export function updateThreeNativeShadow(three, renderer, node, frame) {
 const inherited = ['colorNode', 'depthNode', 'positionNode', 'side', 'alphaTest', 'alphaMap',
   'displacementMap', 'displacementScale', 'displacementBias', 'transparent'];
 
-export const captureThreeShadowMaterialState = material =>
-  Object.fromEntries(inherited.map(key => [key, material[key]]));
+// r186 Material.alphaTest increments version when crossing zero. Only the
+// source renderObject may make that transition visible to shadow callbacks.
+// Preview the backing field so independent version changes survive admission.
+const previewFields = inherited.map(key => key === 'alphaTest' ? '_alphaTest' : key);
+const captureFields = (material, fields) => Object.fromEntries(fields.map(key => [key, material[key]]));
+export const captureThreeShadowMaterialState = material => captureFields(material, inherited);
 
 /** Callback-free admission sees the same material identity and fields that
  * Renderer.renderObject installs for the actual source shadow draw. Restore all
  * fields here: preflight is not itself an observable source draw.
  */
 export function withThreeShadowMaterial(three, renderer, material, original, run) {
-  const previous = captureThreeShadowMaterialState(material);
+  const previous = captureFields(material, previewFields);
   const previousSource = renderer._currentSourceMaterial;
   try {
     renderer._currentSourceMaterial = original;
     if (original.positionNode?.isNode) material.positionNode = original.positionNode;
-    for (const key of ['alphaTest', 'alphaMap', 'displacementMap', 'displacementScale', 'displacementBias'])
+    material._alphaTest = original.alphaTest;
+    for (const key of ['alphaMap', 'displacementMap', 'displacementScale', 'displacementBias'])
       material[key] = original[key];
     material.transparent = original.transparent || original.transmission > 0 ||
       (original.transmissionNode && original.transmissionNode.isNode) ||

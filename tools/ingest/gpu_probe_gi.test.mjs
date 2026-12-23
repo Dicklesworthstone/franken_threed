@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PROBE_GI_POLICY,
+  createGpuProbeGiEngine,
   toroidalProbeIndex,
   computeToroidalProbeVolume,
   shouldCullSubTexelProbeMesh,
@@ -14,6 +15,50 @@ import {
   PROBE_GI_SAMPLE_UNIFORM_BYTES,
 } from './gpu_probe_gi.mjs';
 import { resolveVisualPreset } from './visual_preset.mjs';
+import { createGpuReflectionProbeSystem } from './gpu_reflection_probes.mjs';
+import { geometryDevice } from './fixtures/gpu_geometry_device.mjs';
+
+test('reflection and GI share one upload per mesh until its attributes change', async () => {
+  const device = geometryDevice();
+  device.createSampler = d => d;
+  device.createTexture = () => ({ createView: () => ({}), destroy() {} });
+  device.queue.writeTexture = () => {};
+  device.createRenderPipelineAsync = device.createComputePipelineAsync = async p => ({...p, getBindGroupLayout: () => ({})});
+  const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
+  const gi = await createGpuProbeGiEngine(device);
+  const encoder = device.createCommandEncoder();
+  encoder.beginComputePass = () => ({setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {}});
+  const probeMeshes = [0, 1, 2].map(x => ({
+    worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1], albedo: [1,1,1], emissive: [0,0,0],
+    geometry: {
+      attributes: {position: {array: new Float32Array([x,0,0, 1,0,0, 0,1,0]), count: 3, itemSize: 3, version: 1}},
+      index: {array: new Uint16Array([0,1,2, 2,1,0]), count: 6, version: 1}, drawRange: {start: 3, count: 3},
+    },
+  }));
+  const scene = {probeMeshes, sceneBounds: {min: [-2,-2,-2], max: [2,2,2]}};
+  reflections.encodeCaptureIfNeeded(encoder, {probeGiScene: scene});
+  const original = device.passes[0].draws;
+  const changed = probeMeshes[1].geometry.attributes.position;
+  changed.array[0] = 4;
+  changed.version++;
+  // Replacing an array can leave both the version and count unchanged.
+  probeMeshes[2].geometry.index.array = new Uint16Array([0,1,2, 1,2,0]);
+  gi.encodeFrame(encoder, {...scene, reflectionGeometry: reflections.borrowGeometry});
+  const indirect = device.passes.find(p => p.desc.label.endsWith('/minicube-capture')).draws;
+  assert.equal(device.writes.filter(w => w.buffer.usage & (0x10 | 0x20)).length, 10);
+  assert.equal(indirect[0].streams.get(0), original[0].streams.get(0));
+  assert.equal(indirect[0].index.buffer, original[0].index.buffer);
+  assert.deepEqual(indirect[0].args, [3, 1, 3]);
+  assert.equal(new Float32Array(original[1].streams.get(0).data)[0], 1);
+  assert.equal(new Float32Array(indirect[1].streams.get(0).data)[0], 4);
+  assert.equal(new Uint16Array(original[2].index.buffer.data)[3], 2);
+  assert.equal(new Uint16Array(indirect[2].index.buffer.data)[3], 1);
+  device.queue.submit([encoder.finish()]);
+  gi.dispose();
+  assert.equal(original[0].index.buffer.destroyed, false);
+  reflections.dispose();
+  assert.equal(original[0].index.buffer.destroyed, true);
+});
 
 test('relight pressure preserves the full anchor and never wraps a dispatch into the next sweep', () => {
   for (const count of [256, 512]) {

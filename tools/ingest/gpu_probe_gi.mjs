@@ -1501,7 +1501,7 @@ export async function createGpuProbeGiEngine(device, {
     }
   }
 
-  function getOrUploadGeometry(geometry) {
+  function getOrUploadGeometry(geometry, reflectionGeometry) {
     const pos = geometry?.attributes?.position;
     if (!pos || pos.count <= 0) return null;
     if (!pos.array && typeof pos.getX !== 'function') return null;
@@ -1514,6 +1514,10 @@ export async function createGpuProbeGiEngine(device, {
     const vKey = `${posVer}:${normVer}:${uvVer}:${idx?.version ?? -1}:${pos.count}:${idx?.count ?? 0}`;
     const prev = geoCache.get(geometry);
     if (prev && prev.vKey === vKey) return prev;
+    // The reflection pass owns and retires these buffers. Use them only for
+    // this encoding and never put them in the independent GI residency cache.
+    const shared = reflectionGeometry?.(device, geometry, vKey, pos, norm, uv, idx);
+    if (shared) return shared;
 
     const vCount = pos.count;
     const vBytes = vCount * 32;
@@ -1691,6 +1695,7 @@ export async function createGpuProbeGiEngine(device, {
       cameraPos = [0, 1.5, 4],
       sceneBounds = null,
       probeMeshes = [],
+      reflectionGeometry = null,
       sceneGeomSig = '',
       sun = null,         // { direction, color }
       punctualLights = [], // [{ position, color, distance, decay }]
@@ -1760,7 +1765,7 @@ export async function createGpuProbeGiEngine(device, {
         const preparedDraws = [];
         for (let i = 0; i < probeMeshes.length && preparedDraws.length < MAX_PROBE_DRAWS; i++) {
           const m = probeMeshes[i];
-          const gpuGeo = getOrUploadGeometry(m.geometry);
+          const gpuGeo = getOrUploadGeometry(m.geometry, reflectionGeometry);
           if (!gpuGeo) continue;
           const drRange = m.geometry?.drawRange;
           const rangeStart = Math.max(0, drRange?.start | 0);

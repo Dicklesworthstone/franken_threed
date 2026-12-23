@@ -1209,6 +1209,12 @@ export async function createGpuReflectionProbeSystem(device, {
       count = idx.count;
     }
     const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes };
+    // Both probe passes pack the same 32-byte vertex. Only lend direct arrays:
+    // reading a custom attribute through its getters can have observable effects.
+    if (posFast && (!norm || normFast) && (!uv || uvFast) &&
+        (idx?.array instanceof Uint16Array || idx?.array instanceof Uint32Array) && idx.count === idx.array.length) {
+      entry.source = {pos, norm, uv, idx, pArr, nArr, uArr, indices: idx.array, pStride, nStride, uStride};
+    }
     geoCacheBytes += entry.bytes;
     geoCache.set(geometry, entry);
     return entry;
@@ -1233,6 +1239,18 @@ export async function createGpuReflectionProbeSystem(device, {
 
   return Object.freeze({
     get disposed() { return disposed; },
+    // The visual pipeline encodes GI alongside reflection capture. Consult the
+    // live cache so eviction or disposal invalidates the loan immediately.
+    borrowGeometry(targetDevice, geometry, vKey, pos, norm, uv, idx) {
+      if (disposed || device !== targetDevice) return null;
+      const entry = geoCache.get(geometry), s = entry?.source;
+      if (!s || entry.vKey !== vKey || pos !== s.pos || norm !== s.norm || uv !== s.uv || idx !== s.idx ||
+          pos.array !== s.pArr || (norm?.array ?? null) !== s.nArr || (uv?.array ?? null) !== s.uArr ||
+          idx.array !== s.indices || pos.isInterleavedBufferAttribute || norm?.isInterleavedBufferAttribute ||
+          uv?.isInterleavedBufferAttribute || (pos.itemSize || 3) !== s.pStride ||
+          (norm?.itemSize || 3) !== s.nStride || (uv?.itemSize || 2) !== s.uStride) return null;
+      return entry;
+    },
     get probeCap() { return probeCap; },
     get activeProbeCount() { return activeProbes.length; },
     get provenance() {
