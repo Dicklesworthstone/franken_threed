@@ -2897,7 +2897,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Node.build() deduplicates unsized storage by attribute before addNode().
     // Walk the original child edges too, including graphs created inside Fn,
     // so changing one alias cannot silently keep the old shared binding.
-    const graphNodes = new Set([...builder.nodes].filter(graphicsNode));
+    // A shared source builder retains its compiled binding layout. After a
+    // full walk proved an ordinary builder has no resource aliases, there is
+    // nothing to resolve again for another mesh with only scalar/vector/matrix
+    // groups. Keep checking the actual bindings and nodes above on every use.
+    const uniformGroupsOnly = sharedBuilder && !sharedBuilder.materialProfile && !construction.materialProfile &&
+      !generated.length && bindings.every(group => group.bindings.every(binding =>
+        binding.isNodeUniformsGroup === true && !binding.isNodeUniformBuffer));
+    const graphNodes = uniformGroupsOnly && sharedBuilder.noResourceAliases
+      ? new Set() : new Set([...builder.nodes].filter(graphicsNode));
     for (const node of graphNodes) {
       if (graphNodes.size > maxNodes) fail('LIMIT', 'Generated native node graph exceeds its node budget');
       if (node.isComputeNode || typeof node.getChildren !== 'function') continue;
@@ -3022,6 +3030,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Acquire before retiring to preserve an unchanged pair's cache identity.
     retainShaders(shaders);
     if (sharedBuilder) {
+      sharedBuilder.noResourceAliases = uniformGroupsOnly && !textureReferences.size && !textureNodes.length &&
+        !storageNodes.length && !uniformNodes.length && !attributeNodes.length;
       sharedBuilder.references++;
       sharedBuilders.set(sharedBuilder.key, sharedBuilder);
     }
@@ -3589,9 +3599,16 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     updateThreeNodeClipping(state.builder.clippingContext, context, state.sharedBuilder?.sourceClipping);
     return context.object ?? state.object;
   }
+  // Scene capture splits off updateBefore so effects can submit before the
+  // draw. An empty bundle phase has no such work. Keep the shared material
+  // profile on its full path: even an empty runBefore accepts context edits.
+  const emptyBundleBefore = (state, record, context) => record && !record.fog &&
+    Object.hasOwn(context, 'reuseBundleUniforms') && context.reuseBundleUniforms === true &&
+    !state.sharedBuilder?.materialProfile && state.builder.updateBeforeNodes.length === 0;
   function before(descriptor, context = {}) {
     const state = stateOf(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
     if (kind === three.RenderObjectRefreshType.NONE) return;
+    if (kind === three.RenderObjectRefreshType.FULL && emptyBundleBefore(state, record, context)) return;
     if (kind === three.RenderObjectRefreshType.FULL) (context.retained === true ? retainedCapture : checkCapture)(state, context);
     return withFrame(state, context, () => runBefore(state));
   }
@@ -3641,7 +3658,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       let bundleGeometry = null;
       try {
       if (!context.beforeDone) runBefore(state);
-      if (!retained) {
+      // checkCapture just validated this draw. Repeat across real before
+      // effects, and always recheck below after geometry uploads and updates.
+      if (!retained && !(context.beforeDone && emptyBundleBefore(state, record, context))) {
         checkPipelineContext(state, object);
         assertInstances(object, state.instanceSignature);
         assertBatch(object, state.batchSignature);

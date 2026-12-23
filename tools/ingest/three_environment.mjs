@@ -4,7 +4,7 @@
  * This is the core's explicit GGX/DFG profile, not Three PMREM pixel parity.
  */
 import {createGpuAnimationEnvironment, planAnimationEnvironment} from './animation_environment.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {checkedGpuOperation,subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
 export class ThreeEnvironmentError extends Error {
   constructor(code, message) {
@@ -264,6 +264,11 @@ const PANORAMA_BLIT_WGSL = `
   return textureLoad(image, vec2<i32>(i32(p.x), size.y - 1 - i32(p.y)), 0);
 }`;
 
+function checkedEnvironment(device, operation) {
+  return checkedGpuOperation(device, operation,
+    error => fail('DEVICE', error.message ?? 'Environment GPU operation failed'));
+}
+
 /** Reuse material/background residency for image panoramas and cubes, then
  * normalize to the linear half-float filter input. The source owner handles
  * browser copies, row flips, mipmaps and declared sRGB views. Cube blits retain
@@ -284,16 +289,9 @@ async function uploadImageEnvironment(device, shape, three, maxPixels, signal, c
     release(); rejectStop(new ThreeEnvironmentError('ABORTED', 'Environment image preparation was aborted'));
   }
   async function wait(work) { const result = await Promise.race([work, stopped]); check(); return result; }
-  async function checked(operation) {
-    check(); device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-    let value, thrown;
-    try { value = operation(); } catch (error) { thrown = error; }
-    // Pop both scopes before any await: the device's scope stack is shared.
-    const validation = device.popErrorScope(), memory = device.popErrorScope();
-    const [result, invalid, oom] = await wait(Promise.all([value, validation, memory]));
-    if (thrown) throw thrown;
-    if (invalid || oom) fail('DEVICE', (invalid || oom).message ?? 'Environment image conversion failed');
-    return result;
+  function checked(operation) {
+    check();
+    return wait(checkedEnvironment(device, operation));
   }
   signal.addEventListener('abort', onAbort, {once: true});
   try {
@@ -512,7 +510,8 @@ export async function uploadThreeEnvironmentSourceTexture(device, texture, {
 } = {}) {
   const shape = inspectThreeEnvironment(texture, three, {maxPixels});
   if (shape.capture) fail('SOURCE', 'Scene capture environments cannot be uploaded as background IBL sources');
-  if (typeof device?.createTexture !== 'function' || typeof device.queue?.writeTexture !== 'function') {
+  if (typeof device?.createTexture !== 'function' || typeof device.queue?.writeTexture !== 'function' ||
+      typeof device.lost?.then !== 'function') {
     fail('DEVICE', 'Expected a WebGPU device');
   }
   const limit = integer(device.limits?.maxTextureDimension2D, 1, 32768, 'device texture limit');
@@ -522,24 +521,33 @@ export async function uploadThreeEnvironmentSourceTexture(device, texture, {
   }
   if (signal?.aborted) fail('ABORTED', 'Background IBL upload was aborted');
   const lifetime = new AbortController();
-  const onAbort = () => lifetime.abort();
-  signal?.addEventListener('abort', onAbort, {once: true});
+  let gpuTex, terminal, rejectStop;
+  const stopped = new Promise((_, reject) => { rejectStop = reject; });
+  stopped.catch(() => {});
+  function stop(error) {
+    if (terminal) return;
+    terminal = error;
+    rejectStop(error);
+    lifetime.abort();
+  }
+  const onAbort = () => stop(new ThreeEnvironmentError('ABORTED', 'Background IBL upload was aborted'));
+  const onDispose = () => stop(new ThreeEnvironmentError('SOURCE_DISPOSED', 'Background was disposed'));
   const check = () => {
-    if (signal?.aborted) fail('ABORTED', 'Background IBL upload was aborted');
+    if (terminal) throw terminal;
     if (!same(shape.signature, inspectThreeEnvironment(texture, three, {maxPixels}).signature)) {
       fail('PREPARE', 'Background texture changed during upload');
     }
   };
+  const unsubscribe = subscribeGpuDeviceLoss(device.lost,
+    info => stop(new ThreeEnvironmentError('DEVICE', info?.message ?? 'GPU device lost')), stop);
   try {
-    let gpuTex = null;
+    signal?.addEventListener('abort', onAbort, {once: true});
+    texture.addEventListener('dispose', onDispose);
     if (shape.imageCube || shape.imagePanorama) {
       gpuTex = await uploadImageEnvironment(device, shape, three, maxPixels, lifetime.signal, check);
     } else {
       const pixels = shape.cube ? captureCube(shape) : capture(shape);
-      let thrown = null;
-      device.pushErrorScope('out-of-memory');
-      device.pushErrorScope('validation');
-      try {
+      const upload = checkedEnvironment(device, () => {
         gpuTex = device.createTexture({
           label: 'f3d-bg-ibl-source',
           size: [shape.width, shape.height, shape.cube ? 6 : 1],
@@ -555,15 +563,10 @@ export async function uploadThreeEnvironmentSourceTexture(device, texture, {
           {bytesPerRow: shape.width * 8, ...(shape.cube ? {rowsPerImage: shape.height} : {})},
           [shape.width, shape.height, shape.cube ? 6 : 1],
         );
-      } catch (err) {
-        thrown = err;
-      }
-      const validation = device.popErrorScope();
-      const oom = device.popErrorScope();
-      const [vErr, mErr] = await Promise.all([validation, oom]);
-      if (thrown) { gpuTex?.destroy?.(); throw thrown; }
-      if (vErr || mErr) { gpuTex?.destroy?.(); fail('DEVICE', (vErr || mErr).message ?? 'Background IBL upload failed'); }
+      });
+      await Promise.race([upload, stopped]);
     }
+    check();
     return Object.freeze({
       texture: gpuTex,
       kind: shape.cube ? 'cube' : 'equirect',
@@ -572,7 +575,12 @@ export async function uploadThreeEnvironmentSourceTexture(device, texture, {
       signature: shape.signature,
       sourceBytes: shape.sourceBytes,
     });
+  } catch (error) {
+    gpuTex?.destroy();
+    throw terminal ?? error;
   } finally {
+    unsubscribe();
+    texture.removeEventListener('dispose', onDispose);
     signal?.removeEventListener('abort', onAbort);
     lifetime.abort();
   }
@@ -650,7 +658,6 @@ export async function createGpuThreeEnvironment(device, texture, {
     info => stop(new ThreeEnvironmentError('DEVICE', info?.message ?? 'GPU device lost')), stop);
   try {
     if (signal?.aborted) onAbort(); check();
-    let error, errors = [];
     if (shape.capture || shape.imageCube || shape.imagePanorama) {
       const work = shape.imageCube || shape.imagePanorama ? uploadImageEnvironment(device, shape, three, maxPixels, lifetime.signal, check)
         : renderSceneCapture(device, shape, three, lifetime.signal);
@@ -660,19 +667,15 @@ export async function createGpuThreeEnvironment(device, texture, {
       });
       await Promise.race([capturing, stopped]);
     } else {
-      device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-      try {
+      const upload = checkedEnvironment(device, () => {
         input = device.createTexture({label: 'f3d-source-environment', size: [shape.width, shape.height, shape.cube ? 6 : 1],
           dimension: '2d', format: 'rgba16float', mipLevelCount: 1, sampleCount: 1, usage: 2 | 4});
         device.queue.writeTexture({texture: input}, pixels,
           {bytesPerRow: shape.width * 8, ...(shape.cube ? {rowsPerImage: shape.height} : {})},
           [shape.width, shape.height, shape.cube ? 6 : 1]);
-      } catch (cause) { error = cause; }
-      const validation = device.popErrorScope(), oom = device.popErrorScope();
-      errors = await Promise.race([Promise.all([validation, oom]), stopped]);
+      });
+      await Promise.race([upload, stopped]);
     }
-    if (error) throw error;
-    if (errors.some(Boolean)) fail('DEVICE', errors.find(Boolean).message ?? 'HDR upload failed');
     check();
     const constructing = createGpuAnimationEnvironment(device, input, {size, diffuseSize, lutSize, samples,
       maxTextureBytes: plan.textureBytes, maxSampleWork, signal: lifetime.signal}).then(value => {

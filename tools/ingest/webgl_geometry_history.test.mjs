@@ -331,6 +331,62 @@ for (const full of [false, true]) test(`failed sparse submission keeps the previ
   first.dispose(); second.dispose(); history.dispose();
 });
 
+for (const update of [false, true])
+test(`same-attribute onUpload reentry matches WebGLAttributes on ${update ? 'update' : 'creation'}`, () => {
+  function replay(reference) {
+    const a = new T.BufferAttribute(new Float32Array([0, 7]), 1);
+    const history = createWebGLInstanceHistory({geometry: true}), gl = oracle();
+    let resident, nested, calls = 0;
+    function upload() {
+      if (reference) {
+        gl.update(a, 0);
+        return new Float32Array(gl.get(a).buffer.bytes.buffer).slice();
+      }
+      let destination;
+      const state = history.upload(a, image => { destination = image.slice(); }, () => a.onUploadCallback());
+      resident = destination;
+      return state.array;
+    }
+    const before = update ? upload() : null;
+    a.array[0] = 1; a.needsUpdate = true;
+    a.onUpload(() => {
+      if (++calls !== 1) return;
+      a.array[0] = 2; a.needsUpdate = true;
+      nested = upload();
+      // The outer callback acknowledges this version without another write.
+      a.array[0] = 3; a.needsUpdate = true;
+    });
+    const outer = upload();
+    const live = reference ? outer : resident;
+    const next = upload();
+    if (!reference) assert.equal(history.bytes, a.array.byteLength);
+    history.dispose();
+    return {before, nested, outer, live, next, calls};
+  }
+  const expected = replay(true);
+  assert.equal(expected.calls, 2);
+  assert.equal(expected.next[0], update ? 2 : 1);
+  assert.deepEqual(replay(false), expected);
+});
+
+test('a throwing first onUpload does not publish a new buffer or lose a completed nested creation', () => {
+  for (const nested of [false, true]) {
+    const a = new T.BufferAttribute(new Float32Array([1]), 1);
+    const history = createWebGLInstanceHistory({geometry: true, maxAttributes: 1});
+    a.onUpload(() => {
+      a.onUpload(() => {});
+      if (nested) { a.array[0] = 2; history.capture(a); }
+      throw Error('upload failed');
+    });
+    assert.throws(() => history.capture(a), /upload failed/);
+    assert.equal(history.hasImage(a), nested);
+    assert.equal(history.bytes, nested ? 4 : 0);
+    a.array[0] = 3;
+    assert.equal(history.capture(a)[0], nested ? 2 : 3);
+    history.dispose();
+  }
+});
+
 test('nested uploads leave pending ranges and previously captured images intact', () => {
   const history = createWebGLInstanceHistory({geometry: true});
   const a = new T.BufferAttribute(new Float32Array(30000), 3), b = a.clone();

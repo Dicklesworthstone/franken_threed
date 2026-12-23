@@ -191,6 +191,23 @@ test('Rust ABI batches retain manual world boundaries, pivots and both public en
   }
 });
 
+test('automatic Rust output is transactional and pivots still take the full ABI',async()=>{
+  const {api}=await fixture({testIdentity:'automatic-refusal'}),root=group(api),expected=group(reference);
+  let compact=0,full=0;
+  const wasm={
+    f3d_update_transform_batch(...args){full++;return referenceTransaction(...args);},
+    f3d_update_automatic_transforms(state){compact++;state.fill(42);return new Float64Array(95);}
+  };
+  api.installRustTransformBatch(wasm);
+  assert.throws(()=>api.installRustTransformBatch({...wasm,f3d_update_automatic_transforms:null}),/one application runtime/);
+  root.updateMatrixWorld();expected.updateMatrixWorld();same(root,expected);
+  assert.deepEqual([compact,full,api.diagnostics(root).fallbackCalls],[1,0,1]);
+  root.children[2].pivot=new api.Vector3(3,2,1);expected.children[2].pivot=new reference.Vector3(3,2,1);
+  root.updateMatrixWorld();expected.updateMatrixWorld();same(root,expected);
+  assert.deepEqual([compact,full,api.diagnostics(root).rustObjects],[1,1,3]);
+  assert.equal(api.diagnostics(root).rustAutomaticObjects,undefined);
+});
+
 test('Rust transactions publish before callbacks and repack following spans after mutations',async()=>{
   const {api}=await fixture({testIdentity:'rust-spans'}),counts=[],traces=[[],[]];
   api.installRustTransformBatch({f3d_update_transform_batch(state,parent,force){
@@ -264,31 +281,57 @@ test('late typed-array copy hooks retain source updates before entering the shar
 });
 
 test('generated shared Rust transform export matches pinned source with synchronous materialization',
-  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'},async()=>{
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE && 'Set F3D_TEST_RUNTIME_PACKAGE to the generated runtime package'},async t=>{
   const root=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
   const wasm=await import(pathToFileURL(path.join(root,'f3d_runtime.js')).href);
   const instance=await wasm.default({module_or_path:fs.readFileSync(path.join(root,'f3d_runtime_bg.wasm'))});
   assert.ok(instance.memory instanceof WebAssembly.Memory);
-  const {api}=await fixture({testIdentity:'compiled-rust'});
-  assert.equal(api.installRustTransformBatch(wasm),true);
-  const actual=group(api,4000),expected=group(reference,4000);
+  const {api}=await fixture({testIdentity:'compiled-rust'},true);
+  const transfers=[],compact=wasm.f3d_update_automatic_transforms;
+  const measure=fn=>(state,parent,...args)=>{
+    const result=fn(state,parent,...args);
+    transfers.push([state.byteLength,parent.byteLength,result.byteLength]);return result;
+  };
+  assert.equal(api.installRustTransformBatch({f3d_update_transform_batch:measure(wasm.f3d_update_transform_batch),
+    f3d_update_automatic_transforms:compact&&measure(compact)}),true);
+  const actual=group(api,4000,api.BundleGroup),expected=group(reference,4000,ReferenceBundleGroup);
   const scene=new api.Scene(),refScene=new reference.Scene();
-  scene.add(actual);refScene.add(expected);
+  for(const [root,branch,types]of [[scene,actual,api],[refScene,expected,reference]]){
+    branch.add(new types.InstancedMesh(new types.BufferGeometry(),new types.MeshBasicMaterial(),10));
+    root.add(new types.DirectionalLight(),branch);
+  }
   for(const i of [null,1999,3999]){
     if(i!==null)for(const branch of [actual,expected])branch.children[i].rotation.z+=0.125;
     scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   }
-  assert.equal(api.diagnostics(scene).rustWasmCalls,3);
-  assert.equal(api.diagnostics(scene).rustObjects,4003);
+  for(const branch of [actual,expected])for(let i=0;i<4000;i++)branch.children[i].rotation.y+=.01;
+  scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
+  const dense=[4003*(compact?11:51)*8,128,4003*(compact?32:51)*8];
+  assert.deepEqual(transfers,[dense,[408,128,408],[408,128,408],dense]);
+  t.diagnostic(JSON.stringify({rows:4003,automatic:!!compact,dense,bytes:dense[0]+128+dense[2]}));
+  assert.equal(api.diagnostics(scene).rustWasmCalls,4);
+  assert.equal(api.diagnostics(scene).rustObjects,8008);
+  assert.equal(api.diagnostics(scene).rustAutomaticObjects,compact?8006:undefined);
+  actual.children[20].matrix.elements[1]=NaN;
+  scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
+  assert.equal(transfers.length,4);assert.equal(api.diagnostics(scene).repairedMatrixCells,1);
   for(const value of [-0,0,1e16,NaN,Infinity,-Infinity]){
     const actual=subtree(api),expected=subtree(reference);
+    for(const root of [actual,expected]){
+      configureManual(root);
+      root.children[0].position.x=value;
+      root.updateWorldMatrix(false,true,false);
+    }
+    same(actual,expected);
+    assert.equal(api.diagnostics(actual).rustAutomaticObjects,compact?6:undefined);
     for(const [scene,types]of [[actual,api],[expected,reference]]){
       scene.children[0].pivot=new types.Vector3(value,1,-0);
       scene.children[0].quaternion.set(1,1,0,0);scene.children[0].scale.set(-1,.5,0);
       scene.children[1].matrixAutoUpdate=false;fill(scene.children[1].matrix,7);
       scene.updateWorldMatrix(false,true,true);
     }
-    same(actual,expected);assert.equal(api.diagnostics(actual).rustWasmCalls,1);
+    same(actual,expected);assert.equal(api.diagnostics(actual).rustWasmCalls,2);
+    assert.equal(api.diagnostics(actual).rustAutomaticObjects,compact?6:undefined);
   }
 });
 

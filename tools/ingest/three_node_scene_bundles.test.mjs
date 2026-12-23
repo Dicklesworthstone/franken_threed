@@ -94,6 +94,35 @@ test('ArrayCamera static bundle camera updates retain object values and cold emp
   assert.notDeepEqual(uniform(rebuilt, 'object'), uniform(cold, 'object'));
 });
 
+test('source bundle capture reads child indices without calling application array helpers', t => {
+  const f = fixture(t), first = f.mesh(), second = f.mesh();
+  const calls = [];
+  for (const object of [f.scene, f.group, first, second]) {
+    Object.defineProperty(object.children, 'slice', {get() { throw Error('observed slice'); }});
+  }
+  first.onBeforeRender = () => calls.push('first');
+  second.onBeforeRender = () => calls.push('second');
+  const cold = f.capture();
+  assert.deepEqual(calls, ['first', 'second']);
+  assert.deepEqual(cold.capturedHierarchy.get(f.group), [first, second]);
+  const empty = cold.capturedHierarchy.get(first);
+  assert.equal(empty.length, 0);
+  assert.ok(Object.isFrozen(empty));
+  assert.equal(cold.capturedHierarchy.get(second), empty);
+  f.group.remove(second);
+  first.add(second);
+  f.group.static = false;
+  const warm = f.capture();
+  assert.equal(warm.draws.length, 2);
+  assert.deepEqual(calls, ['first', 'second']);
+  assert.deepEqual(warm.capturedHierarchy.get(first), [second]);
+  assert.deepEqual(cold.capturedHierarchy.get(f.group), [first, second]);
+  assert.equal(empty.length, 0);
+  f.group.needsUpdate = true;
+  assert.equal(f.capture().draws.length, 2);
+  assert.deepEqual(calls, ['first', 'second', 'first', 'second']);
+});
+
 test('bundle draws reuse frozen empty resource lists across cold, static and dynamic capture', t => {
   const f = fixture(t);
   f.mesh(); f.mesh();
@@ -190,6 +219,69 @@ test('warm replay protects recorded vertex and index reads without inspecting re
   f.capture();
   assert.equal(checks, 1);
   assert.deepEqual(reads, []);
+});
+
+for (const custom of [false, true]) test(custom
+  ? 'application-keyed Toon materials still inspect resource aliases per object'
+  : 'ordinary Toon objects share one resource alias walk until the source builder retires', t => {
+  const f = fixture(t), geometry = new T.BoxGeometry();
+  f.scene.add(new T.DirectionalLight());
+  const add = color => {
+    const material = new T.MeshToonNodeMaterial({color});
+    if (custom) material.customProgramCacheKey = () => 'application';
+    return f.mesh(material, f.group, geometry);
+  };
+  const children = T.Node.prototype.getChildren;
+  let walks = 0;
+  t.mock.method(T.Node.prototype, 'getChildren', function (...args) {
+    if (this instanceof T.LightingContextNode) walks++;
+    return children.apply(this, args);
+  });
+  const red = add(0xff0000);
+  f.capture();
+  assert.ok(walks > 0);
+  const cold = walks, green = add(0x00ff00);
+  f.group.needsUpdate = true;
+  const draws = f.capture().draws;
+  if (custom) assert.ok(walks > cold);
+  else assert.equal(walks, cold);
+  assert.equal(draws.length, 2);
+  assert.notDeepEqual(uniform(draws[0], 'object'), uniform(draws[1], 'object'));
+  red.material.dispose(); green.material.dispose();
+  assert.equal(f.programs.diagnostics.programs, 0);
+  const beforeRebuild = walks;
+  f.group.needsUpdate = true;
+  f.capture();
+  assert.ok(walks > beforeRebuild);
+});
+
+test('dynamic Toon bundles validate both sides of the live update without repeating an empty before phase', t => {
+  const f = fixture(t), frame = f.renderer._nodes.nodeFrame;
+  f.scene.add(new T.DirectionalLight());
+  const objects = [0xff0000, 0x00ff00].map(color => f.mesh(new T.MeshToonNodeMaterial({color})));
+  const cold = f.capture().draws;
+  f.group.static = false;
+  for (const object of objects) object.rotation.y += .25;
+  let reads = 0, context = f.renderer.contextNode;
+  Object.defineProperty(f.renderer, 'contextNode', {get() { reads++; return context; }});
+  const live = f.capture().draws;
+  assert.equal(live.length, objects.length);
+  for (let i = 0; i < live.length; i++) assert.notDeepEqual(uniform(live[i], 'object'), uniform(cold[i], 'object'));
+  const dynamicReads = reads;
+
+  objects[1].rotation.y += .25; // Force a FULL update on the second draw.
+  const update = frame.updateNode;
+  let changed = false;
+  frame.updateNode = function(node) {
+    if (this.object === objects[1] && !changed) {
+      changed = true;
+      context = T.TSL.builtinAOContext(T.TSL.float(.5));
+    }
+    return update.call(this, node);
+  };
+  assert.throws(() => f.capture(), /renderer lighting context changed/);
+  assert.equal(changed, true);
+  assert.equal(dynamicReads, 1 + 2 * objects.length, 'scene admission, then before and after each node update');
 });
 
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
@@ -520,6 +612,51 @@ async function gpuFixture(t, {camera: selectedCamera, classOptions} = {}) {
 }
 const gpuDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
 
+for (const textured of [false, true])
+test(`completed Toon frames retire their waits before shutdown (textured=${textured})`, async t => {
+  const {renderer, device, scene, group, camera} = await gpuFixture(t);
+  const geometry = new T.BoxGeometry();
+  const map = textured ? new T.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1) : null;
+  if (map) map.needsUpdate = true;
+  group.static = false;
+  scene.add(new T.DirectionalLight());
+  const pending = new Map(), then = Promise.prototype.then;
+  // Count native reactions on promises still unsettled after a completed frame.
+  // Observing a settlement uses the original method, outside the count.
+  Promise.prototype.then = function (...args) {
+    const result = then.apply(this, args);
+    if (!pending.has(this)) {
+      pending.set(this, 0);
+      const retire = () => pending.delete(this);
+      then.call(this, retire, retire);
+    }
+    pending.set(this, pending.get(this) + 1);
+    return result;
+  };
+  try {
+    const draw = async () => {
+      group.rotation.y += .03;
+      renderer.render(scene, camera);
+      await renderer.waitForGPU();
+      await new Promise(resolve => setImmediate(resolve));
+      return [...pending.values()].reduce((n, count) => n + count, 0);
+    };
+    const add = () => group.add(new T.Mesh(geometry, new T.MeshToonNodeMaterial({map})));
+    add();
+    await draw();
+    const baseline = await draw();
+    for (let i = 0; i < 8; i++) add();
+    group.needsUpdate = true;
+    for (let i = 0; i < 6; i++) await draw();
+    const final = await draw();
+    assert.equal(gpuDraws(device).length, 65);
+    assert.equal(final, baseline, 'completed frames left new pending reactions');
+    t.diagnostic(JSON.stringify({baseline, final}));
+  } finally {
+    Promise.prototype.then = then;
+  }
+});
+
 test('ArrayCamera bundled BatchedMesh refreshes once per side and replays retained view-first subdraws', async t => {
   const f = await gpuFixture(t, {camera: arrayCamera()});
   let updates = 0, selections = 0;
@@ -713,6 +850,8 @@ test('queued bundle preparation ignores newly added invalid children and live re
   object.onBeforeRender = () => { throw new Error('warm object callback must not run'); };
   const ignored = new T.Mesh(new T.PlaneGeometry(), new T.ShaderMaterial());
   ignored.material.clippingPlanes = [new T.Plane()]; f.group.add(ignored);
+  for (const [owner, key] of [[ignored.children, 'slice'], [ignored, 'isBundleGroup'], [ignored, 'isLightProbe']])
+    Object.defineProperty(owner, key, {get() { throw Error('warm bundle read ' + key); }});
   const ignoredLight = new T.RectAreaLight(); ignoredLight.width = NaN; f.group.add(ignoredLight);
   f.renderer.render(f.scene, f.camera);
   await f.renderer.waitForGPU();

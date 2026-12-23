@@ -37,11 +37,30 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     error.code = `THREE_NODE_BUNDLE_GEOMETRY_${code}`; throw error;
   };
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) reject('LIMIT', 'Invalid bundle geometry history budget');
-  const owners = new Map(), geometries = new Map(), disposedSources = new WeakSet(), indexViews = new WeakMap();
+  const owners = new WeakMap(), records = new Set(), geometries = new Map(), disposedSources = new WeakSet(), indexViews = new WeakMap();
   let allocatedBytes = 0, disposed = false;
   const live = () => { if (disposed) reject('DISPOSED', 'Bundle geometry histories are disposed'); };
   const keep = generation => { generation.refs++; };
   const drop = generation => { if (--generation.refs === 0) allocatedBytes -= generation.array.byteLength; };
+  // An attribute removed from its geometry can still return with unrequested
+  // CPU edits. Keep its last upload while it is reachable, just like r186's
+  // Attributes map. The byte ledger must not itself keep the owner alive.
+  const finalizer = new FinalizationRegistry(retireOwner);
+  function retireOwner(record) {
+    if (!records.delete(record)) return;
+    finalizer.unregister(record);
+    const owner = record.ref.deref();
+    if (owner) owners.delete(owner);
+    for (const state of record.geometries) state.owned.delete(record);
+    record.geometries.clear();
+    if (record.generation) drop(record.generation);
+    record.generation = null;
+  }
+  function associate(state, record) {
+    if (state.owned.has(record)) return;
+    record.geometries.add(state);
+    state.owned.add(record);
+  }
   const dropView = view => {
     if (--view.refs !== 0) return;
     if (view.storageView) dropView(view.storageView);
@@ -63,14 +82,23 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   // first capture to take this lease's uploaded bytes is charged for them once.
   // Resident generations are already charged once, to this history's budget.
   function lease(view, uploadedBytes = 0) {
-    view.refs++; let released = false, uploaded = uploadedBytes;
+    const ops = view.operations ??= viewOperations(view);
+    view.refs++; let released = false;
     return Object.freeze({geometry: view.geometry, bytes: view.bytes,
+      recordReads: ops.recordReads,
+      takeUploadedBytes() { const taken = uploadedBytes; uploadedBytes = 0; return taken; },
+      retain: ops.retain, refreshUploaded: ops.refreshUploaded, refreshStorage: ops.refreshStorage,
+      release() { if (!released) { released = true; dropView(view); } }});
+  }
+  // A dynamic group can have thousands of independent observers of one view.
+  // These operations capture only the view, never a particular observer's hold.
+  function viewOperations(view) {
+    return {
       // A cached draw reads these source owners even if the public geometry
       // now names other attributes. Storage upload identities remain per use.
       recordReads(record, uploads) {
         for (const {owner} of view.selected) record(owner, uploads?.get(owner) ?? null);
       },
-      takeUploadedBytes() { const taken = uploaded; uploaded = 0; return taken; },
       // A retired program's wrapper can still name a view retained by a bundle.
       retain() { if (view.refs === 0) reject('RELEASED', 'Bundle geometry view has retired'); return lease(view); },
       refreshUploaded(sameResidency = false) {
@@ -119,14 +147,14 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           const attribute = source.name === null ? index : attributes[source.name];
           return {...source, attribute, generation: attribute};
         });
-        const next = {refs: 1, state: view.state, key: view.key, selected, generations: view.generations, bytes: view.bytes, base: view,
+        const next = {refs: 1, operations: null, state: view.state, key: view.key, selected, generations: view.generations, bytes: view.bytes, base: view,
           geometry: Object.freeze({...view.geometry, attributes: Object.freeze(attributes), index})};
         viewsOf.set(next.geometry, next);
         if (previous) dropView(previous);
         view.storageView = next;
         return lease(next);
       },
-      release() { if (!released) { released = true; dropView(view); } }});
+    };
   }
   function inspect(attribute) {
     const interleaved = attribute?.isInterleavedBufferAttribute === true;
@@ -204,9 +232,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     // Index promotion has separate primitive-restart rules owned by the index
     // path. The public transition here belongs only to vertex attributes.
     if (geometry.index) selection.push({name: null, ...inspectIndex(geometry.index, captureIndexAttribute), promoted: null});
-    const unique = new Map(selection.filter(source => !source.gpu).map(source => [source.owner, source]));
+    const unique = new Map();
+    for (const source of selection) if (!source.gpu) unique.set(source.owner, source);
     let addedBytes = 0;
-    const created = new Set();
+    let created;
     for (const source of unique.values()) {
       const record = owners.get(source.owner);
       if (record?.generation && (record.type !== source.array.constructor || record.length !== source.array.length))
@@ -232,12 +261,18 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         state.variants.delete(key); dropView(view);
       }
     }
-    if (addedBytes > maxBytes - allocatedBytes) reject('LIMIT', 'Bundle geometry histories exceed their byte budget');
+    if (addedBytes > maxBytes - allocatedBytes) {
+      // Collection can precede delivery of the finalizer.
+      for (const record of records) if (!record.ref.deref()) retireOwner(record);
+      if (addedBytes > maxBytes - allocatedBytes) reject('LIMIT', 'Bundle geometry histories exceed their byte budget');
+    }
     // Validate and reserve the complete selection before consuming any ranges.
     for (const source of unique.values()) {
       let record = source.previous;
       if (!record) {
-        record = {generation: null, version: -1, renderId: null, geometries: new Set()}; owners.set(source.owner, record);
+        record = {ref: new WeakRef(source.owner), generation: null, version: -1, renderId: null, geometries: new Set()};
+        owners.set(source.owner, record); records.add(record);
+        finalizer.register(source.owner, record, record);
       }
       if (source.upload) {
         const first = !record.generation, ranges = source.owner.updateRanges;
@@ -264,18 +299,22 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         const residency = first ? {} : record.generation?.residency;
         if (record.generation) drop(record.generation);
         record.generation = {array, refs: 1, residency}; allocatedBytes += array.byteLength; record.version = source.owner.version;
-        created.add(record.generation);
+        (created ??= new Set()).add(record.generation);
         record.type = source.array.constructor; record.length = source.array.length;
       }
       record.renderId = renderId;
     }
     const lifetime = generatedViewLifetime(geometry);
-    const base = geometryState(lifetime ? geometry.geometry : geometry);
+    const base = geometryState(lifetime ? geometry.geometry : geometry, lifetime?.nodeInputs);
     const state = lifetime ? generatedState(base, geometry, lifetime) : base;
-    for (const owner of unique.keys()) { state.owned.add(owner); owners.get(owner).geometries.add(state); }
     // The descriptors belong to this capture. Resolve generations only after
     // upload and range processing, including interleaved aliases.
-    for (const source of selection) source.generation = source.gpu ? source.attribute : owners.get(source.owner).generation;
+    for (const source of selection) {
+      if (source.gpu) { source.generation = source.attribute; continue; }
+      const record = owners.get(source.owner);
+      associate(state, record);
+      source.generation = record.generation;
+    }
     const range = geometry.drawRange ?? {start: 0, count: Infinity};
     // A vertex-index shader can omit position while source draw counts still
     // come from that attribute. Preserve the count without uploading its bytes.
@@ -303,7 +342,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const view = makeView(state, selection, range, vertexCount, instanced, key);
     rememberView(view);
     let uploadedBytes = 0;
-    for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
+    if (created) for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
     const packet = lease(view, uploadedBytes);
     // A queued compile may first capture after its program retired.
     if (lifetime && !lifetime.listeners) state.retire();
@@ -319,26 +358,24 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       state.active = false;
       for (const view of state.variants.values()) dropView(view);
       state.variants.clear();
-      for (const owner of state.owned) {
-        const record = owners.get(owner);
-        if (!record) continue;
+      for (const record of state.owned) {
+        const owner = record.ref.deref();
         record.geometries.delete(state);
-        if (lifetime.privateInputs.has(owner)) {
-          if (record.generation) drop(record.generation);
-          owners.delete(owner);
+        if (!owner || lifetime.privateInputs.has(owner)) {
+          retireOwner(record);
         } else {
           // Public attributes and indices retain their upload histories even
           // when the next shader no longer consumes them.
-          base.owned.add(owner);
-          record.geometries.add(base);
+          associate(base, record);
         }
       }
+      state.owned.clear();
     };
     generated.set(geometry, state);
     lifetime.listeners?.add(state.retire);
     return state;
   }
-  function geometryState(geometry) {
+  function geometryState(geometry, nodeInputs) {
     let state = geometries.get(geometry);
     if (!state) {
       let source = geometry;
@@ -357,14 +394,21 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         // Source disposal invalidates every current attribute, even one this
         // geometry never uploaded but another geometry shares. Inspect only
         // identities here; unused arrays must not acquire an upload history.
-        const current = Object.values(source.attributes ?? {}).map(attribute =>
+        const attributes = Object.values(source.attributes ?? {});
+        if (geometry !== source) attributes.push(...Object.values(geometry.attributes));
+        const current = attributes.map(attribute =>
           attribute.isInterleavedBufferAttribute ? attribute.data : attribute);
         if (source.index) current.push(source.index);
-        for (const owner of new Set([...state.owned, ...current])) {
-          const record = owners.get(owner); if (!record) continue;
+        // Geometries.onDispose also visits the initializing render object's
+        // node attributes. A detached ordinary input retains its old upload.
+        if (nodeInputs) for (const ref of nodeInputs) current.push(ref.deref());
+        const removed = new Set(current.map(owner => owners.get(owner)).filter(Boolean));
+        for (const record of state.owned) record.geometries.delete(state);
+        state.owned.clear();
+        for (const record of removed) {
+          if (!record.geometries.size) { retireOwner(record); continue; }
           if (record.generation) { drop(record.generation); record.generation = null; }
-          record.version = -1; record.renderId = null; record.geometries.delete(state);
-          if (!record.geometries.size) owners.delete(owner);
+          record.version = -1; record.renderId = null;
         }
         geometries.delete(geometry); source.removeEventListener?.('dispose', state.onDispose);
       };
@@ -405,7 +449,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     // Private owners over copy-on-write generations: nothing in this view
     // changes after capture. GPU storage views keep their live checks.
     if (!selected.some(source => source.gpu)) declareImmutableGeometrySource(geometry);
-    const view = {refs: 1, state, key, selected, generations,
+    const view = {refs: 1, operations: null, state, key, selected, generations,
       bytes: [...generations].reduce((sum, generation) => sum + generation.array.byteLength, 0), geometry};
     viewsOf.set(geometry, view);
     return view;
@@ -414,8 +458,8 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     dispose() {
       if (disposed) return; disposed = true;
       for (const state of [...geometries.values()]) state.onDispose();
-      for (const record of owners.values()) if (record.generation) drop(record.generation);
-      geometries.clear(); owners.clear();
+      for (const record of records) retireOwner(record);
+      geometries.clear();
     },
-    get diagnostics() { return Object.freeze({allocatedBytes, owners: owners.size, geometries: geometries.size, maxBytes}); }});
+    get diagnostics() { return Object.freeze({allocatedBytes, owners: records.size, geometries: geometries.size, maxBytes}); }});
 }

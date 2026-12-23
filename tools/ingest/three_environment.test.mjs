@@ -57,6 +57,48 @@ function setup(){
 }
 const code=c=>e=>e.code===`THREE_ENVIRONMENT_${c}`;
 
+for(const [cause,expected] of [
+  ['abort','ABORTED'],['dispose','SOURCE_DISPOSED'],['loss','DEVICE'],['change','PREPARE'],
+  ['validation','DEVICE'],['out-of-memory','DEVICE'],['rejected',null],['write',null],
+])test(`background upload retires private input once on ${cause}`,async t=>{
+  const {device,texture,loss,state}=setup(),gate=defer(),stop=new AbortController();
+  const failure=new Error('upload refused');
+  t.after(()=>gate.resolve(null));
+  device.popErrorScope=()=>{
+    const kind=state.scopes.pop();
+    if(cause===kind)return Promise.resolve({message:failure.message});
+    if(cause==='rejected' && kind==='validation')return Promise.reject(failure);
+    return gate.promise;
+  };
+  if(cause==='write')device.queue.writeTexture=()=>{throw failure;};
+  const result=api.uploadThreeEnvironmentSourceTexture(device,texture,{three:T,signal:stop.signal}).catch(e=>e);
+  assert.deepEqual(state.scopes,[]);
+  if(cause==='abort')stop.abort();
+  if(cause==='dispose')texture.dispose();
+  if(cause==='loss')loss.resolve({message:'gone'});
+  if(cause==='change'){texture.version++;gate.resolve(null);}
+  const error=await Promise.race([result,tick()]);
+  if(expected)assert.equal(error?.code,'THREE_ENVIRONMENT_'+expected);
+  else assert.equal(error,failure);
+  assert.equal(texture.listeners.size,0);
+  assert.equal(state.textures[0].destroyCount,1);
+  assert.equal(state.uploads.length,cause==='write'?0:1);
+  gate.reject(new Error('late scope failure'));
+  await tick();
+  assert.equal(state.textures[0].destroyCount,1);
+  assert.equal(state.filterCalls.length,0);
+});
+
+test('successful background upload transfers the temporary texture to the caller',async()=>{
+  const {device,state,texture,loss}=setup(),stop=new AbortController();
+  const result=await api.uploadThreeEnvironmentSourceTexture(device,texture,{three:T,signal:stop.signal});
+  assert.equal(result.texture,state.textures[0]);
+  assert.deepEqual(state.scopes,[]);assert.equal(texture.listeners.size,0);
+  stop.abort();texture.dispose();loss.resolve({message:'later'});await tick();
+  assert.equal(result.texture.destroyCount,0);
+  result.texture.destroy();
+});
+
 test('ready half HDR pixels reach one filter; only the filtered output remains owned',async()=>{
   const {state,texture,make}=setup(),before=texture.image.data.slice(),owner=await make(texture);
   assert.deepEqual(state.uploads[0].data,before);

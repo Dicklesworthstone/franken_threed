@@ -8,6 +8,7 @@ import SourceAttributes from '../../upstream/three.js/src/renderers/common/Attri
 import SourceGeometries from '../../upstream/three.js/src/renderers/common/Geometries.js';
 import SourceAttributeUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUAttributeUtils.js';
 import {createThreeNodeBundleGeometry} from './three_node_bundle_geometry.mjs';
+import {createThreeNodeAttributes} from './three_node_attributes.mjs';
 import {createGpuProgramGeometry, programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -33,9 +34,10 @@ function sourceOwner(t) {
   const attributes = new SourceAttributes(backend, info), manager = new SourceGeometries(attributes, info);
   t.after(() => { manager.dispose(); for (const buffer of device.buffers) buffer.destroy(); });
   return {device, manager, info,
-    render(geometry, renderId) {
+    render(geometry, renderId, nodeInputs = []) {
       info.render.calls = renderId;
-      manager.updateForRender({geometry, material: {wireframe: false}, getAttributes: () => Object.values(geometry.attributes)});
+      manager.updateForRender({geometry, material: {wireframe: false},
+        getAttributes: () => [...Object.values(geometry.attributes), ...nodeInputs]});
     },
     buffer(attribute) {
       const buffer = backend.get(attribute.isInterleavedBufferAttribute ? attribute.data : attribute).buffer;
@@ -137,6 +139,67 @@ test('a different geometry sharing an attribute retains its independent first di
   assert.equal(capture(original, candidate, 4).geometry.attributes.position.array[0], 5,
     'the alias first disposal still invalidates shared residency');
   assert.equal(restored.geometry.attributes.position.array[0], 3);
+});
+
+for (const shared of [false, true]) for (const generated of [null, 'initial', 'later'])
+test(`disposing a former vertex owner keeps detached bytes (shared=${shared}, node input=${generated})`, t => {
+  const source = sourceOwner(t), owner = histories(t), original = geometry(), candidate = original.clone();
+  const other = geometry(), alias = other.clone(), inputs = createThreeNodeAttributes(T), held = [];
+  const descriptor = {}, node = geometry().attributes.position, nodeCopy = node.clone();
+  const view = generated ? inputs.register(descriptor, candidate,
+    [{name: 'extra', attribute: nodeCopy, shared: true}]) : candidate;
+  t.after(() => { for (const packet of held) packet.release(); inputs.dispose(); });
+  function capture(a, b, id) {
+    source.render(a, id, generated && b === view ? [node] : []);
+    const packet = owner.capture(b, id); held.push(packet);
+    assertUploaded(source, a, packet.geometry);
+    return packet.geometry.attributes.position.array;
+  }
+  capture(original, generated === 'later' ? candidate : view, 1);
+  original.setAttribute('position', other.attributes.position);
+  candidate.setAttribute('position', alias.attributes.position);
+  const pending = capture(original, view, 2);
+  if (shared) capture(other, alias, 3);
+  for (const g of [original, candidate]) g.setAttribute('position', geometry().attributes.position);
+  capture(original, view, 4);
+  other.attributes.position.array[0] = alias.attributes.position.array[0] = 73;
+  node.array[0] = nodeCopy.array[0] = 9;
+  for (const g of [original, candidate]) { g.attributes.position.array[0] = 34; g.dispose(); }
+  assert.equal(capture(other, alias, 5)[0], 0, 'detached input still has its old upload');
+  assert.equal(capture(original, candidate, 6)[0], 34, 'current input is uploaded again');
+  if (generated) {
+    const a = geometry().setAttribute('position', node), b = geometry().setAttribute('position', nodeCopy);
+    assert.equal(capture(a, b, 7)[0], generated === 'initial' ? 9 : 0,
+      'only the initializing render object contributes node inputs to the disposal listener');
+  }
+  other.attributes.position.needsUpdate = alias.attributes.position.needsUpdate = true;
+  assert.equal(capture(other, alias, 8)[0], 73);
+  assert.equal(pending[0], 0);
+});
+
+for (const shared of [false, true])
+test(`disposing a former index owner preserves detached upload history (shared=${shared})`, t => {
+  const source = sourceOwner(t), owner = histories(t), original = geometry(true), candidate = original.clone();
+  const other = geometry(), alias = other.clone(), held = [];
+  t.after(() => { for (const packet of held) packet.release(); });
+  const capture = (a, b, id) => {
+    source.render(a, id);
+    const packet = owner.capture(b, id); held.push(packet);
+    assertUploaded(source, a, packet.geometry);
+    return packet.geometry.index.array;
+  };
+  const first = capture(original, candidate, 1);
+  other.setIndex(original.index); alias.setIndex(candidate.index);
+  if (shared) capture(other, alias, 2);
+  for (const value of [original, candidate]) value.setIndex(new T.BufferAttribute(new Uint32Array([2, 1, 0]), 1));
+  capture(original, candidate, 3);
+  other.index.array[0] = alias.index.array[0] = 1;
+  for (const value of [original, candidate]) { value.index.array[0] = 0; value.dispose(); }
+  assert.equal(capture(other, alias, 4)[0], 0, 'a detached index still has its previous resident bytes');
+  assert.equal(capture(original, candidate, 5)[0], 0, 'the current index gets a fresh residency');
+  other.index.needsUpdate = alias.index.needsUpdate = true;
+  assert.equal(capture(other, alias, 6)[0], 1);
+  assert.equal(first[0], 0, 'the first queued packet remains immutable');
 });
 
 test('a newly created renderer history observes its own first disposal', t => {

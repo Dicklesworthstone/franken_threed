@@ -30,6 +30,8 @@
  *   rendering something else.
  */
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
+import {GpuCanvasError} from './gpu_canvas.mjs';
+import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
@@ -1103,6 +1105,13 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         ...(loadRustCore ? {rustCore: {enumerable: true, get: () => this._rustUniformOwner?.getTelemetry() ??
           Object.freeze({enabled: true, initialized: false, component: 'program-uniform-allocation'})}} : {}),
       });
+      // Read each included adapter's counters on demand. The renderer retains
+      // no scene here, and a Rust allocation never counts as a loop update.
+      for (const key of ['transformBatchDiagnostics', 'eulerUpdateDiagnostics', 'instancedMatrixUpdateDiagnostics',
+        'marchingCubesDiagnostics']) {
+        const read = Object.getOwnPropertyDescriptor(classOptions, key)?.value;
+        if (typeof read === 'function') Object.defineProperty(this.info.f3d, key, {value: read});
+      }
       this._renderUid = 0;
       const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
         enabled: () => this._backend?.trackTimestamp === true, signal: this._targetLifetime.signal, warn: THREE.warnOnce});
@@ -1213,10 +1222,13 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       if (this.isWebGPURenderer && ![THREE.UnsignedByteType, THREE.HalfFloatType, THREE.FloatType].includes(this._outputBufferType))
         fail('UNSUPPORTED', 'Output buffers require unsigned-byte, half-float or float texture storage');
       const signal = this._targetLifetime.signal;
-      let rejectStopped;
+      let rejectStopped, releaseInitLoss, initLoss;
       const stopped = new Promise((_, reject) => { rejectStopped = reject; });
       stopped.catch(() => {});
-      const live = () => { if (signal.aborted) throw signal.reason; };
+      const live = () => {
+        if (signal.aborted) throw signal.reason;
+        if (initLoss) throw initLoss;
+      };
       const abort = () => rejectStopped(signal.reason);
       const wait = promise => Promise.race([promise, stopped]);
       signal.addEventListener('abort', abort, {once: true});
@@ -1260,6 +1272,15 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         live();
       }
       if (this.isWebGPURenderer) this._releaseDeviceEvents = observeRendererDevice(this, this._device);
+      // A canvas session has not yet subscribed while the shared Wasm module
+      // or the visual pipeline loads. Stop only this renderer's wait. The
+      // source event handler can be replaced and need not dispose the owner.
+      const lost = this._device.lost;
+      if (lost?.then) {
+        const stop = error => { initLoss = error; rejectStopped(error); };
+        releaseInitLoss = subscribeGpuDeviceLoss(lost,
+          info => stop(new GpuCanvasError('DEVICE_LOST', info?.message ?? 'Device lost')), stop);
+      }
       let sharedWasm;
       if (loadRustCore) {
         sharedWasm = await wait(loadRustCore());
@@ -1312,7 +1333,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           shaderF16: resolvedVisualPreset.isParity ? false : shaderF16,
         }).then(
           vp => {
-            if (signal.aborted || this._disposed) {
+            if (signal.aborted || this._disposed || initLoss) {
               vp.dispose();
               return null;
             }
@@ -1350,7 +1371,10 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); }
         }
         throw signal.aborted ? signal.reason : error;
-      } finally { signal.removeEventListener('abort', abort); }
+      } finally {
+        releaseInitLoss?.();
+        signal.removeEventListener('abort', abort);
+      }
     }
     /** Canvas sessions present native source output quads or direct linear
      * draws. Native working color/depth history belongs to the source target

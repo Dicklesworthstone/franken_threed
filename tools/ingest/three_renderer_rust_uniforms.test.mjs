@@ -226,6 +226,32 @@ test('missing runtime ABI fails initialization before a renderer can publish fra
   assert.equal(f.device.submissions.length, 0);
 });
 
+for (const family of ['node', 'essl'])
+test(`${family} device loss interrupts a pending shared runtime without cancelling a replacement renderer`, async t => {
+  let resolve;
+  const shared = new Promise(value => { resolve = value; });
+  const f = fixture(t, family, () => shared), replacement = fixture(t, family, () => shared);
+  const losses = [];
+  let destroyed = 0;
+  f.device.destroy = () => destroyed++;
+  f.renderer.onDeviceLost = info => losses.push(info);
+  const pending = f.renderer.init(), ready = replacement.renderer.init();
+  let failure;
+  pending.catch(error => { failure = error; });
+  f.device.lose();
+  // Only microtasks are needed for the loss notification and cleanup. Leave
+  // the shared initializer unresolved until the old owner has actually exited.
+  await new Promise(done => setImmediate(done));
+  assert.equal(failure?.code, 'GPU_CANVAS_DEVICE_LOST');
+  assert.deepEqual(losses.map(info => info.message), family === 'node' ? ['removed'] : []);
+  resolve(await runtime());
+  await ready;
+  assert.equal(destroyed, 0);
+  assert.equal(f.device.submissions.length, 0);
+  assert.equal(f.renderer.info.f3d.rustCore.initialized, false);
+  assert.equal(replacement.renderer.info.f3d.rustCore.initialized, true);
+});
+
 test('GPU callbacks remain live while runtime initialization is pending', async t => {
   let resolve;
   const f = fixture(t, 'node', () => new Promise(value => { resolve = value; }));

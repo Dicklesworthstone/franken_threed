@@ -74,6 +74,35 @@ test('a capture reports only the bytes it uploaded, once; resident generations r
   for (const lease of [first, resident, kept, mutated, viewA, viewB]) lease.release();
 });
 
+test('draws share operations only for the same view and retire their own holds', t => {
+  const owner = histories(t), source = geometry();
+  const first = owner.capture(source, 1), second = owner.capture(source, 2), held = second.retain();
+  for (const op of ['recordReads', 'retain', 'refreshUploaded', 'refreshStorage']) {
+    assert.equal(first[op], second[op], op);
+    assert.equal(second[op], held[op], op);
+  }
+  assert.equal(second.takeUploadedBytes(), 0);
+  assert.equal(first.takeUploadedBytes(), 36);
+  const {release} = first;
+  release(); release(); second.release();
+  source.attributes.position.array[0] = 8;
+  source.attributes.position.needsUpdate = true;
+  const next = owner.capture(source, 3), refreshed = held.refreshUploaded();
+  assert.equal(held.geometry.attributes.position.array[0], 0);
+  assert.equal(refreshed.geometry.attributes.position.array[0], 8);
+  assert.equal(refreshed.retain, next.retain);
+  assert.notEqual(held.retain, next.retain);
+  assert.equal(refreshed.takeUploadedBytes(), 0);
+  assert.equal(next.takeUploadedBytes(), 36);
+  source.dispose();
+  assert.equal(owner.diagnostics.allocatedBytes, 72);
+  held.release();
+  assert.throws(first.retain, {code: 'THREE_NODE_BUNDLE_GEOMETRY_RELEASED'});
+  assert.equal(owner.diagnostics.allocatedBytes, 36);
+  refreshed.release(); next.release();
+  assert.equal(owner.diagnostics.allocatedBytes, 0);
+});
+
 test('source version increases, partial ranges and DynamicDrawUsage obey one upload per render', t => {
   const owner = histories(t), source = geometry(), attribute = source.attributes.position;
   attribute.addUpdateRange(0, 1);

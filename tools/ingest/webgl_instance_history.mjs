@@ -332,18 +332,41 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       if (!writeSpan) retained.add(array);
       sink(array, partial && residentRevision === previous.revision ? ranges : null);
     }
-    if (!previous) {
-      const charge = {ref: new WeakRef(attribute), bytes: array.byteLength};
+    let charge = byOwner.get(attribute);
+    if (!previous && !charges.has(charge)) {
+      charge = {ref: new WeakRef(attribute), bytes: array.byteLength};
       charges.add(charge); byOwner.set(attribute, charge); bytes += charge.bytes;
       finalizer.register(attribute, charge, charge);
     }
     const current = {array, version: previous?.version ?? -1, revision: ++revision};
+    const creating = current.version === -1;
     histories.set(attribute, current);
     if (partial) attribute.clearUpdateRanges();
-    // As in WebGLAttributes, writes survive a throwing callback, but that
-    // upload version is acknowledged only after the callback returns.
-    callback?.();
-    current.version = attribute.version;
+    // r186 publishes a new buffer only after onUpload returns, whereas an
+    // update writes to the existing buffer before invoking the callback.
+    try {
+      callback?.();
+      current.version = attribute.version;
+    } catch (error) {
+      if (creating && histories.get(attribute) === current) {
+        if (previous) histories.set(attribute, previous);
+        else { histories.delete(attribute); byOwner.delete(attribute); retire(charge); }
+      }
+      throw error;
+    }
+    const nested = histories.get(attribute);
+    if (nested && nested !== current && byOwner.get(attribute) === charge) {
+      if (creating) histories.set(attribute, current);
+      else {
+        // A nested update changed the same source buffer. Bring this
+        // destination up to date without sampling unrequested CPU edits.
+        const accepted = {...nested, version: current.version};
+        histories.set(attribute, accepted);
+        const receipt = result(accepted, writeSpan);
+        sink(accepted.array);
+        return receipt;
+      }
+    }
     return result(current, writeSpan);
   }
   return {

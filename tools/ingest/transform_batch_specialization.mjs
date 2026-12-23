@@ -183,8 +183,11 @@ export function specializeTransformBatch(source,{runtimeModule,matrixSource,maxM
     // expression and call remain the sole effectful fallback, at the same index.
     const prefix='if ('+enabled+') {const '+consumed+'='+span+'(this,children,force,'+token+','+JSON.stringify(methodName)+','+index+','+length+');'+
       'if ('+consumed+'<0) '+enabled+'=false;else if ('+consumed+'>0) {'+index+'+='+consumed+'-1;continue;}}\n';
-    return 'if (!'+attempt+'(this,children,force,'+token+','+JSON.stringify(methodName)+')) {let '+enabled+'=true;\n'+
-      source.slice(loop.start,loop.body.start+1)+prefix+source.slice(loop.body.start+1,loop.end)+'\n}';
+    // Split around source barriers only. A failed kernel must not immediately
+    // retry the same rows through another ABI before executing the source.
+    return '{let '+enabled+'='+attempt+'(this,children,force,'+token+','+JSON.stringify(methodName)+');'+
+      'if ('+enabled+'<=0) {'+enabled+'='+enabled+'===0;\n'+
+      source.slice(loop.start,loop.body.start+1)+prefix+source.slice(loop.body.start+1,loop.end)+'\n}}';
   }
   edits.push({start:loop.start,end:loop.end,text:segmentedLoop(loop,'updateMatrixWorld')});
   edits.push({start:selectiveLoop.start,end:selectiveLoop.end,text:segmentedLoop(selectiveLoop,'updateWorldMatrix')});

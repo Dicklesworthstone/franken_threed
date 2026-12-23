@@ -189,6 +189,7 @@ export function createThreeNodeAttributes(three, {maxBytes = 64 * 1024 * 1024, f
       get drawRange() { return geometry.drawRange; }, morphAttributes: geometry.morphAttributes,
       isInstancedBufferGeometry: geometry.isInstancedBufferGeometry === true};
     generatedViews.set(view, {listeners: new Set(),
+      nodeInputs: sources.filter(source => source.shared && !source.gpu).map(source => new WeakRef(source.owner)),
       privateInputs: new Set([...privateOwners.values()].map(target => target.owner))});
     views.set(descriptor, {sources, privateOwners, gpuSources, view});
     return view;

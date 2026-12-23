@@ -26,6 +26,7 @@
  * See THREE_SCENE.md for the supported source and preparation contract.
  */
 import {createGpuAnimationRenderer} from './animation_render.mjs';
+import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createSurfaceBackdrop} from './visual_preset.mjs';
 import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
@@ -933,6 +934,7 @@ export async function createGpuThreeScene(device,scene,{
   // Renderer registration still retires its private resources if it resolves late.
   let rejectStopped;
   const stopped=new Promise((_,reject)=>{rejectStopped=reject;});stopped.catch(()=>{});
+  const wait = work => waitForGpuWork(work, stopped);
   const vp=new three.Matrix4(),clip=new three.Matrix4(),frustum=new three.Frustum(),center=new three.Vector3();
   // One numeric row per fitted caster, independent of object identity.
   // Translation and local sphere edits always use the current values.
@@ -2479,7 +2481,7 @@ export async function createGpuThreeScene(device,scene,{
   // the residencies only they hold.
   async function evictRetired(next){
     if(!retired.size)return false;
-    await Promise.race([bridge.whenIdle(),stopped]);live();
+    await wait(bridge.whenIdle());live();
     const keep=new Set([...entries,...next].map(e=>e.programGeometry).filter(Boolean));
     for(const entry of retired.keys())entry.mesh.dispose();
     retired=new Map();
@@ -2554,11 +2556,11 @@ export async function createGpuThreeScene(device,scene,{
       // A later object can register a shared instance-morph Source during the
       // scan. Earlier aliases then belong to that same borrowed history.
       textureOwner?.prepare([...owned].filter(texture=>!textures.has(texture)),{initialize:true});
-      await Promise.race([textureBindings.prepare(),stopped]);live();
+      await wait(textureBindings.prepare());live();
       preparedShadowMode=programShadowMode;
       if(programShadowMode||passMaterialFrame?.shadowOnly){
         const camera=passMaterialFrame?.shadowFrame?.camera??programCamera??new three.Camera();
-        await Promise.race([programShadows().prepare(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer()),stopped]).catch(shadowBoundary);live();
+        await wait(programShadows().prepare(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer())).catch(shadowBoundary);live();
       }
       if(passMaterialFrame?.shadowOnly){
         textureOwner?.update(owned);retainTextures(owned);
@@ -2566,9 +2568,9 @@ export async function createGpuThreeScene(device,scene,{
       }
       // PMREM sources are owned textures now; generate their cube-UV targets
       // before the descriptions that bind them.
-      for(const source of pmremRequests)if(!pendingTextures.has(source)){await Promise.race([pmrem().generate(source),stopped]);live();}
-      for(const source of cubeRequests)if(!pendingTextures.has(source)){await Promise.race([pmrem().convert(source),stopped]);live();}
-      for(const source of sceneRequests){await Promise.race([pmrem().generateScene(source),stopped]);live();}
+      for(const source of pmremRequests)if(!pendingTextures.has(source)){await wait(pmrem().generate(source));live();}
+      for(const source of cubeRequests)if(!pendingTextures.has(source)){await wait(pmrem().convert(source));live();}
+      for(const source of sceneRequests){await wait(pmrem().generateScene(source));live();}
       const nodes=graph(),next=[];
       const selShadow=shadowEnabled?resolveShadowSelection(nodes,null):{light:null,plan:null};
       const selected=selShadow.light,prepStagingPlan=selShadow.plan;
@@ -2610,7 +2612,7 @@ export async function createGpuThreeScene(device,scene,{
           signature=programSignature((native?programGeometrySnapshot:programSupport.geometrySnapshot)(gpu,device),native,item.desc.options.topology);
           let entry=lookup.get(item.key)?.get(item.material)?.find(e=>!e.mesh.disposed&&e.programGeometry===gpu&&e.signature===signature&&same(e.structural,item.desc.structural));
           if(!entry){
-            const mesh=await Promise.race([renderer.addMesh(gpu,item.desc.options),stopped]);
+            const mesh=await wait(renderer.addMesh(gpu,item.desc.options));
             entry={key:item.key,geometry:item.geometry,instanceSource:null,instanceSignature:null,material:item.material,structural:item.desc.structural,
               topology:item.desc.options.topology,signature,deformation:null,mesh,programGeometry:gpu,programSource:item.programSource,nodeProgram:native};created.push(entry);live();
           }
@@ -2673,13 +2675,13 @@ export async function createGpuThreeScene(device,scene,{
           const surface=deformation?{indices:deformation.surface.indices,texCoords:deformation.surface.texCoords,
             vertexColors:item.desc.options.vertexColors?deformation.surface.vertexColors:null,
             ...(item.desc.options.mapChannels?uvApi.threeDeformedMapCoordinates(item.desc.options.mapChannels,deformation.surface):{})}:{};
-          const mesh=await Promise.race([renderer.addMesh(gpu,{...item.desc.options,...item.desc.values,...item.desc.coat,...surface,...(instanceGpu?{instances:instanceGpu}:{})}),stopped]);
+          const mesh=await wait(renderer.addMesh(gpu,{...item.desc.options,...item.desc.values,...item.desc.coat,...surface,...(instanceGpu?{instances:instanceGpu}:{})}));
           entry={key:item.key,geometry:item.geometry,instanceSource:item.instanceSource,instanceSignature:item.instanceSignature,
             material:item.material,structural:item.desc.structural,topology:item.desc.options.topology,signature,deformation,mesh};created.push(entry);live();
         }
         next.push(entry);
       }
-      if(transmissionOwner?.pending){await Promise.race([transmissionOwner.prepare(),stopped]);live();}
+      if(transmissionOwner?.pending){await wait(transmissionOwner.prepare());live();}
       // Reuse a frozen map and existing caster registrations across unrelated
       // preparation. Only source light/camera/extent replacement allocates a map.
       // Charge the old map until its last submitted use has drained.
@@ -2724,7 +2726,7 @@ export async function createGpuThreeScene(device,scene,{
               ...(values.uvTransform?{uvTransform:values.uvTransform}:{}),...surface,
               ...(coverage&&textureTransforms&&entry.deformation?uvApi.threeDeformedMapCoordinates(baseChannels,entry.deformation.surface):{}),
               ...(entry.instanceSource?{instances:instances.get(entry.instanceSource)}:{})};
-            caster=await Promise.race([nextShadow.addMesh(gpu,depth,Boolean(entry.deformation)),stopped]);createdCasters.push(caster);live();
+            caster=await wait(nextShadow.addMesh(gpu,depth,Boolean(entry.deformation)));createdCasters.push(caster);live();
           }
           // A solid rigid caster has no texture, lighting or paint inputs to
           // depth. Keep just the fixed side and binding for the shadow pass.
@@ -2761,12 +2763,11 @@ export async function createGpuThreeScene(device,scene,{
               try{
                 let buildOpts;
                 if(wantBgDerived){
-                  uploadedBg=await Promise.race([
+                  uploadedBg=await wait(
                     environmentApi.uploadThreeEnvironmentSourceTexture(device,bgScene.background,{
                       three,maxPixels:environmentOptions.maxPixels,signal:deformationLifetime.signal,
                     }),
-                    stopped,
-                  ]);
+                  );
                   live();
                   buildOpts={
                     mode:autoIblMode,
@@ -2800,7 +2801,7 @@ export async function createGpuThreeScene(device,scene,{
                   if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
                   pendingAutoIbl=value;return value;
                 });
-                const built=await Promise.race([construction,stopped]);live();
+                const built=await wait(construction);live();
                 nextAutoIbl=built;
                 nextAutoIblBgSignature=wantBgDerived?uploadedBg.signature:null;
                 if(uploadedBg){
@@ -2827,7 +2828,7 @@ export async function createGpuThreeScene(device,scene,{
                 if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
                 pendingEnvironment=value;return value;
               });
-            nextEnvironment=await Promise.race([construction,stopped]);live();
+            nextEnvironment=await wait(construction);live();
           }
         }
       }
@@ -2844,7 +2845,7 @@ export async function createGpuThreeScene(device,scene,{
               if(disposed||terminal){value.dispose();throw terminal??new ThreeSceneError('DISPOSED','Source scene is disposed');}
               pendingBackground=value;return value;
             });
-          nextBackground=await Promise.race([construction,stopped]);live();
+          nextBackground=await wait(construction);live();
         }
       }
       // Retirement must not reject a preceding submitted draw's dependency
@@ -4976,7 +4977,7 @@ export async function createGpuThreeScene(device,scene,{
       backgroundBytes:(backgroundOwner?.allocatedBytes??0)+(pendingBackground?.allocatedBytes??0),backgroundPasses,
       colorPasses:backgroundEnabled?backgroundColorPasses:shadowEnabled||environmentEnabled||fogEnabled?(renderer?.colorPassCount??0):null,
       bundles:renderer?.bundleDiagnostics??null});},
-    async whenIdle(fence){live();try{let qDone;const qFence=fence?.device===device?fence:{device,get done(){return (qDone??=device.queue.onSubmittedWorkDone());}};await Promise.race([Promise.all([renderer.whenIdle(qFence),programShadowOwner?.whenIdle(qFence),transmissionOwner?.whenIdle(qFence),textureOwner?.whenIdle(qFence),batchHistoryValidation,shadowOwner?.whenIdle(qFence),pendingShadow?.whenIdle(qFence),environmentOwner?.whenIdle(qFence),pendingEnvironment?.whenIdle(qFence),autoIblOwner?.whenIdle(qFence),pendingAutoIbl?.whenIdle(qFence),backgroundOwner?.whenIdle(qFence),pendingBackground?.whenIdle(qFence),...[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].map(g=>g.whenIdle(qFence))]),stopped]);live();return bridge;}catch(error){return failed(error);}},
+    async whenIdle(fence){live();try{let qDone;const qFence=fence?.device===device?fence:{device,get done(){return (qDone??=device.queue.onSubmittedWorkDone());}};await wait(Promise.all([renderer.whenIdle(qFence),programShadowOwner?.whenIdle(qFence),transmissionOwner?.whenIdle(qFence),textureOwner?.whenIdle(qFence),batchHistoryValidation,shadowOwner?.whenIdle(qFence),pendingShadow?.whenIdle(qFence),environmentOwner?.whenIdle(qFence),pendingEnvironment?.whenIdle(qFence),autoIblOwner?.whenIdle(qFence),pendingAutoIbl?.whenIdle(qFence),backgroundOwner?.whenIdle(qFence),pendingBackground?.whenIdle(qFence),...[...geometries.values(),...programGpus(),...instances.values(),...deformations.values(),...pendingDeformations].map(g=>g.whenIdle(qFence))]));live();return bridge;}catch(error){return failed(error);}},
     dispose(){if(busy&&!preparing)fail('REENTRANT','Cannot dispose during source submission');if(!disposed){disposed=true;rejectStopped(new ThreeSceneError('DISPOSED','Source scene bridge is disposed'));release();}},
   });
   try{
@@ -4995,6 +4996,6 @@ export async function createGpuThreeScene(device,scene,{
       if(fogEnabled)renderer=fogApi.withThreeFogReceivers(renderer,renderOptions.maxDraws??1024);
       return renderer;
     });
-    await Promise.race([construction,stopped]);live();await prepare({...(initialOverride===undefined?{}:{overrideMaterial:initialOverride}),nodeFrame:initialNodeFrame,backgroundState:initialBackgroundState,materialFrame:initialMaterialFrame,excludedObjects:initialExcludedObjects});return bridge;
+    await wait(construction);live();await prepare({...(initialOverride===undefined?{}:{overrideMaterial:initialOverride}),nodeFrame:initialNodeFrame,backgroundState:initialBackgroundState,materialFrame:initialMaterialFrame,excludedObjects:initialExcludedObjects});return bridge;
   }catch(error){textureState.current=textureUses.inputs=null;disposed=true;release();throw error;}
 }

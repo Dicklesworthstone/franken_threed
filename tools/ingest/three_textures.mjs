@@ -28,7 +28,7 @@
  * textures use their separate owner; external depth borrows native storage.
  * See THREE_TEXTURES.md for source-state, color, bounds and completion contracts.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 import {foldToksvigNormalVarianceMips, generateCoveragePreservingAlphaMips} from './asset_conditioning.mjs';
 
 export class ThreeTextureError extends Error {
@@ -1887,8 +1887,8 @@ export function createGpuThreeTextures(device,{
     },
     get disposed(){return disposed;},get failed(){return terminal!==null;},
     get diagnostics(){return Object.freeze({...stats,textureBytes,textures:residents.size,resources:[...sources.values()].reduce((n,m)=>n+m.size,0)});},
-    get validation(){live();return Promise.race([pending,stopped]).then(()=>{live();});},
-    async whenIdle(fence){live();try{const done=fence?.device===device?fence.done:device.queue.onSubmittedWorkDone();await Promise.race([Promise.all([pending,done]),stopped]);live();return api;}catch(e){if(!disposed)stop(e);throw e;}},
+    get validation(){live();return waitForGpuWork(pending,stopped).then(()=>{live();});},
+    async whenIdle(fence){live();try{const done=fence?.device===device?fence.done:device.queue.onSubmittedWorkDone();await waitForGpuWork(Promise.all([pending,done]),stopped);live();return api;}catch(e){if(!disposed)stop(e);throw e;}},
     dispose(){if(busy)fail('REENTRANT','Cannot dispose during upload');if(!disposed){disposed=true;release();rejectStop(new ThreeTextureError('DISPOSED','Texture owner is disposed'));}},
   });
   if(!device?.limits||!Number.isSafeInteger(device.limits.maxTextureDimension2D)||typeof device.createTexture!=='function'||

@@ -10,7 +10,7 @@ const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap
 const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
 const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 const registeredClasses=new WeakMap(),registeredConstructors=new WeakMap();
-let rustTransformBatch=null;
+let rustTransformBatch=null,rustAutomaticTransforms=null;
 const own=(object,key)=>{const d=descriptor(object,key);return d && ownKey(d,'value')?d:null;};
 const data=(object,key)=>own(object,key)?.value;
 const nodeKinds=['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh',
@@ -45,14 +45,16 @@ export function createTransformBatchDispatch(base64,stride,maxMemoryPages,Matrix
 export function installRustTransformBatch(wasm){
   const entry=wasm?.f3d_update_transform_batch;
   if(typeof entry!=='function')return false;
-  if(rustTransformBatch && rustTransformBatch!==entry)
+  const automatic=wasm.f3d_update_automatic_transforms;
+  const compact=typeof automatic==='function'?automatic:null;
+  if(rustTransformBatch && (rustTransformBatch!==entry || rustAutomaticTransforms!==compact))
     throw new Error('TRANSFORM_BATCH_RUNTIME: one application runtime must own transform execution');
-  rustTransformBatch=entry;
+  rustTransformBatch=entry;rustAutomaticTransforms=compact;
   return true;
 }
 function rustKernel(record){
-  let workspace=null;
-  const entry=rustTransformBatch;
+  let workspace=null,inputs=null;
+  const entry=rustTransformBatch,compact=rustAutomaticTransforms;
   function evaluate(state,parent,count,force){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // wasm-bindgen copies both inputs and returns an owned result. No public
@@ -64,6 +66,24 @@ function rustKernel(record){
   }
   function run(state,parent,count,force){
     state.set(evaluate(state,parent,count,force));
+  }
+  function runAutomatic({state,parent,count}){
+    if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
+    // Both matrices are overwritten. Send only TRS and the preorder parent,
+    // then restore the same cache slots used for sparse updates and repair.
+    if(inputs?.length!==count*11)inputs=new F64(count*11);
+    for(let i=0;i<count;i++){
+      const from=i*record.stride,to=i*11;
+      for(let j=0;j<10;j++)inputs[to+j]=state[from+3+j];
+      inputs[to+10]=state[from+45];
+    }
+    const result=apply(compact,undefined,[inputs,parent]);
+    if(!(result instanceof F64) || result.length!==count*32)
+      throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
+    for(let i=0;i<count;i++){
+      const from=i*32,to=i*record.stride+13;
+      for(let j=0;j<32;j++)state[to+j]=result[from+j];
+    }
   }
   function runSparse({entries,state,parent,force}){
     // All rows are automatic. The first changed branch can use the ABI's
@@ -103,7 +123,7 @@ function rustKernel(record){
     }
     return rows.length;
   }
-  return {rust:true,run,runSparse,reserveF64(length,parentLength){
+  return {rust:true,run,runSparse,runAutomatic:compact&&runAutomatic,reserveF64(length,parentLength){
     if(length%record.stride || length/record.stride>record.maxRows || parentLength!==16)return null;
     if(!workspace || workspace.views[0].length!==length){
       const state=new F64(length),parent=new F64(16);
@@ -219,7 +239,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   // Full transactions retain their single, exactly sized typed allocation.
   let state=partial?[]:null;
   let workspace,canReuse=false,changed=0;
-  let allAutomatic=!partial;
+  let allAutomatic=!partial,pivotFree=true;
   const match={unchanged:false};
   function prepare(entry,i,entries){
     const child=entry.child;
@@ -255,6 +275,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
       if(match.unchanged && state[offset+47]!==hasPivot)match.unchanged=false;
       state[offset+47]=hasPivot;
       if(hasPivot){
+        pivotFree=false;
         if(!vector(pivot.value,xyz,state,offset+48,references,match))return null;
       }
     }else{
@@ -311,7 +332,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   // the first. Keep the original dense transaction for busy frames.
   const sparse=canReuse && allAutomatic && changed<count && (!record.kernel.rust || changed*2<=count);
   return {workspace,state,parent:parentState,entries,count:sparse?changed:count,end:tree.end,
-    force:force===true?1:0,allAutomatic,sparse};
+    force:force===true?1:0,allAutomatic,pivotFree,sparse};
 }
 function kernel(record){
   if(!record.attempted){
@@ -350,7 +371,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   // A partial run or late refusal can overwrite scratch before returning.
   const previous=record.cacheOwner===stats?record.cachedWorkspace:null;
   record.cachedWorkspace=null;record.cacheOwner=null;
-  let prepared,runtime,rustRows;
+  let prepared,runtime,rustRows,compact=false;
   try{
     prepared=input(record,owner,children,force,methodName,start,end,partial,previous);
     if(!prepared)return fallback('TRANSFORM_BATCH_GUARD');
@@ -361,6 +382,9 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
     if(prepared.count){
       if(runtime.rust && prepared.sparse)rustRows=runtime.runSparse(prepared);
+      else if(runtime.rust && runtime.runAutomatic && prepared.allAutomatic && prepared.pivotFree){
+        runtime.runAutomatic(prepared);compact=true;
+      }
       else if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force,prepared.sparse?1:0);
       else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force,0);
     }
@@ -394,6 +418,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   if(prepared.count && runtime.rust){
       stats.rustWasmCalls=(stats.rustWasmCalls??0)+1;
       stats.rustObjects=(stats.rustObjects??0)+prepared.count;
+      if(compact)stats.rustAutomaticObjects=(stats.rustAutomaticObjects??0)+prepared.count;
       if(rustRows>prepared.count)stats.rustParentRows=(stats.rustParentRows??0)+rustRows-prepared.count;
       stats.implementationOwner='rust-wasm-f3d-scene';
   }
@@ -403,8 +428,9 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   stats.lastFailure=null;
   return partial?prepared.end-start:1;
 }
+/** 1 publishes the batch, 0 permits smaller spans, -1 keeps the source loop. */
 export function tryTransformBatch(owner,children,force,token,methodName='updateMatrixWorld'){
-  return transaction(owner,children,force,token,methodName,0,undefined,false)>0;
+  return transaction(owner,children,force,token,methodName,0,undefined,false);
 }
 /** Number of complete source siblings committed; zero retains this child, and
  * -1 keeps the remainder of this source loop after a runtime/platform failure. */

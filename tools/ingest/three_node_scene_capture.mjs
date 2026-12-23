@@ -19,6 +19,7 @@ import {inspectThreeDeformation, ThreeDeformationError} from './three_deformatio
 const fail = (code, message) => { throw new ThreeNodeProgramError(code, message); };
 // Only an empty list owns no leases and can be shared across draws and frames.
 const NO_RESOURCES = Object.freeze([]);
+const NO_CHILDREN = Object.freeze([]);
 const mapResources = (list, capture) => list.length ? Object.freeze(list.map(capture)) : NO_RESOURCES;
 const integer = value => Number.isSafeInteger(value) && value >= 0;
 const transmissive = material => material.transmission > 0 || material.transmissionNode?.isNode === true;
@@ -83,7 +84,7 @@ const litMaterial = material => material?.isMaterial === true && material.lights
 // Fixed shadow preparation has its own caster traversal and upload history.
 // Admit ordinary source scenes before their first upload instead of capturing
 // only the camera-visible color list or migrating already GPU-visible bytes.
-function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visibility, preferFixedVisualPipeline = false) {
+function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, preferFixedVisualPipeline = false) {
   // Inspect only source participants, never nested application annotations.
   // Accessors keep the existing route and its original observation count.
   const dataOnly = object => object !== null && typeof object === 'object' &&
@@ -103,8 +104,7 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, hierarchy, visi
   const containers = new Set([three.Scene, three.Group, three.Object3D, three.PerspectiveCamera, three.OrthographicCamera]
     .map(Source => Source.prototype));
   const history = fixedAttributeHistory.get(renderer), shadows = [];
-  for (const object of hierarchy.keys()) {
-    if (!visibility.get(object)) continue;
+  for (const object of activeObjects) {
     if (!dataOnly(object) || !dataOnly(object.layers) || dataProperty(object.layers, 'test') !== three.Layers.prototype.test) return false;
     const source = Object.getPrototypeOf(object);
     const mask = dataProperty(object.layers, 'mask');
@@ -302,14 +302,21 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // The source projects only objects whose complete ancestor chain is visible.
   while (stack.length) {
     const object = stack.pop();
-    if (!(object instanceof three.Object3D) || hierarchy.has(object) || !Array.isArray(object.children))
+    if (!(object instanceof three.Object3D) || hierarchy.has(object))
       fail('GRAPH', 'Expected an acyclic source Object3D hierarchy');
-    if (hierarchy.size + stack.length + object.children.length >= maxNodes)
+    const source = object.children;
+    if (!Array.isArray(source)) fail('GRAPH', 'Expected an acyclic source Object3D hierarchy');
+    const count = source.length;
+    if (hierarchy.size + stack.length + count >= maxNodes)
       fail('LIMIT', 'Native scene traversal exceeds its node budget');
-    const children = object.children.slice(); hierarchy.set(object, children);
-    for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+    // r186 reads indices in order. Calling children.slice() can run user
+    // code through a replaced method, constructor or Symbol.species.
+    const children = count ? new Array(count) : NO_CHILDREN;
+    for (let i = 0; i < count; i++) children[i] = source[i];
+    hierarchy.set(object, children);
+    for (let i = count - 1; i >= 0; i--) stack.push(children[i]);
   }
-  const visibility = new Map(), excludedObjects = new Set();
+  const visibility = new Map(), excludedObjects = new Set(), activeObjects = [], lightCandidates = [];
   const bundleMembers = new Map(), bundleObjects = new Set(), bundleSelections = [];
   let matricesUpdated = sourceMatricesUpdated, lodCaptured = false;
   const updateMatrices = () => {
@@ -323,9 +330,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   while (pendingVisibility.length) {
     const {object, parentVisible, parentBundle = null, suppressed = false} = pendingVisibility.pop();
     let bundle = parentBundle, blocked = suppressed;
-    if (bundles && object.isBundleGroup === true) { bundleObjects.add(object); objects.add(object); }
+    // The fixed renderer still needs to know about hidden lights. Recorded
+    // bundle subtrees, however, are never projected into either light list.
+    if (!suppressed) lightCandidates.push(object);
+    const isBundle = !suppressed && bundles && object.isBundleGroup === true;
+    if (isBundle) { bundleObjects.add(object); objects.add(object); }
     const active = !blocked && (object === backgroundMesh || parentVisible && object.visible !== false);
-    if (bundles && active && object.isBundleGroup === true) {
+    if (active && isBundle) {
       if (bundle) blocked = true; // The pinned backend does not execute nested bundles.
       else {
         bundle = bundles.select(object, camera, renderer.getRenderTarget?.() ?? null,
@@ -335,6 +346,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     if (bundle) { bundleMembers.set(object, bundle); bundleObjects.add(object); objects.add(object); }
     visibility.set(object, active);
+    // Same preorder as hierarchy. Warm bundle descendants are refreshed
+    // from recorded draws and need no further projection feature scans.
+    if (active) activeObjects.push(object);
     if (!active || blocked) { excludedObjects.add(object); objects.add(object); }
     // LOD mutates child visibility during source projection. Run it once before
     // admitting those children, then retain that selection through preparation.
@@ -372,8 +386,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   };
   const authoredLight = object => object.isLight === true && (nativeLightRegistration(object) ||
     object.colorNode || object.isSpotLight === true && object.map);
-  const projectedLights = new Set([...hierarchy.keys()].filter(object => object.isLight === true &&
-    visibility.get(object) && !bundleMembers.has(object) && object.layers.test(camera.layers)));
+  const projectedLights = new Set(activeObjects.filter(object => object.isLight === true &&
+    !bundleMembers.has(object) && object.layers.test(camera.layers)));
   for (const object of extraLights) projectedLights.add(object);
   // A fixed draw has already selected the source shader without an
   // environment. A later envMap assignment alone does not rebuild it.
@@ -402,7 +416,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     projectedLights.size > 8 && (!preferFixedVisualPipeline || extraLights.length || [...projectedLights].some(authoredLight)));
   // Disabled source lighting gives the native LightsNode an empty list.
   // Exclude the same lights from fixed snapshots and later scene traversal.
-  const nativeLights = new Set([...hierarchy.keys(), ...extraLights].filter(object =>
+  for (const light of extraLights) lightCandidates.push(light);
+  const nativeLights = new Set(lightCandidates.filter(object =>
     (!lightingEnabled || nativeManyLightScene) && object.isLight === true ||
     object.isLightProbe === true || object.isLightProbeGrid === true || object.isRectAreaLight === true || authoredLight(object)));
   const selectedLight = object => !shadowPass && lightingEnabled && projectedLights.has(object);
@@ -439,7 +454,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // shadows, authored shadow graphs and point-light cubes opt the complete scene into native compilation. Mixed material
   // classes then fail at the compiler instead of creating a second shadow map.
   const nativeShadowScene = !shadowPass && renderer?.shadowMap?.enabled === true &&
-    [...hierarchy.keys()].some(object => visibility.get(object) && object !== backgroundMesh &&
+    activeObjects.some(object => object !== backgroundMesh &&
       ((object.isPointLight === true || object.isLight === true &&
         (renderer.shadowMap.type === three.VSMShadowMap || renderer.shadowMap.transmitted === true || object.shadow?.shadowNode != null)) &&
         object.castShadow === true && object.layers.test(camera.layers) ||
@@ -452,27 +467,27 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           material instanceof three.NodeMaterial || material?.isShadowMaterial === true)));
   const mrt = destination ? renderer?.getMRT?.() ?? null : null;
   const nativeMRTScene = mrt !== null || (destination?.textures?.length ?? 0) > 1;
-  const nativeClippingScene = [...hierarchy.keys()].some(object => visibility.get(object) &&
-    object.isClippingGroup && object.enabled && object.layers.test(camera.layers) && (!shadowPass || object.clipShadows));
+  const nativeClippingScene = activeObjects.some(object => object.isClippingGroup && object.enabled &&
+    object.layers.test(camera.layers) && (!shadowPass || object.clipShadows));
   // The source builder owns fragment depth and camera conventions. A fixed
   // color shader must never silently render a logarithmic or reversed scene.
   const nativeDepthScene = renderer?.logarithmicDepthBuffer === true || renderer?.reversedDepthBuffer === true;
   // The pinned wide-line addon updates raycast resolution in onBeforeRender.
   // Its ordinary companions need the same ordered source capture, including
   // when transparent ribbons copy their already-rendered opaque background.
-  const nativeWideLineScene = [...hierarchy.keys()].some(object => visibility.get(object) &&
+  const nativeWideLineScene = activeObjects.some(object =>
     object.layers.test(camera.layers) && (Array.isArray(object.material) ? object.material : [object.material])
       .some(material => material?.visible !== false && material && Object.getPrototypeOf(material) === three.Line2NodeMaterial?.prototype));
   // Source geometry constructors can schedule compute before their draw. Keep
   // ordinary companions in the same capture so their prior resource uses are
   // known when admitting those prerequisites, including native backgrounds.
-  const nativeGeometryScene = [...hierarchy.keys()].some(object => visibility.get(object) &&
+  const nativeGeometryScene = activeObjects.some(object =>
     object.layers.test(camera.layers) && (Array.isArray(object.material) ? object.material : [object.material])
       .some(material => material?.visible !== false && material?.geometryNode != null));
   // Keep ordinary companions on the same captured attribute owner when 2D
   // maps select native sampling, including aliases that retain their pixels.
   const nativeSampledTextureScene = sampledTextureSceneHistory.get(renderer)?.has(root) === true ||
-    [...hierarchy.keys()].some(object => visibility.get(object) && object.layers.test(camera.layers) &&
+    activeObjects.some(object => object.layers.test(camera.layers) &&
       (Array.isArray(object.material) ? object.material : [object.material]).some(material =>
         material?.visible !== false && sampledMaterialFeatures(material)));
   if (nativeSampledTextureScene && renderer) {
@@ -483,7 +498,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Occlusion results are read during source callbacks. Capture the complete
   // ordered scene so tested and ordinary companions share that boundary.
   let nativeOcclusionScene = false;
-  for (const object of hierarchy.keys()) if (visibility.get(object) && object.layers.test(camera.layers)) {
+  for (const object of activeObjects) if (object.layers.test(camera.layers)) {
     if (object.occlusionTest === true) {
       renderer?._occlusionObjects?.add(object); nativeOcclusionScene = true;
     } else if (renderer?._occlusionObjects?.has(object)) nativeOcclusionScene = true;
@@ -494,7 +509,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Object callbacks can change ordinary companions and the live override.
   // Keep one source-ordered owner even without authored nodes or comparators;
   // source projection and phase controls still select which hooks execute.
-  const hookCandidates = [...hierarchy.keys()].filter(object => visibility.get(object) && !excludedObjects.has(object) &&
+  const hookCandidates = activeObjects.filter(object => !excludedObjects.has(object) &&
       object !== backgroundMesh && object.isLineLoop !== true &&
       (object.isMesh || object.isSprite || object.isPoints || object.isLine));
   const nativeHookScene = sceneHooks || !!customRenderObject || hookSceneHistory.get(renderer)?.has(root) === true ||
@@ -644,7 +659,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   if (bundles && renderer && !shadowPass) {
     nativeCompanionScene = nativeSceneHistory.get(renderer)?.has(renderRoot) === true ||
       nativeWorkingColorSpace ||
-      freshOrdinaryShadowScene(three, renderRoot, camera, renderer, hierarchy, visibility, preferFixedVisualPipeline);
+      freshOrdinaryShadowScene(three, renderRoot, camera, renderer, activeObjects, preferFixedVisualPipeline);
     let native = bundleSelections.some(selection => selection.warm && selection.entry.draws.length > 0), fixed = false;
     // The renderer's own sharp panorama draws before the room. It has no
     // authored node update that can change a companion. Keep this one draw
@@ -653,10 +668,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const independentSky = backgroundMesh && preferFixedVisualPipeline && selectRoomSky && lightingEnabled &&
       !nativeHookScene && !renderer.shadowMap?.enabled && !overrideMaterial && !environment && !environmentNode &&
       !environmentState?.backgroundNode && environmentState?.backgroundBlurriness === 0;
-    for (const object of hierarchy.keys()) {
+    for (const object of activeObjects) {
       if (nativeCompanionScene) break;
       if (independentSky && object === backgroundMesh) continue;
-      if (!visibility.get(object) || excludedObjects.has(object) || object.isLineLoop || !renderable(object) || !object.material) continue;
+      if (excludedObjects.has(object) || object.isLineLoop || !renderable(object) || !object.material) continue;
       const effective = (Array.isArray(object.material) ? object.material : [object.material]).map(material =>
         object !== backgroundMesh && material?.allowOverride === true && overrideMaterial !== null ? overrideMaterial : material);
       if (nativeSelection(object, effective)) native = true;
@@ -680,8 +695,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const cameraMask = visualSelection && dataProperty(camera.layers, 'mask');
   if (visualSelection && typeof cameraMask !== 'number') visualSelection = null;
   if (visualSelection) for (const light of projectedLights) visualSelection.push(light.id);
-  for (const object of hierarchy.keys()) {
-    if (!visibility.get(object)) continue;
+  for (const object of activeObjects) {
     if (!object.material) continue;
     // Preserve the source renderer's report-and-skip branch in the fixed
     // projection owner; a native material must not turn a loop into a strip.
@@ -793,7 +807,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!renderer || nativeHookScene) return;
     // Legacy preparation uploads off-layer and invisible materials too; source
     // visibility and disabled phases still exclude their complete subtrees/work.
-    const fixed = [...hierarchy.keys()].filter(object => visibility.get(object) && !excludedObjects.has(object) && !objects.has(object) &&
+    const fixed = activeObjects.filter(object => !excludedObjects.has(object) && !objects.has(object) &&
         object.isLineLoop !== true && (object.isMesh || object.isSprite || object.isPoints || object.isLine) &&
         (Array.isArray(object.material) ? object.material : [object.material]).some(material => selected(material, object)));
     if (inspect) { for (const object of fixed) if (!captured?.has(object)) assertFixedHistory(attributeOwners(object)); return; }
@@ -856,12 +870,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const pending = new Set(), blockedOwner = owner => unsupported.has(owner) || pending.has(owner);
     const candidates = [];
     let roomPanels;
-    for (const object of hierarchy.keys()) {
+    for (const object of activeObjects) {
       if (objects.has(object) || excludedObjects.has(object) || object.isLineLoop ||
           !(object.isMesh || object.isSprite || object.isPoints || object.isLine)) continue;
       // Preserve source list selection without reading inactive geometry. A
       // null entry also prevents later preparation from uploading a culled mesh.
-      if (!visibility.get(object) || !object.layers.test(camera.layers) ||
+      if (!object.layers.test(camera.layers) ||
           !(Array.isArray(object.material)
             ? object.geometry?.groups?.some(group => selected(object.material[group.materialIndex]))
             : selected(object.material))) {
@@ -1084,7 +1098,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const frustum = camera.isArrayCamera ? new three.FrustumArray().setFromArrayCamera(camera) :
       new three.Frustum().setFromProjectionMatrix(projection, camera.coordinateSystem, camera.reversedDepth);
     const center = new three.Vector4();
-    const visible = [{object: renderRoot, groupOrder: 0}];
+    const visible = visibility.get(renderRoot) ? [{object: renderRoot, groupOrder: 0}] : [];
     const append = (object, state, original, material, group, groupOrder, z, background = false) => {
       if (!original?.visible || !material) return;
       const variants = state.byMaterial.get(shadowPass ? original : material), binding = variants[0];
@@ -1119,7 +1133,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     while (visible.length) {
       const item = visible.pop(), object = item.object; let {groupOrder} = item;
-      if (!visibility.get(object)) continue;
       if (object.layers.test(camera.layers)) {
         if (object.isGroup) groupOrder = object.renderOrder;
         else if (object.isLOD) { /* Selection was captured before binding admission. */ }
@@ -1147,7 +1160,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
       }
       const children = hierarchy.get(object);
-      for (let i = children.length - 1; i >= 0; i--) visible.push({object: children[i], groupOrder});
+      if (children.length && bundleMembers.get(object)?.warm) continue;
+      for (let i = children.length - 1; i >= 0; i--)
+        if (visibility.get(children[i])) visible.push({object: children[i], groupOrder});
     }
     lights.push(...extraLights);
     if (sortObjects && uniforms) {

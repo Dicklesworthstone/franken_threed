@@ -17,8 +17,8 @@ import {createProgramUniformArena} from './animation_program_uniforms.mjs';
 import {createAnimationColorTargetProfile} from './animation_color_target.mjs';
 import {hasAnimationStencil, snapshotAnimationRaster, snapshotAnimationBlendConstant} from './animation_raster.mjs';
 import {inspectGpuRenderTargetColors} from './gpu_render_target.mjs';
-import {gpuProgramModule} from './gpu_program_modules.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {gpuProgramModule, programWindingPair} from './gpu_program_modules.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 // Only completed, explicitly laid-out pipelines can cross target owners.
 // Keep pending work, cancellation, resource groups and uniform pages local.
@@ -39,6 +39,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   // Immutable GPU programs are shared; resource bindings, draw ranges and
   // uniform histories remain owned by each record and logical draw.
   const pipelineEntries = new Map();
+  let lastPipelineKey = null;
   const validated = validatedByDevice.get(device) ?? new Map();
   validatedByDevice.set(device, validated);
   const bufferUsages = new Map(), geometryReads = new Map();
@@ -60,6 +61,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     for (const record of records) record.disposed = true;
     for (const entry of pipelineEntries.values()) releaseShared(entry);
+    lastPipelineKey = null;
     pendingGroups = []; resourceGroups.clear(); pipelineEntries.clear(); bufferUsages.clear(); geometryReads.clear();
     records.clear(); for (const arena of arenas.values()) arena.dispose(); arenas.clear();
   }
@@ -287,6 +289,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   }
   function releasePipeline(entry) {
     if (--entry.refs !== 0) return;
+    if (lastPipelineKey?.key === entry.key) lastPipelineKey = null;
     releaseShared(entry);
     if (pipelineEntries.get(entry.key) === entry) pipelineEntries.delete(entry.key);
     for (const [key, value] of resourceGroups) if (value.pipelineEntry === entry) resourceGroups.delete(key);
@@ -373,7 +376,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     };
     // Include every attachment, vertex and explicit binding layout in the
     // device-local key. Dynamic values and buffer identities stay per draw.
-    const key = JSON.stringify([vertex, fragment, groups.map(group => [group.entries, group.arenaLayout]), layouts, pipelineState]);
+    // Adjacent meshes often share several KiB of WGSL. Compare the actual
+    // strings and the current descriptor, never mutable program identity.
+    const descriptor = JSON.stringify([groups.map(group => [group.entries, group.arenaLayout]), layouts, pipelineState]);
+    if (lastPipelineKey?.vertex !== vertex || lastPipelineKey.fragment !== fragment ||
+        lastPipelineKey.descriptor !== descriptor) {
+      lastPipelineKey = {vertex, fragment, descriptor, key: JSON.stringify([vertex, fragment, descriptor])};
+    }
+    const key = lastPipelineKey.key;
     let pipelineEntry = pipelineEntries.get(key);
     if (pipelineEntry) pipelineEntry.refs++;
     else {
@@ -398,12 +408,12 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
               ...(pipelineState.depthStencil ? {depthStencil: pipelineState.depthStencil} : {}),
               multisample: pipelineState.multisample});
             const ready = Promise.all([
-              Promise.all([pipeline(state.frontFace), pipeline(state.frontFace === 'ccw' ? 'cw' : 'ccw')]),
+              Promise.all(programWindingPair(pipeline, state.frontFace)),
               vertexModule.ready, fragmentModule.ready,
             ]).then(([pipelines]) => pipelines);
             ready.catch(() => {}); return ready;
           });
-          const [pipelines] = await Promise.race([Promise.all([issued.value, issued.errors]), stopped]);
+          const [pipelines] = await waitForGpuWork(Promise.all([issued.value, issued.errors]), stopped);
           if (issued.error) throw issued.error;
           live();
           // Another target may have published while we validated. Join it
@@ -425,7 +435,9 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       pipelineEntry.ready.catch(() => {});
     }
     let prepared;
-    try { prepared = await Promise.race([pipelineEntry.ready, stopped]); live(); }
+    // The local compilation already races shutdown. Sharing the same promise
+    // avoids retaining one shutdown reaction for every mesh using this layout.
+    try { prepared = await pipelineEntry.ready; live(); }
     catch (error) { releasePipeline(pipelineEntry); throw error; }
     const {pipelines, bindGroupLayouts} = prepared;
     // Layout identity and the packet's fixed member ranges survive replay.

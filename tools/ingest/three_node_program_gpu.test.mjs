@@ -293,6 +293,21 @@ test('device loss interrupts native pipeline preparation and retains the loss re
   f.lose({message: 'native fixture loss'}); await rejected; release();
   assert.throws(() => f.owner.begin(), /native fixture loss/);
 });
+test('a second winding throw cannot orphan a rejected first pipeline', async t => {
+  const f = rig(t), fail = Error('second winding'), create = f.device.createRenderPipelineAsync;
+  let reject, calls = 0;
+  f.device.createRenderPipelineAsync = () => {
+    if (++calls === 2) throw fail;
+    return new Promise((_, r) => { reject = r; });
+  };
+  await assert.rejects(f.add(), e => e === fail);
+  assert.equal(calls, 2);
+  reject(Error('late first winding'));
+  await new Promise(resolve => setImmediate(resolve));
+  f.device.createRenderPipelineAsync = create;
+  f.stage(await f.add());
+});
+
 for (const kind of ['pipeline', 'scope']) test(`${kind} errors cannot publish a native draw record`, async t => {
   const f = rig(t), error = Error(kind); f.errors({[kind]: error}); await assert.rejects(f.add(), e => e === error);
   f.errors(); const record = await f.add(); f.stage(record);
@@ -932,6 +947,24 @@ test('shared native programs retain distinct geometry allocations and sampled dr
   assert.equal(first.nodeProgram.groups[0].group, second.nodeProgram.groups[0].group);
   assert.ok(packet(first, 0).every(value => value === 11));
   assert.ok(packet(second, 0).every(value => value === 23)); otherGpu.dispose();
+});
+
+test('consecutive equivalent registrations serialize a single WGSL pair while keeping draw records separate', async t => {
+  const f = rig(t), shader = f.program().vertex + '\n// repeated shader';
+  const stringify = JSON.stringify;
+  let encodings = 0;
+  t.mock.method(JSON, 'stringify', (value, ...args) => {
+    if (Array.isArray(value) && value[0] === shader) encodings++;
+    return stringify(value, ...args);
+  });
+  const add = () => f.add([], {nodeProgram: {...f.program(), vertex: shader}});
+  const a = await add(), b = await add();
+  assert.equal(a.pipelines.normal, b.pipelines.normal);
+  assert.notEqual(a, b);
+  assert.ok(encodings <= 1, `serialized identical shader text ${encodings} times`);
+  f.owner.remove(a);
+  f.owner.remove(b);
+  assert.notEqual((await add()).pipelines.normal, a.pipelines.normal);
 });
 
 test('native pipeline keys normalize binding order but distinguish shader and pipeline state', async t => {

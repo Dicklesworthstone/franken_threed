@@ -18,7 +18,7 @@ const contexts = {
   './three_node_shadows.mjs': `${unsupported}
     export const registerThreeNativeShadow = unexpected, updateThreeNativeShadow = unexpected;
     export const inspectThreeNativeShadowFilter = unexpected, inspectThreeNativeShadowGraph = unexpected;
-    export const withThreeNativeComputePrerequisites = unexpected;
+    export const withThreeNativeComputePrerequisites = unexpected, assertThreeNativeTextureWrite = unexpected;
     export const captureThreeNativeShadowGraphs = () => nodes => {
       if (nodes.length) unexpected();
       return {roots: new Map(), children: new Map(), replacements: new Map()};
