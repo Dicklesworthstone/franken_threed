@@ -199,11 +199,25 @@ struct UpdateCandidate {
     fallback: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct UpdateRefusal {
+    kind: String,
+    module: String,
+    reason: String,
+    line: u32,
+    column: u32,
+    start: usize,
+    end: usize,
+    loop_start: usize,
+}
+
 #[derive(Deserialize)]
 struct Emission {
     graph: Value,
     #[serde(default)]
     update_candidates: Vec<UpdateCandidate>,
+    #[serde(default)]
+    update_refusals: Vec<UpdateRefusal>,
     application: Option<Application>,
 }
 
@@ -213,6 +227,8 @@ struct Report {
     analysis: BuildReport,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     update_candidates: Vec<UpdateCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    update_refusals: Vec<UpdateRefusal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     application: Option<Application>,
 }
@@ -234,6 +250,12 @@ impl Report {
                     site.fallback,
                 ));
             }
+        }
+        for site in &self.update_refusals {
+            text.push_str(&format!(
+                "\n  {}:{}:{} {} loop at offset {} stays in JavaScript ({})\n",
+                site.module, site.line, site.column, site.kind, site.loop_start, site.reason,
+            ));
         }
         text
     }
@@ -286,6 +308,7 @@ fn analyze(
     Ok(Report {
         analysis,
         update_candidates: emission.update_candidates,
+        update_refusals: emission.update_refusals,
         application: emission.application,
     })
 }
