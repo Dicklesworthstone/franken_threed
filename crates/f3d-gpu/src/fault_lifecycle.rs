@@ -109,6 +109,13 @@ pub struct GpuJob {
     pub state: GpuJobState,
     /// Count of issued queue transfers (`writeBuffer`/`writeTexture`/`copyExternalImageToTexture`).
     pub transfers_issued: u32,
+    /// Submission still awaiting retirement after cancellation, or the
+    /// submission that preceded a terminal failure (even with no transfers).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub terminal_submission: Option<Epoch>,
 }
 
 impl GpuJob {
@@ -124,6 +131,7 @@ impl GpuJob {
             destination,
             state: GpuJobState::Preparing,
             transfers_issued: 0,
+            terminal_submission: None,
         }
     }
 
@@ -162,8 +170,12 @@ impl GpuJob {
             GpuJobState::Cancelled {
                 at_boundary: CancelBoundary::AfterSubmit,
                 ..
-            } => {
-                // Completion after post-submit cancel still retires resources without publishing!
+            } if self
+                .terminal_submission
+                .is_some_and(|epoch| epoch <= acked_epoch) =>
+            {
+                // Retire exactly once without restoring publication rights.
+                self.terminal_submission = None;
                 Ok(())
             }
             _ => Err("cannot complete unsubmitted or unacknowledged job"),
@@ -215,16 +227,22 @@ impl GpuJob {
                     format!("effect issued, publication cancelled ({vis}; no rollback claimed)"),
                 )
             }
-            GpuJobState::Submitted { .. } | GpuJobState::Completed { .. } => (
-                GpuJobState::Cancelled {
-                    at_boundary: CancelBoundary::AfterSubmit,
-                    effects_issued: true,
-                    rollback_claimed: false,
-                },
-                String::from(
-                    "submitted work not retractable; publication cancelled, completion tracked for retirement",
-                ),
-            ),
+            GpuJobState::Submitted { .. } | GpuJobState::Completed { .. } => {
+                let summary = if let GpuJobState::Submitted { epoch } = self.state {
+                    self.terminal_submission = Some(epoch);
+                    "publication cancelled, completion tracked for retirement"
+                } else {
+                    "publication cancelled after completion"
+                };
+                (
+                    GpuJobState::Cancelled {
+                        at_boundary: CancelBoundary::AfterSubmit,
+                        effects_issued: true,
+                        rollback_claimed: false,
+                    },
+                    String::from(summary),
+                )
+            }
             GpuJobState::Published { epoch } => {
                 return GpuJobOutcome {
                     job_id: self.job_id,
@@ -235,7 +253,14 @@ impl GpuJob {
                 };
             }
             existing @ (GpuJobState::Cancelled { .. } | GpuJobState::Failed) => {
-                let effects = self.transfers_issued > 0;
+                let effects = matches!(
+                    existing,
+                    GpuJobState::Cancelled {
+                        effects_issued: true,
+                        ..
+                    }
+                ) || self.transfers_issued > 0
+                    || self.terminal_submission.is_some();
                 return GpuJobOutcome {
                     job_id: self.job_id,
                     state: existing,
@@ -264,6 +289,15 @@ impl GpuJob {
 
     /// Marks the job failed (e.g. device loss or validation error).
     pub fn mark_failed(&mut self) {
+        match self.state {
+            GpuJobState::Published { .. } | GpuJobState::Cancelled { .. } | GpuJobState::Failed => {
+                return;
+            }
+            GpuJobState::Submitted { epoch } | GpuJobState::Completed { epoch } => {
+                self.terminal_submission = Some(epoch);
+            }
+            GpuJobState::Preparing | GpuJobState::TransferIssued => {}
+        }
         self.state = GpuJobState::Failed;
     }
 }
@@ -464,7 +498,7 @@ pub fn canonical_device_loss_state_table() -> Vec<StateClassEntry> {
 // F3D-22a.5: Submission-epoch retirement & bounded credit window
 // ============================================================================
 
-/// Error returned when the bounded credit window is full (backpressure in bench lane).
+/// Reason a submission cannot acquire a credit.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreditWindowError {
@@ -477,6 +511,8 @@ pub enum CreditWindowError {
     },
     /// Monotonic epoch violation.
     NonMonotonicEpoch,
+    /// The queue failed or its device was lost. Create a tracker for the fresh generation.
+    TerminalFailure,
 }
 
 impl fmt::Display for CreditWindowError {
@@ -491,6 +527,7 @@ impl fmt::Display for CreditWindowError {
                 oldest_pending_epoch.get()
             ),
             Self::NonMonotonicEpoch => write!(f, "submission epoch must increase monotonically"),
+            Self::TerminalFailure => write!(f, "submission tracker belongs to a failed queue"),
         }
     }
 }
@@ -522,7 +559,9 @@ pub struct EpochAckSummary {
 pub struct SubmissionEpochTracker {
     max_in_flight: usize,
     enforce_window: bool,
-    next_epoch: u64,
+    generation: DeviceGeneration,
+    terminal: bool,
+    last_submitted_epoch: u64,
     last_acked_epoch: u64,
     in_flight_epochs: Vec<Epoch>,
     completed_frames: u64,
@@ -531,12 +570,23 @@ pub struct SubmissionEpochTracker {
 }
 
 impl SubmissionEpochTracker {
-    /// Creates a submission-epoch tracker (`enforce_window = true` for bench lane, `false` for on-screen).
+    /// Creates a tracker for the initial device. Enable the window in the bench lane.
     pub fn new(max_in_flight: usize, enforce_window: bool) -> Self {
+        Self::for_device(DeviceGeneration::INITIAL, max_in_flight, enforce_window)
+    }
+
+    /// Bind callbacks to the device that issued the submissions, including after recovery.
+    pub fn for_device(
+        generation: DeviceGeneration,
+        max_in_flight: usize,
+        enforce_window: bool,
+    ) -> Self {
         Self {
             max_in_flight: max_in_flight.max(1),
             enforce_window,
-            next_epoch: 1,
+            generation,
+            terminal: false,
+            last_submitted_epoch: 0,
             last_acked_epoch: 0,
             in_flight_epochs: Vec::new(),
             completed_frames: 0,
@@ -568,21 +618,33 @@ impl SubmissionEpochTracker {
 
     /// Records a `queue.submit()` and acquires one credit, returning its monotonic [`Epoch`].
     pub fn record_submit(&mut self) -> Result<Epoch, CreditWindowError> {
+        if self.terminal {
+            return Err(CreditWindowError::TerminalFailure);
+        }
         if self.enforce_window && self.in_flight_epochs.len() >= self.max_in_flight {
             return Err(CreditWindowError::WindowFull {
                 max_in_flight: self.max_in_flight,
                 oldest_pending_epoch: self.in_flight_epochs[0],
             });
         }
-        let epoch = Epoch::new(self.next_epoch);
-        self.next_epoch = self.next_epoch.saturating_add(1);
+        self.last_submitted_epoch = self
+            .last_submitted_epoch
+            .checked_add(1)
+            .ok_or(CreditWindowError::NonMonotonicEpoch)?;
+        let epoch = Epoch::new(self.last_submitted_epoch);
         self.in_flight_epochs.push(epoch);
         Ok(epoch)
     }
 
     /// Queues a resource for deferred retirement once `epoch` is acknowledged.
     pub fn queue_resource_retirement(&mut self, epoch: Epoch, id: ResourceId) {
-        self.queued_retirements.push((epoch, id));
+        if !self.terminal
+            && id.device_generation == self.generation
+            && epoch.get() > self.last_acked_epoch
+            && epoch.get() <= self.last_submitted_epoch
+        {
+            self.queued_retirements.push((epoch, id));
+        }
     }
 
     /// Processes a successful `queue.onSubmittedWorkDone()` high-water-mark acknowledgement:
@@ -593,9 +655,26 @@ impl SubmissionEpochTracker {
         acked_epoch: Epoch,
         registry: &mut GpuResourceRegistry,
     ) -> EpochAckSummary {
-        if acked_epoch.get() > self.last_acked_epoch {
-            self.last_acked_epoch = acked_epoch.get();
+        if self.terminal
+            || registry.is_device_lost()
+            || registry.active_generation() != self.generation
+        {
+            return self.on_terminal_failure(registry);
         }
+        // Epochs are contiguous. A duplicate or an unissued value cannot
+        // acknowledge work, including work submitted after this callback.
+        if acked_epoch.get() <= self.last_acked_epoch
+            || acked_epoch.get() > self.last_submitted_epoch
+        {
+            return EpochAckSummary {
+                high_water_epoch: Epoch::new(self.last_acked_epoch),
+                credits_released: 0,
+                resources_retired: 0,
+                completed_frames_added: 0,
+                was_terminal_failure: false,
+            };
+        }
+        self.last_acked_epoch = acked_epoch.get();
         let before = self.in_flight_epochs.len();
         self.in_flight_epochs
             .retain(|ep| ep.get() > self.last_acked_epoch);
@@ -622,15 +701,19 @@ impl SubmissionEpochTracker {
     /// any failed/lost submission as a completed frame (Plan §11.4 / §16.3; Bead `22a.5`).
     pub fn on_terminal_failure(&mut self, registry: &mut GpuResourceRegistry) -> EpochAckSummary {
         let credits_released = self.in_flight_epochs.len();
-        let high_water = self
-            .in_flight_epochs
-            .last()
-            .copied()
-            .unwrap_or_else(|| Epoch::new(self.last_acked_epoch));
+        let high_water = Epoch::new(self.last_submitted_epoch);
         self.in_flight_epochs.clear();
         self.queued_retirements.clear();
         self.failed_frames = self.failed_frames.saturating_add(credits_released as u64);
-        let resources_retired = registry.mark_device_lost();
+        let resources_retired = if !self.terminal
+            && !registry.is_device_lost()
+            && registry.active_generation() == self.generation
+        {
+            registry.mark_device_lost()
+        } else {
+            0
+        };
+        self.terminal = true;
 
         EpochAckSummary {
             high_water_epoch: high_water,

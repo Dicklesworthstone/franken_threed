@@ -162,6 +162,48 @@ fn t07_1_three_pool_budgets_backpressure_and_bundle_pinned_eviction_refusal() {
 // ============================================================================
 
 #[test]
+fn t22a_1_cancelled_submission_requires_its_own_completion_once() {
+    let mut job = GpuJob::new(
+        1,
+        DeviceGeneration::INITIAL,
+        TransferDestinationKind::PrivateVersioned,
+    );
+    job.record_submit(Epoch::new(7)).unwrap();
+    assert!(job.cancel().effects_issued);
+    assert!(job.record_completion(Epoch::new(6)).is_err());
+    assert!(job.cancel().effects_issued);
+    job.record_completion(Epoch::new(8)).unwrap();
+    assert!(job.record_completion(Epoch::new(8)).is_err());
+    assert!(job.record_publish().is_err());
+    let terminal = job.state;
+    job.mark_failed();
+    assert_eq!(terminal, job.state);
+    assert!(job.cancel().effects_issued);
+}
+
+#[test]
+fn t22a_1_submit_only_failure_preserves_effects_and_late_failure_cannot_unpublish() {
+    let mut job = GpuJob::new(
+        2,
+        DeviceGeneration::INITIAL,
+        TransferDestinationKind::SharedSourceVisible,
+    );
+    job.record_submit(Epoch::new(4)).unwrap();
+    let mut failed = job.clone();
+    failed.mark_failed();
+    assert!(failed.cancel().effects_issued);
+    assert!(failed.record_publish().is_err());
+    job.record_completion(Epoch::new(4)).unwrap();
+    let mut cancelled = job.clone();
+    assert!(cancelled.cancel().effects_issued);
+    assert!(cancelled.record_completion(Epoch::new(4)).is_err());
+    assert!(cancelled.record_publish().is_err());
+    job.record_publish().unwrap();
+    job.mark_failed();
+    assert!(job.cancel().published);
+}
+
+#[test]
 fn t22a_1_queued_effect_cancellation_at_every_boundary_never_claims_rollback() {
     let dev_gen = DeviceGeneration::INITIAL;
 
@@ -307,6 +349,89 @@ fn t22a_2_and_3_error_scopes_delayed_errors_and_device_loss_generation_transitio
 // ============================================================================
 // F3D-22a.5: Submission-epoch high-water-mark retirement & 2-frame credit window
 // ============================================================================
+
+#[test]
+fn t22a_5_only_submitted_epochs_can_release_credits_or_retire_buffers() {
+    let mut reg = GpuResourceRegistry::new(ThreePoolMemoryBudgets::new(1024, 4096, 8192));
+    let mut tracker = SubmissionEpochTracker::new(2, true);
+    let first = tracker.record_submit().unwrap();
+    let second = tracker.record_submit().unwrap();
+    let buffer = reg.register_cpu(GpuResourceKind::Buffer, 256).unwrap();
+    reg.allocate_gpu(buffer).unwrap();
+    reg.mark_initialized(buffer).unwrap();
+    reg.mark_submitted(buffer, second).unwrap();
+    reg.request_retire(buffer).unwrap();
+    tracker.queue_resource_retirement(second, buffer);
+
+    let future = tracker.on_submitted_work_done(Epoch::new(3), &mut reg);
+    assert_eq!(future.credits_released, 0);
+    assert_eq!(future.completed_frames_added, 0);
+    assert_eq!(tracker.available_credits(), 0);
+    assert_eq!(
+        tracker
+            .on_submitted_work_done(first, &mut reg)
+            .credits_released,
+        1
+    );
+    let third = tracker.record_submit().unwrap();
+    assert_eq!(
+        tracker
+            .on_submitted_work_done(first, &mut reg)
+            .credits_released,
+        0
+    );
+    assert_eq!(reg.budgets().gpu_allocation_used_bytes, 256);
+    let ack = tracker.on_submitted_work_done(third, &mut reg);
+    assert_eq!(ack.resources_retired, 1);
+    assert_eq!(ack.completed_frames_added, 2);
+    assert_eq!(
+        tracker
+            .on_submitted_work_done(second, &mut reg)
+            .credits_released,
+        0
+    );
+    assert_eq!(tracker.completed_frames(), 3);
+}
+
+#[test]
+fn t22a_5_late_callbacks_from_a_lost_device_cannot_touch_the_replacement() {
+    let mut reg = GpuResourceRegistry::new(ThreePoolMemoryBudgets::new(1024, 4096, 8192));
+    let mut old = SubmissionEpochTracker::new(2, true);
+    let epoch = old.record_submit().unwrap();
+    // Another observer of the failed queue has not yet seen device.lost.
+    let mut delayed = SubmissionEpochTracker::new(2, true);
+    delayed.record_submit().unwrap();
+    old.on_terminal_failure(&mut reg);
+    let generation = reg.advance_fresh_device().unwrap();
+    let mut replacement = SubmissionEpochTracker::for_device(generation, 2, true);
+    let fresh = replacement.record_submit().unwrap();
+    assert_eq!(fresh, epoch);
+    let buffer = reg.register_cpu(GpuResourceKind::Buffer, 128).unwrap();
+    reg.allocate_gpu(buffer).unwrap();
+    reg.mark_initialized(buffer).unwrap();
+    reg.mark_submitted(buffer, epoch).unwrap();
+    reg.request_retire(buffer).unwrap();
+    let late = old.on_submitted_work_done(epoch, &mut reg);
+    assert_eq!(late.resources_retired, 0);
+    assert!(late.was_terminal_failure);
+    assert!(
+        delayed
+            .on_submitted_work_done(epoch, &mut reg)
+            .was_terminal_failure
+    );
+    assert_eq!(
+        (delayed.completed_frames(), delayed.failed_frames()),
+        (0, 1)
+    );
+    assert_eq!(old.on_terminal_failure(&mut reg).resources_retired, 0);
+    assert!(!reg.is_device_lost());
+    assert_eq!(reg.budgets().gpu_allocation_used_bytes, 128);
+    assert_eq!((old.completed_frames(), old.failed_frames()), (0, 1));
+    assert_eq!(old.record_submit(), Err(CreditWindowError::TerminalFailure));
+    let ack = replacement.on_submitted_work_done(fresh, &mut reg);
+    assert_eq!((ack.resources_retired, ack.completed_frames_added), (1, 1));
+    assert_eq!(reg.budgets().gpu_allocation_used_bytes, 0);
+}
 
 #[test]
 fn t22a_5_two_frame_credit_window_high_water_mark_and_terminal_failure_cleanup() {

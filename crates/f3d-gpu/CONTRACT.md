@@ -76,11 +76,18 @@ commands.
    `TransferIssued`; cancellation after transfer records `"effect issued,
    publication cancelled"` with `rollback_claimed = false` and refuses stale
    publication.
+   A submission counts as an issued effect even with zero transfers. After
+   cancellation, only a completion covering that submission can discharge its
+   retirement obligation. Later failures preserve the original terminal outcome.
 6. **Failed Compilation Never Cached**: `PipelineVariantCache` refuses to
    publish any failed compilation result and refuses to evict pipelines pinned
    by live render bundles.
 7. **Terminal Loss Is Not Completion**: `SubmissionEpochTracker::on_terminal_failure`
    releases credits and forces retirement while adding `0` to `completed_frames`.
+   Only outstanding submitted epochs can advance the completion watermark.
+   Each tracker belongs to one device generation. After loss use
+   `SubmissionEpochTracker::for_device` with the fresh generation. Late callbacks
+   can settle the previous tracker without affecting the replacement registry.
 
 ## 4. Implementation Ownership Route
 
