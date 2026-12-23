@@ -414,10 +414,26 @@ fn t12a5_emits_safe_rust_kernel_and_eval_free_js_glue_with_source_maps() {
         "position.y f32 storage boundary must preserve f32 rounding"
     );
     assert!(
-        emitted.rust_lib_rs.contains("affine_rows[base + 11]"),
+        emitted
+            .rust_lib_rs
+            .contains("affine_rows[base + 8..base + 12].copy_from_slice(&rows.r2)"),
         "H1 update kernel must write packed 48 B AffineRows"
     );
     assert!(emitted.cargo_toml.contains("name = \"f3d-app-kernels\""));
+    assert!(emitted.cargo_toml.contains("wasm-bindgen = \"=0.2.128\""));
+    assert!(
+        emitted
+            .rust_lib_rs
+            .contains("wasm_bindgen::prelude::wasm_bindgen")
+    );
+    assert!(emitted.rust_lib_rs.contains("count.checked_mul(12)"));
+    assert!(emitted.rust_lib_rs.contains("rot_x[i], rot_y[i], rot_z[i]"));
+    assert!(
+        emitted
+            .js_host_glue
+            .contains("wasm.f3d_kernel_animate(time, 4000, ...channels)")
+    );
+    assert!(!emitted.js_host_glue.contains("packedPtr"));
     assert!(emitted.js_host_glue.contains("Object.getPrototypeOf"));
     assert!(emitted.js_host_glue.contains("conservativeFallback"));
     assert!(!emitted.js_host_glue.contains("eval("));
@@ -443,6 +459,148 @@ fn t12a5_emits_safe_rust_kernel_and_eval_free_js_glue_with_source_maps() {
     // Sync contract passes on emitted JS glue.
     assert_eq!(emitted.sync_reports.len(), 1);
     assert!(emitted.sync_reports[0].is_synchronous_valid);
+}
+
+#[test]
+fn t12a5_bitwise_operands_use_js_number_coercions_and_masked_shifts() {
+    let mut out = WorklistOptimizer::default().run(build_h1_loop_ir(4000.0));
+    let constants = CostModelConstants::m5_diagnostic_calibrated();
+    let plans = [synthesize_guard_plan(
+        &out.ir,
+        &out.islands.candidates[0],
+        &constants,
+    )];
+    let (id, _) = out
+        .ir
+        .exprs
+        .iter()
+        .find(|(_, e)| {
+            matches!(
+                e.kind,
+                ExprKind::Binary {
+                    op: NumericOp::Rem,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    for (op, expected) in [
+        (NumericOp::BitAnd, " & f3d_math::jsnum::to_int32("),
+        (NumericOp::BitOr, " | f3d_math::jsnum::to_int32("),
+        (NumericOp::BitXor, " ^ f3d_math::jsnum::to_int32("),
+        (NumericOp::Shl, "f3d_math::jsnum::js_shift_left("),
+        (NumericOp::Shr, "f3d_math::jsnum::js_shift_right("),
+        (NumericOp::UShr, "f3d_math::jsnum::js_shift_unsigned_right("),
+    ] {
+        let ExprKind::Binary { op: current, .. } = &mut out.ir.exprs.get_mut(id).unwrap().kind
+        else {
+            unreachable!();
+        };
+        *current = op;
+        let emitted = emit_application_kernels(&out.ir, &out.islands.candidates, &plans, ".");
+        let rust = &emitted.rust_lib_rs;
+        assert!(rust.contains(expected), "{op:?} must use {expected}");
+        if matches!(op, NumericOp::BitAnd | NumericOp::BitOr | NumericOp::BitXor) {
+            assert_eq!(rust.matches("f3d_math::jsnum::to_int32(").count(), 2);
+        }
+    }
+}
+
+#[test]
+fn t12a5_unlowerable_operations_retain_the_entire_update_even_with_a_stale_plan() {
+    let original = WorklistOptimizer::default().run(build_h1_loop_ir(4000.0));
+    let constants = CostModelConstants::m5_diagnostic_calibrated();
+    let candidate = &original.islands.candidates[0];
+    let plan = synthesize_guard_plan(&original.ir, candidate, &constants);
+    assert!(plan.emit_specialized);
+    let f = original
+        .ir
+        .functions
+        .get(candidate.function.unwrap())
+        .unwrap();
+    let loop_id = f.body[0];
+    let StmtKind::ForRangeLoop { body, .. } = &original.ir.stmts.get(loop_id).unwrap().kind else {
+        unreachable!()
+    };
+    let StmtKind::PropertyWrite { property, expr, .. } =
+        original.ir.stmts.get(body[1]).unwrap().kind
+    else {
+        unreachable!()
+    };
+
+    for defect in [
+        "field", "local", "string", "arity", "nested", "call", "cycle", "missing",
+    ] {
+        let mut ir = original.ir.clone();
+        match defect {
+            "field" => {
+                ir.properties.get_mut(property).unwrap().path = "scale.x".into();
+                let out = WorklistOptimizer::default().run(ir.clone());
+                let report =
+                    build_compiler_report(&out, VisualPresetMode::Parity, &constants, true, ".");
+                assert!(report.barriers.optimization_barriers.iter().any(|entry| {
+                    entry.target == "animate" && entry.reason.contains("complete loop")
+                }));
+            }
+            "local" => ir.exprs.get_mut(expr).unwrap().kind = ExprKind::LocalRef(u32::MAX.into()),
+            "string" => ir.exprs.get_mut(expr).unwrap().kind = ExprKind::ConstString("9".into()),
+            "arity" => {
+                let ExprKind::Binary { op, .. } = &mut ir.exprs.get_mut(expr).unwrap().kind else {
+                    unreachable!()
+                };
+                *op = NumericOp::Cos;
+            }
+            "nested" => {
+                ir.stmts.get_mut(body[1]).unwrap().kind =
+                    original.ir.stmts.get(loop_id).unwrap().kind.clone()
+            }
+            "call" => {
+                ir.stmts.get_mut(body[2]).unwrap().kind = StmtKind::Opaque {
+                    description: "onChange()".into(),
+                }
+            }
+            "cycle" => ir.exprs.get_mut(expr).unwrap().kind = ExprKind::UnaryNeg(expr),
+            _ => ir.exprs.get_mut(expr).unwrap().kind = ExprKind::UnaryNeg(u32::MAX.into()),
+        }
+        let emitted = emit_application_kernels(
+            &ir,
+            &original.islands.candidates,
+            std::slice::from_ref(&plan),
+            ".",
+        );
+        assert!(emitted.summary.islands.is_empty(), "{defect}");
+        assert!(emitted.summary.source_map.is_empty());
+        assert!(emitted.sync_reports.is_empty());
+        assert!(!emitted.rust_lib_rs.contains("fn f3d_kernel_"));
+        assert!(!emitted.js_host_glue.contains("run_f3d_kernel_"));
+        assert!(!synthesize_guard_plan(&ir, candidate, &constants).emit_specialized);
+    }
+}
+
+#[test]
+fn t12a5_locals_follow_bindings_and_nonfinite_numbers_keep_their_bits() {
+    let mut ir = build_h1_loop_ir(4000.0);
+    let (time, _) = ir.values.iter().find(|(_, v)| v.name == "time").unwrap();
+    let (index, _) = ir.values.iter().find(|(_, v)| v.name == "i").unwrap();
+    ir.values.get_mut(time).unwrap().name = "i".into();
+    ir.values.get_mut(index).unwrap().name = "elapsed".into();
+    let (step, _) = ir
+        .exprs
+        .iter()
+        .find(|(_, e)| matches!(e.kind, ExprKind::ConstNumber(0.01)))
+        .unwrap();
+    ir.exprs.get_mut(step).unwrap().kind = ExprKind::ConstNumber(f64::NEG_INFINITY);
+    let out = WorklistOptimizer::default().run(ir);
+    let plans = [synthesize_guard_plan(
+        &out.ir,
+        &out.islands.candidates[0],
+        &CostModelConstants::m5_diagnostic_calibrated(),
+    )];
+    let emitted = emit_application_kernels(&out.ir, &out.islands.candidates, &plans, ".");
+    let rust = emitted.rust_lib_rs;
+    assert!(rust.contains("HostMath::sin(time)"));
+    assert!(rust.contains("js_rem((i as f64),"));
+    assert!(rust.contains(&format!("f64::from_bits({})", f64::NEG_INFINITY.to_bits())));
 }
 
 // ============================================================================
@@ -522,12 +680,46 @@ fn t12a9_build_report_on_real_h1_h2_and_plan_3_5_escape_copy_fixture() {
     let h2_raw = fs::read_to_string(fixture_path("h2_bundle_04_1.json")).unwrap();
     let h2_out = WorklistOptimizer::default().run(read_ingested_bundle_json(&h2_raw).unwrap());
     let h2_rep = build_compiler_report(&h2_out, VisualPresetMode::Parity, &constants, true, ".");
-    assert!(h2_rep.header.allow_parity_benchmark_claim);
+    assert!(!h2_rep.header.allow_parity_benchmark_claim);
     assert!(h2_rep.measurements.is_none());
     assert!(h2_rep.estimates.structural_estimate_only);
-    assert_eq!(h2_rep.ownership.specialized_webgpu_islands, 1);
+    assert_eq!(h2_rep.ownership.specialized_webgpu_islands, 0);
     assert_eq!(h2_rep.ownership.general_webgpu_sites, 1);
-    assert!(h2_rep.generated_code.is_some());
+    let addon = h2_out
+        .islands
+        .candidates
+        .iter()
+        .find(|c| c.name == "addon:MarchingCubes")
+        .unwrap();
+    assert!(addon.admitted);
+    assert_eq!(addon.owner_mode, OwnerMode::Js);
+    assert!(
+        h2_rep
+            .ownership
+            .object_table
+            .iter()
+            .all(|o| o.mode == OwnerMode::Js)
+    );
+    assert!(
+        h2_rep
+            .barriers
+            .optimization_barriers
+            .iter()
+            .any(|entry| entry.target == addon.name
+                && entry.span == addon.span
+                && entry.reason.contains("publication bindings"))
+    );
+    let generated = h2_rep.generated_code.as_ref().unwrap();
+    assert!(generated.islands.is_empty() && generated.source_map.is_empty());
+    let plans = &h2_rep.estimates.island_plans;
+    assert!(
+        plans
+            .iter()
+            .all(|p| !p.emit_specialized && p.optimized_kernel_symbol.is_none())
+    );
+    let emitted = emit_application_kernels(&h2_out.ir, &h2_out.islands.candidates, plans, ".");
+    assert!(!emitted.rust_lib_rs.contains("pub fn "));
+    assert!(!emitted.js_host_glue.contains("wasm."));
 
     // Plan §3.5 canonical example: typed array / object escapes to unknown plugin ->
     // conservative copy reported with byte count, exact span, and actionable unlock hint!

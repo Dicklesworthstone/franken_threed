@@ -20,7 +20,7 @@ use f3d_core::manifest::{FeatureRoute, PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_R
 
 use crate::guards::{CostModelConstants, DualEmissionPlan, synthesize_guard_plan};
 use crate::ir::IrSummary;
-use crate::island_analysis::{IslandRefusalReason, ObjectOwnershipDecision};
+use crate::island_analysis::{IslandKind, IslandRefusalReason, ObjectOwnershipDecision};
 use crate::kernel_emit::{GeneratedCodeSummary, emit_application_kernels};
 use crate::partial_eval::PartialEvalReport;
 use crate::route::{RendererSiteDecision, SiteRouteClass, SiteRouteReason, VisualPresetMode};
@@ -80,9 +80,9 @@ pub struct ReportHeader {
     pub device_profile: String,
     /// Visual preset mode (`parity`, `studio`, `cinematic`).
     pub visual_preset: VisualPresetMode,
-    /// True only for `Parity` preset with zero exact-only sites and a new-backend path.
+    /// Source inspection and code generation alone never qualify a benchmark.
     pub allow_parity_benchmark_claim: bool,
-    /// Analysis-only (`f3d inspect`) vs full build report (`f3d build`).
+    /// False when the graph includes a code generation preview.
     pub analysis_only: bool,
 }
 
@@ -283,7 +283,16 @@ pub fn build_compiler_report(
             plan.cost.estimated_total_specialized_us,
             None,
         );
-        if cand.admitted && !plan.cost.admitted_by_cost {
+        if cand.admitted && cand.kind == IslandKind::KnownAddonKernel {
+            optimization_barriers.push(BarrierReportEntry {
+                category: BarrierCategory::OptimizationBarrier,
+                target: cand.name.clone(),
+                reason: String::from("Pinned addon recognized. The graph lacks live field buffers and publication bindings."),
+                span: cand.span.clone(),
+                conservative_copy_bytes: None,
+                unlock_suggestion: String::from("Build the application with --specialize-numeric and check application.library_kernels.marchingCubes."),
+            });
+        } else if cand.admitted && !plan.cost.admitted_by_cost {
             optimization_barriers.push(BarrierReportEntry {
                 category: BarrierCategory::OptimizationBarrier,
                 target: cand.name.clone(),
@@ -293,6 +302,15 @@ pub fn build_compiler_report(
                 unlock_suggestion: String::from(
                     "Small or frequently materialized island is cheaper in JS; batch more objects per call to amortize crossing cost.",
                 ),
+            });
+        } else if cand.admitted && cand.kind == IslandKind::UpdateLoop && !plan.emit_specialized {
+            optimization_barriers.push(BarrierReportEntry {
+                category: BarrierCategory::OptimizationBarrier,
+                target: cand.name.clone(),
+                reason: String::from("The packed kernel cannot represent the complete loop. The original JavaScript retains all writes."),
+                span: cand.span.clone(),
+                conservative_copy_bytes: None,
+                unlock_suggestion: String::from("Check the loop for operations outside the single-object position and rotation update."),
             });
         }
         for r in &cand.refusals {
@@ -354,7 +372,6 @@ pub fn build_compiler_report(
         None
     };
 
-    let specialized_webgpu_islands = island_plans.iter().filter(|p| p.emit_specialized).count();
     let general_webgpu_sites = outcome
         .site_routes
         .iter()
@@ -380,10 +397,6 @@ pub fn build_compiler_report(
         .map(|m| (m.id.clone(), m.content_hash.clone()))
         .collect();
 
-    let allow_parity_benchmark_claim = visual_preset.is_parity()
-        && exact_backend_sites == 0
-        && (specialized_webgpu_islands > 0 || general_webgpu_sites > 0);
-
     BuildReport {
         header: ReportHeader {
             schema_version: String::from(BUILD_REPORT_SCHEMA_VERSION),
@@ -394,13 +407,15 @@ pub fn build_compiler_report(
             module_hashes,
             device_profile: constants.device_profile.clone(),
             visual_preset,
-            allow_parity_benchmark_claim,
+            allow_parity_benchmark_claim: false,
             analysis_only: !include_codegen,
         },
         fixpoint: outcome.status,
         pass_trace: outcome.trace.clone(),
         ownership: OwnershipSummary {
-            specialized_webgpu_islands,
+            // These IR kernels update CPU state. No pass here emits a
+            // specialized rendering workload for the WebGPU backend.
+            specialized_webgpu_islands: 0,
             general_webgpu_sites,
             retained_js_items,
             exact_backend_sites,
@@ -439,7 +454,7 @@ impl BuildReport {
             if self.header.analysis_only {
                 "analysis-only / f3d inspect"
             } else {
-                "build"
+                "code generation preview"
             }
         ));
         out.push_str(&format!(
@@ -454,7 +469,7 @@ impl BuildReport {
             self.header.allow_parity_benchmark_claim
         ));
         out.push_str(&format!("  Worklist     : {:?}\n", self.fixpoint));
-        out.push_str("\nOwnership (Four Promises separated):\n");
+        out.push_str("\nSource analysis and eligible routes (execution unobserved)\n");
         out.push_str(&format!(
             "  SpecializedWebGpu islands : {}\n\
              \x20 GeneralWebGpu sites       : {}\n\

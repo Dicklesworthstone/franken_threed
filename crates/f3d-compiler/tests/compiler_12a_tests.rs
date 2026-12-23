@@ -415,6 +415,84 @@ fn t12a1_real_h1_and_h2_bundles_round_trip_deterministically_and_converge() {
 }
 
 #[test]
+fn t12a2_h2_requires_the_resolved_addon_and_its_actual_three_dependency() {
+    let raw = fs::read_to_string(fixture_path("h2_bundle_04_1.json")).unwrap();
+    let original: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let module_id = |suffix: &str| {
+        original["modules"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .find(|id| id.ends_with(suffix))
+            .unwrap()
+            .clone()
+    };
+    let addon = module_id("/MarchingCubes.js");
+    let renderer = module_id("/three.module.js");
+    let core = module_id("/three.core.js");
+    let analyze = |graph: &serde_json::Value| {
+        let ir = f3d_compiler::read_ingested_bundle_value(graph).unwrap();
+        WorklistOptimizer::default()
+            .run(ir)
+            .islands
+            .candidates
+            .into_iter()
+            .find(|c| c.name == "addon:MarchingCubes")
+            .unwrap()
+    };
+    let relocated = raw.replace("/upstream/three.js/", "/node_modules/three/");
+    assert!(analyze(&serde_json::from_str(&relocated).unwrap()).admitted);
+
+    for case in [
+        "changed",
+        "missing",
+        "redirect",
+        "partial",
+        "core",
+        "other_copy",
+    ] {
+        let mut graph = original.clone();
+        let modules = &mut graph["modules"];
+        match case {
+            "changed" => modules[&addon]["content_hash"] = "sha256:modified".into(),
+            "missing" => {
+                modules.as_object_mut().unwrap().remove(&addon);
+            }
+            "redirect" => {
+                modules[&addon]["static_imports"][0]["resolved_id"] =
+                    "file:///app/unrelated.js".into()
+            }
+            "partial" => modules[&addon]["analysis_complete"] = false.into(),
+            "core" => modules[&core]["content_hash"] = "sha256:modified".into(),
+            "other_copy" => {
+                let other = core.replace("/upstream/", "/other/");
+                modules[&other] = modules[&core].clone();
+                modules[&renderer]["static_imports"][0]["resolved_id"] = other.into();
+            }
+            _ => unreachable!(),
+        }
+        let cand = analyze(&graph);
+        assert!(!cand.admitted, "{case}");
+        assert_eq!(cand.owner_mode, OwnerMode::Js);
+        assert!(
+            cand.refusals.iter().any(|r| r.reason
+                == IslandRefusalReason::UnrecognizedAddonModification
+                && r.span.start_line == 39),
+            "{case}"
+        );
+        if case == "core" {
+            assert!(
+                cand.refusals
+                    .iter()
+                    .any(|r| r.reason == IslandRefusalReason::PrototypeMutation
+                        && r.span.start_line == 3063
+                        && r.span.start_col == 2)
+            );
+        }
+    }
+}
+
+#[test]
 fn t12a1_schema_version_mismatch_and_worklist_iteration_cap_reported_cleanly() {
     let bad_ver = r#"{"schema_version":"2.0.0","entry_path":"app.html","modules":{}}"#;
     let err = read_ingested_bundle_json(bad_ver).expect_err("wrong schema_version must reject");

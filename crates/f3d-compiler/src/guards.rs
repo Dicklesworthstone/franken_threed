@@ -283,7 +283,7 @@ pub struct DualEmissionPlan {
     pub optimized_kernel_symbol: Option<String>,
     /// Conservative JavaScript fallback label (ALWAYS emitted for safe deopt).
     pub conservative_path_label: String,
-    /// True iff BOTH semantic admission (`63y.2`) AND cost-model admission (`63y.4`) succeeded.
+    /// True for a lowerable update candidate admitted by both semantics and cost.
     pub emit_specialized: bool,
     /// Synthesized non-trapping runtime guards.
     pub guards: Vec<GuardCheck>,
@@ -430,7 +430,12 @@ pub fn synthesize_guard_plan(
         constants,
     );
 
-    let emit_specialized = candidate.admitted && cost.admitted_by_cost;
+    // An addon match carries neither its input buffers nor a publication
+    // contract. Only the application's source-aware emitter can dispatch it.
+    let emit_specialized = candidate.kind == IslandKind::UpdateLoop
+        && candidate.admitted
+        && cost.admitted_by_cost
+        && crate::kernel_emit::lower_packed_loop(ir, candidate).is_some();
     let sanitized_name: String = candidate
         .name
         .chars()

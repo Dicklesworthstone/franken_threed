@@ -125,8 +125,82 @@ fn parse_force_webgl(site_obj: &serde_json::Map<String, serde_json::Value>) -> F
 }
 
 #[cfg(feature = "serde")]
-fn is_pinned_upstream_library_module(id: &str) -> bool {
-    id.contains("/upstream/three.js/build/") || id.contains("/upstream/three.js/src/")
+type ModuleMap = serde_json::Map<String, serde_json::Value>;
+
+// Match tools/ingest/renderer_build_identity.mjs on the original ingestion graph.
+// Keep URLs distinct even when two installations have identical bytes.
+#[cfg(feature = "serde")]
+fn pinned_build(id: &str, modules: &ModuleMap) -> bool {
+    let path = id.split(['?', '#']).next().unwrap_or_default();
+    let Some((root, name)) = path.rsplit_once("/build/") else {
+        return false;
+    };
+    if !root.starts_with("file:") {
+        return false;
+    }
+    let Some(module) = modules.get(id) else {
+        return false;
+    };
+    let Some(hash) = module["content_hash"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("sha256:"))
+    else {
+        return false;
+    };
+    let Some(imports) = module["static_imports"].as_array() else {
+        return false;
+    };
+    if module["analysis_complete"] == false
+        || !module["dynamic_imports"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        || !include_str!("../../../evidence/01.1/build_sha256.txt")
+            .lines()
+            .any(|line| line.split_once("  build/") == Some((hash, name)))
+    {
+        return false;
+    }
+    // Only these fixed edges can recurse, at most TSL -> WebGPU -> core.
+    let (specifier, sibling) = match name {
+        "three.core.js" => return imports.is_empty(),
+        "three.module.js" | "three.webgpu.js" | "three.webgpu.nodes.js" => {
+            ("./three.core.js", "three.core.js")
+        }
+        "three.tsl.js" => ("three/webgpu", "three.webgpu.js"),
+        _ => return false,
+    };
+    let target = format!("{root}/build/{sibling}");
+    !imports.is_empty()
+        && imports.iter().all(|imp| {
+            imp["specifier"] == specifier && imp["resolved_id"].as_str() == Some(target.as_str())
+        })
+        && pinned_build(&target, modules)
+}
+
+#[cfg(feature = "serde")]
+fn pinned_marching_cubes(id: &str, modules: &ModuleMap) -> bool {
+    // r186 examples/jsm/objects/MarchingCubes.js, git blob 29a405be3eae.
+    const PIN: &str = "sha256:fe9c6ace2c079bf540befd164ce492de98c820d8b86a722b1060833d42ad9c80";
+    let Some(module) = modules.get(id) else {
+        return false;
+    };
+    let Some([dep]) = module["static_imports"].as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    module["content_hash"] == PIN
+        && module["analysis_complete"] != false
+        && module["dynamic_imports"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+        && dep["specifier"] == "three"
+        && dep["resolved_id"].as_str().is_some_and(|target| {
+            !target
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .ends_with("/three.tsl.js")
+                && pinned_build(target, modules)
+        })
 }
 
 #[cfg(feature = "serde")]
@@ -272,34 +346,48 @@ pub fn read_ingested_bundle_value(
             })
             .unwrap_or_default();
 
-        let prototype_writes: Vec<String> = mod_obj
-            .get("prototype_writes")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        if let Some(s) = p.as_str() {
-                            return Some(String::from(s));
-                        }
-                        let po = p.as_object()?;
-                        if let (Some(cls), Some(prop)) = (
-                            po.get("class_name")
-                                .or_else(|| po.get("className"))
-                                .and_then(|v| v.as_str()),
-                            po.get("property_name")
-                                .or_else(|| po.get("propertyName"))
-                                .and_then(|v| v.as_str()),
-                        ) {
-                            return Some(format!("{cls}.prototype.{prop}"));
-                        }
-                        po.get("target")
-                            .or_else(|| po.get("property"))
-                            .and_then(|t| t.as_str())
-                            .map(String::from)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut prototype_writes = Vec::new();
+        let is_upstream_lib = pinned_build(key, modules_obj);
+        if let Some(writes) = mod_obj.get("prototype_writes").and_then(|v| v.as_array()) {
+            for write in writes {
+                let target = if let (Some(cls), Some(prop)) = (
+                    write
+                        .get("class_name")
+                        .or_else(|| write.get("className"))
+                        .and_then(|v| v.as_str()),
+                    write
+                        .get("property_name")
+                        .or_else(|| write.get("propertyName"))
+                        .and_then(|v| v.as_str()),
+                ) {
+                    format!("{cls}.prototype.{prop}")
+                } else if let Some(s) = write.as_str().or_else(|| {
+                    write
+                        .get("target")
+                        .or_else(|| write.get("property"))
+                        .and_then(|v| v.as_str())
+                }) {
+                    String::from(s)
+                } else {
+                    continue;
+                };
+                if !is_upstream_lib {
+                    ir.effects
+                        .push(IrEffect {
+                            function: None,
+                            kind: EffectKind::PrototypeMutation {
+                                target: target.clone(),
+                            },
+                            span: parse_span(
+                                source_path,
+                                write.get("source_span").or_else(|| write.get("sourceSpan")),
+                            ),
+                        })
+                        .ok_or(BundleReadError::ArenaCapacityExceeded)?;
+                }
+                prototype_writes.push(target);
+            }
+        }
 
         let classes: Vec<(String, Option<String>)> = mod_obj
             .get("classes")
@@ -357,7 +445,7 @@ pub fn read_ingested_bundle_value(
         }
     }
 
-    // Pass 2: populate static imports, prototype-write effects, recognized objects, and renderer sites.
+    // Pass 2: populate static imports, recognized objects, and renderer sites.
     for &key in &sorted_keys {
         let mid = id_by_key[key.as_str()];
         let mod_obj = modules_obj[key]
@@ -369,6 +457,7 @@ pub fn read_ingested_bundle_value(
             .map(|m| m.source_path.clone())
             .unwrap_or_default();
 
+        let is_upstream_lib = pinned_build(key, modules_obj);
         // Static imports
         let mut parsed_imports = Vec::new();
         if let Some(imps) = mod_obj.get("static_imports").and_then(|v| v.as_array()) {
@@ -405,8 +494,7 @@ pub fn read_ingested_bundle_value(
                 if specifier.ends_with("objects/MarchingCubes.js")
                     || resolved_id.ends_with("/examples/jsm/objects/MarchingCubes.js")
                 {
-                    let pinned_unmodified = resolved_id
-                        .contains("/upstream/three.js/examples/jsm/objects/MarchingCubes.js");
+                    let pinned_unmodified = pinned_marching_cubes(resolved_id, modules_obj);
                     let _ = ir.objects.push(IrObject {
                         name: String::from("MarchingCubes"),
                         module: mid,
@@ -442,7 +530,7 @@ pub fn read_ingested_bundle_value(
                         is_proxy_wrapped: false,
                         span: span.clone(),
                     });
-                } else if !is_pinned_upstream_library_module(key) {
+                } else if !is_upstream_lib {
                     for (local, imported) in &bindings {
                         if let Some(kind) = LightKind::from_three_symbol(imported) {
                             let _ = ir.objects.push(IrObject {
@@ -476,26 +564,9 @@ pub fn read_ingested_bundle_value(
             m.imports = parsed_imports;
         }
 
-        // Prototype mutation effects & unknown renderer subclass detection.
-        // Pinned upstream library modules (`three/build/*`, `three/src/*`) define Three.js's
-        // own classes and `isX` prototype tags; only application/third-party modules constitute
-        // user prototype monkey-patching or unknown renderer subclasses.
-        let is_upstream_lib = is_pinned_upstream_library_module(key);
-        let (proto_writes, classes) = {
-            let m = ir.modules.get(mid).expect("valid mid");
-            (m.prototype_writes.clone(), m.classes.clone())
-        };
-        if !is_upstream_lib {
-            for pw in proto_writes {
-                let _ = ir.effects.push(IrEffect {
-                    function: None,
-                    kind: EffectKind::PrototypeMutation { target: pw },
-                    span: file_span(&source_path, 1, 1),
-                });
-            }
-        }
         let mut unknown_renderer_subclasses: Vec<String> = Vec::new();
         if !is_upstream_lib {
+            let classes = ir.modules.get(mid).expect("valid mid").classes.clone();
             for (cls_name, super_opt) in classes {
                 if let Some(sup) = super_opt {
                     if is_renderer_or_backend_super(&sup) {

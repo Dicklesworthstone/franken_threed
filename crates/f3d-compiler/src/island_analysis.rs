@@ -804,7 +804,7 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
                     | ObservationKind::CpuAttributeRead
             )
         });
-        let owner_mode = if !admitted {
+        let owner_mode = if !admitted || kind == IslandKind::KnownAddonKernel {
             OwnerMode::Js
         } else if has_js_observer {
             OwnerMode::Mirrored {
@@ -855,13 +855,6 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
                     );
                     for &oid in &ctx.addon_objects {
                         push_unique(&mut covered_addon_objects, oid);
-                        admitted_objects.push((
-                            oid,
-                            OwnerMode::Mirrored {
-                                author: Author::Wasm,
-                            },
-                            format!("admitted pinned MarchingCubes kernel in '{}'", func_name),
-                        ));
                     }
                 }
                 IslandKind::JsOwnedControlFlow => {}
@@ -963,26 +956,14 @@ pub fn analyze_islands(ir: &mut SemanticIr) -> IslandAnalysisReport {
                 answers
                     .invalidation_guards
                     .push(String::from("guard:material-selector-remains-js-owned"));
-                admitted_objects.push((
-                    oid,
-                    OwnerMode::Mirrored {
-                        author: Author::Wasm,
-                    },
-                    String::from("pinned r186 MarchingCubes addon kernel admitted"),
-                ));
             }
             candidates.push(IslandCandidate {
                 function: None,
                 name: cand_name,
                 kind: IslandKind::KnownAddonKernel,
                 admitted,
-                owner_mode: if admitted {
-                    OwnerMode::Mirrored {
-                        author: Author::Wasm,
-                    }
-                } else {
-                    OwnerMode::Js
-                },
+                // A recognized import alone transfers no state to Wasm.
+                owner_mode: OwnerMode::Js,
                 answers,
                 observation_boundaries: Vec::new(),
                 refusals,

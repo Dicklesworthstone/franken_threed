@@ -38,6 +38,11 @@ f3d-core, f3d-scene, f3d-shader, f3d-graph <- f3d-compiler <- f3d-cli, f3d-confo
   `BundleReadError`, `read_ingested_bundle_json`, `read_ingested_bundle_value`.
   Validates schema version strictly, rejects malformed JSON without panicking,
   and sorts module keys lexicographically for host-independent reproducibility.
+  The graph reader uses ingestion hashes and resolved sibling imports to identify
+  r186 builds. A MarchingCubes candidate requires the pinned addon digest and a
+  resolved, verified Three.js build. Unknown library code keeps its application
+  effects and mutation spans. This is a decision about the supplied graph.
+  The emitter checks the actual source bytes again at transformation time.
 - **`worklist`**: Closed `CompilerPass` enum (zero heap-allocated trait-object
   graphs in the hot path), `PassTraceEntry { pass, iteration, changed, detail }`,
   `FixpointStatus::{Converged, CapReached}`, `WorklistConfig`,
@@ -64,6 +69,20 @@ f3d-core, f3d-scene, f3d-shader, f3d-graph <- f3d-compiler <- f3d-cli, f3d-confo
 - **`kernel_emit`**: `GeneratedSourceMapEntry`, `GeneratedCodeSummary`, `EmittedKernelBundle`,
   and `emit_application_kernels` emitting `#![forbid(unsafe_code)]` build-cache Rust kernels +
   static `eval`-free JS host glue with source maps.
+  The standalone packed loop has one numeric argument, a fixed positive count,
+  ordinary position and rotation writes and a final `updateMatrixWorld()`.
+  Unsupported operations retain the whole source loop. Initialize the generated
+  web binding and runtime before application code. Wasm uses the host's captured
+  transcendental functions and Rust composes the three affine rows.
+  The adapter supplies trusted snapshots of ordinary objects, membership, the
+  prototype chain through the method owner and the current transform assumptions
+  (XYZ, unit scale, no pivot, identity parent, no child effects). It owns fresh,
+  disjoint `Float64Array` channels for position and rotation and a `Float32Array`
+  of twelve components per object. These are private staging buffers outside
+  Wasm memory. The caller must establish eligibility before packing. Guard failure
+  retains JS execution. A successful call publishes once after all borrows end.
+  A publication exception propagates without replay. This interface does not
+  analyze or bind a live scene by itself.
 - **`report`**: `BUILD_REPORT_SCHEMA_VERSION = "1.0.0"`, `BarrierCategory`, `BarrierReportEntry`,
   `BuildReport`, `build_compiler_report`, and deterministic `BuildReport::render_text()` backing
   `f3d inspect-graph` and `f3d explain`.
@@ -166,9 +185,11 @@ guarantee deterministic completion.
 
 ## 11. No-Claim Boundaries
 
-- Passing `f3d-compiler` analysis or emitting a `WorklistOutcome` /
-  `IslandCandidate` proves **static soundness of analysis decisions**, NOT
-  runtime browser equivalence and NOT measured hardware speedup.
+- `inspect-graph` and its code generation preview describe static decisions.
+  Matching an addon leaves the actual field in JS ownership. The graph has no
+  live MarchingCubes buffers or publication bindings. The application emitter
+  handles guarded field and polygonizer dispatch separately. CPU update plans
+  give no WebGPU submission or benchmark credit.
 - `VisualPresetMode::Studio` and `VisualPresetMode::Cinematic` unconditionally
   set `allow_parity_benchmark_claim = false`.
 - `SiteRouteClass::ExactRequired` (`FeatureRoute::ExactBackend`) NEVER counts
