@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { measureCompletedFrames } from '../../tests/e2e/webgpu_renderer/completion_lane.mjs';
+import { captureH2Geometry } from '../../tests/e2e/webgpu_renderer/h2_reference_probe.mjs';
 import {
   ALLOWED_R1_TRANSFORMS,
   calibrateReference,
@@ -124,6 +125,54 @@ test('a changed control, static workload, readback, state or GL reload blocks se
       return data;
     });
     assert.match(result.error, /equivalence|dynamic/);
+    assert.equal(result.pairs.length, 0);
+    assert.equal(result.selected_reference, null);
+  }
+});
+
+test('the H2 snapshot reads all attributes and both matrices before yielding', async () => {
+  const {BoxGeometry, Mesh, PerspectiveCamera} = await import('../../upstream/three.js/build/three.module.js');
+  const camera = new PerspectiveCamera(), effect = new Mesh(new BoxGeometry().toNonIndexed());
+  const geometry = effect.geometry;
+  geometry.setAttribute('color', geometry.attributes.position.clone());
+  effect.count = 6;
+  geometry.setDrawRange(0, effect.count);
+  const before = await captureH2Geometry({effect, camera});
+  const pending = captureH2Geometry({effect, camera});
+  for (const attribute of Object.values(geometry.attributes)) {
+    attribute.setX(0, 42);
+    attribute.needsUpdate = true;
+  }
+  camera.matrixWorld.makeTranslation(1, 2, 3);
+  effect.matrixWorld.makeTranslation(-1, 0, 0);
+  assert.deepEqual(await pending, before);
+  const after = await captureH2Geometry({effect, camera});
+  for (const name of ['position', 'normal', 'uv', 'color'])
+    assert.notDeepEqual(after.attributes[name].slice(2), before.attributes[name].slice(2));
+  assert.notDeepEqual(after.camera, before.camera);
+  assert.notDeepEqual(after.transform, before.transform);
+});
+
+test('H2 requires two current OBJ and glTF exports before timing and retains mismatches', async () => {
+  const h2 = validateReferenceManifests({caseIds: ['H2']}).cases[0];
+  const snapshots = [12, 13].map(frame => ({frame, obj: 'obj-' + frame, gltf: 'gltf-' + frame}));
+  for (const mutate of [null, exports => exports.pop(), exports => exports[1].obj = exports[0].obj,
+    exports => exports[1].gltf = 'altered', exports => exports[1].frame++]) {
+    const result = await calibrateReference(h2, async (tier, check) => {
+      assert.ok(check, 'no timing during equivalence checks');
+      const data = await half(tier, true);
+      data.interactions = Array.from({length: 20}, (_, i) => [String(i)]);
+      data.exports = structuredClone(snapshots);
+      if (tier === 'R1') mutate?.(data.exports);
+      return data;
+    }, 'test-fixture', 'diagnostic-chrome', true);
+    const [r0, r1] = result.published_configurations;
+    assert.deepEqual(r0.exports, snapshots);
+    assert.equal(r1.equivalence_vs_r0.exports, !mutate);
+    if (mutate) {
+      assert.match(result.error, /equivalence/);
+      assert.notDeepEqual(r1.exports, r0.exports);
+    } else assert.equal(result.error, undefined);
     assert.equal(result.pairs.length, 0);
     assert.equal(result.selected_reference, null);
   }

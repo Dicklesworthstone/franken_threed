@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildInstrumentedExample, runBrowser } from '../../tests/e2e/webgpu_renderer/offscreen_lane_validate.mjs';
-import { validateH2State } from '../../tests/e2e/webgpu_renderer/h2_reference_probe.mjs';
+import { captureH2Geometry, validateH2State } from '../../tests/e2e/webgpu_renderer/h2_reference_probe.mjs';
 import { findInspectorControl } from '../../tests/e2e/h1/h1_interaction_helper.mjs';
 import { acquireReservedDeviceLock, evaluateReservedDevicePolicy } from './reserved_device_check.mjs';
 import { probeChromeCapabilities, probeSafariCapabilities } from './probe_capabilities_cdp.mjs';
@@ -221,7 +221,7 @@ function bootstrapMedianCI(values, resamples = 4000) {
 
 // Runs inside the pinned application. Its clock is deterministic. Elapsed
 // time must come from the real clock captured by the offscreen lane.
-async function runHalf(id, check, findControl, validateH2, staticGL) {
+async function runHalf(id, check, findControl, validateH2, captureGeometry, staticGL) {
   const {measureCompletedFrames, completeWebGPU, completeWebGL2} = await import('/__lane__/completion_lane.mjs');
   const app = window.__laneApp ?? window.h2Reference;
   const {renderer, THREE} = app;
@@ -258,31 +258,24 @@ async function runHalf(id, check, findControl, validateH2, staticGL) {
   let frames = 0;
   const update = () => { window.__f3dClock.advance(); app.step(); frames++; };
   const checkpoints = [];
-  // Check public data synchronously at the update boundary, outside the timed halves.
-  const h2Geometry = async () => {
-    const {effect, camera} = app.inspect();
-    const attributes = {};
-    for (const name of ['position', 'normal', 'uv', 'color']) {
-      const {array, itemSize, version} = effect.geometry.getAttribute(name);
-      const bytes = array.slice(0, itemSize * effect.count);
-      attributes[name] = [version, bytes.length, ...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))];
-    }
-    return {attributes, camera: camera.matrixWorld.toArray(), transform: effect.matrixWorld.toArray()};
+  const checkStep = async () => {
+    update();
+    const state = app.state();
+    const [geometry] = await Promise.all([id === 'H2' ? captureGeometry(app.inspect()) : undefined, complete()]);
+    return {state, geometry};
   };
   const lane = {update, complete, now: window.__f3dClock.realNow, api: gpu ? 'webgpu' : 'webgl2'};
   let measured, warmup;
   if (check) {
     for (let f = 1; f <= 4; f++) {
-      update();
-      await complete();
-      if (f === 3) continue;
+      if (f === 3) { update(); await complete(); continue; }
+      const snapshot = await checkStep();
       const data = new Uint8Array(width * height * 4);
       if (id !== 'H2') data.set(new Uint8Array(await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height)));
       else await renderer.readRenderTargetPixelsAsync(target, 0, 0, width, height, data);
       let binary = '';
       for (let i = 0; i < data.length; i += 8192) binary += String.fromCharCode(...data.subarray(i, i + 8192));
-      checkpoints.push({frame: f, pixels: btoa(binary), state: app.state(),
-        geometry: id === 'H2' ? await h2Geometry() : undefined});
+      checkpoints.push({frame: f, pixels: btoa(binary), ...snapshot});
     }
   } else {
     warmup = await measureCompletedFrames({...lane, frames: 16, checkOnly: true});
@@ -298,15 +291,31 @@ async function runHalf(id, check, findControl, validateH2, staticGL) {
         .every((v, j) => v === initial.instances[i * 16 + j])).some(unchanged => unchanged !== staticGL)))
     throw new Error('Unexpected H1 dynamic, static or instance updates');
   const interactions = [];
+  let exports;
   if (id === 'H2' && check) {
+    // Export the live mesh, including the attribute tails visible to the
+    // pinned exporters. Only equivalence runs load them or read their output.
+    const {OBJExporter} = await import('three/addons/exporters/OBJExporter.js');
+    const {GLTFExporter} = await import('three/addons/exporters/GLTFExporter.js');
+    const digest = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+      b => b.toString(16).padStart(2, '0')).join('');
+    exports = [];
     const buttons = new Map(Array.from(document.querySelectorAll('.lil-gui button'), b => [b.textContent.trim(), b]));
     for (const label of ['shiny', 'chrome', 'liquid', 'matte', 'flat', 'textured', 'colors', 'multiColors',
       'plastic', 'toon1', 'toon2', 'hatching', 'dotted']) {
       buttons.get(label).click();
-      update();
-      await complete();
-      if (app.state()[2] !== label) throw new Error('Inactive H2 material ' + label);
-      interactions.push([label, app.state(), await h2Geometry()]);
+      const snapshot = await checkStep();
+      if (snapshot.state[2] !== label) throw new Error('Inactive H2 material ' + label);
+      interactions.push([label, snapshot.state, snapshot.geometry]);
+      if (label === 'multiColors') {
+        for (let i = 0; i < 2; i++) {
+          if (i) { update(); await complete(); }
+          const {effect} = app.inspect();
+          const obj = await digest(new TextEncoder().encode(new OBJExporter().parse(effect)));
+          const gltf = await digest(await new GLTFExporter().parseAsync(effect, {binary: true}));
+          exports.push({frame: frames, obj, gltf});
+        }
+      }
     }
     for (const [label, value] of Object.entries({speed: 2, numBlobs: 16, resolution: 40, isolation: 110,
         floor: false, wallx: true, wallz: true})) {
@@ -320,13 +329,12 @@ async function runHalf(id, check, findControl, validateH2, staticGL) {
         input.blur();
       }
       if (app.inspect().effectController[label] !== value) throw new Error('Inactive H2 control ' + label);
-      update();
-      await complete();
-      interactions.push([label, value, app.state(), await h2Geometry()]);
+      const snapshot = await checkStep();
+      interactions.push([label, value, snapshot.state, snapshot.geometry]);
     }
   }
   if (errors.length || gl?.isContextLost() || (gl && gl.getError() !== gl.NO_ERROR)) throw new Error('GPU failure ' + errors);
-  return {frames, width, height, adapter, controls, interactions, dynamic: state.dynamic, warmup, measured, checkpoints};
+  return {frames, width, height, adapter, controls, interactions, exports, dynamic: state.dynamic, warmup, measured, checkpoints};
 }
 
 export function compareReferenceChecks(a, b) {
@@ -374,18 +382,26 @@ async function driveReferences(findControl) {
       const url = entry + (staticGL ? '?backend=webgl&renderBundle=true&count=4000' : '?run=' + seq);
       if (staticGL) findControl(frame.contentDocument, 'webgpu').checkbox.click();
       else frame.src = url;
-      const deadline = Date.now() + 60000;
+      let deadline = Date.now() + 60000, compiled = 0;
       for (;;) {
         const win = frame.contentWindow;
         if (win.location.href === url) {
           if (win.__referenceErrors?.length) throw Error(win.__referenceErrors.join('\n'));
+          // r186 can yield to requestAnimationFrame once per mesh. At 60 Hz
+          // even 4,000 uninterrupted yields outlast the navigation watchdog.
+          // Require real progress, keeping the outer 180 s exchange limit.
+          if (win.__referenceCompiled > compiled) {
+            compiled = win.__referenceCompiled;
+            deadline = Date.now() + 60000;
+          }
           if (win.__laneApp ?? win.h2Reference) {
             const result = await win.__measureReference(id, check, staticGL);
             if (win.__referenceErrors.length) throw Error(win.__referenceErrors.join('\n'));
+            if (compiled) result.precompiled = compiled;
             return result;
           }
         }
-        if (Date.now() > deadline) throw Error('Timed out waiting for ' + url);
+        if (Date.now() > deadline) throw Error('Timed out waiting for ' + url + ' after ' + compiled + ' compiled objects');
         await new Promise(resolve => setTimeout(resolve, 40));
       }
     };
@@ -503,11 +519,20 @@ export async function calibrateReference(c, run, browser, stratum, checkOnly = f
     result.static_gl_adapter = base.staticGL?.adapter;
     for (const config of configs) {
       const check = config.tier === 'R0' ? base : await run(config.tier, true);
+      if (check.staticGL?.precompiled) config.static_gl_precompiled = check.staticGL.precompiled;
       if (id === 'H1' && (check.dynamic !== true || check.staticGL?.dynamic !== false))
         throw new Error('H1 requires both dynamic WebGPU and the static WebGL reload');
       if (id === 'H2' && check.interactions?.length !== 20)
         throw new Error('H2 requires 13 materials and seven controls');
       config.equivalence_vs_r0 = compareReferenceChecks(base, check);
+      if (id === 'H2') {
+        config.exports = check.exports;
+        const [first, next] = check.exports ?? [];
+        const current = check.exports?.length === 2 && next.frame === first.frame + 1 &&
+          first.obj && next.obj && first.obj !== next.obj && first.gltf && next.gltf && first.gltf !== next.gltf;
+        config.equivalence_vs_r0.exports = Boolean(current && isDeepStrictEqual(check.exports, base.exports));
+        config.equivalence_vs_r0.ok &&= config.equivalence_vs_r0.exports;
+      }
       if (!config.equivalence_vs_r0.ok) throw new Error(config.tier + ' failed equivalence');
     }
     if (checkOnly) return result;
@@ -587,7 +612,7 @@ async function calibrateLocked({lock, validation, browser, stratum, companion, c
     window.__referenceErrors = [];
     addEventListener('error', e => __referenceErrors.push(e.message || String(e.error)));
     addEventListener('unhandledrejection', e => __referenceErrors.push(String(e.reason)));
-    window.__measureReference = (id, check, gl) => (${runHalf})(id, check, ${findInspectorControl}, ${validateH2State}, gl);
+    window.__measureReference = (id, check, gl) => (${runHalf})(id, check, ${findInspectorControl}, ${validateH2State}, ${captureH2Geometry}, gl);
   </script>`;
   for (const c of validation.cases) {
     for (const tier of ['R0', 'R1']) {
@@ -595,7 +620,13 @@ async function calibrateLocked({lock, validation, browser, stratum, companion, c
       if (!entry) continue;
       const source = fs.readFileSync(path.resolve(REPO_ROOT, entry), 'utf8');
       if (gitBlobSha1(Buffer.from(source)) !== c[tier.toLowerCase() + '_sha1']) throw new Error('Source changed: ' + entry);
-      const html = buildInstrumentedExample(c.case_id, source);
+      let html = buildInstrumentedExample(c.case_id, source);
+      if (c.case_id === 'H1' && tier === 'R1') {
+        const compile = 'await renderer.compileAsync( scene, camera );';
+        if (html.split(compile).length !== 2) throw Error('Missing or duplicate H1 R1 warmup');
+        html = html.replace(compile,
+          'await renderer.compileAsync( scene, camera, null, event => { window.__referenceCompiled = event.loaded; } );');
+      }
       if (!html.includes('<head>')) throw Error('Missing document head in ' + entry);
       pages.set(`/examples/${c.case_id}-${tier}.html`, html.replace('<head>', () => '<head>' + observation));
     }
