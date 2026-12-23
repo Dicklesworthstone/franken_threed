@@ -21,7 +21,10 @@ function histories(t, options) {
 test('bundle geometry shares unchanged generations across captures and freezes source ranges', t => {
   const owner = histories(t), source = geometry(), a = owner.capture(source, 1);
   source.attributes.position.array[0] = 7;
+  const encode = t.mock.method(JSON, 'stringify');
   const b = owner.capture(source, 2);
+  encode.mock.restore();
+  assert.equal(encode.mock.callCount(), 0, 'a matching single layout needs no serialized key');
   assert.equal(a.geometry, b.geometry); assert.notEqual(a, b);
   assert.equal(a.geometry.attributes.position.array[0], 0);
   assert.equal(owner.diagnostics.allocatedBytes, 36);
@@ -33,6 +36,21 @@ test('bundle geometry shares unchanged generations across captures and freezes s
   assert.deepEqual(c.geometry.drawRange, {start: 1, count: 2});
   assert.ok(Object.isFrozen(c.geometry)); assert.ok(Object.isFrozen(c.geometry.attributes));
   a.release(); b.release(); c.release();
+});
+
+test('the single geometry variant still distinguishes live attribute layouts and source selection', t => {
+  const owner = histories(t), source = geometry(), position = source.attributes.position;
+  source.setAttribute('normal', position);
+  const initial = owner.capture(source, 1, ['position']);
+  const normal = owner.capture(source, 1, ['normal']);
+  assert.equal(normal.geometry.attributes.position, undefined);
+  assert.equal(normal.geometry.attributes.normal.array, initial.geometry.attributes.position.array);
+  const fresh = geometry(), first = owner.capture(fresh, 2);
+  fresh.attributes.position.normalized = true;
+  const changed = owner.capture(fresh, 2);
+  assert.equal(first.geometry.attributes.position.normalized, false);
+  assert.equal(changed.geometry.attributes.position.normalized, true);
+  for (const packet of [initial, normal, first, changed]) packet.release();
 });
 
 test('a capture reports only the bytes it uploaded, once; resident generations report nothing', t => {
@@ -137,9 +155,12 @@ test('alternating shader input selections reuse immutable views and share upload
   source.setAttribute('normal', new T.Float32BufferAttribute(Array(9).fill(.5), 3));
   const capture = (renderId, inputs) => { const packet = owner.capture(source, renderId, inputs); packets.push(packet); return packet; };
   const empty = capture(1, []), positions = capture(2, ['position']), both = capture(3, ['position', 'normal']);
+  const encode = t.mock.method(JSON, 'stringify');
   assert.equal(capture(4, []).geometry, empty.geometry);
   assert.equal(capture(5, ['position']).geometry, positions.geometry);
   assert.equal(capture(6, ['position', 'normal']).geometry, both.geometry);
+  encode.mock.restore();
+  assert.equal(encode.mock.callCount(), 0, 'alternating resident selections reuse their layout keys');
   assert.equal(both.geometry.attributes.position.array, positions.geometry.attributes.position.array);
   assert.equal(owner.diagnostics.allocatedBytes, 72, 'input variants charge their shared uploads once');
   source.attributes.position.array[0] = 7; source.attributes.position.needsUpdate = true;

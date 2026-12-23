@@ -297,6 +297,64 @@ test('version-zero native media uses the pinned 1x1 default until its first uplo
   assert.equal(uploaded(f, native[0]), undefined); assert.equal(f.copies.length, 1); assert.ok(f.copies[0].pixels.every(v => v === 81));
 });
 
+test('native video pauses acknowledge each request without capturing the unavailable frame', async t => {
+  const f = fixture(t), texture = video(t, f), image = texture.image;
+  const seeds = [], encode = f.device.createCommandEncoder;
+  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) { seeds.push([from.texture, to.texture]); }});
+  let calls = 0; texture.onUpdate = () => calls++;
+  sample(f, texture); await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  texture.source.dataReady = false; image.tainted = true;
+  image.frame(44); f.renderer.render(f.scene, f.camera);
+  texture.source.dataReady = true; f.renderer.render(f.scene, f.camera);
+  image.tainted = false; image.frame(93); f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const native = draws(f).map(draw => view(draw).texture);
+  assert.equal(calls, 3); assert.equal(native[1], native[2]);
+  assert.deepEqual(seeds, [[native[0], native[1]]]);
+  assert.deepEqual(f.copies.map(copy => copy.pixels[0]), [17, 93]);
+  assert.equal(f.host.owned.length, 2); assert.equal(texture.image, image);
+});
+
+test('VideoFrameTexture reserves decoded dimensions during a pause and retains them until disposal', async t => {
+  const f = fixture(t), {texture, frame} = frameTexture(t, f);
+  const seeds = [], encode = f.device.createCommandEncoder;
+  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) { seeds.push([from.texture, to.texture]); }});
+  texture.source.dataReady = false; sample(f, texture); await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); frame.close();
+  assert.equal(f.host.owned.length, 1);
+  const next = (width, value) => {
+    const image = new f.host.VideoFrame(new Uint8Array(8 * width).fill(value), {codedWidth: width, codedHeight: 2});
+    texture.setFrame(image); f.renderer.render(f.scene, f.camera); image.close();
+  };
+  texture.source.dataReady = true;
+  next(6, 34); next(2, 51);
+  await f.renderer.waitForGPU();
+  texture.dispose(); next(2, 77); await f.renderer.waitForGPU();
+  const native = draws(f).map(draw => view(draw).texture);
+  assert.deepEqual(native.map(image => [image.width, image.height]), [[4, 2], [4, 2], [4, 2], [2, 2]]);
+  assert.deepEqual(seeds, [[native[1], native[2]]]);
+  assert.deepEqual(f.copies.map(copy => [copy.size, copy.pixels[0]]), [[[4, 2], 34], [[2, 2], 77]]);
+  f.renderer.dispose(); assert.ok(f.host.owned.every(frame => frame.closeCalls === 1));
+});
+
+for (const generate of [true, false]) test(`native video with mip filtering keeps ${generate ? 'generated levels per frame' : 'one level'}`, async t => {
+  const f = fixture(t), texture = video(t, f);
+  texture.generateMipmaps = generate; texture.minFilter = T.LinearMipmapLinearFilter;
+  f.device.createRenderPipeline = descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
+  sample(f, texture); await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); f.renderer.render(f.scene, f.camera);
+  texture.image.frame(54); f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const native = draws(f).map(draw => view(draw).texture);
+  assert.equal(native[0], native[1]); assert.notEqual(native[1], native[2]);
+  assert.deepEqual(native.map(image => image.mipLevelCount), Array(3).fill(generate ? 3 : 1));
+  assert.deepEqual(f.copies.map(copy => copy.pixels[0]), [17, 54]);
+  const mips = f.device.snapshots.flat().filter(draw => draw.pipeline.label?.endsWith('/mips'));
+  assert.equal(mips.length, generate ? 4 : 0);
+  assert.equal(texture.generateMipmaps, generate);
+});
+
 test('a temporarily starved native video retains its captured image across acknowledged requests', async t => {
   const f = fixture(t), texture = video(t, f), image = texture.image; sample(f, texture); await f.renderer.init();
   f.renderer.render(f.scene, f.camera); image.readyState = 1; image.pixels.fill(67); texture.needsUpdate = true;

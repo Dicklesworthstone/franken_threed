@@ -42,7 +42,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
   const pages = [], resources = new Set(), bindings = new Map();
   const preparedLayouts = new Map();
   let reserved = initialDraws;
-  let lastShared = null, allocator = null;
+  let lastShared = null, allocator = null, runEnd = 0, runLimit = maxDraws;
   let allocatedBytes = 0, draws = 0, stoppedError = null, serial = Promise.resolve(), rejectStopped;
   let registering = 0, validation = Promise.resolve(), releaseDeviceLoss = null;
   const stopped = new Promise((_, reject) => { rejectStopped = reject; }); stopped.catch(() => {});
@@ -78,6 +78,42 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
   }
   const keyOf = (size, packet) => packet ? `packet:${size}` : size;
   const strideOf = size => Math.ceil(size / alignment) * alignment;
+  function reservePrefix(count) {
+    const run = allocator.allocateRun(alignment, count);
+    if (run === null) return 0;
+    if (!run || run.pageIndex !== 0 || run.offset !== 0 || run.stride !== alignment || run.count !== count ||
+        count * alignment > pages[0].size)
+      fail('ANIMATION_RENDER_VALUE', 'Uniform allocator returned an invalid first-page run');
+    return count * alignment;
+  }
+  function allocateSlice(size, shared) {
+    // Reserve complete slots only, leaving a possible short final slot and
+    // all other pages to the scalar allocator. A wider payload spans slots
+    // at the same aligned offset that first-fit would select on this page.
+    // A fixed-only allocator can support allocateRun yet choose nonzero
+    // program offsets or forbid resetting its plan during a frame.
+    if (!draws && !shared && size <= alignment && allocator.programRuns === true) {
+      const count = Math.min(reserved, runLimit, Math.floor(pages[0].size / alignment));
+      if (count > 1) runEnd = reservePrefix(count);
+    }
+    if (runEnd) {
+      const offset = strideOf(pages[0].used);
+      if (offset + size <= runEnd) {
+        if (strideOf(offset + size) === runEnd) runEnd = 0;
+        return {pageIndex: 0, offset};
+      }
+      // A payload can straddle the unused suffix. Restore only the cursor
+      // for already staged slots, without reading any draw or uniform again.
+      allocator.begin();
+      if (reservePrefix(offset / alignment) !== offset)
+        fail('ANIMATION_RENDER_VALUE', 'Uniform allocator could not restore the accepted first-page prefix');
+      // Ask for this shorter run next frame. A stable mixed-size sequence
+      // then hits the Rust owner's cached plan instead of rebuilding it twice.
+      runLimit = offset / alignment;
+      runEnd = 0;
+    }
+    return allocator.allocate(size);
+  }
   const slots = (bytes, size) => bytes < size ? 0 : 1 + Math.floor((bytes - size) / strideOf(size));
   function layoutFor(size) {
     return bindings.get(size)?.layout ?? preparedLayouts.get(size) ??
@@ -239,7 +275,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       }
       let page = null, offset;
       if (allocator) {
-        const slice = allocator.allocate(binding.size);
+        const slice = allocateSlice(binding.size, shared);
         if (slice !== null) {
           page = pages[slice.pageIndex]; offset = slice.offset;
           if (!Number.isSafeInteger(slice.pageIndex) || !page || !Number.isSafeInteger(offset) ||
@@ -279,7 +315,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
         resource: {buffer: page.buffer, size: binding.size}};
     },
     begin() {
-      live(); allocator?.begin(); draws = 0; lastShared = null;
+      live(); allocator?.begin(); draws = 0; lastShared = null; runEnd = 0;
       for (const page of pages) {
         // Validation/encoding can abandon a frame after stage but before
         // write. Its staged suffix is no longer proof of queued GPU contents.

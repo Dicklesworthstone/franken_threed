@@ -156,7 +156,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       input = privateDescriptor(t); input.source = {...t.source, data: previous.pixels.source.data};
       input.mipmaps = t.mipmaps;
     }
-    const shape = sourcePool().inspect(input, {initialize});
+    const mediaExtent = previous?.alive && previous.nativeAllocation !== 'default' ? previous : undefined;
+    const shape = sourcePool().inspect(input, {initialize, mediaExtent});
     if (t.isVideoTexture === true && shape.nativeMedia !== true) fail('SOURCE', 'Queued media requires the native WebGPU upload profile');
     if (shape.nativeMedia && input !== t) shape.previousMedia = previous.pixels;
     if (!shape.data && !shape.nativeMedia && !shape.nativeAllocation && (!Array.isArray(shape.images) || !shape.images.length || !shape.images.every(image => decodedImage(image) || mutableImage(image))))
@@ -457,18 +458,21 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         mediaDependencies.clear();
       };
       function copyMedia() {
-        const size = shape.width * shape.height * 4;
+        const image = {}, captured = {image: null, width: shape.width, height: shape.height, decoded: shape.decoded,
+          ready: shape.videoReady && !shape.nativeAllocation};
+        mediaSnapshots.set(image, captured);
+        if (!captured.ready) return image;
+        // A cropped upload still owns a complete decoded frame until use.
+        const decoded = shape.decoded, size = decoded.width * decoded.height * 4;
         if (!positive(size) || size > maxSnapshotBytes - snapshotBytes - bytes)
           fail('BUDGET', 'Captured media pixels exceed maxSnapshotBytes');
-        const image = {}, captured = {image: null, width: shape.width, height: shape.height, ready: shape.videoReady};
-        mediaSnapshots.set(image, captured); bytes += size;
-        if (!captured.ready) return image;
+        bytes += size;
         const accept = value => {
           if (!(instance(value, 'VideoFrame') || instance(value, 'ImageBitmap')))
             fail('SOURCE', 'The host did not capture an immutable media frame');
           const width = instance(value, 'VideoFrame') ? value.displayWidth : value.width;
           const height = instance(value, 'VideoFrame') ? value.displayHeight : value.height;
-          if (width !== captured.width || height !== captured.height) {
+          if (width !== decoded.width || height !== decoded.height) {
             value.close(); fail('SOURCE', 'Captured media dimensions differ from the source frame');
           }
           if (retired) { value.close(); return; }
@@ -609,8 +613,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         return result;
       }
       try {
-        const image = shape.nativeAllocation ? allocationImage(shape)
-          : shape.nativeMedia ? copyMedia() : copyImage(original.image);
+        const image = shape.nativeMedia ? copyMedia()
+          : shape.nativeAllocation ? allocationImage(shape) : copyImage(original.image);
         const mipmaps = shape.reservedMips ? new Array(shape.reservedMips)
           : shape.nativeAllocation ? shape.manual ? Array.from({length: shape.levels - Number(shape.cube)}, (_, index) => {
           const level = index + Number(shape.cube);
@@ -921,7 +925,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     validate(snapshot);
     if (copiesOnly && !copyDestinations.has(snapshot.record.original)) return null;
     const previous = snapshot.record, accepted = previous.nativeMedia ? current.get(previous.original) : null;
-    if (previous.nativeAllocation) return null;
+    if (previous.nativeAllocation && !(previous.nativeMedia && previous.nativeAllocation === 'unready')) return null;
     if (previous.nativeUpload && !previous.nativeMedia || copyDestinations.has(previous.original)) {
       const resident = current.get(previous.original);
       if (!resident || resident === previous) return null;

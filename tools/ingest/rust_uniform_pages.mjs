@@ -112,7 +112,9 @@ export function createRustUniformPageOwner(wasm) {
       // Older generated runtime packages still use their scalar allocator.
       // A run reserves slots once; telemetry counts reservations, not uploads
       // or how many later frames reuse the same fixed plan.
-      ...(typeof core.allocate_run === 'function' ? {allocateRun(byteStride, count) {
+      // The Rust first-fit allocator can also reserve a program prefix at
+      // offset zero and reconstruct its used portion when packet sizes change.
+      ...(typeof core.allocate_run === 'function' ? {programRuns: true, allocateRun(byteStride, count) {
         if (!Number.isSafeInteger(byteStride) || byteStride < 4 || byteStride > 0xffffffff ||
             byteStride % alignment || !Number.isSafeInteger(count) || count < 1 || count > 0xffffffff)
           throw new RangeError('RUST_CORE_VALUE: uniform runs need aligned slot sizes and positive u32 counts');

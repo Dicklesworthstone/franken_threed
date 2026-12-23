@@ -36,10 +36,17 @@ retain their existing owners. Uniform pages are reused without waiting for GPU
 completion or rotating their identities.
 
 Current packages reserve the fixed-material arena in one `allocate_run` call.
-Its four-word plan describes the page, start, stride and capacity; subsequent
-draws and frames reuse it without per-draw Wasm allocation. Native-node and ESSL
-draws keep their separate planners. Packages without `allocate_run` retain the
-scalar allocator path.
+Its four-word plan describes the page, start, stride and capacity. Subsequent
+draws and frames reuse it without per-draw Wasm allocation.
+
+Native node and ESSL uniform arenas also use Rust runs when the first packet
+is private and fits one aligned slot. Only full slots on the first page enter
+the run. Wider packets can span consecutive slots. A packet that crosses the
+run boundary can reclaim the unused suffix by restoring the accepted prefix
+in Rust. Short trailing slots and later pages use scalar allocation.
+Every draw still stages its own bytes or reuses an identical shared packet.
+Packages without `allocate_run` and custom planners without `programRuns`
+keep their scalar program allocations.
 
 `renderer.info.f3d.rustCore` reports initialization, the
 `program-uniform-allocation` component, live allocators and actual allocation

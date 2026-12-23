@@ -102,6 +102,27 @@ function selectedTint(draw) {
   assert.equal(found.length, 1, 'each logical draw selects one accepted uniform color'); return found[0];
 }
 
+test('a warm bundle reuses its Rust prefix when a wider instanced group follows ordinary meshes', async t => {
+  const f = fixture(t, 'node', runtime), group = new N.BundleGroup();
+  const instances = new N.InstancedMesh(f.objects[0].geometry, f.material, 10);
+  instances.frustumCulled = false;
+  group.add(...f.objects, instances); f.scene.add(group); group.static = false;
+  t.after(() => instances.dispose());
+  await f.renderer.init();
+  let calls;
+  for (const color of colors) {
+    f.tint.setRGB(...color);
+    f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+    const info = f.renderer.info.f3d.rustCore;
+    assert.ok(info.runReservations > 0);
+    calls ??= info.wasmCalls;
+    assert.equal(info.wasmCalls, calls, 'stable mixed-width frames must reuse every accepted slot');
+    const draws = tintDraws(f.device).slice(-3);
+    assert.deepEqual(draws.map(selectedTint), [color, color, color]);
+    assert.equal(draws.at(-1).args[1], 10);
+  }
+});
+
 for (const family of ['node', 'essl']) for (const warm of [false, true])
 test(`${family} ${warm ? 'precompiled' : 'cold'} draws consume the Rust uniform planner and preserve queued values`, async t => {
   const wasm = await runtime(); let loads = 0;
@@ -123,6 +144,7 @@ test(`${family} ${warm ? 'precompiled' : 'cold'} draws consume the Rust uniform 
   const info = f.renderer.info.f3d.rustCore;
   assert.equal(info.component, 'program-uniform-allocation'); assert.equal(info.implementationOwner, 'rust-wasm-f3d-runtime');
   assert.ok(info.allocations >= 4); assert.ok(info.liveAllocators > 0);
+  if (family === 'node') assert.ok(info.runReservations > 0, 'native program groups reserve contiguous object slots');
   const pages = f.device.buffers.filter(buffer => buffer.label?.includes('program-uniforms'));
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   const reused = f.renderer.info.f3d.rustCore, nextDraws = tintDraws(f.device).slice(4);

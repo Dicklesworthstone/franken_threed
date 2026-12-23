@@ -2299,7 +2299,7 @@ export async function createGpuThreeScene(device,scene,{
     const source=packet.binding,targetSource=source.programGeometry??source.geometry;
     const cached=packet.nodeBundle&&nativeBundleBindings.get(source),entry=cached?.binding;
     const current=entry&&entry.key===packet.object&&entry.material===packet.material&&
-      !entry.mesh.disposed&&entry.programSource===targetSource&&materials.get(entry.material)?.epoch===entry.structural[0];
+      !entry.mesh.disposed&&entry.programSource===targetSource&&cached.materialState?.epoch===entry.structural[0];
     const desc=current?cached.desc:nodeDescription(source);
     const records=current?null:lookup.get(packet.object)?.get(packet.material);
     let binding=current?entry:records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
@@ -2310,8 +2310,13 @@ export async function createGpuThreeScene(device,scene,{
       if(current)return cached;
       const match={desc,binding};
       if(packet.nodeBundle&&source.bundle&&source.bundleRasterKey!==undefined&&
-          source.material===packet.material&&source.object===packet.object&&Object.isFrozen(source)&&Object.isFrozen(source.nodeProgram))
+          source.material===packet.material&&source.object===packet.object&&Object.isFrozen(source)&&Object.isFrozen(source.nodeProgram)){
+        // Publishing a new lookup clears these matches before removing any
+        // material listeners. Disposal still advances the live epoch in place.
+        match.materialState=materials.get(binding.material);
+        match.bindings=Object.freeze([binding]);
         nativeBundleBindings.set(source,match);
+      }
       return match;
     }
     if(planned){
@@ -3545,10 +3550,18 @@ export async function createGpuThreeScene(device,scene,{
       const bundleTail = [];
       const plannedNativeGeometry=new Map();
       if(passNodeFrame)for(const packet of passNodeFrame.draws){
-        const {desc,binding}=nativeDrawBinding(packet,plannedNativeGeometry);
+        const match=nativeDrawBinding(packet,plannedNativeGeometry),{desc,binding}=match;
+        if(packet.nodeBundle){
+          // Bundle order, range and resource selection are already captured.
+          // Keep the immutable per-use packet, including its own uniform bytes.
+          // Only the prepared binding is shared between frames.
+          bundleTail.push({packet,bindings:match.bindings??[binding],nodeProgram:true,nodeBundle:true,
+            object:packet.object,material:packet.material,geometry:packet.geometry,sourceGeometry:packet.sourceGeometry,
+            nodeViews:packet.nodeViews,instanceCount:packet.instanceCount,nodeIndirect:packet.nodeIndirect});
+          continue;
+        }
         const draw={...packet,desc:[desc],bindings:[binding],shadowPass:false,nodeProgram:true};
-        if(packet.nodeBundle)bundleTail.push(draw);
-        else if(packet.background)nativeBackground=draw;
+        if(packet.background)nativeBackground=draw;
         else (packet.transmissionBack?transmissionBacks:packet.listMaterial.transparent?transparent:opaque).push(draw);
       }
       const sortLists=()=>{
@@ -4026,12 +4039,15 @@ export async function createGpuThreeScene(device,scene,{
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           if(item.bindings[0].signature!==programSignature(programGeometrySnapshot(gpu,device),true,item.bindings[0].topology))
             fail('PREPARE','Native node geometry layout changed; prepare the captured program again');
-          copiesAtDraw(item.nodeFramebufferCopies);
-          drawObjects.push({object:item.object,material:item.material,native:true,views:item.nodeViews,
-            tested:item.occlusionTest===true,bundle:!!item.nodeBundle});
-          draws.push({mesh:item.bindings[0].mesh,first:item.first,count:item.count,instanceCount:item.instanceCount,firstInstance:item.firstInstance??0,nodeUniforms:item.nodeUniforms,nodeResources:item.nodeResources,nodeIndirect:item.nodeIndirect,frontFaceCW:item.frontFaceCW,nodeRangeCaptured:true,source:item,
+          const packet=item.nodeBundle?item.packet:item;
+          copiesAtDraw(packet.nodeFramebufferCopies);
+          drawObjects.push({object:packet.object,material:packet.material,native:true,views:packet.nodeViews,
+            tested:packet.occlusionTest===true,bundle:!!packet.nodeBundle});
+          draws.push({mesh:item.bindings[0].mesh,first:packet.first,count:packet.count,instanceCount:packet.instanceCount,
+            firstInstance:packet.firstInstance??0,nodeUniforms:packet.nodeUniforms,nodeResources:packet.nodeResources,
+            nodeIndirect:packet.nodeIndirect,frontFaceCW:packet.frontFaceCW,nodeRangeCaptured:true,source:item,
             ...(fogEnabled?{receiveFog:false}:{}),...(shadowEnabled?{receiveShadow:false}:{}),...(environmentEnabled?{receiveEnvironment:false}:{})});
-          copiesAtDraw(item.nodeFramebufferAfterCopies);
+          copiesAtDraw(packet.nodeFramebufferAfterCopies);
           continue;
         }
         if(item.program){

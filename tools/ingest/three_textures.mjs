@@ -480,7 +480,7 @@ function textureInspector(T,{
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
       data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }
-  function describe(t,{initialize=false,externalTexture}={},capturedImage=false,webgpuMaps=false){
+  function describe(t,{initialize=false,externalTexture,mediaExtent}={},capturedImage=false,webgpuMaps=false){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     if(t?.isExternalTexture)return describeExternal(t,externalTexture===undefined?t.sourceTexture:externalTexture);
     const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
@@ -500,7 +500,7 @@ function textureInspector(T,{
     // Native Textures.updateTexture allocates a one-texel default before the
     // first requested upload, and full empty storage when dataReady is false.
     // These are real zero-initialized GPU allocations, not captured CPU pixels.
-    const nativeAllocation=nativeTarget?'target':nativeMedia&&!video
+    let nativeAllocation=nativeTarget?'target':nativeMedia
       ?t.version===0?(volume?null:'default'):t.source?.dataReady===false?'unready':html?'html':null:null;
     // RenderTarget(depth > 1) uses an ordinary Texture with isArrayTexture;
     // detached clones keep that source class and allocate their own array.
@@ -520,7 +520,7 @@ function textureInspector(T,{
       fail('SOURCE','Video requires a source VideoTexture/VideoFrameTexture, its media source and built-in update hook');
     // HAVE_CURRENT_DATA is the platform value 2. Legacy uploads wait for a
     // current frame; native queued media can retain its private previous frame.
-    const videoReady=video&&!mediaDefault&&(media?media.ready:frame? t.image.displayWidth>0&&t.image.displayHeight>0:
+    const videoReady=video&&!nativeAllocation&&(media?media.ready:frame? t.image.displayWidth>0&&t.image.displayHeight>0:
       integer(t.image.readyState,0,4,'video readyState')>=2);
     if(cube&&(typeof T.CubeTexture!=='function'||!(t instanceof T.CubeTexture)||
         nativeAllocation!=='default'&&(!Array.isArray(t.image)||!t.image[0]||!nativeAllocation&&t.image.length!==6)))
@@ -616,20 +616,29 @@ function textureInspector(T,{
     const base=nativeAllocation==='default'?[{width:1,height:1}]:cube
       ?nativeAllocation?[t.image[0]?.image??t.image[0]]:t.image.map(unwrap):[unwrap(t.image)];
     if(nativeAllocation==='unready'&&(!base[0]||!cube&&base[0].complete===false))fail('NOT_READY','Source image is unavailable or incomplete');
-    const {width,height}=mediaDefault||nativeAllocation==='default'?{width:1,height:1}:html
+    // WebGPUTextureUtils copies the original storage extent, even across a
+    // stream resize. A smaller frame cannot fill that rectangle and r186
+    // catches the failed copy, leaving the previous image intact.
+    const decoded=video&&nativeMedia&&!mediaDefault?media?.decoded??dimensions(base[0],false,true):null;
+    const allocation=decoded&&(media??(mediaExtent&&dimensions(mediaExtent,true)));
+    if(allocation&&(!videoReady||decoded.width<allocation.width||decoded.height<allocation.height))
+      nativeAllocation='unready';
+    const {width,height}=allocation||decoded||(nativeAllocation==='default'?{width:1,height:1}:html
       ?{width:integer((t.image?.offsetWidth??t.image?.width)||1,1,maxDimension,'element width'),
         height:integer((t.image?.offsetHeight??t.image?.height)||1,1,maxDimension,'element height')}
       :nativeAllocation==='unready'||nativeTarget
       ?{width:integer(base[0].width||1,1,volume?maxDimension3D:maxDimension,'image width'),height:integer(base[0].height||1,1,volume?maxDimension3D:maxDimension,'image height')}
-      :dimensions(base[0],data,video,volume),full=1+Math.floor(Math.log2(Math.max(width,height,volume?layers:1)));
+      :dimensions(base[0],data,video,volume)),full=1+Math.floor(Math.log2(Math.max(width,height,volume?layers:1)));
     if(cube&&width!==height)fail('SOURCE','Cube faces must be square');
     if(width*height*layers>maxPixels)fail('LIMIT','All texture faces/layers/voxels together exceed the pixel budget');
     const manual=!reservedMips&&nativeAllocation!=='default'&&t.mipmaps.length>0;
     // r186's uncompressed array/3D branches upload only image at level zero.
     // Do not reinterpret their ignored mipmaps array as an authored pyramid.
     if(layered&&manual)fail('MIPS','Authored array and 3D mipmaps require an explicit source profile');
-    if(video&&(manual||t.generateMipmaps||filter[2]))
-      fail('MIPS','Live video uses the source single-level, non-mipmapped sampling profile');
+    // Native uploads own an ordinary 2D image, so generated levels use
+    // the same downsample pass as other external images after each copy.
+    if(video&&(manual||!nativeMedia&&(t.generateMipmaps||filter[2])))
+      fail('MIPS','Video needs native sampling for generated levels and cannot supply authored mips');
     // r186 uploads a 2D texture's authored mips (images, canvases or data) and
     // then sets texture.generateMipmaps=false itself (see update()).
     if(manual&&cube&&t.generateMipmaps&&!nativeTarget)fail('MIPS','Authored cube mips require generation disabled');
@@ -686,7 +695,8 @@ function textureInspector(T,{
         if(channels!==4)fail('FORMAT','External images require RGBA storage');
         if(instance(image,'ImageData')&&image.colorSpace&&image.colorSpace!=='srgb')fail('COLOR','ImageData requires the sRGB copy profile');
       }
-      const extent=mediaDefault?{width:1,height:1}:dimensions(image,data,video,volume);
+      if(decoded)continue; // A video upload uses the checked rectangle above.
+      const extent=dimensions(image,data,video,volume);
       if(extent.width!==Math.max(1,width>>level)||extent.height!==Math.max(1,height>>level))fail('MIPS','Invalid face or authored mip dimensions');
       if(data){
         const a=image.data,Kind=packed?Uint32Array:integral?kind.Kind:norm?norm.Kind:bpc===1?Uint8Array:bpc===2?Uint16Array:Float32Array;
@@ -740,7 +750,7 @@ function textureInspector(T,{
     // can depend on the wrap and filtering of a conditioned mip chain.
     const storageSampler=fixedMap&&levels===1?null:sampler;
     const key=JSON.stringify([width,height,levels,format,viewFormat,storageSampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
-    return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
+    return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,decoded,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
       native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,fixedMap,
       imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',

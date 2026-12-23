@@ -334,6 +334,59 @@ function externalAllocator(slices) {
   return state;
 }
 
+test('aligned program runs keep partial tail slots and release unused padding for a wider binding', async t => {
+  const f = fixture(t, {maxDraws: 4, maxBytes: 784}), planner = externalAllocator([[0, 768]]), runs = [];
+  const arena = f.arena({createUniformPageAllocator: options => ({...planner.factory(options), programRuns: true,
+    allocateRun(stride, count) { runs.push([stride, count]); return {pageIndex: 0, offset: 0, stride, count}; }})});
+  const small = await arena.registerPacket(16), wide = await arena.registerPacket(272);
+  const draw = (value, shared = false) => arena.stage(small, new Uint8Array(16).fill(value), shared);
+  const first = [draw(1), draw(2), draw(3), draw(4)];
+  arena.write();
+  assert.deepEqual(first.map(d => d.offset), [0, 256, 512, 768]);
+  assert.deepEqual(runs, [[256, 3]]);
+  assert.deepEqual(planner.calls, [16]);
+  arena.begin(); planner.slices[0] = [0, 512];
+  const next = [draw(5), draw(6, true), draw(6, true), arena.stage(wide, new Uint8Array(272).fill(7))];
+  arena.write();
+  assert.deepEqual(next.map(d => d.offset), [0, 256, 256, 512]);
+  assert.deepEqual(next.map(d => d.resource.buffer.bytes[d.offset]), [5, 6, 6, 7]);
+  assert.deepEqual(runs, [[256, 3], [256, 3], [256, 2]]);
+  assert.deepEqual(planner.calls, [16, 272]);
+});
+
+test('program runs span changing aligned widths without scalar allocation or a cursor reset', async t => {
+  const f = fixture(t, {maxDraws: 8}), planner = externalAllocator([]), runs = [];
+  const arena = f.arena({createUniformPageAllocator: options => ({...planner.factory(options), programRuns: true,
+    allocateRun(stride, count) { runs.push([stride, count]); return {pageIndex: 0, offset: 0, stride, count}; }})});
+  const small = await arena.registerPacket(144), wide = await arena.registerPacket(896);
+  for (const [bindings, offsets] of [
+    [[small, wide, small, small, small], [0, 256, 1280, 1536, 1792]],
+    [[small, small, small, wide, small], [0, 256, 512, 768, 1792]],
+  ]) {
+    arena.begin();
+    const draws = bindings.map((b, i) => arena.stage(b, new Uint8Array(b.size).fill(i + 1)));
+    arena.write();
+    assert.deepEqual(draws.map(d => d.offset), offsets);
+    for (const [i, d] of draws.entries())
+      assert.ok(d.resource.buffer.bytes.slice(d.offset, d.offset + bindings[i].size).every(x => x === i + 1));
+  }
+  assert.deepEqual(runs, [[256, 8], [256, 8]]);
+  assert.equal(planner.begins, 2);
+  assert.deepEqual(planner.calls, []);
+});
+
+test('declined first-page runs retain scalar allocation and malformed runs never publish bytes', async t => {
+  const f = fixture(t), planner = externalAllocator([[0, 0]]);
+  let run = null;
+  const arena = f.arena({createUniformPageAllocator: options => ({...planner.factory(options), programRuns: true, allocateRun: () => run})});
+  const binding = await arena.register(16), bytes = new Uint8Array(16).fill(11);
+  assert.equal(arena.stage(binding, bytes).offset, 0); arena.write();
+  assert.deepEqual(planner.calls, [16]);
+  arena.begin(); run = {pageIndex: 0, offset: 256, stride: 256, count: 32};
+  assert.throws(() => arena.stage(binding, bytes.fill(99)), {code: 'ANIMATION_RENDER_VALUE'});
+  arena.write(); assert.equal(f.writes.length, 1);
+});
+
 test('external page allocator receives validated growth and owns stable draw offsets', async t => {
   const f = fixture(t, {maxDraws: 8, maxBufferSize: 65536, alignment: 64});
   const planner = externalAllocator([[0, 0], [1, 0]]);

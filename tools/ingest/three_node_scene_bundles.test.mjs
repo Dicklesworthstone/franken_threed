@@ -731,7 +731,20 @@ test('warm native preflight still checks draw owners, material disposal and re-r
     return f.renderer._dispatcher.entry(f.scene).bridge;
   };
   const bridge = await render(), version = bridge.diagnostics.prepareVersion;
-  await render();
+  // Observe the actual warm handoff. The scene already owns a frozen packet
+  // with this frame's resource leases and need not clone all of its fields.
+  const entry = f.renderer._dispatcher.entry(f.scene);
+  let observed = 0, enumerations = 0;
+  entry.bridge = Object.create(bridge, {render: {value(camera, frame, options, ...rest) {
+    const draws = options.nodeFrame.draws.map(draw => {
+      assert.ok(draw.bundleWarm && Object.isFrozen(draw)); observed++;
+      return new Proxy(draw, {ownKeys(target) { enumerations++; return Reflect.ownKeys(target); }});
+    });
+    return bridge.render(camera, frame, {...options, nodeFrame: {...options.nodeFrame, draws}}, ...rest);
+  }}});
+  try { await render(); } finally { entry.bridge = bridge; }
+  assert.equal(observed, 1);
+  assert.equal(enumerations, 0);
   assert.equal(bridge.diagnostics.prepareVersion, version);
   const packet = f.renderer._nodeBundles.select(f.group, f.camera, null, null, 0, false).entry.draws[0];
   const preflight = draw => bridge.assertNativePrepared({draws: [draw]});

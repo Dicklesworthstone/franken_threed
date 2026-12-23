@@ -273,19 +273,34 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const base = geometryState(lifetime ? geometry.geometry : geometry);
     const state = lifetime ? generatedState(base, geometry, lifetime) : base;
     for (const owner of unique.keys()) { state.owned.add(owner); owners.get(owner).geometries.add(state); }
-    const selected = selection.map(source => ({...source, generation: source.gpu ? source.attribute : owners.get(source.owner).generation}));
+    // The descriptors belong to this capture. Resolve generations only after
+    // upload and range processing, including interleaved aliases.
+    for (const source of selection) source.generation = source.gpu ? source.attribute : owners.get(source.owner).generation;
     const range = geometry.drawRange ?? {start: 0, count: Infinity};
     // A vertex-index shader can omit position while source draw counts still
     // come from that attribute. Preserve the count without uploading its bytes.
     const vertexCount = geometry.attributes.position?.count ?? geometry.vertexCount;
-    const key = JSON.stringify([selection.map(source => [source.name, ...source.shape]), range.start, range.count,
-      geometry.isInstancedBufferGeometry === true, vertexCount]);
-    const previous = state.variants.get(key);
-    if (previous && selected.every((source, i) => source.owner === previous.selected[i].owner &&
-        source.generation === previous.selected[i].generation)) {
-      rememberView(previous); return lease(previous);
+    const instanced = geometry.isInstancedBufferGeometry === true, {start, count} = range;
+    // Reuse a layout key from the bounded set of at most eight views. Owner
+    // and generation checks below still apply to every selected attribute.
+    let key;
+    for (const variant of state.variants.values()) {
+      const prior = variant.geometry;
+      if (prior.vertexCount !== vertexCount || prior.isInstancedBufferGeometry !== instanced ||
+          prior.drawRange.start !== start || prior.drawRange.count !== count || selection.length !== variant.selected.length) continue;
+      if (selection.every(({name, shape}, i) => {
+        const last = variant.selected[i];
+        return name === last.name && shape.length === last.shape.length && shape.every((value, j) => value === last.shape[j]);
+      })) { key = variant.key; break; }
     }
-    const view = makeView(state, selected, range, vertexCount, geometry.isInstancedBufferGeometry === true, key);
+    key ??= JSON.stringify([selection.map(source => [source.name, ...source.shape]), start, count, instanced, vertexCount]);
+    const previous = state.variants.get(key);
+    if (previous && selection.every((source, i) => source.owner === previous.selected[i].owner &&
+        source.generation === previous.selected[i].generation)) {
+      if (state.variants.size > 1) rememberView(previous);
+      return lease(previous);
+    }
+    const view = makeView(state, selection, range, vertexCount, instanced, key);
     rememberView(view);
     let uploadedBytes = 0;
     for (const generation of view.generations) if (created.has(generation)) uploadedBytes += generation.array.byteLength;
