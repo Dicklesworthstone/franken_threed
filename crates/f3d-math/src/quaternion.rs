@@ -236,6 +236,18 @@ impl Quaternion {
         let s2 = (y / 2.0).sin();
         let s3 = (z / 2.0).sin();
 
+        self.set_from_euler_half_angles(order, [c1, c2, c3], [s1, s2, s3])
+    }
+
+    /// Assembles a quaternion from the cosines and sines of the XYZ half angles.
+    /// Browser kernels can supply the host's exact trigonometric results without
+    /// changing the subsequent arithmetic or importing browser code here.
+    pub fn set_from_euler_half_angles(
+        &mut self,
+        order: crate::euler::EulerOrder,
+        [c1, c2, c3]: [f64; 3],
+        [s1, s2, s3]: [f64; 3],
+    ) -> &mut Self {
         match order {
             crate::euler::EulerOrder::XYZ => {
                 self.x = s1 * c2 * c3 + c1 * s2 * s3;
