@@ -1,4 +1,4 @@
-/** Genuine source VideoTexture/VideoFrameTexture with recording host/GPU media.
+/** Genuine source HTMLTexture/VideoTexture/VideoFrameTexture with recording host/GPU media.
  * Tests source WGSL, synchronous capture and owned-frame lifetimes. Host doubles
  * do not establish decoder behavior, color precision or browser pixel parity.
  */
@@ -108,6 +108,55 @@ const entries = draw => [...draw.groups.values()].flatMap(({group}) => group.ent
 const view = draw => entries(draw).find(entry => entry.resource?.texture).resource;
 const uploaded = (f, texture) => f.copies.find(copy => copy.destination.texture === texture);
 const sample = (f, texture) => { f.material.colorNode = N.texture(texture).rgb; };
+
+for (const legacy of [false, true]) test(`HTMLTexture keeps the live element and paint records with the ${legacy ? 'legacy' : 'dictionary'} copy API`, async t => {
+  const f = fixture(t, {}, T.MeshBasicMaterial), copies = [], canvas = f.renderer.domElement;
+  const a = {parentNode: null, offsetWidth: 12, offsetHeight: 6}, b = {parentNode: null, offsetWidth: 5, offsetHeight: 2};
+  const map = new T.HTMLTexture(a), other = new T.HTMLTexture(b); map.flipY = other.flipY = false;
+  let paints = 0, layouts = 0, updates = 0;
+  Object.assign(canvas, {
+    hasAttribute(name) { return name === 'layoutsubtree' && layouts !== 0; },
+    setAttribute(name, value) { assert.deepEqual([name, value], ['layoutsubtree', 'true']); layouts++; },
+    appendChild(image) { image.parentNode = this; },
+    requestPaint() { paints++; },
+  });
+  f.device.queue.copyElementImageToTexture = legacy
+    ? (source, width, height, destination) => copies.push({source, width, height, destination})
+    : ({source}, {destination, width, height}) => copies.push({source, width, height, destination});
+  map.onUpdate = () => updates++; f.material.map = map;
+  await f.renderer.init();
+  f.renderer.initTexture(other); f.renderer.render(f.scene, f.camera);
+  assert.equal(a.parentNode, canvas); assert.equal(b.parentNode, canvas); assert.equal(layouts, 1);
+  assert.equal(paints, 2); assert.equal(copies.length, 0); assert.equal(updates, 1);
+  canvas.onpaint({changedElements: [a]});
+  assert.equal(map.version, 2); assert.equal(other.version, 1);
+  f.renderer.render(f.scene, f.camera); f.renderer.render(f.scene, f.camera);
+  assert.equal(copies.length, 1); assert.equal(copies[0].source, a);
+  assert.deepEqual([copies[0].width, copies[0].height], [12, 6]);
+  a.offsetWidth = 24; canvas.onpaint(); f.renderer.render(f.scene, f.camera);
+  assert.equal(other.version, 2); assert.equal(updates, 3);
+  assert.equal(copies[1].width, 12, 'source keeps the allocated extent until disposal');
+  const seeds = [], encode = f.device.createCommandEncoder;
+  f.device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to) { seeds.push([from.texture, to.texture]); }});
+  f.device.createRenderPipeline = d => ({...d, getBindGroupLayout: () => ({})});
+  map.source.dataReady = false; map.needsUpdate = true; f.renderer.render(f.scene, f.camera);
+  assert.equal(copies.length, 2);
+  a.offsetWidth = 9; map.source.dataReady = true; map.flipY = true; canvas.onpaint();
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(paints, 2, 'resuming uploads does not require a new first paint');
+  assert.equal(copies.length, 3); assert.equal(updates, 5);
+  map.dispose(); other.dispose(); await f.renderer.waitForGPU();
+  assert.equal(canvas.onpaint, null); assert.equal(a.parentNode, canvas); assert.equal(map.image, a);
+  const views = draws(f).map(draw => view(draw).texture);
+  assert.equal(views.length, 6); assert.notEqual(views[0], views[1]); assert.equal(views[1], views[2]);
+  assert.equal(views[1], copies[0].destination.texture); assert.equal(views[3], copies[1].destination.texture);
+  assert.notEqual(views[1], views[3]);
+  const scratch = copies[2].destination.texture;
+  assert.equal(seeds[0][0], views[3]); assert.equal(seeds[0][1], views[4]);
+  assert.equal(seeds[1][0], views[4]); assert.equal(seeds[1][1], scratch);
+  assert.ok(scratch.destroyed); assert.notEqual(scratch, views[5]);
+});
+
 function assertSource(f, descriptor) {
   const source = new T.WGSLNodeBuilder(f.object, f.renderer); source.scene = f.scene; source.camera = f.camera; source.build();
   const canonical = shader => shader.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
@@ -153,6 +202,23 @@ for (const kind of ['video', 'frame']) test(`ordinary ${kind === 'video' ? 'Mesh
   assert.ok(f.captures.every(frame => frame.draws.every(draw => draw.binding.nodeProgram)));
   assert.equal(f.material[slot], texture); assert.equal(hasThreeNodeProgram(f.material), false);
   if (initial) { assert.equal(initial.frame.closeCalls, 1); assert.equal(next.closeCalls, 1); }
+});
+
+test('a paused video map retains its object UVs until the next frame publication', async t => {
+  const f = fixture(t, {}, T.MeshBasicMaterial), texture = video(t, f);
+  f.material.map = texture; await f.renderer.init();
+  const left = .21875, right = .78125;
+  for (const x of [left, right, left]) {
+    texture.offset.x = x; f.renderer.render(f.scene, f.camera);
+    assert.equal(texture.matrix.elements[6], x);
+  }
+  texture.image.frame(91); f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const offsets = f.captures.flatMap(frame => frame.draws).map(draw => draw.nodeUniforms
+    .flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)])
+    .filter(x => x === left || x === right));
+  assert.deepEqual(offsets, [[left], [right], [right], [left]]);
+  assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17, 17, 91]);
 });
 
 test('queued VideoFrameTexture versions survive public close and never close or replace caller frames', async t => {
@@ -283,6 +349,17 @@ test('disposing a renderer closes late bitmap captures exactly once without touc
   f.renderer.render(f.scene, f.camera); const idle = f.renderer.waitForGPU(); f.renderer.dispose();
   f.host.settle(); await assert.rejects(idle); await Promise.resolve();
   assert.ok(f.host.bitmaps.every(image => image.closeCalls === 1)); assert.equal(texture.image.cancellations, 0); assert.equal(f.copies.length, 0);
+});
+
+test('renderer teardown cancels a disposed queued map without closing its caller frame', async t => {
+  const f = fixture(t, {}, T.MeshBasicMaterial), {texture, frame} = frameTexture(t, f);
+  f.material.map = texture; await f.renderer.init();
+  const inputs = f.renderer._getSampledTextureInputs();
+  f.renderer.render(f.scene, f.camera); const idle = f.renderer.waitForGPU(); texture.dispose();
+  assert.equal(f.host.owned.length, 2); assert.equal(f.host.owned[1].closeCalls, 0);
+  f.renderer.dispose(); await assert.rejects(idle);
+  assert.equal(f.copies.length, 0); assert.equal(frame.closeCalls, 0); assert.equal(f.host.owned[1].closeCalls, 1);
+  assert.equal(inputs.diagnostics.snapshotBytes, 0); frame.close();
 });
 
 for (const frames of [true, false]) test(`native ${frames ? 'VideoFrame' : 'ImageBitmap'} capture preserves cross-origin refusal`, async t => {

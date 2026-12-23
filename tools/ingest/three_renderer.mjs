@@ -3122,7 +3122,10 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         if (restoreCanvas) this._canvases.select(previousCanvas);
         if (previousOutput) Object.assign(this, previousOutput);
       }
-      if (captured) this._nodeCaptureBytes += captured.bytes;
+      if (captured) {
+        if (captured.textureUses.length) captured.textureOwner.retainSceneReads(captured.textureUses);
+        this._nodeCaptureBytes += captured.bytes;
+      }
       return captured;
     }
     _captureMaterialFrame({scene, camera, nodeFrame, overrideMaterial, selectionOnly = false, copyMaterialValues = false}) {
@@ -3159,6 +3162,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       }
       if (request.nodeFrame) {
         const captured = request.nodeFrame;
+        if (captured.textureUses.length) captured.textureOwner.releaseSceneReads(captured.textureUses);
         for (const lease of captured.textureUses) captured.textureOwner.release(lease);
         for (const lease of captured.storageUses) captured.storageOwner.release(lease);
         for (const lease of captured.bundleGeometries ?? []) lease.release();

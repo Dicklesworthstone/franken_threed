@@ -939,6 +939,80 @@ function dataTexture(r,g,b){
 const textureResources=draw=>[...draw.groups.values()].flatMap(({group})=>group.entries)
   .map(entry=>entry.resource).filter(resource=>resource?.texture);
 
+test('ordinary WebGPU maps update their public matrix but publish object UVs on source refresh',async t=>{
+  const f=fixture(t),map=dataTexture(240,30,10),left=.21875,right=.78125;
+  f.mesh.material=new T.MeshBasicMaterial({map});map.repeat.set(0,0);
+  await f.renderer.init();
+  const render=x=>{
+    map.offset.x=x;f.renderer.render(f.scene,f.camera);
+    assert.equal(map.matrix.elements[6],x,'TextureNode updates the public matrix on every render');
+  };
+  // r186 starts its observer at version zero. The first comparison sees
+  // the initial upload, then only the shared groups follow camera changes.
+  render(left);render(right);
+  f.camera.position.x=.0625;render(left);
+  f.mesh.position.y=.125;render(left);render(right);
+  map.needsUpdate=true;render(right);render(left);
+  await drain(f.renderer);
+  map.dispose();render(left);render(right);
+  await drain(f.renderer);
+  const draws=nativeDraws(f.device),words=draws.map(draw=>uniformBlocks(draw).flat());
+  assert.deepEqual(words.map(values=>values.filter(v=>v===left||v===right)),
+    [left,right,right,left,left,right,right,left,left].map(x=>[x]));
+  assert.ok(!words[1].includes(-.0625)&&words[2].includes(-.0625),'shared view matrix follows the camera');
+  assert.equal(f.device.textureWrites.length,3);
+  assert.notEqual(textureResources(draws[6])[0].texture,textureResources(draws[7])[0].texture);
+  assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
+test('dispose between queued scene draws preserves accepted pixels and starts a fresh map lifetime',async t=>{
+  const f=fixture(t),map=dataTexture(240,30,10),calls=[];
+  f.mesh.material=new T.MeshBasicMaterial({map});map.onUpdate=texture=>calls.push(['old',texture]);
+  await f.renderer.init();
+  const inputs=f.renderer._getSampledTextureInputs(),version=map.version;
+  f.renderer.render(f.scene,f.camera);
+  const copy=inputs.captureBinding({texture:map,isSampledTexture:true});
+  map.dispose();map.image.data.set([20,60,230,255]);
+  assert.throws(()=>inputs.copyShape(copy),{code:'THREE_COMPUTE_TEXTURE_STALE'});
+  inputs.release(copy);
+  map.onUpdate=texture=>calls.push(['new',texture]);
+  f.renderer.render(f.scene,f.camera);
+  assert.equal(map.version,version);
+  assert.equal(f.device.textureWrites.length,0);
+  await drain(f.renderer);
+  const views=nativeDraws(f.device).map(draw=>textureResources(draw)[0].texture);
+  assert.deepEqual(views.map(view=>[...view.pixels]),[[240,30,10,255],[20,60,230,255]]);
+  assert.notEqual(views[0],views[1]);assert.deepEqual(calls.map(([name])=>name),['old','new']);
+  assert.ok(calls.every(([,texture])=>texture===map));
+  assert.equal(inputs.diagnostics.versions,1);
+  map.dispose();await f.renderer.waitForGPU();
+  assert.equal(inputs.diagnostics.snapshotBytes,0);assert.ok(views.every(view=>view.destroyed));
+});
+
+test('queued scene reads outlive disposal through shared refreshes but release even with a retained observer',async t=>{
+  const f=fixture(t),map=dataTexture(170,40,30);
+  f.mesh.material=new T.MeshBasicMaterial({map});await f.renderer.init();
+  const inputs=f.renderer._getSampledTextureInputs();
+  for (let i=0;i<4;i++) f.renderer.render(f.scene,f.camera);
+  map.dispose();map.image.data.fill(0);
+  assert.equal(inputs.diagnostics.snapshotBytes,4);
+  await drain(f.renderer);await f.renderer.waitForGPU();
+  const draws=nativeDraws(f.device);
+  assert.equal(draws.length,4);assert.equal(f.device.textureWrites.length,1);
+  assert.ok(draws.every(draw=>textureResources(draw)[0].texture.pixels[0]===170));
+  assert.equal(inputs.diagnostics.snapshotBytes,0);assert.equal(inputs.diagnostics.versions,0);
+});
+
+test('a disposed queued map releases its snapshot when pipeline preparation fails',async t=>{
+  const f=fixture(t),map=dataTexture(50,60,70);f.mesh.material=new T.MeshBasicMaterial({map});
+  await f.renderer.init();const inputs=f.renderer._getSampledTextureInputs();
+  f.device.createRenderPipelineAsync=()=>Promise.reject(new Error('rejected queued map'));
+  f.renderer.render(f.scene,f.camera);map.dispose();
+  await assert.rejects(drain(f.renderer),/rejected queued map/);
+  assert.equal(f.device.submissions.length,0);assert.equal(f.renderer._nodeCaptureBytes,0);
+  assert.equal(inputs.diagnostics.snapshotBytes,0);assert.equal(inputs.diagnostics.versions,0);
+});
+
 test('queued native graphs retain texture identity, pixel versions and sampler state',async t=>{
   const f=fixture(t),a=dataTexture(240,30,10),b=dataTexture(20,60,230),sampled=T.TSL.texture(a);
   f.material.colorNode=sampled.rgb.mul(f.tint);await f.renderer.init();

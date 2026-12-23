@@ -53,16 +53,57 @@ export function installRustTransformBatch(wasm){
 function rustKernel(record){
   let workspace=null;
   const entry=rustTransformBatch;
-  function run(state,parent,count,force){
+  function evaluate(state,parent,count,force){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // wasm-bindgen copies both inputs and returns an owned result. No public
     // object, host callback or borrowed Wasm view crosses this synchronous call.
     const result=apply(entry,undefined,[state,parent,force===1]);
     if(!(result instanceof F64) || result.length!==state.length)
       throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
-    for(let i=0;i<result.length;i++)state[i]=result[i];
+    return result;
   }
-  return {rust:true,run,reserveF64(length,parentLength){
+  function run(state,parent,count,force){
+    state.set(evaluate(state,parent,count,force));
+  }
+  function runSparse({entries,state,parent,force}){
+    // All rows are automatic. The first changed branch can use the ABI's
+    // external parent. Other unchanged parents supply one read-only world
+    // matrix each, even if many changed children share that parent.
+    const rows=[],indices=new WeakMapType(),owner={reuse:true};
+    const add=node=>{apply(mapSet,indices,[node,rows.length]);rows[rows.length]=node;};
+    const ancestor=node=>node.parent<0?owner:entries[node.parent];
+    const world=node=>node===owner?parent:state.subarray(node.offset+29,node.offset+45);
+    let base;
+    for(let i=0;i<entries.length;i++){
+      const node=entries[i];if(node.reuse)continue;
+      const p=ancestor(node);
+      base??=p;
+      if(p!==base && p.reuse && apply(mapGet,indices,[p])===undefined)add(p);
+      add(node);
+    }
+    const packed=new F64(rows.length*record.stride);
+    for(let i=0;i<rows.length;i++){
+      const node=rows[i],at=i*record.stride;
+      if(node.reuse){
+        // Both automatic flags stay zero, so Rust keeps this world intact.
+        packed[at+45]=-1;packed.set(world(node),at+29);
+      }else{
+        const p=ancestor(node),from=node.offset;
+        for(let k=0;k<13;k++)packed[at+k]=state[from+k];
+        packed[at+45]=p===base?-1:apply(mapGet,indices,[p]);
+        for(let k=47;k<51;k++)packed[at+k]=state[from+k];
+      }
+    }
+    const result=evaluate(packed,world(base),rows.length,force);
+    // Keep the full preorder cache and its original parent indices. No public
+    // writes occur until the entire compact transaction succeeds.
+    for(let i=0;i<rows.length;i++)if(!rows[i].reuse){
+      const at=i*record.stride,offset=rows[i].offset;
+      for(let k=13;k<45;k++)state[offset+k]=result[at+k];
+    }
+    return rows.length;
+  }
+  return {rust:true,run,runSparse,reserveF64(length,parentLength){
     if(length%record.stride || length/record.stride>record.maxRows || parentLength!==16)return null;
     if(!workspace || workspace.views[0].length!==length){
       const state=new F64(length),parent=new F64(16);
@@ -266,7 +307,9 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   }
   if(!partial)for(let i=0;i<count;i++)if(!prepare(entries[i],i,entries))return null;
   // A manual flag anywhere selects the original dense force propagation.
-  const sparse=canReuse && allAutomatic && changed<count && (!record.kernel.rust || changed===0);
+  // Each changed Rust row needs at most one additional parent row, except
+  // the first. Keep the original dense transaction for busy frames.
+  const sparse=canReuse && allAutomatic && changed<count && (!record.kernel.rust || changed*2<=count);
   return {workspace,state,parent:parentState,entries,count:sparse?changed:count,end:tree.end,
     force:force===true?1:0,allAutomatic,sparse};
 }
@@ -307,7 +350,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   // A partial run or late refusal can overwrite scratch before returning.
   const previous=record.cacheOwner===stats?record.cachedWorkspace:null;
   record.cachedWorkspace=null;record.cacheOwner=null;
-  let prepared,runtime;
+  let prepared,runtime,rustRows;
   try{
     prepared=input(record,owner,children,force,methodName,start,end,partial,previous);
     if(!prepared)return fallback('TRANSFORM_BATCH_GUARD');
@@ -317,7 +360,8 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     if(!initialized && !matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
     if(prepared.count){
-      if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force,prepared.sparse?1:0);
+      if(runtime.rust && prepared.sparse)rustRows=runtime.runSparse(prepared);
+      else if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force,prepared.sparse?1:0);
       else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force,0);
     }
   }catch{return fallback(runtime?.diagnostics?.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
@@ -350,6 +394,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   if(prepared.count && runtime.rust){
       stats.rustWasmCalls=(stats.rustWasmCalls??0)+1;
       stats.rustObjects=(stats.rustObjects??0)+prepared.count;
+      if(rustRows>prepared.count)stats.rustParentRows=(stats.rustParentRows??0)+rustRows-prepared.count;
       stats.implementationOwner='rust-wasm-f3d-scene';
   }
   if(prepared.allAutomatic && prepared.workspace){

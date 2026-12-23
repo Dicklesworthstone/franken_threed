@@ -31,7 +31,7 @@ const mutableImage = image => instance(image, 'HTMLImageElement') || instance(im
  * with scene textures; this adapter does not implement another texture uploader.
  * The storage owner is borrowed and is not disposed by this adapter.
  */
-export function createThreeComputeTextures({storage, poolFactory, targetFactory = null, framebufferFactory = null, depthFactory = null,
+export function createThreeComputeTextures({storage, poolFactory, targetFactory = null, framebufferFactory = null, depthFactory = null, htmlCanvas = null,
   maxTextures = 256, maxSnapshotBytes = 128 * 1024 * 1024} = {}) {
   if (!storage || typeof poolFactory !== 'function' || !positive(maxTextures) || !positive(maxSnapshotBytes))
     fail('OPTIONS', 'Expected storage, source texture pool and positive texture budgets');
@@ -43,6 +43,24 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   const leases = new WeakSet(), imageSnapshots = new WeakMap(), mediaSnapshots = new WeakMap();
   const nativeTargetDescriptors = new WeakSet();
   const nativeRetirements = new Set();
+  // A synchronous render can already have accepted its sampled bytes while
+  // pipeline preparation is still pending. Only inspect the queued lists on
+  // disposal. Cached observer/bundle references alone never pin a residency.
+  const pendingScenes = new Set(), retiringReads = new Map();
+  const htmlTextures = new Set();
+  function attachElement(texture) {
+    const canvas = htmlCanvas(), image = texture.image;
+    if (image && 'requestPaint' in canvas) {
+      if (!canvas.hasAttribute('layoutsubtree')) canvas.setAttribute('layoutsubtree', 'true');
+      if (image.parentNode !== canvas) canvas.appendChild(image);
+      if (!htmlTextures.size) canvas.onpaint = event => {
+        const changed = event?.changedElements;
+        for (const entry of htmlTextures) if (!changed || changed.includes(entry.image)) entry.needsUpdate = true;
+      };
+      htmlTextures.add(texture);
+    }
+    return {canvas, image};
+  }
   let captureState = null;
   let targetInputs = null;
   let framebufferInputs = null;
@@ -121,9 +139,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (accepted?.alive && accepted.version === t.version && (accepted.nativeAllocation || accepted.nativeUpload))
       return sourcePool().inspect(accepted.texture, {initialize: true});
     if (accepted?.alive && !isDetachedColor(t) && accepted.nativeAllocation !== 'default' &&
-        t.source?.dataReady === false && t.version > 0 && !t.isVideoTexture && !t.isCompressedTexture) {
-      // A no-data update keeps its existing physical extent. Sampler changes
-      // still belong to the new binding; the CPU image cannot resize storage.
+        (t.source?.dataReady === false || t.isHTMLTexture === true) && t.version > 0 && !t.isVideoTexture && !t.isCompressedTexture) {
+      // No-data updates and new element paints keep the allocated extent.
+      // The DOM can reflow independently of the texture descriptor.
       input = privateDescriptor(t);
       input.source = Object.assign(Object.create(Object.getPrototypeOf(t.source)), t.source,
         {data: allocationImage(accepted)});
@@ -312,6 +330,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   }
   function retire(record) {
     if (!record.alive) return;
+    retiringReads.delete(record);
     record.alive = false; records.delete(record);
     releasePixels(record.source, record.pixels);
     pruneHistories();
@@ -329,6 +348,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   function watch(original) {
     if (watches.has(original)) return;
     const listener = () => {
+      htmlTextures.delete(original);
       if (listener.samplerLifetime) listener.samplerLifetime.disposed = true;
       if (nativeRetirements.has(original)) {
         // Source effect restarts replace private history images synchronously,
@@ -339,8 +359,23 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
             !captureState?.records.has(record)) retire(record);
         syncPool(); return;
       }
-      // A texture's dispose event invalidates queued uses, not just future ones.
-      for (const record of records) if (record.original === original) retire(record);
+      // Detach only already accepted CPU-backed scene samples. Copies,
+      // compute reads and imported GPU objects retain their cancellation rules,
+      // even if a different lease refers to exactly the same upload.
+      for (const uses of pendingScenes) for (const lease of uses) {
+        if (!leases.has(lease)) continue;
+        const record = lease.record;
+        if (record.original !== original || record.detached || !record.alive || !record.nativeUpload ||
+            record.nativeAllocation === 'external' || record.privateDestination || record.copyBase) continue;
+        let reads = retiringReads.get(record);
+        if (!reads) retiringReads.set(record, reads = new Map());
+        reads.set(lease, (reads.get(lease) ?? 0) + 1);
+      }
+      current.delete(original);
+      for (const record of records) if (record.original === original) {
+        if (retiringReads.has(record)) record.detached = true;
+        else retire(record);
+      }
       copyDestinations.delete(original);
       original.removeEventListener('dispose', listener); watches.delete(original);
       syncPool();
@@ -374,7 +409,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       return true;
     });
   }
-  function snapshot(original, shape, existingPixels, {privateDestination, seeded, arrayBase}) {
+  function snapshot(original, shape, existingPixels, {privateDestination, seeded, arrayBase, sceneRead}) {
+    // A queued scene upload belongs to the selected texture lifetime. Reuse
+    // can install a different callback before the original pipeline is ready.
+    const callback = sceneRead ? original.onUpdate : null;
     const texture = privateDescriptor(original);
     const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
     const rangesAtCapture = shape.nativeUpload ? null : original.updateRanges;
@@ -612,7 +650,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       }
       callback?.call(original, original);
     };
-    texture.onUpdate = () => acknowledge(original.onUpdate);
+    texture.onUpdate = () => acknowledge(sceneRead ? callback : original.onUpdate);
     return record = {original, texture, key: shape.key, source, version, sourceVersion, nativeArray, nativeMedia: shape.nativeMedia === true,
       nativeAllocation: shape.nativeAllocation, nativeUpload: shape.nativeUpload === true, width: shape.width, height: shape.height,
       layers: shape.layers, levels: shape.levels, viewDimension: shape.viewDimension, format: shape.format,
@@ -688,7 +726,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         captured[slots[j]].lease.samplerDescriptor = group.installed.descriptors[j];
     }
   }
-  function captureBinding(binding, {copyDestination = false} = {}) {
+  function captureBinding(binding, {copyDestination = false, sceneRead = false} = {}) {
     live();
     if (isStorage(binding)) return storage.captureBinding(binding);
     if (resolving) fail('REENTRY', 'Cannot capture compute texture inputs from an upload callback');
@@ -697,7 +735,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (isDetachedDepth(binding)) return depths().captureBinding(binding);
     if (binding.isSampler && !binding.isSampledTexture && (copyDestinations.has(binding.texture) ||
         binding.texture?.isExternalTexture || current.get(binding.texture)?.nativeUpload)) {
-      const lease = captureBinding({texture: binding.texture, isSampledTexture: true});
+      const lease = captureBinding({texture: binding.texture, isSampledTexture: true}, {sceneRead});
       try {
         const texture = binding.texture, identity = binding.samplerIdentity, lifetime = watches.get(texture);
         let history = identity && samplerHistory(identity);
@@ -719,9 +757,13 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         return lease;
       } catch (error) { releaseLease(lease); throw error; }
     }
-    const shape = describe(binding, {copyDestination}), layout = inputLayout(binding, shape);
     const original = binding.texture;
     let record = current.get(original);
+    // Source Textures registers the element before measuring its first layout.
+    // Shader-only layout queries never attach, paint or copy an element.
+    const element = htmlCanvas && original?.isHTMLTexture === true && record?.version !== original.version
+      ? attachElement(original) : null;
+    const shape = describe(binding, {copyDestination}), layout = inputLayout(binding, shape);
     const privateDestination = copyDestination || copyDestinations.has(original) || shape.nativeAllocation === 'target';
     const unchanged = record && record.key === shape.key && (privateDestination || record.source === original.source ||
       record.nativeAllocation || record.nativeUpload) &&
@@ -737,7 +779,12 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       const arrayBase = shape.nativeUpload && shape.array && sameStorage && !record.nativeAllocation && !record.gpuLayers &&
         record.source === original.source && (shape.blockUploads || record.texture.flipY === shape.flipY) ? record.pixels : null;
       const seeded = privateDestination && record?.privateDestination && record.key === shape.key && record.source === original.source;
-      const replacement = snapshot(original, shape, sharedPixels, {privateDestination, seeded, arrayBase});
+      const replacement = snapshot(original, shape, sharedPixels, {privateDestination, seeded, arrayBase, sceneRead});
+      // A smaller element can leave the rest of the old allocation intact.
+      const partialPaint = element && shape.nativeAllocation === 'html' && record?.element?.requested &&
+        (element.image.offsetWidth < shape.width || element.image.offsetHeight < shape.height);
+      // dataReady gates an upload, not the lifetime of a paint callback.
+      if (element) replacement.element = {...element, requested: record?.element?.requested};
       const pixels = replacement.pixels;
       try { watch(original); }
       catch (error) { if (pixels.refs === 0) pixels.disposeImages?.(); throw error; }
@@ -755,7 +802,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       // A full layered upload only writes level zero. Keep GPU-authored mips.
       const preserveMips = shape.nativeAllocation !== 'target' && shape.reservedMips > 1 && sameStorage;
       const partial = seeded && (replacement.partialRanges || replacement.partialLayers);
-      if (unready || gpuLayers || privateDestination && record?.privateDestination && (partial || preserveMips)) {
+      if (partialPaint || unready || gpuLayers || privateDestination && record?.privateDestination && (partial || preserveMips)) {
         replacement.copyBase = record; record.refs++;
         if (gpuLayers) replacement.gpuLayers = true;
         if (replacement.partialRanges) replacement.texture.updateRanges = replacement.partialRanges.map(range => ({...range}));
@@ -778,7 +825,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         rememberSampler(binding, record, record.texture, history, {texture: original, version: original.version, lifetime,
           descriptor: Object.freeze({...shape.sampler}), layout: lease.layout});
     }
-    leases.add(lease); return lease;
+    leases.add(lease);
+    // The paint record belongs to this call. Copy it into this version's GPU
+    // storage before user code can change the DOM or queue another paint.
+    if (record.element && !record.binding) {
+      try { api.resolve(lease); }
+      catch (error) { releaseLease(lease); throw error; }
+    }
+    return lease;
   }
   function captureCopyDestination(texture, level = 0) {
     const shape = describe({texture, isSampledTexture: true}, {copyDestination: true});
@@ -836,7 +890,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (--record.refs === 0 && current.get(record.original) !== record && !captureState?.records.has(record)) { retire(record); syncPool(); }
   }
   function validate(snapshot) {
-    if (snapshot.released || !snapshot.record.alive)
+    const reads = snapshot.record.detached && retiringReads.get(snapshot.record);
+    if (snapshot.released || !snapshot.record.alive || reads && !reads.has(snapshot))
       fail('STALE', 'Sampled texture was disposed or its captured use was released');
   }
   function captureWebGL(texture) {
@@ -904,7 +959,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const lease = {record, layout: snapshot.layout, sampler: false, released: false};
     leases.add(lease); return lease;
   }
-  return {
+  const api = {
     layoutOf, captureBinding, captureSamplerGroups, captureShared, captureCopyDestination,
     registerEnvironmentLoadingTexture(texture) {
       live();
@@ -1155,6 +1210,20 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         typeof depthSource === 'function' ? depthSource() : depthSource)
         : framebuffers().encodeFramebufferCopy(snapshot, encoder, source);
     },
+    retainSceneReads(snapshots) { pendingScenes.add(snapshots); },
+    releaseSceneReads(snapshots) {
+      if (!pendingScenes.delete(snapshots) || !retiringReads.size) return;
+      let changed = false;
+      for (const lease of snapshots) {
+        if (!leases.has(lease)) continue;
+        const reads = retiringReads.get(lease.record), count = reads?.get(lease);
+        if (!count) continue;
+        if (count > 1) reads.set(lease, count - 1);
+        else reads.delete(lease);
+        if (!reads.size) { retire(lease.record); changed = true; }
+      }
+      if (changed) syncPool();
+    },
     preparation(snapshots) {
       const pending = new Set();
       for (const snapshot of snapshots) if (leases.has(snapshot)) {
@@ -1197,9 +1266,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         // Admission is reversible; a completed native upload is not. In
         // particular onUpdate may throw AFTER the pool acknowledges its source.
         // Preserve those versions without replaying callbacks on a later retry.
-        const uploaded = [...before.uploaded].filter(record => record.alive);
+        const uploaded = [...before.uploaded].filter(record => record.alive && !record.detached);
         current.clear();
-        for (const [original, record] of before.current) if (record.alive) current.set(original, record);
+        for (const [original, record] of before.current) if (record.alive && !record.detached) current.set(original, record);
         for (const record of uploaded) current.set(record.original, record);
         for (const record of records) if (!before.records.has(record) && !before.uploaded.has(record)) retire(record);
         for (const texture of before.copyDestinations)
@@ -1270,7 +1339,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         resolving = true;
         try {
           sourcePool().prepare([record.texture], record.copyBase
-            ? {copyFrom: record.copyBase.texture, copyOnly: record.copyOnly === true} : undefined);
+            ? {copyFrom: record.copyBase.texture, copyOnly: record.copyOnly === true, element: record.element}
+            : record.element ? {element: record.element} : undefined);
           // The pool skips a redundant write for identical immutable bytes.
           // r186 still acknowledges each Texture's own upload request once.
           if (record.nativeUpload && !record.uploaded && record.pixels.uploaded && !record.copyOnly)
@@ -1324,10 +1394,13 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     dispose() {
       if (disposed) return;
       disposed = true;
+      pendingScenes.clear();
+      htmlTextures.clear();
       for (const [original, listener] of watches) original.removeEventListener('dispose', listener);
       watches.clear();
       for (const record of records) retire(record);
       current.clear(); syncPool(); targetInputs?.dispose(); framebufferInputs?.dispose(); depthInputs?.dispose();
     },
   };
+  return api;
 }

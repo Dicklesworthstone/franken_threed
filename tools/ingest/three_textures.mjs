@@ -68,6 +68,11 @@ const MIP_SHADER=MIP_VERTEX+`
   let size=max(textureDimensions(source)/2u,vec2<u32>(1u));
   return textureSampleLevel(source,linearSampler,p.xy/vec2<f32>(size),0.0);
 }`;
+const ELEMENT_FLIP=Object.freeze({kind:'html-flip'});
+const ELEMENT_FLIP_SHADER=MIP_VERTEX+`
+@fragment fn fs(@builtin(position) p:vec4f) -> @location(0) vec4f {
+  return textureLoad(source,vec2i(i32(p.x),i32(textureDimensions(source).y)-1-i32(p.y)),0);
+}`;
 
 // Match the ordinary bilinear footprint, including odd sizes and 1D tails.
 // Compute over the uploaded, correctly oriented pixels in their sampling
@@ -487,13 +492,16 @@ function textureInspector(T,{
       t.isFramebufferTexture||t.isRenderTargetTexture&&!nativeTarget||t.isExternalTexture)
       fail('SOURCE','Expected a data texture, VideoTexture or CubeTexture');
     const video=t.isVideoTexture===true,cube=t.isCubeTexture===true;
+    const html=nativeMedia&&t.isHTMLTexture===true;
+    if(html&&(typeof T.HTMLTexture!=='function'||!(t instanceof T.HTMLTexture)||cube||video||t.isDataTexture))
+      fail('SOURCE','Element sampling requires an HTMLTexture');
     const volume=t.isData3DTexture===true,nativeArray=nativeTarget&&t.isArrayTexture===true&&!volume;
     const array=t.isDataArrayTexture===true||nativeArray,layered=volume||array;
     // Native Textures.updateTexture allocates a one-texel default before the
     // first requested upload, and full empty storage when dataReady is false.
     // These are real zero-initialized GPU allocations, not captured CPU pixels.
     const nativeAllocation=nativeTarget?'target':nativeMedia&&!video
-      ?t.version===0?(volume?null:'default'):t.source?.dataReady===false?'unready':null:null;
+      ?t.version===0?(volume?null:'default'):t.source?.dataReady===false?'unready':html?'html':null:null;
     // RenderTarget(depth > 1) uses an ordinary Texture with isArrayTexture;
     // detached clones keep that source class and allocate their own array.
     if(layered&&(video||cube||t.isDataTexture||volume&&array||!nativeArray&&(
@@ -608,7 +616,10 @@ function textureInspector(T,{
     const base=nativeAllocation==='default'?[{width:1,height:1}]:cube
       ?nativeAllocation?[t.image[0]?.image??t.image[0]]:t.image.map(unwrap):[unwrap(t.image)];
     if(nativeAllocation==='unready'&&(!base[0]||!cube&&base[0].complete===false))fail('NOT_READY','Source image is unavailable or incomplete');
-    const {width,height}=mediaDefault||nativeAllocation==='default'?{width:1,height:1}:nativeAllocation==='unready'||nativeTarget
+    const {width,height}=mediaDefault||nativeAllocation==='default'?{width:1,height:1}:html
+      ?{width:integer((t.image?.offsetWidth??t.image?.width)||1,1,maxDimension,'element width'),
+        height:integer((t.image?.offsetHeight??t.image?.height)||1,1,maxDimension,'element height')}
+      :nativeAllocation==='unready'||nativeTarget
       ?{width:integer(base[0].width||1,1,volume?maxDimension3D:maxDimension,'image width'),height:integer(base[0].height||1,1,volume?maxDimension3D:maxDimension,'image height')}
       :dimensions(base[0],data,video,volume),full=1+Math.floor(Math.log2(Math.max(width,height,volume?layers:1)));
     if(cube&&width!==height)fail('SOURCE','Cube faces must be square');
@@ -1009,7 +1020,8 @@ export function createGpuThreeTextures(device,{
       (separate?'/variance':'')+(meanFormat?'/'+meanFormat:'')+(readGreen?'/green':'');
     let pipeline=pipelines.get(key);
     if(!pipeline){
-      const code=normal?roughnessMip(packedRG,separate,meanFormat,readGreen):filter===GPU_CUTOUT?CUTOUT_MIP:volume?VOLUME_MIP_SHADER:MIP_SHADER;
+      const code=normal?roughnessMip(packedRG,separate,meanFormat,readGreen):filter===GPU_CUTOUT?CUTOUT_MIP:
+        filter===ELEMENT_FLIP?ELEMENT_FLIP_SHADER:volume?VOLUME_MIP_SHADER:MIP_SHADER;
       const targets=[{format,writeMask}];
       if(meanFormat)targets.push({format:meanFormat});
       pipeline=native(()=>{
@@ -1387,7 +1399,37 @@ export function createGpuThreeTextures(device,{
       stats.writeCalls++;
     }
   }
-  function upload(t,r,d){
+  function uploadElement(texture,d,element){
+    const queue=device.queue;
+    if(typeof queue.copyElementImageToTexture!=='function')return;
+    if(!element)fail('SOURCE','Element uploads require the current canvas paint record');
+    if(!element.requested){element.requested=true;element.canvas.requestPaint();return;}
+    const {width,height,format}=d;
+    if(d.flipY&&textureBytes+width*height*d.channels*d.bpc>maxTextureBytes)fail('LIMIT','Element flip exceeds texture budget');
+    const target=d.flipY?native(()=>device.createTexture({label:label+'/element',size:[width,height],format,usage:2|4|16})):texture;
+    if(d.flipY)stats.allocations++;
+    try{
+      if(element.seed)native(()=>{
+        const encoder=device.createCommandEncoder({label:label+'/element-seed'});
+        encoder.copyTextureToTexture({texture:element.seed},{texture:target},[width,height,1]);
+        queue.submit([encoder.finish()]);
+      });
+      native(()=>queue.copyElementImageToTexture.length===2
+        ?queue.copyElementImageToTexture({source:element.image},{destination:{texture:target},width,height})
+        :queue.copyElementImageToTexture(element.image,width,height,{texture:target}));
+      stats.externalCopies++;stats.uploads++;
+      if(!d.flipY)return;
+      const pipeline=mipPipeline(format,false,ELEMENT_FLIP,RGBA);
+      native(()=>{
+        const encoder=device.createCommandEncoder({label:label+'/element-flip'});
+        const group=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:target.createView()}]});
+        const pass=encoder.beginRenderPass({colorAttachments:[{view:texture.createView({mipLevelCount:1}),loadOp:'clear',storeOp:'store'}]});
+        pass.setPipeline(pipeline);pass.setBindGroup(0,group);pass.draw(3);pass.end();
+        queue.submit([encoder.finish()]);
+      });
+    }finally{if(d.flipY)target.destroy();}
+  }
+  function upload(t,r,d,element){
     const captured=queuedDataMap?.(t),input=captured?.view??t;
     if(d.externalTexture){r.version=t.version;r.resource.sourceVersion=t.source.version;return;}
     if((!d.video||d.nativeMedia)&&input.version===0){r.version=0;return;}
@@ -1424,6 +1466,7 @@ export function createGpuThreeTextures(device,{
         (hint?.kind==='alpha-cutout'||cutoutSources?.has(d.source)&&
           (d.data||instance(d.uploads[0].image,'ImageData')||cutoutSources.get?.(d.source)!==false));
       if(d.nativeAllocation==='unready'){ /* Keep allocated or GPU-seeded pixels until a ready requested version. */ }
+      else if(d.nativeAllocation==='html')uploadElement(a.texture,d,element);
       else if(d.data){
         if(d.blockUploads){
           for(const u of d.uploads){
@@ -1610,7 +1653,7 @@ export function createGpuThreeTextures(device,{
   // initialize:true reserves ready storage for a version-zero source without
   // uploading its CPU bytes or mutating source versions. Built-in BatchedMesh
   // requests its first indirect upload inside onBeforeRender, after preparation.
-  function prepare(input,{initialize=false,copyFrom=null,copyOnly=false}={}){
+  function prepare(input,{initialize=false,copyFrom=null,copyOnly=false,element=null}={}){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     const list=plans(input,{initialize});if(busy)fail('REENTRANT','Cannot prepare during a texture operation');busy=true;
     try{
@@ -1673,7 +1716,11 @@ export function createGpuThreeTextures(device,{
             let owners=registry.get(device);if(!owners)registry.set(device,owners=new WeakMap());owners.set(key,(owners.get(key)??0)+1);
           }
         }
-        if(seed&&created){
+        // When flipping a partial element paint, preserve the untouched
+        // texels in the copy destination before flipping the whole image.
+        if(seed&&created&&!copyOnly&&d.nativeAllocation==='html'&&d.flipY){
+          element={...element,seed:seed.r.resource.texture};
+        }else if(seed&&created){
           const encoder=native(()=>device.createCommandEncoder({label:label+'/preserve-copy'}));
           for(let level=0;level<d.levels;level++)native(()=>encoder.copyTextureToTexture(
             {texture:seed.r.resource.texture,mipLevel:level,origin:[0,0,0]},
@@ -1685,7 +1732,7 @@ export function createGpuThreeTextures(device,{
           if(copyOnly){r.resource.sourceVersion=t.source.version;r.version=t.version;}
         }
         remember(r,d);
-        if(!copyOnly)upload(t,r,d);
+        if(!copyOnly)upload(t,r,d,element);
       }
       if(!copyOnly)finishPairs(list);
       return api;

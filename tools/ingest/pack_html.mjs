@@ -350,6 +350,7 @@ export function packHtml(
   let inputBytes = 0, workerBytes = 0, documentFetchUsed = false, documentFetchMutated = false;
   let decodedLoaderAssetBytes = 0, decodedWasmAssetBytes = 0;
   let liveImportSites = 0;
+  const liveModules = new Map();
   // Publish source expressions for packed content. The host still owns the
   // policy for application-created elements, event handlers and live services.
   const csp = new Map();
@@ -576,8 +577,8 @@ export function packHtml(
       merge(scopes.get(url), entries);
     }
   }
-  function resolveModule(specifier, from) {
-    const urlLike = /^(\.?\.?\/|[a-z][\w+.-]*:)/i.test(specifier);
+  function resolveModule(specifier, from, urlSemantics = false) {
+    const urlLike = urlSemantics || /^(\.?\.?\/|[a-z][\w+.-]*:)/i.test(specifier);
     const normalized = urlLike ? resolveDocumentUrl(specifier, from, documentBaseRoot) : specifier;
     function match(map) {
       for (const key of [...map.keys()].sort((a, b) => b.length - a.length)) {
@@ -604,6 +605,7 @@ export function packHtml(
     if (mapped) return mapped;
     if (!urlLike)
       fail("UNRESOLVED_IMPORT", `Bare import ${JSON.stringify(specifier)} has no closed mapping`);
+    if (networkedImports && /^https?:/.test(normalized)) return normalized;
     return local(normalized, from);
   }
   const importedStrings = createImportedStringResolver({
@@ -1205,9 +1207,26 @@ export function packHtml(
         return `${name}()`;
       }, "WORKER_URL");
     }
+    // A single import expression may select several live URLs.
+    let liveSite = false;
+    function importSite(node) {
+      liveSite = false;
+      importSource(node.source, importKind(node));
+      if (liveSite) liveImportSites++;
+    }
     const importTarget = (value, kind, urlSemantics) => {
       if (!worker) {
-        const record = moduleFor(urlSemantics ? local(value, from) : resolveModule(value, from), null, kind);
+        const url = urlSemantics && !networkedImports ? local(value, from) : resolveModule(value, from, urlSemantics);
+        if (networkedImports && /^https?:/.test(url)) {
+          // A packed module loses its source URL scope. Map an absolute alias
+          // to the once-resolved URL so a second map cannot redirect it.
+          const alias = "f3d-packed:" + keyFor(url).slice(11);
+          liveModules.set(alias, url);
+          usesSource("script-src", new URL(url).origin);
+          liveSite = true;
+          return alias;
+        }
+        const record = moduleFor(url, null, kind);
         // A URL constructor needs an absolute alias, not a bare map key. The
         // map resolves it after traversal, so document cycles still close.
         if (urlSemantics) return record.urlKey ??= "f3d-packed:" + record.key.slice(11);
@@ -1328,15 +1347,11 @@ export function packHtml(
       },
     });
     walk.simple(ast, {
-      ImportDeclaration(node) {
-        importSource(node.source, importKind(node));
-      },
+      ImportDeclaration: importSite,
       ExportNamedDeclaration(node) {
-        if (node.source) importSource(node.source, importKind(node));
+        if (node.source) importSite(node);
       },
-      ExportAllDeclaration(node) {
-        importSource(node.source, importKind(node));
-      },
+      ExportAllDeclaration: importSite,
       ImportExpression(node) {
         // On the explicitly networked route the absolute URL returned by the
         // native URL constructor can still be imported from a Blob/data module.
@@ -1352,7 +1367,7 @@ export function packHtml(
           liveImportSites++;
           return;
         }
-        importSource(node.source, importKind(node));
+        importSite(node);
       },
       NewExpression(node) {
         if (workerURLs.has(node) || workerSites.includes(node)) return;
@@ -1782,6 +1797,7 @@ export function packHtml(
   // Emit one map before executable code. All identities are now known; circular
   // modules refer to stable keys, never recursively nested data URLs.
   const map = Object.create(null), blobs = [], textBodies = new Map();
+  for (const [alias, url] of liveModules) map[alias] = url;
   const hasBootstrap = [...modules.values()].some(record => record.chunks);
   let blobCount = 0, decodedBytes = 0, base64Bytes = 0, textBytes = 0, textUnits = 0, chunkCount = 0;
   let moduleBytes = 0, moduleSourceUtf16Bytes = 0;

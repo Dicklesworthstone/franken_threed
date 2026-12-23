@@ -269,6 +269,13 @@ capture(fresh,freshReference);calls.push(host.transformCalls);
 first.dispose();
 actual.branch.pivot.z+=2;reference.branch.pivot.z+=2;
 actual.root.updateWorldMatrix(true,true);reference.root.updateWorldMatrix(true,true);capture();calls.push(host.transformCalls);
+for(const tree of [actual,reference]){
+  tree.branch.children[1].matrixAutoUpdate=true;
+  tree.root.updateMatrixWorld();
+  tree.branch.children[3].position.y-=4;
+  tree.root.updateMatrixWorld();
+}
+capture();calls.push(host.transformCalls);
 export const observed={calls,returns:host.transformReturns,rows:host.transformRows,snapshots,
   identityPreserved:actual.branch.children[0].matrix.elements===local&&actual.branch.children[0].matrixWorld.elements===world,
   firstDisposed:first.info.f3d.rustCore.disposed,secondInitialized:second.info.f3d.rustCore.initialized};
@@ -284,9 +291,9 @@ function assertTransforms(actual, {rust, compiled = false, protocol}) {
     assert.equal(actual.evaluations, 1);
     assert.equal(actual.initializations, 1);
   }
-  assert.deepEqual(actual.observed.calls, rust ? [0, 0, 1, 2, 3] : [0, 0, 0, 0, 0]);
-  assert.equal(actual.observed.returns, rust ? 3 : 0, 'successful ABI returns cannot be replaced by trapped-call fallback');
-  assert.deepEqual(actual.observed.rows, rust ? [5, 5, 5] : []);
+  assert.deepEqual(actual.observed.calls, rust ? [0, 0, 1, 2, 3, 5] : [0, 0, 0, 0, 0, 0]);
+  assert.equal(actual.observed.returns, rust ? 5 : 0, 'successful ABI returns cannot be replaced by trapped-call fallback');
+  assert.deepEqual(actual.observed.rows, rust ? [5, 5, 5, 5, 1] : []);
   assert.equal(actual.observed.identityPreserved, true);
   assert.equal(actual.observed.firstDisposed, true);
   assert.equal(actual.observed.secondInitialized, true);

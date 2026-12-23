@@ -377,6 +377,32 @@ test("networked exports keep native absolute imports, their options and the orig
   }
 });
 
+test("networked HTML keeps static, mapped and lazy HTTP modules on their original host", () => {
+  const cdn = "https://cdn.example.org/editor.mjs?q=1#one";
+  const imports = {editor: "./local.js", [cdn]: null};
+  const scopes = {"./plugins/": {editor: cdn}};
+  const files = {
+    "index.html": `<script type="importmap">${JSON.stringify({imports, scopes})}</script>
+      <script type="module" src="plugins/entry.js"></script>`,
+    "plugins/entry.js": `import {open} from "editor"; export {open};
+      export * from "http://localhost:8000/extra.mjs";
+      export const lazy = full => import(full ? "editor" : "http://localhost:8000/extra.mjs");
+      export const load = () => import("https://cdn.example.org/data.json", {with:{type:"json"}});`,
+  };
+  assert.throws(() => build(files), {code: "EXTERNAL_RESOURCE"});
+  const {html, result} = build(files, {networkedImports: true});
+  const map = mapOf(html), entry = dataText(Object.values(map).find(value => value.startsWith("data:")));
+  const keys = Object.keys(map).filter(key => map[key] === cdn);
+  assert.equal(keys.length, 1);
+  assert.equal(entry.split(JSON.stringify(keys[0])).length, 3, "both sites resolve once with the source scope");
+  assert.match(entry, /\{with:\{type:"json"\}\}/);
+  assert.equal(result.liveImportSites, 4); assert.equal(result.moduleCount, 1);
+  for (const origin of ["https://cdn.example.org", "http://localhost:8000"])
+    assert.ok(result.cspSources["script-src"].includes(origin));
+  assert.throws(() => build({...files, "plugins/entry.js": `import "${cdn}";`}, {networkedImports: true}),
+    {code: "BLOCKED_IMPORT"});
+});
+
 test("packs circular native ESM, live bindings, finite lazy imports and shared roots", () => {
   const f = build({
     "index.html":

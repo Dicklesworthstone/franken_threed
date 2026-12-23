@@ -55,9 +55,18 @@ does not create an observation or block the batch.
 When every descendant has both automatic matrix flags enabled, a subsequent
 whole-subtree call can reuse the previous resident local and world matrices.
 Admission still checks the current hierarchy, methods, writable cells, numeric
-inputs, pivot presence and parent world matrix. A change to any arithmetic
-input recomputes the whole batch. Signed zero is significant and NaN inputs
-always force arithmetic.
+inputs, pivot presence and parent world matrix. A changed row invalidates
+its descendants. Signed zero is significant and NaN inputs always force
+arithmetic.
+
+The generated kernel reads changed row indices from its workspace. The shared
+Rust runtime uses the same 51-double rows as its dense operation. When at most
+half the rows need arithmetic, the adapter packs the affected branches into
+one call. The first branch uses the external parent argument. Each additional
+unchanged parent supplies one cached world matrix in a manual row. Even if
+every edit has a different parent, the packet has fewer rows than the full
+batch. The adapter tracks recomputed objects in `rustObjects` and additional
+parent rows in `rustParentRows`. Busier updates use the dense transaction.
 
 The public matrix arrays can change between calls. On reuse the adapter checks
 each output cell, repairs external edits from the previous calculation and

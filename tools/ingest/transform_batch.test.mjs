@@ -122,14 +122,53 @@ test('shared Rust registration adopts warm source batches and preserves cache re
   for(const root of [actual,expected])root.children[0].matrixWorld.elements[7]=93;
   advance();assert.deepEqual(calls,[6]);assert.equal(api.diagnostics(actual).repairedMatrixCells,1);
   for(const root of [actual,expected])root.children[1].position.x+=2;
-  advance();assert.deepEqual(calls,[6,6]);
+  advance();assert.deepEqual(calls,[6,2]);
   const stats=api.diagnostics(actual);
-  assert.equal(stats.rustWasmCalls,2);assert.equal(stats.rustObjects,12);
+  assert.equal(stats.rustWasmCalls,2);assert.equal(stats.rustObjects,8);
   assert.equal(stats.implementationOwner,'rust-wasm-f3d-scene');
   for(const [node,matrix,local,world,elements]of matrices){
     assert.equal(node.matrix,matrix);assert.equal(matrix.elements,local);
     assert.equal(node.matrixWorld,world);assert.equal(world.elements,elements);
   }
+});
+
+test('shared Rust sparse rows use the cached parent and preserve independent branches in one transaction',async()=>{
+  const {api}=await fixture({testIdentity:'rust-sparse'}),actual=subtree(api),expected=subtree(reference),calls=[];
+  let trap=false;
+  api.installRustTransformBatch({f3d_update_transform_batch(state,parent,force){
+    const rows=[];
+    for(let i=0;i<state.length;i+=51)rows.push([state[i],state[i+45]]);
+    calls.push(rows);
+    if(trap)throw new Error('failed compact call');
+    return referenceTransaction(state,parent,force);
+  }});
+  function advance(edit){
+    for(const [root,T] of [[actual,api],[expected,reference]]){
+      edit?.(root.children[0],root.children[1],T);
+      root.updateWorldMatrix(false,true,true);
+    }
+    same(actual,expected);
+  }
+  advance();
+  advance((left,right,T)=>{
+    left.matrixWorld.elements[12]=1e9; left.children[0].pivot=new T.Vector3(1,-2,3);
+    right.children[0].matrix.elements[5]=NaN;
+  });
+  assert.deepEqual(calls[1],[[1,-1]]);
+  assert.equal(api.diagnostics(actual).repairedMatrixCells,2);
+  advance((left,right)=>{left.children[0].pivot.x=-0;right.children[0].scale.x=-0;});
+  assert.deepEqual(calls[2],[[1,-1],[0,-1],[1,1]]);
+  advance((left,right)=>{left.children[1].position.y+=1;right.children[0].scale.x=0;});
+  assert.deepEqual(calls[3],[[1,-1],[1,0],[0,-1],[1,2]]);
+  advance();assert.equal(calls.length,4);
+  assert.equal(api.diagnostics(actual).rustParentRows,2);
+  advance((left,right)=>{left.children[0].position.z-=3;right.rotation.x+=1;});
+  assert.deepEqual(calls[4],[[1,-1],[0,-1],[1,1],[1,2]]);
+  trap=true;advance(left=>{left.children[0].pivot=null;});
+  assert.equal(api.diagnostics(actual).lastFailure,'TRANSFORM_BATCH_EXECUTION');
+  trap=false;advance();assert.equal(calls.at(-1).length,6,'discard the failed transaction cache');
+  advance((left,right)=>{right.add(left.children[0]);});advance();
+  assert.equal(api.diagnostics(actual).fallbackCalls,1);
 });
 
 test('Rust ABI batches retain manual world boundaries, pivots and both public entry points',async()=>{
@@ -232,6 +271,15 @@ test('generated shared Rust transform export matches pinned source with synchron
   assert.ok(instance.memory instanceof WebAssembly.Memory);
   const {api}=await fixture({testIdentity:'compiled-rust'});
   assert.equal(api.installRustTransformBatch(wasm),true);
+  const actual=group(api,4000),expected=group(reference,4000);
+  const scene=new api.Scene(),refScene=new reference.Scene();
+  scene.add(actual);refScene.add(expected);
+  for(const i of [null,1999,3999]){
+    if(i!==null)for(const branch of [actual,expected])branch.children[i].rotation.z+=0.125;
+    scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
+  }
+  assert.equal(api.diagnostics(scene).rustWasmCalls,3);
+  assert.equal(api.diagnostics(scene).rustObjects,4003);
   for(const value of [-0,0,1e16,NaN,Infinity,-Infinity]){
     const actual=subtree(api),expected=subtree(reference);
     for(const [scene,types]of [[actual,api],[expected,reference]]){

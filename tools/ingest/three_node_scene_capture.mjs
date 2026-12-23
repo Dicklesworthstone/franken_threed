@@ -191,6 +191,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (preferFixedVisualPipeline && !hasThreeNativeTexture(material, texture =>
         sampled2D(texture) && (
           copied?.(texture) ||
+          texture.isHTMLTexture === true ||
           texture.isCompressedTexture === true ||
           texture.source?.dataReady !== true ||
           texture.image == null ||
@@ -1224,8 +1225,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // new binding, while warm geometry replacements keep this snapshot.
         if (binding.bundle) binding.bundleRasterKey = JSON.stringify(binding.raster);
         if (shadowPass) binding.shadowState = Object.freeze(captureThreeShadowMaterialState(binding.material));
+        binding.sampled = binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length;
         Object.freeze(binding);
-        if (binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length) {
+        if (binding.sampled) {
           if (typeof getTextures !== 'function') fail('SOURCE', 'Native sampled graphs require the renderer texture owner');
           textureOwner ??= textureInputs();
         }
@@ -1380,7 +1382,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // on SHARED refresh, including the small instance-matrix buffer.
         // Loading or replacing an image in a scene PMREM graph runs the
         // filter but does not invalidate an ordinary material's bindings.
+        // Ordinary WebGPU maps update their public texture matrix on SHARED,
+        // but only FULL publishes that matrix to the object uniform group.
+        // Studio's live map controls use the fixed visual refresh policy.
         ...(!draw.nodeBundle && sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
+          !preferFixedVisualPipeline && draw.binding.sampled && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput ||
           (environment && !environmentNode || draw.binding.nodeProgram.usesPMREM) && nativeEnvironmentMaterial(draw.material) ||
           draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)
           ? {fogRenderContext: sourceRenderContext,
@@ -1508,7 +1514,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       } else {
         draw.nodeVertexStorage = vertexStorageUses.length === vertexStart ? NO_RESOURCES : Object.freeze(vertexStorageUses.slice(vertexStart));
         draw.nodeTextures = mapResources(captured.textures, binding => {
-          const lease = textureOwner.captureBinding(binding);
+          const lease = textureOwner.captureBinding(binding, {sceneRead: true});
           textureUses.push(lease);
           return Object.freeze({group: binding.group, binding: binding.binding, lease});
         });

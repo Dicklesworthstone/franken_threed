@@ -47,8 +47,11 @@ When a routed build also sets `--specialize-rust-core` and the packaged
 export through `installRustSkeletonPalette()`. Then Float32 palettes use Rust
 (`crates/f3d-runtime/src/skeleton.rs`) in place of the source-derived kernel.
 The report shows this as `rustCore.skeletonPalettes`. The same guards decide
-eligibility. Rust receives the f64 world and inverse rows and returns the
-Float32 palette. The adapter rejects a result of the wrong type or length. A
+eligibility. The adapter writes directly into two private f64 arrays, one for
+worlds and one for inverse binds. Each dispatch keeps one pair for the most
+recent bone count and refills every row on each update. Rust receives a copy of
+these inputs and returns the Float32 palette. The adapter rejects a result of
+the wrong type or length. A
 NaN result reruns the source loop. The shared scratch matrix keeps the last
 product, as it does after the source loop. Float64 palettes, updates before
 renderer init and runtimes without the export keep the source-derived kernel.

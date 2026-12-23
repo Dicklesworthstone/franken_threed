@@ -58,7 +58,7 @@ export function skeletonBoneMapWitness(array) {
 }
 export function createSkeletonUpdateDispatch(Class,Matrix,variants,maxMemoryBytes) {
   const token=freeze({}),proto=data(Matrix,'prototype');
-  const record={variants,maxMemoryBytes,proto,parent:prototype(proto),
+  const record={variants,maxMemoryBytes,proto,parent:prototype(proto),rustInputs:null,
     multiply:data(proto,'multiplyMatrices'),toArray:data(proto,'toArray'),kernels:{},statistics:statistics()};
   apply(set,records,[token,record]);apply(set,classes,[Class,record]);return token;
 }
@@ -87,7 +87,13 @@ function inputs(record,bones,inverses,output,scratch,identity) {
   const inverseCount=arrayCount(inverses),kind=storage(output,count),target=matrixNumericElements(scratch,true);
   if(inverseCount===null||inverseCount<count||!kind||!target||
     !matrixMethod(scratch,'multiplyMatrices',record.multiply,record)||!matrixMethod(scratch,'toArray',record.toArray,record))return null;
-  const state=new F64(count*48),result=kind==='f32'?new F32(count*16):new F64(count*16);
+  const rust=kind==='f32'&&rustPalette!==null,values=count*16;
+  // The Rust binding copies two dense inputs synchronously. Refill every row,
+  // even for the same skeleton, since both public matrices can change in place.
+  if(rust&&(!record.rustInputs||apply(length,record.rustInputs[0],[])!==values))
+    record.rustInputs=[new F64(values),new F64(values)];
+  const state=rust?null:new F64(count*48),result=rust?null:kind==='f32'?new F32(values):new F64(values);
+  const worlds=rust?record.rustInputs[0]:state,binds=rust?record.rustInputs[1]:state;
   let lastLeft,lastRight;
   for(let i=0;i<count;i++) {
     const boneEntry=descriptor(bones,i),inverseEntry=own(inverses,i);
@@ -99,16 +105,14 @@ function inputs(record,bones,inverses,output,scratch,identity) {
     // The source scratch can escape through a previously replaced method. Its
     // sequential feedback is deliberately left to JS if reused as an operand.
     if(!left||!right||left===target||right===target)return null;
-    const offset=i*48;
-    for(let j=0;j<16;j++){state[offset+j]=left[j];state[offset+16+j]=right[j];}
+    const offset=i*(rust?16:48),inverseOffset=rust?offset:offset+16;
+    for(let j=0;j<16;j++){worlds[offset+j]=left[j];binds[inverseOffset+j]=right[j];}
   }
-  return {count,kind,state,result,output,target,lastLeft,lastRight,rust:false};
+  return {count,kind,state,result,output,target,lastLeft,lastRight,rust};
 }
 /** Rust multiplies in f64 and narrows once, as `toArray` into a Float32Array does. */
-function rustResult(input) {
-  const {count,state}=input,worlds=new F64(count*16),inverses=new F64(count*16);
-  for(let i=0;i<count;i++)for(let j=0;j<16;j++){worlds[i*16+j]=state[i*48+j];inverses[i*16+j]=state[i*48+16+j];}
-  const result=apply(rustPalette,undefined,[worlds,inverses]);
+function rustResult(operands,count) {
+  const result=apply(rustPalette,undefined,operands);
   if(!(result instanceof F32)||apply(length,result,[])!==count*16)throw new Error('SKELETON_WASM_OUTPUT');
   return result;
 }
@@ -133,8 +137,8 @@ export function trySkeletonUpdate(owner,token,bones,inverses,output,scratch,iden
   try {
     input=inputs(record,bones,inverses,output,scratch,identity);if(!input)return fallback('SKELETON_GUARD');
     if(input.count===0)return true;
-    if(rustPalette&&input.kind==='f32') {
-      input.rust=true;input.result=rustResult(input);
+    if(input.rust) {
+      input.result=rustResult(record.rustInputs,input.count);
     } else {
       const initialized=record.kernels[input.kind]!==undefined;
       runtime=kernel(record,input.kind);if(!runtime)return fallback('SKELETON_INITIALIZATION');

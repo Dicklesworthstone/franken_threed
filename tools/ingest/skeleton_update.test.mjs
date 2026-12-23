@@ -345,7 +345,9 @@ test('f3d-runtime Rust palettes replace the kernel for Float32 bones and match t
   const app=await import(pathToFileURL(path.join(out,built.entryFiles[0])));
   const {api}=await fixture(false,{},'f3d-runtime palettes');
   let calls=0,mode='exact';
+  const operands=new Set();
   const entryPoint=(worlds,inverses)=>{
+    operands.add(worlds);operands.add(inverses);
     calls++;const palette=wasm.f3d_batch_skeleton_palette(worlds,inverses);
     if(mode==='perturb')palette[5]+=1;else if(mode==='nan')palette[0]=NaN;
     return palette;
@@ -360,8 +362,17 @@ test('f3d-runtime Rust palettes replace the kernel for Float32 bones and match t
   // Generated chains with live poses, scale and missing inverses.
   for(const count of [1,7,73])for(const generated of [false,true]) {
     const values=pair(api,count,!generated),before=calls;
-    for(let frame=0;frame<9;frame++){for(const skeleton of values)pose(skeleton,frame/7+count);both(values);}
+    operands.clear();
+    for(let frame=0;frame<9;frame++){
+      for(const skeleton of values){
+        if(frame===4)skeleton.boneInverses[count-1].elements[12]+=3;
+        pose(skeleton,frame/7+count);
+      }
+      both(values);
+    }
     assert.equal(calls-before,9);
+    assert.equal(operands.size,2,'one pair of Rust input arrays across equal-size palette updates');
+    for(const input of operands)assert.equal(input.length,count*16);
   }
   // The shared scratch keeps the last f64 product, as after the source loop.
   {
