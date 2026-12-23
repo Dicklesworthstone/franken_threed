@@ -24,6 +24,7 @@
  * Archives structured evidence under `evidence/11.2/`.
  *
  * Usage: node tests/e2e/h2/full-artifact.mjs [chrome|safari]
+ * Set F3D_TEST_RUNTIME_PACKAGE to exercise the real routed Rust package.
  */
 
 import assert from 'node:assert/strict';
@@ -34,13 +35,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { buildApplication } from '../../../tools/ingest/build_application.mjs';
-import { specializeMarchingCubesModule } from '../../../tools/ingest/marching_cubes_specialization.mjs';
+import { specializeMarchingCubesBase, specializeMarchingCubesModule } from '../../../tools/ingest/marching_cubes_specialization.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '../../..');
 const UPSTREAM_DIR = path.join(REPO_ROOT, 'upstream/three.js');
 const H2_ENTRY = path.join(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html');
 const BROWSER = process.argv.includes('safari') ? 'safari' : 'chrome';
+const rustPackage = process.env.F3D_TEST_RUNTIME_PACKAGE;
+const runtimeOptions = rustPackage ? { specializeRustCore: true, rustWasmPkgDir: rustPackage } : {};
 const EVIDENCE_DIR = path.resolve(process.env.F3D_EVIDENCE_DIR || path.join(REPO_ROOT, 'evidence'), '11.2');
 fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
 
@@ -736,6 +739,12 @@ async function runPostUpdateExportComparison(browser) {
     runtimeModule: '/tools/ingest/marching_cubes_adapter.mjs',
   });
   assert.equal(specializedMc.changed, true, 'specializeMarchingCubesModule must specialize pinned MarchingCubes.js');
+  // The ordinary bundler registers real allocations in the pinned base module.
+  // An isolated addon with an unregistered Mesh or material always falls back.
+  const base = specializeMarchingCubesBase(fs.readFileSync(path.join(UPSTREAM_DIR, 'build/three.core.js'), 'utf8'), {
+    runtimeModule: '/tools/ingest/marching_cubes_adapter.mjs',
+  });
+  assert.ok(base.changed && base.registeredClasses.includes('EventDispatcher'));
 
   const pageHtml = `<!doctype html>
 <html>
@@ -747,7 +756,8 @@ async function runPostUpdateExportComparison(browser) {
   "imports": {
     "three": "/upstream/three.js/build/three.module.js",
     "three/addons/": "/upstream/three.js/examples/jsm/"
-  }
+  },
+  "scopes": { "/__candidate/": { "three": "/__candidate/core.mjs" } }
 }
 </script>
 </head>
@@ -755,15 +765,17 @@ async function runPostUpdateExportComparison(browser) {
 <script type="module">
 import * as THREE from 'three';
 import { MarchingCubes as UpstreamMC } from 'three/addons/objects/MarchingCubes.js';
-import { MarchingCubes as CandidateMC } from '/__candidate_mc.mjs';
+import * as Candidate from '/__candidate/core.mjs';
+import { MarchingCubes as CandidateMC } from '/__candidate/mc.mjs';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { OBJExporter } from 'three/addons/exporters/OBJExporter.js';
+import { installRustMarchingCubesField, marchingCubesDiagnostics } from '/tools/ingest/marching_cubes_adapter.mjs';
 
-function stepH2(mc, time, numblobs, multiColors) {
+function stepH2(mc, time, numblobs, multiColors, Color) {
   mc.reset();
   const rainbow = [
-    new THREE.Color(0xff0000), new THREE.Color(0xffbb00), new THREE.Color(0xffff00),
-    new THREE.Color(0x00ff00), new THREE.Color(0x0000ff), new THREE.Color(0x9400bd), new THREE.Color(0xc800eb),
+    new Color(0xff0000), new Color(0xffbb00), new Color(0xffff00),
+    new Color(0x00ff00), new Color(0x0000ff), new Color(0x9400bd), new Color(0xc800eb),
   ];
   const subtract = 12;
   const strength = 1.2 / ((Math.sqrt(numblobs) - 1) / 4 + 1);
@@ -789,7 +801,7 @@ async function exportGltfJson(obj) {
 async function run() {
   const mat = new THREE.MeshPhongMaterial({ vertexColors: true });
   const refMc = new UpstreamMC(28, mat, true, true, 100000);
-  const candMc = new CandidateMC(28, mat, true, true, 100000);
+  const candMc = new CandidateMC(28, new Candidate.MeshPhongMaterial({ vertexColors: true }), true, true, 100000);
   for (const mc of [refMc, candMc]) {
     mc.isolation = 80;
     mc.position.set(12, -5, 7);
@@ -800,11 +812,17 @@ async function run() {
     mc.updateMatrixWorld(true);
   }
 
-  // Run 4 frames of animation up to logical frame t = 0.75
+  // Adopt the same binary as the emitted application after one warm frame.
   for (const t of [0.1, 0.3, 0.5, 0.75]) {
-    stepH2(refMc, t, 10, true);
-    stepH2(candMc, t, 10, true);
+    if (${Boolean(rustPackage)} && t === 0.3) {
+      const runtime = await import('/__runtime/f3d_runtime.js');
+      await runtime.default();
+      if (!installRustMarchingCubesField(runtime)) throw new Error('Rust field ABI unavailable');
+    }
+    stepH2(refMc, t, 10, true, THREE.Color);
+    stepH2(candMc, t, 10, true, Candidate.Color);
   }
+  const { wasmCalls, rustWasmCalls, fallbackCalls, implementationOwner } = marchingCubesDiagnostics(candMc);
 
   const refCount = refMc.geometry.drawRange.count;
   const candCount = candMc.geometry.drawRange.count;
@@ -856,6 +874,7 @@ async function run() {
 
   return {
     ok: true,
+    polygonizer: { wasmCalls, rustWasmCalls, fallbackCalls, implementationOwner },
     drawRange: { refCount, candCount, match: refCount === candCount && refCount > 0 },
     cpuObservations: {
       maxPosDelta,
@@ -923,9 +942,15 @@ run().then((res) => {
       res.end(pageHtml);
       return;
     }
-    if (urlPath === '/__candidate_mc.mjs') {
+    if (urlPath === '/__candidate/mc.mjs' || urlPath === '/__candidate/core.mjs') {
       res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
-      res.end(specializedMc.code);
+      res.end(urlPath === '/__candidate/mc.mjs' ? specializedMc.code : base.code);
+      return;
+    }
+    if (rustPackage && ['/__runtime/f3d_runtime.js', '/__runtime/f3d_runtime_bg.wasm'].includes(urlPath)) {
+      const file = path.join(rustPackage, path.basename(urlPath));
+      res.writeHead(200, { 'content-type': MIME[path.extname(file)] });
+      fs.createReadStream(file).pipe(res);
       return;
     }
     const rel = path.posix.normalize(urlPath.replace(/^\/+/, ''));
@@ -1094,6 +1119,7 @@ const renamedOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-renamed-out-
 try {
   // 1. Build unmodified upstream H2
   const buildRes = await buildApplication(H2_ENTRY, buildOutDir, {
+    ...runtimeOptions,
     documentRoot: UPSTREAM_DIR,
     packageRootUrl: UPSTREAM_DIR,
     routeWebGLRenderer: true,
@@ -1124,6 +1150,7 @@ try {
   fs.writeFileSync(renamedEntry, renamedSrc, 'utf8');
 
   const renamedBuildRes = await buildApplication(renamedEntry, renamedOutDir, {
+    ...runtimeOptions,
     documentRoot: renamedDir,
     packageRootUrl: UPSTREAM_DIR,
     routeWebGLRenderer: true,
@@ -1278,6 +1305,11 @@ try {
   }
 
   assert.equal(exportParity.ok, true, exportParity.error ?? 'Export parity failed');
+  if (rustPackage) assert.equal(buildRes.rustCore.wasmBundled, true);
+  assert.deepEqual(exportParity.polygonizer, {
+    wasmCalls: 4, rustWasmCalls: rustPackage ? 3 : 0, fallbackCalls: 0,
+    implementationOwner: rustPackage ? 'rust-wasm-f3d-scene' : 'source-derived-wasm',
+  });
   assert.equal(exportParity.drawRange.match, true, `drawRange mismatch: ${JSON.stringify(exportParity.drawRange)}`);
   assert.ok(exportParity.drawRange.refCount >= 1000, `Expected non-trivial MarchingCubes vertex count (got ${exportParity.drawRange.refCount})`);
   assert.ok(exportParity.cpuObservations.maxPosDelta <= 1e-4, `position delta too large: ${exportParity.cpuObservations.maxPosDelta}`);

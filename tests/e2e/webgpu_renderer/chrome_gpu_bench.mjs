@@ -141,7 +141,7 @@ export async function runPairedHardwareBenchmarks({
       capability: {webgpu: {available: true, is_fallback_adapter: session.adapterInfo.isFallbackAdapter}},
     });
     const before = checkHost();
-    if (lock && !before.scored_eligible) throw new Error(before.reasons.join(', '));
+    if (lock && !before.host_ready) throw new Error(before.reasons.join(', '));
     const machine = Object.freeze({
       timestampIso: new Date().toISOString(),
       platform: process.platform,

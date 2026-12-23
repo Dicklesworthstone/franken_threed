@@ -80,22 +80,30 @@ function replaceOnce(src, needle, rep, label) {
   return src.replace(needle, () => rep);
 }
 
-function buildInstrumentedExample(id) {
+// Calibration drives the same steps on both the pinned and recipe sources.
+export function buildInstrumentedExample(id, source) {
   if (id === 'H1') {
-    let html = fs.readFileSync(path.join(UPSTREAM_EX, 'webgpu_performance_renderbundle.html'), 'utf8');
+    let html = source ?? fs.readFileSync(path.join(UPSTREAM_EX, 'webgpu_performance_renderbundle.html'), 'utf8');
     html = injectBeforeModule(html, DETERMINISTIC_PRELUDE);
     html = replaceOnce(html, 'renderer.setAnimationLoop( animate );',
-      `window.__laneApp = { id: 'H1', api: 'webgpu', THREE, renderer, ready: Promise.resolve(), step() { animate(); } };`, 'H1');
+      `window.__laneApp = { id: 'H1', api: 'webgpu', THREE, renderer, ready: Promise.resolve(),
+        step() { animate(); },
+        state() {
+          return { ...api, groupStatic: group.static, children: group.children.length,
+            rotations: group.children.slice(0, api.count).map(m => m.rotation.toArray()),
+            instances: Array.from(instancedMesh.instanceMatrix.array), camera: camera.matrixWorld.toArray() };
+        }
+      };`, 'H1');
     return html;
   }
   if (id === 'H2') {
-    let html = fs.readFileSync(path.join(UPSTREAM_EX, 'webgl_marchingcubes.html'), 'utf8');
+    let html = source ?? fs.readFileSync(path.join(UPSTREAM_EX, 'webgl_marchingcubes.html'), 'utf8');
     html = injectBeforeModule(html, DETERMINISTIC_PRELUDE);
     html = instrumentH2(html);
     return html;
   }
   if (id === 'H7') {
-    let html = fs.readFileSync(path.join(UPSTREAM_EX, 'webgpu_skinning_instancing_individual.html'), 'utf8');
+    let html = source ?? fs.readFileSync(path.join(UPSTREAM_EX, 'webgpu_skinning_instancing_individual.html'), 'utf8');
     html = injectBeforeModule(html, DETERMINISTIC_PRELUDE);
     html = replaceOnce(html, "new GLTFLoader().load( 'models/gltf/Michelle.glb', function ( gltf ) {",
       `let __resolveH7Mesh; const __h7MeshReady = new Promise(r => { __resolveH7Mesh = r; });
@@ -104,14 +112,18 @@ function buildInstrumentedExample(id) {
     html = replaceOnce(html, 'renderer.setAnimationLoop( animate );', '/* driven by lane */', 'H7-loop');
     html = replaceOnce(html, 'controls.maxPolarAngle = Math.PI / 2;',
       `controls.maxPolarAngle = Math.PI / 2;
-       window.__laneApp = { id: 'H7', api: 'webgpu', THREE, renderer, ready: __h7MeshReady, step() { animate(); } };`, 'H7-export');
+       window.__laneApp = { id: 'H7', api: 'webgpu', THREE, renderer, ready: __h7MeshReady, step() { animate(); },
+         state() { return [timeOffsets.length, skeletonStates.size, timer.getElapsed(), camera.matrixWorld.toArray()]; }
+       };`, 'H7-export');
     return html;
   }
   if (id === 'H8') {
-    let html = fs.readFileSync(path.join(UPSTREAM_EX, 'webgpu_compute_particles_fluid.html'), 'utf8');
+    let html = source ?? fs.readFileSync(path.join(UPSTREAM_EX, 'webgpu_compute_particles_fluid.html'), 'utf8');
     html = injectBeforeModule(html, DETERMINISTIC_PRELUDE);
     html = replaceOnce(html, 'renderer.setAnimationLoop( render );',
-      `window.__laneApp = { id: 'H8', api: 'webgpu', THREE, renderer, ready: Promise.resolve(), step() { render(); } };`, 'H8');
+      `window.__laneApp = { id: 'H8', api: 'webgpu', THREE, renderer, ready: Promise.resolve(), step() { render(); },
+        state() { return [params.particleCount, dtUniform.value, camera.matrixWorld.toArray()]; }
+      };`, 'H8');
     return html;
   }
   throw new Error(`Unknown case ${id}`);
@@ -565,6 +577,7 @@ async function runBrowser(browser, url, waitResult) {
   }
 }
 
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
 const browser = process.argv[2] ?? 'chrome';
 assert.ok(['chrome', 'safari'].includes(browser));
 
@@ -667,4 +680,5 @@ try {
 } finally {
   server.closeAllConnections?.();
   await new Promise(r => server.close(r));
+}
 }
