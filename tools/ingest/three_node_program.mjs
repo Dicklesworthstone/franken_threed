@@ -1283,7 +1283,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     trackLoadingTexture(node, cube);
     loadingCubes.set(node._cubeTextureNode.getBase(), cube);
   }
-  function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null) {
+  function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null, bindingKeys = null) {
     const aliases = new Map(), checked = new Map(), samples = new Map();
     // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
     // Its sample metadata is an idempotent owner query; ask once per texture.
@@ -1291,16 +1291,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       if (!samples.has(texture)) samples.set(texture, renderer.backend.utils.getTextureSampleData(texture).primarySamples);
       return samples.get(texture);
     };
-    return JSON.stringify(nodes.map(node => {
+    return JSON.stringify(nodes.map((node, index) => {
       const texture = references ? textureValue(node, references) : node.value;
-      if (!aliases.has(texture.uuid)) aliases.set(texture.uuid, aliases.size);
+      const binding = bindingKeys?.[index] ?? texture.uuid;
+      if (!aliases.has(binding)) aliases.set(binding, aliases.size);
       if (node.isStorageTextureNode) {
         const layout = storageTextureLayout(node, texture);
         // The source binding freezes mipLevel during shader construction.
         // A later setMipLevel alone does not rebind it; material invalidation
         // or a new graph selects a new view. Exact formats remain structural
         // because storage texture declarations include their format in WGSL.
-        return [aliases.get(texture.uuid), 'storageTexture', layout.format, layout.viewDimension,
+        return [aliases.get(binding), 'storageTexture', layout.format, layout.viewDimension,
           texture.channel, node.sampler, node.updateMatrix, node.groupNode?.name];
       }
       inspectIntegerRead(node, texture);
@@ -1328,7 +1329,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // An untagged loading texel and its eventual linear atlas both use
       // the same sample instruction without any transfer conversion.
       const colorSpace = loadingAtlases.has(texture) ? three.LinearSRGBColorSpace : sampling.colorSpace;
-      return [aliases.get(texture.uuid), type, texture.format, colorSpace, texture.channel,
+      return [aliases.get(binding), type, texture.format, colorSpace, texture.channel,
         sampling.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
         texture.isDataArrayTexture === true, texture.isStorageTexture === true, texture.isArrayTexture === true,
         texture.isCompressedTexture === true, texture.isCompressedArrayTexture === true, texture.isCompressedCubeTexture === true,
@@ -1345,10 +1346,27 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         node.sampler, node.updateMatrix, node.groupNode?.name];
     }));
   }
-  function materialMapSignature(material, filtering = null) {
+  function materialMapSignature(material, filtering = null, slots = null) {
     const maps = [...MATERIAL_MAPS].filter(key => material[key]?.isTexture);
     return JSON.stringify([maps, material.normalMapType,
-      textureSignature(maps.map(key => ({value: material[key]})), null, filtering)]);
+      textureSignature(maps.map(key => ({value: material[key]})), null, filtering, null, null,
+        slots && maps.map(key => slots.get(key)))]);
+  }
+  function retainMaterialMaps(state) {
+    // r186 deduplicates texture uniforms once at construction. A retained
+    // RenderObject keeps those bindings when compatible maps split or merge.
+    // Compare every slot against its *old* layout before accepting the new
+    // partition for this draw. Later callback edits still fail capture.
+    const slots = state.mapSlots;
+    if (!slots) return;
+    for (const [key, uuid] of slots) if (state.material[key]?.uuid !== uuid) {
+      const {material, textureFiltering} = state;
+      if (materialMapSignature(material, textureFiltering, slots) === state.materialMapSignature) {
+        state.materialMapSignature = materialMapSignature(material, textureFiltering);
+        for (const key of slots.keys()) slots.set(key, material[key].uuid);
+      }
+      return;
+    }
   }
   // Sprite shader construction branches on attenuation and the presence of
   // an anchor reference. Values of center/rotation/scale stay live uniforms.
@@ -2425,6 +2443,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         (sourceKey || previousState.sharedDynamic === construction.dynamic && previousState.sharedClippingKey === construction.clippingKey) &&
         (previousState.materialVersion === material.version || previous.sharedBuilder.key === construction.key)) {
       previousState.materialVersion = material.version;
+      retainMaterialMaps(previousState);
       previousState.environment = environment;
       previousState.materialEnvironment = materialEnvironment(preparedMaterial, environment);
       previousState.environmentGraph = environmentGraphKey(preparedMaterial, context);
@@ -2904,7 +2923,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Resolve deduplicated aliases now. Compatible replacements keep the same
     // node and binding even when a later draw supplies a different texture.
     const layeredSamplers = sampledLayers && new Set(textureNodes.filter(node => sampledLayers.has(node.value)));
-    const signature = textureSignature(textureNodes, textureReferences, null, null, layeredSamplers);
+    const maps = sharedBuilder?.materialProfile && [...MATERIAL_MAPS].filter(key => material[key]?.isTexture);
+    const mapSlots = maps?.length > 1 ? new Map(maps.map(key => [key, material[key].uuid])) : null;
+    // Only direct material references inherit the builder's UUID partition.
+    // Authored nodes and non-shared programs still validate their live aliases.
+    const bindingKeys = mapSlots && textureNodes.map(node => {
+      const ref = textureReferences.get(node.getBase());
+      if (ref?.material === material && ref.properties.length === 1) return mapSlots.get(ref.properties[0]);
+    });
+    const signature = textureSignature(textureNodes, textureReferences, null, null, layeredSamplers, bindingKeys);
     // Cube mappings only choose generated UV arithmetic. A shared source
     // builder retains that arithmetic until its actual cache key changes;
     // compatible texture bindings and uniform values continue to update.
@@ -2953,7 +2980,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       sourceMaterialKey: constructionMaterialKey,
       sourceGeometryLayout: constructionGeometryLayout, sourceNamedAttributes: constructionGeometryLayout === null ? null : named,
       materialSide: preparedMaterial.side, sidePass: context.sidePass === true,
-      textureSignature: signature, materialMapSignature: materialMapSignature(material),
+      textureSignature: signature, materialMapSignature: materialMapSignature(material), mapSlots, bindingKeys,
       storageNodes, storageSignature: storageKey, uniformNodes, skinUniforms, uniformSignature: uniformKey,
       attributeNodes, attributeSignature: attributeKey, geometry: object.geometry, generated: generated.length > 0,
       attributeOwner: descriptor, namedAttributes: construction?.namedGeometry ? named : null,
@@ -3302,7 +3329,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
     if (validate) {
       const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
-      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings, state.layeredSamplers) !== state.textureSignature)
+      if (textureSignature(state.textureNodes, references, filtering, state.textureMappings, state.layeredSamplers,
+          state.bindingKeys) !== state.textureSignature)
         fail('CHANGED', 'Native node texture layout, UV channel or binding aliases changed; compile the graph again');
     }
     return Object.freeze(textures);

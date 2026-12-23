@@ -1874,6 +1874,62 @@ test('shared native material keeps object-specific instance storage and validate
 });
 
 
+for(const shared of [true,false]) for(const precompile of [false,true])
+test(`Physical map ${shared?'split':'merge'} retains constructed bindings (${precompile?'precompiled':'cold'})`,async t=>{
+  const f=fixture(t),a=dataTexture(240,30,10),b=dataTexture(20,60,230);
+  a.colorSpace=b.colorSpace=T.SRGBColorSpace;
+  assert.equal(a.version,b.version);
+  const m=new T.MeshPhysicalMaterial({map:a,specularColorMap:shared?a:b});
+  let updates=0;
+  const gain=T.TSL.uniform(1).onObjectUpdate(()=>{updates++;return 1;});
+  m.positionNode=T.TSL.positionLocal.mul(gain);
+  f.mesh.material=m;f.mesh.frustumCulled=false;
+  f.scene.add(new T.DirectionalLight(0xffffff,2));
+  t.after(()=>{m.dispose();a.dispose();b.dispose();});
+  await f.renderer.init();
+  if(precompile)await f.renderer.compileAsync(f.scene,f.camera);
+  const render=()=>f.renderer.render(f.scene,f.camera);
+  render();
+  m.specularColorMap=shared?b:a;render();
+  m.needsUpdate=true;render();
+  m.map=b;m.specularColorMap=a;render();
+  assert.equal(updates,4);
+  await f.renderer.waitForGPU();
+  const colors=()=>nativeDraws(f.device).map(draw=>textureResources(draw)
+    .filter(view=>view.format==='rgba8unorm-srgb').map(view=>view.texture.pixels[0]));
+  // r186 deduplicates uniforms while building the shader. The shared
+  // material key excludes image identity, even after needsUpdate.
+  assert.deepEqual(colors(),shared?[[240],[240],[240],[20]]:[[240,20],[240,240],[240,240],[20,240]]);
+  m.dispose();render();await f.renderer.waitForGPU();
+  assert.deepEqual(colors().at(-1),[20,240]);
+  assert.equal(updates,5);
+});
+
+test('Physical map split preserves the capture boundary and validates the replacement layout',async t=>{
+  const f=fixture(t),a=dataTexture(240,30,10),b=dataTexture(20,60,230);
+  a.colorSpace=b.colorSpace=T.SRGBColorSpace;
+  const m=f.mesh.material=new T.MeshPhysicalMaterial({map:a,specularColorMap:a});
+  f.scene.add(new T.DirectionalLight(0xffffff,2));
+  t.after(()=>{m.dispose();a.dispose();b.dispose();});
+  let updates=0;
+  m.positionNode=T.TSL.positionLocal.mul(T.TSL.uniform(1).onObjectUpdate(()=>{
+    if(++updates===1)m.specularColorMap=b;
+    return 1;
+  }));
+  await f.renderer.init();
+  const render=()=>f.renderer.render(f.scene,f.camera);
+  assert.throws(render,{code:'THREE_NODE_PROGRAM_CHANGED'});
+  assert.equal(updates,1);
+  assert.equal(f.acquired(),0);
+  b.channel=1;
+  assert.throws(render,{code:'THREE_NODE_PROGRAM_CHANGED'});
+  assert.equal(updates,1);
+  b.channel=0;
+  render();await f.renderer.waitForGPU();
+  assert.equal(updates,2);
+  assert.equal(nativeDraws(f.device).length,1);
+});
+
 test('source Physical H7 material maps and compute-authored instance draws retain queued versions',async t=>{
   const f=fixture(t);recordCompute(f.device);
   const a=dataTexture(240,30,10),b=dataTexture(20,60,230),specular=dataTexture(120,180,220),metalRough=dataTexture(30,160,110);

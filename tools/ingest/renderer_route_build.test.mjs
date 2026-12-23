@@ -1199,6 +1199,62 @@ async function studioCenterPixels(browser,...inputs) {
   })()`);
 }
 
+test('routed Physical map split and merge match r186 across submitted frames', {
+  skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
+}, async t => {
+  const a=app(`
+    import * as T from 'three/webgpu';
+    export async function draw([shared,warm]){
+      const renderer=new T.WebGPURenderer();
+      await renderer.init();renderer.setSize(64,64);
+      const scene=new T.Scene(),camera=new T.OrthographicCamera(-1,1,1,-1,.1,10);
+      camera.position.z=2;
+      const color=(r,b)=>{
+        const map=new T.DataTexture(Uint8Array.of(r,25,b,255),1,1);
+        map.colorSpace=T.SRGBColorSpace;map.needsUpdate=true;return map;
+      };
+      const a=color(240,10),b=color(20,230);
+      const m=new T.MeshPhysicalMaterial({map:a,specularColorMap:shared?a:b,roughness:.4});
+      m.positionNode=T.TSL.positionLocal;
+      const mesh=new T.Mesh(new T.PlaneGeometry(2,2),m);
+      const sun=new T.DirectionalLight(0xffffff,2);sun.position.z=3;
+      scene.add(mesh,sun);
+      let calls=0;mesh.onBeforeRender=()=>{calls++};
+      const render=()=>renderer.render(scene,camera);
+      try {
+        if(warm)await renderer.compileAsync(scene,camera);
+        calls=0;
+        render();
+        m.specularColorMap=shared?b:a;render();
+        m.needsUpdate=true;render();
+        m.map=b;m.specularColorMap=a;render();
+        m.map=a;m.specularColorMap=shared?a:b;render();
+        const f=renderer.info.f3d;
+        if(f)await renderer.waitForGPU();
+        return [calls,a.version,b.version,f?.route??null,f?.presentedRenders??0,f?.nativeDrawCalls??0];
+      } finally {m.dispose();a.dispose();b.dispose();mesh.geometry.dispose();renderer.dispose();}
+    }
+  `);
+  const reference=path.join(a.dir,'reference');
+  await buildApplication(a.entry,reference,{visualPreset:'parity'});
+  const routed=await buildApplication(a.entry,a.out,{routeWebGPURenderer:true});
+  assert.equal(routed.rendererRoute.routed,true,routed.rendererRoute.reason);
+  const inputs=[[true,false],[false,false],[true,true],[false,true]];
+  const expected=await studioCenterPixels(await openStudioApp(t,reference),...inputs);
+  const actual=await studioCenterPixels(await openStudioApp(t,a.out),...inputs);
+  for(const info of expected.presented)assert.deepEqual(info,[5,1,1,null,0,0]);
+  // presentedRenders is cumulative. nativeDrawCalls describes the last render.
+  for(const info of actual.presented)assert.deepEqual(info,[5,1,1,'general-webgpu',5,1]);
+  assert.equal(expected.frames.length,20);
+  assert.equal(actual.frames.length,20);
+  for(let i=0;i<20;i++){
+    const pixel=expected.frames[i];
+    assert.ok(i%5===3?pixel[2]>pixel[0]:pixel[0]>pixel[2],`reference frame ${i}: ${pixel}`);
+    assert.ok(pixel.every((v,c)=>Math.abs(actual.frames[i][c]-v)<=4),
+      `frame ${i}: ${actual.frames[i]} vs ${pixel}`);
+  }
+});
+
 test('automatic Studio keeps queued water and off-camera emitter colors in a packaged WebGL application', {
   skip: process.env.F3D_SURFACE_GPU !== '1' && 'set F3D_SURFACE_GPU=1 for Chrome WebGPU',
 }, async t => {

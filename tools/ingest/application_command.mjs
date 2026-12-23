@@ -172,8 +172,13 @@ async function application(command, args) {
     ...(app.visualPreset ? {visual_preset: app.visualPreset.name} : {}),
     // Requested, not proof of a visible effect: they reach the renderer only on a routed build.
     ...(Object.keys(visual).length ? {visual_options: visual} : {}),
-    ...(rustCore ? {rust_core_wasm_bytes: rustCoreBytes} : {}),
+    ...(rustCore ? {rust_core_wasm_bytes: rustCoreBytes, rust_core: {
+      input_wasm_bytes: app.rustCore.wasmBytes, initialization: app.rustCore.initialization,
+      component: app.rustCore.component,
+    }} : {}),
     numeric_kernels: app.numericSpecialization?.compiledKernels ?? 0,
+    library_kernels: app.numericSpecialization?.libraryKernels,
+    runtime_execution: "unobserved",
     require_accelerated_webgpu: values["require-accelerated-webgpu"] ?? false,
   } };
 }

@@ -1908,6 +1908,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           rendererRoute: {
             routed: rendererRoute.routed,
             reason: rendererRoute.reason,
+            visualRequest: automatic ? "automatic" : requestedPreset.name,
+            visualPipeline: surfaceLighting ? "surface-lighting" : !rendererRoute.routed ? "source" :
+              forwardStudio ? "forward-studio" : resolvedPreset.name,
             ...(automaticFallback ? {visualFallback: automaticFallback} : {}),
             ...(surfaceLighting ? {surfaceEnhancement: rendererRoute.routed ? 'webgpu-materials' : 'retained-materials'} : {}),
             decisions: rendererRoute.decisions,
