@@ -101,13 +101,14 @@ impl Application {
             "files"
         };
         let mut summary = format!(
-            "{} ({}, {} {files})\nOutput {}\nReport {}\n{renderer}. Compiled {} generic numeric kernels. No acceleration verified.",
+            "{} ({}, {} {files})\nOutput {}\nReport {}\n{renderer}. Compiled {} generic numeric kernel{}. No acceleration verified.",
             self.deployment,
             self.target,
             self.file_count,
             self.output,
             self.report,
-            self.numeric_kernels
+            self.numeric_kernels,
+            if self.numeric_kernels == 1 { "" } else { "s" }
         );
         if let Some(route) = &self.renderer_route
             && let Some(pipeline) = route["visualPipeline"].as_str()
@@ -137,6 +138,9 @@ impl Application {
         if let Some(core) = &self.rust_core
             && let Some(init) = core["initialization"].as_str()
         {
+            if let Some(selection) = core["package_selection"].as_str() {
+                summary.push_str(&format!(" Package selection {selection}."));
+            }
             summary.push_str(&format!(" Rust loader policy {init}."));
         }
         if let Some(libraries) = self.library_kernels.as_ref().and_then(Value::as_object) {
@@ -152,6 +156,26 @@ impl Application {
                     let unit = if n == 1 { "module" } else { "modules" };
                     summary.push_str(&format!("\n{name} compiled in {n} {unit}."));
                 }
+                let units = if name == "marchingCubes" {
+                    "ballLoopModules"
+                } else {
+                    "modules"
+                };
+                for module in library[units].as_array().into_iter().flatten() {
+                    for region in module["loops"].as_array().into_iter().flatten() {
+                        let (span, location) = if let Some(doc) = region.get("documentSpan") {
+                            (doc, doc["url"].as_str())
+                        } else {
+                            (&region["sourceSpan"], module["id"].as_str())
+                        };
+                        if let (Some(url), Some(line), Some(col)) =
+                            (location, span["line"].as_u64(), span["column"].as_u64())
+                        {
+                            summary
+                                .push_str(&format!("\n{name} guarded loop at {url}:{line}:{col}."));
+                        }
+                    }
+                }
             }
         }
         if self.runtime_execution.as_deref() == Some("unobserved") {
@@ -161,9 +185,25 @@ impl Application {
     }
 }
 
+/// A source match precedes kernel selection and runtime ownership checks.
+#[derive(Deserialize, Serialize)]
+struct UpdateCandidate {
+    kind: String,
+    module: String,
+    line: u32,
+    column: u32,
+    start: usize,
+    end: usize,
+    inputs: Vec<String>,
+    writes: Vec<String>,
+    fallback: String,
+}
+
 #[derive(Deserialize)]
 struct Emission {
     graph: Value,
+    #[serde(default)]
+    update_candidates: Vec<UpdateCandidate>,
     application: Option<Application>,
 }
 
@@ -171,8 +211,32 @@ struct Emission {
 struct Report {
     #[serde(flatten)]
     analysis: BuildReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    update_candidates: Vec<UpdateCandidate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     application: Option<Application>,
+}
+
+impl Report {
+    fn source_summary(&self) -> String {
+        let mut text = self.analysis.render_text();
+        if !self.update_candidates.is_empty() {
+            text.push_str("\nGuarded update candidates (source only, execution unobserved)\n");
+            for site in &self.update_candidates {
+                text.push_str(&format!(
+                    "  {}:{}:{} {} ({}) writes {} · fallback {}\n",
+                    site.module,
+                    site.line,
+                    site.column,
+                    site.kind,
+                    site.inputs.join(", "),
+                    site.writes.join(", "),
+                    site.fallback,
+                ));
+            }
+        }
+        text
+    }
 }
 
 fn json(report: &Report) -> Result<String, CliError> {
@@ -212,17 +276,16 @@ fn analyze(
     };
     let ir = read_ingested_bundle_value(&emission.graph)
         .map_err(|e| ApplicationFailed(format!("invalid application graph: {e}")))?;
-    let mut analysis = build_compiler_report(
+    let analysis = build_compiler_report(
         &WorklistOptimizer::default().run(ir),
         preset,
         &CostModelConstants::m5_diagnostic_calibrated(),
         false,
         ".",
     );
-    // Neither source inspection nor emission qualifies a benchmark.
-    analysis.header.allow_parity_benchmark_claim = false;
     Ok(Report {
         analysis,
+        update_candidates: emission.update_candidates,
         application: emission.application,
     })
 }
@@ -233,7 +296,7 @@ pub(super) fn inspect(args: &[String], preset: VisualPresetMode) -> Result<Strin
     if format == "json" {
         return json(&report);
     }
-    Ok(report.analysis.render_text())
+    Ok(report.source_summary())
 }
 
 pub(super) fn build(args: &[String]) -> Result<String, CliError> {
@@ -276,7 +339,7 @@ pub(super) fn explain(args: &[String]) -> Result<String, CliError> {
     if format == "json" {
         return json(&report);
     }
-    let analysis = report.analysis.render_text();
+    let analysis = report.source_summary();
     Ok(match report.application {
         Some(app) => format!("{}\n\nSource analysis\n{analysis}", app.summary()),
         None => analysis,
@@ -318,13 +381,19 @@ mod tests {
         let app = application(
             r#", "runtime_execution": "unobserved", "library_kernels": {
                 "marchingCubes": {"modules":[{}], "compiledPolygonizers":1, "compiledFieldKernels":6, "compiledBallLoops":1},
-                "transformBatches": {"compiledModules":1}
+                "transformBatches": {"compiledModules":1},
+                "eulerUpdates": {"compiledModules":1,"modules":[{"id":"demo.html#inline-module-1","loops":[
+                  {"sourceSpan":{"line":230,"column":5},"documentSpan":{"url":"demo.html","line":268,"column":5}}]}]},
+                "instancedMatrixUpdates":{"modules":[{"id":"demo.js","loops":[{"sourceSpan":{"line":5,"column":1}}]}]}
             }"#,
         );
         let text = app.summary();
         assert!(text.contains("0 generic numeric kernels"));
         assert!(text.contains("polygonizers=1, field kernels=6, ball loops=1"));
         assert!(text.contains("transformBatches compiled in 1 module."));
+        assert!(text.contains("eulerUpdates guarded loop at demo.html:268:5."));
+        assert!(text.contains("instancedMatrixUpdates guarded loop at demo.js:5:1."));
+        assert!(!text.contains("230:5"));
         assert!(text.contains("Runtime execution was not observed"));
     }
 

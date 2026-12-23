@@ -561,7 +561,7 @@ fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
             failed: 0,
             report: format!("invalid manifest JSON '{mpath}': {e}"),
         })?;
-    let inputs: UpstreamVerifyInputs = if let Some(ipath) = inputs_path {
+    let mut inputs: UpstreamVerifyInputs = if let Some(ipath) = inputs_path {
         let iraw = fs::read_to_string(&ipath).map_err(|e| CliError::VerifyFailed {
             failed: 0,
             report: format!("failed to read inputs '{ipath}': {e}"),
@@ -573,6 +573,34 @@ fn run_verify_upstream(args: &[String]) -> Result<String, CliError> {
     } else {
         UpstreamVerifyInputs::default()
     };
+
+    // Resolve the denominator from the tool installation, never the path supplied
+    // to --manifest or --inputs. Untrusted declarations cannot shrink coverage.
+    let census = std::env::var_os("F3D_INGEST_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/ingest"))
+        .join("../../compatibility/three-r186.json");
+    if !census.is_absolute() {
+        return Err(CliError::Usage(String::from(
+            "F3D_INGEST_DIR must be absolute",
+        )));
+    }
+    let inventory = fs::read(&census).map_err(|e| CliError::VerifyFailed {
+        failed: 0,
+        report: format!("cannot read pinned inventory '{}': {e}", census.display()),
+    })?;
+    let expected: UpstreamManifestFile =
+        serde_json::from_slice(&inventory).map_err(|e| CliError::VerifyFailed {
+            failed: 0,
+            report: format!("invalid pinned inventory '{}': {e}", census.display()),
+        })?;
+    if expected.upstream.source_commit != PINNED_UPSTREAM_COMMIT {
+        return Err(CliError::VerifyFailed {
+            failed: 0,
+            report: String::from("installed inventory is not pinned to r186"),
+        });
+    }
+    inputs.expected_records = expected.records;
 
     let (_transitions, updater_violations) =
         apply_lane_evidence(&mut manifest, &inputs.lane_evidence);
@@ -890,7 +918,7 @@ fn run_verify_cache(args: &[String]) -> Result<String, CliError> {
 }
 
 fn run_verify(args: &[String]) -> Result<String, CliError> {
-    const USAGE: &str = "usage: f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--max-channel-diff N] [--max-exceeding-fraction F] [--max-mean-abs-diff F] [--max-edge-mismatch F] [--unscored]";
+    const USAGE: &str = "usage: f3d verify <dataset.json> --unscored [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--max-channel-diff N] [--max-exceeding-fraction F] [--max-mean-abs-diff F] [--max-edge-mismatch F]";
 
     let mut dataset_path: Option<String> = None;
     let mut format = String::from("json");
@@ -1055,7 +1083,8 @@ fn run_verify(args: &[String]) -> Result<String, CliError> {
         _ => summary_json,
     };
 
-    if !summary.all_passed {
+    // A label in a supplied dataset cannot establish a submission or native handle.
+    if !summary.all_checkpoints_matched || !opts.unscored {
         return Err(CliError::VerifyFailed {
             failed: summary.failed_checkpoints,
             report: rendered,
@@ -1615,7 +1644,7 @@ where
                 upstream_commit: PINNED_UPSTREAM_COMMIT,
                 visual_preset: preset.as_str(),
                 is_parity: preset.is_parity(),
-                allow_parity_benchmark_claim: preset.is_parity(),
+                allow_parity_benchmark_claim: false,
                 planned_crates: &PLANNED_WORKSPACE_CRATES,
             };
             serde_json::to_string_pretty(&out)
@@ -1855,7 +1884,7 @@ fn help_text() -> String {
            f3d pack-standalone <pack.json> --out <out.html> [--closure <closure.json>] [--report <report.json>]\n\
            f3d inspect-graph <bundle.json> [--preset parity|studio|cinematic] [--codegen] [--format json|text]\n\
            f3d explain <report.f3d-report.json> [--format text|json]\n\
-           f3d verify <dataset.json> [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] [--unscored]\n\
+           f3d verify <dataset.json> --unscored [--lane functional|forced-new-backend|exact] [--format json|jsonl|text] [--out-dir <dir>] (checkpoint comparison only)\n\
            f3d verify-upstream --manifest <manifest.json> [--inputs <inputs.json>] [--format json|text] [--out <report.json>]\n\
            f3d verify-cache [--out <evidence.json>] [--format json|text]\n\
            f3d conformance\n\
@@ -1872,7 +1901,7 @@ mod tests {
         let parity = run_cli(["inspect"]).expect("default inspect");
         assert!(parity.contains(PINNED_UPSTREAM_COMMIT));
         assert!(parity.contains("\"is_parity\": true"));
-        assert!(parity.contains("\"allow_parity_benchmark_claim\": true"));
+        assert!(parity.contains("\"allow_parity_benchmark_claim\": false"));
 
         let cinematic = run_cli(["inspect", "--preset", "cinematic"]).expect("cinematic inspect");
         assert!(cinematic.contains("\"is_parity\": false"));
@@ -2398,7 +2427,9 @@ mod tests {
             .expect("inspect-graph H2 JSON with codegen");
         let h2_val: serde_json::Value = serde_json::from_str(&h2_json).expect("valid H2 JSON");
         assert_eq!(h2_val["header"]["ir_summary"]["module_count"], 8);
-        assert_eq!(h2_val["ownership"]["specialized_webgpu_islands"], 1);
+        assert_eq!(h2_val["header"]["allow_parity_benchmark_claim"], false);
+        assert_eq!(h2_val["ownership"]["specialized_webgpu_islands"], 0);
+        assert_eq!(h2_val["generated_code"]["islands"], serde_json::json!([]));
         assert_eq!(
             h2_val["ownership"]["renderer_sites"][0]["classification"],
             "NewBackendEligible"
@@ -2421,6 +2452,7 @@ mod tests {
         let _ = fs::remove_file(&rep_path);
         assert!(explained.contains("FrankenThreeD Build Report v1.0.0"));
         assert!(explained.contains("NewBackendEligible"));
+        assert!(explained.contains("application.library_kernels.marchingCubes"));
         assert!(explained.contains("NO MEASURED BENCHMARK ATTACHED"));
 
         let h2_text = run_cli(["inspect-graph", h2.to_str().unwrap(), "--format", "text"])
@@ -2501,18 +2533,40 @@ mod tests {
         fs::create_dir_all(&tmp_dir).unwrap();
         fs::write(&ds_path, serde_json::to_string(&ds).unwrap()).unwrap();
 
+        for (lane, route) in [
+            ("functional", "RetainedJs"),
+            ("forced-new-backend", "GeneralWebGpu"),
+            ("exact", "ExactBackend"),
+        ] {
+            let mut labeled = ds.clone();
+            labeled["checkpoints"][0]["execution_route"] = serde_json::json!(route);
+            let path = tmp_dir.join(format!("{lane}.json"));
+            fs::write(&path, labeled.to_string()).unwrap();
+            let Err(CliError::VerifyFailed { failed: 0, report }) =
+                run_cli(["verify", path.to_str().unwrap(), "--lane", lane])
+            else {
+                panic!("a route label cannot prove {lane} execution");
+            };
+            let diagnostic: serde_json::Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(diagnostic["all_checkpoints_matched"], true);
+            assert_eq!(diagnostic["production_verified"], false);
+        }
+
         let pass_out = run_cli([
             "verify",
             ds_path.to_str().unwrap(),
+            "--unscored",
             "--lane",
             "forced-new-backend",
             "--out-dir",
             out_dir.to_str().unwrap(),
         ])
-        .expect("matching H2 checkpoint must pass forced-new-backend");
+        .expect("matching supplied checkpoints can be compared");
         let parsed: serde_json::Value = serde_json::from_str(&pass_out).unwrap();
-        assert_eq!(parsed["all_passed"], true);
-        assert_eq!(parsed["unscored"], false);
+        assert_eq!(parsed["all_checkpoints_matched"], true);
+        assert_eq!(parsed["unscored"], true);
+        assert_eq!(parsed["production_verified"], false);
+        assert_eq!(parsed["events"][0]["production_verified"], false);
         assert_eq!(parsed["events"][0]["visual"]["excluded_pixels"], 16);
         assert!(out_dir.join("events.jsonl").exists());
         assert!(out_dir.join("summary.json").exists());
@@ -2713,7 +2767,7 @@ mod tests {
         assert!(matches!(open_pack_err, Err(CliError::AssetFailed(_))));
         assert!(!refused_out.exists());
 
-        // 2. f3d verify-upstream on a clean manifest passes, and on blocking records exits non-zero without merged %
+        // 2. A single declaration with plausible labels cannot attest to the pinned census.
         let clean_manifest = serde_json::json!({
             "schema_version": "1.0.0",
             "upstream": {
@@ -2739,10 +2793,19 @@ mod tests {
         });
         let m_ok = tmp_dir.join("m_ok.json");
         fs::write(&m_ok, serde_json::to_string(&clean_manifest).unwrap()).unwrap();
-        let ok_txt = run_cli(["verify-upstream", "--manifest", m_ok.to_str().unwrap()])
-            .expect("verified manifest passes");
-        assert!(ok_txt.contains("verdict=PASS"));
-        assert!(!ok_txt.contains('%'));
+        let partial = run_cli(["verify-upstream", "--manifest", m_ok.to_str().unwrap()]);
+        assert!(
+            matches!(partial, Err(CliError::VerifyFailed { ref report, .. })
+            if report.contains("missing pinned exports") && report.contains("verdict=BLOCKED"))
+        );
+
+        let empty = tmp_dir.join("empty.json");
+        fs::write(&empty, "{}").unwrap();
+        let rejected = run_cli(["verify-upstream", "--manifest", empty.to_str().unwrap()]);
+        assert!(
+            matches!(rejected, Err(CliError::VerifyFailed { ref report, .. })
+            if report.contains("upstream_pin_mismatch") && report.contains("missing_inventory"))
+        );
 
         let mut blocked = clean_manifest;
         blocked["records"][0]["functional_status"] = serde_json::json!("unclassified");
@@ -2750,7 +2813,7 @@ mod tests {
         fs::write(&m_bad, serde_json::to_string(&blocked).unwrap()).unwrap();
         let bad_err = run_cli(["verify-upstream", "--manifest", m_bad.to_str().unwrap()]);
         assert!(
-            matches!(bad_err, Err(CliError::VerifyFailed { failed: 1, ref report }) if report.contains("verdict=BLOCKED") && !report.contains('%')),
+            matches!(bad_err, Err(CliError::VerifyFailed { ref report, .. }) if report.contains("verdict=BLOCKED") && !report.contains('%')),
             "expected BLOCKED error without merged %, got {bad_err:?}"
         );
 

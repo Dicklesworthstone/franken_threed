@@ -43,7 +43,12 @@ fn main() -> ExitCode {
     match result {
         Ok(status) => status,
         Err(err) => {
-            if matches!(command, Some("build" | "inspect" | "serve" | "explain"))
+            if let f3d_cli::CliError::VerifyFailed { report, .. } = &err
+                && report.starts_with('{')
+            {
+                // Keep structured verification failures readable as JSON or JSONL.
+                eprintln!("{report}");
+            } else if matches!(command, Some("build" | "inspect" | "serve" | "explain"))
                 && args.windows(2).any(|pair| pair == ["--format", "json"])
             {
                 eprintln!(

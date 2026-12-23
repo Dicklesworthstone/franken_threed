@@ -19,7 +19,12 @@ application execution, bundling, code generation or file output. It accepts
 `--document-root`, `--target browser|node`, `--preset` and `--format text|json`.
 The default is text. At parity the JSON matches the source analysis in a
 build with the same inputs. It omits the `application` section and carries
-no measurements or benchmark qualification. The graph covers module roots
+no measurements or benchmark qualification. Optional `update_candidates` records
+the Euler and instance-matrix loops matched by the emitter's syntax and lexical
+checks, their inputs, writes and source fallback. Positions use UTF-16 offsets,
+one-based lines and zero-based columns in the enclosing document for inline
+scripts. Kernel selection, pinned allocations and live runtime guards still
+apply. The graph covers module roots
 and their dependencies. Classic scripts and asset closure need a build.
 With no entry, `inspect [--preset ...]` keeps the pin and preset JSON.
 `inspect-graph` still reads an existing ingestion bundle.
@@ -64,12 +69,21 @@ the request. It reaches the renderer only when `renderer_route.routed` is true.
 `--specialize-numeric`.
 
 `--specialize-rust-core` requires `f3d_runtime.js` and `f3d_runtime_bg.wasm`
-in `--rust-wasm-pkg <dir>` or the compiler checkout's `out/browser-probe`.
+in the same directory. An explicit `--rust-wasm-pkg <dir>` is binding.
+Otherwise prefer `out/browser-application` and fall back to `out/browser-probe`
+in the compiler checkout. `application.rust_core` records the package selection,
+input bytes, loader policy and any conditional numerical adapters.
 Networked output includes the package and bridge. A single HTML file embeds
 only reachable assets. `application.rust_core_wasm_bytes` records the emitted
 runtime binary size once, excluding unrelated Wasm and generated numeric
 kernels. It is absent when the option is off. Runtime use depends on the
 renderer route, visual preset, device and package features.
+`application.numeric_kernels` counts generic compilation separately from
+`application.library_kernels`. Build-time `runtime_execution` is `unobserved`.
+Euler, instance matrix and MarchingCubes ball loop locations keep their input
+module `sourceSpan`. Unmodified inline scripts also carry a `documentSpan` in
+the entry HTML. Lines start at one, columns and UTF-16 offsets at zero, and
+the end offset is exclusive. Text output prefers document coordinates.
 
 `build`, `serve` and `explain` default to text. `--format json` prints the
 report or server URL on stdout and command failures on stderr. Exit 0 means
@@ -87,3 +101,19 @@ present. The on-disk HTML stays unchanged. JSON startup output includes
 
 Run `F3D_BIN=/absolute/path/to/f3d node --test tests/e2e/packaging/cli.mjs`
 for the native command and loopback tests.
+
+## Verification and measurement
+
+`verify` compares an imported dataset. It always reports `production_verified=false`.
+Exit 0 requires an explicit `--unscored` and matching checkpoints. JSONL
+events record comparison results and the same limitation. The CLI prints
+the selected report on stderr on failure.
+
+`verify-upstream` reads the pinned census from the checkout containing
+`tools/ingest`. Serialized inputs can describe obligations and failures.
+Only the executing runner can supply the matching lane observations. The
+CLI has no such execution source yet, so it reports gaps and exits nonzero.
+
+`bench analyze` computes paired statistics. A supplied batch or device
+label cannot authorize a scored result. Read `scored_eligible` and
+`score_blockers` separately from `statistical_verdict`.
