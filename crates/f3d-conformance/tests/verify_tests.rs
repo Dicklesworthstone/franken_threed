@@ -182,7 +182,9 @@ fn forced_new_backend_lane_refuses_retained_or_exact_fallback_and_locks_toleranc
         },
     )
     .unwrap();
-    assert!(exact_ok.all_passed);
+    assert!(exact_ok.all_checkpoints_matched);
+    assert!(!exact_ok.production_verified);
+    assert!(!exact_ok.events[0].production_verified);
 
     // ForcedNewBackend lane MUST reject ExactUpstreamBackend (no silent fallback!):
     let forced_fail = run_equivalence_verification(
@@ -193,13 +195,28 @@ fn forced_new_backend_lane_refuses_retained_or_exact_fallback_and_locks_toleranc
         },
     )
     .unwrap();
-    assert!(!forced_fail.all_passed);
+    assert!(!forced_fail.all_checkpoints_matched);
     assert_eq!(
         forced_fail.first_divergence.as_ref().unwrap().category,
         "route"
     );
     let txt = render_verify_text(&forced_fail);
     assert!(txt.contains("FIRST DIVERGENCE [route]"));
+
+    let mut general = ds.clone();
+    general.checkpoints[0].implementation_owner = ImplementationOwner::NewJs;
+    general.checkpoints[0].execution_route = FeatureRoute::GeneralWebGpu;
+    let comparison = run_equivalence_verification(
+        &general,
+        &VerifyOptions {
+            lane: VerifyLane::ForcedNewBackend,
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(comparison.all_checkpoints_matched);
+    assert!(!comparison.production_verified);
+    assert!(render_verify_text(&comparison).contains("owner=NewJs"));
 
     // Tightening tolerances is allowed without --unscored:
     let tight = VerifyOptions {
@@ -213,9 +230,9 @@ fn forced_new_backend_lane_refuses_retained_or_exact_fallback_and_locks_toleranc
         unscored: false,
     };
     let tight_res = run_equivalence_verification(&ds, &tight).unwrap();
-    assert!(tight_res.all_passed);
+    assert!(tight_res.all_checkpoints_matched);
     assert!(!tight_res.tolerances_loosened);
-    assert!(!tight_res.unscored);
+    assert!(tight_res.unscored);
 
     // Loosening tolerances without --unscored MUST error:
     let loose_unlabeled = VerifyOptions {

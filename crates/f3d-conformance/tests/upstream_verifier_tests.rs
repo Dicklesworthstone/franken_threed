@@ -5,10 +5,11 @@
 //! - Live parse & honest gap audit against the real pinned `compatibility/three-r186.json` manifest
 
 use f3d_conformance::{
-    LaneEvidenceEntry, UpstreamManifestFile, UpstreamManifestRecord, UpstreamPinMetadata,
-    UpstreamVerifyInputs, apply_lane_evidence, render_upstream_verifier_text,
+    LaneCaseRecord, LaneEvidenceEntry, UpstreamManifestFile, UpstreamManifestRecord,
+    UpstreamPinMetadata, UpstreamVerifyInputs, apply_lane_evidence, render_upstream_verifier_text,
     verify_upstream_manifest,
 };
+use f3d_gpu::ExecutionLane;
 
 fn sample_record(id: &str, path: &str, family: &str) -> UpstreamManifestRecord {
     UpstreamManifestRecord {
@@ -17,11 +18,13 @@ fn sample_record(id: &str, path: &str, family: &str) -> UpstreamManifestRecord {
         kind: "class".into(),
         family_hint: family.into(),
         source_path: path.into(),
+        blob_sha1: "a".repeat(40),
         export_aliases: vec![],
         owner_route: "specialized_webgpu".into(),
         functional_status: "verified".into(),
         new_webgpu_status: "verified".into(),
         intrinsic_native_backend: false,
+        portable_rendering: true,
         host_prerequisites: vec![],
         implementation_refs: vec!["crates/f3d-scene".into()],
         test_refs: vec!["run-1:test_ok".into()],
@@ -39,6 +42,190 @@ fn base_manifest(records: Vec<UpstreamManifestRecord>) -> UpstreamManifestFile {
         },
         records,
     }
+}
+
+fn observations(manifest: &UpstreamManifestFile) -> UpstreamVerifyInputs {
+    let mut executions = Vec::new();
+    for r in &manifest.records {
+        let case = LaneCaseRecord {
+            case_id: r.id.clone(),
+            family: r.family_hint.clone(),
+            lane: ExecutionLane::Functional,
+            owner_route: r.owner_route.clone(),
+            passed: true,
+            retained_submissions: 0,
+            retained_submission_disabled: false,
+            new_backend_submissions: 0,
+            exact_backend_submissions: 0,
+            declared_exact_gl_contract: false,
+            native_gl_verified: false,
+            native_effects_verified: false,
+            capable_host_verified: !r.host_prerequisites.is_empty(),
+            import_verified: true,
+            offending_stack: None,
+        };
+        if r.portable_rendering {
+            executions.push(LaneCaseRecord {
+                lane: ExecutionLane::ForcedNewBackend,
+                owner_route: "general_webgpu".into(),
+                retained_submission_disabled: true,
+                new_backend_submissions: 1,
+                ..case.clone()
+            });
+        }
+        if r.intrinsic_native_backend {
+            executions.push(LaneCaseRecord {
+                lane: ExecutionLane::Exact,
+                owner_route: "exact_backend".into(),
+                declared_exact_gl_contract: true,
+                native_gl_verified: true,
+                native_effects_verified: true,
+                exact_backend_submissions: 1,
+                ..case.clone()
+            });
+        }
+        executions.push(case);
+    }
+    UpstreamVerifyInputs {
+        expected_records: manifest.records.clone(),
+        executions,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn declarations_cannot_substitute_for_missing_execution_or_change_the_inventory() {
+    let manifest = base_manifest(vec![UpstreamManifestRecord {
+        owner_route: "retained_js".into(),
+        intrinsic_native_backend: true,
+        host_prerequisites: vec!["webgl2".into()],
+        ..sample_record(
+            "src/renderers/WebGLRenderer.js#WebGLRenderer",
+            "src/renderers/WebGLRenderer.js",
+            "renderer",
+        )
+    }]);
+    let inputs = observations(&manifest);
+    assert!(verify_upstream_manifest(&manifest, &inputs).passed);
+    let declared = UpstreamVerifyInputs {
+        expected_records: manifest.records.clone(),
+        ..Default::default()
+    };
+    let no_run = verify_upstream_manifest(&manifest, &declared);
+    assert!(!no_run.passed);
+    assert_eq!(no_run.coverage.import_symbol_closure.covered, 0);
+    assert_eq!(no_run.coverage.new_backend_rendering_coverage.covered, 0);
+    assert_eq!(no_run.coverage.exact_component_integration.covered, 0);
+    assert_eq!(no_run.coverage.capable_host_validation.covered, 0);
+    for index in 0..inputs.executions.len() {
+        let mut partial = inputs.clone();
+        partial.executions.remove(index);
+        assert!(!verify_upstream_manifest(&manifest, &partial).passed);
+        let mut duplicate = inputs.clone();
+        duplicate.executions[index].passed = false;
+        duplicate.executions.push(inputs.executions[index].clone());
+        let report = verify_upstream_manifest(&manifest, &duplicate);
+        assert!(!report.passed);
+        let counts = report.coverage;
+        let affected = match inputs.executions[index].lane {
+            ExecutionLane::Functional => counts.import_symbol_closure,
+            ExecutionLane::ForcedNewBackend => counts.new_backend_rendering_coverage,
+            ExecutionLane::Exact => counts.exact_component_integration,
+        };
+        assert_eq!(affected.covered, 0);
+    }
+    let mut no_host = inputs.clone();
+    no_host.executions.last_mut().unwrap().capable_host_verified = false;
+    assert!(!verify_upstream_manifest(&manifest, &no_host).passed);
+    let mut wrong = manifest.clone();
+    wrong.upstream.source_commit.clear();
+    assert!(!verify_upstream_manifest(&wrong, &inputs).passed);
+    let mut missing = manifest.clone();
+    missing.records.clear();
+    let report = verify_upstream_manifest(&missing, &declared);
+    assert!(!report.passed);
+    assert_eq!(report.coverage.import_symbol_closure.total, 1);
+    for change in 0..7 {
+        let mut bad = manifest.clone();
+        let r = &mut bad.records[0];
+        match change {
+            0 => r.functional_status = "retained".into(),
+            1 => r.owner_route = "unknown".into(),
+            2 => r.test_refs = vec![" ".into()],
+            3 => r.implementation_refs.clear(),
+            4 => r.host_prerequisites.clear(),
+            5 => r.portable_rendering = false,
+            _ => r.functional_status = "host_blocked".into(),
+        }
+        assert!(!verify_upstream_manifest(&bad, &inputs).passed);
+    }
+}
+
+#[test]
+fn a_later_success_cannot_erase_a_failure_or_supply_another_lanes_owner() {
+    let row = UpstreamManifestRecord {
+        owner_route: "retained_js".into(),
+        intrinsic_native_backend: true,
+        ..sample_record("src/Core.js#Core", "src/Core.js", "core")
+    };
+    let pass = LaneEvidenceEntry {
+        record_id: row.id.clone(),
+        lane: "functional".into(),
+        owner_route: row.owner_route.clone(),
+        passed: true,
+        candidate_skipped: false,
+        upstream_skipped: false,
+        host_blocked_on_both: false,
+        candidate_refused_valid_source: false,
+        evidence_ref: "run:pass".into(),
+    };
+    let original = base_manifest(vec![row]);
+    let mut updated = original.clone();
+    let exact = LaneEvidenceEntry {
+        lane: "exact".into(),
+        owner_route: "exact_backend".into(),
+        ..pass.clone()
+    };
+    let (_, violations) = apply_lane_evidence(&mut updated, &[exact]);
+    assert!(violations.is_empty());
+    assert_eq!(updated.records[0].owner_route, "retained_js");
+    for variant in 0..6 {
+        let mut failure = LaneEvidenceEntry {
+            passed: false,
+            evidence_ref: "run:fail".into(),
+            ..pass.clone()
+        };
+        match variant {
+            0 => failure.candidate_refused_valid_source = true,
+            1 => failure.candidate_skipped = true,
+            2 => failure.owner_route = "stub".into(),
+            3 => failure.host_blocked_on_both = true,
+            4 => {
+                failure.candidate_skipped = true;
+                failure.upstream_skipped = true;
+            }
+            _ => {}
+        }
+        let mut inputs = observations(&original);
+        inputs.lane_evidence = vec![failure, pass.clone()];
+        assert!(!verify_upstream_manifest(&original, &inputs).passed);
+        for _ in 0..2 {
+            let mut target = original.clone();
+            let _ = apply_lane_evidence(&mut target, &inputs.lane_evidence);
+            assert_ne!(target.records[0].functional_status, "verified");
+            inputs.lane_evidence.reverse();
+        }
+    }
+    let mut nonportable = original;
+    nonportable.records[0].portable_rendering = false;
+    nonportable.records[0].new_webgpu_status = "candidate_refusal_on_valid_source".into();
+    let result = verify_upstream_manifest(&nonportable, &observations(&nonportable));
+    assert!(!result.passed);
+    assert_eq!(result.coverage.new_backend_rendering_coverage.total, 0);
+    assert!(
+        render_upstream_verifier_text(&result, 5)
+            .contains("new_backend_rendering_coverage: unknown")
+    );
 }
 
 #[test]
@@ -104,6 +291,7 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
             owner_route: "exact_backend".into(),
             new_webgpu_status: "not_applicable".into(),
             intrinsic_native_backend: true,
+            portable_rendering: false,
             host_prerequisites: vec!["webgl2".into()],
             ..sample_record(
                 "src/renderers/WebGLRenderer.js#WebGLRenderer",
@@ -112,7 +300,7 @@ fn t18a_5_all_seven_verifier_rules_catch_violations_and_output_never_merges_perc
             )
         },
     ]);
-    let clean_report = verify_upstream_manifest(&clean, &UpstreamVerifyInputs::default());
+    let clean_report = verify_upstream_manifest(&clean, &observations(&clean));
     assert!(clean_report.passed);
     assert_eq!(clean_report.coverage.import_symbol_closure.covered, 2);
     assert_eq!(clean_report.coverage.validated_behavior_families.covered, 2);

@@ -25,6 +25,8 @@ fn t18a_4_lane_contracts_enforce_no_retained_in_lane2_and_native_gl_in_lane3() {
     let lane2_cases = vec![
         LaneCaseRecord {
             case_id: "h1:toon_new_backend".into(),
+            retained_submission_disabled: true,
+            native_effects_verified: false,
             family: "materials".into(),
             lane: ExecutionLane::ForcedNewBackend,
             owner_route: "specialized_webgpu".into(),
@@ -40,6 +42,8 @@ fn t18a_4_lane_contracts_enforce_no_retained_in_lane2_and_native_gl_in_lane3() {
         },
         LaneCaseRecord {
             case_id: "h1:exact_webgl_contract".into(),
+            retained_submission_disabled: true,
+            native_effects_verified: false,
             family: "exact_gl".into(),
             lane: ExecutionLane::ForcedNewBackend,
             owner_route: "exact_backend".into(),
@@ -58,6 +62,8 @@ fn t18a_4_lane_contracts_enforce_no_retained_in_lane2_and_native_gl_in_lane3() {
             family: "materials".into(),
             lane: ExecutionLane::ForcedNewBackend,
             owner_route: "retained_js".into(),
+            retained_submission_disabled: true,
+            native_effects_verified: false,
             passed: true,
             retained_submissions: 1,
             new_backend_submissions: 0,
@@ -82,6 +88,8 @@ fn t18a_4_lane_contracts_enforce_no_retained_in_lane2_and_native_gl_in_lane3() {
     let lane3_cases = vec![
         LaneCaseRecord {
             case_id: "exact:real_webgl2".into(),
+            retained_submission_disabled: false,
+            native_effects_verified: true,
             family: "exact_gl".into(),
             lane: ExecutionLane::Exact,
             owner_route: "exact_backend".into(),
@@ -97,6 +105,8 @@ fn t18a_4_lane_contracts_enforce_no_retained_in_lane2_and_native_gl_in_lane3() {
         },
         LaneCaseRecord {
             case_id: "exact:unverified_fake_gl".into(),
+            retained_submission_disabled: false,
+            native_effects_verified: true,
             family: "exact_gl".into(),
             lane: ExecutionLane::Exact,
             owner_route: "exact_backend".into(),
@@ -116,6 +126,26 @@ fn t18a_4_lane_contracts_enforce_no_retained_in_lane2_and_native_gl_in_lane3() {
     assert_eq!(s3.passed, 1);
     assert_eq!(s3.failed, 1);
     assert_eq!(s3.violations[0].rule, "exact_lane_missing_native_gl_proof");
+
+    let mut forced = lane2_cases[0].clone();
+    forced.owner_route = "general_webgpu".into();
+    assert_eq!(evaluate_lane_run(forced.lane, &[forced.clone()]).passed, 1);
+    forced.retained_submission_disabled = false;
+    let mut exact = lane3_cases[0].clone();
+    exact.native_effects_verified = false;
+    let matrix = build_family_coverage_matrix(&[], &[forced.clone()], &[exact.clone()]);
+    assert!(matrix.families.is_empty());
+    assert_eq!(matrix.lane_summaries[1].failed, 1);
+    assert_eq!(matrix.lane_summaries[2].failed, 1);
+    forced.retained_submission_disabled = true;
+    forced.exact_backend_submissions = 1;
+    exact.native_effects_verified = true;
+    exact.exact_backend_submissions = 0;
+    assert!(
+        build_family_coverage_matrix(&[], &[forced], &[exact])
+            .families
+            .is_empty()
+    );
 }
 
 #[test]
@@ -127,6 +157,8 @@ fn t18a_4_five_column_matrix_forbids_cross_lane_credit_substitution_and_merged_t
         family: "loaders".into(),
         lane: ExecutionLane::Functional,
         owner_route: "specialized_webgpu".into(),
+        retained_submission_disabled: false,
+        native_effects_verified: false,
         passed: true,
         retained_submissions: 0,
         new_backend_submissions: 1,

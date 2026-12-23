@@ -27,6 +27,8 @@ use f3d_core::manifest::FeatureRoute;
 pub enum ImplementationOwner {
     /// New first-party Rust/Wasm/WebGPU implementation.
     NewRust,
+    /// First-party JavaScript, including the general WebGPU renderer.
+    NewJs,
     /// Retained upstream JavaScript component (legitimate compatibility, never claimed as Rust).
     RetainedJs,
     /// Thin browser/host adapter boundary.
@@ -789,7 +791,8 @@ pub struct VerifyCheckpointEvent {
     pub execution_route: FeatureRoute,
     /// Candidate implementation owner.
     pub implementation_owner: ImplementationOwner,
-    /// True if the route satisfied the requested lane.
+    /// Whether the supplied route label matches the requested lane.
+    #[cfg_attr(feature = "serde", serde(rename = "declared_route_matches_lane"))]
     pub route_ok: bool,
     /// Visual comparison metrics.
     pub visual: VisualDiffMetrics,
@@ -799,8 +802,10 @@ pub struct VerifyCheckpointEvent {
     pub failed_lifecycle_steps: Vec<String>,
     /// True if all checks at this checkpoint passed.
     pub passed: bool,
-    /// True if tolerances were weakened under explicit `--unscored`.
+    /// Imported checkpoint comparisons are always unscored.
     pub unscored: bool,
+    /// A supplied checkpoint cannot prove how either renderer ran.
+    pub production_verified: bool,
 }
 
 /// Summary pinpointing the very first divergence discovered in a verification run.
@@ -835,8 +840,12 @@ pub struct VerifySummary {
     pub tolerances: VerifyTolerances,
     /// True if any tolerance was looser than Protocol v1 (requires `--unscored`).
     pub tolerances_loosened: bool,
-    /// True if `--unscored` was supplied (cannot count as a scored gate pass).
+    /// Imported checkpoint comparisons are always unscored.
     pub unscored: bool,
+    /// Requires executed reference and candidate observations, absent from a dataset.
+    pub production_verified: bool,
+    /// What the caller still needs to establish beyond the comparison.
+    pub verification_limit: String,
     /// Total checkpoints evaluated.
     pub total_checkpoints: usize,
     /// Checkpoints that passed all visual/trace/lifecycle/route assertions.
@@ -847,11 +856,11 @@ pub struct VerifySummary {
     pub first_divergence: Option<FirstDivergence>,
     /// Per-checkpoint structured events (also rendered as JSONL).
     pub events: Vec<VerifyCheckpointEvent>,
-    /// True iff every checkpoint passed (`failed_checkpoints == 0`).
-    pub all_passed: bool,
+    /// True iff every supplied checkpoint matched.
+    pub all_checkpoints_matched: bool,
 }
 
-/// Runs full original-vs-candidate equivalence verification across all checkpoints.
+/// Compares supplied checkpoints. No reference or candidate artifact is executed.
 pub fn run_equivalence_verification(
     dataset: &VerifyDataset,
     options: &VerifyOptions,
@@ -965,7 +974,8 @@ pub fn run_equivalence_verification(
             trace,
             failed_lifecycle_steps,
             passed,
-            unscored: options.unscored,
+            unscored: true,
+            production_verified: false,
         });
     }
 
@@ -978,13 +988,17 @@ pub fn run_equivalence_verification(
         lane: options.lane,
         tolerances: options.tolerances,
         tolerances_loosened,
-        unscored: options.unscored,
+        unscored: true,
+        production_verified: false,
+        verification_limit: String::from(
+            "Imported checkpoints only. Neither artifact ran. Use --unscored to compare data. Production verification requires observed execution on the requested lane.",
+        ),
         total_checkpoints: dataset.checkpoints.len(),
         passed_checkpoints,
         failed_checkpoints,
         first_divergence,
         events,
-        all_passed: failed_checkpoints == 0,
+        all_checkpoints_matched: failed_checkpoints == 0,
     })
 }
 
@@ -992,12 +1006,16 @@ pub fn run_equivalence_verification(
 #[must_use]
 pub fn render_verify_text(summary: &VerifySummary) -> String {
     let mut lines = Vec::new();
-    let status = if summary.all_passed { "PASS" } else { "FAIL" };
-    let scored_tag = if summary.unscored { " [UNSCORED]" } else { "" };
+    let status = if summary.all_checkpoints_matched {
+        "MATCH"
+    } else {
+        "MISMATCH"
+    };
     lines.push(format!(
-        "f3d verify [{status}]{scored_tag}: case={} ({}/{} checkpoints passed, lane={:?})",
+        "f3d verify [{status}] [UNSCORED]: case={} ({}/{} checkpoints matched, lane={:?})",
         summary.case_id, summary.passed_checkpoints, summary.total_checkpoints, summary.lane
     ));
+    lines.push(summary.verification_limit.clone());
     lines.push(format!(
         "  original={} candidate={} seed={} host={}",
         summary.original_ref, summary.candidate_ref, summary.harness_seed, summary.host_capability
@@ -1015,7 +1033,7 @@ pub fn render_verify_text(summary: &VerifySummary) -> String {
             "  - checkpoint={} t={}ms status={} route={:?} owner={:?} visual_exceed={:.6} mean_diff={:.4} trace_divs={} lifecycle_fails={}",
             ev.checkpoint_id,
             ev.logical_time_ms,
-            if ev.passed { "PASS" } else { "FAIL" },
+            if ev.passed { "MATCH" } else { "DIVERGED" },
             ev.execution_route,
             ev.implementation_owner,
             ev.visual.exceeding_fraction,

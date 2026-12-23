@@ -16,6 +16,12 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use f3d_core::manifest::{
+    FEATURE_MANIFEST_SCHEMA_VERSION, PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_RELEASE,
+};
+use f3d_gpu::ExecutionLane;
+
+use crate::lanes::{LaneCaseRecord, evaluate_lane_run, resolved_owner};
 
 /// Blocking manifest status literals from Plan §5.15 / `AGENTS.md` No-Cut Rule.
 pub const BLOCKING_STATUSES: [&str; 7] = [
@@ -64,6 +70,9 @@ pub struct UpstreamManifestRecord {
     /// Source file path inside pinned upstream Three.js.
     #[cfg_attr(feature = "serde", serde(default))]
     pub source_path: String,
+    /// Git blob ID of the pinned source file.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub blob_sha1: String,
     /// Package export aliases pointing to this symbol.
     #[cfg_attr(feature = "serde", serde(default))]
     pub export_aliases: Vec<String>,
@@ -79,6 +88,9 @@ pub struct UpstreamManifestRecord {
     /// Whether the symbol is intrinsically tied to an exact native backend (e.g. `WebGLRenderer`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub intrinsic_native_backend: bool,
+    /// The same export can have both portable drawing and exact GL operations.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub portable_rendering: bool,
     /// Host prerequisites required by both reference and candidate.
     #[cfg_attr(feature = "serde", serde(default))]
     pub host_prerequisites: Vec<String>,
@@ -133,6 +145,40 @@ pub struct LaneEvidenceEntry {
     pub evidence_ref: String,
 }
 
+impl LaneEvidenceEntry {
+    fn blocker(&self) -> Option<&'static str> {
+        if self.candidate_refused_valid_source {
+            Some("candidate_refusal_on_valid_source")
+        } else if self.candidate_skipped && !self.upstream_skipped {
+            Some("unexplained_extra_skip")
+        } else if matches!(self.owner_route.as_str(), "stub" | "no_op_substitute") {
+            Some("placeholder_or_noop_substitution")
+        } else if self.passed
+            && self.lane == "forced-new-backend"
+            && !matches!(
+                self.owner_route.as_str(),
+                "specialized_webgpu" | "general_webgpu"
+            )
+        {
+            Some("retained_claimed_as_new_backend")
+        } else if !self.passed
+            || self.host_blocked_on_both
+            || self.upstream_skipped
+            || self.evidence_ref.trim().is_empty()
+            || !resolved_owner(&self.owner_route)
+            || (self.lane == "exact" && self.owner_route != "exact_backend")
+            || !matches!(
+                self.lane.as_str(),
+                "functional" | "forced-new-backend" | "exact"
+            )
+        {
+            Some("blocking_status")
+        } else {
+            None
+        }
+    }
+}
+
 /// Recorded transition emitted when [`apply_lane_evidence`] updates a record (`evidence/18a.5/`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -168,6 +214,13 @@ pub struct UpstreamRuleViolation {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UpstreamVerifyInputs {
+    /// Independent inventory for this run. Never take the denominator from a supplied report.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub expected_records: Vec<UpstreamManifestRecord>,
+    /// Joined by the executing runner, one aggregate per symbol and lane.
+    /// A user-supplied JSON file cannot attest to execution.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub executions: Vec<LaneCaseRecord>,
     /// Expected upstream source paths from the pinned census (checks for census drift when non-empty).
     #[cfg_attr(feature = "serde", serde(default))]
     pub expected_source_paths: Vec<String>,
@@ -254,6 +307,7 @@ pub fn apply_lane_evidence(
 
     let mut transitions = Vec::new();
     let mut violations = Vec::new();
+    let mut blocked = BTreeSet::new();
 
     for ev in evidence {
         let Some(&idx) = index_by_id.get(&ev.record_id) else {
@@ -268,112 +322,72 @@ pub fn apply_lane_evidence(
             continue;
         };
         let rec = &mut manifest.records[idx];
-        if !ev.evidence_ref.is_empty() && !rec.test_refs.contains(&ev.evidence_ref) {
+        let forced = ev.lane == "forced-new-backend";
+        let key = (idx, forced);
+        let blocker = ev.blocker();
+        if blocker.is_some() {
+            blocked.insert(key);
+        } else if blocked.contains(&key) {
+            // A clean subsequent run can supersede this one. A later passing
+            // test in the same run cannot erase a counterexample.
+            continue;
+        }
+        if !matches!(
+            ev.lane.as_str(),
+            "functional" | "forced-new-backend" | "exact"
+        ) || (ev.passed && blocker.is_some())
+            || (ev.lane == "exact" && !rec.intrinsic_native_backend)
+            || (ev.passed && forced && !rec.portable_rendering)
+        {
+            violations.push(UpstreamRuleViolation {
+                rule: String::from(blocker.unwrap_or("blocking_status")),
+                record_id: rec.id.clone(),
+                detail: format!("invalid or incomplete '{}' lane evidence", ev.lane),
+            });
+            continue;
+        }
+        if !ev.evidence_ref.trim().is_empty() && !rec.test_refs.contains(&ev.evidence_ref) {
             rec.test_refs.push(ev.evidence_ref.clone());
         }
 
-        // Stub / no-op owners are always blocking substitutions, never a pass.
-        if ev.owner_route == "stub" || ev.owner_route == "no_op_substitute" {
-            let prev = rec.functional_status.clone();
-            rec.functional_status = ev.owner_route.clone();
-            rec.owner_route = ev.owner_route.clone();
-            transitions.push(StatusTransition {
-                record_id: rec.id.clone(),
-                field: String::from("functional_status"),
-                from: prev,
-                to: rec.functional_status.clone(),
-                evidence_ref: ev.evidence_ref.clone(),
-            });
+        // Exact integration is an additional obligation. It cannot establish
+        // functional coverage or change the functional implementation owner.
+        if ev.lane == "exact" && ev.passed {
             continue;
         }
-
-        if ev.candidate_refused_valid_source {
-            let (field, prev) = if ev.lane == "forced-new-backend" {
-                let prev = rec.new_webgpu_status.clone();
-                rec.new_webgpu_status = String::from("candidate_refusal_on_valid_source");
-                ("new_webgpu_status", prev)
-            } else {
-                let prev = rec.functional_status.clone();
-                rec.functional_status = String::from("candidate_refusal_on_valid_source");
-                ("functional_status", prev)
-            };
+        let (field, status) = if forced {
+            ("new_webgpu_status", &mut rec.new_webgpu_status)
+        } else {
+            ("functional_status", &mut rec.functional_status)
+        };
+        let next = if ev.candidate_refused_valid_source {
+            "candidate_refusal_on_valid_source"
+        } else if matches!(ev.owner_route.as_str(), "stub" | "no_op_substitute") {
+            ev.owner_route.as_str()
+        } else if ev.host_blocked_on_both {
+            "host_blocked"
+        } else if ev.upstream_skipped || ev.candidate_skipped {
+            "untested"
+        } else if ev.passed {
+            "verified"
+        } else if status == "verified" || status == "known_regression" {
+            "known_regression"
+        } else if forced {
+            "unimplemented"
+        } else {
+            "untested"
+        };
+        if status != next {
             transitions.push(StatusTransition {
                 record_id: rec.id.clone(),
                 field: String::from(field),
-                from: prev,
-                to: String::from("candidate_refusal_on_valid_source"),
+                from: core::mem::replace(status, String::from(next)),
+                to: String::from(next),
                 evidence_ref: ev.evidence_ref.clone(),
             });
-            continue;
         }
-
-        // Shared upstream+candidate skip neither proves pass nor proves regression; leave status intact.
-        if ev.candidate_skipped && ev.upstream_skipped {
-            continue;
-        }
-
-        let is_new_backend_owner =
-            ev.owner_route == "specialized_webgpu" || ev.owner_route == "general_webgpu";
-
-        if ev.lane == "forced-new-backend" {
-            if ev.passed && !is_new_backend_owner {
-                violations.push(UpstreamRuleViolation {
-                    rule: String::from("retained_claimed_as_new_backend"),
-                    record_id: rec.id.clone(),
-                    detail: format!(
-                        "refused to promote new_webgpu_status to 'verified' from non-new-backend owner '{}'",
-                        ev.owner_route
-                    ),
-                });
-                continue;
-            }
-            let next = if ev.host_blocked_on_both {
-                "host_blocked"
-            } else if ev.passed {
-                "verified"
-            } else if rec.new_webgpu_status == "verified" {
-                "known_regression"
-            } else {
-                "unimplemented"
-            };
-            let prev = rec.new_webgpu_status.clone();
-            if prev != next {
-                rec.new_webgpu_status = String::from(next);
-                transitions.push(StatusTransition {
-                    record_id: rec.id.clone(),
-                    field: String::from("new_webgpu_status"),
-                    from: prev,
-                    to: String::from(next),
-                    evidence_ref: ev.evidence_ref.clone(),
-                });
-            }
-            if ev.passed {
-                rec.owner_route = ev.owner_route.clone();
-            }
-        } else {
-            let next = if ev.host_blocked_on_both {
-                "host_blocked"
-            } else if ev.passed {
-                "verified"
-            } else if rec.functional_status == "verified" {
-                "known_regression"
-            } else {
-                "untested"
-            };
-            let prev = rec.functional_status.clone();
-            if prev != next {
-                rec.functional_status = String::from(next);
-                transitions.push(StatusTransition {
-                    record_id: rec.id.clone(),
-                    field: String::from("functional_status"),
-                    from: prev,
-                    to: String::from(next),
-                    evidence_ref: ev.evidence_ref.clone(),
-                });
-            }
-            if ev.passed && !ev.owner_route.is_empty() {
-                rec.owner_route = ev.owner_route.clone();
-            }
+        if ev.lane == "functional" && next == "verified" {
+            rec.owner_route.clone_from(&ev.owner_route);
         }
     }
 
@@ -397,6 +411,29 @@ pub fn verify_upstream_manifest(
             detail,
         });
     };
+
+    let pin = &manifest.upstream;
+    let pinned = manifest.schema_version == FEATURE_MANIFEST_SCHEMA_VERSION
+        && pin.package_name == "three"
+        && pin.package_version == "0.186.0"
+        && pin.release_name == format!("Three.js {PINNED_UPSTREAM_RELEASE}")
+        && pin.source_commit == PINNED_UPSTREAM_COMMIT;
+    if !pinned {
+        push_v(
+            "upstream_pin_mismatch",
+            pin.release_name.clone(),
+            format!(
+                "expected three@0.186.0 ({PINNED_UPSTREAM_RELEASE}) at {PINNED_UPSTREAM_COMMIT}"
+            ),
+        );
+    }
+    if inputs.expected_records.is_empty() || manifest.records.is_empty() {
+        push_v(
+            "missing_inventory",
+            String::new(),
+            String::from("both the pinned inventory and submitted records must be nonempty"),
+        );
+    }
 
     // Rule 1: unmatched source/export paths against pinned census
     if !inputs.expected_source_paths.is_empty() {
@@ -440,13 +477,50 @@ pub fn verify_upstream_manifest(
         .collect();
 
     // Duplicate record ID guard
-    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut submitted = BTreeMap::new();
+    let mut duplicates = BTreeSet::new();
     for rec in &manifest.records {
-        if !seen_ids.insert(rec.id.as_str()) {
+        if submitted.insert(rec.id.as_str(), rec).is_some() {
+            duplicates.insert(rec.id.as_str());
             push_v(
                 "unmatched_source_or_export_path",
                 rec.id.clone(),
                 format!("duplicate manifest record id '{}'", rec.id),
+            );
+        }
+    }
+
+    // Keep every expected obligation in its denominator, even if the submitted
+    // file drops that record or changes its family, host or backend metadata.
+    let scope = if inputs.expected_records.is_empty() {
+        &manifest.records
+    } else {
+        &inputs.expected_records
+    };
+    let mut expected_ids = BTreeSet::new();
+    let mut observed = BTreeMap::new();
+    for case in &inputs.executions {
+        let key = (case.case_id.as_str(), case.lane);
+        if !submitted.contains_key(key.0) || observed.insert(key, Some(case)).is_some() {
+            observed.insert(key, None);
+            push_v(
+                "unmatched_source_or_export_path",
+                case.case_id.clone(),
+                format!("unknown or duplicate {} observation", case.lane.as_str()),
+            );
+        }
+    }
+
+    // Negative observations also block a stale verified manifest when the
+    // caller checks the run before applying its status transitions.
+    let mut rejected = BTreeSet::new();
+    for ev in &inputs.lane_evidence {
+        if let Some(rule) = ev.blocker() {
+            rejected.insert((ev.record_id.as_str(), ev.lane.as_str()));
+            push_v(
+                rule,
+                ev.record_id.clone(),
+                format!("{} did not establish a pass ({})", ev.lane, ev.evidence_ref),
             );
         }
     }
@@ -461,13 +535,64 @@ pub fn verify_upstream_manifest(
     let mut host_covered = 0usize;
     let mut host_total = 0usize;
 
-    for rec in &manifest.records {
-        let fam = if rec.family_hint.is_empty() {
-            "other"
-        } else {
-            rec.family_hint.as_str()
-        };
+    let mut missing = Vec::new();
+    for expected in scope {
+        let id = expected.id.as_str();
+        let fam = expected.family_hint.as_str();
         let fam_entry = family_all_verified.entry(fam).or_insert(true);
+        new_backend_total += usize::from(expected.portable_rendering);
+        exact_total += usize::from(expected.intrinsic_native_backend);
+        let needs_host = !expected.host_prerequisites.is_empty();
+        host_total += usize::from(needs_host);
+        let unique = expected_ids.insert(id);
+        let Some(&rec) = submitted.get(id) else {
+            missing.push(id);
+            *fam_entry = false;
+            continue;
+        };
+        if !unique
+            || duplicates.contains(id)
+            || matches!(fam, "" | "unmapped")
+            || rec.source_path.trim().is_empty()
+            || rec.symbol.trim().is_empty()
+            || rec.id != format!("{}#{}", rec.source_path, rec.symbol)
+            || rec.blob_sha1.len() != 40
+            || rec.blob_sha1 != expected.blob_sha1
+            || rec.source_path != expected.source_path
+            || rec.symbol != expected.symbol
+            || rec.kind != expected.kind
+            || rec.family_hint != fam
+            || rec.export_aliases != expected.export_aliases
+            || rec.intrinsic_native_backend != expected.intrinsic_native_backend
+            || rec.portable_rendering != expected.portable_rendering
+            || rec.host_prerequisites != expected.host_prerequisites
+        {
+            push_v(
+                "unmatched_source_or_export_path",
+                rec.id.clone(),
+                String::from(
+                    "expected a unique pinned export with matching source, family, host and backend requirements",
+                ),
+            );
+            *fam_entry = false;
+            continue;
+        }
+        let references = [&rec.implementation_refs, &rec.test_refs]
+            .iter()
+            .all(|refs| !refs.is_empty() && refs.iter().all(|s| !s.trim().is_empty()));
+        let observation = |lane: ExecutionLane| {
+            let case = *observed.get(&(id, lane))?;
+            case.filter(|case| {
+                pinned
+                    && !rejected.contains(&(id, lane.as_str()))
+                    && !inputs.expected_records.is_empty()
+                    && references
+                    && case.family == fam
+                    && (lane != ExecutionLane::Functional || case.owner_route == rec.owner_route)
+                    && evaluate_lane_run(lane, core::slice::from_ref(*case)).passed == 1
+            })
+        };
+        let functional = observation(ExecutionLane::Functional);
 
         // Rule 4: placeholder or no-op substitution
         if rec.functional_status == "stub"
@@ -508,7 +633,7 @@ pub fn verify_upstream_manifest(
                 ),
             );
             *fam_entry = false;
-        } else if is_blocking_status(&rec.functional_status) {
+        } else if rec.functional_status != "verified" {
             // Rule 2: feature without implementation or behavioral test
             push_v(
                 "blocking_status",
@@ -519,35 +644,38 @@ pub fn verify_upstream_manifest(
                 ),
             );
             *fam_entry = false;
-        } else if rec.functional_status == "verified" && rec.test_refs.is_empty() {
+        } else if !resolved_owner(&rec.owner_route) || !references || functional.is_none() {
             push_v(
                 "blocking_status",
                 rec.id.clone(),
-                format!(
-                    "record '{}' claims 'verified' with zero test_refs evidence pointers",
-                    rec.id
+                String::from(
+                    "verification needs an implementation, nonblank test references and an executed functional case with the declared owner",
                 ),
             );
             *fam_entry = false;
-        } else if rec.functional_status == "verified" {
+        } else if functional.is_some_and(|case| case.import_verified) {
             import_covered += 1;
         } else {
-            // host_blocked is non-verified until validated on a capable host
-            *fam_entry = false;
+            push_v(
+                "missing_import",
+                rec.id.clone(),
+                String::from("missing observed import"),
+            );
         }
 
-        // Disaggregated #3 (new WebGPU backend) vs #4 (exact native backend)
-        let has_evidence = !rec.test_refs.is_empty();
+        // Coverage in each lane requires its own observation.
         if rec.intrinsic_native_backend {
-            exact_total += 1;
-            if rec.functional_status == "verified"
-                && has_evidence
-                && rec.owner_route == "exact_backend"
-            {
+            if observation(ExecutionLane::Exact).is_some() {
                 exact_covered += 1;
+            } else if rec.functional_status == "verified" {
+                push_v(
+                    "missing_exact_integration",
+                    rec.id.clone(),
+                    String::from("missing executed native integration"),
+                );
             }
-        } else {
-            new_backend_total += 1;
+        }
+        if rec.portable_rendering || rec.new_webgpu_status != "not_applicable" {
             if rec.new_webgpu_status == "stub" || rec.new_webgpu_status == "no_op_substitute" {
                 push_v(
                     "placeholder_or_noop_substitution",
@@ -579,55 +707,60 @@ pub fn verify_upstream_manifest(
                 );
                 *fam_entry = false;
             } else if rec.new_webgpu_status == "verified" {
-                if !has_evidence {
-                    push_v(
-                        "blocking_status",
-                        rec.id.clone(),
-                        format!(
-                            "record '{}' claims new_webgpu_status='verified' with zero test_refs",
-                            rec.id
-                        ),
-                    );
-                    *fam_entry = false;
-                } else if rec.owner_route == "specialized_webgpu"
-                    || rec.owner_route == "general_webgpu"
+                if rec.portable_rendering && observation(ExecutionLane::ForcedNewBackend).is_some()
                 {
                     new_backend_covered += 1;
                 } else {
                     push_v(
-                        "retained_claimed_as_new_backend",
+                        if matches!(rec.owner_route.as_str(), "retained_js" | "exact_backend") {
+                            "retained_claimed_as_new_backend"
+                        } else {
+                            "missing_new_backend_submission"
+                        },
                         rec.id.clone(),
-                        format!(
-                            "manifest claims new_webgpu_status='verified' while owner_route='{}'",
-                            rec.owner_route
+                        String::from(
+                            "no matching forced submission with retained and exact renderers disabled",
                         ),
                     );
-                    *fam_entry = false;
                 }
+            } else if rec.functional_status == "verified" {
+                push_v(
+                    "blocking_status",
+                    rec.id.clone(),
+                    format!("unresolved WebGPU obligation '{}'", rec.new_webgpu_status),
+                );
             }
         }
 
-        // Disaggregated #5 (capable-host validation)
-        if !rec.host_prerequisites.is_empty() {
-            host_total += 1;
-            if rec.functional_status == "verified" && has_evidence {
+        if needs_host {
+            if functional.is_some_and(|case| case.capable_host_verified) {
                 host_covered += 1;
+            } else if rec.functional_status == "verified" {
+                *fam_entry = false;
+                push_v(
+                    "missing_capable_host",
+                    rec.id.clone(),
+                    format!("unverified prerequisites {:?}", rec.host_prerequisites),
+                );
             }
         }
     }
-
-    // Rule 5: unexplained extra candidate skips
-    for ev in &inputs.lane_evidence {
-        if ev.candidate_skipped && !ev.upstream_skipped {
-            push_v(
-                "unexplained_extra_skip",
-                ev.record_id.clone(),
-                format!(
-                    "candidate skipped '{}' on lane '{}' without a matching upstream skip (evidence='{}')",
-                    ev.record_id, ev.lane, ev.evidence_ref
-                ),
-            );
-        }
+    if let Some(first) = missing.first() {
+        push_v(
+            "unmatched_source_or_export_path",
+            String::from(*first),
+            format!(
+                "{} missing pinned exports, first is '{first}'",
+                missing.len()
+            ),
+        );
+    }
+    for id in submitted.keys().filter(|id| !expected_ids.contains(**id)) {
+        push_v(
+            "unmatched_source_or_export_path",
+            String::from(*id),
+            String::from("unexpected export"),
+        );
     }
 
     // Rule 6: incomplete runtime codec/variant closure
@@ -654,7 +787,7 @@ pub fn verify_upstream_manifest(
     let coverage = DisaggregatedCoverageCounts {
         import_symbol_closure: CoverageFraction {
             covered: import_covered,
-            total: manifest.records.len(),
+            total: scope.len(),
         },
         validated_behavior_families: CoverageFraction {
             covered: validated_families,
@@ -706,26 +839,23 @@ pub fn render_upstream_verifier_text(
         report.total_violations
     );
     out.push_str("disaggregated_coverage (never averaged):\n");
-    out.push_str(&format!(
-        "  import_symbol_closure: {}/{}\n",
-        c.import_symbol_closure.covered, c.import_symbol_closure.total
-    ));
-    out.push_str(&format!(
-        "  validated_behavior_families: {}/{}\n",
-        c.validated_behavior_families.covered, c.validated_behavior_families.total
-    ));
-    out.push_str(&format!(
-        "  new_backend_rendering_coverage: {}/{}\n",
-        c.new_backend_rendering_coverage.covered, c.new_backend_rendering_coverage.total
-    ));
-    out.push_str(&format!(
-        "  exact_component_integration: {}/{}\n",
-        c.exact_component_integration.covered, c.exact_component_integration.total
-    ));
-    out.push_str(&format!(
-        "  capable_host_validation: {}/{}\n",
-        c.capable_host_validation.covered, c.capable_host_validation.total
-    ));
+    for (name, fraction) in [
+        ("import_symbol_closure", c.import_symbol_closure),
+        ("validated_behavior_families", c.validated_behavior_families),
+        (
+            "new_backend_rendering_coverage",
+            c.new_backend_rendering_coverage,
+        ),
+        ("exact_component_integration", c.exact_component_integration),
+        ("capable_host_validation", c.capable_host_validation),
+    ] {
+        let value = if fraction.total == 0 {
+            String::from("unknown (empty scope)")
+        } else {
+            format!("{}/{}", fraction.covered, fraction.total)
+        };
+        out.push_str(&format!("  {name}: {value}\n"));
+    }
     if !report.violations_by_rule.is_empty() {
         out.push_str("violations_by_rule:\n");
         for (rule, count) in &report.violations_by_rule {

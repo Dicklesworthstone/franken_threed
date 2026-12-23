@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use f3d_core::manifest::FeatureRoute;
 use f3d_gpu::ExecutionLane;
 
 #[cfg(feature = "serde")]
@@ -88,6 +89,9 @@ pub struct LaneCaseRecord {
     pub passed: bool,
     /// Number of retained renderer GPU submissions observed during this case (`F3D-07.6`).
     pub retained_submissions: u64,
+    /// The runner installed the retained-submission refusal before executing Lane 2.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub retained_submission_disabled: bool,
     /// Number of new WebGPU backend GPU submissions observed during this case (`F3D-07.6`).
     pub new_backend_submissions: u64,
     /// Number of exact native backend submissions observed during this case.
@@ -96,12 +100,22 @@ pub struct LaneCaseRecord {
     pub declared_exact_gl_contract: bool,
     /// `true` iff `expectNativeGL(ctx)` passed against authentic realm intrinsics.
     pub native_gl_verified: bool,
+    /// The native handle and synchronous observations were checked in the original realm.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub native_effects_verified: bool,
     /// `true` iff this case requires special host prerequisites and ran on a capable host.
     pub capable_host_verified: bool,
     /// `true` iff the case proved import/symbol availability.
     pub import_verified: bool,
     /// Optional stack trace captured if a forbidden submission occurred.
     pub offending_stack: Option<String>,
+}
+
+pub(crate) fn resolved_owner(owner: &str) -> bool {
+    !matches!(
+        FeatureRoute::from_census_str(owner),
+        None | Some(FeatureRoute::Unresolved)
+    )
 }
 
 /// Per-lane violation raised when a test violates its lane contract (no substitution allowed).
@@ -179,22 +193,24 @@ pub fn evaluate_lane_run(lane: ExecutionLane, cases: &[LaneCaseRecord]) -> LaneR
 
         match lane {
             ExecutionLane::Functional => {
-                // Functional lane permits new-backend, retained, and exact owners;
-                // still requires non-empty honest owner attribution.
-                if c.owner_route.trim().is_empty() {
+                if !resolved_owner(&c.owner_route) {
                     case_ok = false;
                     violations.push(LaneContractViolation {
                         lane,
                         case_id: c.case_id.clone(),
                         rule: String::from("missing_owner_route"),
-                        detail: format!("case '{}' is missing owner_route attribution", c.case_id),
+                        detail: format!("case '{}' needs a resolved owner_route", c.case_id),
                     });
                 }
             }
             ExecutionLane::ForcedNewBackend => {
                 let is_new_owner =
                     c.owner_route == "specialized_webgpu" || c.owner_route == "general_webgpu";
-                if c.retained_submissions > 0 || !is_new_owner {
+                if !c.retained_submission_disabled
+                    || c.retained_submissions > 0
+                    || c.exact_backend_submissions > 0
+                    || !is_new_owner
+                {
                     case_ok = false;
                     let stack = c
                         .offending_stack
@@ -205,8 +221,9 @@ pub fn evaluate_lane_run(lane: ExecutionLane, cases: &[LaneCaseRecord]) -> LaneR
                         case_id: c.case_id.clone(),
                         rule: String::from("forced_lane_retained_submission"),
                         detail: format!(
-                            "Lane 2 refused case '{}': owner='{}', retained_submissions={} (stack={})",
-                            c.case_id, c.owner_route, c.retained_submissions, stack
+                            "Lane 2 refused '{}': owner='{}', disabled={}, retained={}, exact={} (stack={stack})",
+                            c.case_id, c.owner_route, c.retained_submission_disabled,
+                            c.retained_submissions, c.exact_backend_submissions
                         ),
                     });
                 } else if c.new_backend_submissions == 0 {
@@ -223,7 +240,11 @@ pub fn evaluate_lane_run(lane: ExecutionLane, cases: &[LaneCaseRecord]) -> LaneR
                 }
             }
             ExecutionLane::Exact => {
-                if c.owner_route != "exact_backend" || c.retained_submissions > 0 {
+                if c.owner_route != "exact_backend"
+                    || c.retained_submissions > 0
+                    || c.new_backend_submissions > 0
+                    || !c.declared_exact_gl_contract
+                {
                     case_ok = false;
                     violations.push(LaneContractViolation {
                         lane,
@@ -234,14 +255,17 @@ pub fn evaluate_lane_run(lane: ExecutionLane, cases: &[LaneCaseRecord]) -> LaneR
                             c.case_id, c.owner_route, c.retained_submissions
                         ),
                     });
-                } else if !c.native_gl_verified {
+                } else if !c.native_gl_verified
+                    || !c.native_effects_verified
+                    || c.exact_backend_submissions == 0
+                {
                     case_ok = false;
                     violations.push(LaneContractViolation {
                         lane,
                         case_id: c.case_id.clone(),
                         rule: String::from("exact_lane_missing_native_gl_proof"),
                         detail: format!(
-                            "Lane 3 case '{}' failed or omitted expectNativeGL() native host verification",
+                            "Lane 3 case '{}' lacks a native GL context, exact submission, handle or synchronous effect",
                             c.case_id
                         ),
                     });
@@ -341,7 +365,7 @@ pub fn build_family_coverage_matrix(
     }
 
     for c in functional_cases {
-        if c.lane != ExecutionLane::Functional || !c.passed || c.owner_route.trim().is_empty() {
+        if c.lane != ExecutionLane::Functional || !c.passed || !resolved_owner(&c.owner_route) {
             continue;
         }
         let row = touch_family(
@@ -363,6 +387,8 @@ pub fn build_family_coverage_matrix(
         if c.lane != ExecutionLane::ForcedNewBackend
             || c.declared_exact_gl_contract
             || !c.passed
+            || !c.retained_submission_disabled
+            || c.exact_backend_submissions > 0
             || c.retained_submissions > 0
             || c.new_backend_submissions == 0
             || !(c.owner_route == "specialized_webgpu" || c.owner_route == "general_webgpu")
@@ -386,7 +412,11 @@ pub fn build_family_coverage_matrix(
             || !c.passed
             || c.owner_route != "exact_backend"
             || c.retained_submissions > 0
+            || c.new_backend_submissions > 0
+            || c.exact_backend_submissions == 0
+            || !c.declared_exact_gl_contract
             || !c.native_gl_verified
+            || !c.native_effects_verified
         {
             continue;
         }

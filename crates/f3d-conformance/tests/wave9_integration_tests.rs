@@ -49,6 +49,8 @@ fn integration_codec_closure_feeds_upstream_verifier_rule6_and_route_attribution
             kind: "class".into(),
             family_hint: "loaders".into(),
             source_path: "examples/jsm/loaders/GLTFLoader.js".into(),
+            blob_sha1: "c".repeat(40),
+            portable_rendering: true,
             export_aliases: vec![],
             owner_route: "retained_js".into(),
             functional_status: "verified".into(),
@@ -73,10 +75,12 @@ fn integration_codec_closure_feeds_upstream_verifier_rule6_and_route_attribution
             ..Default::default()
         },
     );
+    // The codec closure alone cannot verify loader behavior.
+    assert!(!pass_report.passed);
     assert!(
-        pass_report.passed,
-        "violations: {:?}",
-        pass_report.violations
+        !pass_report
+            .violations_by_rule
+            .contains_key("incomplete_runtime_closure")
     );
 
     // Dropping a required runtime codec MUST trigger Rule 6 (incomplete_runtime_closure):
@@ -133,7 +137,7 @@ fn integration_codec_closure_feeds_upstream_verifier_rule6_and_route_attribution
     assert!(violations.is_empty());
     assert_eq!(transitions.len(), 1);
     assert_eq!(manifest.records[0].new_webgpu_status, "verified");
-    assert_eq!(manifest.records[0].owner_route, "specialized_webgpu");
+    assert_eq!(manifest.records[0].owner_route, "retained_js");
 }
 
 #[test]
