@@ -223,8 +223,11 @@ test("inspect locates guarded update candidates without claiming emission or exe
   assert.equal(b.line, 2);
   assert.equal(b.column, 4);
   assert.equal(b.fallback, "original-loop-before-publication");
-  const [hit] = report.update_refusals;
-  assert.equal(report.update_refusals.length, 1);
+  assert.equal(report.update_refusals.length, 2);
+  const opaque = report.update_refusals.find(site => site.reason === "opaque-eval");
+  assert.equal(source.slice(opaque.start, opaque.end), 'eval("x")');
+  assert.equal(opaque.loop_start, source.indexOf(rotate, source.indexOf("function opaque")));
+  const hit = report.update_refusals.find(site => site.reason === "replaced-method");
   assert.equal(hit.reason, "replaced-method");
   assert.equal(source.slice(hit.start, hit.end), "root.updateMatrixWorld=hook");
   assert.equal(hit.loop_start, source.lastIndexOf(rotate));
