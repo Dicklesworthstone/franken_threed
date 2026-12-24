@@ -23,8 +23,11 @@
  *
  * Archives structured evidence under `evidence/11.2/`.
  *
- * Usage: node tests/e2e/h2/full-artifact.mjs [chrome|safari]
+ * Usage: node tests/e2e/h2/full-artifact.mjs [chrome|safari] [--full-pixels]
+ * --full-pixels also checks every RGB pixel using the H2 and strict renderer tolerances.
  * Set F3D_TEST_RUNTIME_PACKAGE to exercise the real routed Rust package.
+ * Set F3D_TEST_H2_HTML to run the browser sweep on a standalone CLI build
+ * made with the same options. The two source builds still check routing.
  */
 
 import assert from 'node:assert/strict';
@@ -34,6 +37,8 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+import { compareH2Pixels } from '../webgpu_renderer/h2_reference_probe.mjs';
 import { buildApplication } from '../../../tools/ingest/build_application.mjs';
 import { specializeMarchingCubesBase, specializeMarchingCubesModule } from '../../../tools/ingest/marching_cubes_specialization.mjs';
 
@@ -42,6 +47,7 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '../../..');
 const UPSTREAM_DIR = path.join(REPO_ROOT, 'upstream/three.js');
 const H2_ENTRY = path.join(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html');
 const BROWSER = process.argv.includes('safari') ? 'safari' : 'chrome';
+const fullPixels = process.argv.includes('--full-pixels');
 const rustPackage = process.env.F3D_TEST_RUNTIME_PACKAGE;
 const runtimeOptions = rustPackage ? { specializeRustCore: true, rustWasmPkgDir: rustPackage } : {};
 const EVIDENCE_DIR = path.resolve(process.env.F3D_EVIDENCE_DIR || path.join(REPO_ROOT, 'evidence'), '11.2');
@@ -88,6 +94,17 @@ function findChromeBinary() {
     if (fs.existsSync(c)) return c;
   }
   throw new Error('Could not locate Chrome binary (set CHROME_BIN)');
+}
+
+function launchChrome(args) {
+  const proc = spawn(findChromeBinary(), args, {stdio: ['ignore', 'pipe', 'pipe']});
+  // Drain diagnostics, but don't keep Node alive for crash reporters that
+  // inherit the descriptors and outlive the browser.
+  for (const name of ['stdout', 'stderr']) {
+    proc[name].pipe(process[name], {end: false});
+    proc[name].unref();
+  }
+  return proc;
 }
 
 function summarizeBuildReport(res) {
@@ -396,7 +413,7 @@ function buildHarnessScript(mode) {
     }
   }
 
-  function summarizePixels(raw, w, h, bpr, isBgra, flipY) {
+  async function summarizePixels(raw, w, h, bpr, isBgra, flipY) {
     let litPixels = 0;
     let sumR = 0, sumG = 0, sumB = 0;
     let colorfulPixels = 0;
@@ -444,7 +461,23 @@ function buildHarnessScript(mode) {
       }
     }
     const sampleCount = Math.max(1, Math.ceil((h - 64) / 2) * Math.ceil(xEnd / 2));
+    let rgbaGzip;
+    if (${fullPixels}) {
+      // Snapshot the mapped rows before unmap. GL starts at the bottom
+      // and WebGPU can have both BGRA channels and row padding.
+      const rgba = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        const offset = (flipY ? h - 1 - y : y) * bpr;
+        rgba.set(raw.subarray(offset, offset + w * 4), y * w * 4);
+      }
+      if (isBgra) for (let i = 0; i < rgba.length; i += 4) {
+        const b = rgba[i]; rgba[i] = rgba[i + 2]; rgba[i + 2] = b;
+      }
+      const stream = new Blob([rgba]).stream().pipeThrough(new CompressionStream('gzip'));
+      rgbaGzip = new Uint8Array(await new Response(stream).arrayBuffer()).toBase64();
+    }
     return {
+      rgbaGzip,
       width: w,
       height: h,
       litPixels,
@@ -702,6 +735,21 @@ function buildHarnessScript(mode) {
 </script>`;
 }
 
+function compareFullFrame(reference, candidate) {
+  const {width, height} = reference;
+  const unpack = row => gunzipSync(Buffer.from(row.rgbaGzip, 'base64'), {maxOutputLength: width * height * 4});
+  const a = unpack(reference), b = unpack(candidate);
+  const metrics = compareH2Pixels(a, b, width, height);
+  let changed = 0, above4 = 0, maxDelta = 0;
+  for (let p = 0; p < a.length; p += 4) {
+    const d = Math.max(Math.abs(a[p] - b[p]), Math.abs(a[p + 1] - b[p + 1]), Math.abs(a[p + 2] - b[p + 2]));
+    if (d) changed++;
+    if (d > 4) above4++;
+    maxDelta = Math.max(maxDelta, d);
+  }
+  return {pixels: width * height, changed, above4, maxDelta, ...metrics};
+}
+
 function compareVisualGrids(refRows = [], candRows = []) {
   const name = row => row.material ?? row.control + '=' + row.value;
   const rows = [];
@@ -740,6 +788,7 @@ function compareVisualGrids(refRows = [], candRows = []) {
     rows.push({
       ...label,
       comparable: true,
+      fullFrame: fullPixels ? compareFullFrame(rm, cm) : undefined,
       mae,
       rmse,
       maxChannelDiff,
@@ -1000,10 +1049,10 @@ run().then((res) => {
       execFileSync('open', ['-a', 'Safari', url]);
     } else {
       userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-exp-'));
-      proc = spawn(findChromeBinary(), [
+      proc = launchChrome([
         '--headless=new', '--no-sandbox', '--disable-gpu-sandbox',
         `--user-data-dir=${userDataDir}`, url,
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      ]);
     }
     return await Promise.race([
       reportPromise,
@@ -1099,7 +1148,7 @@ async function runLiveSweep(rootDir, htmlRel, mode, browser, viewport) {
       execFileSync('open', ['-a', 'Safari', url]);
     } else {
       userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'f3d-h2-art-'));
-      proc = spawn(findChromeBinary(), [
+      proc = launchChrome([
         '--headless=new',
         '--no-sandbox',
         '--disable-gpu-sandbox',
@@ -1111,7 +1160,7 @@ async function runLiveSweep(rootDir, htmlRel, mode, browser, viewport) {
         '--window-size=960,640',
         `--user-data-dir=${userDataDir}`,
         url,
-      ], { stdio: ['ignore', 'pipe', 'pipe'] });
+      ]);
     }
     return await Promise.race([
       reportPromise,
@@ -1186,7 +1235,15 @@ try {
   const renamedSummary = summarizeBuildReport(renamedBuildRes);
 
   // 3. Live WebGPU execution of emitted H2 artifact sweeping 13 materials and seven controls
-  const liveSweep = await runLiveSweep(buildOutDir, buildRes.htmlFile, 'candidate', BROWSER);
+  const packed = process.env.F3D_TEST_H2_HTML;
+  const liveRoot = packed ? path.join(buildOutDir, 'standalone') : buildOutDir;
+  const liveEntry = packed ? 'index.html' : buildRes.htmlFile;
+  if (packed) {
+    // A missing module or texture must not resolve against either build tree.
+    fs.mkdirSync(liveRoot);
+    fs.copyFileSync(packed, path.join(liveRoot, liveEntry), fs.constants.COPYFILE_EXCL);
+  }
+  const liveSweep = await runLiveSweep(liveRoot, liveEntry, 'candidate', BROWSER);
 
   // 3b. Unmodified upstream r186 WebGL2 reference sweep at the EXACT same logical time (t = 0.5)
   const refSweep = await runLiveSweep(UPSTREAM_DIR, 'examples/webgl_marchingcubes.html', 'reference', BROWSER, liveSweep.viewport);
@@ -1196,16 +1253,17 @@ try {
   // 4. Post-update CPU observation + GLTFExporter / OBJExporter semantic equivalence
   const exportParity = await runPostUpdateExportComparison(BROWSER);
 
-  // Strip raw 48x32 grids before archiving compact JSON evidence
+  // Retain the comparisons, never the transported frames.
   const stripGrids = (sweep) => ({
     ...sweep,
-    materialResults: (sweep.materialResults ?? []).map(({ grid, ...rest }) => rest),
-    controlResults: (sweep.controlResults ?? []).map(({ grid, ...rest }) => rest),
+    materialResults: (sweep.materialResults ?? []).map(({ grid, rgbaGzip, ...rest }) => rest),
+    controlResults: (sweep.controlResults ?? []).map(({ grid, rgbaGzip, ...rest }) => rest),
   });
 
   const report = {
     suite: 'f3d-11.2-h2-full-artifact',
     browser: BROWSER,
+    liveArtifact: packed ? 'standalone-html' : 'module-build',
     origBuild: origSummary,
     renamedCopyAntiCheat: {
       renamedBuild: renamedSummary,
@@ -1353,6 +1411,8 @@ try {
   for (const v of [...visualComparison, ...controlComparison]) {
     const label = v.material ?? v.control;
     assert.equal(v.comparable, true, `${label} ${v.reason ?? 'missing reference/candidate comparison grid'}`);
+    if (fullPixels) assert.ok(v.fullFrame.above4 / v.fullFrame.pixels <= 0.001,
+      `${label} exceeds strict RGB tolerance: ${JSON.stringify(v.fullFrame)}`);
     assert.ok(v.silhouetteIoU >= 0.95, `${label} silhouette IoU too low: ${v.silhouetteIoU}`);
     assert.ok(v.mae <= 4.0, `${label} MAE too high vs upstream WebGL2: ${v.mae}/255`);
     assert.ok(v.rmse <= 8.0, `${label} RMSE too high vs upstream WebGL2: ${v.rmse}/255`);

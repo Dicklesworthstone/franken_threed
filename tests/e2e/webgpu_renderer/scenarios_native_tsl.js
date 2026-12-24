@@ -943,6 +943,41 @@ export const nativeTSLScenarios = {
     result.materials[2].shininessNode = texture(gloss).g.mul(60).add(8);
     return result;
   },
+  native_tsl_integer_loads(T, renderer) {
+    const N = T.TSL, result = {scene: scene(T), camera: camera(T, true)};
+    const maps = [], geometry = new T.PlaneGeometry(1.15, 2.4);
+    for (const i of [0, 1, 2]) {
+      const signed = i === 1, word = signed ? -16777217 : 0xffffffff;
+      const data = new (signed ? Int32Array : Uint32Array)(i ? 8 : 4);
+      data[data.length - 3] = word;
+      const map = i === 0 ? new T.DataTexture(data, 2, 2) : i === 1
+        ? new T.DataArrayTexture(data, 2, 2, 2) : new T.Data3DTexture(data, 2, 2, 2);
+      Object.assign(map, {type: signed ? T.IntType : T.UnsignedIntType, format: T.RedIntegerFormat,
+        wrapS: T.RepeatWrapping, wrapT: T.MirroredRepeatWrapping,
+        minFilter: T.LinearMipmapLinearFilter, magFilter: T.LinearFilter, anisotropy: 4, needsUpdate: true});
+      maps.push(map);
+      const uv = N.ivec2(N.uv().mul(2));
+      const load = i === 2 ? N.texture3DLoad(map, N.ivec3(uv, 1)) : N.textureLoad(map, uv);
+      const value = i === 1 ? load.depth(N.int(1)) : load;
+      const coords = N.uv().mul(2).sub(.25);
+      const sample = i === 2 ? N.texture3D(map, N.vec3(coords, .75)) : N.texture(map, coords);
+      const wrapped = i === 1 ? sample.depth(N.int(1)) : sample;
+      const expected = signed ? N.int(word) : N.uint(word);
+      const material = new T.MeshBasicNodeMaterial();
+      material.colorNode = N.vec3(value.r.equal(expected).select(.9, .05), wrapped.r.equal(expected).select(.9, .05), .2);
+      const mesh = new T.Mesh(geometry, material);
+      mesh.position.x = (i - 1) * 1.3; result.scene.add(mesh);
+    }
+    const render = renderer.render.bind(renderer); let frame = 0;
+    renderer.render = (...args) => {
+      if (++frame === 8) for (const map of maps) {
+        const data = map.image.data;
+        data[data.length - 2] = data[data.length - 3]; map.needsUpdate = true;
+      }
+      return render(...args);
+    };
+    return result;
+  },
   native_tsl_float_masks(T, renderer) {
     const { texture, texture3D, uniform, uv, vec3 } = T.TSL;
     const result = {scene: scene(T), camera: camera(T, true)};
