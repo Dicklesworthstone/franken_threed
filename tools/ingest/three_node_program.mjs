@@ -183,10 +183,18 @@ export function hasThreeNativeMaterialExtension(three, material, library) {
     materialDataProperty(library, 'getMaterialNodeClass') !== three.StandardNodeLibrary.prototype.getMaterialNodeClass;
 }
 
+// Only the renderer's private copies can have a closed set of slot names.
+// Public materials may acquire an arbitrary *Node without a version bump.
+const nodeFreeSnapshots = new WeakSet();
+export function closeThreeNodeFreeSnapshot(snapshot) {
+  nodeFreeSnapshots.add(Object.preventExtensions(snapshot));
+}
+
 /** True only for materials with an authored graphics slot. Default built-ins
  * continue through the existing fixed shader path. Admission is separate. */
 export function hasThreeNodeProgram(material) {
-  return material?.isMaterial === true && Object.keys(material).some(key => key.endsWith('Node') && material[key] != null);
+  return material?.isMaterial === true && !nodeFreeSnapshots.has(material) &&
+    Object.keys(material).some(key => key.endsWith('Node') && material[key] != null);
 }
 
 /** Built-in media maps need the same immutable queued frames as authored nodes. */

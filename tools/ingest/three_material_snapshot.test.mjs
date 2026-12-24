@@ -3,12 +3,89 @@ import assert from 'node:assert/strict';
 import {rollup} from 'rollup';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
 import {captureThreeMaterialState} from './three_material_snapshot.mjs';
+import {closeThreeNodeFreeSnapshot, hasThreeNodeProgram} from './three_node_program.mjs';
 
 const sceneWith = (...materials) => {
   const scene = new THREE.Scene();
   for (const material of materials) scene.add(new THREE.Mesh(new THREE.BufferGeometry(), material));
   return scene;
 };
+
+const captureFixed = scene => captureThreeMaterialState(THREE, scene, {
+  nodeFrame: {objects: new Set()}, closeNodeFree: closeThreeNodeFreeSnapshot,
+}).materials;
+
+test('fixed WebGPU copies avoid node scans without hiding new source slots', t => {
+  const materials = [new THREE.MeshBasicMaterial(), new THREE.MeshStandardMaterial(),
+    new THREE.MeshPhysicalMaterial(), new THREE.LineBasicMaterial()];
+  const scene = sceneWith(...materials);
+  const first = captureFixed(scene), copies = new Set(first.values()), keys = Object.keys;
+  let scans = 0;
+  t.mock.method(Object, 'keys', value => {
+    if (copies.has(value)) scans++;
+    return keys(value);
+  });
+  for (const material of materials) {
+    const copy = first.get(material);
+    assert.equal(hasThreeNodeProgram(copy), false);
+    material.customNode = {};
+    assert.equal(hasThreeNodeProgram(material), true);
+    assert.equal(hasThreeNodeProgram(copy), false);
+    assert.equal(hasThreeNodeProgram(captureFixed(scene).get(material)), true);
+    delete material.customNode;
+    assert.equal(hasThreeNodeProgram(material), false);
+  }
+  assert.equal(scans, 0);
+});
+
+test('a hidden or initially null node slot can become active on a copy', () => {
+  for (const [initial, change] of [
+    [{value: {}, enumerable: false}, {enumerable: true}],
+    [{value: null, enumerable: true}, {value: {}}],
+  ]) {
+    const material = new THREE.MeshBasicMaterial();
+    Object.defineProperty(material, 'customNode', {...initial, configurable: true});
+    const copy = captureFixed(sceneWith(material)).get(material);
+    assert.equal(hasThreeNodeProgram(copy), false);
+    Object.defineProperty(copy, 'customNode', change);
+    assert.equal(hasThreeNodeProgram(copy), true);
+  }
+});
+
+test('copied node slots preserve getter order and short-circuiting', () => {
+  const material = new THREE.MeshBasicMaterial(), scene = sceneWith(material);
+  let reads = 0;
+  Object.defineProperty(material, 'hiddenNode', {get() { assert.fail('hidden slot'); }});
+  material.customNode = null;
+  Object.defineProperty(material, 'nextNode', {enumerable: true, get() { return ++reads === 2 ? {} : null; }});
+  const copy = captureFixed(scene).get(material);
+  assert.equal(reads, 0);
+  assert.equal(hasThreeNodeProgram(copy), false);
+  assert.equal(hasThreeNodeProgram(copy), true);
+  copy.customNode = {};
+  assert.equal(hasThreeNodeProgram(copy), true);
+  assert.equal(reads, 2);
+});
+
+test('an inherited material check can still publish a node on its receiver', () => {
+  const material = new THREE.MeshBasicMaterial();
+  delete material.isMaterial;
+  class CustomMaterial extends THREE.MeshStandardMaterial {
+    get transmission() { this.customNode = {}; return 0; }
+  }
+  Object.setPrototypeOf(material, Object.create(Object.getPrototypeOf(material), {
+    isMaterial: {get() { this.customNode = {}; return true; }},
+  }));
+  const custom = new CustomMaterial();
+  const materials = captureFixed(sceneWith(material, custom));
+  assert.equal(hasThreeNodeProgram(materials.get(material)), true);
+  const copy = materials.get(custom);
+  assert.equal(hasThreeNodeProgram(copy), false);
+  assert.equal(copy.transmission, 0);
+  assert.equal(hasThreeNodeProgram(copy), true);
+  assert.equal(Object.hasOwn(material, 'customNode'), false);
+  assert.equal(Object.hasOwn(custom, 'customNode'), false);
+});
 
 test('material snapshots retain source identities and independent ordinary values', () => {
   const material = new THREE.MeshPhysicalMaterial({color: new THREE.Color(.125, .375, .625)});

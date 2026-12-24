@@ -80,6 +80,20 @@ test(`queued ${Material.name} draws keep independent world/camera matrices and w
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('queued fixed colors survive a later authored node on the same physical material', async t => {
+  const {renderer, scene, camera, material, device} = fixture(t, T.MeshPhysicalMaterial);
+  await renderer.init();
+  material.color.setRGB(1, 0, 0); renderer.render(scene, camera);
+  material.color.setRGB(0, 0, 1); renderer.render(scene, camera);
+  material.colorNode = T.TSL.vec3(0, 1, 0);
+  await drain(renderer);
+  assert.deepEqual(fixedPackets(device).map(({words}) => words.slice(16, 19)), [[1, 0, 0], [0, 0, 1]]);
+  assert.equal(nativePackets(device).length, 0);
+  renderer.render(scene, camera); await drain(renderer);
+  assert.equal(nativePackets(device).length, 1);
+  assert.equal(fixedPackets(device).length, 2);
+});
+
 test('native preparation cannot revisit the environment accessor after render returns', async t => {
   const f = fixture(t);
   await f.renderer.init();

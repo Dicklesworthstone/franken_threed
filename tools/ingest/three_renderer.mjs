@@ -56,7 +56,7 @@ import {hasThreeWebGLTextureResidency} from './three_textures.mjs';
 import {createThreeProgramShadows, createThreeProgramShadowState} from './three_program_shadows.mjs';
 import {createThreeProgramTransmission} from './three_program_transmission.mjs';
 import {withThreeCompute} from './three_compute.mjs';
-import {createThreeNodePrograms} from './three_node_program.mjs';
+import {createThreeNodePrograms, closeThreeNodeFreeSnapshot} from './three_node_program.mjs';
 import {inspectThreeMRT} from './three_node_passes.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
@@ -3167,6 +3167,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     }
     _captureMaterialFrame({scene, camera, nodeFrame, overrideMaterial, selectionOnly = false, copyMaterialValues = false}) {
       const captured = captureThreeMaterialState(THREE, scene, {nodeFrame, overrideMaterial, camera, selectionOnly, copyMaterialValues, allowInstances: selectionOnly,
+        closeNodeFree: closeThreeNodeFreeSnapshot,
         allowEmpty: selectionOnly, maxNodes: sceneLimits.maxNodes ?? 16384, maxMaterials: maxBindings,
         maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues});
       if (captured) this._materialCaptureValues += captured.values;

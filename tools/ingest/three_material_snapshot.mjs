@@ -120,21 +120,21 @@ function makeValueCopier(three, claim) {
     // Textures, nodes, resources, userData and custom value classes keep identity.
     if (array ? prototype !== Array.prototype : !valuePrototypes.has(prototype)) return value;
     if (copies.has(value)) return copies.get(value);
-    const descriptors = Object.getOwnPropertyDescriptors(value);
+    const descriptors = Object.getOwnPropertyDescriptors(value), fields = Object.values(descriptors);
     // Do not invoke user accessors or change their receiver. Such custom values
     // retain the existing live-value contract; ordinary numeric values copy.
-    if (Object.values(descriptors).some(d => !Object.hasOwn(d, 'value'))) return value;
-    claim(Object.keys(descriptors).length);
+    if (fields.some(d => !Object.hasOwn(d, 'value'))) return value;
+    claim(fields.length);
     const result = array ? [] : Object.create(prototype);
     copies.set(value, result);
-    for (const descriptor of Object.values(descriptors)) descriptor.value = copyValue(descriptor.value);
+    for (const descriptor of fields) descriptor.value = copyValue(descriptor.value);
     Object.defineProperties(result, descriptors);
     return result;
   };
   return copyValue;
 }
 
-function copyMaterialState(material, materials, claim, copyValue) {
+function copyMaterialState(material, materials, claim, copyValue, fixed = null) {
   const descriptors = Object.getOwnPropertyDescriptors(material);
   const keys = Object.keys(descriptors);
   claim(keys.length);
@@ -143,16 +143,29 @@ function copyMaterialState(material, materials, claim, copyValue) {
   // setters (including __proto__). Preserve accessors and attribute flags.
   const state = Object.create(null);
   materials.set(material, state);
+  // A subclass getter can install a node on its receiver when the scene
+  // reads a material field. Leave those copies and all live selectors open.
+  let nodeFree = fixed && (prototype === fixed.basic || prototype === fixed.standard ||
+    prototype === fixed.physical || prototype === fixed.line);
   for (const key of keys) {
     const d = descriptors[key];
+    // Include hidden and null slots: either could become active later.
+    if (nodeFree && key.endsWith('Node')) nodeFree = false;
     if (Object.hasOwn(d, 'value')) {
       if (key !== 'userData') d.value = copyValue(d.value);
       if (d.writable && d.enumerable && d.configurable) { state[key] = d.value; continue; }
-    }
+    } else if (nodeFree && (key !== 'reflectivity' || prototype !== fixed.physical ||
+        d.enumerable || d.configurable)) nodeFree = false;
     Object.defineProperty(state, key, d);
   }
-  for (const key of Object.getOwnPropertySymbols(descriptors)) Object.defineProperty(state, key, descriptors[key]);
+  for (const key of Object.getOwnPropertySymbols(descriptors)) {
+    if (!Object.hasOwn(descriptors[key], 'value')) nodeFree = false;
+    Object.defineProperty(state, key, descriptors[key]);
+  }
+  // Check the copied data flag while the receiver still has no prototype.
+  nodeFree &&= state.isMaterial === true;
   Object.setPrototypeOf(state, prototype);
+  if (nodeFree) fixed.closeNodeFree(state);
 }
 
 function captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, copyMaterialValues = false, maxNodes, maxMaterials, maxValues}) {
@@ -544,7 +557,7 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
   return inputs;
 }
 
-export function captureThreeMaterialState(three, root, {overrideMaterial = null, nodeFrame = null,
+export function captureThreeMaterialState(three, root, {overrideMaterial = null, nodeFrame = null, closeNodeFree = null,
   selectionOnly = false, copyMaterialValues = false, camera = null, exclusions = null, allowInstances = false, allowDeformations = false, allowLod = false, allowEmpty = false, lodSource = null, maxNodes = 16384, maxMaterials = 16384, maxValues = 1048576} = {}) {
   if (![maxNodes, maxMaterials, maxValues].every(n => Number.isSafeInteger(n) && n >= 0) || !maxNodes || !maxMaterials)
     fail('LIMIT', 'Invalid material snapshot capacity');
@@ -556,10 +569,17 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
     values += count;
   };
   const copyValue = makeValueCopier(three, claim);
+  const fixed = nodeFrame && closeNodeFree && {
+    closeNodeFree,
+    basic: data(three, 'MeshBasicMaterial')?.prototype,
+    standard: data(three, 'MeshStandardMaterial')?.prototype,
+    physical: data(three, 'MeshPhysicalMaterial')?.prototype,
+    line: data(three, 'LineBasicMaterial')?.prototype,
+  };
   const captureMaterial = material => {
     if (material === null || typeof material !== 'object' || materials.has(material)) return;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
-    copyMaterialState(material, materials, claim, copyValue);
+    copyMaterialState(material, materials, claim, copyValue, fixed);
   };
   while (stack.length) {
     const object = stack.pop();
