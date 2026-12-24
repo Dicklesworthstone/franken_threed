@@ -252,6 +252,70 @@ fn owned_surface_preserves_order_at_word_edges_and_final_partial_rows() {
 }
 
 #[test]
+fn owned_surface_reuses_consumed_storage_without_exposing_stale_grid_values() {
+    use f3d_scene::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};
+    let mut scratch = vec![0.0; 108];
+    scratch.extend(EDGE_TABLE.map(|v| v as f32));
+    scratch.extend(TRI_TABLE.map(f32::from));
+    let n = 24usize;
+    let points = n.pow(3);
+    for colors in [false, true] {
+        let mut mc = MarchingCubesKernel::new(n, true, colors, 100);
+        mc.set_cell(10, 11, 12, 160.0);
+        mc.update(false);
+        assert_eq!(mc.count(), 24);
+        for dense in [false, true] {
+            let field = mc.field().to_vec();
+            let palette = if colors {
+                mc.palette().to_vec()
+            } else {
+                Vec::new()
+            };
+            let cache = dense.then(|| {
+                let mut cache = Vec::with_capacity(3 * points + 1024);
+                cache.resize(3 * points, 0.0);
+                cache
+            });
+            let bank = cache
+                .as_ref()
+                .unwrap_or(if colors { &palette } else { &field })
+                .as_ptr();
+            let result = MarchingCubesKernel::update_owned(
+                field,
+                cache,
+                palette,
+                &scratch,
+                n,
+                mc.isolation,
+                false,
+                true,
+                colors,
+                100,
+            )
+            .expect("small surface fits");
+            assert_eq!(result.as_ptr(), bank);
+            let prefix = if dense {
+                3 * points
+            } else {
+                6 + points.div_ceil(16)
+            };
+            let mut active = &result[prefix + 108..];
+            for expected in [
+                mc.active_positions(),
+                mc.active_normals(),
+                mc.active_uvs(),
+                mc.active_colors(),
+            ] {
+                let (actual, tail) = active.split_at(expected.len());
+                assert_eq!(fnv1a64_f32(actual), fnv1a64_f32(expected));
+                active = tail;
+            }
+            assert!(active.is_empty());
+        }
+    }
+}
+
+#[test]
 fn bit_exact_differential_scenario_1_h2_res28_uv_color_walls() {
     let oracle_file = load_oracle();
     let oracle = &oracle_file.scenarios[0];

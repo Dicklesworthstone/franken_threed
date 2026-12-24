@@ -614,8 +614,29 @@ impl MarchingCubesKernel {
             return None;
         }
         let dense = grid.normal_touches.is_empty();
-        let slices: [&[f32]; 8] = [
-            if dense { &grid.normal_cache } else { &[] },
+        // No more field samples or palette lookups after the surface walk.
+        // Keep the dense cache in place as the reply prefix. A reset grid
+        // instead reuses its largest consumed input for the compact reply.
+        let mut out = {
+            let cache = core::mem::take(&mut grid.normal_cache);
+            let field = core::mem::take(&mut grid.field);
+            let palette = core::mem::take(&mut grid.palette);
+            if dense {
+                if cache.iter().any(|v| v.is_nan()) {
+                    return None;
+                }
+                cache
+            } else {
+                let mut storage = if palette.capacity() > field.capacity() {
+                    palette
+                } else {
+                    field
+                };
+                storage.clear();
+                storage
+            }
+        };
+        let slices: [&[f32]; 7] = [
             &grid.vlist,
             &grid.nlist,
             &grid.clist,
@@ -624,7 +645,6 @@ impl MarchingCubesKernel {
             grid.active_uvs(),
             grid.active_colors(),
         ];
-        let mut out = Vec::new();
         let prefix = if dense {
             0
         } else {
