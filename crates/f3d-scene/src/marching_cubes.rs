@@ -33,6 +33,19 @@ pub const DEFAULT_MAX_POLY_COUNT: usize = 10_000;
 /// Default isosurface threshold matching r186 `MarchingCubes.init`.
 pub const DEFAULT_ISOLATION: f64 = 80.0;
 
+// Each row ends with -1 after at most five triples of edge indices.
+const TRIANGLES: [u8; 256] = {
+    let mut counts = [0; 256];
+    let mut case = 0;
+    while case < counts.len() {
+        while TRI_TABLE[case * 16 + counts[case] as usize * 3] != -1 {
+            counts[case] += 1;
+        }
+        case += 1;
+    }
+    counts
+};
+
 #[inline]
 fn sqrt_f64(x: f64) -> f64 {
     #[cfg(feature = "std")]
@@ -583,14 +596,14 @@ impl MarchingCubesKernel {
         }
         // Adopt the input allocations. Allocating another zeroed grid here
         // would double the largest transfer on a resolution change.
-        let mut grid = Self::new(0, enable_uvs, enable_colors, max_polys);
+        let mut grid = Self::new(0, enable_uvs, enable_colors, 0);
         grid.set_grid(size);
         grid.isolation = isolation;
         grid.field = field;
         if let Some(cache) = normal_cache {
             grid.normal_cache = cache;
         } else {
-            // Both walks visit cubes in increasing Z. Every edge endpoint
+            // The walk visits cubes in increasing Z. Every edge endpoint
             // belongs to plane z or z+1, so no two live points can collide
             // in a ring at least two planes long. Touch bits use global IDs.
             let slots = (2 * grid.size2).next_power_of_two();
@@ -605,77 +618,87 @@ impl MarchingCubesKernel {
         } else {
             grid.clist.copy_from_slice(&scratch[72..108]);
         }
-        if size < 16 {
-            grid.update(flat_shading);
-        } else {
-            grid.walk_surface(flat_shading);
-        }
-        if grid.count > max_polys * 3 {
-            return None;
-        }
+        let (cells, triangles) = grid.surface_cells(max_polys)?;
         let dense = grid.normal_touches.is_empty();
-        // No more field samples or palette lookups after the surface walk.
-        // Keep the dense cache in place as the reply prefix. A reset grid
-        // instead reuses its largest consumed input for the compact reply.
-        let mut out = {
-            let cache = core::mem::take(&mut grid.normal_cache);
-            let field = core::mem::take(&mut grid.field);
-            let palette = core::mem::take(&mut grid.palette);
-            if dense {
-                if cache.iter().any(|v| v.is_nan()) {
-                    return None;
-                }
-                cache
-            } else {
-                let mut storage = if palette.capacity() > field.capacity() {
-                    palette
-                } else {
-                    field
-                };
-                storage.clear();
-                storage
-            }
-        };
-        let slices: [&[f32]; 7] = [
-            &grid.vlist,
-            &grid.nlist,
-            &grid.clist,
-            grid.active_positions(),
-            grid.active_normals(),
-            grid.active_uvs(),
-            grid.active_colors(),
-        ];
         let prefix = if dense {
-            0
+            grid.normal_cache.len()
         } else {
             6 + grid.normal_touches.len()
         };
-        out.try_reserve_exact(prefix + slices.iter().map(|s| s.len()).sum::<usize>())
-            .ok()?;
+        let header = prefix + 108;
+        let rgb = triangles * 9;
+        let uv = if enable_uvs { triangles * 6 } else { 0 };
+        let floats = 2 * rgb + uv + if enable_colors { rgb } else { 0 };
+        // Keep the dense normal cache as the reply prefix. A reset grid
+        // reuses a consumed input if the reply fits, otherwise the vertices
+        // go directly in the reply with room for the mask and edge scratch.
+        let reuse = dense || grid.field.capacity().max(grid.palette.capacity()) >= header + floats;
+        let offset = if reuse { 0 } else { header };
+        let mut out = Vec::new();
+        out.try_reserve_exact(offset + floats).ok()?;
+        out.resize(offset + floats, 0.0);
+        let (positions, rest) = out[offset..].split_at_mut(rgb);
+        let (normals, rest) = rest.split_at_mut(rgb);
+        let (uvs, colors) = rest.split_at_mut(uv);
+        let mut streams = [positions, normals, uvs, colors];
+        let h = grid.halfsize;
+        let coord = |i: u8| (f64::from(i) - h) / h;
+        for [x, y, z, case] in cells {
+            let q = usize::from(z) * grid.zd + usize::from(y) * grid.yd + usize::from(x);
+            grid.polygonize(
+                [coord(x), coord(y), coord(z)],
+                q,
+                flat_shading,
+                Some((case, &mut streams)),
+            );
+        }
+        debug_assert_eq!(grid.count, triangles * 3);
+        if reuse {
+            let mut storage = if dense {
+                // No field samples or palette reads remain. Make their
+                // storage available before growing the cache allocation.
+                drop(grid.field);
+                drop(grid.palette);
+                grid.normal_cache.try_reserve_exact(108 + floats).ok()?;
+                grid.normal_cache
+            } else if grid.palette.capacity() > grid.field.capacity() {
+                grid.palette
+            } else {
+                grid.field
+            };
+            storage.resize(header, 0.0);
+            storage.extend_from_slice(&out);
+            out = storage;
+        }
         if !dense {
-            out.resize(6, 0.0);
-            out.extend(grid.normal_touches.iter().copied().map(f32::from));
-        }
-        for values in slices {
-            // NaN payloads are observable through public typed array aliases.
-            if values.iter().any(|v| v.is_nan()) {
-                return None;
+            out[..6].fill(0.0);
+            for (dst, bits) in out[6..prefix].iter_mut().zip(grid.normal_touches) {
+                *dst = f32::from(bits);
             }
-            out.extend_from_slice(values);
         }
-        Some(out)
+        out[prefix..prefix + 36].copy_from_slice(&grid.vlist);
+        out[prefix + 36..prefix + 72].copy_from_slice(&grid.nlist);
+        out[prefix + 72..header].copy_from_slice(&grid.clist);
+        // NaN payloads are observable through public typed array aliases.
+        (!out.iter().any(|v| v.is_nan())).then_some(out)
     }
 
     // Each bit is the exact f64 source comparison at a corner. Four rows
     // and their x-neighbors identify cells with both inside and outside
     // corners. Only canonical tables admit skipping cases 0 and 255.
-    fn walk_surface(&mut self, flat: bool) {
+    fn surface_cells(&self, max_polys: usize) -> Option<(Vec<[u8; 4]>, usize)> {
+        if self.size <= 3 {
+            return Some((Vec::new(), 0));
+        }
         let width = self.size - 3;
         let blocks = width.div_ceil(31);
         let plane = blocks * (width + 1);
         let mut rows = vec![0u32; 2 * plane];
-        let h = self.halfsize;
-        let coord = |i: usize| (i as f64 - h) / h;
+        // The private update accepts at most 128 samples per axis. Four bytes
+        // per mixed cell preserve source order and give us an exact stream
+        // size before allocating positions, normals and the optional channels.
+        let mut cells = Vec::new();
+        let mut triangles = 0;
         for z in 1..=width + 1 {
             let base = (z & 1) * plane;
             for y in 1..=width + 1 {
@@ -702,22 +725,21 @@ impl MarchingCubesKernel {
                     while mixed != 0 {
                         let x = mixed.trailing_zeros() as usize;
                         mixed &= mixed - 1;
-                        let q = start - self.zd - self.yd + x;
-                        self.polygonize(
-                            coord(first + x),
-                            coord(y - 1),
-                            coord(z - 1),
-                            q,
-                            self.isolation,
-                            flat,
-                        );
-                        if self.count > self.max_poly_count * 3 {
-                            return;
+                        // r186 numbers each XY face around its perimeter,
+                        // reversing the pair in the second row of each face.
+                        let lo = (a >> x & 3) | (c >> x & 3) << 4;
+                        let hi = (b >> x & 3) | (row >> x & 3) << 4;
+                        let case = (lo | (hi & 0x11) << 3 | (hi & 0x22) << 1) as u8;
+                        triangles += usize::from(TRIANGLES[usize::from(case)]);
+                        if triangles > max_polys {
+                            return None;
                         }
+                        cells.push([(first + x) as u8, (y - 1) as u8, (z - 1) as u8, case]);
                     }
                 }
             }
         }
+        Some((cells, triangles))
     }
 
     /// Polygonizes the scalar field into `position_array`, `normal_array`, and
@@ -726,7 +748,6 @@ impl MarchingCubesKernel {
         self.count = 0;
 
         let smin2 = self.size.saturating_sub(2);
-        let isol = self.isolation;
         let halfsize = self.halfsize;
 
         for z in 1..smin2 {
@@ -740,7 +761,7 @@ impl MarchingCubesKernel {
                 for x in 1..smin2 {
                     let fx = ((x as f64) - halfsize) / halfsize;
                     let q = y_offset + x;
-                    self.polygonize(fx, fy, fz, q, isol, flat_shading);
+                    self.polygonize([fx, fy, fz], q, flat_shading, None);
                 }
             }
         }
@@ -891,13 +912,12 @@ impl MarchingCubesKernel {
 
     fn polygonize(
         &mut self,
-        fx: f64,
-        fy: f64,
-        fz: f64,
+        [fx, fy, fz]: [f64; 3],
         q: usize,
-        isol: f64,
         flat_shading: bool,
-    ) -> usize {
+        mut surface: Option<(u8, &mut [&mut [f32]; 4])>,
+    ) {
+        let isol = self.isolation;
         let q1 = q + 1;
         let qy = q + self.yd;
         let qz = q + self.zd;
@@ -915,35 +935,22 @@ impl MarchingCubesKernel {
         let field6 = self.field[qyz] as f64;
         let field7 = self.field[q1yz] as f64;
 
-        let mut cubeindex: usize = 0;
-        if field0 < isol {
-            cubeindex |= 1;
-        }
-        if field1 < isol {
-            cubeindex |= 2;
-        }
-        if field2 < isol {
-            cubeindex |= 8;
-        }
-        if field3 < isol {
-            cubeindex |= 4;
-        }
-        if field4 < isol {
-            cubeindex |= 16;
-        }
-        if field5 < isol {
-            cubeindex |= 32;
-        }
-        if field6 < isol {
-            cubeindex |= 128;
-        }
-        if field7 < isol {
-            cubeindex |= 64;
-        }
+        let cubeindex = if let Some((case, _)) = &surface {
+            usize::from(*case)
+        } else {
+            usize::from(field0 < isol)
+                | usize::from(field1 < isol) << 1
+                | usize::from(field2 < isol) << 3
+                | usize::from(field3 < isol) << 2
+                | usize::from(field4 < isol) << 4
+                | usize::from(field5 < isol) << 5
+                | usize::from(field6 < isol) << 7
+                | usize::from(field7 < isol) << 6
+        };
 
         let bits = EDGE_TABLE[cubeindex];
         if bits == 0 {
-            return 0;
+            return;
         }
 
         let d = self.delta;
@@ -991,97 +998,68 @@ impl MarchingCubesKernel {
         }
 
         let tri_base = cubeindex << 4;
-        let mut numtris = 0usize;
         let mut i = 0usize;
         while TRI_TABLE[tri_base + i] != -1 {
             let o1 = (TRI_TABLE[tri_base + i] as usize) * 3;
             let o2 = (TRI_TABLE[tri_base + i + 1] as usize) * 3;
             let o3 = (TRI_TABLE[tri_base + i + 2] as usize) * 3;
-            self.posnormtriv(o1, o2, o3, flat_shading);
+            self.posnormtriv(
+                [o1, o2, o3],
+                flat_shading,
+                surface.as_mut().map(|s| &mut *s.1),
+            );
             i += 3;
-            numtris += 1;
         }
-        numtris
     }
 
     #[inline]
-    fn posnormtriv(&mut self, o1: usize, o2: usize, o3: usize, flat_shading: bool) {
+    fn posnormtriv(
+        &mut self,
+        offsets: [usize; 3],
+        flat_shading: bool,
+        streams: Option<&mut [&mut [f32]; 4]>,
+    ) {
+        let [positions, normals, uvs, colors] = match streams {
+            Some(buffers) => buffers.each_mut().map(|buffer| &mut **buffer),
+            None => [
+                self.position_array.as_mut_slice(),
+                self.normal_array.as_mut_slice(),
+                self.uv_array.as_mut_slice(),
+                self.color_array.as_mut_slice(),
+            ],
+        };
         let c = self.count * 3;
-        if c + 8 < self.position_array.len() {
-            let pos = &self.vlist;
-            self.position_array[c] = pos[o1];
-            self.position_array[c + 1] = pos[o1 + 1];
-            self.position_array[c + 2] = pos[o1 + 2];
-
-            self.position_array[c + 3] = pos[o2];
-            self.position_array[c + 4] = pos[o2 + 1];
-            self.position_array[c + 5] = pos[o2 + 2];
-
-            self.position_array[c + 6] = pos[o3];
-            self.position_array[c + 7] = pos[o3 + 1];
-            self.position_array[c + 8] = pos[o3 + 2];
-
-            let norm = &self.nlist;
-            if flat_shading {
-                let nx = (((norm[o1] as f64) + (norm[o2] as f64) + (norm[o3] as f64)) / 3.0) as f32;
-                let ny = (((norm[o1 + 1] as f64) + (norm[o2 + 1] as f64) + (norm[o3 + 1] as f64))
-                    / 3.0) as f32;
-                let nz = (((norm[o1 + 2] as f64) + (norm[o2 + 2] as f64) + (norm[o3 + 2] as f64))
-                    / 3.0) as f32;
-
-                self.normal_array[c] = nx;
-                self.normal_array[c + 1] = ny;
-                self.normal_array[c + 2] = nz;
-
-                self.normal_array[c + 3] = nx;
-                self.normal_array[c + 4] = ny;
-                self.normal_array[c + 5] = nz;
-
-                self.normal_array[c + 6] = nx;
-                self.normal_array[c + 7] = ny;
-                self.normal_array[c + 8] = nz;
-            } else {
-                self.normal_array[c] = norm[o1];
-                self.normal_array[c + 1] = norm[o1 + 1];
-                self.normal_array[c + 2] = norm[o1 + 2];
-
-                self.normal_array[c + 3] = norm[o2];
-                self.normal_array[c + 4] = norm[o2 + 1];
-                self.normal_array[c + 5] = norm[o2 + 2];
-
-                self.normal_array[c + 6] = norm[o3];
-                self.normal_array[c + 7] = norm[o3 + 1];
-                self.normal_array[c + 8] = norm[o3 + 2];
-            }
-
-            if self.enable_colors && c + 8 < self.color_array.len() {
-                let colors = &self.clist;
-                self.color_array[c] = colors[o1];
-                self.color_array[c + 1] = colors[o1 + 1];
-                self.color_array[c + 2] = colors[o1 + 2];
-
-                self.color_array[c + 3] = colors[o2];
-                self.color_array[c + 4] = colors[o2 + 1];
-                self.color_array[c + 5] = colors[o2 + 2];
-
-                self.color_array[c + 6] = colors[o3];
-                self.color_array[c + 7] = colors[o3 + 1];
-                self.color_array[c + 8] = colors[o3 + 2];
+        if c + 8 < positions.len() {
+            let flat = flat_shading.then(|| {
+                let [a, b, c] = offsets;
+                [0, 1, 2].map(|i| {
+                    ((f64::from(self.nlist[a + i])
+                        + f64::from(self.nlist[b + i])
+                        + f64::from(self.nlist[c + i]))
+                        / 3.0) as f32
+                })
+            });
+            for (index, offset) in offsets.into_iter().enumerate() {
+                let dst = c + 3 * index;
+                positions[dst..dst + 3].copy_from_slice(&self.vlist[offset..offset + 3]);
+                let normal: &[f32] = match &flat {
+                    Some(value) => value,
+                    None => &self.nlist[offset..offset + 3],
+                };
+                normals[dst..dst + 3].copy_from_slice(normal);
+                if self.enable_colors && c + 8 < colors.len() {
+                    colors[dst..dst + 3].copy_from_slice(&self.clist[offset..offset + 3]);
+                }
             }
         }
 
         if self.enable_uvs {
             let d = self.count * 2;
-            if d + 5 < self.uv_array.len() {
-                let pos = &self.vlist;
-                self.uv_array[d] = pos[o1];
-                self.uv_array[d + 1] = pos[o1 + 2];
-
-                self.uv_array[d + 2] = pos[o2];
-                self.uv_array[d + 3] = pos[o2 + 2];
-
-                self.uv_array[d + 4] = pos[o3];
-                self.uv_array[d + 5] = pos[o3 + 2];
+            if d + 5 < uvs.len() {
+                for (index, offset) in offsets.into_iter().enumerate() {
+                    uvs[d + 2 * index] = self.vlist[offset];
+                    uvs[d + 2 * index + 1] = self.vlist[offset + 2];
+                }
             }
         }
 

@@ -252,6 +252,56 @@ fn owned_surface_preserves_order_at_word_edges_and_final_partial_rows() {
 }
 
 #[test]
+fn owned_surface_sizes_all_cube_cases_at_the_exact_limit() {
+    use f3d_scene::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};
+    let mut scratch = vec![0.0; 108];
+    scratch.extend(EDGE_TABLE.map(|v| v as f32));
+    scratch.extend(TRI_TABLE.map(f32::from));
+    // A four-sample grid has just one interior cube. Vary every occupancy
+    // bit independently, with unequal gradients so corner swaps are visible.
+    for mask in 0..256 {
+        let mut mc = MarchingCubesKernel::new(4, true, true, 5);
+        for i in 0..8 {
+            let sample = if mask & (1 << i) == 0 { 80.0 } else { 11.0 };
+            mc.set_cell(1 + i % 2, 1 + i / 2 % 2, 1 + i / 4, sample + i as f64);
+        }
+        mc.update(false);
+        let triangles = mc.count() / 3;
+        let run = |limit| {
+            MarchingCubesKernel::update_owned(
+                mc.field().to_vec(),
+                None,
+                mc.palette().to_vec(),
+                &scratch,
+                4,
+                mc.isolation,
+                false,
+                true,
+                true,
+                limit,
+            )
+        };
+        let reply = run(triangles).expect("exact capacity");
+        let mut data = &reply[6 + 4 + 108..];
+        for expected in [
+            mc.active_positions(),
+            mc.active_normals(),
+            mc.active_uvs(),
+            mc.active_colors(),
+        ] {
+            let (actual, rest) = data.split_at(expected.len());
+            assert_eq!(fnv1a64_f32(actual), fnv1a64_f32(expected), "case {mask}");
+            data = rest;
+        }
+        assert!(data.is_empty());
+        assert_eq!(mc.position_array().len(), 45);
+        if triangles != 0 {
+            assert!(run(triangles - 1).is_none());
+        }
+    }
+}
+
+#[test]
 fn owned_surface_reuses_consumed_storage_without_exposing_stale_grid_values() {
     use f3d_scene::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};
     let mut scratch = vec![0.0; 108];
