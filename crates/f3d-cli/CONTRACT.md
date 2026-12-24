@@ -73,6 +73,10 @@ in the same directory. An explicit `--rust-wasm-pkg <dir>` is binding.
 Otherwise prefer `out/browser-application` and fall back to `out/browser-probe`
 in the compiler checkout. `application.rust_core` records the package selection,
 input bytes, loader policy and any conditional numerical adapters.
+For a routed build with a reachable Rust runtime, `new_device_preparation`
+reports the selected path for new WebGPU devices, `rust-wasm-asupersync` or
+`javascript-host`. Borrowed devices and exact WebGL skip that request.
+Only a live renderer can confirm that a request ran.
 Networked output includes the package and bridge. A single HTML file embeds
 only reachable assets. `application.rust_core_wasm_bytes` records the emitted
 runtime binary size once, excluding unrelated Wasm and generated numeric

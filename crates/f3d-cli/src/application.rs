@@ -142,6 +142,15 @@ impl Application {
                 summary.push_str(&format!(" Package selection {selection}."));
             }
             summary.push_str(&format!(" Rust loader policy {init}."));
+            match core["new_device_preparation"].as_str() {
+                Some("rust-wasm-asupersync") => {
+                    summary.push_str(" New WebGPU device requests use Asupersync in Rust/Wasm.");
+                }
+                Some("javascript-host") => {
+                    summary.push_str(" New WebGPU device requests use the JavaScript host.");
+                }
+                _ => {}
+            }
         }
         if let Some(libraries) = self.library_kernels.as_ref().and_then(Value::as_object) {
             for (name, library) in libraries {
