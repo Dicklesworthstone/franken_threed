@@ -163,7 +163,7 @@ export function createThreeComputeTargets({targets, device, signal = null,
     },
     layout(snapshot) { return validate(snapshot).layout; },
     validateDispatch,
-    withDispatch(snapshots, run) {
+    withDispatch(snapshots, run, targetRead) {
       live();
       if (typeof run !== 'function') fail('CALLBACK', 'Expected a synchronous submitted-use callback');
       if (active) fail('REENTRY', 'Cannot reenter a borrowed compute dispatch');
@@ -201,13 +201,22 @@ export function createThreeComputeTargets({targets, device, signal = null,
           visit(i + 1);
         });
       };
-      try { checked(() => visit(0)); }
-      finally {
+      const previousFence = targetRead?.fence;
+      let drawFence;
+      try {
+        checked(() => visit(0));
+        if (targetRead?.fence !== previousFence && targetRead.fence?.device === device)
+          drawFence = targetRead.fence;
+      } finally {
         active = null;
-        // Producer validation is part of compute completion. Start these fences
-        // only after every native borrow unwinds; do not call whenIdle while busy.
+        // Every native borrow has unwound. Producers share this dispatch's
+        // queue position, but each owns its validation and retirement checks.
+        let done;
+        const fence = drawFence ?? (borrowed.size > 1
+          ? {device, get done() { return (done ??= device.queue.onSubmittedWorkDone()); }}
+          : undefined);
         for (const [entry, storage] of borrowed) {
-          try { watch(Promise.all([entry.validation, storage.whenIdle()])); }
+          try { watch(Promise.all([entry.validation, storage.whenIdle(fence)])); }
           catch (error) { watch(Promise.reject(error)); }
         }
       }

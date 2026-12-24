@@ -31,12 +31,11 @@ import {
   HIZ_SSR_HALF_RES_TEX_WGSL,
   HIZ_SSR_HALF_RES_V15_WGSL,
   BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL,
+  bilateralUpsampleWgsl,
 } from './gpu_hiz_ssr.mjs';
 import {
   GBUFFER_PACKING_WGSL,
-  MOTION_MERGE_TEX_WGSL,
   OBJECT_MOTION_BLUR_TEX_WGSL,
-  packMotionMergeUniforms,
   packMotionBlurUniforms,
 } from './gpu_gbuffer.mjs';
 import {haltonJitterPx, packCameraVelocityUniforms} from './gpu_taa_rcas.mjs';
@@ -45,6 +44,7 @@ import {CINEMATIC_HALO_WGSL} from './animation_bloom.mjs';
 import {createGpuSsgiBitmaskPass, BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL, SSGI_TEMPORAL_ACCUM_WGSL} from './gpu_xegtao.mjs';
 import {
   BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL,
+  bilateralUpsampleF16Wgsl,
   SSGI_TEMPORAL_ACCUM_F16_WGSL,
   tsrResolveF16,
   tsrDepthShader,
@@ -513,7 +513,7 @@ struct CameraVelocityParams {
   prev_clip_from_cur_view: mat4x4<f32>,
   width: u32,
   height: u32,
-  orthographic: u32,
+  projection: u32, // 0 perspective, 1 orthographic, 2 stationary
   proj_offset_x: f32,
   tan_half_fov_x: f32,
   tan_half_fov_y: f32,
@@ -524,17 +524,20 @@ struct CameraVelocityParams {
 @group(0) @binding(0) var<uniform> vp: CameraVelocityParams;
 @group(0) @binding(1) var linear_depth: texture_2d<f32>;
 @group(0) @binding(2) var velocity_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(3) var object_motion: texture_2d<f32>;
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= vp.width || gid.y >= vp.height) { return; }
+fn camera_velocity(gid: vec3<u32>) {
   let coord = vec2<i32>(gid.xy);
+  if (vp.projection == 2u) {
+    textureStore(velocity_out, coord, vec4<f32>(0.0));
+    return;
+  }
   let u = (f32(gid.x) + 0.5) / f32(vp.width);
   let v = (f32(gid.y) + 0.5) / f32(vp.height);
   let ndc_x = u * 2.0 - 1.0;
   let ndc_y = 1.0 - v * 2.0;
   let z_lin = textureLoad(linear_depth, coord, 0).x;
-  let ortho = vp.orthographic != 0u;
+  let ortho = vp.projection == 1u;
   let is_far = z_lin >= vp.far_plane * 0.995;
 
   var prev_clip: vec4<f32>;
@@ -557,6 +560,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let prev_ndc = prev_clip.xy / prev_clip.w;
   let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
   textureStore(velocity_out, coord, vec4<f32>(vec2<f32>(u, v) - prev_uv, 0.0, 0.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= vp.width || gid.y >= vp.height) { return; }
+  camera_velocity(gid);
+}
+
+// Same sentinel and previous clip W as MOTION_MERGE_TEX_WGSL. Camera
+// fallback wrote rgba16float with zero ZW, then copied XY unchanged.
+@compute @workgroup_size(8, 8, 1)
+fn merge(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= vp.width || gid.y >= vp.height) { return; }
+  let coord = vec2<i32>(gid.xy);
+  let motion = textureLoad(object_motion, coord, 0).xyz;
+  if (abs(motion.x) < 10.0 && abs(motion.y) < 10.0) {
+    textureStore(velocity_out, coord, vec4<f32>(motion, 0.0));
+    return;
+  }
+  camera_velocity(gid);
 }
 `;
 
@@ -1629,10 +1652,15 @@ export async function createGpuTextureVisualPipeline(device, {
   const inlineDepth = sampleCount === 1 && !ssgiPassBuilder;
   const depthShader = inlineDepth ? inlineDepthShader : code => code;
   const wantAtmosphere = Boolean(enableAtmosphere || preset.atmosphere?.enabled);
-  const compileCompute = async (label, code, entryPoint = 'main') => {
-    const module = device.createShaderModule({label: `f3d-texvis-${label}`, code: depthShader(code)});
+  const computeModule = (label, code) => device.createShaderModule({label: `f3d-texvis-${label}`, code: depthShader(code)});
+  const velocityModule = computeModule('cam-vel', TEX_CAMERA_VELOCITY_WGSL);
+  const compileCompute = async (label, source, entryPoint = 'main') => {
+    const module = typeof source === 'string' ? computeModule(label, source) : source;
     return device.createComputePipelineAsync({label: `f3d-texvis-${label}`, layout: 'auto', compute: {module, entryPoint}});
   };
+  // SSR and standalone GI use the same single-output pipeline. Use the
+  // second pipeline slot for MRT radiance and bent normals together.
+  const singleUpsample = compileCompute('bilateral-up', activeBilateralWgsl);
 
   const [
     depthLinPipe,
@@ -1671,12 +1699,12 @@ export async function createGpuTextureVisualPipeline(device, {
     preset.bloom.canvasMode ? compileCompute('halo', CINEMATIC_HALO_WGSL) : null,
     compileCompute('ssr-half', HIZ_SSR_HALF_RES_TEX_WGSL),
     compileCompute('ssr-half-v15', HIZ_SSR_HALF_RES_V15_WGSL),
-    compileCompute('bilateral-up', activeBilateralWgsl),
+    singleUpsample,
     compileCompute('mrt-composite', TEX_MRT_COMPOSITE_WGSL),
     compileCompute('mrt-v15-composite', TEX_MRT_V15_COMPOSITE_WGSL),
     compileCompute('interior-probe', INTERIOR_OCCLUSION_PROBE_WGSL),
-    compileCompute('cam-vel', TEX_CAMERA_VELOCITY_WGSL),
-    compileCompute('motion-merge', MOTION_MERGE_TEX_WGSL),
+    compileCompute('cam-vel', velocityModule),
+    compileCompute('motion-merge', velocityModule, 'merge'),
     compileCompute('tsr-taa', activeTsrWgsl),
     compileCompute('motion-tile-max', MOTION_TILE_MAX_WGSL),
     compileCompute('motion-neighbor-max', MOTION_NEIGHBOR_MAX_WGSL),
@@ -1685,8 +1713,10 @@ export async function createGpuTextureVisualPipeline(device, {
     typeof ssgiPassBuilder === 'function'
       ? ssgiPassBuilder(device, preset)
       : preset.ao?.ssgi
-        ? createGpuSsgiBitmaskPass(device, preset, depthShader(activeBilateralWgsl), depthShader, {
-            temporalAccumWgsl: activeSsgiTemporalWgsl,
+        ? createGpuSsgiBitmaskPass(device, preset, null, depthShader, {
+            temporalAccumWgsl: activeSsgiTemporalWgsl, singleUpsample,
+            pairedUpsample: compileCompute('ssgi-upsample-paired',
+              usingShaderF16 ? bilateralUpsampleF16Wgsl(true) : bilateralUpsampleWgsl(true)),
           })
         : Promise.resolve(null),
     // Studio packages omit this module. Resolve it only for an atmosphere owner.
@@ -1863,7 +1893,6 @@ export async function createGpuTextureVisualPipeline(device, {
         label: 'f3d-texvis-zero-camera-motion',
         colorAttachments: [{view: camVel.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}],
       },
-      mergedVel: scratch('f3d-tv-merged-vel'),
       tsrHistory: [
         trackT('f3d-tv-tsr-hist0', outW, outH, 'rgba16float', COPY_DST),
         trackT('f3d-tv-tsr-hist1', outW, outH, 'rgba16float', COPY_DST),
@@ -1896,7 +1925,6 @@ export async function createGpuTextureVisualPipeline(device, {
       uComp: trackU('f3d-tv-u-comp', 64),
       uDeferredIndirect: trackU('f3d-tv-u-def-ind', DEFERRED_INDIRECT_UNIFORM_BYTES),
       uCamVel: trackU('f3d-tv-u-cvel', 96),
-      uMotionMerge: trackU('f3d-tv-u-mmerge', 16),
       uTsr: trackU('f3d-tv-u-tsr', 80),
       uMotionTile: trackU('f3d-tv-u-mtile', 32),
       uMotionNeighbor: trackU('f3d-tv-u-mneigh', 16),
@@ -2181,6 +2209,10 @@ export async function createGpuTextureVisualPipeline(device, {
       const pOffX = Number.isFinite(projOffsetX) ? projOffsetX : 0.0;
       const pOffY = Number.isFinite(projOffsetY) ? projOffsetY : 0.0;
       const useMrtV15 = Boolean(gbufNormalMaterialTexture && gbufAlbedoFlagsTexture && gbufReactiveFlagsTexture);
+      // The private HDR canvas consumes these three images only at the
+      // matching MRT pixel. The compositor returns the base color at sky
+      // depth. Standalone callers can inspect the full intermediate images.
+      const compositeSkyFar = useMrtV15 && inputs.compositeOnly === true ? far : 0;
       // A previous scene can leave a populated probe cache. Only bind it if
       // this draw list actually supplied an eligible probe scene.
       usingProbes = false;
@@ -2242,16 +2274,24 @@ export async function createGpuTextureVisualPipeline(device, {
         passes += 1;
       }
 
-      // 4. Camera Velocity + Per-Object Motion Merge (MUST run BEFORE SSGI/SSR so they read current-frame activeVelTex!)
-      if (!effectiveReset && prevClipFromCurView?.length >= 16) {
-        device.queue.writeBuffer(r.uCamVel, 0, packCameraVelocityUniforms({
+      // 4. Resolve one current velocity image before SSGI/SSR. A caller
+      // feeding our own camera output back previously saw just the camera
+      // value after the first pass. Never sample the active storage target.
+      const activeVelTex = r.camVel;
+      const hasObjectMotion = !effectiveReset && Boolean(objectMotionTexture);
+      const merge = hasObjectMotion && objectMotionTexture !== activeVelTex;
+      const moving = !effectiveReset && prevClipFromCurView?.length >= 16;
+      if (moving || merge) {
+        const velocity = packCameraVelocityUniforms({
           width: inW, height: inH, tanHalfFovX: tanX, tanHalfFovY: tanY,
           projOffsetX: pOffX, projOffsetY: pOffY, farPlane: far, orthographic,
           prevClipFromCurView,
-        }));
-        dispatch(commandEncoder, camVelPipe, [
-          r.uCamVel, r.linearDepth, r.camVel,
-        ], wgInX, wgInY);
+        });
+        if (!moving) new Uint32Array(velocity)[18] = 2;
+        device.queue.writeBuffer(r.uCamVel, 0, velocity);
+        const entries = [r.uCamVel, r.linearDepth, activeVelTex];
+        if (merge) entries.push(objectMotionTexture);
+        dispatch(commandEncoder, merge ? motionMergePipe : camVelPipe, entries, wgInX, wgInY);
       } else {
         // The extractor omits reprojection on a stationary view. Identity
         // would mistake view-space positions for clip coordinates. Clear in
@@ -2259,16 +2299,6 @@ export async function createGpuTextureVisualPipeline(device, {
         commandEncoder.beginRenderPass(r.clearCameraMotion).end();
       }
       passes += 1;
-
-      let activeVelTex = r.camVel;
-      if (objectMotionTexture && !effectiveReset) {
-        device.queue.writeBuffer(r.uMotionMerge, 0, packMotionMergeUniforms({width: inW, height: inH, hasObjectMotion: true}));
-        dispatch(commandEncoder, motionMergePipe, [
-          r.uMotionMerge, objectMotionTexture, r.camVel, r.mergedVel(),
-        ], wgInX, wgInY);
-        activeVelTex = r.mergedVel();
-        passes += 1;
-      }
 
       // 5. Screen-space contact shadows (texture-native)
       if (hasDepth && preset.shadows.contactShadows) {
@@ -2328,6 +2358,7 @@ export async function createGpuTextureVisualPipeline(device, {
           ...(governorKnobs?.ssgiSteps ? {stepsOverride: governorKnobs.ssgiSteps} : {}),
           outFullTexture: r.aoSsgiFull,
           outBentNormalFullTexture: useMrtV15 ? r.bentNormalFull : null,
+          compositeSkyFar,
         });
         hasAo = true;
         hasSsgiBounce = Boolean(ssgiRes?.hasSsgiBounce);
@@ -2369,7 +2400,7 @@ export async function createGpuTextureVisualPipeline(device, {
         const upBuf = new ArrayBuffer(32);
         const upU = new Uint32Array(upBuf), upF = new Float32Array(upBuf);
         upU[0] = inW; upU[1] = inH; upU[2] = activeM1W; upU[3] = activeM1H;
-        upF[4] = 0.05; upF[5] = 8.0; upU[6] = (activeOct ? 1 : 0) | 2; upU[7] = 0;
+        upF[4] = 0.05; upF[5] = 8.0; upU[6] = (activeOct ? 1 : 0) | 2; upF[7] = compositeSkyFar;
         device.queue.writeBuffer(r.uUpsample, 0, upBuf);
         dispatch(commandEncoder, bilateralUpsamplePipe, [
           r.uUpsample, r.ssrHalf, r.linearDepth, r.hizMip1, activeNormals, r.ssrFull,
@@ -2611,9 +2642,9 @@ export async function createGpuTextureVisualPipeline(device, {
         deferredIndirectActive: useMrtV15,
         hasBentNormal,
         _state: {
-          paintSkyBackdrop, hasUserFog, transparentEmbedBg,
+          paintSkyBackdrop, hasUserFog, transparentEmbedBg, compositeSkyFar,
           r, texW, texH, inW, inH, outW, outH, wgOutX, wgOutY, effectiveReset,
-          frameIndex, taaJitterApplied, activeVelTex, passes, gbufReactiveFlagsTexture,
+          frameIndex, taaJitterApplied, activeVelTex, hasObjectMotion, passes, gbufReactiveFlagsTexture,
           hasDepth, orthographic, tanX, tanY, pOffX, pOffY, prevClipFromCurView,
           previousViewDepth: inputs.previousViewDepth,
           progressiveN: Math.max(0, Math.floor(progressiveN || 0)),
@@ -2662,7 +2693,7 @@ export async function createGpuTextureVisualPipeline(device, {
       tsrU[11] = s.gbufReactiveFlagsTexture ? 1 : 0;
       tsrU[12] = texW; tsrU[13] = texH;
       tsrU[14] = progressiveN >>> 0;
-      const stationary = activeVelTex === r.camVel && !(s.prevClipFromCurView?.length >= 16);
+      const stationary = !s.hasObjectMotion && !(s.prevClipFromCurView?.length >= 16);
       tsrU[15] = Number(s.hasDepth) | (s.orthographic ? 2 : 0) | (stationary ? 4 : 0);
       // Previous view depth is a linear form in the current view position.
       // Fold the projection into that row once per camera. Perspective clip W
@@ -2801,8 +2832,8 @@ export async function createGpuTextureVisualPipeline(device, {
         hdrTexture: presentHdrTex,
         hizMip1: r.hizMip1,
         hizMip4: r.hizMip4,
-        aoSsgiTexture: r.aoSsgiFull,
-        bentNormalTexture: hasBentNormal ? r.bentNormalFull : null,
+        aoSsgiTexture: s.compositeSkyFar > 0 ? null : r.aoSsgiFull,
+        bentNormalTexture: hasBentNormal && !(s.compositeSkyFar > 0) ? r.bentNormalFull : null,
         velocityTexture: activeVelTex,
         autoExposureStateBuffer: expStateBuf,
         jitterPx: [jx, jy],

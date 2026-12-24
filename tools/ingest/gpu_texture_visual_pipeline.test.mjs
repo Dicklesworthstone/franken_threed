@@ -31,6 +31,7 @@ import {
   packFusedOutputUniforms,
 } from './gpu_texture_visual_pipeline.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
+import {SVGF_ATROUS_WAVELET_WGSL, SVGF_TEMPORAL_MOMENTS_WGSL} from './gpu_svgf_motion_blur.mjs';
 import {TEX_TSR_TAA_RESOLVE_F16_WGSL,tsrResolveF16} from './gpu_vq_f16_governor.mjs';
 
 function serveDirCors(rootDir) {
@@ -87,7 +88,7 @@ test('SPD 4-mip Hi-Z pyramid, half-res SSR bilateral upsample, zero-ingress text
       {name: 'tex_depth_lin_msaa', code: TEX_DEPTH_LINEARIZE_MSAA_WGSL, computeEntryPoints: ['main']},
       {name: 'tex_depth_norm', code: TEX_DEPTH_NORMALS_WGSL, computeEntryPoints: ['main']},
       {name: 'tex_contact', code: TEX_CONTACT_SHADOWS_WGSL, computeEntryPoints: ['main']},
-      {name: 'tex_cam_vel', code: TEX_CAMERA_VELOCITY_WGSL, computeEntryPoints: ['main']},
+      {name: 'tex_cam_vel', code: TEX_CAMERA_VELOCITY_WGSL, computeEntryPoints: ['main', 'merge']},
       {name: 'tex_mrt_comp', code: TEX_MRT_COMPOSITE_WGSL, computeEntryPoints: ['main']},
       {name: 'tex_tsr_taa', code: TEX_TSR_TAA_RESOLVE_WGSL, computeEntryPoints: ['main']},
       {name: 'fused_final_out', code: FUSED_FINAL_OUTPUT_WGSL, vertexEntryPoints: ['vs_main'], fragmentEntryPoints: ['fs_main']},
@@ -635,17 +636,57 @@ test('Half-Res Visibility-Bitmask SSGI produces genuine red color bleed onto adj
           }
         }
         readBuf.unmap();
+        // One bright diagonal tap in a neutral field. Reuse the same textures
+        // for both wavelet strides and the spatial-to-temporal variance switch.
+        hdr16.fill(0);
+        for (let i = 3; i < hdr16.length; i += 4) hdr16[i] = f32ToF16(1);
+        hdr16.fill(f32ToF16(0.5), (19*w+19)*4, (19*w+19)*4+3);
+        device.queue.writeTexture({texture: hdrTex}, hdr16, {bytesPerRow: w*8}, [w,h]);
+        device.queue.writeTexture({texture: depTex}, depth.fill(4), {bytesPerRow: w*4}, [w,h]);
+        const filter = async (code, params, resources) => {
+          const pipeline = await device.createComputePipelineAsync({layout: 'auto',
+            compute: {module: device.createShaderModule({code}), entryPoint: 'main'}});
+          device.queue.writeBuffer(uBuf, 0, params);
+          const inputs = [{buffer: uBuf}, hdrTex.createView(), velTex.createView(), ...resources, outTex.createView()];
+          const group = device.createBindGroup({layout: pipeline.getBindGroupLayout(0),
+            entries: inputs.map((resource, binding) => ({resource, binding}))});
+          const e = device.createCommandEncoder(), pass = e.beginComputePass();
+          pass.setPipeline(pipeline); pass.setBindGroup(0, group); pass.dispatchWorkgroups(4, 4); pass.end();
+          e.copyTextureToBuffer({texture: outTex}, {buffer: readBuf, bytesPerRow: 256}, [hw,hh]);
+          device.queue.submit([e.finish()]);
+          await readBuf.mapAsync(GPUMapMode.READ);
+          const data = new Uint16Array(readBuf.getMappedRange()).slice();
+          readBuf.unmap();
+          return (i, channel) => f16ToF32(data[4*(i*hw+i)+channel]);
+        };
+        const wave = [], variance = [];
+        for (const age of [2, 3]) {
+          for (let i = 0; i < hdr16.length; i += 4) hdr16.set([0, 0, f32ToF16(age), f32ToF16(1)], i);
+          device.queue.writeTexture({texture: velTex}, hdr16, {bytesPerRow: w*8}, [w,h]);
+          const m = await filter(p.moments, new Uint32Array([hw,hh,w,h,hw,hh,0,0]), [velTex.createView(),sampler]);
+          variance.push(m(18,3));
+          const params = new Uint32Array([hw,hh,w,h,age-1,0,0,0]);
+          new Float32Array(params.buffer).set([0.06,4], 6);
+          const a = await filter(p.atrous, params, [depTex.createView(),normTex.createView()]);
+          wave.push([a(17,0), a(18,0), a(0,0), a(0,3)]);
+        }
         for (const r of [hdrTex, depTex, normTex, velTex, outTex, uBuf, readBuf]) r.destroy();
         return {
+          wave, variance,
           cornerGi: [cornerR / cornerN, cornerG / cornerN, cornerB / cornerN],
           cornerAo: cornerAo / cornerN,
           openAo: openAo / openN,
         };
       }`,
-      {wgsl: SSGI_BITMASK_HALF_RES_WGSL, w, h, hw, hh, uBytes},
+      {wgsl: SSGI_BITMASK_HALF_RES_WGSL, w, h, hw, hh, uBytes,
+        moments: SVGF_TEMPORAL_MOMENTS_WGSL, atrous: SVGF_ATROUS_WAVELET_WGSL},
     );
     assert.equal(gpuRes.ok, true, JSON.stringify(gpuRes));
     const {cornerGi, cornerAo, openAo} = gpuRes.result;
+    const {wave, variance} = gpuRes.result;
+    assert.ok(Math.abs(variance[0] - 2/81) < 0.0001 && variance[1] === 0, JSON.stringify(variance));
+    assert.ok(wave[0][0] === 0 && wave[0][1] > 0 && wave[1][0] > 0 && wave[1][1] === 0, JSON.stringify(wave));
+    for (const row of wave) assert.deepEqual(row.slice(2), [0, 1]);
     // White receiver wall adjacent to bright red wall MUST show strong warm red indirect bounce (R > 3*G & R > 0.15)!
     assert.ok(cornerGi[0] > 0.15 && cornerGi[0] > cornerGi[1] * 3.0 && cornerGi[0] > cornerGi[2] * 3.0,
       `SSGI Cornell corner must bleed warm red light onto white wall! got gi=${JSON.stringify(cornerGi)}`);
@@ -1069,6 +1110,31 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         }
         readVel.unmap();
 
+        // One valid object, then X and Y sentinels requiring camera fallback.
+        const motion = device.createTexture({ size: [48, 32], format: 'rgba16float',
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+        device.queue.writeTexture({texture: motion}, new Uint16Array([
+          0.25, -0.5, 7, 2, 10, 0, 42, 0, 1, -11, 42, 0,
+        ].map(f32ToF16)), {}, [3, 1]);
+        const merged = [];
+        const pan = orthoProj.slice();
+        pan[12] += 0.25;
+        for (const prevClipFromCurView of [pan, null]) {
+          const e = device.createCommandEncoder();
+          const res = pipe.executeTextureFrame(e, {
+            colorTexture: s48.cTex, depthTexture: s48.dTex, targetTexture: s48.outT,
+            objectMotionTexture: motion, prevClipFromCurView, orthographic: true,
+            near: 1, far: 101, projScaleX: 5, projScaleY: 5, projOffsetX: 0.4, projOffsetY: -0.25,
+            frameIndex: 3 + merged.length,
+          });
+          e.copyTextureToBuffer({texture: res.velocityTexture}, {buffer: readVel}, [3, 1]);
+          device.queue.submit([e.finish()]);
+          await readVel.mapAsync(GPUMapMode.READ);
+          merged.push(Array.from(new Uint16Array(readVel.getMappedRange(), 0, 12), f16ToF32));
+          readVel.unmap();
+        }
+        motion.destroy();
+
         // 5. Logarithmic depth linearization (r186 WebGPU Ulrich vs r186 WebGL Outerra) on live Metal-3 GPU
         // Target z = 10.0 with near = 0.1, far = 1000.0
         const dlinPipe = await device.createComputePipelineAsync({
@@ -1120,7 +1186,7 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
         return {
           resolvedX8, expectedX8, reactive, retained, trail, edge, recorded, alpha, highlights, ages, progressive,
           ldrCol7, ldrCol8, hdrCol7, hdrCol8,
-          maxAbsVel,
+          maxAbsVel, merged,
           zLogWebGpu, zLogWebGl,
           valErr: valErr ? valErr.message : null,
         };
@@ -1205,6 +1271,13 @@ test('F3D-VQ2.1 regressions on live Apple Metal-3 GPU: TSR unjitter cancels +j s
       `HDR fo_rcas must sharpen cleanly within [0.25, 4.0], got col7=${r.hdrCol7}, col8=${r.hdrCol8}`);
     // 4. Stationary asymmetric ortho camera produces exact zero velocity even after live resize
     assert.ok(r.maxAbsVel < 2e-3, `Stationary asymmetric ortho velocity must be ~0, got maxAbsVel=${r.maxAbsVel}`);
+    for (const [i, row] of r.merged.entries()) {
+      assert.deepEqual(row.slice(0, 4), [0.25, -0.5, 7, 0]);
+      for (const j of [4, 8]) {
+        assert.ok(Math.abs(row[j] - (i ? 0 : -0.125)) < 0.0001, JSON.stringify(row));
+        assert.deepEqual(row.slice(j + 1, j + 4), [0, 0, 0]);
+      }
+    }
     // 5. Both r186 WebGPU (Ulrich) and WebGL (Outerra) logarithmic depth linearize exact z = 10.0
     assert.ok(Math.abs(r.zLogWebGpu - 10.0) < 0.01, `WebGPU Ulrich log-depth must linearize to 10.0, got ${r.zLogWebGpu}`);
     assert.ok(Math.abs(r.zLogWebGl - 10.0) < 0.01, `WebGL Outerra log-depth must linearize to 10.0, got ${r.zLogWebGl}`);

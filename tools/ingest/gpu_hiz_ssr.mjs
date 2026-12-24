@@ -878,7 +878,9 @@ export const HIZ_SSR_HALF_RES_V15_WGSL = buildHizSsrHalfResTexWgsl(true);
  * Depth + Normal Edge-Preserving Bilateral Upsample from half-resolution SSR/SSGI
  * texture (`rgba16float`) to full resolution (`rgba16float`) without silhouette bleed.
  */
-export const BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL = /* wgsl */ `
+export const BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL = bilateralUpsampleWgsl(false);
+export function bilateralUpsampleWgsl(paired) {
+  return /* wgsl */ `
 struct UpsampleParams {
   full_width: u32,
   full_height: u32,
@@ -887,7 +889,7 @@ struct UpsampleParams {
   depth_sigma: f32,
   normal_power: f32,
   flags: u32,       // bit0=octahedralNormal, bit1=roughnessAware
-  _pad0: u32,
+  sky_far: f32,
 }
 
 @group(0) @binding(0) var<uniform> up: UpsampleParams;
@@ -895,7 +897,9 @@ struct UpsampleParams {
 @group(0) @binding(2) var full_depth: texture_2d<f32>;
 @group(0) @binding(3) var half_depth: texture_2d<f32>;
 @group(0) @binding(4) var full_normal: texture_2d<f32>;
-@group(0) @binding(5) var full_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var full_out: texture_storage_2d<rgba16float, write>;${paired ? `
+@group(0) @binding(6) var bent_src: texture_2d<f32>;
+@group(0) @binding(7) var bent_out: texture_storage_2d<rgba16float, write>;` : ''}
 
 fn oct_wrap_up(v: vec2<f32>) -> vec2<f32> {
   return (vec2<f32>(1.0) - abs(v.yx)) * vec2<f32>(select(-1.0, 1.0, v.x >= 0.0), select(-1.0, 1.0, v.y >= 0.0));
@@ -920,6 +924,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= up.full_width || gid.y >= up.full_height) { return; }
   let fc = vec2<i32>(gid.xy);
   let z_c = textureLoad(full_depth, fc, 0).x;
+  if (up.sky_far > 0.0 && z_c >= up.sky_far * 0.995) { return; }
   let is_oct = (up.flags & 1u) != 0u;
   let rough_aware = (up.flags & 2u) != 0u;
   let nm_c = textureLoad(full_normal, fc, 0);
@@ -943,7 +948,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     frac.x * frac.y,
   );
 
-  var accum = vec4<f32>(0.0);
+  var accum = vec4<f32>(0.0);${paired ? '\n  var bent = vec4<f32>(0.0);' : ''}
   var wsum = 0.0;
   let inv_sigma = 1.0 / max(up.depth_sigma * max(z_c, 0.25), 1e-4);
   for (var i: u32 = 0u; i < 4u; i = i + 1u) {
@@ -957,9 +962,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r_s = select(nm_s.w, nm_s.z, is_oct);
     let wr = select(1.0, exp(-abs(r_c - r_s) * 10.0), rough_aware);
     let w = max(bweights[i] * wz * wn * wr, 1e-5);
-    accum += textureLoad(half_src, hc, 0) * w;
+    accum += textureLoad(half_src, hc, 0) * w;${paired ? '\n    bent += textureLoad(bent_src, hc, 0) * w;' : ''}
     wsum += w;
   }
-  textureStore(full_out, fc, accum / max(wsum, 1e-5));
+  textureStore(full_out, fc, accum / max(wsum, 1e-5));${paired ? '\n  textureStore(bent_out, fc, bent / max(wsum, 1e-5));' : ''}
 }
 `;
+}

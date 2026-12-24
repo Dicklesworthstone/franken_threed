@@ -269,11 +269,12 @@ test('Studio shadows and alpha use the presented camera cut before temporal reso
   } finally { owner.dispose(); }
 });
 
-test('a static camera clears its pan in command order while object motion survives until a cut', async () => {
+test('one velocity pass clears a stopped pan while object motion survives until a cut', async () => {
   const {f, compute} = studioFixture();
   const pipeline = await createGpuTextureVisualPipeline(f.device, {
     visualPreset: 'studio', outputFormat: 'rgba16float', sampleCount: 1, enableAutoExposure: false,
   });
+  assert.equal(f.calls.modules.filter(m => m.code.includes('fn camera_velocity(')).length, 1);
   const inputs = {
     colorTexture: f.texture(), depthTexture: f.texture(16, 8, 'depth32float'),
     targetTexture: null, hdrPassThrough: true, enableMotionBlur: true, objectMotionTexture: f.texture(),
@@ -283,18 +284,24 @@ test('a static camera clears its pan in command order while object motion surviv
   pan[12] = 0.1;
   const frame = (prevClipFromCurView, resetHistory, cut, moving) => {
     compute.length = 0;
+    const start = f.calls.writes.length;
     const encoder = f.device.createCommandEncoder();
     const result = pipeline.executeTextureFrame(encoder, {...inputs, prevClipFromCurView, resetHistory});
     const commands = encoder.finish();
     const clear = commands.passes.find(p => p.descriptor.label === 'f3d-texvis-zero-camera-motion');
     const ran = name => compute.some(([, label]) => label === 'f3d-texvis-' + name);
     assert.equal(result.effectiveReset, cut);
-    assert.equal(ran('cam-vel'), moving);
-    assert.equal(Boolean(clear), !moving);
+    const objects = !cut && !!inputs.objectMotionTexture;
+    assert.equal(ran('cam-vel'), moving && !objects);
+    assert.equal(Boolean(clear), !moving && !objects);
     if (clear) assert.deepEqual(clear.descriptor.colorAttachments[0].clearValue, [0, 0, 0, 0]);
-    assert.equal(ran('motion-merge'), !cut);
+    assert.equal(ran('motion-merge'), objects);
     assert.equal(ran('motion-blur-tile'), !cut);
-    assert.equal(result.velocityTexture.label, cut ? 'f3d-tv-cam-vel' : 'f3d-tv-merged-vel');
+    assert.equal(result.velocityTexture.label, 'f3d-tv-cam-vel');
+    const words = name => new Uint32Array(f.calls.writes.slice(start)
+      .find(w => w.buffer.descriptor.label === 'f3d-tv-u-' + name).bytes.buffer);
+    if (!clear) assert.equal(words('cvel')[18], moving ? 0 : 2);
+    assert.equal(Boolean(words('tsr')[15] & 4), !objects && !prevClipFromCurView);
     f.device.queue.submit([commands]);
   };
   frame(pan, false, true, false); // First frame has no usable predecessor.
@@ -302,8 +309,43 @@ test('a static camera clears its pan in command order while object motion surviv
   frame(null, false, false, false);
   frame(pan, true, true, false);
   frame(pan, false, false, true);
+  inputs.objectMotionTexture = null;
+  frame(pan, false, false, true);
+  frame(null, false, false, false);
   pipeline.dispose();
   drained(f);
+});
+
+test('only private MRT upsampling can skip the same sky pixels as the compositor', async t => {
+  const {f, compute} = studioFixture();
+  const pipeline = await createGpuTextureVisualPipeline(f.device, {
+    visualPreset: 'studio', sampleCount: 1, outputFormat: 'rgba16float', enableAutoExposure: false,
+  });
+  t.after(() => pipeline.dispose());
+  const inputs = {
+    colorTexture: f.texture(), depthTexture: f.texture(16, 8, 'depth32float'),
+    gbufNormalMaterialTexture: f.texture(), gbufAlbedoFlagsTexture: f.texture(), gbufReactiveFlagsTexture: f.texture(),
+    targetTexture: null, hdrPassThrough: true, far: 7.125,
+  };
+  const draw = expected => {
+    compute.length = 0;
+    const encoder = f.device.createCommandEncoder();
+    const start = f.calls.writes.length;
+    const result = pipeline.executeTextureFrame(encoder, inputs);
+    const paired = Boolean(inputs.gbufReactiveFlagsTexture);
+    assert.equal(result.hasBentNormal, paired);
+    assert.equal(compute.filter(([, label]) => label === 'f3d-texvis-ssgi-upsample-paired').length, paired ? 1 : 0);
+    assert.equal(compute.filter(([, label]) => label === 'f3d-texvis-bilateral-up').length, paired ? 1 : 2);
+    assert.equal(result.aoSsgiTexture === null, expected > 0);
+    if (result.hasBentNormal) assert.equal(result.bentNormalTexture === null, expected > 0);
+    f.device.queue.submit([encoder.finish()]);
+    const uploads = f.calls.writes.slice(start).filter(w =>
+      ['f3d-ssgi-u-up', 'f3d-tv-u-up'].includes(w.buffer.descriptor.label));
+    assert.deepEqual(uploads.map(w => new Float32Array(w.bytes.buffer)[7]), [expected, expected]);
+  };
+  draw(0);
+  inputs.compositeOnly = true; draw(inputs.far);
+  inputs.gbufReactiveFlagsTexture = null; draw(0);
 });
 
 test('optional visual textures follow actual draws and are shared between uniform slots', async () => {
@@ -334,7 +376,7 @@ test('optional visual textures follow actual draws and are shared between unifor
   render();
   inputs.targetTexture = f.texture();
   render();
-  assert.deepEqual(optional(), [1, 1, 1]);
+  assert.deepEqual(optional(), [1, 0, 1]);
   pipeline.dispose();
   assert.equal(inputs.targetTexture.destroyed, 0);
   drained(f);

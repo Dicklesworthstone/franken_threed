@@ -892,14 +892,14 @@ export async function createGpuSsgiBitmaskPass(
   preset,
   bilateralUpsampleWgsl,
   depthShader = code => code,
-  { temporalAccumWgsl = SSGI_TEMPORAL_ACCUM_WGSL } = {},
+  { temporalAccumWgsl = SSGI_TEMPORAL_ACCUM_WGSL, singleUpsample, pairedUpsample } = {},
 ) {
   const TEX_USE = (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04) |
     (globalThis.GPUTextureUsage?.STORAGE_BINDING ?? 0x08) |
     (globalThis.GPUTextureUsage?.COPY_SRC ?? 0x01);
   const BUF_U = (globalThis.GPUBufferUsage?.UNIFORM ?? 0x40) | (globalThis.GPUBufferUsage?.COPY_DST ?? 0x08);
 
-  const [bitmaskPipe, temporalPipe, momentsPipe, atrousPipe, upsamplePipe] = await Promise.all([
+  const [bitmaskPipe, temporalPipe, momentsPipe, atrousPipe, upsamplePipe, pairedPipe] = await Promise.all([
     device.createComputePipelineAsync({
       label: 'f3d-ssgi-bitmask-bent-normal',
       layout: 'auto',
@@ -920,16 +920,16 @@ export async function createGpuSsgiBitmaskPass(
       layout: 'auto',
       compute: {module: device.createShaderModule({label: 'f3d-svgf-atrous', code: SVGF_ATROUS_WAVELET_WGSL}), entryPoint: 'main'},
     }),
-    device.createComputePipelineAsync({
+    singleUpsample ?? device.createComputePipelineAsync({
       label: 'f3d-ssgi-upsample',
       layout: 'auto',
       compute: {module: device.createShaderModule({label: 'f3d-ssgi-upsample', code: bilateralUpsampleWgsl}), entryPoint: 'main'},
     }),
+    pairedUpsample,
   ]);
 
   const bindings = createVisualBindings(device);
-  // Radiance and bent normals share the shader, but each needs both history
-  // phases with camera-only and merged velocity across scene transitions.
+  // Radiance and bent normals retain independent temporal histories.
   const bentHistoryBindings = createVisualBindings(device);
   const uniforms = createVisualUniformSlots(() => ({
     uBitmask: device.createBuffer({label: 'f3d-ssgi-u-bm', size: SSGI_BITMASK_UNIFORM_BYTES, usage: BUF_U}),
@@ -1084,14 +1084,17 @@ export async function createGpuSsgiBitmaskPass(
       const uBuf = new ArrayBuffer(32);
       const uU = new Uint32Array(uBuf), uF = new Float32Array(uBuf);
       uU[0] = inW; uU[1] = inH; uU[2] = hw; uU[3] = hh;
-      uF[4] = 0.06; uF[5] = 6.0; uU[6] = octahedralNormals ? 1 : 0; uU[7] = 0;
+      uF[4] = 0.06; uF[5] = 6.0; uU[6] = octahedralNormals ? 1 : 0; uF[7] = args.compositeSkyFar ?? 0;
       device.queue.writeBuffer(uUp, 0, uBuf);
-      const bg3 = bindings.group(upsamplePipe, [
-        uUp, denoisedHalf, linearDepthTexture, halfDepthTexture, normalMaterialTexture, outFullTexture,
-      ]);
-      const p3 = commandEncoder.beginComputePass({label: 'ssgi-upsample'});
-      p3.setPipeline(upsamplePipe); p3.setBindGroup(0, bg3); p3.dispatchWorkgroups(wgFX, wgFY, 1); p3.end();
-
+      const paired = outBentNormalFullTexture && pairedPipe;
+      function upsample(pipe, label, source, output) {
+        const entries = [uUp, source, linearDepthTexture, halfDepthTexture, normalMaterialTexture, output];
+        if (paired) entries.push(writeBnH, outBentNormalFullTexture);
+        const group = bindings.group(pipe, entries);
+        const pass = commandEncoder.beginComputePass({label});
+        pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroups(wgFX, wgFY, 1); pass.end();
+      }
+      if (!paired) upsample(upsamplePipe, 'ssgi-upsample', denoisedHalf, outFullTexture);
       let passesDispatched = 3 + svgfPasses;
       if (outBentNormalFullTexture) {
         const bnTBuf = new ArrayBuffer(48);
@@ -1106,12 +1109,11 @@ export async function createGpuSsgiBitmaskPass(
         const pBnT = commandEncoder.beginComputePass({label: 'bent-normal-temporal'});
         pBnT.setPipeline(temporalPipe); pBnT.setBindGroup(0, bgBnT); pBnT.dispatchWorkgroups(wgHX, wgHY, 1); pBnT.end();
 
-        const bg4 = bindings.group(upsamplePipe, [
-          uUp, writeBnH, linearDepthTexture, halfDepthTexture, normalMaterialTexture, outBentNormalFullTexture,
-        ]);
-        const p4 = commandEncoder.beginComputePass({label: 'bent-normal-upsample'});
-        p4.setPipeline(upsamplePipe); p4.setBindGroup(0, bg4); p4.dispatchWorkgroups(wgFX, wgFY, 1); p4.end();
-        passesDispatched += 2;
+        // Both fields use the same four taps, edge weights and denominator.
+        // The custom single-output shader path keeps separate dispatches.
+        if (paired) upsample(pairedPipe, 'ssgi-upsample-paired', denoisedHalf, outFullTexture);
+        else upsample(upsamplePipe, 'bent-normal-upsample', writeBnH, outBentNormalFullTexture);
+        passesDispatched += paired ? 1 : 2;
       }
 
       prevActiveHW = hw;

@@ -92,6 +92,29 @@ test('direct configuration edits also invalidate already queued work', () => {
   owner.ensure(next); owner.dispose();
 });
 
+test('warm native attachment reads still observe raw size, identity, depth and invalid color changes', t => {
+  const {owner, target} = fixture({flipY: false});
+  t.after(() => owner.dispose());
+  const entry = owner.capture(target, {initialize:true}), original = target.texture;
+  assert.equal(owner.assertCurrent(entry), entry);
+  assert.equal(owner.capture(target), entry);
+  assert.notEqual(inspectThreeRenderTarget(target, T), entry.shape);
+  // The same backing width is still a different logical extent.
+  target.width += .25;
+  assert.throws(() => owner.assertCurrent(entry), {code:'THREE_TARGET_STALE'});
+  target.width -= .25;
+  target.depthBuffer = false;
+  assert.throws(() => owner.assertCurrent(entry), {code:'THREE_TARGET_STALE'});
+  target.depthBuffer = true;
+  target.textures[0] = Object.assign(new T.Texture(), {isRenderTargetTexture:true, renderTarget:target});
+  assert.throws(() => owner.assertCurrent(entry), {code:'THREE_TARGET_STALE'});
+  target.textures[0] = original;
+  original.internalFormat = 'R32F';
+  assert.throws(() => owner.assertCurrent(entry), {code:'THREE_TARGET_UNSUPPORTED'});
+  original.internalFormat = null;
+  assert.equal(owner.assertCurrent(entry), entry);
+});
+
 test('asynchronous program bindings keep disposed native storage alive until their lease ends', () => {
   const {owner, target, calls} = fixture(), binding = owner.bindingsFor().get(target.texture);
   const finish = binding.retain(), resources = calls.textures.slice();

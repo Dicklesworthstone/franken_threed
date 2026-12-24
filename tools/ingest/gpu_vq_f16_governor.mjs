@@ -656,7 +656,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  * Feature-gated `enable f16;` Depth+Normal Bilateral Half-to-Full Upsample shader.
  * Depth deltas stay `f32`; normal decoding, roughness weighting, and 4-tap color blend run in `f16`.
  */
-export const BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL = /* wgsl */ `
+export const BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL = bilateralUpsampleF16Wgsl(false);
+export function bilateralUpsampleF16Wgsl(paired) {
+  return /* wgsl */ `
 enable f16;
 
 struct UpsampleParams {
@@ -667,7 +669,7 @@ struct UpsampleParams {
   depth_sigma: f32,
   normal_power: f32,
   flags: u32,
-  _pad0: u32,
+  sky_far: f32,
 }
 
 @group(0) @binding(0) var<uniform> up: UpsampleParams;
@@ -675,7 +677,9 @@ struct UpsampleParams {
 @group(0) @binding(2) var full_depth: texture_2d<f32>;
 @group(0) @binding(3) var half_depth: texture_2d<f32>;
 @group(0) @binding(4) var full_normal: texture_2d<f32>;
-@group(0) @binding(5) var full_out: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var full_out: texture_storage_2d<rgba16float, write>;${paired ? `
+@group(0) @binding(6) var bent_src: texture_2d<f32>;
+@group(0) @binding(7) var bent_out: texture_storage_2d<rgba16float, write>;` : ''}
 
 fn oct_wrap_up_h(v: vec2<f16>) -> vec2<f16> {
   return (vec2<f16>(1.0h) - abs(v.yx)) * vec2<f16>(select(-1.0h, 1.0h, v.x >= 0.0h), select(-1.0h, 1.0h, v.y >= 0.0h));
@@ -701,6 +705,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= up.full_width || gid.y >= up.full_height) { return; }
   let fc = vec2<i32>(gid.xy);
   let z_c = textureLoad(full_depth, fc, 0).x;
+  if (up.sky_far > 0.0 && z_c >= up.sky_far * 0.995) { return; }
   let is_oct = (up.flags & 1u) != 0u;
   let rough_aware = (up.flags & 2u) != 0u;
   let nm_c = textureLoad(full_normal, fc, 0);
@@ -724,7 +729,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     frac.x * frac.y,
   );
 
-  var accum = vec4<f32>(0.0);
+  var accum = vec4<f32>(0.0);${paired ? '\n  var bent = vec4<f32>(0.0);' : ''}
   var wsum = 0.0;
   let inv_sigma = 1.0 / max(up.depth_sigma * max(z_c, 0.25), 1e-4);
   for (var i: u32 = 0u; i < 4u; i = i + 1u) {
@@ -740,12 +745,15 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wr = select(1.0, exp(-f32(abs(r_c - r_s)) * 10.0), rough_aware);
     let w = max(bweights[i] * wz * wn * wr, 1e-5);
     let s_h = vec4<f16>(clamp(textureLoad(half_src, hc, 0), vec4<f32>(-16.0), vec4<f32>(65000.0)));
-    accum += vec4<f32>(s_h) * w;
+    accum += vec4<f32>(s_h) * w;${paired ? `
+    let b_h = vec4<f16>(clamp(textureLoad(bent_src, hc, 0), vec4<f32>(-16.0), vec4<f32>(65000.0)));
+    bent += vec4<f32>(b_h) * w;` : ''}
     wsum += w;
   }
-  textureStore(full_out, fc, accum / max(wsum, 1e-5));
+  textureStore(full_out, fc, accum / max(wsum, 1e-5));${paired ? '\n  textureStore(bent_out, fc, bent / max(wsum, 1e-5));' : ''}
 }
 `;
+}
 
 // Strict perceptual adjustment ladder:
 // Tiers 0..9  : TSR renderScale 1.00 -> 0.55 in 0.05 increments (zero reallocation via VQ2.13)

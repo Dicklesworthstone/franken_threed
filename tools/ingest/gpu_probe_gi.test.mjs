@@ -7,6 +7,9 @@ import {
   computeToroidalProbeVolume,
   probeVertexBounds,
   probeFaceMask,
+  probeDrawFaces,
+  drawProbeFace,
+  PROBE_CAPTURE_NEAR,
   shouldCullSubTexelProbeMesh,
   selectDirtyProbeCaptureBatch,
   probeRelightCount,
@@ -90,6 +93,44 @@ test('cube masks retain seams and uncertain inputs under the actual uploaded tra
   assert.equal(probeVertexBounds(new Float32Array(8), new Uint16Array([1]), 1), null);
   const invalid = new Float32Array(16); invalid[8] = NaN;
   assert.equal(probeVertexBounds(invalid, null, 2), null);
+});
+
+test('a tilted box just off each cube seam stays on the correct face, with near-plane ties retained', () => {
+  const eye = [0,0,0], box = [0,0,0,.7,0,0];
+  const m = new Float32Array(16); m[15] = 1;
+  for (let a = 0; a < 6; ++a) for (let b = 0; b < 6; ++b) {
+    const i = a >> 1, j = b >> 1;
+    if (i === j) continue;
+    m.fill(0, 0, 15);
+    m[12+i] = m[i] = a % 2 ? -1 : 1;
+    m[12+j] = m[j] = b % 2 ? -1 : 1;
+    assert.equal(probeFaceMask(box, m, 0, eye), (1 << a) | (1 << b));
+    m[12+i] *= 1.1;
+    assert.equal(probeFaceMask(box, m, 0, eye), 1 << a);
+  }
+  m.fill(0, 0, 15); m[12] = PROBE_CAPTURE_NEAR;
+  assert.equal(probeFaceMask(box, m, 0, eye, PROBE_CAPTURE_NEAR), 1);
+  m[12] *= .5;
+  assert.equal(probeFaceMask(box, m, 0, eye, PROBE_CAPTURE_NEAR), 0);
+});
+
+test('a probe skips only the largest long gap, in order, and resets the split for the next eye', () => {
+  const block = 3072, right = [1,0,0,.1,.1,.1], left = [-1,0,0,.1,.1,.1];
+  const boxes = Array(20).fill(left);
+  boxes[0] = boxes[9] = boxes[19] = right;
+  const dr = {drawIndex:0, drawFirst:3, drawCount:20*block-12, gpuGeo:{bounds:{boxes}, ibuf:{}}};
+  const model = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  function draw(x) {
+    const calls = [];
+    dr.faces = probeDrawFaces(dr, model, [x,0,0]);
+    drawProbeFace({setBindGroup(){}, setVertexBuffer(){}, setIndexBuffer(){},
+      drawIndexed(...args) { calls.push(args); }}, dr, 0);
+    return calls;
+  }
+  assert.deepEqual(draw(0), [[10*block-3,1,3],[block-9,1,19*block]]);
+  assert.deepEqual(draw(-3), [[dr.drawCount,1,3]]);
+  dr.drawFirst = 1;
+  assert.deepEqual(draw(0), [[dr.drawCount,1,1]]);
 });
 
 test('reflection faces use uploaded positions until the next geometry version', async t => {

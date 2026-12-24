@@ -291,6 +291,7 @@ function vertexBox(packed, first, end, indices = null) {
 }
 
 const PROBE_BLOCK = 3 * 1024;
+export const PROBE_CAPTURE_NEAR = 0.05;
 export function probeVertexBounds(packed, indices, count, previous = null) {
   const n = packed.length / 8;
   if (!indices) return vertexBox(packed, 0, n);
@@ -320,14 +321,23 @@ export function probeVertexBounds(packed, indices, count, previous = null) {
   return {spans, boxes};
 }
 
+// Project the local box directly on a diagonal plane shared by two faces.
+// A world AABB loses the correlation of the two components under rotation.
+// E.g. if x-y > 0 throughout the box, neither -X nor +Y can see it.
+function clippedFaces(box, m, i, j, s, center, slack, positive, negative) {
+  const r = slack + Math.abs(m[i] + s * m[j]) * box[3] +
+    Math.abs(m[i + 4] + s * m[j + 4]) * box[4] + Math.abs(m[i + 8] + s * m[j + 8]) * box[5];
+  return center > r ? negative : center < -r ? positive : 0;
+}
+
 // A point on a 90-degree cube face must lie forward by at least the
 // magnitude of both transverse components. Keep ties on both faces. Use
 // the f32 model uniform and expand for dot-product and eye translation
 // rounding (including cancellation). Uncertain bounds retain all faces.
-export function probeFaceMask(box, model, base, eye) {
+export function probeFaceMask(box, model, base, eye, near = 0) {
   if (!box || model[base + 3] !== 0 || model[base + 7] !== 0 ||
       model[base + 11] !== 0 || model[base + 15] !== 1) return 63;
-  let x0, x1, y0, y1, z0, z1;
+  let x0, x1, y0, y1, z0, z1, cx, cy, cz, slack = 0;
   for (let i = 0; i < 3; i++) {
     const a = model[base + i], b = model[base + i + 4], c = model[base + i + 8];
     const t = model[base + i + 12], p = Math.fround(eye[i]);
@@ -336,30 +346,53 @@ export function probeFaceMask(box, model, base, eye) {
     const extent = Math.abs(a) * box[3] + Math.abs(b) * box[4] + Math.abs(c) * box[5];
     const scale = Math.abs(x) + Math.abs(y) + Math.abs(z) + Math.abs(t) + Math.abs(p) + extent;
     if (!(Math.max(scale, Math.abs(a), Math.abs(b), Math.abs(c)) < 1e30)) return 63;
-    const r = extent + (1 + scale) * 0.000004;
-    if (i === 0) { x0 = center - r; x1 = center + r; }
-    else if (i === 1) { y0 = center - r; y1 = center + r; }
-    else { z0 = center - r; z1 = center + r; }
+    const pad = (1 + scale) * 0.000004, r = extent + pad;
+    slack += pad;
+    if (i === 0) { cx = center; x0 = center - r; x1 = center + r; }
+    else if (i === 1) { cy = center; y0 = center - r; y1 = center + r; }
+    else { cz = center; z0 = center - r; z1 = center + r; }
   }
-  const x = Math.max(0, x0, -x1), y = Math.max(0, y0, -y1), z = Math.max(0, z0, -z1);
+  const x = Math.max(near, x0, -x1), y = Math.max(near, y0, -y1), z = Math.max(near, z0, -z1);
   const dx = Math.max(y, z), dy = Math.max(x, z), dz = Math.max(x, y);
-  return (x1 >= dx ? 1 : 0) | (-x0 >= dx ? 2 : 0) |
+  const faces = (x1 >= dx ? 1 : 0) | (-x0 >= dx ? 2 : 0) |
     (y1 >= dy ? 4 : 0) | (-y0 >= dy ? 8 : 0) | (z1 >= dz ? 16 : 0) | (-z0 >= dz ? 32 : 0);
+  if (!(faces & (faces - 1))) return faces;
+  // Face bits in cube order +X, -X, +Y, -Y, +Z, -Z.
+  return faces & ~(
+    clippedFaces(box, model, base, base + 1,  1, cx + cy, slack, 1 | 4, 2 | 8) |
+    clippedFaces(box, model, base, base + 1, -1, cx - cy, slack, 1 | 8, 2 | 4) |
+    clippedFaces(box, model, base, base + 2,  1, cx + cz, slack, 1 | 16, 2 | 32) |
+    clippedFaces(box, model, base, base + 2, -1, cx - cz, slack, 1 | 32, 2 | 16) |
+    clippedFaces(box, model, base + 1, base + 2,  1, cy + cz, slack, 4 | 16, 8 | 32) |
+    clippedFaces(box, model, base + 1, base + 2, -1, cy - cz, slack, 4 | 32, 8 | 16));
 }
 
-// Trim only entirely clipped prefixes and suffixes. The surviving triangles
-// stay in source order in one draw, even if the mesh crosses a face twice.
+// Trim clipped ends. Keep at most one interior gap per face, and only split
+// the draw when doing so skips at least 8192 whole triangles. Both private
+// capture shaders consume a triangle list and neither reads primitive IDs.
 export function probeDrawFaces(dr, model, eye) {
   const bounds = dr.gpuGeo.bounds, base = dr.drawIndex * 64;
-  if (!bounds?.boxes) return probeFaceMask(bounds, model, base, eye);
-  if (dr.drawFirst % 3) return 63; // triangles straddle block boundaries
-  const ranges = dr.ranges ??= new Uint32Array(12);
+  if (!bounds?.boxes || dr.drawFirst % 3) {
+    dr.ranges = null;
+    return bounds?.boxes ? 63 : probeFaceMask(bounds, model, base, eye, PROBE_CAPTURE_NEAR);
+  }
+  // Six entries each for start, end, longest gap start and gap length.
+  const ranges = dr.ranges ??= new Uint32Array(24);
   const end = dr.drawFirst + dr.drawCount;
   let faces = 0;
   for (let i = Math.floor(dr.drawFirst / PROBE_BLOCK); i * PROBE_BLOCK < end; i++) {
-    const mask = probeFaceMask(bounds.boxes[i], model, base, eye);
+    const mask = probeFaceMask(bounds.boxes[i], model, base, eye, PROBE_CAPTURE_NEAR);
     for (let f = 0; f < 6; f++) if (mask & (1 << f)) {
-      if (!(faces & (1 << f))) ranges[f] = Math.max(dr.drawFirst, i * PROBE_BLOCK);
+      if (!(faces & (1 << f))) {
+        ranges[f] = Math.max(dr.drawFirst, i * PROBE_BLOCK);
+        ranges[f + 18] = 0;
+      } else {
+        const gap = i * PROBE_BLOCK - ranges[f + 6];
+        if (gap >= 8 * PROBE_BLOCK && gap > ranges[f + 18]) {
+          ranges[f + 12] = ranges[f + 6];
+          ranges[f + 18] = gap;
+        }
+      }
       ranges[f + 6] = Math.min(end, (i + 1) * PROBE_BLOCK);
     }
     faces |= mask;
@@ -375,7 +408,12 @@ export function drawProbeFace(pass, dr, face) {
   pass.setVertexBuffer(0, dr.gpuGeo.vbuf);
   if (dr.gpuGeo.ibuf) {
     pass.setIndexBuffer(dr.gpuGeo.ibuf, dr.gpuGeo.indexFormat);
-    pass.drawIndexed(count, 1, first);
+    const gap = dr.ranges?.[face + 18];
+    if (gap) {
+      const stop = dr.ranges[face + 12], resume = stop + gap;
+      pass.drawIndexed(stop - first, 1, first);
+      pass.drawIndexed(first + count - resume, 1, resume);
+    } else pass.drawIndexed(count, 1, first);
   } else pass.draw(count, 1, first);
 }
 
@@ -1921,7 +1959,7 @@ export async function createGpuProbeGiEngine(device, {
 
         if (batchSlots.length > 0 && preparedDraws.length > 0) {
           device.queue.writeBuffer(drawUniBuf, 0, drawUpload, 0, preparedDraws.length * 64);
-          const faceProj = persp90WebGpu(0.05, maxDist);
+          const faceProj = persp90WebGpu(PROBE_CAPTURE_NEAR, maxDist);
           for (let b = 0; b < batchSlots.length; b++) {
             const p = volume.slotPositions[batchSlots[b]];
             for (let f = 0; f < 6; f++) {

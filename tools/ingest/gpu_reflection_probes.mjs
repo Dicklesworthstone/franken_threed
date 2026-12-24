@@ -32,7 +32,7 @@
  *   - Records `isParity: false, allowParityBenchmarkClaim: false`.
  */
 import { createVisualBindings } from './gpu_visual_bindings.mjs';
-import { probeVertexBounds, probeDrawFaces, drawProbeFace } from './gpu_probe_gi.mjs';
+import { PROBE_CAPTURE_NEAR, probeVertexBounds, probeDrawFaces, drawProbeFace } from './gpu_probe_gi.mjs';
 import { GBUFFER_PACKING_WGSL } from './gpu_gbuffer.mjs';
 import { BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL } from './gpu_xegtao.mjs';
 
@@ -319,7 +319,7 @@ export function shouldExcludeEnclosingHeroMesh(meshSphere, probePos, probeBoxMin
  * Builds the exact WebGPU `[0, 1]` 90-degree cubemap face view-projection matrix
  * matching `CUBE_FACE_BASIS[face]` and `textureSampleLevel(cube, dir)`.
  */
-export function buildCubeFaceViewProj(eye, face, near = 0.05, far = 64.0) {
+export function buildCubeFaceViewProj(eye, face, near = PROBE_CAPTURE_NEAR, far = 64.0) {
   const { right, up, fwd } = CUBE_FACE_BASIS[face];
   const n = Math.max(near, 1e-3);
   const f = Math.max(far, n + 0.5);
@@ -1458,7 +1458,7 @@ export async function createGpuReflectionProbeSystem(device, {
       for (let pIdx = 0; pIdx < activeProbes.length; pIdx++) {
         const pr = activeProbes[pIdx];
         for (let f = 0; f < 6; f++) {
-          const vp = buildCubeFaceViewProj(pr.position, f, 0.05, maxDist);
+          const vp = buildCubeFaceViewProj(pr.position, f, PROBE_CAPTURE_NEAR, maxDist);
           const base = (pIdx * 6 + f) * 64;
           faceUpload.set(vp, base);
           faceUpload[base + 16] = pr.position[0];

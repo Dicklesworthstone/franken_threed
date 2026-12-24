@@ -3058,9 +3058,17 @@ test('WebGL side swaps leave matching native transparent face programs warm and 
   material.side = THREE.DoubleSide; material.opacity = .625;
   const next = draw();
   for (const i of [0, 1]) assert.equal(next[i], first[i]);
+  material.needsUpdate = true;
+  const again = draw();
+  for (const i of [0, 1]) assert.equal(again[i], first[i]);
+  // A camera change affects the graph without changing the material key.
+  context.camera = new THREE.OrthographicCamera(-1, 1, 1, -1, .01, 100);
+  material.needsUpdate = true;
+  const ortho = draw();
+  for (const i of [0, 1]) assert.notEqual(ortho[i], first[i]);
   material.toneMapped = !material.toneMapped; material.needsUpdate = true;
   const changed = draw();
-  for (const i of [0, 1]) assert.notEqual(changed[i], first[i]);
+  for (const i of [0, 1]) assert.notEqual(changed[i], ortho[i]);
   material.dispose();
   assert.equal(owner.diagnostics.programs, 0);
 });

@@ -2035,7 +2035,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Match the source's graph cache key. Uniform values never participate.
     // Object/material references remain separate cache dimensions, preserving
     // builder nodes which close over a particular source object.
-    return JSON.stringify([version, three.NodeMaterial.prototype.customProgramCacheKey.call(material), side,
+    // Retaining a source RenderObject can acknowledge a new material version
+    // with the very same graph. Keep that counter out of the serialization.
+    return {version, graph: JSON.stringify([three.NodeMaterial.prototype.customProgramCacheKey.call(material), side,
       material.vertexColors, material.flatShading, material.transparent, material.blending, material.premultipliedAlpha,
       object.isMesh === true && material.wireframe === true ? [object.geometry.index?.array.length ?? null,
         object.geometry.attributes.position?.array.length ?? null, object.geometry.attributes.position?.count >= 65535] : null,
@@ -2059,7 +2061,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       (lightingMaterial(material) || material.lightsNode != null) && material.fragmentNode == null ? [lightingEnabled, lightsNode && sourceId(lightsNode), lightingSignature(material, lights)] : null,
       physicalPrototypes.includes(materialPrototype(material)) ?
         [material.useClearcoat, material.useSheen, material.useIridescence, material.useAnisotropy, material.useRetroreflection,
-          material.useTransmission, material.useDispersion] : null]);
+          material.useTransmission, material.useDispersion] : null])};
   }
   // RenderObject.getMaterialCacheKey() for a cached per-object draw. Its render
   // context and clipping parts are constant within one cached entry (keyOf keys
@@ -2615,18 +2617,20 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       if (previousState.sourceGeometryLayout.every(layout => current.get(layout[0]) === JSON.stringify(layout)))
         retainedAttributeLayout = previousState.sourceGeometryLayout;
     }
-    const reuseKey = previous && previous.key !== key && (filtering || side !== preparedMaterial.side || version !== preparedMaterial.version || retainedPrecision || retainedAttributeLayout)
-      ? keyOf(preparedMaterial, object, context, lights, environment,
-        instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, version, contextKey, retainedAttributeLayout) : key;
-    if (!previous?.sharedBuilder && previous?.key === reuseKey && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
+    const sameKey = previous?.key.version === key.version && previous?.key.graph === key.graph;
+    const normalizeGraph = filtering || side !== preparedMaterial.side || retainedPrecision || retainedAttributeLayout;
+    const reusable = sameKey || previous && previous.key.version === version && previous.key.graph ===
+      (normalizeGraph ? keyOf(preparedMaterial, object, context, lights, environment,
+        instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, version, contextKey, retainedAttributeLayout).graph : key.graph);
+    if (reusable && !previous.sharedBuilder && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
         textureSignature(previous.textureNodes, previous.textureReferences, filtering, null, previous.layeredSamplers) === previous.textureSignature &&
         storageSignature(previous.storageNodes) === previous.storageSignature &&
         uniformSignature(previous.uniformNodes, previous.builder, object, previous.skinUniforms) === previous.uniformSignature &&
         attributeSignature(previous.attributeNodes, object) === previous.attributeSignature) {
       updateThreeNodeClipping(previous.builder.clippingContext, context);
       if (version !== preparedMaterial.version) {
-        previous.key = keyOf(preparedMaterial, object, context, lights, environment,
-          instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, preparedMaterial.version, contextKey);
+        previous.key = normalizeGraph ? keyOf(preparedMaterial, object, context, lights, environment,
+          instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, preparedMaterial.version, contextKey) : key;
         previousState.materialVersion = material.version;
       }
       return previous.descriptor;

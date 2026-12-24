@@ -112,7 +112,7 @@ function captureWebGLTargetSampler(texture, volume = false) {
     ...(volume ? {isData3DTexture: true, wrapR: texture.wrapR} : {})});
 }
 
-function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount = null, mipProfile = null) {
+function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount = null, mipProfile = null, prior = null) {
   if (!three?.RenderTarget || !(target instanceof three.RenderTarget)) fail('SOURCE', 'Expected a source RenderTarget');
   const webglCube = target.isWebGLCubeRenderTarget === true;
   const webglArray = target.isWebGLArrayRenderTarget === true && texture?.isDataArrayTexture === true;
@@ -256,7 +256,7 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
     if (![three.NearestFilter, three.LinearFilter].includes(depthTexture.minFilter) ||
         ![three.NearestFilter, three.LinearFilter].includes(depthTexture.magFilter) || depthTexture.anisotropy !== 1)
       fail('SAMPLER', 'Depth textures require nearest/linear filtering and anisotropy one');
-    samplerDescriptor(depthTexture, three, 1);
+    samplerDescriptor(depthTexture, three, 1, true);
   }
   const generateMipmaps = mipProfile?.generateMipmaps ?? texture.generateMipmaps;
   if (integerType && generateMipmaps) fail('UNSUPPORTED', 'Integer targets require authored mip levels');
@@ -300,23 +300,38 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   // CubeTexture.clone() advances its own version. History layout equality must
   // not equate those independent counters; mipProfiles tracks each one instead.
   const historyKey = cube ? `${layoutKey}/${mipKey}` : key;
+  const webglSampler = webglArray || webglVolume ? captureWebGLTargetSampler(texture, webglVolume) : null;
+  const sourceVersion = texture.version;
+  // A shared shadow attachment is checked again at each read. Reuse only
+  // the description, after all source reads, owner and sampler validation.
+  // The key includes the unrounded extent, depth format and sample count.
+  if (prior && !cube && !array && !volume && !webglSampler && prior.texture === texture &&
+      prior.key === key && prior.width === width && prior.height === height &&
+      prior.depthTexture === depthTexture && prior.depthOwner === depthOwner &&
+      prior.sourceVersion === sourceVersion && prior.authoredMipLevelCount === authoredMipLevelCount)
+    return prior;
   return {width, height, format, depthFormat, depthAttachment, sampleCount, bytes, colorBytes, baseColorBytes, texture, generateMipmaps,
     mipLevelCount, authoredMipLevelCount, maximumMipLevels, float32, integerType,
-    ...(webglArray || webglVolume ? {webglSampler: captureWebGLTargetSampler(texture, webglVolume)} : {}),
+    ...(webglSampler ? {webglSampler} : {}),
     cube, webglCube, webglArray, webglVolume, array, volume, depth: volume ? layers : 1, layers, depthArray, depthLayers, viewDimension: cube ? 'cube' : volume ? '3d' : array ? '2d-array' : '2d',
     depthViewDimension: cube && depthTexture !== null ? 'cube' : depthArray ? '2d-array' : '2d',
-    sourceVersion: texture.version,
+    sourceVersion,
     depthTexture, depthOwner, sharedDepth, depthSampleBytes: depthTexture ? width * height * 4 * depthLayers : 0,
     key, historyKey};
 }
 
 export function inspectThreeRenderTarget(target, three, {cubeMipLevelCount = null, colorMipProfiles = null} = {}) {
+  return inspectTarget(target, three, cubeMipLevelCount, colorMipProfiles, null);
+}
+
+function inspectTarget(target, three, cubeMipLevelCount, colorMipProfiles, prior) {
   if (!three?.RenderTarget || !(target instanceof three.RenderTarget)) fail('SOURCE', 'Expected a source RenderTarget');
   if (!Array.isArray(target.textures) || !target.textures.length || target.textures.length > 8 ||
       target.textures.length > 1 && new Set(target.textures).size !== target.textures.length || target.texture !== target.textures[0])
     fail('SOURCE', 'Expected one to eight distinct target-owned color attachments');
   const colors = target.textures.map((texture, index) => inspectThreeRenderTargetColor(target, three, texture,
-    cubeMipLevelCount, colorMipProfiles?.[index])), primary = colors[0];
+    cubeMipLevelCount, colorMipProfiles?.[index], prior?.colors[index])), primary = colors[0];
+  if (prior && colors.length === 1 && primary === prior.colors[0]) return prior;
   if (colors.length === 1) return {...primary, colors, textures: [primary.texture], colorFormats: [primary.format],
     colorMipLevelCounts: [primary.mipLevelCount], colorGenerateMipmaps: [primary.generateMipmaps]};
   if (colors.length > 1 && primary.webglCube)
@@ -388,7 +403,7 @@ function samplerTable(three) {
   samplerTables.set(three, table);
   return table;
 }
-function samplerDescriptor(texture, three, mipLevelCount) {
+function samplerDescriptor(texture, three, mipLevelCount, validateOnly = false) {
   const {filters, minification, modes} = samplerTables.get(three) ?? samplerTable(three);
   const magFilter = filters.get(texture.magFilter), min = minification.get(texture.minFilter);
   const addressModeU = modes.get(texture.wrapS), addressModeV = modes.get(texture.wrapT);
@@ -396,10 +411,10 @@ function samplerDescriptor(texture, three, mipLevelCount) {
   if (!magFilter || !min || !addressModeU || !addressModeV || volume && !addressModeW || !Number.isFinite(texture.anisotropy) || texture.anisotropy < 1)
     fail('SAMPLER', 'Expected source target filters, wrap modes and positive anisotropy');
   const [minFilter, mipmapFilter, mips] = min;
-  return {magFilter, minFilter, mipmapFilter, addressModeU, addressModeV, ...(volume ? {addressModeW} : {}),
-    lodMaxClamp: mips ? mipLevelCount - 1 : 0,
-    maxAnisotropy: magFilter === 'linear' && minFilter === 'linear' && mipmapFilter === 'linear'
-      ? Math.min(16, Math.floor(texture.anisotropy)) : 1};
+  const maxAnisotropy = magFilter === 'linear' && minFilter === 'linear' && mipmapFilter === 'linear'
+    ? Math.min(16, Math.floor(texture.anisotropy)) : 1;
+  if (!validateOnly) return {magFilter, minFilter, mipmapFilter, addressModeU, addressModeV, ...(volume ? {addressModeW} : {}),
+    lodMaxClamp: mips ? mipLevelCount - 1 : 0, maxAnisotropy};
 }
 
 const FLIP_WGSL = flipY => `
@@ -626,8 +641,11 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       (!base.volume || base.layers === target.depth) &&
       base.sampleCount === (target.samples === 4 ? 4 : 1) && base.textures.length === target.textures.length &&
       target.textures.every(texture => group.mipProfiles.get(texture)?.sourceVersion === texture.version);
-    const shape = inspectThreeRenderTarget(target, three, {
-      colorMipProfiles: frozenHistory ? base.colors : cubeMipProfiles ?? (frozenMrt ? entry.shape.colors : null)});
+    const prior = !flipY && frozenMrt && !group && entry.shape.viewDimension === '2d' &&
+      entry.shape.colors.length === 1 && entry.shape.mipLevelCount === 1 ? entry.shape : null;
+    const shape = inspectTarget(target, three, null,
+      frozenHistory ? base.colors : cubeMipProfiles ?? (frozenMrt ? entry.shape.colors : null), prior);
+    if (shape === prior) return shape;
     if (flipY && (shape.textures.length > 1 || shape.webglVolume)) for (const color of shape.colors)
       color.webglSampler ??= captureWebGLTargetSampler(color.texture, color.webglVolume);
     // Native allocation follows the texture version; WebGL MRT allocation

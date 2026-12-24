@@ -2,6 +2,43 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {rig, RenderTarget, THREE, sampled, sampler, kernel, dispatches, plain, deferred} from './three_compute_targets_test_fixture.mjs';
 
+test('all inputs to one dispatch share a fence and retain independent producer checks', async t => {
+  const r = await rig(), targets = [new RenderTarget(), new RenderTarget()];
+  t.after(() => { r.adapter.dispose(); r.renderer.dispose(); });
+  const inputs = targets.map((target, i) => {
+    r.renderer.produce(target, i);
+    return r.adapter.captureBinding(sampled(target.texture));
+  });
+  for (const storage of r.storages) {
+    const check = storage.whenIdle.bind(storage);
+    storage.whenIdle = fence => Promise.all([check(),
+      fence?.device === r.device ? fence.done : r.device.queue.onSubmittedWorkDone()]);
+  }
+  const dispatch = (read, publish) => r.adapter.withDispatch(inputs, () => {
+    for (const input of inputs) r.adapter.resolve(input);
+    if (publish) read.fence = publish;
+  }, read);
+  const fences = () => r.events.filter(([event]) => event === 'fence').length;
+  const initial = fences();
+  dispatch();
+  await r.adapter.whenIdle();
+  assert.equal(fences() - initial, 1);
+  const read = {};
+  dispatch(read, {device: r.device, done: Promise.resolve()});
+  await r.adapter.whenIdle();
+  assert.equal(fences() - initial, 1, 'use the fence issued inside this borrow');
+  dispatch(read);
+  dispatch(read, {device: {}, done: Promise.resolve()});
+  await r.adapter.whenIdle();
+  assert.equal(fences() - initial, 3, 'a prior fence or a foreign device cannot cover this borrow');
+  const producer = deferred();
+  r.storages[1].wait(producer.promise);
+  dispatch();
+  producer.reject(new Error('second producer failed'));
+  await assert.rejects(r.adapter.whenIdle(), /second producer failed/);
+  assert.equal(fences() - initial, 4);
+});
+
 test('target-input compilation joins binding validation without awaiting the producer completion fence', async t => {
   const r = await rig(), target = new RenderTarget(), validation = deferred(), completion = deferred();
   r.renderer.produce(target, 17); r.storages[0].wait(completion.promise);
