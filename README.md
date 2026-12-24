@@ -141,7 +141,8 @@ For a routed numeric build, read the included adapters on `renderer.info.f3d`.
 `instancedMatrixUpdateDiagnostics(mesh)` reports updated instances.
 `transformBatchDiagnostics(root)` counts published transforms, with
 `rustObjects` for the Rust portion. Within that count, `rustAutomaticObjects`
-records dense automatic rows that used the compact Rust input. For H2, read
+records rows sent through the compact Rust export, including sparse edits
+whose affected branches share a single external parent. For H2, read
 `marchingCubesDiagnostics(effect)`. Its `rustWasmCalls` counts polygonizer
 publications and `ballLoops.rustWasmCalls` counts field batches. The
 `fields` stage alone uses source-derived Wasm. Read these counters before and after
