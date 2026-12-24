@@ -260,6 +260,8 @@ pub fn f3d_marching_cubes_update(
 
 /// Polygonize a grid whose public cache X sentinels were all checked as zero.
 /// Return the compact endpoint and touch mask prefix instead of a dense cache.
+/// After the field step publishes its windows, the adapter can lend us that
+/// private JS allocation. Larger surfaces still get their own exact result.
 #[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
 #[wasm_bindgen::prelude::wasm_bindgen]
 #[allow(clippy::too_many_arguments)]
@@ -273,8 +275,9 @@ pub fn f3d_marching_cubes_update_reset(
     enable_uvs: bool,
     enable_colors: bool,
     max_polys: u32,
-) -> Vec<f32> {
-    MarchingCubesKernel::update_owned(
+    storage: Option<js_sys::ArrayBuffer>,
+) -> js_sys::Float32Array {
+    let mesh = MarchingCubesKernel::update_owned(
         field,
         None,
         palette,
@@ -286,7 +289,16 @@ pub fn f3d_marching_cubes_update_reset(
         enable_colors,
         max_polys as usize,
     )
-    .unwrap_or_default()
+    .unwrap_or_default();
+    let len = mesh.len() as u32;
+    if let Some(buffer) = storage
+        && buffer.byte_length() / 4 >= len
+    {
+        let result = js_sys::Float32Array::new_with_byte_offset_and_length(&buffer, 0, len);
+        result.copy_from(&mesh);
+        return result;
+    }
+    js_sys::Float32Array::from(mesh.as_slice())
 }
 
 /// Copy both completed windows into one private JS result without first
@@ -303,6 +315,36 @@ pub fn f3d_marching_cubes_field_windows(
     field_base: u32,
     palette_base: u32,
     max_iterations: u32,
+) -> Result<js_sys::Float32Array, wasm_bindgen::JsValue> {
+    f3d_marching_cubes_field_into(
+        field,
+        palette,
+        size,
+        balls,
+        planes,
+        field_base,
+        palette_base,
+        max_iterations,
+        None,
+    )
+}
+
+/// Fill a compiler-private JS buffer after both windows have succeeded. Create
+/// the exact-length view here so no caller-owned typed array receives a Wasm
+/// memory view. The public grids remain separate until host validation.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn f3d_marching_cubes_field_into(
+    field: Vec<f32>,
+    palette: Vec<f32>,
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+    storage: Option<js_sys::ArrayBuffer>,
 ) -> Result<js_sys::Float32Array, wasm_bindgen::JsValue> {
     let (field, palette) = f3d_scene::marching_cubes::marching_cubes_field_windows(
         field,
@@ -321,7 +363,13 @@ pub fn f3d_marching_cubes_field_windows(
         .and_then(|n| u32::try_from(n).ok())
         .ok_or_else(|| wasm_bindgen::JsValue::from_str("field result too large"))?;
     let split = field.len() as u32;
-    let result = js_sys::Float32Array::new_with_length(len);
+    let result = match storage {
+        Some(buffer) if buffer.byte_length() / 4 < len => {
+            return Err(wasm_bindgen::JsValue::from_str("field reply too small"));
+        }
+        Some(buffer) => js_sys::Float32Array::new_with_byte_offset_and_length(&buffer, 0, len),
+        None => js_sys::Float32Array::new_with_length(len),
+    };
     result.subarray(0, split).copy_from(&field);
     result.subarray(split, len).copy_from(&palette);
     Ok(result)
