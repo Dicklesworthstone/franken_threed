@@ -1138,9 +1138,10 @@ fn format_toon_mesh_geometry_and_uniforms(
         input.light_color,
         [input.side, 0, 0, 0],
     );
-    let mut uniform_bytes = Vec::with_capacity(512);
+    let stride = TOON_MESH_UNIFORMS_BYTES.next_multiple_of(256);
+    let mut uniform_bytes = Vec::with_capacity(stride);
     uniform_bytes.extend_from_slice(&uniforms.to_bytes());
-    uniform_bytes.resize(512, 0);
+    uniform_bytes.resize(stride, 0);
 
     Ok((
         vertex_count_u32,
@@ -2178,6 +2179,16 @@ fn build_toon_mesh_submission_internal(
     });
 
     let mut packet = GpuSubmissionPacket::new();
+
+    // FrameSession uploads the padded arena. The shader only binds its
+    // 304-byte record, and this ID may still refer to a smaller basic mesh.
+    packet.push(GpuCommand::CreateBuffer {
+        buffer_id: MESH_UNIFORM_BUFFER_ID,
+        size: u32::try_from(uniform_bytes.len()).map_err(|_| {
+            MeshPacketError::InvalidDimensions("uniform buffer size exceeds u32::MAX".into())
+        })?,
+        usage: BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST,
+    });
 
     packet.push(GpuCommand::CreateBuffer {
         buffer_id: MESH_VERTEX_BUFFER_ID,

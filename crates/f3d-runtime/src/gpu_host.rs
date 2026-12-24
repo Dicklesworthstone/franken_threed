@@ -186,6 +186,35 @@ pub struct NegotiatedDeviceProfile {
 }
 
 impl GpuRequiredProfile {
+    fn check_features(required: &[String], available: &[String]) -> Result<(), NegotiationError> {
+        for feature in required {
+            if !available.contains(feature) {
+                return Err(NegotiationError::MissingRequiredFeature {
+                    feature: feature.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn check_limit(name: &str, requested: u64, available: u64) -> Result<(), NegotiationError> {
+        // A smaller minimum offset alignment is a stronger capability.
+        let insufficient = match name {
+            "minUniformBufferOffsetAlignment" | "minStorageBufferOffsetAlignment" => {
+                available > requested
+            }
+            _ => available < requested,
+        };
+        if insufficient {
+            return Err(NegotiationError::InsufficientLimit {
+                limit_name: name.into(),
+                requested,
+                available,
+            });
+        }
+        Ok(())
+    }
+
     /// Negotiates against adapter capabilities before requesting a device.
     pub fn negotiate(
         &self,
@@ -196,58 +225,33 @@ impl GpuRequiredProfile {
         is_fallback_adapter: bool,
         preferred_canvas_format: &str,
     ) -> Result<NegotiatedDeviceProfile, NegotiationError> {
-        // 1. Verify all required features exist in adapter features
-        for req in &self.required_features {
-            if !adapter_features.iter().any(|f| f == req) {
-                return Err(NegotiationError::MissingRequiredFeature {
-                    feature: req.clone(),
-                });
-            }
-        }
-
-        // 2. Verify limits: maxima must be >= requested, minimum alignments must be <= requested
-        if (adapter_limits.max_texture_dimension_2d as u64)
-            < (self.min_limits.max_texture_dimension_2d as u64)
-        {
-            return Err(NegotiationError::InsufficientLimit {
-                limit_name: String::from("maxTextureDimension2D"),
-                requested: self.min_limits.max_texture_dimension_2d as u64,
-                available: adapter_limits.max_texture_dimension_2d as u64,
-            });
-        }
-        if adapter_limits.max_buffer_size < self.min_limits.max_buffer_size {
-            return Err(NegotiationError::InsufficientLimit {
-                limit_name: String::from("maxBufferSize"),
-                requested: self.min_limits.max_buffer_size,
-                available: adapter_limits.max_buffer_size,
-            });
-        }
-        if (adapter_limits.max_bind_groups as u64) < (self.min_limits.max_bind_groups as u64) {
-            return Err(NegotiationError::InsufficientLimit {
-                limit_name: String::from("maxBindGroups"),
-                requested: self.min_limits.max_bind_groups as u64,
-                available: adapter_limits.max_bind_groups as u64,
-            });
-        }
-        // Alignments: an adapter requiring e.g. 512-byte alignment cannot satisfy code requiring 256
-        if adapter_limits.min_uniform_buffer_offset_alignment
-            > self.min_limits.min_uniform_buffer_offset_alignment
-        {
-            return Err(NegotiationError::InsufficientLimit {
-                limit_name: String::from("minUniformBufferOffsetAlignment"),
-                requested: self.min_limits.min_uniform_buffer_offset_alignment as u64,
-                available: adapter_limits.min_uniform_buffer_offset_alignment as u64,
-            });
-        }
-        if adapter_limits.min_storage_buffer_offset_alignment
-            > self.min_limits.min_storage_buffer_offset_alignment
-        {
-            return Err(NegotiationError::InsufficientLimit {
-                limit_name: String::from("minStorageBufferOffsetAlignment"),
-                requested: self.min_limits.min_storage_buffer_offset_alignment as u64,
-                available: adapter_limits.min_storage_buffer_offset_alignment as u64,
-            });
-        }
+        Self::check_features(&self.required_features, adapter_features)?;
+        let req = self.min_limits;
+        Self::check_limit(
+            "maxTextureDimension2D",
+            req.max_texture_dimension_2d.into(),
+            adapter_limits.max_texture_dimension_2d.into(),
+        )?;
+        Self::check_limit(
+            "maxBufferSize",
+            req.max_buffer_size,
+            adapter_limits.max_buffer_size,
+        )?;
+        Self::check_limit(
+            "maxBindGroups",
+            req.max_bind_groups.into(),
+            adapter_limits.max_bind_groups.into(),
+        )?;
+        Self::check_limit(
+            "minUniformBufferOffsetAlignment",
+            req.min_uniform_buffer_offset_alignment.into(),
+            adapter_limits.min_uniform_buffer_offset_alignment.into(),
+        )?;
+        Self::check_limit(
+            "minStorageBufferOffsetAlignment",
+            req.min_storage_buffer_offset_alignment.into(),
+            adapter_limits.min_storage_buffer_offset_alignment.into(),
+        )?;
 
         Ok(NegotiatedDeviceProfile {
             adapter_vendor: adapter_vendor.to_string(),
@@ -258,6 +262,112 @@ impl GpuRequiredProfile {
             preferred_canvas_format: preferred_canvas_format.to_string(),
         })
     }
+}
+
+/// Start one renderer's device request on the application pump. The host
+/// retains the native device, including destruction after a late arrival.
+/// Settle the initialization boundary only after the child has drained.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+#[wasm_bindgen]
+pub fn f3d_request_device(
+    required: Vec<String>,
+    available: Vec<String>,
+    limits: js_sys::Object,
+    adapter_limits: JsValue,
+    signal: web_sys::AbortSignal,
+    issue: js_sys::Function,
+) -> Result<js_sys::Promise, JsValue> {
+    use asupersync::{cx::ChildRegionSpec, types::Budget};
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen_futures::JsFuture;
+
+    // Promise executors run synchronously. Only Asupersync polls Rust futures.
+    fn deferred() -> Result<(js_sys::Promise, js_sys::Function, js_sys::Function), JsValue> {
+        let mut callbacks = None;
+        let promise = js_sys::Promise::new(&mut |ok, err| callbacks = Some((ok, err)));
+        let (resolve, reject) =
+            callbacks.ok_or_else(|| js_sys::Error::new("Missing Promise executor"))?;
+        Ok((promise, resolve, reject))
+    }
+
+    let handle = crate::browser_handle()?;
+    let parent = handle.request_cx_with_budget(Budget::new());
+    let error = |e: &dyn core::fmt::Display| js_sys::Error::new(&e.to_string());
+    let work = async move {
+        let region = parent
+            .open_child_region(ChildRegionSpec::inherit())
+            .await
+            .map_err(|e| error(&e))?;
+        let lifetime = signal.clone();
+        let task = region.cx().spawn_local(move |cx| async move {
+            if signal.aborted() {
+                return Err(signal.reason());
+            }
+            GpuRequiredProfile::check_features(&required, &available)
+                .map_err(|e| js_sys::TypeError::new(&e.to_string()))?;
+            // Only compare exact integers. The host still performs WebIDL
+            // conversions and validates the original descriptor in full.
+            for key in js_sys::Object::keys(&limits) {
+                let wanted = js_sys::Reflect::get(&limits, &key)?;
+                if !js_sys::Number::is_safe_integer(&wanted) {
+                    continue;
+                }
+                let actual = js_sys::Reflect::get(&adapter_limits, &key)?;
+                let (Some(name), Some(req), Some(have)) =
+                    (key.as_string(), wanted.as_f64(), actual.as_f64())
+                else {
+                    continue;
+                };
+                if req >= 0.0
+                    && have >= 0.0
+                    && js_sys::Number::is_safe_integer(&actual)
+                    && let Err(e) = GpuRequiredProfile::check_limit(&name, req as u64, have as u64)
+                {
+                    return Err(web_sys::DomException::new_with_message_and_name(
+                        &e.to_string(),
+                        "OperationError",
+                    )?
+                    .into());
+                }
+            }
+            // requestDevice itself cannot be cancelled. Wake the suspended
+            // task even if the browser never supplies a device.
+            let (stopped, wake, _) = deferred()?;
+            let cancel = Closure::once(move || {
+                cx.cancel_fast(asupersync::types::CancelKind::User);
+                let _ = wake.call0(&JsValue::UNDEFINED);
+            });
+            let listener = cancel.as_ref().unchecked_ref();
+            signal.add_event_listener_with_callback("abort", listener)?;
+            let result = match issue.call0(&JsValue::UNDEFINED) {
+                Ok(wait) => {
+                    let race = js_sys::Promise::race(&js_sys::Array::of2(&wait, &stopped));
+                    JsFuture::from(race).await
+                }
+                Err(e) => Err(e),
+            };
+            signal.remove_event_listener_with_callback("abort", listener)?;
+            result
+        });
+        let result = match task {
+            Ok(mut job) => job.join(&parent).await.map_err(|e| error(&e)),
+            Err(e) => Err(error(&e)),
+        };
+        region.close().await.map_err(|e| error(&e))?;
+        if lifetime.aborted() {
+            return Err(lifetime.reason());
+        }
+        result?
+    };
+    let (promise, resolve, reject) = deferred()?;
+    let _task = handle.spawn_local(async move {
+        let (settle, value) = match work.await {
+            Ok(value) => (resolve, value),
+            Err(reason) => (reject, reason),
+        };
+        let _ = settle.call1(&JsValue::UNDEFINED, &value);
+    });
+    Ok(promise)
 }
 
 /// Error scope kind per WebGPU specification.

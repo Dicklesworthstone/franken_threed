@@ -5731,6 +5731,34 @@ fn test_build_toon_mesh_submission_packet_structure() {
     .expect("try_from_raw");
 
     let sub = build_toon_mesh_submission(&input).expect("build_toon_mesh_submission");
+    let canvas = f3d_runtime::mesh::build_toon_mesh_canvas_submission(&input).unwrap();
+    // Both targets must work on a fresh device. A previous basic mesh can
+    // leave a 256-byte buffer at this ID, too small even for the binding.
+    for packet in [&sub, &canvas] {
+        let mut commands = packet.commands().iter();
+        assert!(commands.any(|cmd| matches!(cmd, GpuCommand::CreateBuffer {
+            buffer_id: MESH_UNIFORM_BUFFER_ID, size: 512, usage,
+        } if *usage == (BUFFER_USAGE_UNIFORM | BUFFER_USAGE_COPY_DST))));
+        assert!(commands.any(|cmd| matches!(
+            cmd,
+            GpuCommand::CreatePipelineDepthCull {
+                has_uniform_buffer: true,
+                uniform_size: 304,
+                ..
+            }
+        )));
+        assert!(commands.any(|cmd| matches!(cmd, GpuCommand::WriteBuffer {
+            buffer_id: MESH_UNIFORM_BUFFER_ID, offset: 0, data,
+        } if data.len() == 512 && data[304..].iter().all(|&b| b == 0))));
+        assert!(commands.any(|cmd| matches!(
+            cmd,
+            GpuCommand::RenderPassDepth {
+                uniform_buffer_id: MESH_UNIFORM_BUFFER_ID,
+                uniform_dynamic_offset: 0,
+                ..
+            }
+        )));
+    }
 
     let mut found_vertex_buffer = false;
     let mut found_depth_texture = false;

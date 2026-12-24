@@ -1,7 +1,5 @@
 //! Real Rust futures driven by Asupersync in one browser Wasm instance.
-use crate::{
-    BrowserHostServices, RuntimeBuilder, burst::BurstCounter, publication::PublishedState,
-};
+use crate::{BROWSER_RUNTIME, browser_handle, burst::BurstCounter, publication::PublishedState};
 use asupersync::{
     cx::ChildRegionSpec,
     runtime::{LocalJoinHandle, PumpDrainOutcome, Runtime, RuntimeHandle},
@@ -21,7 +19,6 @@ use std::{
 use wasm_bindgen::{JsCast, prelude::*};
 
 thread_local! {
-    static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
     static BURST: RefCell<BurstCounter> = const { RefCell::new(BurstCounter::new()) };
     static STALE_DISCARDED: Cell<u32> = const { Cell::new(0) };
 }
@@ -529,7 +526,7 @@ fn check_host_capabilities() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn start_probes() -> Result<(), JsValue> {
     require(
-        !RUNTIME.with(|runtime| runtime.borrow().is_some()),
+        !BROWSER_RUNTIME.with(|runtime| runtime.get().is_some()),
         "probe already started",
     )?;
     if let Err(error) = check_host_capabilities() {
@@ -553,19 +550,14 @@ pub fn start_probes() -> Result<(), JsValue> {
         HOST_CAPABILITIES.len() as u32,
     );
 
-    let runtime = RuntimeBuilder::new()
-        .worker_threads(1)
-        .browser_host_services(Arc::new(BrowserHostServices::with_burst_limit(4)))
-        .build()
-        .map_err(join_error)?;
-    let handle = runtime.handle();
+    let runtime = browser_handle()?;
+    let handle = runtime.clone();
     let _task = runtime.spawn_local(async move {
         match run(handle).await {
             Ok(()) => finish(true, "real Asupersync browser probes completed"),
             Err(error) => finish(false, &format!("{error:?}")),
         }
     });
-    RUNTIME.with(|slot| *slot.borrow_mut() = Some(runtime));
     Ok(())
 }
 
@@ -573,9 +565,8 @@ pub fn start_probes() -> Result<(), JsValue> {
 /// being polled. The upstream guard must reject entry before locking the worker.
 #[wasm_bindgen]
 pub fn reenter_probe() -> bool {
-    RUNTIME.with(|slot| {
-        slot.borrow()
-            .as_ref()
+    BROWSER_RUNTIME.with(|slot| {
+        slot.get()
             .and_then(Runtime::browser_pump)
             .is_some_and(|pump| pump.drain_batch(1) == PumpDrainOutcome::ReentrantPrevented)
     })
@@ -596,9 +587,8 @@ pub fn burst_max_polls_per_turn() -> u32 {
 /// Actual number of pump turns executed by the Asupersync single-worker pump.
 #[wasm_bindgen]
 pub fn pump_turns() -> u32 {
-    RUNTIME.with(|slot| {
-        slot.borrow()
-            .as_ref()
+    BROWSER_RUNTIME.with(|slot| {
+        slot.get()
             .and_then(Runtime::browser_pump)
             .map_or(0, |pump| pump.pump_turns())
     })

@@ -21,7 +21,15 @@ Sparse updates, callback-separated spans, manual updates and older packages
 continue through `f3d_update_transform_batch`.
 
 `browser` includes `browser-app` plus the async browser host, direct bindings
-and probe exports. Use it for foundation and cancellation checks. A successful
+and probe exports. When the package exports `f3d_request_device`, routed
+WebGPU renderers use one Asupersync child region per owned device request.
+Rust checks the adapter profile and waits for the browser request. The JS
+adapter owns the descriptor, device, queue and disposal. Abort wakes the
+task and closes the region even if the request is still pending. JS destroys
+late arrivals. Device loss before publication rejects initialization.
+Borrowed devices, the exact backend and synchronous frame updates never
+start a device task. The GPU bridge fixture's `lane=renderer` exercises
+this path with a real device and two pixel readbacks. A successful
 application build alone establishes no asynchronous execution.
 Native builds re-export the admitted
 runtime entry points and provide native unit tests. Native unit tests use manual pump

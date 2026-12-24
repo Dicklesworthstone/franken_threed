@@ -1,10 +1,39 @@
 //! Browser execution through the upstream Asupersync runtime.
 //!
-//! The `browser` feature exposes the foundation probe on wasm32. The runtime,
-//! task ownership, polling, and wakeup scheduling belong to Asupersync.
+//! The `browser` feature exposes device preparation and foundation probes on wasm32.
+//! The runtime, task ownership, polling, and wakeup scheduling belong to Asupersync.
 #![forbid(unsafe_code)]
 
 pub use asupersync::runtime::{BrowserHostServices, RuntimeBuilder};
+
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+std::thread_local! {
+    static BROWSER_RUNTIME: std::cell::OnceCell<asupersync::runtime::Runtime> = const { std::cell::OnceCell::new() };
+}
+
+// All renderers in one application instance share the nonreentrant host pump.
+// Never hold a mutable slot borrow across host callbacks or task admission.
+#[cfg(all(feature = "browser", target_arch = "wasm32"))]
+fn browser_handle() -> Result<asupersync::runtime::RuntimeHandle, wasm_bindgen::JsValue> {
+    // A missing queueMicrotask would strand the first wake, including abort.
+    if !js_sys::Reflect::get(&js_sys::global(), &"queueMicrotask".into())?.is_function() {
+        return Err(
+            js_sys::Error::new("unsupported-host: missing capability queueMicrotask").into(),
+        );
+    }
+    BROWSER_RUNTIME.with(|slot| {
+        if let Some(runtime) = slot.get() {
+            return Ok(runtime.handle());
+        }
+        let host = std::sync::Arc::new(BrowserHostServices::with_burst_limit(4));
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .browser_host_services(host)
+            .build()
+            .map_err(|e| wasm_bindgen::JsValue::from_str(&e.to_string()))?;
+        Ok(slot.get_or_init(|| runtime).handle())
+    })
+}
 
 pub mod burst;
 pub mod deformation;
