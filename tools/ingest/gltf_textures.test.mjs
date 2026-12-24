@@ -454,6 +454,65 @@ const deferred = () => {
   return { promise, resolve, reject };
 };
 
+for (const rejected of [false, true]) {
+  test(`only live glTF textures observe ${rejected ? "rejected" : "fulfilled"} device loss`, async () => {
+    const g = rawGpu(), loss = deferred(), reason = new Error("lost during use");
+    const then = loss.promise.then.bind(loss.promise), retired = [];
+    let reactions = 0;
+    g.device.lost = loss.promise;
+    loss.promise.then = (...args) => { reactions++; return then(...args); };
+    const load = () => createGltfTextureResources(g.device, [request()], readImage, {decodeImage: rgba});
+    for (let i = 0; i < 16; i++) {
+      const textures = await load();
+      textures.dispose();
+      retired.push(textures);
+    }
+    const current = await load();
+    if (rejected) loss.reject(reason);
+    else loss.resolve({message: reason.message});
+    await turn();
+    assert.equal(reactions, 1);
+    assert.ok(retired.every(r => r.disposed && !r.failed));
+    assert.throws(() => retired[0].resolveTexture(request()), {code: "GLTF_TEXTURE_DISPOSED"});
+    assert.throws(() => current.resolveTexture(request()),
+      rejected ? error => error === reason : {code: "GLTF_TEXTURE_DEVICE_LOST"});
+    current.dispose();
+    assert.ok(g.textures.every(t => t.destroyed === 1));
+  });
+}
+
+test("glTF validation failure interrupts stalled mip preparation and closes the decoded image", async () => {
+  const g = rawGpu({errorAt: 1}), pending = deferred(), started = deferred();
+  let closes = 0;
+  g.device.createRenderPipelineAsync = () => { started.resolve(); return pending.promise; };
+  const load = createGltfTextureResources(g.device, [request()], readImage, {
+    decodeImage: () => ({...rgba(), close() { closes++; }}),
+  }).catch(error => error);
+  await started.promise;
+  const early = await Promise.race([load, turn()]);
+  const closed = closes;
+  pending.reject(new Error("late pipeline error"));
+  await load;
+  assert.equal(early?.code, "GLTF_TEXTURE_GPU");
+  assert.match(early.message, /injected validation/);
+  assert.equal(closed, 1);
+  assert.equal(closes, 1);
+  assert.equal(g.textures.length, 0);
+  assert.deepEqual(g.scopes, []);
+});
+
+test("glTF partial scope setup unwinds the borrowed device stack", async () => {
+  const g = rawGpu(), push = g.device.pushErrorScope;
+  g.device.pushErrorScope = kind => {
+    if (kind === "validation") throw new Error("cannot push validation scope");
+    push(kind);
+  };
+  await assert.rejects(createGltfTextureResources(g.device, [request()], readImage, {decodeImage: rgba}),
+    /cannot push validation scope/);
+  assert.deepEqual(g.scopes, []);
+  assert.equal(g.textures.length, 0);
+});
+
 test("raw PNG/JPEG upload works without browser APIs and preserves encoded RGBA", async () => {
   for (const [bytes, mimeType] of [[png, "image/png"], [jpeg, "image/jpeg"]]) {
     const g = rawGpu();

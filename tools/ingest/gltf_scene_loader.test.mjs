@@ -18,7 +18,7 @@ const boundary = encoded(
 let modelCode = readFileSync(new URL("./animation_model_gpu.mjs", import.meta.url), "utf8");
 for (const name of ["animation_model.mjs", "animation_runtime.mjs", "animation_scene.mjs"])
   modelCode = modelCode.replace(
-    "'./" + name + "'",
+    JSON.stringify("./" + name),
     JSON.stringify(
       name === "animation_scene.mjs" ? boundary : new URL("./" + name, import.meta.url).href,
     ),
@@ -32,7 +32,7 @@ for (const name of [
   "animation_model_gpu.mjs",
 ])
   loaderCode = loaderCode.replace(
-    "'./" + name + "'",
+    JSON.stringify("./" + name),
     JSON.stringify(
       name === "animation_model_gpu.mjs" ? modelModule : new URL("./" + name, import.meta.url).href,
     ),
@@ -327,7 +327,7 @@ test("URL -> image upload -> scene receives real geometry, texture resources and
   assert.equal(g.bitmaps[0].closed, 1);
   assert.equal(g.allocations.length, 1);
   assert.equal(g.drawables[0].baseColorTexture.view.texture, g.allocations[0]);
-  assert.deepEqual(g.settings, { maxBytes: 4096 });
+  assert.deepEqual(g.settings, { maxBytes: 4096, renderer: {} });
   assert.equal(g.drawables[0].baseColorTexture.sampler.descriptor.magFilter, "nearest");
   assert.equal(m.update(0.5), m);
   assert.equal(m.deformers[0].worldMatrix[12], 2);
@@ -376,11 +376,26 @@ test("byte loader also feeds the unchanged real CPU factory", async () => {
   assert.equal(m.deformers[0].worldMatrix[13], 1.5);
   m.dispose();
 });
+test("one scene image supplies separate color and occlusion views and retires both", async () => {
+  const f = fixture();
+  f.json.materials[0].occlusionTexture = { index: 0 };
+  const g = environment(f);
+  const model = await loadGpuGltfAnimationScene(g.device, "https://test.invalid/model.gltf", g.options);
+  const {baseColorTexture, occlusionTexture, occlusionStrength} = g.drawables[0];
+  assert.equal(g.bitmaps.length, 1);
+  assert.equal(g.allocations.length, 2);
+  assert.equal(baseColorTexture.view.options.format, "rgba8unorm-srgb");
+  assert.equal(occlusionTexture.view.options.format, "rgba8unorm");
+  assert.notEqual(occlusionTexture.view.texture, baseColorTexture.view.texture);
+  assert.equal(occlusionStrength, 1);
+  model.dispose();
+  assert.ok(g.allocations.every(texture => texture.destroyed === 1));
+});
 for (const [name, mutate] of [
   [
-    "material",
+    "material occlusion strength",
     (f) => {
-      f.json.materials[0].occlusionTexture = { index: 0 };
+      f.json.materials[0].occlusionTexture = { index: 0, strength: 1.1 };
     },
   ],
   [

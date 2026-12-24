@@ -10,6 +10,7 @@ import { inspectGltfKtx2, transcodeGltfKtx2 } from "./gltf_ktx2.mjs";
 import { decodeGltfImage, GltfTextureError } from "./gltf_image_decode.mjs";
 import { createGltfImagePrefetch } from "./gltf_image_prefetch.mjs";
 import { waitForGltfResource } from "./gltf_resource_queue.mjs";
+import { checkedGpuOperation, subscribeGpuDeviceLoss } from "./gpu_device_loss.mjs";
 export { GltfTextureError } from "./gltf_image_decode.mjs";
 const fail = (code, message) => {
   throw new GltfTextureError("GLTF_TEXTURE_" + code, message);
@@ -227,16 +228,25 @@ export async function createGltfTextureResources(
     samplers = new Map();
   let disposed = false,
     terminal = null,
+    releaseDeviceLoss = null,
     textureBytes = 0,
     decodeCancel = null,
     imageReads = null,
     preparing = true;
   function release() {
+    releaseDeviceLoss?.();
+    releaseDeviceLoss = null;
     for (const texture of owned) texture.destroy();
     owned.clear();
     resolved.clear();
     pipelines.clear();
     samplers.clear();
+  }
+  function lost(error) {
+    terminal = error;
+    release();
+    imageReads?.cancel(error);
+    decodeCancel?.abort(error);
   }
   function live() {
     if (terminal) throw terminal;
@@ -256,43 +266,18 @@ export async function createGltfTextureResources(
       fail("DEVICE", "WebGPU texture upload is required");
     positive(device.limits?.maxTextureDimension2D, "device texture dimension limit");
     if (device.lost && typeof device.lost.then === "function")
-      device.lost.then(
-        (info) => {
-          terminal = new GltfTextureError(
-            "GLTF_TEXTURE_DEVICE_LOST",
-            info?.message ?? "WebGPU device lost",
-          );
-          release();
-          imageReads?.cancel(terminal);
-          decodeCancel?.abort(terminal);
-        },
-        (error) => {
-          terminal = error;
-          release();
-          imageReads?.cancel(error);
-          decodeCancel?.abort(error);
-        },
+      releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
+        info => lost(new GltfTextureError("GLTF_TEXTURE_DEVICE_LOST", info?.message ?? "WebGPU device lost")),
+        lost,
       );
   }
   // Pop error scopes synchronously, before awaiting. Never leave a scope around
   // application/network/image-decoder awaits on a borrowed, shared GPUDevice.
   async function checked(operation) {
     live();
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    let value, error;
-    try {
-      value = operation();
-    } catch (cause) {
-      error = cause;
-    }
-    const validation = device.popErrorScope(),
-      memory = device.popErrorScope();
-    const [result, v, m] = await waitForGltfResource(
-      Promise.all([value, validation, memory]), imageReads.signal,
-    );
-    if (error) throw error;
-    if (v || m) fail("GPU", (v || m).message ?? "WebGPU upload failed");
+    const work = checkedGpuOperation(device, operation,
+      error => fail("GPU", error.message ?? "WebGPU upload failed"));
+    const result = await waitForGltfResource(work, imageReads.signal);
     live();
     return result;
   }

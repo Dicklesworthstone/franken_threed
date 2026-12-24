@@ -29,6 +29,7 @@ export const updateGpuThreeDeformations=items=>state().events.push({type:'deform
 let shadowSource=await readFile(new URL('./three_shadows.mjs',import.meta.url),'utf8');
 assert.ok(shadowSource.includes("'./animation_shadow.mjs'"));
 shadowSource=shadowSource.replace("'./animation_shadow.mjs'",JSON.stringify(lower));
+shadowSource=shadowSource.replace("'./gpu_device_loss.mjs'",JSON.stringify(new URL('./gpu_device_loss.mjs',import.meta.url).href));
 let environmentSource=await readFile(new URL('./three_environment.mjs',import.meta.url),'utf8');
 environmentSource=environmentSource.replace("'./animation_environment.mjs'",JSON.stringify(lower));
 environmentSource=environmentSource.replace("'./gpu_device_loss.mjs'",JSON.stringify(new URL('./gpu_device_loss.mjs',import.meta.url).href));
@@ -193,6 +194,29 @@ function setup(){
 const draw=(owner,camera,options={})=>owner.render(camera,{colorView:{},depthView:{},loadOp:'clear',...options});
 
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
+
+test('repeated scene drains release shadow and environment waiters', async t=>{
+  const {create,state,camera}=setup(), owner=await create();
+  t.after(()=>owner.dispose());
+  draw(owner,camera);
+  await owner.whenIdle(); // Install any one-time observers before counting.
+  // A resolved batch-history promise is reused by each drain. Count only
+  // reactions that remain unsettled after all 96 frames have finished.
+  const then=Promise.prototype.then, pending=new Set();
+  Promise.prototype.then=function(...args){
+    const child=Reflect.apply(then,this,args), retire=()=>pending.delete(child);
+    pending.add(child);
+    Reflect.apply(then,child,[retire,retire]);
+    return child;
+  };
+  try {
+    for(let i=0;i<96;i++) await owner.whenIdle();
+  } finally { Promise.prototype.then=then; }
+  for(const type of ['shadow-idle','environment-idle'])
+    assert.equal(state.events.filter(event=>event.type===type).length,97,type);
+  await tick();
+  assert.equal(pending.size,0,'live maps must release all per-frame shutdown reactions');
+});
 
 test('source HDR environment reaches the native Standard draw and reuses prepared resources',async()=>{
   const {state,scene,camera,create}=setup(),source=scene.environment,owner=await create();

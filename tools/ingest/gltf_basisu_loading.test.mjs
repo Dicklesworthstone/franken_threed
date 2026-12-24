@@ -144,10 +144,14 @@ if (!process.execArgv.includes("--experimental-vm-modules")) {
     }),
   });
   const asset = await link("gltf_asset", {
+    "./gltf_webp.mjs": await import("./gltf_webp.mjs"),
+    "./gltf_resource_queue.mjs": await import("./gltf_resource_queue.mjs"),
     "./gltf_meshopt.mjs": { prepareMeshoptBuffers: codec },
     "./gltf_draco.mjs": { prepareDracoMeshes: codec },
   });
   const model = await link("animation_model", {
+    "./gltf_instancing.mjs": await import("./gltf_instancing.mjs"),
+    "./gltf_material_variants.mjs": await import("./gltf_material_variants.mjs"),
     "./animation_gltf.mjs": { decodeGltfAnimation: () => ({ nodes: [] }) },
     "./animation_geometry.mjs": {
       decodeGltfGeometry: (json) => ({
@@ -748,18 +752,15 @@ if (!process.execArgv.includes("--experimental-vm-modules")) {
   test("explicit MIME requirements cannot be removed by mutating a pending request", async () => {
     const h = await harness(),
       r = { textureIndex: 0, imageIndex: 0, colorSpace: "srgb", image: { mimeType: "image/ktx2" } };
-    let finish;
+    const image = Promise.withResolvers();
     const pending = createGltfTextureResources(
       h.device,
       [r],
-      () =>
-        new Promise((resolve) => {
-          finish = resolve;
-        }),
+      () => image.promise,
       { createImageBitmap: unused },
     );
     r.image.mimeType = "image/png";
-    finish({ bytes: png, mimeType: "image/png" });
+    image.resolve({ bytes: png, mimeType: "image/png" });
     await assert.rejects(pending, { code: "GLTF_TEXTURE_IMAGE" });
     assert.equal(h.log.textures.length, 0);
   });

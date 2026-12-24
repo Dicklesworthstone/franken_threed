@@ -51,6 +51,7 @@ async function fixture(t) {
     "animation_scene.mjs",
     "animation_scene_shadow.mjs",
     "animation_shadow.mjs",
+    "gpu_device_loss.mjs",
     "animation_shadow_view.mjs",
     "animation_bounds.mjs",
     "animation_draw_order.mjs",

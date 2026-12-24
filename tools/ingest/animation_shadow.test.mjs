@@ -405,6 +405,53 @@ test("texture dimensions and combined GPU storage are checked before allocation"
     assert.equal(d.textures.length, 0);
   }
 });
+test("retired shadow maps stop watching a borrowed device", async () => {
+  const d = deviceSpy(), then = d.lost.then.bind(d.lost), retired = [];
+  let reactions = 0;
+  d.lost.then = (...args) => { reactions++; return then(...args); };
+  for (let i = 0; i < 16; i++) {
+    const map = await createGpuAnimationShadowMap(d, { width: 8, maxDraws: 1 });
+    map.dispose();
+    retired.push(map);
+  }
+  const current = await createGpuAnimationShadowMap(d, { width: 8, maxDraws: 1 });
+  d.lose({ message: "removed" });
+  await tick();
+  assert.equal(reactions, 1, "only the shared loss reaction may remain");
+  assert.ok(retired.every(map => map.disposed && !map.failed));
+  assert.ok(current.failed && d.textures.every(texture => texture.destroyed));
+  current.dispose();
+});
+
+for (const fault of ["validation", "loss", "rejected loss"]) {
+  test(`shadow ${fault} interrupts a stalled companion scope`, async () => {
+    const d = deviceSpy(), create = d.createTexture, pending = Promise.withResolvers();
+    const loss = Promise.withResolvers(), reason = new Error("during shadow allocation");
+    d.lost = loss.promise;
+    d.createTexture = options => {
+      d.popErrorScope = () => d.scopes.pop() === "validation" && fault === "validation"
+        ? Promise.resolve({message: "invalid shadow view"}) : pending.promise;
+      if (fault === "loss") loss.resolve({message: reason.message});
+      if (fault === "rejected loss") loss.reject(reason);
+      return create.call(d, options);
+    };
+    const result = createGpuAnimationShadowMap(d, { width: 8 }).catch(error => error);
+    const early = await Promise.race([result, tick()]);
+    const released = d.textures[0]?.destroyed;
+    pending.resolve(null);
+    await result;
+    if (fault === "rejected loss") assert.equal(early, reason);
+    else {
+      assert.equal(early?.code, "ANIMATION_SHADOW_DEVICE");
+      const detail = fault === "validation" ? "invalid shadow view" : reason.message;
+      assert.equal(early.message, "ANIMATION_SHADOW_DEVICE: " + detail);
+    }
+    assert.equal(d.scopes.length, 0);
+    assert.equal(released, true);
+    assert.ok(d.buffers.every(buffer => buffer.destroyed));
+  });
+}
+
 test("allocation errors release the depth map and renderer, not borrowed geometry", async () => {
   const d = deviceSpy(),
     create = d.createTexture;
