@@ -53,6 +53,21 @@ test('the single geometry variant still distinguishes live attribute layouts and
   for (const packet of [initial, normal, first, changed]) packet.release();
 });
 
+test('a new draw range can reuse retired storage only with the same attribute layout', t => {
+  const owner = histories(t), source = geometry(), position = source.attributes.position;
+  const first = owner.capture(source, 1);
+  source.setDrawRange(1, 2); position.needsUpdate = true;
+  const second = owner.capture(source, 2);
+  assert.equal(isSameResidencyBundleReplacement(first.geometry, second.geometry), false);
+  first.release();
+  assert.equal(isSameResidencyBundleReplacement(first.geometry, second.geometry), true);
+  source.setDrawRange(0, 3); position.normalized = true; position.needsUpdate = true;
+  const third = owner.capture(source, 3);
+  second.release();
+  assert.equal(isSameResidencyBundleReplacement(second.geometry, third.geometry), false);
+  third.release();
+});
+
 test('resident shader inputs retain the first upload of a render across shadow and color selections', t => {
   const owner = histories(t), source = geometry().setIndex([0, 1, 2]), position = source.attributes.position;
   source.setAttribute('normal', position.clone());
@@ -153,6 +168,32 @@ test('source version increases, partial ranges and DynamicDrawUsage obey one upl
   const next = owner.capture(source, 5);
   assert.deepEqual([...next.geometry.attributes.position.array], Array(9).fill(5));
   for (const packet of [first, sameRender, second, decreased, dynamic, repeated, next]) packet.release();
+});
+
+test('dynamic shadow and color captures share only identical float images, including signed zeros and NaN bits', t => {
+  const owner = histories(t), source = geometry();
+  const array = new Float32Array(3 * 8192 + 4).subarray(4);
+  const position = new T.BufferAttribute(array, 3).setUsage(T.DynamicDrawUsage);
+  const words = new Uint32Array(array.buffer, array.byteOffset, array.length);
+  words[20] = 0x7fc00001;
+  source.setAttribute('position', position);
+  const a = owner.capture(source, 1), b = owner.capture(source, 2);
+  assert.ok(a.geometry.attributes.position.array === b.geometry.attributes.position.array);
+  assert.equal(b.takeUploadedBytes(), 0);
+  assert.equal(owner.diagnostics.allocatedBytes, array.byteLength);
+  array[12345] = -0;
+  const c = owner.capture(source, 3);
+  assert.equal(a.geometry.attributes.position.array[12345], 0);
+  assert.equal(c.geometry.attributes.position.array[12345], -0);
+  words[20] = 0x7fc00002;
+  const d = owner.capture(source, 4);
+  assert.equal(new Uint32Array(c.geometry.attributes.position.array.buffer)[20], 0x7fc00001);
+  assert.equal(new Uint32Array(d.geometry.attributes.position.array.buffer)[20], 0x7fc00002);
+  array[1] = 9; position.addUpdateRange(2, 1);
+  const e = owner.capture(source, 5);
+  assert.equal(e.geometry.attributes.position.array[1], 0);
+  assert.deepEqual(position.updateRanges, []);
+  for (const packet of [a, b, c, d, e]) packet.release();
 });
 
 test('selected native inputs leave unused attributes and their pending ranges fresh until first use', t => {
@@ -780,6 +821,37 @@ test('moving positions preserve converted color residency and honor a later colo
   third.release();
 });
 
+test('private replacements scope their writes together and surface validation failures outside source hooks', async t => {
+  const owner = histories(t), source = geometry(), device = geometryDevice();
+  source.setAttribute('normal', source.attributes.position.clone());
+  const program = [...positionProgram, {...positionProgram[0], name: 'normal', location: 1}];
+  const first = owner.capture(source, 1);
+  const gpu = createGpuProgramGeometry(device, first.geometry, program, {attributeTypes: 'webgpu', sceneOwnedBuffers: true});
+  t.after(() => gpu.dispose());
+  await gpu.whenIdle(); first.release();
+  source.attributes.position.setX(0, 5); source.attributes.position.needsUpdate = true;
+  source.attributes.normal.setZ(0, 7); source.attributes.normal.needsUpdate = true;
+  const second = owner.capture(source, 2), before = device.writes.length;
+  const scopes = t.mock.method(device, 'pushErrorScope');
+  const listenerDepths = [];
+  for (const method of ['removeEventListener', 'addEventListener']) {
+    const original = source[method];
+    t.mock.method(source, method, function (...args) {
+      listenerDepths.push(device.scopes.length);
+      return original.apply(this, args);
+    });
+  }
+  device.scopeError = {message: 'invalid replacement'};
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, second.geometry));
+  assert.equal(device.writes.length, before + 2);
+  assert.deepEqual(listenerDepths, [0, 0]);
+  assert.equal(device.scopes.length, 0);
+  await assert.rejects(gpu.whenIdle(), /invalid replacement/);
+  assert.equal(gpu.failed, true);
+  assert.equal(scopes.mock.callCount(), 2);
+  second.release();
+});
+
 test('retired same-residency bundle replacements update GPU buffers in place without reallocating or aliasing live leases', t => {
   const owner = histories(t), source = geometry(), device = geometryDevice();
   source.setAttribute('color', new T.Float32BufferAttribute([1, 0, 0, 0, 1, 0, 0, 0, 1], 3));
@@ -821,4 +893,30 @@ test('retired same-residency bundle replacements update GPU buffers in place wit
   const afterDispose = owner.capture(source, 3);
   assert.equal(isSameResidencyBundleReplacement(second.geometry, afterDispose.geometry), false);
   afterDispose.release();
+});
+
+test('immutable vertex replacements borrow only the captured image and preserve stale gaps and earlier generations', t => {
+  const owner = histories(t), device = geometryDevice(), source = geometry();
+  const position = new T.BufferAttribute(new Float32Array(3 * 8192), 3);
+  source.setAttribute('position', position);
+  const first = owner.capture(source, 1);
+  const gpu = createGpuProgramGeometry(device, first.geometry, positionProgram, {attributeTypes: 'webgpu', sceneOwnedBuffers: true});
+  t.after(() => gpu.dispose());
+  first.release();
+  const write = t.mock.method(device.queue, 'writeBuffer');
+  position.array[7] = -0; position.array[8] = 23;
+  position.addUpdateRange(7, 1); position.needsUpdate = true;
+  const second = owner.capture(source, 2), frozen = second.geometry.attributes.position.array;
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, second.geometry));
+  const [buffer, offset, image, start, length] = write.mock.calls[0].arguments;
+  assert.ok(image.buffer === frozen.buffer && image.buffer !== position.array.buffer);
+  assert.deepEqual([offset, start, length], [28, 28, 4]);
+  assert.deepEqual([...new Float32Array(buffer.data, 28, 2)], [-0, 0]);
+  second.release();
+  position.array[7] = 1; position.needsUpdate = true;
+  const third = owner.capture(source, 3);
+  assert.ok(replaceImmutableProgramGeometry(gpu, device, third.geometry));
+  assert.deepEqual([...new Float32Array(buffer.data, 28, 2)], [1, 23]);
+  assert.deepEqual([...frozen.subarray(7, 9)], [-0, 0]);
+  third.release();
 });

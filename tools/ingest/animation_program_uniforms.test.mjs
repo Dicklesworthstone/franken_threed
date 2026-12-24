@@ -452,6 +452,18 @@ for (const immediate of [false, true]) test(`external allocator growth rejection
   await arena.register(65536); assert.equal(planner.additions.length, 2);
 });
 
+test('single-pass capacity accounts for alignment and wider packets under a byte cap', async t => {
+  const arena = fixture(t, {maxDraws: 8, maxBytes: 784}).arena();
+  await arena.register(16);
+  assert.equal(arena.drawCapacity, 4);
+  const wide = await arena.registerPacket(260);
+  assert.equal(arena.drawCapacity, 2);
+  const bytes = new Uint8Array(260);
+  assert.equal(arena.stage(wide, bytes).offset, 0);
+  assert.equal(arena.stage(wide, bytes).offset, 512);
+  assert.throws(() => arena.stage(wide, bytes), {code: 'ANIMATION_RENDER_LIMIT'});
+});
+
 test('external allocator preserves abandoned-frame upload histories and exhaustion errors', async t => {
   const f = fixture(t, {maxDraws: 8, maxBytes: 65536});
   const planner = externalAllocator([[0, 0], [0, 256]]);

@@ -137,8 +137,8 @@ for (const indexed of [false, true]) test(`ArrayCamera executes every ${indexed 
   assert.deepEqual(submitted.map(firstInstance), [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]);
   assert.ok(location);
   assert.deepEqual(submitted.map(draw => submittedCameraIndex(draw, location)), [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1]);
-  const passes = f.device.passes.filter(pass => pass.draws.some(nativeDraw));
-  assert.deepEqual(passes.map(pass => pass.viewport), [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1]
+  assert.equal(f.device.passes.filter(pass => pass.draws.some(nativeDraw)).length, 1);
+  assert.deepEqual(submitted.map(draw => draw.viewport), [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1]
     .map(view => [...f.camera.cameras[view].viewport.toArray(), 0, 1]));
   assert.deepEqual(submitted.map(draw => draw.pipeline.primitive.frontFace), [...Array(6).fill('cw'), ...Array(6).fill('ccw')]);
   for (const draw of submitted)
@@ -170,7 +170,7 @@ test('queued ArrayCamera batches retain accepted views, layer masks, uniforms an
   assert.deepEqual(submitted.map(draw => submittedCameraIndex(draw, location)), [0, 0, 0, 1, 1, 1, 1, 1]);
   assert.equal(textureWords(submitted[0], 'rgba32float', matrixWidth, Float32Array)[12], -1);
   assert.equal(textureWords(submitted[6], 'rgba32float', matrixWidth, Float32Array)[12], 2);
-  assert.deepEqual(f.device.passes.filter(pass => pass.draws.some(nativeDraw)).map(pass => pass.viewport),
+  assert.deepEqual(submitted.map(draw => draw.viewport),
     [...Array(3).fill([0, 0, 24, 24, 0, 1]), ...Array(3).fill([8, 4, 24, 24, 0, 1]), ...Array(2).fill([2, 3, 18, 19, 0, 1])]);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
@@ -180,12 +180,11 @@ test('ArrayCamera batch viewports honor canvas DPR and physical render-target pi
   f.renderer.setPixelRatio(2); f.renderer.setViewport(0, 0, 32, 32, .2, .8);
   f.camera.cameras[0].viewport.set(1.4, 2.4, 12.6, 13.6); f.camera.cameras[1].layers.set(7);
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
-  const canvas = f.device.passes.filter(pass => pass.draws.some(nativeDraw));
-  assert.deepEqual(canvas.map(pass => pass.viewport), Array(3).fill([2, 4, 25, 27, .2, .8]));
+  const canvas = draws(f.device);
+  assert.deepEqual(canvas.map(draw => draw.viewport), Array(3).fill([2, 4, 25, 27, .2, .8]));
   const target = new T.RenderTarget(32, 32); t.after(() => target.dispose()); f.renderer.setRenderTarget(target);
-  const start = f.device.passes.length;
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
-  assert.deepEqual(f.device.passes.slice(start).filter(pass => pass.draws.some(nativeDraw)).map(pass => pass.viewport),
+  assert.deepEqual(draws(f.device).slice(canvas.length).map(draw => draw.viewport),
     Array(3).fill([1, 2, 12, 13, 0, 1]));
 });
 

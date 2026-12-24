@@ -3,7 +3,7 @@
  * Baselines and retained views share array generations, charged once per copy.
  */
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
-import {declareImmutableGeometrySource} from './gpu_buffer_geometry.mjs';
+import {declareImmutableGeometrySource, firstChangedWord} from './gpu_buffer_geometry.mjs';
 import {generatedViewLifetime} from './three_node_attributes.mjs';
 
 // Each captured view's geometry, so a consumer can tell a retired view (no
@@ -14,14 +14,23 @@ const viewsOf = new WeakMap();
 export const isRetiredBundleGeometry = geometry => viewsOf.get(geometry)?.refs === 0;
 /** For a storage view's geometry, the geometry of the view it refreshes; otherwise null. */
 export const bundleGeometryBase = geometry => viewsOf.get(geometry)?.base?.geometry ?? null;
+function sameLayout(view, selected, vertexCount, instanced) {
+  return view.geometry.vertexCount === vertexCount && view.geometry.isInstancedBufferGeometry === instanced &&
+    view.selected.length === selected.length && selected.every(({name, shape}, i) => {
+      const last = view.selected[i];
+      return name === last.name && shape.length === last.shape.length && shape.every((value, j) => value === last.shape[j]);
+    });
+}
 /** True when `next` is a pure-CPU immutable view over the same bundle geometry
- * state, layout key, attribute owners and residency tokens as a retired `prev`.
+ * state, layout, attribute owners and residency tokens as a retired `prev`.
  * Zero live leases on `prev` proves no BundleGroup, queued render or sibling
  * draw can read `prev` again, so updating its GPU buffer in place is race-free. */
 export const isSameResidencyBundleReplacement = (prev, next) => {
   const a = viewsOf.get(prev), b = viewsOf.get(next);
-  if (!a || !b || a === b || a.refs !== 0 || a.base || b.base || a.state !== b.state || a.key !== b.key) return false;
-  if (a.selected.length !== b.selected.length) return false;
+  if (!a || !b || a === b || a.refs !== 0 || a.base || b.base || a.state !== b.state) return false;
+  // A range belongs to the recorded draw, not to the allocation. Keep the
+  // full key for view selection and compare layout alone on a range change.
+  if (a.key !== b.key && !sameLayout(a, b.selected, next.vertexCount, next.isInstancedBufferGeometry)) return false;
   for (let i = 0; i < a.selected.length; i++) {
     const sa = a.selected[i], sb = b.selected[i];
     if (sa.gpu || sb.gpu || sa.name !== sb.name || sa.owner !== sb.owner || sa.generation.residency !== sb.generation.residency)
@@ -326,6 +335,20 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           // including edited components outside the requested component span.
           record.rangeItemSize = source.rangeItemSize;
         }
+        // Dynamic usage requests a fresh read even at the same version, often
+        // once for shadows and again for color. Share a capture only after
+        // proving every byte still matches at this upload point.
+        if (!first && !ranges.length && source.usage === three.DynamicDrawUsage &&
+            source.array instanceof Float32Array && source.array.byteLength >= 16 * 1024) {
+          const last = record.generation.array;
+          const prev = new Int32Array(last.buffer, last.byteOffset, last.length);
+          const next = new Int32Array(source.array.buffer, source.array.byteOffset, source.array.length);
+          if (firstChangedWord(prev, next, 0, next.length) === next.length) {
+            record.version = source.owner.version;
+            record.renderId = renderId;
+            continue;
+          }
+        }
         const array = first || ranges.length === 0 ? source.array.slice() : record.generation.array.slice();
         if (!first && ranges.length) {
           for (const {start, count} of ranges) {
@@ -364,12 +387,8 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     let key;
     for (const variant of state.variants.values()) {
       const prior = variant.geometry;
-      if (prior.vertexCount !== vertexCount || prior.isInstancedBufferGeometry !== instanced ||
-          prior.drawRange.start !== start || prior.drawRange.count !== count || selection.length !== variant.selected.length) continue;
-      if (selection.every(({name, shape}, i) => {
-        const last = variant.selected[i];
-        return name === last.name && shape.length === last.shape.length && shape.every((value, j) => value === last.shape[j]);
-      })) { key = variant.key; break; }
+      if (prior.drawRange.start === start && prior.drawRange.count === count &&
+          sameLayout(variant, selection, vertexCount, instanced)) { key = variant.key; break; }
     }
     key ??= JSON.stringify([selection.map(source => [source.name, ...source.shape]), start, count, instanced, vertexCount]);
     const previous = state.variants.get(key);

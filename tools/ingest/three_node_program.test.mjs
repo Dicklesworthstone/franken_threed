@@ -86,6 +86,28 @@ test(`${Material.name} retains ordinary scene draws, with live uniforms and sour
   assert.equal(keys, 2, 'source comparison and replacement both run');
 });
 
+test('a retained physical draw checks the light graph without copying the material again', t => {
+  const {owner, renderer, object, context} = rig(t);
+  let scans = 0;
+  const material = object.material = new Proxy(new THREE.MeshPhysicalMaterial(), {
+    ownKeys(source) { scans++; return Reflect.ownKeys(source); },
+  });
+  const lights = [new THREE.DirectionalLight()];
+  Object.assign(context, {material, lights, sourceLightsNode: N.lights(lights), scenePMREM: null});
+  function draw() {
+    context.frameId = context.renderId = ++renderer.info.calls;
+    const descriptor = owner.compile(material, object, context);
+    return owner.captureDraw(descriptor, {...context, retained: owner.retainedHit});
+  }
+  draw(); scans = 0;
+  material.roughness = .375;
+  assert.ok(floats(draw().uniforms).includes(.375));
+  assert.equal(owner.retainedHit, true);
+  assert.equal(scans, 1, 'only the live material key is scanned');
+  material.lightsNode = N.vec3(1);
+  assert.throws(draw, {code: 'THREE_NODE_PROGRAM_GRAPH'});
+});
+
 for (const Material of [THREE.SpriteMaterial, THREE.SpriteNodeMaterial])
 for (const perspective of [false, true]) test(`${Material.name} retains authored sprite WGSL and live billboard uniforms with perspective=${perspective}`, t => {
   const f = rig(t), material = new Material(), object = new THREE.Sprite(material);

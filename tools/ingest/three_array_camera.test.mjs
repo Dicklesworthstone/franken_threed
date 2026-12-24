@@ -66,7 +66,9 @@ const flush = async r => { while (r._drain) await r._drain; };
 const snapshots = d => d.snapshots.flat().filter(s => s.streams.has(0));
 function packet(draw) {
   const group = draw.groups.get(0), buffer = group.group.entries[0].resource.buffer;
-  const bytes = draw.contents.get(buffer), offset = group.offsets[0] ?? 0;
+  const bytes = draw.contents.get(buffer), layout = group.group.layout.entries[0].buffer;
+  const offset = layout.type === 'read-only-storage' ?
+    draw.args[draw.indexed ? 4 : 3] * layout.minBindingSize : group.offsets[0] ?? 0;
   return new Float32Array(bytes.buffer, bytes.byteOffset + offset);
 }
 const color = draw => Array.from(packet(draw).slice(16, 19));
@@ -82,16 +84,29 @@ test('ArrayCamera submits objects then views, with one clear and immutable child
   assert.deepEqual(draws.map(color), [[1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, 1]]);
   for (let i = 0; i < draws.length; i++)
     assert.deepEqual(packet(draws[i]).slice(0, 16), matrix(camera.cameras[i % 2], i < 2 ? red : blue));
-  assert.deepEqual(drawPasses(h.device).map(p => p.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1],
+  assert.deepEqual(draws.map(draw => draw.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1],
     [0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
   assert.equal(h.device.passes.filter(p => p.desc.colorAttachments[0].loadOp === 'clear').length, 1);
   assert.equal(h.device.passes.filter(p => p.desc.depthStencilAttachment.depthLoadOp === 'clear').length, 1);
-  assert.ok(drawPasses(h.device).every(p => p.desc.colorAttachments[0].loadOp === 'load'));
+  assert.equal(h.device.passes.length, 1);
   assert.equal(h.acquired(), 1); assert.equal(h.renderer.info.f3d.presentedRenders, 1);
   assert.equal(h.renderer.info.render.drawCalls, 4); assert.equal(h.renderer.info.f3d.nativeDrawCalls, 4);
 });
 
-test('opt-in native batches preserve each disjoint child’s layer-selected uniform bytes and order', async t => {
+test('observing bundle execution retains the individual fixed camera passes', async t => {
+  const h = fixture(), scene = new T.Scene(), camera = cameras();
+  t.after(() => h.renderer.dispose());
+  mesh(scene, 0xff0000, 1);
+  await h.renderer.compileAsync(scene, camera);
+  const backend = h.renderer.backend, original = backend.addBundle;
+  let calls = 0;
+  backend.addBundle = function (...args) { calls++; return original.apply(this, args); };
+  await h.renderer.renderAsync(scene, camera);
+  assert.equal(calls, 2);
+  assert.deepEqual(snapshots(h.device).map(draw => draw.viewport[0]), [0, 30]);
+});
+
+test('one native pass preserves layer-selected bytes in source order and opt-in disjoint order', async t => {
   const scene = new T.Scene(), camera = cameras();
   camera.layers.enable(1); camera.cameras[1].layers.enable(1);
   for (const [i, color] of [0xff0000, 0x00ff00, 0x0000ff].entries()) {
@@ -124,11 +139,21 @@ test('opt-in native batches preserve each disjoint child’s layer-selected unif
     assert.ok(blocks.length);
     return blocks;
   };
-  const reference = snapshots(await render(false)).map(bytes), grouped = await render(true);
-  assert.deepEqual(drawPasses(grouped).map(p => p.viewport), [[0, 0, 60, 80, 0, 1], [60, 0, 60, 80, 0, 1]]);
+  const separate = await render(false), reference = snapshots(separate).map(bytes);
+  const ordered = await render(), grouped = await render(true);
+  const left = [0, 0, 60, 80, 0, 1], right = [60, 0, 60, 80, 0, 1];
+  assert.equal(separate.passes.length, 6);
+  assert.equal(ordered.passes.length, 1);
+  assert.equal(grouped.passes.length, 1);
+  assert.deepEqual(snapshots(ordered).map(draw => draw.viewport), [left, right, right, left, right]);
+  assert.deepEqual(snapshots(ordered).map(bytes), reference);
+  assert.deepEqual(snapshots(grouped).map(draw => draw.viewport), [left, left, right, right, right]);
   assert.deepEqual(snapshots(grouped).map(bytes), [0, 3, 1, 2, 4].map(i => reference[i]));
   camera.cameras[1].viewport.x = 29.5; // A single physical pixel overlaps.
-  assert.deepEqual(snapshots(await render(true)).map(bytes), reference);
+  const overlap = await render(true);
+  assert.equal(overlap.passes.length, 1);
+  assert.deepEqual(snapshots(overlap).map(bytes), reference);
+  assert.deepEqual(snapshots(overlap).map(draw => draw.viewport[0]), [0, 59, 59, 0, 59]);
   camera.cameras[1].viewport = undefined;
   assert.equal(drawPasses(await render(true)).length, 5);
 });
@@ -146,12 +171,14 @@ test('default sRGB output converts the two child views once after resolving thei
     assert.deepEqual(packet(draws[i]).slice(0, 16), matrix(camera.cameras[i % 2], i < 2 ? red : blue));
   // The r186 working target copies xyzw from the canvas. The canvas keeps
   // its own depth range for the final output quad.
-  assert.deepEqual(passes.map(p => p.viewport), [
+  assert.deepEqual(draws.map(draw => draw.viewport), [
     [0, 0, 60, 80, 0, 1], [60, 0, 60, 80, 0, 1],
     [0, 0, 60, 80, 0, 1], [60, 0, 60, 80, 0, 1], [0, 0, 120, 80, .2, .8],
   ]);
   const attachments = passes.map(p => p.desc.colorAttachments[0]);
-  assert.ok(attachments.slice(0, 4).every(a => a.view.texture.sampleCount === 4 && !a.view.texture.swapchain));
+  assert.equal(attachments.length, 2);
+  assert.equal(attachments[0].view.texture.sampleCount, 4);
+  assert.ok(!attachments[0].view.texture.swapchain);
   const resolved = h.device.passes.at(-2).desc.colorAttachments[0].resolveTarget.texture;
   assert.equal(resolved.sampleCount, 1);
   const sampled = [...draws.at(-1).groups.values()].flatMap(({group}) => group.entries)
@@ -204,16 +231,16 @@ test('canvas child viewports use DPR and depth range; render-target viewports re
   camera.cameras[0].viewport.set(1.4, 2.4, 20.6, 15.6); camera.cameras[1].viewport.set(30, 10, 25, 25);
   h.renderer.setViewport(0, 0, 60, 40, .2, .8);
   await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
-  assert.deepEqual(drawPasses(h.device).map(p => p.viewport), [[2, 4, 41, 31, .2, .8], [60, 20, 50, 50, .2, .8]]);
+  assert.deepEqual(snapshots(h.device).map(draw => draw.viewport), [[2, 4, 41, 31, .2, .8], [60, 20, 50, 50, .2, .8]]);
   const target = new T.RenderTarget(100, 70); h.renderer.setRenderTarget(target);
   t.after(() => target.dispose());
   await h.renderer.compileAsync(scene, camera); const offset = h.device.passes.length; h.renderer.render(scene, camera);
-  assert.deepEqual(h.device.passes.slice(offset).filter(p => p.draws.length).map(p => p.viewport),
+  assert.deepEqual(h.device.passes.slice(offset).flatMap(p => p.draws.map(draw => draw.viewport)),
     [[1, 2, 20, 15, 0, 1], [30, 10, 25, 25, 0, 1]]);
   assert.deepEqual(h.renderer.getViewport(new T.Vector4()).toArray(), [0, 0, 60, 40]);
   target.viewport.minDepth = .125; target.viewport.maxDepth = .875;
   const next = h.device.passes.length; h.renderer.render(scene, camera);
-  assert.deepEqual(h.device.passes.slice(next).filter(p => p.draws.length).map(p => p.viewport),
+  assert.deepEqual(h.device.passes.slice(next).flatMap(p => p.draws.map(draw => draw.viewport)),
     [[1, 2, 20, 15, .125, .875], [30, 10, 25, 25, .125, .875]]);
 });
 
@@ -233,7 +260,7 @@ test('deferred renders retain call-time child identities, matrices, layers, and 
   const draws = snapshots(h.device); assert.equal(draws.length, 3);
   for (let i = 0; i < 2; i++) assert.deepEqual(packet(draws[i]).slice(0, 16), firstMatrices[i]);
   assert.deepEqual(packet(draws[2]).slice(0, 16), matrix(second.cameras[1], object));
-  assert.deepEqual(drawPasses(h.device).map(p => p.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1], [2, 3, 25, 30, 0, 1]]);
+  assert.deepEqual(draws.map(draw => draw.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1], [2, 3, 25, 30, 0, 1]]);
   assert.equal(h.renderer.info.f3d.presentedRenders, 2);
 });
 
@@ -301,8 +328,8 @@ test('texture backgrounds draw through each child viewport after the single scis
   h.renderer.setScissor(5, 4, 45, 30); h.renderer.setScissorTest(true);
   await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
   const backgrounds = drawPasses(h.device);
-  assert.equal(backgrounds.length, 2);
-  assert.deepEqual(backgrounds.map(p => p.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
+  assert.equal(backgrounds.length, 1);
+  assert.deepEqual(snapshots(h.device).map(draw => draw.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
   assert.ok(backgrounds.every(p => p.desc.colorAttachments[0].loadOp === 'load'));
   assert.ok(h.device.passes.every(p => p.scissor?.join(',') === '5,4,45,30'));
   assert.equal(h.device.passes.filter(p => p.desc.label?.endsWith('/scissor-clear')).length, 1);
@@ -328,12 +355,12 @@ test('background-only multisample arrays resolve the final child image to canvas
     await h.renderer.compileAsync(scene, camera); h.renderer.render(scene, camera);
     const passes = h.device.passes, final = passes.at(-1), color = final.desc.colorAttachments[0];
     const backgrounds = drawPasses(h.device);
-    assert.deepEqual(backgrounds.map(p => p.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
+    assert.deepEqual(snapshots(h.device).map(draw => draw.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
     assert.equal(color.view.texture.sampleCount, 4); assert.equal(color.resolveTarget.texture.sampleCount, 1);
     assert.equal(color.resolveTarget, passes[0].desc.colorAttachments[0].resolveTarget);
-    assert.equal(final, backgrounds[1], 'the second view resolves the combined image');
+    assert.equal(final, backgrounds[0], 'the single pass resolves both views');
     assert.equal(backgrounds[0].desc.colorAttachments[0].view.texture, color.view.texture);
-    assert.equal(color.loadOp, 'load'); assert.equal(final.desc.depthStencilAttachment.depthLoadOp, 'load');
+    assert.equal(color.loadOp, 'clear'); assert.equal(final.desc.depthStencilAttachment.depthLoadOp, 'clear');
     assert.equal(passes.filter(p => p.desc.colorAttachments[0].loadOp === 'clear').length, 1);
   }
 });

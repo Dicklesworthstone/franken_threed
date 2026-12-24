@@ -639,6 +639,14 @@ physical pixels on render targets. Color/depth/stencil clear once per render.
 Texture backgrounds respect child viewports and layers; 2D background UVs span
 the full target. Directional backgrounds retain their perspective-camera limit.
 
+Direct native draws with explicit child rectangles normally use one WebGPU
+pass. Viewport changes follow the captured draw order, including overlapping
+views and both sides of transparent materials. Equal uniform blocks can share
+a slice after a byte comparison. Observed pass operations, framebuffer copies,
+storage bindings and insufficient uniform capacity retain separate spans.
+Set `scene.batchDisjointViews: false` to exercise the original separate passes.
+An explicit `true` retains view-major order for proven disjoint batches.
+
 Each `render()`/`renderAsync()` captures the array's child identities, matrices,
 layers and viewports at call time, so deferred preparation cannot replace an
 earlier request's views with later camera edits. Public matrix and projection

@@ -13,7 +13,9 @@ const blended = record => record.alphaMode === 'BLEND' || record.blended === tru
 const nodeOffsets = binding => binding.offsets ?? (binding.offset === null ? [] : [binding.offset]);
 const fixedOffset = (command, index, stride) => command.uniformOffset ?? index * stride;
 function encodeAnimationNodeDraw(encoder, command, prior) {
-  if (!prior) encoder.setPipeline(command.pipeline);
+  // setPipeline retains the bound resources. Compare actual GPU handles
+  // and offsets even when adjacent draws use different pipelines.
+  if (prior?.pipeline !== command.pipeline) encoder.setPipeline(command.pipeline);
   for (let group = 0; group < command.nodeProgram.groups.length; group++) {
     const binding = command.nodeProgram.groups[group], offsets = nodeOffsets(binding);
     const previous = prior?.nodeProgram.groups[group];
@@ -49,8 +51,7 @@ function compatible(a, b) {
 /** Execute one already-selected physical command/run. Used by the backend's
  * observable draw operation and the direct path, with identical GPU bindings. */
 export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGroup, stride, instancing}, index, instances = 1, previous = null) {
-  if (command.nodeProgram) return encodeAnimationNodeDraw(encoder, command,
-    previous?.nodeProgram && previous.pipeline === command.pipeline ? previous : null);
+  if (command.nodeProgram) return encodeAnimationNodeDraw(encoder, command, previous?.nodeProgram ? previous : null);
   const {record, first, count, pipeline} = command;
   if (command.program) {
     encoder.setPipeline(pipeline);
@@ -109,7 +110,7 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
 }
 
 /** State never crosses a span, executeBundles, or an observed draw. Only
- * adjacent commands of the same kind and pipeline can share bindings. */
+ * adjacent commands of the same kind can share bindings. */
 export function encodeAnimationDraws(encoder, commands, length, parameters) {
   const {instancing, stride, start = 0, operations = null, onlyCullIndirect = false, drawViewports} = parameters;
   let calls = 0, previous = null, viewport = null;
@@ -130,7 +131,7 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
       encoder.setViewport(...viewport);
     }
     let instances = 1;
-    if (!command.nodeProgram && !command.program && !command.cullIndirect && instancing && command.instanceCount == null && !blended(command.record))
+    if (!drawViewports && !command.nodeProgram && !command.program && !command.cullIndirect && instancing && command.instanceCount == null && !blended(command.record))
       while (i + instances < end && compatible(command, commands[i + instances]) &&
           fixedOffset(commands[i + instances], i + instances, stride) === fixedOffset(command, i, stride) + instances * stride) instances++;
     if (operations && command.source && !operations.canEncodeDirectly?.()) {

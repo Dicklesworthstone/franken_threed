@@ -393,6 +393,30 @@ test('per-draw texture changes reuse matching groups without recompilation or co
   assert.equal(a[0].resource.dead, undefined); assert.equal(a[1].resource.dead, undefined);
 });
 
+test('sparse resource slots follow the selected handles across adjacent views', async t => {
+  const f = rig(t), program = texturedProgram(f);
+  program.groups[0].entries[0].binding = 17;
+  const record = await f.add([], {nodeProgram: program}), view = {}, sampler = {}, replacement = {};
+  const resources = sampled(view, sampler);
+  resources[0].binding = 17;
+  const stage = value => f.stage(record, [value], {nodeResources: resources});
+  const a = stage(1);
+  resources.reverse();
+  const b = stage(2);
+  resources[0].resource = replacement;
+  const c = stage(3);
+  resources[0].binding = 17;
+  assert.throws(() => stage(4), {code: 'ANIMATION_RENDER_VALUE'});
+  f.owner.prepare(); f.owner.write();
+  const [first, second, third] = [a, b, c].map(command => command.nodeProgram.groups[0].group);
+  assert.equal(first, second); assert.notEqual(first, third);
+  assert.deepEqual(first.entries.map(entry => entry.binding), [1, 2, 17]);
+  assert.equal(first.entries[0].resource, view);
+  assert.equal(third.entries[0].resource, replacement);
+  assert.equal(third.entries[2].resource, sampler);
+  assert.deepEqual([a, b, c].map(command => packet(command, 0)[0]), [1, 2, 3]);
+});
+
 test('resource packet mismatches fail before uniform staging or any GPU allocation/write', async t => {
   const f = rig(t, {maxDraws: 1}), record = await f.add([], {nodeProgram: texturedProgram(f)});
   const allocations = [f.buffers.length, f.bindGroups.length, f.writes.length];

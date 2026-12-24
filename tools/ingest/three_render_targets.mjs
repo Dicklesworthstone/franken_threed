@@ -313,10 +313,12 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
 export function inspectThreeRenderTarget(target, three, {cubeMipLevelCount = null, colorMipProfiles = null} = {}) {
   if (!three?.RenderTarget || !(target instanceof three.RenderTarget)) fail('SOURCE', 'Expected a source RenderTarget');
   if (!Array.isArray(target.textures) || !target.textures.length || target.textures.length > 8 ||
-      new Set(target.textures).size !== target.textures.length || target.texture !== target.textures[0])
+      target.textures.length > 1 && new Set(target.textures).size !== target.textures.length || target.texture !== target.textures[0])
     fail('SOURCE', 'Expected one to eight distinct target-owned color attachments');
   const colors = target.textures.map((texture, index) => inspectThreeRenderTargetColor(target, three, texture,
     cubeMipLevelCount, colorMipProfiles?.[index])), primary = colors[0];
+  if (colors.length === 1) return {...primary, colors, textures: [primary.texture], colorFormats: [primary.format],
+    colorMipLevelCounts: [primary.mipLevelCount], colorGenerateMipmaps: [primary.generateMipmaps]};
   if (colors.length > 1 && primary.webglCube)
     fail('UNSUPPORTED', 'WebGL cube targets require a single color attachment');
   if (colors.some(color => color.width !== primary.width || color.height !== primary.height))
@@ -368,7 +370,10 @@ export function inspectThreeRenderTargetMip(shape, mipLevel = 0, face = 0, {
     height: Math.max(1, Math.floor(shape.height / 2 ** mipLevel))};
 }
 
-function samplerDescriptor(texture, three, mipLevelCount) {
+// These enums belong to the pinned module. Texture parameters remain live
+// even when hundreds of draws share a single shadow target.
+const samplerTables = new WeakMap();
+function samplerTable(three) {
   const filters = new Map([[three.NearestFilter, 'nearest'], [three.LinearFilter, 'linear']]);
   const minification = new Map([
     [three.NearestFilter, ['nearest', 'linear', false]],
@@ -379,6 +384,12 @@ function samplerDescriptor(texture, three, mipLevelCount) {
     [three.LinearMipmapLinearFilter, ['linear', 'linear', true]],
   ]);
   const modes = new Map([[three.ClampToEdgeWrapping, 'clamp-to-edge'], [three.RepeatWrapping, 'repeat'], [three.MirroredRepeatWrapping, 'mirror-repeat']]);
+  const table = {filters, minification, modes};
+  samplerTables.set(three, table);
+  return table;
+}
+function samplerDescriptor(texture, three, mipLevelCount) {
+  const {filters, minification, modes} = samplerTables.get(three) ?? samplerTable(three);
   const magFilter = filters.get(texture.magFilter), min = minification.get(texture.minFilter);
   const addressModeU = modes.get(texture.wrapS), addressModeV = modes.get(texture.wrapT);
   const volume = texture.isData3DTexture === true || texture.is3DTexture === true, addressModeW = volume ? modes.get(texture.wrapR) : undefined;

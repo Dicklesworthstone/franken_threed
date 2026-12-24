@@ -63,6 +63,17 @@ const accounts = new WeakMap();
 // accepted one, a later update has nothing left to read, upload or validate.
 const immutableSources = new WeakSet();
 export function declareImmutableGeometrySource(geometry) { immutableSources.add(geometry); return geometry; }
+
+// Compare Int32 views of float data so signed zero and NaN payloads survive.
+// Both immutable capture and physical upload use this exact byte test.
+export function firstChangedWord(previous, next, start, end) {
+  while (start + 8 <= end && ((next[start] ^ previous[start]) | (next[start + 1] ^ previous[start + 1]) |
+    (next[start + 2] ^ previous[start + 2]) | (next[start + 3] ^ previous[start + 3]) |
+    (next[start + 4] ^ previous[start + 4]) | (next[start + 5] ^ previous[start + 5]) |
+    (next[start + 6] ^ previous[start + 6]) | (next[start + 7] ^ previous[start + 7])) === 0) start += 8;
+  while (start < end && next[start] === previous[start]) start++;
+  return start;
+}
 /** A ledger an owner (a source scene) shares with the residencies it creates.
  * Each residency charges every change of its bufferBytes and raises failed
  * once when it stops, so the owner can read the sum of its residencies' bytes
@@ -688,7 +699,15 @@ function createResidency(device, geometry, {
     record.lastUpload = ++stats.uploads;
     stats.uploadedBytes += bytes;
   }
-  function write(record, array, start, end, fullUpload = false) {
+  function uploadShadow(record, from, to, batch) {
+    const send = () => {
+      device.queue.writeBuffer(record.buffer, from, record.shadow, from, to - from);
+      uploaded(record, to - from);
+    };
+    if (batch) batch.push(send);
+    else native(send);
+  }
+  function write(record, array, start, end, fullUpload = false, batch = null) {
     if (record.divisor > 1) {
       if (start === end) return;
       const {stride, divisor, conversion, shadow} = record;
@@ -707,16 +726,14 @@ function createResidency(device, geometry, {
       }
       const from = Math.floor(start / stride) * stride * divisor * 4;
       const to = Math.ceil(end / stride) * stride * divisor * 4;
-      native(() => device.queue.writeBuffer(record.buffer, from, shadow, from, to - from));
-      uploaded(record, to - from);
+      uploadShadow(record, from, to, batch);
       return;
     }
     if (record.conversion) {
       if (end === start) return;
       const floats = new (record.conversion.integer ?? Float32Array)(record.shadow.buffer, start * 4, end - start), element = record.conversion.element;
       for (let i = start; i < end; i++) floats[i - start] = element(array[i]);
-      native(() => device.queue.writeBuffer(record.buffer, start * 4, record.shadow, start * 4, (end - start) * 4));
-      uploaded(record, (end - start) * 4);
+      uploadShadow(record, start * 4, end * 4, batch);
       return;
     }
     // Only the scene bridge owns these buffers exclusively. Public residency
@@ -737,25 +754,32 @@ function createResidency(device, geometry, {
         (next[end - 5] ^ previous[end - 5]) | (next[end - 6] ^ previous[end - 6]) |
         (next[end - 7] ^ previous[end - 7]) | (next[end - 8] ^ previous[end - 8])) === 0) end -= 8;
       while (start < end && next[end - 1] === previous[end - 1]) end--;
-      while (start + 8 <= end && ((next[start] ^ previous[start]) | (next[start + 1] ^ previous[start + 1]) |
-        (next[start + 2] ^ previous[start + 2]) | (next[start + 3] ^ previous[start + 3]) |
-        (next[start + 4] ^ previous[start + 4]) | (next[start + 5] ^ previous[start + 5]) |
-        (next[start + 6] ^ previous[start + 6]) | (next[start + 7] ^ previous[start + 7])) === 0) start += 8;
-      while (start < end && next[start] === previous[start]) start++;
+      start = firstChangedWord(previous, next, start, end);
     }
     const from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT;
-    if (to !== from) writeBytes(record, from, new Uint8Array(array.buffer, array.byteOffset + from, to - from));
+    if (to === from) return;
+    // The scene's immutable CPU generation already contains the full accepted
+    // image, including stale gaps. Even after trimming equal edges, it can be
+    // the read-only shadow. Never borrow public, padded or converted storage.
+    const captured = immutable && sceneOwnedBuffers && !sourceAttributeCallbacks && fullUpload &&
+      array instanceof Float32Array && array.byteLength === array.buffer.byteLength &&
+      array.byteLength === record.shadow.byteLength && ranges?.record !== record;
+    writeBytes(record, from, new Uint8Array(array.buffer, array.byteOffset + from, to - from), captured, batch);
   }
-  function writeBytes(record, from, bytes) {
-    record.shadow.set(bytes, from);
+  function writeBytes(record, from, bytes, captured = false, batch = null) {
+    if (captured) record.shadow = new Uint8Array(bytes.buffer);
+    else {
+      if (record.readonlyShadow) record.shadow = record.shadow.slice();
+      record.shadow.set(bytes, from);
+    }
+    record.readonlyShadow = captured;
     if (ranges?.record===record) {
       const span=64*ranges.step;
       ranges.lengths.fill(0,Math.floor(from/span),Math.ceil((from+bytes.byteLength)/span));
     }
     if (from === 0 && bytes.byteLength >= record.logicalBytes) record.shadowStale = false;
     const offset = Math.floor(from / 4) * 4, limit = align4(from + bytes.byteLength);
-    native(() => device.queue.writeBuffer(record.buffer, offset, record.shadow, offset, limit - offset));
-    uploaded(record, limit - offset);
+    uploadShadow(record, offset, limit, batch);
   }
   function writeAlignedWords(record, start, words, position) {
     const bytes = new Uint8Array(words.buffer, words.byteOffset, words.byteLength);
@@ -1191,7 +1215,9 @@ function createResidency(device, geometry, {
     const {nextShape, mapping} = plan;
     busy = true;
     try {
-      const nextRecords = new Map();
+      // The immutable plan maps each record exactly once. Stage all source
+      // reads first, scope only the queue writes, then notify source listeners.
+      const nextRecords = new Map(), batch = mapping.size > 1 ? [] : null;
       for (const [newOwner, {record, entry, sameArray}] of mapping) {
         // New positions can share immutable indices, normals, colors and UVs.
         // The plan already compared the GPU conversion for each source array.
@@ -1199,10 +1225,13 @@ function createResidency(device, geometry, {
         const array = entry.array;
         if ((!sameArray || record.shadowStale) &&
             (array instanceof Float32Array && array.byteLength >= 64 * 1024 || !arrayMatchesShadow(array, record)))
-          write(record, array, 0, array.length, true);
+          write(record, array, 0, array.length, true, batch);
         record.version = newOwner.version;
         nextRecords.set(newOwner, record);
       }
+      if (batch?.length) native(() => {
+        for (let i = 0; i < batch.length; i++) batch[i]();
+      });
       records = nextRecords;
       detachListener();
       geometry = nextGeometry;
@@ -1440,6 +1469,12 @@ export function createGpuProgramGeometry(device, geometry, programAttributes, op
   const handle = createResidency(device, geometry, {...options, sourceAttributeCallbacks: attributeTypes === 'webgl'},
     describeProgram(programAttributes, attributeTypes, options?.topology, options?.privateAttribute), range, programStates);
   return handle;
+}
+// Source identity survives a residency release. Looking it up must not read
+// live draw ranges or require an uploaded snapshot during preparation.
+export function programGeometrySource(handle, device) {
+  const state = programStates.get(handle);
+  return state && state.device === device ? state.geometry : null;
 }
 /** Program-geometry snapshot: buffers/layouts plus GL's missing constant locations. */
 export function programGeometrySnapshot(handle, device) {

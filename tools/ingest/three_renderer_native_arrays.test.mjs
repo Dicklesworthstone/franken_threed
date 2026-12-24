@@ -44,7 +44,7 @@ function fixture(t, parameters = {}) {
 const draws = device => device.snapshots.flat().filter(draw => draw.streams.has(0));
 const native = device => draws(device).filter(draw => draw.pipeline.vertex.entryPoint === 'main');
 const arrayDraws = device => native(device).filter(draw => draw.pipeline.vertex.module.code.includes('u_cameraIndex'));
-const viewports = device => device.passes.filter(pass => pass.draws.some(draw => draw.streams.has(0))).map(pass => pass.viewport);
+const viewports = device => draws(device).map(draw => draw.viewport);
 function block(draw, name, Type = Float32Array) {
   const code = draw.pipeline.vertex.module.code + '\n' + draw.pipeline.fragment.module.code;
   const match = new RegExp('@binding\\(\\s*(\\d+)\\s*\\)\\s*@group\\(\\s*(\\d+)\\s*\\)\\s*var<uniform>\\s+' + name + '\\s*:').exec(code);
@@ -199,6 +199,77 @@ test('queued target depths are captured before scene callbacks, including inheri
   ]);
 });
 
+test('preparing a new mesh keeps a changing neighbor’s retired vertex and index buffers', async t => {
+  const f = fixture(t), moving = f.mesh('moving');
+  moving.frustumCulled = false;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const first = arrayDraws(f.device)[0], position = moving.geometry.attributes.position;
+  position.setX(0, -.25); position.needsUpdate = true;
+  f.mesh('new').renderOrder = 1;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const submitted = arrayDraws(f.device), second = submitted[2];
+  assert.equal(submitted.length, 6);
+  const x = draw => new Float32Array(draw.contents.get(draw.streams.get(0)).buffer)[0];
+  assert.deepEqual(submitted.slice(0, 4).map(x), [-.5, -.5, -.25, -.25]);
+  assert.equal(first.streams.get(0), second.streams.get(0));
+  assert.equal(first.index.buffer, second.index.buffer);
+  assert.notEqual(first.streams.get(0), submitted[4].streams.get(0));
+});
+
+test('an upload with a new draw range keeps the buffers and renders each captured interval', async t => {
+  const f = fixture(t), mesh = f.mesh(), geometry = mesh.geometry;
+  mesh.frustumCulled = false;
+  geometry.setDrawRange(3, 3);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  geometry.attributes.position.setX(0, -.25);
+  geometry.attributes.position.needsUpdate = true;
+  geometry.setDrawRange(0, 6);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const submitted = arrayDraws(f.device);
+  assert.deepEqual(submitted.map(draw => draw.args.slice(0, 3)), [[3, 1, 3], [3, 1, 3], [6, 1, 0], [6, 1, 0]]);
+  const buffer = submitted[0].streams.get(0);
+  assert.equal(submitted[2].streams.get(0), buffer);
+  assert.equal(submitted[2].index.buffer, submitted[0].index.buffer);
+  assert.deepEqual(submitted.map(draw => new Float32Array(draw.contents.get(buffer).buffer)[0]), [-.5, -.5, -.25, -.25]);
+});
+
+test('multiple materials sharing a native vertex allocation follow every replacement', async t => {
+  const f = fixture(t), first = f.mesh(), second = f.mesh();
+  first.frustumCulled = second.frustumCulled = false;
+  second.geometry.dispose();
+  second.geometry = first.geometry;
+  const position = first.geometry.attributes.position;
+  for (let i = 0; i < 4; i++) {
+    position.setX(0, i);
+    position.needsUpdate = true;
+    await f.renderer.renderAsync(f.scene, f.camera);
+  }
+  const submitted = arrayDraws(f.device);
+  assert.equal(submitted.length, 16);
+  const buffer = submitted[0].streams.get(0);
+  assert.equal(new Set(submitted.map(draw => draw.streams.get(0))).size, 1);
+  assert.equal(f.device.writes.filter(write => write.buffer === buffer).length, 4);
+  assert.deepEqual(submitted.map(draw => new Float32Array(draw.contents.get(buffer).buffer)[0]),
+    [0, 1, 2, 3].flatMap(value => Array(4).fill(value)));
+});
+
+test('an expanded native pass can grow beyond the initial 256 uniform slots', async t => {
+  const f = fixture(t);
+  for (let i = 2; i < 8; i++) {
+    const child = f.camera.cameras[0].clone();
+    child.viewport = new T.Vector4(i, 0, 30, 40);
+    f.camera.cameras.push(child);
+  }
+  const mesh = f.mesh();
+  mesh.frustumCulled = false;
+  for (let i = 1; i < 33; i++) f.scene.add(mesh.clone());
+  await f.renderer.compileAsync(f.scene, f.camera);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(f.device.passes.length, 1);
+  assert.deepEqual(indices(f.device), Array.from({length: 264}, (_, i) => i % 8));
+  assert.equal(f.renderer.info.f3d.nativeDrawCalls, 264);
+});
+
 test('camera count changes rebuild source array layouts without invalidating queued packets', async t => {
   const f = fixture(t); f.mesh().frustumCulled = false;
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
@@ -254,23 +325,27 @@ test('XR, multiview, nested arrays and cold bundle child viewports keep explicit
   }
 });
 
-test('native array views retain multisample attachments until the source pass finishes', async t => {
+for (const observed of [false, true]) test(`native array multisample stores with ${observed ? 'observed' : 'direct'} passes`, async t => {
   const f = fixture(t), target = new T.RenderTarget(60, 40, {samples: 4, stencilBuffer: true});
   t.after(() => target.dispose());
   target.storeMultisampledColorBuffer = target.storeMultisampledDepthBuffer = target.storeMultisampledStencilBuffer = false;
   f.renderer.setRenderTarget(target); f.renderer.autoClear = false;
   f.renderer.setClearDepth(.25); f.renderer.setClearStencil(5);
   f.scene.background = new T.Color(.125, .25, .5); f.mesh();
+  const backend = f.renderer.backend, begin = backend.beginRender;
+  let calls = 0;
+  if (observed) backend.beginRender = function (...args) { calls++; return begin.apply(this, args); };
   await f.renderer.init(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   const passes = f.device.passes;
-  assert.equal(passes.length, 4, 'one clear, two view draws, and the final discard');
-  assert.deepEqual(passes.map(pass => pass.draws.filter(draw => draw.streams.has(0)).length), [0, 1, 1, 0]);
+  assert.equal(passes.length, observed ? 4 : 1);
+  assert.equal(calls, observed ? 4 : 0);
+  assert.deepEqual(passes.map(pass => pass.draws.filter(draw => draw.streams.has(0)).length), observed ? [0, 1, 1, 0] : [2]);
   const stores = pass => [pass.desc.colorAttachments[0].storeOp,
     pass.desc.depthStencilAttachment.depthStoreOp, pass.desc.depthStencilAttachment.stencilStoreOp];
-  assert.deepEqual(passes.map(stores), [
+  assert.deepEqual(passes.map(stores), observed ? [
     ['store', 'store', 'store'], ['store', 'store', 'store'], ['store', 'store', 'store'],
     ['discard', 'discard', 'discard'],
-  ]);
+  ] : [['discard', 'discard', 'discard']]);
   const first = passes[0].desc;
   assert.equal(first.colorAttachments[0].loadOp, 'clear');
   assert.deepEqual(first.colorAttachments[0].clearValue, {r: .125, g: .25, b: .5, a: 1});

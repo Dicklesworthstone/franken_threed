@@ -2504,7 +2504,7 @@ const RENDER_FRAME_KEYS = new Set([
   "viewProjection", "draws", "receiverPlanes", "loadOp", "loadOps", "storeOp", "depthLoadOp", "depthStoreOp",
   "clearColor", "clearColors", "clearDepth",
   "stencilLoadOp", "stencilStoreOp", "clearStencil", "clearStencilMask",
-  "clearAttachmentsBeforeScissor", "viewport", "drawViewports", "scissor", "lighting", "shadow", "hizCull",
+  "clearAttachmentsBeforeScissor", "viewport", "drawViewports", "drawViewProjections", "scissor", "lighting", "shadow", "hizCull",
   "environment", "fog", "aerialPerspective", "mipLodBias", "renderBundles", "clippingPlanes", "occlusion", "timestamp", "operations",
 ]);
 /** A private 16-byte clearcoat material snapshot. No GPU work or source ownership.
@@ -4452,6 +4452,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         clearAttachmentsBeforeScissor = false,
         viewport = null,
         drawViewports,
+        drawViewProjections,
         scissor = null,
         lighting = null,
         shadow = null,
@@ -4521,6 +4522,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           fail("ANIMATION_RENDER_OPTIONS", "Per-draw viewports require one viewport per direct draw");
         for (const value of drawViewports) validateViewport(value);
       }
+      if (drawViewProjections !== undefined && (!drawViewports || !Array.isArray(drawViewProjections) ||
+          drawViewProjections.length !== draws.length || fogInput !== null))
+        fail("ANIMATION_RENDER_OPTIONS", "Per-draw projections require one unfogged view per direct draw");
       if (scissor !== null) {
         array(scissor, 4, "Scissor");
         for (const v of scissor) integer(v, 0, 0xffffffff, "scissor component");
@@ -4650,8 +4654,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         usedCommands = i + 1;
         command.source = input?.source;
         command.cullIndirect = null;
-        if (drawViewports && !programRecord?.nodeProgram)
-          fail("ANIMATION_RENDER_OPTIONS", "Per-draw viewports require native node draws");
+        if (drawViewports && (drawViewProjections ? programRecord?.nodeProgram || programRecord?.program ||
+            programRecord?.lit : !programRecord?.nodeProgram))
+          fail("ANIMATION_RENDER_OPTIONS", "Viewports require native node draws or unlit draws with per-view projections");
         if (programRecord?.nodeProgram) {
           keys(input, ["mesh", "first", "count", "instanceCount", "firstInstance", "nodeUniforms", "nodeResources", "nodeIndirect", "frontFaceCW", "nodeRangeCaptured", "source"], "node program draw");
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
@@ -4659,7 +4664,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             fail("ANIMATION_RENDER_OPTIONS", "nodeRangeCaptured must be boolean");
           command.program = null;
           command.firstInstance = 0;
-          nodePrograms.stage(programRecord, input, command);
+          nodePrograms.stage(programRecord, input, command, drawViewports !== undefined);
           dependencies.add(programRecord.gpu);
           continue;
         }
@@ -4755,13 +4760,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             staged.set(array(input.motionClip.previous, 16, "Previous unjittered clip"), start + 16);
           } else staged.fill(0, start, start + 32);
         }
+        const projection = drawViewProjections ? array(drawViewProjections[i], 16, "Draw projection") : viewProjection;
         for (let column = 0; column < 4; column++)
           for (let row = 0; row < 4; row++) {
             const value =
-              viewProjection[row] * world[column * 4] +
-              viewProjection[4 + row] * world[column * 4 + 1] +
-              viewProjection[8 + row] * world[column * 4 + 2] +
-              viewProjection[12 + row] * world[column * 4 + 3];
+              projection[row] * world[column * 4] +
+              projection[4 + row] * world[column * 4 + 1] +
+              projection[8 + row] * world[column * 4 + 2] +
+              projection[12 + row] * world[column * 4 + 3];
             if (!Number.isFinite(Math.fround(value)))
               fail("ANIMATION_RENDER_VALUE", "Clip matrix overflows f32");
             staged[offset + column * 4 + row] = value;

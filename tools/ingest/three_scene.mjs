@@ -30,7 +30,7 @@ import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createSurfaceBackdrop} from './visual_preset.mjs';
 import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
-  instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,
+  instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,programGeometrySource,
   canReplaceImmutableProgramGeometry,replaceImmutableProgramGeometry,createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
 import {evaluateSssActivation} from './gpu_penner_sss.mjs';
@@ -539,6 +539,24 @@ function nativeViewPass(draws,batches,capacity,pixelRatio,viewport){
     expanded.push({...draw,nodeUniforms:view.uniforms});drawViewports.push(physical);
   }
   return {draws:expanded,drawViewports,renderBundles:false};
+}
+
+// Unlit fixed meshes carry their entire camera dependence in the packed clip
+// matrix. Keep sprites, per-view fog, lights and other receivers on spans.
+function unlitViewPass(draws,views,sourceLayers){
+  if(!draws.length||views.some(v=>v.fog||!v.viewport?.[2]||!v.viewport[3])||
+     draws.some(({source:item,receiveShadow,receiveEnvironment})=>!item||item.nodeProgram||item.program||
+       item.object.isSprite||receiveShadow||receiveEnvironment||item.desc.some(d=>d.options.shading!=='unlit')))return null;
+  const expanded=[],drawViewports=[],drawViewProjections=[];
+  let sourceCount=0,previous;
+  for(const draw of draws){
+    for(const view of views)if(sourceLayers(draw.source.object,view.camera)){
+      expanded.push(draw);drawViewports.push(view.viewport);drawViewProjections.push(view.viewProjection);
+      if(previous!==draw.source)sourceCount++;
+    }
+    previous=draw.source;
+  }
+  return {draws:expanded,drawViewports,drawViewProjections,renderBundles:false,sourceCount};
 }
 
 export async function createGpuThreeScene(device,scene,{
@@ -2310,6 +2328,20 @@ export async function createGpuThreeScene(device,scene,{
     }
     return found;
   }
+  // Native bindings (including retired siblings) share one authoritative
+  // source per allocation. A replacement needn't walk the entire scene.
+  function bindingSource(entry){
+    return entry.nodeProgram?programGeometrySource(entry.programGeometry,device):entry.programSource;
+  }
+  function replacementBinding(records,desc,targetSource,geometryKey){
+    return records?.find(e=>{
+      if(e.mesh.disposed||!e.nodeProgram||!e.programGeometry||!same(e.structural,desc.structural))return false;
+      const source=bindingSource(e);
+      return (geometryKey===undefined||programGeometries.get(source)?.get(geometryKey)===e.programGeometry)&&
+        isSameResidencyBundleReplacement(source,targetSource)&&canMoveProgramGeometry(source,targetSource,e.programGeometry)&&
+        canReplaceImmutableProgramGeometry(e.programGeometry,device,targetSource);
+    });
+  }
   function commitProgramGeometryReplacement(gpu,oldSource,targetSource){
     if(!replaceImmutableProgramGeometry(gpu,device,targetSource))
       fail('PREPARE','Prepare the captured native node program before drawing it');
@@ -2320,8 +2352,6 @@ export async function createGpuThreeScene(device,scene,{
       for(const [k,g] of [...oldMap])if(g===gpu){oldMap.delete(k);targetMap.set(k,gpu);}
       if(!oldMap.size)programGeometries.delete(oldSource);
     }
-    for(const entry of entries)if(entry.programGeometry===gpu)entry.programSource=targetSource;
-    for(const entry of retired.keys())if(entry.programGeometry===gpu)entry.programSource=targetSource;
   }
   function nativeDrawBinding(packet,planned=null){
     // A recorded bundle preserves its frozen program and raster selection.
@@ -2330,11 +2360,11 @@ export async function createGpuThreeScene(device,scene,{
     const source=packet.binding,targetSource=source.programGeometry??source.geometry;
     const cached=packet.nodeBundle&&nativeBundleBindings.get(source),entry=cached?.binding;
     const current=entry&&entry.key===packet.object&&entry.material===packet.material&&
-      !entry.mesh.disposed&&entry.programSource===targetSource&&cached.materialState?.epoch===entry.structural[0];
+      !entry.mesh.disposed&&bindingSource(entry)===targetSource&&cached.materialState?.epoch===entry.structural[0];
     const desc=current?cached.desc:nodeDescription(source);
     const records=current?null:lookup.get(packet.object)?.get(packet.material);
     let binding=current?entry:records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
-      e.programSource===targetSource&&same(e.structural,desc.structural));
+      bindingSource(e)===targetSource&&same(e.structural,desc.structural));
     if(binding){
       if(planned?.has(binding.programGeometry)&&planned.get(binding.programGeometry).targetSource!==targetSource)
         fail('PREPARE','Prepare the captured native node program before drawing it');
@@ -2351,27 +2381,30 @@ export async function createGpuThreeScene(device,scene,{
       return match;
     }
     if(planned){
-      binding=records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&e.programGeometry&&same(e.structural,desc.structural)&&
-        isSameResidencyBundleReplacement(e.programSource,targetSource)&&
-        canMoveProgramGeometry(e.programSource,targetSource,e.programGeometry)&&
-        canReplaceImmutableProgramGeometry(e.programGeometry,device,targetSource));
+      binding=replacementBinding(records,desc,targetSource);
       if(binding){
         const existing=planned.get(binding.programGeometry);
         if(existing){
           if(existing.targetSource!==targetSource)
             fail('PREPARE','Prepare the captured native node program before drawing it');
-        }else planned.set(binding.programGeometry,{oldSource:binding.programSource,targetSource});
+        }else planned.set(binding.programGeometry,{oldSource:bindingSource(binding),targetSource});
         return {desc,binding};
       }
     }
     fail('PREPARE','Prepare the captured native node program before drawing it');
+  }
+  function nativeDrawDemand({draws}){
+    if(batchDisjointViews===false||!draws[0]?.nodeViews)return draws.length;
+    let count=0;
+    for(const draw of draws)count+=draw.nodeViews?.length??1;
+    return Math.max(count,draws.length);
   }
   function assertNativePrepared(nodeFrame){
     live();
     // Preparation is retryable only before resource transactions. In
     // particular, borrowed framebuffer destinations terminalize callback
     // failures because those callbacks may already have submitted GPU writes.
-    if(nodeFrame.draws.length>preparedNodeDraws&&preparedNodeDraws<maxNodeDraws)
+    if(preparedNodeDraws<maxNodeDraws&&nativeDrawDemand(nodeFrame)>preparedNodeDraws)
       fail('PREPARE','Reserve uniform pages for the larger native pass');
     const planned=new Map();
     for(const packet of nodeFrame.draws)nativeDrawBinding(packet,planned);
@@ -2481,7 +2514,7 @@ export async function createGpuThreeScene(device,scene,{
     for(const entry of entries)if(!drawn.has(entry)&&!retired.has(entry))kept.push([entry,1]);
     // A storage view drawn now replaces its base view's draws for good.
     const replaced=new Set();
-    for(const entry of next){const base=bundleGeometryBase(entry.programSource);if(base)replaced.add(base);}
+    for(const entry of next){const base=bundleGeometryBase(bindingSource(entry));if(base)replaced.add(base);}
     // Composer ping-pong inputs and multi-use blur targets alternate two
     // immutable bindings on one private quad. Keep just the preceding draw
     // when it shares the same geometry and layout. Lookup still checks the
@@ -2492,7 +2525,7 @@ export async function createGpuThreeScene(device,scene,{
       (quad&&age===1&&entries.length===1&&entry.programGeometry===quad.programGeometry&&entry.signature===quad.signature))&&
       entry.programGeometry&&entry.passVariant!==true&&entry.direct!==true&&
       // A source its bundle owner retired (replaced attributes) is never drawn again.
-      !entry.mesh.disposed&&age<=RETAIN_PREPARES&&!isRetiredBundleGeometry(entry.programSource)&&!replaced.has(entry.programSource))
+      !entry.mesh.disposed&&age<=RETAIN_PREPARES&&!isRetiredBundleGeometry(bindingSource(entry))&&!replaced.has(bindingSource(entry)))
       .sort((a,b)=>a[1]-b[1]);
     const gpus=new Set(next.map(e=>e.programGeometry).filter(Boolean));
     let bytes=sumBytes(0,geometries.values());for(const gpu of gpus)bytes+=gpu.bufferBytes;
@@ -2568,10 +2601,10 @@ export async function createGpuThreeScene(device,scene,{
       pendingTextures=new WeakSet();pmremRequests=new Set();cubeRequests=new Set();sceneRequests=new Set();
       let owned;
       owned=scanWithShadowRoute();
-      // A native packet consumes one slot per submission. ArrayCamera views
-      // submit separately. Grow before resource effects, never inside a draw.
+      // Each captured child can need a distinct slot in the same submission.
+      // Grow before resource effects, never inside a draw.
       // compileAsync can register all bindings with an empty draw list.
-      const demand=passNodeFrame?Math.max(1,passNodeFrame.draws.length):0;
+      const demand=passNodeFrame?Math.max(1,nativeDrawDemand(passNodeFrame)):0;
       if(demand>preparedNodeDraws&&preparedNodeDraws<maxNodeDraws){
         const count=Math.min(maxNodeDraws,Math.max(256,2**Math.ceil(Math.log2(demand))));
         await prepareNodeDraws(count);live();
@@ -2622,6 +2655,15 @@ export async function createGpuThreeScene(device,scene,{
           const topology=item.desc.options.topology;
           const geometryKey=native&&topology==='triangles'?'webgpu-triangles:'+compiled.attributesKey:compiled.attributesKey;
           gpu=byKey.get(geometryKey);
+          // A new program elsewhere can send an entire scene back through
+          // preparation. Preserve the same retired-buffer reuse as a warm draw.
+          if(native&&!gpu){
+            const prior=replacementBinding(lookup.get(item.key)?.get(item.material),item.desc,item.programSource,geometryKey);
+            if(prior){
+              gpu=prior.programGeometry;
+              commitProgramGeometryReplacement(gpu,bindingSource(prior),item.programSource);
+            }
+          }
           if(!gpu){
             // Both transmission replay and the main pass read this private
             // attribute. Never attach it to the public geometry or its export.
@@ -2643,7 +2685,8 @@ export async function createGpuThreeScene(device,scene,{
           if(!entry){
             const mesh=await wait(renderer.addMesh(gpu,item.desc.options));
             entry={key:item.key,geometry:item.geometry,instanceSource:null,instanceSignature:null,material:item.material,structural:item.desc.structural,
-              topology:item.desc.options.topology,signature,deformation:null,mesh,programGeometry:gpu,programSource:item.programSource,nodeProgram:native};created.push(entry);live();
+              topology:item.desc.options.topology,signature,deformation:null,mesh,programGeometry:gpu,
+              programSource:native?undefined:item.programSource,nodeProgram:native};created.push(entry);live();
           }
           next.push(entry);
           continue;
@@ -4424,12 +4467,15 @@ export async function createGpuThreeScene(device,scene,{
       const batches=nativeArray&&batchDisjointViews===true&&disjointNodeBatches(arrayViews,draws,arrayProfile.pixelRatio??1,three);
       const viewPass=nativeArray&&batchDisjointViews!==false&&!arrayViews.some(view=>view.background)&&
         (!prepared.operations||prepared.operations.canCombinePasses?.())&&
-        nativeViewPass(draws,batches,meshOwner.nodeDrawCapacity,arrayProfile.pixelRatio??1,frame.viewport);
+        (draws[0]?.source?.nodeProgram
+          ?nativeViewPass(draws,batches,meshOwner.nodeDrawCapacity,arrayProfile.pixelRatio??1,frame.viewport)
+          :unlitViewPass(draws,arrayViews,sourceLayers));
       if(viewPass){
         // A single pass clears, resolves and applies source stores just once.
-        renderer.render({...prepared,...viewPass,...(fogEnabled?{fog:null}:{})});backgroundSubmitted=true;live();
+        const {sourceCount,...pass}=viewPass;
+        renderer.render({...prepared,...pass,...(fogEnabled?{fog:null}:{})});backgroundSubmitted=true;live();
         logicalDraws=renderer.drawCount;drawCalls=renderer.drawCallCount;
-        sourceDraws=items.reduce((n,item)=>n+(item.instanceCount===0?0:item.nodeViews.length),0);
+        sourceDraws=sourceCount??pass.draws.reduce((n,draw)=>n+(draw.instanceCount===0?0:1),0);
         backgroundPasses=0;backgroundColorPasses=renderer.colorPassCount??1;
       }else if(programArray){
         // Clear once, then submit each camera's span with immutable packed

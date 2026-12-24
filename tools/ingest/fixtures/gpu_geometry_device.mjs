@@ -68,7 +68,8 @@ export function geometryDevice() {
   };
   function drawEncoder(target, isBundle = false) {
     let blendConstant, stencilReference;
-    const passState = () => ({...(blendConstant ? {blendConstant: [...blendConstant]} : {}),
+    const passState = () => ({...(target.viewport ? {viewport: [...target.viewport]} : {}),
+      ...(blendConstant ? {blendConstant: [...blendConstant]} : {}),
       ...(stencilReference !== undefined ? {stencilReference} : {})});
     let pipeline, index; const streams=new Map(), groups=new Map();
     const draw=(indexed,args)=>{

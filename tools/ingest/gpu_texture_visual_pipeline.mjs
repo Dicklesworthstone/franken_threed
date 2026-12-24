@@ -2386,12 +2386,13 @@ export async function createGpuTextureVisualPipeline(device, {
       if (useMrtV15 && hasDepth && activeNormals && reflectionProbes && !reflectionProbes.disposed && deferredIndirect?.probeGiScene) {
         const reflCap = reflectionProbes.encodeCaptureIfNeeded(commandEncoder, {
           probeGiScene: deferredIndirect.probeGiScene,
+          submission: inputs.probeSubmission,
           ambientRgb: deferredIndirect.reflectionProbeAmbientRgb ?? deferredIndirect.ambientRgb ?? [0, 0, 0],
           hemiLights: deferredIndirect.reflectionProbeHemiLights ?? deferredIndirect.hemiLights ?? [],
         });
         passes += reflCap.passesDispatched;
         if (reflCap.active) {
-          reflectionGeometry = reflectionProbes.borrowGeometry;
+          reflectionGeometry = (...args) => reflectionProbes.borrowGeometry(...args, inputs.probeSubmission);
           const outReflTex = r.ssrWithProbes();
           const reflRes = reflectionProbes.encodeResolve(commandEncoder, {
             width: inW,

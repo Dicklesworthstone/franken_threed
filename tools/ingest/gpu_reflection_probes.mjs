@@ -1111,7 +1111,26 @@ export async function createGpuReflectionProbeSystem(device, {
       for (const b of bufs) b.destroy();
     }
   }
-  function getOrUploadGeometry(geometry) {
+  function useGeometry(entry, submission) {
+    // Untracked or overlapping encoders still read this version. Keep it
+    // immutable for its remaining lifetime if we cannot prove queue order.
+    if (entry.submission !== submission)
+      entry.submission = entry.submission?.submitted ? submission : null;
+    return entry;
+  }
+  function uploadPacked(buffer, data, previous) {
+    // Both packers own the entire aligned array. Retain those exact words
+    // rather than the public attribute, which can change between passes.
+    const words = new Int32Array(data.buffer);
+    let first = 0, end = words.length;
+    if (previous && previous.length === end) {
+      while (end > 0 && previous[end - 1] === words[end - 1]) end--;
+      while (first < end && previous[first] === words[first]) first++;
+    }
+    if (first < end) device.queue.writeBuffer(buffer, first * 4, words, first, end - first);
+    return words;
+  }
+  function getOrUploadGeometry(geometry, submission) {
     const pos = geometry?.attributes?.position;
     if (!pos || pos.count <= 0) return null;
     if (!pos.array && typeof pos.getX !== 'function') return null;
@@ -1123,18 +1142,12 @@ export async function createGpuReflectionProbeSystem(device, {
     const uvVer = uv?.data?.version ?? uv?.version ?? -1;
     const vKey = `${posVer}:${normVer}:${uvVer}:${idx?.version ?? -1}:${pos.count}:${idx?.count ?? 0}`;
     const prev = geoCache.get(geometry);
-    if (prev && prev.vKey === vKey) return prev;
+    if (prev && prev.vKey === vKey) return useGeometry(prev, submission);
 
     const vCount = pos.count;
     const vBytes = vCount * 32;
     const idxIsU32 = Boolean(idx && (idx.array instanceof Uint32Array || vCount > 65535));
     const idxBytes = idx && idx.count > 0 ? Math.ceil((idx.count * (idxIsU32 ? 4 : 2)) / 4) * 4 : 0;
-    if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
-      for (const b of ownedGeoBufs) deferredRetireBufs.push(b);
-      ownedGeoBufs.clear();
-      geoCache = new WeakMap();
-      geoCacheBytes = 0;
-    }
 
     const packed = new Float32Array(vCount * 8);
     const posFast = !pos.isInterleavedBufferAttribute && pos.array instanceof Float32Array;
@@ -1179,7 +1192,21 @@ export async function createGpuReflectionProbeSystem(device, {
       }
     }
 
-    if (prev && ownedGeoBufs.has(prev.vbuf)) {
+    // Packing can invoke attribute getters. Check the last use and current
+    // mapping afterwards, immediately before committing the queue writes.
+    const reuse = submission && !submission.submitted && prev && prev.bytes === vBytes + idxBytes &&
+      prev.vbuf.size === vBytes && (prev.ibuf?.size ?? 0) === idxBytes &&
+      (!idxBytes || idx.array?.length >= idx.count && prev.indexFormat === (idxIsU32 ? 'uint32' : 'uint16')) &&
+      prev.submission?.submitted && geoCache.get(geometry) === prev;
+    if (reuse) {
+      // A failed rewrite cannot leave the previous key pointing at new bytes.
+      geoCache.delete(geometry);
+    } else if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
+      for (const b of ownedGeoBufs) deferredRetireBufs.push(b);
+      ownedGeoBufs.clear();
+      geoCache = new WeakMap();
+      geoCacheBytes = 0;
+    } else if (prev && ownedGeoBufs.has(prev.vbuf)) {
       ownedGeoBufs.delete(prev.vbuf);
       deferredRetireBufs.push(prev.vbuf);
       if (prev.ibuf && ownedGeoBufs.has(prev.ibuf)) {
@@ -1189,10 +1216,10 @@ export async function createGpuReflectionProbeSystem(device, {
       geoCacheBytes = Math.max(0, geoCacheBytes - prev.bytes);
     }
 
-    const vbuf = device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
-    device.queue.writeBuffer(vbuf, 0, packed);
+    const vbuf = reuse ? prev.vbuf : device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
+    const vertices = uploadPacked(vbuf, packed, reuse && prev.vertices);
     ownedGeoBufs.add(vbuf);
-    let ibuf = null, indexFormat = null, count = vCount;
+    let ibuf = null, indexFormat = null, count = vCount, indices = null;
     if (idx && idx.array && idx.count > 0) {
       const isU32 = idxIsU32;
       indexFormat = isU32 ? 'uint32' : 'uint16';
@@ -1201,21 +1228,25 @@ export async function createGpuReflectionProbeSystem(device, {
         ? (rawIdx instanceof Uint32Array ? rawIdx : Uint32Array.from(rawIdx))
         : (rawIdx instanceof Uint16Array ? rawIdx : Uint16Array.from(rawIdx));
       const padBytes = Math.ceil(src.byteLength / 4) * 4;
-      ibuf = device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
+      ibuf = reuse ? prev.ibuf : device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
       const padded = new Uint8Array(padBytes);
       padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
-      device.queue.writeBuffer(ibuf, 0, padded);
+      indices = uploadPacked(ibuf, padded, reuse && prev.indices);
       ownedGeoBufs.add(ibuf);
       count = idx.count;
     }
-    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes };
+    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission };
+    if (submission && entry.bytes <= MAX_GEO_CACHE_BYTES) {
+      entry.vertices = vertices;
+      entry.indices = indices;
+    }
     // Both probe passes pack the same 32-byte vertex. Only lend direct arrays:
     // reading a custom attribute through its getters can have observable effects.
     if (posFast && (!norm || normFast) && (!uv || uvFast) &&
         (idx?.array instanceof Uint16Array || idx?.array instanceof Uint32Array) && idx.count === idx.array.length) {
       entry.source = {pos, norm, uv, idx, pArr, nArr, uArr, indices: idx.array, pStride, nStride, uStride};
     }
-    geoCacheBytes += entry.bytes;
+    if (!reuse) geoCacheBytes += entry.bytes;
     geoCache.set(geometry, entry);
     return entry;
   }
@@ -1241,7 +1272,7 @@ export async function createGpuReflectionProbeSystem(device, {
     get disposed() { return disposed; },
     // The visual pipeline encodes GI alongside reflection capture. Consult the
     // live cache so eviction or disposal invalidates the loan immediately.
-    borrowGeometry(targetDevice, geometry, vKey, pos, norm, uv, idx) {
+    borrowGeometry(targetDevice, geometry, vKey, pos, norm, uv, idx, submission = null) {
       if (disposed || device !== targetDevice) return null;
       const entry = geoCache.get(geometry), s = entry?.source;
       if (!s || entry.vKey !== vKey || pos !== s.pos || norm !== s.norm || uv !== s.uv || idx !== s.idx ||
@@ -1249,7 +1280,7 @@ export async function createGpuReflectionProbeSystem(device, {
           idx.array !== s.indices || pos.isInterleavedBufferAttribute || norm?.isInterleavedBufferAttribute ||
           uv?.isInterleavedBufferAttribute || (pos.itemSize || 3) !== s.pStride ||
           (norm?.itemSize || 3) !== s.nStride || (uv?.itemSize || 2) !== s.uStride) return null;
-      return entry;
+      return useGeometry(entry, submission);
     },
     get probeCap() { return probeCap; },
     get activeProbeCount() { return activeProbes.length; },
@@ -1278,6 +1309,7 @@ export async function createGpuReflectionProbeSystem(device, {
      */
     encodeCaptureIfNeeded(commandEncoder, {
       probeGiScene = null,
+      submission = null,
       ambientRgb = [0, 0, 0],
       hemiLights = [],
     } = {}) {
@@ -1336,7 +1368,7 @@ export async function createGpuReflectionProbeSystem(device, {
       const preparedDraws = [];
       for (let i = 0; i < meshes.length && preparedDraws.length < MAX_CAPTURE_DRAWS; i++) {
         const m = meshes[i];
-        const gpuGeo = getOrUploadGeometry(m.geometry);
+        const gpuGeo = getOrUploadGeometry(m.geometry, submission);
         if (!gpuGeo) continue;
         const drRange = m.geometry?.drawRange;
         const rangeStart = Math.max(0, drRange?.start | 0);

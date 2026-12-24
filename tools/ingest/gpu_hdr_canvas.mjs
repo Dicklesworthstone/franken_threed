@@ -637,6 +637,9 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                 );
               }
               let dofCamLight = null;
+              // Reflection and GI record reads in the same encoder. A later
+              // frame may rewrite their private buffers only after submit.
+              const probeSubmission = activeVisualPipeline ? {submitted: false} : null;
               if (activeVisualPipeline || visualBloom) {
                 ensureVisualTargets(source.width, source.height);
                 if (activeVisualPipeline) {
@@ -656,6 +659,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   );
                   const visualInputs = {
                     ...camLight,
+                    probeSubmission,
                     reversedZ: frameReversedZ,
                     logarithmicDepthBuffer,
                     logarithmicDepthMode,
@@ -696,6 +700,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                     // The transparent phase may rewrite the scene's uniform
                     // buffers. Submit their opaque uses before those writes.
                     device.queue.submit([post.finish()]);
+                    probeSubmission.submitted = true;
                     sceneSubmitted();
                     const compView = pre.compositedHdrView ?? pre.compositedHdrTexture.createView();
                     const transAttachments = {
@@ -910,6 +915,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                   : {}),
                 timestamp: sample?.raster ? sample.timestamp : frame.timestamp,
               }, post, bloom);
+              if (probeSubmission) probeSubmission.submitted = true;
               effectLevel = nextLevel;
               if (activeVisualPipeline) {
                 visualCameraState = view.pose;

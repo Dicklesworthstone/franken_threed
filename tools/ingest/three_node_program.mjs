@@ -2291,7 +2291,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         const state = nodeStates.get(retained.descriptor);
         // Shadow filter graphs and clipping can change in place without
         // changing a light or ClippingContext identity.
-        checkLights(state);
+        // The pinned Standard/Physical conversion defaults lightsNode to null.
+        // Without that property the signature needs no other material fields.
+        checkLights(state, 'lightsNode' in material ? undefined : material);
         checkClipping(state, context);
         if (state.uniformNodes.length) checkUniformBuffers(state);
         updateThreeNodeClipping(retained.builder.clippingContext, context, retained.sharedBuilder.sourceClipping);
@@ -3345,8 +3347,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     });
     for (const state of states) checkPMREM(state);
   }
-  function checkLights(state) {
-    if (lightingSignature(prepareMaterial(state.material, state.preparedPrototype), state.lights) !== state.lightSignature)
+  function checkLights(state, material = prepareMaterial(state.material, state.preparedPrototype)) {
+    if (lightingSignature(material, state.lights) !== state.lightSignature)
       fail('CHANGED', 'Native light selection, registrations or authored lighting graphs changed; compile the graph again');
     for (const node of state.analyticLightNodes) if (!checkAnalyticLight(node, state.lights))
       fail('LIGHTS', 'Native analytic light identity changed after source construction');

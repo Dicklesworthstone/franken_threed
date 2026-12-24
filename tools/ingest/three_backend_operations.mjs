@@ -17,7 +17,9 @@ class ThreeBackendOperations {
       // Check at the draw, since Timeline can attach after frame capture.
       canEncodeDirectly() { return backend.draw === nativeDraw && backend._drawObject === nativeDrawObject; },
       canCombinePasses() {
-        return backend.beginRender === nativeBeginRender && backend.finishRender === nativeFinishRender && this.canEncodeDirectly();
+        return backend.beginRender === nativeBeginRender && backend.finishRender === nativeFinishRender &&
+          backend.beginBundle === nativeBeginBundle && backend.finishBundle === nativeFinishBundle &&
+          backend.addBundle === nativeAddBundle && this.canEncodeDirectly();
       },
       run(operation) {
         // GPU preparation may finish in a later animation frame. Enter only the
@@ -79,4 +81,7 @@ const nativeDraw = ThreeBackendOperations.prototype.draw;
 const nativeDrawObject = ThreeBackendOperations.prototype._drawObject;
 const nativeBeginRender = ThreeBackendOperations.prototype.beginRender;
 const nativeFinishRender = ThreeBackendOperations.prototype.finishRender;
+const nativeBeginBundle = ThreeBackendOperations.prototype.beginBundle;
+const nativeFinishBundle = ThreeBackendOperations.prototype.finishBundle;
+const nativeAddBundle = ThreeBackendOperations.prototype.addBundle;
 export function createThreeBackendOperations(renderer) { return new ThreeBackendOperations(renderer); }

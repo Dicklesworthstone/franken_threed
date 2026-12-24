@@ -195,8 +195,8 @@ test('adjacent native draws retain only identical bindings in direct passes and 
       : encodeAnimationDraws(pass, commands, commands.length, config);
     assert.equal(calls, 5);
     assert.equal(device.pipelines, 2);
-    assert.deepEqual(device.bindings, [0, 1, 1, 0, 0, 1]);
-    assert.equal(device.vertexBinds, 5);
+    assert.deepEqual(device.bindings, [0, 1, 1, 0]);
+    assert.equal(device.vertexBinds, 3);
     assert.equal(device.indexBinds, 4);
     for (const [i, command] of commands.entries()) {
       const actual = pass.record.draws[i];

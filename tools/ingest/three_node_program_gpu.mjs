@@ -167,9 +167,12 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     const arena = uniforms.length ? arenaAt(index) : null;
     arena?.checkPacketSize(byteLength);
     const dynamicCount = uniforms.filter(member => member.dynamic).length;
+    const resources = entries.filter(entry => entry.buffer?.type !== 'uniform');
+    // Source bindings need not be dense or arrive in descriptor order.
+    const resourceSlots = resources.length ? new Map(resources.map((entry, i) => [entry.binding, i])) : null;
     return {index, byteLength, arena, dynamicCount, offsets: NO_RESOURCES,
       sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
-      resources: entries.filter(entry => entry.buffer?.type !== 'uniform'),
+      resources, resourceSlots,
       arenaLayout: dynamicCount === 1 && entries.length === 1 && uniforms[0].binding === 0 &&
         uniforms[0].offset === 0 && entries[0].visibility === 3};
   }
@@ -178,16 +181,16 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (!Array.isArray(resources) || resources.length !== record.resourceCount)
       fail('ANIMATION_RENDER_VALUE', 'Native node draws need one borrowed resource per sampler/texture/storage binding');
     if (!resources.length) return EMPTY_SNAPSHOT;
-    const captured = record.groups.map(() => new Map());
+    const captured = record.groups.map(group => group.resources.length ? Array(group.resources.length).fill(null) : NO_RESOURCES);
     let bufferUses = null;
     for (const binding of resources) {
-      const group = record.groups[binding?.group];
-      if (!Number.isSafeInteger(binding?.group) || !group || !Number.isSafeInteger(binding.binding) ||
-          !group.resources.some(entry => entry.binding === binding.binding) || captured[binding.group].has(binding.binding) ||
-          !binding.resource || typeof binding.resource !== 'object')
+      const index = binding?.group;
+      const group = Number.isSafeInteger(index) && record.groups[index];
+      const slot = group?.resourceSlots?.get(binding.binding);
+      let resource = binding?.resource;
+      if (slot === undefined || captured[index][slot] !== null || !resource || typeof resource !== 'object')
         fail('ANIMATION_RENDER_VALUE', 'Native node resource bindings must match their group layout exactly');
-      const layout = group.resources.find(entry => entry.binding === binding.binding);
-      let resource = binding.resource;
+      const layout = group.resources[slot];
       if (layout.buffer) {
         const buffer = resource.buffer, offset = resource.offset ?? 0, size = resource.size ?? (buffer?.size - offset);
         if (!buffer || typeof buffer !== 'object' || !Number.isSafeInteger(buffer.size) || buffer.size < 4 ||
@@ -209,11 +212,9 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
         // Keep the selected allocation/range, while borrowing its GPU contents.
         resource = Object.freeze({buffer, offset, size});
       }
-      captured[binding.group].set(binding.binding, resource);
+      captured[index][slot] = resource;
     }
-    return {resources: record.groups.map((group, index) => group.resources.map(entry =>
-      ({binding: entry.binding, resource: captured[index].get(entry.binding)}))),
-      buffers: bufferUses};
+    return {resources: captured, buffers: bufferUses};
   }
   function checkBufferUsage(buffer, writable, storage = null) {
     const prior = bufferUsages.get(buffer), local = storage?.get(buffer);
@@ -236,9 +237,9 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   }
   function prepare() {
     live();
-    // Uniform-only groups differ by layout, fixed member ranges and arena
-    // page. Consecutive draws often change only the command's dynamic offsets.
-    const lastUniform = [];
+    // Adjacent views often change only dynamic offsets. Compare the captured
+    // resource handles, never a caller's mutable binding wrappers.
+    const lastGroup = [];
     for (const pending of pendingGroups) {
       const {record, index, packet, resources, output} = pending, layout = record.bindGroupLayouts[index];
       const group = record.groups[index];
@@ -246,22 +247,23 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       // Static ranges embed the packet base in the bind group. Only fully
       // dynamic groups can share one group across different offsets on a page.
       const base = group.dynamicCount < group.uniforms.length ? packet.offset : 0;
-      const prior = lastUniform[index];
-      if (!resources.length && prior && prior.prefix === group.resourcePrefix && prior.page === page && prior.base === base) {
+      const prior = lastGroup[index];
+      if (prior && prior.prefix === group.resourcePrefix && prior.page === page && prior.base === base &&
+          (resources === prior.resources || resources.every((value, i) => value === prior.resources[i]))) {
         output.group = prior.group;
         continue;
       }
       let key = group.resourcePrefix + (packet ? identity(page) : 0) + ':' + base;
       // snapshotResources returns resources in descriptor order.
       for (let i = 0; i < resources.length; i++) {
-        const resource = resources[i].resource;
+        const resource = resources[i];
         key += group.resources[i].buffer
           ? `/buffer:${identity(resource.buffer)}:${resource.offset}:${resource.size}` : '/' + identity(resource);
       }
       let cached = resourceGroups.get(key);
       if (cached) resourceGroups.delete(key);
       else {
-        const entries = [...resources];
+        const entries = resources.map((resource, i) => ({binding: group.resources[i].binding, resource}));
         if (packet) for (const uniform of record.groups[index].uniforms)
           entries.push({binding: uniform.binding, resource: {buffer: packet.resource.buffer,
             offset: uniform.offset + (uniform.dynamic ? 0 : base), size: uniform.byteLength}});
@@ -271,7 +273,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       resourceGroups.set(key, cached);
       if (resourceGroups.size > maxResourceGroups) resourceGroups.delete(resourceGroups.keys().next().value);
       output.group = cached.group;
-      if (!resources.length) lastUniform[index] = {prefix: group.resourcePrefix, page, base, group: cached.group};
+      lastGroup[index] = {prefix: group.resourcePrefix, page, base, resources, group: cached.group};
     }
     pendingGroups = [];
   }
@@ -456,7 +458,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       surfaceBuffer: null, textureGroup: null, lit: false, raster: state, disposed: false};
     records.add(record); return record;
   }
-  function stage(record, input, command) {
+  function stage(record, input, command, cameraViews = false) {
     live();
     if (!records.has(record) || record.disposed) fail('ANIMATION_RENDER_VALUE', 'Native node graphics record is not live');
     if (stagedDraws >= maxDraws) limit('Native node draw capacity exhausted for this frame');
@@ -511,7 +513,9 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     }
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const groups = record.groups.map((group, index) => {
-      const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms) : null;
+      // Views of one side also share object data. The arena compares the
+      // actual bytes, so a changed camera index or object gets a new slice.
+      const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms || cameraViews) : null;
       // Only the integer offsets repeat. Every use still stages its own bytes
       // and resolves the bind group against the selected page and resources.
       if (group.dynamicCount && group.offsets[0] !== packet.offset)

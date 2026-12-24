@@ -18,16 +18,20 @@ import { resolveVisualPreset } from './visual_preset.mjs';
 import { createGpuReflectionProbeSystem } from './gpu_reflection_probes.mjs';
 import { geometryDevice } from './fixtures/gpu_geometry_device.mjs';
 
-test('reflection and GI share one upload per mesh until its attributes change', async () => {
+function probeDevice() {
   const device = geometryDevice();
   device.createSampler = d => d;
   device.createTexture = () => ({ createView: () => ({}), destroy() {} });
   device.queue.writeTexture = () => {};
   device.createRenderPipelineAsync = device.createComputePipelineAsync = async p => ({...p, getBindGroupLayout: () => ({})});
-  const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
-  const gi = await createGpuProbeGiEngine(device);
+  return device;
+}
+function probeEncoder(device) {
   const encoder = device.createCommandEncoder();
   encoder.beginComputePass = () => ({setPipeline() {}, setBindGroup() {}, dispatchWorkgroups() {}, end() {}});
+  return encoder;
+}
+function probeScene() {
   const probeMeshes = [0, 1, 2].map(x => ({
     worldMatrix: [1,0,0,0, 0,1,0,0, 0,0,1,0, x,0,0,1], albedo: [1,1,1], emissive: [0,0,0],
     geometry: {
@@ -35,7 +39,14 @@ test('reflection and GI share one upload per mesh until its attributes change', 
       index: {array: new Uint16Array([0,1,2, 2,1,0]), count: 6, version: 1}, drawRange: {start: 3, count: 3},
     },
   }));
-  const scene = {probeMeshes, sceneBounds: {min: [-2,-2,-2], max: [2,2,2]}};
+  return {probeMeshes, sceneBounds: {min: [-2,-2,-2], max: [2,2,2]}};
+}
+
+test('reflection and GI share one upload per mesh until its attributes change', async () => {
+  const device = probeDevice(), scene = probeScene(), {probeMeshes} = scene;
+  const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
+  const gi = await createGpuProbeGiEngine(device);
+  const encoder = probeEncoder(device);
   reflections.encodeCaptureIfNeeded(encoder, {probeGiScene: scene});
   const original = device.passes[0].draws;
   const changed = probeMeshes[1].geometry.attributes.position;
@@ -58,6 +69,60 @@ test('reflection and GI share one upload per mesh until its attributes change', 
   assert.equal(original[0].index.buffer.destroyed, false);
   reflections.dispose();
   assert.equal(original[0].index.buffer.destroyed, true);
+});
+
+test('animated probe meshes reuse buffers only after the last encoded read is submitted', async t => {
+  const device = probeDevice(), scene = probeScene();
+  const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
+  t.after(() => reflections.dispose());
+  const {attributes: {position}, index} = scene.probeMeshes[0].geometry;
+  function capture(x) {
+    const encoder = probeEncoder(device), submission = {submitted: false}, start = device.passes.length;
+    position.array[0] = x; position.version++;
+    scene.sceneGeomSig = String(x);
+    reflections.encodeCaptureIfNeeded(encoder, {probeGiScene: scene, submission});
+    const draw = device.passes[start].draws[0];
+    return {vertex: draw.streams.get(0), index: draw.index.buffer, submit() {
+      device.queue.submit([encoder.finish()]);
+      submission.submitted = true;
+    }};
+  }
+  const first = capture(1); first.submit();
+  const second = capture(2);
+  assert.equal(second.vertex, first.vertex); assert.equal(second.index, first.index);
+  assert.deepEqual(device.writes.filter(w => w.buffer === first.vertex).map(w => w.input.byteLength), [96, 4]);
+  assert.equal(device.writes.filter(w => w.buffer === first.index).length, 1);
+  index.array[3] = 1; index.version++;
+  const third = capture(3);
+  assert.notEqual(third.vertex, second.vertex); assert.notEqual(third.index, second.index);
+  assert.equal(new Float32Array(second.vertex.data)[0], 2);
+  assert.equal(new Uint16Array(second.index.data)[3], 2);
+  second.submit(); third.submit();
+  assert.equal(new Float32Array(third.vertex.data)[0], 3);
+  assert.equal(new Uint16Array(third.index.data)[3], 1);
+  index.array = new Uint32Array(index.array); index.version++;
+  const fourth = capture(4); fourth.submit();
+  assert.notEqual(fourth.index, third.index);
+  assert.equal(new Uint32Array(fourth.index.data)[3], 1);
+  position.array[8] = -0;
+  index.array[5] = 2; index.version++;
+  const last = capture(5); last.submit();
+  assert.equal(last.index, fourth.index);
+  assert.equal(new Uint32Array(last.index.data)[5], 2);
+  assert.equal(new Float32Array(last.vertex.data)[18], -0);
+  assert.equal(device.writes.findLast(w => w.buffer === last.index).offset, 20);
+  // A cached reflection can still lend its submitted geometry to a newer
+  // GI pass. Rewriting before that second read is submitted would corrupt it.
+  const gi = await createGpuProbeGiEngine(device), encoder = probeEncoder(device), loan = {submitted: false};
+  t.after(() => gi.dispose());
+  gi.encodeFrame(encoder, {...scene, reflectionGeometry: (...args) => reflections.borrowGeometry(...args, loan)});
+  const borrowed = device.passes.find(p => p.desc.label.endsWith('/minicube-capture')).draws[0];
+  assert.equal(borrowed.streams.get(0), last.vertex);
+  const next = capture(6);
+  assert.notEqual(next.vertex, last.vertex);
+  assert.equal(new Float32Array(last.vertex.data)[0], 5);
+  device.queue.submit([encoder.finish()]); loan.submitted = true;
+  next.submit();
 });
 
 test('relight pressure preserves the full anchor and never wraps a dispatch into the next sweep', () => {
