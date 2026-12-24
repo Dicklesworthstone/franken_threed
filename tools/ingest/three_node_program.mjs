@@ -183,17 +183,21 @@ export function hasThreeNativeMaterialExtension(three, material, library) {
     materialDataProperty(library, 'getMaterialNodeClass') !== three.StandardNodeLibrary.prototype.getMaterialNodeClass;
 }
 
-// Only the renderer's private copies can have a closed set of slot names.
-// Public materials may acquire an arbitrary *Node without a version bump.
+// Capture has checked every field of these private copies. Sealing prevents
+// a data field becoming an accessor as well as a new *Node being installed.
+// Never infer this proof from Object.isSealed on an application object.
 const nodeFreeSnapshots = new WeakSet();
 export function closeThreeNodeFreeSnapshot(snapshot) {
-  nodeFreeSnapshots.add(Object.preventExtensions(snapshot));
+  nodeFreeSnapshots.add(Object.seal(snapshot));
+}
+export function isClosedThreeMaterialSnapshot(material) {
+  return nodeFreeSnapshots.has(material);
 }
 
 /** True only for materials with an authored graphics slot. Default built-ins
  * continue through the existing fixed shader path. Admission is separate. */
 export function hasThreeNodeProgram(material) {
-  return material?.isMaterial === true && !nodeFreeSnapshots.has(material) &&
+  return material?.isMaterial === true && !isClosedThreeMaterialSnapshot(material) &&
     Object.keys(material).some(key => key.endsWith('Node') && material[key] != null);
 }
 

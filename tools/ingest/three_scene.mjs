@@ -38,7 +38,7 @@ import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
   updateGpuThreeDeformations} from './three_deformation.mjs';
 import {createThreeSceneRaster} from './three_scene_raster.mjs';
 import {threeSpriteCount,threeSpriteWorldMatrix} from './three_sprites.mjs';
-import {hasThreeNodeProgram} from './three_node_program.mjs';
+import {hasThreeNodeProgram,isClosedThreeMaterialSnapshot} from './three_node_program.mjs';
 import {isRetiredBundleGeometry,bundleGeometryBase,isSameResidencyBundleReplacement} from './three_node_bundle_geometry.mjs';
 import {applyThreePassMaterial, applyThreePassClear,
   recordThreePassMaterial, recordThreePassClear} from './three_pass_state.mjs';
@@ -46,6 +46,7 @@ export class ThreeSceneError extends Error {
   constructor(code,message){super(`THREE_SCENE_${code}: ${message}`);this.name='ThreeSceneError';this.code='THREE_SCENE_'+code;}
 }
 const fail=(code,message)=>{throw new ThreeSceneError(code,message);};
+const fixedAccessorKeys=['reflectivity'];
 const integer=(n,min,max,label)=>{
   if(!Number.isSafeInteger(n)||n<min||n>max)fail('LIMIT',`Invalid ${label}`);return n;
 };
@@ -2070,12 +2071,11 @@ export async function createGpuThreeScene(device,scene,{
       fail('MATERIAL',`Lit ${m.type} on ${topology} primitives is not admitted`);
     if(topology!=='triangles'&&!wire&&(m.map||m.alphaMap))fail('MATERIAL','Textured line/point primitives are not admitted');
     if(wire&&m.flatShading)fail('MATERIAL','Flat-shaded wireframes are not admitted');
-    // Probe all descriptors, including proxy traps for symbols, without
-    // materializing a descriptor map and an entries array for every draw.
-    // Only string keys participated in Object.entries. The pinned physical
-    // material's reflectivity alias is the sole admitted accessor.
+    // Capture already checked and sealed ordinary private copies. Only the
+    // physical alias still depends on a writable flag. For every other object
+    // retain all descriptor probes, including proxy traps for symbols.
     let accessor=false,reflectivity=false;
-    for(const key of Reflect.ownKeys(m)){
+    for(const key of isClosedThreeMaterialSnapshot(m)?fixedAccessorKeys:Reflect.ownKeys(m)){
       const descriptor=Object.getOwnPropertyDescriptor(m,key);
       if(descriptor&&typeof key==='string'&&!Object.hasOwn(descriptor,'value')){
         if(key==='reflectivity')reflectivity=true;

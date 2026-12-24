@@ -6,6 +6,7 @@ import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import NodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
+import {createGpuThreeScene} from './three_scene.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {threeSpriteWorldMatrix} from './three_sprites.mjs';
 
@@ -92,6 +93,46 @@ test('queued fixed colors survive a later authored node on the same physical mat
   renderer.render(scene, camera); await drain(renderer);
   assert.equal(nativePackets(device).length, 1);
   assert.equal(fixedPackets(device).length, 2);
+});
+
+test('fixed draws reuse the private descriptor check without restricting source edits', async t => {
+  const {renderer, scene, camera, material, device} = fixture(t, T.MeshPhysicalMaterial);
+  await renderer.init();
+  renderer.render(scene, camera);
+  const copy = renderer._pending.at(-1).materialFrame.materials.get(material);
+  assert.notEqual(copy, material);
+  const descriptor = Object.getOwnPropertyDescriptor, fields = new Set();
+  t.mock.method(Object, 'getOwnPropertyDescriptor', (object, key) => {
+    if (object === copy) fields.add(key);
+    return descriptor(object, key);
+  });
+  const original = descriptor(material, 'opacity');
+  Object.defineProperty(material, 'opacity', {get() { assert.fail('live material reread'); }});
+  await drain(renderer);
+  Object.defineProperty(material, 'opacity', original);
+  assert.equal(fixedPackets(device).length, 1);
+  assert.deepEqual([...fields].filter(key => key !== 'reflectivity'), []);
+  assert.equal(Reflect.defineProperty(copy, 'opacity', {get() { return 0; }}), false);
+});
+
+test('sealed source materials still check accessors and probe later symbol descriptors', async t => {
+  for (const Type of [T.MeshBasicMaterial, T.MeshPhysicalMaterial]) {
+    const {device, scene, mesh, material} = fixture(t, Type);
+    const meta = Symbol('metadata');
+    let probes = 0;
+    if (Type === T.MeshPhysicalMaterial) material.isMeshPhysicalMaterial = false;
+    else Object.defineProperty(material, 'hidden', {get() { assert.fail('accessor invoked'); }});
+    material[meta] = 1;
+    mesh.material = new Proxy(Object.seal(material), {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === meta) probes++;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    });
+    await assert.rejects(createGpuThreeScene(device, scene, {three: T}), {code: 'THREE_SCENE_HOOK'});
+    assert.ok(probes > 0);
+    assert.equal(device.writes.length, 0);
+  }
 });
 
 test('native preparation cannot revisit the environment accessor after render returns', async t => {

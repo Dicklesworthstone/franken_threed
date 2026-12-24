@@ -90,15 +90,19 @@ export function numericLoopScopeBindings() {
 // at its own scope, including references from other callbacks. Anything that
 // is only knowable from the live objects still requires the runtime guards.
 const updateHazards = new WeakMap();
-const updateMethods = new Set(['updateMatrixWorld', 'updateMatrix', 'set', 'setFromEuler',
+const updateMethods = new Set(['updateMatrixWorld', 'updateWorldMatrix', 'updateMatrix', 'set', 'setFromEuler',
   'makeRotationFromEuler', 'multiply', 'premultiply', 'multiplyMatrices', 'getMatrixAt', 'setMatrixAt']);
 const mutableParts = new Set(['position', 'rotation', 'quaternion', 'scale', 'matrix', 'matrixWorld',
   'instanceMatrix', 'elements']);
 function indexUpdateHazards(program, bindings) {
   const scopes = new Map();
   let directEval;
-  const property = node => node?.type !== 'MemberExpression' ? null :
-    node.computed ? node.property.value : node.property.name;
+  const unwrap = node => node?.type === 'ChainExpression' ? node.expression : node;
+  function property(node) {
+    node = unwrap(node);
+    if (node?.type !== 'MemberExpression') return null;
+    return node.computed ? node.property.value : node.property.name;
+  }
   function binding(name, stack, at) {
     const scope = stack.findLast(node => {
       const kind = bindings(node, at).get(name);
@@ -111,8 +115,20 @@ function indexUpdateHazards(program, bindings) {
     return names.get(name);
   }
   function root(node, stack) {
-    while (node?.type === 'MemberExpression') node = node.object;
+    node = unwrap(node);
+    while (node?.type === 'MemberExpression') node = unwrap(node.object);
+    if (node?.type === 'CallExpression' && property(node.callee) === 'at' &&
+        property(node.callee.object) === 'children') return root(node.callee.object, stack);
     if (node?.type === 'Identifier') return binding(node.name, stack, node);
+  }
+  function builtin(node, name, stack) {
+    if (node?.type === 'Identifier') return node.name === name && !root(node, stack);
+    return property(node) === name && node.object?.type === 'Identifier' &&
+      node.object.name === 'globalThis' && !root(node.object, stack);
+  }
+  function publish(value, stack) {
+    if (mutableParts.has(property(value)))
+      root(value, stack)?.hazards.push({reason:'captured-mutable-alias', node:value});
   }
   function alias(source, left, stack, part, site) {
     if (!source || !left) return;
@@ -140,25 +156,30 @@ function indexUpdateHazards(program, bindings) {
     if (!right) return;
     const target = root(left, stack);
     if (updateMethods.has(property(left))) target?.hazards.push({reason:'replaced-method', node});
-    if (right.type === 'NewExpression' && right.callee.name === 'Proxy' && !root(right.callee, stack))
+    if (right.type === 'NewExpression' && builtin(right.callee, 'Proxy', stack))
       target?.hazards.push({reason:'proxy-wrapper', node:right});
-    const part = property(right);
-    const indexed = right.computed && typeof part !== 'string' &&
-      (property(right.object) === 'children' || right.object.type === 'Identifier');
+    const part = property(right), access = unwrap(right);
+    const indexed = access.computed && (typeof part !== 'string' || /^(0|[1-9]\d*)$/.test(part)) &&
+      (property(access.object) === 'children' || access.object.type === 'Identifier');
     alias(root(right, stack), left, stack, indexed ? null : part, right);
   }
   walk.ancestor(program, {VariableDeclarator:assign, AssignmentExpression:assign,
+    ForOfStatement(node, stack) {
+      if (node.right.type !== 'Identifier' && property(node.right) !== 'children') return;
+      const item = node.left.type === 'VariableDeclaration' ? node.left.declarations[0].id : node.left;
+      alias(root(node.right, stack), item, stack, null, item);
+    },
+    ReturnStatement(node, stack) { publish(node.argument, stack); },
+    ArrowFunctionExpression(node, stack) { if (node.expression) publish(node.body, stack); },
     CallExpression(node, stack) {
       // Direct eval can observe generated bindings without a lexical reference.
       // Keep the existing module-wide veto, including calls after the loop.
       if (node.callee.type === 'Identifier' && node.callee.name === 'eval')
         directEval ??= {reason:'opaque-eval', node};
-      for (const arg of node.arguments) if (mutableParts.has(property(arg)))
-        root(arg, stack)?.hazards.push({reason:'captured-mutable-alias', node:arg});
+      for (const arg of node.arguments) publish(arg, stack);
       const receiver = node.callee.object;
-      if (receiver?.type !== 'Identifier' || (receiver.name !== 'Reflect' && !(receiver.name === 'Object' &&
-          ['defineProperty', 'defineProperties', 'setPrototypeOf', 'assign'].includes(property(node.callee))))) return;
-      if (!root(receiver, stack))
+      if (builtin(receiver, 'Reflect', stack) || (builtin(receiver, 'Object', stack) &&
+          ['defineProperty', 'defineProperties', 'setPrototypeOf', 'assign'].includes(property(node.callee))))
         root(node.arguments[0], stack)?.hazards.push({reason:'reflective-access', node});
     },
   });
