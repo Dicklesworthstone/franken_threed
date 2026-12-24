@@ -42,7 +42,7 @@
     import { testBundleResetCounterexample } from "./counterexample_bundle_reset_test.js";
     import { testStaleReadbackCounterexample } from "./counterexample_stale_readback_test.js";
     import { testDepthScene } from "./depth_test.js";
-    import { testDeviceReplacement } from "./device_lifetime_test.js";
+    import { testDeviceReplacement, testRendererDevice } from "./device_lifetime_test.js";
     import {
       createDirectReferenceRenderer,
       renderDirectReferenceTexturedTriangle,
@@ -293,7 +293,11 @@
         results.wasm_backed = true;
         logPass("wasm_runtime_linked", "Imported /pkg/f3d_runtime.js and initialized application Wasm");
 
-        if (searchParams.get("lane") === "multisample_resolve") {
+        if (searchParams.get("lane") === "renderer") {
+          logPass("renderer_device", await testRendererDevice(wasmExports));
+          results.tests.renderer_device.implementation_owner =
+            "Rust/Wasm Asupersync preparation and uniform allocation, JavaScript WebGPU rendering";
+        } else if (searchParams.get("lane") === "multisample_resolve") {
           const bridge = new WebGpuBridgeHost();
           try {
             results.capabilityRecord = await bridge.negotiateAndCreateDevice({ requiredFeatures: [] });

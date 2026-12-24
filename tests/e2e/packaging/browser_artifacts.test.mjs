@@ -123,12 +123,18 @@ async function checkRuntime(webgpu) {
     const renderer = window.observedRenderer;
     const loads = performance.getEntriesByType('resource').filter(e =>
       new URL(e.name).pathname.endsWith('/f3d_runtime_bg.wasm')).length;
-    return {routed: !!renderer.isF3DRenderer, core: renderer.info.f3d?.rustCore, loads, instances: window.observedCores.size};
+    const runtime = [...window.observedCores][0]?.exports;
+    return {routed: !!renderer.isF3DRenderer, core: renderer.info.f3d?.rustCore, loads, instances: window.observedCores.size,
+      preparation: renderer.info.f3d?.devicePreparation, turns: runtime?.pump_turns?.()};
   })()`);
   assert.equal(observed.routed, webgpu);
   assert.equal(observed.loads, expectsCore && !packedH1 ? 1 : 0);
   assert.equal(observed.instances, expectsCore ? 1 : 0);
   if (!expectsCore) return assert.equal(observed.core, undefined);
+  if (fs.readFileSync(path.join(rustPackage, 'f3d_runtime.js'), 'utf8').includes('export function f3d_request_device(')) {
+    assert.equal(observed.preparation, 'rust-wasm-asupersync');
+    assert.ok(observed.turns > 0, 'the same application instance must have polled device preparation');
+  }
   assert.equal(observed.core.implementationOwner, 'rust-wasm-f3d-runtime');
   assert.ok(observed.core.initialized && observed.core.liveAllocators > 0);
   assert.ok(observed.core.wasmCalls > 0 && observed.core.allocations > 0);

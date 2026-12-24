@@ -1,5 +1,62 @@
 import { WebGpuBridgeHost } from "./bridge_runtime.js";
 
+// Exercise the ordinary renderer separately from direct bridge packets.
+export async function testRendererDevice(wasm) {
+  const THREE = await import("/upstream/three.js/build/three.webgpu.js");
+  const { createWebGPURendererClass } = await import("/tools/ingest/three_renderer.mjs");
+  const options = { loadRustCore: () => wasm, rustDevice: true };
+  // Hold delivery of a real device until after disposal has drained. A
+  // cancelled renderer must retire that device without binding its canvas.
+  const adapter = await navigator.gpu.requestAdapter();
+  const issued = Promise.withResolvers(), deliver = Promise.withResolvers();
+  const Pending = createWebGPURendererClass(THREE, { ...options, gpu: { requestAdapter: async () => ({
+    features: adapter.features, limits: adapter.limits,
+    requestDevice(descriptor) {
+      issued.resolve(adapter.requestDevice(descriptor));
+      return deliver.promise;
+    }
+  }) } });
+  const prior = new Pending({ canvas: document.createElement("canvas") });
+  const stopped = prior.init().catch(error => error);
+  const late = await Promise.race([issued.promise, stopped.then(error => { throw error; })]);
+  await prior.dispose();
+  deliver.resolve(late);
+  if ((await stopped).code !== "F3D_RENDERER_DISPOSED" || (await late.lost).reason !== "destroyed" || prior.backend.device)
+    throw new Error("Cancelled renderer did not retire its late device");
+  const Renderer = createWebGPURendererClass(THREE, options);
+  const renderer = new Renderer({ canvas: document.createElement("canvas") });
+  const scene = new THREE.Scene(), camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10);
+  camera.position.z = 2;
+  const target = new THREE.RenderTarget(8, 8);
+  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial());
+  scene.add(mesh);
+  const errors = [];
+  renderer.onError = info => errors.push(info.message);
+  try {
+    const before = wasm.pump_turns();
+    await renderer.init();
+    if (wasm.pump_turns() <= before || renderer.info.f3d.devicePreparation !== "rust-wasm-asupersync")
+      throw new Error("Renderer did not drive device preparation through the application pump");
+    renderer.setRenderTarget(target);
+    for (const [r, b] of [[1, 0], [0, 1]]) {
+      mesh.material.color.setRGB(r, 0, b);
+      await renderer.renderAsync(scene, camera);
+      const pixel = await renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1);
+      if (pixel[0] !== 255 * r || pixel[1] !== 0 || pixel[2] !== 255 * b || pixel[3] !== 255)
+        throw new Error(`Unexpected renderer pixel ${pixel}`);
+    }
+    if (!renderer.info.f3d.rustCore.allocations || errors.length)
+      throw new Error(`Expected Rust uniform allocations and clean device, errors: ${errors}`);
+    return "Drained cancellation, destroyed late GPUDevice, new renderer on the same pump, Rust allocations and red then blue readbacks";
+  } finally {
+    renderer.setRenderTarget(null);
+    target.dispose();
+    mesh.geometry.dispose();
+    mesh.material.dispose();
+    await renderer.dispose();
+  }
+}
+
 // Real device requests, rendering and loss. Packet generation stays in Rust;
 // device replacement and publication guards are owned by the JS host bridge.
 export async function testDeviceReplacement(buildPacket) {
