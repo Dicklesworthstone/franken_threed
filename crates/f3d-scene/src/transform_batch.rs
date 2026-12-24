@@ -88,28 +88,137 @@ pub fn update_automatic_transforms(
     state: &[f64],
     parent: &[f64],
 ) -> Result<Vec<f64>, TransformBatchError> {
+    automatic_matrices(state, parent, AutomaticOutput::Matrices)
+}
+
+/// Like [`update_automatic_transforms`], with nine local basis elements
+/// followed by all 16 world elements. The host already has the translation
+/// and the local bottom row is always positive zero, zero, zero, one.
+pub fn update_automatic_transform_columns(
+    state: &[f64],
+    parent: &[f64],
+) -> Result<Vec<f64>, TransformBatchError> {
+    automatic_matrices(state, parent, AutomaticOutput::Columns)
+}
+
+/// Like [`update_automatic_transform_columns`], but return only the nine
+/// local basis elements per row when every world matrix matches its local
+/// matrix bit for bit. The returned length distinguishes the two layouts.
+pub fn update_automatic_transform_packet(
+    state: &[f64],
+    parent: &[f64],
+) -> Result<Vec<f64>, TransformBatchError> {
+    automatic_matrices(state, parent, AutomaticOutput::ShareIdentical)
+}
+
+enum AutomaticOutput {
+    Matrices,
+    Columns,
+    ShareIdentical,
+}
+
+// Rows have already passed parent-before-child validation. A root identity
+// and canonical identity transforms on every referenced ancestor suffice;
+// leaves may have arbitrary transforms. Check a run of siblings just once.
+fn identity_parents(state: &[f64], parent: &[f64]) -> bool {
+    if parent != Matrix4::identity().elements {
+        return false;
+    }
+    let mut verified = -1.0;
+    for row in state.chunks_exact(AUTOMATIC_TRANSFORM_STRIDE) {
+        let p = row[10];
+        if p >= 0.0 && p != verified {
+            let start = p as usize * AUTOMATIC_TRANSFORM_STRIDE;
+            if state[start..start + 10] != [0., 0., 0., 0., 0., 0., 1., 1., 1., 1.] {
+                return false;
+            }
+            verified = p;
+        }
+    }
+    true
+}
+
+fn append_basis(output: &mut Vec<f64>, local: &Matrix4) {
+    for column in [0, 4, 8] {
+        output.extend_from_slice(&local.elements[column..column + 3]);
+    }
+}
+
+fn automatic_matrices(
+    state: &[f64],
+    parent: &[f64],
+    layout: AutomaticOutput,
+) -> Result<Vec<f64>, TransformBatchError> {
     const STRIDE: usize = AUTOMATIC_TRANSFORM_STRIDE;
     validate_rows(state, parent, STRIDE, 10)?;
     let count = state.len() / STRIDE;
+    let basis_only = !matches!(layout, AutomaticOutput::Matrices);
+    let mut shared = matches!(layout, AutomaticOutput::ShareIdentical);
+    let local_width = if basis_only { 9 } else { 16 };
+    let result_stride = local_width + 16;
     let mut output = Vec::new();
+    let too_large = |_| TransformBatchError::StateLength {
+        length: state.len(),
+    };
+    if shared && identity_parents(state, parent) {
+        output.try_reserve_exact(count * 9).map_err(too_large)?;
+        for row in state.chunks_exact(STRIDE) {
+            let local = compose(row);
+            // Each dot product adds three signed zeros to the original
+            // element. Nonfinite inputs and -0 require the actual multiply.
+            if local
+                .elements
+                .iter()
+                .any(|x| !x.is_finite() || x.to_bits() == (-0.0f64).to_bits())
+            {
+                break;
+            }
+            append_basis(&mut output, &local);
+        }
+        if output.len() == count * 9 {
+            return Ok(output);
+        }
+        // Only private arithmetic ran. Keep the original bitwise decision
+        // for the complete packet, including a late exceptional row.
+        output.clear();
+    }
     output
-        .try_reserve_exact(count * 32)
-        .map_err(|_| TransformBatchError::StateLength {
-            length: state.len(),
-        })?;
+        .try_reserve_exact(count * result_stride)
+        .map_err(too_large)?;
     for row in state.chunks_exact(STRIDE) {
         let local = compose(row);
         let p = row[10];
         let parent = if p < 0.0 {
             matrix(parent)
         } else {
-            let offset = p as usize * 32 + 16;
+            let offset = p as usize * result_stride + local_width;
             matrix(&output[offset..offset + 16])
         };
         let mut world = Matrix4::zero();
         world.multiply_matrices(&parent, &local);
-        output.extend_from_slice(&local.elements);
+        // Even multiplication by identity can change a signed zero or a
+        // non-finite element. Compare the actual results of the source math.
+        shared = shared
+            && local
+                .elements
+                .iter()
+                .zip(&world.elements)
+                .all(|(a, b)| a.to_bits() == b.to_bits());
+        if basis_only {
+            append_basis(&mut output, &local);
+        } else {
+            output.extend_from_slice(&local.elements);
+        }
         output.extend_from_slice(&world.elements);
+    }
+    // Descendants can refer to any earlier world row until the last multiply.
+    // Compact in place only after the proof covers the entire batch.
+    if shared {
+        for i in 1..count {
+            let start = i * result_stride;
+            output.copy_within(start..start + local_width, i * local_width);
+        }
+        output.truncate(count * local_width);
     }
     Ok(output)
 }
@@ -265,12 +374,79 @@ mod tests {
                 packed.push(row[45]);
             }
             let matrices = update_automatic_transforms(&packed, &parent).unwrap();
+            let columns = update_automatic_transform_columns(&packed, &parent).unwrap();
+            let packet = update_automatic_transform_packet(&packed, &parent).unwrap();
+            assert_eq!(bits(&packet), bits(&columns));
+            assert_eq!(columns.len(), rows.len() * 25);
+            for (i, output) in columns.chunks_exact(25).enumerate() {
+                let mut local = Matrix4::identity().elements;
+                for column in 0..3 {
+                    local[4 * column..4 * column + 3]
+                        .copy_from_slice(&output[3 * column..3 * column + 3]);
+                }
+                local[12..15].copy_from_slice(&rows[i][3..6]);
+                assert_eq!(bits(&local), bits(&matrices[i * 32..i * 32 + 16]));
+                assert_eq!(
+                    bits(&output[9..]),
+                    bits(&matrices[i * 32 + 16..(i + 1) * 32])
+                );
+            }
             for force in [false, true] {
                 let full = update_transform_batch(&rows.concat(), &parent, force).unwrap();
                 for (i, row) in full.chunks_exact(TRANSFORM_BATCH_STRIDE).enumerate() {
                     assert_eq!(bits(&row[13..45]), bits(&matrices[i * 32..(i + 1) * 32]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn automatic_packet_shares_only_identical_matrices_across_the_entire_batch() {
+        let parent = Matrix4::identity().elements;
+        let mut rows = [
+            [0., 0., 0., 0., 0., 0., 1., 1., 1., 1., -1.],
+            [2., 3., 4., 0., 0., 0., 1., 2., 3., 4., 0.],
+            [5., 6., 7., 0., 0., 0., 1., 5., 6., 7., 0.],
+        ];
+        let columns = update_automatic_transform_columns(rows.as_flattened(), &parent).unwrap();
+        let packet = update_automatic_transform_packet(rows.as_flattened(), &parent).unwrap();
+        assert_eq!(packet.len(), 27);
+        for (shared, full) in packet.chunks_exact(9).zip(columns.chunks_exact(25)) {
+            assert_eq!(bits(shared), bits(&full[..9]));
+        }
+        // The last translation has a negative zero locally, but not after
+        // multiplying by its identity parent. No earlier row may be elided.
+        rows[2][0] = -0.0;
+        let packet = update_automatic_transform_packet(rows.as_flattened(), &parent).unwrap();
+        let columns = update_automatic_transform_columns(rows.as_flattened(), &parent).unwrap();
+        assert_eq!(bits(&packet), bits(&columns));
+        assert_eq!(packet[2 * 25 + 9 + 12].to_bits(), 0);
+    }
+
+    #[test]
+    fn identity_subtrees_need_only_basis_storage_and_keep_late_exceptions_exact() {
+        let parent = Matrix4::identity().elements;
+        let tiny = f64::from_bits(1);
+        let mut rows = [
+            [0., 0., 0., 0., 0., 0., 1., 1., 1., 1., -1.],
+            [0., 0., 0., 0., 0., 0., 1., 1., 1., 1., 0.],
+            [2., 3., 4., 0.5, 0.25, 0.125, 0.75, 2., 3., 4., 1.],
+            [tiny, -2., f64::MAX, 0., 0., 0., 1., 1., 1., 1., 0.],
+        ];
+        let packet = update_automatic_transform_packet(rows.as_flattened(), &parent).unwrap();
+        let columns = update_automatic_transform_columns(rows.as_flattened(), &parent).unwrap();
+        assert_eq!(packet.len(), rows.len() * 9);
+        assert_eq!(packet.capacity(), packet.len());
+        for (basis, full) in packet.chunks_exact(9).zip(columns.chunks_exact(25)) {
+            assert_eq!(bits(basis), bits(&full[..9]));
+        }
+        for (slot, value) in [(10, 2.), (0, -0.), (2, f64::INFINITY), (4, f64::NAN)] {
+            let original = rows[3][slot];
+            rows[3][slot] = value;
+            let packet = update_automatic_transform_packet(rows.as_flattened(), &parent).unwrap();
+            let columns = update_automatic_transform_columns(rows.as_flattened(), &parent).unwrap();
+            assert_eq!(bits(&packet), bits(&columns));
+            rows[3][slot] = original;
         }
     }
 
