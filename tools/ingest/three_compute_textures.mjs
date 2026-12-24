@@ -12,6 +12,8 @@
  * Only private images are retired; application images are never transferred.
  * StorageTexture bindings continue to use the renderer's shared storage owner.
  */
+import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+
 export class ThreeComputeTextureError extends Error {
   constructor(code, message) {
     super(`THREE_COMPUTE_TEXTURE_${code}: ${message}`);
@@ -32,7 +34,7 @@ const mutableImage = image => instance(image, 'HTMLImageElement') || instance(im
  * The storage owner is borrowed and is not disposed by this adapter.
  */
 export function createThreeComputeTextures({storage, poolFactory, targetFactory = null, framebufferFactory = null, depthFactory = null, htmlCanvas = null,
-  maxTextures = 256, maxSnapshotBytes = 128 * 1024 * 1024} = {}) {
+  lost = null, waitForImage = null, maxTextures = 256, maxSnapshotBytes = 128 * 1024 * 1024} = {}) {
   if (!storage || typeof poolFactory !== 'function' || !positive(maxTextures) || !positive(maxSnapshotBytes))
     fail('OPTIONS', 'Expected storage, source texture pool and positive texture budgets');
   const current = new Map(), records = new Set(), watches = new Map(), sources = new Map(), histories = new Map();
@@ -638,7 +640,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           return {width: Math.max(1, shape.width >> level), height: Math.max(1, shape.height >> level), data: null};
         }) : []
           : Array.isArray(original.mipmaps) ? original.mipmaps.map(copyImage) : original.mipmaps;
-        const ready = pendingImages.length ? Promise.all(pendingImages).then(() => {}) : null;
+        const captured = pendingImages.length ? Promise.all(pendingImages).then(() => {}) : null;
+        const ready = captured && waitForImage ? waitForImage(captured) : captured;
         ready?.catch(() => {});
         pixels = {key, descriptorKey: shape.key, source: Object.assign(Object.create(Object.getPrototypeOf(source)), source, {data: image}), mipmaps, bytes, refs: 0,
           disposeImages, ready, readyState: ready ? 'pending' : 'ready', readyError: null};
@@ -1451,6 +1454,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     dispose() {
       if (disposed) return;
       disposed = true;
+      releaseLoss?.();
       pendingScenes.clear();
       htmlTextures.clear();
       for (const [original, listener] of watches) original.removeEventListener('dispose', listener);
@@ -1459,5 +1463,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       current.clear(); syncPool(); targetInputs?.dispose(); framebufferInputs?.dispose(); depthInputs?.dispose();
     },
   };
+  // The upload pool cannot retire CPU images still waiting for their first
+  // upload. They also belong to this device, even after the last draw lets go.
+  const releaseLoss = lost?.then ? subscribeGpuDeviceLoss(lost, api.dispose, api.dispose) : null;
   return api;
 }

@@ -1432,8 +1432,10 @@ export function loadRustCore() {
         (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
+      // Both routed constructors acquire WebGPU devices. Exact WebGL returns
+      // its source renderer before either the device or the core is requested.
       const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" +
-        (rustDevice && name === "WebGPURenderer" ? ", rustDevice: true" : "") : "";
+        (rustDevice ? ", rustDevice: true" : "") : "";
       const counters = [];
       if (rustTransformBatches) counters.push(['transformBatchDiagnostics', 'transform-batch']);
       if (eulerUpdates) counters.push(['eulerUpdateDiagnostics', 'euler-update']);

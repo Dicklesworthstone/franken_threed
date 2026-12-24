@@ -896,7 +896,8 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       if (this._shaderEncodedOutput) { if (this._disposed) fail('DISPOSED', 'Renderer is disposed'); }
       else check(this);
       if (!this._device) fail('DEVICE', 'Initialize the renderer before capturing sampled texture inputs');
-      return this._sampledTextureInputs ??= createThreeComputeTextures({storage: this._storageTextures,
+      return this._sampledTextureInputs ??= createThreeComputeTextures({storage: this._storageTextures, lost: this._device.lost,
+        waitForImage: this._waitForImage?.bind(this),
         htmlCanvas: this._shaderEncodedOutput ? null : () => this.domElement,
         poolFactory: ({imageSnapshots, mediaSnapshots, nativeTargetDescriptors}) => createGpuThreeTextures(this._device, {three: THREE, imageSnapshots, mediaSnapshots, nativeTargetDescriptors,
           // Scene limits also bound this separate sampled residency. CPU snapshots keep their own budget.

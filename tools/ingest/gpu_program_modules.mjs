@@ -4,6 +4,9 @@
  * Failed compilation never poisons a later retry, and devices never share GPU
  * handles. Every device error scope closes before any promise is awaited.
  */
+import {GpuCanvasError} from './gpu_canvas.mjs';
+import {waitForGpuWork} from './gpu_device_loss.mjs';
+
 const devices = new WeakMap(), MAX_MODULES = 256, MAX_SOURCE_BYTES = 16 * 1024 * 1024;
 
 // Issue both windings inside the caller's device scopes. If the second
@@ -29,8 +32,16 @@ export function gpuProgramModule(device, {code, label}) {
   let cache = devices.get(device);
   if (!cache) {
     cache = {modules: new Map(), bytes: 0}; devices.set(device, cache);
-    device.lost?.then(() => { cache.modules.clear(); cache.bytes = 0; }).catch(() => {});
+    // Compilation diagnostics and popped scopes can both outlive the device.
+    // Stop pending modules even if the LRU already evicted their entries.
+    const stop = error => {
+      cache.modules.clear(); cache.bytes = 0; cache.loss = error;
+      return error;
+    };
+    cache.stopped = device.lost?.then(
+      info => stop(new GpuCanvasError('DEVICE_LOST', info?.message ?? 'Device lost')), stop);
   }
+  if ('loss' in cache) throw cache.loss;
   const cached = cache.modules.get(code);
   if (cached) {
     cache.modules.delete(code); cache.modules.set(code, cached);
@@ -58,10 +69,11 @@ export function gpuProgramModule(device, {code, label}) {
   const checks = validation.map(scope => scope.then(reported => {
     if (reported) throw failure(reported.message || 'Shader module creation failed');
   }));
-  const ready = Promise.all([...checks, compilation]).then(() => {
+  const checked = Promise.all([...checks, compilation]).then(() => {
     if (caught) throw caught;
     return module;
   });
+  const ready = cache.stopped ? waitForGpuWork(checked, cache.stopped) : checked;
   const entry = Object.freeze({module, ready}), bytes = code.length * 2;
   ready.catch(() => {
     if (cache.modules.get(code) === entry) { cache.modules.delete(code); cache.bytes -= bytes; }

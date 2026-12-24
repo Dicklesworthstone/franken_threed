@@ -117,6 +117,30 @@ test('renderer disposal settles a warmup blocked on GPU compilation', {timeout: 
   assert.equal(renderer._preparing, null);
 });
 
+for (const stalled of ['compilation', 'scope']) test(`device loss stops queued PMREM warmup during ${stalled}`, async t => {
+  const {renderer, device, Generator} = fixture(t); await renderer.init();
+  const pending = Promise.withResolvers(), entered = Promise.withResolvers();
+  const generator = new Generator(renderer); t.after(() => generator.dispose());
+  if (stalled === 'scope') {
+    const pop = device.popErrorScope;
+    device.popErrorScope = () => { pop(); entered.resolve(); return pending.promise; };
+  } else device.compilationInfo = () => { entered.resolve(); return pending.promise; };
+  generator.compileCubemapShader();
+  generator.compileEquirectangularShader();
+  const wait = renderer.waitForGPU().then(() => null, error => error);
+  await entered.promise;
+  assert.deepEqual(device.scopes, []);
+  device.lose();
+  try {
+    const error = await Promise.race([wait, new Promise(resolve => setImmediate(resolve))]);
+    assert.equal(error?.code, 'GPU_CANVAS_DEVICE_LOST');
+    assert.match(error.message, /removed/);
+    assert.equal(renderer._preparing, null);
+    assert.equal(warmed(device).length, 2, 'the second conversion never compiles against a lost device');
+    assert.equal(device.submissions.length, 0);
+  } finally { pending.resolve(null); }
+});
+
 test('native compile is the source compileAsync alias and prepares an ordinary scene', async t => {
   const {T, renderer, device} = fixture(t, {native: true});
   assert.equal(renderer.compile, renderer.compileAsync);

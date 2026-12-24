@@ -204,8 +204,7 @@ test('native compressed layer updates preserve pending WebGL row requests', asyn
   assert.equal(texture.layerUpdates.size, 0);
 });
 
-test('pending mutable-image captures fail synchronously without publishing upload history', async t => {
-  const f = fixture(t); await f.renderer.init();
+function pendingCanvas(t) {
   const gate = deferred(); let captures = 0, closed = 0;
   class Canvas {constructor() {this.width = this.height = 2;}}
   class Bitmap extends Canvas {close() {closed++;}}
@@ -217,12 +216,72 @@ test('pending mutable-image captures fail synchronously without publishing uploa
     t.after(() => {if (previous) Object.defineProperty(globalThis, name, previous); else delete globalThis[name];});
   }
   const image = new Canvas(), texture = new T.CanvasTexture(image); t.after(() => texture.dispose());
+  return {texture, image, gate, Bitmap, get captures() {return captures;}, get closed() {return closed;}};
+}
+
+test('pending mutable-image captures fail synchronously without publishing upload history', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const pending = pendingCanvas(t), {texture, image, gate, Bitmap} = pending;
   assert.throws(() => f.renderer.initTexture(texture), {code: 'THREE_COMPUTE_NOT_READY'});
-  assert.equal(captures, 1); assert.equal(f.uploads.length, 0);
+  assert.equal(pending.captures, 1); assert.equal(f.uploads.length, 0);
   assert.deepEqual(f.renderer._getSampledTextureInputs().diagnostics, {textures: 0, versions: 0, snapshotBytes: 0});
   gate.resolve(new Bitmap()); await gate.promise; await Promise.resolve();
-  assert.equal(closed, 1, 'a rejected pending capture retires its private bitmap');
+  assert.equal(pending.closed, 1, 'a rejected pending capture retires its private bitmap');
   assert.equal(texture.image, image, 'the application image is retained');
+});
+
+for (const compute of [false, true]) for (const lost of [false, true])
+test(`${compute ? 'compute' : 'draw'} and a following compileAsync stop before bitmap delivery on ${lost ? 'device loss' : 'disposal'}`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const pending = pendingCanvas(t), {texture, image, gate, Bitmap} = pending;
+  f.renderer.onDeviceLost = () => {};
+  f.material.colorNode = N.texture(texture).rgb;
+  let updates = 0, results, disposed = false;
+  texture.onUpdate = () => {updates++;};
+  const inputs = f.renderer._getSampledTextureInputs(), submissions = f.device.submissions.length;
+  let first;
+  if (compute) {
+    const output = N.storage(new T.StorageBufferAttribute(new Float32Array(4), 4), 'vec4', 1);
+    const node = N.Fn(() => {output.element(0).assign(N.textureLoad(texture, N.ivec2(0)));})().compute(1);
+    t.after(() => node.dispose());
+    first = f.renderer.computeAsync(node);
+  } else first = f.renderer.renderAsync(f.scene, f.camera);
+  const operation = Promise.allSettled([first,
+    f.renderer.compileAsync(f.scene, f.camera)]).then(values => {results = values;});
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  try {
+    await turn();
+    assert.equal(pending.captures, 1); assert.equal(inputs.diagnostics.snapshotBytes, 16);
+    assert.equal(results, undefined); assert.ok(f.renderer._drain);
+    if (lost) f.device.lose();
+    else f.renderer.dispose().then(() => {disposed = true;});
+    await turn();
+    assert.ok(results, 'renderer work is still waiting for the host');
+    for (const result of results) {
+      assert.equal(result.status, 'rejected');
+      assert.equal(result.reason.code, lost ? 'GPU_CANVAS_DEVICE_LOST' : 'F3D_RENDERER_DISPOSED');
+    }
+    if (!lost) assert.equal(disposed, true);
+    assert.equal(f.renderer._drain, null);
+    assert.equal(f.renderer._pending.length, 0);
+    assert.equal(f.renderer._nodeCaptureBytes, 0);
+    assert.equal(inputs.diagnostics.snapshotBytes, 0);
+  } finally {
+    gate.resolve(new Bitmap()); await operation; await turn();
+  }
+  assert.equal(pending.closed, 1); assert.equal(texture.image, image);
+  assert.equal(updates, 0); assert.equal(f.device.submissions.length, submissions);
+});
+
+test('an active renderer reports the original bitmap failure', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const {texture, gate} = pendingCanvas(t), error = new Error('bitmap failed');
+  f.material.colorNode = N.texture(texture).rgb;
+  const render = f.renderer.renderAsync(f.scene, f.camera);
+  await Promise.resolve();
+  gate.resolve(Promise.reject(error));
+  await assert.rejects(render, cause => cause === error);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 function sourceTextureOwner(t, device) {

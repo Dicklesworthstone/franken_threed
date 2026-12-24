@@ -226,7 +226,8 @@ test('missing runtime ABI fails initialization before a renderer can publish fra
   assert.equal(f.device.submissions.length, 0);
 });
 
-test('the browser runtime negotiates before issuing and drains cancelled device acquisition', {timeout: 15000}, async t => {
+for (const family of ['node', 'essl'])
+test(`the browser runtime negotiates before issuing and drains cancelled device acquisition (${family})`, {timeout: 15000}, async t => {
   const wasm = await runtime();
   if (!wasm.start_probes) return t.skip('requires the full browser package');
   assert.equal(typeof wasm.f3d_request_device, 'function');
@@ -239,7 +240,7 @@ test('the browser runtime negotiates before issuing and drains cancelled device 
     return f.device;
   }})};
   const before = wasm.pump_turns();
-  const f = fixture(t, 'node', runtime, {gpu, rustDevice: true});
+  const f = fixture(t, family, runtime, {gpu, rustDevice: true});
   f.device.destroy = () => destroyed.push('current');
   await f.renderer.init();
   assert.equal(f.renderer.backend.device, f.device);
@@ -263,7 +264,9 @@ test('the browser runtime negotiates before issuing and drains cancelled device 
   const suspended = wasm.pump_turns();
   assert.ok(suspended > before);
   const replacement = make({requiredLimits: limits}), ready = replacement.init();
-  await first.dispose();
+  const disposed = first.dispose();
+  if (family === 'essl') assert.equal(disposed, undefined, 'WebGL disposal stays synchronous');
+  await disposed;
   await cancelled;
   await ready;
   assert.ok(wasm.pump_turns() > suspended);
@@ -273,6 +276,7 @@ test('the browser runtime negotiates before issuing and drains cancelled device 
   assert.deepEqual(destroyed, ['late']);
   assert.equal(first.backend.device, null);
   assert.equal(replacement.backend.device, f.device);
+  assert.equal(replacement.info.f3d.devicePreparation, 'rust-wasm-asupersync');
   await replacement.dispose();
   assert.deepEqual(destroyed, ['late', 'current']);
 });

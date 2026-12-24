@@ -55,11 +55,14 @@ test('module residency is bounded and released on device loss', async () => {
   await Promise.all(Array.from({length: 256}, (_, index) => gpuProgramModule(d, {code: String(index)}).ready));
   const next = gpuProgramModule(d, {code: 'first'});
   assert.notEqual(next.module, first.module, 'the least recently used entry retires');
-  await next.ready; d.lose(); await Promise.resolve();
-  assert.notEqual(gpuProgramModule(d, {code: 'first'}).module, next.module);
+  await next.ready;
   const large = 'x'.repeat(8 * 1024 * 1024 + 1);
   const oversized = gpuProgramModule(d, {code: large}); await oversized.ready;
   assert.notEqual(gpuProgramModule(d, {code: large}).module, oversized.module, 'large programs compile without retaining oversized cache keys');
+  d.lose(); await Promise.resolve();
+  assert.throws(() => gpuProgramModule(d, {code: 'first'}), {code: 'GPU_CANVAS_DEVICE_LOST'});
+  const replacement = gpuProgramModule(device(), {code: 'first'});
+  assert.notEqual(await replacement.ready, next.module);
 });
 
 for (const failedScope of [0, 1]) for (const stalled of ['sibling', 'compilation', 'both'])

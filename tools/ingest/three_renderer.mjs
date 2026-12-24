@@ -3694,6 +3694,22 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       if (destination === this) this.info.f3d.presentedRenders++;
       else this.info.f3d.offscreenRenders++;
     }
+    // Stop the wait, not the browser capture. The owner closes any private
+    // bitmap delivered after retirement. Multiple draws, copies and compute
+    // calls can share the same pending image and its interruption.
+    async _waitForImage(ready) {
+      const signal = this._targetLifetime.signal, lost = this._device?.lost;
+      let abort, release;
+      const stopped = new Promise((_, reject) => {
+        abort = () => reject(signal.reason);
+        if (signal.aborted) return abort();
+        signal.addEventListener('abort', abort, {once: true});
+        if (lost?.then) release = subscribeGpuDeviceLoss(lost,
+          info => reject(new GpuCanvasError('DEVICE_LOST', info?.message ?? 'Device lost')), reject);
+      });
+      try { await Promise.race([stopped, ready]); }
+      finally { release?.(); signal.removeEventListener('abort', abort); }
+    }
     _captureStudioTextures(request) {
       const frame = request.materialFrame;
       if (!this._roomMaps || !frame || request.destination !== this || request.overrideMaterial ||
@@ -3830,7 +3846,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     _enqueue(request) {
       // A later clear is NOT a license to discard an earlier target write,
       // source callback or readback. All destinations share this submission FIFO.
-      if (this._pending.length >= maxPendingRenders) fail('LIMIT', 'Too many render operations are waiting for preparation');
+      if (this._pending.length >= maxPendingRenders &&
+          this._pending.filter(request => !request.gpuWait).length >= maxPendingRenders)
+        fail('LIMIT', 'Too many render operations are waiting for preparation');
       // A rejected frame cannot publish a new lighting texture version.
       this._captureStudioTextures(request);
       this._pending.push(request);
@@ -4086,7 +4104,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         if (textureReady) await textureReady;
         const inputs = request?.materialFrame?.dataMaps;
         if (inputs) for (const {publication} of inputs.values()) {
-          if (publication.ready && !publication.bitmap) await publication.ready;
+          if (publication.ready && !publication.bitmap) await this._waitForImage(publication.ready);
         }
         if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
         // Selection captures keep live source material objects. Hooks installed
@@ -4207,7 +4225,18 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       NodePMREMGenerator ??= createPMREMGeneratorClass(THREE);
       return new NodePMREMGenerator(this);
     }
+    _gpuWaitOwners() {
+      return [this._canvases, this._transfers, this._targets, this._occlusionQueries];
+    }
     async waitForGPU() {
+      if (this._deferredError) throw this._deferredError;
+      const queued = this._drain && this._pending.length > 0;
+      const previous = queued && this._pending.at(-1).gpuWait;
+      if (previous) {
+        await previous;
+        if (this._deferredError) throw this._deferredError;
+        return;
+      }
       this._gpuWaiters = (this._gpuWaiters ?? 0) + 1;
       let ownersStarted = false;
       const release = () => {
@@ -4219,13 +4248,11 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           for (const release of releases) try { release(); } catch (error) { this._deferredError ??= error; }
         }
       };
-      try {
+      const capture = async () => {
         // A failed submission can finish and retire its destination before a
         // caller starts waiting. The absent drain/owner is not proof of success.
         // Preserve the error for the existing source render/compile boundary.
         if (this._deferredError) throw this._deferredError;
-        while (this._drain) await this._drain;
-        if (this._preparing) await this._preparing;
         // The queue high-water marks and validation/mapping results belong to
         // independent owners. Capture each owner's current high-water mark
         // synchronously at call time so pipelined frames (maxInFlight >= 2)
@@ -4237,9 +4264,14 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         const waitDevice = this._device;
         let sharedDone;
         const waitFence = typeof waitDevice?.queue?.onSubmittedWorkDone === 'function'
-          ? {device: waitDevice, get done() { return (sharedDone ??= waitDevice.queue.onSubmittedWorkDone()); }}
-          : null;
-        const waits = [this._canvases, this._transfers, this._targets, this._occlusionQueries].map(owner => {
+          ? {device: waitDevice, get done() {
+            if (!sharedDone) {
+              try { sharedDone = Promise.resolve(waitDevice.queue.onSubmittedWorkDone()); }
+              catch (error) { sharedDone = Promise.reject(error); }
+            }
+            return sharedDone;
+          }} : null;
+        const waits = this._gpuWaitOwners().map(owner => {
           try { return Promise.resolve(owner?.whenIdle(waitFence)); }
           catch (error) { return Promise.reject(error); }
         });
@@ -4247,6 +4279,21 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         const retired = Promise.allSettled(waits).then(release);
         await Promise.all(waits);
         await retired;
+      };
+      try {
+        if (queued) {
+          // The readback slot captures the fence after the accepted commands.
+          // The FIFO never awaits the fence and can submit the next frame.
+          // Adjacent callers share a slot without consuming render capacity.
+          const request = {readback: true, issue: capture};
+          request.gpuWait = new Promise((resolve, reject) => { request.resolve = resolve; request.reject = reject; });
+          this._pending.push(request);
+          await request.gpuWait;
+        } else {
+          if (this._drain) await this._drain;
+          if (this._preparing) await this._preparing;
+          await capture();
+        }
       } finally {
         if (!ownersStarted) release();
       }
