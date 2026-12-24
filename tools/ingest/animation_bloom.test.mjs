@@ -259,6 +259,24 @@ test("scoped asynchronous validation failure is observed by whenIdle and frees o
   f.bloom.dispose();
 });
 
+test("a later bloom error reaches the first idle wait while its validation is pending", async () => {
+  const f = await setup(), first = deferred();
+  f.controls.scopeError = first.promise;
+  f.bloom.render(f.frame);
+  const idle = assert.rejects(f.bloom.whenIdle(), /second bloom frame/);
+  f.controls.scopeError = { message: "second bloom frame" };
+  f.bloom.render(f.frame);
+  await new Promise(setImmediate);
+  const failed = f.bloom.failed;
+  first.resolve(null);
+  await idle;
+  assert.equal(failed, true);
+  assert.equal(f.bloom.allocatedBytes, 0);
+  assert.ok(f.calls.textures.every((t) => t.destroyed === 1));
+  assert.equal(f.frame.source.destroyed, 0);
+  f.bloom.dispose();
+});
+
 test("shader compilation rejection aborts initialization without leaking uniform or textures", async () => {
   const f = gpuPostprocessFixture();
   f.controls.pipelineFailure = new Error("shader rejected");

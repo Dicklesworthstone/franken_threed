@@ -521,9 +521,9 @@ for (const file of [
   "gltf_textures.mjs",
   "animation_model_gpu.mjs",
 ])
-  code = code.replace("'./" + file + "'", JSON.stringify(boundary));
+  code = code.replace(JSON.stringify("./" + file), JSON.stringify(boundary));
 code = code.replace(
-  "'./animation_presentation.mjs'",
+  JSON.stringify("./animation_presentation.mjs"),
   JSON.stringify(new URL("./animation_presentation.mjs", import.meta.url).href),
 );
 const { loadGpuGltfAnimationScene } = await import(encoded(code));

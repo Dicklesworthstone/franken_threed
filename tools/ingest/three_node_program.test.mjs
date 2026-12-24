@@ -903,6 +903,29 @@ test('authored BufferNodes retain all source bindings in aligned multi-buffer dr
     assert.deepEqual(uniformValues(packets, uniformMember(d, name, stage)), Array(count).fill(value));
   assert.ok(d.groups.every(value => value.uniforms.length !== 1 || value.uniforms[0].offset === 0));
 });
+test('moving node uniforms copy changed words without new views per range or changing queued packets', t => {
+  const f = rig(t), descriptor = f.compile();
+  const capture = renderId => f.owner.capture(descriptor, {...f.context, renderId, frameId: renderId});
+  const first = capture(1), saved = first.map(bytes => bytes.slice());
+  const subarray = Uint8Array.prototype.subarray;
+  let views = 0;
+  t.mock.method(Uint8Array.prototype, 'subarray', function (...args) {
+    views++; return Reflect.apply(subarray, this, args);
+  });
+  f.object.position.x = 12.75; f.object.updateMatrixWorld();
+  f.tint.value.setRGB(.3125, .6875, .8125);
+  const second = capture(2), moving = second.map(bytes => bytes.slice());
+  f.shift.value = .4375;
+  const third = capture(3);
+  for (const value of [12.75, .3125, .6875, .8125]) {
+    assert.ok(floats(second).includes(value));
+    assert.ok(floats(third).includes(value));
+  }
+  assert.ok(floats(second).includes(.125));
+  assert.ok(floats(third).includes(.4375));
+  assert.deepEqual(first, saved); assert.deepEqual(second, moving);
+  assert.equal(views, 0);
+});
 test('raw uniform arrays capture current data and compatible replacements without needsUpdate', t => {
   const f = rig(t), values = N.buffer(new Float32Array(8).fill(1), 'vec4', 2).setName('rawValues');
   f.material.fragmentNode = values.element(0);

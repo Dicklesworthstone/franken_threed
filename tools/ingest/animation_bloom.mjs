@@ -4,6 +4,7 @@
  * Device/source/target remain borrowed. This is not UnrealBloomPass parity.
  */
 import {dualKawaseF16Wgsl, resolveShaderF16Enabled} from "./gpu_vq_f16_governor.mjs";
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
 
 export class AnimationBloomError extends Error {
   constructor(code, message) {
@@ -412,7 +413,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
   let validation = Promise.resolve(),
     version = 0,
     lastRender = null;
-  let rejectStop;
+  let rejectStop, releaseDeviceLoss;
   const stopped = new Promise((_, reject) => {
     rejectStop = reject;
   });
@@ -421,6 +422,8 @@ export async function createGpuAnimationBloom(device, options = {}) {
     for (const texture of value?.textures ?? []) texture.destroy();
   };
   function release() {
+    releaseDeviceLoss?.();
+    releaseDeviceLoss = undefined;
     destroyPack(pack);
     pack = undefined;
     uniform?.destroy();
@@ -440,29 +443,19 @@ export async function createGpuAnimationBloom(device, options = {}) {
   }
   function checked(operation) {
     live();
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    let value, error;
     try {
-      value = operation();
-    } catch (cause) {
-      error = cause;
-    }
-    const invalid = device.popErrorScope(),
-      oom = device.popErrorScope();
-    validation = Promise.all([validation, invalid, oom]).then(([, a, b]) => {
-      if (error) throw error;
-      if (a || b) fail("GPU", (a || b).message ?? "GPU bloom failure");
-    });
-    validation.catch(stop);
-    if (error) {
+      const {value, checks} = scopedGpuOperation(device, operation, (error) =>
+        fail("GPU", error.message ?? "GPU bloom failure"));
+      validation = Promise.all([validation, ...checks]).then(() => {});
+      validation.catch(stop);
+      return value;
+    } catch (error) {
       stop(error);
       throw error;
     }
-    return value;
   }
   if (device.lost && typeof device.lost.then === "function")
-    device.lost.then(
+    releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
       (info) =>
         stop(
           new AnimationBloomError("ANIMATION_BLOOM_DEVICE_LOST", info?.message ?? "Device lost"),
@@ -551,8 +544,8 @@ export async function createGpuAnimationBloom(device, options = {}) {
           .concat(make(composite, "composite_main", compositeLayout)),
       );
     });
-    pipelines = await Promise.race([compiled, stopped]);
-    await Promise.race([validation, stopped]);
+    pipelines = await waitForGpuWork(compiled, stopped);
+    await waitForGpuWork(validation, stopped);
     live();
     aborted();
     checked(() => {
@@ -562,7 +555,7 @@ export async function createGpuAnimationBloom(device, options = {}) {
         usage: 8 | 64,
       });
     });
-    await Promise.race([validation, stopped]);
+    await waitForGpuWork(validation, stopped);
     live();
     aborted();
   } catch (error) {
@@ -690,14 +683,14 @@ export async function createGpuAnimationBloom(device, options = {}) {
     render(frame) {
       return render(frame);
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
       if (busy) fail("REENTRANT", "Cannot await during a bloom operation");
       try {
-        await Promise.race([
-          Promise.all([validation, device.queue.onSubmittedWorkDone()]),
-          stopped,
-        ]);
+        await waitForGpuWork(Promise.all([
+          validation,
+          fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone(),
+        ]), stopped);
         live();
         return result;
       } catch (error) {

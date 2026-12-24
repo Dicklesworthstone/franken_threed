@@ -62,6 +62,7 @@ const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Obje
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
 let rustMarchingCubesField=null,rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
+let recycleFieldReply=false;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -468,6 +469,9 @@ function stageRustUpdate(record,input,positions,normals,colors) {
   const args=compact?[field]:[field,cache];
   args.push(v.enableColors?palette:empty,scratch,v.size,v.isolation,input.flat===1,
     v.enableUvs,v.enableColors,capacity);
+  // The field transaction has finished publishing. Reuse only its private
+  // storage, never its contents: a custom reset or intervening edit is live.
+  if(compact && record.balls?.fieldReply)args.push(record.balls.fieldReply);
   const result=apply(compact?rustMarchingCubesUpdateReset:rustMarchingCubesUpdate,undefined,args);
   const count=(apply(typedLength,result,[])-widths[0]-108)/width;
   if(!isInteger(count)||count<0||count%3||count>capacity*3||!isolatedNumericF32View(result,0,views))return null;
@@ -497,6 +501,16 @@ function stageRustUpdate(record,input,positions,normals,colors) {
     }
     slices[3]=numericF32Window(scratch,72,108);
     publishEdgeColors(endpoints,v.field,palette,v.isolation,slices[3],0);
+  }
+  // A small grid's triangles can outgrow both field windows. Remember only
+  // the validated length, never a returned view or its backing allocation.
+  const balls=record.balls;
+  if(compact && balls?.replyGrid===v.size && !balls.separateMesh){
+    // Older reset bindings ignore even a sufficiently large reply buffer.
+    // Keep the original field-only allocation policy for those runtimes.
+    const bytes=offset*4;
+    if(bytes<=balls.fieldReply.byteLength && slices[0].buffer!==balls.fieldReply)balls.separateMesh=true;
+    else balls.meshBytes=bytes;
   }
   return {count,targets,slices,volume:compact?{field,cache,points}:null};
 }
@@ -609,8 +623,8 @@ export function attachMarchingCubesBallBatch(token,base64,resolveMath,maxMemoryP
 /** Compiler-private connection to the already initialized application runtime.
  * Importing CPU-only applications does not start or duplicate that runtime. */
 export function installRustMarchingCubesField(wasm) {
-  const windows=wasm?.f3d_marching_cubes_field_windows;
-  const entry=typeof windows==='function'?windows:wasm?.f3d_marching_cubes_field;
+  const into=wasm?.f3d_marching_cubes_field_into,windows=wasm?.f3d_marching_cubes_field_windows;
+  const entry=typeof into==='function'?into:typeof windows==='function'?windows:wasm?.f3d_marching_cubes_field;
   if(typeof entry!=='function')return false;
   const update=wasm.f3d_marching_cubes_update;
   const reset=wasm.f3d_marching_cubes_update_reset;
@@ -619,6 +633,7 @@ export function installRustMarchingCubesField(wasm) {
      rustMarchingCubesUpdateReset && rustMarchingCubesUpdateReset!==reset)
     throw new Error('MARCHING_CUBES_RUNTIME: one application runtime must own field execution');
   rustMarchingCubesField=entry;
+  recycleFieldReply=entry===into;
   if(typeof update==='function')rustMarchingCubesUpdate=update;
   if(typeof reset==='function')rustMarchingCubesUpdateReset=reset;
   return true;
@@ -784,14 +799,30 @@ function runRustBallField(record,input,windows,balls,planes) {
   if(!isInteger(record.byteBudget)||bytes>record.byteBudget ||
     !isInteger(record.maxIterations)||record.maxIterations<1||record.maxIterations>1000000000)
     throw new Error('MARCHING_CUBES_FIELD_BUDGET');
-  const result=apply(rustMarchingCubesField,undefined,
-    [field,palette,input.size,balls,planes,fieldBase,paletteBase,record.maxIterations]);
-  // wasm-bindgen returns owned storage. Check both destinations before the
+  const args=[field,palette,input.size,balls,planes,fieldBase,paletteBase,record.maxIterations];
+  if(recycleFieldReply){
+    // Keep the same private allocation across narrower windows. Grow for
+    // the preceding mesh only on a comparable field at the same resolution
+    // and only when the extra capacity fits the current transport budget.
+    const need=elements*4,capacity=record.fieldReply?.byteLength;
+    const sameGrid=record.replyGrid===input.size;
+    const limit=record.byteBudget-bytes+need;
+    const target=sameGrid && need>=record.windowBytes && record.meshBytes>need &&
+      record.meshBytes<=limit?record.meshBytes:need;
+    if(capacity===undefined || capacity<target || capacity>limit ||
+        (!sameGrid && capacity>16*input.size*input.size2))record.fieldReply=new BufferType(target);
+    record.replyGrid=input.size;record.windowBytes=need;record.meshBytes=0;
+    args.push(record.fieldReply);
+  }
+  const result=apply(rustMarchingCubesField,undefined,args);
+  // Both bindings return private storage. Check both destinations before the
   // first public write; malformed output or a thrown Rust error replays source.
   if(apply(typedLength,result,[])!==elements ||
     !isolatedNumericF32View(result,elements,[input.field,input.palette,balls,planes]))
     throw new Error('MARCHING_CUBES_FIELD_OUTPUT');
   const output=numericF32Window(result,0,elements);
+  if(recycleFieldReply && (output.buffer!==record.fieldReply || output.byteOffset!==0))
+    throw new Error('MARCHING_CUBES_FIELD_OUTPUT');
   const source=new U8(output.buffer,output.byteOffset,output.byteLength);
   const fieldBytes=new U8(field.buffer,field.byteOffset,field.byteLength);
   const paletteBytes=new U8(palette.buffer,palette.byteOffset,palette.byteLength);

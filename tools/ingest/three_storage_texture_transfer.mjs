@@ -3,7 +3,7 @@
  * logical pixel bytes at the call, then occupy the same FIFO as compute/copies.
  * These are F3D extensions, not a replacement for source Texture.needsUpdate.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeStorageTransferError extends Error {
   constructor(code, message) {
@@ -97,7 +97,7 @@ export function createStorageTextureTransfers(renderer, {maxSnapshotBytes = 128 
     return new Promise((resolve, reject) => renderer._enqueue({transfer: true, issue, resolve, reject}));
   }
   function track(result) {
-    const task = Promise.race([Promise.resolve(result), stopped]);
+    const task = waitForGpuWork(result, stopped);
     pending.add(task);
     task.catch(error => { stop(error); renderer._deferredError ??= error; }).finally(() => pending.delete(task)).catch(() => {});
     return task;
@@ -189,7 +189,7 @@ export function createStorageTextureTransfers(renderer, {maxSnapshotBytes = 128 
   }
   return {write, read,
     get diagnostics() { return {snapshotBytes, readbackBytes, pendingTransfers: pending.size}; },
-    async whenIdle() { live(); await Promise.race([Promise.all([...pending]), stopped]); live(); },
+    async whenIdle() { live(); await waitForGpuWork(Promise.all([...pending]), stopped); live(); },
     dispose() { if (!disposed) { disposed = true; stop(new ThreeStorageTransferError('DISPOSED', 'Storage pixel transfers disposed')); } },
   };
 }

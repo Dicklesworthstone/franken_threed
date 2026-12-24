@@ -99,7 +99,7 @@ This component does not establish full scene ownership, pixel parity or speedup.
 ### Executing Rust MarchingCubes field updates
 
 The same package and numeric-specialization flags connect admitted MarchingCubes
-ball loops to `f3d_marching_cubes_field_windows` when available. One owned
+ball loops to `f3d_marching_cubes_field_into` when available. One owned
 Rust transaction evaluates the complete ordered ball sequence and its following
 guarded floor/wall updates. The existing source proof still owns color conversion,
 method identity, callback exclusion and the affected grid windows. Each numerical
@@ -110,14 +110,22 @@ The runtime checks grid dimensions, record shapes, cell bounds and the source
 loop budget. The host checks transport memory, independent writable windows and
 the complete owned return before publishing either output. Rust updates the two
 live windows in their original private allocations, then copies both into one
-private JavaScript result. The older `f3d_marching_cubes_field` binding joins
-the windows in Wasm first. Both preserve edits made by a custom `reset()`.
+private JavaScript result. The adapter reuses one backing buffer per dispatch.
+At the same resolution, a field window of equal or greater size can reserve
+room for the preceding validated mesh within the transport budget. Only its
+length is remembered. A narrower window exposes only its filled prefix.
+The older `f3d_marching_cubes_field_windows` binding
+creates a fresh result and `f3d_marching_cubes_field` joins the windows in
+Wasm first. All three preserve edits made by a custom `reset()`.
 A failed field transaction or a NaN store replays the source synchronously.
 
 The polygonizer reads the live grid independently at `update()`. When all normal
 cache X values compare equal to zero, `f3d_marching_cubes_update_reset` keeps two
-planes of gradients and returns a mask of touched points. The adapter rebuilds
-only those public triples. Edited X values require the full cache through
+planes of gradients and returns a mask of touched points. Its optional last
+argument borrows the completed field reply as scratch space for the mesh.
+Only the filled prefix is returned. If the mesh does not fit, the binding
+leaves that buffer untouched and returns an independent result. The adapter
+rebuilds only the marked public triples. Edited X values require the full cache through
 `f3d_marching_cubes_update`. Packages without the optional reset export use
 the full cache. Before initialization or when a kernel is unavailable, the
 source-derived Wasm or original JavaScript runs. JavaScript still publishes

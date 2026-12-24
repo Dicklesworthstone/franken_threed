@@ -464,6 +464,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     fail('ATTRIBUTE', 'Native generated streams require raw f32/integer arrays, source buffer attributes or source interleaved buffers');
   }
   function attributeSignature(nodes, object) {
+    if (!nodes.length) return '[]';
     return JSON.stringify(nodes.map(node => {
       const shared = inspectAttributeInput(node, object) === true;
       const attribute = node.attribute, owner = attribute?.isInterleavedBufferAttribute ? attribute.data : attribute;
@@ -582,6 +583,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return bytes;
   }
   function uniformSignature(nodes, builder, object = null, skinUniforms = null) {
+    if (!nodes.length) return '[]';
     return JSON.stringify(nodes.map(node => {
       const bytes = inspectUniformBuffer(node, skinUniforms?.has(node) ? object.skeleton.boneMatrices : node.value), group = node.groupNode;
       // Source uniforms share by their node hash, never by typed-array identity.
@@ -797,12 +799,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('LIGHTS', 'Native probe grids require source bounds, resolution and a floating-point 3D SH atlas');
     return Native;
   }
+  const noLighting = JSON.stringify(['[]', null]);
+  let singleLight;
   function lightSignature(lights) {
+    if (!lights.length) return '[]';
     const id = value => {
       if (!lightClassIds.has(value)) lightClassIds.set(value, ++lightClassSerial);
       return lightClassIds.get(value);
     };
-    return JSON.stringify(lights.map(light => {
+    const rows = lights.map(light => {
       const Native = sourceLightClass(light);
       // SpotLightNode calls its authored color with projected coordinates;
       // other analytic nodes consume an authored color graph directly. Keep
@@ -849,7 +854,21 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         renderer.shadowMap?.enabled === true, renderer.shadowMap?.type, renderer.shadowMap?.transmitted === true,
         filter ? [sourceId(filter), filter.isFn === true ? filter.getCacheKey() : null] : null,
         shadowGraph ? [sourceId(shadowGraph), shadowGraph.getCacheKey()] : null, projected, authored, grid];
-    }));
+    });
+    // Recheck the light, library and shadow state on both sides of every
+    // update. Only reuse the encoding of a single, identical scalar row.
+    // Keep graph keys and texture descriptors out of this one-entry cache.
+    const row = rows.length === 1 && rows[0];
+    if (!row) return JSON.stringify(rows);
+    let same = singleLight?.row.length === row.length;
+    for (let i = 0; i < row.length; i++) {
+      const value = row[i];
+      if (value != null && typeof value !== 'boolean' && typeof value !== 'number') return JSON.stringify(rows);
+      if (same && singleLight.row[i] !== value) same = false;
+    }
+    if (same) return singleLight.key;
+    singleLight = {row, key: JSON.stringify(rows), lighting: null};
+    return singleLight.key;
   }
   function checkAnalyticLight(node, lights) {
     if (!(node instanceof three.AnalyticLightNode) || !node.isAnalyticLightNode || !lights.includes(node.light)) return false;
@@ -914,10 +933,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function lightingSignature(material, lights) {
     const state = authoredLightsState(material), node = state?.lightsNode ?? null;
+    const key = lightSignature(lights);
+    if (!state && key === '[]') return noLighting;
+    if (!state && key === singleLight?.key) return singleLight.lighting ??= JSON.stringify([key, null]);
     // LightsNode keeps its list in a private field, outside Node.getChildren().
     // Capture the selected identities explicitly; contributor uniforms remain
     // live data while their source graph keys describe structural changes.
-    return JSON.stringify([lightSignature(lights), state ? [sourceId(state.root),
+    return JSON.stringify([key, state ? [sourceId(state.root),
       state.contexts.map(context => [sourceId(context), context.version,
         context.value.lightingModel ? sourceId(context.value.lightingModel) : null]),
       sourceId(node), node.getCacheKey(),
@@ -1508,9 +1530,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('FOG', 'Native scene fog requires an ordinary source Fog/FogExp2 and Color');
     return fog;
   }
+  const noFog = JSON.stringify([true, null, null, null]), disabledFog = JSON.stringify([false, null, null, null]);
   function fogSignature(material, context) {
     const node = fogGraph(material, context), fog = sourceFog(material, context);
-    return JSON.stringify([material.fog === true, sourceId(fog), fog ? fog.isFogExp2 ? 'exp2' : 'linear' : null,
+    const enabled = material.fog === true;
+    if (!node && !fog) return enabled ? noFog : disabledFog;
+    return JSON.stringify([enabled, sourceId(fog), fog ? fog.isFogExp2 ? 'exp2' : 'linear' : null,
       node ? [sourceId(node), node.getCacheKey()] : null]);
   }
   function fogNodeFor(fog) {
@@ -3474,12 +3499,34 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const group = binding.groupNode;
     if (group.updateType === 'object' || history.version !== group.version) {
       binding.update();
-      const array = binding.buffer, bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength);
-      if (binding.isNodeUniformsGroup && bytes.byteLength !== byteLength)
+      const array = binding.buffer, buffer = array.buffer, offset = array.byteOffset, length = array.byteLength;
+      const generated = binding.isNodeUniformsGroup;
+      if (generated && length !== byteLength)
         fail('CHANGED', 'Native node uniform layout changed during its update');
-      if (binding.updateRanges.length === 0) history.bytes.set(bytes);
-      else for (const {start, count} of binding.updateRanges)
-        history.bytes.set(bytes.subarray(start * 4, (start + count) * 4), start * 4);
+      // r186 UniformsGroup owns a fixed block of scalar, vector and matrix
+      // words. Reuse the views, never the values. Copy the requested words
+      // verbatim (including integer bit patterns, NaN payloads and -0).
+      let words, bytes;
+      if (generated && offset === 0 && buffer instanceof ArrayBuffer && !buffer.resizable && buffer.byteLength === length) {
+        if (history.source?.buffer !== buffer) history.source = new Uint32Array(buffer);
+        words = history.source;
+        history.words ??= new Uint32Array(history.bytes.buffer);
+      } else {
+        // User buffer nodes can replace a subview or omit trailing padding.
+        history.source = null;
+        bytes = new Uint8Array(buffer, offset, length);
+      }
+      if (binding.updateRanges.length === 0) {
+        if (words) history.words.set(words);
+        else history.bytes.set(bytes);
+      } else for (const {start, count} of binding.updateRanges) {
+        if (words && Number.isInteger(start) && start >= 0 && Number.isInteger(count) && count >= 0 && start + count <= words.length) {
+          for (let i = start; i < start + count; i++) history.words[i] = words[i];
+        } else {
+          bytes ??= new Uint8Array(buffer, offset, length);
+          history.bytes.set(bytes.subarray(start * 4, (start + count) * 4), start * 4);
+        }
+      }
       // Another owner can update a shared binding first. Compare this
       // owner's accepted bytes once per update, including partial ranges.
       if (history.snapshot) for (let i = 0; i < byteLength; i++) {

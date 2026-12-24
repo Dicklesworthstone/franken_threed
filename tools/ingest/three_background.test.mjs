@@ -134,6 +134,20 @@ test('source disposal during a submitted draw defers resource retirement until r
   const h=setup(),o=await h.createBackground();h.state.hook=type=>{if(type==='uniforms')h.texture.dispose();};
   assert.throws(()=>run(h,o),code('SOURCE_DISPOSED'));assert.equal(h.state.textures[0].destroyed,1);assert.equal(h.state.buffers[0].destroyed,1);
 });
+test('panorama memory failure releases the upload while validation is pending',async()=>{
+  const h=setup(),gate=deferred();
+  h.state.hook=(type,kind)=>{
+    if(type==='pop')h.state.nextError=kind==='validation'?gate.promise:{message:'panorama memory failure'};
+  };
+  const settled=assert.rejects(h.createBackground(),/panorama memory failure/);
+  await setImmediate();
+  const released=h.state.textures[0].destroyed;
+  gate.resolve(null);await settled;
+  assert.equal(released,1);
+  assert.equal(h.state.textures[0].destroyed,1);
+  assert.equal(h.state.scopes.length,0);
+  assert.equal(h.state.buffers.length,0);
+});
 test('device loss and explicit disposal unblock whenIdle instead of waiting for a hung GPU queue',async()=>{
   for(const lost of [false,true]){const h=setup(),o=await h.createBackground(),gate=deferred();h.state.queueGate=gate.promise;run(h,o);
     const idle=o.whenIdle();if(lost)h.loss.resolve({message:'lost'});else o.dispose();await assert.rejects(idle);assert.equal(h.state.textures[0].destroyed,1);}

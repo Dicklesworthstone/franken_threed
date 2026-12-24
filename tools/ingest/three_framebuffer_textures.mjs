@@ -4,7 +4,7 @@
  * copies and their mips are encoded together at the captured draw boundary.
  */
 import {createGpuRenderTarget} from './gpu_render_target.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeFramebufferTextureError extends Error {
   constructor(code, message) {
@@ -386,11 +386,12 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
     async validationSnapshot(tokens) {
       live();
       const sources = new Set(tokens.map(token => validate(token).entry));
-      await Promise.race([Promise.all([...sources].map(entry => entry.storage?.validation)), stopped]); live();
+      await waitForGpuWork(Promise.all([...sources].map(entry => entry.storage?.validation)), stopped); live();
     },
     async whenIdle(fence) {
       live(); if (active) fail('REENTRY', 'Cannot await framebuffer completion inside a submitted use');
-      await Promise.race([Promise.all([...pending, ...[...entries].filter(entry => entry.alive && entry.storage).map(entry => entry.storage.whenIdle(fence))]), stopped]); live();
+      const storage = [...entries].filter(entry => entry.alive && entry.storage);
+      await waitForGpuWork(Promise.all([...pending, ...storage.map(entry => entry.storage.whenIdle(fence))]), stopped); live();
     },
     get diagnostics() { return {textures: current.size, generations: entries.size, bindings: leases.size, bytes}; },
     dispose() { if (disposed) return; disposed = true; stop(new ThreeFramebufferTextureError('DISPOSED', 'Framebuffer owner disposed')); },

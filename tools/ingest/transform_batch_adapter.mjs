@@ -10,7 +10,7 @@ const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap
 const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
 const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 const registeredClasses=new WeakMap(),registeredConstructors=new WeakMap();
-let rustTransformBatch=null,rustAutomaticTransforms=null;
+let rustTransformBatch=null,rustAutomaticTransforms=null,rustAutomaticInto=null;
 const own=(object,key)=>{const d=descriptor(object,key);return d && ownKey(d,'value')?d:null;};
 const data=(object,key)=>own(object,key)?.value;
 const nodeKinds=['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh',
@@ -47,14 +47,16 @@ export function installRustTransformBatch(wasm){
   if(typeof entry!=='function')return false;
   const automatic=wasm.f3d_update_automatic_transforms;
   const compact=typeof automatic==='function'?automatic:null;
-  if(rustTransformBatch && (rustTransformBatch!==entry || rustAutomaticTransforms!==compact))
+  const write=wasm.f3d_update_automatic_transforms_into;
+  const into=typeof write==='function'?write:null;
+  if(rustTransformBatch && (rustTransformBatch!==entry || rustAutomaticTransforms!==compact || rustAutomaticInto!==into))
     throw new Error('TRANSFORM_BATCH_RUNTIME: one application runtime must own transform execution');
-  rustTransformBatch=entry;rustAutomaticTransforms=compact;
+  rustTransformBatch=entry;rustAutomaticTransforms=compact;rustAutomaticInto=into;
   return true;
 }
 function rustKernel(record){
   let workspace=null,inputs=null;
-  const entry=rustTransformBatch,compact=rustAutomaticTransforms;
+  const entry=rustTransformBatch,into=rustAutomaticInto,compact=into??rustAutomaticTransforms;
   function evaluate(state,parent,count,force){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // wasm-bindgen copies both inputs and returns an owned result. No public
@@ -71,19 +73,40 @@ function rustKernel(record){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // Both matrices are overwritten. Send only TRS and the preorder parent,
     // then restore the same cache slots used for sparse updates and repair.
-    if(!inputs || inputs.length<count*11 || (!rows && inputs.length!==count*11))inputs=new F64(count*11);
+    // The new binding copies the packet to Wasm before writing the reply
+    // into that same private JS storage. Only the input prefix crosses in.
+    const capacity=count*(into?25:11);
+    if(!inputs || inputs.length<capacity || (!rows && inputs.length!==capacity))inputs=new F64(capacity);
     const packet=inputs.length===count*11?inputs:inputs.subarray(0,count*11);
     for(let i=0;i<count;i++){
       const from=rows?rows[i].offset:i*record.stride,to=i*11;
       for(let j=0;j<10;j++)packet[to+j]=state[from+3+j];
       packet[to+10]=rows?parentIndex(rows[i]):state[from+45];
     }
-    const result=apply(compact,undefined,[packet,parent]);
-    if(!(result instanceof F64) || result.length!==count*32)
+    const result=apply(compact,undefined,into?[packet,parent,inputs.buffer,true]:[packet,parent]);
+    if(!(result instanceof F64) || (into && (result.buffer!==inputs.buffer || result.byteOffset!==0)))
+      throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
+    // Only a complete nine-value reply certifies identical matrices. Older
+    // bindings ignore the opt-in and always include every world element.
+    const stride=into?(result.length===count*9?9:25):32;
+    if(result.length!==count*stride)
       throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
     for(let i=0;i<count;i++){
-      const from=i*32,to=(rows?rows[i].offset:i*record.stride)+13;
-      for(let j=0;j<32;j++)state[to+j]=result[from+j];
+      const base=rows?rows[i].offset:i*record.stride,to=base+13;
+      if(!into){
+        for(let j=0;j<32;j++)state[to+j]=result[i*32+j];
+        continue;
+      }
+      // Pivot-free compose copies XYZ and sets the bottom row exactly.
+      // A projective parent can change every cell of the world matrix.
+      const from=i*stride;
+      for(let c=0;c<3;c++){
+        for(let j=0;j<3;j++)state[to+4*c+j]=result[from+3*c+j];
+        state[to+4*c+3]=0;state[to+12+c]=state[base+3+c];
+      }
+      state[to+15]=1;
+      const world=stride===9?state:result,start=stride===9?to:from+9;
+      for(let j=0;j<16;j++)state[to+16+j]=world[start+j];
     }
   }
   function runSparse({entries,state,parent,force,count,pivotFree}){

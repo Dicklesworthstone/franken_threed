@@ -163,6 +163,27 @@ test('invalid live UV, intensity, unsupported blur and directional camera reject
   assert.throws(()=>threeBackgroundFrame(s2,camera,T),{code:'THREE_BACKGROUND_CAMERA'});
 });
 
+test('the texture and background draw share one same-device queue position',async()=>{
+  const d=device(),t=image(4),owner=await create(d,t);
+  let calls=0;
+  d.queue.onSubmittedWorkDone=()=>{calls++;return Promise.resolve();};
+  owner.render(owner.capture(scene(t),null),colorFrame());
+  const done=Promise.withResolvers();
+  let complete=false;
+  const idle=owner.whenIdle({device:d,done:done.promise}).then(()=>{complete=true;});
+  await new Promise(setImmediate);
+  const early=complete;
+  done.resolve();await idle;
+  assert.equal(early,false);
+  assert.equal(calls,0);
+  await owner.whenIdle({device:{},done:new Promise(()=>{})});
+  assert.equal(calls,1);
+  const failure=new Error('background queue lost');
+  await assert.rejects(owner.whenIdle({device:d,done:Promise.reject(failure)}),error=>error===failure);
+  assert.equal(calls,1);
+  assert.equal(owner.allocatedBytes,0);
+  owner.dispose();
+});
 test('source texture disposal, abort and device loss release owned resources and reject pending work',async()=>{
   for(const mode of ['source','abort','lost']){
     const d=device(),t=cube(),signal=new AbortController(),owner=await create(d,t,{signal:signal.signal});

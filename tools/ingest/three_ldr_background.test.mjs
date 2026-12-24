@@ -19,6 +19,7 @@ const sourceURL = process.env.F3D_BACKGROUND_SOURCE ? pathToFileURL(process.env.
 const source = await readFile(sourceURL,'utf8');
 const api = await import(url(source.replace("'./three_environment.mjs'",JSON.stringify(seam))
   .replace("'./three_textures.mjs'",JSON.stringify(seam))
+  .replace("'./gpu_device_loss.mjs'",JSON.stringify(new URL('./gpu_device_loss.mjs',import.meta.url).href))
   .replace("'./animation_background.mjs'",JSON.stringify(new URL('./animation_background.mjs',import.meta.url).href))));
 const {createGpuThreeBackground:create,inspectThreeBackground:inspect,threeBackgroundFrame:frame} = api;
 const defer=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};

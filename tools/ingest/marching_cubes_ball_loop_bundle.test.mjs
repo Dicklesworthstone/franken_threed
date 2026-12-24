@@ -573,13 +573,14 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField,executeUpdate,executeReset;
+  let executeField,executeInto,executeUpdate,executeReset;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
     await wasm.default({module_or_path:await fs.readFile(path.join(pkg,'f3d_runtime_bg.wasm'))});
     assert.equal(typeof wasm.f3d_marching_cubes_field,'function');
     executeField=wasm.f3d_marching_cubes_field_windows??wasm.f3d_marching_cubes_field;
+    executeInto=wasm.f3d_marching_cubes_field_into;
     executeUpdate=wasm.f3d_marching_cubes_update;
     executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
@@ -598,7 +599,12 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   let calls=0,mode='normal',last;
   const entry=(...args)=>{
     calls++;last=args;
-    const result=executeField(...args);
+    let result=args[8] && executeInto?executeInto(...args):executeField(...args);
+    if(args[8] && !executeInto){
+      const reply=new Float32Array(args[8],0,result.length);
+      reply.set(result);result=reply;
+    }
+    if(args[8])assert.equal(result.buffer,args[8]);
     if(mode==='throw')throw new Error('failed after private field computation');
     if(mode==='short')return result.subarray(1);
     if(mode==='shared')return new Float32Array(new SharedArrayBuffer(result.byteLength));
@@ -615,8 +621,9 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   assert.equal(last[7],100000000,'source loop limit crosses the Rust ABI explicitly');
   assert.equal(actual.diagnostics(warm.effect).ballLoops.rustWasmCalls,1,'warm generated dispatch adopts the shared runtime');
 
-  let polygonCalls=0,resetCalls=0,paletteFloats,refuse=false,badMask=false;
+  let polygonCalls=0,resetCalls=0,paletteFloats,refuse=false,badMask=false,lastReset;
   const runtime={
+    f3d_marching_cubes_field_into:entry,
     f3d_marching_cubes_field_windows:entry,
     f3d_marching_cubes_field(){throw new Error('expected separate window binding');},
     f3d_marching_cubes_update(...args){
@@ -629,6 +636,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     resetCalls++;paletteFloats=args[1].length;
     if(refuse)return new Float32Array(1);
     const result=executeReset(...args);
+    lastReset={args,result};
     if(badMask){
       result[6]=1;
       result[5+Math.ceil(args[0].length/16)]=65535;
@@ -636,6 +644,67 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     return result;
   };
   actual.installRustField(runtime);
+  await t.test('only private field replies recycle storage across narrower windows and resolution changes',()=>{
+    const [a,b]=pair(40);
+    update(a,b,0,12,true,true,true);
+    const reply=last[8];
+    assert.ok(reply instanceof ArrayBuffer);
+    assert.notEqual(reply,a.effect.field.buffer);
+    assert.notEqual(reply,a.effect.palette.buffer);
+    new Float32Array(reply).fill(NaN);
+    update(a,b,0,1);
+    assert.equal(last[8],reply);
+    assert.ok(4*(last[0].length+last[1].length)<reply.byteLength);
+    assert.equal(actual.diagnostics(a.effect).ballLoops.rustWasmCalls,2);
+    if(executeReset){
+      const {args,result}=lastReset;
+      assert.equal(args[9],reply,'polygonizer receives completed private field storage');
+      const own=executeReset(...args.slice(0,9));
+      assert.ok(own.length>0 && own.byteLength<reply.byteLength);
+      assert.notEqual(own.buffer,reply);
+      assert.deepEqual(result,own,'only the filled mesh prefix is published');
+      if(executeReset.length>=10)assert.equal(result.buffer,reply);
+      const short=new ArrayBuffer(own.byteLength-4);
+      new Uint8Array(short).fill(17);
+      const large=executeReset(...args.slice(0,9),short);
+      assert.deepEqual(large,own);
+      assert.notEqual(large.buffer,short);
+      assert.ok(new Uint8Array(short).every(byte=>byte===17));
+    }
+    const [small,reference]=pair(12);
+    update(small,reference,0,5,true);
+    assert.notEqual(last[8],reply,'a smaller grid releases the large workspace');
+    const first=executeField(...last.slice(0,8)),second=executeField(...last.slice(0,8));
+    assert.notEqual(first.buffer,second.buffer,'ordinary binding results stay independently owned');
+    assert.deepEqual(first,second);
+    if(executeInto){
+      const short=new ArrayBuffer(first.byteLength-4);
+      new Uint8Array(short).fill(17);
+      assert.throws(()=>executeInto(...last.slice(0,8),short),/field reply too small/);
+      assert.ok(new Uint8Array(short).every(byte=>byte===17));
+    }
+  });
+  if(executeReset?.length>=10)await t.test('a larger mesh sizes the next private reply without borrowing its storage',()=>{
+    const [a,b]=pair(14);
+    actual.select(a,'multiColors');expected.select(b,'multiColors');
+    update(a,b,.1375,8,true);
+    const first=lastReset.result,field=last[8];
+    assert.ok(first.byteLength>field.byteLength);
+    const snapshot=first.slice();
+    update(a,b,.1375,8,true);
+    const grown=last[8];
+    assert.notEqual(grown,first.buffer);
+    assert.equal(grown.byteLength,first.byteLength);
+    assert.equal(lastReset.result.buffer,grown);
+    update(a,b,.1375,8,true);
+    assert.equal(last[8],grown);
+    assert.equal(lastReset.result.buffer,grown);
+    assert.deepEqual(first,snapshot);
+    const [small,reference]=pair(12);
+    update(small,reference,0,2);
+    assert.ok(last[8].byteLength<=16*12**3);
+    assert.notEqual(last[8],grown);
+  });
   await t.test('field dispatch includes edits made by a custom reset in both live windows',()=>{
     const [a,b]=pair(40);
     update(a,b,0,1);

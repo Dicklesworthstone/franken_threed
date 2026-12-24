@@ -92,6 +92,10 @@ test('disposed canvas, target, session and geometry graphs are collectible while
     import {createGpuRenderTarget} from './gpu_render_target.mjs';
     import {createGpuRenderTargetRenderer} from './gpu_render_target_renderer.mjs';
     import {createGpuBufferGeometry} from './gpu_buffer_geometry.mjs';
+    import {createGpuAnimationBloom} from './animation_bloom.mjs';
+    import {createGpuAnimationPostprocessor} from './animation_postprocess.mjs';
+    import {createGpuAnimationPresentation} from './animation_presentation.mjs';
+    import {gpuPostprocessFixture} from './fixtures/animation/gpu_postprocess_fixture.mjs';
     import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
     let lose, subscriptions = 0;
     const lost = new Promise(resolve => { lose = resolve; }), then = lost.then.bind(lost);
@@ -105,6 +109,8 @@ test('disposed canvas, target, session and geometry graphs are collectible while
     const canvas = () => ({width: 16, height: 8, getContext: () => ({
       configure() {}, unconfigure() {}, getCurrentTexture() {}})});
     const factory = () => ({render() {}, dispose() {}, whenIdle: async () => {}});
+    const hdr = gpuPostprocessFixture().device;
+    hdr.lost = lost;
     const refs = [];
     async function cycle() {
       for (let index = 0; index < 50; index++) {
@@ -120,6 +126,13 @@ test('disposed canvas, target, session and geometry graphs are collectible while
           updateRanges: [], clearUpdateRanges() { this.updateRanges = []; }, onUploadCallback() {}}}};
         const gpu = createGpuBufferGeometry(device, geometry);
         await gpu.whenIdle(); gpu.dispose(); refs.push(new WeakRef(geometry), new WeakRef(gpu));
+        for (const owner of [
+          await createGpuAnimationBloom(hdr, {levels: 2}),
+          await createGpuAnimationPostprocessor(hdr, {bloom: {levels: 2}}),
+          await createGpuAnimationPresentation(hdr),
+        ]) {
+          await owner.whenIdle(); owner.dispose(); refs.push(new WeakRef(owner));
+        }
       }
     }
     await cycle();
@@ -416,6 +429,24 @@ test('disposed query, readback and transfer owners release their source graphs o
     assert.equal(refs.filter(ref => ref.deref()).length, 0, 'disposed renderer and texture captures must not await device loss');
     assert.equal(subscriptions, 1, 'all disposable owners share the existing native loss observer');
     const live = group(new AbortController().signal); await activate(live);
+    // While the device and owners remain live, no completed frame should leave
+    // another reaction attached to the same pending shutdown promise.
+    const originalThen = Promise.prototype.then, seen = new WeakMap();
+    let maxReactions = 0;
+    Promise.prototype.then = function (...args) {
+      const count = (seen.get(this) ?? 0) + 1;
+      seen.set(this, count); maxReactions = Math.max(maxReactions, count);
+      return Reflect.apply(originalThen, this, args);
+    };
+    try {
+      for (let frame = 0; frame < 20; frame++) {
+        await Promise.all([
+          live.framebuffer.validationSnapshot([]), live.compute.validationSnapshot([]), live.depth.validationSnapshot(),
+          live.framebuffer.whenIdle(), live.compute.whenIdle(), live.depth.whenIdle(), live.transfers.whenIdle(),
+        ]);
+      }
+    } finally { Promise.prototype.then = originalThen; }
+    assert.equal(maxReactions, 1, 'per-frame validation and idle must share shutdown observers');
     lose({reason: 'unknown', message: 'device removed'}); await new Promise(setImmediate);
     assert.throws(() => live.timestamps.begin('render', 'r:2:f2'), {code: 'THREE_TIMESTAMP_LOST'});
     await assert.rejects(live.occlusion.whenIdle(), /THREE_OCCLUSION_LOST/);

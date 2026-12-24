@@ -10,7 +10,8 @@ import {extractGraphRoutingFacts} from './route_bridge.mjs';
 import {packHtml} from './pack_html.mjs';
 import {resolveModuleSpecifier} from './resolver.mjs';
 import {rollup} from 'rollup';
-import {commonjsPlugins} from './commonjs_modules.mjs';
+import {Parser} from 'acorn';
+import {commonjsFormat, commonjsPlugins} from './commonjs_modules.mjs';
 import {createModuleSources} from './module_sources.mjs';
 import {f3dRollupPlugin} from './bundler.mjs';
 import * as nodeModule from 'node:module';
@@ -24,6 +25,29 @@ function fixture(files) {
   }
   return root;
 }
+
+test('browser CommonJS detection skips the pinned distribution and clear runtime ESM only', t => {
+  const core = new URL('../../upstream/three.js/build/three.core.js', import.meta.url).href;
+  const runtime = new URL('./runtime.mjs', import.meta.url).href;
+  const browser = createModuleSources();
+  browser.read(runtime, {source: 'export const value = 1'});
+  const parse = t.mock.method(Parser, 'parse');
+  assert.equal(commonjsFormat(core, browser), 'module');
+  assert.equal(commonjsFormat(runtime, browser), 'module');
+  assert.equal(parse.mock.callCount(), 0);
+
+  const transformed = createModuleSources(() => 'export default require("dep")');
+  assert.equal(commonjsFormat(core, transformed), 'mixed-commonjs');
+  for (const source of ['export default mod\\u0075le.id', 'export default \\u{72}equire("dep")',
+    'export default exports']) {
+    const sources = createModuleSources();
+    sources.read(runtime, {source});
+    assert.equal(commonjsFormat(runtime, sources), 'mixed-commonjs');
+  }
+  const node = createModuleSources(undefined, {target: 'node'});
+  node.read(runtime, {source: 'export const bad = ;'});
+  assert.throws(() => commonjsFormat(runtime, node), SyntaxError);
+});
 
 const packageFiles = () => ({
   'main.mjs': `import value from 'ordinary'; import again from 'ordinary';

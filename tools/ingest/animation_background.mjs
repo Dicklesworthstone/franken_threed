@@ -6,7 +6,7 @@
  * Screen UVs have (0,0) at bottom-left, before the explicit six-value transform.
  * Source texture/device/attachments stay caller-owned and must outlive use.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class AnimationBackgroundError extends Error {
   constructor(code, message) {
@@ -145,17 +145,12 @@ export async function createGpuAnimationBackground(device, source, options = {})
   // Both scopes are popped in the same synchronous turn as the operation. No
   // device-global error scope remains open across pipeline/queue awaits.
   function checked(operation) {
-    device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-    let result, error;
-    try { result = operation(); } catch (cause) { error = cause; }
-    const validation = device.popErrorScope(), oom = device.popErrorScope();
-    const complete = Promise.all([result, validation, oom]).then(([value, invalid, memory]) => {
-      if (error) throw error;
-      if (invalid || memory) fail('DEVICE', (invalid || memory).message ?? 'Native background operation failed');
+    const {value:result, checks} = scopedGpuOperation(device, operation, error =>
+      fail('DEVICE', error.message ?? 'Native background operation failed'));
+    const complete = Promise.all([result, ...checks]).then(([value]) => {
       live(); return value;
-    }).catch(cause => { stop(cause); throw cause; });
-    complete.catch(() => {});
-    if (error) { stop(error); throw error; }
+    });
+    complete.catch(stop);
     return complete;
   }
   signal?.addEventListener('abort', onAbort, {once: true});
@@ -164,7 +159,7 @@ export async function createGpuAnimationBackground(device, source, options = {})
   try {
     if (signal?.aborted) onAbort(); live();
     let layout;
-    pipeline = await Promise.race([checked(() => {
+    pipeline = await waitForGpuWork(checked(() => {
       layout = device.createBindGroupLayout({entries: [
         {binding: 0, visibility: 2, buffer: {type: 'uniform', minBindingSize: 128}},
         {binding: 1, visibility: 2, sampler: {type: 'filtering'}},
@@ -174,8 +169,8 @@ export async function createGpuAnimationBackground(device, source, options = {})
       return device.createRenderPipelineAsync({label, layout: device.createPipelineLayout({bindGroupLayouts: [layout]}),
         vertex: {module, entryPoint: 'vertex_main'}, fragment: {module, entryPoint: 'fragment_main', targets: [{format}]},
         primitive: {topology: 'triangle-list'}, multisample: {count: sampleCount}});
-    }), stopped]); live();
-    await Promise.race([checked(() => {
+    }), stopped); live();
+    await waitForGpuWork(checked(() => {
       buffer = device.createBuffer({label: label + '/uniforms', size: 128, usage: 8 | 64});
       const sampler = suppliedSampler ?? device.createSampler({minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear',
         addressModeU: mapping === 'panorama' ? 'repeat' : 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
@@ -183,7 +178,7 @@ export async function createGpuAnimationBackground(device, source, options = {})
         arrayLayerCount: mapping === 'cube' ? 6 : 1, baseMipLevel: 0, mipLevelCount: levels});
       group = device.createBindGroup({layout, entries: [{binding: 0, resource: {buffer, size: 128}},
         {binding: 1, resource: sampler}, {binding: 2, resource: view}]});
-    }), stopped]); live();
+    }), stopped); live();
   } catch (error) { stop(error); release(); throw error; }
   const renderer = Object.freeze({format, sampleCount, mapping, viewFormat, autoLod,
     get disposed() { return disposed; }, get failed() { return terminal !== null; },
@@ -236,9 +231,13 @@ export async function createGpuAnimationBackground(device, source, options = {})
       } catch (error) { stop(error); throw error; }
       finally { busy = false; if (terminal || disposed) release(); }
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
-      try { await Promise.race([Promise.all([pending, device.queue.onSubmittedWorkDone()]), stopped]); live(); return renderer; }
+      try {
+        const done = fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone();
+        await waitForGpuWork(Promise.all([pending, done]), stopped);
+        live(); return renderer;
+      }
       catch (error) { stop(error); throw error; }
     },
     dispose() {

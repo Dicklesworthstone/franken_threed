@@ -5,7 +5,7 @@
  * readers share its GPU storage until their submitted-work fences release it;
  * dispose invalidates queued uses.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeDepthTextureError extends Error {
   constructor(code, message) {
@@ -273,11 +273,11 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
       if (--entry.refs === 0 && current.get(entry.texture) !== entry) discard(entry);
     },
     async validationSnapshot() {
-      live(); await Promise.race([Promise.all([...validations]), stopped]); live();
+      live(); await waitForGpuWork(Promise.all([...validations]), stopped); live();
     },
     async whenIdle() {
       live(); if (active) fail('REENTRY', 'Cannot await depth completion inside a submitted use');
-      await Promise.race([Promise.all([...pending]), stopped]); live();
+      await waitForGpuWork(Promise.all([...pending]), stopped); live();
     },
     get diagnostics() { return {textures: current.size, generations: entries.size, bindings: leases.size, bytes}; },
     dispose() { if (disposed) return; disposed = true; stop(new ThreeDepthTextureError('DISPOSED', 'Depth texture owner disposed')); },

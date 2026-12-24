@@ -138,6 +138,20 @@ test('native pipeline validation rejects construction without taking source owne
   const h=gpu();h.state.nextError={message:'invalid module'};
   await assert.rejects(createGpuAnimationBackground(h.device,h.source),code('DEVICE'));assert.equal(h.source.destroyed,0);assert.equal(h.scopes.length,0);
 });
+test('background pipeline errors end preparation even if compilation stalls',async()=>{
+  const pipelineWait=deferred(),h=gpu({pipelineWait});
+  h.state.nextError={message:'invalid background pipeline'};
+  let rejected=false;
+  const settled=assert.rejects(createGpuAnimationBackground(h.device,h.source),/invalid background pipeline/)
+    .then(()=>{rejected=true;});
+  assert.equal(h.scopes.length,0);
+  await new Promise(setImmediate);
+  const early=rejected;
+  pipelineWait.resolve({});await settled;
+  assert.equal(early,true);
+  assert.equal(h.buffers.length,0);
+  assert.equal(h.source.destroyed,0);
+});
 test('native allocation errors retire created private buffers exactly once',async()=>{
   const h=gpu();h.state.throwAt='group';await assert.rejects(createGpuAnimationBackground(h.device,h.source),/native group/);
   assert.equal(h.buffers[0].destroyed,1);assert.equal(h.source.destroyed,0);assert.equal(h.scopes.length,0);

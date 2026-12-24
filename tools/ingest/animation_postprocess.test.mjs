@@ -250,6 +250,29 @@ test("native allocation failure releases partially created targets and both exis
   f.post.dispose();
 });
 
+test("postprocess allocation validation fails without waiting for the memory scope", async () => {
+  const f = await setup(), pending = deferred(), pop = f.device.popErrorScope;
+  f.controls.scopeError = { message: "invalid intermediate" };
+  f.device.popErrorScope = () => {
+    const result = pop();
+    f.device.popErrorScope = pop;
+    f.controls.scopeError = pending.promise;
+    return result;
+  };
+  f.post.render(f.frame);
+  const idle = assert.rejects(f.post.whenIdle(), /invalid intermediate/);
+  await new Promise(setImmediate);
+  const failed = f.post.failed;
+  pending.resolve(null);
+  await idle;
+  assert.equal(failed, true);
+  assert.equal(f.calls.scopes.length, 0);
+  assert.ok(f.calls.textures.every((t) => t.destroyed === 1));
+  assert.ok(f.calls.buffers.every((b) => b.destroyed === 1));
+  assert.equal(f.frame.target.destroyed, 0);
+  f.post.dispose();
+});
+
 test("failure of bloom initialization disposes an already initialized output pass", async () => {
   const f = gpuPostprocessFixture();
   let count = 0;
@@ -285,6 +308,37 @@ test("device loss is terminal for both stages and all owned attachments", async 
   assert.equal(f.post.allocatedBytes, 0);
   assert.ok(f.calls.textures.every((t) => t.destroyed === 1));
   assert.equal(f.frame.source.destroyed + f.frame.target.destroyed + f.calls.deviceDestroyed, 0);
+  f.post.dispose();
+});
+
+test("bloom and output share the final queue position within each postprocess frame", async () => {
+  const f = await setup(), first = deferred(), second = deferred(), positions = [];
+  f.device.queue.onSubmittedWorkDone = () => {
+    positions.push(f.calls.submissions.length);
+    return positions.at(-1) === 2 ? first.promise : second.promise;
+  };
+  f.post.render(f.frame);
+  const idle = f.post.whenIdle();
+  f.post.render({ ...f.frame, bloom: { strength: 0 } });
+  const later = assert.rejects(f.post.whenIdle(), /second frame failed/);
+  first.resolve();
+  await idle;
+  second.reject(new Error("second frame failed"));
+  await later;
+  assert.deepEqual(positions, [2, 3]);
+  assert.equal(f.post.allocatedBytes, 0);
+  f.post.dispose();
+});
+
+test("a throwing postprocess completion request is observed once without resubmitting", async () => {
+  const f = await setup(), failure = new Error("queue stopped");
+  let requests = 0;
+  f.device.queue.onSubmittedWorkDone = () => { requests++; throw failure; };
+  f.post.render(f.frame);
+  await assert.rejects(f.post.whenIdle(), (error) => error === failure);
+  assert.equal(requests, 1);
+  assert.equal(f.calls.submissions.length, 2);
+  assert.equal(f.post.allocatedBytes, 0);
   f.post.dispose();
 });
 

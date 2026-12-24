@@ -4,7 +4,7 @@
  * or own/destroy the renderer's target storage. All native views are borrowed
  * through submission, including every source in a multi-target dispatch.
  */
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeComputeTargetError extends Error {
   constructor(code, message) {
@@ -263,9 +263,9 @@ export function createThreeComputeTargets({targets, device, signal = null,
         sources.add(previous);
       }
       for (const entry of sources) dependencies.push(entry.validation, entry.storage?.validation);
-      await Promise.race([Promise.all(dependencies), stopped]); live();
+      await waitForGpuWork(Promise.all(dependencies), stopped); live();
     },
-    async whenIdle() { live(); await Promise.race([Promise.all([...pending]), stopped]); live(); },
+    async whenIdle() { live(); await waitForGpuWork(Promise.all([...pending]), stopped); live(); },
     get diagnostics() { return {bindings: records.size, samplers: samplers.size, pending: pending.size}; },
     dispose() { if (!disposed) { disposed = true; stop(new ThreeComputeTargetError('DISPOSED', 'Compute target inputs are disposed')); } },
   };

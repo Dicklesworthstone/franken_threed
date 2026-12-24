@@ -2292,10 +2292,13 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
       await waitForGpuWork(Promise.all(pendingValidation), stopped);
       live();
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
       try {
-        await waitForGpuWork(Promise.all([...pendingValidation, device.queue.onSubmittedWorkDone()]), stopped);
+        await waitForGpuWork(Promise.all([
+          ...pendingValidation,
+          fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone(),
+        ]), stopped);
         live();
         return result;
       } catch (error) {

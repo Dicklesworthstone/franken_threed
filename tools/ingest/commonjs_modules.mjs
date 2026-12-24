@@ -8,10 +8,13 @@ import * as walk from 'acorn-walk';
 import commonjs from '@rollup/plugin-commonjs';
 import MagicString from 'magic-string';
 import {createDynamicImportClassifier, isIdentifierShadowedAtAncestors} from './ast_analyzer.mjs';
+import {buildHash, buildName} from './renderer_build_identity.mjs';
 
 const ENTRY = '\0f3d-commonjs-entry:';
 const JSON_ENTRY = '\0f3d-commonjs-json:';
 const EMPTY = new URL('./browser_empty.mjs', import.meta.url).href;
+const INGEST = new URL('./', import.meta.url).href;
+const COMPAT = new URL('../compat/', import.meta.url).href;
 const classifications = new WeakMap();
 const originalEntry = id => id?.startsWith(ENTRY) ? id.slice(ENTRY.length, -4) : null;
 export const commonjsSourceUrl = id => originalEntry(id?.endsWith('?commonjs-entry')
@@ -34,6 +37,20 @@ export function commonjsFormat(url, sources, {sourceType = 'module', required = 
   if (!cache) classifications.set(sources, cache = new Map());
   const key = JSON.stringify([url, sourceType, required, inline, declared]);
   if (cache.has(key)) return cache.get(key);
+  if (sources.target === 'browser' && sourceType === 'module' && !required && !inline) {
+    // Only the format probe is redundant. Graph analysis and Rollup still
+    // parse these inputs. Check the *transformed* snapshot, not the filename.
+    const pin = buildHash(buildName(url));
+    const runtime = extension === '.mjs' && !source.frontendHandled &&
+      (url.startsWith(INGEST) || url.startsWith(COMPAT));
+    // Free CJS names may be Unicode-escaped. Any possible occurrence (even
+    // in a comment) leaves binding and shadowing decisions to Acorn.
+    if ((pin && source.contentHash === 'sha256:' + pin) ||
+        (runtime && !/\\u|\b(?:require|module|exports)\b/.test(source.code))) {
+      cache.set(key, 'module');
+      return 'module';
+    }
+  }
   let ast;
   try {
     ast = parse(source.code, {ecmaVersion: 'latest', sourceType: 'module', allowReturnOutsideFunction: true});

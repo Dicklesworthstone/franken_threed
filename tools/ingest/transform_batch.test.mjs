@@ -287,15 +287,21 @@ test('generated shared Rust transform export matches pinned source with synchron
   const instance=await wasm.default({module_or_path:fs.readFileSync(path.join(root,'f3d_runtime_bg.wasm'))});
   assert.ok(instance.memory instanceof WebAssembly.Memory);
   const {api}=await fixture({testIdentity:'compiled-rust'},true);
-  const transfers=[],compact=wasm.f3d_update_automatic_transforms;
+  const transfers=[],compact=wasm.f3d_update_automatic_transforms,into=wasm.f3d_update_automatic_transforms_into;
+  const replyBytes=into?200:256,storage=new Set();
   let truncate=false;
   const measure=fn=>(state,parent,...args)=>{
     const result=fn(state,parent,...args);
+    if(fn===into){
+      assert.equal(result.buffer,state.buffer);
+      storage.add(result.buffer);
+    }
     transfers.push([state.byteLength,parent.byteLength,result.byteLength]);
     if(truncate){truncate=false;return result.subarray(1);}
     return result;
   };
   assert.equal(api.installRustTransformBatch({f3d_update_transform_batch:measure(wasm.f3d_update_transform_batch),
+    f3d_update_automatic_transforms_into:into&&measure(into),
     f3d_update_automatic_transforms:compact&&measure(compact)}),true);
   const actual=group(api,4000,api.BundleGroup),expected=group(reference,4000,ReferenceBundleGroup);
   const scene=new api.Scene(),refScene=new reference.Scene();
@@ -309,9 +315,28 @@ test('generated shared Rust transform export matches pinned source with synchron
   }
   for(const branch of [actual,expected])for(let i=0;i<4000;i++)branch.children[i].rotation.y+=.01;
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
-  const dense=[4003*(compact?11:51)*8,128,4003*(compact?32:51)*8];
-  const single=compact?[88,128,256]:[408,128,408];
+  // The fourth, optional argument in the generated binding opts into sharing.
+  // Older packages ignore it and still send the entire world matrix.
+  const sharedBytes=into?.length===4?72:replyBytes;
+  const dense=[4003*(compact?88:408),128,4003*(compact?sharedBytes:408)];
+  const single=compact?[88,128,sharedBytes]:[408,128,408];
   assert.deepEqual(transfers,[dense,single,single,dense]);
+  if(into){
+    assert.equal(storage.size,1,'one private packet serves dense and sparse transactions');
+    const row=new Float64Array(11);row[10]=-1;
+    row.fill(1,6,10);
+    const identity=new Float64Array(new reference.Matrix4().elements);
+    const buffer=new ArrayBuffer(replyBytes);
+    assert.equal(into(row,identity,buffer).byteLength,replyBytes,'existing callers keep both matrices');
+    assert.equal(into(row,identity,buffer,true).byteLength,sharedBytes);
+    row[0]=-0;
+    const full=into(row,identity,buffer,true);
+    assert.equal(full.byteLength,replyBytes);
+    assert.ok(Object.is(full[21],0));
+    const short=new ArrayBuffer(replyBytes-8);new Uint8Array(short).fill(17);
+    assert.throws(()=>into(row,new Float64Array(16),short),/transform reply too small/);
+    assert.ok(new Uint8Array(short).every(byte=>byte===17));
+  }
   t.diagnostic(JSON.stringify({rows:4003,automatic:!!compact,dense,single,bytes:dense[0]+128+dense[2]}));
   assert.equal(api.diagnostics(scene).rustWasmCalls,4);
   assert.equal(api.diagnostics(scene).rustObjects,8008);
@@ -328,26 +353,26 @@ test('generated shared Rust transform export matches pinned source with synchron
       }
       same(root,ref);assert.deepEqual(transfers.slice(start),expectedTransfers);
     }
-    const six=[6*88,128,6*256];
+    const six=[6*88,128,6*replyBytes];
     advance(configureManual,six);
     // Two siblings and a grandchild use the cached left-hand world. Its
     // public edit must be repaired before callers can see the new results.
     advance(({children:[left]})=>{
       left.matrixWorld.elements[8]=1e10;
       left.children[0].position.z+=3;left.children[1].scale.y=-0;
-    },[3*88,128,3*256]);
+    },[3*88,128,3*replyBytes]);
     assert.equal(api.diagnostics(root).repairedMatrixCells,1);
     // Separate unchanged parents still require an extra read-only row.
     advance(({children:[left,right]})=>{
       left.children[0].position.x++;right.children[0].rotation.y+=.2;
     },[3*408,128,3*408]);
     assert.equal(api.diagnostics(root).rustParentRows,1);
-    advance(({children:[,right]})=>{right.scale.x=0;},[2*88,128,2*256]);
+    advance(({children:[,right]})=>{right.scale.x=0;},[2*88,128,2*replyBytes]);
     assert.equal(api.diagnostics(root).rustAutomaticObjects,11);
     // A malformed single-row reply keeps the source loop. That loop calls
     // the left child's own three-row transaction exactly once.
     truncate=true;
-    advance(({children:[left]})=>{left.children[0].position.x++;},single,[3*88,128,3*256]);
+    advance(({children:[left]})=>{left.children[0].position.x++;},[88,128,replyBytes],[3*88,128,3*replyBytes]);
     assert.equal(api.diagnostics(root).lastFailure,'TRANSFORM_BATCH_EXECUTION');
     assert.equal(api.diagnostics(root.children[0]).rustAutomaticObjects,3);
     advance(()=>{},six);

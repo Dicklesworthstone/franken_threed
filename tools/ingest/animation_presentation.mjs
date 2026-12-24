@@ -16,6 +16,7 @@ import {
   animationOutputSettings,
   createGpuAnimationOutput,
 } from "./animation_output.mjs";
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
 
 const fail = (code, message) => {
   throw new AnimationOutputError("ANIMATION_PRESENTATION_" + code, message);
@@ -87,12 +88,14 @@ export async function createGpuAnimationPresentation(device, options = {}) {
     busy = false,
     version = 0,
     validation = Promise.resolve();
-  let rejectStop;
+  let rejectStop, releaseDeviceLoss;
   const stopped = new Promise((_, reject) => {
     rejectStop = reject;
   });
   stopped.catch(() => {});
   function release() {
+    releaseDeviceLoss?.();
+    releaseDeviceLoss = undefined;
     reader?.dispose();
     current?.dispose();
     current = null;
@@ -112,7 +115,7 @@ export async function createGpuAnimationPresentation(device, options = {}) {
     if (output.failed || reader?.failed) fail("GPU", "Output or readback failed");
   }
   if (device.lost && typeof device.lost.then === "function")
-    device.lost.then(
+    releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
       (info) =>
         stop(
           new AnimationOutputError(
@@ -168,15 +171,12 @@ export async function createGpuAnimationPresentation(device, options = {}) {
       owned.push(texture);
       return texture;
     };
-    let result, error;
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    try {
+    function createAttachments() {
       const color = make("rgba16float", 1, 4 | 16 | (reader ? 1 : 0)),
         colorView = color.createView();
       const multisample = sampleCount === 4 ? make("rgba16float", 4, 16) : null;
       const depth = depthFormat ? make(depthFormat, sampleCount, 16) : null;
-      result = {
+      return {
         width,
         height,
         bytes,
@@ -191,22 +191,18 @@ export async function createGpuAnimationPresentation(device, options = {}) {
           }
         },
       };
-    } catch (cause) {
-      error = cause;
     }
-    const check = Promise.all([device.popErrorScope(), device.popErrorScope()]).then(
-      ([invalid, oom]) => {
-        if (invalid || oom) fail("GPU", (invalid || oom).message ?? "HDR allocation failed");
-      },
-    );
-    validation = Promise.all([validation, check]);
-    validation.catch(stop);
-    if (error) {
+    try {
+      const {value, checks} = scopedGpuOperation(device, createAttachments, (error) =>
+        fail("GPU", error.message ?? "HDR allocation failed"));
+      validation = Promise.all([validation, ...checks]).then(() => {});
+      validation.catch(stop);
+      return value;
+    } catch (error) {
       for (const t of owned) t.destroy();
       stop(error);
       throw error;
     }
-    return result;
   }
   function submit(scene, input, camera, cameraSettings) {
     live();
@@ -349,7 +345,7 @@ export async function createGpuAnimationPresentation(device, options = {}) {
     } finally {
       busy = false;
     }
-    const result = await Promise.race([pixels, stopped]);
+    const result = await waitForGpuWork(pixels, stopped);
     live();
     return Object.freeze({ ...result, ...metadata });
   }
@@ -400,10 +396,10 @@ export async function createGpuAnimationPresentation(device, options = {}) {
     async whenIdle() {
       live();
       try {
-        await Promise.race([
+        await waitForGpuWork(
           Promise.all([validation, output.whenIdle(), reader?.whenIdle()]),
           stopped,
-        ]);
+        );
         live();
         return presentation;
       } catch (error) {

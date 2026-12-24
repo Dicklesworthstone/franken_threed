@@ -1817,7 +1817,10 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       runtimeIntegrated: integrateRustCore,
       initialization: integrateRustCore ? "renderer-init" : "not-injected",
       singleWasmInstance: integrateRustCore,
-      ...(integrateRustCore ? {instanceScope: "routed-renderers", component: "program-uniform-allocation"} : {}),
+      ...(integrateRustCore ? {
+        instanceScope: "routed-renderers", component: "program-uniform-allocation",
+        newDevicePreparation: rustDevice ? "rust-wasm-asupersync" : "javascript-host",
+      } : {}),
       ...(integrateRustCore && kernels?.transformBatches?.compiledModules > 0 ? {transformBatches: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,

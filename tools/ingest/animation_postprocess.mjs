@@ -8,6 +8,7 @@ import {
   createGpuAnimationBloom,
 } from "./animation_bloom.mjs";
 import { animationOutputSettings, createGpuAnimationOutput } from "./animation_output.mjs";
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
 import { createGpuVisualQualityPipeline } from "./gpu_visual_pipeline.mjs";
 import { resolveVisualPreset, visualPresetProvenance } from "./visual_preset.mjs";
 
@@ -91,7 +92,7 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     visualHeight = 0,
     validation = Promise.resolve(),
     completion = Promise.resolve();
-  let rejectStop;
+  let rejectStop, releaseDeviceLoss;
   const stopped = new Promise((_, reject) => {
     rejectStop = reject;
   });
@@ -103,6 +104,8 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     value?.intermediate?.destroy();
   };
   function release() {
+    releaseDeviceLoss?.();
+    releaseDeviceLoss = undefined;
     destroyTargets(targets);
     targets = undefined;
     visualPipeline?.dispose();
@@ -154,7 +157,7 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     throw error;
   }
   if (device.lost && typeof device.lost.then === "function")
-    device.lost.then(
+    releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
       (info) =>
         stop(
           new AnimationPostprocessError(
@@ -166,26 +169,16 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     );
 
   function checked(operation) {
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    let value, error;
     try {
-      value = operation();
-    } catch (cause) {
-      error = cause;
-    }
-    const invalid = device.popErrorScope(),
-      oom = device.popErrorScope();
-    validation = Promise.all([validation, invalid, oom]).then(([, a, b]) => {
-      if (error) throw error;
-      if (a || b) fail("GPU", (a || b).message ?? "Postprocessor allocation failed");
-    });
-    validation.catch(stop);
-    if (error) {
+      const {value, checks} = scopedGpuOperation(device, operation, (error) =>
+        fail("GPU", error.message ?? "Postprocessor allocation failed"));
+      validation = Promise.all([validation, ...checks]).then(() => {});
+      validation.catch(stop);
+      return value;
+    } catch (error) {
       stop(error);
       throw error;
     }
-    return value;
   }
   function texture(value, label, usage) {
     object(value, label);
@@ -366,13 +359,19 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
     }
     output.render({ source, target: prepared.target.value, ...prepared.outputSettings });
     submissions += 1;
+    // Both owned passes have now submitted on this queue. Capture this frame's
+    // position once, before the borrowed scene can issue additional work.
+    let done;
+    try { done = device.queue.onSubmittedWorkDone(); }
+    catch (error) { done = Promise.reject(error); }
+    const fence = { device, done };
     // Observe native failure even if the application does not explicitly await.
     // These are completion observers, not an additional frame loop or scheduler.
     completion = Promise.all([
       completion,
       validation,
-      bloom.whenIdle(),
-      output.whenIdle(),
+      bloom.whenIdle(fence),
+      output.whenIdle(fence),
       scene?.whenIdle(),
     ]).then(() => undefined);
     completion.catch(stop);
@@ -485,7 +484,7 @@ export async function createGpuAnimationPostprocessor(device, options = {}) {
       live();
       if (busy) fail("REENTRANT", "Cannot await inside a postprocess operation");
       try {
-        await Promise.race([Promise.all([completion, validation]), stopped]);
+        await waitForGpuWork(Promise.all([completion, validation]), stopped);
         live();
         return result;
       } catch (error) {

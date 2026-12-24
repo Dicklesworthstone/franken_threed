@@ -1174,6 +1174,39 @@ test('disposed sessions stop pending prepare and retire each child exactly once'
   r.dispose(); assert.equal(f.sceneDisposed, 1); drained(f);
 });
 
+for (const studio of [false, true]) test(`HDR passes keep the renderer queue position ${studio ? 'with' : 'without'} Studio bloom`, async () => {
+  const {f} = studioFixture(), r = await make(f, studio ? {visualPreset: 'studio'} : {});
+  try {
+    r.render(null);
+    const position = deferred();
+    let calls = 0, shared;
+    f.device.queue.onSubmittedWorkDone = () => { calls++; return position.promise; };
+    const fence = {device: f.device, get done() { return shared ??= f.device.queue.onSubmittedWorkDone(); }};
+    const idle = r.whenIdle(fence);
+    position.resolve(); await idle;
+    assert.equal(calls, 1, 'no pass should sample a later queue position');
+    calls = 0;
+    await r.whenIdle({device: {}, get done() { assert.fail('foreign device'); }});
+    assert.ok(calls > 0);
+    const failure = new Error('rejected HDR completion');
+    await assert.rejects(r.whenIdle({device: f.device, done: Promise.reject(failure)}), error => error === failure);
+  } finally { r.dispose(); }
+});
+
+test('a completed shared queue fence does not hide pending HDR output validation', async () => {
+  const f = fixture(), r = await make(f), validation = deferred(), submit = f.device.queue.submit;
+  f.device.queue.submit = commands => {
+    submit(commands);
+    if (f.calls.submissions.length === 2) f.controls.scopeError = validation.promise;
+  };
+  r.render(null);
+  const idle = r.whenIdle({device: f.device, done: Promise.resolve()});
+  await new Promise(resolve => setImmediate(resolve));
+  validation.resolve({message: 'late output error'});
+  await assert.rejects(idle, /late output error/);
+  r.dispose(); drained(f);
+});
+
 test('device loss terminates all stages and ends a stalled idle wait', async () => {
   const f = fixture(), r = await make(f); r.render(null);
   f.controls.completion = deferred(); const idle = r.whenIdle();

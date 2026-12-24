@@ -8,7 +8,7 @@
 import {inspectThreeEnvironment, captureThreeEnvironmentPixels} from './three_environment.mjs';
 import {inspectThreeTexture, createGpuThreeTextures} from './three_textures.mjs';
 import {createGpuAnimationBackground, packAnimationBackgroundFrame} from './animation_background.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {checkedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeBackgroundError extends Error {
   constructor(code, message) {
@@ -190,20 +190,17 @@ export async function createGpuThreeBackground(device, texture, options = {}) {
     if(signal?.aborted)onAbort();check();
     let sampling = {};
     if (panorama) {
-      device.pushErrorScope('out-of-memory');device.pushErrorScope('validation');let error;
-      try {
+      const upload=checkedGpuOperation(device,()=>{
         input=device.createTexture({label,size:[shape.width,shape.height,1],dimension:'2d',format:'rgba16float',
           mipLevelCount:1,sampleCount:1,usage:2|4});
         device.queue.writeTexture({texture:input},pixels,{bytesPerRow:shape.width*8},[shape.width,shape.height,1]);
-      }catch(cause){error=cause;}
-      const validation=device.popErrorScope(),memory=device.popErrorScope();
-      const errors=await Promise.race([Promise.all([validation,memory]),stopped]);
-      if(error)throw error;if(errors.some(Boolean))fail('DEVICE',errors.find(Boolean).message??'Background upload failed');check();
+      },error=>fail('DEVICE',error.message??'Background upload failed'));
+      await waitForGpuWork(upload,stopped);check();
     } else {
       textureOwner = createGpuThreeTextures(device, {three, maxTextures:1,
         maxTextureBytes:maxBytes-128, maxPixels, label});
       textureOwner.prepare([texture]);
-      await Promise.race([textureOwner.whenIdle(), stopped]); check();
+      await waitForGpuWork(textureOwner.whenIdle(), stopped); check();
       input = textureOwner.nativeTexture(texture);
       sampling = {sampler:textureOwner.binding(texture).sampler, viewFormat:shape.viewFormat, autoLod:true};
     }
@@ -211,7 +208,7 @@ export async function createGpuThreeBackground(device, texture, options = {}) {
       if(disposed||terminal){value.dispose();throw terminal??new ThreeBackgroundError('DISPOSED','Source background is disposed');}
       renderer=value;return value;
     });
-    await Promise.race([constructing,stopped]);check();
+    await waitForGpuWork(constructing,stopped);check();
   }catch(error){stop(error);release();throw error;}
   const owner=Object.freeze({source:texture,signature:shape.signature,
     get disposed(){return disposed;},get failed(){return terminal!==null||!!renderer?.failed||!!textureOwner?.failed;},
@@ -231,7 +228,15 @@ export async function createGpuThreeBackground(device, texture, options = {}) {
       catch(error){if(renderer?.failed||textureOwner?.failed)stop(error);throw error;}
       finally{busy=false;if(disposed||terminal)release();}
     },
-    async whenIdle(){live();try{await Promise.race([Promise.all([renderer.whenIdle(),textureOwner?.whenIdle()]),stopped]);live();return owner;}catch(error){if(renderer?.failed||textureOwner?.failed)stop(error);throw error;}},
+    async whenIdle(fence){
+      live();
+      try{
+        const done=fence?.device===device?fence.done:device.queue.onSubmittedWorkDone();
+        const shared={device,done};
+        await waitForGpuWork(Promise.all([renderer.whenIdle(shared),textureOwner?.whenIdle(shared)]),stopped);
+        live();return owner;
+      }catch(error){stop(error);throw error;}
+    },
     dispose(){if(busy)fail('REENTRANT','Cannot dispose during source background submission');
       if(!disposed){disposed=true;rejectStop(new ThreeBackgroundError('DISPOSED','Source background is disposed'));release();}},
   });

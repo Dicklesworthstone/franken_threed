@@ -284,6 +284,38 @@ test('dynamic Toon bundles validate both sides of the live update without repeat
   assert.equal(dynamicReads, 1 + 2 * objects.length, 'scene admission, then before and after each node update');
 });
 
+test('warm Toon draws reuse empty and single-light keys while checking live light changes', t => {
+  const f = fixture(t), frame = f.renderer._nodes.nodeFrame, light = new T.DirectionalLight();
+  f.scene.add(light);
+  const mesh = f.mesh(new T.MeshToonNodeMaterial()), cold = f.capture().draws[0];
+  f.group.static = false;
+  mesh.rotation.y += .25;
+  light.intensity = 3;
+  frame.frameId++;
+  const stringify = JSON.stringify, lightKey = stringify([[light.id, false, null, false, null, false, null, null, null, null, null]]);
+  const keys = new Set(['[]', '[true,null,null,null]', lightKey, stringify([lightKey, null])]);
+  const repeated = [];
+  let live;
+  try {
+    JSON.stringify = function(...args) {
+      const result = stringify(...args);
+      if (keys.has(result)) repeated.push(result);
+      return result;
+    };
+    live = f.capture().draws[0];
+  } finally { JSON.stringify = stringify; }
+  assert.notDeepEqual(uniform(live, 'render'), uniform(cold, 'render'));
+  assert.deepEqual(repeated, []);
+
+  mesh.rotation.y += .25;
+  const update = frame.updateNode;
+  frame.updateNode = function(node) {
+    if (this.object === mesh) light.castShadow = true;
+    return update.call(this, node);
+  };
+  assert.throws(() => f.capture(), /Native light selection/);
+});
+
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
   const light = new T.DirectionalLight();

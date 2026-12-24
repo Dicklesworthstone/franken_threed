@@ -323,6 +323,22 @@ test("deferred texture allocation validation is included in whenIdle and release
   assert.ok(g.textures.every((t) => t.destroyed === 1));
   p.dispose();
 });
+test("HDR allocation errors release owned targets while the other scope is pending", async () => {
+  const g = setup(), p = await createGpuAnimationPresentation(g.device), pending = deferred();
+  const target = g.target();
+  g.scopes.push(pending.promise, Promise.resolve({ message: "HDR out of memory" }));
+  p.render(g.scene, { target });
+  const idle = assert.rejects(p.whenIdle(), { code: "ANIMATION_PRESENTATION_GPU" });
+  await new Promise(setImmediate);
+  const failed = p.failed;
+  pending.resolve(null);
+  await idle;
+  assert.equal(failed, true);
+  assert.equal(p.textureBytes, 0);
+  assert.ok(g.textures.every((t) => t.destroyed === 1));
+  assert.equal(target.destroyed, 0);
+  p.dispose();
+});
 test("device loss releases HDR/MSAA/depth/output resources without destroying borrowed objects", async () => {
   const g = setup(),
     p = await createGpuAnimationPresentation(g.device);
