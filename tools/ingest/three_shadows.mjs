@@ -4,6 +4,7 @@
  * profile, not a claim of WebGLRenderer shadow-map/filter equivalence.
  */
 import {createGpuAnimationShadowMap} from './animation_shadow.mjs';
+import {waitForGpuWork} from './gpu_device_loss.mjs';
 
 // Snap orthographic directional/cascade light clip matrix origin to integer shadow-map texels
 // (kept dependency-free so three_shadows.mjs retains its minimal package closure).
@@ -1413,7 +1414,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
       if (disposed || terminal) { value.dispose(); throw terminal ?? new ThreeShadowError('DISPOSED', 'Source shadows are disposed'); }
       map = value; return value;
     });
-    await Promise.race([constructing, stopped]); check();
+    await waitForGpuWork(constructing, stopped); check();
   } catch (error) { stop(error); throw error; }
   const owner = Object.freeze({source: light, signature: shape.signature, csm3Active: useCsm3, spotLayers,
     get allocatedBytes() { return map?.allocatedBytes ?? 0; },
@@ -1452,7 +1453,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
         }
         return mesh;
       });
-      const mesh = await Promise.race([constructing, stopped]);
+      const mesh = await waitForGpuWork(constructing, stopped);
       try { check(); return mesh; } catch (error) { mesh.dispose(); throw error; }
     },
     capture(viewCamera, captureOptions = {}) {
@@ -1907,7 +1908,7 @@ export async function createGpuThreeShadow(device, light, {three, maxBytes = 64 
     },
     async whenIdle() {
       live();
-      try { await Promise.race([map.whenIdle(), stopped]); live(); return owner; }
+      try { await waitForGpuWork(map.whenIdle(), stopped); live(); return owner; }
       catch (error) { if (map?.failed) stop(error); throw error; }
     },
     dispose() {

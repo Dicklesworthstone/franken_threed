@@ -9,6 +9,7 @@
  * MASK draws may override alphaCutoff without rebuilding their caster binding.
  */
 import { AnimationRenderError, createGpuAnimationRenderer } from "./animation_render.mjs";
+import { checkedGpuOperation, subscribeGpuDeviceLoss } from "./gpu_device_loss.mjs";
 
 const fail = (message, code = "ANIMATION_SHADOW_INPUT") => {
   throw new AnimationRenderError(code, message);
@@ -99,10 +100,14 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
   const staticLayerDeps = Array.from({ length: arrayLayers }, () => []);
   const dynamicLayerDeps = Array.from({ length: arrayLayers }, () => []);
   const owned = new WeakMap();
+  let releaseDeviceLoss = null;
   function release() {
+    releaseDeviceLoss?.();
+    releaseDeviceLoss = null;
     renderer.dispose();
     texture?.destroy();
     texture = null;
+    view = sampler = null;
     layerViews = null;
     workingTexture?.destroy();
     workingTexture = null;
@@ -150,10 +155,18 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
     return true;
   }
   try {
-    device.pushErrorScope("validation");
-    device.pushErrorScope("out-of-memory");
-    let caught;
-    try {
+    // Keep one removable subscription from allocation through retirement.
+    // A lost device must also wake an allocation stalled on a scope report.
+    const lost = new Promise((_, reject) => {
+      const stop = error => {
+        terminal ??= error;
+        try { release(); } finally { reject(terminal); }
+      };
+      releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
+        info => stop(new AnimationRenderError("ANIMATION_SHADOW_DEVICE", info?.message || "Device lost")),
+        stop);
+    });
+    const ready = checkedGpuOperation(device, () => {
       texture = device.createTexture({
         label,
         size: { width, height, depthOrArrayLayers: arrayLayers },
@@ -189,35 +202,14 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
         addressModeU: "clamp-to-edge",
         addressModeV: "clamp-to-edge",
       });
-    } catch (error) {
-      caught = error;
-    }
-    const pending = Promise.all([device.popErrorScope(), device.popErrorScope()]);
-    const errors = await Promise.race([
-      pending,
-      device.lost.then(() => {
-        fail("Device lost during shadow initialization", "ANIMATION_SHADOW_DEVICE");
-      }),
-    ]);
-    if (caught) throw caught;
-    if (errors.some(Boolean))
-      fail(errors.find(Boolean).message || "Shadow allocation failed", "ANIMATION_SHADOW_DEVICE");
+    }, error => fail(error.message || "Shadow allocation failed", "ANIMATION_SHADOW_DEVICE"));
+    await Promise.race([ready, lost]);
     live();
   } catch (error) {
     disposed = true;
     release();
     throw error;
   }
-  device.lost
-    .then((info) => {
-      terminal ??= new AnimationRenderError(
-        "ANIMATION_SHADOW_DEVICE",
-        info?.message || "Device lost",
-      );
-      release();
-    })
-    .catch(() => {});
-
   function prepareDraws(list, depOut) {
     if (!Array.isArray(list) || list.length > maxDraws) fail("Invalid caster draw list");
     return list.map((value) => {

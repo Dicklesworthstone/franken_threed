@@ -21,7 +21,9 @@ const addon = async (file, map = {}) => {
 const {SunLight} = await import(await addon('SunLight.js', {'./SunLightShadow.js': await addon('SunLightShadow.js')}));
 const key = '__f3d_sun_shadow_test__';
 const stub = data(`export const createGpuAnimationShadowMap=(...a)=>globalThis.${key}(...a);`);
-const source = (await fs.readFile(new URL('./three_shadows.mjs', import.meta.url), 'utf8')).replace("'./animation_shadow.mjs'", JSON.stringify(stub));
+const source = (await fs.readFile(new URL('./three_shadows.mjs', import.meta.url), 'utf8'))
+  .replace("'./animation_shadow.mjs'", JSON.stringify(stub))
+  .replace("'./gpu_device_loss.mjs'", JSON.stringify(new URL('./gpu_device_loss.mjs', import.meta.url).href));
 const {inspectThreeShadow, createGpuThreeShadow} = await import(data(source));
 
 test('SunLight cascades render into tiles of one atlas and follow the viewing camera', async () => {

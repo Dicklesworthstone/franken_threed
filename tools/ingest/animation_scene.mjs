@@ -364,7 +364,15 @@ export async function createGpuAnimationScene(device, pose, drawables, {
     }); },
     async whenIdle() {
       live();
-      try { await Promise.all([renderer.whenIdle(), sceneShadows?.whenIdle(), rigidPool?.whenIdle(), ...computeDeformers.map(gpu => gpu.whenIdle())]); }
+      // Include updates after the last draw and culled meshes. Each owner
+      // still checks its own earlier submissions and validation results.
+      let done;
+      const fence = {device, get done() {
+        try { return done ??= device.queue.onSubmittedWorkDone(); }
+        catch (error) { return done = Promise.reject(error); }
+      }};
+      try { await Promise.all([renderer.whenIdle(), sceneShadows?.whenIdle(), rigidPool?.whenIdle(fence),
+        ...computeDeformers.map(gpu => gpu.whenIdle(fence))]); }
       catch (error) { failGroup(error); }
       live(); return scene;
     },

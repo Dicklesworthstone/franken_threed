@@ -15,6 +15,7 @@ const stub=data(`export {createThreeTextureBindings} from ${JSON.stringify(new U
 let shadowSource=await fs.readFile(new URL('./three_shadows.mjs',import.meta.url),'utf8');
 assert.ok(shadowSource.includes("'./animation_shadow.mjs'"));
 shadowSource=shadowSource.replace("'./animation_shadow.mjs'",JSON.stringify(stub));
+shadowSource=shadowSource.replace("'./gpu_device_loss.mjs'",JSON.stringify(new URL('./gpu_device_loss.mjs',import.meta.url).href));
 let source=await fs.readFile(new URL('./three_scene.mjs',import.meta.url),'utf8');
 for(const path of ['animation_render','gpu_buffer_geometry','three_textures','three_deformation']){
   assert.ok(source.includes(`'./${path}.mjs'`));source=source.replace(`'./${path}.mjs'`,JSON.stringify(stub));

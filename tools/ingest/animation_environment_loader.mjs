@@ -12,7 +12,7 @@ import {
 } from "./animation_environment.mjs";
 import { AnimationHdrError, decodeAnimationHdr } from "./animation_hdr.mjs";
 import { decodeAnimationExr, inspectAnimationExr } from "./animation_exr.mjs";
-import { checkedGpuOperation } from "./gpu_device_loss.mjs";
+import { checkedGpuOperation, subscribeGpuDeviceLoss } from "./gpu_device_loss.mjs";
 
 const fail = (code, message) => {
   throw new AnimationHdrError("ANIMATION_HDR_" + code, message);
@@ -179,7 +179,7 @@ export async function loadGpuAnimationEnvironment(device, source, options = {}) 
   const onAbort = () => stop(signal.reason ?? new DOMException("Aborted", "AbortError"));
   signal?.addEventListener("abort", onAbort, { once: true });
   if (signal?.aborted) onAbort();
-  device.lost.then(
+  const releaseDeviceLoss = subscribeGpuDeviceLoss(device.lost,
     (info) =>
       stop(
         new AnimationEnvironmentError("ANIMATION_ENVIRONMENT_LOST", info?.message ?? "Device lost"),
@@ -370,6 +370,7 @@ export async function loadGpuAnimationEnvironment(device, source, options = {}) 
     throw error;
   } finally {
     active = false;
+    releaseDeviceLoss();
     signal?.removeEventListener("abort", onAbort);
     releaseReader(true);
     uploadTexture?.destroy();

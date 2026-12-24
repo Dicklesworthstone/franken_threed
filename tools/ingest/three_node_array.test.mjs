@@ -88,8 +88,33 @@ test(`integer array ${signed ? 'signed' : 'unsigned'} format ${format}: exact so
   assert.ok(bindings.length > 0); assert.ok(bindings.every(binding => binding.texture === source && binding.isSampledTexture));
 });
 
+test('integer UV reads use the source coordinate wrapping and invalidate on a changed array wrap', t => {
+  const f = compiler(t), source = arrayTexture(T.UnsignedIntType, 1, 3, T.RGBAIntegerFormat);
+  const loaded = N.texture(source, N.vec2(.5)).depth(N.int(1));
+  f.material.colorNode = N.vec3(loaded.x);
+  const first = f.compile();
+  assert.match(first.fragment, /textureLoad\(/);
+  assert.doesNotMatch(first.fragment, /textureSample/);
+  assert.equal(first.groups.flatMap(group => group.entries).some(entry => entry.sampler), false);
+  source.wrapS = T.RepeatWrapping;
+  assert.throws(() => f.owner.captureDraw(first, f.context), {code: 'THREE_NODE_PROGRAM_CHANGED'});
+  const next = f.compile();
+  assert.notEqual(next.fragment, first.fragment);
+  const builder = new T.WGSLNodeBuilder(f.object, f.renderer);
+  builder.scene = f.scene; builder.camera = f.camera; builder.build();
+  assert.equal(next.fragment, builder.fragmentShader);
+});
+
+test('integer UV reads with explicit levels refuse the float filtering helper', t => {
+  const f = compiler(t), source = arrayTexture(T.IntType, 1, 3, T.RGBAIntegerFormat);
+  source.minFilter = source.magFilter = T.LinearFilter;
+  const loaded = N.texture(source, N.vec2(.5)).depth(N.int(1)).level(0);
+  f.material.colorNode = N.vec3(loaded.x);
+  assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_TEXTURE'});
+});
+
 for (const [name, mutate, sampled = false] of [
-  ['filtered node', () => {}, true],
+  ['filtered node with gradients', () => {}, true],
   ['signed byte shader typing', texture => { texture.type = T.ByteType; texture.image.data = new Int8Array(48); }],
   ['unsigned byte shader typing', texture => { texture.type = T.UnsignedByteType; texture.image.data = new Uint8Array(48); }],
   ['signed short shader typing', texture => { texture.type = T.ShortType; texture.image.data = new Int16Array(48); }],
@@ -99,7 +124,8 @@ for (const [name, mutate, sampled = false] of [
 ]) test(`integer arrays retain admission refusal for ${name}`, t => {
   const f = compiler(t), source = arrayTexture(T.UnsignedIntType, 1, 3, T.RGBAIntegerFormat);
   mutate(source);
-  const loaded = (sampled ? N.texture(source, N.vec2(.5)) : N.textureLoad(source, N.ivec2(0))).depth(N.int(1));
+  const loaded = (sampled ? N.texture(source, N.vec2(.5)).grad(N.vec2(.1), N.vec2(.1))
+    : N.textureLoad(source, N.ivec2(0))).depth(N.int(1));
   f.material.colorNode = N.vec3(loaded.x);
   assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_TEXTURE'});
 });

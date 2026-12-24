@@ -96,6 +96,33 @@ for (const profile of [
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const dimension of ['2d', '2d-array', '3d']) for (const signed of [false, true])
+test(`native ${dimension} ${signed ? 'signed' : 'unsigned'} integer loads keep unused linear controls`, async t => {
+  const f = fixture(t), Type = signed ? Int32Array : Uint32Array;
+  const data = new Type(dimension === '2d' ? 4 : 8).fill(signed ? -16777217 : 0xffffffff);
+  const texture = dimension === '2d' ? new T.DataTexture(data, 2, 2)
+    : dimension === '3d' ? new T.Data3DTexture(data, 2, 2, 2) : new T.DataArrayTexture(data, 2, 2, 2);
+  t.after(() => texture.dispose());
+  Object.assign(texture, {format: T.RedIntegerFormat, type: signed ? T.IntType : T.UnsignedIntType,
+    minFilter: T.LinearMipmapLinearFilter, magFilter: T.LinearFilter, anisotropy: 4, needsUpdate: true});
+  const load = dimension === '3d' ? N.texture3DLoad(texture, N.ivec3(1, 0, 1)) : N.textureLoad(texture, N.ivec2(1, 0));
+  const value = dimension === '2d-array' ? load.depth(N.int(1)) : load;
+  f.material.colorNode = N.vec3(value.x.equal(signed ? N.int(-16777217) : N.uint(0xffffffff)).select(1, 0));
+  await f.renderer.init();
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const draw = draws(f)[0], sampleType = signed ? 'sint' : 'uint';
+  assertSource(f, f.captures[0].draws[0].binding.nodeProgram);
+  assert.match(draw.pipeline.fragment.module.code, /textureLoad\(/);
+  assert.deepEqual(layouts(draw).filter(e => e.texture).map(e => e.texture),
+    [{viewDimension: dimension, sampleType, multisampled: false}]);
+  assert.equal(layouts(draw).filter(e => e.sampler).length, 0);
+  const writes = f.writes.filter(w => w.destination.texture.format === `r32${sampleType}`);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(writes[0].bytes, new Uint8Array(data.buffer));
+  assert.equal(texture.magFilter, T.LinearFilter);
+  assert.throws(() => f.renderer._getSampledTextureInputs().layoutOf({texture, isSampler: true}), /sampler-free/);
+});
+
 for (const signed of [false, true])
 test(`texture3DLoad preserves ${signed ? 'signed' : 'unsigned'} 32-bit source texels without sampler conversion`, async t => {
   const f = fixture(t), Type = signed ? Int32Array : Uint32Array;
@@ -194,11 +221,22 @@ test('changing a live 2D texture node to Data3D invalidates the cached family be
   assert.equal(f.textures.length, allocations); assert.equal(draws(f).length, 1);
 });
 
-for (const kind of ['float filtering without feature', 'sampled integer', '16-bit integer', 'forged volume', 'wrong node family', '3D device limit'])
+test('integer volume UVs use the pinned wrap function and a sampler-free load', async t => {
+  const f = fixture(t), texture = volume(t, {Type: Uint32Array, type: T.UnsignedIntType, format: T.RGBAIntegerFormat});
+  f.material.colorNode = N.texture3D(texture, N.vec3(.5)).rgb;
+  await f.renderer.init(); await f.renderer.renderAsync(f.scene, f.camera);
+  const draw = draws(f)[0];
+  assertSource(f, f.captures[0].draws[0].binding.nodeProgram);
+  assert.match(draw.pipeline.fragment.module.code, /textureLoad\(/);
+  assert.equal(layouts(draw).filter(entry => entry.sampler).length, 0);
+  assert.equal(volumeView(draw).texture.format, 'rgba32uint');
+});
+
+for (const kind of ['float filtering without feature', 'biased integer', '16-bit integer', 'forged volume', 'wrong node family', '3D device limit'])
 test(`unsupported volume profile refuses ${kind} before GPU texture allocation`, async t => {
   const f = fixture(t, {maxDimension3D: 4}); let texture = volume(t), sampled, expected = 'THREE_NODE_PROGRAM_TEXTURE';
   if (kind === 'float filtering without feature') texture = volume(t, {Type: Float32Array, type: T.FloatType, filter: T.LinearFilter});
-  if (kind === 'sampled integer') texture = volume(t, {Type: Uint32Array, type: T.UnsignedIntType, format: T.RGBAIntegerFormat});
+  if (kind === 'biased integer') texture = volume(t, {Type: Uint32Array, type: T.UnsignedIntType, format: T.RGBAIntegerFormat});
   if (kind === '16-bit integer') texture = volume(t, {Type: Uint16Array, type: T.UnsignedShortType, format: T.RGBAIntegerFormat});
   if (kind === 'forged volume') {
     texture = new T.DataTexture(new Uint8Array(32), 2, 2); texture.isData3DTexture = true; texture.image.depth = 2;
@@ -207,7 +245,7 @@ test(`unsupported volume profile refuses ${kind} before GPU texture allocation`,
   if (kind === '3D device limit') { texture = volume(t, {depth: 5}); expected = 'THREE_TEXTURE_VALUE'; }
   sampled = kind === 'wrong node family' ? N.texture(texture) : kind === '16-bit integer'
     ? N.texture3DLoad(texture, N.ivec3(0)) : N.texture3D(texture, N.vec3(.5));
-  f.material.colorNode = sampled.rgb;
+  f.material.colorNode = kind === 'biased integer' ? sampled.bias(.5).rgb : sampled.rgb;
   await f.renderer.init(); const allocations = f.textures.length;
   await assert.rejects(f.renderer.renderAsync(f.scene, f.camera), {code: expected});
   assert.equal(f.textures.length, allocations); assert.equal(draws(f).length, 0);

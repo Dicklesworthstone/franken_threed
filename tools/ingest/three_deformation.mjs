@@ -5,6 +5,7 @@
 import {createGpuAnimationDeformer, createGpuAnimationDeformerCache, updateGpuAnimationDeformers} from './animation_webgpu.mjs';
 import {createThreeDeformationBinding, ThreeDeformationError} from './three_deformation_binding.mjs';
 import {retainWebGLGeometryAttributes} from './gpu_buffer_geometry.mjs';
+import {waitForGpuWork} from './gpu_device_loss.mjs';
 export {hasThreeDeformation, inspectThreeDeformation, createThreeDeformationBinding, ThreeDeformationError} from './three_deformation_binding.mjs';
 const states = new WeakMap(), inputCaches = new WeakMap();
 /** options.cache: an owner-chosen plain object. Deformations created with the same
@@ -66,7 +67,7 @@ export async function createGpuThreeDeformation(device, source, options = {}) {
       if (closed()) { value.dispose(); throw terminal ?? new ThreeDeformationError('DISPOSED', 'Source owner is closed'); }
       gpu = value; return value;
     });
-    await Promise.race([construction, stopped]); live();
+    await waitForGpuWork(construction, stopped); live();
     binding.check();
   } catch (error) { stop(error); throw error; }
   const result = Object.freeze({source, surface: binding.surface, signature: binding.signature,
@@ -77,9 +78,9 @@ export async function createGpuThreeDeformation(device, source, options = {}) {
     matches() { live(); return binding.matches(); },
     check() { live(); binding.check(); },
     update() { updateGpuThreeDeformations([result]); return result; },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
-      try { await Promise.race([gpu.whenIdle(), stopped]); live(); return result; }
+      try { await waitForGpuWork(gpu.whenIdle(fence), stopped); live(); return result; }
       catch (error) { if (gpu?.failed) stop(error); throw error; }
     },
     dispose() {

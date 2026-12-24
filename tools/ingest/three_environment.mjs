@@ -4,7 +4,7 @@
  * This is the core's explicit GGX/DFG profile, not Three PMREM pixel parity.
  */
 import {createGpuAnimationEnvironment, planAnimationEnvironment} from './animation_environment.mjs';
-import {checkedGpuOperation,subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {checkedGpuOperation,subscribeGpuDeviceLoss,waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeEnvironmentError extends Error {
   constructor(code, message) {
@@ -691,7 +691,7 @@ export async function createGpuThreeEnvironment(device, texture, {
     matches() { live(); return same(shape.signature, inspectThreeEnvironment(texture, three, {maxPixels}).signature); },
     check,
     sample(borrowedDevice) { live(); return map.sample(borrowedDevice); },
-    async whenIdle() { live(); await Promise.race([map.whenIdle(), stopped]); live(); return owner; },
+    async whenIdle() { live(); await waitForGpuWork(map.whenIdle(), stopped); live(); return owner; },
     dispose() { if (!disposed) { disposed = true; rejectStop(new ThreeEnvironmentError('DISPOSED', 'Source environment is disposed')); release(); } },
   });
   return owner;

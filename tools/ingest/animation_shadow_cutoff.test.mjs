@@ -17,7 +17,8 @@ export async function createGpuAnimationRenderer() {
 const source = await readFile(new URL("./animation_shadow.mjs", import.meta.url), "utf8");
 assert.ok(source.includes('"./animation_render.mjs"'));
 const { createGpuAnimationShadowMap } = await import(moduleUrl(
-  source.replace('"./animation_render.mjs"', JSON.stringify(rendererUrl)),
+  source.replace('"./animation_render.mjs"', JSON.stringify(rendererUrl))
+    .replace('"./gpu_device_loss.mjs"', JSON.stringify(new URL('./gpu_device_loss.mjs', import.meta.url).href)),
 ));
 const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 async function setup() {

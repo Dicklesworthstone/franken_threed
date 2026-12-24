@@ -9,7 +9,8 @@ const key = '__f3d_source_shadow_tests__';
 const data = text => 'data:text/javascript,' + encodeURIComponent(text);
 const stub = data(`export const createGpuAnimationShadowMap=(...a)=>globalThis.${key}(...a);`);
 const source = (await fs.readFile(new URL('./three_shadows.mjs', import.meta.url), 'utf8'))
-  .replace("'./animation_shadow.mjs'", JSON.stringify(stub));
+  .replace("'./animation_shadow.mjs'", JSON.stringify(stub))
+  .replace("'./gpu_device_loss.mjs'", JSON.stringify(new URL('./gpu_device_loss.mjs', import.meta.url).href));
 const {inspectThreeShadow, createGpuThreeShadow, withThreeShadowReceivers, buildStaticShadowSignature} = await import(data(source));
 const code = name => ({code: 'THREE_SHADOW_' + name});
 const identity = () => [1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1];

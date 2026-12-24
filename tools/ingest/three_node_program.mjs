@@ -1135,10 +1135,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     [three.ShortType, three.UnsignedShortType].some(type => type !== undefined && texture.type === type);
   function inspectIntegerRead(node, texture = node.value) {
     if (!integerTextureType(texture)) return;
-    // Integer IDs and bitfields must stay integer shader values. The source
-    // textureLoad/texture3DLoad factories select this sampler-free path; no
-    // normalized coordinates, interpolation or implicit float conversion.
-    if (texture.isCubeTexture === true || node.sampler !== false || node.compareNode != null || node.isSampleCompare?.() === true ||
+    // r186 lowers ordinary UVs on integer data to wrap/floor + textureLoad.
+    // Its explicit filtered-level helper requires floating-point texels.
+    const dataUV = node.sampler === true && !texture.isStorageTexture && !texture.isRenderTargetTexture &&
+      !texture.isExternalTexture && (texture.isDataTexture || texture.isDataArrayTexture || texture.isData3DTexture) &&
+      (node.levelNode == null || texture.magFilter === three.NearestFilter &&
+        (texture.minFilter === three.NearestFilter || texture.minFilter === three.NearestMipmapNearestFilter));
+    if (texture.isCubeTexture === true || node.sampler !== false && !dataUV || node.compareNode != null || node.isSampleCompare?.() === true ||
         node.biasNode != null || node.gradNode != null || node.gatherNode != null)
       fail('TEXTURE', 'Native integer graphics inputs require sampler-free 2D/array/3D texel loads without comparison, bias, gradients or gather');
   }
@@ -1366,7 +1369,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // Only the load path embeds wrap arithmetic in WGSL. A real sampler
       // resolves its current address modes at capture, including after updates.
       const wraps = (texture.is3DTexture === true || texture.isData3DTexture === true) && !layeredSamplers?.has(node)
-        ? [texture.wrapS, texture.wrapT, texture.wrapR] : null;
+        ? [texture.wrapS, texture.wrapT, texture.wrapR]
+        : node.sampler === true && integerTextureType(texture) ? [texture.wrapS, texture.wrapT] : null;
       // An untagged loading texel and its eventual linear atlas both use
       // the same sample instruction without any transfer conversion.
       const colorSpace = loadingAtlases.has(texture) ? three.LinearSRGBColorSpace : sampling.colorSpace;

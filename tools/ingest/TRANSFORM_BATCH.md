@@ -63,9 +63,20 @@ The generated kernel reads changed row indices from its workspace. The shared
 Rust runtime packs the affected branches into one call when at most half the
 rows need arithmetic. Busier updates use a dense transaction. For pivot-free
 automatic updates with a single external parent, the compact Rust export
-accepts 11 doubles per row (position, quaternion, scale and parent index) and
-returns 32 (local and world matrices). Sparse packets remap parent indices
-within the packet and scatter results back into the original preorder.
+accepts 11 doubles per row (position, quaternion, scale and parent index).
+The adapter opts into a nine-double reply when every computed world matrix
+matches its local matrix bit for bit. With an identity external parent and
+identity transforms on all referenced ancestors, Rust writes the basis
+directly if the composed elements are finite and contain no negative zero.
+Otherwise Rust multiplies the matrices and compares the actual bits.
+If any row differs or the caller omits the opt-in, each
+row returns 25 doubles (nine local basis elements and the entire world matrix).
+The adapter uses the original XYZ and the constant bottom row to complete
+each local matrix and publishes two distinct matrices in either case. Input
+and output share one private JS buffer. Earlier compact bindings return all
+32 matrix elements in an independent buffer. Sparse
+packets remap parent indices within the packet and scatter results back into
+the original preorder.
 
 The general Rust export carries 51 doubles each way. It handles pivots,
 multiple external parents and packages without the compact export. The first

@@ -17,6 +17,8 @@
  * Handle whenIdle drains pool initialization; pool.whenIdle also waits the queue.
  * The material renderer owns draw completion, not each shared geometry handle.
  */
+import { subscribeGpuDeviceLoss, waitForGpuWork } from "./gpu_device_loss.mjs";
+
 export class AnimationRigidError extends Error {
   constructor(code, message) {
     super(`${code}: ${message}`);
@@ -136,6 +138,7 @@ export function createGpuRigidGeometryPool(
     entry.words = null;
   }
   function release() {
+    releaseLoss();
     for (const entry of entries) retire(entry);
     handles.clear();
   }
@@ -146,19 +149,9 @@ export function createGpuRigidGeometryPool(
     return terminal;
   }
   // Observe device loss even while an error-scope/completion promise is pending.
-  device.lost
-    .then(
-      (info) => {
-        if (!disposed)
-          stopWith(
-            new AnimationRigidError("ANIMATION_RIGID_LOST", info?.message || "WebGPU device lost"),
-          );
-      },
-      (error) => {
-        if (!disposed) stopWith(error);
-      },
-    )
-    .catch(() => {});
+  const releaseLoss = subscribeGpuDeviceLoss(device.lost,
+    info => stopWith(new AnimationRigidError("ANIMATION_RIGID_LOST", info?.message || "WebGPU device lost")),
+    stopWith);
   function live() {
     if (terminal) throw terminal;
     if (disposed) fail("DISPOSED", "Rigid geometry pool was disposed");
@@ -268,7 +261,7 @@ export function createGpuRigidGeometryPool(
     pending.catch(() => {});
     capturing = false;
     try {
-      await Promise.race([pending, stopped]);
+      await waitForGpuWork(pending, stopped);
       live();
       return entry;
     } catch (error) {
@@ -322,7 +315,7 @@ export function createGpuRigidGeometryPool(
       async whenIdle() {
         live();
         if (released) fail("DISPOSED", "Rigid mesh was disposed");
-        await Promise.race([pending, stopped]);
+        await waitForGpuWork(pending, stopped);
         live();
         if (released) fail("DISPOSED", "Rigid mesh was disposed");
         return handle;
@@ -394,10 +387,11 @@ export function createGpuRigidGeometryPool(
     get failed() {
       return terminal !== null;
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
       try {
-        await Promise.race([Promise.all([pending, device.queue.onSubmittedWorkDone()]), stopped]);
+        const done = fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone();
+        await waitForGpuWork(Promise.all([pending, done]), stopped);
       } catch (error) {
         throw stopWith(error);
       }

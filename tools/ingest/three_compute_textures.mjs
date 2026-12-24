@@ -282,12 +282,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         if (!shape.comparisonSampler) fail('SAMPLER', 'External depth comparison requires a source compare function');
         return {sampler: {type: 'comparison'}};
       }
-      // Sampler-free native FloatType graphs may retain linear controls.
+      // Sampler-free native loads may retain linear controls.
       // If a graph actually requests that sampler, it must still match its
       // non-filtering layout; never bind the unused linear sampler by accident.
-      if (shape.sampleType === 'unfilterable-float' &&
-          ['magFilter', 'minFilter', 'mipmapFilter'].some(key => shape.sampler[key] === 'linear'))
+      if ((shape.integral || shape.sampleType === 'unfilterable-float') &&
+          ['magFilter', 'minFilter', 'mipmapFilter'].some(key => shape.sampler[key] === 'linear')) {
+        if (shape.integral) fail('SAMPLER', 'Integer textures require sampler-free source loads or a nearest sampler');
         fail('SAMPLER', 'Unfilterable float textures require sampler-free source loads or a nearest sampler');
+      }
       return {sampler: {type: shape.sampleType === 'float' ? 'filtering' : 'non-filtering'}};
     }
     return {texture: {sampleType: shape.sampleType, viewDimension: shape.viewDimension, multisampled: false}};

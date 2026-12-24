@@ -3,6 +3,8 @@ import test from "node:test";
 import { createAnimationPlayer } from "./animation_runtime.mjs";
 import { createAnimationController } from "./animation_controller.mjs";
 import { createGpuAnimationScene } from "./animation_scene.mjs";
+import { createGpuThreeDeformation } from "./three_deformation.mjs";
+import { fixture, deferred } from "./fixtures/animation/three_deformation_fixture.mjs";
 
 const identity = () => [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
 const code = (expected) => (error) => error.code === expected;
@@ -170,6 +172,39 @@ function deviceSpy() {
   return d;
 }
 const frame = () => ({ colorView: {}, depthView: {}, viewProjection: identity() });
+
+test("skinned and rigid meshes share the draw completion and a separate scene drain", async t => {
+  const d = deviceSpy(), p = pose(), items = drawables();
+  items.push({geometry: {node: 2, positions: items[0].geometry.positions}});
+  const scene = await createGpuAnimationScene(d, p, items, {rigidGeometry: true, deformationBatch: true});
+  t.after(() => { scene.dispose(); p.dispose(); });
+  assert.equal(scene.rigidGeometryStats.computeMeshes, 2);
+  assert.equal(scene.rigidGeometryStats.meshes, 1);
+  const positions = [];
+  d.queue.onSubmittedWorkDone = async () => { positions.push(d.submissions.length); };
+  d.submissions.length = 0;
+  scene.render(frame());
+  assert.equal(d.submissions.at(-1).draws.length, 3);
+  const draws = positions.length;
+  await scene.whenIdle();
+  assert.deepEqual({draws, positions}, {draws: 1, positions: [1, 1]});
+});
+
+test("a Three skin and morph owner observes the supplied device completion, including failure", async t => {
+  const d = deviceSpy(), {mesh, three} = fixture({skin: true, morph: true});
+  const owner = await createGpuThreeDeformation(d, mesh, {three});
+  t.after(() => owner.dispose());
+  let calls = 0;
+  d.queue.onSubmittedWorkDone = async () => { calls++; };
+  await owner.whenIdle();
+  await owner.whenIdle({device: {}, get done() { assert.fail("foreign queue"); }});
+  const fence = deferred(), error = new Error("draw failed");
+  fence.promise.catch(() => {});
+  const pending = owner.whenIdle({device: d, done: fence.promise});
+  fence.reject(error);
+  await assert.rejects(pending, reason => reason === error);
+  assert.equal(calls, 2);
+});
 
 test("a borrowed controller retains actions and playback through device loss and scene reconstruction", async () => {
   const p = pose(), controller = createAnimationController(p), action = controller.createAction(0).play();

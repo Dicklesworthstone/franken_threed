@@ -10,6 +10,7 @@ const key = '__f3d_source_deformation_test__';
 const stub = 'data:text/javascript,' + encodeURIComponent(`export const createGpuAnimationDeformer=(...a)=>globalThis.${key}.create(...a); export const updateGpuAnimationDeformers=(...a)=>globalThis.${key}.update(...a); export const createGpuAnimationDeformerCache=()=>({bytes:0});`);
 const source = (await fs.readFile(new URL('./three_deformation.mjs', import.meta.url), 'utf8'))
   .replace("'./animation_webgpu.mjs'", JSON.stringify(stub))
+  .replace("'./gpu_device_loss.mjs'", JSON.stringify(new URL('./gpu_device_loss.mjs',import.meta.url).href))
   .replaceAll("'./three_deformation_binding.mjs'", JSON.stringify(new URL('./three_deformation_binding.mjs',import.meta.url).href))
   .replaceAll("'./gpu_buffer_geometry.mjs'", JSON.stringify(new URL('./gpu_buffer_geometry.mjs',import.meta.url).href));
 const {createGpuThreeDeformation,updateGpuThreeDeformations} = await import('data:text/javascript,'+encodeURIComponent(source));

@@ -450,6 +450,53 @@ test('shared byte-identical packets reuse Rust slices and changed bytes reserve 
     assert.ok(draw.resource.buffer.bytes.slice(draw.offset, draw.offset + 16).every(x => x === value));
 });
 
+function countWordViews(packet, stage) {
+  const Words = globalThis.Uint32Array;
+  let views = 0;
+  globalThis.Uint32Array = new Proxy(Words, {construct(target, args) {
+    if (args[0] === packet.buffer) views++;
+    return Reflect.construct(target, args);
+  }});
+  try { stage(); } finally { globalThis.Uint32Array = Words; }
+  return views;
+}
+
+test('one repeated camera view still observes writes and distinct subranges of the same buffer', async t => {
+  const arena = fixture(t).arena(), binding = await arena.registerPacket(176);
+  const camera = new Uint8Array(176), first = arena.stage(binding, camera, true);
+  let changed;
+  const views = countWordViews(camera, () => {
+    for (let i = 0; i < 12; i++) assert.equal(arena.stage(binding, camera, true), first);
+    camera[175] = 128;
+    changed = arena.stage(binding, camera, true);
+  });
+  const backing = new Uint8Array(352);
+  backing.set(camera); backing[351] = 65;
+  assert.equal(arena.stage(binding, backing.subarray(0, 176), true), changed);
+  const next = arena.stage(binding, backing.subarray(176), true);
+  arena.write();
+  assert.deepEqual([first, changed, next].map(s => s.resource.buffer.bytes[s.offset + 175]), [0, 128, 65]);
+  assert.ok(views <= 1, `created ${views} comparison views of the same camera`);
+});
+
+test('a moving uniform behind a stable prefix can reject unequal packets before making word views', async t => {
+  const arena = fixture(t).arena(), binding = await arena.registerPacket(144);
+  const packet = new Uint8Array(144);
+  for (let i = 0; i < 8; i++) arena.stage(binding, packet);
+  arena.write(); arena.begin();
+  const slices = [];
+  const views = countWordViews(packet, () => {
+    packet[32] = 5;
+    for (let i = 0; i < 7; i++) slices.push(arena.stage(binding, packet));
+    packet[32] = 0; packet[143] = 8;
+    slices.push(arena.stage(binding, packet));
+  });
+  arena.write();
+  assert.deepEqual(slices.map(s => s.resource.buffer.bytes[s.offset + 32]), [5, 5, 5, 5, 5, 5, 5, 0]);
+  assert.equal(slices[7].resource.buffer.bytes[slices[7].offset + 143], 8);
+  assert.ok(views <= 2, `created ${views} comparison views behind a stable prefix`);
+});
+
 test('failed GPU page growth never advances the external allocator', async t => {
   const f = fixture(t, {maxDraws: 8, maxBufferSize: 65536});
   const planner = externalAllocator([[0, 0], [0, 256]]);

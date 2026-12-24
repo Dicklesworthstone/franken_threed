@@ -13,11 +13,24 @@ import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 // Compare representations, including NaN payloads and signed zero. A caller
 // may reuse and mutate the same Uint8Array between two logical draws.
-function samePacket(page, offset, bytes) {
+function samePacket(page, offset, bytes, shared) {
   if (bytes.byteOffset % 4 === 0 && bytes.length >= 32) {
-    const words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
+    // Animated transforms can follow a stable material prefix. Probe the
+    // previous differing word first. Only a full comparison proves equality.
+    const at = page.probe < bytes.length ? page.probe : 0;
+    if (page.staged[offset + at] !== bytes[at]) return false;
+    // Keep one view of a shared camera until begin(). A subview could pin
+    // a larger allocation or point at a different packet in the same buffer.
+    let words = shared?.words;
+    if (words?.buffer !== bytes.buffer) {
+      words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
+      if (shared && bytes.byteLength === bytes.buffer.byteLength) shared.words = words;
+    }
     const start = offset / 4;
-    for (let i = 0; i < words.length; i++) if (page.words[start + i] !== words[i]) return false;
+    for (let i = 0; i < words.length; i++) if (page.words[start + i] !== words[i]) {
+      page.probe = i * 4;
+      return false;
+    }
     return true;
   }
   for (let i = 0; i < bytes.length; i++) if (page.staged[offset + i] !== bytes[i]) return false;
@@ -162,7 +175,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
         for (const bytes of planned) {
           const staged = new Uint8Array(bytes);
           const buffer = device.createBuffer({label: `${label}/program-uniforms`, size: bytes, usage: 64 | 8});
-          const page = {buffer, size: bytes, staged, words: new Uint32Array(staged.buffer), used: 0,
+          const page = {buffer, size: bytes, staged, words: new Uint32Array(staged.buffer), used: 0, probe: 0,
             uploadedEnd: 0, dirtyStart: bytes, dirtyEnd: 0, gapStart: 0, gapEnd: 0};
           added.push(page); resources.add(page); allocatedBytes += bytes;
         }
@@ -274,7 +287,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       // Slices are append-only until begin(). Reuse an identical shared
       // camera/render packet, even if it was captured independently per draw.
       // A callback changing its bytes selects a fresh offset immediately.
-      if (shared && lastShared?.binding === binding && samePacket(lastShared.page, lastShared.offset, bytes)) {
+      if (shared && lastShared?.binding === binding && samePacket(lastShared.page, lastShared.offset, bytes, lastShared)) {
         draws++;
         return lastShared.slice;
       }

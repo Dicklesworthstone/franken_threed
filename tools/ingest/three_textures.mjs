@@ -577,7 +577,10 @@ function textureInspector(T,{
       fail('SAMPLER','Anisotropic nearest minification requires an explicit sampler profile');
     const data=layered||(cube?!nativeAllocation&&t.image[0]?.isDataTexture===true:t.isDataTexture===true);
     if(!nativeAllocation&&(integral||norm||bpc!==1)&&(!data||video))fail('FORMAT','Integer, signed normalized, half-float and float storage require data textures');
-    if(integral&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'||anisotropy!==1))
+    // r186 integer textureLoad bindings have no sampler. Preserve the
+    // authored filter settings and check actual sampler uses at layout time.
+    const integerLoad=nativeMedia&&integral&&data&&!cube&&bpc===4;
+    if(integral&&!integerLoad&&(mag[0]!=='nearest'||filter[0]!=='nearest'||filter[1]!=='nearest'||anisotropy!==1))
       fail('SAMPLER','Integer textures require nearest sampling without anisotropy');
     if(!Array.isArray(t.mipmaps))fail('SOURCE','Expected source mipmaps');
     // Native Textures.getMipLevels uses the length, but WebGPUTextureUtils
@@ -594,7 +597,7 @@ function textureInspector(T,{
     // builder's sampler-free loads, including its explicit-level 2D filter.
     // Keep the public sampler controls and raw storage; the WebGL profile
     // and cube sampling still require actual hardware filtering support.
-    if(!filterable&&!(nativeMedia&&(norm16||!cube&&t.type===T.FloatType))&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
+    if(!filterable&&!integerLoad&&!(nativeMedia&&(norm16||!cube&&t.type===T.FloatType))&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
       fail('SAMPLER','Linear filtering of float32 textures needs the float32-filterable device feature');
     const capturedImages=new WeakSet(),pendingImages=new WeakSet();let imagesPending=false;
     const unwrap=image=>{

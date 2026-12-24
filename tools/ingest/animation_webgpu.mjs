@@ -542,9 +542,10 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
     bufferBytes: privateBytes + (cacheState ? 0 : inputBytes) + (paired ? sizes[5] : 0), sharedInputBytes: cacheState ? inputBytes : 0,
     get inputCacheBytes() { return (lastPalette?.byteLength ?? 0) + (lastMorphs?.byteLength ?? 0); },
     execution: 'webgpu-compute-f32', update,
-    async whenIdle() {
+    async whenIdle(fence) {
       live();
-      await waitForGpuWork(Promise.all([completion, device.queue.onSubmittedWorkDone()]), lost);
+      const done = fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone();
+      await waitForGpuWork(Promise.all([completion, done]), lost);
       live(); return result;
     },
     get version() { return version; }, get poseVersion() { return poseVersion; },

@@ -377,6 +377,28 @@ test("pose changes during registration retire an unpublished buffer without pois
   assert.equal(a.poseVersion, 1);
   pool.dispose();
 });
+test("rigid pools share one loss observer and disposed owners ignore a late rejection", async () => {
+  const {d, buffers} = device();
+  let rejectLoss, subscriptions = 0;
+  d.lost = new Promise((_, reject) => { rejectLoss = reject; });
+  const then = d.lost.then.bind(d.lost);
+  d.lost.then = (...args) => { subscriptions++; return then(...args); };
+  const pools = [];
+  for (let i = 0; i < 8; i++) {
+    const pool = createGpuRigidGeometryPool(d, pose());
+    await pool.addMesh(geometry());
+    if (i % 2) pool.dispose();
+    pools.push(pool);
+  }
+  const failure = new Error("device connection failed");
+  const pending = pools.map(pool => pool.whenIdle({device: d, done: new Promise(() => {})}));
+  rejectLoss(failure);
+  await Promise.all(pending.map((wait, i) =>
+    assert.rejects(wait, i % 2 ? code("DISPOSED") : error => error === failure)));
+  assert.ok(buffers.every(buffer => buffer.destroyed === 1));
+  assert.equal(subscriptions, 1);
+});
+
 test("disposal interrupts pending allocation and does not leak late native results", async () => {
   const d = device(),
     pool = createGpuRigidGeometryPool(d.d, pose()),

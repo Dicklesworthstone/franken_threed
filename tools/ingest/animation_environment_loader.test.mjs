@@ -190,6 +190,19 @@ function streamed(chunks, { length, status = 200, redirected = false, url = "" }
   };
 }
 
+test("successive HDR loads share one device loss reaction after temporary sources retire", async () => {
+  const g = gpu(), then = g.device.lost.then.bind(g.device.lost);
+  let reactions = 0;
+  g.device.lost.then = (...args) => { reactions++; return then(...args); };
+  for (let i = 0; i < 16; i++) (await loadGpuAnimationEnvironment(g.device, hdr(), small)).dispose();
+  const current = await loadGpuAnimationEnvironment(g.device, hdr(), small);
+  g.lost.resolve({ message: "removed" });
+  await tick();
+  assert.equal(reactions, 1);
+  assert.ok(current.failed && g.textures.every(texture => texture.destroyed === 1));
+  current.dispose();
+});
+
 test("HDR bytes upload once then execute the actual IBL filter and release only temporary storage", async () => {
   const g = gpu(),
     bytes = hdr(),
