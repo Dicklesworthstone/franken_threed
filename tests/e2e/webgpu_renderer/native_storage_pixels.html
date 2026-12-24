@@ -50,9 +50,16 @@ try {
     // Non-NaN finite float/half patterns, and values above the exact f32 integer range.
     const seed = new Uint8Array(bytes);
     for (let i = 0; i < seed.length; i += 4) seed.set([1, 0, 128, 63], i);
+    if (dimension !== '2d') seed[6 * bpp] = 2;
     renderer._drain = true;
     const write = renderer.writeStorageTexturePixelsAsync(a, seed);
     renderer.copyTextureToTexture(a, b);
+    // r186 WebGPUBackend defaults to one slice. Observe that copy before
+    // requesting the entire array/volume explicitly via Box3.
+    const single = dimension === '2d' ? null : renderer.readStorageTexturePixelsAsync(b);
+    if (single) renderer.copyTextureToTexture(a, b, {
+      isBox3: true, min: {x: 0, y: 0, z: 0}, max: {x: 3, y: 2, z: 2},
+    });
     const first = renderer.readStorageTexturePixelsAsync(a);
     const second = renderer.readStorageTexturePixelsAsync(b);
     seed.fill(0);
@@ -60,7 +67,11 @@ try {
     renderer.flush();
     const expected = new Uint8Array(bytes);
     for (let i = 0; i < bytes; i += 4) expected.set([1, 0, 128, 63], i);
-    const [gotA, gotB] = await Promise.all([first, second]); await Promise.all([write, overwrite]);
+    const [gotA, gotB, gotSingle] = await Promise.all([first, second, single]); await Promise.all([write, overwrite]);
+    if (single) {
+      equal(gotSingle, expected.slice().fill(0, 6 * bpp), name + '/' + dimension + '/default-slice');
+      expected[6 * bpp] = 2;
+    }
     equal(gotA, expected, name + '/' + dimension + '/source'); equal(gotB, expected, name + '/' + dimension + '/copy');
     equal(await renderer.readStorageTexturePixelsAsync(a), seed, name + '/overwrite');
     a.dispatchEvent(new Event('dispose')); b.dispatchEvent(new Event('dispose'));

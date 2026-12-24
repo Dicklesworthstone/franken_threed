@@ -94,6 +94,7 @@ function summarizeBuildReport(res) {
   const mc = res.numericSpecialization?.libraryKernels?.marchingCubes ?? null;
   return {
     routed: Boolean(res.rendererRoute?.routed),
+    newDevicePreparation: res.rustCore?.newDevicePreparation,
     routeReason: res.rendererRoute?.reason ?? null,
     targets: (res.rendererRoute?.targets ?? []).map((t) => t.exportName),
     exactSites: res.rendererRoute?.exactConstructionSites?.length ?? 0,
@@ -1256,8 +1257,12 @@ try {
   )).some(entry => entry.kind === 'function' && entry.name === 'f3d_request_device');
   if (deviceTask) {
     assert.equal(liveSweep.devicePreparation, 'rust-wasm-asupersync');
+    assert.equal(origSummary.newDevicePreparation, liveSweep.devicePreparation);
     assert.ok(liveSweep.pumpTurns > 0, 'H2 device preparation must run on the application runtime');
-  } else assert.equal(liveSweep.devicePreparation, undefined);
+  } else {
+    assert.equal(origSummary.newDevicePreparation, rustPackage ? 'javascript-host' : undefined);
+    assert.equal(liveSweep.devicePreparation, undefined);
+  }
   assert.equal(origSummary.marchingCubes?.compiledAddons, 1, 'H2 must specialize MarchingCubes Wasm polygonizer');
   assert.equal(origSummary.marchingCubes?.compiledFieldKernels, 6, 'H2 must specialize all 6 field kernels');
   assert.equal(origSummary.marchingCubes?.compiledBallLoops, 1, 'H2 must specialize the updateCubes ball loop');

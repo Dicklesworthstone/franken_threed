@@ -138,6 +138,7 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   const args = preset => ["build", "app.html", "--visual-preset", preset, "--specialize-rust-core", "--rust-wasm-pkg", "pkg", "--format", "json"];
   const directory = JSON.parse(run(cwd, [...args("studio"), "--out", "dist"])).application;
   assert.equal(directory.rust_core_wasm_bytes, bytes.length);
+  assert.equal(directory.rust_core.new_device_preparation, "javascript-host");
   assert.deepEqual(fs.readFileSync(path.join(directory.output, "f3d_wasm/f3d_runtime_bg.wasm")), bytes);
   // Studio itself requests renderer routing. Select parity to retain the source.
   const retained = JSON.parse(run(cwd, [...args("parity"), "--standalone", "--out", "source.html"])).application;
@@ -147,6 +148,7 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   assert.equal(retained.rust_core.initialization, "not-injected");
   assert.equal(retained.rust_core.package_selection, "explicit");
   assert.equal(retained.rust_core.loader_injected, false);
+  assert.equal(retained.rust_core.new_device_preparation, undefined);
   assert.equal(retained.rust_core.instance_scope, undefined);
   assert.equal(retained.single_html.startupMemory.payload.decodedWasmAssetBytes, bytes.length);
   const json = run(cwd, [...args("studio"), "--standalone", "--route-webgpu-renderer", "--out", "studio.html"]);
@@ -157,6 +159,8 @@ test("the native Rust core count follows actual Wasm reachability in single-file
   assert.equal(app.rust_core.initialization, "renderer-init");
   assert.equal(app.rust_core.loader_injected, true);
   assert.equal(app.rust_core.instance_scope, "routed-renderers");
+  assert.equal(app.rust_core.new_device_preparation, "javascript-host");
+  assert.match(run(cwd, ["explain", app.report]), /New WebGPU device requests use the JavaScript host/);
   assert.equal(app.rust_core.marching_cubes_fields, undefined);
   assert.equal(app.runtime_execution, "unobserved");
   assert.equal(app.single_html.startupMemory.payload.decodedWasmAssetBytes, 2 * bytes.length);
