@@ -215,6 +215,20 @@ function buildHarnessScript(mode) {
   // build where the module's private bindings cannot be imported by the test.
   const scenes = [];
   let observedRenderer;
+  // Count the application runtime separately from generated numeric kernels.
+  const cores = new Set();
+  for (const name of ['instantiate', 'instantiateStreaming']) {
+    const original = WebAssembly[name];
+    if (!original) continue;
+    WebAssembly[name] = function (...args) {
+      const pending = Reflect.apply(original, this, args);
+      pending.then(value => {
+        const instance = value.instance ?? value;
+        if (typeof instance.exports.wasmuniformpageallocator_new === 'function') cores.add(instance);
+      }, () => {});
+      return pending;
+    };
+  }
   window.__THREE_DEVTOOLS__ = new EventTarget();
   const observeScene = ({ detail }) => {
     if (detail.isScene) scenes.push(detail);
@@ -659,6 +673,9 @@ function buildHarnessScript(mode) {
           materialResults,
           initialProgramPipelines,
           initialFixedPipelines,
+          runtimeInstances: cores.size,
+          devicePreparation: observedRenderer?.info.f3d?.devicePreparation,
+          pumpTurns: [...cores][0]?.exports.pump_turns?.(),
           pretranslatedShaders: observedRenderer?.info.f3d?.pretranslatedShaders ?? [],
           beforeExports,
           liveExports,
@@ -1232,6 +1249,15 @@ try {
 
   // Assertions
   assert.equal(origSummary.routed, true, 'H2 must route WebGLRenderer to new WebGPU backend');
+  assert.equal(refSweep.runtimeInstances, 0);
+  assert.equal(liveSweep.runtimeInstances, rustPackage ? 1 : 0);
+  const deviceTask = rustPackage && WebAssembly.Module.exports(new WebAssembly.Module(
+    fs.readFileSync(path.join(rustPackage, 'f3d_runtime_bg.wasm'))
+  )).some(entry => entry.kind === 'function' && entry.name === 'f3d_request_device');
+  if (deviceTask) {
+    assert.equal(liveSweep.devicePreparation, 'rust-wasm-asupersync');
+    assert.ok(liveSweep.pumpTurns > 0, 'H2 device preparation must run on the application runtime');
+  } else assert.equal(liveSweep.devicePreparation, undefined);
   assert.equal(origSummary.marchingCubes?.compiledAddons, 1, 'H2 must specialize MarchingCubes Wasm polygonizer');
   assert.equal(origSummary.marchingCubes?.compiledFieldKernels, 6, 'H2 must specialize all 6 field kernels');
   assert.equal(origSummary.marchingCubes?.compiledBallLoops, 1, 'H2 must specialize the updateCubes ball loop');
