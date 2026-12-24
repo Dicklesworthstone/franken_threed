@@ -1618,14 +1618,19 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (resolvedPreset.isParity && options.hizCulling === true) {
     throw new RangeError("F3D_HIZ_CULL_PRESET: hizCulling requires a non-parity visualPreset");
   }
-  let rustWasmPackage = null;
+  let rustWasmPackage = null, rustDevice = false;
   if (options.specializeRustCore) {
     rustWasmPackage = resolveRustWasmPackage(options.rustWasmPkgDir);
     // Check our own binary before publication without evaluating the binding.
     // The renderer still checks the actual JS ABI at lazy initialization.
-    if (rustWasmPackage && !WebAssembly.validate(rustWasmPackage.binary)) {
-      const binary = fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustWasmPackage.moduleUrl));
-      throw new Error(`RUST_CORE_WASM_INVALID: ${binary} failed WebAssembly validation on the build host`);
+    if (rustWasmPackage) {
+      try {
+        const module = new WebAssembly.Module(rustWasmPackage.binary);
+        rustDevice = WebAssembly.Module.exports(module).some(e => e.kind === "function" && e.name === "f3d_request_device");
+      } catch (cause) {
+        const binary = fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustWasmPackage.moduleUrl));
+        throw new Error(`RUST_CORE_WASM_INVALID: ${binary} failed WebAssembly validation on the build host`, {cause});
+      }
     }
     if (!rustWasmPackage && options.requireRustWasm) {
       const location = options.rustWasmPkgDir ?? "out/browser-application or out/browser-probe";
@@ -1665,7 +1670,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
-      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl} : {}),
+      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl, rustDevice} : {}),
       visualPreset: resolvedPreset.name,
       forwardStudio,
       surfaceLighting: Boolean(surfaceLighting),

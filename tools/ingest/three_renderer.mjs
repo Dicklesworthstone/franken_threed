@@ -310,7 +310,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
     nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling, wasm: suppliedWasm = null,
-    loadRustCore = null, loadVisualWasm = null, requireRustWasm = false, webglFramebufferCopy = false} = classOptions;
+    loadRustCore = null, rustDevice = false, loadVisualWasm = null, requireRustWasm = false, webglFramebufferCopy = false} = classOptions;
   if (typeof skyBackdrop !== 'boolean') fail('OPTIONS', 'Expected boolean skyBackdrop');
   if (autoIbl !== undefined && !['auto', 'none', 'studio-softbox', 'sky-dome', 'twilight', 'nocturnal'].includes(autoIbl))
     fail('OPTIONS', `Unsupported autoIbl override: ${autoIbl}`);
@@ -1235,7 +1235,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       if (this.isWebGPURenderer && ![THREE.UnsignedByteType, THREE.HalfFloatType, THREE.FloatType].includes(this._outputBufferType))
         fail('UNSUPPORTED', 'Output buffers require unsigned-byte, half-float or float texture storage');
       const signal = this._targetLifetime.signal;
-      let rejectStopped, releaseInitLoss, initLoss;
+      let rejectStopped, releaseInitLoss, initLoss, sharedWasm, pendingDevice;
       const stopped = new Promise((_, reject) => { rejectStopped = reject; });
       stopped.catch(() => {});
       const live = () => {
@@ -1244,13 +1244,27 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       };
       const abort = () => rejectStopped(signal.reason);
       const wait = promise => Promise.race([promise, stopped]);
+      // Watch the device as soon as it arrives, including the interval while
+      // a Rust preparation region drains before ownership can be published.
+      const watchDevice = device => {
+        // r186 delivers the application callback even if loss is already
+        // settled when requestDevice returns. Subscribe before the init guard.
+        if (this.isWebGPURenderer) this._releaseDeviceEvents = observeRendererDevice(this, device);
+        const lost = device.lost;
+        if (!lost?.then) return;
+        const stop = error => { initLoss = error; rejectStopped(error); };
+        releaseInitLoss = subscribeGpuDeviceLoss(lost,
+          info => stop(new GpuCanvasError('DEVICE_LOST', info?.message ?? 'Device lost')), stop);
+      };
       signal.addEventListener('abort', abort, {once: true});
       try {
       live();
       // The renderer owns one device for its lifetime so the output path can be
       // rebuilt (tone mapping on/off) without losing it. A supplied device is borrowed.
-      if (p.device) this._device = p.device;
-      else {
+      if (p.device) {
+        this._device = p.device;
+        watchDevice(this._device);
+      } else {
         const gpu = defaultGpu ?? globalThis.navigator?.gpu;
         if (!gpu || typeof gpu.requestAdapter !== 'function') fail('UNAVAILABLE', 'WebGPU is unavailable in this host');
         // Consume the startup adapter at most once, before any concurrent
@@ -1275,28 +1289,32 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             adapter.limits.maxColorAttachmentBytesPerSample >= 40) {
           requiredLimits.maxColorAttachmentBytesPerSample = Math.min(adapter.limits.maxColorAttachmentBytesPerSample, 64);
         }
-        // Browser requests cannot be cancelled. Transfer ownership in this
-        // continuation, or retire a late device without publishing it.
-        const acquisition = Promise.resolve(adapter.requestDevice({requiredFeatures, requiredLimits})).then(device => {
-          if (signal.aborted) { device.destroy(); throw signal.reason; }
-          this._device = device; this._ownsDevice = true;
-        });
-        await wait(acquisition);
+        const issue = () => {
+          live();
+          return Promise.resolve(adapter.requestDevice({requiredFeatures, requiredLimits})).then(device => {
+            if (signal.aborted) { device.destroy(); throw signal.reason; }
+            pendingDevice = device;
+            watchDevice(device);
+          });
+        };
+        if (rustDevice) {
+          sharedWasm = await wait(loadRustCore());
+          live();
+          if (typeof sharedWasm?.f3d_request_device !== 'function')
+            fail('RUST_CORE_WASM_ABI', 'Missing device preparation binding');
+          // The region observes abort itself. Racing it here could let
+          // dispose() complete before its last child has stopped.
+          await sharedWasm.f3d_request_device(requiredFeatures.filter(name => typeof name === 'string'),
+            Array.from(adapter.features), requiredLimits, adapter.limits, signal, issue);
+        } else await wait(issue());
         live();
+        if (!pendingDevice) fail('UNAVAILABLE', 'Device preparation returned without a GPUDevice');
+        if (rustDevice) this.info.f3d.devicePreparation = 'rust-wasm-asupersync';
+        this._device = pendingDevice; this._ownsDevice = true;
+        pendingDevice = null;
       }
-      if (this.isWebGPURenderer) this._releaseDeviceEvents = observeRendererDevice(this, this._device);
-      // A canvas session has not yet subscribed while the shared Wasm module
-      // or the visual pipeline loads. Stop only this renderer's wait. The
-      // source event handler can be replaced and need not dispose the owner.
-      const lost = this._device.lost;
-      if (lost?.then) {
-        const stop = error => { initLoss = error; rejectStopped(error); };
-        releaseInitLoss = subscribeGpuDeviceLoss(lost,
-          info => stop(new GpuCanvasError('DEVICE_LOST', info?.message ?? 'Device lost')), stop);
-      }
-      let sharedWasm;
       if (loadRustCore) {
-        sharedWasm = await wait(loadRustCore());
+        sharedWasm ??= await wait(loadRustCore());
         live();
         this._rustUniformOwner = createRustUniformPageOwner(sharedWasm);
       }
@@ -1380,6 +1398,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         this._releaseDeviceEvents?.(); this._releaseDeviceEvents = null;
         try { this._canvases.dispose(); }
         finally {
+          pendingDevice?.destroy();
           this._rustUniformOwner?.dispose(); this._rustUniformOwner = null;
           if (this._ownsDevice) { this._ownsDevice = false; this._device.destroy(); }
         }

@@ -1294,7 +1294,7 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
-  rustCoreModuleUrl = null, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
+  rustCoreModuleUrl = null, rustDevice = false, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
   eulerUpdates = false, instancedMatrixUpdates = false, marchingCubes = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
   probeAdapter = false, surfaceLighting = false }) {
@@ -1432,7 +1432,8 @@ export function loadRustCore() {
         (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
-      const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" : "";
+      const rustArg = rustCoreModuleUrl ? ", loadRustCore: F3D_LOAD_RUST_CORE" +
+        (rustDevice && name === "WebGPURenderer" ? ", rustDevice: true" : "") : "";
       const counters = [];
       if (rustTransformBatches) counters.push(['transformBatchDiagnostics', 'transform-batch']);
       if (eulerUpdates) counters.push(['eulerUpdateDiagnostics', 'euler-update']);

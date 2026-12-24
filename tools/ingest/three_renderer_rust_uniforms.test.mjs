@@ -226,6 +226,71 @@ test('missing runtime ABI fails initialization before a renderer can publish fra
   assert.equal(f.device.submissions.length, 0);
 });
 
+test('the browser runtime negotiates before issuing and drains cancelled device acquisition', {timeout: 15000}, async t => {
+  const wasm = await runtime();
+  if (!wasm.start_probes) return t.skip('requires the full browser package');
+  assert.equal(typeof wasm.f3d_request_device, 'function');
+  const started = Promise.withResolvers(), late = Promise.withResolvers(), destroyed = [];
+  const features = new Set(['timestamp-query']), limits = {maxBufferSize: 2**33, minUniformBufferOffsetAlignment: 256};
+  const requests = [];
+  const gpu = {requestAdapter: async () => ({features, limits, requestDevice(descriptor) {
+    requests.push(descriptor);
+    if (requests.length === 1) { started.resolve(); return late.promise; }
+    return f.device;
+  }})};
+  const before = wasm.pump_turns();
+  const f = fixture(t, 'node', runtime, {gpu, rustDevice: true});
+  const make = options => {
+    const renderer = new f.Renderer({canvas: f.canvas, ...options});
+    t.after(() => renderer.dispose());
+    return renderer;
+  };
+  await assert.rejects(make({requiredFeatures: ['absent']}).init(), TypeError);
+  await assert.rejects(make({requiredLimits: {maxBufferSize: 2**33 + 1}}).init(), {name: 'OperationError'});
+  await assert.rejects(make({requiredLimits: {minUniformBufferOffsetAlignment: 128}}).init(), {name: 'OperationError'});
+  assert.equal(requests.length, 0);
+  const first = make(), pending = first.init();
+  assert.equal(first.init(), pending);
+  const cancelled = assert.rejects(pending, {code: 'F3D_RENDERER_DISPOSED'});
+  await started.promise;
+  const suspended = wasm.pump_turns();
+  assert.ok(suspended > before);
+  f.device.destroy = () => destroyed.push('current');
+  const replacement = make({requiredLimits: limits}), ready = replacement.init();
+  await first.dispose();
+  await cancelled;
+  await ready;
+  assert.ok(wasm.pump_turns() > suspended);
+  assert.deepEqual(requests[1], {requiredFeatures: [...features], requiredLimits: limits});
+  late.resolve({destroy() { destroyed.push('late'); }});
+  await new Promise(done => setImmediate(done));
+  assert.deepEqual(destroyed, ['late']);
+  assert.equal(first.backend.device, null);
+  assert.equal(replacement.backend.device, f.device);
+  await replacement.dispose();
+  assert.deepEqual(destroyed, ['late', 'current']);
+});
+
+test('an owned device lost on delivery notifies the app once before failed startup retires it', async t => {
+  const wasm = await runtime();
+  const events = [];
+  const gpu = {requestAdapter: async () => ({
+    features: new Set(), limits: {}, requestDevice: async () => f.device,
+  })};
+  const f = fixture(t, 'node', runtime, {gpu, rustDevice: !!wasm.f3d_request_device});
+  const renderer = new f.Renderer({canvas: f.canvas});
+  t.after(() => renderer.dispose());
+  renderer.onDeviceLost = info => events.push([info.api, info.message, info.originalEvent]);
+  f.device.destroy = () => events.push('destroy');
+  f.device.lose();
+  await assert.rejects(renderer.init(), {code: 'GPU_CANVAS_DEVICE_LOST'});
+  assert.deepEqual(events, [['WebGPU', 'removed', await f.device.lost], 'destroy']);
+  assert.equal(f.device.onuncapturederror, null);
+  assert.equal(renderer.backend.device, null);
+  assert.equal(renderer.initialized, false);
+  assert.equal(f.device.submissions.length, 0);
+});
+
 for (const family of ['node', 'essl'])
 test(`${family} device loss interrupts a pending shared runtime without cancelling a replacement renderer`, async t => {
   let resolve;
