@@ -15,6 +15,9 @@ const root = fileURLToPath(new URL('../../../upstream/three.js/', import.meta.ur
 const cli = fileURLToPath(new URL('../../../tools/ingest/cli.mjs', import.meta.url));
 const room = 'webgpu_materials_lightmap', bundles = 'webgpu_performance_renderbundle';
 const rustPackage = process.env.F3D_TEST_RUNTIME_PACKAGE;
+const rustExports = rustPackage && new Set(WebAssembly.Module.exports(
+  new WebAssembly.Module(fs.readFileSync(path.join(rustPackage, 'f3d_runtime_bg.wasm')))
+).map(entry => entry.name));
 const packedH1 = process.env.F3D_TEST_H1_HTML;
 const artifacts = new Map();
 function build(name) {
@@ -125,16 +128,18 @@ async function checkRuntime(webgpu) {
       new URL(e.name).pathname.endsWith('/f3d_runtime_bg.wasm')).length;
     const runtime = [...window.observedCores][0]?.exports;
     return {routed: !!renderer.isF3DRenderer, core: renderer.info.f3d?.rustCore, loads, instances: window.observedCores.size,
+      hasDeviceTask: typeof runtime?.f3d_request_device === 'function',
       preparation: renderer.info.f3d?.devicePreparation, turns: runtime?.pump_turns?.()};
   })()`);
   assert.equal(observed.routed, webgpu);
   assert.equal(observed.loads, expectsCore && !packedH1 ? 1 : 0);
   assert.equal(observed.instances, expectsCore ? 1 : 0);
   if (!expectsCore) return assert.equal(observed.core, undefined);
-  if (fs.readFileSync(path.join(rustPackage, 'f3d_runtime.js'), 'utf8').includes('export function f3d_request_device(')) {
+  assert.equal(observed.hasDeviceTask, rustExports.has('f3d_request_device'), 'H1 must load the selected runtime variant');
+  if (observed.hasDeviceTask) {
     assert.equal(observed.preparation, 'rust-wasm-asupersync');
     assert.ok(observed.turns > 0, 'the same application instance must have polled device preparation');
-  }
+  } else assert.equal(observed.preparation, undefined, 'the lean runtime leaves device acquisition to the host');
   assert.equal(observed.core.implementationOwner, 'rust-wasm-f3d-runtime');
   assert.ok(observed.core.initialized && observed.core.liveAllocators > 0);
   assert.ok(observed.core.wasmCalls > 0 && observed.core.allocations > 0);
@@ -256,7 +261,7 @@ test('Inspector switches real WebGPU bundle replay to direct drawing', async t =
   if (rustPackage) {
     const moving = await waitFor('Rust transform publications after dynamic toggle', updates, value =>
       value?.version > before.version && value.angle !== before.angle && value.rustObjects >= before.rustObjects + 4000);
-    if (fs.readFileSync(path.join(rustPackage, 'f3d_runtime.js'), 'utf8').includes('export function f3d_update_automatic_transforms(')) {
+    if (rustExports.has('f3d_update_automatic_transforms')) {
       const automatic = frame => frame.roots.reduce((n, r) => n + (r.rustAutomaticObjects ?? 0), 0);
       assert.ok(automatic(moving) - automatic(before) >= 4000, 'dynamic H1 must publish the compact Rust subtree');
     }
