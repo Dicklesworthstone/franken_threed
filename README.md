@@ -133,8 +133,12 @@ The builder looks for a complete binding and Wasm pair in
 `out/browser-application`, then `out/browser-probe`. The latter includes
 the full browser host and foundation probes. To pin a particular pair, pass
 `--rust-wasm-pkg <directory>`. A missing explicit package fails the build.
-Routed renderers share the core at `renderer.init()`. A guarded update can
-still run through source-derived Wasm or retained JavaScript.
+Routed renderers share the core at `renderer.init()`. With the full browser
+package, both routed constructors use Asupersync to prepare a new WebGPU
+device. After a successful request, `renderer.info.f3d.devicePreparation`
+reads `rust-wasm-asupersync`. The lean package and borrowed devices skip
+this task. Exact WebGL construction stays with Three.js. A guarded update
+can still run through source-derived Wasm or retained JavaScript.
 
 For a routed numeric build, read the included adapters on `renderer.info.f3d`.
 `eulerUpdateDiagnostics(group)` reports published rotations and
