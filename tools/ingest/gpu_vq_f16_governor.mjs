@@ -657,7 +657,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  * Depth deltas stay `f32`; normal decoding, roughness weighting, and 4-tap color blend run in `f16`.
  */
 export const BILATERAL_HALF_TO_FULL_UPSAMPLE_F16_WGSL = bilateralUpsampleF16Wgsl(false);
-export function bilateralUpsampleF16Wgsl(paired) {
+export function bilateralUpsampleF16Wgsl(paired, resolveProbes = false) {
   return /* wgsl */ `
 enable f16;
 
@@ -750,7 +750,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     bent += vec4<f32>(b_h) * w;` : ''}
     wsum += w;
   }
-  textureStore(full_out, fc, accum / max(wsum, 1e-5));${paired ? '\n  textureStore(bent_out, fc, bent / max(wsum, 1e-5));' : ''}
+  let result = accum / max(wsum, 1e-5);
+  textureStore(full_out, fc, ${resolveProbes ? 'rp_mix(gid, z_c, nm_c, rp_store(result))' : 'result'});${paired ? '\n  textureStore(bent_out, fc, bent / max(wsum, 1e-5));' : ''}
 }
 `;
 }

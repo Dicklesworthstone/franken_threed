@@ -39,7 +39,7 @@ function compatible(a, b) {
   return !a.program && !b.program && !a.nodeProgram && !b.nodeProgram &&
     !a.cullIndirect && !b.cullIndirect &&
     a.instanceCount == null && b.instanceCount == null &&
-    !blended(b.record) && a.pipeline === b.pipeline &&
+    !blended(b.record) && a.pipeline === b.pipeline && a.lightGroup === b.lightGroup &&
     a.first === b.first && a.count === b.count &&
     a.vertexBuffers.length === b.vertexBuffers.length &&
     a.vertexBuffers.every((buffer, i) => buffer === b.vertexBuffers[i]) &&
@@ -81,8 +81,9 @@ export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGr
   if (record.surfaceBuffer) encoder.setVertexBuffer(1, record.surfaceBuffer);
   if (record.textureGroup && record.textureGroup !== prior?.textureGroup)
     encoder.setBindGroup(1, record.textureGroup);
-  if (record.lit && (!prior?.lit || !!record.textureGroup !== !!prior.textureGroup))
-    encoder.setBindGroup(record.textureGroup ? 2 : 1, lightGroup);
+  if (record.lit && (!prior?.lit || !!record.textureGroup !== !!prior.textureGroup ||
+      previous.lightGroup !== command.lightGroup))
+    encoder.setBindGroup(record.textureGroup ? 2 : 1, command.lightGroup ?? lightGroup);
   if (command.cullIndirect) {
     if (command.indexBuffer) {
       encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
@@ -155,7 +156,7 @@ function snapshot(command, lightGroup) {
     vertexBuffers: command.vertexBuffers.slice(), indexBuffer: command.indexBuffer,
     indexFormat: command.indexFormat, surfaceBuffer: command.record.surfaceBuffer,
     textureGroup: command.record.textureGroup, lit: command.record.lit,
-    lightGroup: command.record.lit ? lightGroup : null,
+    lightGroup: command.record.lit ? command.lightGroup ?? lightGroup : null,
     blend: blended(command.record),
     // Plans are immutable, owned snapshots; never retain a live index reader.
     pointRuns: command.program?.pointRuns ?? null,
@@ -184,7 +185,7 @@ function matches(recorded, commands, length, lightGroup, start) {
         a.uniformOffset !== (b.uniformOffset ?? null) ||
         a.indexBuffer !== b.indexBuffer || a.indexFormat !== b.indexFormat ||
         a.surfaceBuffer !== r.surfaceBuffer || a.textureGroup !== r.textureGroup ||
-        a.lit !== r.lit || a.lightGroup !== (r.lit ? lightGroup : null) ||
+        a.lit !== r.lit || a.lightGroup !== (r.lit ? b.lightGroup ?? lightGroup : null) ||
         a.blend !== blended(r) || a.vertexBuffers.length !== b.vertexBuffers.length ||
         a.programGroup !== (b.program?.group ?? null) || a.programOffset !== (b.program?.offset ?? null) ||
         a.firstInstance !== (b.firstInstance ?? 0) ||
@@ -232,7 +233,7 @@ function hashBundleKey(commands, length, lightGroup, start, idOf) {
     h = mixU32(h, idOf(r.surfaceBuffer));
     h = mixU32(h, idOf(r.textureGroup));
     h = mixU32(h, (r.lit ? 1 : 0) | (blended(r) ? 2 : 0) | (b.nodeIndirect?.skip ? 4 : 0));
-    h = mixU32(h, r.lit ? idOf(lightGroup) : 0);
+    h = mixU32(h, r.lit ? idOf(b.lightGroup ?? lightGroup) : 0);
     h = mixU32(h, b.vertexBuffers.length);
     for (let slot = 0; slot < b.vertexBuffers.length; slot++) h = mixU32(h, idOf(b.vertexBuffers[slot]));
     h = mixU32(h, idOf(b.program?.group));
@@ -478,7 +479,8 @@ function samePassState(a, b) {
 export function encodeAnimationRenderSpans(pass, commands, length, parameters, cache = null) {
   let calls = 0, activeQuery = null;
   const queryIndices = parameters.queryIndices;
-  for (let start = 0; start < length;) {
+  const first = parameters.start ?? 0, limit = first + length;
+  for (let start = first; start < limit;) {
     const command = commands[start];
     const query = queryIndices?.[start] ?? null;
     if (query !== activeQuery) {
@@ -490,7 +492,7 @@ export function encodeAnimationRenderSpans(pass, commands, length, parameters, c
     // recording changes both Inspector events and WebKit MSAA rasterization.
     const direct = command.source?.nodeDirect === true;
     let end = start + 1;
-    while (end < length && (!cache || (commands[end].source?.nodeDirect === true) === direct) &&
+    while (end < limit && (!cache || (commands[end].source?.nodeDirect === true) === direct) &&
         samePassState(command, commands[end]) && (queryIndices?.[end] ?? null) === query) end++;
     if (command.blendConstant != null) pass.setBlendConstant(command.blendConstant);
     if (command.stencilReference != null) pass.setStencilReference(command.stencilReference);

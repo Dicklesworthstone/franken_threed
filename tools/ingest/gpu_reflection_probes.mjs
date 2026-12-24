@@ -21,7 +21,7 @@
  *   3. Downsamples source mips and prefilters roughness levels (`r = 0..1`) via
  *      VQ2.9's GGX Hammersley Filtered Importance Sampling (FIS) algorithm with
  *      premultiplied hit-coverage alpha (zero dark halo around open windows!).
- *   4. Resolves parallax-corrected local reflections into `ssrWithProbes` using an
+ *   4. Resolves parallax-corrected local reflections into the SSR output using an
  *      exact algebraic merge over SSR (`w_tot = c_s + w_p - c_s * w_p`) so Wave 1b
  *      `TEX_MRT_V15_COMPOSITE_WGSL` stays strictly at 16/16 Core WebGPU 1.0
  *      sampled textures with zero layout changes.
@@ -32,7 +32,7 @@
  *   - Records `isParity: false, allowParityBenchmarkClaim: false`.
  */
 import { createVisualBindings } from './gpu_visual_bindings.mjs';
-import { PROBE_CAPTURE_NEAR, probeVertexBounds, probeDrawFaces, drawProbeFace } from './gpu_probe_gi.mjs';
+import { PROBE_CAPTURE_NEAR, createProbeGeometryCache, probeDrawFaces, drawProbeFace } from './gpu_probe_gi.mjs';
 import { GBUFFER_PACKING_WGSL } from './gpu_gbuffer.mjs';
 import { BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL } from './gpu_xegtao.mjs';
 
@@ -56,8 +56,6 @@ const STORAGE_BINDING = globalThis.GPUTextureUsage?.STORAGE_BINDING ?? 0x08;
 const RENDER_ATTACHMENT = globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x10;
 const COPY_DST = globalThis.GPUTextureUsage?.COPY_DST ?? 0x02;
 const BUF_COPY_DST = globalThis.GPUBufferUsage?.COPY_DST ?? 0x08;
-const BUF_INDEX = globalThis.GPUBufferUsage?.INDEX ?? 0x10;
-const BUF_VERTEX = globalThis.GPUBufferUsage?.VERTEX ?? 0x20;
 const BUF_UNIFORM = globalThis.GPUBufferUsage?.UNIFORM ?? 0x40;
 const GPUShaderStage = globalThis.GPUShaderStage ?? { VERTEX: 0x1, FRAGMENT: 0x2 };
 
@@ -631,7 +629,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
  * Output `vec4(merged_rgb, w_tot)` replaces `ssr_tex` in `TEX_MRT_V15_COMPOSITE_WGSL`
  * with `cp.flags |= 64u` (pre-scaled confidence), adding 0 sampled textures to composite!
  */
-export const REFLECTION_PROBE_RESOLVE_WGSL = /* wgsl */ `
+export const REFLECTION_PROBE_RESOLVE_WGSL = reflectionProbeResolveWgsl();
+// The half-resolution path supplies the filtered color at this exact texel.
+// rp_store retains the former rgba16float storage step.
+// Neither path samples a neighbouring pixel of the full-resolution SSR image.
+export function reflectionProbeResolveWgsl(upsample = null) {
+  return /* wgsl */ `
+${upsample ? upsample(false, true) : ''}
 ${GBUFFER_PACKING_WGSL}
 
 struct ProbeResolveParams {
@@ -647,6 +651,21 @@ struct ProbeResolveParams {
   probe_max: array<vec4<f32>, 4>, // xyz=boxMax, w=0
 }
 
+${upsample ? `
+@group(1) @binding(0) var<uniform> rp: ProbeResolveParams;
+@group(1) @binding(1) var gbuf_reactive_flags: texture_2d<f32>;
+@group(1) @binding(2) var probe_cubes: texture_cube_array<f32>;
+@group(1) @binding(3) var probe_sampler: sampler;
+@group(1) @binding(4) var hdr_mip: texture_2d<f32>;
+
+// As in bloom_store, use the actual storage write from this dispatch chain.
+// SSR radiance and confidence are nonnegative. Subnormal steps are 2^-24.
+fn rp_store(c: vec4f) -> vec4f {
+  if (textureLoad(hdr_mip, vec2i(0), 0).a > 1.0) { return quantizeToF16(c); }
+  let normal = bitcast<vec4f>(bitcast<vec4u>(c) & vec4u(0xffffe000u));
+  return select(normal, floor(c * 16777216.0) / 16777216.0, c < vec4f(0.00006103515625));
+}
+` : `
 @group(0) @binding(0) var<uniform> rp: ProbeResolveParams;
 @group(0) @binding(1) var ssr_in: texture_2d<f32>;
 @group(0) @binding(2) var linear_depth: texture_2d<f32>;
@@ -655,6 +674,17 @@ struct ProbeResolveParams {
 @group(0) @binding(5) var probe_cubes: texture_cube_array<f32>;
 @group(0) @binding(6) var probe_sampler: sampler;
 @group(0) @binding(7) var out_refl: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= rp.dims_flags.x || gid.y >= rp.dims_flags.y) { return; }
+  let coord = vec2<i32>(gid.xy);
+  let has_ssr = (rp.dims_flags.w & 4u) != 0u;
+  let ssr = select(vec4<f32>(0.0), textureLoad(ssr_in, coord, 0), has_ssr);
+  textureStore(out_refl, coord, rp_mix(gid, textureLoad(linear_depth, coord, 0).x,
+    textureLoad(gbuf_normal_material, coord, 0), ssr));
+}
+`}
 
 fn rp_box_weight(wp: vec3<f32>, bmin: vec3<f32>, bmax: vec3<f32>, margin: f32) -> f32 {
   let m = max(margin, 1e-4);
@@ -680,31 +710,23 @@ fn rp_parallax_dir(wp: vec3<f32>, refl_w: vec3<f32>, ppos: vec3<f32>, bmin: vec3
   return select(refl_w, corr / clen, clen > 1e-5);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= rp.dims_flags.x || gid.y >= rp.dims_flags.y) { return; }
+fn rp_mix(gid: vec3<u32>, z_lin: f32, g_nm: vec4<f32>, ssr_raw: vec4<f32>) -> vec4<f32> {
   let coord = vec2<i32>(gid.xy);
-  let has_ssr = (rp.dims_flags.w & 4u) != 0u;
-  let ssr_raw = select(vec4<f32>(0.0), textureLoad(ssr_in, coord, 0), has_ssr);
   let cs = clamp(ssr_raw.a * rp.proj_xy_far_str.w, 0.0, 1.0);
   let ssr_rgb = max(ssr_raw.rgb, vec3<f32>(0.0));
 
-  let z_lin = textureLoad(linear_depth, coord, 0).x;
   let probe_count = min(rp.dims_flags.z, 4u);
   if (probe_count == 0u || z_lin >= rp.proj_xy_far_str.z * 0.995) {
-    textureStore(out_refl, coord, vec4<f32>(ssr_rgb, cs));
-    return;
+    return vec4<f32>(ssr_rgb, cs);
   }
 
   let mrt_flags = f3d_unpack_mrt_flags(textureLoad(gbuf_reactive_flags, coord, 0).g);
   if ((mrt_flags & 8u) == 0u) {
-    textureStore(out_refl, coord, vec4<f32>(ssr_rgb, cs));
-    return;
+    return vec4<f32>(ssr_rgb, cs);
   }
 
   let is_oct = (rp.dims_flags.w & 2u) != 0u;
   let ortho = (rp.dims_flags.w & 1u) != 0u;
-  let g_nm = textureLoad(gbuf_normal_material, coord, 0);
   let n_v = select(
     normalize(select(vec3<f32>(0.0, 0.0, 1.0), g_nm.xyz, dot(g_nm.xyz, g_nm.xyz) > 1e-6)),
     f3d_oct_decode(g_nm.xy),
@@ -754,13 +776,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let wp = clamp(box_w * probe_alpha, 0.0, 1.0);
   let w_tot = clamp(cs + wp - cs * wp, 0.0, 1.0);
   if (w_tot <= 1e-5) {
-    textureStore(out_refl, coord, vec4<f32>(0.0, 0.0, 0.0, 0.0));
-    return;
+    return vec4<f32>(0.0);
   }
   let merged_rgb = ((1.0 - cs) * box_w * probe_rgb_premul + cs * ssr_rgb) / w_tot;
-  textureStore(out_refl, coord, vec4<f32>(clamp(merged_rgb, vec3<f32>(0.0), vec3<f32>(65000.0)), w_tot));
+  return vec4<f32>(clamp(merged_rgb, vec3<f32>(0.0), vec3<f32>(65000.0)), w_tot);
 }
 `;
+}
 
 export function packReflectionProbeResolveUniforms({
   width = 1,
@@ -834,6 +856,7 @@ export async function createGpuReflectionProbeSystem(device, {
   resolution = REFLECTION_PROBES_POLICY.faceResolution,
   mipLevels = REFLECTION_PROBES_POLICY.mipLevels,
   depthShaderTransform = null,
+  ssrUpsample = null,
   label = 'f3d-refl-probes',
 } = {}) {
   const probeCap = selectReflectionProbeBudget({
@@ -894,7 +917,7 @@ export async function createGpuReflectionProbeSystem(device, {
   let allocProbes = 0;
   let prefilteredArrayTex = null;
   let prefilteredArrayView = null;
-  let prefilteredWriteViews = [];
+  let prefilterGroups = [], mipGroups = null;
   const retiredTextures = new Set();
 
   function deferDestroyTextures(texs) {
@@ -931,15 +954,19 @@ export async function createGpuReflectionProbeSystem(device, {
       baseArrayLayer: 0,
       arrayLayerCount: count * 6,
     });
-    prefilteredWriteViews = Array.from({ length: count }, (_, p) =>
+    // These bindings live exactly as long as the array. Even one probe
+    // cycles through more roughness levels than the history cache retains.
+    mipGroups ??= mipUniBufs.map((uniform, m) =>
+      bindings.group(mipPipe, [uniform, srcMipArrayViews[m], srcMipArrayViews[m + 1]]));
+    prefilterGroups = Array.from({ length: count }, (_, p) =>
       Array.from({ length: mipCount }, (_, m) =>
-        prefilteredArrayTex.createView({
+        bindings.group(fisPipe, [fisUniBufs[m], srcCubeView, linearSampler, prefilteredArrayTex.createView({
           dimension: '2d-array',
           baseMipLevel: m,
           mipLevelCount: 1,
           baseArrayLayer: p * 6,
           arrayLayerCount: 6,
-        }),
+        })]),
       ),
     );
     bindings.clear();
@@ -1006,9 +1033,8 @@ export async function createGpuReflectionProbeSystem(device, {
     ],
   };
 
-  const resolveCode = typeof depthShaderTransform === 'function'
-    ? depthShaderTransform(REFLECTION_PROBE_RESOLVE_WGSL)
-    : REFLECTION_PROBE_RESOLVE_WGSL;
+  const resolveSource = ssrUpsample ? reflectionProbeResolveWgsl(ssrUpsample) : REFLECTION_PROBE_RESOLVE_WGSL;
+  const resolveCode = depthShaderTransform ? depthShaderTransform(resolveSource) : resolveSource;
 
   const [capPipe, mipPipe, fisPipe, resolvePipe] = await Promise.all([
     device.createRenderPipelineAsync({
@@ -1097,181 +1123,7 @@ export async function createGpuReflectionProbeSystem(device, {
     return bg;
   }
 
-  // Geometry upload cache (bounded 16 MB with deferred retirement)
-  let geoCache = new WeakMap();
-  const ownedGeoBufs = new Set();
-  const deferredRetireBufs = [];
-  let geoCacheBytes = 0;
-  const MAX_GEO_CACHE_BYTES = 16 * 1024 * 1024;
-  function deferDestroyBuffers(bufs) {
-    if (!bufs.length) return;
-    const done = device.queue.onSubmittedWorkDone?.();
-    if (done && typeof done.finally === 'function') {
-      done.finally(() => { for (const b of bufs) b.destroy(); }).catch(() => {});
-    } else {
-      for (const b of bufs) b.destroy();
-    }
-  }
-  function useGeometry(entry, submission) {
-    // Untracked or overlapping encoders still read this version. Keep it
-    // immutable for its remaining lifetime if we cannot prove queue order.
-    if (entry.submission !== submission)
-      entry.submission = entry.submission?.submitted ? submission : null;
-    return entry;
-  }
-  function uploadPacked(buffer, data, previous, borrowed = false) {
-    // A naturally aligned index stream can be compared in place. Only retain
-    // private words: the application can change its array between passes.
-    let words = new Int32Array(data.buffer, data.byteOffset, data.byteLength / 4);
-    let first = 0, end = words.length;
-    if (previous && previous.length === end) {
-      while (end >= 8 && ((previous[end - 1] ^ words[end - 1]) | (previous[end - 2] ^ words[end - 2]) |
-        (previous[end - 3] ^ words[end - 3]) | (previous[end - 4] ^ words[end - 4]) |
-        (previous[end - 5] ^ words[end - 5]) | (previous[end - 6] ^ words[end - 6]) |
-        (previous[end - 7] ^ words[end - 7]) | (previous[end - 8] ^ words[end - 8])) === 0) end -= 8;
-      while (end > 0 && previous[end - 1] === words[end - 1]) end--;
-      if (!end) return previous;
-      while (first < end && previous[first] === words[first]) first++;
-    }
-    if (borrowed) words = words.slice();
-    if (first < end) device.queue.writeBuffer(buffer, first * 4, words, first, end - first);
-    return words;
-  }
-  function getOrUploadGeometry(geometry, submission) {
-    const pos = geometry?.attributes?.position;
-    if (!pos || pos.count <= 0) return null;
-    if (!pos.array && typeof pos.getX !== 'function') return null;
-    const norm = geometry.attributes?.normal;
-    const uv = geometry.attributes?.uv;
-    const idx = geometry.index;
-    const posVer = pos.data?.version ?? pos.version ?? 0;
-    const normVer = norm?.data?.version ?? norm?.version ?? -1;
-    const uvVer = uv?.data?.version ?? uv?.version ?? -1;
-    const vKey = `${posVer}:${normVer}:${uvVer}:${idx?.version ?? -1}:${pos.count}:${idx?.count ?? 0}`;
-    const prev = geoCache.get(geometry);
-    if (prev && prev.vKey === vKey) return useGeometry(prev, submission);
-
-    const vCount = pos.count;
-    const vBytes = vCount * 32;
-    const idxIsU32 = Boolean(idx && (idx.array instanceof Uint32Array || vCount > 65535));
-    const idxBytes = idx && idx.count > 0 ? Math.ceil((idx.count * (idxIsU32 ? 4 : 2)) / 4) * 4 : 0;
-
-    const packed = new Float32Array(vCount * 8);
-    const posFast = !pos.isInterleavedBufferAttribute && pos.array instanceof Float32Array;
-    const normFast = Boolean(norm && !norm.isInterleavedBufferAttribute && norm.array instanceof Float32Array);
-    const uvFast = Boolean(uv && !uv.isInterleavedBufferAttribute && uv.array instanceof Float32Array);
-    const pArr = posFast ? pos.array : null;
-    const pStride = pos.itemSize || 3;
-    const nArr = normFast ? norm.array : null;
-    const nStride = norm?.itemSize || 3;
-    const uArr = uvFast ? uv.array : null;
-    const uStride = uv?.itemSize || 2;
-    const hasNormGetter = Boolean(norm && typeof norm.getX === 'function');
-    const hasUvGetter = Boolean(uv && typeof uv.getX === 'function');
-    if (pArr && nArr && !uv && pStride === 3 && nStride === 3 &&
-        pArr.length >= vCount * 3 && nArr.length >= vCount * 3) {
-      // Contiguous XYZ and normal streams. The fresh array already has zero UVs.
-      for (let i = 0, o = 0; i < vCount * 3; i += 3, o += 8) {
-        packed[o] = pArr[i]; packed[o + 1] = pArr[i + 1]; packed[o + 2] = pArr[i + 2];
-        packed[o + 3] = nArr[i]; packed[o + 4] = nArr[i + 1]; packed[o + 5] = nArr[i + 2];
-      }
-    } else for (let i = 0; i < vCount; i++) {
-      const o = i * 8;
-      if (posFast) {
-        packed[o] = pArr[i * pStride] ?? 0;
-        packed[o + 1] = pArr[i * pStride + 1] ?? 0;
-        packed[o + 2] = pArr[i * pStride + 2] ?? 0;
-      } else {
-        packed[o] = pos.getX(i) ?? 0;
-        packed[o + 1] = pos.getY(i) ?? 0;
-        packed[o + 2] = pos.getZ(i) ?? 0;
-      }
-      if (normFast) {
-        packed[o + 3] = nArr[i * nStride] ?? 0;
-        packed[o + 4] = nArr[i * nStride + 1] ?? 1;
-        packed[o + 5] = nArr[i * nStride + 2] ?? 0;
-      } else if (hasNormGetter) {
-        packed[o + 3] = norm.getX(i) ?? 0;
-        packed[o + 4] = norm.getY(i) ?? 1;
-        packed[o + 5] = norm.getZ(i) ?? 0;
-      } else {
-        packed[o + 3] = 0; packed[o + 4] = 1; packed[o + 5] = 0;
-      }
-      if (uvFast) {
-        packed[o + 6] = uArr[i * uStride] ?? 0;
-        packed[o + 7] = uArr[i * uStride + 1] ?? 0;
-      } else if (hasUvGetter) {
-        packed[o + 6] = uv.getX(i) ?? 0;
-        packed[o + 7] = uv.getY(i) ?? 0;
-      }
-    }
-
-    // Packing can invoke attribute getters. Check the last use and current
-    // mapping afterwards, immediately before committing the queue writes.
-    const reuse = submission && !submission.submitted && prev && prev.bytes === vBytes + idxBytes &&
-      prev.vbuf.size === vBytes && (prev.ibuf?.size ?? 0) === idxBytes &&
-      (!idxBytes || idx.array?.length >= idx.count && prev.indexFormat === (idxIsU32 ? 'uint32' : 'uint16')) &&
-      prev.submission?.submitted && geoCache.get(geometry) === prev;
-    if (reuse) {
-      // A failed rewrite cannot leave the previous key pointing at new bytes.
-      geoCache.delete(geometry);
-    } else if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
-      for (const b of ownedGeoBufs) deferredRetireBufs.push(b);
-      ownedGeoBufs.clear();
-      geoCache = new WeakMap();
-      geoCacheBytes = 0;
-    } else if (prev && ownedGeoBufs.has(prev.vbuf)) {
-      ownedGeoBufs.delete(prev.vbuf);
-      deferredRetireBufs.push(prev.vbuf);
-      if (prev.ibuf && ownedGeoBufs.has(prev.ibuf)) {
-        ownedGeoBufs.delete(prev.ibuf);
-        deferredRetireBufs.push(prev.ibuf);
-      }
-      geoCacheBytes = Math.max(0, geoCacheBytes - prev.bytes);
-    }
-
-    const vbuf = reuse ? prev.vbuf : device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
-    const vertices = uploadPacked(vbuf, packed, reuse && prev.vertices);
-    ownedGeoBufs.add(vbuf);
-    let ibuf = null, indexFormat = null, count = vCount, indices = null;
-    if (idx && idx.array && idx.count > 0) {
-      const isU32 = idxIsU32;
-      indexFormat = isU32 ? 'uint32' : 'uint16';
-      const rawIdx = idx.array.length > idx.count ? idx.array.subarray(0, idx.count) : idx.array;
-      const src = isU32
-        ? (rawIdx instanceof Uint32Array ? rawIdx : Uint32Array.from(rawIdx))
-        : (rawIdx instanceof Uint16Array ? rawIdx : Uint16Array.from(rawIdx));
-      const padBytes = Math.ceil(src.byteLength / 4) * 4;
-      ibuf = reuse ? prev.ibuf : device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
-      if (reuse && prev.indices && src.byteLength === padBytes && !(src.byteOffset & 3) &&
-          src.buffer instanceof ArrayBuffer && !src.buffer.resizable) {
-        indices = uploadPacked(ibuf, src, prev.indices, true);
-      } else {
-        const padded = new Uint8Array(padBytes);
-        padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
-        indices = uploadPacked(ibuf, padded, reuse && prev.indices);
-      }
-      ownedGeoBufs.add(ibuf);
-      count = idx.count;
-    }
-    const indexView = indices && (idxIsU32 ? new Uint32Array(indices.buffer) : new Uint16Array(indices.buffer));
-    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission,
-      bounds: probeVertexBounds(packed, indexView, count,
-        reuse && indices === prev.indices && count === prev.count ? prev.bounds : null) };
-    if (submission && entry.bytes <= MAX_GEO_CACHE_BYTES) {
-      entry.vertices = vertices;
-      entry.indices = indices;
-    }
-    // Both probe passes pack the same 32-byte vertex. Only lend direct arrays:
-    // reading a custom attribute through its getters can have observable effects.
-    if (posFast && (!norm || normFast) && (!uv || uvFast) &&
-        (idx?.array instanceof Uint16Array || idx?.array instanceof Uint32Array) && idx.count === idx.array.length) {
-      entry.source = {pos, norm, uv, idx, pArr, nArr, uArr, indices: idx.array, pStride, nStride, uStride};
-    }
-    if (!reuse) geoCacheBytes += entry.bytes;
-    geoCache.set(geometry, entry);
-    return entry;
-  }
+  const geometryCache = createProbeGeometryCache(device, {lend: true});
 
   let disposed = false;
   let activeProbes = [];
@@ -1292,18 +1144,7 @@ export async function createGpuReflectionProbeSystem(device, {
 
   return Object.freeze({
     get disposed() { return disposed; },
-    // The visual pipeline encodes GI alongside reflection capture. Consult the
-    // live cache so eviction or disposal invalidates the loan immediately.
-    borrowGeometry(targetDevice, geometry, vKey, pos, norm, uv, idx, submission = null) {
-      if (disposed || device !== targetDevice) return null;
-      const entry = geoCache.get(geometry), s = entry?.source;
-      if (!s || entry.vKey !== vKey || pos !== s.pos || norm !== s.norm || uv !== s.uv || idx !== s.idx ||
-          pos.array !== s.pArr || (norm?.array ?? null) !== s.nArr || (uv?.array ?? null) !== s.uArr ||
-          idx.array !== s.indices || pos.isInterleavedBufferAttribute || norm?.isInterleavedBufferAttribute ||
-          uv?.isInterleavedBufferAttribute || (pos.itemSize || 3) !== s.pStride ||
-          (norm?.itemSize || 3) !== s.nStride || (uv?.itemSize || 2) !== s.uStride) return null;
-      return useGeometry(entry, submission);
-    },
+    borrowGeometry: geometryCache.borrowGeometry,
     get probeCap() { return probeCap; },
     get activeProbeCount() { return activeProbes.length; },
     get provenance() {
@@ -1390,7 +1231,7 @@ export async function createGpuReflectionProbeSystem(device, {
       const preparedDraws = [];
       for (let i = 0; i < meshes.length && preparedDraws.length < MAX_CAPTURE_DRAWS; i++) {
         const m = meshes[i];
-        const gpuGeo = getOrUploadGeometry(m.geometry, submission);
+        const gpuGeo = geometryCache.getOrUploadGeometry(m.geometry, submission);
         if (!gpuGeo) continue;
         const drRange = m.geometry?.drawRange;
         const rangeStart = Math.max(0, drRange?.start | 0);
@@ -1502,32 +1343,28 @@ export async function createGpuReflectionProbeSystem(device, {
           passes += 1;
         }
 
-        // 2. Generate source cubemap mip chain (`mip 1 .. mipCount-1`)
+        // WebGPU scopes compute texture usages per dispatch. Generate all
+        // mips in order before sampling the complete cube in the same pass.
+        const cp = commandEncoder.beginComputePass({ label: `${label}/prefilter-p${pIdx}` });
+        cp.setPipeline(mipPipe);
         for (let m = 1; m < mipCount; m++) {
           const dstS = Math.max(1, faceSize >> m);
-          const cp = commandEncoder.beginComputePass({ label: `${label}/mip-p${pIdx}-m${m}` });
-          cp.setPipeline(mipPipe);
-          cp.setBindGroup(0, bindings.group(mipPipe, [mipUniBufs[m - 1], srcMipArrayViews[m - 1], srcMipArrayViews[m]]));
+          cp.setBindGroup(0, mipGroups[m - 1]);
           cp.dispatchWorkgroups(Math.ceil(dstS / 8), Math.ceil(dstS / 8), 6);
-          cp.end();
-          passes += 1;
         }
 
         // 3. GGX FIS prefilter across roughness mips `0 .. mipCount-1` into persistent cube-array slot `pIdx`
+        cp.setPipeline(fisPipe);
         for (let m = 0; m < mipCount; m++) {
           const dstS = Math.max(1, faceSize >> m);
-          const cp = commandEncoder.beginComputePass({ label: `${label}/fis-p${pIdx}-m${m}` });
-          cp.setPipeline(fisPipe);
-          cp.setBindGroup(0, bindings.group(fisPipe, [fisUniBufs[m], srcCubeView, linearSampler, prefilteredWriteViews[pIdx][m]]));
+          cp.setBindGroup(0, prefilterGroups[pIdx][m]);
           cp.dispatchWorkgroups(Math.ceil(dstS / 8), Math.ceil(dstS / 8), 6);
-          cp.end();
-          passes += 1;
         }
+        cp.end();
+        passes += 1;
       }
 
-      if (deferredRetireBufs.length > 0) {
-        deferDestroyBuffers(deferredRetireBufs.splice(0));
-      }
+      geometryCache.retire();
       lastCaptureSig = sig;
       totalCaptures += 1;
       lastCaptureMs = performance.now() - t0;
@@ -1541,6 +1378,9 @@ export async function createGpuReflectionProbeSystem(device, {
       width,
       height,
       ssrInTexture,
+      ssrUpsampleBuffer,
+      halfDepthTexture,
+      hdrMip,
       linearDepthTexture,
       normalMaterialTexture,
       reactiveFlagsTexture,
@@ -1573,7 +1413,10 @@ export async function createGpuReflectionProbeSystem(device, {
         maxProbeMip: mipCount - 1,
         cameraMatrixWorld,
       }));
-      const bg = bindings.group(resolvePipe, [
+      const bg = bindings.group(resolvePipe, ssrUpsample ? [
+        ssrUpsampleBuffer, ssrInTexture, linearDepthTexture, halfDepthTexture,
+        normalMaterialTexture, outReflTexture,
+      ] : [
         resolveUniBuf,
         ssrInTexture,
         linearDepthTexture,
@@ -1586,6 +1429,9 @@ export async function createGpuReflectionProbeSystem(device, {
       const cp = commandEncoder.beginComputePass({ label: `${label}/resolve` });
       cp.setPipeline(resolvePipe);
       cp.setBindGroup(0, bg);
+      if (ssrUpsample) cp.setBindGroup(1, bindings.group(resolvePipe, [
+        resolveUniBuf, reactiveFlagsTexture, prefilteredArrayView, linearSampler, hdrMip,
+      ], 1));
       cp.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8), 1);
       cp.end();
       return { active: true, passesDispatched: 1 };
@@ -1598,9 +1444,7 @@ export async function createGpuReflectionProbeSystem(device, {
       drawBgCache.clear();
       cachedFaceBg = null;
       cachedFaceBgView = null;
-      for (const b of ownedGeoBufs) b.destroy();
-      ownedGeoBufs.clear();
-      for (const b of deferredRetireBufs.splice(0)) b.destroy();
+      geometryCache.dispose();
       whiteTex.destroy();
       dummyShadowTex.destroy();
       srcCubeTex.destroy();
@@ -1608,6 +1452,7 @@ export async function createGpuReflectionProbeSystem(device, {
       prefilteredArrayTex?.destroy();
       prefilteredArrayTex = null;
       prefilteredArrayView = null;
+      prefilterGroups = mipGroups = null;
       for (const t of retiredTextures) {
         retiredTextures.delete(t);
         try { t.destroy?.(); } catch {}

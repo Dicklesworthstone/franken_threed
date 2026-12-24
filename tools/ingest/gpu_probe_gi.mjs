@@ -1450,6 +1450,227 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// Each capture owner has an independent residency. GI may borrow a matching
+// reflection mesh for this encoding only. Both use the same 32-byte layout.
+export function createProbeGeometryCache(device, {lend = false} = {}) {
+  let disposed = false;
+  // Geometry upload cache (bounded 16 MB with deferred retirement)
+  let geoCache = new WeakMap();
+  const ownedGeoBufs = new Map();
+  const deferredRetireBufs = [];
+  let geoCacheBytes = 0;
+  const MAX_GEO_CACHE_BYTES = 16 * 1024 * 1024;
+  function deferDestroyBuffers(bufs) {
+    if (!bufs.length) return;
+    const done = device.queue.onSubmittedWorkDone?.();
+    if (done && typeof done.finally === 'function') {
+      done.finally(() => { for (const b of bufs) b.destroy(); }).catch(() => {});
+    } else {
+      for (const b of bufs) b.destroy();
+    }
+  }
+  function useGeometry(entry, submission) {
+    // Untracked or overlapping encoders still read this version. Keep it
+    // immutable for its remaining lifetime if we cannot prove queue order.
+    if (entry.submission !== submission) {
+      entry.submission = entry.submission?.submitted ? submission : null;
+      ownedGeoBufs.set(entry.vbuf, entry.submission);
+      if (entry.ibuf) ownedGeoBufs.set(entry.ibuf, entry.submission);
+    }
+    return entry;
+  }
+  function evict(buffer, lastUse) {
+    // A queue fence cannot cover an unsubmitted encoder. For those versions
+    // let WebGPU release the buffer when the referencing commands go away.
+    if (lastUse?.submitted) deferredRetireBufs.push(buffer);
+  }
+  function uploadPacked(buffer, data, previous, borrowed = false) {
+    // A naturally aligned index stream can be compared in place. Only retain
+    // private words: the application can change its array between passes.
+    let words = new Int32Array(data.buffer, data.byteOffset, data.byteLength / 4);
+    let first = 0, end = words.length;
+    if (previous && previous.length === end) {
+      while (end >= 8 && ((previous[end - 1] ^ words[end - 1]) | (previous[end - 2] ^ words[end - 2]) |
+        (previous[end - 3] ^ words[end - 3]) | (previous[end - 4] ^ words[end - 4]) |
+        (previous[end - 5] ^ words[end - 5]) | (previous[end - 6] ^ words[end - 6]) |
+        (previous[end - 7] ^ words[end - 7]) | (previous[end - 8] ^ words[end - 8])) === 0) end -= 8;
+      while (end > 0 && previous[end - 1] === words[end - 1]) end--;
+      if (!end) return previous;
+      while (first < end && previous[first] === words[first]) first++;
+    }
+    if (borrowed) words = words.slice();
+    if (first < end) device.queue.writeBuffer(buffer, first * 4, words, first, end - first);
+    return words;
+  }
+  function getOrUploadGeometry(geometry, submission, reflectionGeometry = null) {
+    const pos = geometry?.attributes?.position;
+    if (!pos || pos.count <= 0) return null;
+    if (!pos.array && typeof pos.getX !== 'function') return null;
+    const norm = geometry.attributes?.normal;
+    const uv = geometry.attributes?.uv;
+    const idx = geometry.index;
+    const posVer = pos.data?.version ?? pos.version ?? 0;
+    const normVer = norm?.data?.version ?? norm?.version ?? -1;
+    const uvVer = uv?.data?.version ?? uv?.version ?? -1;
+    const vKey = `${posVer}:${normVer}:${uvVer}:${idx?.version ?? -1}:${pos.count}:${idx?.count ?? 0}`;
+    const prev = geoCache.get(geometry);
+    if (prev && prev.vKey === vKey) return useGeometry(prev, submission);
+    const shared = reflectionGeometry?.(device, geometry, vKey, pos, norm, uv, idx);
+    if (shared) return shared;
+
+    const vCount = pos.count;
+    const vBytes = vCount * 32;
+    const idxIsU32 = Boolean(idx && (idx.array instanceof Uint32Array || vCount > 65535));
+    const idxBytes = idx && idx.count > 0 ? Math.ceil((idx.count * (idxIsU32 ? 4 : 2)) / 4) * 4 : 0;
+
+    const packed = new Float32Array(vCount * 8);
+    const posFast = !pos.isInterleavedBufferAttribute && pos.array instanceof Float32Array;
+    const normFast = Boolean(norm && !norm.isInterleavedBufferAttribute && norm.array instanceof Float32Array);
+    const uvFast = Boolean(uv && !uv.isInterleavedBufferAttribute && uv.array instanceof Float32Array);
+    const pArr = posFast ? pos.array : null;
+    const pStride = pos.itemSize || 3;
+    const nArr = normFast ? norm.array : null;
+    const nStride = norm?.itemSize || 3;
+    const uArr = uvFast ? uv.array : null;
+    const uStride = uv?.itemSize || 2;
+    const hasNormGetter = Boolean(norm && typeof norm.getX === 'function');
+    const hasUvGetter = Boolean(uv && typeof uv.getX === 'function');
+    if (pArr && !norm && !uv && pStride === 3 && pArr.length >= vCount * 3) {
+      for (let i = 0, o = 0; i < vCount * 3; i += 3, o += 8) {
+        packed[o] = pArr[i]; packed[o + 1] = pArr[i + 1]; packed[o + 2] = pArr[i + 2];
+        packed[o + 4] = 1;
+      }
+    } else if (pArr && nArr && !uv && pStride === 3 && nStride === 3 &&
+        pArr.length >= vCount * 3 && nArr.length >= vCount * 3) {
+      // Contiguous XYZ and normal streams. The fresh array already has zero UVs.
+      for (let i = 0, o = 0; i < vCount * 3; i += 3, o += 8) {
+        packed[o] = pArr[i]; packed[o + 1] = pArr[i + 1]; packed[o + 2] = pArr[i + 2];
+        packed[o + 3] = nArr[i]; packed[o + 4] = nArr[i + 1]; packed[o + 5] = nArr[i + 2];
+      }
+    } else for (let i = 0; i < vCount; i++) {
+      const o = i * 8;
+      if (posFast) {
+        packed[o] = pArr[i * pStride] ?? 0;
+        packed[o + 1] = pArr[i * pStride + 1] ?? 0;
+        packed[o + 2] = pArr[i * pStride + 2] ?? 0;
+      } else {
+        packed[o] = pos.getX(i) ?? 0;
+        packed[o + 1] = pos.getY(i) ?? 0;
+        packed[o + 2] = pos.getZ(i) ?? 0;
+      }
+      if (normFast) {
+        packed[o + 3] = nArr[i * nStride] ?? 0;
+        packed[o + 4] = nArr[i * nStride + 1] ?? 1;
+        packed[o + 5] = nArr[i * nStride + 2] ?? 0;
+      } else if (hasNormGetter) {
+        packed[o + 3] = norm.getX(i) ?? 0;
+        packed[o + 4] = norm.getY(i) ?? 1;
+        packed[o + 5] = norm.getZ(i) ?? 0;
+      } else {
+        packed[o + 3] = 0; packed[o + 4] = 1; packed[o + 5] = 0;
+      }
+      if (uvFast) {
+        packed[o + 6] = uArr[i * uStride] ?? 0;
+        packed[o + 7] = uArr[i * uStride + 1] ?? 0;
+      } else if (hasUvGetter) {
+        packed[o + 6] = uv.getX(i) ?? 0;
+        packed[o + 7] = uv.getY(i) ?? 0;
+      }
+    }
+
+    // Packing can invoke attribute getters. Check the last use and current
+    // mapping afterwards, immediately before committing the queue writes.
+    const reuse = submission && !submission.submitted && prev && prev.bytes === vBytes + idxBytes &&
+      prev.vbuf.size === vBytes && (prev.ibuf?.size ?? 0) === idxBytes &&
+      (!idxBytes || idx.array?.length >= idx.count && prev.indexFormat === (idxIsU32 ? 'uint32' : 'uint16')) &&
+      prev.submission?.submitted && geoCache.get(geometry) === prev;
+    if (reuse) {
+      // A failed rewrite cannot leave the previous key pointing at new bytes.
+      geoCache.delete(geometry);
+    } else if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
+      for (const [buffer, lastUse] of ownedGeoBufs) evict(buffer, lastUse);
+      ownedGeoBufs.clear();
+      geoCache = new WeakMap();
+      geoCacheBytes = 0;
+    } else if (prev && ownedGeoBufs.has(prev.vbuf)) {
+      ownedGeoBufs.delete(prev.vbuf);
+      evict(prev.vbuf, prev.submission);
+      if (prev.ibuf && ownedGeoBufs.has(prev.ibuf)) {
+        ownedGeoBufs.delete(prev.ibuf);
+        evict(prev.ibuf, prev.submission);
+      }
+      geoCacheBytes = Math.max(0, geoCacheBytes - prev.bytes);
+    }
+
+    const vbuf = reuse ? prev.vbuf : device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
+    const vertices = uploadPacked(vbuf, packed, reuse && prev.vertices);
+    ownedGeoBufs.set(vbuf, submission);
+    let ibuf = null, indexFormat = null, count = vCount, indices = null;
+    if (idx && idx.array && idx.count > 0) {
+      const isU32 = idxIsU32;
+      indexFormat = isU32 ? 'uint32' : 'uint16';
+      const rawIdx = idx.array.length > idx.count ? idx.array.subarray(0, idx.count) : idx.array;
+      const src = isU32
+        ? (rawIdx instanceof Uint32Array ? rawIdx : Uint32Array.from(rawIdx))
+        : (rawIdx instanceof Uint16Array ? rawIdx : Uint16Array.from(rawIdx));
+      const padBytes = Math.ceil(src.byteLength / 4) * 4;
+      ibuf = reuse ? prev.ibuf : device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
+      if (reuse && prev.indices && src.byteLength === padBytes && !(src.byteOffset & 3) &&
+          src.buffer instanceof ArrayBuffer && !src.buffer.resizable) {
+        indices = uploadPacked(ibuf, src, prev.indices, true);
+      } else {
+        const padded = new Uint8Array(padBytes);
+        padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
+        indices = uploadPacked(ibuf, padded, reuse && prev.indices);
+      }
+      ownedGeoBufs.set(ibuf, submission);
+      count = idx.count;
+    }
+    const indexView = indices && (idxIsU32 ? new Uint32Array(indices.buffer) : new Uint16Array(indices.buffer));
+    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission,
+      bounds: probeVertexBounds(packed, indexView, count,
+        reuse && indices === prev.indices && count === prev.count ? prev.bounds : null) };
+    if (submission && entry.bytes <= MAX_GEO_CACHE_BYTES) {
+      entry.vertices = vertices;
+      entry.indices = indices;
+    }
+    // Both probe passes pack the same 32-byte vertex. Only lend direct arrays:
+    // reading a custom attribute through its getters can have observable effects.
+    if (lend && posFast && (!norm || normFast) && (!uv || uvFast) &&
+        (!idx || ((idx.array instanceof Uint16Array || idx.array instanceof Uint32Array) && idx.count === idx.array.length))) {
+      entry.source = {pos, norm, uv, idx, pArr, nArr, uArr, indices: idx?.array, pStride, nStride, uStride};
+    }
+    if (!reuse) geoCacheBytes += entry.bytes;
+    geoCache.set(geometry, entry);
+    return entry;
+  }
+  return {
+    getOrUploadGeometry,
+    // The visual pipeline encodes GI alongside reflection capture. Consult the
+    // live cache so eviction or disposal invalidates the loan immediately.
+    borrowGeometry(targetDevice, geometry, vKey, pos, norm, uv, idx, submission = null) {
+      if (disposed || device !== targetDevice) return null;
+      const entry = geoCache.get(geometry), s = entry?.source;
+      if (!s || entry.vKey !== vKey || pos !== s.pos || norm !== s.norm || uv !== s.uv || idx !== s.idx ||
+          pos.array !== s.pArr || (norm?.array ?? null) !== s.nArr || (uv?.array ?? null) !== s.uArr ||
+          idx?.array !== s.indices || pos.isInterleavedBufferAttribute || norm?.isInterleavedBufferAttribute ||
+          uv?.isInterleavedBufferAttribute || (pos.itemSize || 3) !== s.pStride ||
+          (norm?.itemSize || 3) !== s.nStride || (uv?.itemSize || 2) !== s.uStride) return null;
+      return useGeometry(entry, submission);
+    },
+    retire() {
+      if (deferredRetireBufs.length) deferDestroyBuffers(deferredRetireBufs.splice(0));
+    },
+    dispose() {
+      disposed = true;
+      geoCache = new WeakMap();
+      for (const b of ownedGeoBufs.keys()) b.destroy();
+      ownedGeoBufs.clear();
+      for (const b of deferredRetireBufs.splice(0)) b.destroy();
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Production WebGPU Probe GI Engine Owner
 // ---------------------------------------------------------------------------
@@ -1628,136 +1849,7 @@ export async function createGpuProbeGiEngine(device, {
     return bg;
   }
 
-  // Geometry cache: WeakMap<BufferGeometry, { vbuf, ibuf, indexFormat, count, vKey, bytes }>
-  let geoCache = new WeakMap();
-  const ownedGeoBufs = new Set();
-  const deferredRetireBufs = [];
-  let geoCacheBytes = 0;
-  const MAX_GEO_CACHE_BYTES = 16 * 1024 * 1024;
-
-  function deferDestroyBuffers(bufs) {
-    if (!bufs.length) return;
-    const done = device.queue.onSubmittedWorkDone?.();
-    if (done && typeof done.finally === 'function') {
-      done.finally(() => { for (const b of bufs) b.destroy(); }).catch(() => {});
-    } else {
-      for (const b of bufs) b.destroy();
-    }
-  }
-
-  function getOrUploadGeometry(geometry, reflectionGeometry) {
-    const pos = geometry?.attributes?.position;
-    if (!pos || pos.count <= 0) return null;
-    if (!pos.array && typeof pos.getX !== 'function') return null;
-    const norm = geometry.attributes?.normal;
-    const uv = geometry.attributes?.uv;
-    const idx = geometry.index;
-    const posVer = pos.data?.version ?? pos.version ?? 0;
-    const normVer = norm?.data?.version ?? norm?.version ?? -1;
-    const uvVer = uv?.data?.version ?? uv?.version ?? -1;
-    const vKey = `${posVer}:${normVer}:${uvVer}:${idx?.version ?? -1}:${pos.count}:${idx?.count ?? 0}`;
-    const prev = geoCache.get(geometry);
-    if (prev && prev.vKey === vKey) return prev;
-    // The reflection pass owns and retires these buffers. Use them only for
-    // this encoding and never put them in the independent GI residency cache.
-    const shared = reflectionGeometry?.(device, geometry, vKey, pos, norm, uv, idx);
-    if (shared) return shared;
-
-    const vCount = pos.count;
-    const vBytes = vCount * 32;
-    const idxBytes = idx ? Math.ceil((idx.count * (idx.array instanceof Uint32Array ? 4 : 2)) / 4) * 4 : 0;
-    if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
-      // Reset WeakMap so zero dangling destroyed GPUBuffers remain reachable,
-      // and defer actual `.destroy()` until submitted GPU work completes.
-      for (const b of ownedGeoBufs) deferredRetireBufs.push(b);
-      ownedGeoBufs.clear();
-      geoCache = new WeakMap();
-      geoCacheBytes = 0;
-    }
-
-    const packed = new Float32Array(vCount * 8);
-    const posFast = !pos.isInterleavedBufferAttribute && pos.array instanceof Float32Array;
-    const normFast = Boolean(norm && !norm.isInterleavedBufferAttribute && norm.array instanceof Float32Array);
-    const uvFast = Boolean(uv && !uv.isInterleavedBufferAttribute && uv.array instanceof Float32Array);
-    const pArr = posFast ? pos.array : null;
-    const pStride = pos.itemSize || 3;
-    const nArr = normFast ? norm.array : null;
-    const nStride = norm?.itemSize || 3;
-    const uArr = uvFast ? uv.array : null;
-    const uStride = uv?.itemSize || 2;
-    const hasNormGetter = Boolean(norm && typeof norm.getX === 'function');
-    const hasUvGetter = Boolean(uv && typeof uv.getX === 'function');
-    for (let i = 0; i < vCount; i++) {
-      const o = i * 8;
-      if (posFast) {
-        packed[o] = pArr[i * pStride] ?? 0;
-        packed[o + 1] = pArr[i * pStride + 1] ?? 0;
-        packed[o + 2] = pArr[i * pStride + 2] ?? 0;
-      } else {
-        packed[o] = pos.getX(i) ?? 0;
-        packed[o + 1] = pos.getY(i) ?? 0;
-        packed[o + 2] = pos.getZ(i) ?? 0;
-      }
-      if (normFast) {
-        packed[o + 3] = nArr[i * nStride] ?? 0;
-        packed[o + 4] = nArr[i * nStride + 1] ?? 1;
-        packed[o + 5] = nArr[i * nStride + 2] ?? 0;
-      } else if (hasNormGetter) {
-        packed[o + 3] = norm.getX(i) ?? 0;
-        packed[o + 4] = norm.getY(i) ?? 1;
-        packed[o + 5] = norm.getZ(i) ?? 0;
-      } else {
-        packed[o + 3] = 0; packed[o + 4] = 1; packed[o + 5] = 0;
-      }
-      if (uvFast) {
-        packed[o + 6] = uArr[i * uStride] ?? 0;
-        packed[o + 7] = uArr[i * uStride + 1] ?? 0;
-      } else if (hasUvGetter) {
-        packed[o + 6] = uv.getX(i) ?? 0;
-        packed[o + 7] = uv.getY(i) ?? 0;
-      }
-    }
-
-    if (prev && ownedGeoBufs.has(prev.vbuf)) {
-      ownedGeoBufs.delete(prev.vbuf);
-      deferredRetireBufs.push(prev.vbuf);
-      if (prev.ibuf && ownedGeoBufs.has(prev.ibuf)) {
-        ownedGeoBufs.delete(prev.ibuf);
-        deferredRetireBufs.push(prev.ibuf);
-      }
-      geoCacheBytes = Math.max(0, geoCacheBytes - prev.bytes);
-    }
-
-    const vbuf = device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
-    device.queue.writeBuffer(vbuf, 0, packed);
-    ownedGeoBufs.add(vbuf);
-
-    let ibuf = null;
-    let indexFormat = null;
-    let count = vCount;
-    let indices = null;
-    if (idx && idx.array && idx.count > 0) {
-      const isU32 = idx.array instanceof Uint32Array || vCount > 65535;
-      indexFormat = isU32 ? 'uint32' : 'uint16';
-      const src = isU32
-        ? (idx.array instanceof Uint32Array ? idx.array : Uint32Array.from(idx.array))
-        : (idx.array instanceof Uint16Array ? idx.array : Uint16Array.from(idx.array));
-      const padBytes = Math.ceil(src.byteLength / 4) * 4;
-      ibuf = device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
-      const padded = new Uint8Array(padBytes);
-      padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
-      indices = isU32 ? new Uint32Array(padded.buffer) : new Uint16Array(padded.buffer);
-      device.queue.writeBuffer(ibuf, 0, padded);
-      ownedGeoBufs.add(ibuf);
-      count = idx.count;
-    }
-
-    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes,
-      bounds: probeVertexBounds(packed, indices, count) };
-    geoCacheBytes += entry.bytes;
-    geoCache.set(geometry, entry);
-    return entry;
-  }
+  const geometryCache = createProbeGeometryCache(device);
 
   let disposed = false;
   let volume = null;
@@ -1843,6 +1935,7 @@ export async function createGpuProbeGiEngine(device, {
       sceneBounds = null,
       probeMeshes = [],
       reflectionGeometry = null,
+      submission = null,
       sceneGeomSig = '',
       sun = null,         // { direction, color }
       punctualLights = [], // [{ position, color, distance, decay }]
@@ -1912,7 +2005,7 @@ export async function createGpuProbeGiEngine(device, {
         const preparedDraws = [];
         for (let i = 0; i < probeMeshes.length && preparedDraws.length < MAX_PROBE_DRAWS; i++) {
           const m = probeMeshes[i];
-          const gpuGeo = getOrUploadGeometry(m.geometry, reflectionGeometry);
+          const gpuGeo = geometryCache.getOrUploadGeometry(m.geometry, submission, reflectionGeometry);
           if (!gpuGeo) continue;
           const drRange = m.geometry?.drawRange;
           const rangeStart = Math.max(0, drRange?.start | 0);
@@ -2064,9 +2157,7 @@ export async function createGpuProbeGiEngine(device, {
           vp.end();
           passes++;
         }
-        if (deferredRetireBufs.length > 0) {
-          deferDestroyBuffers(deferredRetireBufs.splice(0));
-        }
+        geometryCache.retire();
       }
 
       // 3. Stage B: Skip relighting once the current grid and lights converge.
@@ -2151,9 +2242,7 @@ export async function createGpuProbeGiEngine(device, {
       disposed = true;
       bindings.clear();
       drawBgCache.clear();
-      for (const b of ownedGeoBufs) b.destroy();
-      ownedGeoBufs.clear();
-      for (const b of deferredRetireBufs.splice(0)) b.destroy();
+      geometryCache.dispose();
       whiteTex.destroy();
       dummyShadowTex.destroy();
       dummyCubeTex.destroy();

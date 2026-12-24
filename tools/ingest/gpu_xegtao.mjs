@@ -1027,8 +1027,11 @@ export async function createGpuSsgiBitmaskPass(
         uBitmask, prevHdrTexture, linearDepthTexture, normalMaterialTexture,
         linearSampler, rawTex, velocityTexture, bnRawTex,
       ]);
-      const p1 = commandEncoder.beginComputePass({label: 'ssgi-bitmask'});
-      p1.setPipeline(bitmaskPipe); p1.setBindGroup(0, bg1); p1.dispatchWorkgroups(wgHX, wgHY, 1); p1.end();
+      // Each dispatch gets a distinct parameter buffer and a fresh usage
+      // scope. Keep intermediate storage writes and subsequent reads ordered
+      // on one encoder, including both temporal histories.
+      const pass = commandEncoder.beginComputePass({label: 'ssgi-denoise-upsample'});
+      pass.setPipeline(bitmaskPipe); pass.setBindGroup(0, bg1); pass.dispatchWorkgroups(wgHX, wgHY, 1);
 
       const readH = hist[flip & 1];
       const writeH = hist[(flip + 1) & 1];
@@ -1043,8 +1046,7 @@ export async function createGpuSsgiBitmaskPass(
       tU[8] = inW; tU[9] = inH; tU[10] = prevHW; tU[11] = prevHH;
       device.queue.writeBuffer(uTemp, 0, tBuf);
       const bg2 = bindings.group(temporalPipe, [uTemp, rawTex, readH, velocityTexture, linearSampler, writeH]);
-      const p2 = commandEncoder.beginComputePass({label: 'ssgi-temporal'});
-      p2.setPipeline(temporalPipe); p2.setBindGroup(0, bg2); p2.dispatchWorkgroups(wgHX, wgHY, 1); p2.end();
+      pass.setPipeline(temporalPipe); pass.setBindGroup(0, bg2); pass.dispatchWorkgroups(wgHX, wgHY, 1);
       flip ^= 1;
 
       // F3D-VQ2.22 SVGF-Lite: Temporal moments + edge-stopped variance-guided À-Trous wavelet
@@ -1052,8 +1054,7 @@ export async function createGpuSsgiBitmaskPass(
       const mBuf = new Uint32Array([hw, hh, inW, inH, prevHW, prevHH, (resetHistory || didResize) ? 1 : 0, 0]);
       device.queue.writeBuffer(uMoments, 0, mBuf);
       const bgMom = bindings.group(momentsPipe, [uMoments, writeH, readMom, velocityTexture, linearSampler, writeMom]);
-      const pMom = commandEncoder.beginComputePass({label: 'svgf-moments'});
-      pMom.setPipeline(momentsPipe); pMom.setBindGroup(0, bgMom); pMom.dispatchWorkgroups(wgHX, wgHY, 1); pMom.end();
+      pass.setPipeline(momentsPipe); pass.setBindGroup(0, bgMom); pass.dispatchWorkgroups(wgHX, wgHY, 1);
 
       const at1Buf = new ArrayBuffer(32);
       const at1U = new Uint32Array(at1Buf), at1F = new Float32Array(at1Buf);
@@ -1062,11 +1063,10 @@ export async function createGpuSsgiBitmaskPass(
       at1F[6] = 0.06; at1F[7] = 4.0;
       device.queue.writeBuffer(uAtrous1, 0, at1Buf);
       const bgAt1 = bindings.group(atrousPipe, [uAtrous1, writeH, writeMom, halfDepthTexture, normalMaterialTexture, atrousPing]);
-      const pAt1 = commandEncoder.beginComputePass({label: 'svgf-atrous-1'});
-      pAt1.setPipeline(atrousPipe); pAt1.setBindGroup(0, bgAt1); pAt1.dispatchWorkgroups(wgHX, wgHY, 1); pAt1.end();
+      pass.setPipeline(atrousPipe); pass.setBindGroup(0, bgAt1); pass.dispatchWorkgroups(wgHX, wgHY, 1);
 
       let denoisedHalf = atrousPing;
-      let svgfPasses = 2;
+      let svgfAtrousPasses = 1;
       if (renderScale > 0.70) {
         const at2Buf = new ArrayBuffer(32);
         const at2U = new Uint32Array(at2Buf), at2F = new Float32Array(at2Buf);
@@ -1075,10 +1075,9 @@ export async function createGpuSsgiBitmaskPass(
         at2F[6] = 0.06; at2F[7] = 4.0;
         device.queue.writeBuffer(uAtrous2, 0, at2Buf);
         const bgAt2 = bindings.group(atrousPipe, [uAtrous2, atrousPing, writeMom, halfDepthTexture, normalMaterialTexture, atrousPong]);
-        const pAt2 = commandEncoder.beginComputePass({label: 'svgf-atrous-2'});
-        pAt2.setPipeline(atrousPipe); pAt2.setBindGroup(0, bgAt2); pAt2.dispatchWorkgroups(wgHX, wgHY, 1); pAt2.end();
+        pass.setBindGroup(0, bgAt2); pass.dispatchWorkgroups(wgHX, wgHY, 1);
         denoisedHalf = atrousPong;
-        svgfPasses = 3;
+        svgfAtrousPasses++;
       }
 
       const uBuf = new ArrayBuffer(32);
@@ -1087,15 +1086,13 @@ export async function createGpuSsgiBitmaskPass(
       uF[4] = 0.06; uF[5] = 6.0; uU[6] = octahedralNormals ? 1 : 0; uF[7] = args.compositeSkyFar ?? 0;
       device.queue.writeBuffer(uUp, 0, uBuf);
       const paired = outBentNormalFullTexture && pairedPipe;
-      function upsample(pipe, label, source, output) {
+      function upsample(pipe, source, output) {
         const entries = [uUp, source, linearDepthTexture, halfDepthTexture, normalMaterialTexture, output];
         if (paired) entries.push(writeBnH, outBentNormalFullTexture);
         const group = bindings.group(pipe, entries);
-        const pass = commandEncoder.beginComputePass({label});
-        pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroups(wgFX, wgFY, 1); pass.end();
+        pass.setPipeline(pipe); pass.setBindGroup(0, group); pass.dispatchWorkgroups(wgFX, wgFY, 1);
       }
-      if (!paired) upsample(upsamplePipe, 'ssgi-upsample', denoisedHalf, outFullTexture);
-      let passesDispatched = 3 + svgfPasses;
+      if (!paired) upsample(upsamplePipe, denoisedHalf, outFullTexture);
       if (outBentNormalFullTexture) {
         const bnTBuf = new ArrayBuffer(48);
         const bnTU = new Uint32Array(bnTBuf), bnTF = new Float32Array(bnTBuf);
@@ -1106,19 +1103,17 @@ export async function createGpuSsgiBitmaskPass(
         const bgBnT = bentHistoryBindings.group(temporalPipe, [
           uTempBn, bnRawTex, readBnH, velocityTexture, linearSampler, writeBnH,
         ]);
-        const pBnT = commandEncoder.beginComputePass({label: 'bent-normal-temporal'});
-        pBnT.setPipeline(temporalPipe); pBnT.setBindGroup(0, bgBnT); pBnT.dispatchWorkgroups(wgHX, wgHY, 1); pBnT.end();
+        pass.setPipeline(temporalPipe); pass.setBindGroup(0, bgBnT); pass.dispatchWorkgroups(wgHX, wgHY, 1);
 
         // Both fields use the same four taps, edge weights and denominator.
         // The custom single-output shader path keeps separate dispatches.
-        if (paired) upsample(pairedPipe, 'ssgi-upsample-paired', denoisedHalf, outFullTexture);
-        else upsample(upsamplePipe, 'bent-normal-upsample', writeBnH, outBentNormalFullTexture);
-        passesDispatched += paired ? 1 : 2;
+        if (paired) upsample(pairedPipe, denoisedHalf, outFullTexture);
+        else upsample(upsamplePipe, writeBnH, outBentNormalFullTexture);
       }
-
+      pass.end();
       prevActiveHW = hw;
       prevActiveHH = hh;
-      return {hasSsgiBounce: true, hasBentNormals: Boolean(outBentNormalFullTexture), svgfAtrousPasses: svgfPasses - 1, passesDispatched};
+      return {hasSsgiBounce: true, hasBentNormals: Boolean(outBentNormalFullTexture), svgfAtrousPasses, passesDispatched: 1};
     },
     dispose() {
       if (disposed) return;

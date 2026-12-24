@@ -49,6 +49,26 @@ const draw = (overrides = {}) => ({pipeline: {}, first: 0, count: 3,
 const parameters = () => ({format: 'rgba8unorm', depthFormat: 'depth32float', sampleCount: 1,
   bindGroup: {}, stride: 256, instancing: false});
 
+test('per-draw light groups break instance runs and stay in the bundle key', () => {
+  const d = bundleDevice(), params = {...parameters(), instancing: true};
+  const cache = createAnimationRenderBundleCache(d, params);
+  const first = draw({lightGroup: {}});
+  first.record.lit = true;
+  const second = {...first, lightGroup: {}};
+  const fallback = {};
+  for (const group of [second.lightGroup, second.lightGroup, {}, first.lightGroup]) {
+    second.lightGroup = group;
+    const pass = d.pass();
+    cache.execute(pass, [first, second], 2, fallback);
+    const draws = pass.record.draws;
+    assert.equal(draws[0].groups.get(1).group, first.lightGroup);
+    assert.equal(draws.at(-1).groups.get(1).group, group);
+    assert.equal(draws.length, group === first.lightGroup ? 1 : 2);
+  }
+  assert.equal(d.encoders.length, 3);
+  cache.dispose();
+});
+
 test('a changed interior instance ordinal invalidates the recorded bundle even with shared scratch',()=>{
   for(const indexed of [true,false])for(const reuse of [true,false]){
     const d=bundleDevice(),cache=createAnimationRenderBundleCache(d,parameters());

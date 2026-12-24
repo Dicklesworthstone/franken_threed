@@ -1011,7 +1011,7 @@ export const TEX_FROXEL_INJECT_REPROJECT_WGSL = /* wgsl */ `
 const PI: f32 = 3.141592653589793;
 
 struct FroxelInjectParams {
-  dims: vec4<u32>,             // gridW, gridH, gridD, flags (bit0=ortho, bit1=reset, bit2=hasPrev, bit3=hasCsm3, bit4=forceActive)
+  dims: vec4<u32>,             // gridW, gridH, gridD, flags (bit0=ortho, bit1=reset, bit2=hasPrev, bit3=hasCsm3, bit4=forceActive, bit5=zeroHistory)
   cam_pos_near: vec4<f32>,     // camPos.xyz, froxelNear
   proj_cfg: vec4<f32>,         // tanHalfFovX, tanHalfFovY, projOffsetX, projOffsetY
   froxel_cfg: vec4<f32>,       // froxelFar, densityOverride (<0 auto), heightFalloff, frameIndex
@@ -1205,7 +1205,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
     if (valid_prev) {
-      let hist = textureSampleLevel(prev_scatter, linear_sampler, prev_uvw, 0.0);
+      var hist = vec4f(0);
+      if ((fp.dims.w & 32u) == 0u) { hist = textureSampleLevel(prev_scatter, linear_sampler, prev_uvw, 0.0); }
       let alpha = clamp(fp.sun_col_blend.w, 0.05, 1.0);
       cur = mix(hist, cur, alpha);
     }
@@ -1637,6 +1638,7 @@ export async function createGpuHillaireAtmosphere(device, {
   let froxelActiveLastFrame = false;
   let froxelFlip = 0;
   let froxelHistoryValid = false;
+  let zeroScatterHistory = false;
   let prevFroxelNear = -1;
   let prevFroxelFar = -1;
   let prevFroxelOrtho = null;
@@ -1739,6 +1741,7 @@ export async function createGpuHillaireAtmosphere(device, {
     encodePreComposite(commandEncoder, {
       inHdrView,
       outHdrView,
+      foldedClamp = false,
       depthView,
       depthUniformBuffer = null,
       hizDepthView = null,
@@ -1800,6 +1803,22 @@ export async function createGpuHillaireAtmosphere(device, {
       );
       const froxelNear = Math.max(near, 0.25);
       const froxelFar = Math.max(froxelNear + 4.0, Math.min(far, 120.0));
+
+      // Only the private MRT compositor can absorb the clamp. The scatter
+      // shader returns exact zero before its history read for every voxel.
+      // That is a valid black history for the next reprojection, not a cut.
+      if (foldedClamp && !paintSkyBackdrop && !applyAerial &&
+          (!hasCsm3 || (forceFroxelDensity < 0 && far > 0 && far <= 4.5))) {
+        zeroScatterHistory = froxelHistoryValid = hasCsm3;
+        prevFroxelNear = froxelNear;
+        prevFroxelFar = froxelFar;
+        prevFroxelOrtho = hasCsm3 ? orthographic : null;
+        prevFroxelCamPose = hasCsm3 ? {camX, camY, camZ, fwd: [-w2[0], -w2[1], -w2[2]]} : null;
+        lastNocturnalFactor = nocturnalFactor;
+        lastPaintSkyBackdrop = false;
+        froxelActiveLastFrame = false;
+        return {passesDispatched: passes, clampOnly: hasCsm3};
+      }
 
       // 2. GPU Hi-Z depth-percentile aerial & froxel scale (1 workgroup!)
       const scaleDepthView = hizDepthView ?? depthView;
@@ -1871,7 +1890,8 @@ export async function createGpuHillaireAtmosphere(device, {
           (froxelReset ? 2 : 0) |
           (hasPrevMat ? 4 : 0) |
           8 | // hasCsm3
-          (forceFroxelDensity >= 0 ? 16 : 0);
+          (forceFroxelDensity >= 0 ? 16 : 0) |
+          (zeroScatterHistory && !froxelReset ? 32 : 0);
         injF.set([
           camX, camY, camZ, froxelNear,
           tanHalfFovX, tanHalfFovY, projOffsetX, projOffsetY,
@@ -1960,6 +1980,7 @@ export async function createGpuHillaireAtmosphere(device, {
         prevFroxelOrtho = null;
         prevFroxelCamPose = null;
       }
+      zeroScatterHistory = false;
       froxelActiveLastFrame = froxelActive;
 
       // 4. Apply sky backdrop (+ analytical solar disk), 32^3 aerial perspective & froxel god rays

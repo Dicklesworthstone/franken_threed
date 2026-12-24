@@ -106,10 +106,13 @@ function studioFixture() {
   const compute = [];
   device.createCommandEncoder = () => {
     const e = encoder();
-    e.beginComputePass = () => ({
-      setPipeline(p) { compute.push([e, p.label ?? p.compute.module.label]); },
-      setBindGroup() {}, dispatchWorkgroups() {}, end() {},
-    });
+    e.beginComputePass = () => {
+      let label;
+      return {
+        setPipeline(p) { label = p.label ?? p.compute.module.label; },
+        setBindGroup() {}, dispatchWorkgroups() { compute.push([e, label, this]); }, end() {},
+      };
+    };
     return e;
   };
   const pipeline = async descriptor => ({...descriptor, getBindGroupLayout: () => ({})});
@@ -334,6 +337,11 @@ test('only private MRT upsampling can skip the same sky pixels as the compositor
     const result = pipeline.executeTextureFrame(encoder, inputs);
     const paired = Boolean(inputs.gbufReactiveFlagsTexture);
     assert.equal(result.hasBentNormal, paired);
+    const filter = compute.find(([, label]) => label === 'f3d-ssgi-bitmask-bent-normal')[2];
+    assert.deepEqual(compute.filter(([, , pass]) => pass === filter).map(([, name]) => name), [
+      'f3d-ssgi-bitmask-bent-normal', 'f3d-ssgi-temporal', 'f3d-svgf-moments', 'f3d-svgf-atrous', 'f3d-svgf-atrous',
+      ...(paired ? ['f3d-ssgi-temporal', 'f3d-texvis-ssgi-upsample-paired'] : ['f3d-texvis-bilateral-up']),
+    ]);
     assert.equal(compute.filter(([, label]) => label === 'f3d-texvis-ssgi-upsample-paired').length, paired ? 1 : 0);
     assert.equal(compute.filter(([, label]) => label === 'f3d-texvis-bilateral-up').length, paired ? 1 : 2);
     assert.equal(result.aoSsgiTexture === null, expected > 0);
@@ -346,6 +354,48 @@ test('only private MRT upsampling can skip the same sky pixels as the compositor
   draw(0);
   inputs.compositeOnly = true; draw(inputs.far);
   inputs.gbufReactiveFlagsTexture = null; draw(0);
+});
+
+test('a near camera folds empty fog and keeps black scatter history for a later room', async t => {
+  const {f} = studioFixture();
+  const pipeline = await createGpuTextureVisualPipeline(f.device, {
+    visualPreset: 'cinematic', outputFormat: 'rgba16float', sampleCount: 1, enableAutoExposure: false,
+  });
+  t.after(() => pipeline.dispose());
+  const inputs = {
+    colorTexture: f.texture(), depthTexture: f.texture(16, 8, 'depth32float'),
+    gbufNormalMaterialTexture: f.texture(), gbufAlbedoFlagsTexture: f.texture(), gbufReactiveFlagsTexture: f.texture(),
+    targetTexture: null, hdrPassThrough: true, isCompositedAlpha: true, compositeOnly: true, near: 2,
+    deferredIndirect: {csm3Shadow: {view: {}, cascades: Array.from({length: 3}, () => new Float32Array(16))}},
+  };
+  const render = (far, folded, historyFlag) => {
+    const start = f.calls.writes.length, enc = f.device.createCommandEncoder();
+    const pre = pipeline.executePreTransparentComposite(enc, {...inputs, far});
+    pipeline.executePostTransparentFinish(enc, pre);
+    f.device.queue.submit([enc.finish()]);
+    const writes = f.calls.writes.slice(start);
+    const flags = label => writes.find(w => w.buffer.descriptor.label.endsWith(label))?.bytes.buffer;
+    assert.equal(Boolean(pre.aerialPerspective?.clampOnly), folded);
+    assert.equal(Boolean(new Uint32Array(flags('tv-u-comp'))[2] & 128), folded);
+    assert.equal(Boolean(flags('u-apply')), !folded);
+    assert.equal(Boolean(flags('u-scale')), !folded);
+    assert.equal(Boolean(flags('u-froxel-integrate')), !folded);
+    const inject = flags('u-froxel-inject');
+    assert.equal(Boolean(inject), !folded);
+    if (inject) assert.equal(new Uint32Array(inject)[3] & 34, historyFlag);
+  };
+  render(4.5, true);
+  assert.ok(!f.calls.textures.some(t => t.label === 'f3d-tv-atmo-scratch'));
+  // Both volumes use [2,6]. Reproject against real zero, then live scatter.
+  render(5.9, false, 32);
+  render(5.9, false, 0);
+  render(4, true);
+  render(28, false, 2); // Changed volume bounds force a cut.
+  inputs.compositeOnly = false;
+  render(4, false, 2);
+  inputs.compositeOnly = true;
+  inputs.isCompositedAlpha = false;
+  render(4, false, 2); // Painting a new sky still requires atmosphere.
 });
 
 test('optional visual textures follow actual draws and are shared between uniform slots', async () => {

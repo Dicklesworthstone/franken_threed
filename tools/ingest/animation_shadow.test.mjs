@@ -33,6 +33,7 @@ function deviceSpy() {
     textures: [],
     pipelines: [],
     passes: [],
+    layerOps: [],
     writes: [],
     submissions: [],
     groups: [],
@@ -105,7 +106,15 @@ function deviceSpy() {
     createCommandEncoder() {
       const encoded = [];
       return {
+        copyTextureToTexture(src, dst, extent) {
+          assert.equal(src.origin.z, dst.origin.z);
+          assert.equal(extent.depthOrArrayLayers, 1);
+          d.layerOps.push("copy" + src.origin.z);
+        },
         beginRenderPass: (desc) => {
+          const attachment = desc.depthStencilAttachment;
+          if (attachment?.view.baseArrayLayer != null)
+            d.layerOps.push(attachment.depthLoadOp + attachment.view.baseArrayLayer);
           const p = { desc, draws: [] },
             groups = new Map(),
             vertices = new Map();
@@ -195,6 +204,70 @@ test("depth-only pipelines and passes have no color attachments or outputs", asy
   r.dispose();
   assert.ok(d.buffers.every((b) => b.destroyed));
 });
+test("layered shadows copy static depth before moving casters and keep distinct projection snapshots", async t => {
+  for (const capacity of [5, 1]) {
+    const d = deviceSpy();
+    const map = await createGpuAnimationShadowMap(d, {width: 16, maxDraws: capacity, arrayLayers: 3});
+    t.after(() => map.dispose());
+    const mesh = await map.addMesh(gpu());
+    const layers = [0, 1, 2].map(i => {
+      const viewProjection = identity(); viewProjection[12] = 10 + i;
+      return {viewProjection, rebuildStatic: true, staticDraws: i ? [mesh] : [], dynamicDraws: [mesh]};
+    });
+    map.renderLayers({layers});
+    assert.deepEqual(d.layerOps, ["clear0","clear1","clear2","copy0","copy1","copy2","load0","load1","load2"]);
+    assert.deepEqual(d.passes.flatMap(p => p.draws.map(draw => draw.uniform[12])), [11,12,10,11,12]);
+    assert.equal(d.submissions.length, capacity === 5 ? 1 : 7);
+    assert.equal(d.writes.length, capacity === 5 ? 1 : 5);
+    const warm = d.submissions.length;
+    d.layerOps.length = 0;
+    for (const layer of layers) layer.rebuildStatic = false;
+    layers[0].dynamicDraws = [];
+    layers[1].viewProjection[12] = 42;
+    map.renderLayers({layers});
+    assert.deepEqual(d.layerOps, ["copy0","copy1","copy2","load1","load2"]);
+    assert.deepEqual(d.passes.slice(-2).map(p => p.draws[0].uniform[12]), [42,12]);
+    assert.equal(d.submissions.length - warm, capacity === 5 ? 1 : 3);
+    const before = d.submissions.length;
+    for (const layer of layers) layer.dynamicDraws = [];
+    map.renderLayers({layers});
+    assert.equal(d.submissions.length, before);
+    assert.equal(map.sample(d).view.texture, d.textures[0]);
+  }
+});
+
+test("moving-only layers elide the working atlas and cannot leak depth into later static shadows", async t => {
+  const d = deviceSpy();
+  const map = await createGpuAnimationShadowMap(d, {width: 16, maxDraws: 6, arrayLayers: 3});
+  t.after(() => map.dispose());
+  const mesh = await map.addMesh(gpu());
+  const layers = [0, 1, 2].map(() => ({viewProjection: identity(), rebuildStatic: true, dynamicDraws: [mesh]}));
+  const check = operations => {
+    d.layerOps.length = 0;
+    map.renderLayers({layers});
+    assert.deepEqual(d.layerOps, operations);
+  };
+  check(["clear0","clear1","clear2"]);
+  assert.equal(map.workingAtlasAllocated, false);
+  for (const l of layers) l.rebuildStatic = false;
+  layers[1].dynamicDraws = [];
+  check(["clear0","clear1","clear2"]);
+  assert.equal(d.passes.at(-2).draws.length, 0);
+  check(["clear0","clear2"]);
+  layers[1].rebuildStatic = true;
+  layers[1].staticDraws = [mesh];
+  check(["clear0","clear1","clear2","copy0","copy1","copy2","load0","load2"]);
+  layers[1].rebuildStatic = false;
+  check(["copy0","copy2","load0","load2"]);
+  layers[1].rebuildStatic = true;
+  layers[1].staticDraws = [];
+  check(["clear0","clear1","clear2"]);
+  layers[1].rebuildStatic = false;
+  layers[0].dynamicDraws = layers[2].dynamicDraws = [];
+  check(["clear0","clear2"]);
+  check([]);
+});
+
 test("depth-only MASK keeps texture/vertex alpha, independent UVs and draw ranges", async () => {
   const d = deviceSpy(),
     s = await createGpuAnimationShadowMap(d, { width: 16, maxDraws: 2 }),

@@ -914,6 +914,13 @@ fn v15_view_pos(gid_xy: vec2<u32>, z_lin: f32) -> vec3<f32> {
   return vec3<f32>((ndc_x * cp.tan_half_fov_x + cp.proj_offset_x) * z_lin, (ndc_y * cp.tan_half_fov_y + cp.proj_offset_y) * z_lin, -z_lin);
 }
 
+// A zero-density atmosphere without a backdrop still clamps negative RGB.
+// When it is folded into this pass, keep that clamp before blending glass.
+fn v15_store(coord: vec2i, rgb: vec3f, alpha: f32) {
+  let color = select(rgb, max(rgb, vec3f(0)), (cp.flags & 128u) != 0u);
+  textureStore(composited_out, coord, vec4f(color, alpha));
+}
+
 fn v15_view_dir(gid_xy: vec2<u32>, z_lin: f32) -> vec3<f32> {
   if (cp.orthographic != 0u) { return vec3<f32>(0.0, 0.0, 1.0); }
   let u = (f32(gid_xy.x) + 0.5) / f32(cp.width);
@@ -936,7 +943,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   // Class 0: Sky / empty background — pass through verbatim, preserving true canvas alpha!
   if (z_lin >= cp.far_plane * 0.995) {
-    textureStore(composited_out, coord, vec4<f32>(rgb, base.a));
+    v15_store(coord, rgb, base.a);
     return;
   }
 
@@ -981,7 +988,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         rgb = mix(rgb, max(refl.rgb, vec3<f32>(0.0)), clamp(fresnel * hit_conf, vec3<f32>(0.0), vec3<f32>(1.0)));
       }
     }
-    textureStore(composited_out, coord, vec4<f32>(rgb, base.a));
+    v15_store(coord, rgb, base.a);
     return;
   }
 
@@ -1017,7 +1024,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
     }
-    textureStore(composited_out, coord, vec4<f32>(rgb, base.a));
+    v15_store(coord, rgb, base.a);
     return;
   }
 
@@ -1181,7 +1188,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       di.env_from_world_1.w,
     );
   }
-  textureStore(composited_out, coord, vec4<f32>(rgb, base.a));
+  v15_store(coord, rgb, base.a);
 }
 `;
 
@@ -1736,6 +1743,9 @@ export async function createGpuTextureVisualPipeline(device, {
     typeof device.createRenderPipelineAsync === 'function'
       ? createGpuReflectionProbeSystem(device, {
           depthShaderTransform: inlineDepth ? inlineDepthShader : null,
+          // The probe path requires MRT, depth and normals. With SSR enabled
+          // these are exactly the prerequisites for producing ssrHalf below.
+          ssrUpsample: preset.ssr.enabled ? (usingShaderF16 ? bilateralUpsampleF16Wgsl : bilateralUpsampleWgsl) : null,
           label: 'f3d-texvis-refl-probes',
         })
       : Promise.resolve(null),
@@ -1864,6 +1874,7 @@ export async function createGpuTextureVisualPipeline(device, {
     };
     const linearDepthTex = inlineDepth ? null : trackT('f3d-tv-lin-depth', inW, inH, 'r32float');
     const camVel = trackT('f3d-tv-cam-vel', inW, inH, 'rgba16float', RENDER_ATTACHMENT);
+    let atmosphereView;
     const hizMip4Tex = trackT('f3d-tv-hiz4', m4W, m4H, 'r32float');
     const textures = {
       inW, inH, outW, outH, m1W, m1H, m2W, m2H, m3W, m3H, m4W, m4H,
@@ -1877,16 +1888,12 @@ export async function createGpuTextureVisualPipeline(device, {
       hizMip3: trackT('f3d-tv-hiz3', m3W, m3H, 'r32float'),
       hizMip4: hizMip4Tex,
       hizMip4View: hizMip4Tex.createView(),
-      ...(hillaireAtmo ? (() => {
-        const atmoScratch = trackT('f3d-tv-atmo-scratch', inW, inH, 'rgba16float');
-        return {atmoScratch, atmoScratchView: atmoScratch.createView()};
-      })() : {atmoScratch: null, atmoScratchView: null}),
+      atmoScratchView: () => atmosphereView ??= trackT('f3d-tv-atmo-scratch', inW, inH, 'rgba16float').createView(),
       synthNormals: scratch('f3d-tv-synth-norm'),
       contactShadow: trackT('f3d-tv-contact', inW, inH, 'r32float'),
       aoSsgiFull: trackT('f3d-tv-ao-ssgi', inW, inH, 'rgba16float'),
       bentNormalFull: trackT('f3d-tv-bent-norm', inW, inH, 'rgba16float'),
       ssrHalf, ssrFull, hdrPyramid,
-      ssrWithProbes: scratch('f3d-tv-ssr-probes'),
       compositedHdr, compositedHdrView: compositedHdr.createView(),
       camVel,
       clearCameraMotion: {
@@ -2182,7 +2189,7 @@ export async function createGpuTextureVisualPipeline(device, {
       const hasDepth = Boolean(depthTexture);
       const law = inputs.continuousLaw ?? deferredIndirect?.continuousLaw ?? null;
       const runHillaireAtmo = Boolean(
-        hillaireAtmo && !hillaireAtmo.disposed && r.atmoScratchView && hasDepth &&
+        hillaireAtmo && !hillaireAtmo.disposed && hasDepth &&
         (preset.atmosphere?.enabled || inputs.enableSkyBackdrop || law?.paintSkyBackdrop),
       );
       const paintSkyBackdrop = Boolean(
@@ -2402,16 +2409,12 @@ export async function createGpuTextureVisualPipeline(device, {
         upU[0] = inW; upU[1] = inH; upU[2] = activeM1W; upU[3] = activeM1H;
         upF[4] = 0.05; upF[5] = 8.0; upU[6] = (activeOct ? 1 : 0) | 2; upF[7] = compositeSkyFar;
         device.queue.writeBuffer(r.uUpsample, 0, upBuf);
-        dispatch(commandEncoder, bilateralUpsamplePipe, [
-          r.uUpsample, r.ssrHalf, r.linearDepth, r.hizMip1, activeNormals, r.ssrFull,
-        ], wgInX, wgInY);
         hasSsr = true;
-        passes += 2;
+        passes += 1;
       }
 
       // 7B. F3D-VQ2.28: Auto-Placed Parallax-Corrected Local Reflection Probes
       // Merges off-screen interior reflections cleanly under SSR so composite stays <=16 sampled textures.
-      let compSsrTex = r.ssrFull;
       let ssrPreScaled = false;
       let reflectionGeometry = null;
       if (useMrtV15 && hasDepth && activeNormals && reflectionProbes && !reflectionProbes.disposed && deferredIndirect?.probeGiScene) {
@@ -2424,15 +2427,17 @@ export async function createGpuTextureVisualPipeline(device, {
         passes += reflCap.passesDispatched;
         if (reflCap.active) {
           reflectionGeometry = (...args) => reflectionProbes.borrowGeometry(...args, inputs.probeSubmission);
-          const outReflTex = r.ssrWithProbes();
           const reflRes = reflectionProbes.encodeResolve(commandEncoder, {
             width: inW,
             height: inH,
-            ssrInTexture: hasSsr ? r.ssrFull : fallbackBlack1x1,
+            ssrInTexture: hasSsr ? r.ssrHalf : fallbackBlack1x1,
+            ssrUpsampleBuffer: r.uUpsample,
+            halfDepthTexture: r.hizMip1,
+            hdrMip: hasSsr ? r.hdrPyramid().views[0] : null,
             linearDepthTexture: r.linearDepth,
             normalMaterialTexture: activeNormals,
             reactiveFlagsTexture: gbufReactiveFlagsTexture,
-            outReflTexture: outReflTex,
+            outReflTexture: r.ssrFull,
             hasSsr,
             ssrStrength,
             orthographic,
@@ -2446,17 +2451,31 @@ export async function createGpuTextureVisualPipeline(device, {
           });
           passes += reflRes.passesDispatched;
           if (reflRes.active) {
-            compSsrTex = outReflTex;
             hasSsr = true;
             ssrPreScaled = true;
             usingReflectionProbes = true;
           }
         }
       }
+      // The reflection resolve already applied the four bilateral taps when
+      // probes were active. Missing or inactive probes keep the plain path.
+      if (hasSsr && !ssrPreScaled) {
+        dispatch(commandEncoder, bilateralUpsamplePipe, [
+          r.uUpsample, r.ssrHalf, r.linearDepth, r.hizMip1, activeNormals, r.ssrFull,
+        ], wgInX, wgInY);
+        passes += 1;
+      }
 
       // 8. Texture-Native Physically-Accurate MRT v1.5 Deferred-Indirect (or Legacy) Composite
       const hasMrt = Boolean(gbufAlbedoFlagsTexture);
-      const compOutView = runHillaireAtmo ? r.atmoScratchView : r.compositedHdrView;
+      const applyFroxelFog = preset.atmosphere?.froxelFog === true && preset.name === 'cinematic' && !hasUserFog;
+      // Valid depth samples are strictly below .995 * far. The automatic
+      // density gate starts at 4.5, so even the deepest sample gives zero.
+      // A painted sky or independently observed intermediate still needs
+      // the ordinary atmosphere owner.
+      const foldAtmosphere = runHillaireAtmo && useMrtV15 && inputs.compositeOnly === true &&
+        !paintSkyBackdrop && (!applyFroxelFog || (far > 0 && far <= 4.5));
+      const compOutView = runHillaireAtmo && !foldAtmosphere ? r.atmoScratchView() : r.compositedHdrView;
       const compBuf = new ArrayBuffer(64);
       const compU = new Uint32Array(compBuf), compF = new Float32Array(compBuf);
       compU[0] = inW; compU[1] = inH;
@@ -2467,7 +2486,8 @@ export async function createGpuTextureVisualPipeline(device, {
         (hasMrt ? 8 : 0) |
         (hasSsgiBounce ? 16 : 0) |
         (activeOct ? 32 : 0) |
-        (ssrPreScaled ? 64 : 0);
+        (ssrPreScaled ? 64 : 0) |
+        (foldAtmosphere ? 128 : 0);
       compU[3] = orthographic ? 1 : 0;
       compF[4] = aoStrength; compF[5] = contactStrength; compF[6] = ssrStrength; compF[7] = ssgiStrength;
       compF[8] = tanX; compF[9] = tanY; compF[10] = far; compF[11] = 0;
@@ -2475,7 +2495,7 @@ export async function createGpuTextureVisualPipeline(device, {
       device.queue.writeBuffer(r.uComp, 0, compBuf);
       const compGroup0 = [
         r.uComp, colorTexture, r.linearDepth, hasAo ? r.aoSsgiFull : fallbackTex1x1,
-        r.contactShadow, compSsrTex, gbufAlbedoFlagsTexture ?? fallbackTex1x1,
+        r.contactShadow, r.ssrFull, gbufAlbedoFlagsTexture ?? fallbackTex1x1,
         activeNormals ?? fallbackTex1x1, compOutView,
       ];
       if (useMrtV15) {
@@ -2511,6 +2531,7 @@ export async function createGpuTextureVisualPipeline(device, {
         if (probeGi && !probeGi.disposed && deferredIndirect?.probeGiScene) {
           const giRes = probeGi.encodeFrame(commandEncoder, {
             ...deferredIndirect.probeGiScene,
+            submission: inputs.probeSubmission,
             reflectionGeometry,
             probeBudgetScale: governorKnobs?.probeBudgetScale ?? 1,
             envDiffuseView: hasEnv ? envSnap.diffuseView : null,
@@ -2573,13 +2594,9 @@ export async function createGpuTextureVisualPipeline(device, {
         // units, so applying that sky's haze can wash out the entire subject.
         const applyAerial = paintSkyBackdrop && preset.atmosphere?.enabled === true &&
           preset.name !== 'studio' && !hasUserFog;
-        const applyFroxelFog = Boolean(
-          preset.atmosphere?.froxelFog === true &&
-          preset.name === 'cinematic' &&
-          !hasUserFog,
-        );
         const atmoRes = hillaireAtmo.encodePreComposite(commandEncoder, {
-          inHdrView: r.atmoScratchView,
+          foldedClamp: foldAtmosphere,
+          inHdrView: compOutView,
           outHdrView: r.compositedHdrView,
           depthView: inlineDepth ? r.depthView : (r.linearDepthView ?? (r.linearDepthView = r.linearDepth.createView())),
           depthUniformBuffer: inlineDepth ? r.uDepthLin : null,
@@ -2612,7 +2629,9 @@ export async function createGpuTextureVisualPipeline(device, {
           cameraMatrixWorld: deferredIndirect?.cameraMatrixWorld ?? null,
         });
         passes += atmoRes.passesDispatched;
-        if (applyAerial || atmoRes.froxelActive) {
+        if (atmoRes.clampOnly) {
+          aerialPerspective = {clampOnly: true};
+        } else if (applyAerial || atmoRes.froxelActive) {
           aerialPerspective = {
             view: atmoRes.aerialView,
             scaleView: atmoRes.aerialScaleView,

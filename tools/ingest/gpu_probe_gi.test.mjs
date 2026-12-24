@@ -47,6 +47,38 @@ function probeScene() {
   return {probeMeshes, sceneBounds: {min: [-2,-2,-2], max: [2,2,2]}};
 }
 
+test('each probe filters all levels in order and reuses its bindings across captures', async t => {
+  const device = probeDevice(), scene = probeScene();
+  const probes = await createGpuReflectionProbeSystem(device, {maxProbes: 1, mipLevels: 5});
+  t.after(() => probes.dispose());
+  const captures = [];
+  for (const sceneGeomSig of ['first', 'changed']) {
+    const encoder = probeEncoder(device), groups = [];
+    let count = 0;
+    encoder.beginComputePass = () => {
+      count++;
+      let group, pipeline;
+      return {
+        setPipeline(p) { pipeline = p; },
+        setBindGroup(i, g) { group = g; },
+        dispatchWorkgroups(x, y, z) {
+          assert.equal(z, 6);
+          assert.ok(pipeline.label.endsWith(groups.length < 4 ? '/mip' : '/fis'));
+          groups.push(group);
+        },
+        end() {},
+      };
+    };
+    const result = probes.encodeCaptureIfNeeded(encoder, {probeGiScene: {...scene, sceneGeomSig}});
+    device.queue.submit([encoder.finish()]);
+    assert.equal(result.passesDispatched, 7);
+    assert.equal(count, 1);
+    assert.equal(new Set(groups).size, 9);
+    captures.push(groups);
+  }
+  captures[0].forEach((group, i) => assert.equal(group, captures[1][i]));
+});
+
 test('reflection and GI share one upload per mesh until its attributes change', async () => {
   const device = probeDevice(), scene = probeScene(), {probeMeshes} = scene;
   const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
@@ -181,6 +213,41 @@ test('long indexed probe ranges keep interior gaps, partial blocks and topology 
   assert.deepEqual(capture('replace').slice(0,2), [[drawRange.count,1,3], undefined]);
   drawRange.start = 1;
   assert.ok(capture('crossing').every(args => args?.[0] === drawRange.count && args[2] === 1));
+});
+
+test('GI alone reuses a submitted position stream and snapshots overlapping captures', async t => {
+  const device = probeDevice(), scene = probeScene();
+  const gi = await createGpuProbeGiEngine(device);
+  t.after(() => gi.dispose());
+  const geometry = scene.probeMeshes[0].geometry, pos = geometry.attributes.position;
+  geometry.index = null;
+  geometry.drawRange = {start: 0, count: 3};
+  function capture(x) {
+    const encoder = probeEncoder(device), submission = {submitted: false}, start = device.passes.length;
+    pos.array[0] = x;
+    pos.version++;
+    gi.encodeFrame(encoder, {...scene, sceneGeomSig: String(pos.version), submission});
+    const pass = device.passes.slice(start).find(p => p.desc.label.endsWith('/minicube-capture'));
+    const vertex = pass.draws.find(d => d.groups.get(1).offsets[0] === 0).streams.get(0);
+    return {vertex, submit() {
+      device.queue.submit([encoder.finish()]);
+      submission.submitted = true;
+    }};
+  }
+  const first = capture(1); first.submit();
+  assert.deepEqual([...new Float32Array(first.vertex.data, 0, 8)], [1,0,0, 0,1,0, 0,0]);
+  const second = capture(2); second.submit();
+  const unchanged = capture(2);
+  assert.equal(first.vertex, second.vertex);
+  assert.equal(unchanged.vertex, second.vertex);
+  assert.deepEqual(device.writes.filter(w => w.buffer === first.vertex).map(w => w.input.byteLength), [96, 4]);
+  const overlap = capture(3);
+  assert.notEqual(overlap.vertex, unchanged.vertex);
+  await device.queue.onSubmittedWorkDone();
+  assert.equal(unchanged.vertex.destroyed, false, 'queue completion does not cover an open encoder');
+  assert.equal(new Float32Array(unchanged.vertex.data)[0], 2);
+  assert.equal(new Float32Array(overlap.vertex.data)[0], 3);
+  unchanged.submit(); overlap.submit();
 });
 
 test('animated probe meshes reuse buffers only after the last encoded read is submitted', async t => {

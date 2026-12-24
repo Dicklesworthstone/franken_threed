@@ -488,7 +488,9 @@ fn main(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local
       let q = vec2u(x,y);
       let color = first_level(base + q, size);
       tile[tile_id(q)] = color;
-      textureStore(dst1, base + q, vec4f(color, 1));
+      // Consumers sample only RGB. Store 1 + 3/4 of a binary16 ULP in
+      // alpha to distinguish nearest rounding from truncation on writes.
+      textureStore(dst1, base + q, vec4f(color, 1.000732421875));
     }
   }
   workgroupBarrier();
@@ -879,7 +881,7 @@ export const HIZ_SSR_HALF_RES_V15_WGSL = buildHizSsrHalfResTexWgsl(true);
  * texture (`rgba16float`) to full resolution (`rgba16float`) without silhouette bleed.
  */
 export const BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL = bilateralUpsampleWgsl(false);
-export function bilateralUpsampleWgsl(paired) {
+export function bilateralUpsampleWgsl(paired, resolveProbes = false) {
   return /* wgsl */ `
 struct UpsampleParams {
   full_width: u32,
@@ -965,7 +967,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     accum += textureLoad(half_src, hc, 0) * w;${paired ? '\n    bent += textureLoad(bent_src, hc, 0) * w;' : ''}
     wsum += w;
   }
-  textureStore(full_out, fc, accum / max(wsum, 1e-5));${paired ? '\n  textureStore(bent_out, fc, bent / max(wsum, 1e-5));' : ''}
+  let result = accum / max(wsum, 1e-5);
+  textureStore(full_out, fc, ${resolveProbes ? 'rp_mix(gid, z_c, nm_c, rp_store(result))' : 'result'});${paired ? '\n  textureStore(bent_out, fc, bent / max(wsum, 1e-5));' : ''}
 }
 `;
 }

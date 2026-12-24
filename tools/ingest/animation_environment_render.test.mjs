@@ -205,6 +205,41 @@ const counts = (d) => [
   d.submissions.length,
   d.groups.length,
 ];
+test("interleaved receivers keep draw order and live shadow and environment bindings in one pass", async t => {
+  const d = device(), map = await env(d);
+  const r = await createGpuAnimationRenderer(d, {
+    shadows: true, environment: true, threeLights: true, drawLightReceivers: true, maxDraws: 5,
+  });
+  t.after(() => { r.dispose(); map.dispose(); });
+  const mesh = await r.addMesh(gpu(), {shading: "metallic-roughness"});
+  const snap = snapshotShadow();
+  const shadow = {map: {sample: () => snap, whenIdle: async () => {}}};
+  const input = frame(mesh, map, {
+    shadow, lighting: {cameraPosition: [0,0,3], lights: [{type: "directional"}]},
+  });
+  const draw = mask => ({mesh, receiveShadow: !!(mask & 1), receiveEnvironment: !!(mask & 2)});
+  const before = d.submissions.length;
+  for (const modes of [[3, 0, 2, 1, 3], [1, 2], [0, 0], [3]]) {
+    const start = d.passes.length;
+    r.render({...input, draws: modes.map(draw)});
+    assert.equal(d.passes.length, start + 1);
+    assert.equal(draws(d).length, modes.length);
+    for (const [i, mode] of modes.entries()) {
+      const {pipeline, groups} = draws(d)[i];
+      assert.equal(pipeline.label.includes("shadow-"), !!(mode & 1));
+      assert.equal(pipeline.label.includes("environment-"), !!(mode & 2));
+      const {entries, layout} = groups.get(1).group;
+      assert.equal(layout, pipeline.layout.bindGroupLayouts[1]);
+      assert.equal(entries.find(e => e.binding === 2)?.resource, mode & 1 ? snap.view : undefined);
+      assert.equal(entries.some(e => e.binding === 6), !!(mode & 2));
+    }
+  }
+  assert.equal(d.submissions.length, before + 4);
+  r.render({...input, draws: [draw(0)], environment: {}, shadow: {}});
+  assert.throws(() => r.render({...input, draws: [draw(3), {mesh}]}), code("ANIMATION_RENDER_OPTIONS"));
+  assert.equal(d.submissions.length, before + 5);
+});
+
 test("deferred Studio keeps both windings through relighting with a pending fixed palette", async t => {
   const d = device(), map = await env(d);
   const r = await createGpuAnimationRenderer(d, {

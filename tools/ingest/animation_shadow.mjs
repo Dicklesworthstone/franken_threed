@@ -398,71 +398,78 @@ export async function createGpuAnimationShadowMap(device, options = {}) {
           if (!p.dDeps.every(current))
             fail("Dynamic caster changed during shadow preparation", "ANIMATION_SHADOW_STALE");
         }
-        let anyGpuWork = false;
+        const passes = [];
+        let copies = null;
+        const anyDynamic = parsed.some(p => p.dDraws.length > 0);
+        // With no static casters anywhere, clear the primary atlas and draw
+        // directly into it. There is no static depth to preserve or copy.
+        const dynamicOnly = anyDynamic && parsed.every(p =>
+          (p.rebuildStatic ? p.sDeps : staticLayerDeps[p.index]).length === 0);
         for (const p of parsed) {
-          if (p.rebuildStatic || staticLayerVersions[p.index] === 0) {
-            renderer.render({
+          p.refresh = p.rebuildStatic || staticLayerVersions[p.index] === 0;
+          if (p.refresh || (dynamicOnly && p.dDraws.length)) {
+            passes.push({
               depthView: layerViews[p.index],
               viewProjection: p.vp,
-              draws: p.sDraws ?? [],
+              draws: dynamicOnly ? p.dDraws : p.sDraws ?? [],
               clearDepth: 1,
               depthLoadOp: "clear",
             });
-            staticLayerVersions[p.index]++;
-            staticLayerDeps[p.index] = p.sDeps;
-            anyGpuWork = true;
           }
-          dynamicLayerDeps[p.index] = p.dDeps;
         }
-        const anyDynamic = parsed.some((p) => p.dDraws.length > 0);
         let activeView = view;
-        if (anyDynamic) {
+        if (anyDynamic && !dynamicOnly) {
           ensureWorkingTexture();
           const layersToCopy = [];
           for (const p of parsed) {
             const idx = p.index;
             if (
-              p.dDraws.length > 0 ||
+              p.refresh || p.dDraws.length > 0 ||
               workingHasDynamic[idx] ||
               workingSyncedVersions[idx] !== staticLayerVersions[idx]
             ) {
               layersToCopy.push(idx);
             }
           }
-          if (layersToCopy.length > 0) {
-            const encoder = device.createCommandEncoder({ label: `${label}/static-to-working` });
-            for (const idx of layersToCopy) {
-              encoder.copyTextureToTexture(
-                { texture, origin: { x: 0, y: 0, z: idx } },
-                { texture: workingTexture, origin: { x: 0, y: 0, z: idx } },
-                { width, height, depthOrArrayLayers: 1 },
-              );
-              workingSyncedVersions[idx] = staticLayerVersions[idx];
-              workingHasDynamic[idx] = parsed[idx].dDraws.length > 0;
-            }
-            device.queue.submit([encoder.finish()]);
-            anyGpuWork = true;
-          }
+          copies = {before: passes.length, source: texture, destination: workingTexture,
+            width, height, indices: layersToCopy};
           for (const p of parsed) {
             if (p.dDraws.length > 0) {
-              renderer.render({
+              passes.push({
                 depthView: workingLayerViews[p.index],
                 viewProjection: p.vp,
                 draws: p.dDraws,
                 clearDepth: 1,
                 depthLoadOp: "load",
               });
-              anyGpuWork = true;
             }
           }
           activeView = workingView;
+        }
+        if (passes.length) renderer.renderDepthLayers(passes, copies);
+        for (const p of parsed) {
+          if (p.refresh) {
+            staticLayerVersions[p.index]++;
+            staticLayerDeps[p.index] = p.sDeps;
+          }
+          if (dynamicOnly && p.dDraws.length) {
+            // The next static use must clear this layer even when its empty
+            // caster list hasn't changed. Invalidate both sides of the copy.
+            staticLayerVersions[p.index] = 0;
+            workingSyncedVersions[p.index] = -1;
+          }
+          dynamicLayerDeps[p.index] = p.dDeps;
+        }
+        if (copies) for (const idx of copies.indices) {
+          workingSyncedVersions[idx] = staticLayerVersions[idx];
+          workingHasDynamic[idx] = parsed[idx].dDraws.length > 0;
         }
         dependencies = [];
         for (let i = 0; i < arrayLayers; i++) {
           for (const dep of staticLayerDeps[i]) dependencies.push(dep);
           for (const dep of dynamicLayerDeps[i]) dependencies.push(dep);
         }
-        if (anyGpuWork || !snapshot || snapshot.view !== activeView) {
+        if (passes.length || !snapshot || snapshot.view !== activeView) {
           snapshotVersion = Math.max(snapshotVersion + 1, renderer.version);
           snapshot = Object.freeze({
             view: activeView,

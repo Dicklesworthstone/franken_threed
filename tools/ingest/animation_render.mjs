@@ -1851,6 +1851,7 @@ struct AerialBlendParams { cam: vec4<f32>, flags: vec4<f32>, froxel: vec4<f32> }
 @group(0) @binding(5) var aerial_blend_sampler: sampler;
 @group(0) @binding(6) var froxel_blend_3d: texture_3d<f32>;
 fn f3d_apply_aerial_blend(rgb_in: vec3<f32>, frag_pos: vec4<f32>) -> vec3<f32> {
+  if (aerial_blend_info.flags.w > 1.5) { return max(rgb_in, vec3f(0)); }
   if (aerial_blend_info.flags.x < 0.5 && aerial_blend_info.flags.w < 0.5) { return rgb_in; }
   let ortho_d = select(clamp(frag_pos.z, 0.0, 1.0), 1.0 - clamp(frag_pos.z, 0.0, 1.0), aerial_blend_info.flags.z > 0.5);
   let z_lin = select(1.0 / max(frag_pos.w, 1e-6), mix(aerial_blend_info.cam.z, aerial_blend_info.cam.w, ortho_d), aerial_blend_info.flags.y > 0.5);
@@ -2448,12 +2449,13 @@ function phongShininess(value) {
   // r186 WebGLMaterials clamps here to prevent the undefined pow(0, 0).
   return Math.max(value, 1e-4);
 }
-function keys(object, allowed, label) {
+function keys(object, allowed, label, receiverMasks = null) {
   if (!object || typeof object !== "object" || Array.isArray(object))
     fail("ANIMATION_RENDER_OPTIONS", `Invalid ${label}`);
   const isSet = allowed instanceof Set;
   for (const key of Object.keys(object))
-    if (isSet ? !allowed.has(key) : !allowed.includes(key))
+    if ((isSet ? !allowed.has(key) : !allowed.includes(key)) &&
+        !(receiverMasks && (key === "receiveShadow" || key === "receiveEnvironment")))
       fail("ANIMATION_RENDER_OPTIONS", `Unsupported ${label} field: ${key}`);
 }
 
@@ -2624,6 +2626,7 @@ export async function createGpuAnimationRenderer(
     alphaTextureComponent = "g",
     indirectLights = false,
     threeLights = false,
+    drawLightReceivers = false,
     instancing = false,
     renderBundles = false,
     deferDrawArena = false,
@@ -2673,6 +2676,10 @@ export async function createGpuAnimationRenderer(
   // shading models such as MeshNormalMaterial. Other profiles keep 544 bytes.
   const clusters = threeLights ? visualQuality?.clusters : null;
   const surfaceLight = threeLights ? visualQuality?.surfaceLight : null;
+  // Fixed receiver variants share a single light packet. Forward Studio and
+  // layered spot shadows change the packet itself when a map is absent.
+  const mixedLighting = drawLightReceivers && threeLights && (shadows || environment) &&
+    !visualQuality?.forwardStudio && !surfaceLight && !spotShadowMode;
   // Internal ablation only. Ordinary builds keep the existing color trim.
   const trialInstanceGaps = visualQuality?.trialInstanceGaps === true && format !== null && !mrtGbuffer;
   let surfaceEntries = [];
@@ -2804,6 +2811,7 @@ export async function createGpuAnimationRenderer(
   }
   const rasterStates = new Map(), rasterIds = new Map();
   const commands = [];
+  const receiverMasks = mixedLighting ? new Uint8Array(maxDraws) : null;
   let staged, drawArenaReady;
   const records = new Set(),
     owned = new WeakMap(),
@@ -4421,7 +4429,34 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       pendingMeshes--;
     }
   }
-  function render(frame, continueScene = null) {
+  function copyShadowLayers(encoder, {source, destination, width, height, indices}) {
+    for (const z of indices) {
+      const origin = {x: 0, y: 0, z};
+      encoder.copyTextureToTexture({texture: source, origin}, {texture: destination, origin},
+        {width, height, depthOrArrayLayers: 1});
+    }
+  }
+  // Shadow capture supplies prepared depth passes only. Each logical use
+  // gets a separate arena slot, even for one caster seen by all cameras.
+  function renderDepthLayers(layers, copies) {
+    if (format !== null || renderBundles || !layers.length)
+      fail("ANIMATION_RENDER_OPTIONS", "Expected direct depth layers");
+    if (layers.reduce((sum, layer) => sum + layer.draws.length, 0) > maxDraws) {
+      // Retain the per-layer capacity and submission order for large scenes.
+      for (let i = 0; i < layers.length; i++) {
+        if (copies?.before === i) {
+          const encoder = device.createCommandEncoder({label: `${label}/static-to-working`});
+          copyShadowLayers(encoder, copies);
+          device.queue.submit([encoder.finish()]);
+        }
+        render(layers[i]);
+      }
+      return renderer;
+    }
+    const draws = layers.flatMap(layer => layer.draws);
+    return render({...layers[0], draws}, null, {layers, copies});
+  }
+  function render(frame, continueScene = null, depthPlan = null) {
     live();
     if ((!mrtGbuffer && !visualQuality?.forwardStudio) || typeof continueScene !== "function") continueScene = null;
     if (busy) fail("ANIMATION_RENDER_REENTRANT", "Render submission cannot be reentered");
@@ -4455,8 +4490,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         drawViewProjections,
         scissor = null,
         lighting = null,
-        shadow = null,
-        environment: environmentInput = null,
+        shadow: frameShadow = null,
+        environment: frameEnvironment = null,
         fog: fogInput = null,
         renderBundles: useBundles = renderBundles,
       } = frame;
@@ -4516,6 +4551,23 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       array(viewProjection, 16, "View-projection matrix");
       if (!Array.isArray(draws) || draws.length > maxDraws)
         fail("ANIMATION_RENDER_LIMIT", "Draw list exceeds capacity");
+      let shadow = frameShadow, environmentInput = frameEnvironment;
+      if (receiverMasks) {
+        // Snapshot each flag once. Do not sample or validate a map if none
+        // of the draws would have selected it in the split-pass route.
+        let any = 0;
+        for (let i = 0; i < draws.length; i++) {
+          const draw = draws[i];
+          const s = shadows && draw?.receiveShadow, e = environment && draw?.receiveEnvironment;
+          if (typeof s !== "boolean" || typeof e !== "boolean")
+            fail("ANIMATION_RENDER_OPTIONS", "Expected explicit light receiver flags");
+          const mask = (s && shadow ? 1 : 0) | (e && environmentInput ? 2 : 0);
+          receiverMasks[i] = mask;
+          any |= mask;
+        }
+        if (!(any & 1)) shadow = null;
+        if (!(any & 2)) environmentInput = null;
+      }
       if (viewport !== null) validateViewport(viewport);
       if (drawViewports !== undefined) {
         if (useBundles || !Array.isArray(drawViewports) || drawViewports.length !== draws.length)
@@ -4643,10 +4695,12 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       }
       programs.begin();
       nodePrograms?.begin();
-      const lightingOffset = (projected ? 2 : 0) + (ambient ? 4 : 0);
+      const frameLighting = (projected ? 1 : 0) | (ambient ? 2 : 0);
+      let usedLightingModes = 0;
       if (!fixedUniformPlan) fixedUniformAllocator?.begin();
       let fixedDrawIndex = 0;
       let firstCoreOffset = -1, lastCoreOffset = -1;
+      let depthLayer = 0, depthEnd = depthPlan?.layers[0].draws.length;
       for (let i = 0; i < draws.length; i++) {
         const input = owned.has(draws[i]) ? { mesh: draws[i] } : draws[i];
         const programRecord = owned.get(input?.mesh);
@@ -4658,7 +4712,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             programRecord?.lit : !programRecord?.nodeProgram))
           fail("ANIMATION_RENDER_OPTIONS", "Viewports require native node draws or unlit draws with per-view projections");
         if (programRecord?.nodeProgram) {
-          keys(input, ["mesh", "first", "count", "instanceCount", "firstInstance", "nodeUniforms", "nodeResources", "nodeIndirect", "frontFaceCW", "nodeRangeCaptured", "source"], "node program draw");
+          keys(input, ["mesh", "first", "count", "instanceCount", "firstInstance", "nodeUniforms", "nodeResources", "nodeIndirect", "frontFaceCW", "nodeRangeCaptured", "source"], "node program draw", receiverMasks);
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
           if (input.nodeRangeCaptured !== undefined && typeof input.nodeRangeCaptured !== "boolean")
             fail("ANIMATION_RENDER_OPTIONS", "nodeRangeCaptured must be boolean");
@@ -4669,7 +4723,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           continue;
         }
         if (programRecord?.program) {
-          keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programDrawRange", "programRangeCaptured", "programRangeGroup", "source"], "program draw");
+          keys(input, ["mesh", "first", "count", "programUniforms", "frontFaceCW", "instanceCount", "programDrawRange", "programRangeCaptured", "programRangeGroup", "source"], "program draw", receiverMasks);
           if (programRecord.disposed) fail("ANIMATION_RENDER_MESH", "Mesh is not live in this renderer");
           const geometry = programs.stage(programRecord, input, command);
           if (input.source?.trimProgramInstances && command.instanceCount > 512 && command.count > 0 &&
@@ -4683,7 +4737,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           dependencies.add(programRecord.gpu);
           continue;
         }
-        keys(input, CORE_DRAW_KEYS, "draw");
+        keys(input, CORE_DRAW_KEYS, "draw", receiverMasks);
         if (input.flipShadowSide !== undefined && (format !== null || typeof input.flipShadowSide !== "boolean"))
           fail("ANIMATION_RENDER_OPTIONS", "flipShadowSide is a depth-only boolean");
         const record = owned.get(input.mesh);
@@ -4760,7 +4814,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             staged.set(array(input.motionClip.previous, 16, "Previous unjittered clip"), start + 16);
           } else staged.fill(0, start, start + 32);
         }
-        const projection = drawViewProjections ? array(drawViewProjections[i], 16, "Draw projection") : viewProjection;
+        if (depthPlan) {
+          while (i >= depthEnd) depthEnd += depthPlan.layers[++depthLayer].draws.length;
+        }
+        const projection = depthPlan ? depthPlan.layers[depthLayer].viewProjection :
+          drawViewProjections ? array(drawViewProjections[i], 16, "Draw projection") : viewProjection;
         for (let column = 0; column < 4; column++)
           for (let row = 0; row < 4; row++) {
             const value =
@@ -4966,7 +5024,9 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         command.indexBuffer = geometry ? geometry.indexBuffer : record.indexBuffer;
         command.indexFormat = geometry ? geometry.indexFormat : record.indexFormat;
         const reflected = (determinant < 0) !== (!record.doubleSided && input.flipShadowSide === true);
-        command.pipeline = record.pipelines[lightingOffset + Number(reflected)];
+        const mode = receiverMasks ? receiverMasks[i] : frameLighting;
+        if (record.lit) usedLightingModes |= 1 << mode;
+        command.pipeline = record.pipelines[mode * 2 + Number(reflected)];
         if (surfaceLight?.singlePlane && staged[offset + 35] === 0 && record.mode === 2 && count) {
           const r = staged[offset + 63];
           const grain = record.planeGrain && r > 0.055 && staged[offset + 21] <= 0 &&
@@ -5015,9 +5075,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         // Create changed mixed bind groups only inside the submission scope.
         nodePrograms?.prepare();
         if (
-          usesLighting &&
-          projected &&
-          !ambient &&
+          (usedLightingModes & (1 << 1)) &&
           (shadowView !== projected.snapshot.view || shadowSampler !== projected.snapshot.sampler)
         ) {
           const { view, sampler } = projected.snapshot;
@@ -5036,12 +5094,14 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           shadowView = view;
           shadowSampler = sampler;
         }
-        let frameLightGroup = projected ? shadowGroup : lightGroup;
-        if (usesLighting && ambient) {
-          const shadowed = Boolean(projected),
+        // Modes 0/1 are direct and shadowed, 2/3 add the environment.
+        // Only build bind groups for combinations present in this pass.
+        for (let mode = 2; mode <= 3; mode++) {
+          if (!(usedLightingModes & (1 << mode))) continue;
+          const shadowed = mode === 3,
             snapshot = ambient.snapshot,
-            view = projected?.snapshot.view,
-            sampler = projected?.snapshot.sampler;
+            view = shadowed ? projected.snapshot.view : undefined,
+            sampler = shadowed ? projected.snapshot.sampler : undefined;
           let cached = environmentGroups.get(shadowed);
           if (
             !cached ||
@@ -5076,7 +5136,13 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             cached = { snapshot, view, sampler, group };
             environmentGroups.set(shadowed, cached);
           }
-          frameLightGroup = cached.group;
+        }
+        const groupFor = mode => mode < 2 ? (mode ? shadowGroup : lightGroup) : environmentGroups.get(mode === 3)?.group;
+        const frameLightGroup = groupFor(frameLighting);
+        if (receiverMasks && (usedLightingModes & ~(1 << frameLighting))) {
+          for (let i = 0; i < draws.length; i++) {
+            if (commands[i].record.lit) commands[i].lightGroup = groupFor(receiverMasks[i]);
+          }
         }
         const encoder = device.createCommandEncoder({ label });
         const tiled = usesLighting && projected && shadowTiles?.(encoder, shadowBuffer, projected.snapshot, shadowWords);
@@ -5211,6 +5277,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
               }
             : {}),
         };
+        if (depthPlan?.copies?.before === 0) copyShadowLayers(encoder, depthPlan.copies);
         const pass = frame.operations ? frame.operations.backend.beginRender(frame.operations.context, encoder, descriptor)
           : encoder.beginRenderPass(descriptor);
         if (viewport) pass.setViewport(...viewport);
@@ -5278,15 +5345,29 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
             }
           } else {
             aerialWords.fill(0);
+            if (aerialFrame?.clampOnly) aerialWords[7] = 2;
           }
         }
         // Bundle keys record structural inputs only. Live uploads still precede
         // the consuming submit, including when presentation finishes this pass.
-        submittedDrawCalls = encodeAnimationRenderSpans(pass, commands, draws.length, {
+        const firstCount = depthPlan ? depthPlan.layers[0].draws.length : draws.length;
+        submittedDrawCalls = encodeAnimationRenderSpans(pass, commands, firstCount, {
           bindGroup: frameBindGroup, lightGroup: frameLightGroup, stride, instancing, drawViewports, queryIndices: queryPlan?.indices, operations: frame.operations,
-        }, useBundles && !aerialFrame && !hizCullPlan ? bundleCache : null);
+        }, useBundles && frameBindGroup === bindGroup && frameInstanceBindGroup === instanceBindGroup && !hizCullPlan ? bundleCache : null);
         if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, pass);
         else pass.end();
+        if (depthPlan) {
+          let start = firstCount;
+          for (let i = 1; i < depthPlan.layers.length; i++) {
+            if (depthPlan.copies?.before === i) copyShadowLayers(encoder, depthPlan.copies);
+            const layer = depthPlan.layers[i];
+            const next = encoder.beginRenderPass({label, colorAttachments: [],
+              depthStencilAttachment: {...descriptor.depthStencilAttachment, view: layer.depthView, depthLoadOp: layer.depthLoadOp}});
+            submittedDrawCalls += encodeAnimationRenderSpans(next, commands, layer.draws.length, {start, bindGroup, stride, instancing});
+            next.end();
+            start += layer.draws.length;
+          }
+        }
         if (hizCullPlan) {
           const { culler, spec, cullDrawIndices, recover } = hizCullPlan;
           if (recover) {
@@ -5422,7 +5503,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         },
       );
       completion.catch(() => {});
-      version++;
+      version += depthPlan?.layers.length ?? 1;
       drawCount = draws.length;
       drawCallCount = submittedDrawCalls;
       return renderer;
@@ -5433,6 +5514,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         const command = commands[i];
         command.record = null;
         command.pipeline = null;
+        command.lightGroup = undefined;
         // Bundle identity includes both fields, even when the next use is
         // an ordinary draw with no native starting instance or argument buffer.
         command.firstInstance = 0;
@@ -5466,6 +5548,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     textureTransforms,
     alphaMaps,
     mrtGbuffer,
+    drawLightReceivers: mixedLighting,
+    get colorPassCount() { return version ? 1 : 0; },
     get bundleDiagnostics() { return bundleCache?.diagnostics ?? null; },
     clearRenderBundles() {
       live();
@@ -5485,7 +5569,8 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       // fixed material owner compiles one WGSL module for its two stages.
       return {fragmentShader: source.fragment, vertexShader: source.vertex};
     },
-    render,
+    render(frame, continueScene) { return render(frame, continueScene); },
+    renderDepthLayers,
     get drawCallCount() {
       return drawCallCount;
     },

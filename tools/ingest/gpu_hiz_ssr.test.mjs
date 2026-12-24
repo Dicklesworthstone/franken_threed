@@ -5,8 +5,11 @@ import {
   HIZ_SSR_COMPUTE_WGSL,
   HIZ_SSR_HALF_RES_V15_WGSL,
   SPD_HDR_KARIS_PYRAMID_WGSL,
+  bilateralUpsampleWgsl,
   packSsrUniforms,
 } from './gpu_hiz_ssr.mjs';
+import {bilateralUpsampleF16Wgsl} from './gpu_vq_f16_governor.mjs';
+import {reflectionProbeResolveWgsl, packReflectionProbeResolveUniforms} from './gpu_reflection_probes.mjs';
 import {launchChromeWebGpuSession} from '../../tests/e2e/webgpu_renderer/chrome_gpu_verify.mjs';
 
 test('Hi-Z SSR enforces opt-in visual preset policy and accurately reflects a bright vertical wall on a glossy floor on real Apple Metal-3 GPU', async () => {
@@ -258,7 +261,9 @@ test('Hi-Z SSR enforces opt-in visual preset policy and accurately reflects a br
 test('HDR cone SSR preserves odd borders, filters distant hits and reprojects only valid history', async (t) => {
   const session = await launchChromeWebGpuSession();
   try {
-    const check = await session.runGpuScript((async ({device}, {hdr, ssr}) => {
+    const upsamplers = [bilateralUpsampleWgsl];
+    if (session.features.includes('shader-f16')) upsamplers.push(bilateralUpsampleF16Wgsl);
+    const check = await session.runGpuScript((async ({device}, {hdr, ssr, probes, paramsBytes, variants}) => {
       const pipeline = (code, entryPoint) => device.createComputePipelineAsync({
         layout: 'auto', compute: {module: device.createShaderModule({code}), entryPoint},
       });
@@ -277,11 +282,13 @@ test('HDR cone SSR preserves odd borders, filters distant hits and reprojects on
         f.set([w, h], 18);
         const buffer = device.createBuffer({size: 80, usage: B.UNIFORM | B.COPY_DST});
         device.queue.writeBuffer(buffer, 0, params);
-        function dispatch(pipe, views, x, y) {
+        function dispatch(pipe, views, x, y, uniform = buffer, second = null) {
           const pass = encoder.beginComputePass();
           pass.setPipeline(pipe);
           pass.setBindGroup(0, device.createBindGroup({layout: pipe.getBindGroupLayout(0),
-            entries: [{buffer}, ...views].map((resource, binding) => ({resource, binding}))}));
+            entries: [{buffer: uniform}, ...views].map((resource, binding) => ({resource, binding}))}));
+          if (second) pass.setBindGroup(1, device.createBindGroup({layout: pipe.getBindGroupLayout(1),
+            entries: second.map((resource, binding) => ({resource, binding}))}));
           pass.dispatchWorkgroups(x, y);
           pass.end();
         }
@@ -314,6 +321,7 @@ test('HDR cone SSR preserves odd borders, filters distant hits and reprojects on
         dispatch(first, [source, ...views.slice(0, 4), aux, sampler], w >> 4, h >> 4);
         dispatch(tail, views.slice(3), w >> 6, h >> 6);
         const texture = reflect ? output(1) : mips;
+        const comparisons = [];
         if (reflect) {
           // A 45 degree mirror sends a horizontal ray into the depth step at the emitter.
           const depth = new Float32Array(w * h), normals = new Float16Array(colors.length);
@@ -324,8 +332,42 @@ test('HDR cone SSR preserves odd borders, filters distant hits and reprojects on
             normals.set(wall ? [-1, 0, 0, 1] : [1, 0, 1, r], i * 4);
           }
           const minDepth = input(new Float32Array([1.9]), 1, 1);
-          dispatch(trace, [source, input(depth), minDepth, minDepth, input(normals), sampler,
+          const z = input(depth), nm = input(normals);
+          dispatch(trace, [source, z, minDepth, minDepth, nm, sampler,
             texture.createView(), aux, mips.createView()], w >> 4, h >> 4);
+          if (history) {
+            // Compare the actual half-float store/load boundary against the
+            // combined shader. Include both eligible and excluded receivers.
+            const uniform = data => {
+              const b = device.createBuffer({size: data.byteLength, usage: B.UNIFORM | B.COPY_DST});
+              device.queue.writeBuffer(b, 0, data);
+              return b;
+            };
+            const up = new Uint32Array([w, h, w >> 1, h >> 1, 0, 0, 2, 0]);
+            new Float32Array(up.buffer).set([0.05, 8], 4);
+            const u = uniform(up), rp = uniform(new Uint8Array(paramsBytes));
+            const cube = device.createTexture({size: [1,1,6], format: 'rgba16float', usage: T.COPY_DST | T.TEXTURE_BINDING});
+            device.queue.writeTexture({texture: cube}, new Float16Array(24).fill(0.5),
+              {bytesPerRow: 8, rowsPerImage: 1}, [1,1,6]);
+            const flags = new Float16Array(w*h*4);
+            for (let i = 1; i < flags.length; i += 8) flags[i] = 8/255;
+            const env = [input(flags), cube.createView({dimension: 'cube-array'}), sampler];
+            const half = [texture.createView(), z, input(new Float32Array(w*h/4).fill(2), w/2, h/2), nm];
+            const full = () => device.createTexture({size: [w,h], format: 'rgba16float',
+              usage: T.STORAGE_BINDING | T.TEXTURE_BINDING | T.COPY_SRC});
+            const resolve = await pipeline(probes, 'main');
+            for (const [single, combined] of variants) {
+              const filtered = full(), a = full(), b = full();
+              dispatch(await pipeline(single, 'main'), [...half, filtered.createView()], w/8, h/8, u);
+              dispatch(resolve, [filtered.createView(), z, nm, ...env, a.createView()], w/8, h/8, rp);
+              dispatch(await pipeline(combined, 'main'), [...half, b.createView()], w/8, h/8, u,
+                [{buffer: rp}, ...env, views[0]]);
+              const read = device.createBuffer({size: w*h*16, usage: B.MAP_READ | B.COPY_DST});
+              [a,b].forEach((t,i) => encoder.copyTextureToBuffer({texture:t},
+                {buffer:read, offset:i*w*h*8, bytesPerRow:w*8}, [w,h]));
+              comparisons.push(read);
+            }
+          }
         }
         const reads = Array.from({length: texture.mipLevelCount}, (_, mipLevel) => {
           const width = w >> (mipLevel + 1), height = h >> (mipLevel + 1);
@@ -335,6 +377,13 @@ test('HDR cone SSR preserves odd borders, filters distant hits and reprojects on
           return {dest, width, height, pitch};
         });
         device.queue.submit([encoder.finish()]);
+        for (const read of comparisons) {
+          await read.mapAsync(GPUMapMode.READ);
+          const words = new Uint16Array(read.getMappedRange()), n = w*h*4;
+          const first = words.subarray(0,n).findIndex((v,i) => v !== words[n+i]);
+          if (first !== -1) throw Error('Reflection mismatch at word ' + first + ': ' + words[first] + ' vs ' + words[n+first]);
+          read.unmap(); read.destroy();
+        }
         const values = [];
         for (const {dest, width, height, pitch} of reads) {
           await dest.mapAsync(GPUMapMode.READ);
@@ -356,7 +405,12 @@ test('HDR cone SSR preserves odd borders, filters distant hits and reprojects on
       return {odd: await run(255, 135, 'white'), hd: await run(1920, 1080, 'white'),
         corner: await run(255, 135, 'corner'), hot: await run(255, 135, 'hot'),
         reset: await run(256, 64, 'reset'), history: await run(256, 64, 'history')};
-    }).toString(), {hdr: SPD_HDR_KARIS_PYRAMID_WGSL, ssr: HIZ_SSR_HALF_RES_V15_WGSL});
+    }).toString(), {hdr: SPD_HDR_KARIS_PYRAMID_WGSL, ssr: HIZ_SSR_HALF_RES_V15_WGSL,
+      probes: reflectionProbeResolveWgsl(), variants: upsamplers.map(fn => [fn(false), reflectionProbeResolveWgsl(fn)]),
+      paramsBytes: [...new Uint8Array(packReflectionProbeResolveUniforms({
+        width: 256, height: 64, hasSsr: true, octahedralNormals: false, maxProbeMip: 0,
+        probes: [{position: [0,0,0], boxMin: [-4,-4,-4], boxMax: [4,4,4]}],
+      }))]}, upsamplers.length > 1 ? {fresh: true, requiredFeatures: ['shader-f16']} : {});
     assert.ok(check.ok, JSON.stringify(check));
     const {odd, hd, corner, hot, reset, history} = check.result;
     t.diagnostic(JSON.stringify(check.result));
