@@ -250,9 +250,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
             a.array !== source.array || !a.array.byteLength || a.count !== shape[0] || a.itemSize !== shape[1] ||
             a.normalized !== shape[4] || a.gpuType !== shape[5] || (a.isFloat16BufferAttribute === true) !== shape[6] ||
             (a.isInstancedBufferAttribute === true) !== shape[7] || a.isInstancedInterleavedBuffer || a.meshPerAttribute !== shape[9] ||
-            a.usage === three.DynamicDrawUsage || !Array.isArray(a.updateRanges) || a.updateRanges.length) continue variants;
+            !Array.isArray(a.updateRanges) || a.updateRanges.length) continue variants;
         const record = owners.get(a);
         if (record?.generation !== source.generation || record.version !== a.version ||
+            a.usage === three.DynamicDrawUsage && record.renderId !== renderId ||
             record.type !== a.array.constructor || record.length !== a.array.length) continue variants;
       }
       // Mark the whole selection only after every attribute matched. A later
@@ -262,6 +263,14 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       return lease(view);
     }
     return null;
+  }
+  function sameDynamicImage(source, record, ranges) {
+    if (ranges.length || source.usage !== three.DynamicDrawUsage ||
+        !(source.array instanceof Float32Array) || source.array.byteLength < 16 * 1024) return false;
+    const last = record.generation.array;
+    const prev = new Int32Array(last.buffer, last.byteOffset, last.length);
+    const next = new Int32Array(source.array.buffer, source.array.byteOffset, source.array.length);
+    return firstChangedWord(prev, next, 0, next.length) === next.length;
   }
   function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null) {
     live();
@@ -301,13 +310,17 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       if (source.upload) addedBytes += !record?.generation && source.promoted
         ? source.array.length * source.promoted.BYTES_PER_ELEMENT : source.array.byteLength;
     }
-    // Cached alternatives must not pin superseded uploads against the byte
-    // budget. Accepted leases keep their own generations after cache eviction.
-    for (const source of unique.values()) if (source.upload && source.previous?.generation) {
-      for (const state of source.previous.geometries) for (const [key, view] of state.variants) {
-        if (!view.generations.has(source.previous.generation)) continue;
-        state.variants.delete(key); dropView(view);
-      }
+    // A shadow pass and a color pass can request exactly the same dynamic
+    // bytes. Keep the view and charge no second generation. Stop at the first
+    // actual upload: its range hooks can edit subsequent attributes.
+    for (const source of unique.values()) if (source.upload) {
+      const record = source.previous;
+      if (!record?.generation || source.usage !== three.DynamicDrawUsage) break;
+      source.ranges = source.owner.updateRanges;
+      if (!sameDynamicImage(source, record, source.ranges)) break;
+      source.acceptedVersion = source.owner.version;
+      addedBytes -= source.array.byteLength;
+      source.upload = false;
     }
     if (addedBytes > maxBytes - allocatedBytes) {
       // Collection can precede delivery of the finalizer.
@@ -322,8 +335,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         owners.set(source.owner, record); records.add(record);
         finalizer.register(source.owner, record, record);
       }
+      if (source.acceptedVersion !== undefined) record.version = source.acceptedVersion;
       if (source.upload) {
-        const first = !record.generation, ranges = source.owner.updateRanges;
+        const first = !record.generation, ranges = source.ranges ?? source.owner.updateRanges;
         if (first) {
           // WebGPUAttributeUtils replaces separate unnormalized byte/word
           // attributes on their first upload. Preserve that public mutation at
@@ -335,19 +349,15 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           // including edited components outside the requested component span.
           record.rangeItemSize = source.rangeItemSize;
         }
-        // Dynamic usage requests a fresh read even at the same version, often
-        // once for shadows and again for color. Share a capture only after
-        // proving every byte still matches at this upload point.
-        if (!first && !ranges.length && source.usage === three.DynamicDrawUsage &&
-            source.array instanceof Float32Array && source.array.byteLength >= 16 * 1024) {
-          const last = record.generation.array;
-          const prev = new Int32Array(last.buffer, last.byteOffset, last.length);
-          const next = new Int32Array(source.array.buffer, source.array.byteOffset, source.array.length);
-          if (firstChangedWord(prev, next, 0, next.length) === next.length) {
-            record.version = source.owner.version;
-            record.renderId = renderId;
-            continue;
-          }
+        if (!first && !source.ranges && sameDynamicImage(source, record, ranges)) {
+          record.version = source.owner.version;
+          record.renderId = renderId;
+          continue;
+        }
+        // Evict only superseded views. Accepted leases keep their own bytes.
+        if (!first) for (const state of record.geometries) for (const [key, view] of state.variants) {
+          if (!view.generations.has(record.generation)) continue;
+          state.variants.delete(key); dropView(view);
         }
         const array = first || ranges.length === 0 ? source.array.slice() : record.generation.array.slice();
         if (!first && ranges.length) {

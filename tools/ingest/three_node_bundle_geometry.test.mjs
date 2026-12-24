@@ -178,6 +178,7 @@ test('dynamic shadow and color captures share only identical float images, inclu
   words[20] = 0x7fc00001;
   source.setAttribute('position', position);
   const a = owner.capture(source, 1), b = owner.capture(source, 2);
+  assert.equal(b.geometry, a.geometry);
   assert.ok(a.geometry.attributes.position.array === b.geometry.attributes.position.array);
   assert.equal(b.takeUploadedBytes(), 0);
   assert.equal(owner.diagnostics.allocatedBytes, array.byteLength);
@@ -194,6 +195,41 @@ test('dynamic shadow and color captures share only identical float images, inclu
   assert.equal(e.geometry.attributes.position.array[1], 0);
   assert.deepEqual(position.updateRanges, []);
   for (const packet of [a, b, c, d, e]) packet.release();
+});
+
+test('identical dynamic captures fit one generation and a changed image waits for a new render', t => {
+  const array = new Float32Array(3 * 8192);
+  const owner = histories(t, {maxBytes: array.byteLength});
+  const position = new T.BufferAttribute(array, 3).setUsage(T.DynamicDrawUsage);
+  const source = geometry().setAttribute('position', position);
+  const a = owner.capture(source, 1, ['position']);
+  position.needsUpdate = true;
+  const b = owner.capture(source, 2, ['position']);
+  assert.equal(b.geometry, a.geometry);
+  assert.equal(b.takeUploadedBytes(), 0);
+  array[3] = -0;
+  const c = owner.capture(source, 2, ['position']);
+  assert.equal(c.geometry, b.geometry);
+  assert.equal(c.geometry.attributes.position.array[3], 0);
+  assert.throws(() => owner.capture(source, 3, ['position']), {code: 'THREE_NODE_BUNDLE_GEOMETRY_LIMIT'});
+  array[3] = 0;
+  const d = owner.capture(source, 3);
+  assert.equal(d.geometry, a.geometry);
+  for (const packet of [a, b, c, d]) packet.release();
+});
+
+test('an earlier range hook can change the next dynamic image before its upload', t => {
+  const owner = histories(t), source = geometry(), position = source.attributes.position;
+  const normal = new T.BufferAttribute(new Float32Array(3 * 8192), 3).setUsage(T.DynamicDrawUsage);
+  source.setAttribute('normal', normal);
+  const first = owner.capture(source, 1);
+  position.needsUpdate = true;
+  position.addUpdateRange(0, 1);
+  position.clearUpdateRanges = () => { position.updateRanges.length = 0; normal.array[0] = 7; };
+  const second = owner.capture(source, 2);
+  assert.equal(first.geometry.attributes.normal.array[0], 0);
+  assert.equal(second.geometry.attributes.normal.array[0], 7);
+  first.release(); second.release();
 });
 
 test('selected native inputs leave unused attributes and their pending ranges fresh until first use', t => {

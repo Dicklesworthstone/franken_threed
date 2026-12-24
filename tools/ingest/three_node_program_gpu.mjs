@@ -527,12 +527,12 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       // Views of one side also share object data. The arena compares the
       // actual bytes, so a changed camera index or object gets a new slice.
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms || cameraViews) : null;
+      if (group.arenaLayout) return packet;
       // Only the integer offsets repeat. Every use still stages its own bytes
       // and resolves the bind group against the selected page and resources.
       if (group.dynamicCount && group.offsets[0] !== packet.offset)
         group.offsets = Object.freeze(Array(group.dynamicCount).fill(packet.offset));
       const offsets = group.offsets;
-      if (group.arenaLayout) return {...packet, offsets};
       // Uniform-only layouts have fixed member ranges for this record. A
       // previous preparation is usable across frames while the arena page,
       // any baked-in base and the bounded resource-cache entry all survive.

@@ -409,6 +409,33 @@ test('external page allocator receives validated growth and owns stable draw off
   assert.equal(planner.created, 1); arena.dispose(); assert.equal(planner.disposed, 1);
 });
 
+test('uniform slice addresses stay stable across byte updates but never across pages or layouts', async t => {
+  const f = fixture(t, {maxDraws: 3, maxBufferSize: 512}), arena = f.arena();
+  const block = await arena.register(16), packed = await arena.registerPacket(16), wide = await arena.registerPacket(32);
+  const bytes = new Uint8Array(16).fill(3);
+  const first = arena.stage(block, bytes), middle = arena.stage(block, bytes), last = arena.stage(block, bytes);
+  arena.write();
+  assert.equal(first.offset, last.offset);
+  assert.notEqual(first.resource.buffer, last.resource.buffer);
+  assert.deepEqual(middle.offsets, [256]);
+  for (const item of [first, first.offsets, first.resource]) assert.ok(Object.isFrozen(item));
+  arena.begin();
+  assert.equal(arena.stage(block, bytes.fill(9), true), first);
+  assert.equal(arena.stage(block, bytes, true), first);
+  const moved = arena.stage(block, bytes.fill(11));
+  arena.write();
+  assert.equal(first.resource.buffer.bytes[0], 9);
+  assert.equal(moved.offset, 256);
+  assert.equal(moved.resource.buffer.bytes[256], 11);
+  assert.equal(last.resource.buffer.bytes[0], 3);
+  arena.begin();
+  const other = arena.stage(packed, bytes);
+  assert.equal(other.group, null);
+  assert.notEqual(other, first);
+  arena.write(); arena.begin();
+  assert.equal(arena.stage(wide, new Uint8Array(32)).resource.size, 32);
+});
+
 test('shared byte-identical packets reuse Rust slices and changed bytes reserve another range', async t => {
   const f = fixture(t), planner = externalAllocator([[0, 0], [0, 256], [0, 512]]);
   const arena = f.arena({createUniformPageAllocator: planner.factory}), binding = await arena.registerPacket(16);

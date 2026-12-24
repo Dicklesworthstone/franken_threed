@@ -39,7 +39,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
     limit('Invalid program uniform arena capacity or alignment');
   if (createUniformPageAllocator !== null && typeof createUniformPageAllocator !== 'function')
     fail('ANIMATION_RENDER_OPTIONS', 'Uniform page allocator must be a factory');
-  const pages = [], resources = new Set(), bindings = new Map();
+  const pages = [], resources = new Set(), bindings = new Map(), slices = [];
   const preparedLayouts = new Map();
   let reserved = initialDraws, largestPacket = 0, drawCapacity = 0;
   let lastShared = null, allocator = null, runEnd = 0, runLimit = maxDraws;
@@ -58,7 +58,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
     stoppedError = reason;
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     rejectStopped(reason);
-    pages.length = 0; bindings.clear(); preparedLayouts.clear(); lastShared = null;
+    pages.length = slices.length = 0; bindings.clear(); preparedLayouts.clear(); lastShared = null;
     for (const page of resources) destroy(page);
     const previousAllocator = allocator; allocator = null;
     previousAllocator?.dispose();
@@ -275,9 +275,8 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       // camera/render packet, even if it was captured independently per draw.
       // A callback changing its bytes selects a fresh offset immediately.
       if (shared && lastShared?.binding === binding && samePacket(lastShared.page, lastShared.offset, bytes)) {
-        const {page, offset} = lastShared;
         draws++;
-        return {group: binding.packet ? null : binding.groups.get(page), offset, resource: {buffer: page.buffer, size: binding.size}};
+        return lastShared.slice;
       }
       let page = null, offset;
       if (allocator) {
@@ -313,12 +312,21 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
         page.dirtyStart = Math.min(page.dirtyStart, start);
         page.dirtyEnd = end;
       }
-      if (shared) lastShared = {binding, page, offset};
+      // Reuse only the address description, after staging the actual bytes.
+      // One slot per draw bounds retention even when the layout changes.
+      // Standalone blocks always have one dynamic offset. Packed groups own
+      // their member offsets in the caller.
+      const group = binding.packet ? null : binding.groups.get(page);
+      let slice = slices[draws];
+      if (!slice || slice.offset !== offset || slice.resource.buffer !== page.buffer ||
+          slice.resource.size !== binding.size || slice.group !== group) {
+        const resource = Object.freeze({buffer: page.buffer, size: binding.size});
+        slice = slices[draws] = Object.freeze(binding.packet ? {group, offset, resource} :
+          {group, offset, resource, offsets: Object.freeze([offset])});
+      }
+      if (shared) lastShared = {binding, page, offset, slice};
       page.used = end; draws++;
-      // Borrowed buffer metadata lets native source layouts combine this
-      // arena slice with texture/sampler bindings without owning another arena.
-      return {group: binding.packet ? null : binding.groups.get(page), offset,
-        resource: {buffer: page.buffer, size: binding.size}};
+      return slice;
     },
     begin() {
       live(); allocator?.begin(); draws = 0; lastShared = null; runEnd = 0;
