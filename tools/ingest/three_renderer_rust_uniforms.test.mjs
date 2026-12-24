@@ -240,6 +240,13 @@ test('the browser runtime negotiates before issuing and drains cancelled device 
   }})};
   const before = wasm.pump_turns();
   const f = fixture(t, 'node', runtime, {gpu, rustDevice: true});
+  f.device.destroy = () => destroyed.push('current');
+  await f.renderer.init();
+  assert.equal(f.renderer.backend.device, f.device);
+  assert.equal(f.renderer.info.f3d.devicePreparation, undefined);
+  await f.renderer.dispose();
+  assert.equal(wasm.pump_turns(), before, 'borrowing the device must not schedule a device request');
+  assert.deepEqual(destroyed, []);
   const make = options => {
     const renderer = new f.Renderer({canvas: f.canvas, ...options});
     t.after(() => renderer.dispose());
@@ -255,7 +262,6 @@ test('the browser runtime negotiates before issuing and drains cancelled device 
   await started.promise;
   const suspended = wasm.pump_turns();
   assert.ok(suspended > before);
-  f.device.destroy = () => destroyed.push('current');
   const replacement = make({requiredLimits: limits}), ready = replacement.init();
   await first.dispose();
   await cancelled;
