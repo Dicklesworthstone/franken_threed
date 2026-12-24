@@ -120,17 +120,19 @@ function readH1Updates() {
   }
 }
 
-async function checkRuntime(webgpu) {
+function readH1Runtime() {
+  const renderer = window.observedRenderer;
+  const loads = performance.getEntriesByType('resource').filter(e =>
+    new URL(e.name).pathname.endsWith('/f3d_runtime_bg.wasm')).length;
+  const runtime = [...window.observedCores][0]?.exports;
+  return {routed: !!renderer.isF3DRenderer, core: renderer.info.f3d?.rustCore, loads, instances: window.observedCores.size,
+    hasDeviceTask: typeof runtime?.f3d_request_device === 'function',
+    preparation: renderer.info.f3d?.devicePreparation, turns: runtime?.pump_turns?.()};
+}
+
+async function checkRuntime(webgpu, sample) {
   const expectsCore = webgpu && !!rustPackage;
-  const observed = await chrome.evaluate(`(() => {
-    const renderer = window.observedRenderer;
-    const loads = performance.getEntriesByType('resource').filter(e =>
-      new URL(e.name).pathname.endsWith('/f3d_runtime_bg.wasm')).length;
-    const runtime = [...window.observedCores][0]?.exports;
-    return {routed: !!renderer.isF3DRenderer, core: renderer.info.f3d?.rustCore, loads, instances: window.observedCores.size,
-      hasDeviceTask: typeof runtime?.f3d_request_device === 'function',
-      preparation: renderer.info.f3d?.devicePreparation, turns: runtime?.pump_turns?.()};
-  })()`);
+  const observed = sample ?? await chrome.evaluate(`(${readH1Runtime})()`);
   assert.equal(observed.routed, webgpu);
   assert.equal(observed.loads, expectsCore && !packedH1 ? 1 : 0);
   assert.equal(observed.instances, expectsCore ? 1 : 0);
@@ -145,22 +147,29 @@ async function checkRuntime(webgpu) {
   assert.ok(observed.core.wasmCalls > 0 && observed.core.allocations > 0);
 }
 
+function frameStats(data) {
+  let sum = 0, square = 0, warm = 0;
+  const samples = [];
+  for (let i = 0; i < data.length; i += 4) {
+    const value = (data[i] + data[i + 1] + data[i + 2]) / 3;
+    sum += value; square += value * value;
+    if ((i / 4) % 4001 === 0) samples.push(value);
+    if (data[i] > data[i + 2] + 15) warm++;
+  }
+  const n = data.length / 4, mean = sum / n;
+  return {mean, deviation: Math.sqrt(square / n - mean * mean), warm: warm / n, samples};
+}
+
+function moved(first, next) {
+  return next.samples.filter((x, i) => Math.abs(x - first.samples[i]) > 10).length > first.samples.length * 0.05;
+}
+
 // Read the native canvas after the application's own animation callback.
 async function frame(step, backend = 'webgpu', ready = () => true) {
   const image = await waitFor(step, `new Promise(resolve => requestAnimationFrame(resolve)).then(() => {
     const canvas = document.querySelector('canvas');
     if (!canvas) return null;
-    const {data} = (${captureCanvasPixels.toString()})(canvas);
-    let sum = 0, square = 0, warm = 0;
-    const samples = [];
-    for (let i = 0; i < data.length; i += 4) {
-      const value = (data[i] + data[i + 1] + data[i + 2]) / 3;
-      sum += value; square += value * value;
-      if ((i / 4) % 4001 === 0) samples.push(value);
-      if (data[i] > data[i + 2] + 15) warm++;
-    }
-    const n = data.length / 4, mean = sum / n;
-    return {mean, deviation: Math.sqrt(square / n - mean * mean), warm: warm / n, samples};
+    return (${frameStats})((${captureCanvasPixels})(canvas).data);
   })`, value => value?.deviation > 5 && ready(value));
   assert.ok(await chrome.evaluate(`!!document.querySelector('canvas').getContext('${backend}')`), step + ' backend');
   return image;
@@ -237,6 +246,25 @@ async function toggle(name, reload = true) {
   if (reload) await waitFor(name, `performance.timeOrigin !== ${origin} && document.readyState === 'complete'`);
 }
 
+function checkH1Motion(before, moving) {
+  assert.ok(moving.version > before.version && moving.angle !== before.angle);
+  assert.ok(moving.rustObjects >= before.rustObjects + 4000);
+  if (rustExports.has('f3d_update_automatic_transforms')) {
+    const automatic = frame => frame.roots.reduce((n, r) => n + (r.rustAutomaticObjects ?? 0), 0);
+    assert.ok(automatic(moving) - automatic(before) >= 4000, 'dynamic H1 must publish the compact Rust subtree');
+  }
+  assert.ok(moving.roots.some(r => r.implementationOwner === 'rust-wasm-f3d-scene'));
+  // Each source update requests exactly one upload after both generated
+  // loops. Neither a rendered frame nor a Rust allocation proves they ran.
+  const updatesRun = moving.version - before.version;
+  assert.equal(moving.rotations.objects - before.rotations.objects, 4000 * updatesRun);
+  assert.equal(moving.matrices.instances - before.matrices.instances, 10 * updatesRun);
+  for (const loop of ['rotations', 'matrices']) {
+    assert.ok(moving[loop].wasmCalls > before[loop].wasmCalls);
+    assert.equal(moving[loop].fallbackCalls, before[loop].fallbackCalls);
+  }
+}
+
 test('Inspector switches real WebGPU bundle replay to direct drawing', async t => {
   await open(await serve(t, bundles), false, observeH1);
   const first = await frame('bundle scene');
@@ -261,23 +289,9 @@ test('Inspector switches real WebGPU bundle replay to direct drawing', async t =
   if (rustPackage) {
     const moving = await waitFor('Rust transform publications after dynamic toggle', updates, value =>
       value?.version > before.version && value.angle !== before.angle && value.rustObjects >= before.rustObjects + 4000);
-    if (rustExports.has('f3d_update_automatic_transforms')) {
-      const automatic = frame => frame.roots.reduce((n, r) => n + (r.rustAutomaticObjects ?? 0), 0);
-      assert.ok(automatic(moving) - automatic(before) >= 4000, 'dynamic H1 must publish the compact Rust subtree');
-    }
-    assert.ok(moving.roots.some(r => r.implementationOwner === 'rust-wasm-f3d-scene'));
-    // Each source update requests exactly one upload after both generated
-    // loops. Neither a rendered frame nor a Rust allocation proves they ran.
-    const updatesRun = moving.version - before.version;
-    assert.equal(moving.rotations.objects - before.rotations.objects, 4000 * updatesRun);
-    assert.equal(moving.matrices.instances - before.matrices.instances, 10 * updatesRun);
-    for (const loop of ['rotations', 'matrices']) {
-      assert.ok(moving[loop].wasmCalls > before[loop].wasmCalls);
-      assert.equal(moving[loop].fallbackCalls, before[loop].fallbackCalls);
-    }
+    checkH1Motion(before, moving);
   }
-  await frame('moving bundle scene', 'webgpu', next =>
-    next.samples.filter((x, i) => Math.abs(x - first.samples[i]) > 10).length > first.samples.length * 0.05);
+  await frame('moving bundle scene', 'webgpu', next => moved(first, next));
   await toggle('render bundle');
   await frame('unbundled scene');
   assert.match(await chrome.evaluate('location.search'), /renderBundle=false/);
@@ -303,4 +317,131 @@ test('saved Inspector choice forces native WebGL across reload then returns to W
   await toggle('force webgl');
   await frame('restored WebGPU');
   await checkRuntime(true);
+});
+
+// Same-origin frame keeps the test alive across real Inspector navigations in
+// Safari. The CLI document gets the same startup observer as the Chrome lane.
+async function safariInspector(frame, control, pixels, stats, moved) {
+  const win = frame.contentWindow, samples = [], errors = [];
+  window.addEventListener('message', e => { if (e.source === win && e.origin === location.origin) errors.push(e.data); });
+  const wait = async (label, ready, target = window) => {
+    const limit = Date.now() + 30000;
+    do {
+      if (errors.length) throw Error(String(errors[0]));
+      await new Promise(resolve => target.requestAnimationFrame(resolve));
+      if (await ready()) return;
+    } while (Date.now() < limit);
+    throw Error(label + ' timed out at ' + win.location.href);
+  };
+  const click = name => control(win.document, name).checkbox.click();
+  async function readGPU(texture) {
+    // Safari drawImage can return an empty copy of a live WebGPU canvas.
+    // The production canvas already permits COPY_SRC. Do not reconfigure it.
+    const {width, height, format} = texture;
+    if (!['rgba8unorm', 'bgra8unorm'].includes(format)) throw Error('Unexpected canvas format ' + format);
+    const device = win.observedRenderer._device, bytesPerRow = Math.ceil(width / 64) * 256;
+    const buffer = device.createBuffer({usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, size: bytesPerRow * height});
+    try {
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToBuffer({texture}, {buffer, bytesPerRow}, [width, height]);
+      device.queue.submit([encoder.finish()]);
+      await buffer.mapAsync(GPUMapMode.READ);
+      const raw = new Uint8Array(buffer.getMappedRange()), data = new Uint8Array(width * height * 4);
+      for (let y = 0; y < height; y++) data.set(raw.subarray(y*bytesPerRow, y*bytesPerRow + 4*width), y*4*width);
+      return data;
+    } finally { buffer.destroy(); }
+  }
+  function capture(gpu) {
+    // Borrow the exact texture acquired by the application. Asking for a
+    // texture in a later callback can create a fresh, empty drawable.
+    return new Promise(resolve => {
+      const acquire = gpu.getCurrentTexture;
+      gpu.getCurrentTexture = function() {
+        const texture = acquire.call(this);
+        gpu.getCurrentTexture = acquire;
+        queueMicrotask(() => resolve(readGPU(texture).then(stats)));
+        return texture;
+      };
+    });
+  }
+  async function visit(action, method) {
+    const prior = win.document;
+    action();
+    await wait('navigation', () => win.document !== prior && win.document.readyState === 'complete' && win.observedRenderer);
+    const proto = method ? win.GPURenderPassEncoder.prototype : win.WebGL2RenderingContext.prototype;
+    const key = method || 'drawElements', native = proto[key];
+    let calls = 0;
+    proto[key] = function(...args) {
+      const result = Reflect.apply(native, this, args);
+      if (key !== 'executeBundles' || args[0].length) calls++;
+      return result;
+    };
+    // Parent rAF can run before the child's first draw of a new frame.
+    // Read before presentation discards the child's drawing buffer.
+    await wait(key, () => calls >= (key === 'executeBundles' ? 2 : 100), win);
+    const canvas = win.observedRenderer.domElement;
+    const gpu = method && canvas.getContext('webgpu');
+    const context = method ? !!gpu : canvas.getContext('webgl2') instanceof win.WebGL2RenderingContext;
+    const image = method ? await capture(gpu) : stats(pixels(canvas).data);
+    samples.push({key, calls, context, deviation: image.deviation,
+      search: win.location.search, runtime: win.readH1Runtime()});
+    return {image, gpu};
+  }
+  const {image, gpu} = await visit(() => frame.src = '/app', 'executeBundles');
+  const before = win.readH1Updates();
+  click('dynamic');
+  await wait('dynamic', async () => {
+    if (win.readH1Updates().version <= before.version) return false;
+    const next = await capture(gpu);
+    return next.deviation > 5 && moved(image, next);
+  });
+  const moving = win.readH1Updates();
+  await visit(() => click('render bundle'), 'drawIndexed');
+  await visit(() => frame.src = '/app?backend=webgpu&count=128', 'executeBundles');
+  await visit(() => click('force webgl'));
+  await visit(() => win.location.reload());
+  await visit(() => click('force webgl'), 'executeBundles');
+  return {samples, before, moving, errors};
+}
+
+if (process.env.F3D_TEST_H1_SAFARI === '1') test('Safari packed H1 Inspector and native reload', async t => {
+  assert.ok(packedH1 && rustPackage, 'set F3D_TEST_H1_HTML and F3D_TEST_RUNTIME_PACKAGE');
+  const {runBrowser} = await import('../webgpu_renderer/offscreen_lane_validate.mjs');
+  const {createServer} = await import('node:http');
+  const result = Promise.withResolvers();
+  const app = fs.readFileSync(packedH1, 'utf8').replace('<head>', () => `<head><script>
+    (${observeH1})(); ${readH1Updates} ${readH1Runtime}
+    addEventListener('error', e => parent.postMessage(e.message, location.origin));
+    addEventListener('unhandledrejection', e => parent.postMessage(String(e.reason), location.origin));
+    </script>`);
+  const server = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/result') {
+      let body = '';
+      req.setEncoding('utf8').on('data', c => body += c).on('end', () => { res.end(); result.resolve(body); });
+    } else if (req.url === '/') {
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.end(`<!doctype html><iframe width="800" height="480"></iframe><script>
+        (${safariInspector})(document.querySelector('iframe'), ${findInspectorControl}, ${captureCanvasPixels}, ${frameStats}, ${moved})
+          .catch(e => ({error:String(e), stack:e.stack})).then(x => fetch('/result',{method:'POST',body:JSON.stringify(x)}));
+        </script>`);
+    } else if (req.url.split('?')[0] === '/app') res.writeHead(200, {'Content-Type':'text/html; charset=utf-8'}).end(app);
+    else { res.statusCode = 404; res.end(); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port + '/';
+  t.after(() => {
+    server.close(); server.closeAllConnections();
+    spawnSync('osascript', ['-e', `tell application "Safari" to close (every tab of every window whose URL is "${url}")`]);
+  });
+  const report = JSON.parse(await runBrowser('safari', url, result.promise));
+  t.diagnostic(JSON.stringify(report));
+  assert.ifError(report.error);
+  assert.deepEqual(report.errors, []);
+  checkH1Motion(report.before, report.moving);
+  assert.match(report.samples[1].search, /renderBundle=false&count=4000/);
+  for (const [i, sample] of report.samples.entries()) {
+    assert.ok(sample.context && sample.deviation > 5, sample.key);
+    if (i >= 2) assert.equal(sample.search, '?backend=webgpu&count=128');
+    await checkRuntime(i !== 3 && i !== 4, sample.runtime);
+  }
 });
