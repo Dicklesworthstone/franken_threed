@@ -763,10 +763,16 @@ function createResidency(device, geometry, {
     // A fresh private buffer and its shadow both start at positive zero.
     // A failed callback may leave version -1 *after* a write, so distinguish
     // that retry from first use by the physical write revision.
+    let from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT;
     if (sceneOwnedBuffers && fullUpload && !record.shadowStale && (record.version >= 0 || record.revision === 0) &&
-        array instanceof Float32Array && array.byteLength >= 64 * 1024) {
-      const next = new Int32Array(array.buffer, array.byteOffset, array.length);
-      const previous = new Int32Array(record.shadow.buffer, 0, array.length);
+        (array instanceof Float32Array && array.byteLength >= 64 * 1024 ||
+         (array instanceof Uint32Array || array instanceof Uint16Array) && array.byteLength >= 16 * 1024 &&
+         ((array.byteOffset | array.byteLength) & 3) === 0)) {
+      // Two narrow indices share a queue word. Misaligned or padded views
+      // retain the ordinary byte path so comparisons cannot cross the view.
+      const next = new Int32Array(array.buffer, array.byteOffset, array.byteLength / 4);
+      const previous = new Int32Array(record.shadow.buffer, 0, next.length);
+      end = next.length;
       // Compare exact 32-bit representations (preserving signed zeros and NaN
       // payloads) in unrolled int32 chunks to avoid scalar Uint32 boxing.
       // Only trim the edges, leaving at most one write per full upload.
@@ -775,9 +781,9 @@ function createResidency(device, geometry, {
         (next[end - 5] ^ previous[end - 5]) | (next[end - 6] ^ previous[end - 6]) |
         (next[end - 7] ^ previous[end - 7]) | (next[end - 8] ^ previous[end - 8])) === 0) end -= 8;
       while (start < end && next[end - 1] === previous[end - 1]) end--;
-      start = firstChangedWord(previous, next, start, end);
+      from = firstChangedWord(previous, next, start, end) * 4;
+      to = end * 4;
     }
-    const from = start * array.BYTES_PER_ELEMENT, to = end * array.BYTES_PER_ELEMENT;
     if (to === from) return;
     // The scene's immutable CPU generation already contains the full accepted
     // image, including stale gaps. Even after trimming equal edges, it can be

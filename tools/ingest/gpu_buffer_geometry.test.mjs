@@ -307,6 +307,37 @@ test('shared WebGL history sends sparse edits to a current buffer and repairs a 
   first.dispose(); second.dispose(); history.dispose();
 });
 
+test('private dynamic index uploads retain stale neighbors and notify on identical full requests', t => {
+  for (const Type of [Uint16Array, Uint32Array]) {
+    const d = geometryDevice(), g = geometry();
+    const array = new Type(12290).subarray(2);
+    array.set([0, 1, 2]);
+    let calls = 0;
+    g.setIndex(new BufferAttribute(array, 1).onUpload(() => calls++));
+    g.setDrawRange(0, 3);
+    const gpu = createGpuBufferGeometry(d, g, {sceneOwnedBuffers: true});
+    t.after(() => gpu.dispose());
+    const update = () => { g.index.needsUpdate = true; gpu.update(); };
+    d.writes.length = 0;
+    update();
+    assert.equal(d.writes.length, 0);
+    assert.equal(calls, 2);
+    array[101] = 1;
+    update();
+    const offset = 101 * array.BYTES_PER_ELEMENT & ~3;
+    assert.deepEqual(d.writes.map(w => [w.offset, w.input.byteLength]), [[offset, 4]]);
+    array[101] = 2;
+    array[100] = 1;
+    g.index.addUpdateRange(100, 1);
+    update();
+    const resident = new Type(bufferGeometrySnapshot(gpu, d).indexBuffer.data);
+    assert.deepEqual([resident[100], resident[101]], [1, 1]);
+    update();
+    assert.equal(resident[101], 2);
+    assert.equal(calls, 5);
+  }
+});
+
 test('Uint16 partial uploads fill alignment gaps from GPU history, not CPU arrays',async()=>{
   const d=geometryDevice(),g=geometry(),o=geometry(),gl=glReplica();
   g.setIndex(attribute([0,1,2,0,2,1],1,Uint16Array));o.setIndex(attribute([0,1,2,0,2,1],1,Uint16Array));

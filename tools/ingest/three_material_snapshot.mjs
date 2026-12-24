@@ -134,6 +134,27 @@ function makeValueCopier(three, claim) {
   return copyValue;
 }
 
+function copyMaterialState(material, materials, claim, copyValue) {
+  const descriptors = Object.getOwnPropertyDescriptors(material);
+  const keys = Object.keys(descriptors);
+  claim(keys.length);
+  const prototype = Object.getPrototypeOf(material);
+  // Install ordinary fields with stores while the snapshot has no inherited
+  // setters (including __proto__). Preserve accessors and attribute flags.
+  const state = Object.create(null);
+  materials.set(material, state);
+  for (const key of keys) {
+    const d = descriptors[key];
+    if (Object.hasOwn(d, 'value')) {
+      if (key !== 'userData') d.value = copyValue(d.value);
+      if (d.writable && d.enumerable && d.configurable) { state[key] = d.value; continue; }
+    }
+    Object.defineProperty(state, key, d);
+  }
+  for (const key of Object.getOwnPropertySymbols(descriptors)) Object.defineProperty(state, key, descriptors[key]);
+  Object.setPrototypeOf(state, prototype);
+}
+
 function captureSelections(three, root, {camera, overrideMaterial, exclusions, allowInstances, allowDeformations, allowLod, allowEmpty, lodSource, copyMaterialValues = false, maxNodes, maxMaterials, maxValues}) {
   const materials = new Map(), objects = new Map(), seen = new Set(), instances = new Set(), lods = new Set(), stack = [root];
   let values = 0;
@@ -246,13 +267,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     if (!ordinaryMaterial(material)) return false;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
     if (copyValue && data(material, 'isShaderMaterial') !== true) {
-      const descriptors = Object.getOwnPropertyDescriptors(material);
-      claim(Object.keys(descriptors).length);
-      const state = Object.create(Object.getPrototypeOf(material));
-      materials.set(material, state);
-      for (const [key, descriptor] of Object.entries(descriptors))
-        if (key !== 'userData' && Object.hasOwn(descriptor, 'value')) descriptor.value = copyValue(descriptor.value);
-      Object.defineProperties(state, descriptors);
+      copyMaterialState(material, materials, claim, copyValue);
     } else {
       claim(1); materials.set(material, material);
     }
@@ -544,15 +559,7 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
   const captureMaterial = material => {
     if (material === null || typeof material !== 'object' || materials.has(material)) return;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
-    const descriptors = Object.getOwnPropertyDescriptors(material);
-    claim(Object.keys(descriptors).length);
-    const state = Object.create(Object.getPrototypeOf(material));
-    materials.set(material, state);
-    for (const [key, descriptor] of Object.entries(descriptors))
-      if (key !== 'userData' && Object.hasOwn(descriptor, 'value')) descriptor.value = copyValue(descriptor.value);
-    // Accessor descriptors remain descriptors. The fixed mapper rejects custom
-    // material accessors before reading them, exactly as it does for the source.
-    Object.defineProperties(state, descriptors);
+    copyMaterialState(material, materials, claim, copyValue);
   };
   while (stack.length) {
     const object = stack.pop();

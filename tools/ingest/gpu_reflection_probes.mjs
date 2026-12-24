@@ -32,7 +32,7 @@
  *   - Records `isParity: false, allowParityBenchmarkClaim: false`.
  */
 import { createVisualBindings } from './gpu_visual_bindings.mjs';
-import { probeVertexBounds, probeFaceMask } from './gpu_probe_gi.mjs';
+import { probeVertexBounds, probeDrawFaces, drawProbeFace } from './gpu_probe_gi.mjs';
 import { GBUFFER_PACKING_WGSL } from './gpu_gbuffer.mjs';
 import { BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL } from './gpu_xegtao.mjs';
 
@@ -1119,15 +1119,21 @@ export async function createGpuReflectionProbeSystem(device, {
       entry.submission = entry.submission?.submitted ? submission : null;
     return entry;
   }
-  function uploadPacked(buffer, data, previous) {
-    // Both packers own the entire aligned array. Retain those exact words
-    // rather than the public attribute, which can change between passes.
-    const words = new Int32Array(data.buffer);
+  function uploadPacked(buffer, data, previous, borrowed = false) {
+    // A naturally aligned index stream can be compared in place. Only retain
+    // private words: the application can change its array between passes.
+    let words = new Int32Array(data.buffer, data.byteOffset, data.byteLength / 4);
     let first = 0, end = words.length;
     if (previous && previous.length === end) {
+      while (end >= 8 && ((previous[end - 1] ^ words[end - 1]) | (previous[end - 2] ^ words[end - 2]) |
+        (previous[end - 3] ^ words[end - 3]) | (previous[end - 4] ^ words[end - 4]) |
+        (previous[end - 5] ^ words[end - 5]) | (previous[end - 6] ^ words[end - 6]) |
+        (previous[end - 7] ^ words[end - 7]) | (previous[end - 8] ^ words[end - 8])) === 0) end -= 8;
       while (end > 0 && previous[end - 1] === words[end - 1]) end--;
+      if (!end) return previous;
       while (first < end && previous[first] === words[first]) first++;
     }
+    if (borrowed) words = words.slice();
     if (first < end) device.queue.writeBuffer(buffer, first * 4, words, first, end - first);
     return words;
   }
@@ -1162,7 +1168,14 @@ export async function createGpuReflectionProbeSystem(device, {
     const uStride = uv?.itemSize || 2;
     const hasNormGetter = Boolean(norm && typeof norm.getX === 'function');
     const hasUvGetter = Boolean(uv && typeof uv.getX === 'function');
-    for (let i = 0; i < vCount; i++) {
+    if (pArr && nArr && !uv && pStride === 3 && nStride === 3 &&
+        pArr.length >= vCount * 3 && nArr.length >= vCount * 3) {
+      // Contiguous XYZ and normal streams. The fresh array already has zero UVs.
+      for (let i = 0, o = 0; i < vCount * 3; i += 3, o += 8) {
+        packed[o] = pArr[i]; packed[o + 1] = pArr[i + 1]; packed[o + 2] = pArr[i + 2];
+        packed[o + 3] = nArr[i]; packed[o + 4] = nArr[i + 1]; packed[o + 5] = nArr[i + 2];
+      }
+    } else for (let i = 0; i < vCount; i++) {
       const o = i * 8;
       if (posFast) {
         packed[o] = pArr[i * pStride] ?? 0;
@@ -1230,15 +1243,21 @@ export async function createGpuReflectionProbeSystem(device, {
         : (rawIdx instanceof Uint16Array ? rawIdx : Uint16Array.from(rawIdx));
       const padBytes = Math.ceil(src.byteLength / 4) * 4;
       ibuf = reuse ? prev.ibuf : device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
-      const padded = new Uint8Array(padBytes);
-      padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
-      indices = uploadPacked(ibuf, padded, reuse && prev.indices);
+      if (reuse && prev.indices && src.byteLength === padBytes && !(src.byteOffset & 3) &&
+          src.buffer instanceof ArrayBuffer && !src.buffer.resizable) {
+        indices = uploadPacked(ibuf, src, prev.indices, true);
+      } else {
+        const padded = new Uint8Array(padBytes);
+        padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
+        indices = uploadPacked(ibuf, padded, reuse && prev.indices);
+      }
       ownedGeoBufs.add(ibuf);
       count = idx.count;
     }
     const indexView = indices && (idxIsU32 ? new Uint32Array(indices.buffer) : new Uint16Array(indices.buffer));
     const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission,
-      bounds: probeVertexBounds(packed, indexView, count) };
+      bounds: probeVertexBounds(packed, indexView, count,
+        reuse && indices === prev.indices && count === prev.count ? prev.bounds : null) };
     if (submission && entry.bytes <= MAX_GEO_CACHE_BYTES) {
       entry.vertices = vertices;
       entry.indices = indices;
@@ -1457,7 +1476,7 @@ export async function createGpuReflectionProbeSystem(device, {
         const pr = activeProbes[pIdx];
         for (const dr of preparedDraws) {
           dr.faces = shouldExcludeEnclosingHeroMesh(dr.worldSphere, pr.position, pr.boxMin, pr.boxMax) ? 0 :
-            probeFaceMask(dr.gpuGeo.bounds, drawUpload, dr.drawIndex * 64, pr.position);
+            probeDrawFaces(dr, drawUpload, pr.position);
         }
         // 1. Capture 6 cubemap faces into transient `srcCubeTex` mip 0
         for (let f = 0; f < 6; f++) {
@@ -1478,18 +1497,7 @@ export async function createGpuReflectionProbeSystem(device, {
           });
           rp.setPipeline(capPipe);
           rp.setBindGroup(0, faceBg, [(pIdx * 6 + f) * 256]);
-          for (let di = 0; di < preparedDraws.length; di++) {
-            const dr = preparedDraws[di];
-            if (!(dr.faces & (1 << f))) continue;
-            rp.setBindGroup(1, dr.bg, [dr.drawIndex * 256]);
-            rp.setVertexBuffer(0, dr.gpuGeo.vbuf);
-            if (dr.gpuGeo.ibuf) {
-              rp.setIndexBuffer(dr.gpuGeo.ibuf, dr.gpuGeo.indexFormat);
-              rp.drawIndexed(dr.drawCount, 1, dr.drawFirst);
-            } else {
-              rp.draw(dr.drawCount, 1, dr.drawFirst);
-            }
-          }
+          for (const dr of preparedDraws) drawProbeFace(rp, dr, f);
           rp.end();
           passes += 1;
         }

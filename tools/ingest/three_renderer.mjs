@@ -309,7 +309,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
   let firstAdapter = classOptions.firstAdapter, NodePMREMGenerator;
   const {gpu: defaultGpu, maxDraws = 16384, maxBindings = 16384, scene: sceneLimits = {}, exactBackend = null,
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
-    nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling = true, wasm: suppliedWasm = null,
+    nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling, wasm: suppliedWasm = null,
     loadRustCore = null, loadVisualWasm = null, requireRustWasm = false, webglFramebufferCopy = false} = classOptions;
   if (typeof skyBackdrop !== 'boolean') fail('OPTIONS', 'Expected boolean skyBackdrop');
   if (autoIbl !== undefined && !['auto', 'none', 'studio-softbox', 'sky-dome', 'twilight', 'nocturnal'].includes(autoIbl))
@@ -706,6 +706,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
               // (deformation/instance) stay the scene owner's defaults and bound memory.
               maxGeometries: maxBindings, maxDeformedMeshes: Math.min(maxBindings, 4096), maxInstanceMeshes: Math.min(maxBindings, 4096),
               ...sceneLimits,
+              autoHiZ: hizCulling === undefined,
               // Source renderers have no texture budget: bound residency by a
               // device-scale default (1 GiB) rather than the bridge's 128 MiB.
               textureState, texture: {maxTextureBytes: 1024 * 1024 * 1024,
@@ -3541,7 +3542,11 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           ? storage.withReads(nodeFrame.storageUses, resources) : resources();
         if (textures && nodeFrame.textureUses.length) {
           textures.validateDispatch(nodeFrame.textureUses);
-          textures.withDispatch(nodeFrame.textureUses, readStorage);
+          // A fresh record per attempt prevents deferred retries, nested
+          // renders and multi-pass source calls from inheriting a fence.
+          const targetRead = frame.operations?.canCombinePasses?.() ? {} : null;
+          if (targetRead) frame = {...frame, operations: {...frame.operations, targetRead}};
+          textures.withDispatch(nodeFrame.textureUses, readStorage, targetRead);
         } else readStorage();
         occlusion?.commit();
         finishThreePassState(programFrame.passState, {render: !clearOnly && !materialFrame?.shadowOnly});
@@ -4250,7 +4255,10 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           if (!this._animationStarted || this._disposed) return;
           const initial = starting; starting = false;
           this._animationHandle = null;
-          if (!initial && this._drain && this._pending.some(request =>
+          // With an external RAF there is no application callback to throttle.
+          // An upload can be pending at every tick. Stalling the passive clock
+          // would freeze frame-scoped nodes (including camera shadow updates).
+          if (!initial && this._animationCallback && this._drain && this._pending.some(request =>
             request.animationBarrier === true || !request.transfer && !request.readback)) {
             // Source render preparation blocks its callback synchronously.
             // Our asynchronous equivalent must finish submitting that accepted

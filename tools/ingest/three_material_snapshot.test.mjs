@@ -79,6 +79,25 @@ test('capture preserves rejected material accessors without invoking them', () =
   assert.equal(next.materials.get(material).color, color, 'custom accessor-backed values keep their existing live receiver');
 });
 
+test('material snapshots bypass inherited setters and keep field flags, aliases and symbol metadata', () => {
+  const m = new THREE.MeshBasicMaterial(), symbol = Symbol('metadata');
+  const prototype = Object.create(Object.getPrototypeOf(m), {alias: {set() { assert.fail('setter'); }}});
+  Object.setPrototypeOf(m, prototype);
+  for (const key of ['alias', '__proto__']) Object.defineProperty(m, key,
+    {value: m.color, enumerable: true, writable: true, configurable: true});
+  Object.defineProperty(m, 'hidden', {value: m.color});
+  Object.defineProperty(m, symbol, {value: m.color});
+  const state = captureThreeMaterialState(THREE, sceneWith(m)).materials.get(m);
+  assert.equal(Object.getPrototypeOf(state), prototype);
+  assert.deepEqual(Reflect.ownKeys(state), Reflect.ownKeys(m));
+  assert.notEqual(state.color, m.color);
+  assert.equal(state.alias, state.color);
+  assert.equal(state.__proto__, state.color);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(state, 'hidden'),
+    {value: state.color, enumerable: false, writable: false, configurable: false});
+  assert.equal(state[symbol], m.color);
+});
+
 test('material value, identity and graph limits reject before returning a partial packet', () => {
   const scene = sceneWith(new THREE.MeshBasicMaterial(), new THREE.MeshBasicMaterial());
   assert.throws(() => captureThreeMaterialState(THREE, scene, {maxValues: 1}), {code: 'THREE_MATERIAL_SNAPSHOT_LIMIT'});

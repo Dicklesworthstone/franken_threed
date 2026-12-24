@@ -318,6 +318,17 @@ test("same source reuses binding, snapshots uniforms, submits each use before th
   assert.equal(g.calls.filter((c) => c[0] === "bind").length, 2);
   out.dispose();
 });
+test("only normalized premultiplied output can bypass tone mapping at zero coverage", () => {
+  const guard = "info.input_premultiplied != 0u && info.output_alpha == 1u && alpha == 0.0";
+  for (const options of [{}, {format: "rgba8unorm-srgb", localExposure: true, autoExposure: true}]) {
+    const code = buildAnimationOutputWgsl(options);
+    assert.ok(code.indexOf(guard) > code.indexOf("let alpha=clamp(pixel.a"));
+    assert.ok(code.indexOf(guard) < code.indexOf("color=tone_map(color"));
+  }
+  for (const options of [{format: "rgba16float"}, {contactSamples: 1}, {contactSamples: 4, quadContact: true}])
+    assert.ok(!buildAnimationOutputWgsl(options).includes(guard));
+});
+
 test("sRGB output applies transfer before premultiplication and compensates hardware transfer", async () => {
   for (const format of ["rgba8unorm", "bgra8unorm-srgb"]) {
     const g = gpu(),

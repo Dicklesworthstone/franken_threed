@@ -277,14 +277,10 @@ export function shouldCullSubTexelProbeMesh(sphere, probePos, minAngularSpanRad 
 // bounding box can be stale after an animation or include unuploaded edits.
 // Bound the actual resident positions, including vertices outside drawRange so
 // changing groups or ranges cannot invalidate the box.
-export function probeVertexBounds(packed, indices, count) {
-  const n = packed.length / 8;
-  if (indices) {
-    if (count > indices.length) return null;
-    for (let i = 0; i < count; i++) if (indices[i] >= n) return null;
-  }
+function vertexBox(packed, first, end, indices = null) {
   let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
-  for (let i = 0; i < packed.length; i += 8) {
+  for (let j = first; j < end; j++) {
+    const i = (indices ? indices[j] : j) * 8;
     const x = packed[i], y = packed[i + 1], z = packed[i + 2];
     x0 = Math.min(x0, x); y0 = Math.min(y0, y); z0 = Math.min(z0, z);
     x1 = Math.max(x1, x); y1 = Math.max(y1, y); z1 = Math.max(z1, z);
@@ -292,6 +288,36 @@ export function probeVertexBounds(packed, indices, count) {
   if (!(Math.max(-x0, -y0, -z0, x1, y1, z1) < 1e30)) return null;
   return [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2,
     (x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2];
+}
+
+const PROBE_BLOCK = 3 * 1024;
+export function probeVertexBounds(packed, indices, count, previous = null) {
+  const n = packed.length / 8;
+  if (!indices) return vertexBox(packed, 0, n);
+  if (count > indices.length) return null;
+  if (count < 4 * PROBE_BLOCK) {
+    for (let i = 0; i < count; i++) if (indices[i] >= n) return null;
+    return vertexBox(packed, 0, n);
+  }
+  // Stable topology can reuse the index extrema. Refit from this upload's
+  // positions every time. For scattered indices, visit at most one block's
+  // worth of points instead of traversing the whole mesh for every block.
+  const spans = previous?.spans ?? new Uint32Array(2 * Math.ceil(count / PROBE_BLOCK));
+  const boxes = [];
+  for (let first = 0, k = 0; first < count; first += PROBE_BLOCK, k += 2) {
+    const end = Math.min(count, first + PROBE_BLOCK);
+    if (!previous?.spans) {
+      let lo = n, hi = 0;
+      for (let i = first; i < end; i++) {
+        lo = Math.min(lo, indices[i]); hi = Math.max(hi, indices[i]);
+      }
+      if (hi >= n) return null;
+      spans[k] = lo; spans[k + 1] = hi + 1;
+    }
+    const a = spans[k], b = spans[k + 1];
+    boxes.push(b - a <= end - first ? vertexBox(packed, a, b) : vertexBox(packed, first, end, indices));
+  }
+  return {spans, boxes};
 }
 
 // A point on a 90-degree cube face must lie forward by at least the
@@ -319,6 +345,38 @@ export function probeFaceMask(box, model, base, eye) {
   const dx = Math.max(y, z), dy = Math.max(x, z), dz = Math.max(x, y);
   return (x1 >= dx ? 1 : 0) | (-x0 >= dx ? 2 : 0) |
     (y1 >= dy ? 4 : 0) | (-y0 >= dy ? 8 : 0) | (z1 >= dz ? 16 : 0) | (-z0 >= dz ? 32 : 0);
+}
+
+// Trim only entirely clipped prefixes and suffixes. The surviving triangles
+// stay in source order in one draw, even if the mesh crosses a face twice.
+export function probeDrawFaces(dr, model, eye) {
+  const bounds = dr.gpuGeo.bounds, base = dr.drawIndex * 64;
+  if (!bounds?.boxes) return probeFaceMask(bounds, model, base, eye);
+  if (dr.drawFirst % 3) return 63; // triangles straddle block boundaries
+  const ranges = dr.ranges ??= new Uint32Array(12);
+  const end = dr.drawFirst + dr.drawCount;
+  let faces = 0;
+  for (let i = Math.floor(dr.drawFirst / PROBE_BLOCK); i * PROBE_BLOCK < end; i++) {
+    const mask = probeFaceMask(bounds.boxes[i], model, base, eye);
+    for (let f = 0; f < 6; f++) if (mask & (1 << f)) {
+      if (!(faces & (1 << f))) ranges[f] = Math.max(dr.drawFirst, i * PROBE_BLOCK);
+      ranges[f + 6] = Math.min(end, (i + 1) * PROBE_BLOCK);
+    }
+    faces |= mask;
+  }
+  return faces;
+}
+
+export function drawProbeFace(pass, dr, face) {
+  if (!(dr.faces & (1 << face))) return;
+  const first = dr.ranges ? dr.ranges[face] : dr.drawFirst;
+  const count = dr.ranges ? dr.ranges[face + 6] - first : dr.drawCount;
+  pass.setBindGroup(1, dr.bg, [dr.drawIndex * 256]);
+  pass.setVertexBuffer(0, dr.gpuGeo.vbuf);
+  if (dr.gpuGeo.ibuf) {
+    pass.setIndexBuffer(dr.gpuGeo.ibuf, dr.gpuGeo.indexFormat);
+    pass.drawIndexed(count, 1, first);
+  } else pass.draw(count, 1, first);
 }
 
 /**
@@ -1893,24 +1951,13 @@ export async function createGpuProbeGiEngine(device, {
             const p = volume.slotPositions[batchSlots[b]];
             for (const dr of preparedDraws) {
               dr.faces = shouldCullSubTexelProbeMesh(dr.worldSphere, p) ? 0 :
-                probeFaceMask(dr.gpuGeo.bounds, drawUpload, dr.drawIndex * 64, p);
+                probeDrawFaces(dr, drawUpload, p);
             }
             for (let f = 0; f < 6; f++) {
               rp.setViewport(f * 16, b * 16, 16, 16, 0, 1);
               rp.setScissorRect(f * 16, b * 16, 16, 16);
               rp.setBindGroup(0, faceBg, [(b * 6 + f) * 256]);
-              for (let di = 0; di < preparedDraws.length; di++) {
-                const dr = preparedDraws[di];
-                if (!(dr.faces & (1 << f))) continue;
-                rp.setBindGroup(1, dr.bg, [dr.drawIndex * 256]);
-                rp.setVertexBuffer(0, dr.gpuGeo.vbuf);
-                if (dr.gpuGeo.ibuf) {
-                  rp.setIndexBuffer(dr.gpuGeo.ibuf, dr.gpuGeo.indexFormat);
-                  rp.drawIndexed(dr.drawCount, 1, dr.drawFirst);
-                } else {
-                  rp.draw(dr.drawCount, 1, dr.drawFirst);
-                }
-              }
+              for (const dr of preparedDraws) drawProbeFace(rp, dr, f);
             }
           }
           rp.end();

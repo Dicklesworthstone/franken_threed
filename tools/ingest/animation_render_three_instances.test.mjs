@@ -193,9 +193,10 @@ test('double-sided transparent native draws keep source order and upload matrice
   assert.equal(b.diagnostics.sourceDraws,1);assert.equal(b.diagnostics.logicalDraws,2);await b.whenIdle();b.dispose();
 });
 
-function cullObjects(b,camera){
+function cullObjects(b,camera,size=64,onReset){
   let objects;
-  const options={depthbuffer:{width:64,height:64,sampleCount:1,usage:4},hizCuller:{
+  const options={depthbuffer:{width:size,height:size,sampleCount:1,usage:4},hizCuller:{
+    resetHistory:onReset,
     hasIndirectFirstInstance:true,
     encodePass1(_,pass){objects=pass.objects;return {indirectBuffer:{},stride:20,needsPass2:false};},
     encodeFinishOpaque(){},
@@ -203,6 +204,23 @@ function cullObjects(b,camera){
   b.render(camera,frame(),options);
   return objects;
 }
+
+test('automatic Hi-Z counts instances and invalidates history when a small pass draws directly',async t=>{
+  const f=fixture(256),other=new T.Mesh(f.g,f.material);
+  f.mesh.frustumCulled=true;f.scene.add(other);
+  const b=await create(f,{autoHiZ:true});t.after(()=>b.dispose());
+  let resets=0;
+  const draw=size=>cullObjects(b,f.camera,size,()=>resets++);
+  assert.equal(draw(32).length,2);
+  assert.equal(draw(1024),undefined);
+  assert.equal(resets,1);
+  assert.deepEqual(f.d.snapshots.at(-1).map(d=>d.args.slice(0,2)),[[3,256],[3,1]]);
+  f.mesh.count=1;
+  assert.equal(draw(32),undefined);
+  assert.equal(resets,2);
+  f.mesh.count=256;
+  assert.equal(draw(32).length,2);
+});
 
 test('Hi-Z follows resident position, index and active instance uploads, not pending CPU edits',async t=>{
   const f=fixture(2),ordinary=new T.Mesh(f.g,f.material);

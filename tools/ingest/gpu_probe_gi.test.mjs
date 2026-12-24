@@ -113,11 +113,42 @@ test('reflection faces use uploaded positions until the next geometry version', 
   assert.deepEqual(capture('published'), [false,true,false,false,false,false]);
 });
 
+test('long indexed probe ranges keep interior gaps, partial blocks and topology changes', async t => {
+  const device = probeDevice(), scene = probeScene(), mesh = scene.probeMeshes[0];
+  const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
+  t.after(() => reflections.dispose());
+  const {position} = mesh.geometry.attributes, {index, drawRange} = mesh.geometry;
+  position.array.set([1.5,0,0, -1.5,0,0, 1.5,.2,0]);
+  const block = 3072;
+  index.array = new Uint16Array(index.count = 4 * block);
+  index.array.fill(1, block, 2 * block);
+  index.array.fill(1, 3 * block);
+  drawRange.start = 3;
+  drawRange.count = index.count - 12;
+  function capture(sig) {
+    const encoder = probeEncoder(device), start = device.passes.length, submission = {submitted:false};
+    scene.sceneGeomSig = sig;
+    reflections.encodeCaptureIfNeeded(encoder, {probeGiScene: scene, submission});
+    device.queue.submit([encoder.finish()]); submission.submitted = true;
+    return device.passes.slice(start).map(pass => pass.draws.find(d => d.groups.get(1).offsets[0] === 0)?.args);
+  }
+  const right = [3 * block - 3, 1, 3], left = [3 * block - 9, 1, block];
+  assert.deepEqual(capture('partial').slice(0,2), [right, left]);
+  position.array[0] = -1.5; position.array[3] = 1.5; position.version++;
+  assert.deepEqual(capture('refit').slice(0,2), [left, right]);
+  index.array.fill(1); index.version++;
+  assert.deepEqual(capture('replace').slice(0,2), [[drawRange.count,1,3], undefined]);
+  drawRange.start = 1;
+  assert.ok(capture('crossing').every(args => args?.[0] === drawRange.count && args[2] === 1));
+});
+
 test('animated probe meshes reuse buffers only after the last encoded read is submitted', async t => {
   const device = probeDevice(), scene = probeScene();
   const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
   t.after(() => reflections.dispose());
-  const {attributes: {position}, index} = scene.probeMeshes[0].geometry;
+  const {attributes, index} = scene.probeMeshes[0].geometry;
+  const {position} = attributes;
+  attributes.normal = {array: new Float32Array([0,-0,1, 0,1,0, 1,0,0]), itemSize: 3, count: 3, version: 1};
   function capture(x) {
     const encoder = probeEncoder(device), submission = {submitted: false}, start = device.passes.length;
     position.array[0] = x; position.version++;
@@ -130,6 +161,7 @@ test('animated probe meshes reuse buffers only after the last encoded read is su
     }};
   }
   const first = capture(1); first.submit();
+  assert.deepEqual([...new Float32Array(first.vertex.data, 0, 8)], [1,0,0, 0,-0,1, 0,0]);
   const second = capture(2);
   assert.equal(second.vertex, first.vertex); assert.equal(second.index, first.index);
   assert.deepEqual(device.writes.filter(w => w.buffer === first.vertex).map(w => w.input.byteLength), [96, 4]);
@@ -142,7 +174,7 @@ test('animated probe meshes reuse buffers only after the last encoded read is su
   second.submit(); third.submit();
   assert.equal(new Float32Array(third.vertex.data)[0], 3);
   assert.equal(new Uint16Array(third.index.data)[3], 1);
-  index.array = new Uint32Array(index.array); index.version++;
+  index.array = new Uint32Array([77, ...index.array, 88]).subarray(1, 7); index.version++;
   const fourth = capture(4); fourth.submit();
   assert.notEqual(fourth.index, third.index);
   assert.equal(new Uint32Array(fourth.index.data)[3], 1);
@@ -153,6 +185,11 @@ test('animated probe meshes reuse buffers only after the last encoded read is su
   assert.equal(new Uint32Array(last.index.data)[5], 2);
   assert.equal(new Float32Array(last.vertex.data)[18], -0);
   assert.equal(device.writes.findLast(w => w.buffer === last.index).offset, 20);
+  index.array[4] = 0; index.version++;
+  const edited = capture(5.5); edited.submit();
+  assert.equal(edited.index, last.index);
+  assert.deepEqual([...new Uint32Array(edited.index.data)], [0,1,2,1,0,2]);
+  assert.equal(device.writes.findLast(w => w.buffer === last.index).offset, 16);
   // A cached reflection can still lend its submitted geometry to a newer
   // GI pass. Rewriting before that second read is submitted would corrupt it.
   const gi = await createGpuProbeGiEngine(device), encoder = probeEncoder(device), loan = {submitted: false};
@@ -162,7 +199,7 @@ test('animated probe meshes reuse buffers only after the last encoded read is su
   assert.equal(borrowed.streams.get(0), last.vertex);
   const next = capture(6);
   assert.notEqual(next.vertex, last.vertex);
-  assert.equal(new Float32Array(last.vertex.data)[0], 5);
+  assert.equal(new Float32Array(last.vertex.data)[0], 5.5);
   device.queue.submit([encoder.finish()]); loan.submitted = true;
   next.submit();
 });

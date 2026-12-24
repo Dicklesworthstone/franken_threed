@@ -8,6 +8,13 @@ command preparation. The default route retains JavaScript allocation; the option
 Rust uniform planner below owns one specific component. Neither route implies a
 measured acceleration result.
 
+Studio and Cinematic normally draw small opaque lists directly when a
+full-resolution depth reduction would visit more than twice as many pixels
+as the list has vertex or index references, including instances. This applies
+below one 64-object culling workgroup. Larger lists keep the existing Hi-Z
+eligibility checks. An explicit `hizCulling: true` keeps those checks for small
+lists too. `hizCulling: false` disables the culler.
+
 ## Building an application onto it
 
 ```sh

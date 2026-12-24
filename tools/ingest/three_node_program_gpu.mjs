@@ -454,11 +454,16 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     try { prepared = await pipelineEntry.ready; live(); }
     catch (error) { releasePipeline(pipelineEntry); throw error; }
     const {pipelines, bindGroupLayouts} = prepared;
-    // Layout identity and the packet's fixed member ranges survive replay.
-    // Dynamic offsets stay on the command and the page is selected at stage().
-    for (const group of groups) if (!group.arenaLayout)
-      group.resourcePrefix = identity(bindGroupLayouts[group.index]) + '/' +
-        group.uniforms.map(member => `uniform:${member.binding}:${member.offset}:${member.byteLength}`).join('/') + '/';
+    // Explicit all-dynamic uniform layouts are group-equivalent across
+    // shaders when each binding, stage mask and minBindingSize matches.
+    // Entries and packet members are both sorted by binding. Keep each
+    // member's static range here, the page in prepare() and offsets per draw.
+    for (const group of groups) if (!group.arenaLayout) {
+      const shared = group.dynamicCount > 0 && group.dynamicCount === group.entries.length;
+      const layout = shared ? 'u' : identity(bindGroupLayouts[group.index]);
+      group.resourcePrefix = layout + '/' + group.uniforms.map((member, i) =>
+        `${member.binding}:${shared ? group.entries[i].visibility : ''}:${member.offset}:${member.byteLength}`).join('/') + '/';
+    }
     const record = {nodeProgram: true, gpu, groups, uniformBindings, bindGroupLayouts, pipelineEntry, geometrySignature, geometryInstanced, instanceCapacity,
       shaderSource: {vertex, fragment},
       topology, stripIndexFormat: nativeStripIndexFormat,

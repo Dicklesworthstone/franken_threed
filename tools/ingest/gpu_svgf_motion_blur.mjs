@@ -115,14 +115,9 @@ fn svgf_luma(c: vec3<f32>) -> f32 {
   return min(dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722)), 200.0);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= mp.half_width || gid.y >= mp.half_height) { return; }
-  let c = vec2<i32>(gid.xy);
+// A valid history of four or more samples uses temporal variance alone.
+fn spatial_variance(c: vec2<i32>) -> f32 {
   let max_c = vec2<i32>(i32(mp.half_width) - 1, i32(mp.half_height) - 1);
-  let cur_l = svgf_luma(textureLoad(signal_tex, c, 0).rgb);
-
-  // Spatial 3x3 moments for clean fallback on frame 0 or disocclusion (history_len < 4)
   var sp_m1 = 0.0;
   var sp_m2 = 0.0;
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
@@ -134,10 +129,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
   sp_m1 /= 9.0;
   sp_m2 /= 9.0;
-  let sp_var = max(sp_m2 - sp_m1 * sp_m1, 0.0);
+  return max(sp_m2 - sp_m1 * sp_m1, 0.0);
+}
 
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= mp.half_width || gid.y >= mp.half_height) { return; }
+  let c = vec2<i32>(gid.xy);
+  let cur_l = svgf_luma(textureLoad(signal_tex, c, 0).rgb);
   if (mp.reset_history != 0u) {
-    textureStore(moments_out, c, vec4<f32>(cur_l, cur_l * cur_l, 1.0, max(sp_var, 0.002)));
+    textureStore(moments_out, c, vec4<f32>(cur_l, cur_l * cur_l, 1.0, max(spatial_variance(c), 0.002)));
     return;
   }
 
@@ -151,7 +152,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let vel = textureLoad(velocity_tex, vc, 0).xy;
   let prev_uv = uv - vel;
   if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
-    textureStore(moments_out, c, vec4<f32>(cur_l, cur_l * cur_l, 1.0, max(sp_var, 0.002)));
+    textureStore(moments_out, c, vec4<f32>(cur_l, cur_l * cur_l, 1.0, max(spatial_variance(c), 0.002)));
     return;
   }
 
@@ -169,8 +170,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let alpha = max(1.0 / max(hist_len, 1.0), 0.14);
   let m1 = mix(prev.x, cur_l, alpha);
   let m2 = mix(prev.y, cur_l * cur_l, alpha);
-  let t_var = max(m2 - m1 * m1, 0.0);
-  let eff_var = select(t_var, max(t_var, sp_var), hist_len < 4.0);
+  var eff_var = max(m2 - m1 * m1, 0.0);
+  if (hist_len < 4.0) { eff_var = max(eff_var, spatial_variance(c)); }
   textureStore(moments_out, c, vec4<f32>(m1, m2, hist_len, eff_var));
 }
 `;
@@ -230,6 +231,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let is_oct = (ap.flags & 1u) != 0u;
 
   let center_val = textureLoad(signal_in, c, 0);
+  let step = i32(max(ap.step_size, 1u));
+  // For the neutral GI signal the alpha accumulator equals the weight
+  // sum exactly, and RGB stays zero. Check every tap including diagonals
+  // at this iteration's stride. A single different tap needs the full filter.
+  if (all(center_val == vec4f(0, 0, 0, 1))) {
+    var neutral = true;
+    for (var dy = -1; dy <= 1; dy++) {
+      for (var dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) { continue; }
+        let sc = clamp(c + vec2i(dx, dy) * step, vec2i(0), h_max);
+        if (any(textureLoad(signal_in, sc, 0) != center_val)) { neutral = false; }
+      }
+    }
+    if (neutral) { textureStore(signal_out, c, center_val); return; }
+  }
   let z_c = textureLoad(half_depth, c, 0).x;
   let nm_c = textureLoad(full_normal, clamp(c * 2, vec2<i32>(0), f_max), 0);
   let n_c = decode_n_sv(nm_c, is_oct);
@@ -243,7 +259,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let inv_phi_z = 1.0 / max(ap.phi_z * max(z_c, 0.25), 1e-4);
   let inv_phi_l = 1.0 / max(ap.phi_l * sigma_l + 0.008, 1e-3);
 
-  let step = i32(max(ap.step_size, 1u));
   let k1d = array<f32, 3>(0.25, 0.5, 0.25);
 
   var acc = center_val * 0.25;

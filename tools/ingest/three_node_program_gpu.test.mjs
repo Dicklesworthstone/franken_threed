@@ -786,6 +786,33 @@ test('warm uniform pages respect static member bases and resource-cache eviction
   assert.notEqual(group(evicted), group(second));
 });
 
+test('different shaders can keep the same camera binding when all explicit layout entries match', async t => {
+  const f = rig(t);
+  const make = (shader, visibility) => {
+    const nodeProgram = f.program([128]);
+    nodeProgram.fragment += shader;
+    Object.assign(nodeProgram.groups[0], {sharedUniforms: true,
+      entries: [{binding: 0, visibility, buffer: {type: 'uniform', hasDynamicOffset: true, minBindingSize: 128}}]});
+    return f.add([], {nodeProgram});
+  };
+  const a = await make('a', 7), b = await make('b', 7), other = await make('c', 1);
+  assert.notEqual(a.pipelines.normal, b.pipelines.normal);
+  const binding = (record, value) => f.stage(record, [value]).nodeProgram.groups[0];
+  const x = binding(a, 1), y = binding(b, 1), moved = binding(b, 2), vertexOnly = binding(other, 2);
+  f.owner.prepare(); f.owner.write();
+  assert.equal(x.group, y.group);
+  assert.deepEqual(x.offsets, y.offsets);
+  assert.equal(moved.group, x.group);
+  assert.notDeepEqual(moved.offsets, x.offsets);
+  assert.notEqual(vertexOnly.group, moved.group);
+  f.owner.remove(a);
+  f.owner.begin();
+  const surviving = binding(b, 5);
+  f.owner.prepare(); f.owner.write();
+  assert.ok(surviving.group);
+  assert.deepEqual(surviving.group.layout.entries, b.bindGroupLayouts[0].entries);
+});
+
 test('uniform-only draws reuse binding ranges without aliasing a different packing of the same layout', async t => {
   const f = rig(t), first = multiUniformProgram(f), padded = multiUniformProgram(f);
   padded.groups[0].uniforms[0].offset = 512;

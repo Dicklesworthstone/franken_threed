@@ -197,6 +197,31 @@ test('dynamic shadow and color captures share only identical float images, inclu
   for (const packet of [a, b, c, d, e]) packet.release();
 });
 
+test('dynamic shadow and color passes reuse full index images, including narrow subviews and inactive tails', t => {
+  for (const [Type, offset, length] of [[Uint16Array, 0, 12288], [Uint16Array, 1, 12289], [Uint8Array, 1, 16385], [Uint32Array, 0, 6144]]) {
+    const owner = histories(t), source = geometry();
+    const array = new Type(length + offset).subarray(offset);
+    array.set([0, 1, 2]);
+    const index = new T.BufferAttribute(array, 1).setUsage(T.DynamicDrawUsage);
+    source.setIndex(index); source.setDrawRange(0, 3);
+    const first = owner.capture(source, 1);
+    index.needsUpdate = true;
+    const same = owner.capture(source, 2);
+    assert.equal(same.geometry, first.geometry);
+    assert.equal(same.takeUploadedBytes(), 0);
+    array[length - 1] = 0xffff;
+    const edited = owner.capture(source, 3);
+    assert.equal(edited.geometry.index.array[length - 1], array[length - 1]);
+    assert.equal(same.geometry.index.array[length - 1], 0);
+    index.addUpdateRange(0, 2);
+    array[0] = 1; array[2] = 0;
+    const partial = owner.capture(source, 4);
+    assert.deepEqual([...partial.geometry.index.array.subarray(0, 3)], [1, 1, 2]);
+    assert.deepEqual(index.updateRanges, []);
+    for (const packet of [first, same, edited, partial]) packet.release();
+  }
+});
+
 test('identical dynamic captures fit one generation and a changed image waits for a new render', t => {
   const array = new Float32Array(3 * 8192);
   const owner = histories(t, {maxBytes: array.byteLength});

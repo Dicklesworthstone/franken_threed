@@ -265,12 +265,21 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     return null;
   }
   function sameDynamicImage(source, record, ranges) {
-    if (ranges.length || source.usage !== three.DynamicDrawUsage ||
-        !(source.array instanceof Float32Array) || source.array.byteLength < 16 * 1024) return false;
+    const {array} = source;
+    if (ranges.length || source.usage !== three.DynamicDrawUsage || array.byteLength < 16 * 1024) return false;
+    // Compare indices before widening. Identical raw indices imply identical
+    // restart tokens and the same complete GPU image, even outside drawRange.
+    const index = source.name === null && (array instanceof Uint16Array || array instanceof Uint32Array || array instanceof Uint8Array);
+    if (!(array instanceof Float32Array) && !index) return false;
     const last = record.generation.array;
-    const prev = new Int32Array(last.buffer, last.byteOffset, last.length);
-    const next = new Int32Array(source.array.buffer, source.array.byteOffset, source.array.length);
-    return firstChangedWord(prev, next, 0, next.length) === next.length;
+    if ((array.byteOffset | last.byteOffset | array.byteLength) & 3) {
+      for (let i = 0; i < array.length; i++) if (array[i] !== last[i]) return false;
+      return true;
+    }
+    const count = array.byteLength / 4;
+    const prev = new Int32Array(last.buffer, last.byteOffset, count);
+    const next = new Int32Array(array.buffer, array.byteOffset, count);
+    return firstChangedWord(prev, next, 0, count) === count;
   }
   function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null) {
     live();

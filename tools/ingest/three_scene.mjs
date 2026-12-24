@@ -559,13 +559,23 @@ function unlitViewPass(draws,views,sourceLayers){
   return {draws:expanded,drawViewports,drawViewProjections,renderBundles:false,sourceCount};
 }
 
+// One partially occupied culling workgroup can still require two complete
+// depth reductions. Prefer direct rendering for a small geometry list at
+// high pixel density. This is a work estimate, not a timing threshold.
+function preferDirectDraws(draws,depth){
+  if(draws.length>=64)return false;
+  let elements=0;
+  for(const draw of draws)elements+=draw.count*(draw.source?.hizInstances?.instanceCount??draw.instanceCount??1);
+  return elements*2<depth.width*depth.height;
+}
+
 export async function createGpuThreeScene(device,scene,{
   three, textures=new Map(), autoTextures=true, texture:textureOptions={}, textureState={}, renderer:renderOptions={}, geometry:geometryOptions={},
   maxNodes=16384,maxGeometries=256,maxBindings=1024,maxGeometryBytes=128*1024*1024,sortObjects=true,
   maxInstanceMeshes=256,maxInstanceBytes=128*1024*1024,batchDisjointViews,
   deformation:deformationOptions={},maxDeformedMeshes=256,maxDeformationBytes=128*1024*1024,shadow=null,environment=null,background=null,fog=null,clipping=null,textureTransforms=false,alphaMaps=false,signal,
   program:programSupport=null,overrideMaterial:initialOverride=undefined,nodeFrame:initialNodeFrame=null,backgroundState:initialBackgroundState=undefined,
-  materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,fullscreenPass=false,
+  materialFrame:initialMaterialFrame=null,excludedObjects:initialExcludedObjects=null,sourceAttributeCallbacks=true,instanceHistory=null,fullscreenPass=false,autoHiZ=false,
 }={}) {
   if(three?.REVISION!=='186'||typeof three.Matrix4!=='function'||typeof three.Frustum!=='function'||
       typeof three.Mesh!=='function'||!(scene instanceof three.Object3D))fail('SOURCE','Supply the pinned r186 module and an Object3D root');
@@ -4645,7 +4655,8 @@ export async function createGpuThreeScene(device,scene,{
         if(options.hizCuller&&!options.hizCuller.disposed&&phase!=='transparent'&&
             options.depthbuffer&&options.depthbuffer.sampleCount===1&&
             ((options.depthbuffer.usage??0)&4)===4&&!drawCallbacksRan&&!occlusion&&
-            !batchHistory?.latest.size&&draws.length>=2&&camera.matrixWorldInverse?.elements){
+            !batchHistory?.latest.size&&draws.length>=2&&camera.matrixWorldInverse?.elements&&
+            (!autoHiZ||!preferDirectDraws(draws,options.depthbuffer))){
           const objectBounds=new Array(draws.length).fill(null);
           let eligibleCount=0;
           const tmpM=new three.Matrix4(),instM=new three.Matrix4(),worldM=new three.Matrix4();

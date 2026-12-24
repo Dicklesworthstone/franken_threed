@@ -145,6 +145,7 @@ fn tone_map(input_color: vec3<f32>) -> vec3<f32> {
 @fragment fn fragment_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
   let pixel=textureLoad(source,vec2<i32>(position.xy),0);
   let alpha=clamp(pixel.a,0.0,1.0);
+  // TRANSPARENT_OUTPUT
   var color=max(pixel.rgb,vec3<f32>(0.0));
   if (info.input_premultiplied != 0u) {
     if (alpha>0.0) { color/=alpha; } else { color=vec3<f32>(0.0); }
@@ -1666,6 +1667,12 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
     return f3d_sdr_shoulder(from_rec2020*color);`);
   }
   const quantizes8Bit = !format.endsWith("float");
+  // Zero coverage clears the input and multiplies the final RGB by zero.
+  // Contact lighting needs derivatives across the whole quad. Float output
+  // also retains the sign of zero, unlike a normalized canvas.
+  const transparentOutput = quantizes8Bit && !contactSamples
+    ? "if (info.input_premultiplied != 0u && info.output_alpha == 1u && alpha == 0.0) { return vec4f(0.0); }"
+    : "";
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
   const transferChunk = [
     outputColorSpace === "srgb" ? "color=linear_to_srgb(color);" : "",
@@ -1686,6 +1693,7 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
           (contactSamples || sensorGlare ? ", contact: vec4f, lens: vec4f" : "") +
           (contactSamples ? ", surface: mat3x4f, sweep_clear: vec4f, lifts: vec4f, supports: array<mat2x4f,4>" : "") + " }",
       )
+      .replace("// TRANSPARENT_OUTPUT", transparentOutput)
       .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
       .replace("// OUTPUT_TRANSFER", transferChunk)
       .replace("// ATTACHMENT_TRANSFER:", format.endsWith("-srgb") ? "color=srgb_to_linear(color); //" : "//");

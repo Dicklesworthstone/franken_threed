@@ -2587,12 +2587,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // the draw and never restores alphaTest, so its version moves on every
     // cutout/opaque transition with no application change. For those moves
     // follow RenderObjects.get(): compare the draw's initial material cache key
-    // with a fresh one and keep the program when they match. An application's
-    // own needsUpdate still rebuilds per-object draws, as before.
+    // with a fresh one and keep the program when they match. A second WebGL
+    // view also increments the version twice per transparent DoubleSide draw.
+    // Check the original material for each face independently. The full node
+    // graph, texture, attribute and layout checks below still apply.
     const overrideDraw = material.isShadowPassMaterial === true || context.scene?.overrideMaterial === material;
-    const sourceKeyRetained = overrideDraw && !retainedPrecision && morphSignature === null && !previous?.sharedBuilder &&
+    const splitDraw = context.sidePass === true && !context.compilation && material.transparent &&
+      !construction && !extension && !(material instanceof three.NodeMaterial) && !hasThreeCustomProgramCacheKey(three, material);
+    const keyedMaterial = overrideDraw ? preparedMaterial : splitDraw ? material : null;
+    const sourceKeyRetained = keyedMaterial && !retainedPrecision && morphSignature === null && !previous?.sharedBuilder &&
       previousState?.sourceMaterialKey != null && previousState.materialVersion !== preparedMaterial.version &&
-      sourceMaterialKey(preparedMaterial, object) === previousState.sourceMaterialKey;
+      sourceMaterialKey(keyedMaterial, object) === previousState.sourceMaterialKey;
     const version = retainedPrecision || sourceKeyRetained ||
       morphSignature !== null && previousState && morphKey !== null && morphKey === previousState.morphConstructionKey
       ? previousState.materialVersion : preparedMaterial.version;
@@ -2632,9 +2637,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       morphKey = morphConstructionKey(material, object.geometry);
     if (entries.size - (previous ? 1 : 0) >= maxPrograms) fail('LIMIT', 'Native node program capacity exceeded');
     // RenderObject takes its initialCacheKey before building, as here.
-    const constructionMaterialKey = !construction && morphSignature === null &&
-      (material.isShadowPassMaterial === true || context.scene?.overrideMaterial === material)
-      ? sourceMaterialKey(preparedMaterial, object) : null;
+    const constructionMaterialKey = !construction && morphSignature === null && keyedMaterial
+      ? sourceMaterialKey(keyedMaterial, object) : null;
     const constructionGeometryLayout = !construction && overrideDraw ? geometryAttributeLayout(object.geometry) : null;
     // setup() itself may filter a PMREM source. An existing stale atlas must
     // reach the first draw's ordered preparation boundary through its cached

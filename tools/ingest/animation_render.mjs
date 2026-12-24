@@ -5399,6 +5399,10 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           queueDone,
           ...[...dependencies].map((gpu) => gpu.whenIdle(fence)),
         ];
+        // The draw has submitted every sampled target use. An encoder
+        // continuation instead owns the eventual submission and its fence.
+        if (frame.operations?.targetRead)
+          frame.operations.targetRead.fence = continueScene ? null : fence;
       } catch (error) {
         submitted.errors.catch(() => {});
         terminal ??= error;

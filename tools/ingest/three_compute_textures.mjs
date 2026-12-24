@@ -1339,11 +1339,11 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       layoutOf({texture, isSampledTexture: true});
       return {samples: 1, primarySamples: 1, isMSAA: false};
     },
-    withDispatch(snapshots, run) {
+    withDispatch(snapshots, run, targetRead) {
       live();
       const useDepth = () => depthInputs ? depthInputs.withDispatch(snapshots.filter(s => depthInputs.owns(s)), run) : run();
       const submit = () => framebufferInputs ? framebufferInputs.withDispatch(snapshots.filter(s => framebufferInputs.owns(s)), useDepth) : useDepth();
-      return targetInputs ? targetInputs.withDispatch(snapshots.filter(s => targetInputs.owns(s)), submit) : submit();
+      return targetInputs ? targetInputs.withDispatch(snapshots.filter(s => targetInputs.owns(s)), submit, targetRead) : submit();
     },
     layout(snapshot) { live(); if (targetInputs?.owns(snapshot)) return targetInputs.layout(snapshot);
       if (framebufferInputs?.owns(snapshot)) return framebufferInputs.layout(snapshot);

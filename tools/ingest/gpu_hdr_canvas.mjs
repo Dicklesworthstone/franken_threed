@@ -676,7 +676,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
                     // Forward-only draws can also have authored fog or a background node.
                     hasUserFog: Boolean(renderMeta?.fogFrame),
                     continuousLaw: renderMeta?.continuousLaw,
-                    ...(activeVisualPipeline.zeroStorageIngress ? {hdrPassThrough: true} : {}),
+                    ...(activeVisualPipeline.zeroStorageIngress ? {hdrPassThrough: true, compositeOnly: true} : {}),
                     colorTexture: presentSource,
                     depthTexture: depthTex,
                     ...(useV15Inputs ? {

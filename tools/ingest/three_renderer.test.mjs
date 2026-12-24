@@ -769,6 +769,32 @@ test('native animation stopped during initialization stays stopped like the pinn
   assert.equal(renderer.info.frame, 2, 'the source internal frame clock continues after stopping callbacks');
 });
 
+test('external renders spanning passive RAF ticks keep native shadows updating', async t => {
+  const {renderer, canvas, device} = await create(), host = animationHost(canvas);
+  t.after(() => renderer.dispose());
+  const {scene, mesh, camera} = sceneFixture(), frames = [];
+  renderer.shadowMap.enabled = true;
+  scene.children.find(child => child.isDirectionalLight).castShadow = true;
+  mesh.material = new T.MeshStandardNodeMaterial();
+  mesh.castShadow = mesh.receiveShadow = true;
+  mesh.onBeforeShadow = () => frames.push(renderer.info.frame);
+  await renderer.init();
+  // The app owns its RAF and can finish each draw just after our internal
+  // clock ticks. No renderer callback is waiting for submission here.
+  const pending = renderer.renderAsync(scene, camera);
+  assert.ok(renderer._pending.length);
+  host.step(16);
+  await pending;
+  mesh.position.x = 0.25;
+  const submit = t.mock.method(device.queue, 'submit');
+  const fence = t.mock.method(device.queue, 'onSubmittedWorkDone');
+  await renderer.renderAsync(scene, camera);
+  await renderer.renderAsync(scene, camera);
+  assert.deepEqual(frames, [1, 2], 'one shadow update per camera per source frame');
+  assert.equal(submit.mock.callCount(), 5, 'one shadow and two color/output pairs');
+  assert.equal(fence.mock.callCount(), submit.mock.callCount(), 'each pass already fences its borrowed inputs');
+});
+
 test('native animation waits for cold submission and resumes before GPU completion without losing accepted work', async t => {
   const {renderer, device, canvas, acquired} = await create(), host = animationHost(canvas);
   const frames = [], f = sceneFixture();

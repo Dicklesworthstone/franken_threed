@@ -3029,6 +3029,42 @@ test(`a ${override} override whose alphaTest crosses zero and back between draws
   material.toneMapped = !material.toneMapped; material.needsUpdate = true;
   assert.notEqual(draw(f.object, f.context, 0), regraphed, 'a keyed material property rebuilds');
 });
+test('WebGL side swaps leave matching native transparent face programs warm and their uniforms live', t => {
+  const {owner, renderer, object, context} = rig(t);
+  const material = context.material = object.material = new THREE.MeshStandardMaterial({
+    transparent: true, side: THREE.DoubleSide, roughness: .375, opacity: .8125,
+  });
+  const lights = [new THREE.DirectionalLight()];
+  Object.assign(context, {lights, sourceLightsNode: N.lights(lights), sidePass: true});
+  const draw = () => {
+    context.frameId = context.renderId = ++renderer.info.calls;
+    const faces = [];
+    for (const side of [THREE.BackSide, THREE.FrontSide]) {
+      context.passId = side === THREE.BackSide ? 'backSide' : null;
+      material.side = side;
+      const descriptor = owner.compile(material, object, context);
+      const packet = owner.captureDraw(descriptor, {...context, retained: owner.retainedHit});
+      assert.ok(floats(packet.uniforms).includes(material.opacity));
+      faces.push(descriptor);
+    }
+    material.side = THREE.DoubleSide;
+    return faces;
+  };
+  const first = draw();
+  assert.notEqual(first[0], first[1]);
+  for (const side of [THREE.BackSide, THREE.FrontSide]) {
+    material.side = side; material.needsUpdate = true;
+  }
+  material.side = THREE.DoubleSide; material.opacity = .625;
+  const next = draw();
+  for (const i of [0, 1]) assert.equal(next[i], first[i]);
+  material.toneMapped = !material.toneMapped; material.needsUpdate = true;
+  const changed = draw();
+  for (const i of [0, 1]) assert.notEqual(changed[i], first[i]);
+  material.dispose();
+  assert.equal(owner.diagnostics.programs, 0);
+});
+
 test('an ordinary material still rebuilds on every needsUpdate, even when restored', t => {
   const f = rig(t), d = f.compile();
   f.material.transparent = true; f.material.transparent = false; f.material.needsUpdate = true;
