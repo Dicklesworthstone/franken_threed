@@ -5,6 +5,8 @@ import {
   createGpuProbeGiEngine,
   toroidalProbeIndex,
   computeToroidalProbeVolume,
+  probeVertexBounds,
+  probeFaceMask,
   shouldCullSubTexelProbeMesh,
   selectDirtyProbeCaptureBatch,
   probeRelightCount,
@@ -55,7 +57,9 @@ test('reflection and GI share one upload per mesh until its attributes change', 
   // Replacing an array can leave both the version and count unchanged.
   probeMeshes[2].geometry.index.array = new Uint16Array([0,1,2, 1,2,0]);
   gi.encodeFrame(encoder, {...scene, reflectionGeometry: reflections.borrowGeometry});
-  const indirect = device.passes.find(p => p.desc.label.endsWith('/minicube-capture')).draws;
+  const faces = device.passes.find(p => p.desc.label.endsWith('/minicube-capture')).draws;
+  // A different subset reaches each GI face. Match the original draw slots.
+  const indirect = probeMeshes.map((_, i) => faces.find(d => d.groups.get(1).offsets[0] === i * 256));
   assert.equal(device.writes.filter(w => w.buffer.usage & (0x10 | 0x20)).length, 10);
   assert.equal(indirect[0].streams.get(0), original[0].streams.get(0));
   assert.equal(indirect[0].index.buffer, original[0].index.buffer);
@@ -69,6 +73,44 @@ test('reflection and GI share one upload per mesh until its attributes change', 
   assert.equal(original[0].index.buffer.destroyed, false);
   reflections.dispose();
   assert.equal(original[0].index.buffer.destroyed, true);
+});
+
+test('cube masks retain seams and uncertain inputs under the actual uploaded transform', () => {
+  const box = probeVertexBounds(new Float32Array([1,0,0, 0,0,0,0,0]), null, 1);
+  const eye = [0,0,0], model = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  for (let f = 0; f < 6; f++) {
+    model.fill(0, 0, 3); model[f >> 1] = f % 2 ? -1 : 1;
+    assert.equal(probeFaceMask(box, model, 0, eye), 1 << f);
+  }
+  model[0] = 1; model[1] = -1;
+  assert.equal(probeFaceMask(box, model, 0, eye), 1 | 8 | 32);
+  assert.equal(probeFaceMask(box, model, 0, [1,-1,-1]), 63);
+  model[3] = .5;
+  assert.equal(probeFaceMask(box, model, 0, eye), 63);
+  assert.equal(probeVertexBounds(new Float32Array(8), new Uint16Array([1]), 1), null);
+  const invalid = new Float32Array(16); invalid[8] = NaN;
+  assert.equal(probeVertexBounds(invalid, null, 2), null);
+});
+
+test('reflection faces use uploaded positions until the next geometry version', async t => {
+  const device = probeDevice(), scene = probeScene();
+  const reflections = await createGpuReflectionProbeSystem(device, {maxProbes: 1});
+  t.after(() => reflections.dispose());
+  const {position} = scene.probeMeshes[0].geometry.attributes;
+  const capture = sig => {
+    const encoder = probeEncoder(device), start = device.passes.length;
+    scene.sceneGeomSig = sig;
+    reflections.encodeCaptureIfNeeded(encoder, {probeGiScene: scene});
+    device.queue.submit([encoder.finish()]);
+    return device.passes.slice(start).map(pass => pass.draws.some(d => d.groups.get(1).offsets[0] === 0));
+  };
+  position.array.set([1.5,0,0, 1.5,.2,0, 1.5,0,.2]);
+  const positiveX = [true,false,false,false,false,false];
+  assert.deepEqual(capture('first'), positiveX);
+  position.array.set([-1.5,0,0, -1.5,.2,0, -1.5,0,.2]);
+  assert.deepEqual(capture('unpublished'), positiveX);
+  position.version++;
+  assert.deepEqual(capture('published'), [false,true,false,false,false,false]);
 });
 
 test('animated probe meshes reuse buffers only after the last encoded read is submitted', async t => {

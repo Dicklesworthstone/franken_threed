@@ -32,6 +32,7 @@
  *   - Records `isParity: false, allowParityBenchmarkClaim: false`.
  */
 import { createVisualBindings } from './gpu_visual_bindings.mjs';
+import { probeVertexBounds, probeFaceMask } from './gpu_probe_gi.mjs';
 import { GBUFFER_PACKING_WGSL } from './gpu_gbuffer.mjs';
 import { BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL } from './gpu_xegtao.mjs';
 
@@ -1235,7 +1236,9 @@ export async function createGpuReflectionProbeSystem(device, {
       ownedGeoBufs.add(ibuf);
       count = idx.count;
     }
-    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission };
+    const indexView = indices && (idxIsU32 ? new Uint32Array(indices.buffer) : new Uint16Array(indices.buffer));
+    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission,
+      bounds: probeVertexBounds(packed, indexView, count) };
     if (submission && entry.bytes <= MAX_GEO_CACHE_BYTES) {
       entry.vertices = vertices;
       entry.indices = indices;
@@ -1452,6 +1455,10 @@ export async function createGpuReflectionProbeSystem(device, {
 
       for (let pIdx = 0; pIdx < activeProbes.length; pIdx++) {
         const pr = activeProbes[pIdx];
+        for (const dr of preparedDraws) {
+          dr.faces = shouldExcludeEnclosingHeroMesh(dr.worldSphere, pr.position, pr.boxMin, pr.boxMax) ? 0 :
+            probeFaceMask(dr.gpuGeo.bounds, drawUpload, dr.drawIndex * 64, pr.position);
+        }
         // 1. Capture 6 cubemap faces into transient `srcCubeTex` mip 0
         for (let f = 0; f < 6; f++) {
           const rp = commandEncoder.beginRenderPass({
@@ -1473,9 +1480,7 @@ export async function createGpuReflectionProbeSystem(device, {
           rp.setBindGroup(0, faceBg, [(pIdx * 6 + f) * 256]);
           for (let di = 0; di < preparedDraws.length; di++) {
             const dr = preparedDraws[di];
-            if (dr.worldSphere && shouldExcludeEnclosingHeroMesh(dr.worldSphere, pr.position, pr.boxMin, pr.boxMax)) {
-              continue;
-            }
+            if (!(dr.faces & (1 << f))) continue;
             rp.setBindGroup(1, dr.bg, [dr.drawIndex * 256]);
             rp.setVertexBuffer(0, dr.gpuGeo.vbuf);
             if (dr.gpuGeo.ibuf) {

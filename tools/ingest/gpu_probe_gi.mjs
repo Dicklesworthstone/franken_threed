@@ -273,6 +273,54 @@ export function shouldCullSubTexelProbeMesh(sphere, probePos, minAngularSpanRad 
   return (2.0 * sphere.radius) / dist < minAngularSpanRad;
 }
 
+// Both cube captures consume the same packed XYZ/normal/UV stream. A public
+// bounding box can be stale after an animation or include unuploaded edits.
+// Bound the actual resident positions, including vertices outside drawRange so
+// changing groups or ranges cannot invalidate the box.
+export function probeVertexBounds(packed, indices, count) {
+  const n = packed.length / 8;
+  if (indices) {
+    if (count > indices.length) return null;
+    for (let i = 0; i < count; i++) if (indices[i] >= n) return null;
+  }
+  let x0 = Infinity, y0 = Infinity, z0 = Infinity, x1 = -Infinity, y1 = -Infinity, z1 = -Infinity;
+  for (let i = 0; i < packed.length; i += 8) {
+    const x = packed[i], y = packed[i + 1], z = packed[i + 2];
+    x0 = Math.min(x0, x); y0 = Math.min(y0, y); z0 = Math.min(z0, z);
+    x1 = Math.max(x1, x); y1 = Math.max(y1, y); z1 = Math.max(z1, z);
+  }
+  if (!(Math.max(-x0, -y0, -z0, x1, y1, z1) < 1e30)) return null;
+  return [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2,
+    (x1 - x0) / 2, (y1 - y0) / 2, (z1 - z0) / 2];
+}
+
+// A point on a 90-degree cube face must lie forward by at least the
+// magnitude of both transverse components. Keep ties on both faces. Use
+// the f32 model uniform and expand for dot-product and eye translation
+// rounding (including cancellation). Uncertain bounds retain all faces.
+export function probeFaceMask(box, model, base, eye) {
+  if (!box || model[base + 3] !== 0 || model[base + 7] !== 0 ||
+      model[base + 11] !== 0 || model[base + 15] !== 1) return 63;
+  let x0, x1, y0, y1, z0, z1;
+  for (let i = 0; i < 3; i++) {
+    const a = model[base + i], b = model[base + i + 4], c = model[base + i + 8];
+    const t = model[base + i + 12], p = Math.fround(eye[i]);
+    const x = a * box[0], y = b * box[1], z = c * box[2];
+    const center = x + y + z + t - p;
+    const extent = Math.abs(a) * box[3] + Math.abs(b) * box[4] + Math.abs(c) * box[5];
+    const scale = Math.abs(x) + Math.abs(y) + Math.abs(z) + Math.abs(t) + Math.abs(p) + extent;
+    if (!(Math.max(scale, Math.abs(a), Math.abs(b), Math.abs(c)) < 1e30)) return 63;
+    const r = extent + (1 + scale) * 0.000004;
+    if (i === 0) { x0 = center - r; x1 = center + r; }
+    else if (i === 1) { y0 = center - r; y1 = center + r; }
+    else { z0 = center - r; z1 = center + r; }
+  }
+  const x = Math.max(0, x0, -x1), y = Math.max(0, y0, -y1), z = Math.max(0, z0, -z1);
+  const dx = Math.max(y, z), dy = Math.max(x, z), dz = Math.max(x, y);
+  return (x1 >= dx ? 1 : 0) | (-x0 >= dx ? 2 : 0) |
+    (y1 >= dy ? 4 : 0) | (-y0 >= dy ? 8 : 0) | (z1 >= dz ? 16 : 0) | (-z0 >= dz ? 32 : 0);
+}
+
 /**
  * Selects the next batch of dirty probes to capture this frame:
  *  - Frame 0: synchronous 1 center anchor probe nearest camera/scene center
@@ -1591,6 +1639,7 @@ export async function createGpuProbeGiEngine(device, {
     let ibuf = null;
     let indexFormat = null;
     let count = vCount;
+    let indices = null;
     if (idx && idx.array && idx.count > 0) {
       const isU32 = idx.array instanceof Uint32Array || vCount > 65535;
       indexFormat = isU32 ? 'uint32' : 'uint16';
@@ -1601,12 +1650,14 @@ export async function createGpuProbeGiEngine(device, {
       ibuf = device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
       const padded = new Uint8Array(padBytes);
       padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
+      indices = isU32 ? new Uint32Array(padded.buffer) : new Uint16Array(padded.buffer);
       device.queue.writeBuffer(ibuf, 0, padded);
       ownedGeoBufs.add(ibuf);
       count = idx.count;
     }
 
-    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes };
+    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes,
+      bounds: probeVertexBounds(packed, indices, count) };
     geoCacheBytes += entry.bytes;
     geoCache.set(geometry, entry);
     return entry;
@@ -1840,13 +1891,17 @@ export async function createGpuProbeGiEngine(device, {
           rp.setPipeline(capPipe);
           for (let b = 0; b < batchSlots.length; b++) {
             const p = volume.slotPositions[batchSlots[b]];
+            for (const dr of preparedDraws) {
+              dr.faces = shouldCullSubTexelProbeMesh(dr.worldSphere, p) ? 0 :
+                probeFaceMask(dr.gpuGeo.bounds, drawUpload, dr.drawIndex * 64, p);
+            }
             for (let f = 0; f < 6; f++) {
               rp.setViewport(f * 16, b * 16, 16, 16, 0, 1);
               rp.setScissorRect(f * 16, b * 16, 16, 16);
               rp.setBindGroup(0, faceBg, [(b * 6 + f) * 256]);
               for (let di = 0; di < preparedDraws.length; di++) {
                 const dr = preparedDraws[di];
-                if (dr.worldSphere && shouldCullSubTexelProbeMesh(dr.worldSphere, p)) continue;
+                if (!(dr.faces & (1 << f))) continue;
                 rp.setBindGroup(1, dr.bg, [dr.drawIndex * 256]);
                 rp.setVertexBuffer(0, dr.gpuGeo.vbuf);
                 if (dr.gpuGeo.ibuf) {
