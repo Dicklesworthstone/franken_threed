@@ -821,6 +821,74 @@ test('moving positions preserve converted color residency and honor a later colo
   third.release();
 });
 
+function movingViews(t) {
+  const owner = histories(t), device = geometryDevice(), source = geometry();
+  const position = new T.BufferAttribute(new Float32Array(3 * 8192), 3);
+  source.setAttribute('position', position).setAttribute('normal', position.clone());
+  const programs = [positionProgram, [...positionProgram, {...positionProgram[0], name: 'normal', location: 1}]];
+  const views = (frame, partial = false) => {
+    if (partial) {
+      position.array[7] = frame; position.array[8] = 99; position.addUpdateRange(7, 1);
+    } else position.array.fill(frame);
+    position.needsUpdate = true;
+    return programs.map(program => owner.capture(source, frame, program.map(attribute => attribute.name)));
+  };
+  const handles = views(1).map((lease, i) => {
+    const gpu = createGpuProgramGeometry(device, lease.geometry, programs[i], {attributeTypes: 'webgpu', sceneOwnedBuffers: true});
+    t.after(() => gpu.dispose()); lease.release();
+    return gpu;
+  });
+  function select(i, pair) {
+    assert.ok(replaceImmutableProgramGeometry(handles[i], device, pair[i].geometry));
+    pair[i].release();
+    return programGeometrySnapshot(handles[i], device).vertexBuffers[0];
+  }
+  return {device, handles, views, select};
+}
+
+test('shadow and color share one immutable vertex upload and split before a different generation', t => {
+  const {device, handles, views, select} = movingViews(t);
+  const count = device.buffers.length, before = device.writes.length;
+  const second = views(2), a = select(0, second), b = select(1, second);
+  assert.equal(device.writes.length, before + 1);
+  assert.ok(a === b);
+  const third = views(3), c = select(1, third);
+  assert.ok(c !== a);
+  assert.equal(new Float32Array(a.data)[1], 2, 'shadow still owns its earlier image');
+  assert.equal(new Float32Array(c.data)[1], 3);
+  assert.ok(select(0, third) === c);
+  assert.equal(device.writes.length, before + 2);
+  assert.equal(device.buffers.length, count);
+  handles[1].dispose();
+  assert.equal(c.destroyed, false);
+  handles[0].dispose();
+  assert.ok(device.buffers.every(buffer => buffer.destroyed));
+});
+
+test('returning to sparse edits trims the spare against its own last uploaded bytes', t => {
+  const {device, views, select} = movingViews(t);
+  for (const pair of [views(2), views(3, true)]) {
+    select(0, pair); select(1, pair);
+  }
+  const fourth = views(4, true), before = device.writes.length;
+  for (const i of [0, 1]) {
+    const buffer = select(i, fourth);
+    assert.deepEqual([...new Float32Array(buffer.data, 28, 2)], [4, 2]);
+  }
+  assert.deepEqual(device.writes.slice(before).map(write => write.input.byteLength), [4, 4]);
+});
+
+test('a failed shared vertex upload is reported by both native passes', async t => {
+  const {device, handles, views, select} = movingViews(t);
+  const second = views(2);
+  device.scopeError = {message: 'shared vertex upload failed'};
+  select(0, second);
+  device.scopeError = null;
+  select(1, second);
+  await Promise.all(handles.map(handle => assert.rejects(handle.whenIdle(), /shared vertex upload failed/)));
+  assert.ok(device.buffers.every(buffer => buffer.destroyed));
+});
+
 test('private replacements scope their writes together and surface validation failures outside source hooks', async t => {
   const owner = histories(t), source = geometry(), device = geometryDevice();
   source.setAttribute('normal', source.attributes.position.clone());

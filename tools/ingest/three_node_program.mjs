@@ -223,6 +223,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   const effects = createThreeNodeEffects(three, renderer, {fail});
   const inspectRendererContext = (code = 'GRAPH', matrixValues = true) =>
     inspectThreeLightingContext(three, renderer.contextNode, code, matrixValues, renderer, effects.inspectPipelineState);
+  function rendererContextKeys(code = 'GRAPH') {
+    const field = Object.getOwnPropertyDescriptor(renderer, 'contextNode');
+    if (field && 'value' in field) return inspectRendererContext(code, 'both');
+    // Preserve the source read order and short-circuits for an authored getter.
+    return {signature: inspectRendererContext(code), get cache() { return inspectRendererContext(code, false); }};
+  }
   const physicalPrototypes = [three.MeshPhysicalNodeMaterial.prototype,
     ...(three.MeshSSSNodeMaterial ? [three.MeshSSSNodeMaterial.prototype] : [])];
   const standardPrototypes = [three.MeshStandardNodeMaterial.prototype, ...physicalPrototypes];
@@ -1284,6 +1290,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     loadingCubes.set(node._cubeTextureNode.getBase(), cube);
   }
   function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null, bindingKeys = null) {
+    if (!nodes.length) return '[]';
     const aliases = new Map(), checked = new Map(), samples = new Map();
     // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
     // Its sample metadata is an idempotent owner query; ask once per texture.
@@ -1346,9 +1353,17 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         node.sampler, node.updateMatrix, node.groupNode?.name];
     }));
   }
+  // Keep the same map-slot reads and their order across node updates, even
+  // for ordinary untextured materials. Only the empty layout is constant.
+  const noMaps = JSON.stringify([[], null, '[]']);
+  const noTangentMaps = JSON.stringify([[], three.TangentSpaceNormalMap, '[]']);
   function materialMapSignature(material, filtering = null, slots = null) {
-    const maps = [...MATERIAL_MAPS].filter(key => material[key]?.isTexture);
-    return JSON.stringify([maps, material.normalMapType,
+    let maps;
+    for (const key of MATERIAL_MAPS) if (material[key]?.isTexture) (maps ??= []).push(key);
+    const normal = material.normalMapType;
+    if (!maps) return normal == null ? noMaps : normal === three.TangentSpaceNormalMap ? noTangentMaps :
+      JSON.stringify([[], normal, '[]']);
+    return JSON.stringify([maps, normal,
       textureSignature(maps.map(key => ({value: material[key]})), null, filtering, null, null,
         slots && maps.map(key => slots.get(key)))]);
   }
@@ -2401,8 +2416,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       state.environmentGraph = environmentGraphKey(prepared, context);
       state.basicEnvironmentSignature = basicEnvironmentSignature(prepared, environment);
       state.mrtSignature = inspectThreeMRT(three, renderer, prepared)?.key ?? null;
-      state.rendererContextSignature = inspectRendererContext();
-      state.rendererContextCache = inspectRendererContext('GRAPH', false);
+      const keys = rendererContextKeys();
+      state.rendererContextSignature = keys.signature;
+      state.rendererContextCache = keys.cache;
       if (state.sharedBuilder?.geometrySetup) {
         state.pipelineSignature = inspectThreePipelineContext(three, renderer, material, object, effects);
         state.lightSignature = lightingSignature(prepared, state.lights);
@@ -2460,8 +2476,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const skinSignature = inspectSkinning(object);
     const morphSignature = inspectMorphs(object);
     let pipelineSignature = inspectThreePipelineContext(three, renderer, material, object, effects);
-    let rendererContextSignature = inspectRendererContext();
-    let rendererContextCache = inspectRendererContext('GRAPH', false);
+    let {signature: rendererContextSignature, cache: rendererContextCache} = rendererContextKeys();
     const construction = sharedConstruction(material, preparedMaterial, object, context, lights, rendererContextSignature,
       false, sourceKey?.geometrySetup === true, sourceKey?.materialProfile === true);
     const fogKey = fogSignature(preparedMaterial, context), alphaHash = preparedMaterial.alphaHash === true;
@@ -2798,14 +2813,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     // Producer inspection above registers source-owned pipeline state created
     // during setup (including TRAA's view-offset owner).
-    const acceptedRendererContext = inspectRendererContext('CHANGED');
-    if (!construction?.materialProfile && acceptedRendererContext !== rendererContextSignature)
+    const acceptedRendererContext = rendererContextKeys('CHANGED');
+    if (!construction?.materialProfile && acceptedRendererContext.signature !== rendererContextSignature)
       fail('CHANGED', 'Native lighting context changed during source graph construction');
     // Context construction hooks may update the root context themselves.
     // The source keeps this builder for the current draw and observes the
     // resulting identity/version on the next RenderObject comparison.
-    rendererContextSignature = acceptedRendererContext;
-    rendererContextCache = inspectRendererContext('CHANGED', false);
+    rendererContextSignature = acceptedRendererContext.signature;
+    rendererContextCache = acceptedRendererContext.cache;
     const acceptedPipelineContext = inspectThreePipelineContext(three, renderer, material, object, effects);
     if (construction?.geometrySetup) pipelineSignature = acceptedPipelineContext;
     else if (acceptedPipelineContext !== pipelineSignature)
@@ -3489,8 +3504,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   function acceptRendererContext(state) {
     if (!state.sharedBuilder?.materialProfile) return;
-    const signature = inspectRendererContext('CHANGED');
-    const cache = inspectRendererContext('CHANGED', false);
+    const {signature, cache} = rendererContextKeys('CHANGED');
     // Source selects its render object before NodeFrame callbacks. Context
     // edits during a successful update affect the following draw, while this
     // draw keeps the selected graph and the remaining source update nodes.
@@ -3564,8 +3578,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       fail('CHANGED', 'Native batch texture identities changed; compile the source batching graph again');
   }
   function checkWireframe(state, object = state.object) {
-    const primitive = primitiveLayout(object, state.material);
-    if (Object.entries(primitive).some(([key, value]) => state.descriptor[key] !== value))
+    const primitive = primitiveLayout(object, state.material), expected = state.descriptor;
+    if (expected.topology !== primitive.topology || expected.stripIndexFormat !== primitive.stripIndexFormat ||
+        expected.wireframe !== primitive.wireframe)
       fail('CHANGED', 'Native primitive topology or strip index format changed; compile the graph again');
   }
   function captureGeometry(state, renderId, captureVertexAttribute) {
@@ -3680,7 +3695,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       for (let i = 0; i < state.bindings.length; i++) {
         const packet = uniformPacket(state.bindings[i], descriptor.groups[i], true, uniforms[i], false);
         if (packet === uniforms[i]) continue;
-        if (uniforms === previous.uniforms) uniforms = uniforms.slice();
+        if (uniforms === previous.uniforms) {
+          // Copy the frozen list once, retaining the accepted per-object
+          // packets even when another draw changed the shared camera data.
+          uniforms = new Array(previous.uniforms.length);
+          for (let j = 0; j < uniforms.length; j++) uniforms[j] = previous.uniforms[j];
+        }
         uniforms[i] = packet;
       }
       if (uniforms === previous.uniforms && previous.refreshType === kind) return previous;

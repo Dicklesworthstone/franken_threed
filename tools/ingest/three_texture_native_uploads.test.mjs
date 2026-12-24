@@ -202,6 +202,67 @@ test('warm draws leave the texture pool alone and a late rejected upload restore
   assert.equal(owner.diagnostics.snapshotBytes, 0);
 });
 
+test('successive native data uploads keep the view only after the last previous reader retires', t => {
+  const {gpu, pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const texture = new T.DataTexture(new Uint16Array(16), 4, 1, T.RGBAFormat, T.HalfFloatType);
+  const calls = [], capture = () => owner.captureBinding({texture, isSampledTexture: true}, {sceneRead: true});
+  function update(value) {
+    texture.image.data.fill(value); texture.needsUpdate = true;
+    texture.onUpdate = () => calls.push(value);
+    return capture();
+  }
+  const first = update(1), view = owner.resolve(first);
+  const second = owner.captureDispatch(() => {
+    const next = update(2);
+    owner.release(first);
+    return next;
+  });
+  texture.image.data.fill(55);
+  assert.equal(owner.resolve(second), view);
+  assert.equal(new Uint16Array(view.texture.levels[0].buffer)[0], 2);
+  assert.deepEqual(calls, [1, 2]);
+  const third = update(3), nextView = owner.resolve(third);
+  assert.notEqual(nextView, view, 'a queued reader still owns the earlier view');
+  assert.equal(new Uint16Array(owner.resolve(second).texture.levels[0].buffer)[0], 2);
+  owner.release(second); owner.release(third);
+  assert.throws(() => owner.captureDispatch(() => {
+    owner.release(update(4)); throw new Error('reject this capture');
+  }), /reject this capture/);
+  assert.equal(new Uint16Array(nextView.texture.levels[0].buffer)[0], 3);
+  const fifth = update(5);
+  assert.equal(owner.resolve(fifth), nextView);
+  assert.deepEqual(calls, [1, 2, 3, 5]);
+  assert.equal(gpu.writes.length, 4);
+  owner.release(fifth); texture.dispose();
+  assert.equal(owner.diagnostics.snapshotBytes, 0);
+});
+
+test('an alias, a changed sampler and disposal each keep native data updates off the old allocation', t => {
+  const {pool} = nativePool(t);
+  const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());
+  const a = new T.DataTexture(new Uint8Array(16).fill(1), 2, 2);
+  a.needsUpdate = true;
+  const b = a.clone();
+  const view = texture => {
+    const lease = owner.captureBinding({texture, isSampledTexture: true});
+    try { return owner.resolve(lease); } finally { owner.release(lease); }
+  };
+  const original = view(a);
+  assert.equal(view(b), original);
+  a.image.data.fill(2); a.needsUpdate = true;
+  const changed = view(a);
+  assert.notEqual(changed, original);
+  assert.equal(view(b).texture.levels[0][0], 1);
+  assert.equal(changed.texture.levels[0][0], 2);
+  a.wrapS = T.RepeatWrapping; a.needsUpdate = true;
+  const wrapped = view(a);
+  assert.notEqual(wrapped, changed);
+  a.dispose(); a.needsUpdate = true;
+  assert.notEqual(view(a), wrapped);
+  assert.ok(wrapped.texture.destroyed);
+});
+
 test('identical native clones share frozen bytes but own upload callbacks and later refreshes', t => {
   const {gpu, pool} = nativePool(t);
   const owner = createThreeComputeTextures({storage: {}, poolFactory: () => pool}); t.after(() => owner.dispose());

@@ -743,6 +743,8 @@ test('stable offsets survive new uniform bytes but a second use gets its own sli
   assert.ok(Object.isFrozen(offsets));
   f.owner.begin();
   const warm = f.stage(record, [13]), next = f.stage(record, [17]);
+  for (const command of [warm, next]) assert.equal(command.nodeProgram.groups[0].group,
+    first.nodeProgram.groups[0].group, 'fully dynamic uniform layouts have a prepared group before prepare()');
   f.owner.prepare(); f.owner.write();
   assert.equal(warm.nodeProgram.groups[0].offsets, offsets);
   assert.deepEqual(offsets, [0, 0]);
@@ -751,6 +753,37 @@ test('stable offsets survive new uniform bytes but a second use gets its own sli
     assert.ok(uniformBytes(warm, binding).every(value => value === 13));
     assert.ok(uniformBytes(next, binding).every(value => value === 17));
   }
+});
+
+test('warm uniform pages respect static member bases and resource-cache eviction', async t => {
+  const f = rig(t, {maxDraws: 2, maxBindGroups: 1});
+  const program = multiUniformProgram(f);
+  program.groups[0].entries[0].buffer.hasDynamicOffset = false;
+  const record = await f.add([], {nodeProgram: program});
+  const group = command => command.nodeProgram.groups[0].group;
+  const a = f.stage(record, [3]);
+  f.owner.prepare(); f.owner.write();
+  f.owner.begin();
+  const first = f.stage(record, [5]), second = f.stage(record, [7]);
+  assert.equal(group(first), group(a));
+  assert.equal(group(second), null, 'the static member must move by 512 bytes');
+  f.owner.prepare(); f.owner.write();
+  assert.equal(group(second).entries.find(e => e.binding === 5).resource.offset, 768);
+  assert.notEqual(group(first), group(second));
+  const other = await f.add([], {nodeProgram: multiUniformProgram(f)});
+  f.owner.begin(); f.stage(other, [11]); f.owner.prepare(); f.owner.write();
+  f.owner.begin();
+  const restored = f.stage(record, [13]), reused = f.stage(record, [17]);
+  assert.equal(group(restored), null);
+  assert.equal(group(reused), group(second));
+  f.owner.prepare(); f.owner.write();
+  assert.notEqual(group(restored), group(a));
+  assert.equal(group(reused), group(second), 'eviction does not invalidate an already staged draw');
+  assert.ok(uniformBytes(reused, 1).every(value => value === 17));
+  f.owner.begin(); f.stage(other, [19]); const evicted = f.stage(record, [23]);
+  assert.equal(group(evicted), null);
+  f.owner.prepare(); f.owner.write();
+  assert.notEqual(group(evicted), group(second));
 });
 
 test('uniform-only draws reuse binding ranges without aliasing a different packing of the same layout', async t => {

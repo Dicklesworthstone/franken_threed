@@ -64,6 +64,25 @@ const accounts = new WeakMap();
 const immutableSources = new WeakSet();
 export function declareImmutableGeometrySource(geometry) { immutableSources.add(geometry); return geometry; }
 
+// Two native layouts (usually depth and color) can select exactly the same
+// private Float32Array generation. Keep both charged buffers. The first user
+// to leave a pair takes the spare, so the remaining view never changes.
+const residentImages = new WeakMap();
+function leaveImage(record) {
+  const image = record.image;
+  if (!image) return;
+  record.image = null;
+  if (!image.spare) {
+    residentImages.delete(image.array);
+    return;
+  }
+  const spare = image.spare;
+  image.spare = null;
+  record.buffer = spare.buffer;
+  record.shadow = spare.shadow;
+  return spare.ready;
+}
+
 // Compare Int32 views of float data so signed zero and NaN payloads survive.
 // Both immutable capture and physical upload use this exact byte test.
 export function firstChangedWord(previous, next, start, end) {
@@ -597,6 +616,7 @@ function createResidency(device, geometry, {
     if (record.closed) return;
     record.closed = true; record.releasePrivate?.(); retiredRecords.delete(record);
     if (!record.borrowed) {
+      leaveImage(record);
       record.buffer.destroy(); setAllocatedBytes(allocatedBytes - record.shadow.byteLength);
       if (sourceAttributeCallbacks && owner) webglHistory(device, owner).residents--;
     }
@@ -702,6 +722,7 @@ function createResidency(device, geometry, {
   function uploadShadow(record, from, to, batch) {
     const send = () => {
       device.queue.writeBuffer(record.buffer, from, record.shadow, from, to - from);
+      if (record.readonlyShadow) record.dense = to - from >= record.logicalBytes / 2;
       uploaded(record, to - from);
     };
     if (batch) batch.push(send);
@@ -1209,6 +1230,11 @@ function createResidency(device, geometry, {
     for (let i = 0; i < bytes.byteLength; i++) if (bytes[i] !== shadow[i]) return false;
     return true;
   }
+  function followUpload(ready) {
+    if (!ready || ready === pending) return;
+    pending = Promise.all([pending, ready]).then(() => {}, error => { throw stop(error); });
+    pending.catch(() => {});
+  }
   function replaceImmutable(nextGeometry) {
     const plan = planImmutableReplacement(nextGeometry);
     if (!plan) return false;
@@ -1218,20 +1244,46 @@ function createResidency(device, geometry, {
       // The immutable plan maps each record exactly once. Stage all source
       // reads first, scope only the queue writes, then notify source listeners.
       const nextRecords = new Map(), batch = mapping.size > 1 ? [] : null;
+      let swapped = false, publish;
       for (const [newOwner, {record, entry, sameArray}] of mapping) {
         // New positions can share immutable indices, normals, colors and UVs.
         // The plan already compared the GPU conversion for each source array.
         // Large float streams perform an exact word comparison in write().
         const array = entry.array;
-        if ((!sameArray || record.shadowStale) &&
-            (array instanceof Float32Array && array.byteLength >= 64 * 1024 || !arrayMatchesShadow(array, record)))
-          write(record, array, 0, array.length, true, batch);
+        if (!sameArray || record.shadowStale) {
+          const before = record.buffer;
+          followUpload(leaveImage(record));
+          const shareable = entry.stride && !record.shadowStale && !record.conversion && record.divisor === 1 &&
+            array instanceof Float32Array && array.byteLength >= 16 * 1024 &&
+            array.byteLength === array.buffer.byteLength && array.byteLength === record.logicalBytes;
+          const image = shareable && residentImages.get(array);
+          if (image && image.device === device && !image.spare) {
+            image.spare = {buffer: record.buffer, shadow: record.shadow, ready: pending};
+            record.image = image;
+            record.buffer = image.buffer;
+            record.shadow = new Uint8Array(array.buffer);
+            record.readonlyShadow = true;
+            record.revision++;
+            followUpload(image.ready);
+          } else if (array instanceof Float32Array && array.byteLength >= 64 * 1024 || !arrayMatchesShadow(array, record)) {
+            write(record, array, 0, array.length, true, batch);
+            if (shareable && !image && record.readonlyShadow && record.shadow.buffer === array.buffer)
+              (publish ??= []).push({array, record});
+          }
+          if (before !== record.buffer) swapped = true;
+        }
         record.version = newOwner.version;
         nextRecords.set(newOwner, record);
       }
       if (batch?.length) native(() => {
         for (let i = 0; i < batch.length; i++) batch[i]();
       });
+      // Publish only issued dense writes. Sparse updates can then keep
+      // trimming against each stream's own most recent uploaded image.
+      if (publish) for (const {array, record} of publish) if (record.dense && !residentImages.has(array)) {
+        record.image = {array, device, buffer: record.buffer, ready: pending, spare: null};
+        residentImages.set(array, record.image);
+      }
       records = nextRecords;
       detachListener();
       geometry = nextGeometry;
@@ -1247,7 +1299,7 @@ function createResidency(device, geometry, {
         corners: null,
         readIndex: indexData ? i => indexData[integer(i, 0, nextShape.indexCount - 1, 'resident index')] : null,
         layouts: nextShape.layouts, signature: nextShape.signature, channels: nextShape.channels,
-        vertexBuffers: current.vertexBuffers,
+        vertexBuffers: swapped ? Object.freeze(nextShape.streams.map(stream => records.get(stream.owner).buffer)) : current.vertexBuffers,
         vertexCount: nextShape.vertexCount, indexBuffer: current.indexBuffer,
         indexFormat: nextShape.indexFormat, indexCount: nextShape.indexCount, generation,
         ...(nextShape.instanceCapacity !== undefined ? {instanceCapacity: nextShape.instanceCapacity, instanced: nextShape.instanced} : {}),

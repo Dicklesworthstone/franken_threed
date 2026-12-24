@@ -1837,6 +1837,24 @@ export function createGpuThreeTextures(device,{
     finally{endBatch();}
   }
   const api=Object.freeze({prepare,update,binding,inspect,conditioningSource,
+    // The sampled-input owner has retired the previous private descriptor.
+    // Move only its exclusive storage. The next prepare must still upload
+    // the new image and acknowledge the new descriptor's own callback.
+    reuseDataTexture(previous,next){
+      const r=records.get(previous),a=r?.resource;
+      if(!a||busy||!nativeMedia||webglVersioning||watchMap||queuedDataMap||visualConditioning||a.refs!==1||a.external||
+         records.has(next)||Object.getPrototypeOf(previous)!==T.DataTexture?.prototype||
+         Object.getPrototypeOf(next)!==T.DataTexture?.prototype||
+         previous.removeEventListener!==T.Texture.prototype.removeEventListener||
+         next.addEventListener!==T.Texture.prototype.addEventListener)return;
+      const d=inspect(next);
+      if(!d.native2DData||d.nativeAllocation||d.manual||d.levels!==1||d.key!==a.key||sources.has(d.source))return;
+      const old=sources.get(a.source);
+      previous.removeEventListener('dispose',r.listener);records.delete(previous);
+      old.delete(a.key);if(!old.size)sources.delete(a.source);
+      a.source=d.source;a.sourceVersion=-1;sources.set(a.source,new Map([[a.key,a]]));
+      r.texture=next;r.version=-1;records.set(next,r);next.addEventListener('dispose',r.listener);
+    },
     mapVariant(object,source,state,lifetime){return mapProgram(object,source,state,lifetime)?.key??'';},
     // Off-camera panels can reuse an earlier program. Looking one up
     // must never create a binding or advance its disposal history.

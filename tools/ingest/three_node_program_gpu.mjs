@@ -170,7 +170,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     const resources = entries.filter(entry => entry.buffer?.type !== 'uniform');
     // Source bindings need not be dense or arrive in descriptor order.
     const resourceSlots = resources.length ? new Map(resources.map((entry, i) => [entry.binding, i])) : null;
-    return {index, byteLength, arena, dynamicCount, offsets: NO_RESOURCES,
+    return {index, byteLength, arena, dynamicCount, offsets: NO_RESOURCES, uniformPage: null,
       sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
       resources, resourceSlots,
       arenaLayout: dynamicCount === 1 && entries.length === 1 && uniforms[0].binding === 0 &&
@@ -237,6 +237,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   }
   function prepare() {
     live();
+    if (!pendingGroups.length) return;
     // Adjacent views often change only dynamic offsets. Compare the captured
     // resource handles, never a caller's mutable binding wrappers.
     const lastGroup = [];
@@ -248,9 +249,10 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       // dynamic groups can share one group across different offsets on a page.
       const base = group.dynamicCount < group.uniforms.length ? packet.offset : 0;
       const prior = lastGroup[index];
-      if (prior && prior.prefix === group.resourcePrefix && prior.page === page && prior.base === base &&
+      if (prior?.cached.group && prior.prefix === group.resourcePrefix && prior.page === page && prior.base === base &&
           (resources === prior.resources || resources.every((value, i) => value === prior.resources[i]))) {
-        output.group = prior.group;
+        output.group = prior.cached.group;
+        if (packet && !resources.length) group.uniformPage = prior;
         continue;
       }
       let key = group.resourcePrefix + (packet ? identity(page) : 0) + ':' + base;
@@ -271,9 +273,15 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
         cached = {pipelineEntry: record.pipelineEntry, group: device.createBindGroup({label: `${label}/node-resources`, layout, entries})};
       }
       resourceGroups.set(key, cached);
-      if (resourceGroups.size > maxResourceGroups) resourceGroups.delete(resourceGroups.keys().next().value);
+      if (resourceGroups.size > maxResourceGroups) {
+        const oldest = resourceGroups.keys().next().value;
+        // Staged draws own their handles. Invalidate only future lookups.
+        resourceGroups.get(oldest).group = null;
+        resourceGroups.delete(oldest);
+      }
       output.group = cached.group;
-      lastGroup[index] = {prefix: group.resourcePrefix, page, base, resources, group: cached.group};
+      lastGroup[index] = {prefix: group.resourcePrefix, page, base, resources, cached};
+      if (packet && !resources.length) group.uniformPage = lastGroup[index];
     }
     pendingGroups = [];
   }
@@ -294,7 +302,10 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (lastPipelineKey?.key === entry.key) lastPipelineKey = null;
     releaseShared(entry);
     if (pipelineEntries.get(entry.key) === entry) pipelineEntries.delete(entry.key);
-    for (const [key, value] of resourceGroups) if (value.pipelineEntry === entry) resourceGroups.delete(key);
+    for (const [key, value] of resourceGroups) if (value.pipelineEntry === entry) {
+      value.group = null;
+      resourceGroups.delete(key);
+    }
   }
   async function add(gpu, {nodeProgram, raster, topology = 'triangles', stripIndexFormat}) {
     live();
@@ -522,6 +533,13 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
         group.offsets = Object.freeze(Array(group.dynamicCount).fill(packet.offset));
       const offsets = group.offsets;
       if (group.arenaLayout) return {...packet, offsets};
+      // Uniform-only layouts have fixed member ranges for this record. A
+      // previous preparation is usable across frames while the arena page,
+      // any baked-in base and the bounded resource-cache entry all survive.
+      const prior = group.uniformPage;
+      if (prior?.cached.group && prior.page === packet.resource.buffer &&
+          (group.dynamicCount === group.uniforms.length || prior.base === packet.offset))
+        return {group: prior.cached.group, offset: packet.offset, offsets};
       const output = {group: null, offset: packet?.offset ?? null, offsets};
       pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});
       return output;

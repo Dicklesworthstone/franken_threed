@@ -33,6 +33,29 @@ function rig(t, options = {}) {
 }
 const floats = packets => packets.flatMap(bytes => Array.from(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)));
 
+test('one lighting context inspection preserves both shader and RenderObject keys', t => {
+  const child = N.context({getAO: () => N.float(.5)});
+  const highp = N.context(child, {modelViewMatrix: N.highpModelViewMatrix, forceUVContext: false});
+  const ownKeys = Reflect.ownKeys;
+  let visits = 0;
+  t.mock.method(Reflect, 'ownKeys', node => {
+    if (node === child || node === highp) visits++;
+    return ownKeys(node);
+  });
+  for (const context of [null, N.context(), child, highp]) {
+    const signature = inspectThreeLightingContext(THREE, context);
+    const cache = inspectThreeLightingContext(THREE, context, 'GRAPH', false);
+    visits = 0;
+    assert.deepEqual(inspectThreeLightingContext(THREE, context, 'GRAPH', 'both'), {signature, cache});
+    if (context === highp) {
+      assert.notEqual(signature, cache);
+      assert.equal(visits, 2);
+    }
+  }
+  Object.defineProperty(child, Symbol('extra'), {get() { assert.fail('unexpected context getter'); }});
+  assert.throws(() => inspectThreeLightingContext(THREE, highp, 'GRAPH', 'both'), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+});
+
 for (const Material of [THREE.MeshStandardMaterial, THREE.MeshPhysicalMaterial])
 test(`${Material.name} retains ordinary scene draws, with live uniforms and source invalidation`, t => {
   const {owner, renderer, object, context} = rig(t);
@@ -1299,6 +1322,22 @@ test('unfilterable Float32 replacements still require a distinct native program 
   const next = f.compile(); assert.notEqual(next, first);
   assert.ok(next.groups.some(group => group.entries.some(entry => entry.texture?.sampleType === 'unfilterable-float')));
   assert.match(next.fragment, /textureLoad/);
+});
+test('an empty material map layout still checks late slots and the live normal mode across updates', t => {
+  const f = rig(t);
+  f.material.normalMapType = THREE.TangentSpaceNormalMap;
+  const descriptor = f.compile();
+  f.owner.captureDraw(descriptor, f.context);
+  f.material.normalMapType = THREE.ObjectSpaceNormalMap;
+  assert.throws(() => f.owner.captureDraw(descriptor, f.context), /material map slots/);
+  f.material.normalMapType = THREE.TangentSpaceNormalMap;
+  const update = f.frame.updateNode;
+  f.frame.updateNode = function (node) {
+    f.material.thicknessMap ??= dataTexture();
+    return update.call(this, node);
+  };
+  assert.throws(() => f.owner.captureDraw(descriptor, f.context), /material map slots/);
+  assert.ok(f.material.thicknessMap);
 });
 test('texture aliases and UV channels invalidate programs while filter classification follows material invalidation', t => {
   const f = rig(t), a = dataTexture(), b = dataTexture(), left = N.texture(a), right = N.texture(a);

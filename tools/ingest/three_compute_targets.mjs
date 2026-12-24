@@ -78,14 +78,20 @@ export function createThreeComputeTargets({targets, device, signal = null,
         multisampled: source.sampleData.primarySamples > 1}};
     return {source, sampler, layout};
   }
-  function validate(snapshot) {
+  function validate(snapshot, previous = null) {
     live();
     const record = leased.get(snapshot);
     if (!record) fail('STALE', 'Compute target binding was released or belongs to another owner');
-    targets.assertCurrent(record.source.entry);
+    if (!previous || previous !== record.source.entry) targets.assertCurrent(record.source.entry);
     if (record.source.device !== device || record.source.entry.session && record.source.entry.session.device !== device)
       fail('DEVICE', 'The captured target belongs to another GPUDevice');
     return record;
+  }
+  function validateDispatch(snapshots) {
+    // A sampler, view and subsequent draws often use the same generation.
+    // Check every lease. Never carry the shape check across a borrow or run().
+    let previous;
+    for (const snapshot of snapshots) previous = validate(snapshot, previous).source.entry;
   }
   function lease(record) {
     const snapshot = Object.freeze({});
@@ -156,15 +162,17 @@ export function createThreeComputeTargets({targets, device, signal = null,
       return texture;
     },
     layout(snapshot) { return validate(snapshot).layout; },
-    validateDispatch(snapshots) { for (const snapshot of snapshots) validate(snapshot); },
+    validateDispatch,
     withDispatch(snapshots, run) {
       live();
       if (typeof run !== 'function') fail('CALLBACK', 'Expected a synchronous submitted-use callback');
       if (active) fail('REENTRY', 'Cannot reenter a borrowed compute dispatch');
       if (!snapshots.length) return run();
       const sources = new Map();
+      let previous;
       for (const snapshot of snapshots) {
-        const {source} = validate(snapshot);
+        const {source} = validate(snapshot, previous);
+        previous = source.entry;
         const owner = source.entry.historyGroup ?? source.entry;
         let group = sources.get(owner);
         if (!group) sources.set(owner, group = new Map());
@@ -178,7 +186,7 @@ export function createThreeComputeTargets({targets, device, signal = null,
       active = {tokens: new Set(snapshots), textures: new Map()};
       const visit = i => {
         if (i === list.length) {
-          for (const snapshot of snapshots) validate(snapshot);
+          validateDispatch(snapshots);
           const result = run();
           if (result?.then) {
             Promise.resolve(result).catch(() => {});
@@ -240,7 +248,11 @@ export function createThreeComputeTargets({targets, device, signal = null,
     async validationSnapshot(snapshots) {
       live();
       const dependencies = [...validations], sources = new Set();
-      for (const snapshot of snapshots) sources.add(validate(snapshot).source.entry);
+      let previous;
+      for (const snapshot of snapshots) {
+        previous = validate(snapshot, previous).source.entry;
+        sources.add(previous);
+      }
       for (const entry of sources) dependencies.push(entry.validation, entry.storage?.validation);
       await Promise.race([Promise.all(dependencies), stopped]); live();
     },

@@ -353,6 +353,18 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
   function retire(record) {
     if (!record.alive) return;
     preserveCapture();
+    // A later capture can outlive a rejected transaction or overlap a queued
+    // read. Transfer only at retirement, after the final lease and rollback
+    // hold have gone, and only for complete, independently owned data images.
+    const next = current.get(record.original);
+    if (!disposed && !captureState && !resolving && !record.refs && record.binding && !record.detached &&
+        next?.alive && next.version > record.version && !next.binding && !next.uploaded &&
+        next.source === record.source && next.key === record.key && next.levels === 1 &&
+        record.nativeUpload && next.nativeUpload && !record.privateDestination && !next.privateDestination &&
+        !record.nativeAllocation && !next.nativeAllocation && !next.copyBase &&
+        record.pixels.refs === 1 && next.pixels.refs === 1 &&
+        !record.pixels.detachedTexture && !next.pixels.detachedTexture)
+      pool?.reuseDataTexture?.(record.texture, next.texture);
     retiringReads.delete(record);
     record.alive = false; records.delete(record);
     releasePixels(record.source, record.pixels);
@@ -1340,13 +1352,19 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     validateDispatch(snapshots) {
       live();
       const owned = [];
+      let targets;
       for (const snapshot of snapshots) {
+        if (targetInputs?.owns(snapshot)) {
+          (targets ??= []).push(snapshot);
+          continue;
+        }
+        if (targets?.length) { targetInputs.validateDispatch(targets); targets.length = 0; }
         if (leases.has(snapshot)) validate(snapshot);
-        else if (targetInputs?.owns(snapshot)) targetInputs.validateDispatch([snapshot]);
         else if (framebufferInputs?.owns(snapshot)) framebufferInputs.validateDispatch([snapshot]);
         else if (depthInputs?.owns(snapshot)) depthInputs.validateDispatch([snapshot]);
         else owned.push(snapshot);
       }
+      if (targets?.length) targetInputs.validateDispatch(targets);
       storage.validateDispatch(owned);
     },
     resolve(snapshot) {

@@ -211,6 +211,25 @@ test('writes through ordinary targets and forged/stale texture associations are 
   assert.throws(() => r.renderer.compute(kernel([sampled(old)])), {code: 'THREE_TARGET_STALE'});
   assert.equal(r.storages.length, 0); r.renderer.dispose();
 });
+test('adjacent target leases validate one shape per phase and still reject released or changed inputs', async t => {
+  const r = await rig(), target = new RenderTarget();
+  t.after(() => { r.adapter.dispose(); r.renderer.dispose(); });
+  const leases = [sampled, sampler, sampled].map(binding => r.adapter.captureBinding(binding(target.texture)));
+  const inspect = t.mock.method(r.targets, 'assertCurrent');
+  r.adapter.validateDispatch(leases);
+  assert.equal(inspect.mock.callCount(), 1);
+  r.adapter.withDispatch(leases, () => {
+    assert.equal(inspect.mock.callCount(), 3, 'recheck at acquisition and after borrowing');
+    r.adapter.resolve(leases[0]);
+    target.width++;
+    assert.throws(() => r.adapter.resolve(leases[1]), {code: 'THREE_TARGET_STALE'});
+    target.width--;
+  });
+  r.adapter.release(leases[1]);
+  assert.throws(() => r.adapter.validateDispatch(leases), {code: 'THREE_COMPUTE_TARGET_STALE'});
+  target.width++;
+  assert.throws(() => r.adapter.validateDispatch([leases[0]]), {code: 'THREE_TARGET_STALE'});
+});
 test('opaque leases are bounded, owner-branded, released idempotently and cannot escape submission', async () => {
   const r = await rig({adapterOptions: {maxBindings: 1}}), target = new RenderTarget();
   const lease = r.adapter.captureBinding(sampled(target.texture));

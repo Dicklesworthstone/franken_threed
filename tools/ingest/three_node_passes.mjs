@@ -88,9 +88,10 @@ export function inspectThreeNativeCamera(three, camera, code = 'CAMERA') {
  * Hook identity and ContextNode.version are structural, uniform values live.
  */
 export function inspectThreeLightingContext(three, context, code = 'GRAPH', matrixValues = true, renderer = null, inspectPipelineState = null) {
-  if (context == null) return null;
+  const both = matrixValues === 'both';
+  if (context == null) return both ? {signature: null, cache: null} : null;
   const seen = new Set(), signature = [];
-  let hasHooks = false;
+  let hasHooks = false, hasMatrices = false;
   for (let node = context; node !== null;) {
     const source = three.ContextNode?.prototype;
     if (!source || Object.getPrototypeOf(node) !== source || seen.has(node) || seen.size >= 64 ||
@@ -98,11 +99,19 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
         ['traverse', 'getChildren', '_getChildren'].some(key => node[key] !== three.Node.prototype[key]))
       fail('Native lighting contexts require a bounded chain of pinned ContextNode values', code);
     seen.add(node);
-    const descriptors = Object.getOwnPropertyDescriptors(node);
-    const data = descriptors.value?.value, child = descriptors.node?.value;
+    // Check all own keys (including symbols and non-enumerable fields) without
+    // constructing a descriptor table for every object using this context.
+    let data, child;
+    for (const key of Reflect.ownKeys(node)) {
+      const descriptor = Object.getOwnPropertyDescriptor(node, key);
+      if (!descriptor) continue;
+      if (!('value' in descriptor))
+        fail('Native lighting contexts require source data properties and ContextNode children', code);
+      if (key === 'value') data = descriptor.value;
+      else if (key === 'node') child = descriptor.value;
+    }
     if (!data || ![Object.prototype, null].includes(Object.getPrototypeOf(data)) ||
-        !descriptors.node || !('value' in descriptors.node) || child !== null && child?.isContextNode !== true ||
-        Object.values(descriptors).some(descriptor => !('value' in descriptor)))
+        child !== null && child?.isContextNode !== true)
       fail('Native lighting contexts require source data properties and ContextNode children', code);
     const directFields = Object.hasOwn(data, 'renderPipeline')
       ? inspectDirectPipelineContext(three, node, data, child, renderer, code, inspectPipelineState) : null;
@@ -120,6 +129,7 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
         key === 'modelNormalViewMatrix' ? three.TSL?.highpModelNormalViewMatrix : null;
       if (matrix && descriptor.value === matrix) {
         if (matrixValues) hooks.push([key, 'source-high-precision']);
+        hasMatrices = true;
         hasHooks = true; continue;
       }
       if (!['getAO', 'getGI', 'getUV', 'getTextureLevel', 'getShadow', 'getOutput'].includes(key) || typeof descriptor.value !== 'function')
@@ -143,7 +153,13 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
   // Source RenderObject keys renderer context identity/version, not these
   // matrix values. Keep empty context identities when comparing that cache
   // boundary, while still validating every live field above.
-  return hasHooks || !matrixValues ? JSON.stringify(['lighting-context', signature]) : null;
+  const full = hasHooks || !matrixValues ? JSON.stringify(['lighting-context', signature]) : null;
+  if (!both) return full;
+  // Both keys describe the same admitted fields at this draw boundary. Only
+  // matrix overrides and empty contexts need a separate serialization.
+  if (hasMatrices) for (const row of signature)
+    row[2] = row[2].filter(([, kind]) => kind !== 'source-high-precision');
+  return {signature: full, cache: hasHooks && !hasMatrices ? full : JSON.stringify(['lighting-context', signature])};
 }
 
 /** Inspect only already admitted source ContextNode data. Matrix overrides
