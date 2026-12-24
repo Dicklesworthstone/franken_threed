@@ -1410,7 +1410,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         ...(draw.nodeBundle ? {bundle: draw.binding.bundle, bundleToken: draw.binding.bundleToken, reuseBundleUniforms: true,
           renderContext: {width: destination?.width ?? renderer.domElement?.width ?? 1,
             height: destination?.height ?? renderer.domElement?.height ?? 1}} : {}),
-        ...(bundles ? {captureGeometry: (view, attributes, inputs) => bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute)} : {})};
+        ...(bundles ? {captureGeometry: (view, attributes, inputs, held) =>
+          bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held)} : {})};
       // A preceding draw can change a different probe's pixels. Filter only
       // this draw's inputs, after earlier callbacks and before its own updates.
       if (orderedEnvironment && !draw.nodeBundle && draw.binding.nodeProgram.usesPMREM)

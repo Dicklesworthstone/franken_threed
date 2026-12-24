@@ -288,9 +288,12 @@ test('generated shared Rust transform export matches pinned source with synchron
   assert.ok(instance.memory instanceof WebAssembly.Memory);
   const {api}=await fixture({testIdentity:'compiled-rust'},true);
   const transfers=[],compact=wasm.f3d_update_automatic_transforms;
+  let truncate=false;
   const measure=fn=>(state,parent,...args)=>{
     const result=fn(state,parent,...args);
-    transfers.push([state.byteLength,parent.byteLength,result.byteLength]);return result;
+    transfers.push([state.byteLength,parent.byteLength,result.byteLength]);
+    if(truncate){truncate=false;return result.subarray(1);}
+    return result;
   };
   assert.equal(api.installRustTransformBatch({f3d_update_transform_batch:measure(wasm.f3d_update_transform_batch),
     f3d_update_automatic_transforms:compact&&measure(compact)}),true);
@@ -307,14 +310,50 @@ test('generated shared Rust transform export matches pinned source with synchron
   for(const branch of [actual,expected])for(let i=0;i<4000;i++)branch.children[i].rotation.y+=.01;
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   const dense=[4003*(compact?11:51)*8,128,4003*(compact?32:51)*8];
-  assert.deepEqual(transfers,[dense,[408,128,408],[408,128,408],dense]);
-  t.diagnostic(JSON.stringify({rows:4003,automatic:!!compact,dense,bytes:dense[0]+128+dense[2]}));
+  const single=compact?[88,128,256]:[408,128,408];
+  assert.deepEqual(transfers,[dense,single,single,dense]);
+  t.diagnostic(JSON.stringify({rows:4003,automatic:!!compact,dense,single,bytes:dense[0]+128+dense[2]}));
   assert.equal(api.diagnostics(scene).rustWasmCalls,4);
   assert.equal(api.diagnostics(scene).rustObjects,8008);
-  assert.equal(api.diagnostics(scene).rustAutomaticObjects,compact?8006:undefined);
+  assert.equal(api.diagnostics(scene).rustAutomaticObjects,compact?8008:undefined);
   actual.children[20].matrix.elements[1]=NaN;
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   assert.equal(transfers.length,4);assert.equal(api.diagnostics(scene).repairedMatrixCells,1);
+  if(compact){
+    const root=subtree(api),ref=subtree(reference);
+    function advance(edit,...expectedTransfers){
+      const start=transfers.length;
+      for(const owner of [root,ref]){
+        edit(owner);owner.updateWorldMatrix(false,true,true);
+      }
+      same(root,ref);assert.deepEqual(transfers.slice(start),expectedTransfers);
+    }
+    const six=[6*88,128,6*256];
+    advance(configureManual,six);
+    // Two siblings and a grandchild use the cached left-hand world. Its
+    // public edit must be repaired before callers can see the new results.
+    advance(({children:[left]})=>{
+      left.matrixWorld.elements[8]=1e10;
+      left.children[0].position.z+=3;left.children[1].scale.y=-0;
+    },[3*88,128,3*256]);
+    assert.equal(api.diagnostics(root).repairedMatrixCells,1);
+    // Separate unchanged parents still require an extra read-only row.
+    advance(({children:[left,right]})=>{
+      left.children[0].position.x++;right.children[0].rotation.y+=.2;
+    },[3*408,128,3*408]);
+    assert.equal(api.diagnostics(root).rustParentRows,1);
+    advance(({children:[,right]})=>{right.scale.x=0;},[2*88,128,2*256]);
+    assert.equal(api.diagnostics(root).rustAutomaticObjects,11);
+    // A malformed single-row reply keeps the source loop. That loop calls
+    // the left child's own three-row transaction exactly once.
+    truncate=true;
+    advance(({children:[left]})=>{left.children[0].position.x++;},single,[3*88,128,3*256]);
+    assert.equal(api.diagnostics(root).lastFailure,'TRANSFORM_BATCH_EXECUTION');
+    assert.equal(api.diagnostics(root.children[0]).rustAutomaticObjects,3);
+    advance(()=>{},six);
+    assert.equal(api.diagnostics(root).fallbackCalls,1);
+    assert.equal(api.diagnostics(root).rustAutomaticObjects,17);
+  }
   for(const value of [-0,0,1e16,NaN,Infinity,-Infinity]){
     const actual=subtree(api),expected=subtree(reference);
     for(const root of [actual,expected]){

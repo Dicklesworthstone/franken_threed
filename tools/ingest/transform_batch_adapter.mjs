@@ -67,25 +67,26 @@ function rustKernel(record){
   function run(state,parent,count,force){
     state.set(evaluate(state,parent,count,force));
   }
-  function runAutomatic({state,parent,count}){
+  function runAutomatic({state,parent,count},rows=null,parentIndex=null){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // Both matrices are overwritten. Send only TRS and the preorder parent,
     // then restore the same cache slots used for sparse updates and repair.
-    if(inputs?.length!==count*11)inputs=new F64(count*11);
+    if(!inputs || inputs.length<count*11 || (!rows && inputs.length!==count*11))inputs=new F64(count*11);
+    const packet=inputs.length===count*11?inputs:inputs.subarray(0,count*11);
     for(let i=0;i<count;i++){
-      const from=i*record.stride,to=i*11;
-      for(let j=0;j<10;j++)inputs[to+j]=state[from+3+j];
-      inputs[to+10]=state[from+45];
+      const from=rows?rows[i].offset:i*record.stride,to=i*11;
+      for(let j=0;j<10;j++)packet[to+j]=state[from+3+j];
+      packet[to+10]=rows?parentIndex(rows[i]):state[from+45];
     }
-    const result=apply(compact,undefined,[inputs,parent]);
+    const result=apply(compact,undefined,[packet,parent]);
     if(!(result instanceof F64) || result.length!==count*32)
       throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
     for(let i=0;i<count;i++){
-      const from=i*32,to=i*record.stride+13;
+      const from=i*32,to=(rows?rows[i].offset:i*record.stride)+13;
       for(let j=0;j<32;j++)state[to+j]=result[from+j];
     }
   }
-  function runSparse({entries,state,parent,force}){
+  function runSparse({entries,state,parent,force,count,pivotFree}){
     // All rows are automatic. The first changed branch can use the ABI's
     // external parent. Other unchanged parents supply one read-only world
     // matrix each, even if many changed children share that parent.
@@ -101,6 +102,16 @@ function rustKernel(record){
       if(p!==base && p.reuse && apply(mapGet,indices,[p])===undefined)add(p);
       add(node);
     }
+    const parentIndex=node=>{
+      const p=ancestor(node);
+      return p===base?-1:apply(mapGet,indices,[p]);
+    };
+    // With no extra parent rows these subtrees share one external world.
+    // Remap only the packet indices. The resident preorder stays intact.
+    if(compact && pivotFree && rows.length===count){
+      runAutomatic({state,parent:world(base),count},rows,parentIndex);
+      return {rustRows:count,compact:true};
+    }
     const packed=new F64(rows.length*record.stride);
     for(let i=0;i<rows.length;i++){
       const node=rows[i],at=i*record.stride;
@@ -108,9 +119,9 @@ function rustKernel(record){
         // Both automatic flags stay zero, so Rust keeps this world intact.
         packed[at+45]=-1;packed.set(world(node),at+29);
       }else{
-        const p=ancestor(node),from=node.offset;
+        const from=node.offset;
         for(let k=0;k<13;k++)packed[at+k]=state[from+k];
-        packed[at+45]=p===base?-1:apply(mapGet,indices,[p]);
+        packed[at+45]=parentIndex(node);
         for(let k=47;k<51;k++)packed[at+k]=state[from+k];
       }
     }
@@ -121,7 +132,7 @@ function rustKernel(record){
       const at=i*record.stride,offset=rows[i].offset;
       for(let k=13;k<45;k++)state[offset+k]=result[at+k];
     }
-    return rows.length;
+    return {rustRows:rows.length,compact:false};
   }
   return {rust:true,run,runSparse,runAutomatic:compact&&runAutomatic,reserveF64(length,parentLength){
     if(length%record.stride || length/record.stride>record.maxRows || parentLength!==16)return null;
@@ -381,7 +392,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     if(!initialized && !matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
     if(prepared.count){
-      if(runtime.rust && prepared.sparse)rustRows=runtime.runSparse(prepared);
+      if(runtime.rust && prepared.sparse)({rustRows,compact}=runtime.runSparse(prepared));
       else if(runtime.rust && runtime.runAutomatic && prepared.allAutomatic && prepared.pivotFree){
         runtime.runAutomatic(prepared);compact=true;
       }

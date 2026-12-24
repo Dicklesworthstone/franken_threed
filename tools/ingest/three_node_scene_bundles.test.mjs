@@ -431,6 +431,87 @@ test('shared immutable geometry is retained once per queued frame and separately
   assert.equal(isRetiredBundleGeometry(latest), true);
 });
 
+test('dynamic observers keep independent holds on unchanged geometry across failed and queued captures', t => {
+  const f = fixture(t), geometry = new T.PlaneGeometry(), holds = [];
+  const material = new T.MeshBasicNodeMaterial();
+  let interrupt;
+  material.colorNode = T.TSL.uniform(.5).onObjectUpdate(() => {
+    interrupt?.(); return .5;
+  });
+  const left = f.mesh(material, f.group, geometry);
+  const right = f.mesh(new T.MeshBasicMaterial(), f.group, geometry);
+  const programs = {...f.programs, captureDraw(...args) {
+    const packet = f.programs.captureDraw(...args);
+    holds.push(packet.bundleGeometry);
+    return packet;
+  }};
+  const capture = () => {
+    left.position.x++; right.position.y++;
+    return f.capture({getPrograms: () => programs});
+  };
+  f.group.static = false;
+  const first = capture(), [a, b] = holds, old = a.geometry;
+  assert.equal(b.geometry, old);
+  assert.notEqual(a, b);
+  assert.notEqual(a, first.draws[0].bundleGeometry);
+  interrupt = () => { throw new Error('after geometry capture'); };
+  assert.throws(capture, /after geometry capture/);
+  interrupt = null;
+  const next = capture();
+  assert.equal(holds[2], a); assert.equal(holds[3], b);
+  assert.notEqual(first.draws[0].bundleGeometry, next.draws[0].bundleGeometry);
+  assert.notDeepEqual(uniform(first.draws[0], 'object'), uniform(next.draws[0], 'object'));
+  const position = geometry.attributes.position;
+  position.setX(0, 9); position.needsUpdate = true;
+  const changed = capture();
+  assert.notEqual(holds[4], a); assert.notEqual(holds[5], b);
+  assert.equal(changed.bytes, next.bytes + position.array.byteLength);
+  assert.equal(holds[4].geometry.attributes.position.getX(0), 9);
+  assert.equal(old.attributes.position.getX(0), -.5);
+  f.bundles.dispose(); f.programs.dispose();
+  f.release(first); assert.equal(isRetiredBundleGeometry(old), false);
+  f.release(next); assert.equal(isRetiredBundleGeometry(old), true);
+  f.release(changed); assert.equal(isRetiredBundleGeometry(holds[4].geometry), true);
+});
+
+test('a failed outer capture keeps the geometry selected by a reentrant refresh', t => {
+  const f = fixture(t), material = new T.MeshBasicNodeMaterial(), holds = [];
+  let interrupt, nested;
+  material.colorNode = T.TSL.uniform(.5).onObjectUpdate(() => { interrupt?.(); return .5; });
+  const mesh = f.mesh(material);
+  f.group.static = false;
+  const programs = {...f.programs, captureDraw(...args) {
+    const packet = f.programs.captureDraw(...args);
+    holds.push(packet.bundleGeometry);
+    return packet;
+  }};
+  const capture = () => {
+    mesh.position.x++;
+    return f.capture({getPrograms: () => programs});
+  };
+  const first = capture();
+  interrupt = () => {
+    interrupt = null;
+    const position = mesh.geometry.attributes.position;
+    position.setX(0, 7); position.needsUpdate = true;
+    f.renderer.info.calls++;
+    nested = capture();
+    throw new Error('outer failure');
+  };
+  assert.throws(capture, /outer failure/);
+  const latest = capture();
+  assert.equal(holds.length, 3);
+  assert.equal(holds[0].geometry.attributes.position.getX(0), -.5);
+  assert.equal(holds[1].geometry.attributes.position.getX(0), 7);
+  assert.equal(holds[2], holds[1]);
+  f.release(first);
+  assert.equal(isRetiredBundleGeometry(holds[0].geometry), true);
+  f.bundles.dispose(); f.programs.dispose(); f.release(nested);
+  assert.equal(isRetiredBundleGeometry(holds[1].geometry), false);
+  f.release(latest);
+  assert.equal(isRetiredBundleGeometry(holds[1].geometry), true);
+});
+
 test('dynamic source bundles refresh vertex bytes while recorded commands remain fixed', t => {
   const f = fixture(t), object = f.mesh(); f.group.static = false;
   const first = f.capture().draws[0], old = first.bundleGeometry.geometry.attributes.position.array.slice();

@@ -635,9 +635,9 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     try { const result = await readCaptured(key, request); success = true; return result; }
     finally { request.finish(success); }
   }
-  async function whenIdle() {
+  async function whenIdle(fence) {
     live();
-    try { await interrupted(Promise.all([...pending, device.queue.onSubmittedWorkDone()])); }
+    try { await interrupted(Promise.all([...pending, fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone()])); }
     catch (error) { stop(error); throw error; }
     live();
   }

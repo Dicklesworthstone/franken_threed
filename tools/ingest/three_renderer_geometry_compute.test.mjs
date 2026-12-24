@@ -1956,6 +1956,97 @@ const drawTexture = draw => [...draw.groups.values()].flatMap(({group}) => group
 const computeTexture = pass => [...pass.groups.values()].flatMap(group => group.entries)
   .find(entry => entry.resource?.texture)?.resource.texture;
 
+function pendingFence(t) {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  t.after(() => resolve());
+  return {promise, resolve};
+}
+test('waitForGPU captures draw, compute and shared storage at the same queue position', async t => {
+  const f = fixture(t, {background: false}), state = sharedTextureKernel(t, f);
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.deepEqual(f.events, ['shared-storage-texture', 'render']);
+  const first = pendingFence(t), second = pendingFence(t), positions = [];
+  f.device.queue.onSubmittedWorkDone = () => {
+    positions.push(f.computes.length);
+    return (f.computes.length === 1 ? first : second).promise;
+  };
+  const completed = [];
+  const earlier = f.renderer.waitForGPU().then(() => completed.push(1));
+  state.step.value = .75;
+  f.renderer.compute(state.kernel);
+  const later = f.renderer.waitForGPU().then(() => completed.push(2));
+  const both = Promise.all([earlier, later]);
+  both.catch(() => {});
+  assert.deepEqual(positions, [1, 2]);
+  first.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(completed, [1], 'the later dispatch must not delay the earlier frame');
+  second.resolve();
+  await both;
+  assert.deepEqual(positions, [1, 2], 'no owner re-fences the queue after yielding');
+  assert.deepEqual(completed, [1, 2]);
+});
+
+for (const synchronous of [false, true])
+test(`waitForGPU observes a compute fence ${synchronous ? 'throw' : 'rejection'} once without a canvas submission`, async t => {
+  const f = fixture(t), {kernel} = sharedTextureKernel(t, f);
+  await f.renderer.init();
+  let calls = 0;
+  const failure = new Error('compute fence rejected');
+  f.device.queue.onSubmittedWorkDone = () => {
+    calls++;
+    if (synchronous) throw failure;
+    return Promise.reject(failure);
+  };
+  await f.renderer.waitForGPU();
+  assert.equal(calls, 0);
+  f.renderer.compute(kernel);
+  const pending = assert.rejects(f.renderer.waitForGPU(), error => error === failure);
+  assert.equal(calls, 1);
+  await pending;
+  assert.equal(calls, 1);
+});
+
+test('waitForGPU between a cold draw and queued compute captures the earlier submission', async t => {
+  const f = fixture(t, {background: false}), {kernel} = sharedTextureKernel(t, f);
+  await f.renderer.init();
+  const last = pendingFence(t);
+  f.device.queue.onSubmittedWorkDone = () => f.computes.length > 1 ? last.promise : Promise.resolve();
+  f.renderer.render(f.scene, f.camera);
+  assert.ok(f.renderer._drain);
+  const completed = [];
+  const first = f.renderer.waitForGPU().then(() => completed.push('draw'));
+  f.renderer.compute(kernel);
+  const second = f.renderer.waitForGPU().then(() => completed.push('compute'));
+  const both = Promise.all([first, second]);
+  both.catch(() => {});
+  await drain(f.renderer);
+  assert.deepEqual(f.events, ['shared-storage-texture', 'render', 'shared-storage-texture']);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(completed, ['draw']);
+  last.resolve();
+  await both;
+  assert.deepEqual(completed, ['draw', 'compute']);
+});
+
+test('dispose rejects both waitForGPU callers before their queued frame can submit', async t => {
+  const f = fixture(t, {background: false});
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  const first = f.renderer.waitForGPU(), second = f.renderer.waitForGPU();
+  const results = Promise.allSettled([first, second]);
+  await f.renderer.dispose();
+  for (const result of await results) {
+    assert.equal(result.status, 'rejected');
+    assert.match(result.reason.message, /disposed/i);
+  }
+  assert.equal(f.renderer._gpuWaiters, 0);
+  assert.deepEqual(f.events, []);
+});
+
 for (const dimension of ['2d', '2d-array', '3d'])
 test(`geometry compute shares one ${dimension} storage texture with earlier pending sampled draws`, async t => {
   const f = fixture(t, {background: false}), state = sharedTextureKernel(t, f, {dimension}), observed = [];

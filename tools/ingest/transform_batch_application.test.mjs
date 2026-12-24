@@ -39,7 +39,7 @@ for(const sourceModules of [false,true])test(`emitted ${sourceModules?'source-mo
     :`import {Scene,Group,Object3D,Vector3,Camera,SkinnedMesh,${inheritedKinds.join(',')}} from 'three';`;
   fs.writeFileSync(entry,`${imports}\n${body}`);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.deepEqual(report.libraryKernels.transformBatches.modules[0].compiledMethods,['Object3D.updateMatrixWorld','Object3D.updateWorldMatrix']);
   assert.equal(report.libraryKernels.transformBatches.modules[0].role,sourceModules?'Object3D':'core');
   const oracle=await import('data:text/javascript;base64,'+Buffer.from(`import {Scene,Group,Object3D,Vector3,Camera,SkinnedMesh,${inheritedKinds.join(',')}} from ${JSON.stringify(pathToFileURL(path.join(upstream,'build/three.core.js')).href)};${body}`).toString('base64'));

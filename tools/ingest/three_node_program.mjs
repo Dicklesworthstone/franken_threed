@@ -3751,7 +3751,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const retained = context.retained === true;
     const object = retained ? retainedCapture(state, context) : checkCapture(state, context);
     return withFrame(state, context, () => {
-      let bundleGeometry = null;
+      let bundleGeometry = null, held = null;
       try {
       if (!context.beforeDone) runBefore(state);
       // checkCapture just validated this draw. Repeat across real before
@@ -3782,8 +3782,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // Bundle commands retain this upload generation even when updateNodes
       // subsequently mutates the source geometry. The scene owner owns the
       // geometry/lease snapshot; compilation and shared refresh never invoke it.
+      // Move this observer's hold into the current capture. Nested updates
+      // cannot borrow or release it. A matching view keeps the same hold.
+      if (reuse && record.ownedBundleGeometry) {
+        held = record.ownedBundleGeometry;
+        record.ownedBundleGeometry = null;
+      }
       bundleGeometry = context.captureGeometry?.(attributes?.geometry ??
-        (state.generated ? generatedAttributes.geometry(state.attributeOwner) : state.geometry), attributes, descriptor.attributes);
+        (state.generated ? generatedAttributes.geometry(state.attributeOwner) : state.geometry), attributes, descriptor.attributes, held);
       const indirect = context.captureIndirect?.() ?? null;
       updateNodes(state);
       acceptRendererContext(state);
@@ -3819,8 +3825,15 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       if (record) storeBundlePacket(state, record, packet);
       return packet;
       } catch (error) {
-        bundleGeometry?.release?.();
+        if (bundleGeometry !== held) bundleGeometry?.release?.();
         throw error;
+      } finally {
+        if (held && held !== record.ownedBundleGeometry) {
+          // Restore after failure only if no nested update replaced the
+          // packet and the observer has not been retired.
+          if (!record.ownedBundleGeometry && record.leaseSet?.has(record)) record.ownedBundleGeometry = held;
+          else held.release();
+        }
       }
     });
   }

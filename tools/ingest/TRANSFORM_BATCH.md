@@ -60,13 +60,19 @@ its descendants. Signed zero is significant and NaN inputs always force
 arithmetic.
 
 The generated kernel reads changed row indices from its workspace. The shared
-Rust runtime uses the same 51-double rows as its dense operation. When at most
-half the rows need arithmetic, the adapter packs the affected branches into
-one call. The first branch uses the external parent argument. Each additional
-unchanged parent supplies one cached world matrix in a manual row. Even if
-every edit has a different parent, the packet has fewer rows than the full
-batch. The adapter tracks recomputed objects in `rustObjects` and additional
-parent rows in `rustParentRows`. Busier updates use the dense transaction.
+Rust runtime packs the affected branches into one call when at most half the
+rows need arithmetic. Busier updates use a dense transaction. For pivot-free
+automatic updates with a single external parent, the compact Rust export
+accepts 11 doubles per row (position, quaternion, scale and parent index) and
+returns 32 (local and world matrices). Sparse packets remap parent indices
+within the packet and scatter results back into the original preorder.
+
+The general Rust export carries 51 doubles each way. It handles pivots,
+multiple external parents and packages without the compact export. The first
+branch uses the external parent argument. Each additional unchanged parent
+supplies one cached world matrix in a manual row. The adapter counts recomputed
+objects in `rustObjects`, the compact subset in `rustAutomaticObjects` and
+additional parent rows in `rustParentRows`.
 
 The public matrix arrays can change between calls. On reuse the adapter checks
 each output cell, repairs external edits from the previous calculation and

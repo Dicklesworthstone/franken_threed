@@ -734,10 +734,9 @@ function createThreeCompute(renderer, three) {
       task.catch(error => { transferFailure ??= error; }).finally(() => transfers.delete(task)).catch(() => {});
       return task;
     },
-    async whenIdle() {
-      await Promise.all([...compiling, ...transfers]);
+    async whenIdle(fence) {
       if (transferFailure) throw transferFailure;
-      await Promise.all([gpu.whenIdle(), textureOwner.whenIdle()]);
+      await Promise.all([...compiling, ...transfers, gpu.whenIdle(fence)]);
     },
     read(attribute, request) {
       live(); validateAttribute(attribute);
@@ -757,6 +756,7 @@ function createThreeCompute(renderer, three) {
  * are taken at the initialized call, not replayed when preparation finishes.
  * Before init(), source preparation follows upstream's asynchronous boundary. */
 export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
+  const coordinatedWait = typeof Base.prototype._gpuWaitOwners === 'function';
   Base = withStorageTextureCopies(Base);
   const owners = new WeakMap(), computeCompletions = new WeakMap();
   const owner = renderer => {
@@ -1009,11 +1009,15 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
         success = true; return result;
       } finally { request.finish(success); }
     }
+    _gpuWaitOwners() {
+      const list = coordinatedWait ? super._gpuWaitOwners() : [];
+      // The sampled owner includes storage, even for compute-only programs.
+      list.push(owners.get(this), this._sampledTextureInputs ?? this._storageTextures);
+      return list;
+    }
     async waitForGPU() {
       await super.waitForGPU();
-      const value = owners.get(this); if (value) await value.whenIdle();
-      await this._sampledTextureInputs?.whenIdle();
-      await this._storageTextures?.whenIdle();
+      if (!coordinatedWait) await Promise.all(this._gpuWaitOwners().map(owner => owner?.whenIdle()));
     }
     _disposeResources(dispose) {
       dispose(() => owners.get(this)?.dispose());

@@ -449,11 +449,14 @@ export function createThreeStorageTextures(three, {getDevice, signal = null, max
     return Promise.race([Promise.all([...pending]), cancelled]).then(() => {})
       .finally(() => stopped.signal.removeEventListener('abort', abort));
   }
-  async function whenIdle() {
+  async function whenIdle(fence) {
     live(); if (!watchedDevice) return;
     let abort;
     const cancelled = new Promise((_, reject) => { abort = () => reject(terminal); stopped.signal.addEventListener('abort', abort, {once: true}); });
-    try { await Promise.race([Promise.all([...pending, watchedDevice.queue.onSubmittedWorkDone()]), cancelled]); live(); }
+    try {
+      const done = fence?.device === watchedDevice ? fence.done : watchedDevice.queue.onSubmittedWorkDone();
+      await Promise.race([Promise.all([...pending, done]), cancelled]); live();
+    }
     finally { stopped.signal.removeEventListener('abort', abort); }
   }
   return {capture, assertCurrent, identityOf, capturedIdentity, ensure, validateAllocations, withTexture, captureBinding, captureCopy, copy, layoutOf, layout, resolve, resolveForCompute, validateDispatch, written, bindingsFor, whenIdle,

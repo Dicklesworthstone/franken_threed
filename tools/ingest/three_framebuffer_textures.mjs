@@ -388,9 +388,9 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       const sources = new Set(tokens.map(token => validate(token).entry));
       await Promise.race([Promise.all([...sources].map(entry => entry.storage?.validation)), stopped]); live();
     },
-    async whenIdle() {
+    async whenIdle(fence) {
       live(); if (active) fail('REENTRY', 'Cannot await framebuffer completion inside a submitted use');
-      await Promise.race([Promise.all([...pending, ...[...entries].filter(entry => entry.alive && entry.storage).map(entry => entry.storage.whenIdle())]), stopped]); live();
+      await Promise.race([Promise.all([...pending, ...[...entries].filter(entry => entry.alive && entry.storage).map(entry => entry.storage.whenIdle(fence))]), stopped]); live();
     },
     get diagnostics() { return {textures: current.size, generations: entries.size, bindings: leases.size, bytes}; },
     dispose() { if (disposed) return; disposed = true; stop(new ThreeFramebufferTextureError('DISPOSED', 'Framebuffer owner disposed')); },

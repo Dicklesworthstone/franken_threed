@@ -231,7 +231,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   // The common mesh already has the exact immutable selection for its shader.
   // Match its public layout and upload owners in place. Interleaved, generated,
   // storage and ranged updates still use the full selection below.
-  function residentView(geometry, names, renderId) {
+  function residentView(geometry, names, renderId, held) {
     const state = geometries.get(geometry);
     if (!state) return null;
     const attributes = geometry.attributes, index = geometry.index, range = geometry.drawRange;
@@ -260,7 +260,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       // draw in this render must still see this upload if the CPU edits a slot.
       for (const source of view.selected) owners.get(source.owner).renderId = renderId;
       if (state.variants.size > 1) rememberView(view);
-      return lease(view);
+      return held?.geometry === view.geometry ? held : lease(view);
     }
     return null;
   }
@@ -281,12 +281,12 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const next = new Int32Array(array.buffer, array.byteOffset, count);
     return firstChangedWord(prev, next, 0, count) === count;
   }
-  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null) {
+  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null) {
     live();
     if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
       reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
     if (Array.isArray(attributeNames)) {
-      const resident = residentView(geometry, attributeNames, renderId);
+      const resident = residentView(geometry, attributeNames, renderId, held);
       if (resident) return resident;
     }
     // Geometries.updateAttributes uploads only the RenderObject's shader inputs.
@@ -414,7 +414,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     if (previous && selection.every((source, i) => source.owner === previous.selected[i].owner &&
         source.generation === previous.selected[i].generation)) {
       if (state.variants.size > 1) rememberView(previous);
-      return lease(previous);
+      return held?.geometry === previous.geometry ? held : lease(previous);
     }
     const view = makeView(state, selection, range, vertexCount, instanced, key);
     rememberView(view);

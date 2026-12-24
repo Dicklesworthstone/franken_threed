@@ -125,10 +125,17 @@ export function withStorageTextureCopies(Base) {
       transfers.get(this)?.dispose();
       return super.dispose();
     }
+    _gpuWaitOwners() {
+      const list = super._gpuWaitOwners();
+      list.push(transfers.get(this));
+      return list;
+    }
     async waitForGPU() {
       await super.waitForGPU();
       if (failures.has(this)) throw failures.get(this);
-      await transfers.get(this)?.whenIdle();
+      // Standalone mixin bases only drain their own FIFO. The integrated
+      // renderer already captured this list at its original queue position.
+      if (!super._gpuWaitOwners) await transfers.get(this)?.whenIdle();
     }
   };
 }

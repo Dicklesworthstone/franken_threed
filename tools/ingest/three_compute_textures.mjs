@@ -1439,7 +1439,12 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         depthInputs?.validationSnapshot()]);
       live();
     },
-    async whenIdle() { live(); await Promise.all([storage.whenIdle(), pool?.whenIdle(), targetInputs?.whenIdle(), framebufferInputs?.whenIdle(), depthInputs?.whenIdle()]); live(); },
+    async whenIdle(fence) {
+      live();
+      await Promise.all([storage.whenIdle(fence), pool?.whenIdle(fence), targetInputs?.whenIdle(),
+        framebufferInputs?.whenIdle(fence), depthInputs?.whenIdle()]);
+      live();
+    },
     get diagnostics() { return {textures: current.size, versions: records.size, snapshotBytes,
       ...(framebufferInputs ? {framebuffers: framebufferInputs.diagnostics} : {}),
       ...(depthInputs ? {depth: depthInputs.diagnostics} : {})}; },
