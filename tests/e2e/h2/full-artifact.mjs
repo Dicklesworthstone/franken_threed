@@ -588,7 +588,8 @@ function buildHarnessScript(mode) {
         if (!stats) return;
         const read = ({wasmCalls, rustWasmCalls, fallbackCalls}) => ({wasmCalls, rustWasmCalls, fallbackCalls});
         return {grid: read(stats), batch: read(stats.ballLoops),
-          reused: stats.rustGridReuses, direct: stats.ballLoops.rustDirectPublications};
+          reused: stats.rustGridReuses, direct: stats.ballLoops.rustDirectPublications,
+          directMeshes: stats.rustDirectMeshes};
       };
       const beforeExports = publications();
       // Hash entire allocations, including the GPU-visible tail beyond drawRange.
@@ -1348,6 +1349,8 @@ try {
       assert.equal(publications.reused - previousCalls.reused, batches, control + ' grid reuse');
     if (exported('f3d_marching_cubes_begin_step_into'))
       assert.equal(publications.direct - previousCalls.direct, batches, control + ' direct publication');
+    if (exported('marchingcubesstep_publish_mesh'))
+      assert.equal(publications.directMeshes - previousCalls.directMeshes, batches, control + ' direct mesh');
     previousCalls = publications;
   }
   const legacy = ['ToonShader1', 'ToonShader2', 'ToonShaderDotted', 'ToonShaderHatching'];

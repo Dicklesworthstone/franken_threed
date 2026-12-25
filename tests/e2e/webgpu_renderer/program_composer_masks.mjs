@@ -15,6 +15,7 @@ const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../.
 const {chromium} = createRequire(process.env.PLAYWRIGHT_MODULE_DIR ?? '/opt/node-tools/node_modules/')('playwright');
 const {rollup} = createRequire(path.join(repo, 'tools/package.json'))('rollup');
 const pin = '148ef33ecb6d2502ff796d4554abd1549c95d519';
+const stencil = process.argv.includes('--stencil');
 const upstream = path.join(repo, 'upstream/three.js');
 for (const file of ['build/three.core.js', 'build/three.module.js',
   ...['EffectComposer', 'MaskPass', 'RenderPass', 'ShaderPass', 'Pass'].map(name => `examples/jsm/postprocessing/${name}.js`)]) {
@@ -64,10 +65,10 @@ async function capture(mode) {
     page.on('pageerror', error => browserErrors.push(String(error)));
     page.on('console', message => { if (message.type() === 'error') browserErrors.push(message.text()); });
     await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    const result = await page.evaluate(async mode => {
+    const result = await page.evaluate(async ({mode, stencil}) => {
       const {T, EffectComposer, RenderPass, ShaderPass, MaskPass, ClearMaskPass} = await import(`/${mode}.mjs`);
       const canvas = document.createElement('canvas'); document.body.appendChild(canvas);
-      const renderer = new T.WebGLRenderer({canvas, antialias: false}), errors = [], frames = [], resources = [];
+      const renderer = new T.WebGLRenderer({canvas, antialias: false, stencil}), errors = [], frames = [], resources = [];
       let composer;
       try {
         if (mode === 'candidate') { await renderer.init(); renderer._device.addEventListener('uncapturederror', event => errors.push(event.error.message)); }
@@ -166,6 +167,51 @@ async function capture(mode) {
           queued.push(draw(`queued-${index}-${inverse ? 'inverse' : 'normal'}`));
         }
         await Promise.all(queued);
+
+        // The mask's own shadow pass runs with color and depth locked. Then
+        // expand the same receiver across both sides of the retained stencil.
+        const lit = new T.Scene(), sun = new T.DirectionalLight(0xffffff, 2.4);
+        sun.position.set(-6, 0, 6); sun.castShadow = true; sun.shadow.mapSize.set(128, 128);
+        Object.assign(sun.shadow.camera, {left: -2, right: 2, bottom: -2, top: 2, near: .1, far: 20});
+        sun.shadow.camera.updateProjectionMatrix(); resources.push(sun.shadow);
+        lit.add(sun, sun.target, new T.AmbientLight(0xffffff, .15));
+        const receiver = plane(lit, 1, 2, new T.MeshLambertMaterial({color: 0xc0c9d0}), -.5);
+        receiver.receiveShadow = true;
+        const caster = plane(lit, .5, .75, new T.MeshBasicMaterial({side: T.DoubleSide}), -1.5, 0, 1);
+        const shadowMask = new MaskPass(lit, camera);
+        renderer.shadowMap.enabled = true; sun.shadow.bias = -.0001;
+        for (const [name, type] of [['basic', T.BasicShadowMap], ['pcf', T.PCFShadowMap], ['vsm', T.VSMShadowMap]]) {
+          renderer.shadowMap.type = type; caster.castShadow = true;
+          shadowMask.inverse = name === 'pcf';
+          receiver.position.x = shadowMask.inverse ? .5 : -.5; receiver.scale.x = 1;
+          for (const target of [composer.readBuffer, composer.writeBuffer]) {
+            renderer.setRenderTarget(target); renderer.clear();
+          }
+          shadowMask.render(renderer, composer.writeBuffer, composer.readBuffer);
+          await snapshot(name + '-shadow-mask-locked');
+          receiver.scale.x = 4; intoBoth(lit);
+          await snapshot(name + '-shadow-masked');
+          unmask.render(renderer); caster.castShadow = false; intoBoth(lit);
+          await snapshot(name + '-shadow-disabled-unmasked');
+        }
+
+        // Only the renderer constructor determines whether the offscreen
+        // transmission pass has stencil. Both destinations always have it.
+        renderer.shadowMap.enabled = false;
+        const optics = new T.Scene();
+        const wall = plane(optics, 1, 2, new T.MeshBasicMaterial({color: 0xe64022}), -.5, 0, -.4);
+        const glass = plane(optics, .7, 1.4, new T.MeshPhysicalMaterial({
+          transmission: .92, roughness: .2, thickness: .1, side: T.DoubleSide}), -.5);
+        optics.add(new T.AmbientLight(0xffffff, .2));
+        for (const target of [composer.readBuffer, composer.writeBuffer]) {
+          renderer.setRenderTarget(target); renderer.clear();
+        }
+        new MaskPass(optics, camera).render(renderer, composer.writeBuffer, composer.readBuffer);
+        await snapshot('transmission-locked');
+        wall.scale.x = 4; intoBoth(optics); await snapshot('transmission-masked');
+        unmask.render(renderer); intoBoth(optics); await snapshot('transmission-unmasked');
+        glass.material.transmission = 0; glass.material.needsUpdate = true;
+        intoBoth(optics); await snapshot('transmission-opaque');
         if (mode === 'candidate') await renderer.waitForGPU();
         let contextRefused = false;
         if (mode === 'candidate') { try { renderer.getContext(); } catch (error) { contextRefused = error.code === 'F3D_RENDERER_UNSUPPORTED'; } }
@@ -174,7 +220,7 @@ async function capture(mode) {
         composer?.dispose(); for (const pass of composer?.passes ?? []) pass.dispose();
         for (const resource of resources) resource.dispose(); renderer.dispose(); canvas.remove();
       }
-    }, mode);
+    }, {mode, stencil});
     assert.deepEqual(browserErrors, [], `${mode} browser errors`); assert.deepEqual(result.errors, [], `${mode} GPU errors`);
     return {...result, browserVersion: browser.version()};
   } finally { await browser.close(); }
@@ -196,6 +242,18 @@ try {
         `${name}: the source preserves high stencil bits while drawing the masked low-bit selection`);
     assert.notDeepEqual(pixel(byName('inherited-partial-stencil-full'), buffer, 5, 24),
       pixel(byName('inherited-partial-stencil-scissor'), buffer, 5, 24), 'a partial clear respects the target scissor');
+    for (const name of ['basic', 'pcf', 'vsm']) {
+      const locked = byName(name + '-shadow-mask-locked'), shaded = byName(name + '-shadow-masked');
+      const clear = byName(name + '-shadow-disabled-unmasked');
+      assert.deepEqual(pixel(shaded, buffer, 60, 20), pixel(locked, buffer, 60, 20), name + ': preserved outside mask');
+      assert.notDeepEqual(pixel(clear, buffer, 60, 20), pixel(locked, buffer, 60, 20), name + ': unmasked right half');
+      assert.deepEqual(pixel(shaded, buffer, 6, 20), pixel(clear, buffer, 6, 20), name + ': unshadowed receiver inside mask');
+      assert.ok(pixel(shaded, buffer, 20, 20)[0] + 30 < pixel(clear, buffer, 20, 20)[0], name + ': offscreen caster darkens receiver');
+    }
+    const sample = (name, x) => pixel(byName('transmission-' + name), buffer, x, 20);
+    assert.deepEqual(sample('masked', 60), sample('locked', 60), 'transmission preserves the outside of the mask');
+    assert.notDeepEqual(sample('unmasked', 60), sample('locked', 60), 'wall is visible after ClearMaskPass');
+    assert.ok(sample('unmasked', 20)[0] > sample('opaque', 20)[0] + 50, 'the red wall is visible through the glass');
   }
   for (const [a, b] of [['normal-two-masked-swaps', 'inverse-two-masked-swaps'], ['normal-two-masked-swaps', 'mask-disabled'],
     ['resized-normal', 'queued-0-normal'], ['queued-0-normal', 'queued-1-inverse'], ['queued-0-normal', 'queued-2-normal']])
@@ -225,7 +283,7 @@ try {
         return {checkpoint: reference.name, buffer: image.buffer, maxError, differingBytes, pixelsOverTolerance: over};
       });
     });
-    console.log(JSON.stringify({case: 'program_composer_masks', status: 'pass', results,
+    console.log(JSON.stringify({case: 'program_composer_masks', status: 'pass', stencil, results,
       rgbaBytes: source.frames.reduce((sum, frame) => sum + frame.images.reduce((size, image) => size + image.pixels.length, 0), 0),
       channelTolerance: 12, pixelBudget: .02, route: candidate.route, nativeDrawCalls: candidate.nativeDrawCalls,
       contextRefused: true, gpuErrors: 0, browserErrors: 0, browserVersion: candidate.browserVersion, sourcePin: pin}));

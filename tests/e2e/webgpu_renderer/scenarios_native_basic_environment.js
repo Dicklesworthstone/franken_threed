@@ -1,6 +1,6 @@
 // Ordinary source material environments, including the Phong path used by FBX.
-function cube(T, phase = 0) {
-  const size = 8, faces = Array.from({length: 6}, (_, face) => {
+function cube(T, phase = 0, size = 8) {
+  const faces = Array.from({length: 6}, (_, face) => {
     const pixels = new Uint8Array(size * size * 4);
     for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
       pixels.set([35 + ((face * 39 + x * 17 + phase * 57) % 210),
@@ -62,7 +62,33 @@ function drive(T, renderer, result, update) {
   return result;
 }
 
+function cubeSky(T, renderer, camera) {
+  const scene = new T.Scene(), sky = cube(T, 0, 16);
+  camera.position.z = 5; scene.background = sky;
+  return drive(T, renderer, {scene, camera}, frame => {
+    if (frame === 7) {
+      scene.backgroundRotation.y = .57; camera.zoom = 1.4; camera.updateProjectionMatrix();
+    }
+    if (frame === 8 || frame === 9) {
+      for (const face of sky.image) {
+        const data = face.image.data;
+        for (let i = 0; i < data.length; i += 4) data[i] ^= 255;
+      }
+      if (frame === 8) sky.needsUpdate = true; // The next CPU edit stays private.
+    }
+    if (frame === 10) scene.backgroundBlurriness = .35;
+    if (frame === 12) scene.backgroundBlurriness = 0;
+    if (frame === 13) {
+      scene.background = cube(T, 1, 16);
+      scene.backgroundBlurriness = .65; scene.backgroundIntensity = .72;
+    }
+    if (frame === 30) scene.background = sky; // Same blur, original cube's cached node.
+  });
+}
+
 export const basicEnvironmentScenarios = {
+  native_cube_sky(T, renderer) { return cubeSky(T, renderer, new T.PerspectiveCamera(60, 4 / 3, .1, 30)); },
+  native_cube_sky_ortho(T, renderer) { return cubeSky(T, renderer, new T.OrthographicCamera(-2, 2, 1.5, -1.5, .1, 30)); },
   native_basic_environment_cube(T, renderer) {
     const result = world(T), first = cube(T), second = cube(T, 1);
     const materials = [new T.MeshBasicMaterial({color: 0xc5a37f, combine: T.MultiplyOperation}),

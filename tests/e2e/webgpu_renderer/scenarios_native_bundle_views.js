@@ -17,6 +17,32 @@ function check(value, expected, label) {
 }
 
 export const nativeBundleViewScenarios = {
+  native_bundle_transmission_resize(T, renderer) {
+    const scene = new T.Scene(), camera = new T.PerspectiveCamera(45, 4 / 3, .1, 20);
+    camera.position.z = 4; scene.background = new T.Color(0x174073);
+    // A lit transmissive bundle tries to end a bundle encoder for a framebuffer
+    // copy in r186. Without lights the same observer watches transmission size
+    // but the emissive map alone exposes when the object group gets refreshed.
+    const map = new T.DataTexture(new Uint8Array([240, 41, 18, 255, 12, 192, 85, 255]), 2, 1);
+    map.wrapS = T.RepeatWrapping; map.needsUpdate = true;
+    const group = new T.BundleGroup(); group.static = false; scene.add(group);
+    const glass = new T.Mesh(new T.PlaneGeometry(2.5, 1.8),
+      new T.MeshPhysicalMaterial({transmission: .9, emissive: 0xffffff, emissiveMap: map}));
+    group.add(glass);
+    const target = renderer.getRenderTarget(), render = renderer.render.bind(renderer);
+    let frame = 0;
+    renderer.render = (...args) => {
+      frame++;
+      if (frame === 6 || frame === 9 || frame === 12) map.offset.x += .5;
+      if (frame === 7 || frame === 10 || frame === 13) {
+        target.setSize(frame === 13 ? 128 : 192, frame === 10 ? 144 : 96);
+        renderer.setRenderTarget(target);
+      }
+      return render(...args);
+    };
+    return {scene, camera};
+  },
+
   native_bundle_array_camera(T, renderer) {
     const result = stage(T), {scene, camera} = result;
     const fixed = new T.BundleGroup(), dynamic = new T.BundleGroup(); dynamic.static = false;
