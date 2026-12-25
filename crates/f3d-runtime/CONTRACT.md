@@ -14,6 +14,16 @@ guards. The JavaScript adapters publish successful results to the existing
 public objects. They retain the source path on refusal. The generated
 binding itself is excluded from generic numeric rewriting.
 
+For adjacent, verified MarchingCubes ball batches and updates, the application
+can keep the grid and then the completed vertex streams in one Rust step.
+`prepare_mesh` returns only the vertex count, normal touch mask and three edge
+lists. The adapter validates those values, the live attribute capacities and
+the isolation of each fixed backing store. `publish_mesh` consumes the result
+once, checking all four stream lengths before the first copy. A false result
+leaves every destination unchanged. Only the active prefixes are written.
+The step is freed before the original geometry and attribute update callbacks.
+Older bindings still support the complete `finish` reply.
+
 `f3d_euler_quaternions_into` consumes each guarded row as six browser
 half-angle cosines and sines followed by the pinned switch index. The host
 computes the source Euler expressions in Number order. Rust `f3d-math`
