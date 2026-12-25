@@ -571,7 +571,39 @@ impl MarchingCubesKernel {
         enable_colors: bool,
         max_polys: usize,
     ) -> Option<Vec<f32>> {
-        let normal_cache = normal_cache.into();
+        Self::update_owned_streams(
+            field,
+            normal_cache.into(),
+            palette,
+            scratch,
+            size,
+            isolation,
+            flat_shading,
+            enable_uvs,
+            enable_colors,
+            max_polys,
+            None,
+        )
+    }
+
+    /// Same transaction as [`Self::update_owned`]. With a separate destination,
+    /// return only the cache and edge lists and move the completed vertex
+    /// allocation into `vertices` on success. A refusal leaves it untouched.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_owned_streams(
+        field: Vec<f32>,
+        normal_cache: Option<Vec<f32>>,
+        palette: Vec<f32>,
+        scratch: &[f32],
+        size: usize,
+        isolation: f64,
+        flat_shading: bool,
+        enable_uvs: bool,
+        enable_colors: bool,
+        max_polys: usize,
+        vertices: Option<&mut Vec<f32>>,
+    ) -> Option<Vec<f32>> {
         if !(1..=128).contains(&size)
             || field.len() != size.pow(3)
             || normal_cache
@@ -601,6 +633,9 @@ impl MarchingCubesKernel {
         grid.set_grid(size);
         grid.isolation = isolation;
         grid.field = field;
+        // Count using samples alone. Refuse an over-capacity surface before
+        // allocating gradients or retaining scratch beside the row walk.
+        let (cells, triangles) = grid.surface_cells(max_polys)?;
         if let Some(cache) = normal_cache {
             grid.normal_cache = cache;
         } else {
@@ -619,7 +654,6 @@ impl MarchingCubesKernel {
         } else {
             grid.clist.copy_from_slice(&scratch[72..108]);
         }
-        let (cells, triangles) = grid.surface_cells(max_polys)?;
         let dense = grid.normal_touches.is_empty();
         let prefix = if dense {
             grid.normal_cache.len()
@@ -630,10 +664,11 @@ impl MarchingCubesKernel {
         let rgb = triangles * 9;
         let uv = if enable_uvs { triangles * 6 } else { 0 };
         let floats = 2 * rgb + uv + if enable_colors { rgb } else { 0 };
-        // Keep the dense normal cache as the reply prefix. A reset grid
-        // reuses a consumed input if the reply fits, otherwise the vertices
-        // go directly in the reply with room for the mask and edge scratch.
-        let reuse = dense || grid.field.capacity().max(grid.palette.capacity()) >= header + floats;
+        // The direct binding keeps the vertex allocation. A contiguous
+        // reply that won't fit either input needs room for its own prefix.
+        let reuse = dense
+            || vertices.is_some()
+            || grid.field.capacity().max(grid.palette.capacity()) >= header + floats;
         let offset = if reuse { 0 } else { header };
         let mut out = Vec::new();
         out.try_reserve_exact(offset + floats).ok()?;
@@ -654,21 +689,29 @@ impl MarchingCubesKernel {
             );
         }
         debug_assert_eq!(grid.count, triangles * 3);
+        let mut separate = Vec::new();
         if reuse {
             let mut storage = if dense {
                 // No field samples or palette reads remain. Make their
                 // storage available before growing the cache allocation.
                 drop(grid.field);
                 drop(grid.palette);
-                grid.normal_cache.try_reserve_exact(108 + floats).ok()?;
                 grid.normal_cache
             } else if grid.palette.capacity() > grid.field.capacity() {
                 grid.palette
             } else {
                 grid.field
             };
+            let required = header + if vertices.is_some() { 0 } else { floats };
+            storage
+                .try_reserve_exact(required.saturating_sub(storage.len()))
+                .ok()?;
             storage.resize(header, 0.0);
-            storage.extend_from_slice(&out);
+            if vertices.is_some() {
+                separate = out;
+            } else {
+                storage.extend_from_slice(&out);
+            }
             out = storage;
         }
         if !dense {
@@ -681,7 +724,13 @@ impl MarchingCubesKernel {
         out[prefix + 36..prefix + 72].copy_from_slice(&grid.nlist);
         out[prefix + 72..header].copy_from_slice(&grid.clist);
         // NaN payloads are observable through public typed array aliases.
-        (!out.iter().any(|v| v.is_nan())).then_some(out)
+        if out.iter().chain(&separate).any(|v| v.is_nan()) {
+            return None;
+        }
+        if let Some(vertices) = vertices {
+            *vertices = separate;
+        }
+        Some(out)
     }
 
     // Each bit is the exact f64 source comparison at a corner. Four rows

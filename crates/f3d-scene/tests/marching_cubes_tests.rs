@@ -267,8 +267,8 @@ fn owned_surface_sizes_all_cube_cases_at_the_exact_limit() {
         }
         mc.update(false);
         let triangles = mc.count() / 3;
-        let run = |limit| {
-            MarchingCubesKernel::update_owned(
+        let run = |limit, vertices: Option<&mut Vec<f32>>| {
+            MarchingCubesKernel::update_owned_streams(
                 mc.field().to_vec(),
                 None,
                 mc.palette().to_vec(),
@@ -279,9 +279,14 @@ fn owned_surface_sizes_all_cube_cases_at_the_exact_limit() {
                 true,
                 true,
                 limit,
+                vertices,
             )
         };
-        let reply = run(triangles).expect("exact capacity");
+        let reply = run(triangles, None).expect("exact capacity");
+        let mut vertices = vec![-1.0];
+        let prefix = run(triangles, Some(&mut vertices)).expect("separate active streams");
+        assert_eq!(prefix, reply[..6 + 4 + 108]);
+        assert_eq!(vertices, reply[6 + 4 + 108..]);
         let mut data = &reply[6 + 4 + 108..];
         for expected in [
             mc.active_positions(),
@@ -296,9 +301,43 @@ fn owned_surface_sizes_all_cube_cases_at_the_exact_limit() {
         assert!(data.is_empty());
         assert_eq!(mc.position_array().len(), 45);
         if triangles != 0 {
-            assert!(run(triangles - 1).is_none());
+            assert!(run(triangles - 1, None).is_none());
+            assert!(run(triangles - 1, Some(&mut vertices)).is_none());
+            assert_eq!(vertices, reply[6 + 4 + 108..]);
         }
     }
+}
+
+#[test]
+fn separate_vertices_are_published_only_after_table_and_nan_checks() {
+    use f3d_scene::marching_cubes_tables::{EDGE_TABLE, TRI_TABLE};
+    let mut scratch = vec![0.0; 108];
+    scratch.extend(EDGE_TABLE.map(|v| v as f32));
+    scratch.extend(TRI_TABLE.map(f32::from));
+    let mut vertices = vec![23.0];
+    let empty = |scratch: &[f32], vertices: &mut Vec<f32>| {
+        MarchingCubesKernel::update_owned_streams(
+            vec![0.0; 8],
+            None,
+            Vec::new(),
+            scratch,
+            2,
+            80.0,
+            false,
+            false,
+            false,
+            0,
+            Some(vertices),
+        )
+    };
+    assert!(empty(&scratch[1..], &mut vertices).is_none());
+    scratch[0] = f32::NAN;
+    assert!(empty(&scratch, &mut vertices).is_none());
+    assert_eq!(vertices, [23.0]);
+    scratch[0] = 0.0;
+    let prefix = empty(&scratch, &mut vertices).expect("empty grid smaller than the prefix");
+    assert_eq!(prefix.len(), 6 + 1 + 108);
+    assert!(vertices.is_empty());
 }
 
 #[test]
