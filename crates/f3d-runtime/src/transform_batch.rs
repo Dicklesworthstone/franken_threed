@@ -7,6 +7,170 @@ pub use f3d_scene::transform_batch::{
     update_automatic_transforms, update_transform_batch, update_transform_batch_owned,
 };
 
+// The source loop leaves its last Matrix4 and sphere visible to earlier
+// callbacks that captured them. Sphere.union also writes two shared vectors,
+// but only for nonempty operands with distinct centers. Leave that last
+// vector-writing iteration and the rest of the loop to the source. When no
+// vector was written, only the final matrix and sphere need materialization.
+#[cfg(any(test, all(feature = "browser-app", target_arch = "wasm32")))]
+fn instance_sphere_prefix(
+    matrices: &[f32],
+    local: f3d_math::Sphere,
+) -> Option<(usize, f3d_math::Sphere)> {
+    use f3d_math::{Matrix4, Sphere};
+
+    let (rows, tail) = matrices.as_chunks::<16>();
+    if !tail.is_empty() || rows.len() < 2 {
+        return None;
+    }
+    let finite = |s: &Sphere| {
+        s.radius.is_finite()
+            && s.center.x.is_finite()
+            && s.center.y.is_finite()
+            && s.center.z.is_finite()
+    };
+    let mut bounds = Sphere::empty();
+    let mut prefix = None;
+    for (i, row) in rows.iter().enumerate() {
+        let mut next = local;
+        next.apply_matrix4(&Matrix4 {
+            elements: row.map(f64::from),
+        });
+        if !finite(&next) {
+            return None;
+        }
+        if !bounds.is_empty() && !next.is_empty() && bounds.center != next.center {
+            prefix = Some((i, bounds));
+        }
+        if i == rows.len() - 1 {
+            return prefix.or(Some((i, bounds)));
+        }
+        bounds.union(&next);
+        if !finite(&bounds) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Reduce complete column-major Float32 instance rows in source order.
+/// A zero return keeps the entire loop in JS and leaves the reply unchanged.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn f3d_instance_sphere_prefix(
+    matrices: Vec<f32>,
+    x: f64,
+    y: f64,
+    z: f64,
+    radius: f64,
+    reply: js_sys::Float64Array,
+) -> u32 {
+    let local = f3d_math::Sphere::new(f3d_math::Vector3::new(x, y, z), radius);
+    if reply.length() == 4
+        && let Some((count, result)) = instance_sphere_prefix(&matrices, local)
+    {
+        let c = result.center;
+        reply.copy_from(&[c.x, c.y, c.z, result.radius]);
+        return count as u32;
+    }
+    0
+}
+
+#[test]
+fn instance_bounds_leave_the_last_scratch_writes_to_the_source() {
+    use f3d_math::{Matrix4, Sphere, Vector3};
+
+    let local = Sphere::new(Vector3::zero(), 1.0);
+    let row = Matrix4::identity().elements.map(|cell| cell as f32);
+    let mut rows = row.repeat(4);
+    assert_eq!(instance_sphere_prefix(&rows, local), Some((3, local)));
+    rows[16 + 12] = 4.0;
+    rows[32 + 12] = 2.0;
+    rows[48 + 12] = 2.0;
+    assert_eq!(instance_sphere_prefix(&rows, local), Some((1, local)));
+    rows[48 + 12] = -16.0;
+    let combined = Sphere::new(Vector3::new(2.0, 0.0, 0.0), 3.0);
+    assert_eq!(instance_sphere_prefix(&rows, local), Some((3, combined)));
+    assert_eq!(
+        instance_sphere_prefix(&rows, Sphere::empty()),
+        Some((3, Sphere::empty()))
+    );
+    for length in [0, 16, 31, 63] {
+        assert!(instance_sphere_prefix(&rows[..length], local).is_none());
+    }
+    rows[63] = 0.0;
+    assert!(instance_sphere_prefix(&rows, local).is_none());
+}
+
+// One action at a common interval. Each row holds the lane count, two
+// four-lane samples and the two browser SLERP weights (unused for lerp).
+// The binding owns a copy, so compact results into already consumed rows.
+#[cfg(any(test, all(feature = "browser-app", target_arch = "wasm32")))]
+fn action_samples(packet: &mut [f64], alpha: f64) -> Result<&[f64], &'static str> {
+    if !packet.len().is_multiple_of(11) {
+        return Err("incomplete animation sample");
+    }
+    let mut out = 0;
+    for i in (0..packet.len()).step_by(11) {
+        let sample = match packet[i] {
+            3.0 => {
+                let mut value = [0.0; 4];
+                for j in 0..3 {
+                    value[j] = packet[i + 1 + j] * (1.0 - alpha) + packet[i + 5 + j] * alpha;
+                }
+                value
+            }
+            4.0 => f3d_math::Quaternion::slerp_flat_with_weights(
+                core::array::from_fn(|j| packet[i + 1 + j]),
+                core::array::from_fn(|j| packet[i + 5 + j]),
+                alpha,
+                |_| [packet[i + 9], packet[i + 10]],
+            ),
+            _ => return Err("unsupported animation sample"),
+        };
+        packet[out..out + 4].copy_from_slice(&sample);
+        out += 4;
+    }
+    Ok(&packet[..out])
+}
+
+/// Sample a contiguous action packet without entering the application.
+/// The private destination can overlap the original JS input buffer.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn f3d_action_samples_into(
+    mut packet: Vec<f64>,
+    alpha: f64,
+    reply: js_sys::Float64Array,
+) -> Result<js_sys::Float64Array, wasm_bindgen::JsValue> {
+    let result = action_samples(&mut packet, alpha).map_err(wasm_bindgen::JsValue::from_str)?;
+    if reply.length() as usize != result.len() {
+        return Err(wasm_bindgen::JsValue::from_str(
+            "invalid action reply length",
+        ));
+    }
+    reply.copy_from(result);
+    Ok(reply)
+}
+
+#[test]
+fn action_samples_preserve_lane_order_and_source_quaternion_branches() {
+    let mut input = [
+        [3., -0., 3., 8., 7., -0., 11., -4., 9., 0., 0.],
+        [4., 1., 0., 0., 0., -0.6, -0.8, 0., 0., 0.5, 0.25],
+        [4., 0., 0., 0., 1., 0., 0., 0., 2., f64::NAN, f64::NAN],
+    ]
+    .concat();
+    let result = action_samples(&mut input, 0.25).unwrap();
+    assert!(result[0].is_sign_negative());
+    assert_eq!(
+        result,
+        &[-0., 5., 5., 0., 0.65, 0.2, 0., 0., 0., 0., 0., 1.]
+    );
+    assert!(action_samples(&mut [0.; 11], 0.5).is_err());
+    assert!(action_samples(&mut [3.; 12], 0.5).is_err());
+}
+
 // The packet belongs to this transaction. Consume seven doubles before
 // writing four, so the reply never overwrites a subsequent input row.
 #[cfg(any(test, all(feature = "browser-app", target_arch = "wasm32")))]

@@ -88,12 +88,12 @@ pub use marching_cubes::{
     MarchingCubesUpdateReport, MarchingCubesUploadFrame, MarchingCubesUploadPlanner,
     MarchingCubesUploadPolicy,
 };
-#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
-pub use skeleton::f3d_batch_skeleton_palette;
 pub use skeleton::{
     HierarchyGeometry, HierarchySkinning, SkeletonError, batch_skeleton_palette_f32,
     build_hierarchy_mesh_submission, deform_hierarchy_geometry, skeleton_palette_from_hierarchy,
 };
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+pub use skeleton::{f3d_batch_skeleton_palette, f3d_batch_skeleton_palette_into};
 
 #[cfg(all(feature = "browser", target_arch = "wasm32"))]
 mod probe;

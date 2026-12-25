@@ -259,6 +259,27 @@ pub fn f3d_batch_skeleton_palette(
         .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))
 }
 
+#[cfg(any(test, all(feature = "browser-app", target_arch = "wasm32")))]
+fn packed_palette(packet: &[f64], output_len: usize) -> Result<Vec<f32>, SkeletonError> {
+    let (worlds, inverses) = packet.split_at(packet.len() / 2);
+    length("palette reply", worlds.len(), output_len)?;
+    batch_skeleton_palette_f32(worlds, inverses)
+}
+
+/// One binding copy brings in all world matrices followed by all inverse binds.
+/// The caller owns a private reply and checks it before touching public storage.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn f3d_batch_skeleton_palette_into(
+    packet: &[f64],
+    reply: js_sys::Float32Array,
+) -> Result<js_sys::Float32Array, wasm_bindgen::JsValue> {
+    let palette = packed_palette(packet, reply.length() as usize)
+        .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
+    reply.copy_from(&palette);
+    Ok(reply)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,6 +309,19 @@ mod tests {
         assert!(batch_skeleton_palette_f32(&[0.0; 15], &[0.0; 15]).is_err());
         assert!(batch_skeleton_palette_f32(&[0.0; 16], &[0.0; 32]).is_err());
         assert!(batch_skeleton_palette_f32(&[], &[]).unwrap().is_empty());
+    }
+    #[test]
+    fn packed_palette_pairs_whole_banks_and_validates_before_copy() {
+        let packet = [16_777_217.0, -5.0, -16_777_216.0, 2.0]
+            .map(|x| translation(x).elements)
+            .concat();
+        let result = packed_palette(&packet, 32).unwrap();
+        assert_eq!([result[12], result[28]], [1.0, -3.0]);
+        assert!(packed_palette(&packet, 31).is_err());
+        assert!(packed_palette(&packet, 33).is_err());
+        assert!(packed_palette(&packet[..33], 16).is_err());
+        assert!(packed_palette(&packet[..62], 31).is_err());
+        assert!(packed_palette(&[], 0).unwrap().is_empty());
     }
     #[test]
     fn upload_keeps_projective_matrix_math() {

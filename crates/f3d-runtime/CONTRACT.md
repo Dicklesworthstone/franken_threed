@@ -7,7 +7,7 @@ observations. It does not simulate task completion or implement an executor.
 
 `browser-app` exposes the synchronous application ABI for wasm32. It includes
 the uniform page allocator, scene bridge, visual scratch reuse, transforms,
-MarchingCubes and skeleton palettes. The renderer owns one lazy initialization
+MarchingCubes, animation samples and skeleton palettes. The renderer owns one lazy initialization
 promise per routed graph. The bindings check the allocator ABI at init.
 Optional numerical exports run only when installed and admitted by their
 guards. The JavaScript adapters publish successful results to the existing
@@ -30,6 +30,24 @@ computes the source Euler expressions in Number order. Rust `f3d-math`
 assembles four doubles per quaternion, then the binding copies the complete
 reply into private JS storage. No trig import runs inside the Rust loop.
 Without this export the adapter uses the generated source kernel.
+
+`f3d_action_samples_into` samples a normal action at one shared interval.
+Each row holds eleven doubles, comprising the component count, two
+four-component keyframes and two browser SLERP weights. Vector rows use
+only three components of each keyframe. Rust compacts the result into four
+doubles per row in its owned copy. The reply can reuse the private input
+storage in JS. The adapter checks the entire reply before writing any
+interpolant cursor, incoming sample or first accumulator. Events, keyframe
+search, nontrivial blends and property setters stay on the host.
+
+`f3d_instance_sphere_prefix` takes complete live Float32 instance matrices
+and a local sphere. It applies each matrix and unions spheres in r186 order
+with double precision. A positive return is the first row still owned by
+JavaScript. Four private doubles hold the center and radius up to that row.
+The source finishes the loop so any escaped matrix, sphere and vector scratch
+objects receive their final values. A zero result leaves the reply unchanged
+and the original loop starts at zero. Geometry initialization and `makeEmpty`
+have already run in both cases.
 
 For automatic, pivot-free updates, `f3d_update_automatic_transforms` returns
 both matrices as 32 doubles per row. Its `_into` variant copies nine local
