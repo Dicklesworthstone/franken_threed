@@ -26,14 +26,24 @@ async function compile(specialize) {
     (specialize ? 'export {eulerUpdateDiagnostics as stats,installRustEulerUpdate} from ' +
       JSON.stringify('\0f3d-euler-update-adapter') + ';\n' : '') +
     'let group; const api={count:0}; export function update(root,before){' +
-    'before(); group=root; api.count=root.children.length;\n' + loop + '\n}';
+    'before(); group=root; api.count=root.children.length;\n' + loop + '\n}' +
+    `export function axes(root,before,dt){
+      before(); group=root; api.count=root.children.length;
+      for(let i=0;i<api.count;i++){
+        const item=group.children[i];
+        const speed=item.userData.rotationSpeed;
+        item.rotation.x+=speed.x;
+        item.rotation.z-=dt*speed.y;
+        item.rotation.y+=speed.z/dt;
+      }
+    }`;
   const input = {name: 'h1', resolveId: id => id === entry ? id : null, load: id => id === entry ? source : null};
   const bundle = await rollup({input: entry, plugins: specialize ? [input, plugin] : [input]});
   try {
     const {output} = await bundle.generate({format: 'es'});
     if (specialize) {
       const report = plugin.api.getEulerUpdatesReport();
-      assert.equal(report.compiledLoops, 1);
+      assert.equal(report.compiledLoops, 2);
       const kernel = report.modules.find(m => m.kind === 'pinned-euler-kernel');
       assert.equal(kernel.maxIterations, 5000);
       const [region] = report.modules.flatMap(m => m.loops ?? []);
@@ -82,6 +92,15 @@ async function exercise(reference, candidate) {
     });
     const originalSet = api.Euler.prototype.set;
     let calls = 0;
+    if (mode === 'axisThrow') {
+      const original = altered.rotation._onChangeCallback;
+      altered.rotation._onChange(() => {
+        original();
+        observed('axis ' + ++calls);
+        if (calls === 2) throw new RangeError('source axis');
+        queueMicrotask(() => observed('queued'));
+      });
+    }
     if (mode === 'method') api.Euler.prototype.set = function (...args) {
       calls++;
       return originalSet.apply(this, args);
@@ -92,12 +111,14 @@ async function exercise(reference, candidate) {
         api.update({children: children.slice(0, rows + 2)}, before);
         await Promise.resolve();
         api.update({children: children.slice(rows + 2)}, () => {});
+      } else if (mode === 'axes' || mode === 'axisThrow') {
+        api.axes(group, before, 0.125);
       } else {
         api.update(group, before);
       }
       observed('returned');
     } catch (error) {
-      if (!(error instanceof RangeError) || error.message !== 'source getter') throw error;
+      if (!(error instanceof RangeError) || error.message !== (mode === 'axisThrow' ? 'source axis' : 'source getter')) throw error;
       observed('caught');
     } finally {
       if (mode === 'method') api.Euler.prototype.set = originalSet;
@@ -107,7 +128,7 @@ async function exercise(reference, candidate) {
     return {trace, calls, values, stats: api.stats?.(group)};
   }
   const results = {};
-  for (const mode of ['clean', 'method', 'proxy', 'callback', 'throw']) {
+  for (const mode of ['clean', 'method', 'proxy', 'callback', 'throw', 'axes', 'axisThrow']) {
     const ref = await run(reference, mode), actual = await run(candidate, mode);
     if (actual.values.length !== ref.values.length || !ref.values.every((x, i) => Object.is(x, actual.values[i])))
       throw new Error(mode + ' changed the Euler or quaternion output');
@@ -174,13 +195,16 @@ test('12a.4 / 12a.8 guarded H1 packets preserve source effects, throws and micro
   for (const [owner, {results, split, rows, n}] of Object.entries(reports)) {
     for (const [name, {trace, expected, stats}] of Object.entries(results)) {
       assert.deepEqual(trace, expected, owner + ' ' + name);
-      const packets = name === 'clean' ? 3 : name === 'method' ? 0 : 1;
+      const packets = name === 'clean' || name === 'axes' ? 3 : name === 'method' ? 0 : 1;
       assert.equal(stats.wasmCalls, packets, JSON.stringify({owner, name, stats}));
       assert.equal(stats.objects, packets === 3 ? n : packets * rows);
-      assert.equal(stats.fallbackCalls, Number(name !== 'clean'));
+      assert.equal(stats.fallbackCalls, Number(packets !== 3));
       assert.equal(stats.rustWasmCalls ?? 0, owner === 'rust' ? packets : 0);
     }
     assert.equal(results.method.calls, n);
+    assert.equal(results.axisThrow.calls, 2);
+    assert.deepEqual(results.axisThrow.trace, ['before=0', ...['axis 1','axis 2','caught','pending','queued']
+      .map(label => label + '=' + (rows + 2))]);
     assert.deepEqual(results.callback.trace, ['before=0', 'callback=' + (rows + 2),
       'returned=' + n, 'pending=' + n, 'queued=' + n]);
     assert.deepEqual(split, ['before=0', 'callback=' + (rows + 2), 'pending=' + (rows + 2),
@@ -189,6 +213,6 @@ test('12a.4 / 12a.8 guarded H1 packets preserve source effects, throws and micro
     assert.deepEqual(results.throw.trace, ['before=0', 'callback=' + (rows + 2), 'getter=' + partial,
       'caught=' + partial, 'pending=' + partial, 'queued=' + partial]);
     t.diagnostic(JSON.stringify({host: browser || 'node', owner, rows, n, split,
-      complete: results.callback.trace, partial: results.throw.trace, proxy: results.proxy.trace}));
+      complete: results.callback.trace, partial: results.throw.trace, axes: results.axisThrow.trace, proxy: results.proxy.trace}));
   }
 });
