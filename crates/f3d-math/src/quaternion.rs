@@ -437,16 +437,25 @@ impl Quaternion {
             "src1 slice too short for slerp_flat"
         );
 
-        let mut x0 = src0[src_offset0];
-        let mut y0 = src0[src_offset0 + 1];
-        let mut z0 = src0[src_offset0 + 2];
-        let mut w0 = src0[src_offset0 + 3];
+        let a = core::array::from_fn(|i| src0[src_offset0 + i]);
+        let b = core::array::from_fn(|i| src1[src_offset1 + i]);
+        let value = Self::slerp_flat_with_weights(a, b, t, |dot| {
+            let theta = dot.acos();
+            let sin = theta.sin();
+            [((1.0 - t) * theta).sin() / sin, (t * theta).sin() / sin]
+        });
+        dst[dst_offset..dst_offset + 4].copy_from_slice(&value);
+    }
 
-        let mut x1 = src1[src_offset1];
-        let mut y1 = src1[src_offset1 + 1];
-        let mut z1 = src1[src_offset1 + 2];
-        let mut w1 = src1[src_offset1 + 3];
-
+    /// r186 flat SLERP with a choice of transcendental implementation.
+    /// Only the spherical branch requests weights, using the sign-corrected
+    /// dot product. Browser batches supply the original JS Math results.
+    pub fn slerp_flat_with_weights(
+        [mut x0, mut y0, mut z0, mut w0]: [f64; 4],
+        [mut x1, mut y1, mut z1, mut w1]: [f64; 4],
+        t: f64,
+        spherical_weights: impl FnOnce(f64) -> [f64; 2],
+    ) -> [f64; 4] {
         if w0 != w1 || x0 != x1 || y0 != y1 || z0 != z1 {
             let mut dot = x0 * x1 + y0 * y1 + z0 * z1 + w0 * w1;
 
@@ -461,11 +470,7 @@ impl Quaternion {
             let s = 1.0 - t;
 
             if dot < 0.9995 {
-                let theta = dot.acos();
-                let sin = theta.sin();
-
-                let s_factor = (s * theta).sin() / sin;
-                let t_factor = (t * theta).sin() / sin;
+                let [s_factor, t_factor] = spherical_weights(dot);
 
                 x0 = x0 * s_factor + x1 * t_factor;
                 y0 = y0 * s_factor + y1 * t_factor;
@@ -485,10 +490,7 @@ impl Quaternion {
             }
         }
 
-        dst[dst_offset] = x0;
-        dst[dst_offset + 1] = y0;
-        dst[dst_offset + 2] = z0;
-        dst[dst_offset + 3] = w0;
+        [x0, y0, z0, w0]
     }
 
     /// Flat buffer quaternion multiplication following Three.js r186 `Quaternion.multiplyQuaternionsFlat`.
