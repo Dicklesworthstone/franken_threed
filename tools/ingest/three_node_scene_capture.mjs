@@ -215,8 +215,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // Source identities changed without needsUpdate; a second fixed upload
     // owner could not recover that history. Removing a map retains this path.
     let retained = sampledTextureMaterialHistory.get(renderer);
-    if (!retained) sampledTextureMaterialHistory.set(renderer, retained = new WeakSet());
-    retained.add(material); return true;
+    if (!retained) sampledTextureMaterialHistory.set(renderer, retained = new WeakMap());
+    // A draw entering from the fixed shader already owns a source key.
+    // Its other users can join that key without changing the ownership of
+    // unrelated authored texture graphs (including PassNode contexts).
+    retained.set(material, fixedMaterialHistory.get(renderer)?.has(material) === true);
+    return true;
   };
   // Removing an admitted environment must keep the same source lighting and
   // deformation path. The fixed shader has different rounding/normal behavior.
@@ -1071,6 +1075,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderId};
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
+    sampledFromFixed: ordinaryLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
     // A null input keeps ordinary PBR construction through a later envMap
     // assignment. Authored lights, shadows and environments own their setup.
     lightingEnabled, scenePMREM: environmentNode ? undefined :

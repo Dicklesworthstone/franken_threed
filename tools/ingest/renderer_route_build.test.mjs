@@ -2202,14 +2202,35 @@ test('automatic Sky keeps the packaged keyframes ground and horizon continuous i
   }
 });
 
-test('split composer viewports retain synchronous presentation and get material shading', async () => {
+test('automatic split composer viewports use one renderer frame and keep authored postprocessing', async () => {
   const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d_route_composers_'));
   const result = await buildApplication(path.resolve(upstreamBuild, '../examples/webgl_postprocessing_advanced.html'), out);
-  assert.equal(result.rendererRoute.reason.split(',').includes('webgl-composer-viewports'), true);
-  assert.equal(result.rendererRoute.routed, false);
-  assert.equal(result.rendererRoute.surfaceEnhancement,'retained-materials');
-  assert.ok(result.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes('f3dSurfaceDiffuse')));
-  assert.ok(result.chunks.some(c=>fs.readFileSync(path.join(out,c.fileName),'utf8').includes('f3dAxial')));
+  assert.equal(result.rendererRoute.routed, true, result.rendererRoute.reason);
+  assert.equal(result.rendererRoute.decisions[0].route, 'general-webgpu');
+  assert.equal(result.rendererRoute.visualFallback, 'authored-postprocessing');
+  assert.equal(result.rendererRoute.surfaceEnhancement, 'webgpu-materials');
+  assert.ok(result.chunks.some(c => /glTargetRows:\s*true/.test(fs.readFileSync(path.join(out, c.fileName), 'utf8'))));
+});
+
+test('split composer viewports require one synchronous renderer-owned callback', () => {
+  const id = 'file:///app.mjs';
+  for (const [registration, owned] of [
+    ['r.setAnimationLoop(draw)', true],
+    ['function animate(){draw()} r.setAnimationLoop(animate)', true],
+    ['requestAnimationFrame(draw)', false],
+    ['other.setAnimationLoop(draw)', false],
+    ['r.setAnimationLoop(draw); addEventListener("resize", draw)', false],
+    ['function tick(){draw()} r.setAnimationLoop(tick); draw()', false],
+    ['async function tick(){await delay(); draw()} r.setAnimationLoop(tick)', false],
+    ['function tick(r){ r.setAnimationLoop(draw) } tick(other)', false],
+  ]) {
+    const code = `const r = new WebGLRenderer(), a = new EffectComposer(r), b = new EffectComposer(r);
+      function draw(){r.setViewport(0,0,8,8);a.render();r.setViewport(8,0,8,8);b.render()}
+      ${registration}`;
+    const usage = {};
+    readsGlContextState({modules:{[id]:{}}}, '/app.mjs', undefined, {read:()=>({code})}, undefined, usage);
+    assert.equal(usage.composerLoop === id, owned, registration);
+  }
 });
 
 test('automatic material lighting reaches pinned retained builds while explicit parity keeps the original shaders', async () => {

@@ -1351,6 +1351,36 @@ test('WebGL animation preserves procedural updates across cold preparation and r
   renderer.setAnimationLoop(null); assert.equal(host.scheduled.size, 0);
 });
 
+for (const abort of [false, true]) test(`queued WebGL animation presents its viewports together, last compile throws=${abort}`, async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), host = animationHost(c.canvas);
+  const Renderer = createWebGLRendererClass(TC), renderer = new Renderer({canvas: c.canvas, device});
+  const geometry = new TC.BoxGeometry(), materials = [new TC.MeshBasicMaterial(), new TC.MeshBasicMaterial()];
+  const scenes = materials.map(material => new TC.Scene().add(new TC.Mesh(geometry, material)));
+  const camera = new TC.PerspectiveCamera(50, 2, .1, 10); camera.position.z = 3;
+  t.after(() => { renderer.dispose(); geometry.dispose(); materials.forEach(m => m.dispose()); });
+  const acquired = [];
+  materials[1].onBeforeCompile = () => {
+    acquired.push(c.acquired());
+    if (abort) throw new Error('last viewport failed');
+  };
+  renderer.autoClear = false;
+  renderer.setAnimationLoop(() => {
+    for (let i = 0; i < 4; i++) {
+      renderer.setViewport((i % 2) * 150, (i >> 1) * 75, 150, 75);
+      renderer.render(scenes[Number(i === 3)], camera);
+    }
+  });
+  host.step(16);
+  if (abort) await assert.rejects(flush(renderer), /last viewport failed/);
+  else await flush(renderer);
+  assert.deepEqual(acquired, [0], 'the canvas is still untouched while the final program compiles');
+  const draws = device.passes.filter(p => p.desc.label === 'f3d-animation-draw' && p.draws.length);
+  assert.deepEqual(draws.map(d => d.viewport.slice(0, 2)), [[0,0], [150,0], [0,75], [150,75]].slice(0, abort ? 3 : 4));
+  assert.equal(c.acquired(), 1);
+  assert.equal(device.outputPasses.length, 1, 'one presentation, including the issued prefix after an exception');
+});
+
 test('WebGL animation replacement, stop, disposal and failed preparation do not revive stale callbacks', async t => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   for (const action of ['replace', 'stop', 'dispose', 'fail']) {
@@ -3062,6 +3092,65 @@ test('WebGL fractional >= 1 render targets and odd-viewport canvas quadrants kee
     assert.deepEqual(device.passes.at(-1).scissor, [0, 0, 400, 228]);
     rt.dispose();
   } finally { renderer.dispose(); }
+});
+
+test('WebGL composer targets rasterize and scissor in GL rows without changing the transfer function', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture();
+  const Renderer = createWebGLRendererClass(TC, {glTargetRows: true});
+  const renderer = new Renderer({canvas: c.canvas, device});
+  const camera = new TC.PerspectiveCamera(50, 2, .1, 10); camera.position.z = 3;
+  const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial()), scene = new TC.Scene().add(mesh);
+  const rt = new TC.WebGLRenderTarget(32, 24, {type: TC.HalfFloatType});
+  t.after(() => { rt.dispose(); renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); });
+  rt.viewport.set(0, 4, 16, 10); rt.scissor.set(1, 5, 12, 6); rt.scissorTest = true;
+  renderer.setRenderTarget(rt);
+  await renderer.renderAsync(scene, camera);
+  const pass = device.passes.at(-1);
+  assert.deepEqual(pass.viewport, [0, 4, 16, 10, 0, 1]);
+  assert.deepEqual(pass.scissor, [1, 5, 12, 6]);
+  assert.equal(pass.desc.colorAttachments[0].view.attachment.format, 'rgba16float');
+  assert.doesNotMatch(pass.draws[0].pipeline.fragment.module.code, /fn f3d_srgb_oetf/);
+  const uploads = [];
+  device.queue.writeTexture = ({origin}, bytes) => uploads.push([origin.y, ...new Uint16Array(bytes.slice().buffer)]);
+  const rows = new Uint16Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  await renderer.writeRenderTargetPixelsAsync(rt, rows, {y: 3, width: 1, height: 2});
+  await renderer.writeRenderTargetPixelsAsync(rt, rows, {y: 3, width: 1, height: 2, flipY: false});
+  assert.deepEqual(uploads, [[3, ...rows], [19, 5, 6, 7, 8, 1, 2, 3, 4]]);
+  const to = new TC.WebGLRenderTarget(16, 12, {type: TC.HalfFloatType});
+  t.after(() => to.dispose());
+  await renderer.copyRenderTargetPixelsAsync(rt, to, {sourceY: 3, y: 1, width: 1, height: 2});
+  const {source, destination} = device.canvasCopies.at(-1);
+  assert.deepEqual([source.origin.y, destination.origin.y], [3, 1]);
+});
+
+test('WebGL composer rounds direct setters and floors each restored canvas rectangle', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas: c.canvas, device});
+  const camera = new TC.PerspectiveCamera(50, 2, .1, 10); camera.position.z = 3;
+  const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial()), scene = new TC.Scene().add(mesh);
+  const rt = new TC.WebGLRenderTarget(72.5, 46.5);
+  t.after(() => { rt.dispose(); renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); });
+  renderer.setDrawingBufferSize(303, 151, 1.5);
+  const rect = new TC.Vector4(1, 3, 101, 51), current = () => renderer.getCurrentViewport(new TC.Vector4()).toArray();
+  renderer.setViewport(rect); renderer.setScissor(rect); renderer.setScissorTest(true);
+  assert.deepEqual(current(), [2, 5, 152, 77]);
+  renderer.render(scene, camera);
+  renderer.setRenderTarget(rt);
+  assert.deepEqual(current(), rt.viewport.toArray());
+  renderer.setRenderTarget(null);
+  assert.deepEqual(current(), [1, 4, 151, 76]);
+  assert.deepEqual(renderer.getViewport(new TC.Vector4()), rect);
+  assert.deepEqual(renderer.getScissor(new TC.Vector4()), rect);
+  renderer.render(scene, camera);
+  renderer.setViewport(rect); renderer.render(scene, camera);
+  renderer.setScissor(rect); renderer.render(scene, camera);
+  await flush(renderer);
+  const direct = [2, 144, 152, 77], restored = [1, 146, 151, 76];
+  const draws = device.passes.filter(p => p.desc.label === 'f3d-animation-draw' && p.draws.length);
+  assert.deepEqual(draws.map(p => [p.viewport.slice(0, 4), p.scissor]),
+    [[direct, direct], [restored, restored], [direct, restored], [direct, direct]]);
 });
 
 test('WebGL offscreen target passes exclude hidden self-sampling meshes and flush prior target reads before later hooks overwrite them', async () => {

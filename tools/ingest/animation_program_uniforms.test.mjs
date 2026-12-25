@@ -145,6 +145,39 @@ test('subarray snapshots preserve raw float bits after mutation and detachment',
   assert.throws(() => f.stage(r, 0, {programUniforms: new Uint8Array(new SharedArrayBuffer(16))}), {code: 'ANIMATION_RENDER_VALUE'});
   assert.equal(f.owner.uniformDiagnostics.draws, 1);
 });
+test('program groups reuse only a validated layout and its ordered GPU views and samplers', async t => {
+  const f = fixture(t), program = f.program(16);
+  program.reflection.textures = [
+    {sampleType: 'float', dimension: 'cube', viewDimension: '2d-array', textureBinding: 0, samplerBinding: 1},
+    {sampleType: 'float', dimension: '2d', textureBinding: 2, samplerBinding: 3},
+  ];
+  const atlas = {view: {}, cubeArrayView: {}, sampler: {}}, map = {view: {}, sampler: {}};
+  const add = () => f.add(16, {program, textures: [{...atlas}, {...map}]});
+  const first = await add();
+  atlas.view = {};
+  const again = await add();
+  assert.equal(first.textureGroup, again.textureGroup);
+  const a = f.stage(first, 17), b = f.stage(again, 32);
+  f.owner.write();
+  assert.equal(contents(a)[0], 17); assert.equal(contents(b)[0], 32);
+  atlas.cubeArrayView = {};
+  const changed = await add();
+  assert.notEqual(changed.textureGroup, first.textureGroup);
+  assert.equal(changed.textureGroup.entries[0].resource, atlas.cubeArrayView);
+  map.sampler = {};
+  const error = Error('invalid sampled binding');
+  f.errors({scope: error}); await assert.rejects(add(), e => e === error);
+  const rejected = f.groups.at(-1);
+  f.errors();
+  const retry = await add();
+  assert.notEqual(retry.textureGroup, rejected);
+  assert.notEqual(retry.textureGroup, changed.textureGroup);
+  assert.equal(retry.textureGroup.entries[3].resource, map.sampler);
+  assert.equal((await add()).textureGroup, retry.textureGroup);
+  program.reflection.textures[1].textureBinding = 4;
+  assert.notEqual((await add()).textureGroup, retry.textureGroup);
+});
+
 test('registration snapshots shader, texture and raster inputs before uniform growth yields', async t => {
   const f = fixture(t), release = f.holdScopes();
   const program = f.program(16), view = {}, sampler = {}, texture = {view, sampler, sampleType: 'float'};

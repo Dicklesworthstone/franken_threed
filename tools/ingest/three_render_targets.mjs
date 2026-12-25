@@ -1,8 +1,8 @@
 /** Source RenderTarget residency shared by all scenes of one renderer.
- * Native attachments stay top-left for rendering/readback. A lazily allocated
- * GPU-only sampling image preserves the selected source surface's texture UVs:
- * native WebGPU keeps rows unchanged; WebGL flips vertically. It is refreshed
- * once per written version, never downloaded or re-uploaded.
+ * A lazily allocated sampling image preserves the source surface's texture
+ * UVs. WebGL targets rasterized top-down need a vertical flip. Targets already
+ * rasterized in GL rows and native WebGPU targets keep their original order.
+ * Refresh once per written version, without a download or re-upload.
  * generateMipmaps:true keeps a full native color pyramid and copies each level
  * with the selected orientation into the sampling pyramid. Both chains are
  * charged, including NPOT tails.
@@ -465,9 +465,11 @@ const DEPTH_FLIP_WGSL = (flipY, comparison = false) => `
 }`;
 
 /** getDevice is lazy so selecting a target before renderer.init() performs no GPU work. */
-export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, maxBytes = 512 * 1024 * 1024, flipY = true, info = null} = {}) {
-  if (typeof getDevice !== 'function' || !positive(maxTargets) || !positive(maxBytes) || typeof flipY !== 'boolean')
+export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, maxBytes = 512 * 1024 * 1024, flipY = true, glRows = false, info = null} = {}) {
+  if (typeof getDevice !== 'function' || !positive(maxTargets) || !positive(maxBytes) || typeof flipY !== 'boolean' ||
+      typeof glRows !== 'boolean' || glRows && !flipY)
     fail('OPTIONS', 'Invalid target owner options');
+  const flipSampleRows = flipY && !glRows;
   const entries = new Map(), pipelines = new Map(), preserved = new Set(), retiring = new Set(), nativeResizes = new WeakMap();
   const historyGroups = new Map(), historyEntries = new Set(), nativePasses = new WeakMap();
   const depthInitialized = new WeakSet();
@@ -1267,14 +1269,16 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           const {width, height, format, mipLevelCount, layers, cube, array, volume} = shape;
           const dimension = volume ? '3d' : '2d';
           sample.sample = device.createTexture({label: 'Source target UV sampling image',
-            size: {width, height, depthOrArrayLayers: layers}, format, dimension, sampleCount: 1, mipLevelCount, usage: 4 | 16});
+            size: {width, height, depthOrArrayLayers: layers}, format, dimension, sampleCount: 1, mipLevelCount,
+            usage: 4 | (glRows ? 2 : 16)});
           entry.charged += shape.colorBytes; allocatedBytes += shape.colorBytes;
           sample.view = sample.sample.createView(cube ? {dimension: 'cube'} : array ? {dimension: '2d-array'} : volume ? {dimension} : {});
+          if (glRows) return;
           const pipelineKey = `${format}/${dimension}`;
           let pipeline = pipelines.get(pipelineKey);
           if (!pipeline) {
             const module = device.createShaderModule({label: 'Source target UV orientation',
-              code: (volume ? VOLUME_FLIP_WGSL : FLIP_WGSL)(flipY)});
+              code: (volume ? VOLUME_FLIP_WGSL : FLIP_WGSL)(flipSampleRows)});
             // textureLoad does not need filtering, but an automatic layout would
             // still infer sampleType:float and reject a feature-free float32 view.
             const layout = shape.float32 ? device.createPipelineLayout({bindGroupLayouts: [device.createBindGroupLayout({entries: [
@@ -1306,10 +1310,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         sample.samplerKey = samplerKey;
       }
       if (sample.dirty) {
-        checked(entry, device => entry.storage.withTexture(() => {
+        checked(entry, device => entry.storage.withTexture(source => {
           assertCurrent(entry);
           const encoder = device.createCommandEncoder({label: 'Source target UV orientation'});
-          for (const {view, group, depthSlice} of sample.flipSteps) {
+          if (glRows) {
+            // Resolved texels already have the source orientation. Preserve
+            // their bits in the owned snapshot before the attachment loan ends.
+            let {width, height, layers} = shape;
+            for (let mipLevel = 0; mipLevel < shape.mipLevelCount; mipLevel++) {
+              encoder.copyTextureToTexture({texture: source, mipLevel}, {texture: sample.sample, mipLevel}, [width, height, layers]);
+              width = Math.max(1, width >> 1); height = Math.max(1, height >> 1);
+              if (shape.volume) layers = Math.max(1, layers >> 1);
+            }
+          } else for (const {view, group, depthSlice} of sample.flipSteps) {
             const pass = encoder.beginRenderPass({colorAttachments: [{view, ...(depthSlice !== undefined ? {depthSlice} : {}),
               loadOp: 'clear', storeOp: 'store', clearValue: {r: 0, g: 0, b: 0, a: 0}}]});
             pass.setPipeline(sample.pipeline); pass.setBindGroup(0, group);
@@ -1357,7 +1370,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           entry.depthView = entry.depthSample.createView();
           let pipeline = pipelines.get('depth-to-r32float');
           if (!pipeline) {
-            const module = device.createShaderModule({label: 'Source target depth UV orientation', code: DEPTH_FLIP_WGSL(flipY)});
+            const module = device.createShaderModule({label: 'Source target depth UV orientation', code: DEPTH_FLIP_WGSL(flipSampleRows)});
             pipeline = device.createRenderPipeline({label: 'Source target depth UV orientation', layout: 'auto',
               vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'fs', targets: [{format: 'r32float'}]},
               primitive: {topology: 'triangle-list'}});
@@ -1418,7 +1431,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           let pipeline = pipelines.get('depth-to-comparison');
           if (!pipeline) {
             const module = device.createShaderModule({label: 'Source target comparison depth UV orientation',
-              code: DEPTH_FLIP_WGSL(flipY, true)});
+              code: DEPTH_FLIP_WGSL(flipSampleRows, true)});
             pipeline = device.createRenderPipeline({label: 'Source target comparison depth UV orientation', layout: 'auto',
               vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'fs', targets: []},
               primitive: {topology: 'triangle-list'},

@@ -1232,7 +1232,7 @@ export async function createGpuThreeScene(device,scene,{
     nativeLightMode=!!passNodeFrame&&activeNodes.every(object=>!drawable(object)||capturedNodeObject(object));
     // Shadow ownership: the core's single projected map, or (WebGL surface) the
     // r186 WebGLShadowMap port drawing depth/distance programs for every caster.
-    const shadowLights=sourceShadowMaps()&&programRoute()&&!passMaterialFrame?.shadowFrame
+    const shadowLights=(sourceShadowMaps()||programShadowOwner)&&programRoute()&&!passMaterialFrame?.shadowFrame
       ? activeNodes.filter(o=>o.isLight&&o.castShadow) : null;
     programShadowMode=wantsProgramShadows(activeNodes,shadowLights);
     // When the last light stops casting, even a custom shadow callback is
@@ -1330,7 +1330,10 @@ export async function createGpuThreeScene(device,scene,{
         ? shadowControls().enabled : shadowRendererMapEnabled)));
   }
   function wantsProgramShadows(nodes,lights){
-    if(!sourceShadowMaps()||!programRoute()||!programSupport.createShadows)return false;
+    if(!programRoute()||!programSupport.createShadows)return false;
+    // Disabling WebGLShadowMap.render stops writes. A previously selected
+    // program can still read the last map, even while a new one cannot.
+    if(!sourceShadowMaps())return !!programShadowOwner&&shadowStagingMode==='none'&&!!lights?.length;
     if(passMaterialFrame?.shadowFrame)return true;
     if(!lights?.length)return false;
     // A single ordinary directional light can still need the two moment
@@ -1767,11 +1770,17 @@ export async function createGpuThreeScene(device,scene,{
   // The renderer's shadowMap controls and the renderer object passed to shadow callbacks.
   const shadowControls=()=>{
     const settings=programSupport.state?.().shadowMap??{enabled:true,autoUpdate:true,needsUpdate:false,type:three.PCFShadowMap};
-    return passBackgroundState?.shadowMapEnabled===true&&!settings.enabled?{...settings,enabled:true}:settings;
+    const enabled=passBackgroundState?.shadowMapEnabled;
+    return enabled!==undefined&&enabled!==settings.enabled?{...settings,enabled}:settings;
   };
   const shadowRenderer=()=>programSupport.state?.().renderer??null;
   const castingLights=camera=>programLightList(camera).filter(l=>l.castShadow);
   const shadowScene=()=>passMaterialFrame?.shadowFrame?.root??root;
+  // Shadow preparation tests layers only. Before a real view is selected,
+  // use the default mask without allocating public camera IDs or UUIDs.
+  let defaultShadowView;
+  const shadowView=()=>passMaterialFrame?.shadowFrame?.camera??programCamera??
+    programSupport.state?.().cameraSnapshot??(defaultShadowView??={layers:new three.Layers()});
   const shadowBoundary=error=>{if(error?.code==='THREE_PROGRAM_SHADOW_PREPARE')fail('PREPARE',error.message);throw error;};
   const transmission=()=>transmissionOwner??=(programSupport.createTransmission?.(device,{scene:root,bindingOf:t=>t?textureBinding(t):placeholderBinding(),
     createUniformPageAllocator:renderOptions.createUniformPageAllocator,captureBatch:captureProgramBatch})??
@@ -1810,7 +1819,7 @@ export async function createGpuThreeScene(device,scene,{
       if((surface || baked) && !owner?.alpha && state.passBackgroundClear?.color && !owner.getScissorTest()){
         // Prepare the single binding before visibility and transforms are
         // known. Only the submitted lists determine the live footprint.
-        surfaceBackdrop??=createSurfaceBackdrop(three);
+        surfaceBackdrop??=createSurfaceBackdrop(three,programSupport.createBackdropMesh);
         if(!opaque)return surfaceBackdrop.mesh;
         return surfaceBackdrop.update(scene,programCamera,opaque,transparent,
           surface && state.shadowMap.enabled?castingLights(programCamera):[],baked);
@@ -1891,6 +1900,20 @@ export async function createGpuThreeScene(device,scene,{
     u.uvTransform.value.copy(background.matrix);plane.layers.enableAll();
     return plane;
   }
+  // WebGLRenderer.setProgram does not recompile on a shadowMap.enabled
+  // toggle. Only a submitted receiver chooses the variant; speculative
+  // texture scans and preparation of culled objects must not publish it.
+  function shadowVariant(m,enabled,layout,draw){
+    const state=materials.get(m),version=materialState(m).version;
+    if(state.shadowVersion===version&&state.lightLayout===layout&&state.shadowEpoch===state.epoch)return state.shadowProgram;
+    if(draw){
+      state.shadowVersion=version;
+      state.shadowEpoch=state.epoch;
+      state.lightLayout=layout;
+      state.shadowProgram=enabled;
+    }
+    return enabled;
+  }
   function programDescription(m,topology,object,direct=null){
     // Source programs expect conventional mip channels, even when a core
     // draw in the same scene would understand independent normal variance.
@@ -1912,14 +1935,16 @@ export async function createGpuThreeScene(device,scene,{
     if(programSupport.needsLights(m)&&shadows&&!programShadowMode)
       fail('PROGRAM_SHADOW','Programs receiving shadow-casting lights read the program shadow map');
     const epoch=trackMaterial(m);
+    const receiveShadows=programShadowMode&&(shadowStagingMode==='none'&&programSupport.needsLights(m)
+      ?shadowVariant(m,shadows,programSupport.lightsLayout,false):shadows);
     const activeScene=direct?(direct.scene??null):programScene();
     const {envMap,envMapRotation}=programEnvironment(m,activeScene);
     const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
     const fog=activeScene?.fog??null;
     const environmentIntensity=(m.isMeshStandardMaterial||m.isMeshLambertMaterial||m.isMeshPhongMaterial)&&!m.envMap&&activeScene?.environment?activeScene.environmentIntensity:undefined;
     return sides.map(side=>{
-      const clip=programSupport.clippingState(programClippingControls(),m,direct?.camera??programCamera??new three.Camera());
-      const compileOptions={fog,side,envMap,glRows:renderOptions.glRows,shadows:programShadowMode&&shadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};
+      const clip=programSupport.clippingState(programClippingControls(),m,direct?.camera??programCamera);
+      const compileOptions={fog,side,envMap,glRows:renderOptions.glRows,shadows:receiveShadows,clipping:{numPlanes:clip.numPlanes,numIntersection:clip.numIntersection}};
       if(!direct && assetAo &&
           topology==='triangles' && m.type==='MeshStandardMaterial' && !m.transparent && !m.alphaTest &&
           !m.aoMap && !m.lightMap && !m.displacementMap && !m.flatShading && !object.isInstancedMesh &&
@@ -2506,12 +2531,13 @@ export async function createGpuThreeScene(device,scene,{
     resetConditioningUses();
     textureScan=new Set();
     try{
-      if(!passMaterialFrame?.shadowOnly)desired(graph());
+      const nodes=passMaterialFrame?.shadowOnly?null:graph();
       if(programShadowMode||passMaterialFrame?.shadowOnly){
-        const camera=passMaterialFrame?.shadowFrame?.camera??programCamera??new three.Camera();
+        const camera=shadowView();
         try{programShadows().scanTextures(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer());}
         catch(error){shadowBoundary(error);}
       }
+      if(nodes)desired(nodes);
       return textureScan;
     }finally{textureScan=null;}
   }
@@ -2639,7 +2665,7 @@ export async function createGpuThreeScene(device,scene,{
       await wait(textureBindings.prepare());live();
       preparedShadowMode=programShadowMode;
       if(programShadowMode||passMaterialFrame?.shadowOnly){
-        const camera=passMaterialFrame?.shadowFrame?.camera??programCamera??new three.Camera();
+        const camera=shadowView();
         await wait(programShadows().prepare(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer())).catch(shadowBoundary);live();
       }
       if(passMaterialFrame?.shadowOnly){
@@ -4203,6 +4229,8 @@ export async function createGpuThreeScene(device,scene,{
           }):null;
           for(let i=0;i<item.bindings.length;i++){
             const d=item.desc[i],reflection=d.program.program.reflection;
+            if(programShadowMode&&shadowStagingMode==='none'&&programSupport.needsLights(item.material))
+              shadowVariant(item.material,d.compileOptions.shadows,programSupport.lightsLayout,true);
             if(programArray&&item.bindings.length===2){item.material.side=d.programSide;item.material.needsUpdate=true;}
             const mesh=passMesh(item.bindings[i],d,item.material);
             const clip=programSupport.clippingState(programClippingControls(),item.material,drawCamera);
@@ -4390,14 +4418,7 @@ export async function createGpuThreeScene(device,scene,{
           else {
             let receiveShadow=shadowEnabled&&(frameStagingPlan?.synthesized?frameStagingPlan.receivers.has(item.object):item.object.receiveShadow);
             if(fixedWebGL&&programSupport.needsLights(item.material)){
-              const state=materials.get(item.material),version=materialState(item.material).version;
-              if(state.shadowVersion!==version||state.lightLayout!==lightLayout||state.shadowEpoch!==state.epoch){
-                state.shadowVersion=version;
-                state.shadowEpoch=state.epoch;
-                state.lightLayout=lightLayout;
-                state.shadowProgram=liveShadowMap;
-              }
-              if(!state.shadowProgram)receiveShadow=false;
+              if(!shadowVariant(item.material,liveShadowMap,lightLayout,true))receiveShadow=false;
               else if(unboundPcf)common.count=0;
             }else if(unboundPcf&&programSupport.needsLights(item.material))common.count=0;
             const drawHashedFrame=hk&&temporalHashedNow?temporalHashFrame:null;
@@ -5051,8 +5072,8 @@ export async function createGpuThreeScene(device,scene,{
       return entry?renderer.getShader(entry.mesh):null;
     },
     get disposed(){return disposed;},get failed(){return terminal!==null||resourceFailed();},
-    get hasFixedShadowMap(){
-      return !!programSupport&&shadowStagingMode==='none'&&shadowOwner?.version>0&&shadowOwner.matches();
+    get hasShadowMap(){
+      return !!programSupport&&shadowStagingMode==='none'&&(!!programShadowOwner||shadowOwner?.version>0&&shadowOwner.matches());
     },
     get lastRenderMetadata(){return lastRenderMetadata;},
     get diagnostics(){return Object.freeze({prepareVersion,sourceDraws,sourcePrimitives,logicalDraws,

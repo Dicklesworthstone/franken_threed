@@ -9,6 +9,7 @@ import { deflateRawSync } from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { tokenizer } from "acorn";
 import * as walk from "acorn-walk";
 import { rollup } from "rollup";
 
@@ -143,6 +144,7 @@ const compilerResourceSnapshots = new WeakSet();
  * @param {string} options.mapBaseUrl
  * @param {Map<string, string>} [options.inlineModules]
  * @param {Map<string, string>} [options.retainedModuleUrls] - Exact source URLs mapped to copied output URLs
+ * @param {boolean} [options.preserveRandom] - Keep random draws during application tree shaking
  * @param {string} [options.packageRootUrl]
  * @param {string} [options.documentUrl] - HTML document owning relative loader URLs
  * @returns {import('rollup').Plugin}
@@ -185,6 +187,7 @@ export function f3dRollupPlugin(options = {}) {
   const documentAssets = new Map();
   let occlusionTable = null;
   const dracoModules = new Set();
+  const randomKeys = new Map();
   const rootedModuleAssets = new Map();
   const documentResourceURLs = new Map();
   const loaderDiscovery = options._loaderDiscovery ?? createThreeLoaderDiscovery();
@@ -424,6 +427,9 @@ export function f3dRollupPlugin(options = {}) {
     },
 
     resolveImportMeta(property, {moduleId}) {
+      // Remove only the synthetic callee. Its parentheses keep the original
+      // key expression grouped. Rollup treats an empty string as no override.
+      if (property && randomKeys.get(moduleId) === property) return " ";
       return property === "f3dDracoOcclusion" && dracoModules.has(moduleId) ? occlusionTable ?? "null" : null;
     },
 
@@ -625,8 +631,14 @@ export function f3dRollupPlugin(options = {}) {
       // Only discard documentation from byte-pinned distribution builds.
       // Acorn distinguishes real comments from shader text and template data.
       // Keep notices, token separation and line breaks significant for ASI.
-      const omitDocs = isPinnedRendererSource(id, code) ? (block, body, pos, end) => {
-        if (!block || !body.startsWith("*") || /@license|@preserve|copyright|SPDX/i.test(body)) return;
+      const pinned = isPinnedRendererSource(id, code);
+      const pinnedCore = pinned && ownsInstalledLoaders(id);
+      const omitDocs = pinned ? (block, body, pos, end) => {
+        // r186 annotates module-level mesh, camera, material and texture
+        // construction and node factories as pure. These consume public
+        // IDs and UUID draws. Require the same verified core as the loaders.
+        if (!block || /@license|@preserve|copyright|SPDX/i.test(body)) return;
+        if (!body.startsWith("*") && !(pinnedCore && /^[@#]__PURE__$/.test(body))) return;
         edits.push({type: "replace", pos, end, priority: 2,
           text: /[\r\n\u2028\u2029]/.test(body) ? "\n" : " "});
       } : null;
@@ -634,10 +646,49 @@ export function f3dRollupPlugin(options = {}) {
       const ast = parseModuleSource(code, id, {}, false, omitDocs);
       const classifyImport = createDynamicImportClassifier(ast, importedStrings(referrerUrl));
       const assetRefs = [];
-      walk.ancestor(ast, {NewExpression(node, ancestors) {
-        const asset = moduleUrlAsset(node, ancestors, classifyImport);
-        if (asset) assetRefs.push(asset);
-      }});
+      // Rollup treats Math.random() as pure, even through imported aliases.
+      // Keep the property key unknown until rendering, then emit the original
+      // key. This retains the original receiver, evaluation order and draws
+      // without a runtime wrapper or suppressing tree shaking for the module.
+      function randomKey(node) {
+        if (!options.preserveRandom) return;
+        const key = node.property ?? node.key;
+        const name = !node.computed && key.type === "Identifier" ? key.name : key.value;
+        if (name !== "random" && !(node.computed && key.type !== "Literal" &&
+            (node.object?.name === "Math" || node.object?.property?.name === "Math"))) return;
+        let marker = randomKeys.get(id);
+        if (!marker) {
+          marker = "f3dRandomKey_" + createHash("sha256").update(code).digest("hex").slice(0, 16);
+          randomKeys.set(id, marker);
+        }
+        const ref = "import.meta." + marker;
+        if (node.computed) {
+          edits.push({type: "insert", pos: key.start, priority: 1, text: ref + "("},
+            {type: "insert", pos: key.end, priority: 3, text: ")"});
+          return;
+        }
+        if (node.type === "MemberExpression" && !node.optional) {
+          // Parentheses and comments (including dots) can follow the receiver.
+          const gap = code.slice(node.object.end, key.start);
+          for (const token of tokenizer(gap, {ecmaVersion: "latest"})) {
+            if (token.type.label !== ".") continue;
+            const pos = node.object.end + token.start;
+            edits.push({type: "replace", pos, end: pos + 1, text: ""});
+          }
+        }
+        edits.push({type: "replace", pos: key.start, end: key.end,
+          text: `[${ref}("random")]` + (node.shorthand ? ":random" : "")});
+      }
+      walk.ancestor(ast, {
+        NewExpression(node, ancestors) {
+          const asset = moduleUrlAsset(node, ancestors, classifyImport);
+          if (asset) assetRefs.push(asset);
+        },
+        MemberExpression: randomKey,
+        ObjectPattern(node) {
+          for (const prop of node.properties) if (prop.type === "Property") randomKey(prop);
+        },
+      });
       const workerUrls = new Set(target === 'node' && code.includes('worker_threads')
         ? findNodeWorkerUrlOperands(code).map(node => node.start)
         : documentRoot && code.includes("Worker")
@@ -962,7 +1013,12 @@ function addSurfaceLighting(code, id, edits) {
   function replace(anchor, text) {
     const pos = code.indexOf(anchor);
     if (pos < 0 || pos !== code.lastIndexOf(anchor)) throw Error('Unexpected pinned material source in ' + id);
-    edits.push({type:'replace', pos, end:pos+anchor.length, priority:2, text});
+    // Leave unchanged anchor text (including purity comments on neighboring
+    // initializers) available to the independent edits at its source offsets.
+    let start = 0, end = anchor.length, stop = text.length;
+    while (start < end && anchor[start] === text[start]) start++;
+    while (end > start && stop > start && anchor[end - 1] === text[stop - 1]) { end--; stop--; }
+    edits.push({type:'replace', pos:pos+start, end:pos+end, priority:2, text:text.slice(start, stop)});
   }
   if (new URL(id).pathname.endsWith('/three.module.js')) {
     const background = 'function WebGLBackground( renderer, environments, state, objects, alpha, premultipliedAlpha ) {';
@@ -1468,7 +1524,9 @@ export function loadRustCore() {
       const encodedCopy = name === "WebGLRenderer" && presetArg && webglFramebufferCopy;
       const shaderArg = name === "WebGLRenderer" ?
         (pretranslatedShaders.length ? `, pretranslatedShaders: ${shaderTable}` : "") +
-        (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") : "";
+        (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") +
+        (visualPreset === "parity" && postprocessingTransforms.some(pass => pass.name === "EffectComposer.js")
+          ? ", glTargetRows: true" : "") : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       // Both routed constructors acquire WebGPU devices. Exact WebGL returns
@@ -1767,6 +1825,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         }),
         f3dRollupPlugin({
           target,
+          preserveRandom: true,
           rustCoreBinaryPath: rustCoreModule && fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustCoreModule)),
           surfaceModule: options.surfaceModule,
           soleModuleScript,

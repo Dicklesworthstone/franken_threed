@@ -18,21 +18,35 @@ export function canRecycleNodeBindings(commands) { return !exposedCommands.has(c
 const blended = record => record.alphaMode === 'BLEND' || record.blended === true;
 const nodeOffsets = binding => binding.offsets ?? (binding.offset === null ? [] : [binding.offset]);
 const fixedOffset = (command, index, stride) => command.uniformOffset ?? index * stride;
-function encodeAnimationNodeDraw(encoder, command, prior) {
+/** One program draw, including offscreen shadow and transmission passes.
+ * The caller drops the previous command whenever the pass is interrupted. */
+export function encodeAnimationProgramDraw(encoder, command, prior = null) {
   // setPipeline retains the bound resources. Compare actual GPU handles
   // and offsets even when adjacent draws use different pipelines.
   if (prior?.pipeline !== command.pipeline) encoder.setPipeline(command.pipeline);
-  for (let group = 0; group < command.nodeProgram.groups.length; group++) {
-    const binding = command.nodeProgram.groups[group], offsets = nodeOffsets(binding);
-    const previous = prior?.nodeProgram.groups[group];
-    if (!previous || binding.group !== previous.group || !sameSequence(offsets, nodeOffsets(previous)))
-      encoder.setBindGroup(group, binding.group, offsets);
+  if (command.nodeProgram) {
+    for (let group = 0; group < command.nodeProgram.groups.length; group++) {
+      const binding = command.nodeProgram.groups[group], offsets = nodeOffsets(binding);
+      const previous = prior?.nodeProgram.groups[group];
+      if (!previous || binding.group !== previous.group || !sameSequence(offsets, nodeOffsets(previous)))
+        encoder.setBindGroup(group, binding.group, offsets);
+    }
+  } else {
+    const {group, offset} = command.program, textures = command.record.textureGroup;
+    // Each packed uniform slice belongs to this use, even on a shared page.
+    encoder.setBindGroup(0, group, [offset]);
+    if (textures && textures !== prior?.record.textureGroup) encoder.setBindGroup(1, textures);
   }
   for (let slot = 0; slot < command.vertexBuffers.length; slot++)
     if (!prior || command.vertexBuffers[slot] !== prior.vertexBuffers[slot]) encoder.setVertexBuffer(slot, command.vertexBuffers[slot]);
-  const indirect = command.nodeIndirect;
+  const pointRuns = command.program?.pointRuns;
+  if (pointRuns != null) {
+    for (let run = 0; run < pointRuns.length; run += 2) encoder.draw(6, pointRuns[run + 1], 0, pointRuns[run]);
+    return pointRuns.length / 2;
+  }
+  const indirect = command.nodeProgram && command.nodeIndirect;
   if (command.indexBuffer) {
-    if (!prior || command.indexBuffer !== prior.indexBuffer || command.indexFormat !== prior.indexFormat)
+    if (!prior || prior.program?.pointRuns || command.indexBuffer !== prior.indexBuffer || command.indexFormat !== prior.indexFormat)
       encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
     if (indirect) for (const offset of indirect.offsets) encoder.drawIndexedIndirect(indirect.buffer, offset);
     else encoder.drawIndexed(command.count, command.instanceCount, command.first, 0, command.firstInstance ?? 0);
@@ -57,26 +71,13 @@ function compatible(a, b) {
 /** Execute one already-selected physical command/run. Used by the backend's
  * observable draw operation and the direct path, with identical GPU bindings. */
 export function encodeAnimationDrawCommand(encoder, command, {bindGroup, lightGroup, stride, instancing}, index, instances = 1, previous = null) {
-  if (command.nodeProgram) return encodeAnimationNodeDraw(encoder, command, previous?.nodeProgram ? previous : null);
-  const {record, first, count, pipeline} = command;
-  if (command.program) {
-    encoder.setPipeline(pipeline);
-    encoder.setBindGroup(0, command.program.group, [command.program.offset]);
-    if (record.textureGroup) encoder.setBindGroup(1, record.textureGroup);
-    for (let slot = 0; slot < command.vertexBuffers.length; slot++) encoder.setVertexBuffer(slot, command.vertexBuffers[slot]);
-    const pointRuns = command.program.pointRuns;
-    if (pointRuns != null) {
-      for (let run = 0; run < pointRuns.length; run += 2) encoder.draw(6, pointRuns[run + 1], 0, pointRuns[run]);
-      return pointRuns.length / 2;
-    }
-    if (command.indexBuffer) {
-      encoder.setIndexBuffer(command.indexBuffer, command.indexFormat);
-      encoder.drawIndexed(count, command.instanceCount, first, 0, command.firstInstance ?? 0);
-    } else encoder.draw(count, command.instanceCount, first, command.firstInstance ?? 0);
-    return 1;
+  if (command.nodeProgram || command.program) {
+    const sameKind = command.nodeProgram ? previous?.nodeProgram : previous?.program;
+    return encodeAnimationProgramDraw(encoder, command, sameKind ? previous : null);
   }
+  const {record, first, count, pipeline} = command;
   const native = command.instanceCount != null, offset = fixedOffset(command, index, stride);
-  const prior = previous && !previous.nodeProgram && previous.pipeline === pipeline ? previous.record : null;
+  const prior = previous && !previous.nodeProgram && !previous.program && previous.pipeline === pipeline ? previous.record : null;
   if (!prior) encoder.setPipeline(pipeline);
   // Only the storage arena selects its row through firstInstance. Dynamic
   // uniform offsets and native instance bindings must follow each command.
@@ -147,7 +148,7 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
       previous = null;
     } else {
       calls += encodeAnimationDrawCommand(encoder, command, parameters, i, instances, previous);
-      previous = command.program ? null : command;
+      previous = command;
     }
     i += instances;
   }

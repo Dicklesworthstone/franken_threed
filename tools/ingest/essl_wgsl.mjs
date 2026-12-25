@@ -1764,7 +1764,8 @@ class Unit {
       }
       case 'length': case 'distance': case 'dot': case 'cross':
       case 'normalize': case 'faceforward': case 'reflect': case 'refract':
-        return this.geometricBuiltin(name, args, line);
+        return this.geometricBuiltin(name, args, line,
+          name === 'dot' && args[0]?.t.n === 2 && !this.constEvaluable(e, ctx.scope));
       case 'transpose': need(1); return {c: `transpose(${args[0].c})`, t: M(args[0].t.r, args[0].t.c)};
       case 'determinant': need(1); return {c: `determinant(${args[0].c})`, t: FLOAT};
       case 'inverse': need(1); return {c: `${this.inverseHelper(args[0].t, line)}(${args[0].c})`, t: args[0].t};
@@ -2169,7 +2170,7 @@ class Unit {
   /** ESSL geometric genType includes float; WGSL's direction operators only
    * accept vectors. Scalar helpers take copied values so repeated terms do not
    * repeat user calls or observe later changes to an argument. */
-  geometricBuiltin(name, args, line) {
+  geometricBuiltin(name, args, line, orderedDot) {
     const count = {length: 1, distance: 2, dot: 2, cross: 2, normalize: 1, faceforward: 3, reflect: 2, refract: 3}[name];
     if (args.length !== count) essError(`${name} expects ${count} arguments`, line);
     const type = args[0].t;
@@ -2187,6 +2188,13 @@ class Unit {
         builtin = `f3d_${name}_scalar`;
         if (!this.helpers.has(builtin)) this.helpers.set(builtin, SCALAR_GEOMETRIC[name]);
       }
+    } else if (orderedDot) {
+      // A single ULP changes r186 rand()'s grain. Match the WebGL accumulation
+      // observed on Metal and evaluate each operand just once. Constant dots
+      // must remain legal WGSL constant expressions.
+      builtin = 'f3d_dot2';
+      if (!this.helpers.has(builtin)) this.helpers.set(builtin,
+        'fn f3d_dot2(a: vec2<f32>, b: vec2<f32>) -> f32 { return fma(a.y, b.y, a.x * b.x); }');
     }
     return {c: `${builtin}(${args.map(arg => arg.c).join(', ')})`,
       t: ['length', 'distance', 'dot'].includes(name) ? FLOAT : type};

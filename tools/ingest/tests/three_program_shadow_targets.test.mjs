@@ -46,6 +46,32 @@ for(const kind of ['BasicShadowMap','PCFShadowMap','VSMShadowMap'])for(const lig
   assert.ok(d.textures.every(x=>x.destroyed));assert.ok(d.buffers.every(x=>x.destroyed));
  });
 
+test('a throwing shadow callback cannot suppress the next position upload',async t=>{
+  const d=geometryDevice(),textures=textureDevice();Object.assign(d.limits,textures.limits);
+  Object.assign(d,{features:textures.features,createTexture:textures.createTexture,createSampler:textures.createSampler});
+  const scene=new T.Scene(),camera=new T.PerspectiveCamera(),light=new T.DirectionalLight();
+  const mesh=new T.Mesh(new T.PlaneGeometry(),new T.MeshBasicMaterial());
+  mesh.castShadow=true;mesh.frustumCulled=false;light.castShadow=true;light.shadow.mapSize.set(8,8);
+  scene.add(mesh,light);scene.updateMatrixWorld();
+  const support=createThreeProgramSupport({three:T,state:()=>({toneMapping:T.NoToneMapping,outputColorSpace:T.LinearSRGBColorSpace})});
+  let refreshes=0;
+  const owner=createThreeProgramShadows({three:T,device:d,support:{...support,refresh(...args){refreshes++;return support.refresh(...args);}}});
+  t.after(()=>{owner.dispose();support.dispose();mesh.geometry.dispose();mesh.material.dispose();light.shadow.dispose();});
+  const settings={enabled:true,autoUpdate:true,needsUpdate:false,type:T.PCFShadowMap};
+  await owner.prepare([light],scene,camera,settings,null);
+  const render=()=>owner.render([light],scene,camera,settings,null)();
+  mesh.onAfterShadow=()=>{throw new Error('stop before submission');};
+  assert.throws(render,/stop before submission/);
+  assert.equal(d.submissions.length,0);
+  mesh.onAfterShadow=T.Object3D.prototype.onAfterShadow;
+  const position=mesh.geometry.attributes.position;
+  position.setX(0,0.375);position.needsUpdate=true;
+  refreshes=0;render();
+  const draw=d.snapshots[0][0],bytes=draw.contents.get(draw.streams.get(0));
+  assert.equal(new DataView(bytes.buffer,bytes.byteOffset).getFloat32(0,true),0.375);
+  assert.equal(refreshes,1,'sampling and packing use the same refreshed uniforms');
+});
+
 test('custom shadow caster draws pack each admitted comparison depth domain',async()=>{
   const d=geometryDevice(),textures=textureDevice();Object.assign(d.limits,textures.limits);
   Object.assign(d,{features:textures.features,textures:textures.textures,createTexture:textures.createTexture,createSampler:textures.createSampler});

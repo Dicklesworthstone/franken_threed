@@ -2663,8 +2663,8 @@ export async function createGpuAnimationRenderer(
       (outputTransfer === "srgb" && !["rgba8unorm", "bgra8unorm"].includes(format)))
     fail("ANIMATION_RENDER_OPTIONS", "sRGB output transfer requires a non-sRGB 8-bit color attachment");
   const srgbOutput = outputTransfer === "srgb";
-  if (typeof glRows !== "boolean" || (glRows && !srgbOutput))
-    fail("ANIMATION_RENDER_OPTIONS", "GL rows require an encoded WebGL drawing buffer");
+  if (typeof glRows !== "boolean")
+    fail("ANIMATION_RENDER_OPTIONS", "glRows must be a boolean");
   if (shadowMode !== "standard" && shadowMode !== "csm3" && shadowMode !== "spots")
     fail("ANIMATION_RENDER_OPTIONS", `Unsupported shadowMode: ${shadowMode}`);
   if (shadowMode !== "standard" && (!shadows || !threeLights))
@@ -3325,7 +3325,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       if (available.length === needed) motionLocations = available;
     }
     const code =
-        visualQuality?.hashedAlpha || mrtGbuffer || srgbOutput || raster?.premultipliedAlpha || textureTransforms || clipping || fog || nativeInstances || instancing || lit || attributes || format === null
+        visualQuality?.hashedAlpha || mrtGbuffer || srgbOutput || glRows || raster?.premultipliedAlpha || textureTransforms || clipping || fog || nativeInstances || instancing || lit || attributes || format === null
           ? surfaceShader(
               mapMask,
               lit,

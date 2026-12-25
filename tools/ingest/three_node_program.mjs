@@ -1009,7 +1009,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     return lights.slice().sort((a, b) => a.id - b.id);
   }
   const basicEnvironmentMaterial = material => basicEnvironmentPrototypes.includes(materialPrototype(material));
-  const sharedEnvironmentMaterial = (material, context) => {
+  const sharedSourceMaterial = (material, context) => {
+    // Sampled draws sharing a material can initially select different source
+    // keys. When their keys converge, both reuse the same NodeBuilderState.
+    if (context.sampledFromFixed?.get(material)) return true;
     const map = material.envMap, node = material.envNode;
     if (map == null && node == null && context.scenePMREM === undefined) return false;
     if ((map != null || node != null) && (basicEnvironmentMaterial(material) ||
@@ -1953,7 +1956,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // constructing their source graph. RenderObject's key intentionally keeps
     // some later enum/mapping changes on that existing NodeBuilderState.
     const extension = registeredExtension || !geometrySetup &&
-      (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedEnvironmentMaterial(material, context));
+      (retainMaterial || hasThreeCustomProgramCacheKey(three, material) || sharedSourceMaterial(material, context));
     // Geometry setup and material shading have one source RenderObject owner.
     // Its dynamic key and NodeManager scene entrances must survive together;
     // a texture/light/fog change must not fall back to an unshared constructor.
@@ -1998,6 +2001,9 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         (ordinaryGeometryExtension || primitiveExtension) && !attribute.isStorageBufferAttribute && attribute.normalized === false &&
           [Int8Array, Uint8Array, Int16Array, Uint16Array, Int32Array, Uint32Array].includes(attribute.array?.constructor) ||
         typeof Float16Array === 'function' && attribute.array?.constructor === Float16Array);
+    const excludedSlots = geometrySetup ? [] : !extension ? [...GRAPH_SLOTS, 'contextNode']
+      : context.sampledFromFixed?.get(material) ? ['geometryNode', 'lightsNode']
+      : ['geometryNode', 'lightsNode', 'contextNode'];
     // Transparent side passes retain separate render-object bindings. Their
     // builders share only when the source material/dynamic keys are identical,
     // including restored DoubleSide construction during compileAsync.
@@ -2022,8 +2028,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !materialProfile && object.receiveShadow ||
         !materialProfile && prepared.transparent || prepared.wireframe && (!extension || namedGeometry) || !materialProfile && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
-        (geometrySetup ? [] : extension ? ['geometryNode', 'lightsNode', 'contextNode']
-          : [...GRAPH_SLOTS, 'contextNode']).some(name => prepared[name] != null) ||
+        excludedSlots.some(name => prepared[name] != null) ||
         !materialProfile && [...MATERIAL_MAPS].some(name => prepared[name] != null) ||
         Object.values(Object.getOwnPropertyDescriptors(material)).some(property => property.enumerable && !Object.hasOwn(property, 'value')) ||
         Object.entries(object.geometry.attributes).some(([name, attribute]) =>
@@ -2105,7 +2110,14 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     let program = fixedPrograms.get(key);
     if (!program) {
       const converted = renderer.library.fromMaterial(material);
-      program = {references: 0, vertexColors: converted.vertexColors === true && object.geometry.hasAttribute('color')};
+      // A later texture can move this draw to the node builder. Retain the
+      // conversion defaults without keeping a user's material or its listeners
+      // alive through the shared key.
+      const defaults = Object.create(Object.getPrototypeOf(converted));
+      if (converted !== material) for (const name of Object.keys(converted))
+        if (!(name in material)) defaults[name] = converted[name];
+      program = {references: 0, defaults, unmapped: !hasThreeNativeTexture(converted, value => value != null),
+        vertexColors: converted.vertexColors === true && object.geometry.hasAttribute('color')};
       fixedPrograms.set(key, program);
     }
     program.references++;
@@ -2449,9 +2461,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         return retained.descriptor;
       }
     }
-    if (!record && !hasThreeCustomProgramCacheKey(three, material) &&
+    const recheckSampled = record && record.version !== material.version && context.sampledFromFixed?.get(material);
+    if ((!record || recheckSampled) && !hasThreeCustomProgramCacheKey(three, material) &&
         !materialExtension(material) && !customGeometrySetup(material)) {
-      if (!lazyGeometrySetup(material)) {
+      if (!record && !lazyGeometrySetup(material)) {
         // The per-object reuse path's only effect is the clipping update.
         const retained = retainedEntry(material, object, context, chain);
         if (retained) {
@@ -2459,7 +2472,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           retainedHit = true;
           return retained.descriptor;
         }
-        if (!sharedEnvironmentMaterial(material, context)) {
+        if (!sharedSourceMaterial(material, context)) {
           // A record can exist but fail its token check (e.g. lighting toggled).
           // Only then select the builder inputs, independently of the scene key.
           selectBuilderEnvironment?.();
@@ -2470,7 +2483,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       }
       const prepared = inspect(material, object, context);
       if (!sharedConstruction(material, prepared, object, context, sourceLights(prepared, context),
-          inspectRendererContext(), true)) return compileProgram(material, object, context);
+          inspectRendererContext(), true)) {
+        // A new authored graph (e.g. a UV context) can now require its own
+        // builder. Retire only this draw's previous shared reference.
+        record?.dispose();
+        return compileProgram(material, object, context);
+      }
     }
     const priorPasses = cache.get(object)?.get(material);
     const previous = priorPasses?.get(chain) ?? priorPasses?.get(context.passId ?? null);
@@ -2502,11 +2520,25 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const state = nodeStates.get(previous.descriptor);
       record = remember(previous.sharedBuilder.key, state.materialVersion, state.sharedDynamic, previous, state.sharedClippingKey);
     }
-    // A newly visible companion can move a fixed draw to the shared builder.
-    // Reconstruct only that object's original environment selection. The
-    // public material still owns uniforms, version checks and disposal.
-    let setupMaterial = material;
-    if (!record && !previous && keepFixedEnvironment?.(object, material) &&
+    // A newly visible companion or map can move a fixed draw to the shared
+    // builder. Keep uniforms, version checks and disposal on the public input.
+    let setupMaterial = material, fixedKey;
+    const fixedEnvironment = !record && !previous && keepFixedEnvironment?.(object, material);
+    const fixed = !record && !previous && (fixedEnvironment || context.sampledFromFixed?.get(material)) &&
+      fixedObjects.get(object)?.get(material)?.get(chain);
+    if (fixed && fixed.program.unmapped && object.material === material && fixed.version === material.version &&
+        fixed.dynamic === construction.dynamic && !construction.clippingKey &&
+        !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material)) {
+      // A fixed ordinary draw had no sampled inputs. Reuse its selected
+      // program until the source checks the material key, even if another
+      // object with the same public material already sees the new map.
+      const fields = Object.getOwnPropertyDescriptors(material);
+      for (const slot of MATERIAL_MAPS) if (fields[slot]?.value?.isTexture) fields[slot].value = null;
+      if (fields.envMap) fields.envMap.value = null;
+      if (fields.vertexColors) fields.vertexColors.value = fixed.program.vertexColors;
+      setupMaterial = Object.create(fixed.program.defaults, fields);
+      fixedKey = fixed.key;
+    } else if (fixedEnvironment &&
         !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material)) {
       const fields = Object.getOwnPropertyDescriptors(material);
       fields.envMap.value = null;
@@ -2565,10 +2597,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // RenderObject captures these before invoking its key. If the callback
       // changes a version, the following draw must still observe invalidation.
       const version = material.version, dynamic = construction.dynamic, clippingKey = construction.clippingKey;
-      const key = readKey(); // Changed keys call again, after old-owner disposal.
+      const key = fixedKey ?? readKey(); // Changed keys call again, after old-owner disposal.
       record = remember(key, version, dynamic, null, clippingKey);
     }
     const descriptor = compileProgram(material, object, context, record, setupMaterial);
+    if (fixed) fixed.dispose();
     const entry = cache.get(object)?.get(material)?.get(chain) ?? null;
     if (customKeyRecords.has(record)) {
       record.entry = entry;
@@ -2663,7 +2696,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       // keeping capture's checks for later callback mutations.
       previousState.rendererContextSignature = rendererContextSignature;
       previousState.rendererContextCache = rendererContextCache;
-      if (construction.geometrySetup) {
+      if (construction.geometrySetup || context.sampledFromFixed?.get(material)) {
         // Material contexts and explicit lights belong to the source material
         // key. A warm RenderObject keeps its constructed nodes until that key
         // is checked; acknowledge live metadata without selecting new lights

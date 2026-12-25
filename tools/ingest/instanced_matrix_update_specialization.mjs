@@ -86,10 +86,24 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
   const token=fresh(source,'kernel'),create=fresh(source,'create'),owner=fresh(source,'owner'),bind=fresh(source,'bind');
   const constructor=normalMethod(mesh,'constructor'),superCall=constructor.body.body.find(node=>node.expression?.callee?.type==='Super');
   const indexed=[],witness=fresh(source,'data'),registered=role==='core'?[matrix,mesh]:[mesh];
+  let scratch='';
   if(role==='core'){
     // Only the pinned core closes the BatchedMesh / texture class graph.
     const batch=classes.get('BatchedMesh'),texture=classes.get('DataTexture'),sourceClass=classes.get('TextureSource');
     registered.push(batch,texture,classes.get('Texture'),sourceClass);
+    registered.push(...['Object3D','Euler','Quaternion','Vector3'].map(name=>classes.get(name)));
+    // These private temporaries can themselves have escaped through an
+    // earlier method override. Capture their actual core-local identities.
+    const receiver=(cls,name,key)=>{
+      let id;
+      walk.simple(normalMethod(cls,name),{CallExpression(node){
+        if(property(node.callee)===key)id=node.callee.object.name;
+      }});
+      return id;
+    };
+    const defaults=normalMethod(matrix,'makeRotationFromQuaternion').body.body[0].argument.arguments;
+    scratch=',['+[receiver(matrix,'decompose','set'),receiver(matrix,'decompose','copy'),
+      receiver(classes.get('Euler'),'setFromQuaternion','makeRotationFromQuaternion'),defaults[0].name,defaults[2].name].join(',')+']';
     const ctor=normalMethod(batch,'constructor').body.body;
     const afterSuper=ctor.find(node=>node.expression?.callee?.type==='Super').end;
     indexed.push({start:afterSuper,end:afterSuper,text:'\n'+owner+'(this,'+token+');\n'});
@@ -107,12 +121,57 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
     JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+','+JSON.stringify(orders)+','+maxMemoryPages+','+
     JSON.stringify({stride:INSTANCE_MATRIX_STRIDE,coefficients,constants:[...constants]})+');\n',
     edits:[{start:superCall.end,end:superCall.end,text:'\n'+owner+'(this,'+token+');\n'},
-      ...indexed,...registered.map(cls=>({start:cls.end,end:cls.end,text:'\n'+register+'('+token+','+JSON.stringify(cls.id.name)+','+cls.id.name+');\n'})),
+      ...indexed,...registered.map(cls=>({start:cls.end,end:cls.end,text:'\n'+register+'('+token+','+JSON.stringify(cls.id.name)+','+
+        cls.id.name+(cls.id.name==='Object3D'?scratch:'')+');\n'})),
       ...(role==='core'?[]:[{start:mesh.end,end:mesh.end,text:'\n'+bind+'('+token+',"Matrix4",Matrix4);\n'}])],
     report:{kind:'pinned-instanced-matrix-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,bytesPerInstance:INSTANCE_MATRIX_STRIDE*8,
       sharedMatrixLayout:{fixedBytes:128,bytesPerInstance:128},
       ...(role==='core'?{indexedMatrixLayout:{bytesPerInstance:256}}:{}),
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
+}
+
+// A decompose / replace one translation / recompose loop can leave all other
+// columns in place on a proved diagonal basis. Rebuild just the numeric RHS
+// over a private array, never the surrounding application or its color branch.
+function translation(loop,index){
+  const [read,decompose,assign,update,write,branch]=loop.body.body.map(s=>
+    s.type==='ExpressionStatement'?s.expression:s);
+  const call=(node,key,n)=>node.type==='CallExpression'&&!node.optional&&property(node.callee)===key&&node.arguments.length===n;
+  if(!call(read,'getMatrixAt',2)||!identifier(read.callee.object)||!call(update,'updateMatrix',0)||
+    !identifier(update.callee.object)||!call(decompose,'decompose',3)||!call(write,'setMatrixAt',2))return null;
+  const mesh=read.callee.object.name,object=update.callee.object.name;
+  const field=(node,key)=>property(node)===key&&identifier(node.object,object);
+  const axis=['x','y','z'].indexOf(property(assign.left));
+  if(property(loop.test.right)!=='count'||!identifier(loop.test.right.object,mesh)||!identifier(write.callee.object,mesh)||
+    ![read,write].every(c=>identifier(c.arguments[0],index)&&field(c.arguments[1],'matrix'))||
+    !field(decompose.callee.object,'matrix')||!['position','quaternion','scale'].every((key,i)=>field(decompose.arguments[i],key))||
+    assign.type!=='AssignmentExpression'||assign.operator!=='='||axis<0||!field(assign.left.object,'position'))return null;
+  let gate=null,control=null,array=null,scalar=null;
+  if(branch){
+    const test=branch.test;
+    if(branch.type!=='IfStatement'||branch.alternate||test.type!=='BinaryExpression'||test.operator!=='>'||
+      test.right.type!=='Literal'||test.right.value!==0||property(test.left)===null||!identifier(test.left.object))return null;
+    gate=property(test.left);control=test.left.object.name;
+  }
+  function numeric(node){
+    if(node.type==='Literal'&&Number.isFinite(node.value))return String(node.value);
+    if(identifier(node)&&node.name===(scalar??=node.name))return 'factor';
+    if(node.type==='MemberExpression'&&node.computed&&!node.optional&&identifier(node.property,index)&&
+      identifier(node.object)&&node.object.name===(array??=node.object.name))return 'values[i]';
+    if(node.type==='BinaryExpression'&&['+','-','*','/'].includes(node.operator)){
+      const a=numeric(node.left),b=numeric(node.right);
+      if(a&&b)return '('+a+node.operator+b+')';
+    }
+    if(['abs','sin','cos'].includes(property(node.callee))&&identifier(node.callee.object,'Math')&&
+      node.type==='CallExpression'&&!node.optional&&node.arguments.length===1){
+      const arg=numeric(node.arguments[0]);if(arg)return 'Math.'+property(node.callee)+'('+arg+')';
+    }
+    return null;
+  }
+  const expression=numeric(assign.right),captures=[mesh,object,array,scalar,control];
+  const names=[index,'Math',...captures.filter(name=>name!==null)];
+  if(!array||!expression||new Set(names).size!==names.length)return null;
+  return {mode:'translation',captures,gate,axis,expression};
 }
 
 function shape(loop) {
@@ -121,8 +180,10 @@ function shape(loop) {
     index.init?.type!=='Literal'||index.init.value!==0||loop.test?.type!=='BinaryExpression'||loop.test.operator!=='<'||
     !identifier(loop.test.left,index.id.name)||
     loop.update?.type!=='UpdateExpression'||loop.update.operator!=='++'||!identifier(loop.update.argument,index.id.name)||
-    loop.body.type!=='BlockStatement'||![3,4,5].includes(loop.body.body.length))return null;
+    loop.body.type!=='BlockStatement'||![3,4,5,6].includes(loop.body.body.length))return null;
   const body=loop.body.body,indexed=body.length===5;
+  if(!limit&&body.length>=5&&body[0].type==='ExpressionStatement')return translation(loop,index.id.name);
+  if(body.length===6)return null;
   const calls=body.slice(indexed?2:0).map(node=>node.type==='ExpressionStatement'?node.expression:null);
   if(calls.some(call=>call?.type!=='CallExpression'||call.optional||!identifier(call.callee.object)))return null;
   const [read,multiply,write]=calls.slice(-3),mesh=read.callee.object.name,scratch=multiply.callee.object.name;
@@ -169,12 +230,16 @@ export function instancedMatrixCandidate(node,ancestors,bindings,onRefusal) {
   const candidate=shape(node);if(!candidate)return null;
   const scopes=ancestors.slice(0,-1).reverse();
   if(candidate.captures.some(name=>name!==null&&(name==='arguments'||!scopes.some(scope=>bindings(scope,node).has(name)))))return null;
-  const hazard=visibleUpdateHazard(node,ancestors,bindings,candidate.captures);
+  if(candidate.mode==='translation'&&scopes.some(scope=>bindings(scope,node).has('Math')))return null;
+  // Passing the scratch matrix to setMatrixAt during *initialization* is
+  // ordinary. Its live aliases and methods are checked again at each call.
+  const hazard=visibleUpdateHazard(node,ancestors,bindings,candidate.mode==='translation'?
+    candidate.captures.filter((_,i)=>i!==1):candidate.captures);
   if(hazard){onRefusal?.(hazard);return null;}
   return candidate;
 }
 
-export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32}={}) {
+export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32,maxMemoryPages=2048,maxIterations=100000000}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
   if(!source.includes('getMatrixAt')||!source.includes('setMatrixAt'))return unchanged;
   // Escaped names have the same lexical identity as their decoded spelling.
@@ -183,10 +248,30 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
     if(token.type===acorn.tokTypes.name && token.value.startsWith('__f3d_instance_update_'))identifiers.add(token.value);
   }});}catch{return unchanged;}
   const bindings=numericLoopScopeBindings(),edits=[],loops=[],attempt=local('try_loop'),register=local('array');
+  const translate=local('translate'),data=local('data'),controls=new Set(),plans=[];
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
     if(node.type!=='ForStatement'||loops.length>=maxLoops)return;
     const candidate=instancedMatrixCandidate(node,ancestors,bindings);if(!candidate)return;
     const inputs=local('inputs_'+loops.length);
+    if(candidate.mode==='translation'){
+      const {expression,axis,gate,captures}=candidate;
+      const artifact=compileNumericKernel('function translate(values,count,factor){for(let i=0;i<count;i++){values[i]='+expression+';}}',
+        {parameterTypes:['f64[]','f64','f64'],generalControl:true,allowMath:true,maxMemoryPages,maxIterations,
+          sourceName:'instanced translation '+node.loc.start.line});
+      const token=local('translation_'+loops.length),initial=node.init.declarations[0].init;
+      plans.push('var '+token+'={base64:'+JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+
+        ',axis:'+axis+',gate:'+JSON.stringify(gate)+',resolveMath:()=>Math,attempted:false,kernel:null};\n');
+      if(gate!==null)controls.add(captures[4]);
+      loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},
+        mode:candidate.mode,axis:'xyz'[axis],wasmBytes:artifact.wasm.length,retainedMath:artifact.manifest.mathImports??[],
+        sourceTail:1,bytesPerInstance:8});
+      // Only replace the initializer. The final row materializes all source
+      // scratch, including the internal matrices shared by Euler and Matrix4.
+      edits.push({start:node.start,end:initial.end,text:'{let '+inputs+';try{'+inputs+'=['+captures.map((name,i)=>name??(i===3?'0':'null')).join(',')+'];}catch{}\n'+
+        source.slice(node.start,initial.start)+'('+inputs+'?'+translate+'('+token+','+inputs+'):0)'},
+        {start:node.end,end:node.end,text:'}'});
+      return;
+    }
     loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},mode:candidate.mode,reverse:candidate.reverse});
     edits.push({start:node.start,end:node.end,text:'{let '+inputs+';try{'+inputs+'=['+candidate.captures.map(name=>name??'null').join(',')+'];}catch{}\n'+
       'if(!'+inputs+'||!'+attempt+'('+[0,1,2,3].map(index=>inputs+'['+index+']').join(',')+','+candidate.reverse+','+JSON.stringify(candidate.mode)+
@@ -197,10 +282,16 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
   // Array literals are ordinary native allocations. Witnessing their identity
   // lets the runtime reject Proxy wrappers before inspecting indexed entries;
   // it does not infer ownership from shape or rewrite any array's properties.
-  if(loops.some(loop=>loop.mode==='euler'||loop.mode==='indexed'))walk.simple(ast,{ArrayExpression(node){edits.push({start:node.start,end:node.start,text:'('+register+'('},
-    {start:node.end,end:node.end,text:'))'});}});
+  if(plans.length||loops.some(loop=>loop.mode==='euler'||loop.mode==='indexed'))walk.simple(ast,{
+    ArrayExpression(node){edits.push({start:node.start,end:node.start,text:'('+register+'('},{start:node.end,end:node.end,text:'))'});},
+    VariableDeclarator({id,init}){
+      if(controls.has(id.name)&&init?.type==='ObjectExpression')edits.push(
+        {start:init.start,end:init.start,text:data+'('},{start:init.end,end:init.end,text:')'});
+    },
+  });
   return {changed:true,edits,header:'import {tryInstancedMatrixLoop as '+attempt+',registerInstancedMatrixArray as '+register+
-    '} from '+JSON.stringify(runtimeModule)+';\n',report:{kind:'source-instanced-matrix-loops',compiledLoops:loops.length,
-      sourceDerived:true,accelerationClaim:false,loops:loops.map(loop=>({...loop,retainedMath:loop.mode==='euler'?['cos','sin']:[],
+    (plans.length?',tryInstancedTranslation as '+translate+',registerInstancedMatrixData as '+data:'')+
+    '} from '+JSON.stringify(runtimeModule)+';\n'+plans.join(''),report:{kind:'source-instanced-matrix-loops',compiledLoops:loops.length,
+      sourceDerived:true,accelerationClaim:false,loops:loops.map(loop=>({retainedMath:loop.mode==='euler'?['cos','sin']:[],...loop,
         ownership:'synchronous-copying-transaction',fallback:INSTANCE_FALLBACK}))}};
 }

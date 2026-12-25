@@ -50,6 +50,64 @@ function pmremUniformValues(draw) {
 }
 const containsWords=(values,expected)=>values.some((_,start)=>expected.every((value,index)=>values[start+index]===value));
 
+test('H5 construction and PMREM spend the r186 identities before the application samples its seeds',async t=>{
+  const previous=Math.random;
+  let calls=0;
+  Math.random=()=>{calls++;return previous();};
+  try{
+    const object=new T.Object3D(),material=new T.Material(),geometry=new T.BufferGeometry();
+    calls=0;
+    const {renderer}=fixture(t);
+    const constructed=calls;
+    const ids=[new T.Object3D().id-object.id,new T.Material().id-material.id,new T.BufferGeometry().id-geometry.id];
+    const shadows=renderer._programShadowState;
+    const shared=[shadows.depthMaterialBase,shadows.distanceMaterialBase,shadows.shadowMaterialVertical,
+      shadows.shadowMaterialHorizontal,shadows.fullScreenMesh.geometry],disposed=shared.map(()=>0);
+    shared.forEach((resource,index)=>resource.addEventListener('dispose',()=>disposed[index]++));
+    const generator=new Generator(renderer),room=new RoomEnvironment();
+    calls=0;
+    const output=generator.fromScene(room,.04);
+    const captured=calls;
+    await drain(renderer);
+    const drained=calls;
+    output.dispose();generator.dispose();room.dispose();
+    await drain(renderer);
+    assert.deepEqual(disposed,[0,0,0,0,0]);
+    renderer.dispose();await renderer._disposePromise;
+    assert.deepEqual(disposed,[1,1,1,1,1]);
+    // WebGLShadowMap owns four materials, the blur triangle and its mesh.
+    // Three XR cameras follow. The first 256px cube includes a DFG texture
+    // and its source. Neither clear nor queued program prep constructs cameras.
+    assert.deepEqual({constructed,ids,captured,drained},{constructed:36,ids:[5,5,2],captured:152,drained:152});
+  }finally{Math.random=previous;}
+});
+
+test('repeated WebGL PMREM reuses its background box but submits each captured color',async t=>{
+  const {renderer,device,release}=fixture(t,{deferred:true}),generator=new Generator(renderer),scene=new T.Scene();
+  const colors=[[.125,.375,.625],[.875,.5,.25]];
+  scene.background=new T.Color(...colors[0]);
+  const first=generator.fromScene(scene,0,.1,20,{size:16}),box=generator._generator._backgroundBox;
+  let disposed=0,calls=0,second;
+  box.material.addEventListener('dispose',()=>disposed++);
+  scene.background.setRGB(...colors[1]);
+  const previous=Math.random;
+  Math.random=()=>{calls++;return previous();};
+  try{second=generator.fromScene(scene,0,.1,20,{size:16});}
+  finally{Math.random=previous;}
+  const reused=box===generator._generator._backgroundBox;
+  scene.background.setRGB(0,0,0);generator.dispose();
+  assert.equal(disposed,0);
+  release();await drain(renderer);
+  first.dispose();second.dispose();
+  const submitted=device.snapshots.flat().flatMap(draw=>{
+    const words=pmremUniformValues(draw),index=colors.findIndex(color=>containsWords(words,color));
+    return index<0?[]:[index];
+  });
+  assert.deepEqual(submitted,[0,0,0,0,0,0,1,1,1,1,1,1]);
+  // Only the new target (texture/source pairs) and the face camera get UUIDs.
+  assert.deepEqual({reused,calls,disposed},{reused:true,calls:20,disposed:1});
+});
+
 test('public PMREM queues line, loop, point and sprite scenes with captured topology and source inputs',async t=>{
  const {renderer,device,release}=fixture(t,{deferred:true}),scene=new T.Scene(),generator=new Generator(renderer);
  const vertices=[-.75,-.5,-2,.75,-.5,-2,.75,.5,-2,-.75,.5,-2];

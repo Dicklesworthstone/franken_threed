@@ -8,11 +8,11 @@
  */
 import {captureThreeUniformGroup} from './three_uniform_group_state.mjs';
 import {claimWebGLGeometrySnapshot} from './gpu_buffer_geometry.mjs';
-import {threeProgramSources} from './three_program.mjs';
+import {threeProgramSources, threeProgramDFGLUT} from './three_program.mjs';
 import {compileEsslProgram} from './essl_wgsl.mjs';
 import {parse} from './essl_parse.mjs';
 import {preprocess} from './essl_preprocess.mjs';
-import {webglLights, webglMaterialUniforms, refreshWebGLMaterialUniforms} from './three_webgl_program.mjs';
+import {SHADER_IDS, webglLights, webglMaterialUniforms, refreshWebGLMaterialUniforms} from './three_webgl_program.mjs';
 
 export class ThreePassSnapshotError extends Error {
   constructor(code, message) {
@@ -56,6 +56,38 @@ export function updateThreeCameraProjection(T, renderer, camera) {
     camera.updateProjectionMatrix();
     if (camera.isArrayCamera) for (const child of camera.cameras) child.updateProjectionMatrix();
   }
+}
+
+// Private passes use the same matrix and projection methods as their source
+// counterparts. They never enter the public graph, publish a DevTools event
+// or reserve a source id/UUID. In particular, the cube preflight must not
+// construct a second camera before PMREMGenerator makes its real face camera.
+function passRoot(T, prototype) {
+  return Object.assign(Object.create(prototype), {
+    isObject3D: true, name: '', parent: null, children: [], layers: new T.Layers(), visible: true,
+    matrixWorld: new T.Matrix4(), matrixWorldAutoUpdate: false, matrixWorldNeedsUpdate: false,
+    matrixAutoUpdate: false, renderOrder: 0, userData: {},
+  });
+}
+export function threeClearScene(T) {
+  return Object.assign(passRoot(T, T.Scene.prototype), {
+    isScene: true, type: 'Scene', background: null, environment: null, fog: null, overrideMaterial: null,
+    backgroundIntensity: 1, environmentIntensity: 1, backgroundBlurriness: 0,
+    backgroundRotation: new T.Euler(), environmentRotation: new T.Euler(),
+  });
+}
+export function threePassPerspective(T, fov = 50, near = 0.1, far = 2000) {
+  const camera = Object.assign(passRoot(T, T.PerspectiveCamera.prototype), {
+    isCamera: true, isPerspectiveCamera: true, type: 'PerspectiveCamera',
+    near, far, fov, zoom: 1, aspect: 1, view: null, filmGauge: 35, filmOffset: 0,
+    coordinateSystem: T.WebGLCoordinateSystem, _reversedDepth: false,
+    matrix: new T.Matrix4(), matrixAutoUpdate: true, matrixWorldAutoUpdate: true,
+    matrixWorldInverse: new T.Matrix4(), projectionMatrix: new T.Matrix4(), projectionMatrixInverse: new T.Matrix4(),
+    position: new T.Vector3(), up: new T.Vector3(0, 1, 0), scale: new T.Vector3(1, 1, 1),
+    quaternion: new T.Quaternion(), pivot: null,
+  });
+  camera.updateProjectionMatrix();
+  return camera;
 }
 
 /** Native callbacks observe the source camera before this private execution
@@ -976,7 +1008,7 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
       }
       return result;
     }
-    let data;
+    let data, usesDFG = false;
     try {
       data = copy(root);
       if (root.isScene && root.background?.isColor) data.background = null;
@@ -995,6 +1027,12 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
           }
         }
         if (textures.size) materialTextures.set(material, textures);
+      }
+      for (const material of selectedMaterials.keys()) {
+        const captured = memo.get(material), shader = SHADER_IDS[captured.type];
+        if ((shader ? T.ShaderLib[shader].uniforms : captured.uniforms)?.dfgLUT !== undefined) {
+          usesDFG = true; break;
+        }
       }
       const sampled = new Set(), programs = new Map();
       let lights = null;
@@ -1129,6 +1167,7 @@ function createPMREMSceneSnapshots(T, {maxBytes, maxCaptureBytes, maxRoots, maxV
       if (camera.parent === null && camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
       let released = false;
       return Object.freeze({root: state.root, camera: captureThreeCamera(T, camera), overrideMaterial: overrideView, bytes: charged, install, retain,
+        prepareUniforms() { if (usesDFG) threeProgramDFGLUT(T); },
         preparation() {
           live(); if (!record.pending) fail('RELEASED', 'PMREM scene capture was released');
           const owners = new Map(), waiting = [];

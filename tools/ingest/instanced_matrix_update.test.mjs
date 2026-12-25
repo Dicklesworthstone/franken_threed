@@ -69,7 +69,7 @@ const constructorsSource=`function selectedConstructors(trace){
   return [first,second,nested];
 }`;
 const sourceConstructors=new Function('return ('+constructorsSource+')')();
-async function fixture(options={},escaped=false){
+async function fixture(options={},escaped=false,extra=''){
   const entry='\0instance-update-fixture',plugin=marchingCubesRollupPlugin(options);
   let code='import * as T from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';export {T};\n'+
     'export {instancedMatrixUpdateDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-instanced-matrix-update-adapter')+';\n'+
@@ -78,7 +78,7 @@ async function fixture(options={},escaped=false){
     'export function update(instancedMesh,rotationSpeeds,rotationMatrix,instanceMatrix){'+originalLoop+'\ninstancedMesh.instanceMatrix.needsUpdate=true;}\n'+
     'export function shared(mesh,instances,tmpM,currentM){'+sharedLoop+'}\n'+
     'export '+sharedPre.toString()+'\n'+
-    'export function reverse(instances,speeds,turn,temp){'+renamed+'}\nexport '+constructorsSource;
+    'export function reverse(instances,speeds,turn,temp){'+renamed+'}\nexport '+constructorsSource+extra;
   if(escaped)code='export const __f3d_instance_update_try_l\\u006fop=17,__f3d_instance_update_arr\\u0061y=23;\n'+
     code.replaceAll('instancedMesh','__f3d_instance_update_inp\\u0075ts_0');
   const bundle=await rollup({input:entry,plugins:[{name:'instance-update-fixture',resolveId:id=>id===entry?id:null,
@@ -143,6 +143,103 @@ test('r186 interleaved loop keeps one shared matrix and 1023 full projective row
   f.api.sharedPre(a.mesh,a.rotation,a.scratch);
   sharedPre(b.mesh,b.rotation,b.scratch);same(a,b);
   assert.deepEqual(f.api.diagnostics(a.mesh),{wasmCalls:2,instances:1032,reusedRotations:0,fallbackCalls:0,lastFailure:null});
+});
+
+const dynamicPage=fs.readFileSync(path.join(upstream,'examples/webgl_instancing_dynamic.html'),'utf8')
+  .match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+const dynamicLoop=dynamicPage.slice(dynamicPage.indexOf('for ( let i = 0; i < mesh.count;'),dynamicPage.indexOf('mesh.computeBoundingSphere();'));
+const motion=`
+export function animationData(){const seeds=[],animation={t:0};return {seeds,animation};}
+export function translate(mesh,dummy,seeds,time,animation,baseColors,colors,color){
+  const currentColorIndex=0,nextColorIndex=1,maxDistance=75;
+  ${dynamicLoop}
+}`;
+const motionSource=await import('data:text/javascript;base64,'+Buffer.from(motion).toString('base64'));
+let motionFixture;
+const motionApi=()=>motionFixture??=fixture({maxMemoryPages:2},false,motion).then(({api})=>api);
+function motionPair(api,count){
+  return [[api,api.T],[motionSource,reference]].map(([mod,T])=>{
+    const mesh=new T.InstancedMesh(new T.BufferGeometry(),new T.MeshBasicMaterial(),count);
+    const dummy=new T.Object3D(),{seeds,animation}=mod.animationData();
+    const colors=[new T.Color(0xff00ff),new T.Color(0xffff00)],bases=[],color=new T.Color();
+    for(let i=0;i<count;i++){
+      dummy.position.set(i%100-49.5,0,(i%97)-48);dummy.scale.set(1,2,1);dummy.updateMatrix();
+      mesh.setMatrixAt(i,dummy.matrix);mesh.setColorAt(i,color);bases.push(0x102030+i);seeds.push(i/103);
+    }
+    dummy.matrixWorldNeedsUpdate=false;
+    return {mesh,dummy,seeds,animation,run:time=>mod.translate(mesh,dummy,seeds,time,animation,bases,colors,color),
+      state:()=>[mesh.instanceMatrix.array,mesh.instanceMatrix.version,mesh.instanceColor.array,mesh.instanceColor.version,
+        dummy.position.toArray(),dummy.quaternion.toArray(),dummy.rotation.toArray(),dummy.scale.toArray(),
+        dummy.matrix.elements,dummy.matrixWorldNeedsUpdate,color.toArray()]};
+  });
+}
+test('H5 translation publishes only the diagonal prefix and leaves the live scratch and tint branch to source',async()=>{
+  const result=specializeInstancedMatrixLoops(dynamicPage,{runtimeModule:'./runtime.mjs'});
+  assert.equal(result.report?.loops[0].mode,'translation');
+  const api=await motionApi();
+  const [a,b]=motionPair(api,10000),matrix=a.dummy.matrix,storage=a.mesh.instanceMatrix.array;
+  const stats=()=>api.diagnostics(a.mesh);
+  for(const [time,t] of [[0,0],[2.5,0],[3,0.5],[4,0]]){
+    a.animation.t=b.animation.t=t;
+    a.run(time);b.run(time);assert.deepEqual(a.state(),b.state());
+    assert.equal(a.dummy.matrix,matrix);assert.equal(a.mesh.instanceMatrix.array,storage);
+  }
+  assert.equal(stats().instances,3*9999);assert.equal(stats().wasmCalls,3);assert.equal(stats().fallbackCalls,1);
+});
+
+test('translation keeps prior scratch writes visible to the last seed getter and preserves its exception',async()=>{
+  const api=await motionApi(),pair=motionPair(api,7);
+  for(const f of pair){
+    const trace=[];
+    Object.defineProperty(f.seeds,6,{get(){
+      trace.push([f.dummy.matrixWorldNeedsUpdate,f.mesh.instanceMatrix.array[13]]);
+      throw new Error('last seed');
+    }});
+    assert.throws(()=>f.run(0.75),/last seed/);
+    assert.deepEqual(trace,[[true,Math.fround(Math.abs(Math.sin(1.5)))]]);
+    assert.equal(f.mesh.instanceMatrix.version,0);
+  }
+  assert.deepEqual(pair[0].state(),pair[1].state());
+  assert.equal(api.diagnostics(pair[0].mesh).instances,0);
+});
+
+test('translation rechecks callback identity, storage, pivots and signed diagonal rows before publishing',async()=>{
+  const api=await motionApi();
+  for(const change of [
+    f=>{f.mesh.instanceMatrix.array[16*6+5]=-2;},
+    f=>{f.mesh.instanceMatrix.array[16*5+2]=-0;},
+    f=>{f.mesh.instanceMatrix.array[16*7+10]=0;},
+    f=>{f.mesh.instanceMatrix.array=new Float64Array(f.mesh.instanceMatrix.array);},
+    (f,T)=>{f.dummy.pivot=new T.Vector3(2,1,4);},
+    f=>{const q=f.dummy.quaternion,original=q._onChangeCallback;
+      q._onChange(()=>{f.seeds[6]+=1;original();});},
+    f=>{Object.defineProperty(f.animation,'t',{get(){f.seeds[4]+=2;return 0;}});},
+  ]){
+    const [a,b]=motionPair(api,8);
+    a.run(0.25);b.run(0.25);change(a,api.T);change(b,reference);
+    a.run(1.75);b.run(1.75);
+    assert.deepEqual(a.state(),b.state());assert.deepEqual(a.seeds,b.seeds);
+    assert.equal(api.diagnostics(a.mesh).instances,7);assert.equal(api.diagnostics(a.mesh).fallbackCalls,1);
+  }
+});
+
+test('translation compiles renamed numeric expressions but refuses effectful inputs and shadowed math',async()=>{
+  const renamed=motion.replaceAll('dummy','scratch').replaceAll('seeds','keys')
+    .replace('return {keys,animation}', 'return {seeds:keys,animation}')
+    .replace('position.y = Math.abs( Math.sin( ( time + keys[ i ] ) * 2 + keys[ i ] ) )','position.z = keys[i] / time');
+  const match=code=>specializeInstancedMatrixLoops(code,{runtimeModule:'./runtime.mjs'});
+  assert.equal(match(renamed).report.loops[0].axis,'z');
+  for(const code of ['const Math=other;'+motion,motion.replace('seeds[ i ]','nextSeed()'),
+    motion.replace('dummy.updateMatrix();','notify(dummy);dummy.updateMatrix();'),
+    motion.replace('animation.t > 0','animation.t++ > 0'),motion.replace('dummy.scale','mesh.scale')])
+    assert.equal(match(code).changed,false);
+  const {api}=await fixture({maxIterations:4},false,renamed);
+  for(const count of [4,5]){
+    const [a]=motionPair(api,count);
+    a.run(0.125);
+    for(let i=0;i<count;i++)assert.equal(a.mesh.instanceMatrix.array[16*i+14],Math.fround(a.seeds[i]/0.125));
+    assert.equal(api.diagnostics(a.mesh).instances,count===4?3:0);
+  }
 });
 
 test('the complete r186 interleaved frame fits bounded windows and requests one upload',()=>{

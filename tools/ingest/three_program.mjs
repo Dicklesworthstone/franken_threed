@@ -142,7 +142,10 @@ export function threeClippingState(T, controls, material, camera, {shadows = fal
   const useLocal = !!controls?.localClippingEnabled && local !== null && local !== undefined && local.length !== 0 && !(shadows && !material.clipShadows);
   const list = useLocal ? [...global, ...local] : global;
   if (!list.length) return {numPlanes: 0, numIntersection: 0, planes: null};
-  const viewMatrix = camera.matrixWorldInverse, normalMatrix = new T.Matrix3().getNormalMatrix(viewMatrix), plane = new T.Plane();
+  // Preparation before a camera is selected uses the identity view. An
+  // actual Camera would consume a public object id and a random UUID.
+  const viewMatrix = camera ? camera.matrixWorldInverse : new T.Matrix4();
+  const normalMatrix = new T.Matrix3().getNormalMatrix(viewMatrix), plane = new T.Plane();
   const planes = new Float32Array(list.length * 4);
   list.forEach((p, i) => { plane.copy(p).applyMatrix4(viewMatrix, normalMatrix); plane.normal.toArray(planes, i * 4); planes[i * 4 + 3] = plane.constant; });
   return {numPlanes: list.length, numIntersection: useLocal && material.clipIntersection ? local.length : 0, planes};
@@ -414,6 +417,21 @@ function write(view, node, value, name, base = 0) {
   }
 }
 
+// DFGLUTData.js owns one texture per source module, including across
+// renderers and target disposal. GPU residencies still belong to each device.
+const dfgTextures = new WeakMap();
+export function threeProgramDFGLUT(T) {
+  let texture = dfgTextures.get(T.DataTexture);
+  if (!texture) {
+    texture = new T.DataTexture(animationDfgHalves(), 16, 16, T.RGFormat, T.HalfFloatType);
+    texture.name = 'DFG_LUT'; texture.minFilter = T.LinearFilter; texture.magFilter = T.LinearFilter;
+    texture.wrapS = T.ClampToEdgeWrapping; texture.wrapT = T.ClampToEdgeWrapping;
+    texture.generateMipmaps = false; texture.needsUpdate = true;
+    dfgTextures.set(T.DataTexture, texture);
+  }
+  return texture;
+}
+
 /** Injectable program support for the source-scene bridge (three_scene.mjs).
  * state() reports renderer-level inputs: {toneMapping, toneMappingExposure,
  * outputColorSpace, pixelRatio, height (drawing-buffer height)}. One instance
@@ -425,16 +443,6 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
   const compiled = new Map(), lights = webglLights(T, {floatLinear: () => state().floatLinear === true});
   let clones = new WeakMap();
   const uniformBlocks = createUniformBlocks();
-  let dfgLUT = null;
-  /** r186 getDFGLUT(): the 16x16 RG half-float DFG table, linear, clamped. */
-  function getDFGLUT() {
-    if (dfgLUT === null) {
-      dfgLUT = new T.DataTexture(animationDfgHalves(), 16, 16, T.RGFormat, T.HalfFloatType);
-      dfgLUT.name = 'DFG_LUT'; dfgLUT.minFilter = T.LinearFilter; dfgLUT.magFilter = T.LinearFilter;
-      dfgLUT.wrapS = T.ClampToEdgeWrapping; dfgLUT.wrapT = T.ClampToEdgeWrapping; dfgLUT.generateMipmaps = false; dfgLUT.needsUpdate = true;
-    }
-    return dfgLUT;
-  }
   let lightList = [];
   /** shadows: renderer.shadowMap is enabled and this frame has shadow-casting
    * lights (WebGLPrograms shadowMapEnabled). renderTarget: an offscreen pass
@@ -501,7 +509,10 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
       },
       toneMapping: renderTarget ? T.NoToneMapping : s.toneMapping, outputColorSpace: renderTarget ? T.LinearSRGBColorSpace : s.outputColorSpace,
       toneMappingChunk: renderTarget ? undefined : s.toneMappingChunk,
-      shadowMapEnabled: shadows, shadowMapType: s.shadowMapType ?? T.PCFShadowMap,
+      // A disabled WebGLShadowMap has not converted the published texture.
+      // A retained receiver still uses the filter and sampler it compiled with.
+      shadowMapEnabled: shadows, shadowMapType: shadows && shadowState && s.shadowMap?.enabled === false
+        ? shadowState.previousType : s.shadowMapType ?? T.PCFShadowMap,
       logarithmicDepthBuffer: s.logarithmicDepthBuffer === true, reversedDepthBuffer: s.reversedDepthBuffer === true});
     // GL rasterizes Points as gl_PointSize squares: compile the point-sprite form.
     const points = object.isPoints === true, clipDepth = s.reversedDepthBuffer === true ? 'webgpu' : 'gl';
@@ -620,7 +631,7 @@ void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
     const uniforms = uniformsFor(material), s = state();
     refreshWebGLMaterialUniforms(T, uniforms, material, {fog, lights: lights.state, envMap, envMapRotation, environmentIntensity, distanceLight, transmissionRenderTarget,
       pixelRatio: s.pixelRatio ?? 1, height: s.height ?? 1, unlitColorSpace: s.outputColorSpace, dataMaps: s.dataMaps});
-    if (uniforms.dfgLUT !== undefined) uniforms.dfgLUT.value = getDFGLUT();
+    if (uniforms.dfgLUT !== undefined) uniforms.dfgLUT.value = threeProgramDFGLUT(T);
     return uniforms;
   }
   const support = Object.freeze({
@@ -630,6 +641,24 @@ void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
     createPMREM: pmrem ? (device, bindingOf) => pmrem({three: T, device, bindingOf}) : null,
     /** r186 WebGLShadowMap port (three_program_shadows.mjs) when injected. */
     createShadows: shadows ? (device, options) => shadows({three: T, device, support, shadowState, ...options}) : null,
+    // Keep the exact two triangles of PlaneGeometry(2,2). A single oversize
+    // triangle changes ray interpolation near the horizon. Use private views
+    // of the renderer's fullscreen pass so the stage consumes no source IDs.
+    createBackdropMesh: shadowState ? parameters => {
+      const template = shadowState.fullScreenMesh;
+      const geometry = Object.create(template.geometry);
+      const position = Object.create(template.geometry.attributes.position);
+      position.array = new Float32Array([-1,1,0, -1,-1,0, 1,1,0, -1,-1,0, 1,-1,0, 1,1,0]);
+      position.count = 6;
+      geometry.attributes = {position};
+      const material = Object.assign(Object.create(shadowState.shadowMaterialVertical),
+        {defines: {}, version: 0, _listeners: undefined}, parameters);
+      return Object.create(template, {
+        geometry: {value: geometry},
+        material: {value: material}, layers: {value: new T.Layers()},
+        modelViewMatrix: {value: new T.Matrix4()}, normalMatrix: {value: new T.Matrix3()},
+      });
+    } : undefined,
     shadowBinding: texture => shadowState?.binding(texture),
     fixedShadowPublications: shadowState?.fixedPublications ?? new WeakSet(),
     /** r186 renderTransmissionPass port (three_program_transmission.mjs) when injected. */
@@ -669,7 +698,6 @@ void main() { f3dOccluded = f3dAoStrength * f3dAssetAo;`);
     dispose() {
       for (const material of hookResults.keys()) onMaterialDispose({target: material});
       clones = new WeakMap(); compiled.clear();
-      dfgLUT?.dispose(); dfgLUT = null;
     },
     createGeometry: (device, source, attributes, options) => createGpuProgramGeometry(device, source, attributes, options),
     geometrySnapshot: (gpu, device) => programGeometrySnapshot(gpu, device),

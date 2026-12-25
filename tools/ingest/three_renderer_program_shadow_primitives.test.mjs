@@ -38,6 +38,39 @@ async function fixture(t, object, pointLight = false, classOptions = {}) {
   return {device, renderer, scene, camera, light, render, shadowDraws};
 }
 
+test('H4 shadow target precedes morph and DFG textures without private cameras or backdrop UUIDs', async t => {
+  const geometry = new T.BoxGeometry();
+  geometry.morphAttributes.position = [geometry.attributes.position.clone()];
+  const object = new T.Mesh(geometry, new T.MeshStandardMaterial());
+  object.receiveShadow = true;
+  let shadows = 0;
+  object.onBeforeShadow = () => { shadows++; };
+  const f = await fixture(t, object, false, {visualPreset:'parity', surfaceLighting:true, maxDraws:32, maxBindings:32});
+  f.device.limits.maxBindingsPerBindGroup = 1000;
+  f.renderer.shadowMap.type = T.PCFShadowMap;
+  f.scene.background = new T.Color(0x59472b);
+  f.scene.fog = new T.Fog(f.scene.background, 3, 20);
+  const floor = new T.Mesh(new T.PlaneGeometry(10,10), new T.MeshPhongMaterial());
+  floor.rotation.x = -Math.PI/2; floor.position.y = -1; floor.receiveShadow = true;
+  f.scene.add(floor);
+  t.after(() => { floor.geometry.dispose(); floor.material.dispose(); });
+  const marker = new T.Texture(), previous = Math.random;
+  let calls = 0, first;
+  Math.random = () => { calls++; return previous(); };
+  try {
+    f.renderer.clear(); await f.render();
+    first = calls;
+    f.renderer.clear(); await f.render();
+  } finally { Math.random = previous; }
+  const map = f.light.shadow.map;
+  // A target constructs one texture and retains a clone. Then depth,
+  // morph atlas and DFG each consume a texture and source pair.
+  assert.deepEqual([map.texture.id-marker.id, map.depthTexture.id-marker.id, first, calls], [2,3,40,40]);
+  assert.equal(shadows, 2);
+  assert.equal(f.shadowDraws().length, 2);
+  assert.ok(f.device.snapshots.flat().some(draw => draw.pipeline.fragment?.module.code.includes('airNoise')));
+});
+
 for (const Light of [T.DirectionalLight, T.SpotLight]) for (const type of [T.PCFShadowMap, T.BasicShadowMap])
 test(`manual ${Light.name} before first update preserves r186 sampler behavior, type=${type}`, async t => {
   const subject = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
@@ -109,6 +142,48 @@ test('disabling shadow updates keeps only previously compiled fixed receivers on
   t.after(() => other.shadow.dispose());
   assert.deepEqual(await frame(), [2, 2, 0], 'changing light counts replaces the program while both maps are dormant');
   assert.equal(other.shadow.map, null);
+});
+
+test('program receivers keep the last shadow variant across disabled updates until recompilation', async t => {
+  const subject = new T.Mesh(new T.BoxGeometry(), new T.MeshStandardMaterial());
+  subject.receiveShadow = true;
+  const variants = [];
+  subject.material.onBeforeCompile = p => variants.push([p.shadowMapEnabled, p.shadowMapType]);
+  let callbacks = 0;
+  subject.onBeforeShadow = () => { callbacks++; };
+  const f = await fixture(t, subject), settings = f.renderer.shadowMap;
+  settings.type = T.PCFShadowMap;
+  let depth;
+  const frame = async () => {
+    const before = f.device.snapshots.length;
+    await f.render();
+    depth ??= f.device.submissions.flat(2).find(p => !p.desc.colorAttachments.length).desc.depthStencilAttachment.view.texture;
+    const colors = f.device.snapshots.slice(before).flat().filter(d => d.pipeline.fragment?.targets.length);
+    return [callbacks, f.renderer.info.render.calls, colors.filter(d => [...d.groups.values()].some(({group}) =>
+      group.entries.some(e => e.resource?.texture === depth))).length];
+  };
+  assert.deepEqual(await frame(), [1, 2, 1]);
+  settings.enabled = false; settings.needsUpdate = true; f.light.shadow.needsUpdate = true;
+  assert.deepEqual(await frame(), [1, 1, 1], 'reuse the last map without drawing casters');
+  assert.ok(!depth.destroyed && settings.needsUpdate && f.light.shadow.needsUpdate);
+  settings.type = T.BasicShadowMap;
+  assert.deepEqual(await frame(), [1, 1, 1], 'changing the filter cannot reinterpret the published map');
+  assert.deepEqual(variants, [[true, T.PCFShadowMap]]);
+  settings.type = T.PCFShadowMap;
+  const added = new T.Mesh(subject.geometry, subject.material.clone());
+  added.receiveShadow = true; f.scene.add(added);
+  t.after(() => added.material.dispose());
+  assert.deepEqual(await frame(), [1, 2, 1], 'new material starts without shadow sampling');
+  subject.material.needsUpdate = true;
+  assert.deepEqual(await frame(), [1, 2, 0]);
+  settings.enabled = true;
+  assert.deepEqual(await frame(), [2, 3, 0], 'refresh the map without recompiling the receivers');
+  assert.ok(!settings.needsUpdate && !f.light.shadow.needsUpdate);
+  subject.material.needsUpdate = true;
+  assert.deepEqual(await frame(), [3, 3, 1]);
+  settings.enabled = false;
+  f.scene.add(new T.PointLight());
+  assert.deepEqual(await frame(), [3, 2, 0], 'light layout invalidates the old shadow variant');
 });
 
 test('forward Studio fits a depthless shadow receiver and drops stale reflections on edits', async t => {

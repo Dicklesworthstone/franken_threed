@@ -778,10 +778,11 @@ export function studioEnvironmentEdit(fixedKey = false) {
 // Both WebGL program owners can put the same unlit plane at the front of
 // the existing opaque list. The bundler embeds this self-contained factory
 // in the pinned module. It never attaches anything to the source scene.
-export function createSurfaceBackdrop({Mesh, PlaneGeometry, ShaderMaterial, Vector3, Vector4}) {
+export function createSurfaceBackdrop({Mesh, PlaneGeometry, ShaderMaterial, Vector3, Vector4},
+  makeMesh = parameters => new Mesh(new PlaneGeometry(2,2), new ShaderMaterial(parameters))) {
   const base = new Vector3(), stage = new Vector4(), focus = new Vector4();
   let box;
-  const mesh = new Mesh(new PlaneGeometry(2,2), new ShaderMaterial({
+  const mesh = makeMesh({
     name:'StudioBackdrop', depthTest:false, depthWrite:false, fog:false, toneMapped:false, allowOverride:false,
     uniforms:{stageColor:{value:base}, stagePlane:{value:stage}, stageShape:{value:focus}},
     vertexShader:`
@@ -871,7 +872,7 @@ export function createSurfaceBackdrop({Mesh, PlaneGeometry, ShaderMaterial, Vect
         gl_FragColor = vec4(color,1.0);
         #include <colorspace_fragment>
       }`,
-  }));
+  });
   mesh.layers.enableAll();
   function update(scene,camera,opaque,transparent,lights,baked=false) {
     const c=scene.background, fog=scene.fog;

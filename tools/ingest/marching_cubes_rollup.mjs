@@ -224,7 +224,7 @@ export function marchingCubesRollupPlugin(options={}) {
           if(eulerLoops.changed){edits.push(...eulerLoops.edits);headers.push(eulerLoops.header);}
         }
         if(kernelEnabled('instancedMatrixUpdates')) {
-          const instanceLoops=specializeInstancedMatrixLoops(code,{runtimeModule:INSTANCE_UPDATES});
+          const instanceLoops=specializeInstancedMatrixLoops(code,{runtimeModule:INSTANCE_UPDATES,maxMemoryPages,maxIterations});
           if(instanceLoops.report)instanceReports.push({id,...instanceLoops.report});
           if(instanceLoops.changed){edits.push(...instanceLoops.edits);headers.push(instanceLoops.header);}
         }

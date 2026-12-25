@@ -55,6 +55,41 @@ for (const samples of [0, 4]) for (const type of [T.UnsignedByteType, T.HalfFloa
     await owner.whenIdle(); owner.dispose();
   });
 
+test('GL-row composer colors copy resolved bits once per written version without orientation draws', async t => {
+  const {owner, target, calls, device} = fixture({glRows: true});
+  t.after(() => owner.dispose());
+  const encode = device.createCommandEncoder, copies = [];
+  device.createCommandEncoder = () => ({...encode(), copyTextureToTexture(from, to, size) {
+    copies.push({from, to, size});
+  }});
+  target.samples = 4; target.texture.type = T.HalfFloatType;
+  const e = owner.capture(target), bindings = owner.bindingsFor();
+  let resolved;
+  owner.render(e, frame => { resolved = frame.resolveTarget.texture; });
+  const {view} = bindings.get(target.texture);
+  assert.equal(bindings.get(target.texture).view, view);
+  assert.equal(copies.length, 1);
+  assert.equal(copies[0].from.texture, resolved);
+  assert.equal(copies[0].to.texture, view.texture);
+  assert.notEqual(resolved, view.texture);
+  assert.equal(resolved.format, 'rgba16float');
+  assert.equal(view.texture.format, resolved.format);
+  assert.ok((resolved.usage & 1) && (view.texture.usage & 2));
+  assert.deepEqual(copies[0].size, [4, 2, 1]);
+  owner.render(e, () => {});
+  assert.equal(bindings.get(target.texture).view, view);
+  assert.equal(copies.length, 2);
+  assert.equal(calls.pipelines.length, 0);
+  assert.equal(calls.submissions.length, 2);
+  const npot = new T.RenderTarget(7, 3, {depthBuffer: false});
+  npot.texture.mipmaps = [{}, {}, {}];
+  bindings.get(npot.texture);
+  assert.deepEqual(copies.slice(2).map(({from, to, size}) => [from.mipLevel, to.mipLevel, ...size]),
+    [[0, 0, 7, 3, 1], [1, 1, 3, 1, 1], [2, 2, 1, 1, 1]]);
+  assert.equal(calls.submissions.length, 3);
+  await owner.whenIdle();
+});
+
 test('independent ping-pong targets share pipelines, not attachments or content', () => {
   const {owner, target, calls} = fixture(), other = new T.RenderTarget();
   const readA = owner.bindingsFor(other), readB = owner.bindingsFor(target);

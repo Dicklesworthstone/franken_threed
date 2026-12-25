@@ -30,7 +30,7 @@ import {GpuTargetReadbackError, webGPUReadbackBytes} from './gpu_target_readback
 import {assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
 
 export function createThreeRendererTransfers(renderer, ErrorType, {
-  maxBytes = 128 * 1024 * 1024, maxRequests = 64,
+  maxBytes = 128 * 1024 * 1024, maxRequests = 64, glTargetRows = false,
 } = {}) {
   const fail = (code, message) => { throw new ErrorType(code, message); };
   if (![maxBytes, maxRequests].every(n => Number.isSafeInteger(n) && n > 0))
@@ -61,6 +61,7 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
         typeof signal.addEventListener !== 'function' || typeof signal.removeEventListener !== 'function'))
       fail('OPTIONS', 'Expected AbortSignal');
     if (copy.flipY === undefined) copy.flipY = renderer._bottomLeftOrigin === true;
+    if (glTargetRows && typeof copy.flipY === 'boolean') copy.flipY = !copy.flipY;
     return {value: copy, signal};
   }
   const stopped = signal => signal.reason ?? new ErrorType('ABORTED', 'Renderer transfer cancelled');

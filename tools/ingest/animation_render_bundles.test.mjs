@@ -112,6 +112,32 @@ test(`only unchanged fixed state is shared within a span (instancing=${instancin
   }
 });
 
+test('adjacent program draws keep per-use offsets across shared textures, point runs and changed indices', () => {
+  const device = bundleDevice(), pass = device.pass(), group = {}, replacement = {};
+  const first = draw({record: {textureGroup: {}}, program: {group, offset: 0},
+    instanceCount: 1, indexBuffer: {}, indexFormat: 'uint16'});
+  const next = {...first, program: {group, offset: 256}};
+  const points = {...first, record: {textureGroup: {}}, program: {group, offset: 512, pointRuns: [7,2,11,1]},
+    indexBuffer: replacement, indexFormat: 'uint32'};
+  const changed = {...points, program: {group, offset: 768}};
+  const tail = {...changed, program: {group: {}, offset: 0}, vertexBuffers: [{}], indexFormat: 'uint16'};
+  const commands = [first, next, points, changed, tail];
+  assert.equal(encodeAnimationDraws(pass, commands, commands.length, parameters()), 6);
+  const draws = pass.record.draws;
+  assert.deepEqual(draws.map(d => d.groups.get(0).offsets[0]), [0,256,512,512,768,0]);
+  assert.equal(draws[5].groups.get(0).group, tail.program.group);
+  assert.deepEqual(draws.slice(2,4).map(d => d.args), [[6,2,0,7],[6,1,0,11]]);
+  assert.equal(draws[4].index.buffer, replacement);
+  assert.equal(draws[5].index.format, 'uint16');
+  assert.equal(draws[5].vertices.get(0), tail.vertexBuffers[0]);
+  assert.equal(draws[5].groups.get(1).group, points.record.textureGroup);
+  assert.deepEqual([device.pipelines,device.vertexBinds,device.indexBinds], [1,2,3]);
+  assert.deepEqual(device.bindings, [0,1,0,0,1,0,0]);
+  pass.executeBundles([]);
+  encodeAnimationDraws(pass, [tail], 1, parameters());
+  assert.deepEqual([device.pipelines,device.vertexBinds,device.indexBinds], [2,3,4]);
+});
+
 test('native offsets, texture slot changes and program draws interrupt fixed binding reuse', () => {
   const device = bundleDevice(), pass = device.pass(), pipeline = {}, config = {...parameters(), instancing: true, lightGroup: {}};
   const fixed = draw({pipeline, record: {lit: true, textureGroup: {}}});

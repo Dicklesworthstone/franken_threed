@@ -21,6 +21,18 @@ export class GpuCanvasError extends Error {
   }
 }
 const fail = (code, message) => { throw new GpuCanvasError(code, message); };
+// Deferred WebGL draws in one animation callback can span browser turns.
+// Only the owned drawing buffer survives a turn. The last display request
+// acquires and presents a fresh canvas texture for the completed image.
+export class GpuCanvasFrame {
+  pending = 0;
+  present = null;
+  flush() {
+    const present = this.present;
+    this.present = null;
+    present?.();
+  }
+}
 const owners = new WeakMap();
 const RENDER_ATTACHMENT = 16;
 const COPY_SRC = 1;
@@ -328,29 +340,39 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       // only the compositor conversion here, after source blending/quantization;
       // its owned drawing buffer and framebuffer copies remain unmodified.
       // Issued partial draws remain visible if a later source callback throws.
-      if (views && history && current?.preserved && !terminal) checked(() => {
-        const target = canvasTexture ?? context.getCurrentTexture(), encoder = device.createCommandEncoder({label: 'f3d-canvas-present'});
-        if (premultiplyPresentation || glHistoryRows) {
-          const label = premultiplyPresentation ? 'f3d-canvas-premultiply' : 'f3d-canvas-gl-rows';
-          if (!presentationPipeline) {
-            const module = device.createShaderModule({code: presentationShader(glHistoryRows, premultiplyPresentation), label});
-            presentationPipeline = device.createRenderPipeline({label, layout: 'auto',
-              vertex: {module, entryPoint: 'vertex'}, fragment: {module, entryPoint: 'fragment', targets: [{format: canvasFormat}]},
-              primitive: {topology: 'triangle-list'}});
-          }
-          current.presentationGroup ??= device.createBindGroup({layout: presentationPipeline.getBindGroupLayout(0),
-            entries: [{binding: 0, resource: current.preservedView}]});
-          const pass = encoder.beginRenderPass({label, colorAttachments: [{
-            view: target.createView({format: canvasFormat}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
-          pass.setPipeline(presentationPipeline); pass.setBindGroup(0, current.presentationGroup); pass.draw(3); pass.end();
-          if (directConversion) presentationTokens.set(target, historyToken);
-        } else encoder.copyTextureToTexture({texture: current.preserved}, {texture: target}, [width, height, 1]);
-        device.queue.submit([encoder.finish()]);
-      });
+      if (views && history && current?.preserved && !terminal) {
+        if (frameToken instanceof GpuCanvasFrame && frameToken.pending > 0) {
+          const image = current;
+          frameToken.present = () => {
+            if (current === image) exclusive(() => present(null, frameToken));
+          };
+        } else present(canvasTexture, historyToken);
+      }
     }
     if (!presentation) return false;
     frames++;
     return true;
+  }
+  function present(canvasTexture, historyToken) {
+    checked(() => {
+      const target = canvasTexture ?? context.getCurrentTexture(), encoder = device.createCommandEncoder({label: 'f3d-canvas-present'});
+      if (premultiplyPresentation || glHistoryRows) {
+        const label = premultiplyPresentation ? 'f3d-canvas-premultiply' : 'f3d-canvas-gl-rows';
+        if (!presentationPipeline) {
+          const module = device.createShaderModule({code: presentationShader(glHistoryRows, premultiplyPresentation), label});
+          presentationPipeline = device.createRenderPipeline({label, layout: 'auto',
+            vertex: {module, entryPoint: 'vertex'}, fragment: {module, entryPoint: 'fragment', targets: [{format: canvasFormat}]},
+            primitive: {topology: 'triangle-list'}});
+        }
+        current.presentationGroup ??= device.createBindGroup({layout: presentationPipeline.getBindGroupLayout(0),
+          entries: [{binding: 0, resource: current.preservedView}]});
+        const pass = encoder.beginRenderPass({label, colorAttachments: [{
+          view: target.createView({format: canvasFormat}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
+        pass.setPipeline(presentationPipeline); pass.setBindGroup(0, current.presentationGroup); pass.draw(3); pass.end();
+        if (directConversion) presentationTokens.set(target, historyToken);
+      } else encoder.copyTextureToTexture({texture: current.preserved}, {texture: target}, [width, height, 1]);
+      device.queue.submit([encoder.finish()]);
+    });
   }
   const target = Object.freeze({
     device, canvas, rendererOptions, format, canvasFormat, depthFormat, sampleCount,

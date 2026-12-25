@@ -52,10 +52,15 @@ export function bindEulerUpdateClass(token,name,Class){
 export function registerEulerUpdateNumeric(object,token,name,Class=null){
   apply(set,numbers,[object,{record:lookup(kernels,token),name,Class,lastRead:null,lastWrite:null}]);
 }
-export function registerEulerUpdateOwner(object,rotation,quaternion,callback,token){
+export function registerEulerUpdateOwner(object,rotation,quaternion,callback,token,reverse){
   // Object3D is derived: an altered superclass can return a Proxy as `this`.
   // Only its verified non-derived allocation may authorize descriptor guards.
-  if(isNumericObject(object))apply(set,owners,[object,{record:lookup(kernels,token),rotation,quaternion,callback}]);
+  if(isNumericObject(object))apply(set,owners,[object,{record:lookup(kernels,token),rotation,quaternion,callback,reverse}]);
+}
+export function hasSourceQuaternionChange(object){
+  const owner=lookup(owners,object);
+  return !!owner?.reverse&&data(object,'rotation')===owner.rotation&&data(object,'quaternion')===owner.quaternion&&
+    data(owner.quaternion,'_onChangeCallback')===owner.reverse;
 }
 export function registerEulerUpdateData(object){apply(add,dataObjects,[object]);return object;}
 export function isEulerUpdateData(object){return apply(has,dataObjects,[object]);}

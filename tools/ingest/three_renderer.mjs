@@ -30,7 +30,7 @@
  *   rendering something else.
  */
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
-import {GpuCanvasError} from './gpu_canvas.mjs';
+import {GpuCanvasError, GpuCanvasFrame} from './gpu_canvas.mjs';
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
@@ -40,7 +40,7 @@ import {createThreeRenderTargets, inspectThreeRenderTargetMip, webGPUSampleCount
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGridUs} from './three_timestamp_queries.mjs';
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
-import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
+import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, threeClearScene, threePassPerspective, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {captureThreeMaterialState, captureThreeLodSource, captureThreeDataMaps} from './three_material_snapshot.mjs';
 import {captureThreePassLight, createThreePassInstances} from './three_pass_instances.mjs';
 import {createThreePassShadows} from './three_pass_shadows.mjs';
@@ -298,10 +298,10 @@ function observeRenderer(renderer) {
 }
 
 export function createWebGPURendererClass(THREE, classOptions = {}) {
-  return createRendererClass(THREE, classOptions, observeRenderer);
+  return createRendererClass(THREE, classOptions);
 }
 
-function createRendererClass(THREE, classOptions, onConstruct) {
+function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
   if (THREE?.REVISION !== '186' || typeof THREE.Scene !== 'function' || typeof THREE.Color !== 'function' ||
       typeof THREE.Vector2 !== 'function') fail('SOURCE', 'Supply the pinned r186 three module namespace');
   if (!classOptions || typeof classOptions !== 'object' || Array.isArray(classOptions)) fail('OPTIONS', 'Expected class options');
@@ -357,6 +357,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
   if (exactBackend !== null && typeof exactBackend !== 'function') fail('OPTIONS', 'exactBackend must be a renderer constructor');
   if (loadRustCore !== null && typeof loadRustCore !== 'function') fail('OPTIONS', 'loadRustCore must initialize the shared Rust runtime');
   if (typeof targetTextureFlipY !== 'boolean') fail('OPTIONS', 'Expected a target sampling orientation');
+  // FilmPass uses the interpolated UV as a noise seed. Reversing rows after
+  // rasterization cannot recover the source interpolation at each sample.
+  const glTargetRows = webgl && classOptions.glTargetRows === true;
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || !Number.isSafeInteger(maxBindings) || maxBindings < 1)
     fail('OPTIONS', 'Expected positive draw and binding capacities');
   const {NoToneMapping, SRGBColorSpace} = THREE;
@@ -648,7 +651,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             const overrideMaterial = passOptions ? passOptions.overrideMaterial : scene.isScene === true ? scene.overrideMaterial : null;
             const clipping = needsClipping(scene, overrideMaterial, passOptions?.nodeFrame, passOptions?.materialFrame, passOptions?.excludedObjects) || owner._needsGlobalClipping?.() === true;
             const previous = entries.get(scene);
-            const glRows = destination === owner && owner._glHistoryRows(owner._hdr, passOptions?.canvasFrameToken ?? null);
+            const glRows = destination === owner ? owner._glHistoryRows(owner._hdr, passOptions?.canvasFrameToken ?? null) : glTargetRows;
             // Only warm the active canvas layout. Real draws look up exact
             // WGSL in the same device cache and still await validation.
             if (warmRows && owner._hdrVisualPreset === !resolvedVisualPreset.isParity && !warmRows.has(glRows)) {
@@ -682,7 +685,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             // for materials whose compiled program still samples it.
             const shadowToggle = previous && previous.key !== key && !enhance && owner._shaderEncodedOutput &&
               previous.key === sceneKey(owner, scene, state, !(state?.shadowMapEnabled ?? owner.shadowMap.enabled)) &&
-              previous.bridge.hasFixedShadowMap;
+              previous.bridge.hasShadowMap;
             if (previous && (previous.key === key || shadowToggle) && previous.internalReversedZ === internalReversedZ &&
                 previous.glRows === glRows && (previous.clipping || !clipping) &&
                 fitsRoom(previous.room, room) && !previous.bridge.failed) {
@@ -899,6 +902,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       // recorded on the real object). The F3D bridge evaluates admitted light
       // and material classes itself; unadmitted classes still fail explicitly.
       if (typeof THREE.StandardNodeLibrary === 'function') this.library = new THREE.StandardNodeLibrary();
+      if (webgl) this._programShadowState = createThreeProgramShadowState({three: THREE});
       this.xr = {enabled: false, isPresenting: false, cameraAutoUpdate: true, getEnvironmentBlendMode: () => undefined};
       // r186 constructs both eye cameras and the public ArrayCamera even
       // outside XR. Their UUIDs and object IDs precede application allocations.
@@ -1041,7 +1045,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       this._activeCubeFace = 0;
       this._activeMipmapLevel = 0;
       this._targetLifetime = new AbortController();
-      this._targets = createThreeRenderTargets(THREE, {getDevice: () => this._device, flipY: targetTextureFlipY, info: this.info});
+      this._targets = createThreeRenderTargets(THREE, {getDevice: () => this._device, flipY: targetTextureFlipY, glRows: glTargetRows, info: this.info});
       this._passSnapshots = createThreePassSnapshots(THREE, {targets: this._targets});
       this._passInstances = createThreePassInstances(THREE, {maxBytes: sceneLimits.maxInstanceBytes ?? 128 * 1024 * 1024,
         maxMeshes: sceneLimits.maxInstanceMeshes ?? Math.min(maxBindings, 4096)});
@@ -1102,7 +1106,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       this._animationHost = null;
       this._disposed = false;
       this._disposePromise = null;
-      this._transfers = createThreeRendererTransfers(this, F3DRendererError, {maxBytes: maxTransferBytes, maxRequests: maxTransfers});
+      this._transfers = createThreeRendererTransfers(this, F3DRendererError, {maxBytes: maxTransferBytes, maxRequests: maxTransfers, glTargetRows});
       Object.defineProperties(this.info.f3d, {
         pendingTransfers: {enumerable: true, get: () => this._transfers.pendingRequests},
         pendingTransferBytes: {enumerable: true, get: () => this._transfers.allocatedBytes},
@@ -1811,11 +1815,13 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     getViewport(target) { return target.copy(this._viewport); }
     setViewport(x, y, width, height, minDepth = 0, maxDepth = 1) {
       if (x.isVector4) this._viewport.copy(x); else this._viewport.set(x, y, width, height);
+      if (this._shaderEncodedOutput) this._viewportRound = Math.round;
       this._viewportDepth = [minDepth, maxDepth];
     }
     getScissor(target) { return target.copy(this._scissor); }
     setScissor(x, y, width, height) {
       if (x.isVector4) this._scissor.copy(x); else this._scissor.set(x, y, width, height);
+      if (this._shaderEncodedOutput) this._scissorRound = Math.round;
     }
     getScissorTest() { return this._scissorTest; }
     setScissorTest(value) { this._scissorTest = value; }
@@ -1836,12 +1842,12 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       // it resolves the stored samples and establishes the descriptor policy.
       if (!color && !(depth && hasDepth) && !(stencil && hasStencil) &&
           (this._shaderEncodedOutput || !(targetShape?.sampleCount > 1))) return;
-      this._clearScene ??= new THREE.Scene();
+      this._clearScene ??= webgl ? threeClearScene(THREE) : new THREE.Scene();
       if (this._programDrawContext?.matches?.(this._renderTarget, this._activeCubeFace, this._activeMipmapLevel)) {
         this._programDrawContext.clear(this._frame(this._clearScene, {color, depth, stencil}));
         return;
       }
-      this._clearCamera ??= new THREE.PerspectiveCamera();
+      this._clearCamera ??= webgl ? threePassPerspective(THREE) : new THREE.PerspectiveCamera();
       this._renderFrame(this._clearScene, this._clearCamera, {color, depth, stencil});
     }
     clearColor() { this.clear(true, false, false); }
@@ -2008,7 +2014,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         const capturedMipFilter = texture.minFilter !== THREE.NearestFilter && texture.minFilter !== THREE.LinearFilter;
         const outputProfile = source ? null : this._captureOutputProfile();
         const srgbView = source ? false : this._canvasSrgbView(this.outputColorSpace, hdr, outputProfile);
-        const glRows = !source && this._glHistoryRows(hdr, canvasFrameToken);
+        const glRows = source ? glTargetRows : this._glHistoryRows(hdr, canvasFrameToken);
         let releaseSource = null, releaseCanvas = null, released = false, textureDisposed = false;
         const onDispose = () => { textureDisposed = true; };
         texture.addEventListener('dispose', onDispose);
@@ -2114,7 +2120,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         lease = textures.captureFramebuffer(texture, {format,
           rectangle: {x: region[0], y: region[1], z: region[2], w: region[3]},
           ...(webgl ? {level, sourceLevel, sourceFace,
-            glRows: !source && this._glHistoryRows(this._wantsHdr(this._toneMapping()), canvasFrameToken)} : {})});
+            glRows: source ? glTargetRows : this._glHistoryRows(this._wantsHdr(this._toneMapping()), canvasFrameToken)} : {})});
       } finally { this._framebufferCopySamples = previousSamples; }
       if (drawContext) {
         try { drawContext.copy(textures, lease); }
@@ -2211,6 +2217,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       this._renderTarget = renderTarget;
       this._activeCubeFace = activeCubeFace;
       this._activeMipmapLevel = activeMipmapLevel;
+      // r186 restores logical rectangles with floor on a canvas bind, even
+      // when rebinding null. Each later explicit setter rounds its own box.
+      if (this._shaderEncodedOutput && renderTarget === null) this._viewportRound = this._scissorRound = Math.floor;
       // Explicit selections remain effects even when they select the same view.
       this._renderTargetSelectionVersion = (this._renderTargetSelectionVersion ?? 0) + 1;
     }
@@ -2326,12 +2335,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       // cover the full attachment, even if it is larger than that canvas.
       const screen = target && !this._shaderEncodedOutput ? rasterState?.screen ?? this._bufferSize() : null;
       const v = rasterState?.viewport ?? (target ? target.viewport : this._viewport);
-      // Upstream WebGLRenderer.setRenderTarget passes target.viewport/scissor directly
-      // to WebGL (GLint/GLsizei truncates toward zero) without Math.round, matching
-      // Math.floor target texture allocation; canvas setRenderTarget(null) uses
-      // Math.round like WebGLRenderer.setViewport, and clips fractional rounding
-      // overshoot (e.g. half odd height) to the visible drawing buffer matching scissor.
-      const px = target && this._shaderEncodedOutput ? Math.trunc : (this._pixelRound ?? Math.floor);
+      // Target rectangles keep their authored values until GL converts them
+      // to integer arguments. Canvas rectangles follow the last state setter.
+      const px = target && this._shaderEncodedOutput ? Math.trunc : (this._viewportRound ?? Math.floor);
       // r186 WebGPU scales width/height at a selected mip. WebGL keeps the
       // authored viewport/scissor in physical pixels, including their extents.
       // Neither route mutates the source Vector4s while capturing a request.
@@ -2369,6 +2375,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         : !clearOnly && (rasterState?.scissorTest ?? this._scissorTest);
       if (scissorTest) {
         // Source clamping: non-negative and inside the drawing buffer.
+        const px = target && this._shaderEncodedOutput ? Math.trunc : (this._scissorRound ?? Math.floor);
         const sc = rasterState?.scissor ?? (target ? target.scissor : this._scissor), rawH = Math.floor(px(sc.w * pr) / divisor);
         const rawY = this._bottomLeftOrigin ? bufferHeight - px(sc.y * pr) - rawH : px(sc.y * pr);
         const sx = Math.max(0, px(sc.x * pr)), sy = Math.max(0, rawY);
@@ -2668,7 +2675,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             (outputProfile?.key ?? null) === this._outputProfileKey)) {
           const readyImmediateEntry = destination._dispatcher?.entry(scene);
           deferWebglCapture = Boolean(readyImmediateEntry && readyImmediateEntry.key === key &&
-            readyImmediateEntry.glRows === (!target && this._glHistoryRows(requestHdr, this._webglFrameToken ?? null)) &&
+            readyImmediateEntry.glRows === (target ? glTargetRows : this._glHistoryRows(requestHdr, this._webglFrameToken ?? null)) &&
             (readyImmediateEntry.clipping || !overrideMaterial?.clippingPlanes?.length));
         }
       }
@@ -2687,6 +2694,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       // lease immediately so a later acquisition failure can release all of it.
       Object.assign(request, {snapshot, nodeFrame, materialFrame, pmremInput: pmremDraw ? pmremScope.input : null});
       try {
+        // PMREM faces set their source uniforms before fromScene returns.
+        // A preflight capture alone must not allocate the lookup texture.
+        if (pmremScene) snapshot.prepareUniforms();
         if (passCameraRequired && !shadowOnly && overrideMaterial?.isShaderMaterial) {
           request.overrideSnapshot = this._passSnapshots.captureMaterial(overrideMaterial);
           if (!request.overrideSnapshot) fail('UNSUPPORTED', 'Pinned pass shader overrides require ordinary callback-free material values');
@@ -3291,7 +3301,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             (request.outputProfile?.key ?? null) !== this._outputProfileKey)) || !entry || entry.key !== request.key ||
           (request.backgroundState?.roomProfile !== undefined && !fitsRoom(entry.room, request.backgroundState.roomProfile)) ||
           entry.internalReversedZ !== useReversedZ(this, destination, request.nodeFrame) ||
-          entry.glRows !== (destination === this && this._glHistoryRows(request.hdr, request.canvasFrameToken)) ||
+          entry.glRows !== (destination === this ? this._glHistoryRows(request.hdr, request.canvasFrameToken) : glTargetRows) ||
           (!entry.clipping && request.overrideMaterial?.clippingPlanes?.length))
         return this._defer(request);
       try {
@@ -3883,6 +3893,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         fail('LIMIT', 'Too many render operations are waiting for preparation');
       // A rejected frame cannot publish a new lighting texture version.
       this._captureStudioTextures(request);
+      if (request.destination === this && request.canvasFrameToken) request.canvasFrameToken.pending++;
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
       request.materialFrame?.shadowFrame?.publish();
@@ -3891,7 +3902,12 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     _startDrain() {
       if (!this._drain) {
         this._drain = this._drainPending().catch(error => {
-          for (const pending of this._pending) { this._releaseRequest(pending); pending.reject?.(error); }
+          for (const pending of this._pending) {
+            // The issued prefix still belongs to the source frame. A second
+            // failure during presentation must not hide the original error.
+            try { pending.canvasFrameToken?.flush(); } catch { /* preserve error */ }
+            this._releaseRequest(pending); pending.reject?.(error);
+          }
           this._pending = [];
           this._deferredError ??= error;
           throw error;
@@ -3969,6 +3985,8 @@ function createRendererClass(THREE, classOptions, onConstruct) {
             if (!isPrepareBoundary(error)) throw error;
           }
         }
+        if (destination === this && request.canvasFrameToken && --request.canvasFrameToken.pending === 0)
+          request.canvasFrameToken.flush();
         this._releaseRequest(request);
         this._pending.shift();
       }
@@ -4416,7 +4434,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         // Deferred preparation may span host turns: accepted draws/copies keep
         // one private image, while a later callback starts a fresh buffer.
         const previous = this._webglFrameToken;
-        this._webglFrameToken = {};
+        this._webglFrameToken = new GpuCanvasFrame();
         try { this._advanceAnimationFrame(); callback(time, null); }
         finally { this._webglFrameToken = previous; }
       };
@@ -4506,7 +4524,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     }
   }
   const nativeInit = WebGPURenderer.prototype.init;
-  const Routed = withThreeCompute(WebGPURenderer, THREE, sceneLimits.texture, onConstruct);
+  const Routed = withThreeCompute(WebGPURenderer, THREE, sceneLimits.texture, webgl ? undefined : observeRenderer);
   if (exactBackend) {
     SOURCE_RENDERER_CONSTRUCTORS.set(Routed, exactBackend);
     Object.defineProperty(Routed, Symbol.hasInstance, {value(value) {
@@ -4546,7 +4564,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
   // Native WGSL leaves render-target UVs unchanged; WebGL programs retain their
   // bottom-left sampling convention. Keep this owner policy fixed per facade.
   // A WebGL facade becomes observable only after its own constructor finishes.
-  const Base = createRendererClass(THREE, {...options, targetTextureFlipY: true});
+  const Base = createRendererClass(THREE, {...options, targetTextureFlipY: true}, {webgl: true});
   function retainWebGL(args, reason) {
     const renderer = new exactBackend(...args);
     if (options.visualPreset && options.visualPreset !== 'parity') {
@@ -4635,7 +4653,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       // those encoded values; reproduce that with shader-side encoding.
       this._shaderEncodedOutput = true;
       this._contextAlpha = true;
-      this._pixelRound = Math.round;
+      this._viewportRound = this._scissorRound = Math.round;
       registerThreePassState(this, THREE);
       registerThreeGpuComputation(this);
       this._webglOutput = this._outputBufferType === THREE.UnsignedByteType ? null : createThreeWebGLOutput(THREE, {
@@ -4801,7 +4819,9 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       }).catch(() => {});
     }
     getCurrentViewport(target) {
-      return this._renderTarget ? target.copy(this._renderTarget.viewport).round() : target.copy(this._viewport).multiplyScalar(this._pixelRatio).round();
+      if (this._renderTarget) return target.copy(this._renderTarget.viewport);
+      target.copy(this._viewport).multiplyScalar(this._pixelRatio);
+      return this._viewportRound === Math.floor ? target.floor() : target.round();
     }
   }
   for (const name of ['extensions', 'properties', 'renderLists'])
@@ -4925,10 +4945,12 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
       _dispose: {configurable: true, writable: true, value() { retire('_dispose', false); }},
       dispose: {configurable: true, writable: true, value() { retire('dispose', true); }},
       _sceneToCubeUV: {configurable: true, writable: true, value(...args) {
-        // The source helper reuses a mutable fixed-material background box.
-        // Each generation needs its own color while previous draws are queued.
-        const previous = generator._backgroundBox; generator._backgroundBox = null;
-        if (previous) releaseWhenReady(() => { retireRoot(previous); previous.geometry.dispose(); previous.material.dispose(); });
+        // WebGL-authored faces already snapshot each background color, so keep
+        // r186's box across bakes. Native node draws still use the live material.
+        if (!renderer._shaderEncodedOutput && generator._backgroundBox) {
+          const previous = generator._backgroundBox; generator._backgroundBox = null;
+          releaseWhenReady(() => { retireRoot(previous); previous.geometry.dispose(); previous.material.dispose(); });
+        }
         if (renderer._shaderEncodedOutput && !renderer.reversedDepthBuffer) {
           // This output is newly allocated. WebGL initializes its normal depth
           // storage to one; WebGPU initializes to zero. The source helper loads
@@ -4972,7 +4994,7 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
         // Capture before the helper changes background/render state or queues a
         // draw, so unsupported mutable inputs fail at the public call boundary.
         const pendingSources = new Set();
-        const capture = () => renderer._passSnapshots.capturePMREMScene(scene, new THREE.PerspectiveCamera(90, 1, near, far), renderer._device ?? renderer._parameters.device,
+        const capture = () => renderer._passSnapshots.capturePMREMScene(scene, threePassPerspective(THREE, 90, near, far), renderer._device ?? renderer._parameters.device,
           {cube: true, position: options.position === undefined ? new THREE.Vector3() : options.position, sortObjects: renderer.sortObjects,
             captureTexture: texture => renderer._capturePMREMTexture(texture, pendingSources)});
         // Rejecting a later map must not establish an earlier map's upload

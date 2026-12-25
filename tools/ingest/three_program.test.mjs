@@ -22,6 +22,20 @@ const shader = (extra = {}) => new T.ShaderMaterial({
   ...extra,
 });
 
+test('r186 FilmShader preserves the two-component noise seed accumulation and constant dots', async () => {
+  const {FilmShader} = await import(pathToFileURL(path.join(upstream, 'examples/jsm/shaders/FilmShader.js')));
+  const m = new T.ShaderMaterial(FilmShader), mesh = new T.Mesh(new T.PlaneGeometry(), m);
+  const support = createThreeProgramSupport({three: T, state: () => state});
+  try {
+    const {fragment} = support.compile(m, mesh, {glRows: true}).program;
+    assert.match(fragment, /fma\(a\.y, b\.y, a\.x \* b\.x\)/);
+    assert.match(fragment, /dt: f32 = f3d_dot2\(/);
+    const constant = compileEsslProgram('void main(){gl_Position=vec4(0.);}',
+      'const float k=dot(vec2(1.),vec2(2.));void main(){gl_FragColor=vec4(k);}').fragment;
+    assert.match(constant, /const k: f32 = dot\(/);
+  } finally { support.dispose(); m.dispose(); mesh.geometry.dispose(); }
+});
+
 test('forward studio lights only change stock display programs, including on cache hits', () => {
   const m = new T.MeshStandardMaterial(), mesh = new T.Mesh(new T.BoxGeometry(), m);
   const profile = {...state, outputColorSpace: T.LinearSRGBColorSpace};

@@ -42,6 +42,7 @@
  * No performance claim.
  */
 import {createProgramMeshes} from './animation_program_mesh.mjs';
+import {encodeAnimationProgramDraw} from './animation_render_bundles.mjs';
 import {applyThreePassClear, applyThreePassMaterial} from './three_pass_state.mjs';
 
 // r186 src/renderers/shaders/ShaderLib/vsm.glsl.js (MIT, three.js authors), verbatim;
@@ -127,6 +128,17 @@ function scoped(device, operation) {
  * individual shadow owners did; the renderer releases the shared residency. */
 export function createThreeProgramShadowState({three: T}) {
   const maps = new Map(), colorBindings = new Map();
+  // WebGLShadowMap constructs these before the XR cameras. Keep the source
+  // identities with the renderer even when a different destination compiles
+  // the first caster. Only GPU pipelines and bindings are per destination.
+  const depthMaterialBase = new T.MeshDepthMaterial(), distanceMaterialBase = new T.MeshDistanceMaterial();
+  const shadowMaterialVertical = new T.ShaderMaterial({defines: {VSM_SAMPLES: 8},
+    uniforms: {shadow_pass: {value: null}, resolution: {value: new T.Vector2()}, radius: {value: 4.0}}, vertexShader: VSM_VERTEX, fragmentShader: VSM_FRAGMENT});
+  const shadowMaterialHorizontal = shadowMaterialVertical.clone();
+  shadowMaterialHorizontal.defines.HORIZONTAL_PASS = 1;
+  const fullScreenTri = new T.BufferGeometry();
+  fullScreenTri.setAttribute('position', new T.BufferAttribute(new Float32Array([-1, -1, 0.5, 3, -1, 0.5, -1, 3, 0.5]), 3));
+  const fullScreenMesh = new T.Mesh(fullScreenTri, shadowMaterialVertical);
   let disposed = false;
   function destroy(map) {
     map.texture.destroy();
@@ -140,6 +152,7 @@ export function createThreeProgramShadowState({three: T}) {
     // A fixed map is private. Its first successful update still belongs to
     // the source LightShadow across scene and render-target bridge changes.
     maps, colorBindings, fixedPublications: new WeakSet(), previousType: T.PCFShadowMap,
+    depthMaterialBase, distanceMaterialBase, shadowMaterialVertical, shadowMaterialHorizontal, fullScreenMesh,
     get disposed() { return disposed; },
     binding: texture => maps.get(texture)?.binding ?? colorBindings.get(texture),
     destroy,
@@ -148,6 +161,8 @@ export function createThreeProgramShadowState({three: T}) {
       disposed = true;
       for (const map of maps.values()) destroy(map);
       maps.clear(); colorBindings.clear();
+      fullScreenTri.dispose(); shadowMaterialVertical.dispose(); shadowMaterialHorizontal.dispose();
+      depthMaterialBase.dispose(); distanceMaterialBase.dispose();
     },
   };
 }
@@ -165,7 +180,6 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   sourceAttributeCallbacks = true, label = 'f3d-program-shadows',
   maxDraws = 4096, maxGeometryBytes = 256 * 1024 * 1024, createUniformPageAllocator}) {
   const maxTextureSize = device.limits.maxTextureDimension2D ?? 8192;
-  const depthMaterialBase = new T.MeshDepthMaterial(), distanceMaterialBase = new T.MeshDistanceMaterial();
   const materialCache = {}, materialListeners = new Map(), distanceLights = new WeakMap();
   const shadowSide = {[T.FrontSide]: T.BackSide, [T.BackSide]: T.FrontSide, [T.DoubleSide]: T.DoubleSide};
   const cubeDirections = [new T.Vector3(1, 0, 0), new T.Vector3(-1, 0, 0), new T.Vector3(0, 1, 0), new T.Vector3(0, -1, 0), new T.Vector3(0, 0, 1), new T.Vector3(0, 0, -1)];
@@ -174,21 +188,16 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   const shadowMapSize = new T.Vector2(), viewportSize = new T.Vector2(), viewport = new T.Vector4();
   const ownsShadowState = shadowState === null;
   shadowState ??= createThreeProgramShadowState({three: T});
-  const {maps, colorBindings} = shadowState;
+  const {maps, colorBindings, depthMaterialBase, distanceMaterialBase,
+    shadowMaterialVertical, shadowMaterialHorizontal, fullScreenMesh} = shadowState;
   let disposed = false;
-  const geometries = new Map(), recordsByProgram = new Map(), lost = new Promise(() => {}), identityCamera = new T.Camera();
+  const geometries = new Map(), recordsByProgram = new Map(), lost = new Promise(() => {});
   const meshFail = (code, message) => { throw new ThreeProgramShadowError(code.replace(/^ANIMATION_RENDER_/, ''), message); };
   const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws, label, fail: meshFail, scoped, lost, createUniformPageAllocator});
   // ---- VSM blur (WebGLShadowMap's shadowMaterialVertical/Horizontal + VSMPass) --
   const VSM_FORMAT = 'rg16float';
   const blurMeshes = createProgramMeshes({device, format: VSM_FORMAT, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws: 64, label: `${label}/vsm`, fail: meshFail, scoped, lost, createUniformPageAllocator});
-  const shadowMaterialVertical = new T.ShaderMaterial({defines: {VSM_SAMPLES: 8},
-    uniforms: {shadow_pass: {value: null}, resolution: {value: new T.Vector2()}, radius: {value: 4.0}}, vertexShader: VSM_VERTEX, fragmentShader: VSM_FRAGMENT});
-  const shadowMaterialHorizontal = shadowMaterialVertical.clone();
-  shadowMaterialHorizontal.defines.HORIZONTAL_PASS = 1;
-  const fullScreenTri = new T.BufferGeometry();
-  fullScreenTri.setAttribute('position', new T.BufferAttribute(new Float32Array([-1, -1, 0.5, 3, -1, 0.5, -1, 3, 0.5]), 3));
-  const fullScreenMesh = new T.Mesh(fullScreenTri, shadowMaterialVertical);
+  const fullScreenTri = fullScreenMesh.geometry;
   const blurGeometries = new Map();
   const isVSMTarget = target => target.isWebGLCubeRenderTarget !== true && target.texture.format === T.RGFormat;
 
@@ -257,47 +266,49 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   }
 
   // ---- map allocation (the first part of WebGLShadowMap.render's light loop) --
-  /** Returns true when the map's GPU texture had to change. */
-  function allocate(light, type, typeChanged) {
-    const shadow = light.shadow;
-    shadowMapSize.copy(shadow.mapSize);
-    const frameExtents = shadow.getFrameExtents();
-    shadowMapSize.multiply(frameExtents);
+  // The source constructs the target before setting any caster uniforms.
+  // Reserve only the source descriptors during the texture scan. Keep the
+  // existing publication, disposal and GPU allocation boundary in prepare().
+  const pendingTargets = new WeakMap();
+  function dimensions(shadow, frameExtents) {
     viewportSize.copy(shadow.mapSize);
-    if (shadowMapSize.x > maxTextureSize || shadowMapSize.y > maxTextureSize) {
-      if (shadowMapSize.x > maxTextureSize) { viewportSize.x = Math.floor(maxTextureSize / frameExtents.x); shadowMapSize.x = viewportSize.x * frameExtents.x; shadow.mapSize.x = viewportSize.x; }
-      if (shadowMapSize.y > maxTextureSize) { viewportSize.y = Math.floor(maxTextureSize / frameExtents.y); shadowMapSize.y = viewportSize.y * frameExtents.y; shadow.mapSize.y = viewportSize.y; }
+    if (viewportSize.x * frameExtents.x > maxTextureSize) viewportSize.x = Math.floor(maxTextureSize / frameExtents.x);
+    if (viewportSize.y * frameExtents.y > maxTextureSize) viewportSize.y = Math.floor(maxTextureSize / frameExtents.y);
+    shadowMapSize.copy(viewportSize).multiply(frameExtents);
+  }
+  function createTarget(light, type) {
+    const {x, y} = shadowMapSize, vsm = type === T.VSMShadowMap;
+    if (light.isPointLight) {
+      const map = new T.WebGLCubeRenderTarget(x);
+      map.depthTexture = new T.CubeDepthTexture(x, T.UnsignedIntType);
+      return map;
     }
+    const map = new T.WebGLRenderTarget(x, y, vsm ? {format: T.RGFormat, type: T.HalfFloatType,
+      minFilter: T.LinearFilter, magFilter: T.LinearFilter, generateMipmaps: false} : undefined);
+    map.depthTexture = new T.DepthTexture(x, y, vsm ? T.FloatType : T.UnsignedIntType);
+    return map;
+  }
+  function allocate(light, type, typeChanged) {
+    const shadow = light.shadow, pending = pendingTargets.get(shadow);
+    pendingTargets.delete(shadow);
+    dimensions(shadow, pending?.extents ?? shadow.getFrameExtents());
+    if (shadow.mapSize.x !== viewportSize.x) shadow.mapSize.x = viewportSize.x;
+    if (shadow.mapSize.y !== viewportSize.y) shadow.mapSize.y = viewportSize.y;
     shadow.camera._reversedDepth = reversedDepth();
     if (shadow.map === null || typeChanged === true) {
       if (shadow.map !== null) {
         if (shadow.map.depthTexture !== null) { shadow.map.depthTexture.dispose(); shadow.map.depthTexture = null; }
         shadow.map.dispose();
       }
-      if (type === T.VSMShadowMap) {
-        if (light.isPointLight) {
-          if (shadow.map !== null) fail('TYPE', 'A point light whose shadow map changes to VSM keeps a disposed map in r186; not admitted');
-          return false;
-        }
-        shadow.map = new T.WebGLRenderTarget(shadowMapSize.x, shadowMapSize.y, {format: T.RGFormat, type: T.HalfFloatType,
-          minFilter: T.LinearFilter, magFilter: T.LinearFilter, generateMipmaps: false});
-        shadow.map.texture.name = light.name + '.shadowMap';
-        // Native depth texture for VSM - depth is captured here, then blurred into the color texture.
-        shadow.map.depthTexture = new T.DepthTexture(shadowMapSize.x, shadowMapSize.y, T.FloatType);
-        shadow.map.depthTexture.name = light.name + '.shadowMapDepth';
-        shadow.map.depthTexture.format = T.DepthFormat;
-        shadow.map.depthTexture.compareFunction = null;
-        shadow.map.depthTexture.minFilter = T.NearestFilter; shadow.map.depthTexture.magFilter = T.NearestFilter;
-        shadow.camera.updateProjectionMatrix();
-      } else if (light.isPointLight) {
-        shadow.map = new T.WebGLCubeRenderTarget(shadowMapSize.x);
-        shadow.map.depthTexture = new T.CubeDepthTexture(shadowMapSize.x, T.UnsignedIntType);
-      } else {
-        shadow.map = new T.WebGLRenderTarget(shadowMapSize.x, shadowMapSize.y);
-        shadow.map.depthTexture = new T.DepthTexture(shadowMapSize.x, shadowMapSize.y, T.UnsignedIntType);
+      if (type === T.VSMShadowMap && light.isPointLight) {
+        if (shadow.map !== null) fail('TYPE', 'A point light whose shadow map changes to VSM keeps a disposed map in r186; not admitted');
+        return false;
       }
-      if (type !== T.VSMShadowMap) {
-      shadow.map.depthTexture.name = light.name + '.shadowMap';
+      shadow.map = pending?.type === type && pending.map.width === shadowMapSize.x &&
+        pending.map.height === (light.isPointLight ? shadowMapSize.x : shadowMapSize.y)
+        ? pending.map : createTarget(light, type);
+      if (type === T.VSMShadowMap) shadow.map.texture.name = light.name + '.shadowMap';
+      shadow.map.depthTexture.name = light.name + (type === T.VSMShadowMap ? '.shadowMapDepth' : '.shadowMap');
       shadow.map.depthTexture.format = T.DepthFormat;
       if (type === T.PCFShadowMap) {
         shadow.map.depthTexture.compareFunction = reversedDepth() ? T.GreaterEqualCompare : T.LessEqualCompare;
@@ -307,7 +318,6 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
         shadow.map.depthTexture.minFilter = T.NearestFilter; shadow.map.depthTexture.magFilter = T.NearestFilter;
       }
       shadow.camera.updateProjectionMatrix();
-      }
     }
     if (light.isPointLight && type === T.VSMShadowMap && shadow.map === null) return false;
     if (shadow.map.isWebGLCubeRenderTarget !== true && (shadow.map.width !== shadowMapSize.x || shadow.map.height !== shadowMapSize.y))
@@ -467,7 +477,7 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   const stripFormat = (object, topology) => topology === 'line-strip' && sourceOf(object).index ? (sourceOf(object).index.array instanceof Uint32Array ? 'uint32' : 'uint16') : undefined;
   function compile(depthMaterial, object) {
     // WebGLClipping during shadows: local planes only, and only with clipShadows.
-    const clip = support.clippingState(clipping(), depthMaterial, identityCamera, {shadows: true});
+    const clip = support.clippingState(clipping(), depthMaterial, null, {shadows: true});
     return support.compile(depthMaterial, object, {renderTarget: true, clipping: {numPlanes: clip.numPlanes, numIntersection: clip.numIntersection}});
   }
   function geometryFor(object, compiled, depthMaterial) {
@@ -506,7 +516,13 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     if (!runs(settings)) return;
     const type = normalizedType(settings);
     for (const light of lights) {
-      if (light.shadow === undefined || !updates(light)) continue;
+      const shadow = light.shadow;
+      if (shadow === undefined || !updates(light)) continue;
+      if (shadow.map === null && !pendingTargets.has(shadow) && !(light.isPointLight && type === T.VSMShadowMap)) {
+        const extents = shadow.getFrameExtents();
+        dimensions(shadow, extents);
+        pendingTargets.set(shadow, {type, extents, map: createTarget(light, type)});
+      }
       casters(scene, camera, light, type, null, (object, material) => {
         const depth = getDepthMaterial(object, material, light, type, renderer);
         textureBindings(compile(depth, object).program.reflection, refresh(depth), object);
@@ -589,6 +605,9 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     }
     const type = settings.type;
     if (shadowState.previousType !== type) fail('PREPARE', 'Shadow map type changed; call prepare()');
+    // An onAfterShadow exception can abandon a recording before submit().
+    // Only updates made during this render count for subsequent casters.
+    updated.clear();
     meshes.begin(); blurMeshes.begin();
     const passes = [];
     for (const light of lights) {
@@ -685,10 +704,9 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     return ranges;
   }
   function draw(object, depthMaterial, group, shadowCamera, targetSize, passState, countSource) {
-    const {entry, geometry} = recordForSync(depthMaterial, object);
+    const {entry, geometry, uniforms} = recordForSync(depthMaterial, object);
     const record = passRecord(entry, depthMaterial, meshes, passState, false);
     const reflection = record.reflection;
-    const uniforms = refresh(depthMaterial);
     updateObject(object);
     const clip = support.clippingState(clipping(), depthMaterial, shadowCamera, {shadows: true});
     const g = object.geometry;
@@ -735,16 +753,16 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     const entry = recordsByProgram.get(compiled.key)?.get(key);
     if (!entry) fail('PREPARE', 'A shadow caster program or binding changed; call prepare()');
     entry.textures = textures;
-    return {entry, geometry};
+    return {entry, geometry, uniforms};
   }
   function submit(passes, depthClearValue) {
-    updated.clear();
     if (!passes.length) return;
     meshes.write(); blurMeshes.write();
     const encoder = device.createCommandEncoder({label});
     for (const pass of passes) {
-      let p = null, first = true, emitted = false;
+      let p = null, previous = null, first = true, emitted = false;
       const begin = () => {
+        previous = null;
         // Replay copies cannot occur inside a render pass. A resumed face
         // loads its earlier depth/color instead of clearing those draws away.
         const colorAttachments = pass.color ? [{view: pass.color, clearValue: {r: 0, g: 0, b: 0, a: 0}, loadOp: first ? pass.loadOp : 'load', storeOp: 'store'}] : [];
@@ -759,16 +777,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
         if (c.encodeBatch) { if (p) { p.end(); p = null; } c.encodeBatch(encoder); }
         if (!c.count || !c.instanceCount) continue;
         p ??= begin();
-        p.setPipeline(c.pipeline);
-        p.setBindGroup(0, c.program.group, [c.program.offset]);
-        if (c.record.textureGroup) p.setBindGroup(1, c.record.textureGroup);
-        c.vertexBuffers.forEach((b, slot) => p.setVertexBuffer(slot, b));
-        if (c.program.pointRuns) {
-          const runs = c.program.pointRuns;
-          for (let i = 0; i < runs.length; i += 2) p.draw(6, runs[i + 1], 0, runs[i]);
-        }
-        else if (c.indexBuffer) { p.setIndexBuffer(c.indexBuffer, c.indexFormat); p.drawIndexed(c.count, c.instanceCount, c.first, 0, 0); }
-        else p.draw(c.count, c.instanceCount, c.first, c.firstInstance ?? 0);
+        encodeAnimationProgramDraw(p, c, previous);
+        previous = c;
       }
       if (p) p.end();
       else if (!emitted) begin().end(); // Empty faces still perform their source clear.
@@ -785,14 +795,12 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
       disposed = true;
       if (ownsShadowState) shadowState.dispose();
       for (const gpu of blurGeometries.values()) gpu.dispose();
-      blurGeometries.clear(); blurMeshes.dispose(); fullScreenTri.dispose();
-      shadowMaterialVertical.dispose(); shadowMaterialHorizontal.dispose();
+      blurGeometries.clear(); blurMeshes.dispose();
       for (const byKey of geometries.values()) for (const gpu of byKey.values()) gpu.dispose();
       geometries.clear(); recordsByProgram.clear(); meshes.dispose();
       for (const material of materialListeners.values()) material.removeEventListener('dispose', onMaterialDispose);
       materialListeners.clear();
       for (const variants of Object.values(materialCache)) for (const material of Object.values(variants)) material.dispose();
-      depthMaterialBase.dispose(); distanceMaterialBase.dispose();
     },
   });
 }

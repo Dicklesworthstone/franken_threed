@@ -341,6 +341,57 @@ test(`${Material.name} keeps its live color map when a deferred reflection is ad
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const Material of [T.MeshBasicMaterial, T.MeshLambertNodeMaterial, T.MeshPhongMaterial])
+test(`${Material.name} defers a first color map until the fixed draw is invalidated`, async t => {
+  const f = fixture(t, Material); await f.renderer.init();
+  f.material.envMap = null;
+  const texture = cube(t, 96).image[0], source = sourceCache(t, f);
+  const first = source();
+  f.renderer.render(f.scene, f.camera);
+  f.material.map = texture;
+  assert.equal(source().state, first.state);
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(f.material.map, texture);
+  f.material.contextNode = N.context({getUV: () => N.vec2(.75, .25)});
+  assert.equal(source().state, first.state);
+  f.renderer.render(f.scene, f.camera);
+  f.material.needsUpdate = true;
+  const active = source();
+  assert.notEqual(active.state, first.state);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const [retained, withContext, rebuilt] = meshPackets(f).slice(-3);
+  assert.deepEqual(rawPackets(f).slice(-3).map(sampled), [[], [], [texture]]);
+  assertSourceProgram(retained.binding.nodeProgram, first);
+  assertSourceProgram(withContext.binding.nodeProgram, first);
+  assertSourceProgram(rebuilt.binding.nodeProgram, active);
+  assert.equal(f.renderer.info.f3d.presentedRenders, 4);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('a late mesh sees the new map while the first mesh keeps its untextured program', async t => {
+  const f = fixture(t, T.MeshBasicMaterial); await f.renderer.init();
+  f.material.envMap = null;
+  const texture = cube(t, 96).image[0], source = sourceCache(t, f);
+  const first = source();
+  f.renderer.render(f.scene, f.camera);
+  const late = new T.Mesh(f.object.geometry, f.material);
+  late.frustumCulled = false; f.scene.add(late);
+  f.material.map = texture;
+  const textured = source(late);
+  assert.notEqual(textured.state, first.state);
+  assert.equal(source().state, first.state);
+  f.renderer.render(f.scene, f.camera);
+  f.material.needsUpdate = true;
+  assert.equal(source().state, textured.state);
+  const before = new T.Material().id;
+  f.renderer.render(f.scene, f.camera);
+  const conversions = new T.Material().id - before - 1;
+  await drain(f.renderer);
+  assert.deepEqual(rawPackets(f).map(sampled), [[], [texture]]);
+  assert.deepEqual(f.rawDraws.filter(draw => draw.object === late).map(draw => sampled(draw.packet)), [[texture], [texture]]);
+  assert.equal(conversions, 0, 'the first mesh joins the already compiled textured builder');
+});
+
 test('removing and restoring an ordinary environment retains source-native material shading', async t => {
   for (const Material of [T.MeshBasicMaterial, T.MeshLambertMaterial, T.MeshPhongMaterial]) {
     const f = fixture(t, Material); await f.renderer.init();

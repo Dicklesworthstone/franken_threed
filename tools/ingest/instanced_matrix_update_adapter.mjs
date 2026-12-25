@@ -1,8 +1,9 @@
 /** Guarded whole-loop instance-matrix updates. Public storage and both scratch
  * Matrix4 objects keep identity; upload requests remain in the source program. */
-import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic} from './numeric_kernel_runtime.mjs';
 import {matrixNumericElements} from './matrix_multiply_adapter.mjs';
-import {eulerUpdateNumericSnapshot,eulerUpdatePlatformIntact,isEulerUpdateData,registerEulerUpdateData} from './euler_update_adapter.mjs';
+import {isTransformNumeric} from './transform_batch_adapter.mjs';
+import {eulerUpdateNumericSnapshot,eulerUpdatePlatformIntact,hasSourceQuaternionChange,isEulerUpdateData,registerEulerUpdateData} from './euler_update_adapter.mjs';
 export {registerEulerUpdateData as registerInstancedMatrixData};
 import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
@@ -18,7 +19,8 @@ const data=(object,key)=>object&&own(object,key)?.value;
 const math=data(host,'Math'),cos=data(math,'cos'),sin=data(math,'sin');
 const records=new WeakMap(),owners=new WeakMap(),sourceClasses=new WeakMap(),arrays=new WeakSet(),statistics=new WeakMap();
 const lookup=(map,key)=>apply(get,map,[key]);
-const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrices','fromArray','toArray','getMatrixAt','setMatrixAt','validateInstanceId'];
+const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrices','fromArray','toArray','getMatrixAt','setMatrixAt','validateInstanceId',
+  'decompose','determinantAffine','copy','compose','makeRotationFromQuaternion','updateMatrix','setFromRotationMatrix','setFromQuaternion','set','length'];
 
 export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout){
   const token=freeze({}),capacity=maxMemoryPages*65536/(layout.stride*8);
@@ -26,10 +28,10 @@ export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout)
     maxIndexedRows:maxMemoryPages*256,classes:create(null),attempted:false,kernel:null,workspace:null,staging:null}]);
   return token;
 }
-export function registerInstancedMatrixClass(token,name,Class){
+export function registerInstancedMatrixClass(token,name,Class,scratch){
   const record=lookup(records,token),proto=data(Class,'prototype'),values=create(null);
   for(let i=0;i<methods.length;i++)values[methods[i]]=data(proto,methods[i]);
-  const entry={name,proto,parent:prototype(proto),methods:values};
+  const entry={name,proto,parent:prototype(proto),methods:values,scratch};
   if(name==='Texture'||name==='TextureSource')entry.update=descriptor(proto,'needsUpdate').set;
   if(name==='Texture')entry.image=descriptor(proto,'image').get;
   if(record)record.classes[name]=entry;else apply(set,sourceClasses,[Class,entry]);
@@ -71,6 +73,15 @@ function indexedInput(record,mesh,ids,field,count,result){
     data(ids,'length')<count||data(factors,'length')<count||ids===result||factors===result)return null;
   return {ids,factors,info,storage:data(image,'data'),seen:create(null)};
 }
+function storageKind(storage,count){
+  try {
+    const kind=apply(tag,storage,[]),backing=apply(buffer,storage,[]);
+    if((kind!=='Float32Array'&&kind!=='Float64Array')||apply(length,storage,[])<count*16||
+      !apply(byteLength,backing,[])||(resizable&&apply(resizable,backing,[]))||
+      (immutable&&apply(immutable,backing,[])))return null;
+    return kind;
+  }catch{return null;}
+}
 function input(record,mesh,operand,rotation,scratch,reverse,mode,field){
   const indexed=mode==='indexed',euler=mode==='euler';
   const count=indexed||mode==='shared'?operand:data(mesh,'count');
@@ -88,14 +99,8 @@ function input(record,mesh,operand,rotation,scratch,reverse,mode,field){
   const attribute=indexed?null:data(mesh,'instanceMatrix');
   if(indexed?!batch:!isNumericObject(attribute))return null;
   const storage=indexed?batch.storage:data(attribute,'array');
-  let kind;
-  try {
-    kind=apply(tag,storage,[]);
-    const backing=apply(buffer,storage,[]);
-    if((kind!=='Float32Array'&&kind!=='Float64Array')||apply(length,storage,[])<count*16||
-      !apply(byteLength,backing,[])||(resizable&&apply(resizable,backing,[]))||
-      (immutable&&apply(immutable,backing,[])))return null;
-  }catch{return null;}
+  const kind=storageKind(storage,count);
+  if(!kind)return null;
   const capacity=indexed?record.maxIndexedRows:euler?record.maxRows:record.maxSharedRows;
   const rows=count>capacity?capacity:count;
   // One private workspace per compiled kernel. It holds only numeric values,
@@ -181,16 +186,20 @@ function kernel(record){
     try{
       const binary=apply(decode,host,[record.base64]),bytes=new U8(binary.length);
       for(let i=0;i<binary.length;i++)bytes[i]=apply(charCode,binary,[i]);
-      record.kernel=instantiateNumericKernel(bytes,{residentF64:true});
+      record.kernel=instantiateNumericKernel(bytes,{residentF64:true,resolveMath:record.resolveMath??null});
     }catch{record.failure='INSTANCE_MATRIX_INITIALIZATION';}
     record.base64=null;
   }
   return record.kernel;
 }
-export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=false,mode='euler',field=null){
-  const record=lookup(owners,mesh);if(!record)return false;
+function counters(mesh){
   let stats=lookup(statistics,mesh);
   if(!stats){stats={wasmCalls:0,instances:0,reusedRotations:0,fallbackCalls:0,lastFailure:null};apply(set,statistics,[mesh,stats]);}
+  return stats;
+}
+export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=false,mode='euler',field=null){
+  const record=lookup(owners,mesh);if(!record)return false;
+  const stats=counters(mesh);
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   if(!eulerUpdatePlatformIntact()||data(host,'Math')!==math||data(math,'cos')!==cos||data(math,'sin')!==sin)
     return fallback('INSTANCE_MATRIX_PLATFORM');
@@ -257,6 +266,83 @@ export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=fal
   }
   if(staged)record.staging=staging;
   stats.instances+=prepared.count;stats.reusedRotations+=prepared.reusedRotations;stats.lastFailure=null;return true;
+}
+const finite=Number.isFinite;
+const decompositionMath=['abs','asin','atan2','min','max','sqrt'].map(key=>[key,data(math,key)]);
+function translationScratch({Object3D,Matrix4,Quaternion,Euler,Vector3},object,values){
+  // The original onQuaternionChange closes over this exact Euler. A replaced
+  // callback (including a wrapper around the original) must see every row.
+  if(!Object3D||!hasSourceQuaternionChange(object)||!method(object,'updateMatrix',Object3D)||
+    data(object,'pivot')!==null||!own(object,'matrixWorldNeedsUpdate')?.writable)return false;
+  const [v,m,r,zero,one]=Object3D.scratch;
+  const position=data(object,'position'),scale=data(object,'scale'),matrix=data(object,'matrix');
+  const euler=data(object,'rotation'),q=data(object,'quaternion');
+  const writable=(target,keys)=>keys.every(key=>own(target,key)?.writable);
+  const vectors=[position,scale,v,zero,one];
+  if(!vectors.every((vector,i)=>isTransformNumeric(vector)&&vectors.every((other,j)=>i===j||other!==vector)&&
+    ['x','y','z'].every(key=>i<3?own(vector,key)?.writable:typeof data(vector,key)==='number'))||
+    !method(v,'set',Vector3)||!method(v,'length',Vector3)||
+    !writable(q,['_x','_y','_z','_w'])||!method(q,'setFromRotationMatrix',Quaternion)||
+    !writable(euler,['_x','_y','_z','_order'])||!['XYZ','YXZ','ZXY','ZYX','YZX','XZY'].includes(data(euler,'_order'))||
+    !method(euler,'setFromQuaternion',Euler)||!method(euler,'setFromRotationMatrix',Euler))return false;
+  const a=matrixNumericElements(matrix,true),b=matrixNumericElements(m,true),c=matrixNumericElements(r,true);
+  return a&&b&&c&&a!==b&&a!==c&&b!==c&&a!==values&&b!==values&&c!==values&&
+    ['fromArray','toArray','decompose','determinantAffine','compose'].every(key=>method(matrix,key,Matrix4))&&
+    method(m,'copy',Matrix4)&&method(r,'makeRotationFromQuaternion',Matrix4)&&method(r,'compose',Matrix4);
+}
+
+// Positive binary32 lengths square exactly in binary64. Even the smallest
+// possible product of three such scales is positive in binary64. The three
+// off-diagonal quaternion differences are +0, so compose restores the basis
+// exactly. Require positive zero throughout, including the homogeneous row.
+function diagonal(a,p){
+  return a[p]>0&&finite(a[p])&&a[p+5]>0&&finite(a[p+5])&&a[p+10]>0&&finite(a[p+10])&&a[p+15]===1&&
+    same(a[p+1],0)&&same(a[p+2],0)&&same(a[p+3],0)&&same(a[p+4],0)&&same(a[p+6],0)&&same(a[p+7],0)&&
+    same(a[p+8],0)&&same(a[p+9],0)&&same(a[p+11],0)&&finite(a[p+12])&&finite(a[p+13])&&finite(a[p+14]);
+}
+
+export function tryInstancedTranslation(plan,args){
+  const mesh=args[0],record=lookup(owners,mesh);
+  if(!record||!plan)return 0;
+  const stats=counters(mesh);
+  const fallback=(reason='INSTANCE_TRANSLATION_GUARD')=>{stats.fallbackCalls++;stats.lastFailure=reason;return 0;};
+  if(!eulerUpdatePlatformIntact()||!decompositionMath.every(([key,fn])=>data(math,key)===fn&&isNumericIntrinsic(fn,key)))
+    return fallback('INSTANCE_TRANSLATION_PLATFORM');
+  let storage,rows,n;
+  try{
+    const [,object,values,factor,control]=args;
+    const count=data(mesh,'count');
+    if(!integer(count)||count<2||!apply(has,arrays,[values])||data(values,'length')<count||
+      typeof factor!=='number')return fallback();
+    if(plan.gate!==null){
+      const flag=isEulerUpdateData(control)&&data(control,plan.gate);
+      if(typeof flag!=='number'||flag>0)return fallback();
+    }
+    const runtime=kernel(plan);
+    if(!runtime||!eulerUpdatePlatformIntact())return fallback('INSTANCE_TRANSLATION_INITIALIZATION');
+    if(count>runtime.manifest.maxIterations)return fallback('INSTANCE_MATRIX_ITERATION_LIMIT');
+    const attribute=data(mesh,'instanceMatrix'),cls=record.classes.InstancedMesh;
+    if(!isNumericObject(attribute)||!method(mesh,'getMatrixAt',cls)||!method(mesh,'setMatrixAt',cls)||
+      !translationScratch(record.classes,object,values))return fallback();
+    storage=data(attribute,'array');
+    if(storageKind(storage,count)!=='Float32Array')return fallback();
+    n=count-1;
+    const resident=runtime.reserveF64(n);
+    rows=resident.views[0];
+    // Check the tail as well. Its seed getter or a singular-matrix callback
+    // could read dirty flags and scratch values from the preceding iteration.
+    for(let i=0;i<count;i++){
+      const value=data(values,i);
+      if(typeof value!=='number'||!diagonal(storage,i*16))return fallback();
+      if(i<n)rows[i]=value;
+    }
+    resident.run(n,factor);
+    for(let i=0;i<n;i++)if(!finite(rows[i]))return fallback();
+  }catch{return fallback('INSTANCE_TRANSLATION_EXECUTION');}
+  // No fallible operations or application calls after the first store.
+  for(let i=0;i<n;i++)storage[i*16+12+plan.axis]=rows[i];
+  stats.wasmCalls++;stats.instances+=n;stats.lastFailure=null;
+  return n;
 }
 export function instancedMatrixUpdateDiagnostics(mesh){
   return freeze({...lookup(statistics,mesh)??{wasmCalls:0,instances:0,reusedRotations:0,fallbackCalls:0,lastFailure:null}});

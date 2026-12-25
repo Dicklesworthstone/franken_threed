@@ -2180,10 +2180,11 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
     else if (gl && inspectUsage()) reason = "gl-context-state-read";
     else if (gl && glUsage.integerTarget) reason = "webgl-integer-render-target";
-    else if (gl && enabled.automatic && (glUsage.sharedCapture || (glUsage.composers > 1 && glUsage.viewport))) {
-      // Keep one upload owner for an arbitrary shared PMREM input. Likewise
-      // keep a split display on one synchronous owner: deferred preparation
-      // can otherwise present only the first few viewports of a frame.
+    else if (gl && enabled.automatic && (glUsage.sharedCapture || (glUsage.composers > 1 && glUsage.viewport &&
+        (sites.length !== 1 || sites[0].moduleId !== glUsage.composerLoop ||
+          !Object.values(graph.modules).some(mod => mod.postprocessing_transform?.name === 'EffectComposer.js'))))) {
+      // Only the renderer's own loop groups deferred viewport presentations.
+      // External frame boundaries and shared PMREM inputs stay source-owned.
       reason = glUsage.sharedCapture ? "webgl-pmrem-shared-geometry" : "webgl-composer-viewports";
       for (const site of sites) {
         site.route = "exact-backend";
@@ -2307,6 +2308,44 @@ function materialPalette(ast, mod, pinned, source, document) {
   return {materials, lights, atlasHeight};
 }
 
+// A split display can submit across host turns only inside setAnimationLoop.
+// Admit a synchronous module function, optionally called by a single local
+// wrapper. Any additional caller (including a resize handler) keeps WebGL.
+function ownsComposerFrame(ast, sourceNames) {
+  if (ast.body.some(n => n.type.startsWith('Export'))) return false;
+  const receivers = new Set(), frames = new Set(), uses = new Map();
+  const functions = new Set(ast.body.filter(n => n.type === 'FunctionDeclaration' && !n.async && !n.generator));
+  const names = new Set([...functions].map(fn => fn.id.name));
+  walk.fullAncestor(ast, (node, _, parents) => {
+    const parent = parents.at(-2);
+    const enclosing = () => parents.findLast(n => /Function/.test(n.type));
+    const owner = id => receivers.add(id?.type === 'Identifier' &&
+      !isIdentifierShadowedAtAncestors(id.name, parents.slice(1)) ? id.name : null);
+    if (node.type === 'NewExpression') {
+      const types = sourceNames(node.callee);
+      if (types?.includes('WebGLRenderer')) owner(parent.init === node ? parent.id : parent.right === node ? parent.left : null);
+      if (types?.includes('EffectComposer')) owner(node.arguments[0]);
+    } else if (node.type === 'MemberExpression') {
+      const keys = sourceNames(node);
+      if (keys?.includes('setViewport')) owner(node.object);
+      const called = parent.type === 'CallExpression' && parent.callee === node;
+      // RenderPass.clear is an option. Only a clear call can submit work.
+      if (keys?.some(k => k === 'render' || k === 'setViewport' || (called && k === 'clear')))
+        frames.add(called ? enclosing() : null);
+    } else if (node.type === 'Identifier' && names.has(node.name) && parent.id !== node) {
+      const call = parent.type === 'CallExpression' && parent;
+      const loop = call && call.arguments.length === 1 && call.arguments[0] === node &&
+        call.callee.type === 'MemberExpression' && !call.callee.computed && call.callee.property.name === 'setAnimationLoop';
+      if (loop) owner(call.callee.object);
+      uses.set(node.name, uses.has(node.name) ? null : loop ? 'loop' : call.callee === node ? enclosing() : null);
+    }
+  });
+  if (frames.size !== 1 || receivers.size !== 1 || receivers.has(null)) return false;
+  const [draw] = frames;
+  const caller = functions.has(draw) && uses.get(draw.id.name);
+  return caller === 'loop' || (functions.has(caller) && uses.get(caller.id.name) === 'loop');
+}
+
 /** True when an application (non-pinned-library) module reads GL-context state. */
 export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, usage = {}) {
   const propertyNames = node => {
@@ -2409,11 +2448,11 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       walk.full(scope, node => { if (node.type === "Identifier" && node.name === root.name) mentions++; });
       return mentions === 2;
     }
-    let found = false;
+    let found = false, viewport = false, composers = 0;
     walk.ancestor(ast, {
       NewExpression(node) {
         const constructors = sourceNames(node.callee);
-        if (constructors?.includes('EffectComposer')) usage.composers = (usage.composers ?? 0) + 1;
+        if (constructors?.includes('EffectComposer')) composers++;
         // Blending an ungraded shadow or overlay into the display buffer
         // differs from multiplying linear HDR and applying one final curve.
         const material = node.arguments[0];
@@ -2447,7 +2486,7 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
         // A WebGL copy can read the encoded drawing buffer. Keep that output
         // contract from construction, before any HDR scene has been submitted.
         if (names?.includes("copyFramebufferToTexture")) usage.framebufferCopy = true;
-        if (names?.includes('setViewport')) usage.viewport = true;
+        if (names?.includes('setViewport')) viewport = true;
         if (names?.some(name => name === 'readRenderTargetPixels' || name === 'readRenderTargetPixelsAsync'))
           usage.imageReadback = true;
         const parent = ancestors.at(-2);
@@ -2471,6 +2510,12 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       },
     });
     if (found) return true;
+    if (composers || viewport) {
+      usage.composerLoop = usage.composerLoop === undefined && composers > 1 && viewport &&
+        ownsComposerFrame(ast, sourceNames) ? id : null;
+      usage.composers = (usage.composers ?? 0) + composers;
+      usage.viewport ||= viewport;
+    }
     if (usage.materialSets && source.includes("Material") && usage.materialSets.length < 4) {
       const palette = materialPalette(ast, graph.modules[id], pinned, source, document);
       if (palette) usage.materialSets.push(palette);

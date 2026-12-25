@@ -32,6 +32,7 @@
  * r186 skips it (no pass). No performance claim.
  */
 import {createProgramMeshes} from './animation_program_mesh.mjs';
+import {encodeAnimationProgramDraw} from './animation_render_bundles.mjs';
 import {applyThreePassClear, applyThreePassMaterial, beginThreePassState} from './three_pass_state.mjs';
 
 export class ThreeProgramTransmissionError extends Error {
@@ -324,9 +325,10 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
     return () => submit(gpu, clear, opaqueCommands, backCommands, depthClearValue, clearPolicy);
   }
   function encodeDraws(encoder, commands, descriptor, gpu, maskedClear = null) {
-    let pass = null, started = false;
+    let pass = null, previous = null, started = false;
     const segmented = commands.some(command => command.encodeBatch);
     const begin = () => {
+      previous = null;
       const colorAttachments = descriptor.colorAttachments.map(attachment => ({...attachment,
         ...(started ? {loadOp: 'load'} : {}), ...(segmented ? {storeOp: 'store'} : {})}));
       const depthStencilAttachment = {...descriptor.depthStencilAttachment,
@@ -346,14 +348,10 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       }
       if (!pass) begin();
       if (!c.count || !c.instanceCount) continue;
-      pass.setPipeline(c.pipeline);
       if (c.blendConstant) pass.setBlendConstant(c.blendConstant);
       if (c.stencilReference !== null && c.stencilReference !== undefined) pass.setStencilReference(c.stencilReference);
-      pass.setBindGroup(0, c.program.group, [c.program.offset]);
-      if (c.record.textureGroup) pass.setBindGroup(1, c.record.textureGroup);
-      c.vertexBuffers.forEach((b, slot) => pass.setVertexBuffer(slot, b));
-      if (c.indexBuffer) { pass.setIndexBuffer(c.indexBuffer, c.indexFormat); pass.drawIndexed(c.count, c.instanceCount, c.first, 0, 0); }
-      else pass.draw(c.count, c.instanceCount, c.first, c.firstInstance ?? 0);
+      encodeAnimationProgramDraw(pass, c, previous);
+      previous = c;
     }
     // Empty source lists still clear and resolve the transmission target.
     if (!pass) begin();

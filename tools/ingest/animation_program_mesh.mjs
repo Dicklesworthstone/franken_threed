@@ -135,13 +135,31 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       const textureLayout = hit ? hit.textureLayout : reflection.textures.length ? device.createBindGroupLayout({label, entries: reflection.textures.flatMap((t, i) => [
         {binding: t.textureBinding, visibility: VERTEX | FRAGMENT, texture: {sampleType: sampleTypeOf(t, i), viewDimension: t.viewDimension ?? t.dimension}},
         {binding: t.samplerBinding, visibility: VERTEX | FRAGMENT, sampler: {type: t.comparison ? 'comparison' : sampleTypeOf(t, i) === 'float' ? 'filtering' : 'non-filtering'}}])}) : null;
-      const textureGroup = textures && textureLayout ? device.createBindGroup({label, layout: textureLayout, entries: reflection.textures.flatMap((t, i) => [
-        {binding: t.textureBinding, resource: t.viewDimension === '2d-array' && t.dimension === 'cube'
-          ? textures[i].cubeArrayView ?? textures[i].view : textures[i].view}, {binding: t.samplerBinding, resource: textures[i].sampler}])}) : null;
+      // The variant key already fixes binding order and layout. Compare the
+      // actual GPU views and samplers, never a material or source texture ID.
+      // Weak references keep the variant from extending a target's lifetime.
+      let textureGroup = null, bindings = null;
+      if (textures && textureLayout) {
+        const view = (t, i) => t.viewDimension === '2d-array' && t.dimension === 'cube'
+          ? textures[i].cubeArrayView ?? textures[i].view : textures[i].view;
+        const last = hit?.bindings;
+        if (last && reflection.textures.every((t, i) => {
+          const selected = view(t, i), sampler = textures[i].sampler;
+          return selected && sampler && last.resources[2 * i].deref() === selected &&
+            last.resources[2 * i + 1].deref() === sampler;
+        })) textureGroup = last.group.deref();
+        if (!textureGroup) {
+          const entries = reflection.textures.flatMap((t, i) => [
+            {binding: t.textureBinding, resource: view(t, i)}, {binding: t.samplerBinding, resource: textures[i].sampler}]);
+          textureGroup = device.createBindGroup({label, layout: textureLayout, entries});
+          if (cacheable && entries.every(e => e.resource && typeof e.resource === 'object'))
+            bindings = {group: new WeakRef(textureGroup), resources: entries.map(e => new WeakRef(e.resource))};
+        }
+      }
       if (hit) {
         variants.splice(index, 1);
         variants.unshift(hit);
-        return {textureGroup, ready: hit.pipelines};
+        return {textureGroup, ready: hit.pipelines, hit, bindings};
       }
       const layout = device.createPipelineLayout({label, bindGroupLayouts: textureLayout ? [uniformLayout, textureLayout] : [uniformLayout]});
       const modulesReady = Promise.all([vertexModule.ready, fragmentModule.ready]);
@@ -159,14 +177,15 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       const pair = programWindingPair(pipeline, raster.frontFace);
       const ready = immediate ? pair : Promise.all(pair);
       if (!immediate) ready.catch(() => {});
-      return {textureGroup, ready, modulesReady, key: cacheable ? key : null, textureLayout};
+      return {textureGroup, ready, modulesReady, key: cacheable ? key : null, textureLayout, bindings};
     });
     // Publish only after both winding pipelines, shader modules and the
     // device scopes have succeeded. Immediate draws still return synchronously.
     const remember = (entry, pipelines) => {
-      if (!entry?.key) return;
+      if (!entry?.key && !entry?.bindings) return;
       uniforms.live();
-      variants.unshift({key: entry.key, textureLayout: entry.textureLayout, pipelines});
+      if (entry.hit) { entry.hit.bindings = entry.bindings; return; }
+      variants.unshift({key: entry.key, textureLayout: entry.textureLayout, pipelines, bindings: entry.bindings});
       if (variants.length > 64) variants.pop();
     };
     const validated = allocation => waitForGpuWork(Promise.all([allocation.value?.ready, allocation.errors,

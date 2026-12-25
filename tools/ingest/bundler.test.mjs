@@ -5,6 +5,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -32,6 +33,66 @@ function emitToDisk(files, dir) {
     fs.writeFileSync(path.join(dir, name), code, "utf-8");
   }
 }
+
+// Start before dependency evaluation, with a fresh Three module instance and
+// fresh public ID counters on each side of the comparison.
+function runWithSequence(entry) {
+  return JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", `
+    let draws = 0;
+    Math.random = function () { return ++draws / 4096; };
+    const { sample } = await import(${JSON.stringify(pathToFileURL(entry).href)});
+    console.log(JSON.stringify([draws, sample]));
+  `], { encoding: "utf8" }));
+}
+
+test("unused random results still advance the sequence across modules and live branches", async () => {
+  const dir = makeScratch("f3d_random_effects");
+  const entry = path.join(dir, "main.js");
+  fs.writeFileSync(path.join(dir, "lib.js"), `
+    export const burn = () => Math.random();
+    export const {random: draw} = Math;
+  `);
+  fs.writeFileSync(entry, `
+    import {burn, draw} from "./lib.js";
+    Math.random();
+    const discarded = Math["random"]();
+    globalThis.Math /* . */ .random?.();
+    const method = "ran" + "dom";
+    Math[method]();
+    const { random } = Math;
+    random();
+    function step(active) {
+      if (active) { burn(); draw(); }
+      return Math.random();
+    }
+    export const sample = [step(false), step(true)];
+    Math.random = function () { throw this === Math ? "receiver" : "detached"; };
+    try { burn(); } catch (reason) { sample.push(reason); }
+    draw();
+  `);
+  const result = await bundleWithRollup(entry);
+  const out = path.join(dir, "out");
+  emitToDisk(result.files, out);
+  const expected = runWithSequence(entry);
+  assert.deepEqual(expected, [10, [6 / 4096, 9 / 4096, "receiver"]]);
+  assert.deepEqual(runWithSequence(path.join(out, result.entryFiles[0])), expected);
+});
+
+test("pinned Three module initialization preserves public IDs and UUIDs before app code", async () => {
+  const dir = makeScratch("f3d_three_counters");
+  const entry = path.join(dir, "main.js");
+  const three = new URL("../../upstream/three.js/build/three.webgpu.js", import.meta.url);
+  fs.writeFileSync(entry, `
+    import {Object3D, Material, BufferGeometry, Texture, MathUtils, Node} from "${three.href}";
+    MathUtils.generateUUID();
+    export const sample = [new Object3D(), new Material(), new BufferGeometry(), new Texture(), new Node()]
+      .map(object => [object.id, object.uuid]);
+  `);
+  const result = await bundleWithRollup(entry);
+  const out = path.join(dir, "out");
+  emitToDisk(result.files, out);
+  assert.deepEqual(runWithSequence(path.join(out, result.entryFiles[0])), runWithSequence(entry));
+});
 
 test("Multi-entry HTML preserves all entries in order and executes script effects", async () => {
   const scratch = makeScratch("f3d_multientry");

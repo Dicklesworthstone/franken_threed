@@ -95,7 +95,7 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
   const ctor=normalMethod(object,'constructor');
   const userData=ctor.body.body.find(node=>node.expression?.left?.property?.name==='userData').expression.right;
   edits.push({start:userData.start,end:userData.end,text:data+'('+source.slice(userData.start,userData.end)+')'});
-  edits.push({start:ctor.body.end-1,end:ctor.body.end-1,text:'\n'+owner+'(this,rotation,quaternion,onRotationChange,'+token+');\n'});
+  edits.push({start:ctor.body.end-1,end:ctor.body.end-1,text:'\n'+owner+'(this,rotation,quaternion,onRotationChange,'+token+',onQuaternionChange);\n'});
   if(role==='Object3D')edits.push({start:object.end,end:object.end,text:'\n'+bind+'('+token+',"Euler",Euler);\n'+
     bind+'('+token+',"Quaternion",Quaternion);\n'});
   return {changed:true,edits,header:'import {createEulerUpdateKernel as '+create+',registerEulerUpdateClass as '+register+

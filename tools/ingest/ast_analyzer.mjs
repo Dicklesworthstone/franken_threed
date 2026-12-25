@@ -3468,6 +3468,11 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
     if (euler) {
       for (const axis of euler.axes) writes.push("rotation." + axis);
       writes.push("quaternion");
+    } else if (matrix.mode === "translation") {
+      const [mesh, object] = matrix.captures;
+      for (const field of ["position", "quaternion", "rotation", "scale", "matrix.elements", "matrixWorldNeedsUpdate"])
+        writes.push(object + "." + field);
+      writes.push(mesh + ".instanceMatrix.array");
     } else {
       const [mesh, , rotation, scratch] = matrix.captures;
       if (matrix.mode === "euler") writes.push(rotation + ".elements");
