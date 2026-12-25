@@ -1720,9 +1720,15 @@ export async function createGpuThreeScene(device,scene,{
     return {envMap:source,envMapRotation};
   }
   let pmremOwner=null,pmremRequests=new Set(),cubeRequests=new Set(),sceneRequests=new Set(),frameSkeletons=null;
-  /** WebGLObjects.update: a skinned mesh's skeleton updates once per frame, on
-   * its first visible or shadow-casting draw. */
-  const updateObject=o=>{if(o.isSkinnedMesh&&frameSkeletons&&!frameSkeletons.has(o.skeleton)){frameSkeletons.add(o.skeleton);o.skeleton.update();}};
+  // WebGLObjects.update runs before material visibility is tested. A shared
+  // skeleton updates once per source frame, even across several draws.
+  const updateObject=o=>{
+    if(!sourceAttributeCallbacks||!o.isSkinnedMesh)return;
+    const skeleton=o.skeleton;
+    if(!skeleton||frameSkeletons?.has(skeleton))return;
+    skeleton.update();
+    (frameSkeletons??=new WeakSet()).add(skeleton);
+  };
   /** WebGLEnvironments.getCube for an equirect source: the converted cube
    * render-target texture, or null while incomplete/loading (r186 renders
    * without it); a complete source is generated at the preparation boundary. */
@@ -3141,7 +3147,7 @@ export async function createGpuThreeScene(device,scene,{
       selectTextures(passMaterialFrame);
       passExcludedObjects=options.excludedObjects??null;
       if(passMaterialFrame?.shadowOnly){
-        frameTextures=new Set();frameSkeletons=new Set();programCamera=camera;programSupport.beginFrame?.();
+        frameTextures=new Set();frameSkeletons=null;programCamera=camera;programSupport.beginFrame?.();
         let submit;
         try{submit=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer(),{passState});}
         catch(error){shadowBoundary(error);}
@@ -3168,7 +3174,7 @@ export async function createGpuThreeScene(device,scene,{
       // A material can change its alpha cutoff or texture pairing without
       // changing the source pixels. Collect the uses of this submission.
       resetConditioningUses();
-      frameTextures=new Set();frameSkeletons=new Set();
+      frameTextures=new Set();
       const nodes=graph(camera);
       if(programShadowMode!==preparedShadowMode)fail('PREPARE','Shadow ownership changed; call prepare()');
       if(shadowEnabled&&shadowStagingMode==='none'){
@@ -3378,7 +3384,6 @@ export async function createGpuThreeScene(device,scene,{
                 const bindings=desc.map(d=>records?.find(e=>!e.mesh.disposed&&e.programGeometry&&same(e.structural,d.structural)));
                 if(bindings.some(e=>!e))fail('PREPARE','Call prepare() after changing geometry, program or texture bindings');
                 if(opaque.length+transmissive.length+transparent.length>=(renderOptions.maxDraws??1024))fail('LIMIT','Source draw list exceeds capacity');
-                updateObject(object);
                 // WebGLRenderList.push: transmission > 0 joins the transmissive list.
                 (originalState.transmission>0?transmissive:originalState.transparent?transparent:opaque).push({object,geometry:g,material,listMaterial:original,group:sourceGroup,wire,groupOrder,z,desc,bindings,shadowPass:false,program:true,
                   sourceGeometry:source,sourceGroup,renderOrder:sourceOrder(object)});
@@ -3438,6 +3443,7 @@ export async function createGpuThreeScene(device,scene,{
             if(passMaterialFrame?.instanceFrame?.roomOnly?.has(object))hiddenProps?.push(object);
             else if(fixedGeometry(object)||!object.frustumCulled||
                 (daylightView?intersectsDaylightMesh(object,cullingFrustum,three):object.intersectsFrustum(cullingFrustum))){
+            if(phase!=='transparent')updateObject(object);
             const g=sourceGeometry(object),fixed=fixedGeometry(object);
             let z=fixed?.z??0;
             if(sorting&&!fixed){
@@ -3463,6 +3469,10 @@ export async function createGpuThreeScene(device,scene,{
         const children=sourceChildren(object);
         for(let i=children.length-1;i>=0;i--)stack.push({object:children[i],groupOrder});
       }
+      // r186 advances info.render.frame after projection and before shadows.
+      // A shadow update also covers the next projection. The transparent half
+      // of a split submission belongs to the same source render.
+      if(phase!=='transparent')frameSkeletons=null;
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
@@ -3627,6 +3637,7 @@ export async function createGpuThreeScene(device,scene,{
             }
           }
         }
+        if(!frameStagingPlan?.synthesized)updateObject(object);
         append(object,0,0,true);
       }
       let nativeBackground = null;
@@ -4255,6 +4266,12 @@ export async function createGpuThreeScene(device,scene,{
         let shape;
         if(deformation){
           deformation.check();activeDeformations.add(deformation);
+          // setProgram materializes this public texture even when the fixed
+          // GPU deformer consumes a separate bind-space palette.
+          if(sourceAttributeCallbacks&&item.object.isSkinnedMesh){
+            const skeleton=item.object.skeleton;
+            if(skeleton?.boneTexture===null)skeleton.computeBoneTexture();
+          }
           shape={signature:deformation.signature,indexBuffer:deformation.surface.indices,
             indexCount:deformation.indexCount,vertexCount:deformation.vertexCount};
         }else{

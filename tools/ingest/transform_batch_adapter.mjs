@@ -73,16 +73,17 @@ function rustKernel(record){
   function run(state,parent,count,force){
     state.set(evaluate(state,parent,count,force));
   }
-  // Dense preorder already proves every parent precedes its children. Check
+  // Both packet orders prove every parent precedes its children. Check
   // each referenced ancestor's TRS, including intermediate grouping nodes.
   // Rust checks the remaining nine cells before accepting the same proof.
-  function identityPacket(state,parent,count){
+  function identityPacket(state,parent,count,rows,parentIndex){
     for(let i=0;i<16;i++)if(parent[i]!==((i%5)===0?1:0))return;
     let verified=-1;
     for(let i=0;i<count;i++){
-      const from=i*record.stride,p=state[from+45];
+      const from=rows?rows[i].offset:i*record.stride;
+      const p=rows?parentIndex(rows[i]):state[from+45];
       if(p>=0 && p!==verified){
-        const base=p*record.stride+3;
+        const base=(rows?rows[p].offset:p*record.stride)+3;
         // Position and quaternion XYZ are zero, quaternion W and scale are one.
         for(let j=0;j<10;j++)if(state[base+j]!==(j<6?0:1))return;
         verified=p;
@@ -101,11 +102,11 @@ function rustKernel(record){
     // then restore the same cache slots used for sparse updates and repair.
     // The new binding copies the packet to Wasm before writing the reply
     // into that same private JS storage. Only the input prefix crosses in.
-    const capacity=count*(into?25:11),probe=rustIdentityBases && !rows;
-    const minimum=probe?count*9:capacity;
+    const capacity=count*(into?25:11);
+    const minimum=rustIdentityBases?count*9:capacity;
     if(!inputs || inputs.length<minimum || (!rows && inputs.length>capacity))inputs=new F64(minimum);
     let result;
-    if(probe)result=identityPacket(state,parent,count);
+    if(rustIdentityBases)result=identityPacket(state,parent,count,rows,parentIndex);
     const basisOnly=result!==undefined;
     if(!basisOnly){
       // The general packet also handles a late signed-zero basis refusal.
@@ -152,12 +153,23 @@ function rustKernel(record){
     const add=node=>{apply(mapSet,indices,[node,rows.length]);rows[rows.length]=node;};
     const ancestor=node=>node.parent<0?owner:entries[node.parent];
     const world=node=>node===owner?parent:state.subarray(node.offset+29,node.offset+45);
-    let base;
+    // Unchanged parents supply their cached world, even when a public edit
+    // will need repair. Equal worlds can share the external argument without
+    // merging source objects, dirty flags or their published matrices.
+    let base,external;
+    function matchesExternal(node){
+      const source=node===owner?parent:state,offset=node===owner?0:node.offset+29;
+      for(let j=0;j<16;j++)if(!sameNumber(source[offset+j],external[j]))return false;
+      return true;
+    }
     for(let i=0;i<entries.length;i++){
       const node=entries[i];if(node.reuse)continue;
       const p=ancestor(node);
-      base??=p;
-      if(p!==base && p.reuse && apply(mapGet,indices,[p])===undefined)add(p);
+      if(!base){base=p;external=world(p);}
+      if(p!==base && p.reuse && apply(mapGet,indices,[p])===undefined){
+        if(matchesExternal(p))apply(mapSet,indices,[p,-1]);
+        else add(p);
+      }
       add(node);
     }
     const parentIndex=node=>{
@@ -167,8 +179,8 @@ function rustKernel(record){
     // With no extra parent rows these subtrees share one external world.
     // Remap only the packet indices. The resident preorder stays intact.
     if(compact && pivotFree && rows.length===count){
-      runAutomatic({state,parent:world(base),count},rows,parentIndex);
-      return {rustRows:count,compact:true};
+      const basisOnly=runAutomatic({state,parent:external,count},rows,parentIndex);
+      return {rustRows:count,compact:true,basisOnly};
     }
     const packed=new F64(rows.length*record.stride);
     for(let i=0;i<rows.length;i++){
@@ -183,7 +195,7 @@ function rustKernel(record){
         for(let k=47;k<51;k++)packed[at+k]=state[from+k];
       }
     }
-    const result=evaluate(packed,world(base),rows.length,force);
+    const result=evaluate(packed,external,rows.length,force);
     // Keep the full preorder cache and its original parent indices. No public
     // writes occur until the entire compact transaction succeeds.
     for(let i=0;i<rows.length;i++)if(!rows[i].reuse){
@@ -456,7 +468,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     if(!initialized && !matrixNumericPlatformIntact())return fallback('TRANSFORM_BATCH_PLATFORM');
     if(!initialized && !(prepared=input(record,owner,children,force,methodName,start,end,partial,null)))return fallback('TRANSFORM_BATCH_GUARD');
     if(prepared.count){
-      if(runtime.rust && prepared.sparse)({rustRows,compact}=runtime.runSparse(prepared));
+      if(runtime.rust && prepared.sparse)({rustRows,compact,basisOnly}=runtime.runSparse(prepared));
       else if(runtime.rust && runtime.runAutomatic && prepared.allAutomatic && prepared.pivotFree){
         basisOnly=runtime.runAutomatic(prepared);compact=true;
       }

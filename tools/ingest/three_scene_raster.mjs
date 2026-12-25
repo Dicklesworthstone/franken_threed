@@ -59,7 +59,7 @@ export function createThreeSceneRaster(three,{stencilAttachment=false,fail}={}){
   }
   // Native programs need the complete pipeline state rather than the core's
   // compact material defaults. Both routes use the same blend/bias/stencil map.
-  describe.program=(m,{mrt=null,textures=null,topology='triangles',reversedDepthBuffer=false}={})=>{
+  describe.program=(m,{mrt=null,textures=null,topology='triangles',reversedDepthBuffer=false,compatibilityMode=false}={})=>{
     if(![three.FrontSide,three.BackSide,three.DoubleSide].includes(m.side)||!DEPTH[m.depthFunc])
       fail('MATERIAL','Unsupported native side/depth state');
     for(const key of ['transparent','depthWrite','depthTest','colorWrite','alphaToCoverage'])
@@ -79,7 +79,9 @@ export function createThreeSceneRaster(three,{stencilAttachment=false,fail}={}){
     if(mrt&&textures){
       // The source render context controls attachment blending; material MRT
       // nodes override shader outputs without replacing that context.
-      state.colorBlends=textures.map(texture=>{
+      if(compatibilityMode)
+        three.warnOnce('WebGPURenderer: Multiple Render Targets (MRT) blending configuration is not fully supported in compatibility mode. The material blending will be used for all render targets.');
+      state.colorBlends=compatibilityMode?Array(textures.length).fill(state.blend):textures.map(texture=>{
         const mode=mrt.getBlendMode(texture.name);
         if(mode.blending===three.MaterialBlending)return state.blend;
         const mapped=describe({...m,...mode,transparent:true,premultipliedAlpha:mode.premultipliedAlpha===true},topology);

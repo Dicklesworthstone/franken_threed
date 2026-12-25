@@ -20,7 +20,11 @@ function fixture(t, {bundles = false} = {}) {
   const allocate = device.createBuffer;
   device.createBuffer = descriptor => {
     const buffer = allocate(descriptor);
-    if (descriptor.usage & 1) buffer.mapAsync = async () => { maps.push(buffer); if (device.mapError) throw device.mapError; };
+    if (descriptor.usage & 1) buffer.mapAsync = async () => {
+      maps.push(buffer);
+      if (device.mapError) throw device.mapError;
+      if (device.delayMap) await device.delayMap();
+    };
     return buffer;
   };
   const encode = device.createCommandEncoder;
@@ -156,6 +160,32 @@ test('source BundleGroup flags warn and do not open their own GPU queries', asyn
   assert.equal(f.querySets.length, 0);
   assert.ok(warnings.some(message => message.includes('Occlusion queries can not be recorded into render bundles')));
   assert.ok(f.device.passes.some(pass => pass.draws.length));
+});
+
+test('a pipelined waitForGPU completes before a later occlusion map is ready', async t => {
+  const f = fixture(t), release = [], completed = [];
+  await f.renderer.init(); await render(f);
+  f.device.delayMap = () => new Promise(resolve => release.push(resolve));
+  const waits = [];
+  try {
+    for (const index of [1, 2]) {
+      waits.push(render(f).then(() => completed.push(index)));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(release.length, index);
+    }
+    assert.deepEqual(completed, []);
+    release[0]();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(completed, [1]);
+    assert.equal(f.querySets[0].destroyed, true);
+    assert.ok(!f.querySets[1].destroyed);
+  } finally {
+    for (const finish of release) finish();
+    await Promise.all(waits);
+  }
+  assert.deepEqual(completed, [1, 2]);
+  assert.equal(f.querySets[1].destroyed, true);
+  assert.ok(!f.querySets[2].destroyed, 'most recent queries wait for the next source frame');
 });
 
 test('a failed asynchronous query map rejects waitForGPU and releases owned query resources', async t => {

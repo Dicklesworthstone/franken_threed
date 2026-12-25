@@ -136,7 +136,8 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
           state.action = null;
           // Native readback submits before returning its mapping promise. No
           // await here: the next render/copy can submit while mapping is pending.
-          const result = action();
+          const submission = {};
+          const result = action(submission);
           if (result && typeof result.then === 'function') {
             Promise.resolve(result).catch(() => {});
             if (!readback) fail('TRANSFER', 'Target transfer submission must be synchronous');
@@ -146,7 +147,22 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
           // results: a stalled fence must not retain them after cancellation
           // has released this request's byte reservation.
           const ready = readback ? Promise.resolve(result).then(value => { if (!state.done) state.value = value; }) : result;
-          const completion = Promise.all([ready, ...entries.flatMap(entry => [entry.validation, entry.storage?.whenIdle()])]);
+          // A depth copy already captured the queue position to retire its
+          // uniform. Capture a color copy after any generated mips. Never
+          // share across requests, even between the same two targets.
+          const device = renderer._device;
+          if (submission.fence === undefined && result === true && entries.length > 1 && device) {
+            let done;
+            submission.fence = {device, get done() {
+              try { return done ??= Promise.resolve(device.queue.onSubmittedWorkDone()); }
+              catch (error) { return done = Promise.reject(error); }
+            }};
+          }
+          // Empty regions and a depth encode which failed before issue have
+          // validation outcomes, but no new queue position to acknowledge.
+          const unissued = result === false || submission.fence === null;
+          const completion = Promise.all([ready, ...entries.flatMap(entry => [entry.validation,
+            unissued ? entry.storage?.validation : entry.storage?.whenIdle(submission.fence)])]);
           return completion.then(([value]) => value);
         },
         resolve(result) { Promise.resolve(result).then(value => {
@@ -217,7 +233,11 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
             plan.sourceFace === plan.face)
           fail('TRANSFER', 'Depth copies cannot read and write the same depth subresource');
         const copyOptions = Object.freeze({...value, width: plan.width, height: plan.height});
-        return schedule(from === to ? [from] : [from, to], signal, 0, () => () => renderer._targets.copyDepth(from, to, copyOptions));
+        // An alias can have no color residency of its own. The underlying
+        // depth owners still have validation, lifetime and retirement work.
+        const entries = [...new Set([from, to, fromDepth, toDepth])];
+        return schedule(entries, signal, 0, () => submission =>
+          renderer._targets.copyDepth(from, to, copyOptions, submission));
       } catch (error) { return Promise.reject(error); }
     },
     copyColor(source, destination, supplied = {}) {

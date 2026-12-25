@@ -97,6 +97,37 @@ function temporalPipeline(t, f, feedback = false) {
   return {pass, effect, denoise, pipeline};
 }
 
+test('compatibility MRT uses material blending on all outputs without inspecting ignored blend modes', async t => {
+  const f = fixture(t);
+  f.device.features = new Set();
+  await f.renderer.init();
+  assert.equal(f.renderer.backend.compatibilityMode, true);
+  const previous = T.getConsoleFunction(), warnings = [];
+  T.setConsoleFunction((level, message) => { if (level === 'warn' && message.includes('MRT')) warnings.push(message); });
+  t.after(() => T.setConsoleFunction(previous));
+  f.material.transparent = true; f.material.opacity = .5;
+  const pass = N.pass(f.scene, f.camera), normal = pass.getTextureNode('normal');
+  const mrt = N.mrt({output: N.output, normal: N.normalView});
+  mrt.getBlendMode = () => { throw Error('r186 does not consult MRT blend modes in compatibility mode'); };
+  pass.setMRT(mrt);
+  const pipeline = new T.RenderPipeline(f.renderer, N.vec4(pass.getTextureNode().rgb.add(normal.rgb), 1));
+  t.after(() => { pipeline.dispose(); pass.dispose(); });
+  for (let frame = 0; frame < 2; frame++) {
+    f.renderer._nodes.nodeFrame.update();
+    pipeline.render();
+    await f.renderer.waitForGPU();
+  }
+  const draws = nativeDraws(f.device).filter(draw => draw.pipeline.fragment.targets.length === 2);
+  assert.equal(draws.length, 2);
+  for (const draw of draws) {
+    const [primary, auxiliary] = draw.pipeline.fragment.targets;
+    assert.equal(primary.blend.color.srcFactor, 'src-alpha');
+    assert.deepEqual(auxiliary.blend, primary.blend);
+  }
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /material blending will be used for all render targets/);
+});
+
 test('queued RTT automatic size and resolution changes retain source output generations', async t => {
   const f = fixture(t); await f.renderer.init();
   const value = N.uniform(.125).setName('queuedRttValue'), node = N.rtt(N.vec4(value, value, value, 1));
@@ -891,8 +922,11 @@ test('default antialiased scene passes retain four depth samples and source dept
     {samples: 4, primarySamples: 1, isMSAA: true});
 });
 
-test('depth texture replacements recompile the source graph when the primary sample count changes', async t => {
-  const f = fixture(t); await f.renderer.init();
+for (const core of [true, false])
+test(`depth texture replacements recompile the source graph when the primary sample count changes (core=${core})`, async t => {
+  const f = fixture(t);
+  f.device.features = new Set(core ? ['core-features-and-limits'] : []);
+  await f.renderer.init();
   const targets = [0, 4].map(samples => new T.RenderTarget(64, 48,
     {samples, depthTexture: new T.DepthTexture(64, 48, T.FloatType)}));
   for (const target of targets) {
@@ -905,9 +939,15 @@ test('depth texture replacements recompile the source graph when the primary sam
   quad.render(f.renderer); await drain(f.renderer);
   depth.value = targets[1].depthTexture;
   quad.render(f.renderer); await drain(f.renderer);
-  const outputs = nativeDraws(f.device).slice(-2);
-  assert.match(shader(outputs[0]), /texture_depth_2d/);
-  assert.match(shader(outputs[1]), /texture_depth_multisampled_2d/);
+  const outputs = nativeDraws(f.device).filter(draw => textures(draw).some(view => view.texture.format.startsWith('depth')));
+  assert.equal(outputs.length, 2);
+  assert.match(shader(outputs[0]), core ? /texture_depth_2d/ : /texture_2d<f32>/);
+  assert.match(shader(outputs[1]), core ? /texture_depth_multisampled_2d/ : /texture_multisampled_2d<f32>/);
+  for (const [i, output] of outputs.entries()) {
+    const entries = [...output.groups.values()].flatMap(({group}) => group.layout.entries);
+    const views = entries.filter(e => e.texture).map(e => e.texture);
+    assert.deepEqual(views, [{sampleType: core ? 'depth' : 'unfilterable-float', viewDimension: '2d', multisampled: i === 1}]);
+  }
   assert.deepEqual(outputs.map(draw => textures(draw).find(view => view.texture.format.startsWith('depth')).texture.sampleCount), [1, 4]);
 });
 

@@ -124,6 +124,61 @@ test(`${type}: masked shadow includes base and alpha maps, excludes unrelated ma
   await b.whenIdle();clean(h,b);
 });
 
+for(const shadows of [false,true])
+test(`fixed skinning publishes the shared r186 palette and texture at draw time (shadows=${shadows})`,async()=>{
+  const {WebGLObjects}=await import(pathToFileURL(path.join(root,'src/renderers/webgl/WebGLObjects.js')).href);
+  const h=setup('MeshLambertMaterial','skin'),ref=setup('MeshLambertMaterial','skin');
+  if(shadows)shadow(h);
+  const other=h.mesh.clone(false),peer=ref.mesh.clone(false);
+  h.scene.add(other);ref.scene.add(peer);
+  const info={render:{frame:0}},objects=WebGLObjects(null,{get:(_,g)=>g,update(){}},null,null,info);
+  const a=h.mesh.skeleton,z=ref.mesh.skeleton;
+  const trace=s=>{
+    const update=s.update,events=[];
+    s.update=function(){events.push(this.boneTexture?.version??null);return update.call(this);};
+    return events;
+  };
+  const got=trace(a),want=trace(z);
+  const b=await createGpuThreeScene(h.d,h.scene,options(h,shadows?{shadow:{maxBytes:256*1024}}:{}));
+  assert.equal(a.boneTexture,null);assert.deepEqual(got,[]);
+  for(const x of [.125,-.5,.75]){
+    const texture=a.boneTexture;
+    a.bones[0].position.x=z.bones[0].position.x=x;
+    ref.scene.updateMatrixWorld();
+    // WebGLRenderer increments the frame between projection and shadow draws.
+    objects.update(ref.mesh);objects.update(peer);info.render.frame++;
+    if(shadows){objects.update(ref.mesh);objects.update(peer);}
+    if(!z.boneTexture)z.computeBoneTexture();
+    b.render(h.camera,frame());
+    assert.deepEqual(got,want);
+    assert.deepEqual(a.boneMatrices,z.boneMatrices);
+    assert.equal(a.boneTexture.image.data,a.boneMatrices);
+    assert.equal(a.boneTexture.version,z.boneTexture.version);
+    if(texture)assert.equal(a.boneTexture,texture);
+  }
+  h.mesh.visible=other.visible=false;a.bones[0].position.x=9;
+  b.render(h.camera,frame());assert.deepEqual(got,want);assert.deepEqual(a.boneMatrices,z.boneMatrices);
+  await b.whenIdle();clean(h,b);a.dispose();z.dispose();
+});
+
+test('native fixed deformation keeps its own pose without WebGL palette or texture effects',async()=>{
+  const h=setup('MeshLambertMaterial','skin'),s=h.mesh.skeleton;
+  const b=await createGpuThreeScene(h.d,h.scene,options(h,{sourceAttributeCallbacks:false}));
+  s.bones[0].position.x=.25;b.render(h.camera,frame());
+  assert.ok(s.boneMatrices.every(x=>x===0));assert.equal(s.boneTexture,null);
+  assert.ok(colors(h.d).length&&h.d.computes.length);
+  await b.whenIdle();clean(h,b);
+});
+
+test('fixed projection updates invisible material skeletons without creating unused WebGL textures',async()=>{
+  const h=setup('MeshLambertMaterial','skin'),s=h.mesh.skeleton;
+  h.material.visible=false;
+  const b=await createGpuThreeScene(h.d,h.scene,options(h));
+  s.bones[0].position.x=.25;b.render(h.camera,frame());
+  assert.equal(s.boneMatrices[12],.25);assert.equal(s.boneTexture,null);
+  await b.whenIdle();clean(h,b);
+});
+
 for(const kind of ['morph','skin'])
 test(`${kind}: alpha UV3 is captured with the deformed surface and shared by color and shadows`,async()=>{
   const h=setup('MeshLambertMaterial',kind),a=h.texture(3);h.material.alphaMap=a;h.material.map=h.texture(1);h.material.alphaTest=.5;shadow(h);

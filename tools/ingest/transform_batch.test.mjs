@@ -325,7 +325,7 @@ test('generated shared Rust transform export matches pinned source with synchron
   // Older packages ignore it and still send the entire world matrix.
   const sharedBytes=into?.length===4?72:replyBytes;
   const dense=bases?[4003*56,0,4003*72]:[4003*(compact?88:408),128,4003*(compact?sharedBytes:408)];
-  const single=compact?[88,128,sharedBytes]:[408,128,408];
+  const single=bases?[56,0,72]:compact?[88,128,sharedBytes]:[408,128,408];
   assert.deepEqual(transfers,[dense,single,single,dense]);
   if(into){
     assert.equal(storage.size,1,'one private packet serves dense and sparse transactions');
@@ -352,7 +352,36 @@ test('generated shared Rust transform export matches pinned source with synchron
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   assert.equal(transfers.length,4);assert.equal(api.diagnostics(scene).repairedMatrixCells,1);
   if(bases){
-    assert.equal(api.diagnostics(scene).rustIdentityBasisObjects,8006);
+    assert.equal(api.diagnostics(scene).rustIdentityBasisObjects,8008);
+    const sparse=new api.Scene(),oracle=new reference.Scene();
+    for(const [root,types]of [[sparse,api],[oracle,reference]]){
+      root.add(group(types,5),group(types,5));
+      root.updateMatrixWorld();
+    }
+    function edited(change,...expected){
+      const start=transfers.length;
+      for(const root of [sparse,oracle]){
+        change(...root.children);root.updateMatrixWorld();
+      }
+      same(sparse,oracle);
+      assert.deepEqual(transfers.slice(start),expected);
+    }
+    edited((a,b)=>{
+      a.matrixWorld.elements[12]=55; // overwritten from the unchanged parent cache
+      a.children[2].rotation.x+=.04;b.children[4].rotation.y+=.02;
+    },[2*56,0,2*72]);
+    assert.equal(api.diagnostics(sparse).repairedMatrixCells,1);
+    edited((a,b)=>{a.position.x=b.position.x=2;},[12*88,128,12*replyBytes]);
+    const pair=(a,b)=>{a.children[0].position.x+=1;b.children[0].position.x-=1;};
+    edited(pair,[2*88,128,2*replyBytes]);
+    edited((a,b)=>{b.position.y=1;},[6*88,128,6*replyBytes]);
+    edited(pair,[3*408,128,3*408]);
+    assert.equal(api.diagnostics(sparse).rustParentRows,1);
+    // The second parent's packet index is now zero, not its preorder slot.
+    edited((a,b)=>{b.position.set(0,0,0);},[6*56,0,6*72]);
+    edited((a,b)=>{b.children[4].position.z=-0;},[88,128,replyBytes]);
+    edited((a,b)=>{b.children[3].scale.x=-0;},[56,0,0],[88,128,replyBytes]);
+    assert.equal(api.diagnostics(sparse).fallbackCalls,0);
     const short=new ArrayBuffer(64);
     new Uint8Array(short).fill(19);
     assert.equal(bases(new Float64Array([0,0,0,1,1,1,1]),short),undefined);

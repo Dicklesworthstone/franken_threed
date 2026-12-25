@@ -218,7 +218,9 @@ test('unsupported devices and disabled tracking submit the same draws without qu
     assert.equal(f.renderer.info.render.timestamp, 0);
     assert.equal(f.querySets.length, 0);
     assert.ok(f.device.passes.some(pass => pass.draws.length));
-    assert.equal(f.renderer.backend.hasTimestamp, options.supported !== false);
+    assert.equal(f.renderer.backend.hasTimestamp, true, 'the r186 WebGPU backend exposes the timestamp API');
+    assert.equal(f.renderer.hasFeature('timestamp-query'), options.supported !== false);
+    assert.equal(f.renderer.backend.trackTimestamp, false);
     if (options.enabled === false) {
       f.renderer.backend.trackTimestamp = true;
       f.renderer.render(f.scene, f.camera);

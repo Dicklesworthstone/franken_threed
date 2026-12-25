@@ -179,6 +179,27 @@ function fixedPackets(device) {
     });
 }
 
+for (const limit of ['maxStorageBuffersInVertexStage', 'maxStorageBuffersInFragmentStage', 'maxStorageBuffersPerShaderStage'])
+test(`fixed draws preserve both frames using dynamic uniforms when ${limit} is zero`, async t => {
+  const f = fixture(t, 'fixed', runtime);
+  f.device.limits[limit] = 0;
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  f.tint.setRGB(...colors[1]);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const packets = fixedPackets(f.device);
+  assert.deepEqual(packets.map(p => p.color), [colors[0], colors[0], colors[1], colors[1]]);
+  for (const {draw} of packets) {
+    const {group, offsets} = draw.groups.get(0);
+    const binding = group.layout.entries.find(e => e.binding === 0).buffer;
+    assert.equal(binding.type, 'uniform');
+    assert.equal(binding.hasDynamicOffset, true);
+    assert.equal(offsets.length, 1);
+  }
+  assert.equal(f.renderer.info.f3d.rustCore.runReservations, 1);
+});
+
 for (const kind of ['MeshBasicMaterial', 'MeshBasicNodeMaterial']) for (const warm of [false, true])
 test(`${kind} ${warm ? 'precompiled' : 'cold'} material draws execute Rust allocation and retain each frame`, async t => {
   const wasm = await runtime(), f = fixture(t, 'fixed', async () => wasm);
