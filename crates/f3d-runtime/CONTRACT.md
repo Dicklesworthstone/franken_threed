@@ -14,6 +14,13 @@ guards. The JavaScript adapters publish successful results to the existing
 public objects. They retain the source path on refusal. The generated
 binding itself is excluded from generic numeric rewriting.
 
+`f3d_euler_quaternions_into` consumes each guarded row as six browser
+half-angle cosines and sines followed by the pinned switch index. The host
+computes the source Euler expressions in Number order. Rust `f3d-math`
+assembles four doubles per quaternion, then the binding copies the complete
+reply into private JS storage. No trig import runs inside the Rust loop.
+Without this export the adapter uses the generated source kernel.
+
 `f3d_update_automatic_transforms` accepts a complete, dense, pivot-free batch
 with local and world updates enabled for every row. It returns 32 owned
 doubles per row. The adapter checks the entire result before publishing.

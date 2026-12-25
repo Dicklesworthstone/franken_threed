@@ -329,6 +329,45 @@ pub fn f3d_marching_cubes_field_windows(
     )
 }
 
+/// The adapter proved both live windows contain only positive zero. Rebuild
+/// those exact inputs locally, bounded by the grid and private reply storage.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn f3d_marching_cubes_cleared_field_into(
+    field_len: u32,
+    palette_len: u32,
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+    storage: js_sys::ArrayBuffer,
+) -> Result<js_sys::Float32Array, wasm_bindgen::JsValue> {
+    if !(1..=256).contains(&size) {
+        return Err(wasm_bindgen::JsValue::from_str("invalid field size"));
+    }
+    let points = size.pow(3);
+    if field_base.saturating_add(field_len) > points
+        || palette_base.saturating_add(palette_len) > 3 * points
+        || field_len + palette_len > storage.byte_length() / 4
+    {
+        return Err(wasm_bindgen::JsValue::from_str("invalid cleared windows"));
+    }
+    f3d_marching_cubes_field_into(
+        vec![0.0; field_len as usize],
+        vec![0.0; palette_len as usize],
+        size,
+        balls,
+        planes,
+        field_base,
+        palette_base,
+        max_iterations,
+        Some(storage),
+    )
+}
+
 /// Fill a compiler-private JS buffer after both windows have succeeded. Create
 /// the exact-length view here so no caller-owned typed array receives a Wasm
 /// memory view. The public grids remain separate until host validation.
