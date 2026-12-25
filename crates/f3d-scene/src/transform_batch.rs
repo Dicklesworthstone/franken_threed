@@ -144,6 +144,40 @@ fn append_basis(output: &mut Vec<f64>, local: &Matrix4) {
     }
 }
 
+// Each identity dot product adds three signed zeros. A nonfinite value or
+// negative zero requires the complete multiplication and world matrix check.
+fn identity_preserves(local: &Matrix4) -> bool {
+    local
+        .elements
+        .iter()
+        .all(|x| x.is_finite() && x.to_bits() != (-0.0f64).to_bits())
+}
+
+/// Compose only the local bases of automatic rows. The host must prove the
+/// identity ancestors and the omitted translations. Each input is XYZW, XYZ
+/// (quaternion, scale). A refusal requires the ordinary transform packet.
+pub fn automatic_identity_bases(state: &[f64]) -> Option<Vec<f64>> {
+    let rows = state.chunks_exact(7);
+    if !rows.remainder().is_empty() {
+        return None;
+    }
+    let mut output = Vec::new();
+    output.try_reserve_exact(rows.len().checked_mul(9)?).ok()?;
+    for row in rows {
+        let mut local = Matrix4::identity();
+        local.compose(
+            &Vector3::zero(),
+            &Quaternion::new(row[0], row[1], row[2], row[3]),
+            &Vector3::new(row[4], row[5], row[6]),
+        );
+        if !identity_preserves(&local) {
+            return None;
+        }
+        append_basis(&mut output, &local);
+    }
+    Some(output)
+}
+
 fn automatic_matrices(
     state: &[f64],
     parent: &[f64],
@@ -164,13 +198,7 @@ fn automatic_matrices(
         output.try_reserve_exact(count * 9).map_err(too_large)?;
         for row in state.chunks_exact(STRIDE) {
             let local = compose(row);
-            // Each dot product adds three signed zeros to the original
-            // element. Nonfinite inputs and -0 require the actual multiply.
-            if local
-                .elements
-                .iter()
-                .any(|x| !x.is_finite() || x.to_bits() == (-0.0f64).to_bits())
-            {
+            if !identity_preserves(&local) {
                 break;
             }
             append_basis(&mut output, &local);
@@ -397,6 +425,29 @@ mod tests {
                     assert_eq!(bits(&row[13..45]), bits(&matrices[i * 32..(i + 1) * 32]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn basis_inputs_preserve_signed_cells_or_refuse_before_reply() {
+        let mut rows = [
+            [0., 0., 0., 1., 1., 1., 1.],
+            [0.6, -0.2, 0.1, 0.75, -2., 0.3, 1.2],
+        ];
+        let mut full = Vec::new();
+        for row in &rows {
+            full.extend_from_slice(&[1., 0., 2.]);
+            full.extend_from_slice(row);
+            full.push(-1.);
+        }
+        let reference =
+            update_automatic_transform_packet(&full, &Matrix4::identity().elements).unwrap();
+        let packet = automatic_identity_bases(rows.as_flattened()).unwrap();
+        assert_eq!(bits(&packet), bits(&reference));
+        assert!(automatic_identity_bases(&rows.as_flattened()[..13]).is_none());
+        for value in [-0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            rows[1] = [0., 0., 0., 1., value, 1., 1.];
+            assert!(automatic_identity_bases(rows.as_flattened()).is_none());
         }
     }
 

@@ -178,6 +178,70 @@ pub fn marching_cubes_field_windows(
     palette_base: u32,
     max_iterations: u32,
 ) -> Result<(Vec<f32>, Vec<f32>), MarchingCubesError> {
+    fill_windows(
+        &mut field,
+        &mut palette,
+        size,
+        balls,
+        planes,
+        field_base,
+        palette_base,
+        max_iterations,
+    )?;
+    Ok((field, palette))
+}
+
+/// Fill the checked public windows in the private grid consumed by an adjacent
+/// polygonizer. Without vertex colors only the palette window is needed.
+///
+/// # Errors
+/// Rejects grids outside 1..=128, invalid windows and any failed addition.
+pub fn marching_cubes_cleared_grid(
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field: Range<usize>,
+    palette: Range<usize>,
+    colors: bool,
+    max_iterations: u32,
+) -> Result<(Vec<f32>, Vec<f32>), MarchingCubesError> {
+    if !(1..=128).contains(&size) {
+        return Err(MarchingCubesError::Size(size));
+    }
+    let points = (size as usize).pow(3);
+    if field.start > field.end || field.end > points {
+        return Err(MarchingCubesError::Window("field"));
+    }
+    if palette.start > palette.end || palette.end > 3 * points {
+        return Err(MarchingCubesError::Window("palette"));
+    }
+    let mut rgb = vec![0.0; if colors { 3 * points } else { palette.len() }];
+    let mut samples = vec![0.0; points];
+    let start = if colors { palette.start } else { 0 };
+    fill_windows(
+        &mut samples[field.clone()],
+        &mut rgb[start..start + palette.len()],
+        size,
+        balls,
+        planes,
+        field.start as u32,
+        palette.start as u32,
+        max_iterations,
+    )?;
+    Ok((samples, rgb))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_windows(
+    field: &mut [f32],
+    palette: &mut [f32],
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+) -> Result<(), MarchingCubesError> {
     if !(1..=256).contains(&size) {
         return Err(MarchingCubesError::Size(size));
     }
@@ -247,29 +311,23 @@ pub fn marching_cubes_field_windows(
                     let val = strength / (0.000001 + fx * fx + fy2 + fz2) - subtract;
                     if val > 0.0 {
                         let index = y_offset + x;
-                        add_to_window(&mut field, field_base, index, val * sign, "field")?;
+                        add_to_window(field, field_base, index, val * sign, "field")?;
                         let dx = x as f64 - xs;
                         let dy = y as f64 - ys;
                         let dz = z as f64 - zs;
                         let ratio = (dx * dx + dy * dy + dz * dz).sqrt() / radius;
                         let contrib =
                             1.0 - ratio * ratio * ratio * (ratio * (ratio * 6.0 - 15.0) + 10.0);
+                        add_to_window(palette, palette_base, index * 3, red * contrib, "palette")?;
                         add_to_window(
-                            &mut palette,
-                            palette_base,
-                            index * 3,
-                            red * contrib,
-                            "palette",
-                        )?;
-                        add_to_window(
-                            &mut palette,
+                            palette,
                             palette_base,
                             index * 3 + 1,
                             green * contrib,
                             "palette",
                         )?;
                         add_to_window(
-                            &mut palette,
+                            palette,
                             palette_base,
                             index * 3 + 2,
                             blue * contrib,
@@ -308,7 +366,7 @@ pub fn marching_cubes_field_windows(
                         } else {
                             (size2 * coordinate + row * size) + column
                         };
-                        add_to_window(&mut field, field_base, index, val, "field")?;
+                        add_to_window(field, field_base, index, val, "field")?;
                     }
                 }
             }
@@ -316,7 +374,7 @@ pub fn marching_cubes_field_windows(
         }
     }
 
-    Ok((field, palette))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -337,6 +395,28 @@ mod tests {
             1_000_000,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn adjacent_update_owns_the_grid_but_only_writes_admitted_windows() {
+        let balls = [0.5, 0.5, 0.5, 0.8, 8.0, 0.2, 0.4, 0.6];
+        let full = run(8, &balls, &[]);
+        for colors in [false, true] {
+            let (field, rgb) =
+                marching_cubes_cleared_grid(8, &balls, &[], 64..448, 192..1344, colors, 1_000_000)
+                    .unwrap();
+            assert_eq!(field, full[..512]);
+            let palette = &full[512..];
+            assert_eq!(rgb, if colors { palette } else { &palette[192..1344] });
+            assert_eq!(
+                marching_cubes_cleared_grid(8, &balls, &[], 0..3, 0..1536, colors, 1_000_000),
+                Err(MarchingCubesError::Window("field"))
+            );
+            assert_eq!(
+                marching_cubes_cleared_grid(8, &balls, &[], 0..512, 0..4, colors, 1_000_000),
+                Err(MarchingCubesError::Window("palette"))
+            );
+        }
     }
 
     #[test]
