@@ -587,7 +587,8 @@ function buildHarnessScript(mode) {
         const stats = observedRenderer?.info.f3d?.marchingCubesDiagnostics?.(mesh);
         if (!stats) return;
         const read = ({wasmCalls, rustWasmCalls, fallbackCalls}) => ({wasmCalls, rustWasmCalls, fallbackCalls});
-        return {grid: read(stats), batch: read(stats.ballLoops)};
+        return {grid: read(stats), batch: read(stats.ballLoops),
+          reused: stats.rustGridReuses, direct: stats.ballLoops.rustDirectPublications};
       };
       const beforeExports = publications();
       // Hash entire allocations, including the GPU-visible tail beyond drawRange.
@@ -1310,9 +1311,11 @@ try {
   assert.equal(origSummary.routed, true, 'H2 must route WebGLRenderer to new WebGPU backend');
   assert.equal(refSweep.runtimeInstances, 0);
   assert.equal(liveSweep.runtimeInstances, rustPackage ? 1 : 0);
-  const deviceTask = rustPackage && WebAssembly.Module.exports(new WebAssembly.Module(
+  const exports = rustPackage ? WebAssembly.Module.exports(new WebAssembly.Module(
     fs.readFileSync(path.join(rustPackage, 'f3d_runtime_bg.wasm'))
-  )).some(entry => entry.kind === 'function' && entry.name === 'f3d_request_device');
+  )) : [];
+  const exported = name => exports.some(entry => entry.kind === 'function' && entry.name === name);
+  const deviceTask = exported('f3d_request_device');
   if (deviceTask) {
     assert.equal(liveSweep.devicePreparation, 'rust-wasm-asupersync');
     assert.equal(origSummary.newDevicePreparation, liveSweep.devicePreparation);
@@ -1340,6 +1343,11 @@ try {
       assert.equal(now.rustWasmCalls - prior.rustWasmCalls, rustPackage ? calls : 0, control + ' ' + stage);
       assert.equal(now.fallbackCalls, prior.fallbackCalls, control + ' ' + stage);
     }
+    const batches = publications.batch.wasmCalls - previousCalls.batch.wasmCalls;
+    if (exported('f3d_marching_cubes_begin_step'))
+      assert.equal(publications.reused - previousCalls.reused, batches, control + ' grid reuse');
+    if (exported('f3d_marching_cubes_begin_step_into'))
+      assert.equal(publications.direct - previousCalls.direct, batches, control + ' direct publication');
     previousCalls = publications;
   }
   const legacy = ['ToonShader1', 'ToonShader2', 'ToonShaderDotted', 'ToonShaderHatching'];

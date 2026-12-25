@@ -31,7 +31,7 @@ const select = (value, allowed) => {
 const manualScopes = process.env.F3D_PASS_SHADOW_UPDATES
   ? select(process.env.F3D_PASS_SHADOW_UPDATES, ['renderer', 'light']) : [];
 const kinds = manualScopes.length ? ['instanced'] : select(process.env.F3D_PASS_SHADOW_KINDS,
-  ['instanced', 'skinned', 'morph', 'line', 'segments', 'loop', 'wireframe']);
+  ['instanced', 'skinned', 'morph', 'line', 'segments', 'loop', 'wireframe', 'points']);
 const effects = manualScopes.length ? ['ssaa'] : select(process.env.F3D_PASS_SHADOW_EFFECTS, ['ssaa', 'taa']);
 const maps = manualScopes.length ? ['basic'] : select(process.env.F3D_PASS_SHADOW_MAPS, ['basic', 'vsm']);
 const three = pathToFileURL(path.join(upstream, 'build/three.module.js')).href;
@@ -122,7 +122,13 @@ async function capture(mode) {
           const makeCaster = offscreen => {
             const color = offscreen ? 0x80b461 : 0xd16b33;
             let geometry, material;
-            if (['line', 'segments', 'loop'].includes(kind)) {
+            if (kind === 'points') {
+              // Use the wireframe grid's vertices once each. Its spacing
+              // leaves a measurable interior even for one-texel depth points.
+              geometry = new T.PlaneGeometry(.8, 1, 32, 32);
+              geometry.setIndex(null);
+              material = new T.PointsMaterial({color, size: 1});
+            } else if (['line', 'segments', 'loop'].includes(kind)) {
               // Dense parallel strokes make a shadow interior rather than
               // measuring only one-pixel rasterization boundary choices.
               const positions = [], rows = 48;
@@ -139,6 +145,7 @@ async function capture(mode) {
             }
             let mesh, tip = null;
             if (kind === 'instanced') mesh = new T.InstancedMesh(geometry, material, 2);
+            else if (kind === 'points') mesh = new T.Points(geometry, material);
             else if (kind === 'line') mesh = new T.Line(geometry, material);
             else if (kind === 'segments') mesh = new T.LineSegments(geometry, material);
             else if (kind === 'loop') mesh = new T.LineLoop(geometry, material);

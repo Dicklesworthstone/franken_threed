@@ -38,6 +38,7 @@ export const nativeInspectorTimestampScenarios = {
     check(inspector.getRenderer() === renderer, 'Inspector must attach to the exercised renderer');
     backend.trackTimestamp = true;
     const passCounts = {render: 0, compute: 0}, beginPasses = {};
+    const computeDispatches = [];
     const queryStarts = new WeakMap(), repeatedEnds = {render: 0, compute: 0};
     for (const [type, method] of [['render', 'beginRenderPass'], ['compute', 'beginComputePass']]) {
       const beginPass = beginPasses[method] = GPUCommandEncoder.prototype[method];
@@ -61,7 +62,16 @@ export const nativeInspectorTimestampScenarios = {
           }
           passCounts[type]++;
         }
-        return beginPass.call(this, descriptor);
+        const pass = beginPass.call(this, descriptor);
+        if (type === 'compute' && writes) {
+          const slot = computeDispatches.push(0) - 1, dispatch = pass.dispatchWorkgroups;
+          pass.dispatchWorkgroups = function (...args) {
+            const result = Reflect.apply(dispatch, this, args);
+            computeDispatches[slot]++;
+            return result;
+          };
+        }
+        return pass;
       };
     }
 
@@ -92,7 +102,7 @@ export const nativeInspectorTimestampScenarios = {
       check(renderer.info.frame === frame, 'Logical timestamp frame must not advance on background RAF');
       inspector.begin();
       try {
-        // The native grouped call uses two real passes sharing one query pair.
+        // The grouped call dispatches two kernels inside one timestamped pass.
         // It must retain one Inspector UID while the later call gets its own.
         mesh.position.x = ((frame % 5) - 2) / 16;
         renderer.compute([kernel, kernel]);
@@ -110,11 +120,11 @@ export const nativeInspectorTimestampScenarios = {
       for (const type of ['compute', 'render']) {
         check(passCounts[type] >= 2 * frame, `${type}: actual GPU passes must write timestamps for both calls`);
         if (type === 'compute') {
-          const native = backend.isF3DBackend === true;
-          check(passCounts.compute === frame * (native ? 3 : 2),
-            'Grouped compute must execute every real timestamped pass');
-          check(repeatedEnds.compute === (native ? frame : 0),
-            'Each native grouped compute call must rewrite its query end in a second real pass');
+          check(passCounts.compute === frame * 2 && repeatedEnds.compute === 0,
+            'Each compute call must start and end its own timestamped pass');
+          for (let i = resolvedThrough; i < frame; i++)
+            check(computeDispatches[i * 2] === 2 && computeDispatches[i * 2 + 1] === 1,
+              `Frame ${i + 1}: expected two grouped dispatches then one independent dispatch`);
         }
         const pending = type === 'render' ? renderer.resolveTimestampsAsync() : renderer.resolveTimestampsAsync(type);
         check(pending instanceof Promise, `${type}: timestamp resolution must remain asynchronous`);

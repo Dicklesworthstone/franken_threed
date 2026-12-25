@@ -9,7 +9,7 @@ import {buildApplication} from '../../../tools/ingest/build_application.mjs';
 import {launchChromeWebGpuSession} from './chrome_gpu_verify.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
-const DEFAULT_WASM_PKG = path.join(REPO_ROOT, 'out', 'browser-probe');
+const DEFAULT_WASM_PKG = process.env.F3D_TEST_RUNTIME_PACKAGE ?? path.join(REPO_ROOT, 'out', 'browser-probe');
 
 function serveDirectoryWithCors(rootDir) {
   const mime = {
@@ -96,7 +96,10 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
         });
 
         // Build 3-node scene graph inside compiled Rust f3d-scene::SceneState
-        const root = bridge.addNode(-1, [10, 0, 0], [0, 0, 0, 1], [1, 1, 1], 1.0);
+        let reads = 0;
+        const position = [0, 0, 0];
+        Object.defineProperty(position, 0, {get: () => 10 * ++reads});
+        const root = bridge.addNode(-1, position, [0, 0, 0, 1], [1, 1, 1], 1.0);
         const child = bridge.addNode(root, [0, 5, -2], [0, 0, 0, 1], [1, 1, 1], 0.5);
         const untouched = bridge.addNode(-1, [-4, 0, 0], [0, 0, 0, 1], [1, 1, 1], 1.0);
 
@@ -152,7 +155,7 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
 
         // Frame 2: mutate ONLY root -> Rust dirty-root bitset packs ONLY [root, child] (96 bytes), skipping untouched!
         bridge.beginFrame();
-        bridge.setTrs(root, [20, 0, 0], [0, 0, 0, 1], [1, 1, 1]);
+        bridge.setTrs(root, position, [0, 0, 0, 1], [1, 1, 1]);
         const f2Upload = bridge.flushDirtyTransformsToStaging();
         const readXform2 = device.createBuffer({ size: 96, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         const enc2 = device.createCommandEncoder();
@@ -181,6 +184,7 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
         return {
           hasRealWasmMemory,
           wasmMemoryBytes,
+          reads,
           f1Dirty: f1Upload.dirtyCount,
           f1Bytes: f1Upload.byteLength,
           f1Slots: f1Upload.dirtySlots,
@@ -203,6 +207,7 @@ test('LIVE compiled f3d_runtime_bg.wasm executes f3d-scene + f3d-gpu 3-frame sta
     const r = gpuRes.result;
     assert.equal(r.hasRealWasmMemory, true, 'must instantiate real WebAssembly.Memory');
     assert.ok(r.wasmMemoryBytes >= 65536);
+    assert.equal(r.reads, 2);
 
     // Frame 1: 3 dirty nodes packed into 144 bytes with child world translation (10, 5, -2)
     assert.equal(r.f1Dirty, 3);
