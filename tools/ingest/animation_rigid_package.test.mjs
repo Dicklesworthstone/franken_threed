@@ -12,9 +12,17 @@ async function fixture() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-rigid-package-")),
     tools = path.join(root, "tools");
   fs.mkdirSync(tools);
-  for (const name of ["build_animation.mjs", "animation_scene.mjs", "animation_rigid_geometry.mjs"])
+  for (const name of [
+    "build_animation.mjs", "animation_scene.mjs", "animation_rigid_geometry.mjs",
+    "animation_webgpu.mjs", "gpu_device_loss.mjs", "animation_root_motion.mjs",
+    "animation_markers.mjs", "animation_raster.mjs", "animation_dfg.mjs",
+    "animation_clipping.mjs", "animation_uv.mjs", "animation_render_bundles.mjs", "animation_lod.mjs",
+  ])
     fs.copyFileSync(new URL("./" + name, import.meta.url), path.join(tools, name));
   const sources = {
+    "animation_package_modules.mjs": `export * from ${JSON.stringify(import.meta.resolve("./animation_package_modules.mjs"))};`,
+    "animation_program_mesh.mjs": "export {};",
+    "gpu_buffer_geometry.mjs": "export function createGpuBufferGeometry(){} export function createGpuInstanceAttributes(){}",
     "animation_gltf.mjs":
       "export function decodeGltfAnimation(){return {format:'f3d-animation-v1',nodes:[],ignoredChannels:[]};}",
     "gltf_instancing.mjs":
@@ -25,8 +33,6 @@ async function fixture() {
       "export function createAnimationController(p){return p.controller;}",
     "animation_deformer.mjs":
       "export function createAnimationDeformer(){throw Error('CPU deformation is not under test');}",
-    "animation_webgpu.mjs":
-      "export function createGpuAnimationDeformer(){throw Error('Compute deformation is not under test');}",
     "animation_render.mjs":
       "export class AnimationRenderError extends Error{constructor(code,text){super(text);this.code=code;}} export function createGpuAnimationRenderer(d,o){return d.renderer(o);}",
     "animation_draw_order.mjs":
@@ -130,6 +136,8 @@ test("relocated GPU entry executes the real scene and shared buffer pool without
   fs.renameSync(built, out);
   fs.renameSync(f.tools, f.tools + "-retained");
   assert.equal(fs.existsSync(f.tools), false);
+  assert.deepEqual(fs.readFileSync(path.join(out, "gpu_device_loss.mjs")),
+    fs.readFileSync(new URL("./gpu_device_loss.mjs", import.meta.url)));
   const module = await import(pathToFileURL(path.join(out, "gpu_playback.mjs")).href);
   const pose = {
     nodeCount: 2,

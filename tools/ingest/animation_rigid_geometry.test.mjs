@@ -446,6 +446,33 @@ for (const mode of ["validation", "mapping", "completion", "loss"])
     await assert.rejects(pool.addMesh(geometry()));
     pool.dispose();
   });
+for (const fault of ["mapping", "first", "second"]) {
+  test(`rigid ${fault} failure retires without a sibling scope result`, async () => {
+    const d = device(), pool = createGpuRigidGeometryPool(d.d, pose());
+    const late = Promise.withResolvers(), error = new Error(fault);
+    if (fault === "mapping") {
+      const create = d.d.createBuffer;
+      d.d.createBuffer = desc => {
+        const buffer = create(desc);
+        buffer.getMappedRange = () => { throw error; };
+        return buffer;
+      };
+    }
+    d.holdScopes(() => d.pops.length === (fault === "first" ? 1 : fault === "second" ? 2 : 0)
+      ? Promise.resolve(error) : late.promise);
+    const failed = pool.addMesh(geometry()).catch(reason => reason);
+    await new Promise(resolve => setImmediate(resolve));
+    const beforeLate = [pool.failed, pool.bufferBytes, d.depth, d.buffers[0].destroyed];
+    late.resolve(null);
+    const reason = await failed;
+    assert.deepEqual(beforeLate, [true, 0, 0, 1]);
+    if (fault === "mapping") assert.equal(reason, error);
+    else assert.equal(reason.code, "ANIMATION_RIGID_DEVICE");
+    await assert.rejects(pool.whenIdle(), cause => cause === reason);
+    pool.dispose();
+    assert.equal(d.buffers[0].destroyed, 1);
+  });
+}
 test("loss races a never-settling allocation validation promise", async () => {
   const d = device(),
     pool = createGpuRigidGeometryPool(d.d, pose());

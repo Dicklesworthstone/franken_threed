@@ -729,7 +729,7 @@ function createThreeCompute(renderer, three) {
       const buffer = gpu.getBuffer(attribute);
       if (!buffer) fail('STORAGE', 'Compute must upload or produce this storage attribute before copying it');
       const task = copyComputeBufferToTarget(device, buffer, renderer._targets, destination, options,
-        {signal: renderer._targetLifetime.signal, sourceCompletion: () => Promise.all([gpu.whenIdle(), textureOwner.whenIdle()])});
+        {signal: renderer._targetLifetime.signal, sourceCompletion: fence => Promise.all([gpu.whenIdle(fence), textureOwner.whenIdle(fence)])});
       transfers.add(task);
       task.catch(error => { transferFailure ??= error; }).finally(() => transfers.delete(task)).catch(() => {});
       return task;

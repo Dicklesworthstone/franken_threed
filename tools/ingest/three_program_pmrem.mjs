@@ -24,6 +24,7 @@ import {threeProgramSources, threeProgramRaster, packThreeProgramUniforms, creat
 import {compileEsslProgram} from './essl_wgsl.mjs';
 import {createGpuProgramGeometry, programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
 import {animationDfgHalves} from './animation_dfg.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeProgramPMREMError extends Error {
   constructor(code, message) { super(`THREE_PMREM_${code}: ${message}`); this.name = 'ThreeProgramPMREMError'; this.code = 'THREE_PMREM_' + code; }
@@ -55,8 +56,32 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
   const host = createHost();
   const generator = new T.PMREMGenerator(host);
   const done = new Map(), outputs = new Map(), targets = new Map(), programs = new Map(), retired = [], cubes = new Map(), scenes = new Map();
-  let disposed = false, sampler = null, constant = null, mipper = null, capture = null, dfg = null, captureRoot = null;
+  let failure, stop, constant = null, mipper = null, capture = null, dfg = null, captureRoot = null;
   const residencies = new Map(), scenePipelines = new Map(), frustum = new T.Frustum(), projScreen = new T.Matrix4(), zVector = new T.Vector3();
+  const stopped = new Promise(resolve => { stop = resolve; });
+  const lost = info => dispose(new ThreeProgramPMREMError('DEVICE_LOST', info?.message ?? 'device lost'));
+  const deviceLoss = device.lost;
+  const unsubscribe = deviceLoss?.then && subscribeGpuDeviceLoss(deviceLoss, lost, lost);
+  const live = () => { if (failure) throw failure; };
+  const gpuError = error => fail('GPU', error.message);
+  const wait = work => waitForGpuWork(work, stopped);
+
+  function dispose(reason) {
+    if (failure) return;
+    failure = reason ?? new ThreeProgramPMREMError('DISPOSED', 'PMREM owner is disposed');
+    unsubscribe?.();
+    stop(failure);
+    for (const map of [done, cubes, scenes]) {
+      for (const entry of map.values()) entry.unlink?.();
+      map.clear();
+    }
+    for (const t of targets.values()) { t.texture.destroy(); t.depth?.destroy(); }
+    for (const byKey of residencies.values()) for (const gpu of byKey.values()) gpu.dispose();
+    residencies.clear(); dfg?.texture.destroy(); dfg = null;
+    targets.clear(); outputs.clear(); constant?.destroy(); constant = null;
+    retired.length = 0; programs.clear(); scenePipelines.clear(); samplerCache.clear(); mipper?.clear();
+    generator.dispose(); capture?.dispose(); capture = null;
+  }
 
   /** The renderer calls PMREMGenerator and CubeCamera make, recorded in order. */
   function createHost() {
@@ -106,7 +131,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
     const v = target.viewport, s = target.scissorTest ? target.scissor : target.viewport;
     // Source sampler state at the draw (fromEquirectangularTexture lowers
     // minFilter for the conversion and restores it afterwards).
-    const samplers = textures.map(t => t ? samplerFor(t) : null);
+    const samplers = textures.map(t => t ? samplerState(t) : null);
     // autoClear clears the target (a scissored clear only touches the drawn rectangle).
     return {target, face, entry, bytes, textures, samplers, geometry: mesh.geometry, raster: threeProgramRaster(T, material),
       viewport: [v.x, v.y, v.z, v.w], scissor: [s.x, s.y, s.z, s.w], clear: autoClear && !target.scissorTest};
@@ -170,7 +195,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
         const {reflection} = compiled.program, bytes = new Uint8Array(reflection.uniformBufferSize);
         const textures = capture.pack(reflection, uniforms, object, camera, bytes, {material: m});
         const g = object.geometry, start = item.group ? item.group.start : 0, count = item.group ? item.group.count : Infinity;
-        out.push({kind: 'scene', target, face, compiled, object, bytes, textures, samplers: textures.map(t => t ? samplerFor(t) : null),
+        out.push({kind: 'scene', target, face, compiled, object, bytes, textures, samplers: textures.map(t => t ? samplerState(t) : null),
           raster: capture.raster(m, {side, frontFaceCW: object.matrixWorld.determinant() < 0}), start, count,
           instanceCount: object.isInstancedMesh ? object.count : g.isInstancedBufferGeometry ? g.instanceCount : 1,
           viewport: [target.viewport.x, target.viewport.y, target.viewport.z, target.viewport.w],
@@ -204,28 +229,22 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
     return gpu;
   }
   /** Internal textures of captured programs (the DFG LUT) bind their own copy. */
-  function internalBinding(t) {
-    if (!(t.isDataTexture && t.name === 'DFG_LUT')) return null;
-    if (!dfg) {
-      const texture = device.createTexture({label: `${label}/dfg`, size: [16, 16, 1], format: 'rg16float', usage: 4 | 2});
+  function createDfg(sampler) {
+    const texture = device.createTexture({label: `${label}/dfg`, size: [16, 16, 1], format: 'rg16float', usage: 4 | 2});
+    try {
       device.queue.writeTexture({texture}, animationDfgHalves(), {bytesPerRow: 16 * 4}, [16, 16, 1]);
-      dfg = {texture, view: texture.createView(), sampler: linearSampler()};
-    }
-    return dfg;
+      return {texture, view: texture.createView(), sampler};
+    } catch (error) { texture.destroy(); throw error; }
   }
   const FILTER = () => new Map([[T.NearestFilter, ['nearest', null]], [T.NearestMipmapNearestFilter, ['nearest', 'nearest']], [T.NearestMipmapLinearFilter, ['nearest', 'linear']],
     [T.LinearFilter, ['linear', null]], [T.LinearMipmapNearestFilter, ['linear', 'nearest']], [T.LinearMipmapLinearFilter, ['linear', 'linear']]]);
   const WRAP = () => new Map([[T.RepeatWrapping, 'repeat'], [T.ClampToEdgeWrapping, 'clamp-to-edge'], [T.MirroredRepeatWrapping, 'mirror-repeat']]);
   const samplerCache = new Map();
   /** WebGLTextures sampler parameters for a texture's current fields. */
-  function samplerFor(t) {
+  function samplerState(t) {
     const filters = FILTER(), wraps = WRAP(), [mag] = filters.get(t.magFilter) ?? ['linear'], [min, mip] = filters.get(t.minFilter) ?? ['linear', 'linear'];
-    const d = {magFilter: mag, minFilter: min, mipmapFilter: mip ?? 'nearest', addressModeU: wraps.get(t.wrapS) ?? 'clamp-to-edge', addressModeV: wraps.get(t.wrapT) ?? 'clamp-to-edge',
+    return {magFilter: mag, minFilter: min, mipmapFilter: mip ?? 'nearest', addressModeU: wraps.get(t.wrapS) ?? 'clamp-to-edge', addressModeV: wraps.get(t.wrapT) ?? 'clamp-to-edge',
       addressModeW: 'clamp-to-edge', ...(mip ? {} : {lodMaxClamp: 0})};
-    const key = JSON.stringify(d);
-    let s = samplerCache.get(key);
-    if (!s) samplerCache.set(key, s = device.createSampler({label, ...d}));
-    return s;
   }
   /** WebGLTextures render-target storage: RGBA of the texture's type; 8-bit sRGB
    * targets are sRGB-encoded storage (SRGB8_ALPHA8); cube targets keep 6 layers. */
@@ -236,32 +255,35 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
     if (texture.type === T.UnsignedByteType) return T.ColorManagement.getTransfer(texture.colorSpace) === T.SRGBTransfer ? 'rgba8unorm-srgb' : 'rgba8unorm';
     fail('FORMAT', 'Unsupported offscreen target type');
   }
-  function targetTexture(target) {
-    let t = targets.get(target);
+  function targetTexture(target, allocated = targets) {
+    let t = allocated.get(target) ?? targets.get(target);
     if (!t) {
       const cube = target.isWebGLCubeRenderTarget === true, format = targetFormat(target.texture), tex = target.texture;
       const mips = tex.generateMipmaps && tex.minFilter !== T.NearestFilter && tex.minFilter !== T.LinearFilter ? Math.floor(Math.log2(Math.max(target.width, target.height))) + 1 : 1;
       if (format === 'rgba32float' && !device.features?.has?.('float32-filterable') && tex.minFilter !== T.NearestFilter) fail('FORMAT', 'Linear float32 targets need float32-filterable');
       const texture = device.createTexture({label: `${label}/${tex.name}`, size: [target.width, target.height, cube ? 6 : 1], format, mipLevelCount: mips, usage: 16 | 4});
-      const layers = cube ? 6 : 1, depth = target.depthBuffer === true ? device.createTexture({label: `${label}/${tex.name}-depth`, size: [target.width, target.height, layers], format: 'depth24plus', usage: 16}) : null;
-      t = {texture, format, cube, mips, view: texture.createView({dimension: cube ? 'cube' : '2d'}),
-        faces: Array.from({length: layers}, (_, f) => texture.createView({dimension: '2d', baseArrayLayer: f, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1})),
-        depth, depthReady: new Array(layers).fill(false),
-        depthFaces: depth ? Array.from({length: layers}, (_, f) => depth.createView({dimension: '2d', baseArrayLayer: f, arrayLayerCount: 1})) : null};
-      targets.set(target, t);
+      const layers = cube ? 6 : 1;
+      let depth = null;
+      try {
+        if (target.depthBuffer === true) depth = device.createTexture({label: `${label}/${tex.name}-depth`, size: [target.width, target.height, layers], format: 'depth24plus', usage: 16});
+        t = {texture, format, cube, mips, view: texture.createView({dimension: cube ? 'cube' : '2d'}),
+          faces: Array.from({length: layers}, (_, f) => texture.createView({dimension: '2d', baseArrayLayer: f, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1})),
+          depth, depthReady: new Array(layers).fill(false),
+          depthFaces: depth ? Array.from({length: layers}, (_, f) => depth.createView({dimension: '2d', baseArrayLayer: f, arrayLayerCount: 1})) : null};
+        allocated.set(target, t);
+      } catch (error) { texture.destroy(); depth?.destroy(); throw error; }
     }
     return t;
   }
-  function linearSampler() {
-    // PMREM targets: LinearFilter min/mag, no mipmaps, ClampToEdge.
-    return sampler ??= device.createSampler({label, magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'});
-  }
-  async function pipelineOf(entry, raster, geometry, format, depth = null) {
-    entry.pipelines ??= new Map();
+  const linearFilter = {magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge'};
+  function pipelineOf(entry, raster, geometry, format, depth, stages) {
+    const pipelines = stages(entry.pipelines ??= new Map());
     const key = format + '|' + depth + '|' + JSON.stringify(raster);
-    if (entry.pipelines.has(key)) {
-      if (entry.attributeSet !== entry.compiled.reflection.attributes.map(a => !!geometry.attributes[a.name]).join()) fail('FORMAT', 'PMREM geometry attributes changed');
-      return entry.pipelines.get(key);
+    const cached = pipelines.get(key);
+    const attributeSet = entry.compiled.reflection.attributes.map(a => !!geometry.attributes[a.name]).join();
+    if (cached) {
+      if (cached.attributeSet !== attributeSet) fail('FORMAT', 'PMREM geometry attributes changed');
+      return cached;
     }
     const {reflection} = entry.compiled;
     const uniformLayout = device.createBindGroupLayout({label, entries: [{binding: 0, visibility: VERTEX | FRAGMENT, buffer: {type: 'uniform'}}]});
@@ -272,26 +294,25 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
     const buffers = reflection.attributes.map(a => geometry.attributes[a.name]
       ? {arrayStride: a.components * 4, stepMode: 'vertex', attributes: [{shaderLocation: a.location, offset: 0, format: a.components === 1 ? 'float32' : `float32x${a.components}`}]}
       : {arrayStride: 0, stepMode: 'vertex', attributes: [{shaderLocation: a.location, offset: 0, format: 'float32x4'}]});
-    entry.attributeSet = reflection.attributes.map(a => !!geometry.attributes[a.name]).join();
-    const pipeline = await device.createRenderPipelineAsync({label, layout: device.createPipelineLayout({label, bindGroupLayouts: [uniformLayout, textureLayout]}),
+    const pipeline = device.createRenderPipelineAsync({label, layout: device.createPipelineLayout({label, bindGroupLayouts: [uniformLayout, textureLayout]}),
       vertex: {module: device.createShaderModule({label: `${label}/vertex`, code: entry.compiled.vertex}), entryPoint: 'f3d_vertex', buffers},
       fragment: {module: device.createShaderModule({label: `${label}/fragment`, code: entry.compiled.fragment}), entryPoint: 'f3d_fragment',
         targets: [{format, ...(raster.blend ? {blend: raster.blend} : {}), writeMask: raster.writeMask}]},
       // rows:'gl' mirrors clip Y, so GL's counter-clockwise front faces are clockwise here.
       primitive: {topology: 'triangle-list', cullMode: raster.cullMode, frontFace: raster.frontFace === 'ccw' ? 'cw' : 'ccw'},
       ...(depth ? {depthStencil: {format: depth, depthWriteEnabled: raster.depthWriteEnabled, depthCompare: raster.depthCompare}} : {})});
-    const built = {pipeline, uniformLayout, textureLayout};
-    entry.pipelines.set(key, built);
+    const built = {pipeline, uniformLayout, textureLayout, attributeSet};
+    pipelines.set(key, built);
     return built;
   }
-  function vertexBuffers(geometry, attributes, owned) {
+  function vertexBuffers(geometry, attributes, owned, constantBuffer) {
     return attributes.map(a => {
       const source = geometry.attributes[a.name];
       if (!source) return constantBuffer();
       if (!(source.array instanceof Float32Array) || source.itemSize !== a.components || source.isInterleavedBufferAttribute) fail('FORMAT', 'Expected PMREM float attributes');
       const b = device.createBuffer({label: `${label}/${a.name}`, size: Math.max(4, source.array.byteLength), usage: 32 | 8});
-      device.queue.writeBuffer(b, 0, source.array);
       owned.push(b);
+      device.queue.writeBuffer(b, 0, source.array);
       return b;
     });
   }
@@ -299,24 +320,70 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
    * mips of targets that ask for them (WebGL generateMipmap; box-filtered).
    * Targets with a depth buffer get a depth24plus attachment per layer, cleared
    * to 1.0 on first use (WebGL initializes depth attachments) or by autoClear. */
-  async function execute(draws) {
+  async function execute(draws, outputFilter = linearFilter) {
     const owned = [], borrowed = [], external = new Map();
-    let submitted = false, failure = null;
-    device.pushErrorScope('validation');
+    const checks = [], pending = new Map(), allocated = new Map();
+    let retiring = false, newConstant, newDfg;
+    const constantBuffer = () => constant ?? (newConstant ??= createConstant());
+    const release = () => {
+      for (const b of owned) b.destroy();
+      for (const lease of borrowed) lease.release?.();
+    };
+    const issue = operation => {
+      live();
+      const scoped = scopedGpuOperation(device, operation, gpuError);
+      checks.push(...scoped.checks);
+      return scoped.value;
+    };
+    // Repeated faces share a pipeline within this batch. Keep unfinished
+    // variants private until both compilation and the device reports succeed.
+    function stages(cache) {
+      if (pending.has(cache)) return pending.get(cache);
+      const entries = new Map();
+      const stage = {
+        entries,
+        get: key => entries.get(key) ?? cache.get(key),
+        set(key, built) {
+          entries.set(key, built);
+          if (built.pipeline?.then) checks.push(built.pipeline.then(p => { built.pipeline = p; }));
+        },
+      };
+      pending.set(cache, stage);
+      return stage;
+    }
     try {
       const stride = draws.reduce((m, d) => Math.max(m, Math.ceil(d.bytes.byteLength / ALIGN) * ALIGN), ALIGN);
-      const uniforms = device.createBuffer({label: `${label}/uniforms`, size: stride * draws.length, usage: 64 | 8});
-      owned.push(uniforms);
       const staged = new Uint8Array(stride * draws.length);
       draws.forEach((d, i) => staged.set(d.bytes, i * stride));
-      device.queue.writeBuffer(uniforms, 0, staged);
       const prepared = [], byTexture = new Map(draws.map(d => [d.target.texture, d.target]));
-      const views = (d, list) => d.textures.map((t, k) => {
+      // The source filter was captured at each draw. Create the native
+      // samplers here so a failed bake cannot leave an invalid one cached.
+      const samplers = stages(samplerCache);
+      function samplerFor(state) {
+        if (!state) return null;
+        const key = JSON.stringify(state);
+        let value = samplers.get(key);
+        if (!value) samplers.set(key, value = device.createSampler({label, ...state}));
+        return value;
+      }
+      let outputSampler;
+      const uniforms = issue(() => {
+        for (const draw of draws) draw.samplers = draw.samplers.map(samplerFor);
+        outputSampler = samplerFor(outputFilter);
+        const buffer = device.createBuffer({label: `${label}/uniforms`, size: staged.byteLength, usage: 64 | 8});
+        owned.push(buffer);
+        device.queue.writeBuffer(buffer, 0, staged);
+        for (const target of byTexture.values()) targetTexture(target, allocated);
+        return buffer;
+      });
+      const views = d => d.textures.map((t, k) => {
         if (!t) fail('TEXTURE', 'Offscreen pass without its input texture');
         const rt = byTexture.get(t);
-        if (rt) return {view: targetTexture(rt).view, sampler: linearSampler(), sampleType: 'float'};
-        const internal = internalBinding(t);
-        if (internal) return {view: internal.view, sampler: internal.sampler, sampleType: 'float'};
+        if (rt) return {view: targetTexture(rt, allocated).view, sampler: outputSampler, sampleType: 'float'};
+        if (t.isDataTexture && t.name === 'DFG_LUT') {
+          const internal = dfg ?? (newDfg ??= issue(() => createDfg(outputSampler)));
+          return {view: internal.view, sampler: internal.sampler, sampleType: 'float'};
+        }
         let b = external.get(t);
         if (!b) {
           b = bindingOf(t);
@@ -332,32 +399,70 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
         if (layeredCube && !b.cubeArrayView && b.viewDimension !== '2d-array') fail('TEXTURE', 'Integer cube input needs a layered view of its acknowledged image');
         return {view: layeredCube ? b.cubeArrayView ?? b.view : b.view, sampler: d.samplers[k] ?? b.sampler, sampleType: b.sampleType ?? 'float'};
       });
-      const bindings = draws.map(d => views(d));
-      for (const [i, d] of draws.entries()) {
-        const out = targetTexture(d.target), depth = out.depth ? 'depth24plus' : null;
+      // Resolve source leases and geometry callbacks outside our scopes.
+      const bindings = draws.map(views);
+      const geometries = draws.map(d => d.kind === 'scene'
+        ? programGeometrySnapshot(residencyFor(d.object, d.compiled), device) : null);
+      issue(() => draws.forEach((d, i) => {
+        const out = targetTexture(d.target, allocated), depth = out.depth ? 'depth24plus' : null;
         if (d.kind === 'scene') {
-          const gpu = residencyFor(d.object, d.compiled), geometry = programGeometrySnapshot(gpu, device), reflection = d.compiled.program.reflection;
+          const geometry = geometries[i], reflection = d.compiled.program.reflection;
           const bound = bindings[i];
-          const built = await scenePipeline(d.compiled, geometry, d.raster, bound, out.format, depth);
+          const built = scenePipeline(d.compiled, geometry, d.raster, bound, out.format, depth, stages);
           const range = geometry.drawRange, extent = geometry.indexBuffer ? geometry.indexCount : geometry.vertexCount;
           const first = Math.max(d.start, range.first), end = Math.min(d.start + d.count, range.first + range.count, extent);
-          prepared.push({d, out, kind: 'scene', pipeline: built.pipeline, first, count: Math.max(0, end - first),
+          prepared.push({d, out, kind: 'scene', built, first, count: Math.max(0, end - first),
             instanceCount: geometry.instanced ? Math.min(d.instanceCount, geometry.instanceCapacity) : d.instanceCount,
             buffers: [...geometry.vertexBuffers, ...geometry.channels.missing.map(() => constantBuffer())], index: geometry.indexBuffer, indexFormat: geometry.indexFormat,
             uniformGroup: device.createBindGroup({label, layout: built.uniformLayout, entries: [{binding: 0, resource: {buffer: uniforms, offset: i * stride, size: reflection.uniformBufferSize}}]}),
             textureGroup: built.textureLayout ? device.createBindGroup({label, layout: built.textureLayout, entries: reflection.textures.flatMap((t, k) => [
               {binding: t.textureBinding, resource: bound[k].view}, {binding: t.samplerBinding, resource: bound[k].sampler}])}) : null});
-          continue;
+          return;
         }
-        const {pipeline, uniformLayout, textureLayout} = await pipelineOf(d.entry, d.raster, d.geometry, out.format, depth);
+        const built = pipelineOf(d.entry, d.raster, d.geometry, out.format, depth, stages);
+        const {uniformLayout, textureLayout} = built;
         const bound = bindings[i], reflection = d.entry.compiled.reflection;
-        prepared.push({d, out, kind: 'mesh', pipeline, buffers: vertexBuffers(d.geometry, reflection.attributes, owned),
+        prepared.push({d, out, kind: 'mesh', built, buffers: vertexBuffers(d.geometry, reflection.attributes, owned, constantBuffer),
           uniformGroup: device.createBindGroup({label, layout: uniformLayout, entries: [{binding: 0, resource: {buffer: uniforms, offset: i * stride, size: reflection.uniformBufferSize}}]}),
           textureGroup: device.createBindGroup({label, layout: textureLayout, entries: reflection.textures.flatMap((t, k) => [
             {binding: t.textureBinding, resource: bound[k].view}, {binding: t.samplerBinding, resource: bound[k].sampler}])}),
           index: d.geometry.index, first: 0, count: d.geometry.index ? d.geometry.index.count : d.geometry.attributes.position.count, instanceCount: 1});
-      }
+      }));
+      await wait(Promise.all(checks));
+      live();
+      checks.length = 0;
       for (const {binding} of borrowed) binding.validate?.();
+      issue(() => submit(prepared));
+      // Owner disposal cancels publication, but submitted reads keep their
+      // leases until the queue settles or the device itself is lost.
+      const completion = Promise.resolve(device.queue.onSubmittedWorkDone());
+      const acknowledged = deviceLoss?.then ? waitForGpuWork(completion, deviceLoss) : completion;
+      acknowledged.then(release, error => {
+        release();
+        if (!failure) dispose(new ThreeProgramPMREMError('GPU', error?.message ?? 'queue completion failed'));
+      });
+      retiring = true;
+      await wait(Promise.all(checks));
+      live();
+      for (const {binding} of borrowed) binding.validate?.();
+      live();
+      for (const [cache, {entries}] of pending) for (const [key, built] of entries) cache.set(key, built);
+      for (const [target, out] of allocated) targets.set(target, out);
+      allocated.clear();
+      constant ??= newConstant;
+      dfg ??= newDfg;
+      return outputSampler;
+    } finally {
+      if (newConstant !== constant) newConstant?.destroy();
+      if (newDfg !== dfg) newDfg?.texture.destroy();
+      for (const out of allocated.values()) { out.texture.destroy(); out.depth?.destroy(); }
+      if (!retiring) {
+        // A synchronous failure may follow earlier async shader requests.
+        Promise.all(checks).catch(() => {});
+        release();
+      }
+    }
+    function submit(prepared) {
       const encoder = device.createCommandEncoder({label});
       for (const p of prepared) {
         const [x, y, w, h] = p.d.viewport, [sx, sy, sw, sh] = p.d.scissor, layer = p.out.cube ? p.d.face : 0;
@@ -369,7 +474,7 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
         // rows:'gl': WebGPU row index equals GL's bottom-up window y, so GL rectangles apply unchanged.
         pass.setViewport(x, y, w, h, 0, 1);
         pass.setScissorRect(sx, sy, sw, sh);
-        pass.setPipeline(p.pipeline);
+        pass.setPipeline(p.built.pipeline);
         pass.setBindGroup(0, p.uniformGroup); if (p.textureGroup) pass.setBindGroup(1, p.textureGroup);
         p.buffers.forEach((b, k) => pass.setVertexBuffer(k, b));
         if (p.kind === 'scene') {
@@ -380,51 +485,40 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
         } else if (p.index) {
           const array = p.index.array, u32 = array instanceof Uint32Array;
           const ib = device.createBuffer({label: `${label}/index`, size: Math.ceil(array.byteLength / 4) * 4, usage: 16 | 8});
+          owned.push(ib);
           const data = u32 ? array : new Uint16Array(Math.ceil(array.length / 2) * 2);
           if (!u32) data.set(array);
           device.queue.writeBuffer(ib, 0, data, 0);
-          owned.push(ib);
           pass.setIndexBuffer(ib, u32 ? 'uint32' : 'uint16'); pass.drawIndexed(p.count);
         } else pass.draw(p.count);
         pass.end();
       }
-      for (const out of new Set(prepared.map(p => p.out))) if (out.mips > 1) generateMips(encoder, out);
+      for (const out of new Set(prepared.map(p => p.out))) {
+        if (out.mips > 1) generateMips(encoder, out, stages(mipper ??= new Map()));
+      }
       device.queue.submit([encoder.finish()]);
-      submitted = true;
-    } catch (error) { failure = error; }
-    // Per-generation buffers die after their submitted use, or at once.
-    const release = () => {
-      for (const b of owned) b.destroy();
-      for (const lease of borrowed) lease.release?.();
-    };
-    if (submitted) device.queue.onSubmittedWorkDone().then(release, release); else release();
-    const scoped = await device.popErrorScope();
-    if (failure) throw failure;
-    if (scoped) fail('GPU', scoped.message);
-    // Validation itself is asynchronous. A disposed GPU source must not
-    // publish a fresh cache entry after its native commands were accepted.
-    for (const {binding} of borrowed) binding.validate?.();
+    }
   }
-  function constantBuffer() {
-    return constant ??= (() => {
-      const b = device.createBuffer({label: `${label}/default-attribute`, size: 16, usage: 32 | 8});
-      device.queue.writeBuffer(b, 0, new Float32Array([0, 0, 0, 1]));
-      return b;
-    })();
+  function createConstant() {
+    const b = device.createBuffer({label: `${label}/default-attribute`, size: 16, usage: 32 | 8});
+    try { device.queue.writeBuffer(b, 0, new Float32Array([0, 0, 0, 1])); }
+    catch (error) { b.destroy(); throw error; }
+    return b;
   }
   /** Pipelines for captured-scene programs, keyed by everything they bake in. */
-  async function scenePipeline(compiled, geometry, raster, bound, format, depth) {
+  function scenePipeline(compiled, geometry, raster, bound, format, depth, stages) {
     const {reflection} = compiled.program;
     const sampleTypeOf = (t, i) => t.sampleType === 'float' && bound[i].sampleType === 'unfilterable-float' ? 'unfilterable-float' : t.sampleType;
     const key = [compiled.key, geometry.signature, JSON.stringify(raster), format, depth, reflection.textures.map(sampleTypeOf).join()].join('\u0001');
-    let built = scenePipelines.get(key);
+    const pipelines = stages(scenePipelines);
+    let built = pipelines.get(key);
     if (built) return built;
     const layouts = [...geometry.layouts, ...geometry.channels.missing.map(location => ({arrayStride: 0, stepMode: 'vertex', attributes: [{shaderLocation: location, offset: 0, format: 'float32x4'}]}))];
     const uniformLayout = device.createBindGroupLayout({label, entries: [{binding: 0, visibility: VERTEX | FRAGMENT, buffer: {type: 'uniform'}}]});
     const textureLayout = reflection.textures.length ? device.createBindGroupLayout({label, entries: reflection.textures.flatMap((t, i) => [
       {binding: t.textureBinding, visibility: VERTEX | FRAGMENT, texture: {sampleType: sampleTypeOf(t, i), viewDimension: t.viewDimension ?? t.dimension}},
       {binding: t.samplerBinding, visibility: VERTEX | FRAGMENT, sampler: {type: t.comparison ? 'comparison' : sampleTypeOf(t, i) === 'float' ? 'filtering' : 'non-filtering'}}])}) : null;
-    const pipeline = await device.createRenderPipelineAsync({label, layout: device.createPipelineLayout({label, bindGroupLayouts: textureLayout ? [uniformLayout, textureLayout] : [uniformLayout]}),
+    const pipeline = device.createRenderPipelineAsync({label, layout: device.createPipelineLayout({label, bindGroupLayouts: textureLayout ? [uniformLayout, textureLayout] : [uniformLayout]}),
       vertex: {module: device.createShaderModule({label: `${label}/capture-vertex`, code: compiled.program.vertex}), entryPoint: 'f3d_vertex', buffers: layouts},
       fragment: {module: device.createShaderModule({label: `${label}/capture-fragment`, code: compiled.program.fragment}), entryPoint: 'f3d_fragment',
         targets: [{format, ...(raster.blend ? {blend: raster.blend} : {}), writeMask: raster.writeMask}]},
@@ -433,12 +527,11 @@ export function createThreeProgramPMREM({three: T, device, bindingOf, label = 'f
       ...(depth ? {depthStencil: {format: depth, depthWriteEnabled: raster.depthWriteEnabled, depthCompare: raster.depthCompare,
         depthBias: raster.depthBias ?? 0, depthBiasSlopeScale: raster.depthBiasSlopeScale ?? 0}} : {})});
     built = {pipeline, uniformLayout, textureLayout};
-    scenePipelines.set(key, built);
+    pipelines.set(key, built);
     return built;
   }
-  function generateMips(encoder, out) {
-    mipper ??= new Map();
-    let m = mipper.get(out.format);
+  function generateMips(encoder, out, pipelines) {
+    let m = pipelines.get(out.format);
     if (!m) {
       const module = device.createShaderModule({label: `${label}/mips`, code: `
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -451,7 +544,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
 @fragment fn fs(v: V) -> @location(0) vec4<f32> { return textureSampleLevel(src, smp, v.uv, 0.0); }`});
       const pipeline = device.createRenderPipeline({label, layout: 'auto', vertex: {module, entryPoint: 'vs'}, fragment: {module, entryPoint: 'fs', targets: [{format: out.format}]}});
       m = {pipeline, sampler: device.createSampler({label, minFilter: 'linear', magFilter: 'linear'})};
-      mipper.set(out.format, m);
+      pipelines.set(out.format, m);
     }
     for (let layer = 0; layer < (out.cube ? 6 : 1); layer++) for (let level = 1; level < out.mips; level++) {
       const view = l => out.texture.createView({dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: l, mipLevelCount: 1});
@@ -462,7 +555,7 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
   }
   /** Run r186 PMREMGenerator for one complete source and execute its passes. */
   async function generate(source) {
-    if (disposed) fail('DISPOSED', 'PMREM owner is disposed');
+    live();
     const kind = pmremSourceKind(T, source);
     if (kind === 'direct') fail('SOURCE', 'Expected an equirectangular or cube environment');
     const previous = done.get(source), version = source.pmremVersion;
@@ -471,15 +564,15 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     host.begin();
     try { target = kind === 'equirect' ? generator.fromEquirectangular(source, previous?.target) : generator.fromCubemap(source, previous?.target); }
     finally { draws = host.end(); }
-    await execute(draws);
-    if (disposed) fail('DISPOSED', 'PMREM owner was disposed during generation');
+    const sampler = await execute(draws);
+    live();
     target.texture.pmremVersion = version;
     const out = targetTexture(target);
     // Targets PMREMGenerator no longer holds (a resized ping-pong) are released.
     for (const [rt, t] of targets) if (rt !== target && rt !== generator._pingPongRenderTarget && ![...done.values(), ...cubes.values(), ...scenes.values()].some(e => e.target === rt)) { t.texture.destroy(); t.depth?.destroy(); targets.delete(rt); }
     // WebGLEnvironments reuses its existing target for versioned GPU inputs.
     // Keeping the binding identity also avoids rebuilding receiver programs.
-    const entry = previous ?? {target, binding: {view: out.view, sampler: linearSampler(), sampleType: 'float'}};
+    const entry = previous ?? {target, binding: {view: out.view, sampler, sampleType: 'float'}};
     if (!previous) {
       done.set(source, entry); outputs.set(target.texture, entry);
       // r186 installs its source-disposal listener only in the initial image-
@@ -490,30 +583,32 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
   }
   function releaseWith(source, map, entry) {
     const onDispose = () => {
-      source.removeEventListener('dispose', onDispose);
+      entry.unlink();
       if (map.get(source) !== entry) return;
       map.delete(source); outputs.delete(entry.target.texture);
       // Live meshes may still bind it until the next preparation publishes.
       retired.push(entry.target);
       entry.target.dispose();
     };
+    entry.unlink = () => source.removeEventListener('dispose', onDispose);
     source.addEventListener('dispose', onDispose);
   }
   /** PMREMGenerator.fromScene for a renderer-route capture texture
    * (createPMREMGeneratorClass): the application's own generator renders the
    * captured scene through the host at this preparation boundary. */
   async function generateScene(texture) {
-    if (disposed) fail('DISPOSED', 'PMREM owner is disposed');
+    live();
     const c = texture.f3dCapture;
     if (!c?.scene?.isObject3D) fail('SOURCE', 'Expected a PMREM scene capture');
     let target, draws;
     host.begin(); captureRoot = c.scene;
     try { target = generator.fromScene(c.scene, c.sigma, c.near, c.far, {size: c.size, position: c.position}); }
     finally { draws = host.end(); captureRoot = null; }
-    await execute(draws);
+    const sampler = await execute(draws);
+    live();
     const out = targetTexture(target);
     for (const [rt, t] of targets) if (rt !== target && rt !== generator._pingPongRenderTarget && ![...done.values(), ...cubes.values(), ...scenes.values()].some(e => e.target === rt)) { t.texture.destroy(); t.depth?.destroy(); targets.delete(rt); }
-    const entry = {target, binding: {view: out.view, sampler: linearSampler(), sampleType: 'float'}};
+    const entry = {target, binding: {view: out.view, sampler, sampleType: 'float'}};
     scenes.set(texture, entry); outputs.set(target.texture, entry);
     releaseWith(texture, scenes, entry);
     return target.texture;
@@ -522,16 +617,17 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
    * .fromEquirectangularTexture(renderer, texture), run unchanged against the
    * recording host (CubeCamera's six face renders), then mipmaps if requested. */
   async function convert(source) {
-    if (disposed) fail('DISPOSED', 'PMREM owner is disposed');
+    live();
     if (!cubeSourceComplete(T, source)) fail('SOURCE', 'Expected a ready equirectangular texture');
     const target = new T.WebGLCubeRenderTarget(source.image.height);
     let draws;
     host.begin();
     try { target.fromEquirectangularTexture(host, source); }
     finally { draws = host.end(); }
-    await execute(draws);
+    const sampler = await execute(draws, samplerState(target.texture));
+    live();
     const out = targetTexture(target), tex = target.texture;
-    const entry = {target, binding: {view: out.view, sampler: samplerFor(tex), sampleType: 'float'}};
+    const entry = {target, binding: {view: out.view, sampler, sampleType: 'float'}};
     cubes.set(source, entry); outputs.set(tex, entry);
     releaseWith(source, cubes, entry);
     return tex;
@@ -567,13 +663,6 @@ struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
     binding: texture => outputs.get(texture)?.binding,
     /** Destroy textures of disposed sources once no published mesh uses them. */
     collect() { for (const rt of retired.splice(0)) { targets.get(rt)?.texture.destroy(); targets.get(rt)?.depth?.destroy(); targets.delete(rt); } },
-    dispose() {
-      disposed = true;
-      for (const t of targets.values()) { t.texture.destroy(); t.depth?.destroy(); }
-      for (const byKey of residencies.values()) for (const gpu of byKey.values()) gpu.dispose();
-      residencies.clear(); dfg?.texture.destroy(); dfg = null;
-      targets.clear(); done.clear(); outputs.clear(); constant?.destroy(); constant = null; generator.dispose();
-      capture?.dispose(); capture = null;
-    },
+    dispose() { dispose(); },
   });
 }

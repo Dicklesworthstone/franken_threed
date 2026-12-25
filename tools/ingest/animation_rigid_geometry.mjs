@@ -17,7 +17,7 @@
  * Handle whenIdle drains pool initialization; pool.whenIdle also waits the queue.
  * The material renderer owns draw completion, not each shared geometry handle.
  */
-import { subscribeGpuDeviceLoss, waitForGpuWork } from "./gpu_device_loss.mjs";
+import { checkedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork } from "./gpu_device_loss.mjs";
 
 export class AnimationRigidError extends Error {
   constructor(code, message) {
@@ -222,13 +222,7 @@ export function createGpuRigidGeometryPool(
     const entry = { ...input, buffer: null, refs: 0, retired: false };
     entries.add(entry);
     bytes += input.words.byteLength;
-    let syncError,
-      depth = 0;
-    try {
-      device.pushErrorScope("validation");
-      depth++;
-      device.pushErrorScope("out-of-memory");
-      depth++;
+    pending = checkedGpuOperation(device, () => {
       entry.buffer = device.createBuffer({
         label,
         size: input.words.byteLength,
@@ -237,28 +231,8 @@ export function createGpuRigidGeometryPool(
       });
       new Uint32Array(entry.buffer.getMappedRange()).set(input.words);
       entry.buffer.unmap();
-    } catch (error) {
-      syncError = error;
-    }
-    // Pop both scopes synchronously. The device stack is shared with callers.
-    const scopes = [];
-    while (depth-- > 0) {
-      try {
-        scopes.push(device.popErrorScope());
-      } catch (error) {
-        syncError ??= error;
-      }
-    }
-    pending = Promise.all(scopes)
-      .then((errors) => {
-        if (syncError) throw syncError;
-        const error = errors.find(Boolean);
-        if (error) fail("DEVICE", error.message || "GPU buffer allocation failed");
-      })
-      .catch((error) => {
-        throw stopWith(error);
-      });
-    pending.catch(() => {});
+    }, error => fail("DEVICE", error.message || "GPU buffer allocation failed"))
+      .catch(error => { throw stopWith(error); });
     capturing = false;
     try {
       await waitForGpuWork(pending, stopped);

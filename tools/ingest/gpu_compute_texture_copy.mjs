@@ -7,6 +7,7 @@
  * Native coordinates are top-left. This is an explicit F3D extension, not an
  * implementation claim for upstream texture-backed TSL compute bindings. */
 import {gpuTargetColorFormat} from './gpu_target_transfer.mjs';
+import {scopedGpuOperation} from './gpu_device_loss.mjs';
 
 export class GpuComputeTextureCopyError extends Error {
   constructor(code, message) {
@@ -61,15 +62,18 @@ export function inspectComputeTextureCopy(byteLength, target, options = {}) {
 }
 
 function cancellable(promise, signals) {
+  const handlers = [];
   return new Promise((resolve, reject) => {
-    const handlers = signals.filter(Boolean).map(signal => [signal, () => reject(signal.reason ?? new GpuComputeTextureCopyError('ABORTED', 'Copy cancelled'))]);
-    for (const [signal, abort] of handlers) {
+    for (const signal of signals) {
+      if (!signal) continue;
+      const abort = () => reject(signal.reason ?? new GpuComputeTextureCopyError('ABORTED', 'Copy cancelled'));
+      handlers.push([signal, abort]);
       signal.addEventListener('abort', abort, {once: true});
       if (signal.aborted) abort();
     }
-    Promise.resolve(promise).then(resolve, reject).finally(() => {
-      for (const [signal, abort] of handlers) signal.removeEventListener('abort', abort);
-    });
+    promise.then(resolve, reject);
+  }).finally(() => {
+    for (const [signal, abort] of handlers) signal.removeEventListener('abort', abort);
   });
 }
 
@@ -87,9 +91,11 @@ export function copyComputeBufferToTarget(device, buffer, targets, destination, 
   // Budget admission and allocation failures remain retryable before write scopes.
   targets.validateNativeTextures([write]);
   targets.ensure(destination);
-  let error;
-  device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-  try {
+  const poison = cause => {
+    destination.error ??= cause;
+    destination.lifetime.abort(cause);
+  };
+  const submit = () => {
     targets.withNativeColorDestination(write, texture => {
       const encoder = device.createCommandEncoder({label: 'F3D compute storage to target'});
       if (plan.singleCopy) {
@@ -108,24 +114,25 @@ export function copyComputeBufferToTarget(device, buffer, targets, destination, 
       targets.assertCurrent(destination);
       device.queue.submit([encoder.finish()]);
     });
-  } catch (cause) { error = cause; }
-  // Error scopes may not span awaits on a renderer's shared GPUDevice.
-  const scopes = [device.popErrorScope(), device.popErrorScope()];
-  // A fulfilled GPUError already fails this copy. Do not wait for its sibling
-  // to settle before rejecting, but keep every popped scope observed.
-  const validation = Promise.all(scopes.map(scope => Promise.resolve(scope).then(failure => {
-    if (error) throw error;
-    if (failure) throw new GpuComputeTextureCopyError('GPU', failure.message ?? 'GPU texture copy failed');
-  }))).then(() => {});
-  const produced = error ? Promise.resolve() : sourceCompletion?.();
-  destination.validation = Promise.all([destination.validation, validation, produced]).then(() => {});
-  destination.validation.catch(cause => {
-    destination.error ??= cause; destination.lifetime.abort(cause);
-  });
-  if (error) throw error;
-  const completed = Promise.all([destination.validation, destination.storage.whenIdle(),
-    device.queue.onSubmittedWorkDone()]);
-  return cancellable(completed, [signal, destination.lifetime.signal]).then(() => {
+  };
+  const pending = [destination.validation];
+  try {
+    const {checks} = scopedGpuOperation(device, submit, failure => fail('GPU', failure.message ?? 'GPU texture copy failed'));
+    pending.push(...checks);
+    // The destination and all producers observe this submission, before a
+    // later draw can enter the queue. Each owner also joins its own validation.
+    const fence = {device, done: device.queue.onSubmittedWorkDone()};
+    pending.push(fence.done);
+    pending.push(sourceCompletion?.(fence));
+    pending.push(destination.storage.whenIdle(fence));
+  } catch (error) {
+    Promise.all(pending).catch(() => {});
+    poison(error);
+    throw error;
+  }
+  destination.validation = Promise.all(pending).then(() => {});
+  destination.validation.catch(poison);
+  return cancellable(destination.validation, [signal, destination.lifetime.signal]).then(() => {
     targets.assertCurrent(destination); return true;
   });
 }

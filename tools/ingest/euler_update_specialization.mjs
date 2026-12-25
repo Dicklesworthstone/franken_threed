@@ -103,6 +103,7 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
     '} from '+JSON.stringify(runtimeModule)+';\nvar '+token+'='+create+'('+JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+
     ','+JSON.stringify(orders)+','+maxMemoryPages+','+EULER_UPDATE_STRIDE+','+artifact.manifest.maxIterations+');\n',
     report:{kind:'pinned-euler-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,bytesPerObject:EULER_UPDATE_STRIDE*8,
+      maxIterations:artifact.manifest.maxIterations,
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
 }
 
@@ -263,5 +264,6 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     plans.map(plan=>'var '+plan.token+'='+create+'('+JSON.stringify(plan.metadata)+');').join('\n')+'\n',
     report:{kind:'source-euler-update-loops',compiledLoops:plans.length,sourceDerived:true,accelerationClaim:false,
       loops:plans.map(({sourceSpan,metadata})=>({sourceSpan,...metadata,retainedMath:['cos','sin'],
-        ownership:'synchronous-copying-transaction',fallback:EULER_FALLBACK}))}};
+        ownership:'synchronous-copying-transaction',fallback:EULER_FALLBACK,
+        cancellationBoundary:'after-source-operation-returns-or-throws'}))}};
 }

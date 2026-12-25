@@ -106,7 +106,7 @@ export async function rig({features = [], maxBytes, maxTargets, adapterOptions =
       },
       withFrame(run) {
         assert.equal(busy, false); assert.equal(disposed, false); busy = true;
-        try { const result = run({depthView: {nativeTexture: depth}}, texture); mipsDirty = true; return result; } finally { busy = false; }
+        try { const result = run({depthView: {nativeTexture: depth}}, texture, {colors: [texture], depth}); mipsDirty = true; return result; } finally { busy = false; }
       },
       async whenIdle() { assert.equal(busy, false, 'completion must start after borrow ends'); if (failure) throw failure; if (completion) await completion; },
       dispose() { assert.equal(busy, false, 'source retirement must wait for borrow unwinding'); disposed = true; events.push(['targetDispose']); },

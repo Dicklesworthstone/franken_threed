@@ -35,6 +35,101 @@ function fixture(t) {
 }
 const pmremPasses = d => d.passes.filter(p => p.desc.colorAttachments[0]?.view.texture.label?.startsWith('f3d-pmrem/'));
 
+test('a pending environment shader leaves no device scope for another task to pop', async t => {
+  const {d, source, owner} = fixture(t), shader = deferred(), started = deferred();
+  const compile = d.createRenderPipelineAsync;
+  d.createRenderPipelineAsync = descriptor => {
+    started.resolve();
+    return shader.promise.then(() => compile(descriptor));
+  };
+  const filtering = owner.generate(source.texture);
+  await started.promise;
+  const open = d.scopes.slice();
+  d.pushErrorScope('internal');
+  shader.resolve();
+  await filtering;
+  assert.deepEqual(open, []);
+  assert.deepEqual(d.scopes, ['internal']);
+  await d.popErrorScope();
+});
+
+test('a rejected PMREM sampler stays inside the bake and is recreated on retry', async t => {
+  const {d, source, owner} = fixture(t), create = d.createSampler, pop = d.popErrorScope;
+  const attempts = [];
+  let invalid = false;
+  d.createSampler = descriptor => {
+    if (descriptor.label === 'f3d-pmrem') {
+      attempts.push({descriptor, scopes: d.scopes.slice()});
+      if (attempts.length === 1) invalid = true;
+    }
+    return create(descriptor);
+  };
+  d.popErrorScope = () => {
+    const result = pop();
+    if (!invalid) return result;
+    invalid = false;
+    return Promise.resolve({message: 'rejected environment sampler'});
+  };
+  await assert.rejects(owner.generate(source.texture), /rejected environment sampler/);
+  assert.deepEqual(attempts[0].scopes, ['out-of-memory', 'validation']);
+  assert.equal(pmremPasses(d).length, 0);
+  const retry = attempts.length;
+  await owner.generate(source.texture);
+  assert.deepEqual(attempts[retry], attempts[0]);
+  assert.equal(owner.lookup(source.texture).state, 'ready');
+  assert.deepEqual(d.scopes, []);
+});
+
+test('pipeline validation wins over a stalled compilation and the next bake retries', async t => {
+  const {d, source, owner} = fixture(t), shader = deferred(), started = deferred();
+  const compile = d.createRenderPipelineAsync, pop = d.popErrorScope;
+  let invalid = false, failedCode, retries = 0;
+  d.createRenderPipelineAsync = descriptor => {
+    const code = descriptor.vertex.module.code;
+    if (!failedCode) {
+      failedCode = code;
+      invalid = true;
+      started.resolve();
+      return shader.promise;
+    }
+    if (code === failedCode) retries++;
+    return compile(descriptor);
+  };
+  d.popErrorScope = () => {
+    const result = pop();
+    if (!invalid) return result;
+    invalid = false;
+    return Promise.resolve({message: 'rejected environment shader'});
+  };
+  const filtering = owner.generate(source.texture);
+  await started.promise;
+  await assert.rejects(filtering, /rejected environment shader/);
+  assert.deepEqual(owner.lookup(source.texture), {state: 'needed'});
+  assert.equal(pmremPasses(d).length, 0);
+  assert.equal(d.scopes.length, 0);
+  await owner.generate(source.texture);
+  assert.ok(retries > 0);
+  shader.resolve({});
+  assert.equal(owner.lookup(source.texture).state, 'ready');
+});
+
+for (const stop of ['dispose', 'lose']) test('pending cube conversion stops before submit on ' + stop, async t => {
+  const {d, source, owner} = fixture(t), shader = deferred(), started = deferred();
+  d.createRenderPipelineAsync = () => { started.resolve(); return shader.promise; };
+  const conversion = owner.convert(source.texture);
+  await started.promise;
+  const before = d.submissions.length;
+  if (stop === 'dispose') owner.dispose();
+  else d.lose();
+  await assert.rejects(conversion, {code: stop === 'dispose' ? 'THREE_PMREM_DISPOSED' : 'THREE_PMREM_DEVICE_LOST'});
+  shader.resolve({});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(d.submissions.length, before);
+  assert.equal(d.scopes.length, 0);
+  assert.equal(owner.lookupCube(source.texture).state, 'needed');
+  assert.ok(d.textures.filter(x => x.label?.startsWith('f3d-pmrem/')).every(x => x.destroyed));
+});
+
 test('GPU equirectangular sources filter without CPU uploads and regenerate into the same atlas', async t => {
   const {d, source, owner, calls} = fixture(t);
   source.texture.needsPMREMUpdate = true;
@@ -125,9 +220,42 @@ test('submitted PMREM reads retain GPU source storage until their queue fence se
   d.completion = completion.promise;
   await owner.generate(source.texture);
   const inputs = d.textures.filter(texture => !texture.label?.startsWith('f3d-pmrem/'));
+  owner.dispose();
   source.dispose(); assert.ok(inputs.every(texture => !texture.destroyed));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(inputs.every(texture => !texture.destroyed));
   completion.resolve(); await Promise.resolve(); await Promise.resolve();
   assert.ok(inputs.every(texture => texture.destroyed));
+});
+
+for (const failure of ['target view', 'attribute write', 'queue fence']) test('PMREM releases failed ' + failure + ' and retries', async t => {
+  const {d, source, owner} = fixture(t);
+  const create = d.createTexture, write = d.queue.writeBuffer, done = d.queue.onSubmittedWorkDone;
+  let injected = false;
+  const inject = () => { injected = true; throw new Error(failure); };
+  d.createTexture = desc => {
+    const tex = create(desc);
+    if (failure === 'target view' && desc.label?.startsWith('f3d-pmrem/')) tex.createView = inject;
+    return tex;
+  };
+  d.queue.writeBuffer = (b, ...args) => {
+    if (failure === 'attribute write' && b.label === 'f3d-pmrem/position') inject();
+    return write(b, ...args);
+  };
+  d.queue.onSubmittedWorkDone = () => {
+    if (failure === 'queue fence' && pmremPasses(d).length) inject();
+    return done();
+  };
+  await assert.rejects(owner.generate(source.texture), new RegExp(failure));
+  assert.ok(injected);
+  assert.equal(d.scopes.length, 0);
+  const live = d.buffers.filter(x => x.label?.startsWith('f3d-pmrem/') && !x.destroyed);
+  assert.deepEqual(live.map(b => b.label), []);
+  assert.ok(d.textures.filter(x => x.label?.startsWith('f3d-pmrem/')).every(x => x.destroyed));
+  assert.equal(owner.lookup(source.texture).state, 'needed');
+  d.createTexture = create; d.queue.writeBuffer = write; d.queue.onSubmittedWorkDone = done;
+  await owner.generate(source.texture);
+  assert.equal(owner.lookup(source.texture).state, 'ready');
 });
 
 test('disposing a GPU source during validation cannot publish a fresh filtered cache entry', async t => {
@@ -143,6 +271,44 @@ test('disposing a GPU source during validation cannot publish a fresh filtered c
   source.dispose(); validation.resolve();
   await assert.rejects(work, {code: 'THREE_TARGET_STALE'});
   assert.deepEqual(owner.lookup(source.texture), {state: 'needed'});
+});
+
+test('a rejected cube mip pass is rebuilt before the next conversion', async t => {
+  const {d, source, owner} = fixture(t);
+  source.texture.generateMipmaps = true;
+  source.texture.minFilter = T.LinearMipmapLinearFilter;
+  const create = d.createRenderPipeline, pop = d.popErrorScope;
+  let attempts = 0, reject = false;
+  d.createRenderPipeline = desc => {
+    if (desc.vertex.module.label === 'f3d-pmrem/mips' && ++attempts === 1) reject = true;
+    return create(desc);
+  };
+  d.popErrorScope = () => {
+    const result = pop();
+    if (!reject) return result;
+    reject = false;
+    return Promise.resolve({message: 'invalid cube mip pass'});
+  };
+  await assert.rejects(owner.convert(source.texture), /invalid cube mip pass/);
+  assert.equal(owner.lookupCube(source.texture).state, 'needed');
+  await owner.convert(source.texture);
+  assert.equal(attempts, 2);
+  assert.equal(owner.lookupCube(source.texture).state, 'ready');
+});
+
+test('a rejected queue acknowledgement releases leases even with a stalled submission report', async t => {
+  const {d, source, owner} = fixture(t);
+  const pop = d.popErrorScope, done = d.queue.onSubmittedWorkDone;
+  d.popErrorScope = () => {
+    const result = pop();
+    return pmremPasses(d).length ? new Promise(() => {}) : result;
+  };
+  d.queue.onSubmittedWorkDone = () => pmremPasses(d).length ? Promise.reject(new Error('queue rejected')) : done();
+  await assert.rejects(owner.generate(source.texture), /queue rejected/);
+  assert.equal(d.scopes.length, 0);
+  assert.equal(owner.lookup(source.texture).state, 'needed');
+  source.dispose();
+  assert.ok(d.textures.every(texture => texture.destroyed));
 });
 
 test('the public WebGL-authored renderer regenerates GPU environments and accepts authored cube-UV atlases', async t => {
