@@ -123,11 +123,19 @@ requires the `wasm-bindgen` CLI version pinned in `Cargo.lock`.
 
 ```bash
 scripts/build-runtime-package.sh --application
+"$f3d" build upstream/three.js/examples/webgpu_performance_renderbundle.html \
+  --deployment networked-html --specialize-numeric --specialize-rust-core \
+  --out ./demo/h1-rust.html
 "$f3d" build upstream/three.js/examples/webgl_marchingcubes.html \
   --standalone --visual-preset parity --route-webgl-renderer \
   --specialize-numeric --specialize-rust-core --out ./demo/h2-rust.html
 "$f3d" explain ./demo/h2-rust.f3d-report.json --format json
 ```
+
+H1 keeps the source renderer by default. Requesting both numeric and Rust
+specialization lets the verified Inspector bundle use general WebGPU at
+parity without a renderer flag. Check for `requested-rust-numeric` in the
+route decision. Inspector's saved WebGL setting still selects real WebGL.
 
 The builder looks for a complete binding and Wasm pair in
 `out/browser-application`, then `out/browser-probe`. The latter includes
