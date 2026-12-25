@@ -5,12 +5,37 @@ import {ThreeNodeProgramError} from './three_node_program.mjs';
 
 export function createThreeNodeBackgrounds(three, renderer) {
   const N = three.TSL, scenes = new WeakMap(), records = new Set();
+  // A texture hidden by backgroundNode may never own GPU resources. Retain
+  // only a weak reference for removing its listener on renderer disposal.
+  const textureModes = new WeakMap(), watched = new Set();
+  const collected = new FinalizationRegistry(ref => watched.delete(ref));
   let disposed = false;
+  function forgetTexture({target}) {
+    const selected = textureModes.get(target);
+    if (!selected) return; // A nested dispose can run first.
+    target.removeEventListener('dispose', forgetTexture);
+    const {ref} = selected;
+    watched.delete(ref); collected.unregister(ref);
+    textureModes.delete(target);
+  }
   function get(scene) {
     if (disposed) throw new ThreeNodeProgramError('DISPOSED', 'Native node backgrounds are disposed');
     const authored = scene?.isScene && scene.backgroundNode?.isNode ? scene.backgroundNode : null;
     const texture = scene?.isScene ? scene.background : null;
-    if (!authored && !(texture instanceof three.Texture)) return null;
+    const textured = texture instanceof three.Texture;
+    let state = scenes.get(scene);
+    if (!state && (authored || textured || texture?.isColor)) {
+      state = {byInput: null, texture: null, blur: undefined, mode: null};
+      scenes.set(scene, state);
+    }
+    if (!textured) {
+      // Clearing a texture preserves the last blur. A color selects its own.
+      if (state) {
+        state.texture = null;
+        if (texture?.isColor) state.blur = scene.backgroundBlurriness;
+      }
+      if (!authored) return null;
+    }
     const cube = texture?.isCubeTexture === true;
     const panoramic = texture?.mapping === three.EquirectangularReflectionMapping ||
       texture?.mapping === three.EquirectangularRefractionMapping;
@@ -25,17 +50,29 @@ export function createThreeNodeBackgrounds(three, renderer) {
     // Keep each generator alive while earlier draws still reference its atlas.
     // Resizing one source PMREM generator retires its previous filtering targets.
     const input = authored ?? texture;
-    // Crossing zero blur switches the source graph between direct cube sampling
-    // and PMREM. Keep both graphs alive: earlier accepted draws still own their
-    // selected program and textures while later frames select another mode.
-    let mode = 'authored';
-    if (!authored) {
-      if (texture.mapping === three.CubeUVReflectionMapping || (cube || panoramic) && scene.backgroundBlurriness > 0)
-        mode = 'pmrem';
-      else mode = cube || panoramic ? 'cube' : 'screen';
+    // r186 caches the graph by texture across scenes. Crossing zero blur
+    // forces a new selection. Other scenes retain their current selection
+    // until their own texture or blur category changes.
+    const blur = scene.backgroundBlurriness;
+    const force = blur === 0 && state.blur > 0 || blur > 0 && state.blur === 0;
+    // Even an overriding backgroundNode leaves the source texture cache live.
+    if (textured && (state.texture !== texture || force)) {
+      let selected = textureModes.get(texture);
+      if (!selected) {
+        const ref = new WeakRef(texture);
+        selected = {ref, mode: null};
+        watched.add(ref); collected.register(texture, ref, ref);
+        textureModes.set(texture, selected);
+        texture.addEventListener('dispose', forgetTexture);
+      }
+      if (!selected.mode || force) {
+        if (texture.mapping === three.CubeUVReflectionMapping || (cube || panoramic) && blur > 0)
+          selected.mode = 'pmrem';
+        else selected.mode = cube || panoramic ? 'cube' : 'screen';
+      }
+      state.mode = selected.mode; state.texture = texture; state.blur = blur;
     }
-    let byInput = scenes.get(scene);
-    if (!byInput) { byInput = new WeakMap(); scenes.set(scene, byInput); }
+    const byInput = state.byInput ??= new WeakMap(), mode = authored ? 'authored' : state.mode;
     let modes = byInput.get(input);
     if (!modes) { modes = new Map(); byInput.set(input, modes); }
     let record = modes.get(mode);
@@ -80,6 +117,11 @@ export function createThreeNodeBackgrounds(three, renderer) {
   }
   return Object.freeze({get, dispose() {
     if (disposed) return; disposed = true;
+    for (const ref of watched) {
+      ref.deref()?.removeEventListener('dispose', forgetTexture);
+      collected.unregister(ref);
+    }
+    watched.clear();
     for (const record of records) record.release();
   }});
 }

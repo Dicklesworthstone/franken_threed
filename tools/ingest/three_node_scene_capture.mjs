@@ -1372,6 +1372,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let recordTexture = () => {}, recordBuffer = () => {};
   const captureGeometry = bundles ? (view, attributes, inputs, held) =>
     bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held) : undefined;
+  // captureDraw calls this on its own update context after the before hooks.
+  // Keep the selected draw there, so nested updates cannot change the source.
+  function captureIndirect() {
+    const {object, geometry} = this.indirectSource;
+    return captureIndirectUpload(object, geometry);
+  }
   let idleBundleContext = null;
   const captureDraw = draw => {
     // RenderObject receives the geometry's current range before this physical
@@ -1418,10 +1424,16 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // Studio's live map controls use the fixed visual refresh policy.
         updateContext.fogRenderContext = sourceRenderContext;
       }
-      // The observer may retain the dimensions on the render object.
-      if (draw.nodeBundle || updateContext.fogRenderContext !== undefined)
-        updateContext.renderContext = {width: destination?.width ?? renderer.domElement?.width ?? 1,
-          height: destination?.height ?? renderer.domElement?.height ?? 1};
+      if (draw.nodeBundle || updateContext.fogRenderContext !== undefined) {
+        // Read both live dimensions before each observer. A retained render
+        // object may still refer to an earlier size after a resize.
+        const width = destination?.width ?? renderer.domElement?.width ?? 1;
+        const height = destination?.height ?? renderer.domElement?.height ?? 1;
+        const token = updateContext.bundleToken;
+        if (token && (token.dimensions?.width !== width || token.dimensions.height !== height))
+          token.dimensions = Object.freeze({width, height});
+        updateContext.renderContext = token ? token.dimensions : {width, height};
+      }
       // A preceding draw can change a different probe's pixels. Filter only
       // this draw's inputs, after earlier callbacks and before its own updates.
       if (orderedEnvironment && !draw.nodeBundle && draw.binding.nodeProgram.usesPMREM)
@@ -1432,7 +1444,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // sequence outside this draw's resource transaction, without hoisting it
       // ahead of the preceding draw or replaying false-returning callbacks.
       const unchanged = draw.bundleWarm && updateContext.refreshType === three.RenderObjectRefreshType.NONE;
-      if (!unchanged) updateContext.captureIndirect = () => captureIndirectUpload(draw.object, draw.geometry);
+      if (!unchanged) {
+        updateContext.indirectSource = draw;
+        updateContext.captureIndirect = captureIndirect;
+      }
       const beforeDone = !unchanged && typeof programs.before === 'function';
       if (beforeDone) programs.before(draw.binding.nodeProgram, updateContext);
       const capture = () => {
@@ -2064,7 +2079,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const updateNodes = updates && programs.hasCompilationUpdates?.(binding.nodeProgram);
         const updateContext = {...frameContext, ...(updateNodes ? {renderId: frame.renderId, frameId: frame.frameId, time: frame.time, deltaTime: frame.deltaTime} : {}),
           object: binding.object, material: binding.material, clippingContext: binding.clippingContext, captureVertexAttribute,
-          captureIndirect: () => captureIndirectUpload(binding.object, binding.geometry),
+          indirectSource: binding, captureIndirect,
           ...(bundles ? {captureGeometry: (view, attributes, inputs) => bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute)} : {})};
         withBinding(binding, () => {
           // Public source compilation executes before -> geometry -> current;

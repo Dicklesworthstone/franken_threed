@@ -3,6 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
+import SourceNodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
+import SourcePMREMNode from '../../upstream/three.js/src/nodes/pmrem/PMREMNode.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {nativeTSLScenarios} from '../../tests/e2e/webgpu_renderer/scenarios_native_tsl.js';
@@ -266,6 +268,44 @@ test('ordinary cube skies use the source sphere with orthographic cameras and ca
   assert.equal(f.renderer.info.f3d.offscreenRenders, 2, 'only the two source target renders; no PMREM conversion');
   assert.deepEqual(f.scene.children, children); assert.equal(f.scene.background, source);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('cube backgrounds retain the r186 mode per scene and share the last texture selection', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const a = new THREE.Scene(), b = new THREE.Scene(), first = cube(), second = cube(0x3000);
+  const target = new THREE.RenderTarget(32, 32), source = new SourceNodeManager({}, {});
+  t.after(() => { target.dispose(); first.dispose(); second.dispose(); });
+  f.renderer.setRenderTarget(target);
+  const check = async (scene, texture, blur) => {
+    scene.background = texture; scene.backgroundBlurriness = blur;
+    const expected = source.getBackgroundNode(scene) instanceof SourcePMREMNode;
+    f.renderer.render(scene, f.camera); await f.renderer.waitForGPU();
+    const sky = f.device.snapshots.at(-1)[0];
+    assert.equal(sky.pipeline.fragment.module.code.includes('fn roughnessToMip'), expected);
+  };
+  await check(a, first, 0); await check(a, second, .5);
+  await check(a, first, .5); // Same blur, so the first cube retains its raw node.
+  await check(b, first, .5); await check(b, first, 0); await check(b, first, .5);
+  await check(a, first, .5); // B's forced change cannot replace A's current graph.
+  await check(a, second, .5); await check(a, first, .5);
+  first.dispose();
+  await check(new THREE.Scene(), first, 0);
+  const c = new THREE.Scene();
+  c.background = new THREE.Color(0x233b48);
+  source.getBackgroundNode(c); f.renderer.render(c, f.camera); await f.renderer.waitForGPU();
+  await check(c, first, .5); // Switching from a color crosses zero blur too.
+  c.backgroundNode = N.uniform(new THREE.Color(.5, .25, .75));
+  c.backgroundBlurriness = 0;
+  source.getBackgroundNode(c); f.renderer.render(c, f.camera); await f.renderer.waitForGPU();
+  await check(new THREE.Scene(), first, .5); // Authored nodes still update the texture cache.
+  const hidden = cube();
+  hidden.addEventListener('dispose', function again() {
+    hidden.removeEventListener('dispose', again);
+    hidden.dispose();
+  });
+  c.background = hidden;
+  f.renderer.render(c, f.camera); await f.renderer.waitForGPU();
+  hidden.dispose(); // The outer dispatch still has a snapshot of the original listeners.
 });
 
 test('cube backgrounds keep independent raw and PMREM programs across queued blur transitions', async t => {

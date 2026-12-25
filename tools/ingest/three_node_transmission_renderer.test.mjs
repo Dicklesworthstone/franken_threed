@@ -431,6 +431,31 @@ test(`backdrop preparation releases copy leases on ${cancelRenderer ? 'renderer'
   assert.equal(copies(f.events).length, 0); assert.equal(meshDraws(f.events).length, 0);
 });
 
+test('dynamic bundle transmission refreshes once when the current target changes size', async t => {
+  const {renderer, scene, camera, mesh} = await fixture(t);
+  scene.clear(); // No lights, as in the native bundle browser case.
+  const object = mesh(physical(null, {emissive: 0xfc3421})), group = new THREE.BundleGroup();
+  group.static = false; group.add(object); scene.add(group);
+  const render = async () => { renderer.render(scene, camera); await renderer.waitForGPU(); };
+  await render();
+  const programs = renderer._nodeProgramSupport, observed = [];
+  renderer._nodeProgramSupport = {...programs, refresh(descriptor, context) {
+    const kind = programs.refresh(descriptor, context);
+    if (context.object === object) observed.push([context.renderContext.width, context.renderContext.height, kind]);
+    return kind;
+  }};
+  await render();
+  renderer.setSize(28, 16, false); await render(); await render();
+  renderer.setSize(28, 24, false); await render(); await render();
+  group.static = true; renderer.setSize(20, 12, false); await render();
+  group.static = false; await render(); await render();
+  const {SHARED, FULL} = THREE.RenderObjectRefreshType;
+  assert.deepEqual(observed, [
+    [16, 16, SHARED], [28, 16, FULL], [28, 16, SHARED], [28, 24, FULL], [28, 24, SHARED],
+    [20, 12, SHARED], [20, 12, FULL], [20, 12, SHARED],
+  ]);
+});
+
 test('ordinary Physical transmission submits opaque color, one copy and mips, then native glass', async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;
   f.mesh(new THREE.MeshBasicMaterial({color: 0x804020})); f.mesh(physical(null));

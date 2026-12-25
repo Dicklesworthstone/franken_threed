@@ -428,6 +428,13 @@ function publishSurfaceBands({edge,last},input,positions,normals,colors){
   apply(copyFloats,colors,[edge.c]);
 }
 
+// Older packages expose only finish(). Inspect the binding itself, never
+// optional properties an application added to Object.prototype.
+function hasMeshStreams(step) {
+  const proto=prototype(step),methods=proto && proto!==Object.prototype?proto:step;
+  return typeof data(methods,'prepare_mesh')==='function' && typeof data(methods,'publish_mesh')==='function';
+}
+
 // One synchronous transaction in the already initialized application runtime.
 // Never pass a caller's own typed array properties to the wasm-bindgen glue.
 // Even an unchanged mesh may have a new palette, cache or lookup table.
@@ -467,9 +474,11 @@ function stageRustUpdate(record,input,positions,normals,colors,step) {
   apply(typedSet,scratch,[numericArrayWindow(record.edgeTable,'i32[]',0,256),108]);
   apply(typedSet,scratch,[numericArrayWindow(record.triTable,'i32[]',0,4096),108+256]);
   const field=numericF32Window(v.field,0,points),palette=numericF32Window(v.palette,0,3*points);
+  const streams=step && hasMeshStreams(step)?[empty,empty,empty,empty]:null;
   let result;
   if(step){
-    result=step.finish(scratch,v.isolation,input.flat===1,v.enableUvs,capacity,record.balls.fieldReply);
+    const finish=streams?step.prepare_mesh:step.finish;
+    result=apply(finish,step,[scratch,v.isolation,input.flat===1,v.enableUvs,capacity,record.balls.fieldReply]);
   }else{
     const args=compact?[field]:[field,cache];
     args.push(v.enableColors?palette:empty,scratch,v.size,v.isolation,input.flat===1,
@@ -478,13 +487,21 @@ function stageRustUpdate(record,input,positions,normals,colors,step) {
     if(compact && record.balls?.fieldReply)args.push(record.balls.fieldReply);
     result=apply(compact?rustMarchingCubesUpdateReset:rustMarchingCubesUpdate,undefined,args);
   }
-  const count=(apply(typedLength,result,[])-widths[0]-108)/width;
-  if(!isInteger(count)||count<0||count%3||count>capacity*3||!isolatedNumericF32View(result,0,views))return null;
+  const payload=apply(typedLength,result,[])-widths[0]-108;
+  if((streams && payload!==0) || !isolatedNumericF32View(result,0,views))return null;
+  const count=streams?result[0]:payload/width;
+  if(!isInteger(count)||count<0||count%3||count>capacity*3)return null;
   const slices=[];
   let offset=0;
   for(let i=0;i<targets.length;i++){
     const n=widths[i]*(i<4?1:count);
     if(apply(typedLength,targets[i],[])<n)return null;
+    if(streams && i>=4){
+      // Always pass position, normal, UV, color. Disabled streams stay empty.
+      const slot=i===6 && !v.enableUvs?3:i-4;
+      streams[slot]=numericF32Window(targets[i],0,n);
+      continue;
+    }
     slices.push(numericF32Window(result,offset,offset+n));
     offset+=n;
   }
@@ -510,14 +527,14 @@ function stageRustUpdate(record,input,positions,normals,colors,step) {
   // A small grid's triangles can outgrow both field windows. Remember only
   // the validated length, never a returned view or its backing allocation.
   const balls=record.balls;
-  if(compact && balls?.replyGrid===v.size && !balls.separateMesh){
+  if(!streams && compact && balls?.replyGrid===v.size && !balls.separateMesh){
     // Older reset bindings ignore even a sufficiently large reply buffer.
     // Keep the original field-only allocation policy for those runtimes.
     const bytes=offset*4;
     if(bytes<=balls.fieldReply.byteLength && slices[0].buffer!==balls.fieldReply)balls.separateMesh=true;
     else balls.meshBytes=bytes;
   }
-  return {count,targets,slices,volume:compact?{field,cache,points}:null};
+  return {count,targets,slices,streams,volume:compact?{field,cache,points}:null};
 }
 
 /**
@@ -537,7 +554,7 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
 }
 function runUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors,step) {
   let stats=updates.get(object);
-  if (!stats) {stats={wasmCalls:0,rustWasmCalls:0,rustGridReuses:0,fallbackCalls:0,lastFailure:null,token:null,implementationOwner:null};updates.set(object,stats);}
+  if (!stats) {stats={wasmCalls:0,rustWasmCalls:0,rustGridReuses:0,rustDirectMeshes:0,fallbackCalls:0,lastFailure:null,token:null,implementationOwner:null};updates.set(object,stats);}
   stats.token=token;
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;stats.implementationOwner='retained-js';return false;};
   // No inspection of a borrowed/proxied receiver: preserve original this/scope.
@@ -551,13 +568,17 @@ function runUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors,st
     let staged;
     try {staged=stageRustUpdate(record,input,edgePositions,edgeNormals,edgeColors,step);}
     catch { /* Nothing published. Continue through the source-derived kernel. */ }
+    // Only a refusal before the first write can replay. Never catch a trap
+    // during publication and run the source body again on a partial mesh.
+    if(staged?.streams && !apply(step.publish_mesh,step,staged.streams))staged=null;
     if(staged){
       // All lengths, backings and sources are checked before the first store.
       if(staged.volume)publishNormalCache(staged.slices[0],staged.volume,input.values);
-      for(let i=staged.volume?1:0;i<staged.targets.length;i++)apply(typedSet,staged.targets[i],[staged.slices[i]]);
+      for(let i=staged.volume?1:0;i<staged.slices.length;i++)apply(typedSet,staged.targets[i],[staged.slices[i]]);
       object.count=staged.count;
       stats.wasmCalls++;stats.rustWasmCalls++;stats.lastFailure=null;
       if(step)stats.rustGridReuses++;
+      if(staged.streams)stats.rustDirectMeshes++;
       stats.implementationOwner='rust-wasm-f3d-scene';
       return true;
     }
@@ -608,10 +629,11 @@ function runUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors,st
 /** Opt-in diagnostics; the generated Three module gains no new public exports. */
 export function marchingCubesDiagnostics(object) {
   const stats=updates.get(object),fieldKernels=fieldDiagnostics(object),ballLoops=ballDiagnostics(object);
-  if (!stats) return Object.freeze({wasmCalls:0,rustWasmCalls:0,rustGridReuses:0,implementationOwner:null,
+  if (!stats) return Object.freeze({wasmCalls:0,rustWasmCalls:0,rustGridReuses:0,rustDirectMeshes:0,implementationOwner:null,
     fallbackCalls:0,lastFailure:null,initialized:false,kernel:null,fieldKernels,ballLoops});
   const dispatch=dispatches.get(stats.token);
   return Object.freeze({wasmCalls:stats.wasmCalls,rustWasmCalls:stats.rustWasmCalls,rustGridReuses:stats.rustGridReuses,
+    rustDirectMeshes:stats.rustDirectMeshes,
     implementationOwner:stats.implementationOwner,
     fallbackCalls:stats.fallbackCalls,lastFailure:stats.lastFailure,
     initialized:stats.rustWasmCalls>0||!!dispatch?.attempted,kernel:dispatch?.kernel?.diagnostics??null,fieldKernels,ballLoops});
@@ -845,6 +867,22 @@ function stepReplyLimit(next,record,input,windows,recordBytes) {
     resetNormals(numericF32Window(next.cache,0,3*points),points)?limit:-1;
 }
 
+function reserveFieldReply(record,input,elements,limit,step) {
+  const points=input.size*input.size2,capacity=record.fieldReply?.byteLength;
+  const streams=step && hasMeshStreams(step);
+  // With direct streams only the mask and the three edge lists return to
+  // private JS storage. Older bindings can still reuse a full mesh reply.
+  const vertices=step && !streams?18*polygonCapacity(input.size2):0;
+  const base=step?4*(maskLength(points)+108+vertices):elements*4;
+  const need=base>limit?limit:base;
+  const sameGrid=record.replyGrid===input.size;
+  const target=!streams && sameGrid && need>=record.windowBytes && record.meshBytes>need &&
+    record.meshBytes<=limit?record.meshBytes:need;
+  if(capacity===undefined || capacity<target || capacity>limit ||
+      ((!sameGrid || streams) && capacity>(step?target:16*points)))record.fieldReply=new BufferType(target);
+  record.replyGrid=input.size;record.windowBytes=need;record.meshBytes=0;
+}
+
 function runRustBallField(record,input,windows,balls,planes,next) {
   const {field,palette,fieldBase,paletteBase}=windows;
   // These private subviews have already passed native-slot checks for fixed,
@@ -863,22 +901,6 @@ function runRustBallField(record,input,windows,balls,planes,next) {
   const cleared=recycleFieldReply && rustClearedField && clearedWindow(field) && clearedWindow(palette);
   const stepLimit=cleared && next?stepReplyLimit(next,record,input,windows,recordBytes):-1;
   const direct=stepLimit>=0 && rustBeginInto;
-  if(recycleFieldReply){
-    // Direct publication needs a reply only for the mesh. Reserve the mask,
-    // three edge lists and six mandatory floats per vertex. Optional UVs or
-    // colors can grow the next reply from an actual validated result.
-    const points=input.size*input.size2,capacity=record.fieldReply?.byteLength;
-    const limit=direct?stepLimit:record.byteBudget-bytes+elements*4;
-    const base=direct?4*(maskLength(points)+108+18*polygonCapacity(input.size2)):elements*4;
-    const need=base>limit?limit:base;
-    const sameGrid=record.replyGrid===input.size;
-    const target=sameGrid && need>=record.windowBytes && record.meshBytes>need &&
-      record.meshBytes<=limit?record.meshBytes:need;
-    if(capacity===undefined || capacity<target || capacity>limit ||
-        (!sameGrid && capacity>(direct?target:16*points)))record.fieldReply=new BufferType(target);
-    record.replyGrid=input.size;record.windowBytes=need;record.meshBytes=0;
-    args.push(record.fieldReply);
-  }
   if(direct){
     // These are fresh, fixed subviews, never the application's view objects.
     // Both windows were entirely +0. If publication is interrupted, restore
@@ -888,12 +910,17 @@ function runRustBallField(record,input,windows,balls,planes,next) {
       next.step=apply(rustBeginInto,undefined,args);
       if(typeof next.step?.finish!=='function' || typeof next.step?.free!=='function')
         throw new Error('MARCHING_CUBES_FIELD_OWNER');
+      reserveFieldReply(record,input,elements,stepLimit,next.step);
       return;
     }catch(error){
       apply(typedFill,field,[0]);
       apply(typedFill,palette,[0]);
       throw error;
     }
+  }
+  if(recycleFieldReply){
+    reserveFieldReply(record,input,elements,record.byteBudget-bytes+elements*4,null);
+    args.push(record.fieldReply);
   }
   if(cleared){args[0]=field.length;args[1]=palette.length;}
   let result;

@@ -2254,6 +2254,15 @@ the source static/dynamic refresh policy. Accepted queued frames own independent
 camera-index packets and matrix bytes. Object callbacks run at recording, and
 node updates retain their source refresh frequencies.
 
+The bundle observer sees the current target dimensions even when the
+attachment formats and group version stay fixed. For a dynamic transmissive
+material a size change requests a full update. A static group waits until
+dynamic updates resume. The native resize comparison uses an unlit Physical
+material whose emissive map changes offset. The seven checkpoints match
+r186 exactly on Chrome 159 Metal. With lights, r186 attempts a framebuffer
+copy while recording the bundle and throws in `currentPass.end()`. The
+comparison covers the observer, not that framebuffer copy.
+
 Bundled `BatchedMesh` draws use the same route for single and array cameras.
 The cache stores one logical capture per source material-side invocation,
 retaining its batch ranges and selected camera indices. Each frame expands those

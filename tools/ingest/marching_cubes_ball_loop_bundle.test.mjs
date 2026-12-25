@@ -574,6 +574,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
   let executeField,executeInto,executeCleared,executeUpdate,executeReset,executeStep,executeDirect;
+  let directMeshes=false,wrapStep;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
@@ -584,6 +585,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     executeCleared=wasm.f3d_marching_cubes_cleared_field_into;
     executeStep=wasm.f3d_marching_cubes_begin_step;
     executeDirect=wasm.f3d_marching_cubes_begin_step_into;
+    directMeshes=typeof wasm.MarchingCubesStep?.prototype.publish_mesh==='function';
     executeUpdate=wasm.f3d_marching_cubes_update;
     executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
@@ -988,6 +990,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
       if(fail==='field'){args[0].fill(31);throw Error('interrupted');}
       const step=executeDirect(...args);
       if(fail==='both'){step.free();return null;}
+      if(wrapStep)return wrapStep(step);
       return {
         finish(...args){storage=args[5];mesh=step.finish(...args);return mesh;},
         free(){step.free();},
@@ -1035,5 +1038,74 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.equal(mesh.buffer,storage);
     assert.notEqual(first.buffer,storage);
     assert.deepEqual(first,saved);
+  });
+  if(directMeshes)await t.test('direct mesh checks every output before any stream is committed',()=>{
+    const [a,b]=pair(17);
+    const keys=['positionArray','normalArray','uvArray','colorArray'];
+    for(const {effect} of [a,b])for(const [i,key] of keys.entries()){
+      const buf=new Float32Array(effect[key].length+9).fill(-13);
+      effect[key]=effect.geometry.attributes[['position','normal','uv','color'][i]].array=buf.subarray(3,buf.length-6);
+    }
+    let fail,header,prepared=0,attempts=0,commits=0,releases=0;
+    wrapStep=step=>({
+      finish(){throw Error('unexpected full reply');},
+      prepare_mesh(...args){
+        prepared++;
+        header=step.prepare_mesh(...args);
+        if(fail==='short')return header.subarray(1);
+        if(fail==='count')header[0]+=3;
+        if(fail==='capacity')header[0]=3*args[4]+3;
+        if(fail==='mask')header[header.length-109]=65535;
+        if(fail==='endpoint')header[header.length-36]=-5;
+        return header;
+      },
+      publish_mesh(...views){
+        attempts++;
+        const saved=views.map(v=>v.slice());
+        for(let i=0;i<views.length;i++)if(views[i].length){
+          assert.notEqual(views[i],a.effect[keys[i]]);
+          assert.equal(views[i].buffer,a.effect[keys[i]].buffer);
+          assert.equal(views[i].byteOffset,12);
+        }
+        const outputs=views.slice();
+        if(fail==='alias')outputs[1]=views[0];
+        if(fail==='last')outputs[3]=views[3].subarray(1);
+        if(fail==='detached'){
+          outputs[3]=views[3].slice();
+          structuredClone(outputs[3].buffer,{transfer:[outputs[3].buffer]});
+        }
+        const ok=step.publish_mesh(...outputs);
+        assert.equal(step.publish_mesh(...views),false,'a refused or accepted result is consumed');
+        if(!ok)assert.deepEqual(views,saved,'all public streams are still pristine');
+        else commits++;
+        return ok;
+      },
+      free(){step.free();releases++;},
+    });
+    for(const material of ['shiny','textured','colors','multiColors']){
+      actual.select(a,material);expected.select(b,material);
+      update(a,b,.6,6,true,true);
+      assert.equal(header.buffer.byteLength,4*(6+Math.ceil(17**3/16)+108));
+      assert.equal(header[0],a.effect.count);
+    }
+    for(fail of ['short','capacity','mask','count','alias','last','detached','endpoint',null]){
+      if(fail==='endpoint'){actual.select(a,'shiny');expected.select(b,'shiny');}
+      update(a,b,.02*prepared,7,true,false,true);
+    }
+    assert.deepEqual([prepared,attempts,commits,releases],[13,9,5,13]);
+    assert.equal(actual.diagnostics(a.effect).rustDirectMeshes,5);
+    for(const key of keys)assert.deepEqual(new Float32Array(a.effect[key].buffer),new Float32Array(b.effect[key].buffer));
+    for(const [app,api] of [[a,actual],[b,expected]]){
+      const geometry=app.effect.geometry,original=geometry.setDrawRange;
+      geometry.setDrawRange=function(){
+        assert.equal(releases,14);
+        this.setDrawRange=original;
+        app.effect.field[92]=119;
+        app.effect.update();
+      };
+      api.update(app,.33,8,true);
+    }
+    equal(a.effect,b.effect);
+    assert.equal(actual.diagnostics(a.effect).rustDirectMeshes,6,'the nested update reads the public grid');
   });
 });

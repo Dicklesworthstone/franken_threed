@@ -318,13 +318,17 @@ test('warm Toon draws reuse empty and single-light keys while checking live ligh
 
 test('unchanged bundle draws borrow one context without leaking into later updates or queued frames', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
+  f.renderer.domElement = {width: 720, height: 480};
   f.scene.add(new T.DirectionalLight());
   for (let i = 0; i < 5; i++) f.mesh(new T.MeshToonNodeMaterial({color: i + 1}), f.group, geometry);
   const first = f.capture().draws;
   const {NONE, SHARED, FULL} = T.RenderObjectRefreshType;
   const capture = () => {
-    const contexts = [], kinds = [], sizes = [];
-    const observe = {...f.programs, refresh(descriptor, context) {
+    const contexts = [], kinds = [], sizes = [], indirect = new Set();
+    const observe = {...f.programs, captureDraw(descriptor, context) {
+      if (context.captureIndirect) indirect.add(context.captureIndirect);
+      return f.programs.captureDraw(descriptor, context);
+    }, refresh(descriptor, context) {
       const draw = first[contexts.length];
       assert.equal(context.object, draw.object);
       assert.equal(context.material, draw.material);
@@ -337,7 +341,8 @@ test('unchanged bundle draws borrow one context without leaking into later updat
     }};
     const draws = f.capture({getPrograms: () => observe}).draws;
     assert.equal(new Set(sizes).size, draws.length);
-    return {contexts, draws, kinds};
+    assert.equal(indirect.size, 1, 'one indirect upload callback per capture, including dynamic bundles');
+    return {contexts, draws, kinds, sizes};
   };
   f.camera.position.y++;
   const warm = capture();
@@ -350,6 +355,14 @@ test('unchanged bundle draws borrow one context without leaking into later updat
   const moving = capture();
   assert.deepEqual(moving.kinds, Array(5).fill(FULL));
   assert.equal(new Set([...warm.contexts, ...moving.contexts]).size, 7);
+  assert.ok(moving.sizes.every((size, i) => size === warm.sizes[i]));
+  f.renderer.domElement.width = 320;
+  const resized = capture();
+  assert.ok(resized.sizes.every((size, i) => size.width === 320 && moving.sizes[i].width === 720));
+  f.renderer.domElement.height = 240;
+  const shorter = capture(), stable = capture();
+  assert.ok(shorter.sizes.every((size, i) => size.height === 240 && resized.sizes[i].height === 480 &&
+    size === stable.sizes[i]));
   assert.notDeepEqual(uniform(moving.draws[3], 'object'), prior);
   assert.deepEqual(uniform(warm.draws[3], 'object'), prior);
 });

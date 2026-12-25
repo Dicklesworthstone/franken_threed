@@ -79,9 +79,17 @@ transform batches to the same initialized runtime. A package exporting
 `Object3D.updateMatrixWorld` and `updateWorldMatrix` descendant updates in
 `f3d-scene`. Existing source fingerprints, identity and alias guards, manual
 matrix flags, callback boundaries and synchronous public matrix publication
-remain enforced by the compiler's adapter. Each callback-free batch crosses the
-boundary once using owned `f64` inputs and output. An unchanged automatic batch
+remain enforced by the compiler's adapter. Each callback-free batch uses owned
+`f64` inputs and output. An unchanged automatic batch
 can reuse its previous result without another call.
+
+For dense automatic updates with no pivots, the adapter checks the external
+parent matrix, all referenced parent transforms and each translation. With
+identity parents and finite translations free of negative zero,
+`f3d_automatic_identity_bases_into` receives seven numbers per row and returns
+nine basis cells. A nonfinite or negative-zero result needs the complete
+packet so the original matrix multiplication can determine the world cells.
+`rustIdentityBasisObjects` counts only successful seven-number rows.
 
 Registration happens after the shared renderer initializer completes. CPU-only
 applications, pre-initialization updates and older packages without this export
@@ -118,10 +126,10 @@ initializes those windows locally. Any other bit pattern, including negative
 zero, keeps the ordinary input copies. Both paths return the full windows.
 
 The runtime checks grid dimensions, record shapes, cell bounds and the source
-loop budget. The host checks transport memory, independent writable windows and
-the complete owned return before publishing either output. Rust updates the two
-live windows in their original private allocations, then copies both into one
-private JavaScript result. The adapter reuses one backing buffer per dispatch.
+loop budget. The host checks transport memory and independent writable windows.
+For a separate field call, Rust updates the two windows in private allocations,
+then copies both into one private JavaScript result. The adapter validates the
+whole result before publication and reuses one backing buffer per dispatch.
 At the same resolution, a field window of equal or greater size can reserve
 room for the preceding validated mesh within the transport budget. Only its
 length is remembered. A narrower window exposes only its filled prefix.
@@ -130,10 +138,34 @@ creates a fresh result and `f3d_marching_cubes_field` joins the windows in
 Wasm first. All three preserve edits made by a custom `reset()`.
 A failed field transaction or a NaN store replays the source synchronously.
 
-The polygonizer reads the live grid independently at `update()`. When all normal
-cache X values compare equal to zero, `f3d_marching_cubes_update_reset` keeps two
+When an argument-free `update()` immediately follows the batch on the same
+object, the runtime can keep the Rust grid through that call.
+The host checks the original method, cleared normal sentinels and all samples
+the mesh can read, including those outside the field and color windows.
+The public windows are still written before `update()`. Rust consumes its
+private grid once and releases it before the geometry callbacks. A replaced
+method, intervening statement or failed guard keeps the independent update
+path, which reads current public data.
+
+`f3d_marching_cubes_begin_step_into` computes the full batch before copying
+the results directly into two fixed, independently backed Float32 windows.
+Only the adapter's fresh subviews cross the boundary. Both windows must
+contain positive zeros on entry, so a failed publication restores those
+exact bits before the original additive loop retries. For a step with
+`prepare_mesh` and `publish_mesh`, the private JS reply holds only the vertex
+count, normal mask and three edge lists. After validating this reply and
+every destination, the adapter passes fresh views of the active position,
+normal and optional UV and color prefixes to Rust for one publication.
+The public arrays retain their identity and untouched tails. Older steps
+return a complete mesh, reserving room for positions and normals up to
+the triangle limit. UVs or colors can grow that reservation within budget.
+Packages with only `f3d_marching_cubes_begin_step` stage both
+windows in the private reply. Earlier packages re-read the public grid.
+
+When all normal cache X values compare equal to zero,
+`f3d_marching_cubes_update_reset` keeps two
 planes of gradients and returns a mask of touched points. Its optional last
-argument borrows the completed field reply as scratch space for the mesh.
+argument borrows the private reply as scratch space for the mesh.
 Only the filled prefix is returned. If the mesh does not fit, the binding
 leaves that buffer untouched and returns an independent result. The adapter
 rebuilds only the marked public triples. Edited X values require the full cache through
@@ -144,9 +176,12 @@ the geometry, draw range and attribute updates in source order.
 
 The build report lists `rustCore.marchingCubesFields` and
 `rustCore.marchingCubesPolygonization` separately. In `marchingCubesDiagnostics`,
-`rustWasmCalls` counts successful polygonizations and `ballLoops.rustWasmCalls`
-counts field transactions alongside `rustBalls` and `rustPlanes`. The H2
-ball-loop suite checks all material selectors, wall combinations and current OBJ
+`rustWasmCalls` counts successful Rust polygonizations, `rustGridReuses`
+counts the subset that consumed an adjacent batch and `rustDirectMeshes`
+counts completed direct vertex stream publications. `ballLoops.rustWasmCalls`
+counts field transactions alongside `rustBalls` and `rustPlanes`.
+`ballLoops.rustDirectPublications` counts completed direct window writes.
+The H2 ball-loop suite checks all material selectors, wall combinations and current OBJ
 exports. Set `F3D_TEST_RUNTIME_PACKAGE` to a generated package to exercise the
 real exports. The default package fixture tests the host contract. Browser parity
 and performance require separate measurements.
@@ -394,8 +429,16 @@ The expanded `renderer_camera_controls_source.test.mjs` suite checks source
 admission for the complete unchanged pinned `misc_controls_drag` example and
 drives the actual retained DragControls/math implementation with a recording DOM.
 It covers hover, pan, rotation, group/touch gestures, disabled input and disposal.
-These source-analysis and interaction checks ran in V8; emitted-application
-execution, actual browser input and GPU pixels remain unverified for this change.
+On Chrome 159.0.8154.113 with Metal, the unchanged example and both standalone
+CLI builds (routed parity and default forward Studio) used the same seeded
+layout. Across nine checkpoints, all 200 world matrices, material colors,
+emissive highlights and group memberships agreed. Mouse drag, Shift selection,
+moving two boxes together, detaching both and touch rotation after M all
+redrew the canvas. Resize also matched the source dimensions. The retained
+controls drove real WebGPU submissions in both builds with no WebGL draws
+or uncaptured GPU errors. Against r186 WebGL, 93 of 2,454,528 screenshot
+pixels in parity mode differed by more than four channel units (maximum 50).
+Studio intentionally changes the image and has no parity claim.
 
 `node --max-old-space-size=768 --test tools/ingest/renderer_pointer_lock.test.mjs`
 builds source and routed applications and compares camera state, source event
@@ -725,10 +768,13 @@ The focused guards and recording-device integration cases pass under Node:
 tools/ingest/three_renderer_geometry_compute.test.mjs`. They cover same-draw
 storage production, independent later dispatches, captured uniform versions,
 submission order, callback exceptions, and resource-overlap refusals.
-`node tests/e2e/webgpu_renderer/native_callback_compute.mjs` reuses the pinned
-source/candidate pixel runner with exact GPU storage readbacks. Browser parity
-remains unverified: the available Chromium launcher has no executable behind
-it. Recording-device checks do not establish browser parity or acceleration.
+`node tests/e2e/webgpu_renderer/native_callback_compute.mjs` compared the
+general WebGPU renderer with pinned r186 WebGPU on Chrome 159.0.8154.113
+(Metal). The before-draw and interleaved cases each matched seven checkpoints
+byte for byte, 688,128 RGBA bytes in total, with zero GPU or browser errors.
+Both verified synchronous callback order and exact GPU storage values while
+the public CPU arrays stayed unchanged. The fixture constructs each renderer
+directly. Automatic route selection and performance require separate checks.
 
 ## Native Scene lifecycle
 
@@ -1630,13 +1676,12 @@ its capacity, and keeps earlier queued draws alive. Ordinary renderers do not
 allocate pass capture tokens until a verified pass activates the adapter.
 
 `program_composer_masks.mjs` compares both stored composer buffers with pinned
-source across 12 checkpoints and 299,008 RGBA bytes: normal/inverse masks, two
-masked swaps, depth-failing mask geometry, color/depth preservation, material
-stencil inheritance, ClearMaskPass, resize and queued controls. Nineteen of 24
-images match byte-for-byte; the other five differ by at most one channel unit,
-with zero outliers under the existing WebGL tolerance and zero GPU/browser
-errors on Chromium 151.0.7922.34 / SwiftShader. Full H6 application and hardware
-performance closure are separate gates.
+source. Its first 14 checkpoints cover normal and inverse masks, two masked
+swaps, depth-failing mask geometry, color and depth preservation, inherited
+stencil tests, full and scissored partial clears, ClearMaskPass, resize and
+queued controls. On Chrome 159.0.8154.113 all 28 images matched exactly on
+Metal. On SwiftShader 23 matched exactly and five differed by at most one
+channel unit. Full H6 application and hardware performance remain separate gates.
 
 MaskPass/ClearMaskPass also compose with Basic, PCF and VSM shadow prepasses,
 including every point-light face. Accepted color/depth locks govern their
@@ -1645,7 +1690,14 @@ changes still advance logical stencil state in source order for later main
 rendering. Immediate caster and VSM raster validation participates in renderer
 completion. Focused recording-boundary tests compare these transitions with
 pinned WebGLShadowMap/WebGLState and exercise asynchronous pipeline failure.
-A browser pixel run for this composition extension remains unverified.
+The next nine browser checkpoints use an offscreen directional-light caster
+and a half-screen mask. They compare locked targets, a shadowed receiver
+and an unmasked control for Basic, inverse PCF and VSM. All 18 SwiftShader
+images matched exactly. On Metal, each Basic masked image differed over the
+12-unit tolerance at 38 of 3,200 pixels on the two nearest-sample boundaries.
+The other 16 images differed by at most one unit. A separate 126×126 map
+control moved those boundaries off pixel centers and matched exactly. The
+test keeps the original 128×128 case and 2% limit.
 
 Within the existing pass-capture domain, masks also compose with physical-material
 transmission prepasses. Ordinary MeshPhysicalMaterial selection retains its live
@@ -1663,8 +1715,11 @@ the stencil comparison without writing color or depth. Cached raster variants
 and partial-clear pipelines participate in renderer completion; asynchronous
 validation failures remain observable and failed clear pipelines cannot be reused.
 Recording-boundary checks execute the pinned transmission functions,
-WebGLBackground and WebGLState to compare clear/draw state and callback order. Browser pixels remain
-unverified. The pre-existing transmission profile retains multisampled opaque
+WebGLBackground and WebGLState to compare clear/draw state and callback order.
+The last four `program_composer_masks.mjs` checkpoints compare locked, masked,
+unmasked and opaque views of a red wall behind a physical glass plane. All eight
+stored images matched exactly with and without `--stencil` on Chrome 159
+SwiftShader and Metal. The transmission profile retains multisampled opaque
 depth/stencil for back-face rendering, while pinned WebGL invalidates those
 contents after resolve; this extension does not establish equivalence for reads
 of those undefined source contents.
@@ -1677,9 +1732,8 @@ viewport. Mask variants reuse pipelines, and clear uniforms participate in the
 renderer memory budget and disposal. The 17 recording-device tests in
 `animation_render_state.test.mjs` passed, including six partial-clear cases.
 The 20 pass-state tests and all four new renderer-facade cases also pass. Two
-other facade failures reproduce against the pre-change implementation. The two
-new source/candidate browser checkpoints remain unexecuted because Chromium is
-unavailable; the pixel results above predate these partial-clear checkpoints.
+other facade failures reproduce against the pre-change implementation. Both
+partial-clear checkpoints above matched exactly on SwiftShader and Metal.
 
 ## Bloom, depth of field, temporal accumulation and supersampling
 
@@ -1763,10 +1817,19 @@ VSM still includes receiver-only geometry; sprite and non-renderable hierarchy
 shadow flags are ignored as in the source. Queued poses, partial uploads and
 accepted generations survive subsequent edits and disposal.
 
-Point-cloud casters and receiver-only VSM Points remain explicit refusals for
-required shadow capture: their generated commands matched the source, but the
-Basic/SSAA browser comparison exposed a receiver-shadow pixel discrepancy.
-This boundary does not change ordinary program point rendering.
+Captured passes accept point-cloud casters and receiver-only VSM Points when
+every Points draw uses a one-pixel stock material after the renderer pixel
+ratio. Perspective attenuation and an earlier point draw of unverified size
+on the renderer prevent admission. The r186 depth and distance programs omit
+`gl_PointSize`. In Chrome 159.0.8154.113, SwiftShader carried the preceding
+draw's point size into such a program, while Metal drew a single pixel.
+With three-pixel color points, the SwiftShader Basic/SSAA comparison missed
+24 of 408 interior receiver pixels. Ordinary point rendering is unchanged.
+
+With `F3D_PASS_SHADOW_KINDS=points`, the one-pixel case passed the existing
+full-frame and isolated receiver checks across Basic/VSM and SSAA/TAA.
+All 20 frames per backend passed. None of the 1,660 SwiftShader or 1,686
+Metal interior receiver pixels exceeded 12 channel units.
 
 Captured passes retain frozen and manually updated shadow histories at both
 the renderer and light levels. Each accepted call keeps its update flags,
@@ -1798,9 +1861,13 @@ wireframe casters against pinned source Three.js. All four stayed within
 the existing full-image tolerances. A subsequent four-kind run passed all
 isolated receiver-shadow checks, including wireframe, with zero pixels over
 tolerance and no GPU/browser errors. The instanced baseline matched exactly.
-The broader VSM/TAA browser matrix was interrupted by an executor outage and
-is not verified. Software rasterization establishes no hardware-performance
-claim.
+Chrome 159.0.8154.113 with SwiftShader completed all 140 automatic frames
+across both shadow maps, SSAA and TAA, and all seven caster kinds listed below.
+All passed the fixture's 12-channel-unit, 2% pixel limits. Forty-five matched
+byte for byte. The largest outlier count was 59 of 6,144 pixels for a queued
+Basic/SSAA LineSegments frame. Across 28 isolated receiver regions, four of
+10,212 pixels exceeded 12 units. There were no GPU or browser errors.
+Software rasterization establishes no hardware-performance claim.
 
 `three_renderer_postprocessing_shadows.test.mjs` and
 `three_renderer_postprocessing_deformation.test.mjs` execute the exact-source
@@ -1817,21 +1884,21 @@ also compares source-generated alpha/displacement shader and uniform bytes,
 queued texture versions, UV transforms, hidden-material uploads, disposal and
 failed-capture rollback. The source/candidate
 browser suite `tests/e2e/webgpu_renderer/program_postprocessing_shadows.mjs`
-covers SSAA/TAA with instanced, skinned, morphing, line and wireframe casters,
-including an isolated receiver-shadow comparison. The verified browser scope
-is the Basic/SSAA subset above; broader pixel coverage and hardware performance
-remain unmeasured.
+covers SSAA/TAA with instanced, skinned, morphing, Line, LineSegments, LineLoop
+and wireframe casters, including an isolated receiver-shadow comparison.
 
 `three_renderer_postprocessing_shadow_updates.test.mjs` compares manual update
 flags and public camera/matrix effects against the unchanged pinned
 `WebGLShadowMap`. Recording-device checks verify queued receiver matrices,
 independent global/light gates, cold maps, unconsumed upload ranges, physical
 map identity across targets, producer disposal and public depth sampling.
-The browser harness also accepts `F3D_PASS_SHADOW_UPDATES=renderer,light` for
-64x64 Basic/SSAA initial, frozen, requested-refresh, target-switch and isolated
-receiver frames. That mode passed syntax checking and review; its first browser
-execution ended with exit 137 before producing a result. Manual-shadow pixel
-parity is therefore not yet established.
+With `F3D_PASS_SHADOW_UPDATES=renderer,light`, Chrome 159.0.8154.113
+(SwiftShader) reproduced all ten 64×64 Basic/SSAA frames byte for byte on
+the general WebGPU route against pinned r186 WebGL. Both the renderer and
+light gates covered an instanced caster, a frozen map, a requested refresh,
+a target switch and an isolated receiver check. All 284 interior receiver
+pixels matched in each scope, with no browser or GPU errors. This result
+covers that software-rendered fixture only.
 
 Rigid `InstancedMesh` objects with ordinary Float32 matrix and RGB color streams
 now participate in these captures, including the verified AO and outline scene
@@ -2424,12 +2491,18 @@ explicit background bridge. Positive blur selects the existing native PMREM
 owner. Separate raw and filtered graphs keep queued zero/nonzero blur transitions
 from replacing an earlier frame's program or texture bindings.
 
-Two focused recording-device cases pass for orthographic zoom, requested face
-uploads, queued source mutations, raw/PMREM transitions and shared atlas reuse:
+The pinned node manager shares a texture's last selection across scenes.
+Crossing zero blur forces a new selection. A scene that already has a graph
+retains it until its own input or blur transition requires another lookup.
+An overriding background node still updates that texture selection.
+
+Three focused recording-device cases cover orthographic zoom, requested face
+uploads, queued mutations, shared atlas reuse, interleaved scenes and disposal.
+Run them with
 `node --test --test-name-pattern='cube (skies|backgrounds)' tools/ingest/three_renderer_background_nodes.test.mjs`.
-Five older assertions in that file already fail on the unchanged baseline because
-they assume earlier canvas-output pass counts. No browser pixel or hardware
-performance result was obtained; the browser executable is unavailable.
+The perspective and orthographic sky scenarios in `native_basic_environment.mjs`
+each matched all seven r186 RGBA captures exactly in Chrome 159 on Metal,
+including the return to the original cube at unchanged blur.
 
 ## Explicit differences
 

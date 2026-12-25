@@ -3229,6 +3229,10 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function refresh(descriptor, context = {}) {
     const state = stateOf(descriptor), record = bundleRecord(state, context);
     if (!record) return three.RenderObjectRefreshType.FULL;
+    // r186 reuses the render context but updates its dimensions. Our capture
+    // instead owns a fresh view on each call. Transmission observes resizes
+    // even when the bundle's attachment formats and version stay unchanged.
+    if (!record.fog) record.renderObject.context = context.renderContext ?? record.renderObject.context;
     return withFrame(state, context, () => record.refreshType =
       state.builder.observer.needsRefresh(record.renderObject, frame));
   }

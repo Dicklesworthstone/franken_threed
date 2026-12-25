@@ -90,7 +90,7 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
       if (!materials) { materials = new WeakMap(); entry.tokens.set(object, materials); }
       let passes = materials.get(material);
       if (!passes) { passes = new Map(); materials.set(material, passes); }
-      if (!passes.has(passId)) passes.set(passId, {});
+      if (!passes.has(passId)) passes.set(passId, {dimensions: null});
       return passes.get(passId);
     },
     hasGeometryHistory: owner => geometry.hasHistory(owner),
