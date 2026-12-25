@@ -261,6 +261,10 @@ function checkH1Motion(before, moving) {
     const automatic = frame => frame.roots.reduce((n, r) => n + (r.rustAutomaticObjects ?? 0), 0);
     assert.ok(automatic(moving) - automatic(before) >= 4000, 'dynamic H1 must publish the compact Rust subtree');
   }
+  if (rustExports.has('f3d_automatic_identity_bases_into')) {
+    const bases = frame => frame.roots.reduce((n, r) => n + (r.rustIdentityBasisObjects ?? 0), 0);
+    assert.ok(bases(moving) - bases(before) >= 4000, 'dynamic H1 must consume quaternion and scale packets');
+  }
   assert.ok(moving.roots.some(r => r.implementationOwner === 'rust-wasm-f3d-scene'));
   // Each source update requests exactly one upload after both generated
   // loops. Neither a rendered frame nor a Rust allocation proves they ran.
