@@ -361,6 +361,48 @@ pub fn f3d_marching_cubes_begin_step(
     if len > storage.byte_length() / 4 {
         return Err(wasm_bindgen::JsValue::from_str("field reply too small"));
     }
+    let reply = js_sys::Float32Array::new_with_byte_offset_and_length(&storage, 0, len);
+    f3d_marching_cubes_begin_step_into(
+        reply.subarray(0, field_len),
+        reply.subarray(field_len, len),
+        size,
+        balls,
+        planes,
+        field_base,
+        palette_base,
+        max_iterations,
+        colors,
+    )
+}
+
+/// Write the two verified, cleared windows only after computing the whole
+/// batch. The host supplies ordinary fixed subviews with native copy methods.
+/// Neither view is retained by the polygonizer.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn f3d_marching_cubes_begin_step_into(
+    samples_out: js_sys::Float32Array,
+    rgb_out: js_sys::Float32Array,
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+    colors: bool,
+) -> Result<MarchingCubesStep, wasm_bindgen::JsValue> {
+    let field_len = samples_out.length();
+    let palette_len = rgb_out.length();
+    if field_len != 0 && palette_len != 0 && samples_out.buffer() == rgb_out.buffer() {
+        let a = samples_out.byte_offset();
+        let b = rgb_out.byte_offset();
+        if a < b.saturating_add(rgb_out.byte_length())
+            && b < a.saturating_add(samples_out.byte_length())
+        {
+            return Err(wasm_bindgen::JsValue::from_str("overlapping field windows"));
+        }
+    }
     let range = |base: u32, n| base as usize..base.saturating_add(n) as usize;
     let samples = range(field_base, field_len);
     let rgb = range(palette_base, palette_len);
@@ -374,11 +416,8 @@ pub fn f3d_marching_cubes_begin_step(
         max_iterations,
     )
     .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
-    let reply = js_sys::Float32Array::new_with_byte_offset_and_length(&storage, 0, len);
-    reply.subarray(0, field_len).copy_from(&field[samples]);
-    reply
-        .subarray(field_len, len)
-        .copy_from(if colors { &palette[rgb] } else { &palette });
+    samples_out.copy_from(&field[samples]);
+    rgb_out.copy_from(if colors { &palette[rgb] } else { &palette });
     Ok(MarchingCubesStep {
         size,
         field,

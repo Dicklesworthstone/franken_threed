@@ -21,11 +21,16 @@ assembles four doubles per quaternion, then the binding copies the complete
 reply into private JS storage. No trig import runs inside the Rust loop.
 Without this export the adapter uses the generated source kernel.
 
-`f3d_update_automatic_transforms` accepts a complete, dense, pivot-free batch
-with local and world updates enabled for every row. It returns 32 owned
-doubles per row. The adapter checks the entire result before publishing.
-Sparse updates, callback-separated spans, manual updates and older packages
-continue through `f3d_update_transform_batch`.
+For automatic, pivot-free updates, `f3d_update_automatic_transforms` returns
+both matrices as 32 doubles per row. Its `_into` variant copies nine local
+basis values and 16 world values into private JS storage. With explicit
+opt-in it can omit the world values when both matrices match bit for bit.
+Sparse branches sharing one external parent can use this packet too.
+On dense identity-parent trees, `f3d_automatic_identity_bases_into` needs
+only quaternion and scale. The adapter verifies parent transforms and
+translations. Rust rejects nonfinite or negative-zero basis cells so the
+adapter can retry with complete inputs before publication. Other transforms
+use `f3d_update_transform_batch` or the guarded source path.
 
 `browser` includes `browser-app` plus the async browser host, direct bindings
 and probe exports. When the package exports `f3d_request_device`, routed
