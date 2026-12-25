@@ -1996,7 +1996,9 @@ export async function createGpuThreeScene(device,scene,{
   }
   // Two meshes sharing a material and every stream can still require
   // different execution paths. Only program draws run object callbacks.
+  const colorVariant=object=>fixedGeometry(object)?.vertexColors===true?'|vertexColors':'';
   const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+
+    colorVariant(object)+
     (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+
     (poolInterface(m,object)?'|water':'')+panelKey(m,object)+mapVariant(object,m);
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
@@ -2136,7 +2138,7 @@ export async function createGpuThreeScene(device,scene,{
     }
     const hashedAlphaKind=hashedAlphaKindOf(m);
     const promoteBimodal=hashedAlphaKind==='bimodal-blend';
-    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
+    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:fixedGeometry(object)?.vertexColors??m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.
       // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
@@ -2467,7 +2469,7 @@ export async function createGpuThreeScene(device,scene,{
         if(wire&&!isProgram&&(instanceSource||deformationSource))fail('MATERIAL','Wireframe instanced or deformed meshes are not admitted');
         const t=wire?'lines':topology,geometry=wire?wireframeGeometry(g):g,itemKey=isProgram?programKeyOf(object):wire?geometry:key;
         let set=seen.get(itemKey);if(!set)seen.set(itemKey,set=new Map());
-        const route=isProgram?t+'|program':t+mapVariant(object,m);
+        const route=isProgram?t+'|program':t+colorVariant(object)+mapVariant(object,m);
         const topologies=set.get(m)??new Set();if(topologies.has(route))continue;topologies.add(route);set.set(m,topologies);
         usedGeometry.add(geometry);if(instanceSource&&!isProgram)usedInstances.add(instanceSource);
         if(deformationSource)usedDeformations.add(deformationSource);

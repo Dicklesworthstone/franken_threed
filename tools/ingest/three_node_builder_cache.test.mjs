@@ -66,9 +66,40 @@ function keyedItem(f, material, ObjectType = T.Mesh, Three = T) {
   return {object, material};
 }
 
+// Conversion consumes the same public ID space and RNG as application code.
+// Compare deltas since both builders run in this module instance.
+function materialSequence(build) {
+  const random = Math.random, before = new T.Material().id;
+  let seed = 12345;
+  Math.random = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) / 4294967296;
+  try {
+    const result = build(), next = new T.Material();
+    return [result, {created: next.id - before - 1, uuid: next.uuid}];
+  } finally { Math.random = random; }
+}
+
+test('projection reads physical defaults before conversion without constructing or patching a material', t => {
+  const f = fixture(t), item = keyedItem(f, new T.MeshPhysicalMaterial({clearcoat: 1}));
+  const inspect = () => f.programs.inspect(item.material, item.object, f.context(item));
+  const prototype = T.MeshPhysicalNodeMaterial.prototype;
+  const before = Object.getOwnPropertyDescriptors(prototype);
+  const [, untouched] = materialSequence(() => {});
+  const [, inspected] = materialSequence(() => {
+    assert.equal(inspect().useClearcoat, true);
+    item.material.clearcoat = 0;
+    assert.equal(inspect().useClearcoat, false);
+    item.material.transmissionNode = T.TSL.float(1);
+    assert.throws(inspect, {code: 'THREE_NODE_PROGRAM_TRANSMISSION'});
+    delete item.material.transmissionNode;
+    assert.equal(inspect().useTransmission, false);
+  });
+  assert.deepEqual(inspected, untouched);
+  assert.deepEqual(Object.getOwnPropertyDescriptors(prototype), before);
+});
+
 for (const [family, ObjectType] of [
   ...['Basic', 'Normal', 'Matcap', 'Toon', 'Lambert', 'Phong', 'Standard', 'Physical'].map(name => ['Mesh' + name, T.Mesh]),
-  ['Sprite', T.Sprite], ['Points', T.Points], ['LineBasic', T.Line], ['LineDashed', T.LineSegments],
+  ['Shadow', T.Mesh], ['Sprite', T.Sprite], ['Points', T.Points], ['LineBasic', T.Line], ['LineDashed', T.LineSegments],
 ]) for (const node of [false, true])
 test(`${family}${node ? 'Node' : ''}Material custom keys preserve source construction, replacement and removal`, t => {
   const f = fixture(t), Material = T[family + (node ? 'Node' : '') + 'Material'];
@@ -88,7 +119,9 @@ test(`${family}${node ? 'Node' : ''}Material custom keys preserve source constru
   ]) {
     for (const item of [source, candidate]) { item.material.userData.calls = 0; change(item.material); }
     f.renderer.info.calls++;
-    const nextReference = f.reference(source), nextDescriptor = f.compile(candidate);
+    const [nextReference, expected] = materialSequence(() => f.reference(source));
+    const [nextDescriptor, actual] = materialSequence(() => f.compile(candidate));
+    assert.deepEqual(actual, expected, label + ': next application material');
     assert.equal(source.material.userData.calls, calls, label + ': source hook calls');
     assert.equal(candidate.material.userData.calls, calls, label + ': original candidate receiver');
     assert.equal(nextReference.object !== reference?.object, rebuilt, label + ': source lifetime');
@@ -97,6 +130,37 @@ test(`${family}${node ? 'Node' : ''}Material custom keys preserve source constru
     assert.equal(nextDescriptor.fragment, nextReference.state.fragmentShader, label + ': complete fragment shader');
     reference = nextReference; descriptor = nextDescriptor;
   }
+});
+
+test('ordinary Basic draws share the source builder under a changing scene light key', t => {
+  const f = fixture(t);
+  const a = keyedItem(f, new T.MeshBasicMaterial()), b = keyedItem(f, new T.MeshBasicMaterial());
+  a.material.color.setRGB(.125, .25, .5); b.material.color.setRGB(.875, .75, .5);
+  const light = new T.DirectionalLight(), ambient = new T.AmbientLight();
+  f.scene.add(light, light.target, ambient); f.scene.updateMatrixWorld();
+  let previous;
+  for (const lights of [[light], [light, ambient], []]) {
+    f.lights.setLights(lights); f.renderer.info.calls++;
+    const [[first, second], expected] = materialSequence(() => [f.reference(a), f.reference(b)]);
+    assert.equal(first.state, second.state);
+    assert.notEqual(first.state, previous);
+    previous = first.state;
+    const [[left, right], actual] = materialSequence(() => [f.compile(a), f.compile(b)]);
+    assert.deepEqual(actual, expected);
+    assert.equal(left.vertex, first.state.vertexShader);
+    assert.equal(right.fragment, second.state.fragmentShader);
+    const packet = f.capture(a, left), saved = packet.uniforms.map(bytes => bytes.slice());
+    assert.ok(values(packet).includes(.125));
+    assert.ok(values(f.capture(b, right)).includes(.875));
+    assert.deepEqual(packet.uniforms, saved);
+  }
+});
+
+test('an unlit Basic draw never acquires an unused area light table', t => {
+  const f = fixture(t), item = keyedItem(f, new T.MeshBasicMaterial());
+  f.lights.setLights([new T.RectAreaLight()]);
+  const descriptor = f.compile(item);
+  assert.deepEqual(sampled(f.capture(item, descriptor)), []);
 });
 
 for (const family of ['Basic', 'Toon', 'Lambert', 'Phong', 'Standard', 'Physical'])

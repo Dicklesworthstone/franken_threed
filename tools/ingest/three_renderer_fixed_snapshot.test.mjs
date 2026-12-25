@@ -81,6 +81,63 @@ test(`queued ${Material.name} draws keep independent world/camera matrices and w
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const family of ['Basic', 'Lambert', 'Phong', 'Toon', 'Matcap', 'Standard', 'Physical'])
+for (const Material of [T['Mesh' + family + 'Material'], T['Mesh' + family + 'NodeMaterial']])
+test(`fixed ${Material.name} keeps its color input until the source program changes`, async t => {
+  const f = fixture(t, Material);
+  f.geometry.setAttribute('color', new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3));
+  await f.renderer.init();
+  const counts = [];
+  for (const [vertexColors, invalidate] of [[false, false], [true, false], [true, true],
+    [false, false], [false, true], [false, true]]) {
+    f.material.vertexColors = vertexColors;
+    if (invalidate) f.material.needsUpdate = true;
+    const before = new T.Material().id;
+    f.renderer.render(f.scene, f.camera);
+    counts.push(new T.Material().id - before - 1);
+  }
+  await drain(f.renderer);
+  assert.deepEqual(fixedPackets(f.device).map(({draw}) => draw.pipeline.vertex.module.code.includes('@location(4) color:')),
+    [false, false, true, true, false, false]);
+  assert.deepEqual(counts, f.material.isNodeMaterial ? [0, 0, 0, 0, 0, 0] : [1, 0, 1, 0, 1, 0]);
+});
+
+test('fixed Basic shares one source conversion until its last user releases it', async t => {
+  const f = fixture(t), other = new T.Mesh(f.geometry, new T.MeshBasicMaterial());
+  f.scene.add(other);
+  await f.renderer.init();
+  const conversions = () => {
+    const before = new T.Material().id;
+    f.renderer.render(f.scene, f.camera);
+    return new T.Material().id - before - 1;
+  };
+  assert.equal(conversions(), 1);
+  f.material.dispose();
+  assert.equal(conversions(), 0, 'the other material still owns the program');
+  f.material.dispose(); other.material.dispose();
+  assert.equal(conversions(), 1);
+  f.scene.add(new T.DirectionalLight());
+  assert.equal(conversions(), 1);
+  await drain(f.renderer);
+  assert.equal(fixedPackets(f.device).length, 8);
+});
+
+test('late fixed Basic objects can select a different color input from the same material', async t => {
+  const f = fixture(t), other = new T.Mesh(f.geometry, f.material);
+  f.geometry.setAttribute('color', new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3));
+  f.scene.add(other); other.visible = false;
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  f.material.vertexColors = true;
+  other.visible = true;
+  f.renderer.render(f.scene, f.camera);
+  f.material.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.deepEqual(fixedPackets(f.device).map(({draw}) => draw.pipeline.vertex.module.code.includes('@location(4) color:')),
+    [false, false, true, true, true]);
+});
+
 test('queued fixed colors survive a later authored node on the same physical material', async t => {
   const {renderer, scene, camera, material, device} = fixture(t, T.MeshPhysicalMaterial);
   await renderer.init();

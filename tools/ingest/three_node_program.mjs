@@ -320,8 +320,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   }
   const live = () => { if (disposed) fail('DISPOSED', 'Native node program preparation is disposed'); };
   const litMaterial = material => litPrototypes.includes(materialPrototype(material));
-  // Basic uses an empty source lighting context for AO and its PI-scaled light
-  // map, while remaining independent of the scene's analytic lights.
+  // Basic uses the lighting context for AO and its PI-scaled light map.
   const lightingMaterial = material => litMaterial(material) ||
     materialPrototype(material) === three.MeshBasicNodeMaterial.prototype;
   function inspectMaterialAccessors(material) {
@@ -350,6 +349,36 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       extensionMaterialTypes.has(threeNativeMaterialExtensionKey(three, material)) ||
       hasThreeNativeMaterialExtension(three, material, renderer.library);
   }
+  // Admission can run during projection, on a cache hit or on a discarded
+  // draw. Even a built-in NodeMaterial constructor spends a public Material.id
+  // and UUID. Only the real builder may invoke NodeLibrary.fromMaterial.
+  // Keep the pinned family predicates and admission defaults on a private
+  // view. All authored fields come from the same enumerable copy below.
+  function materialAdmissionView(prototype) {
+    // These node-only families have no r186 plain counterpart to supply
+    // their defaults (including SSS graph nodes). A custom registration
+    // based on one still needs the original built-in family view.
+    if (prototype === three.MeshSSSNodeMaterial?.prototype || prototype === three.VolumeNodeMaterial?.prototype ||
+        prototype === three.Line2NodeMaterial?.prototype) return new (families.get(prototype))();
+    const view = Object.create(prototype);
+    for (let owner = prototype; families.has(owner); owner = Object.getPrototypeOf(owner))
+      view['is' + families.get(owner).type] = true;
+    const sprite = view.isSpriteNodeMaterial === true;
+    Object.assign(view, {lights: lightingMaterial(view), fog: true, alphaToCoverage: false,
+      side: three.FrontSide, transparent: sprite || view.isShadowNodeMaterial === true,
+      depthWrite: true, depthTest: true, _alphaTest: 0, version: 0});
+    if (sprite) Object.assign(view, {isSpriteMaterial: true, _useSizeAttenuation: true, rotation: 0});
+    if (view.isLineDashedNodeMaterial) view.dashOffset = 0;
+    if (view.isMeshPhysicalNodeMaterial) {
+      // The use* getters distinguish a null override from undefined. Before
+      // the first conversion setDefaultValues has yet to install the source
+      // accessors on the node prototype. Read them locally, leaving it alone.
+      for (const slot of PHYSICAL_SLOTS) view[slot] = null;
+      for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(three.MeshPhysicalMaterial.prototype)))
+        if (descriptor.get && !(key in view)) Object.defineProperty(view, key, descriptor);
+    }
+    return view;
+  }
   function prepareMaterial(material, preparedPrototype = null) {
     if (material instanceof three.NodeMaterial) return material;
     if (!(material instanceof three.Material) ||
@@ -366,10 +395,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!prototype) fail('MATERIAL', 'Native source materials require a registered NodeMaterial class');
     let views = materialViews.get(material), record = views?.get(prototype);
     if (!record) {
-      // Admission needs inherited family defaults, never the observable custom
-      // constructor. The retained builder creates the actual registered class
-      // at its source construction boundary and validates its generated graph.
-      const view = new (families.get(prototype))();
+      const view = materialAdmissionView(prototype);
       record = {view, prototype, defaults: new Map(Object.entries(view)), keys: new Set()};
       if (!views) materialViews.set(material, views = new Map());
       views.set(prototype, record);
@@ -947,11 +973,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       node.getBuiltinLights().map(input => input.isNode === true
         ? [sourceId(input), input.getCacheKey()] : input.id)] : null]);
   }
+  const shareableLight = light => sharedLightClasses.has(light.constructor) &&
+    !light.castShadow && light.colorNode == null && light.map == null &&
+    sharedLightClasses.get(light.constructor) === sourceLightClass(light);
   function sourceLights(material, {lights = [], lightsNode = null, sourceLightsNode = null, sceneLighting = null,
     lightingEnabled = renderer.lighting?.enabled !== false} = {}, forceScene = false) {
     const authored = authoredLightsNode(material);
-    if (!forceScene && !authored && ((!litMaterial(material) && !(lightsNode && lightingMaterial(material))) ||
-        material.lights !== true || material.fragmentNode != null)) return [];
+    if (!forceScene && !authored) {
+      if (!lightingMaterial(material) || material.lights !== true || material.fragmentNode != null) return [];
+      // Basic ignores analytic contributions, but r186 still builds with the
+      // selected scene lights. Match this for ordinary shared builders only.
+      // Don't acquire shadow, area or custom resources for an unlit draw.
+      if (!litMaterial(material) && !lightsNode && !(sourceLightsNode && lights.every(shareableLight))) return [];
+    }
     if (typeof lightingEnabled !== 'boolean' || !lightsNode && lightingEnabled !== (renderer.lighting?.enabled !== false))
       fail('LIGHTS', 'Captured lighting enablement must match the source renderer during construction');
     // NodeMaterial gives an explicit lightsNode precedence even when the scene
@@ -2011,8 +2045,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         // Sharing the builder also shares its observer, so a static bundle
         // refreshes the render group once while keeping local bindings separate.
         !materialProfile && (rendererContextSignature !== null || (context.lights?.length ?? 0) !== lights.length ||
-          lights.some(light => light.castShadow || light.colorNode != null || light.map != null ||
-            sharedLightClasses.get(light.constructor) !== sourceLightClass(light))) ||
+          !lights.every(shareableLight)) ||
         !materialProfile && (context.clippingContext?.unionPlanes?.length || context.clippingContext?.intersectionPlanes?.length) ||
         !extension && ((context.colorAttachmentCount ?? 1) !== 1 || renderer.getMRT?.() != null) ||
         renderer.getOutputRenderTarget?.()?.multiview) return null;
@@ -2028,10 +2061,66 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Admission runs during projection, before the source light list is ready.
     // Only actual program construction may initialize NodeManager's call key.
     if (validationOnly) return {chain, geometrySetup, namedGeometry, materialProfile, clippingKey};
-    let contextId = builderContexts.get(attachment);
-    if (contextId === undefined) builderContexts.set(attachment, contextId = builderContexts.size);
+    const contextId = builderContextId(attachment);
     const {dynamic, lightsNode} = sharedDynamicKey(object, context, lights, materialProfile);
     return {contextId, dynamic, chain, lightsNode, geometrySetup, namedGeometry, materialProfile, clippingKey};
+  }
+  function builderContextId(attachment) {
+    if (!builderContexts.has(attachment)) builderContexts.set(attachment, builderContexts.size);
+    return builderContexts.get(attachment);
+  }
+  // The fixed shader replaces WGSL generation, but r186 still converts the
+  // source material once per live builder key. Keep that choice per render
+  // object: two objects using one material can observe different generations.
+  const fixedPrograms = new Map(), fixedObjects = new WeakMap(), fixedDraws = new Set();
+  // Only the source identities own the draw. Renderer disposal must be able
+  // to detach live listeners without keeping abandoned scenes reachable.
+  function releaseFixedDraw(record) {
+    if (!fixedDraws.delete(record)) return;
+    fixedFinalizer.unregister(record);
+    if (--record.program.references === 0) fixedPrograms.delete(record.key);
+  }
+  const fixedFinalizer = new FinalizationRegistry(releaseFixedDraw);
+  function fixedVertexColors(material, object, context) {
+    live();
+    const {chain, attachment} = context.scope ??= builderScope(context);
+    let materials = fixedObjects.get(object);
+    if (!materials) fixedObjects.set(object, materials = new WeakMap());
+    let passes = materials.get(material);
+    if (!passes) materials.set(material, passes = new Map());
+    const prior = passes.get(chain);
+    const slot = object.receiveShadow ? 'receiver' : 'ordinary';
+    const dynamic = context[slot] ??= sharedDynamicKey(object, context, context.lights, false).dynamic;
+    if (prior && prior.version === material.version && prior.dynamic === dynamic) return prior.program.vertexColors;
+    // Do not introduce a new evaluation of an application getter on the
+    // fixed route. Custom keys and registered materials use the full builder.
+    if (Object.values(Object.getOwnPropertyDescriptors(material)).some(p => p.enumerable && !Object.hasOwn(p, 'value')) ||
+        hasThreeCustomProgramCacheKey(three, material) || materialExtension(material)) return undefined;
+    const key = threeNodeBuilderMaterialKey(three, renderer, object, material, builderContextId(attachment)) + dynamic;
+    if (prior?.key === key) {
+      prior.version = material.version; prior.dynamic = dynamic;
+      return prior.program.vertexColors;
+    }
+    prior?.dispose();
+    let program = fixedPrograms.get(key);
+    if (!program) {
+      const converted = renderer.library.fromMaterial(material);
+      program = {references: 0, vertexColors: converted.vertexColors === true && object.geometry.hasAttribute('color')};
+      fixedPrograms.set(key, program);
+    }
+    program.references++;
+    const draw = {key, program, version: material.version, dynamic, dispose() {
+      releaseFixedDraw(record);
+      passes.delete(chain);
+      material.removeEventListener('dispose', draw.dispose);
+      object.removeEventListener('dispose', draw.dispose);
+    }};
+    const record = {key, program, ref: new WeakRef(draw)};
+    passes.set(chain, draw); fixedDraws.add(record);
+    fixedFinalizer.register(draw, record, record);
+    material.addEventListener('dispose', draw.dispose);
+    object.addEventListener('dispose', draw.dispose);
+    return program.vertexColors;
   }
   function sharedDynamicKey(object, context, lights, materialProfile) {
     const {hash, hashArray} = three.NodeUtils;
@@ -3905,7 +3994,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   const guarded = (descriptor, run) => {
     try { return run(); } catch (error) { staleDraws.add(descriptor); throw error; }
   };
-  const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, preparePMREM, refresh,
+  const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, fixedVertexColors, preparePMREM, refresh,
     before: (descriptor, context) => guarded(descriptor, () => before(descriptor, context)),
     capture: (descriptor, context) => guarded(descriptor, () => capture(descriptor, context)),
     captureDraw: (descriptor, context) => guarded(descriptor, () => captureDraw(descriptor, context)), after, retainFogResources,
@@ -3945,6 +4034,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     release(descriptor) { for (const entry of entries) if (entry.descriptor === descriptor) { retire(entry); break; } },
     dispose() { if (disposed) return; disposed = true; for (const entry of [...entries]) retire(entry);
       releaseThreeNodeClipping(renderer);
+      for (const record of fixedDraws) record.ref.deref()?.dispose();
       for (const record of [...customKeyRecords]) record.dispose();
       for (const record of bundleGeometryRecords) releaseBundleGeometry(record);
       for (const record of fogResourceRecords) releaseFogResources(record);

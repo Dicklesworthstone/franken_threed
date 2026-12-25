@@ -6,6 +6,7 @@ import {before,test} from 'node:test';
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 import {rollup} from 'rollup';
+import {analyzeModuleAst} from './ast_analyzer.mjs';
 import {marchingCubesRollupPlugin} from './marching_cubes_rollup.mjs';
 import {specializeEulerUpdateBase,specializeEulerUpdateLoops} from './euler_update_specialization.mjs';
 import {createEulerUpdatePlan} from './euler_update_adapter.mjs';
@@ -39,16 +40,24 @@ const scaledLoop=`for(let i=0;i<group.children.length;i++){
   child.rotation.set(child.rotation.z+speed.x*dt,child.rotation.y-dt*speed.x,child.rotation.x+speed.z/dt);
 }`;
 const sourceScaled=new Function('group','dt',scaledLoop);
-const axisExamples=['webgl_postprocessing_taa','webgl_postprocessing_ssaa','webgl_materials_physical_clearcoat'].map(name=>{
+const axesLoop=`for(let i=0;i<count;i++){
+  const item=group.children[i];
+  const v=item.userData.rotationSpeed;
+  item.rotation.z-=dt*v.x;
+  item.rotation.x+=v.z/dt;
+}`;
+const sourceAxes=new Function('group','count','dt',axesLoop);
+const axisExamples=['webgl_postprocessing_taa','webgl_postprocessing_ssaa','webgl_materials_physical_clearcoat',
+  'webgpu_caustics','webgpu_volume_caustics'].map(name=>{
   const page=fs.readFileSync(path.join(upstream,'examples',name+'.html'),'utf8');
   const source=page.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
-  const loops=[];
-  walk.simple(acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'}),{ForStatement(node){
+  const loops=[],iterate=name.endsWith('caustics');
+  walk.simple(acorn.parse(source,{ecmaVersion:'latest',sourceType:'module'}),{[iterate?'ForOfStatement':'ForStatement'](node){
     const text=source.slice(node.start,node.end);
-    if(text.includes('child.rotation.'))loops.push(text);
+    if(text.includes(iterate?'mesh.rotation.':'child.rotation.'))loops.push(text);
   }});
   assert.equal(loops.length,1,name);
-  const root=name.endsWith('clearcoat')?'group':'scene';
+  const root=iterate?'gltf':name.endsWith('clearcoat')?'group':'scene';
   return {name,source,code:'export function '+name+'('+root+'){'+loops[0]+'}'};
 });
 const lists=['webgpu_instance_uniform','webgpu_materials','webgpu_materialx_noise'].map(name=>{
@@ -67,7 +76,8 @@ const lists=['webgpu_instance_uniform','webgpu_materials','webgpu_materialx_nois
 });
 // Run the original bodies as ESM under the same strict semantics as their pages.
 const axisSource=[...axisExamples,...lists].map(example=>example.code).join('\n')+
-  'export function rotateList(objects){'+lists[0].loop+'}';
+  'export function rotateList(objects){'+lists[0].loop+'}'+
+  'export function spin(rows,dt){for(let child of rows){'+scaledLoop.slice(scaledLoop.indexOf('const speed='))+'}';
 const axisReference=await import('data:text/javascript;base64,'+Buffer.from(axisSource).toString('base64'));
 async function fixture(options={}){
   const entry='\0euler-update-fixture',plugin=marchingCubesRollupPlugin(options);
@@ -78,6 +88,7 @@ async function fixture(options={}){
     'export function mixed(assembly,bound){'+mixedLoop+'}\n'+
     'export function all(group){'+childrenLoop+'}\n'+
     'export function scaled(group,dt){'+scaledLoop+'}\n'+
+    'export function axes(group,count,dt){'+axesLoop+'}\n'+
     'export function scaledRows(rows,dt){'+scaledLoop.replaceAll('group.children','rows')
       .replace('i=0;i<rows.length','i=0,n=rows.length;i<n')+'}\n'+
     'export function controls(){return api;}'+axisSource;
@@ -118,7 +129,7 @@ test('only pinned core arithmetic registers the Euler kernel and the unchanged H
   const source=fs.readFileSync(path.join(upstream,'build/three.core.js'),'utf8');
   assert.equal(specializeEulerUpdateBase(source+'\n// application edit').changed,false);
   assert.equal(specializeEulerUpdateBase(fs.readFileSync(path.join(upstream,'src/core/Object3D.js'),'utf8')).changed,false);
-  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,6+axisExamples.length+lists.length);
+  assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,8+axisExamples.length+lists.length);
   assert.equal(compiled.report.accelerationClaim,false);
   const kernel=compiled.report.modules.find(record=>record.kind==='pinned-euler-kernel');
   assert.ok(kernel.wasmBytes>0);assert.equal(kernel.bytesPerObject,56);assert.deepEqual(kernel.retainedMath,['cos','sin']);
@@ -162,10 +173,11 @@ test('one application Wasm call assembles all H1 quaternions from exact host tri
   }
   api.mixed(actual,12);sourceMixed(expected,12);same(actual,expected);
   api.scaled(actual,-.75);sourceScaled(expected,-.75);same(actual,expected);
+  api.axes(actual,12,.5);sourceAxes(expected,12,.5);same(actual,expected);
   for(const {name} of axisExamples){
     api[name](actual);axisReference[name](expected);same(actual,expected);
   }
-  assert.equal(api.diagnostics(actual).rustObjects,12*(2+axisExamples.length));
+  assert.equal(api.diagnostics(actual).rustObjects,12*(3+axisExamples.length));
   const reply=new Float64Array(8).fill(17);
   const bad=new Float64Array(14);bad[13]=.5;
   assert.throws(()=>wasm.f3d_euler_quaternions_into(bad,reply),/invalid Euler order/);
@@ -203,6 +215,43 @@ test('pinned per-axis rotation loops publish only the changed angles and preserv
     }
     assert.equal(api.diagnostics(actual).wasmCalls,2,name);
     assert.equal(specializeEulerUpdateLoops(source,{runtimeModule:'./runtime.mjs'}).report.compiledLoops,1);
+  }
+});
+
+test('inspect and codegen agree on both pinned caustics loops and reject nonlocal or asynchronous iteration',()=>{
+  for(const {source,name} of axisExamples.filter(item=>item.name.endsWith('caustics'))){
+    const {updateCandidates}=analyzeModuleAst(source,name);
+    assert.deepEqual(updateCandidates.map(c=>[c.inputs,c.writes]),[[['gltf'],['rotation.y','quaternion']]]);
+    assert.equal(specializeEulerUpdateLoops(source).report.loops[0].iterate,true);
+  }
+  const loop='for (const node of rows) node.rotation.z += .1;';
+  for(const code of [loop,'let rows; '+loop.replace('node of rows','rows of rows'),
+    'let rows; '+loop.replace('const','var'),'let rows; '+loop.replace('for','for await'),
+    'let rows; '+loop.replace('rows','getRows()'),'let rows; '+loop.replace('node of','{node} of'),
+    'let rows; const alias=rows[0].rotation; '+loop]){
+    assert.equal(analyzeModuleAst(code,'app.mjs').updateCandidates.length,0,code);
+    assert.equal(specializeEulerUpdateLoops(code).changed,false,code);
+  }
+});
+
+test('for-of uses live membership and preserves custom iteration without speculative reads',()=>{
+  for(const kind of ['ordinary','iterator','proxy','alias']){
+    const {api,actual,expected}=pair(),events=[[],[]];
+    for(const [i,root] of [actual,expected].entries()){
+      const children=root.children,app=i?axisReference:api;
+      let rows=children;
+      if(kind==='proxy')rows=new Proxy(children,{
+        get(target,key){events[i].push(key);return target[key];},
+        getOwnPropertyDescriptor(){throw Error('speculative descriptor');},
+      });
+      if(kind==='iterator')Object.defineProperty(rows,Symbol.iterator,{get(){
+        events[i].push('iterator');return function*(){yield this[2];yield this[0];yield this[2];};
+      }});
+      if(kind==='alias')rows[2]=rows[1];
+      app.spin(rows,.25);children.reverse();children.pop();app.spin(rows,-.75);
+    }
+    assert.deepEqual(events[0],events[1]);same(actual,expected);
+    assert.equal(api.diagnostics(actual.children).wasmCalls,kind==='ordinary'?2:0,kind);
   }
 });
 
@@ -257,6 +306,40 @@ test('4000 source H1 mesh updates fit four Wasm pages and preserve Euler/quatern
 });
 
 const fourPageRows=Math.floor((4*65536-9*8)/56);
+
+test('a changed array iterator next runs once per live row plus exhaustion',()=>{
+  const {api,actual,expected}=pair(),proto=Object.getPrototypeOf([].values()),next=proto.next;
+  let calls=0;
+  proto.next=function(){calls++;return next.call(this);};
+  try{api.spin(actual.children,.5);}finally{proto.next=next;}
+  assert.equal(calls,actual.children.length+1);
+  assert.equal(api.diagnostics(actual.children).wasmCalls,0);
+  axisReference.spin(expected.children,.5);same(actual,expected);
+});
+
+test('a late for-of getter sees the committed prefix, extends the list and closes the iterator on throw',()=>{
+  const {api,actual,expected}=pair(compiled.api,fourPageRows+1),events=[[],[]];
+  const proto=Object.getPrototypeOf([].values()),original=Object.getOwnPropertyDescriptor(proto,'return');
+  for(const [i,root] of [actual,expected].entries()){
+    const rows=root.children,last=rows[fourPageRows],extra=group(i?reference:api,1).children[0];
+    const notify=extra.rotation._onChangeCallback;
+    extra.rotation._onChange(()=>{notify();throw Error('appended row');});
+    Object.defineProperty(rows,fourPageRows,{configurable:true,get(){
+      events[i].push(rows[0].rotation.y);
+      Object.defineProperty(rows,fourPageRows,{value:last,writable:true});
+      rows.push(extra);
+      Object.defineProperty(proto,'return',{configurable:true,value(){events[i].push('close');return {};}});
+      return last;
+    }});
+    let failure;
+    try{(i?axisReference:api).webgpu_caustics(root);}catch(error){failure=error;}
+    finally{if(original)Object.defineProperty(proto,'return',original);else Reflect.deleteProperty(proto,'return');}
+    assert.equal(failure?.message,'appended row');
+  }
+  same(actual,expected);assert.deepEqual(events[0],events[1]);
+  assert.deepEqual(events[0],[actual.children[0].rotation.y,'close']);
+  assert.deepEqual(api.diagnostics(actual),{wasmCalls:1,objects:fourPageRows,fallbackCalls:1,lastFailure:'EULER_UPDATE_GUARD'});
+});
 
 test('a late array getter resumes once and preserves the cached bound when it appends a mesh',()=>{
   const {api,actual,expected}=pair(compiled.api,fourPageRows+2),events=[[],[]];
@@ -424,6 +507,36 @@ test('pinned Vector3 and Euler velocities may mix in one frame-scaled transactio
   f.api.scaled(f.actual,.25);sourceScaled(f.expected,.25);same(f.actual,f.expected);
   advance(f);
   assert.equal(f.api.diagnostics(f.actual).wasmCalls,2);assert.equal(f.api.diagnostics(f.actual).objects,60);
+});
+
+test('partial velocity updates retain the untouched axis, order, and out-of-bound children',()=>{
+  const {api,actual,expected}=pair(compiled.api,13);
+  for(const [classes,root] of [[api,actual],[reference,expected]]){
+    root.children[0].rotation.y=-0;
+    root.children[1].rotation.y=NaN;
+    const shared=new classes.Vector3(.1,-2,.75);
+    for(let i=0;i<12;i+=2)root.children[i].userData.rotationSpeed=shared;
+  }
+  for(const dt of [.25,-2,-0,Infinity,NaN]){
+    api.axes(actual,12,dt);sourceAxes(expected,12,dt);same(actual,expected);
+    assert.ok(Object.is(actual.children[0].rotation.y,-0));
+  }
+  assert.equal(api.diagnostics(actual).objects,60);
+});
+
+test('a velocity that aliases a target or coerces the step preserves sequential axis effects',()=>{
+  for(const kind of ['self','later','earlier','coercion']){
+    const {api,actual,expected}=pair(),traces=[[],[]];
+    for(const [index,root] of [actual,expected].entries()){
+      const child=root.children[1];
+      const dt=kind==='coercion'?{valueOf(){traces[index].push(child.rotation.z);return traces[index].length;}}:.5;
+      if(kind!=='coercion')child.userData.rotationSpeed=root.children[{self:1,later:2,earlier:0}[kind]].rotation;
+      (index?sourceAxes:api.axes)(root,4,dt);
+    }
+    same(actual,expected);
+    assert.deepEqual(traces[0],traces[1]);
+    assert.equal(api.diagnostics(actual).wasmCalls,0,kind);
+  }
 });
 
 test('foreign and accessor-backed Vector3 velocities preserve source observations',()=>{

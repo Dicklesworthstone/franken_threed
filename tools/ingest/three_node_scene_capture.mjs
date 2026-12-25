@@ -947,6 +947,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       charge(16 * 8);
       const value = source.clone(); Object.freeze(value.elements); return Object.freeze(value);
     };
+    // Keep the selected mesh vertex input with the accepted geometry, even
+    // if a later draw changes the same material before submission.
+    const selectColors = ordinaryLighting && sourceLighting && !customLighting && !bindings.length &&
+      !nativeLights.size && !dataProperty(root, 'fog') && !sceneFogNode && typeof getPrograms === 'function';
+    let colorContext;
     try {
       if (roomPanels) charge(roomPanels.size * 48 * 8);
       for (const {object, source, eligible, z} of candidates) {
@@ -970,7 +975,20 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           charge(3 * 8); state.center = object.center.clone(); state.count = object.count;
           Object.freeze(state.center);
         }
-        fixedGeometries.set(object, Object.freeze({...view, z, object: Object.freeze(state)}));
+        let vertexColors;
+        const material = selectColors && object.isMesh === true && dataProperty(object, 'material');
+        if (material && (supportsEnvironment(material) || material.isMeshToonMaterial || material.isMeshToonNodeMaterial ||
+            material.isMeshMatcapMaterial || material.isMeshMatcapNodeMaterial) &&
+            !(material.transparent && material.side === three.DoubleSide && !material.forceSinglePass)) {
+          if (!colorContext) {
+            const lights = [...projectedLights], sourceLightsNode = lightManager.getNode(lightingRoot);
+            if (uniforms) lightManager.beginRender(lightingRoot);
+            colorContext = {scene: lightingRoot, camera, lights, sourceLightsNode, sourceRenderContext};
+            sourceLightsNode.setLights(lights);
+          }
+          vertexColors = getPrograms().fixedVertexColors(material, object, colorContext);
+        }
+        fixedGeometries.set(object, Object.freeze({...view, z, vertexColors, object: Object.freeze(state)}));
       }
       // A complete ordinary fixed scene can also retain list membership and
       // standard light values without taking over native, shadow or deformed
@@ -998,6 +1016,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     } catch (error) {
       for (const lease of bundleGeometries) lease.release();
       throw error;
+    } finally {
+      if (uniforms && colorContext) lightManager.finishRender(lightingRoot);
     }
   };
   // Mixed companions and geometry compute need late per-draw construction:

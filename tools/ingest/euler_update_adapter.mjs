@@ -1,12 +1,13 @@
 /** A guarded, synchronous Euler/quaternion transaction for ordinary source
  * objects. Math.sin/cos stay in JS to preserve the engine's exact source values.
  * Packing and identity-preserving publication are included; no speed claim. */
-import {instantiateNumericKernel,isNumericIntrinsic as native} from './numeric_kernel_runtime.mjs';
+import {instantiateNumericKernel,isNumericIntrinsic as native,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {isTransformChildren,isTransformNumeric} from './transform_batch_adapter.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create,isArray=Array.isArray;
+const arrayPrototype=Array.prototype,iteratorKey=Symbol.iterator;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
 const F64=Float64Array,U8=Uint8Array,WeakMapType=WeakMap;
 const decode=host.atob,charCode=String.prototype.charCodeAt,isInteger=Number.isSafeInteger;
@@ -62,7 +63,8 @@ export function createEulerUpdatePlan(metadata){
   const token=freeze({}),operations=new F64(9);
   for(let i=0;i<9;i++)operations[i]=metadata.operations[i];
   apply(set,plans,[token,{direct:data(metadata,'direct')===true,boundField:metadata.boundField,childrenBound:metadata.childrenBound===true,
-    path:freeze(metadata.path),scales:freeze(metadata.scales),constants:freeze(data(metadata,'constants')),operations}]);
+    iterate:data(metadata,'iterate')===true,path:freeze(metadata.path),scales:freeze(metadata.scales),
+    constants:freeze(data(metadata,'constants')),operations}]);
   return token;
 }
 function platform(){return nativeTrig && nativeWasm && matrixNumericPlatformIntact() &&
@@ -79,15 +81,15 @@ function numeric(object,witness,name,record,writable,classes,values,offset=0){
   if(!cls || prototype(object)!==cls.proto)return null;
   // All source witnesses are ordinary allocations. No callback can run during
   // this admission pass, so shared class descriptors need one check per class.
-  let checked=classes && lookup(classes,cls);
+  let checked=lookup(classes,cls);
   if(!checked){
     if(prototype(cls.proto)!==cls.parent)return null;
     if(name==='Euler')for(const key of ['x','y','z']){
       if(!sameDescriptor(descriptor(cls.proto,key),cls.properties[key]))return null;
     }
     const key=name==='Euler'?'set':'setFromEuler';
-    checked={cls,inherited:descriptor(cls.proto,key)};
-    if(classes)apply(set,classes,[cls,checked]);
+    checked={__proto__:null,cls,inherited:descriptor(cls.proto,key)};
+    apply(set,classes,[cls,checked]);
   }
   if(name==='Euler' && (descriptor(object,'x') || descriptor(object,'y') || descriptor(object,'z')))return null;
   // The kernel completely overwrites each quaternion. Its four writable
@@ -145,6 +147,10 @@ function input(group,bound,plan,scale,start){
   if(typeof scale!=='number')return null;
   const children=plan.direct?group:data(group,'children');
   if(!plan.direct && !isTransformChildren(children))return null;
+  // Only probe ordinary witnessed lists. An own iterator (even an accessor)
+  // or a custom prototype must be observed by the source for-of exactly once.
+  if(plan.iterate && (prototype(children)!==arrayPrototype || descriptor(children,iteratorKey) ||
+    !numericArrayIterationIntact()))return null;
   let count;
   if(plan.childrenBound)count=data(children,'length');
   else if(plan.boundField===null)count=bound;
@@ -257,7 +263,8 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
     const {rust,state}=prepared,angles=rust?rust.angles:state,quaternions=rust?rust.reply:state;
     for(let i=0;i<prepared.entries.length;i++){
       const entry=prepared.entries[i],offset=rust?i*3:i*prepared.record.stride,q=rust?i*4:offset+3;
-      for(let j=0;j<3;j++)if(!plan.constants || plan.constants[j]!==null)
+      // Opcode 4 reads the original angle for quaternion assembly only.
+      for(let j=0;j<3;j++)if(plan.operations[3*j+2]!==4)
         entry.rotation[fields[j]]=angles[offset+j];
       for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=quaternions[q+j];
     }
@@ -275,11 +282,15 @@ export function eulerUpdateDiagnostics(group){
   return freeze({...lookup(statistics,group)??{wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null}});
 }
 
-/** Shared source-allocation proof for a caller that also validates the platform. */
-export function eulerUpdateNumericSnapshot(euler){
-  const values=[],value=numeric(euler,lookup(numbers,euler),'Euler',null,false,null,values);
-  if(!value||descriptor(euler,'order')||!sameDescriptor(descriptor(value.cls.proto,'order'),value.cls.properties.order))return null;
-  const order=data(euler,'_order');
-  return typeof order==='string'?{values,order}:null;
+/** Read live angles into caller scratch and return the source rotation order.
+ * The caller owns a fresh class map for each callback-free admission pass. */
+export function eulerUpdateNumericSnapshot(euler,classes,values){
+  const proof=numeric(euler,lookup(numbers,euler),'Euler',null,false,classes,values);
+  if(!proof||descriptor(euler,'order'))return null;
+  if(!proof.orderChecked){
+    if(!sameDescriptor(descriptor(proof.cls.proto,'order'),proof.cls.properties.order))return null;
+    proof.orderChecked=true;
+  }
+  return data(euler,'_order');
 }
 export function eulerUpdatePlatformIntact(){return platform();}

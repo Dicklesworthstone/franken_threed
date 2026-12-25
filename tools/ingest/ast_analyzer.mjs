@@ -3453,35 +3453,36 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   let constructsBundleGroup = false;
   const bundleConstructors = consumerContract?.inspectorUI && new Set(staticImports.flatMap(edge =>
     edge.imported_bindings.filter(binding => binding.imported === 'BundleGroup').map(binding => binding.local)));
+  function inspectUpdateLoop(node, ancestors) {
+    const refuse = (kind, {reason, node:site}) => {
+      const {start, end} = toSourceSpan(site, offsets);
+      updateRefusals.push({kind, module:moduleUrl, reason, line:start.line, column:start.column,
+        start:start.offset, end:end.offset, loop_start:toSourceSpan(node, offsets).start.offset});
+    };
+    const euler = rotations && eulerUpdateCandidate(node, ancestors, bindings, hit => refuse("euler", hit));
+    const matrix = !euler && matrices && instancedMatrixCandidate(node, ancestors, bindings, hit => refuse("instanced-matrix", hit));
+    if (!euler && !matrix) return;
+    const {start, end} = toSourceSpan(node, offsets);
+    const candidate = euler || matrix;
+    const writes = [];
+    if (euler) {
+      for (const axis of euler.axes) writes.push("rotation." + axis);
+      writes.push("quaternion");
+    } else {
+      const [mesh, , rotation, scratch] = matrix.captures;
+      if (matrix.mode === "euler") writes.push(rotation + ".elements");
+      writes.push(scratch + ".elements", mesh + (matrix.mode === "indexed" ? "._matricesTexture" : ".instanceMatrix.array"));
+    }
+    updateCandidates.push({
+      kind: euler ? "euler" : "instanced-matrix", module: moduleUrl,
+      line: start.line, column: start.column, start: start.offset, end: end.offset,
+      inputs: candidate.captures.filter(name => name !== null), writes,
+      fallback: euler ? EULER_FALLBACK : INSTANCE_FALLBACK,
+    });
+  }
   walk.ancestor(ast, {
-    ForStatement(node, ancestors) {
-      const refuse = (kind, {reason, node:site}) => {
-        const {start, end} = toSourceSpan(site, offsets);
-        updateRefusals.push({kind, module:moduleUrl, reason, line:start.line, column:start.column,
-          start:start.offset, end:end.offset, loop_start:toSourceSpan(node, offsets).start.offset});
-      };
-      const euler = rotations && eulerUpdateCandidate(node, ancestors, bindings, hit => refuse("euler", hit));
-      const matrix = !euler && matrices && instancedMatrixCandidate(node, ancestors, bindings, hit => refuse("instanced-matrix", hit));
-      if (!euler && !matrix) return;
-      const {start, end} = toSourceSpan(node, offsets);
-      const candidate = euler || matrix;
-      const writes = [];
-      if (euler) {
-        for (const [i, axis] of ["x", "y", "z"].entries())
-          if (euler.constants?.[i] !== null) writes.push("rotation." + axis);
-        writes.push("quaternion");
-      } else {
-        const [mesh, , rotation, scratch] = matrix.captures;
-        if (matrix.mode === "euler") writes.push(rotation + ".elements");
-        writes.push(scratch + ".elements", mesh + (matrix.mode === "indexed" ? "._matricesTexture" : ".instanceMatrix.array"));
-      }
-      updateCandidates.push({
-        kind: euler ? "euler" : "instanced-matrix", module: moduleUrl,
-        line: start.line, column: start.column, start: start.offset, end: end.offset,
-        inputs: candidate.captures.filter(name => name !== null), writes,
-        fallback: euler ? EULER_FALLBACK : INSTANCE_FALLBACK,
-      });
-    },
+    ForStatement: inspectUpdateLoop,
+    ForOfStatement: inspectUpdateLoop,
     ImportExpression(node) {
       const classified = inspectorImports.get(node.start) ?? classifyImport(node.source);
       const span = toSourceSpan(node, offsets);

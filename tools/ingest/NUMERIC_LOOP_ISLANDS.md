@@ -174,6 +174,13 @@ quaternion once and publishes only the changed angles. Repeated axes or
 intervening observations keep the source loop. A replaced setter or callback
 resumes the source at the first unpublished child, preserving each notification.
 
+The caustics and volume caustics examples use `for (const mesh of gltf.children)`.
+This form also accepts witnessed lists with the standard array prototype,
+iterator and `next`. A custom iterator, Proxy or replaced iterator method keeps
+the source traversal. If a later batch fails its guards, the source loop skips
+only the already committed, ordinary data rows. It observes live length changes,
+index getters and iterator closing on exceptions in the remaining rows.
+
 Each batch computes Euler results and the pinned `Quaternion.setFromEuler`
 arithmetic for all six rotation orders. The kernel calls the original JavaScript
 engine's guarded native `Math.cos` and `Math.sin` in source order. Each row's

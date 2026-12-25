@@ -110,90 +110,98 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
 // A pinned Euler setter only writes its axis and calls onRotationChange.
 // With the original callback and an unobserved, fully overwritten quaternion,
 // only the last quaternion matters. Each axis must read its own original value.
-function axisUpdates(loop,group,child) {
-  const constants=[null,null,null],operations=[];
-  // The copy operation preserves an untouched component, including negative zero.
-  for(let i=0;i<3;i++)operations.push(i,i,OPERATORS.length);
-  for(const statement of loop.body.body.slice(1)){
-    const update=statement.expression;
-    if(statement.type!=='ExpressionStatement' || update?.type!=='AssignmentExpression' ||
-      !['+=','-='].includes(update.operator) || update.right.type!=='Literal' ||
-      !Number.isFinite(update.right.value))return null;
-    const axis=XYZ.indexOf(property(update.left));
-    if(axis<0 || constants[axis]!==null || property(update.left.object)!=='rotation' ||
-      !identifier(update.left.object.object,child))return null;
-    operations[3*axis+2]=OPERATORS.indexOf(update.operator[0]);
-    constants[axis]=update.right.value;
-  }
-  return {group,captures:[group],bound:'null',childrenBound:true,boundField:null,
-    operations,constants,scale:null,path:[],scales:[]};
-}
-
-function shape(loop) {
-  const declaration=loop.init;
-  if(declaration?.type!=='VariableDeclaration' || declaration.kind!=='let' || declaration.declarations.length>2)return null;
-  const [index,limit]=declaration.declarations;
-  if(!identifier(index.id) || index.init?.type!=='Literal' || index.init.value!==0 ||
-    loop.test?.type!=='BinaryExpression' || loop.test.operator!=='<' || !identifier(loop.test.left,index.id.name) ||
-    loop.update?.type!=='UpdateExpression' || loop.update.operator!=='++' || !identifier(loop.update.argument,index.id.name) ||
-    loop.body.type!=='BlockStatement' || loop.body.body.length<2 || loop.body.body.length>4)return null;
-  const [objectStatement,speedStatement,callStatement]=loop.body.body;
-  const local=statement=>statement.type==='VariableDeclaration' && ['const','let'].includes(statement.kind) &&
-    statement.declarations.length===1 && identifier(statement.declarations[0].id)?statement.declarations[0]:null;
-  const child=local(objectStatement),speed=local(speedStatement),element=child?.init;
-  if(!child || element?.type!=='MemberExpression' || !element.computed || element.optional ||
-    !identifier(element.property,index.id.name))return null;
-  const direct=identifier(element.object);
-  if(!direct && (property(element.object)!=='children' || !identifier(element.object.object)))return null;
-  const group=(direct?element.object:element.object.object).name,path=[];
-  if(child.id.name===index.id.name || [index.id.name,child.id.name].includes(group))return null;
-  const bound=limit?limit.init:loop.test.right;
-  const lengthBound=property(bound)==='length' && (direct?identifier(bound.object,group):
-    property(bound.object)==='children' && identifier(bound.object.object,group));
-  // A cached bound must read this very list. No other initializer may be
-  // skipped on admission or repeated when the source resumes after a chunk.
-  if(limit && (!lengthBound || !identifier(limit.id) || limit.id.name===group ||
-    !identifier(loop.test.right,limit.id.name)))return null;
-  if(!speed){
-    const axes=lengthBound && axisUpdates(loop,group,child.id.name);
-    return axes && {...axes,direct};
-  }
-  if(loop.body.body.length!==3 || speed.id.name===index.id.name || speed.id.name===group)return null;
-  let current=speed.init;
-  while(property(current)!==null){path.unshift(property(current));current=current.object;}
-  if(!identifier(current,child.id.name) || path.length<1 || path.length>8)return null;
-  const call=callStatement.type==='ExpressionStatement'?callStatement.expression:null;
-  if(call?.type!=='CallExpression' || call.optional || call.arguments.length!==3 || property(call.callee)!=='set' ||
-    property(call.callee.object)!=='rotation' || !identifier(call.callee.object.object,child.id.name))return null;
-  const operations=[],scales=[];
+function axisUpdates(statements,child,speed,locals) {
+  const first=statements[0]?.expression;
+  const call=first?.type==='CallExpression';
+  if(call && (!speed || statements.length!==1 || first.optional || first.arguments.length!==3 ||
+    property(first.callee)!=='set' || property(first.callee.object)!=='rotation' ||
+    !identifier(first.callee.object.object,child)))return null;
+  const updates=call?first.arguments:statements.map(s=>s.type==='ExpressionStatement'?s.expression:null);
+  if(!updates.length || updates.length>3)return null;
+  const constants=speed?null:[null,null,null],scales=speed?['none','none','none']:[];
+  const copy=OPERATORS.length,operations=[0,0,copy,1,1,copy,2,2,copy];
   let scale=null;
-  for(const argument of call.arguments){
-    if(argument.type!=='BinaryExpression' || !OPERATORS.includes(argument.operator))return null;
-    const left=argument.left;
-    let velocity=argument.right,mode='none';
-    // A declarative frame step may be read once while every row stays pure.
-    // Preserve the operand order for each component, including division.
+  for(const [index,update] of updates.entries()){
+    if(update?.type!==(call?'BinaryExpression':'AssignmentExpression'))return null;
+    const {left,right}=update,axis=XYZ.indexOf(property(left)),output=call?index:axis;
+    const op=OPERATORS.indexOf(call?update.operator:update.operator.slice(0,-1));
+    if(op<0 || axis<0 || property(left.object)!=='rotation' || !identifier(left.object.object,child) ||
+      operations[3*output+2]!==copy)return null;
+    operations[3*output]=axis;
+    operations[3*output+2]=op;
+    if(constants){
+      if(right.type!=='Literal' || !Number.isFinite(right.value))return null;
+      constants[output]=right.value;
+      continue;
+    }
+    let velocity=right;
+    // Preserve the source order of the step and velocity, including division.
     if(velocity.type==='BinaryExpression'){
       const {left,right,operator}=velocity;
       const leading=operator==='*' && identifier(left);
       const trailing=['*','/'].includes(operator) && identifier(right);
       if(!leading && !trailing)return null;
       const name=leading?left.name:right.name;
-      if([index.id.name,limit?.id.name,child.id.name,speed.id.name].includes(name) || (scale!==null && scale!==name))return null;
+      if(locals.includes(name) || (scale!==null && scale!==name))return null;
       scale=name;velocity=leading?right:left;
-      mode=leading?'premultiply':operator==='*'?'multiply':'divide';
+      scales[output]=leading?'premultiply':operator==='*'?'multiply':'divide';
     }
-    if(!XYZ.includes(property(left)) || property(left.object)!=='rotation' || !identifier(left.object.object,child.id.name) ||
-      !XYZ.includes(property(velocity)) || !identifier(velocity.object,speed.id.name))return null;
-    operations.push(XYZ.indexOf(property(left)),XYZ.indexOf(property(velocity)),OPERATORS.indexOf(argument.operator));
-    scales.push(mode);
+    const component=XYZ.indexOf(property(velocity));
+    if(component<0 || !identifier(velocity.object,speed))return null;
+    operations[3*output+1]=component;
   }
-  const shared={group,direct,path,operations,scales,scale,captures:scale===null?[group]:[group,scale]};
-  if(identifier(bound))return bound.name===index.id.name?null:
+  return {operations,constants,scales,scale,axes:XYZ.filter((_,i)=>operations[i*3+2]!==copy)};
+}
+
+const local=statement=>statement?.type==='VariableDeclaration' && ['const','let'].includes(statement.kind) &&
+  statement.declarations.length===1 && identifier(statement.declarations[0].id)?statement.declarations[0]:null;
+
+function indexedRows(loop) {
+  const declaration=loop.init;
+  if(declaration?.type!=='VariableDeclaration' || declaration.kind!=='let' || declaration.declarations.length>2)return null;
+  const [index,limit]=declaration.declarations;
+  if(!identifier(index.id) || index.init?.type!=='Literal' || index.init.value!==0 ||
+    loop.test?.type!=='BinaryExpression' || loop.test.operator!=='<' || !identifier(loop.test.left,index.id.name) ||
+    loop.update?.type!=='UpdateExpression' || loop.update.operator!=='++' || !identifier(loop.update.argument,index.id.name) ||
+    loop.body.type!=='BlockStatement' || loop.body.body.length<2 || loop.body.body.length>5)return null;
+  const child=local(loop.body.body[0]),element=child?.init;
+  if(!child || element?.type!=='MemberExpression' || !element.computed || element.optional ||
+    !identifier(element.property,index.id.name))return null;
+  return {index:index.id.name,limit,child,list:element.object,body:loop.body.body.slice(1)};
+}
+
+function shape(loop) {
+  const iterate=loop.type==='ForOfStatement';
+  if(iterate && loop.await)return null;
+  const rows=iterate?{child:local(loop.left),list:loop.right,
+    body:loop.body.type==='BlockStatement'?loop.body.body:[loop.body]}:indexedRows(loop);
+  if(!rows?.child || !rows.body.length || rows.body.length>4)return null;
+  const {index,limit,child,list,body}=rows,direct=identifier(list);
+  if(!direct && (property(list)!=='children' || !identifier(list.object)))return null;
+  const group=(direct?list:list.object).name,path=[],speed=local(body[0]);
+  if(child.id.name===index || group===index || group===child.id.name)return null;
+  const bound=iterate?null:limit?limit.init:loop.test.right;
+  const lengthBound=iterate || property(bound)==='length' && (direct?identifier(bound.object,group):
+    property(bound.object)==='children' && identifier(bound.object.object,group));
+  // A cached bound must read this very list. No other initializer may be
+  // skipped on admission or repeated when the source resumes after a chunk.
+  if(limit && (!lengthBound || !identifier(limit.id) || limit.id.name===group ||
+    !identifier(loop.test.right,limit.id.name)))return null;
+  if(speed){
+    if(speed.id.name===index || speed.id.name===group || speed.id.name===child.id.name)return null;
+    let current=speed.init;
+    while(property(current)!==null){path.unshift(property(current));current=current.object;}
+    if(!identifier(current,child.id.name) || path.length<1 || path.length>8)return null;
+  }
+  const update=axisUpdates(speed?body.slice(1):body,child.id.name,speed?.id.name,
+    [index,limit?.id.name,child.id.name,speed?.id.name]);
+  if(!update)return null;
+  const shared={group,direct,path,...update,captures:update.scale===null?[group]:[group,update.scale]};
+  if(lengthBound)return {...shared,bound:'null',boundField:null,childrenBound:true};
+  if(identifier(bound))return bound.name===index?null:
     {...shared,bound:bound.name,boundField:null,captures:[...shared.captures,bound.name]};
   if(bound.type==='Literal' && typeof bound.value==='number')return {...shared,bound:bound.raw,boundField:null};
-  if(lengthBound)return {...shared,bound:'null',boundField:null,childrenBound:true};
-  if(property(bound)!==null && identifier(bound.object) && bound.object.name!==index.id.name)
+  if(property(bound)!==null && identifier(bound.object) && bound.object.name!==index)
     return {...shared,bound:bound.object.name,boundField:property(bound),captures:[...shared.captures,bound.object.name]};
   return null;
 }
@@ -227,7 +235,7 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
   const bindings=numericLoopScopeBindings(),edits=[],plans=[],literalRegistrations=new Set();
   const create=localName('create_plan'),attempt=localName('try_loop'),register=localName('literal');
   walk.fullAncestor(ast,(node,_state,ancestors)=>{
-    if(node.type!=='ForStatement' || plans.length>=maxLoops)return;
+    if((node.type!=='ForStatement' && node.type!=='ForOfStatement') || plans.length>=maxLoops)return;
     const candidate=eulerUpdateCandidate(node,ancestors,bindings);if(!candidate)return;
     const serial=plans.length,token=localName('plan_'+serial),args=localName('inputs_'+serial);
     // The source API/control object remains ordinary and keeps its identity.
@@ -247,13 +255,25 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     if(candidate.boundField!==null)witness(candidate.bound,'ObjectExpression');
     const metadata={boundField:candidate.boundField,childrenBound:candidate.childrenBound===true,path:candidate.path,operations:candidate.operations,scales:candidate.scales,scaleBinding:candidate.scale};
     if(candidate.direct)metadata.direct=true;
+    if(node.type==='ForOfStatement')metadata.iterate=true;
     if(candidate.constants)metadata.constants=candidate.constants;
     plans.push({token,metadata,sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column}});
     // Capture failures (e.g. a zero-trip loop with a TDZ body binding) merely
     // retain the original. Dispatch/publication is outside this catch so a
     // post-publication exception can never replay source effects.
-    const resume=localName('resume_'+serial),initial=node.init.declarations[0].init;
-    const fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.end);
+    const resume=localName('resume_'+serial);
+    let fallback;
+    if(node.type==='ForOfStatement'){
+      // Only a witnessed dense prefix under the built-in iterator can have
+      // committed. Skip its bodies, keeping live length, getters and
+      // IteratorClose in the original loop for the first unpublished row.
+      const skip=localName('skip_'+serial);
+      fallback='let '+skip+'='+resume+';'+source.slice(node.start,node.body.start)+
+        '{if('+skip+'>0){--'+skip+';continue;}'+source.slice(node.body.start,node.end)+'}';
+    }else{
+      const initial=node.init.declarations[0].init;
+      fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.end);
+    }
     edits.push({start:node.start,end:node.end,text:'{let '+args+';try{'+args+'=['+candidate.group+','+candidate.bound+','+(candidate.scale??'1')+'];}catch{}\n'+
       'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]):0;'+
       'if('+resume+'>=0){'+fallback+'}}'});
