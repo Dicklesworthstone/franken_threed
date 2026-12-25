@@ -628,7 +628,8 @@ test('public compute-to-target copies preserve compute/copy/draw order without w
   const {renderer, device, block, events} = setup(), {target, entry, values} = targetFor(renderer);
   const data = attribute(new Float32Array([0, 10, 20, 30])), kernel = node([storage(data)]);
   const gate = block(), fence = deferred();
-  device.queue.onSubmittedWorkDone = () => fence.promise;
+  let completions = 0;
+  device.queue.onSubmittedWorkDone = () => { completions++; return fence.promise; };
   const a = renderer.computeAsync(kernel), options = {width: 2, height: 2};
   const copy = renderer.copyStorageBufferToRenderTargetAsync(data, target, options);
   assert.equal(entry.references, 1);
@@ -641,6 +642,7 @@ test('public compute-to-target copies preserve compute/copy/draw order without w
   assert.deepEqual(events.filter(e => ['dispatch', 'texture-copy', 'draw'].includes(e[0])).map(e => e[0]),
     ['dispatch', 'texture-copy', 'texture-copy', 'draw', 'dispatch']);
   assert.equal(entry.references, 1, 'pending GPU completion retains the captured target');
+  assert.equal(completions, 1, 'the source owners and copy share the same submitted work');
   fence.resolve(); assert.equal(await copy, true); assert.equal(entry.references, 0);
   assert.deepEqual(await read(renderer, data), [2, 12, 22, 32]);
   assert.equal(entry.depthDirty, false); assert.equal(entry.dirty, true); renderer.dispose();

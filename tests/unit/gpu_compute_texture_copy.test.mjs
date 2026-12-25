@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {getEventListeners} from 'node:events';
 import {copyComputeBufferToTarget, inspectComputeTextureCopy} from '../../tools/ingest/gpu_compute_texture_copy.mjs';
 
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return {promise, resolve, reject}; };
@@ -242,7 +243,10 @@ for (const [format, sourceFormat, sourceType, bpp, sampleType] of [
   }
   const entry = owner.capture(target), sample = owner.captureNativeTexture(target.textures[1]);
   const words = Uint32Array.from({length: Math.ceil(6 * bpp / 4)}, (_, i) => [0xffffffff, 0x01000001, 0x80000001, 0][i % 4]);
+  let completions = 0;
+  f.device.queue.onSubmittedWorkDone = async () => { completions++; };
   await copyComputeBufferToTarget(f.device, {size: words.byteLength, usage: 4 | 128, data: words.buffer}, owner, entry, {colorIndex: 1});
+  assert.equal(completions, 1, 'the target owner and copy share the same submitted work');
   owner.withNativeTexture(sample, texture => {
     assert.equal(texture, copies[0].destination.texture); assert.equal(texture.format, format);
     assert.deepEqual(texture.planes[0][0], new Uint8Array(words.buffer, 0, 6 * bpp));
@@ -283,6 +287,7 @@ test('invalid rectangles, formats, MSAA, layouts and unknown options cause no GP
 
 test('empty rectangles do not allocate, submit or invalidate target replicas', async () => {
   const s = setup();
+  s.device.queue.onSubmittedWorkDone = () => assert.fail('empty copy must not wait for the queue');
   assert.equal(await copyComputeBufferToTarget(s.device, s.source(new Uint8Array(0)), s.targets, s.destination, {width: 0}), false);
   assert.equal(s.ensureCount, 0); assert.equal(s.destination.dirty, false); assert.equal(s.calls.length, 0);
 });
@@ -304,6 +309,22 @@ test('copy snapshot is submitted synchronously and does not hold scopes across c
   values.fill(99);
   completion.resolve(); await copy;
   assert.deepEqual(s.texture.data, new Uint8Array(24).fill(7));
+});
+
+test('consecutive copies keep separate queue positions even on the same target', async () => {
+  const s = setup(), fences = [deferred(), deferred()], seen = [];
+  let requests = 0;
+  s.device.queue.onSubmittedWorkDone = () => fences[requests++].promise;
+  s.destination.storage.whenIdle = fence => { seen.push(fence); return fence.done; };
+  const copy = () => copyComputeBufferToTarget(s.device, s.source(new Uint8Array(24)), s.targets, s.destination, {},
+    {sourceCompletion: fence => { seen.push(fence); return fence.done; }});
+  const first = copy(), second = copy();
+  assert.equal(requests, 2);
+  assert.equal(seen[0], seen[1]); assert.equal(seen[2], seen[3]);
+  assert.notEqual(seen[0], seen[2]);
+  fences[0].resolve(); assert.equal(await first, true);
+  fences[1].reject(new Error('second copy failed'));
+  await assert.rejects(second, /second copy failed/);
 });
 
 test('GPU validation failures poison target sampling and reject copy completion', async () => {
@@ -354,12 +375,33 @@ test('failed producer validation cannot publish a successfully copied target', a
   assert.throws(() => s.targets.assertCurrent(s.destination), /producer failed/);
 });
 
+for (const stage of ['submit', 'queue', 'producer', 'completion'])
+  test(`a failed ${stage} prevents publication even if neither scope settles`, async () => {
+    const s = setup(), error = new Error(stage), pending = deferred();
+    s.device.popErrorScope = () => pending.promise;
+    const stop = () => { throw error; };
+    if (stage === 'submit') s.device.queue.submit = stop;
+    if (stage === 'queue') s.device.queue.onSubmittedWorkDone = stop;
+    if (stage === 'completion') s.device.queue.onSubmittedWorkDone = () => Promise.reject(error);
+    const copy = () => copyComputeBufferToTarget(s.device, s.source(new Uint8Array(24)), s.targets, s.destination, {},
+      {sourceCompletion: stage === 'producer' ? stop : () => pending.promise});
+    if (stage === 'completion') await assert.rejects(copy(), e => e === error);
+    else assert.throws(copy, e => e === error);
+    const published = s.destination.error;
+    pending.resolve(null);
+    assert.equal(published, error);
+    assert.throws(() => s.targets.assertCurrent(s.destination), e => e === error);
+    assert.equal(s.destination.lifetime.signal.reason, error);
+  });
+
 test('renderer cancellation and target retirement reject stuck completion promptly', async () => {
   for (const which of ['renderer', 'target']) {
     const completion = deferred(), s = setup({completion}), controller = new AbortController();
     const copy = copyComputeBufferToTarget(s.device, s.source(new Uint8Array(24)), s.targets, s.destination, {}, {signal: controller.signal});
     (which === 'renderer' ? controller : s.destination.lifetime).abort(new Error(which + ' disposed'));
     await assert.rejects(copy, new RegExp(which + ' disposed'));
+    const other = which === 'renderer' ? s.destination.lifetime : controller;
+    assert.equal(getEventListeners(other.signal, 'abort').length, 0);
     completion.resolve();
   }
 });

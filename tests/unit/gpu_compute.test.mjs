@@ -13,7 +13,7 @@ function gpu(options = {}) {
   const device = {
     calls, buffers, lost: lost.promise, lose: lost.resolve,
     limits: {maxComputeWorkgroupsPerDimension: 65535},
-    pushErrorScope: () => calls.push(['push']),
+    pushErrorScope: filter => calls.push(['push', filter]),
     popErrorScope: () => { const error = scopeError; scopeError = null; calls.push(['pop']); return Promise.resolve(error); },
     validationError: message => { scopeError = {message}; },
     createBuffer({size, usage}) {
@@ -69,6 +69,8 @@ function readbackTarget(maxByteLength) {
     get listenerCount() { return [...listeners.values()].reduce((sum, group) => sum + group.size, 0); }};
 }
 
+const reportsPerOperation = 3; // validation, internal, out-of-memory
+const preparationReports = 3 * reportsPerOperation; // shader, layout, pipeline
 function delayedScopes() {
   const device = gpu(), scopes = [];
   device.popErrorScope = () => {
@@ -278,7 +280,8 @@ test('pipeline preparation is cached and shader failures never dispatch', async 
 test('device error scopes close synchronously before asynchronous compilation yields', async () => {
   const device = gpu(), owner = createGpuCompute(device);
   const run = owner.prepare(shader);
-  assert.deepEqual(device.calls.slice(0, 2), [['push'], ['pop']]);
+  assert.deepEqual(device.calls, [['push', 'out-of-memory'], ['push', 'internal'], ['push', 'validation'],
+    ['pop'], ['pop'], ['pop']]);
   await run; await owner.whenIdle(); owner.dispose();
 });
 
@@ -337,11 +340,12 @@ for (const [index, operation] of ['shader', 'layout', 'pipeline'].entries()) {
     const preparation = owner.prepare(shader);
     preparation.then(() => { settled = true; }, () => { settled = true; });
     await nextTurn();
-    assert.equal(scopes.length, 3);
-    for (const [i, scope] of scopes.entries()) if (i !== index) scope.resolve(null);
+    assert.equal(scopes.length, preparationReports);
+    const validation = scopes[index * reportsPerOperation];
+    for (const scope of scopes) if (scope !== validation) scope.resolve(null);
     await nextTurn();
     assert.equal(settled, false, 'native pipeline completion alone is not validation');
-    scopes[index].resolve({message: `${operation} is invalid`});
+    validation.resolve({message: `${operation} is invalid`});
     await assert.rejects(preparation, new RegExp(`GPU_COMPUTE_VALIDATION: ${operation} is invalid`));
     assert.throws(() => owner.prepareSync(shader), /GPU_COMPUTE_VALIDATION/);
     assert.equal(device.calls.some(c => c[0] === 'submit'), false);
@@ -388,11 +392,11 @@ test('independent preparation never waits for another shader or a GPU queue fenc
   const second = owner.prepare({code: '@compute @workgroup_size(2) fn main() {}'});
   second.then(() => { secondSettled = true; }, () => { secondSettled = true; });
   await nextTurn();
-  assert.equal(scopes.length, 6);
-  scopes.slice(0, 3).forEach(scope => scope.resolve(null));
+  assert.equal(scopes.length, 2 * preparationReports);
+  scopes.slice(0, preparationReports).forEach(scope => scope.resolve(null));
   assert.ok(await first);
   assert.equal(secondSettled, false);
-  scopes.slice(3).forEach(scope => scope.resolve(null));
+  scopes.slice(preparationReports).forEach(scope => scope.resolve(null));
   assert.notEqual(await second, await first);
 });
 
@@ -402,7 +406,7 @@ test('a synchronous request overtaking async preparation leaves one consistent w
   const first = owner.prepare(shader);
   await nextTurn();
   const synchronous = owner.prepareSync(shader), second = owner.prepare(shader);
-  assert.equal(scopes.length, 4);
+  assert.equal(scopes.length, preparationReports + reportsPerOperation);
   scopes.forEach(scope => scope.resolve(null));
   assert.equal(await first, synchronous);
   assert.equal(await second, synchronous);
@@ -426,12 +430,15 @@ test('resource validation snapshots capture issued scopes without a queue fence'
   device.queue.onSubmittedWorkDone = () => assert.fail('validation must not fence GPU submissions');
   t.after(() => { for (const scope of scopes) scope.resolve(null); owner.dispose(); });
   owner.upload({}, new Uint32Array([1]));
+  const initial = scopes.slice();
+  assert.equal(initial.length, 2 * reportsPerOperation); // allocation and upload
   let settled = false;
   const validation = owner.validationSnapshot().then(() => { settled = true; });
   owner.upload({}, new Uint32Array([2]));
   await nextTurn();
   assert.equal(settled, false);
-  scopes.slice(0, 2).forEach(scope => scope.resolve(null));
+  assert.equal(scopes.length, 2 * initial.length);
+  initial.forEach(scope => scope.resolve(null));
   await validation;
   assert.equal(settled, true, 'later issued scopes are not part of this snapshot');
 });
