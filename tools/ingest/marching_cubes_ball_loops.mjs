@@ -111,6 +111,12 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
         planes.push([axis,...node.arguments.map(arg=>arg.value)]);flags.push(flag);end=statement.end;
       }
     }
+    // Only an immediately following, argument-free call on the same binding
+    // can consume the private field. An intervening statement can edit it.
+    const next=Array.isArray(statements)?statements[statements.indexOf(loop)+1+planes.length]:null;
+    const expr=next?.type==='ExpressionStatement'?next.expression:null;
+    const adjacent=expr?.type==='CallExpression'&&!expr.optional&&!expr.arguments.length&&
+      id(expr.callee?.object,owner)&&property(expr.callee)==='update';
     const n=reports.length,prepare=fresh(source,'prepare_'+n),token=fresh(source,'token_'+n),captured=fresh(source,'capture_'+n);
     const countIndex=[...captures].indexOf(test.right.name);
     // Function declarations can be called through an ESM cycle before this
@@ -119,9 +125,11 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
       [...captures].map((name,i)=>'const '+name+'='+inputs+'['+i+'];').join('')+'let '+slot+'=0;'+body+'return true;};\n'+
       'var '+token+'='+recipe+'('+prepare+','+captures.size+','+countIndex+','+JSON.stringify([...math])+','+!!condition+','+JSON.stringify(planes)+');\n');
     const values=[...captures,...(condition?['('+condition+')']:[]),...flags];
-    edits.push({start:loop.start,end,text:'{let '+captured+';try{'+captured+'=['+owner+', ['+
-      values.join(',')+'], '+(palette??'null')+'];}catch{}\nif(!'+captured+'||!'+attempt+'('+token+','+
-      captured+'[0],'+captured+'[1],'+captured+'[2])){'+source.slice(loop.start,end)+'}}'});
+    const invoke=attempt+'('+token+','+captured+'[0],'+captured+'[1],'+captured+'[2]'+(adjacent?',true':'')+')';
+    const submit=adjacent?'('+captured+'='+invoke+')':invoke;
+    const tail=adjacent?'if('+captured+'!==2){'+source.slice(next.start,next.end)+'}':'';
+    edits.push({start:loop.start,end:adjacent?next.end:end,text:'{let '+captured+';try{'+captured+'=['+owner+', ['+
+      values.join(',')+'], '+(palette??'null')+'];}catch{}\nif(!'+captured+'||!'+submit+'){'+source.slice(loop.start,end)+'}'+tail+'}'});
     reports.push({planes:planes.map(([axis])=>['addPlaneX','addPlaneY','addPlaneZ'][axis]),sourceSpan:{start:loop.start,end,line:loop.loc.start.line,column:loop.loc.start.column},
       palette:!!palette,retainedMath:[...math]});
   });

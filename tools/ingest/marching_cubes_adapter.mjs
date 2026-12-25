@@ -62,7 +62,7 @@ const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Obje
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
 let rustMarchingCubesField=null,rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
-let recycleFieldReply=false,rustClearedField=null;
+let recycleFieldReply=false,rustClearedField=null,rustBeginStep=null;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -430,7 +430,7 @@ function publishSurfaceBands({edge,last},input,positions,normals,colors){
 // One synchronous transaction in the already initialized application runtime.
 // Never pass a caller's own typed array properties to the wasm-bindgen glue.
 // Even an unchanged mesh may have a new palette, cache or lookup table.
-function stageRustUpdate(record,input,positions,normals,colors) {
+function stageRustUpdate(record,input,positions,normals,colors,step) {
   const v=input.values,points=v.size3;
   // Three nested loops and at most five triangles per source cell. Bound
   // scratch output by surface area. Dense surfaces keep the existing path.
@@ -450,7 +450,7 @@ function stageRustUpdate(record,input,positions,normals,colors) {
     views[i]=view;
   }
   const cache=numericF32Window(v.normal_cache,0,3*points);
-  const compact=rustMarchingCubesUpdateReset!==null && points>1 && resetNormals(cache,points);
+  const compact=rustMarchingCubesUpdateReset!==null && points>1 && (step!==null || resetNormals(cache,points));
   if(compact){
     // Rust retains two adjacent planes in a power-of-two ring. Its u16
     // touch words coexist with the Float32 reply until publication.
@@ -466,13 +466,17 @@ function stageRustUpdate(record,input,positions,normals,colors) {
   apply(typedSet,scratch,[numericArrayWindow(record.edgeTable,'i32[]',0,256),108]);
   apply(typedSet,scratch,[numericArrayWindow(record.triTable,'i32[]',0,4096),108+256]);
   const field=numericF32Window(v.field,0,points),palette=numericF32Window(v.palette,0,3*points);
-  const args=compact?[field]:[field,cache];
-  args.push(v.enableColors?palette:empty,scratch,v.size,v.isolation,input.flat===1,
-    v.enableUvs,v.enableColors,capacity);
-  // The field transaction has finished publishing. Reuse only its private
-  // storage, never its contents: a custom reset or intervening edit is live.
-  if(compact && record.balls?.fieldReply)args.push(record.balls.fieldReply);
-  const result=apply(compact?rustMarchingCubesUpdateReset:rustMarchingCubesUpdate,undefined,args);
+  let result;
+  if(step){
+    result=step.finish(scratch,v.isolation,input.flat===1,v.enableUvs,capacity,record.balls.fieldReply);
+  }else{
+    const args=compact?[field]:[field,cache];
+    args.push(v.enableColors?palette:empty,scratch,v.size,v.isolation,input.flat===1,
+      v.enableUvs,v.enableColors,capacity);
+    // A separate update must always observe intervening public edits.
+    if(compact && record.balls?.fieldReply)args.push(record.balls.fieldReply);
+    result=apply(compact?rustMarchingCubesUpdateReset:rustMarchingCubesUpdate,undefined,args);
+  }
   const count=(apply(typedLength,result,[])-widths[0]-108)/width;
   if(!isInteger(count)||count<0||count%3||count>capacity*3||!isolatedNumericF32View(result,0,views))return null;
   const slices=[];
@@ -523,8 +527,16 @@ function stageRustUpdate(record,input,positions,normals,colors) {
  * replaced, and it retains the construction geometry and maxPolyCount closure.
  */
 export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors) {
+  // Take the loan on entry. Release it before the original publication tail,
+  // which may throw, change platform methods or start a nested update.
+  const owner=ballOwners.get(object),step=owner?.step??null;
+  if(step)owner.step=null;
+  try {return runUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors,step);}
+  finally {if(step)step.free();}
+}
+function runUpdate(receiver,object,token,edgePositions,edgeNormals,edgeColors,step) {
   let stats=updates.get(object);
-  if (!stats) {stats={wasmCalls:0,rustWasmCalls:0,fallbackCalls:0,lastFailure:null,token:null,implementationOwner:null};updates.set(object,stats);}
+  if (!stats) {stats={wasmCalls:0,rustWasmCalls:0,rustGridReuses:0,fallbackCalls:0,lastFailure:null,token:null,implementationOwner:null};updates.set(object,stats);}
   stats.token=token;
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;stats.implementationOwner='retained-js';return false;};
   // No inspection of a borrowed/proxied receiver: preserve original this/scope.
@@ -536,7 +548,7 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
   if (!input) return fallback('MARCHING_CUBES_OBJECT_GUARD');
   if(rustMarchingCubesUpdate && record.maxIterations){
     let staged;
-    try {staged=stageRustUpdate(record,input,edgePositions,edgeNormals,edgeColors);}
+    try {staged=stageRustUpdate(record,input,edgePositions,edgeNormals,edgeColors,step);}
     catch { /* Nothing published. Continue through the source-derived kernel. */ }
     if(staged){
       // All lengths, backings and sources are checked before the first store.
@@ -544,6 +556,7 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
       for(let i=staged.volume?1:0;i<staged.targets.length;i++)apply(typedSet,staged.targets[i],[staged.slices[i]]);
       object.count=staged.count;
       stats.wasmCalls++;stats.rustWasmCalls++;stats.lastFailure=null;
+      if(step)stats.rustGridReuses++;
       stats.implementationOwner='rust-wasm-f3d-scene';
       return true;
     }
@@ -594,10 +607,11 @@ export function tryMarchingCubesUpdate(receiver,object,token,edgePositions,edgeN
 /** Opt-in diagnostics; the generated Three module gains no new public exports. */
 export function marchingCubesDiagnostics(object) {
   const stats=updates.get(object),fieldKernels=fieldDiagnostics(object),ballLoops=ballDiagnostics(object);
-  if (!stats) return Object.freeze({wasmCalls:0,rustWasmCalls:0,implementationOwner:null,
+  if (!stats) return Object.freeze({wasmCalls:0,rustWasmCalls:0,rustGridReuses:0,implementationOwner:null,
     fallbackCalls:0,lastFailure:null,initialized:false,kernel:null,fieldKernels,ballLoops});
   const dispatch=dispatches.get(stats.token);
-  return Object.freeze({wasmCalls:stats.wasmCalls,rustWasmCalls:stats.rustWasmCalls,implementationOwner:stats.implementationOwner,
+  return Object.freeze({wasmCalls:stats.wasmCalls,rustWasmCalls:stats.rustWasmCalls,rustGridReuses:stats.rustGridReuses,
+    implementationOwner:stats.implementationOwner,
     fallbackCalls:stats.fallbackCalls,lastFailure:stats.lastFailure,
     initialized:stats.rustWasmCalls>0||!!dispatch?.attempted,kernel:dispatch?.kernel?.diagnostics??null,fieldKernels,ballLoops});
 }
@@ -629,7 +643,9 @@ export function installRustMarchingCubesField(wasm) {
   const update=wasm.f3d_marching_cubes_update;
   const reset=wasm.f3d_marching_cubes_update_reset;
   const cleared=wasm.f3d_marching_cubes_cleared_field_into;
+  const begin=wasm.f3d_marching_cubes_begin_step;
   if(rustMarchingCubesField && rustMarchingCubesField!==entry ||
+     rustBeginStep && rustBeginStep!==begin ||
      rustClearedField && rustClearedField!==cleared ||
      rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update ||
      rustMarchingCubesUpdateReset && rustMarchingCubesUpdateReset!==reset)
@@ -639,13 +655,15 @@ export function installRustMarchingCubesField(wasm) {
   if(recycleFieldReply && typeof cleared==='function')rustClearedField=cleared;
   if(typeof update==='function')rustMarchingCubesUpdate=update;
   if(typeof reset==='function')rustMarchingCubesUpdateReset=reset;
+  if(rustClearedField && rustMarchingCubesUpdate && rustMarchingCubesUpdateReset && typeof begin==='function')rustBeginStep=begin;
   return true;
 }
 /** Invoked at allocation of the verified function, BEFORE assignment to the
  * public property. A prototype setter cannot nominate its own replacement. */
 export function registerMarchingCubesBallOwner(object,token,Color,name,method) {
   if(objects.has(object)){
-    if(name==='addBall')ballOwners.set(object,{record:dispatches.get(token),Color,method,planes:new Map()});
+    if(name==='addBall')ballOwners.set(object,{record:dispatches.get(token),Color,method,planes:new Map(),update:null,step:null});
+    else if(name==='update')ballOwners.get(object).update=method;
     else ballOwners.get(object)?.planes.set(name,method);
   }
   return method;
@@ -800,7 +818,30 @@ function clearedWindow(view) {
   return true;
 }
 
-function runRustBallField(record,input,windows,balls,planes) {
+const registry=data(globalThis,'FinalizationRegistry'),registryProto=data(registry,'prototype');
+function canBeginStep(next,record,input,windows,recordBytes) {
+  const {size,size2}=input,points=size*size2;
+  const {field,palette,fieldBase,paletteBase}=windows;
+  // The generated owner uses Object.create and the registry until free().
+  // Never let application hooks see it, even if the grid itself is intact.
+  if(size>128 || points<=1 || typeof next.colors!=='boolean' ||
+     data(Object,'create')!==create || data(globalThis,'FinalizationRegistry')!==registry ||
+     !isNumericIntrinsic(data(registryProto,'register'),'register') ||
+     !isNumericIntrinsic(data(registryProto,'unregister'),'unregister'))return false;
+  const grid=points+(next.colors?points*3:palette.length);
+  if(recordBytes+4*grid+record.fieldReply.byteLength>record.byteBudget ||
+     field.buffer===palette.buffer || !isolatedNumericF32View(next.cache,points*3,[field,palette]))return false;
+  // Both windows are already checked. A custom reset can leave live samples
+  // elsewhere, including signed zero. Only colored meshes read the whole RGB grid.
+  const outside=(view,base,n,end)=>apply(typedLength,view,[])>=end &&
+    (!base || clearedWindow(numericF32Window(view,0,base))) &&
+    (base+n===end || clearedWindow(numericF32Window(view,base+n,end)));
+  return outside(input.field,fieldBase,field.length,points) &&
+    (!next.colors || outside(input.palette,paletteBase,palette.length,3*points)) &&
+    resetNormals(numericF32Window(next.cache,0,3*points),points);
+}
+
+function runRustBallField(record,input,windows,balls,planes,next) {
   const {field,palette,fieldBase,paletteBase}=windows;
   // These private subviews have already passed native-slot checks for fixed,
   // unshared, non-subclass storage. Preserve the existing independent-window
@@ -810,7 +851,7 @@ function runRustBallField(record,input,windows,balls,planes) {
   const elements=field.length+palette.length;
   // The private JS reply coexists with the two owned Wasm inputs. Older
   // packages also need space to concatenate the inputs in linear memory.
-  const bytes=elements*8+balls.byteLength+planes.byteLength+256;
+  const recordBytes=balls.byteLength+planes.byteLength+256,bytes=elements*8+recordBytes;
   if(!isInteger(record.byteBudget)||bytes>record.byteBudget ||
     !isInteger(record.maxIterations)||record.maxIterations<1||record.maxIterations>1000000000)
     throw new Error('MARCHING_CUBES_FIELD_BUDGET');
@@ -831,7 +872,14 @@ function runRustBallField(record,input,windows,balls,planes) {
   }
   const cleared=recycleFieldReply && rustClearedField && clearedWindow(field) && clearedWindow(palette);
   if(cleared){args[0]=field.length;args[1]=palette.length;}
-  const result=apply(cleared?rustClearedField:rustMarchingCubesField,undefined,args);
+  let result;
+  if(cleared && next && canBeginStep(next,record,input,windows,recordBytes)){
+    args.push(next.colors);
+    next.step=apply(rustBeginStep,undefined,args);
+    if(typeof next.step?.finish!=='function' || typeof next.step?.free!=='function')
+      throw new Error('MARCHING_CUBES_FIELD_OWNER');
+    result=new F32(record.fieldReply,0,elements);
+  }else result=apply(cleared?rustClearedField:rustMarchingCubesField,undefined,args);
   // Both bindings return private storage. Check both destinations before the
   // first public write; malformed output or a thrown Rust error replays source.
   if(apply(typedLength,result,[])!==elements ||
@@ -853,7 +901,7 @@ function runRustBallField(record,input,windows,balls,planes) {
 /** Every preparation expression is compiler-checked scalar arithmetic over
  * numeric lexical captures and intact native Math. No field read, callback,
  * getter or application helper can observe the deferred per-ball writes. */
-export function tryMarchingCubesBallLoop(token,object,values,palette) {
+export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=false) {
   const recipe=ballRecipes.get(token),owner=ballOwners.get(object);
   if(!recipe||!owner?.record?.balls)return false;
   let stats=ballUpdates.get(object);
@@ -872,7 +920,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     if(flag)planeCount++;
   }
   if(count===0)return planeCount?fallback('MARCHING_CUBES_EMPTY_BALL_LOOP'):true;
-  const record=owner.record.balls,rust=rustMarchingCubesField!==null;let kernel,input,windows,staged;
+  const record=owner.record.balls,rust=rustMarchingCubesField!==null;let kernel,input,windows,staged,next;
   try {
     if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
     if(rust&&!matrixNumericPlatformIntact())return fallback('MARCHING_CUBES_BALL_PLATFORM');
@@ -894,23 +942,35 @@ export function tryMarchingCubesBallLoop(token,object,values,palette) {
     const budget=owner.record.byteBudget;
     windows=ballWindows(input,balls,count,planes,planeCount,budget);
     const bytes=apply(viewBytes,windows.field,[])+apply(viewBytes,windows.palette,[]);
-    if(rust)runRustBallField(record,input,windows,balls,planes);
-    else if(budget && bytes+(bytes%8)+count*64+planeCount*24>budget){
+    if(rust){
+      if(adjacent && rustBeginStep && owner.update && data(object,'update')===owner.update)
+        next={colors:data(object,'enableColors'),cache:data(object,'normal_cache'),step:null};
+      runRustBallField(record,input,windows,balls,planes,next);
+    }else if(budget && bytes+(bytes%8)+count*64+planeCount*24>budget){
       staged=stageBallSlices(kernel,input,windows,balls,count,planes,planeCount,budget);
       if(!staged)return fallback('KERNEL_MEMORY_LIMIT');
     }else{
       kernel.run(windows.field,windows.palette,input.size,input.size2,balls,count,planes,
         windows.fieldBase,windows.paletteBase,0,input.size);
     }
-  }catch{return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');}
+  }catch{
+    if(typeof next?.step?.free==='function')next.step.free();
+    return fallback(kernel?.diagnostics.lastGuardFailure??'MARCHING_CUBES_BALL_EXECUTION');
+  }
   if(staged){
     apply(copyFloats,windows.field,[staged.field]);
     apply(copyFloats,windows.palette,[staged.palette]);
   }
-  // Publication is complete; no fallback or source callbacks occur below.
+  // The public stores are committed. Never replay the loop or catch a source
+  // exception from update(). Return 2 only if both source operations ran.
   stats.wasmCalls++;stats.balls+=count;stats.planes+=planeCount;stats.lastFailure=null;
   if(rust){stats.rustWasmCalls++;stats.rustBalls+=count;stats.rustPlanes+=planeCount;}
-  stats.implementationOwner=rust?'rust-wasm-f3d-scene':'source-derived-wasm';return true;
+  stats.implementationOwner=rust?'rust-wasm-f3d-scene':'source-derived-wasm';
+  if(!next?.step)return true;
+  owner.step=next.step;
+  try {apply(owner.update,object,[]);}
+  finally {if(owner.step){owner.step=null;next.step.free();}}
+  return 2;
 }
 function ballDiagnostics(object) {
   return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,fallbackCalls:0,lastFailure:null},

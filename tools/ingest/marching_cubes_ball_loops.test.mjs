@@ -107,6 +107,15 @@ test('plane fusion stops before observable source expressions',()=>{
     assert.deepEqual(result.report.loops[0].planes,['addPlaneY']);
   }
 });
+test('only a contiguous call on the same binding may consume the prepared grid',()=>{
+  const head=ordinary.slice(0,-1)+'owner.addPlaneY(2,12);';
+  for(const tail of ['owner.update();','owner["update"]();','owner.field[0]++;owner.update();',
+    'observe();owner.update();','other.update();','owner.update(value());','owner?.update();']){
+    const {edits}=transform(head+tail+'}');
+    assert.equal(edits[0].end,head.length+(tail.startsWith('owner.update()')||
+      tail.startsWith('owner["update"]()')?tail.length:0),tail);
+  }
+});
 test('an ESM cycle can call the source function before its private recipe initializes',async()=>{
   const main=path.join(oracle.root,'cycle-main.mjs'),caller=path.join(oracle.root,'cycle-caller.mjs');
   fs.writeFileSync(main,transform('import "./cycle-caller.mjs"; export {observed} from "./cycle-caller.mjs";'+ordinary,

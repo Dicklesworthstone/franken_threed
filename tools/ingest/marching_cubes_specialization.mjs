@@ -102,7 +102,7 @@ export function specializeMarchingCubesModule(source,{
       `[${field.locals.join(',')}], ${field.color?'ballColor':'null'})) {\n${source.slice(start,end)}\n}`});
   }
   if(balls) {
-    for(const name of ['addBall','addPlaneX','addPlaneY','addPlaneZ']) {
+    for(const name of ['addBall','addPlaneX','addPlaneY','addPlaneZ',...(artifact?['update']:[])]) {
       const method=assignments.find(node=>node.type==='AssignmentExpression'&&thisMember(node.left,name)).right;
       edits.push({start:method.start,end:method.start,text:`${ballOwner}(this,${token},Color,${JSON.stringify(name)},`},
         {start:method.end,end:method.end,text:')'});

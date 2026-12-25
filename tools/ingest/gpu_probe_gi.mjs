@@ -1450,12 +1450,47 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
+// Both owners must agree on the identity of the published stream. A new
+// attribute (or interleaved owner) can start at the same version and count.
+const probeStreams = new WeakMap();
+let nextStream = 0;
+function probeStream(attribute) {
+  if (!attribute) return 0;
+  const owner = attribute.data ?? attribute, version = owner.version, count = attribute.count;
+  const old = probeStreams.get(attribute);
+  if (old && old.owner === owner && old.version === version && old.count === count) return old.id;
+  const id = ++nextStream;
+  probeStreams.set(attribute, {owner, version, count, id});
+  return id;
+}
+
 // Each capture owner has an independent residency. GI may borrow a matching
 // reflection mesh for this encoding only. Both use the same 32-byte layout.
 export function createProbeGeometryCache(device, {lend = false} = {}) {
   let disposed = false;
   // Geometry upload cache (bounded 16 MB with deferred retirement)
   let geoCache = new WeakMap();
+  const selection = [];
+  let revision = 0;
+  function captureRevision(meshes) {
+    // Transform and material signatures do not cover topology or ranges.
+    // Compare the ordered selectors without retaining the scene or its arrays.
+    let cursor = 0, changed = false;
+    function check(value) {
+      if (selection[cursor] !== value) { selection[cursor] = value; changed = true; }
+      cursor++;
+    }
+    for (const mesh of meshes) {
+      const g = mesh.geometry, a = g?.attributes;
+      check(probeStream(a?.position)); check(probeStream(a?.normal));
+      check(probeStream(a?.uv)); check(probeStream(g?.index));
+      check(g?.drawRange?.start); check(g?.drawRange?.count);
+      check(mesh.first); check(mesh.count);
+    }
+    if (selection.length !== cursor || changed) revision++;
+    selection.length = cursor;
+    return revision;
+  }
   const ownedGeoBufs = new Map();
   const deferredRetireBufs = [];
   let geoCacheBytes = 0;
@@ -1509,12 +1544,10 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
     const norm = geometry.attributes?.normal;
     const uv = geometry.attributes?.uv;
     const idx = geometry.index;
-    const posVer = pos.data?.version ?? pos.version ?? 0;
-    const normVer = norm?.data?.version ?? norm?.version ?? -1;
-    const uvVer = uv?.data?.version ?? uv?.version ?? -1;
-    const vKey = `${posVer}:${normVer}:${uvVer}:${idx?.version ?? -1}:${pos.count}:${idx?.count ?? 0}`;
+    const posVer = probeStream(pos), normVer = probeStream(norm), uvVer = probeStream(uv), idxVer = probeStream(idx);
+    const vKey = `${posVer}:${normVer}:${uvVer}:${idxVer}`;
     const prev = geoCache.get(geometry);
-    if (prev && prev.vKey === vKey) return useGeometry(prev, submission);
+    if (prev?.vbuf && prev.vKey === vKey) return useGeometry(prev, submission);
     const shared = reflectionGeometry?.(device, geometry, vKey, pos, norm, uv, idx);
     if (shared) return shared;
 
@@ -1523,7 +1556,13 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
     const idxIsU32 = Boolean(idx && (idx.array instanceof Uint32Array || vCount > 65535));
     const idxBytes = idx && idx.count > 0 ? Math.ceil((idx.count * (idxIsU32 ? 4 : 2)) / 4) * 4 : 0;
 
-    const packed = new Float32Array(vCount * 8);
+    // An index or UV update is not permission to upload new CPU positions.
+    // Keep accepted lanes even when an overlapping encoder needs new buffers.
+    const prior = prev?.vertices?.length === vCount * 8 ? new Float32Array(prev.vertices.buffer) : null;
+    const keepPos = prior && posVer === prev.posVer;
+    const keepNorm = prior && normVer === prev.normVer;
+    const keepUv = prior && uvVer === prev.uvVer;
+    const packed = keepPos && keepNorm && keepUv ? prior : new Float32Array(vCount * 8);
     const posFast = !pos.isInterleavedBufferAttribute && pos.array instanceof Float32Array;
     const normFast = Boolean(norm && !norm.isInterleavedBufferAttribute && norm.array instanceof Float32Array);
     const uvFast = Boolean(uv && !uv.isInterleavedBufferAttribute && uv.array instanceof Float32Array);
@@ -1535,21 +1574,23 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
     const uStride = uv?.itemSize || 2;
     const hasNormGetter = Boolean(norm && typeof norm.getX === 'function');
     const hasUvGetter = Boolean(uv && typeof uv.getX === 'function');
-    if (pArr && !norm && !uv && pStride === 3 && pArr.length >= vCount * 3) {
+    if (!keepPos && pArr && !norm && !uv && pStride === 3 && pArr.length >= vCount * 3) {
       for (let i = 0, o = 0; i < vCount * 3; i += 3, o += 8) {
         packed[o] = pArr[i]; packed[o + 1] = pArr[i + 1]; packed[o + 2] = pArr[i + 2];
         packed[o + 4] = 1;
       }
-    } else if (pArr && nArr && !uv && pStride === 3 && nStride === 3 &&
+    } else if (!keepPos && !keepNorm && pArr && nArr && !uv && pStride === 3 && nStride === 3 &&
         pArr.length >= vCount * 3 && nArr.length >= vCount * 3) {
       // Contiguous XYZ and normal streams. The fresh array already has zero UVs.
       for (let i = 0, o = 0; i < vCount * 3; i += 3, o += 8) {
         packed[o] = pArr[i]; packed[o + 1] = pArr[i + 1]; packed[o + 2] = pArr[i + 2];
         packed[o + 3] = nArr[i]; packed[o + 4] = nArr[i + 1]; packed[o + 5] = nArr[i + 2];
       }
-    } else for (let i = 0; i < vCount; i++) {
+    } else if (packed !== prior) for (let i = 0; i < vCount; i++) {
       const o = i * 8;
-      if (posFast) {
+      if (keepPos) {
+        packed[o] = prior[o]; packed[o + 1] = prior[o + 1]; packed[o + 2] = prior[o + 2];
+      } else if (posFast) {
         packed[o] = pArr[i * pStride] ?? 0;
         packed[o + 1] = pArr[i * pStride + 1] ?? 0;
         packed[o + 2] = pArr[i * pStride + 2] ?? 0;
@@ -1558,7 +1599,9 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
         packed[o + 1] = pos.getY(i) ?? 0;
         packed[o + 2] = pos.getZ(i) ?? 0;
       }
-      if (normFast) {
+      if (keepNorm) {
+        packed[o + 3] = prior[o + 3]; packed[o + 4] = prior[o + 4]; packed[o + 5] = prior[o + 5];
+      } else if (normFast) {
         packed[o + 3] = nArr[i * nStride] ?? 0;
         packed[o + 4] = nArr[i * nStride + 1] ?? 1;
         packed[o + 5] = nArr[i * nStride + 2] ?? 0;
@@ -1569,7 +1612,9 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
       } else {
         packed[o + 3] = 0; packed[o + 4] = 1; packed[o + 5] = 0;
       }
-      if (uvFast) {
+      if (keepUv) {
+        packed[o + 6] = prior[o + 6]; packed[o + 7] = prior[o + 7];
+      } else if (uvFast) {
         packed[o + 6] = uArr[i * uStride] ?? 0;
         packed[o + 7] = uArr[i * uStride + 1] ?? 0;
       } else if (hasUvGetter) {
@@ -1578,59 +1623,70 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
       }
     }
 
-    // Packing can invoke attribute getters. Check the last use and current
-    // mapping afterwards, immediately before committing the queue writes.
-    const reuse = submission && !submission.submitted && prev && prev.bytes === vBytes + idxBytes &&
-      prev.vbuf.size === vBytes && (prev.ibuf?.size ?? 0) === idxBytes &&
-      (!idxBytes || idx.array?.length >= idx.count && prev.indexFormat === (idxIsU32 ? 'uint32' : 'uint16')) &&
-      prev.submission?.submitted && geoCache.get(geometry) === prev;
-    if (reuse) {
-      // A failed rewrite cannot leave the previous key pointing at new bytes.
-      geoCache.delete(geometry);
-    } else if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
-      for (const [buffer, lastUse] of ownedGeoBufs) evict(buffer, lastUse);
-      ownedGeoBufs.clear();
-      geoCache = new WeakMap();
-      geoCacheBytes = 0;
-    } else if (prev && ownedGeoBufs.has(prev.vbuf)) {
-      ownedGeoBufs.delete(prev.vbuf);
-      evict(prev.vbuf, prev.submission);
-      if (prev.ibuf && ownedGeoBufs.has(prev.ibuf)) {
-        ownedGeoBufs.delete(prev.ibuf);
-        evict(prev.ibuf, prev.submission);
-      }
-      geoCacheBytes = Math.max(0, geoCacheBytes - prev.bytes);
-    }
-
-    const vbuf = reuse ? prev.vbuf : device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
-    const vertices = uploadPacked(vbuf, packed, reuse && prev.vertices);
-    ownedGeoBufs.set(vbuf, submission);
-    let ibuf = null, indexFormat = null, count = vCount, indices = null;
+    let indexData = null, indexFormat = null, count = vCount, borrowed = false;
     if (idx && idx.array && idx.count > 0) {
-      const isU32 = idxIsU32;
-      indexFormat = isU32 ? 'uint32' : 'uint16';
-      const rawIdx = idx.array.length > idx.count ? idx.array.subarray(0, idx.count) : idx.array;
-      const src = isU32
-        ? (rawIdx instanceof Uint32Array ? rawIdx : Uint32Array.from(rawIdx))
-        : (rawIdx instanceof Uint16Array ? rawIdx : Uint16Array.from(rawIdx));
-      const padBytes = Math.ceil(src.byteLength / 4) * 4;
-      ibuf = reuse ? prev.ibuf : device.createBuffer({ size: padBytes, usage: BUF_INDEX | BUF_COPY_DST });
-      if (reuse && prev.indices && src.byteLength === padBytes && !(src.byteOffset & 3) &&
-          src.buffer instanceof ArrayBuffer && !src.buffer.resizable) {
-        indices = uploadPacked(ibuf, src, prev.indices, true);
-      } else {
-        const padded = new Uint8Array(padBytes);
-        padded.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
-        indices = uploadPacked(ibuf, padded, reuse && prev.indices);
-      }
-      ownedGeoBufs.set(ibuf, submission);
+      indexFormat = idxIsU32 ? 'uint32' : 'uint16';
       count = idx.count;
+      if (prev?.indices?.byteLength === idxBytes && idxVer === prev.idxVer && indexFormat === prev.indexFormat) {
+        indexData = prev.indices;
+      } else {
+        const raw = idx.array.length > count ? idx.array.subarray(0, count) : idx.array;
+        const Index = idxIsU32 ? Uint32Array : Uint16Array;
+        const src = raw instanceof Index ? raw : Index.from(raw);
+        borrowed = !(src.byteLength & 3) && !(src.byteOffset & 3) &&
+          src.buffer instanceof ArrayBuffer && !src.buffer.resizable;
+        if (borrowed) indexData = src;
+        else {
+          indexData = new Uint8Array(Math.ceil(src.byteLength / 4) * 4);
+          indexData.set(new Uint8Array(src.buffer, src.byteOffset, src.byteLength));
+        }
+      }
     }
+    // Packing can invoke getters. Recheck ownership before the first write.
+    const current = geoCache.get(geometry);
+    const reuse = submission && !submission.submitted && prev?.vbuf && current === prev &&
+      prev.submission?.submitted && prev.vbuf.size === vBytes && (prev.ibuf?.size ?? 0) === idxBytes &&
+      (indexData?.byteLength ?? 0) === idxBytes && indexFormat === prev.indexFormat;
+    let vbuf, vertices, ibuf = null, indices = null;
+    try {
+      if (reuse) geoCache.delete(geometry);
+      vbuf = reuse ? prev.vbuf : device.createBuffer({ size: vBytes, usage: BUF_VERTEX | BUF_COPY_DST });
+      if (indexData) ibuf = reuse ? prev.ibuf : device.createBuffer({ size: indexData.byteLength, usage: BUF_INDEX | BUF_COPY_DST });
+      vertices = reuse && packed === prior ? prev.vertices : uploadPacked(vbuf, packed, reuse && prev.vertices);
+      if (ibuf) indices = reuse && indexData === prev.indices ? prev.indices :
+        uploadPacked(ibuf, indexData, reuse && prev.indices, borrowed);
+    } catch (error) {
+      if (reuse) {
+        // Earlier queue writes cannot be undone. Keep only the accepted CPU
+        // shadow so a retry cannot accidentally publish unrelated edits.
+        ownedGeoBufs.delete(vbuf);
+        ownedGeoBufs.delete(ibuf);
+        geoCache.set(geometry, {...prev, vbuf: null, ibuf: null, source: null});
+      }
+      vbuf?.destroy();
+      ibuf?.destroy();
+      throw error;
+    }
+    if (!reuse) {
+      if (current) {
+        if (ownedGeoBufs.delete(current.vbuf)) evict(current.vbuf, current.submission);
+        if (ownedGeoBufs.delete(current.ibuf)) evict(current.ibuf, current.submission);
+        geoCacheBytes -= current.bytes;
+      }
+      if (geoCacheBytes + vBytes + idxBytes > MAX_GEO_CACHE_BYTES) {
+        for (const [buffer, lastUse] of ownedGeoBufs) evict(buffer, lastUse);
+        ownedGeoBufs.clear();
+        geoCache = new WeakMap();
+        geoCacheBytes = 0;
+      }
+    }
+    ownedGeoBufs.set(vbuf, submission);
+    if (ibuf) ownedGeoBufs.set(ibuf, submission);
     const indexView = indices && (idxIsU32 ? new Uint32Array(indices.buffer) : new Uint16Array(indices.buffer));
-    const entry = { vbuf, ibuf, indexFormat, count, vKey, bytes: vBytes + idxBytes, submission,
+    const entry = { vbuf, ibuf, indexFormat, count, vKey, posVer, normVer, uvVer, idxVer, bytes: vBytes + idxBytes, submission,
       bounds: probeVertexBounds(packed, indexView, count,
         reuse && indices === prev.indices && count === prev.count ? prev.bounds : null) };
-    if (submission && entry.bytes <= MAX_GEO_CACHE_BYTES) {
+    if (entry.bytes <= MAX_GEO_CACHE_BYTES) {
       entry.vertices = vertices;
       entry.indices = indices;
     }
@@ -1645,7 +1701,7 @@ export function createProbeGeometryCache(device, {lend = false} = {}) {
     return entry;
   }
   return {
-    getOrUploadGeometry,
+    getOrUploadGeometry, captureRevision,
     // The visual pipeline encodes GI alongside reflection capture. Consult the
     // live cache so eviction or disposal invalidates the loan immediately.
     borrowGeometry(targetDevice, geometry, vKey, pos, norm, uv, idx, submission = null) {
@@ -1869,7 +1925,7 @@ function prepareProbeGi(device, fixed, {
   let ping = 0;
   let relightCursor = 0;
   let relitProbes = 0;
-  let lastSceneGeomSig = null;
+  let lastSceneGeomSig = null, lastCaptureRevision = 0;
   let deltaReadInFlight = false;
   let sweepRevision = null, pendingRevision = null;
   let lastUpdateMs = 0;
@@ -1988,11 +2044,13 @@ function prepareProbeGi(device, fixed, {
       volume = nextVol;
 
       // Detect geometry / material changes -> re-dirty nearest probes (or full on major change)
-      if (lastSceneGeomSig !== null && sceneGeomSig !== lastSceneGeomSig) {
+      const revision = geometryCache.captureRevision(probeMeshes);
+      if (lastSceneGeomSig !== null && (sceneGeomSig !== lastSceneGeomSig || revision !== lastCaptureRevision)) {
         for (let i = 0; i < probeCount; i++) dirtySet.add(i);
         conv.onGeometryCaptured();
       }
       lastSceneGeomSig = sceneGeomSig;
+      lastCaptureRevision = revision;
 
       if (relightUniforms.updateLighting({ sun, punctualLights, csm2, envDiffuseView, envIntensity, skyFallback })) {
         conv.onLightChanged({ hardCut: false });

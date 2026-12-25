@@ -31,7 +31,7 @@
  *   - Never injects synthetic probe objects into `scene.children`.
  *   - Records `isParity: false, allowParityBenchmarkClaim: false`.
  */
-import { createVisualBindings } from './gpu_visual_bindings.mjs';
+import { allocateVisualResources, createVisualBindings } from './gpu_visual_bindings.mjs';
 import { PROBE_CAPTURE_NEAR, createProbeGeometryCache, probeDrawFaces, drawProbeFace } from './gpu_probe_gi.mjs';
 import { GBUFFER_PACKING_WGSL } from './gpu_gbuffer.mjs';
 import { BOUNCE_DIELECTRIC_ALBEDO_SHOULDER_WGSL } from './gpu_xegtao.mjs';
@@ -858,6 +858,7 @@ export async function createGpuReflectionProbeSystem(device, {
   depthShaderTransform = null,
   ssrUpsample = null,
   label = 'f3d-refl-probes',
+  checkLive,
 } = {}) {
   const probeCap = selectReflectionProbeBudget({
     maxBufferSize: device?.limits?.maxBufferSize ?? 256 * 1024 * 1024,
@@ -865,147 +866,6 @@ export async function createGpuReflectionProbeSystem(device, {
   });
   const faceSize = clamp(resolution | 0, 32, 256);
   const mipCount = clamp(mipLevels | 0, 2, Math.floor(Math.log2(faceSize)) + 1);
-
-  const linearSampler = device.createSampler({
-    label: `${label}/linear`,
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-  });
-  const csmSampler = device.createSampler({
-    label: `${label}/csm-cmp`,
-    compare: 'less-equal',
-    magFilter: 'linear',
-    minFilter: 'linear',
-  });
-
-  // Fallback 1x1 white texture and dummy 1x1x3 CSM shadow depth array
-  const whiteTex = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm', usage: TEX_BINDING | COPY_DST });
-  device.queue.writeTexture({ texture: whiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1]);
-  const whiteView = whiteTex.createView();
-
-  const dummyShadowTex = device.createTexture({ size: [1, 1, 3], format: 'depth32float', usage: TEX_BINDING | RENDER_ATTACHMENT });
-  const dummyShadowView = dummyShadowTex.createView({ dimension: '2d-array' });
-
-  // Single transient source cubemap (128x128x6, 5 mips) reused for capturing each probe sequentially
-  const srcCubeTex = device.createTexture({
-    label: `${label}/src-cube`,
-    size: [faceSize, faceSize, 6],
-    mipLevelCount: mipCount,
-    format: 'rgba16float',
-    usage: RENDER_ATTACHMENT | TEX_BINDING | STORAGE_BINDING,
-  });
-  const srcCubeView = srcCubeTex.createView({ dimension: 'cube' });
-  const srcFaceRenderViews = Array.from({ length: 6 }, (_, f) =>
-    srcCubeTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: f, arrayLayerCount: 1 }),
-  );
-  const srcMipArrayViews = Array.from({ length: mipCount }, (_, m) =>
-    srcCubeTex.createView({ dimension: '2d-array', baseMipLevel: m, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 6 }),
-  );
-  const scratchDepthTex = device.createTexture({
-    label: `${label}/src-depth`,
-    size: [faceSize, faceSize, 1],
-    format: 'depth24plus',
-    usage: RENDER_ATTACHMENT,
-  });
-  const scratchDepthView = scratchDepthTex.createView();
-
-  // Lazy-sized persistent prefiltered cubemap array (allocates only `allocProbes` layers:
-  // ~1.05 MB for a single room instead of over-allocating all 4 slots up front!)
-  let allocProbes = 0;
-  let prefilteredArrayTex = null;
-  let prefilteredArrayView = null;
-  let prefilterGroups = [], mipGroups = null;
-  const retiredTextures = new Set();
-
-  function deferDestroyTextures(texs) {
-    if (!texs.length) return;
-    for (const t of texs) retiredTextures.add(t);
-    const done = device.queue.onSubmittedWorkDone?.();
-    if (done && typeof done.finally === 'function') {
-      done.finally(() => {
-        for (const t of texs) {
-          if (retiredTextures.delete(t)) try { t.destroy?.(); } catch {}
-        }
-      }).catch(() => {});
-    } else {
-      for (const t of texs) {
-        if (retiredTextures.delete(t)) try { t.destroy?.(); } catch {}
-      }
-    }
-  }
-
-  function ensurePrefilteredArray(neededCount) {
-    const count = clamp(neededCount | 0, 1, probeCap);
-    if (prefilteredArrayTex && allocProbes >= count) return;
-    const oldTex = prefilteredArrayTex;
-    allocProbes = count;
-    prefilteredArrayTex = device.createTexture({
-      label: `${label}/prefiltered-cube-array-${count}`,
-      size: [faceSize, faceSize, count * 6],
-      mipLevelCount: mipCount,
-      format: 'rgba16float',
-      usage: TEX_BINDING | STORAGE_BINDING,
-    });
-    prefilteredArrayView = prefilteredArrayTex.createView({
-      dimension: 'cube-array',
-      baseArrayLayer: 0,
-      arrayLayerCount: count * 6,
-    });
-    // These bindings live exactly as long as the array. Even one probe
-    // cycles through more roughness levels than the history cache retains.
-    mipGroups ??= mipUniBufs.map((uniform, m) =>
-      bindings.group(mipPipe, [uniform, srcMipArrayViews[m], srcMipArrayViews[m + 1]]));
-    prefilterGroups = Array.from({ length: count }, (_, p) =>
-      Array.from({ length: mipCount }, (_, m) =>
-        bindings.group(fisPipe, [fisUniBufs[m], srcCubeView, linearSampler, prefilteredArrayTex.createView({
-          dimension: '2d-array',
-          baseMipLevel: m,
-          mipLevelCount: 1,
-          baseArrayLayer: p * 6,
-          arrayLayerCount: 6,
-        })]),
-      ),
-    );
-    bindings.clear();
-    if (oldTex) deferDestroyTextures([oldTex]);
-  }
-
-  // Uniform buffers
-  const MAX_CAPTURE_DRAWS = 256;
-  const faceUniBuf = device.createBuffer({ label: `${label}/u-face`, size: probeCap * 6 * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const lightUniBuf = device.createBuffer({ label: `${label}/u-light`, size: 288, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const drawUniBuf = device.createBuffer({ label: `${label}/u-draw`, size: MAX_CAPTURE_DRAWS * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const mipUniBufs = Array.from({ length: mipCount - 1 }, (_, m) =>
-    device.createBuffer({ label: `${label}/u-mip-${m + 1}`, size: 16, usage: BUF_UNIFORM | BUF_COPY_DST }),
-  );
-  const fisUniBufs = Array.from({ length: mipCount }, (_, m) =>
-    device.createBuffer({ label: `${label}/u-fis-${m}`, size: 32, usage: BUF_UNIFORM | BUF_COPY_DST }),
-  );
-  const resolveUniBuf = device.createBuffer({
-    label: `${label}/u-resolve`,
-    size: REFLECTION_PROBE_RESOLVE_UNIFORM_BYTES,
-    usage: BUF_UNIFORM | BUF_COPY_DST,
-  });
-
-  // Pre-fill immutable mip & FIS parameter buffers
-  for (let m = 1; m < mipCount; m++) {
-    const srcS = Math.max(1, faceSize >> (m - 1));
-    const dstS = Math.max(1, faceSize >> m);
-    device.queue.writeBuffer(mipUniBufs[m - 1], 0, new Uint32Array([dstS, srcS, 0, 0]));
-  }
-  for (let m = 0; m < mipCount; m++) {
-    const dstS = Math.max(1, faceSize >> m);
-    const roughness = mipCount > 1 ? m / (mipCount - 1) : 0;
-    const samples = m === 0 ? 1 : m === 1 ? 16 : 32;
-    const ab = new ArrayBuffer(32);
-    const u = new Uint32Array(ab), f = new Float32Array(ab);
-    u[0] = faceSize; u[1] = dstS; u[2] = samples; u[3] = 0;
-    f[4] = roughness; f[5] = mipCount - 1; f[6] = 0; f[7] = 0;
-    device.queue.writeBuffer(fisUniBufs[m], 0, ab);
-  }
 
   const faceLayout = device.createBindGroupLayout({
     entries: [
@@ -1065,6 +925,155 @@ export async function createGpuReflectionProbeSystem(device, {
       compute: { module: device.createShaderModule({ code: resolveCode }), entryPoint: 'main' },
     }),
   ]);
+  checkLive?.();
+  return allocateVisualResources(device, fixed => prepareReflectionProbes(device, fixed, {
+    probeCap, faceSize, mipCount, ssrUpsample, label,
+    faceLayout, drawLayout, capPipe, mipPipe, fisPipe, resolvePipe,
+  }));
+}
+
+function prepareReflectionProbes(device, fixed, {
+  probeCap, faceSize, mipCount, ssrUpsample, label,
+  faceLayout, drawLayout, capPipe, mipPipe, fisPipe, resolvePipe,
+}) {
+  const linearSampler = device.createSampler({
+    label: `${label}/linear`,
+    magFilter: 'linear',
+    minFilter: 'linear',
+    mipmapFilter: 'linear',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+  });
+  const csmSampler = device.createSampler({
+    label: `${label}/csm-cmp`,
+    compare: 'less-equal',
+    magFilter: 'linear',
+    minFilter: 'linear',
+  });
+
+  // Fallback 1x1 white texture and dummy 1x1x3 CSM shadow depth array
+  const whiteTex = fixed.texture({ size: [1, 1, 1], format: 'rgba8unorm', usage: TEX_BINDING | COPY_DST });
+  device.queue.writeTexture({ texture: whiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1]);
+  const whiteView = whiteTex.createView();
+
+  const dummyShadowTex = fixed.texture({ size: [1, 1, 3], format: 'depth32float', usage: TEX_BINDING | RENDER_ATTACHMENT });
+  const dummyShadowView = dummyShadowTex.createView({ dimension: '2d-array' });
+
+  // Single transient source cubemap (128x128x6, 5 mips) reused for capturing each probe sequentially
+  const srcCubeTex = fixed.texture({
+    label: `${label}/src-cube`,
+    size: [faceSize, faceSize, 6],
+    mipLevelCount: mipCount,
+    format: 'rgba16float',
+    usage: RENDER_ATTACHMENT | TEX_BINDING | STORAGE_BINDING,
+  });
+  const srcCubeView = srcCubeTex.createView({ dimension: 'cube' });
+  const srcFaceRenderViews = Array.from({ length: 6 }, (_, f) =>
+    srcCubeTex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1, baseArrayLayer: f, arrayLayerCount: 1 }),
+  );
+  const srcMipArrayViews = Array.from({ length: mipCount }, (_, m) =>
+    srcCubeTex.createView({ dimension: '2d-array', baseMipLevel: m, mipLevelCount: 1, baseArrayLayer: 0, arrayLayerCount: 6 }),
+  );
+  const scratchDepthTex = fixed.texture({
+    label: `${label}/src-depth`,
+    size: [faceSize, faceSize, 1],
+    format: 'depth24plus',
+    usage: RENDER_ATTACHMENT,
+  });
+  const scratchDepthView = scratchDepthTex.createView();
+
+  // Lazy-sized persistent prefiltered cubemap array (allocates only `allocProbes` layers:
+  // ~1.05 MB for a single room instead of over-allocating all 4 slots up front!)
+  let allocProbes = 0;
+  let prefilteredArrayTex = null;
+  let prefilteredArrayView = null;
+  let prefilterGroups = [], mipGroups = null;
+  const retiredTextures = new Set();
+
+  function deferDestroyTextures(texs) {
+    if (!texs.length) return;
+    const done = device.queue.onSubmittedWorkDone?.();
+    for (const t of texs) retiredTextures.add(t);
+    if (done && typeof done.finally === 'function') {
+      done.finally(() => {
+        for (const t of texs) {
+          if (retiredTextures.delete(t)) try { t.destroy?.(); } catch {}
+        }
+      }).catch(() => {});
+    } else {
+      for (const t of texs) {
+        if (retiredTextures.delete(t)) try { t.destroy?.(); } catch {}
+      }
+    }
+  }
+
+  function ensurePrefilteredArray(neededCount) {
+    const count = clamp(neededCount | 0, 1, probeCap);
+    if (prefilteredArrayTex && allocProbes >= count) return;
+    const next = device.createTexture({
+      label: `${label}/prefiltered-cube-array-${count}`,
+      size: [faceSize, faceSize, count * 6],
+      mipLevelCount: mipCount,
+      format: 'rgba16float',
+      usage: TEX_BINDING | STORAGE_BINDING,
+    });
+    try {
+      const view = next.createView({dimension: 'cube-array', baseArrayLayer: 0, arrayLayerCount: count * 6});
+      // Mip groups reference the fixed source, but every filter group
+      // belongs to this exact array. Publish all faces and levels together.
+      mipGroups ??= mipUniBufs.map((uniform, m) =>
+        bindings.group(mipPipe, [uniform, srcMipArrayViews[m], srcMipArrayViews[m + 1]]));
+      const groups = Array.from({length: count}, (_, p) =>
+        Array.from({length: mipCount}, (_, m) =>
+          bindings.group(fisPipe, [fisUniBufs[m], srcCubeView, linearSampler, next.createView({
+            dimension: '2d-array', baseMipLevel: m, mipLevelCount: 1, baseArrayLayer: p * 6, arrayLayerCount: 6,
+          })])));
+      if (prefilteredArrayTex) deferDestroyTextures([prefilteredArrayTex]);
+      prefilteredArrayTex = next;
+      prefilteredArrayView = view;
+      prefilterGroups = groups;
+      allocProbes = count;
+    } catch (error) {
+      next.destroy();
+      throw error;
+    } finally {
+      bindings.clear();
+    }
+  }
+
+  // Uniform buffers
+  const MAX_CAPTURE_DRAWS = 256;
+  const faceUniBuf = fixed.buffer({ label: `${label}/u-face`, size: probeCap * 6 * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const lightUniBuf = fixed.buffer({ label: `${label}/u-light`, size: 288, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const drawUniBuf = fixed.buffer({ label: `${label}/u-draw`, size: MAX_CAPTURE_DRAWS * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const mipUniBufs = Array.from({ length: mipCount - 1 }, (_, m) =>
+    fixed.buffer({ label: `${label}/u-mip-${m + 1}`, size: 16, usage: BUF_UNIFORM | BUF_COPY_DST }),
+  );
+  const fisUniBufs = Array.from({ length: mipCount }, (_, m) =>
+    fixed.buffer({ label: `${label}/u-fis-${m}`, size: 32, usage: BUF_UNIFORM | BUF_COPY_DST }),
+  );
+  const resolveUniBuf = fixed.buffer({
+    label: `${label}/u-resolve`,
+    size: REFLECTION_PROBE_RESOLVE_UNIFORM_BYTES,
+    usage: BUF_UNIFORM | BUF_COPY_DST,
+  });
+
+  // Pre-fill immutable mip & FIS parameter buffers
+  for (let m = 1; m < mipCount; m++) {
+    const srcS = Math.max(1, faceSize >> (m - 1));
+    const dstS = Math.max(1, faceSize >> m);
+    device.queue.writeBuffer(mipUniBufs[m - 1], 0, new Uint32Array([dstS, srcS, 0, 0]));
+  }
+  for (let m = 0; m < mipCount; m++) {
+    const dstS = Math.max(1, faceSize >> m);
+    const roughness = mipCount > 1 ? m / (mipCount - 1) : 0;
+    const samples = m === 0 ? 1 : m === 1 ? 16 : 32;
+    const ab = new ArrayBuffer(32);
+    const u = new Uint32Array(ab), f = new Float32Array(ab);
+    u[0] = faceSize; u[1] = dstS; u[2] = samples; u[3] = 0;
+    f[4] = roughness; f[5] = mipCount - 1; f[6] = 0; f[7] = 0;
+    device.queue.writeBuffer(fisUniBufs[m], 0, ab);
+  }
 
   const defaultDrawBg = device.createBindGroup({
     layout: drawLayout,
@@ -1128,6 +1137,7 @@ export async function createGpuReflectionProbeSystem(device, {
   let disposed = false;
   let activeProbes = [];
   let lastCaptureSig = null;
+  let lastCaptureSubmission = null;
   let totalCaptures = 0;
   let lastCaptureMs = 0;
   const faceUpload = new Float32Array(probeCap * 6 * 64);
@@ -1218,14 +1228,18 @@ export async function createGpuReflectionProbeSystem(device, {
           `${Math.round((h0.ground?.[0] ?? 0) * 100)},${Math.round((h0.ground?.[1] ?? 0) * 100)},${Math.round((h0.ground?.[2] ?? 0) * 100)}:` +
           `${Math.round((h0.direction?.[0] ?? 0) * 10)},${Math.round((h0.direction?.[1] ?? 1) * 10)},${Math.round((h0.direction?.[2] ?? 0) * 10)}`
         : 'no-h';
-      const sig = `${probeGiScene.sceneGeomSig}|${layoutSig}|${sunSig}|${pSig}|${ambSig}|${hSig}|${Boolean(probeGiScene.csm2)}`;
+      const sig = `${probeGiScene.sceneGeomSig}|${geometryCache.captureRevision(meshes)}|${layoutSig}|${sunSig}|${pSig}|${ambSig}|${hSig}|${Boolean(probeGiScene.csm2)}`;
 
-      activeProbes = nextProbes;
-      if (sig === lastCaptureSig && prefilteredArrayTex && allocProbes >= activeProbes.length) {
+      // A tracked capture becomes reusable only once its encoder reached the queue.
+      if (sig === lastCaptureSig && (!lastCaptureSubmission || lastCaptureSubmission.submitted) &&
+          prefilteredArrayTex && allocProbes >= nextProbes.length) {
+        activeProbes = nextProbes;
         lastCaptureMs = 0;
         return { active: true, probeCount: activeProbes.length, capturedThisFrame: false, passesDispatched: 0 };
       }
-      ensurePrefilteredArray(activeProbes.length);
+      ensurePrefilteredArray(nextProbes.length);
+      lastCaptureSig = null;
+      activeProbes = [];
 
       const t0 = performance.now();
       const preparedDraws = [];
@@ -1296,8 +1310,8 @@ export async function createGpuReflectionProbeSystem(device, {
         12.0,
         Math.hypot(sb.max[0] - sb.min[0], sb.max[1] - sb.min[1], sb.max[2] - sb.min[2]) * 1.5,
       );
-      for (let pIdx = 0; pIdx < activeProbes.length; pIdx++) {
-        const pr = activeProbes[pIdx];
+      for (let pIdx = 0; pIdx < nextProbes.length; pIdx++) {
+        const pr = nextProbes[pIdx];
         for (let f = 0; f < 6; f++) {
           const vp = buildCubeFaceViewProj(pr.position, f, PROBE_CAPTURE_NEAR, maxDist);
           const base = (pIdx * 6 + f) * 64;
@@ -1308,13 +1322,13 @@ export async function createGpuReflectionProbeSystem(device, {
           faceUpload[base + 19] = 0;
         }
       }
-      device.queue.writeBuffer(faceUniBuf, 0, faceUpload, 0, activeProbes.length * 6 * 64);
+      device.queue.writeBuffer(faceUniBuf, 0, faceUpload, 0, nextProbes.length * 6 * 64);
 
       const faceBg = getFaceBg(csm2?.view ?? null);
       let passes = 0;
 
-      for (let pIdx = 0; pIdx < activeProbes.length; pIdx++) {
-        const pr = activeProbes[pIdx];
+      for (let pIdx = 0; pIdx < nextProbes.length; pIdx++) {
+        const pr = nextProbes[pIdx];
         for (const dr of preparedDraws) {
           dr.faces = shouldExcludeEnclosingHeroMesh(dr.worldSphere, pr.position, pr.boxMin, pr.boxMax) ? 0 :
             probeDrawFaces(dr, drawUpload, pr.position);
@@ -1365,6 +1379,8 @@ export async function createGpuReflectionProbeSystem(device, {
       }
 
       geometryCache.retire();
+      activeProbes = nextProbes;
+      lastCaptureSubmission = submission;
       lastCaptureSig = sig;
       totalCaptures += 1;
       lastCaptureMs = performance.now() - t0;
@@ -1445,10 +1461,7 @@ export async function createGpuReflectionProbeSystem(device, {
       cachedFaceBg = null;
       cachedFaceBgView = null;
       geometryCache.dispose();
-      whiteTex.destroy();
-      dummyShadowTex.destroy();
-      srcCubeTex.destroy();
-      scratchDepthTex.destroy();
+      fixed.destroy();
       prefilteredArrayTex?.destroy();
       prefilteredArrayTex = null;
       prefilteredArrayView = null;
@@ -1457,12 +1470,6 @@ export async function createGpuReflectionProbeSystem(device, {
         retiredTextures.delete(t);
         try { t.destroy?.(); } catch {}
       }
-      faceUniBuf.destroy();
-      lightUniBuf.destroy();
-      drawUniBuf.destroy();
-      for (const b of mipUniBufs) b.destroy();
-      for (const b of fisUniBufs) b.destroy();
-      resolveUniBuf.destroy();
     },
   });
 }

@@ -10,7 +10,8 @@ const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap
 const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
 const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 const registeredClasses=new WeakMap(),registeredConstructors=new WeakMap();
-let rustTransformBatch=null,rustAutomaticTransforms=null,rustAutomaticInto=null;
+let rustTransformBatch=null,rustAutomaticTransforms=null,rustAutomaticInto=null,rustIdentityBases=null;
+const finite=Number.isFinite;
 const own=(object,key)=>{const d=descriptor(object,key);return d && ownKey(d,'value')?d:null;};
 const data=(object,key)=>own(object,key)?.value;
 const nodeKinds=['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh',
@@ -49,9 +50,12 @@ export function installRustTransformBatch(wasm){
   const compact=typeof automatic==='function'?automatic:null;
   const write=wasm.f3d_update_automatic_transforms_into;
   const into=typeof write==='function'?write:null;
-  if(rustTransformBatch && (rustTransformBatch!==entry || rustAutomaticTransforms!==compact || rustAutomaticInto!==into))
+  const basis=wasm.f3d_automatic_identity_bases_into;
+  const bases=into && typeof basis==='function'?basis:null;
+  if(rustTransformBatch && (rustTransformBatch!==entry || rustAutomaticTransforms!==compact ||
+      rustAutomaticInto!==into || rustIdentityBases!==bases))
     throw new Error('TRANSFORM_BATCH_RUNTIME: one application runtime must own transform execution');
-  rustTransformBatch=entry;rustAutomaticTransforms=compact;rustAutomaticInto=into;
+  rustTransformBatch=entry;rustAutomaticTransforms=compact;rustAutomaticInto=into;rustIdentityBases=bases;
   return true;
 }
 function rustKernel(record){
@@ -69,26 +73,55 @@ function rustKernel(record){
   function run(state,parent,count,force){
     state.set(evaluate(state,parent,count,force));
   }
+  // Dense preorder already proves every parent precedes its children. Check
+  // each referenced ancestor's TRS, including intermediate grouping nodes.
+  // Rust checks the remaining nine cells before accepting the same proof.
+  function identityPacket(state,parent,count){
+    for(let i=0;i<16;i++)if(parent[i]!==((i%5)===0?1:0))return;
+    let verified=-1;
+    for(let i=0;i<count;i++){
+      const from=i*record.stride,p=state[from+45];
+      if(p>=0 && p!==verified){
+        const base=p*record.stride+3;
+        for(let j=0;j<10;j++)if(state[base+j]!== (j<6?0:1))return;
+        verified=p;
+      }
+      for(let j=3;j<6;j++){
+        const x=state[from+j];
+        if(!finite(x) || same(x,-0))return;
+      }
+      for(let j=0;j<7;j++)inputs[7*i+j]=state[from+6+j];
+    }
+    return rustIdentityBases(inputs.subarray(0,count*7),inputs.buffer);
+  }
   function runAutomatic({state,parent,count},rows=null,parentIndex=null){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // Both matrices are overwritten. Send only TRS and the preorder parent,
     // then restore the same cache slots used for sparse updates and repair.
     // The new binding copies the packet to Wasm before writing the reply
     // into that same private JS storage. Only the input prefix crosses in.
-    const capacity=count*(into?25:11);
-    if(!inputs || inputs.length<capacity || (!rows && inputs.length!==capacity))inputs=new F64(capacity);
-    const packet=inputs.length===count*11?inputs:inputs.subarray(0,count*11);
-    for(let i=0;i<count;i++){
-      const from=rows?rows[i].offset:i*record.stride,to=i*11;
-      for(let j=0;j<10;j++)packet[to+j]=state[from+3+j];
-      packet[to+10]=rows?parentIndex(rows[i]):state[from+45];
+    const capacity=count*(into?25:11),probe=rustIdentityBases && !rows;
+    const minimum=probe?count*9:capacity;
+    if(!inputs || inputs.length<minimum || (!rows && inputs.length>capacity))inputs=new F64(minimum);
+    let result;
+    if(probe)result=identityPacket(state,parent,count);
+    const basisOnly=result!==undefined;
+    if(!basisOnly){
+      // The general packet also handles a late signed-zero basis refusal.
+      if(inputs.length<capacity)inputs=new F64(capacity);
+      const packet=inputs.length===count*11?inputs:inputs.subarray(0,count*11);
+      for(let i=0;i<count;i++){
+        const from=rows?rows[i].offset:i*record.stride,to=i*11;
+        for(let j=0;j<10;j++)packet[to+j]=state[from+3+j];
+        packet[to+10]=rows?parentIndex(rows[i]):state[from+45];
+      }
+      result=apply(compact,undefined,into?[packet,parent,inputs.buffer,true]:[packet,parent]);
     }
-    const result=apply(compact,undefined,into?[packet,parent,inputs.buffer,true]:[packet,parent]);
     if(!(result instanceof F64) || (into && (result.buffer!==inputs.buffer || result.byteOffset!==0)))
       throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
     // Only a complete nine-value reply certifies identical matrices. Older
     // bindings ignore the opt-in and always include every world element.
-    const stride=into?(result.length===count*9?9:25):32;
+    const stride=into?(basisOnly || result.length===count*9?9:25):32;
     if(result.length!==count*stride)
       throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
     for(let i=0;i<count;i++){
@@ -108,6 +141,7 @@ function rustKernel(record){
       const world=stride===9?state:result,start=stride===9?to:from+9;
       for(let j=0;j<16;j++)state[to+16+j]=world[start+j];
     }
+    return basisOnly;
   }
   function runSparse({entries,state,parent,force,count,pivotFree}){
     // All rows are automatic. The first changed branch can use the ABI's
@@ -405,7 +439,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   // A partial run or late refusal can overwrite scratch before returning.
   const previous=record.cacheOwner===stats?record.cachedWorkspace:null;
   record.cachedWorkspace=null;record.cacheOwner=null;
-  let prepared,runtime,rustRows,compact=false;
+  let prepared,runtime,rustRows,compact=false,basisOnly=false;
   try{
     prepared=input(record,owner,children,force,methodName,start,end,partial,previous);
     if(!prepared)return fallback('TRANSFORM_BATCH_GUARD');
@@ -417,7 +451,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     if(prepared.count){
       if(runtime.rust && prepared.sparse)({rustRows,compact}=runtime.runSparse(prepared));
       else if(runtime.rust && runtime.runAutomatic && prepared.allAutomatic && prepared.pivotFree){
-        runtime.runAutomatic(prepared);compact=true;
+        basisOnly=runtime.runAutomatic(prepared);compact=true;
       }
       else if(prepared.workspace)prepared.workspace.run(prepared.count,prepared.force,prepared.sparse?1:0);
       else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force,0);
@@ -453,6 +487,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
       stats.rustWasmCalls=(stats.rustWasmCalls??0)+1;
       stats.rustObjects=(stats.rustObjects??0)+prepared.count;
       if(compact)stats.rustAutomaticObjects=(stats.rustAutomaticObjects??0)+prepared.count;
+      if(basisOnly)stats.rustIdentityBasisObjects=(stats.rustIdentityBasisObjects??0)+prepared.count;
       if(rustRows>prepared.count)stats.rustParentRows=(stats.rustParentRows??0)+rustRows-prepared.count;
       stats.implementationOwner='rust-wasm-f3d-scene';
   }

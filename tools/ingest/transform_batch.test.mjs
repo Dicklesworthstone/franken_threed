@@ -288,19 +288,25 @@ test('generated shared Rust transform export matches pinned source with synchron
   assert.ok(instance.memory instanceof WebAssembly.Memory);
   const {api}=await fixture({testIdentity:'compiled-rust'},true);
   const transfers=[],compact=wasm.f3d_update_automatic_transforms,into=wasm.f3d_update_automatic_transforms_into;
+  const bases=wasm.f3d_automatic_identity_bases_into;
   const replyBytes=into?200:256,storage=new Set();
   let truncate=false;
   const measure=fn=>(state,parent,...args)=>{
     const result=fn(state,parent,...args);
-    if(fn===into){
+    if(fn===bases){
+      assert.equal(parent,state.buffer);
+      transfers.push([state.byteLength,0,result?.byteLength??0]);
+      if(!result)return result;
+    }else transfers.push([state.byteLength,parent.byteLength,result.byteLength]);
+    if(fn===into || fn===bases){
       assert.equal(result.buffer,state.buffer);
       storage.add(result.buffer);
     }
-    transfers.push([state.byteLength,parent.byteLength,result.byteLength]);
     if(truncate){truncate=false;return result.subarray(1);}
     return result;
   };
   assert.equal(api.installRustTransformBatch({f3d_update_transform_batch:measure(wasm.f3d_update_transform_batch),
+    f3d_automatic_identity_bases_into:bases&&measure(bases),
     f3d_update_automatic_transforms_into:into&&measure(into),
     f3d_update_automatic_transforms:compact&&measure(compact)}),true);
   const actual=group(api,4000,api.BundleGroup),expected=group(reference,4000,ReferenceBundleGroup);
@@ -318,11 +324,12 @@ test('generated shared Rust transform export matches pinned source with synchron
   // The fourth, optional argument in the generated binding opts into sharing.
   // Older packages ignore it and still send the entire world matrix.
   const sharedBytes=into?.length===4?72:replyBytes;
-  const dense=[4003*(compact?88:408),128,4003*(compact?sharedBytes:408)];
+  const dense=bases?[4003*56,0,4003*72]:[4003*(compact?88:408),128,4003*(compact?sharedBytes:408)];
   const single=compact?[88,128,sharedBytes]:[408,128,408];
   assert.deepEqual(transfers,[dense,single,single,dense]);
   if(into){
     assert.equal(storage.size,1,'one private packet serves dense and sparse transactions');
+    if(bases)assert.equal([...storage][0].byteLength,4003*72);
     const row=new Float64Array(11);row[10]=-1;
     row.fill(1,6,10);
     const identity=new Float64Array(new reference.Matrix4().elements);
@@ -337,13 +344,45 @@ test('generated shared Rust transform export matches pinned source with synchron
     assert.throws(()=>into(row,new Float64Array(16),short),/transform reply too small/);
     assert.ok(new Uint8Array(short).every(byte=>byte===17));
   }
-  t.diagnostic(JSON.stringify({rows:4003,automatic:!!compact,dense,single,bytes:dense[0]+128+dense[2]}));
+  t.diagnostic(JSON.stringify({rows:4003,automatic:!!compact,dense,single,bytes:dense[0]+dense[1]+dense[2]}));
   assert.equal(api.diagnostics(scene).rustWasmCalls,4);
   assert.equal(api.diagnostics(scene).rustObjects,8008);
   assert.equal(api.diagnostics(scene).rustAutomaticObjects,compact?8008:undefined);
   actual.children[20].matrix.elements[1]=NaN;
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
   assert.equal(transfers.length,4);assert.equal(api.diagnostics(scene).repairedMatrixCells,1);
+  if(bases){
+    assert.equal(api.diagnostics(scene).rustIdentityBasisObjects,8006);
+    const short=new ArrayBuffer(64);
+    new Uint8Array(short).fill(19);
+    assert.equal(bases(new Float64Array([0,0,0,1,1,1,1]),short),undefined);
+    assert.ok(new Uint8Array(short).every(v=>v===19));
+    for(const value of [-0,NaN,Infinity,-Infinity]){
+      for(const key of ['position','scale']){
+        const a=group(api),b=group(reference),start=transfers.length;
+        for(const root of [a,b]){
+          root.children[2][key].x=value;
+          root.updateMatrixWorld();
+        }
+        same(a,b);
+        const calls=transfers.slice(start);
+        assert.equal(calls.length,key==='scale'?2:1);
+        if(key==='scale')assert.deepEqual(calls[0],[3*56,0,0]);
+        assert.deepEqual(calls.at(-1).slice(0,2),[3*88,128]);
+        assert.equal(api.diagnostics(a).rustIdentityBasisObjects,undefined);
+      }
+    }
+    const a=group(api),b=group(reference);
+    for(const root of [a,b])root.children[0].add(new root.constructor());
+    for(const root of [a,b])root.updateMatrixWorld();
+    same(a,b);
+    assert.deepEqual(transfers.at(-1).slice(0,2),[4*88,128],'the intermediate parent is not identity');
+    truncate=true;
+    const x=group(api),y=group(reference);
+    x.updateMatrixWorld();y.updateMatrixWorld();same(x,y);
+    assert.equal(api.diagnostics(x).lastFailure,'TRANSFORM_BATCH_EXECUTION');
+    assert.equal(api.diagnostics(x).rustIdentityBasisObjects,undefined);
+  }
   if(compact){
     const root=subtree(api),ref=subtree(reference);
     function advance(edit,...expectedTransfers){

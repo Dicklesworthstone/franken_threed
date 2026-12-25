@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   PROBE_GI_POLICY,
   createGpuProbeGiEngine,
+  createProbeGeometryCache,
   toroidalProbeIndex,
   computeToroidalProbeVolume,
   probeVertexBounds,
@@ -47,6 +48,51 @@ function probeScene() {
   return {probeMeshes, sceneBounds: {min: [-2,-2,-2], max: [2,2,2]}};
 }
 
+test('probe geometry upload failure releases only the failed pair and retry preserves accepted streams', () => {
+  for (const failure of ['vertex', 'allocate index', 'index', 'rewrite', 'overlap']) {
+    const device = probeDevice(), cache = createProbeGeometryCache(device, {lend: true});
+    const g = probeScene().probeMeshes[0].geometry, pos = g.attributes.position;
+    const use = {submitted: false}, create = device.createBuffer, write = device.queue.writeBuffer;
+    const old = ['rewrite', 'overlap'].includes(failure) && cache.getOrUploadGeometry(g, use);
+    if (old) {
+      use.submitted = failure === 'rewrite';
+      pos.array[0] = 0.75; // no upload request
+      g.attributes.normal = {array: new Float32Array([1,0,0, 1,0,0, 1,0,0]), count: 3, itemSize: 3, version: 1};
+      g.index.array[0] = 2;
+      g.index.version++;
+    }
+    device.createBuffer = d => {
+      if (failure === 'allocate index' && d.size === 12) throw Error(failure);
+      return create(d);
+    };
+    device.queue.writeBuffer = (buffer, ...args) => {
+      if (buffer.size === (failure === 'vertex' ? 96 : 12)) throw Error(failure);
+      write(buffer, ...args);
+    };
+    const next = {submitted: false};
+    assert.throws(() => cache.getOrUploadGeometry(g, next), {message: failure});
+    assert.deepEqual(device.buffers.filter(b => !b.destroyed), failure === 'overlap' ? [old.vbuf, old.ibuf] : []);
+    if (old) {
+      // The first write succeeded before the index write failed.
+      assert.equal(new Float32Array(old.vbuf.data)[3], failure === 'rewrite' ? 1 : 0);
+      const loan = cache.borrowGeometry(device, g, old.vKey, pos, undefined, undefined, g.index, use);
+      assert.equal(loan, failure === 'overlap' ? old : null);
+      if (loan) assert.equal(new Uint16Array(loan.ibuf.data)[0], 0);
+    }
+    device.createBuffer = create;
+    device.queue.writeBuffer = write;
+    const retry = cache.getOrUploadGeometry(g, next);
+    assert.equal(new Float32Array(retry.vbuf.data)[0], 0);
+    assert.equal(new Float32Array(retry.vbuf.data)[3], old ? 1 : 0);
+    assert.equal(new Uint16Array(retry.ibuf.data)[0], old ? 2 : 0);
+    assert.equal(cache.getOrUploadGeometry(g, next), retry);
+    for (const b of device.buffers) if (b.destroyed) b.destroy = () => assert.fail('disposed twice');
+    cache.dispose();
+    assert.ok(retry.vbuf.destroyed && retry.ibuf.destroyed);
+    if (failure === 'overlap') assert.ok(!old.vbuf.destroyed && !old.ibuf.destroyed);
+  }
+});
+
 test('each probe filters all levels in order and reuses its bindings across captures', async t => {
   const device = probeDevice(), scene = probeScene();
   const probes = await createGpuReflectionProbeSystem(device, {maxProbes: 1, mipLevels: 5});
@@ -77,6 +123,65 @@ test('each probe filters all levels in order and reuses its bindings across capt
     captures.push(groups);
   }
   captures[0].forEach((group, i) => assert.equal(group, captures[1][i]));
+});
+
+test('a failed reflection array expansion keeps the last complete room and can retry', async t => {
+  const device = probeDevice(), scene = probeScene(), arrays = [];
+  const probes = await createGpuReflectionProbeSystem(device, {maxProbes: 2});
+  t.after(() => probes.dispose());
+  const large = {...scene, sceneBounds: {min: [-9,-2,-2], max: [9,2,2]}};
+  let failure;
+  device.createTexture = d => {
+    if (failure === 'allocation') throw Error(failure);
+    const texture = {destroyed: 0, destroy() { this.destroyed++; }, createView(view) {
+      if (failure === 'view' && view.baseArrayLayer === 6) throw Error(failure);
+      return view;
+    }};
+    arrays.push(texture);
+    return texture;
+  };
+  device.createBindGroup = d => {
+    if (failure === 'binding' && d.entries.at(-1).resource.baseArrayLayer === 6) throw Error(failure);
+    return d;
+  };
+  const capture = probeGiScene => {
+    const encoder = probeEncoder(device), submission = {submitted: false};
+    const result = probes.encodeCaptureIfNeeded(encoder, {probeGiScene, submission});
+    device.queue.submit([encoder.finish()]); submission.submitted = true;
+    return result;
+  };
+  assert.equal(capture(scene).probeCount, 1);
+  for (failure of ['allocation', 'view', 'binding']) {
+    assert.throws(() => capture(large), e => e.message === failure);
+    assert.equal(probes.activeProbeCount, 1);
+    assert.equal(probes.provenance.allocatedProbes, 1);
+    assert.equal(capture(scene).capturedThisFrame, false);
+    assert.equal(arrays[0].destroyed, 0);
+    for (const tex of arrays.slice(1)) assert.equal(tex.destroyed, 1);
+  }
+  failure = null;
+  const fence = Promise.withResolvers();
+  device.completion = fence.promise;
+  assert.equal(capture(large).probeCount, 2);
+  assert.equal(capture(large).capturedThisFrame, false);
+  assert.equal(arrays[0].destroyed, 0);
+  fence.reject(Error('device lost'));
+  await new Promise(setImmediate);
+  assert.equal(arrays[0].destroyed, 1);
+  assert.equal(arrays.at(-1).destroyed, 0);
+  probes.dispose();
+  for (const tex of arrays) assert.equal(tex.destroyed, 1);
+});
+
+test('a dropped encoder does not qualify its reflection capture for reuse', async t => {
+  const device = probeDevice(), probeGiScene = probeScene();
+  const probes = await createGpuReflectionProbeSystem(device);
+  t.after(() => probes.dispose());
+  for (const [submit, expected] of [[false, true], [true, true], [true, false]]) {
+    const encoder = probeEncoder(device), submission = {submitted: false};
+    assert.equal(probes.encodeCaptureIfNeeded(encoder, {probeGiScene, submission}).capturedThisFrame, expected);
+    if (submit) { device.queue.submit([encoder.finish()]); submission.submitted = true; }
+  }
 });
 
 test('reflection and GI share one upload per mesh until its attributes change', async () => {
@@ -184,6 +289,49 @@ test('reflection faces use uploaded positions until the next geometry version', 
   assert.deepEqual(capture('unpublished'), positiveX);
   position.version++;
   assert.deepEqual(capture('published'), [false,true,false,false,false,false]);
+});
+
+for (const indirect of [false, true]) test(`${indirect ? 'GI' : 'reflections'} track replaced probe attributes and ranges independently of scene transforms`, async t => {
+  const device = probeDevice(), scene = probeScene(), {geometry} = scene.probeMeshes[0];
+  const owner = indirect ? await createGpuProbeGiEngine(device, {grid: [2,2,2]})
+    : await createGpuReflectionProbeSystem(device);
+  t.after(() => owner.dispose());
+  const capture = () => {
+    const encoder = probeEncoder(device), submission = {submitted:false}, start = device.passes.length;
+    encoder.copyBufferToBuffer = () => {}; // the optional GI convergence readback
+    if (indirect) owner.encodeFrame(encoder, {...scene, submission});
+    else owner.encodeCaptureIfNeeded(encoder, {probeGiScene: scene, submission});
+    device.queue.submit([encoder.finish()]); submission.submitted = true;
+    return device.passes.slice(start).flatMap(p => p.draws).find(d => d.groups.get(1).offsets[0] === 0);
+  };
+  const vertex = draw => { assert.ok(draw, 'missing capture'); return new Float32Array(draw.streams.get(0).data)[0]; };
+  assert.equal(vertex(capture()), 0);
+  for (let i = 0; i < 8; i++) capture();
+  assert.equal(capture(), undefined);
+  const a = geometry.attributes;
+  a.position = {...a.position, array: a.position.array.slice()};
+  a.position.array[0] = .25;
+  assert.equal(vertex(capture()), .25);
+  a.position.array[0] = .75; // not requested by the index update
+  geometry.index.array[3] = 1; geometry.index.version++;
+  const indexed = capture();
+  assert.equal(new Uint16Array(indexed.index.buffer.data)[3], 1);
+  assert.equal(vertex(indexed), .25);
+  geometry.drawRange.start = 0;
+  assert.equal(capture().args[2], 0);
+  geometry.index.array[3] = 2;
+  a.normal = {array: new Float32Array(9).fill(.5), itemSize: 3, count: 3, version: 0};
+  a.uv = {array: new Float32Array(6).fill(.25), itemSize: 2, count: 3, version: 0};
+  const shaded = capture();
+  assert.deepEqual([...new Float32Array(shaded.streams.get(0).data, 0, 8)], [.25,0,0,.5,.5,.5,.25,.25]);
+  assert.equal(new Uint16Array(shaded.index.buffer.data)[3], 1);
+  a.normal.array.fill(1);
+  a.uv = {...a.uv, array: new Float32Array(6).fill(.75)};
+  assert.deepEqual([...new Float32Array(capture().streams.get(0).data, 0, 8)], [.25,0,0,.5,.5,.5,.75,.75]);
+  a.normal = a.uv = undefined;
+  assert.equal(vertex(capture()), .25);
+  a.position.version++;
+  assert.equal(vertex(capture()), .75);
 });
 
 test('long indexed probe ranges keep interior gaps, partial blocks and topology changes', async t => {

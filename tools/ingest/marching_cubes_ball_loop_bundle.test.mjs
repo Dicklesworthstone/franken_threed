@@ -573,7 +573,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField,executeInto,executeCleared,executeUpdate,executeReset;
+  let executeField,executeInto,executeCleared,executeUpdate,executeReset,executeStep;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
@@ -582,6 +582,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     executeField=wasm.f3d_marching_cubes_field_windows??wasm.f3d_marching_cubes_field;
     executeInto=wasm.f3d_marching_cubes_field_into;
     executeCleared=wasm.f3d_marching_cubes_cleared_field_into;
+    executeStep=wasm.f3d_marching_cubes_begin_step;
     executeUpdate=wasm.f3d_marching_cubes_update;
     executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
@@ -877,6 +878,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     };
     actual.installRustField({...runtime,f3d_marching_cubes_cleared_field_into:clear});
     assert.throws(()=>actual.installRustField(runtime),/one application runtime/);
+    runtime.f3d_marching_cubes_cleared_field_into=clear;
     const [a,b]=pair(17);
     for(const {effect} of [a,b])for(const key of ['field','palette']){
       const storage=new Float32Array(effect[key].length+5).fill(-0);
@@ -907,5 +909,69 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.throws(()=>executeCleared(0xffffffff,...packet.slice(1)),/invalid cleared windows/);
     assert.throws(()=>executeCleared(packet[0],packet[1],0,...packet.slice(3)),/invalid field size/);
     assert.ok(new Uint8Array(short).every(byte=>byte===7));
+  });
+  if(executeStep)await t.test('a single Rust grid can reach only the immediate verified update',()=>{
+    const [a,b]=pair(18),initial=resetCalls;
+    let begins=0,finishes=0,frees=0,fail,packet;
+    actual.installRustField({...runtime,f3d_marching_cubes_begin_step(...args){
+      if(fail==='begin')throw Error('begin');
+      const step=executeStep(...args);packet=args;begins++;
+      return {
+        finish(...inputs){
+          finishes++;
+          const result=step.finish(...inputs);
+          return fail==='short'?result.subarray(1):result;
+        },
+        free(){frees++;step.free();},
+      };
+    }});
+    for(const material of ['shiny','textured','multiColors']){
+      actual.select(a,material);expected.select(b,material);
+      update(a,b,.4,9,true,false,true);
+      update(a,b,0,1);
+    }
+    assert.deepEqual([begins,finishes,frees,resetCalls-initial],[6,6,6,0]);
+    assert.equal(actual.diagnostics(a.effect).rustWasmCalls,6);
+    assert.equal(actual.diagnostics(a.effect).rustGridReuses,6);
+    assert.throws(()=>executeStep(...packet.slice(0,8),new ArrayBuffer(0),true),/reply too small/);
+    assert.throws(()=>executeStep(...packet.slice(0,5),0xffffffff,...packet.slice(6)),/window/);
+    const resets=[a.effect.reset,b.effect.reset];
+    for(const key of ['field','palette','normal_cache']){
+      for(const [i,{effect}] of [a,b].entries())effect.reset=function(){
+        resets[i].call(this);this[key][0]=key==='normal_cache'?23:-0;
+      };
+      update(a,b,0,1);
+      assert.equal(begins,6,key+' edit outside the active windows');
+    }
+    [a.effect.reset,b.effect.reset]=resets;
+    const methods=[a.effect.update,b.effect.update];
+    let reads=0;
+    for(const [i,{effect}] of [a,b].entries())Object.defineProperty(effect,'update',{
+      configurable:true,get(){reads++;this.field[3400]=201;return methods[i];}
+    });
+    update(a,b,.3,3);
+    assert.equal(reads,2);assert.equal(begins,6);
+    for(const [i,{effect}] of [a,b].entries())Object.defineProperty(effect,'update',{value:methods[i],writable:true});
+    for(fail of ['begin','short',null])update(a,b,.5,8,true);
+    assert.deepEqual([begins,finishes,frees],[8,8,8]);
+    const error=Error('publication');
+    let publications=0;
+    for(const [app,api] of [[a,actual],[b,expected]]){
+      const geometry=app.effect.geometry,draw=geometry.setDrawRange;
+      geometry.setDrawRange=function(){
+        publications++;
+        assert.equal(frees,9);
+        this.setDrawRange=draw;
+        app.effect.field[3400]=431;
+        app.effect.update();
+        throw error;
+      };
+      assert.throws(()=>api.update(app,.8,4,true),e=>e===error);
+    }
+    equal(a.effect,b.effect);
+    assert.equal(publications,2);
+    update(a,b,.4,8,true,true,true);
+    assert.deepEqual([begins,finishes,frees],[10,10,10]);
+    assert.equal(actual.diagnostics(a.effect).rustGridReuses,9,'a refused mesh never counts');
   });
 });
