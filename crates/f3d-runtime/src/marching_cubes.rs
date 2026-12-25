@@ -309,6 +309,13 @@ pub struct MarchingCubesStep {
     size: u32,
     field: Vec<f32>,
     palette: Vec<f32>,
+    pending: Option<PreparedMesh>,
+}
+
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+struct PreparedMesh {
+    mesh: Vec<f32>,
+    lengths: [usize; 4],
 }
 
 #[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
@@ -325,6 +332,7 @@ impl MarchingCubesStep {
         storage: js_sys::ArrayBuffer,
     ) -> js_sys::Float32Array {
         let colors = !self.palette.is_empty();
+        self.pending = None;
         f3d_marching_cubes_update_reset(
             core::mem::take(&mut self.field),
             core::mem::take(&mut self.palette),
@@ -337,6 +345,99 @@ impl MarchingCubesStep {
             max_polys,
             Some(storage),
         )
+    }
+
+    /// Retain the streams until the adapter has validated the touch mask,
+    /// edge endpoints, public capacities and all backing stores. Only this
+    /// compact reply uses the first reserved mask slot as the vertex count.
+    pub fn prepare_mesh(
+        &mut self,
+        scratch: &[f32],
+        isolation: f64,
+        flat_shading: bool,
+        enable_uvs: bool,
+        max_polys: u32,
+        storage: js_sys::ArrayBuffer,
+    ) -> js_sys::Float32Array {
+        self.pending = None;
+        let colors = !self.palette.is_empty();
+        let size = self.size as usize;
+        let mut mesh = Vec::new();
+        let Some(mut prefix) = MarchingCubesKernel::update_owned_streams(
+            core::mem::take(&mut self.field),
+            None,
+            core::mem::take(&mut self.palette),
+            scratch,
+            size,
+            isolation,
+            flat_shading,
+            enable_uvs,
+            colors,
+            max_polys as usize,
+            Some(&mut mesh),
+        ) else {
+            return js_sys::Float32Array::new_with_length(0);
+        };
+        // update_owned bounds size at 128 and triangles at 100,000.
+        let header = 6 + size.pow(3).div_ceil(16) + 108;
+        let width = 6 + 2 * usize::from(enable_uvs) + 3 * usize::from(colors);
+        if prefix.len() != header || storage.byte_length() as usize / 4 < header {
+            return js_sys::Float32Array::new_with_length(0);
+        }
+        let floats = mesh.len();
+        if !floats.is_multiple_of(3 * width) || floats / width > 3 * max_polys as usize {
+            return js_sys::Float32Array::new_with_length(0);
+        }
+        let count = floats / width;
+        let xyz = 3 * count;
+        prefix[0] = count as f32;
+        let reply =
+            js_sys::Float32Array::new_with_byte_offset_and_length(&storage, 0, header as u32);
+        reply.copy_from(&prefix);
+        self.pending = Some(PreparedMesh {
+            mesh,
+            lengths: [
+                xyz,
+                xyz,
+                if enable_uvs { 2 * count } else { 0 },
+                if colors { xyz } else { 0 },
+            ],
+        });
+        reply
+    }
+
+    /// Consume the result once, even on refusal. The host provides fresh
+    /// native views over isolated, fixed arrays, as in begin_step_into.
+    /// False guarantees that none of the four destinations were touched.
+    pub fn publish_mesh(
+        &mut self,
+        positions: js_sys::Float32Array,
+        normals: js_sys::Float32Array,
+        uvs: js_sys::Float32Array,
+        colors: js_sys::Float32Array,
+    ) -> bool {
+        let Some(prepared) = self.pending.take() else {
+            return false;
+        };
+        let outputs = [positions, normals, uvs, colors];
+        for (i, view) in outputs.iter().enumerate() {
+            if view.length() as usize != prepared.lengths[i]
+                || prepared.lengths[i] != 0
+                    && outputs[..i]
+                        .iter()
+                        .any(|other| view.buffer() == other.buffer())
+            {
+                return false;
+            }
+        }
+        let mut offset = 0;
+        for (view, len) in outputs.iter().zip(prepared.lengths) {
+            if len != 0 {
+                view.copy_from(&prepared.mesh[offset..offset + len]);
+                offset += len;
+            }
+        }
+        true
     }
 }
 
@@ -422,6 +523,7 @@ pub fn f3d_marching_cubes_begin_step_into(
         size,
         field,
         palette: if colors { palette } else { Vec::new() },
+        pending: None,
     })
 }
 
