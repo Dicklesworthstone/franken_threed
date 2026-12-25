@@ -47,7 +47,10 @@ export class Mesh extends Object3D {
   intersectsFrustum(){return true;}
 }
 export class Bone extends Object3D { constructor(matrixWorld = new Matrix4()) { super();this.matrixWorld = matrixWorld; } }
-export class Skeleton { constructor(bones) { this.bones = bones; this.boneInverses = bones.map(() => new Matrix4()); } }
+export class Skeleton {
+  constructor(bones) { this.bones = bones; this.boneInverses = bones.map(() => new Matrix4()); this.updates = 0; }
+  update() { this.updates++; }
+}
 export class SkinnedMesh extends Mesh {
   constructor(geometry) { super(geometry); Object.assign(this, {isSkinnedMesh: true, skeleton: new Skeleton([new Bone()]), bindMode: 'attached', bindMatrix: new Matrix4(), bindMatrixInverse: new Matrix4()}); }
 }

@@ -70,7 +70,7 @@ reuse the existing bounded per-device staging budget.
 ## Implemented profile
 
 Single-color 2D RGBA8 (linear or sRGB) and linear RGBA16F targets; optional private
-depth storage; zero/one or four samples with color resolve; physical-pixel target
+depth storage; single-sample or four-sample storage with color resolve; physical-pixel target
 viewport/scissor; nearest/linear filtering and source wrap/anisotropy settings.
 Canvas pixel ratio does not change offscreen attachment dimensions. Ordinary
 explicit render targets retain working-linear output; a native target selected
@@ -103,6 +103,13 @@ attachment flags; storage budgets include the history depth. Sampling that same
 target's depth while rendering its color still encounters the existing feedback
 restriction; TRAA uses separate resolve and history targets.
 
+The pinned WebGPU backend and F3D share a host limit of one or four samples.
+Both keep the requested integer `samples` visible. Native targets, including
+the canvas conversion target, use one hardware sample for requests 0 through 3
+and four for requests of 4 or more. A change from 4 to 8 still invalidates
+the source textures. The native multisample store flags apply to requests
+above one. WebGL has separate context limits and retains its 0, 1, 4 profile.
+
 ### Integer render targets
 
 The native WebGPU surface supports R/RG/RGBA32 signed and unsigned targets for
@@ -110,7 +117,7 @@ object IDs, counters and other integer outputs. Use `IntType` or
 `UnsignedIntType` with `RedIntegerFormat`, `RGIntegerFormat` or
 `RGBAIntegerFormat`; the corresponding ordinary R/RG/RGBA source-format aliases
 also retain the pinned backend's integer storage mapping. These targets require
-`NoColorSpace`, unnormalized storage and one sample (`samples: 0` or `1`).
+`NoColorSpace`, unnormalized storage and one hardware sample.
 
 The retained r186 TSL builder emits the destination's integer fragment type.
 The pipeline owner validates scalar type and component count before creation, preserves

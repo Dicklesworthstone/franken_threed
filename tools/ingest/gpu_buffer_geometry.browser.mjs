@@ -81,6 +81,23 @@ export async function runBufferGeometryRenderChecks(device, {renderBundles = fal
         results.push(`persistent bundle reuse (instancing=${instancing})`);
       }
       check(gpu.diagnostics.allocations===3,'stable geometry allocated replacement buffers');
+      if (!instancing) {
+        const rgb=attribute(new Float32Array(9),3);
+        const native=createGpuBufferGeometry(device,{attributes:{position,color:rgb},drawRange:{start:0,count:3}},
+          {sourceAttributeCallbacks:false});
+        try {
+          const triangle=await renderer.addMesh(native);
+          rgb.array.fill(1);
+          for (const start of [0,2,3,5,6,8]) rgb.updateRanges.push({start,count:1});
+          rgb.version++;native.update();
+          renderer.render(frame([triangle]));await renderer.whenIdle();
+          pixel(await image(),32,34,[255,0,255,255],'unrequested green components stayed stale');
+          rgb.usage=35048; // r186 DynamicDrawUsage
+          native.update();renderer.render(frame([triangle]));await renderer.whenIdle();
+          pixel(await image(),32,34,[255,255,255,255],'native dynamic color without a version change');
+          results.push('native sparse and dynamic RGB uploads');
+        } finally { native.dispose(); }
+      }
       renderer.dispose();renderer=null;gpu.dispose();gpu=null;
     }
     check(errors.length===0,errors.join('\n'));

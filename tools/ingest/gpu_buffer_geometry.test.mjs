@@ -6,7 +6,7 @@ import {createGpuBufferGeometry,createGpuResidencyAccount,bufferGeometrySnapshot
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {createWebGLInstanceHistory} from './webgl_instance_history.mjs';
 const root = process.env.F3D_THREE_ROOT ?? path.resolve('upstream/three.js');
-const {BufferAttribute,BufferGeometry,InterleavedBuffer,InterleavedBufferAttribute,Float16BufferAttribute} = await import(pathToFileURL(path.join(root,'build/three.core.js')));
+const {BufferAttribute,BufferGeometry,InterleavedBuffer,InterleavedBufferAttribute,Float16BufferAttribute,DynamicDrawUsage,InstancedMesh} = await import(pathToFileURL(path.join(root,'build/three.core.js')));
 const {WebGLAttributes} = await import(pathToFileURL(path.join(root,'src/renderers/webgl/WebGLAttributes.js')));
 const {default: Attributes} = await import(pathToFileURL(path.join(root,'src/renderers/common/Attributes.js')));
 const {default: WebGPUAttributeUtils} = await import(pathToFileURL(path.join(root,'src/renderers/webgpu/utils/WebGPUAttributeUtils.js')));
@@ -29,6 +29,120 @@ function same(actual, expected) {
   const a=bytes(actual), b=bytes(expected); assert.deepEqual(a.slice(0,b.length),b);
   assert.ok(a.slice(b.length).every(v=>v===0),'alignment tail');
 }
+
+const matrixProgram=[{name:'instanceMatrix',location:0,locations:4,components:4,scalar:'float'},
+  {name:'position',location:4,locations:1,components:3,scalar:'float'}];
+function matrixSource(count=1024){
+  const g=geometry(), matrix=new InstancedMesh(g,undefined,count).instanceMatrix;
+  g.setAttribute('instanceMatrix',matrix);
+  return g;
+}
+test('large private program matrices send only changed columns and cull using accepted values',()=>{
+  const d=geometryDevice(),g=matrixSource(),a=g.attributes.instanceMatrix,n=a.count;
+  const gl=glReplica(),ref=a.clone(),expected=new Uint32Array(ref.array.buffer),live=new Uint32Array(a.array.buffer);
+  const options={sceneOwnedBuffers:true,instanceHistory:createWebGLInstanceHistory({geometry:true})};
+  gl.update(ref,1);
+  const gpu=createGpuProgramGeometry(d,g,matrixProgram,options);
+  const shape=programGeometrySnapshot(gpu,d),[basis,position,last]=shape.vertexBuffers;
+  assert.deepEqual(shape.layouts.map(l=>[l.arrayStride,l.attributes.map(a=>a.shaderLocation)]),[[48,[0,1,2]],[12,[4]],[16,[3]]]);
+  assert.equal(gpu.bufferBytes,n*64+position.size);
+  const clip=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);
+  const visible=()=>programGeometrySnapshot(gpu,d).programInstances(clip,n,0);
+  const compare=()=>{
+    const actual=new Uint32Array(n*16),b=new Uint32Array(basis.data),t=new Uint32Array(last.data);
+    for(let i=0;i<n;i++){
+      actual.set(b.subarray(i*12,i*12+12),i*16);
+      actual.set(t.subarray(i*4,i*4+4),i*16+12);
+    }
+    assert.deepEqual(actual,new Uint32Array(gl.get(ref).buffer.data));
+  };
+  const update=(...ranges)=>{
+    expected.set(live);d.writes.length=0;
+    for(const x of [a,ref]){
+      for(const [start,count] of ranges)x.addUpdateRange(start,count);
+      x.needsUpdate=true;
+    }
+    gl.update(ref,1);gpu.update();compare();
+  };
+  compare();assert.equal(visible(),null);
+  for(let i=0;i<n;i++)a.array[i*16+13]=10;
+  update();
+  assert.deepEqual(d.writes.map(w=>[w.buffer===last,w.offset,w.input.length]),[[true,4,n*16-12]]);
+  assert.equal(visible().count,0);
+  a.array[13]=0;live[1]=0x80000000;live[39]=0x7fc02345;
+  update([1,1],[39,1]);assert.ok(d.writes.every(w=>w.buffer===basis));
+  assert.equal(visible(),null,'nonfinite basis prevents culling');
+  live[39]=0;update([39,1]);
+  assert.equal(visible().count,0,'unrequested translation stays GPU-stale');
+  live[11]=0x80000000;live[16]=0x40800000;
+  update([11,6],[39,1]);assert.ok(visible().count>0);
+  update();assert.equal(d.writes.length,0);
+  a.array[n*16-3]=20;update([n*16-4,0]);
+  gpu.dispose();options.instanceHistory.dispose();assert.ok(d.buffers.every(b=>b.destroyed));
+});
+
+test('matrix column streams respect slot limits, ownership and partial allocation failure',()=>{
+  for(const mode of ['slots','defaults','public','webgpu','small','allocation']){
+    const d=geometryDevice(),g=matrixSource(mode==='small'?256:1024);
+    const inputs=[...matrixProgram],options={sceneOwnedBuffers:mode!=='public'};
+    if(mode==='slots')d.limits.maxVertexBuffers=2;
+    if(mode==='defaults'){
+      d.limits.maxVertexBuffers=3;
+      inputs.push({name:'normal',location:5,locations:1,components:3,scalar:'float'});
+    }
+    if(mode==='webgpu')options.attributeTypes='webgpu';
+    if(mode==='allocation'){
+      const create=d.createBuffer;
+      d.createBuffer=desc=>{
+        if(desc.size===16384)throw Error('second stream');
+        return create(desc);
+      };
+      assert.throws(()=>createGpuProgramGeometry(d,g,inputs,options),/second stream/);
+      assert.ok(d.buffers.length&&d.buffers.every(b=>b.destroyed));assert.deepEqual(d.scopes,[]);
+      continue;
+    }
+    const gpu=createGpuProgramGeometry(d,g,inputs,options),shape=programGeometrySnapshot(gpu,d);
+    assert.equal(shape.layouts[0].arrayStride,64);assert.equal(shape.vertexBuffers.length,2);
+    assert.deepEqual(new Float32Array(shape.vertexBuffers[0].data),g.attributes.instanceMatrix.array);
+    gpu.dispose();
+  }
+});
+
+test('matrix column streams share only accepted bytes across callbacks and lagging programs',()=>{
+  const d=geometryDevice(),g=matrixSource(),a=g.attributes.instanceMatrix;
+  const history=createWebGLInstanceHistory({geometry:true}),options={instanceHistory:history,sceneOwnedBuffers:true};
+  const first=createGpuProgramGeometry(d,g,matrixProgram,options);
+  const other=createGpuProgramGeometry(d,g,matrixProgram,options);
+  let calls=0;
+  a.onUpload(()=>{calls++;a.array[13]=99;});
+  a.array[13]=4;a.needsUpdate=true;first.update();other.update();
+  const height=gpu=>new Float32Array(programGeometrySnapshot(gpu,d).vertexBuffers[2].data)[1];
+  assert.equal(height(first),4);assert.equal(height(other),4);assert.equal(calls,1);
+  a.onUpload(()=>{throw Error('after writes');});
+  a.array[13]=7;a.addUpdateRange(13,1);a.needsUpdate=true;
+  assert.throws(()=>first.update(),/after writes/);
+  assert.equal(a.updateRanges.length,0);assert.equal(height(first),7);
+  a.onUpload(()=>{});a.array[13]=12;other.update();first.update();
+  assert.equal(height(first),12);assert.equal(height(other),12);
+  first.dispose();other.dispose();history.dispose();
+});
+
+test('matrix column streams keep the registered layout across capacity changes and release',()=>{
+  for(const counts of [[1024,200,0,1025],[200,1024,0,200]]){
+    const d=geometryDevice(),g=matrixSource(counts[0]);
+    const gpu=createGpuProgramGeometry(d,g,matrixProgram,{sceneOwnedBuffers:true});
+    const signature=programGeometrySnapshot(gpu,d).signature;
+    for(const n of counts.slice(1)){
+      const attr=matrixSource(n).attributes.instanceMatrix;
+      g.setAttribute('instanceMatrix',attr);
+      gpu.update();
+      const current=programGeometrySnapshot(gpu,d);
+      assert.equal(current.signature,signature);assert.equal(current.instanceCapacity,n);
+      gpu.release();
+    }
+    gpu.dispose();
+  }
+});
 
 test('mirror filtering follows resident normals including interleaved partial edits',()=>{
   const d=geometryDevice(), g=geometry();
@@ -72,21 +186,23 @@ test('live program draws capture their own range and revisions while reading onl
   gpu.dispose();
 });
 
+function nativeAttributeOracle(){
+  const records=new WeakMap(),backend={device:geometryDevice(),get(attribute){
+    let record=records.get(attribute);if(!record){record={};records.set(attribute,record);}return record;
+  }};
+  const utils=new WebGPUAttributeUtils(backend);
+  backend.createAttribute=attribute=>utils.createAttribute(attribute,32|8);
+  backend.updateAttribute=attribute=>utils.updateAttribute(attribute);
+  return {source:new Attributes(backend,{createAttribute(){}}),backend};
+}
 test('pinned native upload oracle never reads onUploadCallback for ordinary or interleaved attributes',()=>{
   for(const interleaved of [false,true]){
-    const d=geometryDevice(),reference=geometryDevice(),g=geometry(),o=geometry();
+    const d=geometryDevice(),{source,backend}=nativeAttributeOracle(),g=geometry(),o=geometry();
     if(interleaved)for(const input of [g,o]){
       const data=new InterleavedBuffer(new Float32Array(18).fill(.25),6);
       input.setAttribute('position',new InterleavedBufferAttribute(data,3,0));
     }
     const a=g.attributes.position,b=o.attributes.position,owner=value=>value.isInterleavedBufferAttribute?value.data:value;
-    const records=new WeakMap(),backend={device:reference,get(attribute){
-      let record=records.get(attribute);if(!record){record={};records.set(attribute,record);}return record;
-    }};
-    const utils=new WebGPUAttributeUtils(backend);
-    backend.createAttribute=attribute=>utils.createAttribute(attribute,32|8);
-    backend.updateAttribute=attribute=>utils.updateAttribute(attribute);
-    const source=new Attributes(backend,{createAttribute(){}});
     for(const attribute of [a,b])Object.defineProperty(owner(attribute),'onUploadCallback',{
       get(){assert.fail('pinned native attribute uploads leave this WebGL-only property inert');},
     });
@@ -100,6 +216,81 @@ test('pinned native upload oracle never reads onUploadCallback for ordinary or i
     assert.notEqual(new Float32Array(gpu.vertexBuffer.data)[0],7,'unrequested CPU bytes remain stale');
     assert.equal(owner(a).updateRanges.length,0);assert.equal(owner(b).updateRanges.length,0);gpu.dispose();
   }
+});
+
+for (const kind of ['position','interleaved','program','instances']) for (const change of ['sparse','empty','dynamic'])
+  test(`pinned native upload oracle: ${kind} ${change} preserves the requested image`, t => {
+    const d=geometryDevice(), {source,backend}=nativeAttributeOracle();
+    function inputs(){
+      if(kind==='instances'){
+        const mesh=new InstancedMesh(geometry(),undefined,2);
+        return [mesh,mesh.instanceMatrix,mesh.instanceMatrix];
+      }
+      const g=geometry();
+      if(kind==='interleaved')g.setAttribute('position',new InterleavedBufferAttribute(new InterleavedBuffer(new Float32Array(18),6),3,0));
+      const a=g.attributes.position;
+      return [g,a,a.data??a];
+    }
+    const [g,,a]=inputs(), [,attr,b]=inputs(), options={sourceAttributeCallbacks:false};
+    const gpu=kind==='instances'?createGpuInstanceAttributes(d,g,options):kind==='program'?
+      createGpuProgramGeometry(d,g,[{name:'position',location:0,locations:1,components:3,scalar:'float'}],{attributeTypes:'webgpu'}):
+      createGpuBufferGeometry(d,g,options);
+    t.after(()=>gpu.dispose());
+    source.update(attr,AttributeType.VERTEX);
+    const expected=backend.get(b).buffer;
+    same(gpu.vertexBuffer,expected);
+    for(const owner of [a,b]){
+      owner.array.fill(12);
+      if(change==='dynamic')owner.setUsage(DynamicDrawUsage);
+      else owner.needsUpdate=true;
+      if(change==='empty')owner.addUpdateRange(1,0);
+      else {owner.addUpdateRange(4,1);owner.addUpdateRange(2,1);}
+    }
+    const ranges=a.updateRanges.slice();
+    for(const owner of [a,b])Object.defineProperty(owner.updateRanges,Symbol.iterator,{
+      value(){assert.fail('r186 visits ranges by index');},
+    });
+    source.update(attr,AttributeType.VERTEX);gpu.update();
+    same(gpu.vertexBuffer,expected);
+    assert.deepEqual(a.updateRanges,b.updateRanges);
+    assert.deepEqual(ranges.map(r=>[r.start,r.count]),change==='empty'?[[1,0]]:[[4,1],[2,1]]);
+    if(change==='dynamic'){
+      for(const owner of [a,b])owner.array[1]=-0;
+      source.update(attr,AttributeType.VERTEX);gpu.update();
+      same(gpu.vertexBuffer,expected);
+    }
+  });
+
+for (const Type of [Uint8Array,Uint16Array]) test(`pinned native upload oracle: padded normalized ${Type.name} updates cover whole vertices`, t=>{
+  const make=()=>new BufferAttribute(new Type(9),3,true);
+  const a=make(),b=make(),{source,backend}=nativeAttributeOracle(),max=Type===Uint8Array?255:65535;
+  const gpu=createGpuBufferGeometry(geometryDevice(),geometry().setAttribute('position',a),{sourceAttributeCallbacks:false});
+  t.after(()=>gpu.dispose());
+  source.update(b,AttributeType.VERTEX);
+  for(const [start,count,value] of [[4,1,17],[2,2,31],[7,0,253]]){
+    for(const owner of [a,b]){
+      owner.array.fill(value);owner.addUpdateRange(start,count);owner.needsUpdate=true;
+    }
+    source.update(b,AttributeType.VERTEX);gpu.update();
+    const words=new Type(backend.get(b).buffer.data);
+    const expected=Float32Array.from(words.filter((_,i)=>i%4!==3),v=>v/max);
+    assert.deepEqual(new Float32Array(gpu.vertexBuffer.data),expected);
+  }
+});
+
+test('pinned native upload oracle: ranges cleared by one renderer leave a full update for the next', t=>{
+  const g=geometry(),a=g.attributes.position,b=geometry().attributes.position;
+  const copies=[0,1].map(()=>{
+    const gpu=createGpuBufferGeometry(geometryDevice(),g,{sourceAttributeCallbacks:false});
+    t.after(()=>gpu.dispose());
+    const {source,backend}=nativeAttributeOracle();
+    source.update(b,AttributeType.VERTEX);
+    return ()=>{source.update(b,AttributeType.VERTEX);gpu.update();same(gpu.vertexBuffer,backend.get(b).buffer);};
+  });
+  for(const owner of [a,b]){
+    owner.array.fill(7);owner.addUpdateRange(0,1);owner.addUpdateRange(2,1);owner.needsUpdate=true;
+  }
+  for(const update of copies)update();
 });
 
 test('pinned upload oracle: stale CPU edits, source +1 coalescing, callbacks, empty-range remainder',async()=>{

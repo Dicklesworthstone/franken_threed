@@ -108,6 +108,16 @@ Adding/removing a color stream requires a new material layout registration.
 admission used by the uploader without creating a native handle or uploading.
 For automatic scene ownership and cached source bounds, see `THREE_SCENE.md`.
 
+For translated WebGL programs the scene can bind an ordinary Float32
+`instanceMatrix` in two streams. This requires a spare vertex slot and an
+initial table of at least 64 KiB. The first three columns occupy 48 bytes
+per instance and the fourth occupies 16, preserving all four shader locations.
+The selection survives same-format capacity changes. The resident shadow
+uses the same layout for culling and upload comparison. A translation-only
+update writes just the changed span of the fourth column. Source arrays,
+range and callback semantics remain those of r186. Publicly borrowed,
+interleaved, compute-owned and native WebGPU streams use their original layout.
+
 ## Upload history and lifecycle
 
 The pinned r186 WebGLAttributes algorithm is the source contract, not an

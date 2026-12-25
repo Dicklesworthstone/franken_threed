@@ -2,11 +2,11 @@
  * makeEmpty call has already executed. A miss resumes only its original scan;
  * a success materializes the same min/max and escaped private scratch objects.
  */
-import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel,numericArrayWindow} from './numeric_kernel_runtime.mjs';
+import {geometryKernelBytes,geometryKernelVariants,instantiateNumericKernel,isNumericIntrinsic,numericArrayWindow} from './numeric_kernel_runtime.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
-import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
+import {matrixNumericElements,matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 const apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
-const hasOwn=Object.hasOwn,integer=Number.isSafeInteger,freeze=Object.freeze;
+const hasOwn=Object.hasOwn,integer=Number.isSafeInteger,freeze=Object.freeze,same=Object.is;
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
 const mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
@@ -186,6 +186,82 @@ export function tryGeometryBoxBounds(owner,token,attribute,scratch) {
 }
 export function geometryBoundsDiagnostics(owner) {
   return freeze({...get(statistics,owner)??{wasmCalls:0,fallbackCalls:0,lastFailure:null}});
+}
+
+let instancePrefix=null;
+export function installRustInstanceBounds(wasm) {
+  const entry=wasm?.f3d_instance_sphere_prefix;
+  if(typeof entry!=='function')return false;
+  if(instancePrefix && instancePrefix!==entry)throw new Error('INSTANCE_BOUNDS_RUNTIME: expected one application runtime');
+  instancePrefix=entry;
+  return true;
+}
+
+// Only called on objects with allocation witnesses. Keep the methods from
+// this particular pinned module, including the nested Vector3 operations.
+function instanceClass(Class,keys) {
+  const proto=data(Class,'prototype'),methods=keys.map(key=>data(proto,key));
+  return objects=>{
+    for(const object of objects)if(prototype(object)!==proto)return false;
+    for(let i=0;i<keys.length;i++){
+      if(typeof methods[i]!=='function'||data(proto,keys[i])!==methods[i])return false;
+      for(const object of objects)if(descriptor(object,keys[i]))return false;
+    }
+    return true;
+  };
+}
+
+/** Reduce a prefix of the pinned loop only. Always let source materialize
+ * the final matrix, sphere and any changed Sphere.union scratch vectors. */
+export function createInstanceSphereScan(Mesh,Matrix,Sphere,Vector,matrix,temp,point,axis,limit) {
+  const meshClass=instanceClass(Mesh,['getMatrixAt']);
+  const matrixClass=instanceClass(Matrix,['fromArray','getMaxScaleOnAxis']);
+  const sphereClass=instanceClass(Sphere,['copy','applyMatrix4','isEmpty','union','expandByPoint']);
+  const vectorClass=instanceClass(Vector,['copy','applyMatrix4','equals','subVectors','setLength',
+    'normalize','divideScalar','multiplyScalar','length','lengthSq','add','sub','addScaledVector']);
+  const host=globalThis,math=data(host,'Math'),max=data(math,'max'),sqrt=data(math,'sqrt');
+  const native=isNumericIntrinsic(max,'max') && isNumericIntrinsic(sqrt,'sqrt');
+  const reply=new F64(4);
+  return (mesh,geometry,count)=>{
+    if(!instancePrefix || !integer(count) || count<2 || count>limit || !isNumericObject(mesh))return 0;
+    let stats=get(statistics,mesh);
+    if(!stats){stats={wasmCalls:0,rustInstances:0,fallbackCalls:0,lastFailure:null};set(statistics,mesh,stats);}
+    const refuse=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return 0;};
+    if(!native || !matrixNumericPlatformIntact() || data(host,'Math')!==math ||
+      data(math,'max')!==max || data(math,'sqrt')!==sqrt)return refuse('INSTANCE_BOUNDS_PLATFORM');
+    let center,target,resume;
+    try{
+      const attribute=data(mesh,'instanceMatrix');
+      if(!isNumericObject(geometry) || !isNumericObject(attribute) || !meshClass([mesh]) ||
+        !matrixNumericElements(matrix,true) || !matrixClass([matrix]))return refuse('INSTANCE_BOUNDS_MATRIX');
+      const source=data(geometry,'boundingSphere');
+      target=data(mesh,'boundingSphere');
+      if(!isNumericObject(source) || !isNumericObject(target) || !isNumericObject(temp) ||
+        !sphereClass([target,temp]) || !own(temp,'radius')?.writable ||
+        !own(target,'radius')?.writable || data(target,'radius')!==-1)return refuse('INSTANCE_BOUNDS_SPHERE');
+      const local=data(source,'center'),radius=data(source,'radius');
+      center=data(target,'center');
+      const vectors=[local,center,data(temp,'center'),point,axis];
+      for(let i=0;i<vectors.length;i++){
+        const v=vectors[i];
+        if(!isNumericObject(v))return refuse('INSTANCE_BOUNDS_VECTOR');
+        for(let j=0;j<i;j++)if(v===vectors[j])return refuse('INSTANCE_BOUNDS_ALIAS');
+        for(const key of ['x','y','z']){
+          const cell=own(v,key);
+          if(typeof cell?.value!=='number' || i>0&&!cell.writable || i===1&&!same(cell.value,0))
+            return refuse('INSTANCE_BOUNDS_VECTOR');
+        }
+      }
+      if(typeof radius!=='number' || !vectorClass(vectors))return refuse('INSTANCE_BOUNDS_VECTOR');
+      // Use native slots for the view and give the binding only the live rows.
+      const rows=numericArrayWindow(data(attribute,'array'),'f32[]',0,count*16);
+      resume=instancePrefix(rows,local.x,local.y,local.z,radius,reply);
+      if(!integer(resume)||resume<1||resume>=count)return refuse('INSTANCE_BOUNDS_PREFIX');
+    }catch{return refuse('INSTANCE_BOUNDS_EXECUTION');}
+    center.x=reply[0];center.y=reply[1];center.z=reply[2];target.radius=reply[3];
+    stats.wasmCalls++;stats.rustInstances+=resume;stats.lastFailure=null;
+    return resume;
+  };
 }
 
 function radiusInputs(attribute,position,center,scratch,offset,maximum,relative) {

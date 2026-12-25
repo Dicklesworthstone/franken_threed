@@ -27,6 +27,13 @@ packs the property regions it accesses; unused oversized buffer tails are not
 copied. Arithmetic remains f64 in the same expression and loop order, including
 overlapping regions whose earlier writes feed later iterations.
 
+For a three- or four-component property at weight one with no additive
+contribution, the original JavaScript `apply` resets the weights, compares
+the two accumulators and calls the binding if needed. There is no blend
+to compute. The adapter checks each property's live weights separately
+because an earlier setter may have changed them. `directApplyCalls` counts
+these source calls separately from Wasm operations and guard refusals.
+
 The public `PropertyMixer`, methods, and buffer retain their identities. Its
 weight fields and buffer are materialized synchronously. When values change,
 the emitted `apply` method executes the original `binding.setValue` expression

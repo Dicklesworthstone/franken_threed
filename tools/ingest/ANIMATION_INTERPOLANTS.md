@@ -50,7 +50,21 @@ buffer has been published, so method hooks, reentry and exceptions observe the
 same intermediate state. The original loader, track factory and interval
 search own their existing semantics.
 
-Interval searching and cache state, cubic ending settings, action scheduling,
+With both numeric specialization and a Rust application package exporting
+`f3d_action_samples_into`, the pinned built core can sample a normal action
+in one Rust call. The action runs its time, event and weight logic first.
+The adapter runs the original interval search on a private cursor. All
+tracks must share that cursor's starting index and timeline and must be
+linear three-component vectors or quaternions with untouched methods.
+Only the first contribution to each distinct Float64 mixer buffer qualifies.
+JavaScript computes the original SLERP trigonometric weights. Rust samples
+the two active keys per track. JavaScript then writes the cached indices,
+incoming results, accumulators and weights in track order. A failed guard
+or a NaN reply leaves the original loop to execute from its first track.
+`renderer.info.f3d.animationActionDiagnostics()` counts Rust calls, tracks
+and refusals independently of the per-interpolant kernels.
+
+Interval searching, cubic ending settings, action scheduling,
 crossfade control, loop/finish events and property binding remain in the original
 JavaScript. Numeric property accumulation and blending have a separate
 [PropertyMixer route](./PROPERTY_MIXER.md). Source property reads and coercive prefixes keep their
@@ -66,9 +80,8 @@ resume the unexecuted original suffix before any native result is published.
 NaN results also use that source path to preserve observable typed-buffer payload
 bytes. Hosts without WebAssembly continue to execute the source implementation.
 
-This is arithmetic execution inside the retained mixer, with copying and guard
-costs. It is not whole-mixer batching, a Rust implementation, or a measured
-speedup. Bézier interpolation without tangent controls retains its original
+The mixer remains in JavaScript. Copying and guard costs apply, and no
+speedup is claimed. Bézier interpolation without tangent controls retains its original
 linear fallback. Discrete interpolation and unrecognized custom interpolants
 remain unchanged.
 

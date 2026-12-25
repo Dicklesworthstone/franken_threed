@@ -4,7 +4,7 @@
  */
 import {instantiateNumericKernel,isNumericIntrinsic as native,numericArrayIterationIntact} from './numeric_kernel_runtime.mjs';
 import {matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
-import {quaternionFlatMethodsIntact} from './quaternion_flat_adapter.mjs';
+import {quaternionFlatMethodsIntact,quaternionFlatPreparation} from './quaternion_flat_adapter.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,integer=Number.isSafeInteger;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,F64=Float64Array,U8=Uint8Array;
@@ -20,6 +20,111 @@ const wasm=data(host,'WebAssembly'),nativeWasm=wasm && ['Module','Instance','Mem
 const math=data(host,'Math'),mathMethods=['abs','min','max'].map(name=>[name,data(math,name)]);
 const nativeMath=mathMethods.every(([name,method])=>native(method,name));
 const stats=()=>({wasmCalls:0,fallbackCalls:0,lastFailure:null});
+
+// A single normal-blend action, after its time, event and weight effects.
+// Only the first contribution to each property has a pure copy accumulator.
+const actionMembers=new WeakSet(),memberHas=WeakSet.prototype.has,memberAdd=WeakSet.prototype.add;
+const ArrayClass=Array,F32=Float32Array,finite=Number.isFinite;
+const actionStats=new WeakMap();
+let rustSamples=null;
+export function installRustActionSamples(wasm) {
+  const entry=wasm?.f3d_action_samples_into;
+  if(typeof entry!=='function')return false;
+  if(rustSamples&&rustSamples!==entry)throw Error('ANIMATION_RUNTIME: conflicting action owners');
+  rustSamples=entry;return true;
+}
+export function animationActionDiagnostics(Action) {
+  return freeze({...apply(get,actionStats,[Action])});
+}
+export function registerActionMember(object) {apply(memberAdd,actionMembers,[object]);}
+export function createActionList(Ctor,n) {
+  const list=new Ctor(n);
+  if(Ctor===ArrayClass&&native(Ctor,'Array'))registerActionMember(list);
+  return list;
+}
+const witnessed=o=>apply(memberHas,actionMembers,[o]);
+export function createActionDispatch(Action,Base,Linear,Rotation,Mixer,Quaternion,limit) {
+  const base=Base.prototype,linear=Linear.prototype,rotation=Rotation.prototype,mixer=Mixer.prototype;
+  const evaluate=data(base,'evaluate'),changed=data(base,'intervalChanged_'),accumulate=data(mixer,'accumulate');
+  const lerp=data(linear,'interpolate_'),slerp=data(rotation,'interpolate_');
+  const counts={rustCalls:0,rustTracks:0,fallbackCalls:0,lastFailure:null};
+  apply(set,actionStats,[Action,counts]);
+  const decline=reason=>{counts.fallbackCalls++;counts.lastFailure=reason;return false;};
+  let packet,reply;
+  const trig=new F64(4);
+  return function sample(tracks,bindings,t,index,weight){
+    if(!rustSamples)return false;
+    if(!witnessed(tracks)||!witnessed(bindings)||!finite(t)||!finite(weight)||!(index===0||index===1))
+      return decline('ACTION_INPUT');
+    const n=data(tracks,'length');
+    if(!integer(n)||n<2||n>limit||data(bindings,'length')!==n)return decline('ACTION_COUNT');
+    const prepare=quaternionFlatPreparation(Quaternion);
+    if(!prepare||!numericArrayIterationIntact()||data(base,'evaluate')!==evaluate||
+       data(base,'intervalChanged_')!==changed||data(mixer,'accumulate')!==accumulate||
+       data(linear,'interpolate_')!==lerp||data(rotation,'interpolate_')!==slerp)
+      return decline('ACTION_METHOD');
+    for(const proto of [linear,rotation])if(prototype(proto)!==base||descriptor(proto,'evaluate')||
+       descriptor(proto,'intervalChanged_'))return decline('ACTION_METHOD');
+    const first=data(tracks,0);
+    if(!witnessed(first))return decline('ACTION_TRACK');
+    const times=data(first,'parameterPositions'),pp=storage(times),start=data(first,'_cachedIndex');
+    if(!pp||prototype(times)!==F32.prototype&&prototype(times)!==F64.prototype||
+       descriptor(times,'length')||!integer(start)||start<0||start>pp.count)return decline('ACTION_TIME');
+    // Use the pinned interval search once on a private cursor. All tracks
+    // must agree on its starting state, including after seeks or key edits.
+    const interval=apply(evaluate,{
+      parameterPositions:times,_cachedIndex:start,intervalChanged_:changed,
+      copySampleValue_(){return null;},
+      interpolate_(i,a,time,b){return {i,alpha:(time-a)/(b-a)};},
+    },[t]);
+    if(!interval||!finite(interval.alpha))return decline('ACTION_TIME');
+    const {i,alpha}=interval,inputs=new Set(),outputs=new Set();
+    inputs.add(pp.backing);
+    try {
+      if(!packet||packet.length!==11*n){
+        const next=new F64(11*n);
+        reply=new F64(next.buffer,0,4*n);packet=next;
+      }
+      for(let j=0;j<n;j++){
+        const track=data(tracks,j),binding=data(bindings,j);
+        if(!witnessed(track)||!witnessed(binding)||prototype(binding)!==mixer||
+           descriptor(binding,'accumulate')||descriptor(track,'evaluate')||descriptor(track,'intervalChanged_')||
+           descriptor(track,'interpolate_')||data(track,'parameterPositions')!==times)return decline('ACTION_TRACK');
+        const proto=prototype(track),size=proto===linear?3:proto===rotation?4:0;
+        const cached=descriptor(track,'_cachedIndex'),current=descriptor(binding,'cumulativeWeight');
+        if(!size||data(track,'valueSize')!==size||data(binding,'valueSize')!==size||
+           !cached?.writable||cached.value!==start||
+           !current?.writable||current.value!==0)return decline('ACTION_BINDING');
+        const values=data(track,'sampleValues'),out=data(binding,'buffer');
+        const src=storage(values),dst=storage(out,true);
+        if(!src||!dst||src.count<(i+1)*size||dst.count<(index+2)*size||
+           data(track,'resultBuffer')!==out||apply(tag,out,[])!=='Float64Array')return decline('ACTION_STORAGE');
+        inputs.add(src.backing);
+        if(outputs.has(src.backing)||outputs.has(dst.backing)||inputs.has(dst.backing))return decline('ACTION_ALIAS');
+        outputs.add(dst.backing);
+        const k=11*j,right=i*size,left=right-size;
+        packet[k]=size;
+        for(let lane=0;lane<size;lane++){packet[k+1+lane]=values[left+lane];packet[k+5+lane]=values[right+lane];}
+        if(size===4){
+          prepare(values,values,alpha,trig,left,right);
+          packet[k+9]=trig[2]/trig[1];packet[k+10]=trig[3]/trig[1];
+        }
+      }
+      if(rustSamples(packet,alpha,reply)!==reply||reply.length!==4*n)return decline('ACTION_REPLY');
+      for(let j=0;j<reply.length;j++)if(reply[j]!==reply[j])return decline('ACTION_NAN');
+    }catch{return decline('ACTION_EXECUTION');}
+    // No callbacks or aliasing can observe the private evaluation above.
+    // Commit the incoming and accumulator regions in original track order.
+    for(let j=0;j<n;j++){
+      const track=tracks[j],binding=bindings[j],out=binding.buffer,size=track.valueSize;
+      track._cachedIndex=i;
+      for(let lane=0;lane<size;lane++)out[lane]=reply[4*j+lane];
+      for(let lane=0;lane<size;lane++)out[(index+1)*size+lane]=out[lane];
+      binding.cumulativeWeight=weight;
+    }
+    counts.rustCalls++;counts.rustTracks+=n;counts.lastFailure=null;return true;
+  };
+}
 
 export function createAnimationInterpolantDispatch(Class,mode,base64,resolveMath,maxMemoryBytes,Quaternion=null) {
   const token=freeze({}),record={mode,base64,resolveMath,maxMemoryBytes,Quaternion,attempted:false,kernel:null,statistics:stats()};

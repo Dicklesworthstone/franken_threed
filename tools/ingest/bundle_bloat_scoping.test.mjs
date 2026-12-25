@@ -586,6 +586,11 @@ const mixer = new THREE.AnimationMixer(sk);`,
   assert.equal(needsEuler({ analysis_complete: false }), true);
   assert.equal(needsEuler({ update_refusals: [{kind: "euler"}] }), false);
   assert.equal(needsEuler({ update_candidates: [{kind: "euler"}] }), true);
+  const matrixLoop = { update_candidates: [{kind: "instanced-matrix"}] };
+  assert.equal(needsEuler(matrixLoop), true);
+  for (const mod of [matrixLoop, {analysis_complete: false}]) {
+    assert.ok(inferReachableLibraryKernels({modules:{[minimalUrl]:mod}}, minimalPath, reader).has("instancedMatrixUpdates"));
+  }
   assert.equal(minimalSet.has("transformBatches"), true);
   assert.equal(minimalSet.has("matrixMultiplication"), true);
 
@@ -600,8 +605,6 @@ const mixer = new THREE.AnimationMixer(sk);`,
     "geometryNormals",
     "geometryTangents",
     "geometryBounds",
-    "instancedMatrixUpdates",
-    "eulerUpdates",
     "skeletonUpdates",
     "skinnedBounds",
     "animationInterpolants",
@@ -609,6 +612,15 @@ const mixer = new THREE.AnimationMixer(sk);`,
   ]) {
     assert.equal(richSet.has(expected), true, `Expected reachable kernel family ${expected}`);
   }
+  assert.equal(richSet.has("instancedMatrixUpdates"), false);
+  assert.equal(richSet.has("eulerUpdates"), false);
+  assert.equal(richSet.has("instanceBounds"), false, "a box scan does not need the instance sphere kernel");
+  const spheres = inferReachableLibraryKernels(
+    { modules: { [richUrl]: {}, [minimalUrl]: {} } }, richPath,
+    {read: id => id === richUrl ? reader.read(id) : {code: "mesh.computeBoundingSphere();"}},
+  );
+  assert.ok(spheres.has("instanceBounds"), "mesh construction and sphere updates can live in separate modules");
+  assert.equal(spheres.has("boxBoundsOnly"), false);
 });
 
 test("marchingCubesRollupPlugin accepts enabledKernels option", () => {

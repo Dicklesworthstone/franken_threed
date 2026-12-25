@@ -107,7 +107,7 @@
 import {readGpuTargetPixels, readGpuTargetDepth} from './gpu_target_readback.mjs';
 import {inspectGpuTargetWrite, gpuTargetWriteData, inspectGpuTargetCopy, gpuTargetCopyOverlaps} from './gpu_target_transfer.mjs';
 import {inspectGpuDepthCopy, submitGpuDepthCopy} from './gpu_depth_transfer.mjs';
-import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 // Authenticate target handles and device identity without exposing GPU textures.
 const transferTargets = new WeakMap();
 
@@ -434,22 +434,13 @@ export function createGpuRenderTarget(device, options = {}) {
     if (busy) fail('REENTRANT', 'Target operations cannot be reentered');
   }
   function checked(operation) {
-    device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-    let value, error;
-    try { value = operation(); } catch (cause) { error = cause; }
-    // Never keep a scope open over a host await on the borrowed device.
-    const invalid = device.popErrorScope(), oom = device.popErrorScope();
-    // Check each newly completed scope before waiting for its sibling or an
-    // older operation. Either native error is already a terminal failure.
-    const checks = [invalid, oom].map(scope => Promise.resolve(scope).then(cause => {
-      if (cause) throw new GpuRenderTargetError('GPU', cause.message ?? 'Target allocation failed');
-    }));
-    validation = Promise.all([validation, ...checks]).then(() => {
-      if (error) throw error;
-    });
-    validation.catch(stop);
-    if (error) { stop(error); throw error; }
-    return value;
+    try {
+      const {value, checks} = scopedGpuOperation(device, operation,
+        error => fail('GPU', error.message ?? 'Target allocation failed'), {throwOnPop: true});
+      validation = Promise.all([validation, ...checks]).then(() => {});
+      validation.catch(stop);
+      return value;
+    } catch (error) { stop(error); throw error; }
   }
   function allocate(w, h, bytes, layerCount = layers) {
     if (w === 0 || h === 0) return null;
@@ -1086,7 +1077,7 @@ export function createGpuRenderTarget(device, options = {}) {
         live(); colorCopies++; return true;
       } finally { busy = false; if (disposed || terminal !== null) release(); }
     },
-    copyDepthFrom(source, options = {}) {
+    copyDepthFrom(source, options = {}, submission) {
       exclusive();
       if (!copyDestination) fail('USAGE', 'Enable copyDestination before copying target depth');
       const other = transferTargets.get(source);
@@ -1109,7 +1100,7 @@ export function createGpuRenderTarget(device, options = {}) {
           if (texture === current.depth && plan.sourceFace === plan.face)
             fail('FEEDBACK', 'Depth copies cannot read and write the same depth subresource');
           const view = cube || depthArray ? current.layerFrames[plan.face].depthView : current.depthView;
-          completion = submitGpuDepthCopy(device, texture, view, plan);
+          completion = submitGpuDepthCopy(device, texture, view, plan, submission);
         };
         // The same owner is already locked and its generation is captured.
         // Reborrowing it would reject legal layer copies as reentrant work.

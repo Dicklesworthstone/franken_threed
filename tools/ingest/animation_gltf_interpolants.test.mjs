@@ -224,7 +224,7 @@ test('ordinary application output includes glTF spline kernels and executes with
       return asset.animations[0].tracks.map(track=>[...track.createInterpolant().evaluate(.23)]);
     }`);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.ok(report.libraryKernels.animationInterpolants.modules.some(m=>m.role==='GLTFCubicSplineInterpolant'));
   const clean=await loaded(reference),expected=clean.asset.animations[0].tracks.map(track=>[...track.createInterpolant().evaluate(.23)]);
   const actual=await import(pathToFileURL(path.join(out,built.entryFiles[0])));assert.deepEqual(await actual.evaluate(),expected);

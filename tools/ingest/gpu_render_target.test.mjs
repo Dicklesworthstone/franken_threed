@@ -19,6 +19,26 @@ function fixture() {
 const make = (f, options = {}) => createGpuRenderTarget(f.device, {width: 16, height: 8, ...options});
 const gone = textures => textures.forEach(t => assert.equal(t.destroyed, 1));
 
+for (const fault of ['push', 'pop', 'operation and pop']) test(`native target preserves the caller scope on failed ${fault}`, () => {
+  const f = fixture(), {device, calls} = f, marker = Error(fault);
+  const {pushErrorScope, popErrorScope} = device;
+  device.pushErrorScope('internal');
+  if (fault === 'push') device.pushErrorScope = filter => {
+    if (filter === 'validation') throw marker;
+    pushErrorScope.call(device, filter);
+  };
+  if (fault === 'operation and pop') device.createTexture = () => { throw marker; };
+  device.popErrorScope = () => {
+    const filter = calls.scopes.at(-1);
+    popErrorScope.call(device);
+    if (filter === 'validation') throw fault === 'pop' ? marker : Error('secondary failure');
+    return Promise.reject(Error('late report'));
+  };
+  assert.throws(() => make(f), error => error === marker);
+  assert.deepEqual(calls.scopes, ['internal']);
+  gone(calls.textures);
+});
+
 for (const sampleCount of [1, 4]) for (const format of ['rgba16float', 'rgba8unorm-srgb'])
   test(`${format}, ${sampleCount} samples: resolved sampling/readback and matching attachments`, async () => {
     const f = fixture(), t = make(f, {format, sampleCount});

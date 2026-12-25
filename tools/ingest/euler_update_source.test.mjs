@@ -20,6 +20,25 @@ const loop=`for(let i=0;i<group.children.length;i++){
   child.rotation.set(child.rotation.x+speed.x,child.rotation.y+speed.y,child.rotation.z+speed.z);
 }`;
 const updateReference=new Function('group',loop);
+test('velocity assignments report only the written axes and reject dependent updates',()=>{
+  const wrap=body=>'function step(root,api,dt){for(let i=0;i<api.count;i++){const item=root.children[i];'+
+    'const speed=item.userData.velocity;'+body+'}}';
+  const code=wrap('item.rotation.z-=dt*speed.x;item.rotation["x"]+=speed.y/dt;');
+  const facts=analyzeModuleAst(code,'file:///step.js');
+  assert.deepEqual(facts.updateCandidates.map(c=>[c.inputs,c.writes]),[
+    [['root','dt','api'],['rotation.x','rotation.z','quaternion']]]);
+  const [plan]=specializeEulerUpdateLoops(code,{runtimeModule:'host'}).report.loops;
+  assert.deepEqual(plan.operations,[0,1,0,1,1,4,2,0,1]);
+  assert.deepEqual(plan.scales,['divide','none','premultiply']);
+  for(const body of ['item.rotation.x+=speed.x;item.rotation.x-=speed.z;',
+    'item.rotation.y+=speed.x;item.rotation.z+=item.rotation.y;',
+    'item.rotation.y+=speed.y;observe(item);','item.rotation.y+=speed.z*i;',
+    'item.rotation.x+=speed.x;item.rotation.z+=other.y;',
+    'item.rotation.set(item.rotation.x+speed.x,item.rotation.y+speed.y,item.rotation.z+speed.z);observe(item);']){
+    assert.equal(specializeEulerUpdateLoops(wrap(body),{runtimeModule:'host'}).changed,false,body);
+    assert.deepEqual(analyzeModuleAst(wrap(body),'file:///step.js').updateCandidates,[],body);
+  }
+});
 test('inspection and both emitters retain updates with visible capture hazards',()=>{
   const matrices='for(let j=0;j<mesh.count;j++){mesh.getMatrixAt(j,tmp);tmp.multiply(delta);mesh.setMatrixAt(j,tmp);}';
   for(const [kind,body,emit] of [['euler',loop,specializeEulerUpdateLoops],['instanced-matrix',matrices,specializeInstancedMatrixLoops]]){

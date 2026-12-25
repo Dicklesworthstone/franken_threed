@@ -42,21 +42,30 @@ typed aliases. Hosts without WebAssembly continue executing the original code.
 
 ## Rust palette owner
 
-When a routed build also sets `--specialize-rust-core` and the packaged
-`f3d-runtime` exports `f3d_batch_skeleton_palette`, renderer init installs that
-export through `installRustSkeletonPalette()`. Then Float32 palettes use Rust
-(`crates/f3d-runtime/src/skeleton.rs`) in place of the source-derived kernel.
-The report shows this as `rustCore.skeletonPalettes`. The same guards decide
-eligibility. The adapter writes directly into two private f64 arrays, one for
-worlds and one for inverse binds. Each dispatch keeps one pair for the most
-recent bone count and refills every row on each update. Rust receives a copy of
-these inputs and returns the Float32 palette. The adapter rejects a result of
-the wrong type or length. A
-NaN result reruns the source loop. The shared scratch matrix keeps the last
-product, as it does after the source loop. Float64 palettes, updates before
-renderer init and runtimes without the export keep the source-derived kernel.
+On a routed `--specialize-rust-core` build, renderer init installs the packaged
+`f3d-runtime` palette entry through `installRustSkeletonPalette()`.
+`f3d_batch_skeleton_palette_into` takes one f64 packet containing the world
+matrices followed by the inverse binds. Each dispatch reuses the packet and
+a private Float32 reply for the most recent bone count. Both input banks are
+refilled on every update. Rust copies the complete result into the reply.
+Older packages with `f3d_batch_skeleton_palette` take two f64 arrays and
+return an owned Float32 palette.
+
+The adapter checks the reply identity for the packed entry, the result type
+and length, and every value before copying the active prefix. A NaN result
+reruns the source loop. The shared scratch matrix keeps the last product.
+Float64 palettes, updates before renderer init and runtimes without either
+export keep the source-derived kernel.
 One application installs one runtime entry. A second, different entry throws
 `SKELETON_RUNTIME`.
+
+The build report records eligibility under `rustCore.skeletonPalettes`.
+`renderer.info.f3d.skeletonUpdateDiagnostics(THREE.Skeleton)` reports
+completed updates for that class. `wasmCalls` includes both Wasm paths,
+`rustCalls` and `rustBones` count Rust work, and `packedCalls` counts the
+reusable-reply path. The fixed WebGL route updates the public skeleton
+during projection and creates its texture on first draw. GPU deformation
+continues to use its own bind-space transforms.
 
 The mixer, action/event control flow, scene hierarchy and renderer remain their
 existing owners. This is a guarded CPU palette transaction with input/output

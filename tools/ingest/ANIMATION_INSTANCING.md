@@ -97,6 +97,14 @@ The device must expose sufficient `maxStorageBuffersPerShaderStage`,
 there is no silent capability downgrade. The disabled path has no new storage
 requirements and retains its original shader/binding/upload representation.
 
+The automatic renderer uses the dynamic-uniform path when a device has no
+storage slot in either graphics stage or lacks the extra varying. In particular
+the compatibility profile may allow compute storage while setting
+`maxStorageBuffersInVertexStage` to zero. The table requires one vertex and
+one fragment storage slot. Explicit `instancing: true` checks both limits when
+exposed. Source `InstancedMesh` draws retain their own instance streams in
+either layout.
+
 `allocatedBytes` counts shared GPU streams once. The renderer retains one CPU
 comparison copy per unique index/surface buffer, bounded by its GPU byte budget,
 plus bounded incoming packed data during registration. Cached GPU streams are

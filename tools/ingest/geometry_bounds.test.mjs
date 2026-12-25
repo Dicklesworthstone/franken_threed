@@ -26,7 +26,9 @@ async function fixture(core,options={}) {
   const entry='\0geometry-bounds-fixture',plugin=marchingCubesRollupPlugin(options);
   const source=(core?'export {'+Object.keys(exports).join(',')+'} from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';':
     Object.entries(exports).map(([name,file])=>'export {'+name+'} from '+JSON.stringify(path.join(upstream,'src',file))+';').join('\n'))+
-    'export {geometryBoundsDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-geometry-bounds-adapter')+';';
+    'export {geometryBoundsDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-geometry-bounds-adapter')+';'+
+    (options.rustInstanceBounds?'export {InstancedMesh,Sphere} from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';'+
+      'export {installRustInstanceBounds} from '+JSON.stringify('\0f3d-geometry-bounds-adapter')+';':'');
   const bundle=await rollup({input:entry,plugins:[{name:'bounds-fixture',resolveId(id){return id===entry?id:null;},
     load(id){return id===entry?source:null;}},plugin]});
   try {
@@ -38,6 +40,95 @@ async function fixture(core,options={}) {
 let fixtures;
 before(async()=>{fixtures=[await fixture(false),await fixture(true)];});
 const boxValues=box=>[...box.min.toArray(),...box.max.toArray()];
+test('instance sphere prefix preserves H5 rows, public identities and earlier escaped temporaries',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+  const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
+  if(!wasm.f3d_instance_sphere_prefix)return t.skip('older runtime package');
+  await wasm.default({module_or_path:fs.readFileSync(path.join(pkg,'f3d_runtime_bg.wasm'))});
+  const {api}=await fixture(true,{rustInstanceBounds:true,enabledKernels:new Set(['geometryBounds','matrixMultiplication'])});
+  const count=10000;
+  function make(T){
+    const g=new T.BufferGeometry();
+    g.boundingSphere=new T.Sphere(new T.Vector3(),1);
+    const mesh=new T.InstancedMesh(g,new T.MeshBasicMaterial(),count);
+    const backing=new Float32Array(count*16+2).fill(19);
+    backing.set(mesh.instanceMatrix.array,1);
+    mesh.instanceMatrix.array=backing.subarray(1,-1);
+    // Borrow the same private objects an application override can retain.
+    const read=T.InstancedMesh.prototype.getMatrixAt,union=T.Sphere.prototype.union,sub=T.Vector3.prototype.subVectors;
+    const vectors=new Set();let matrix,temp;
+    T.InstancedMesh.prototype.getMatrixAt=function(i,m){matrix=m;return read.call(this,i,m);};
+    T.Sphere.prototype.union=function(s){temp=s;return union.call(this,s);};
+    T.Vector3.prototype.subVectors=function(a,b){vectors.add(this);return sub.call(this,a,b);};
+    try{
+      mesh.count=2;mesh.instanceMatrix.array[28]=4;
+      mesh.computeBoundingSphere();
+    }finally{
+      T.InstancedMesh.prototype.getMatrixAt=read;T.Sphere.prototype.union=union;T.Vector3.prototype.subVectors=sub;
+    }
+    assert.equal(vectors.size,2);
+    const sphere=mesh.boundingSphere,center=sphere.center;
+    return {mesh,values(){
+      assert.equal(mesh.boundingSphere,sphere);assert.equal(sphere.center,center);
+      assert.equal(backing[0],19);assert.equal(backing.at(-1),19);
+      return [...center.toArray(),sphere.radius,...temp.center.toArray(),temp.radius,
+        ...matrix.elements,...[...vectors].flatMap(v=>v.toArray()),mesh.instanceMatrix.version];
+    }};
+  }
+  const actual=make(api),expected=make(reference);
+  assert.equal(api.installRustInstanceBounds({}),false);
+  assert.ok(api.installRustInstanceBounds(wasm));
+  const compare=(n,edit)=>{
+    for(const {mesh} of [actual,expected]){
+      mesh.count=n;edit?.(mesh,mesh.instanceMatrix.array);mesh.computeBoundingSphere();
+    }
+    assert.deepEqual(actual.values(),expected.values());
+    assert.deepEqual(actual.mesh.instanceMatrix.array,expected.mesh.instanceMatrix.array);
+  };
+  compare(4,(_,m)=>{m[44]=m[60]=2;});
+  assert.equal(api.diagnostics(actual.mesh).rustInstances,1,JSON.stringify(api.diagnostics(actual.mesh)));
+  compare(count,(mesh,m)=>{
+    mesh.geometry.boundingSphere.center.set(.125,-.25,.375);
+    for(let i=0;i<count;i++){
+      const p=16*i;
+      m[p]=i%2?-1:1;m[p+1]=i/100000;m[p+5]=2;m[p+11]=.025;
+      m[p+12]=49.5-Math.floor(i/100);m[p+13]=Math.abs(Math.sin(i));m[p+14]=49.5-i%100;
+    }
+  });
+  assert.equal(api.diagnostics(actual.mesh).rustInstances,count);
+  compare(1);compare(0);
+  compare(3,(_,m)=>{m[0]=NaN;});
+  assert.equal(api.diagnostics(actual.mesh).wasmCalls,2);
+
+  for(const mode of ['callback','proxy','getter','alias','float64','custom-start','throw']){
+    const run=T=>{
+      const geometry=new T.BufferGeometry(),mesh=new T.InstancedMesh(geometry,new T.MeshBasicMaterial(),4);
+      geometry.boundingSphere=new T.Sphere(new T.Vector3(),1);
+      const target=mesh.boundingSphere=new T.Sphere(),trace=[];
+      mesh.instanceMatrix.array[28]=4;
+      const read=mesh.getMatrixAt,source=geometry.boundingSphere,begin=target.makeEmpty;
+      if(mode==='callback'||mode==='throw')mesh.getMatrixAt=function(i,m){
+        trace.push([i,target.radius]);if(i===2&&mode==='throw')throw new Error('stop');
+        return read.call(this,i,m);
+      };
+      if(mode==='proxy')source.center=new Proxy(source.center,{
+        get(object,key){trace.push(key);return object[key];},
+        getOwnPropertyDescriptor(){assert.fail('speculative descriptor on proxy');},
+        getPrototypeOf(){assert.fail('speculative prototype on proxy');},
+      });
+      if(mode==='getter')Object.defineProperty(source.center,'x',{get(){trace.push(target.radius);return trace.length;}});
+      if(mode==='alias')target.center=source.center;
+      if(mode==='float64')mesh.instanceMatrix.array=new Float64Array(mesh.instanceMatrix.array);
+      if(mode==='custom-start')target.makeEmpty=function(){trace.push('begin');begin.call(this);this.radius=12;};
+      if(mode==='throw')assert.throws(()=>mesh.computeBoundingSphere(),/stop/);
+      else mesh.computeBoundingSphere();
+      if(T===api)assert.equal(api.diagnostics(mesh).wasmCalls,0,mode);
+      return [trace,...target.center.toArray(),target.radius];
+    };
+    assert.deepEqual(run(api),run(reference),mode);
+  }
+});
 const same=(actual,expected)=>{
   assert.equal(actual.length,expected.length);
   for(let i=0;i<actual.length;i++)assert.ok(Object.is(actual[i],expected[i]),'component '+i+': '+actual[i]+' != '+expected[i]);

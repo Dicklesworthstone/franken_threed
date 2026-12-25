@@ -453,6 +453,8 @@ test("storage packet stride honors device uniform alignment without indexing pad
 
 for (const limits of [
   { maxStorageBuffersPerShaderStage: 0 },
+  { maxStorageBuffersInVertexStage: 0 },
+  { maxStorageBuffersInFragmentStage: 0 },
   { maxStorageBufferBindingSize: 511 },
   { maxInterStageShaderVariables: 10 },
 ])

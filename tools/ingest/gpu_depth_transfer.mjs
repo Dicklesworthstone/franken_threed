@@ -127,7 +127,7 @@ function stateFor(device) {
  * before the submitted-work fence. Pipelines are shared per device and profile;
  * an invalid pipeline is evicted rather than poisoning subsequent owners.
  */
-export function submitGpuDepthCopy(device, texture, depthView, plan) {
+export function submitGpuDepthCopy(device, texture, depthView, plan, submission) {
   if (!admittedPlans.has(plan)) fail('PLAN', 'Expected an immutable inspected depth copy plan');
   if (!device || ['createShaderModule', 'createRenderPipeline', 'createBindGroup', 'createBuffer',
     'createCommandEncoder', 'pushErrorScope', 'popErrorScope'].some(key => typeof device[key] !== 'function') ||
@@ -178,9 +178,6 @@ export function submitGpuDepthCopy(device, texture, depthView, plan) {
       state.pipelines.set(key, cached);
     }
     buffer = device.createBuffer({label: 'Depth copy region', size: UNIFORM_BYTES, usage: 64 | 8});
-    device.queue.writeBuffer(buffer, 0, new Uint32Array([
-      plan.sourceX, plan.sourceY, plan.x, plan.y, plan.sampleIndex, 0, 0, 0,
-    ]));
     const group = device.createBindGroup({layout: cached.pipeline.getBindGroupLayout(0), entries: [
       {binding: 0, resource: texture.createView({dimension: '2d', baseArrayLayer: plan.sourceFace, arrayLayerCount: 1,
         aspect: 'depth-only', baseMipLevel: 0, mipLevelCount: 1})},
@@ -194,9 +191,14 @@ export function submitGpuDepthCopy(device, texture, depthView, plan) {
     pass.setPipeline(cached.pipeline); pass.setBindGroup(0, group);
     pass.setScissorRect(plan.x, plan.y, plan.width, plan.height);
     pass.draw(3); pass.end();
+    // Finish all fallible encoding before the first queue effect.
+    const commands = encoder.finish();
+    device.queue.writeBuffer(buffer, 0, new Uint32Array([
+      plan.sourceX, plan.sourceY, plan.x, plan.y, plan.sampleIndex, 0, 0, 0,
+    ]));
     // Treat even a throwing submit as possibly submitted work.
     submitted = true;
-    device.queue.submit([encoder.finish()]);
+    device.queue.submit([commands]);
   } catch (error) { remember(error); }
   finally {
     while (scopeCount > 0) {
@@ -206,7 +208,7 @@ export function submitGpuDepthCopy(device, texture, depthView, plan) {
     }
     if (submitted) {
       try { fence = Promise.resolve(device.queue.onSubmittedWorkDone()); }
-      catch (error) { remember(error); }
+      catch (error) { remember(error); fence = Promise.reject(error); }
     }
   }
   // A known failure must not wait for a sibling scope. Retirement still joins
@@ -227,5 +229,7 @@ export function submitGpuDepthCopy(device, texture, depthView, plan) {
     const error = results.find(result => result.status === 'rejected');
     job.finish(error ? error.reason : state.lost, !!error || state.lost !== null);
   });
+  // Publish only our own native observation, independently of validation.
+  if (submission) submission.fence = submitted ? {device, done: fence} : null;
   return completion;
 }

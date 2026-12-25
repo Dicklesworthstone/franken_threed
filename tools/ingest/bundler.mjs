@@ -1319,7 +1319,8 @@ const RENDERER_FACTORIES = {
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
   privateForwardCanvas = false,
   rustCoreModuleUrl = null, rustDevice = false, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
-  eulerUpdates = false, instancedMatrixUpdates = false, marchingCubes = false,
+  rustActionSamples = false,
+  eulerUpdates = false, instancedMatrixUpdates = false, rustInstanceBounds = false, marchingCubes = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
   probeAdapter = false, surfaceLighting = false }) {
   const runtime = "./" + RUST_CORE_ENTRY;
@@ -1434,8 +1435,10 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
         const imports = [
           rustTransformBatches && 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";',
           eulerUpdates && 'import {installRustEulerUpdate} from "\\u0000f3d-euler-update-adapter";',
+          rustInstanceBounds && 'import {installRustInstanceBounds} from "\\u0000f3d-geometry-bounds-adapter";',
           rustMarchingCubesFields && 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";',
           rustSkeletonPalettes && 'import {installRustSkeletonPalette} from "\\u0000f3d-skeleton-update-adapter";',
+          rustActionSamples && 'import {installRustActionSamples} from "\\u0000f3d-animation-interpolants-adapter";',
         ];
         return `${imports.filter(Boolean).join('\n')}
 let pending;
@@ -1446,8 +1449,10 @@ export function loadRustCore() {
     await module.default();
     ${rustTransformBatches ? 'installRustTransformBatch(module);' : ''}
     ${eulerUpdates ? 'installRustEulerUpdate(module);' : ''}
+    ${rustInstanceBounds ? 'installRustInstanceBounds(module);' : ''}
     ${rustMarchingCubesFields ? 'installRustMarchingCubesField(module);' : ''}
     ${rustSkeletonPalettes ? 'installRustSkeletonPalette(module);' : ''}
+    ${rustActionSamples ? 'installRustActionSamples(module);' : ''}
     return module;
   });
 }
@@ -1474,8 +1479,13 @@ export function loadRustCore() {
       if (rustTransformBatches) counters.push(['transformBatchDiagnostics', 'transform-batch']);
       if (eulerUpdates) counters.push(['eulerUpdateDiagnostics', 'euler-update']);
       if (instancedMatrixUpdates) counters.push(['instancedMatrixUpdateDiagnostics', 'instanced-matrix-update']);
+      if (rustInstanceBounds) counters.push(['geometryBoundsDiagnostics', 'geometry-bounds']);
+      if (rustSkeletonPalettes) counters.push(['skeletonUpdateDiagnostics', 'skeleton-update']);
+      if (rustActionSamples) counters.push(['animationActionDiagnostics', 'animation-interpolants']);
       if (marchingCubes) counters.push(['marchingCubesDiagnostics', 'marching-cubes']);
-      const counterArgs = counters.map(([read]) => read + ', ').join('');
+      const counterArgs = counters.map(([read]) => read === 'animationActionDiagnostics'
+        ? 'animationActionDiagnostics: (Action = F3D_THREE.AnimationAction) => animationActionDiagnostics(Action), '
+        : read + ', ').join('');
       const probe = probeAdapter && name === "WebGLRenderer";
       return (
         (codec && name === "WebGLRenderer" ? `import { inflateSync } from ${JSON.stringify(codecId)};\n` : "") +
@@ -1528,6 +1538,8 @@ export async function bundleWithRollup(entryPath, options = {}) {
   // Library kernels are accounted separately from generic inferred functions.
   const marchingPlugin = numericPlugin
     ? marchingCubesRollupPlugin({
+        rustInstanceBounds: options.rendererRoute?.rustInstanceBounds,
+        rustActionSamples: options.rendererRoute?.rustActionSamples,
         marchingCubesKernels: options.marchingCubesKernels,
         maxMemoryPages: specialization === true ? undefined : specialization.maxMemoryPages,
         maxIterations: specialization === true ? undefined : specialization.maxIterations,

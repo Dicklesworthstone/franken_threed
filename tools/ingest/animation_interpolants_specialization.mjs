@@ -3,6 +3,7 @@
  */
 import {createHash} from 'node:crypto';
 import * as acorn from 'acorn';
+import * as walk from 'acorn-walk';
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 import {normalClasses,normalMethod} from './geometry_normals_compile.mjs';
 import {compileNumericKernel} from './numeric_kernel.mjs';
@@ -25,7 +26,7 @@ export function animationInterpolantSourceRole(source) {
       createHash('sha256').update(source).digest('hex')===coreHash?'core':null);
 }
 
-export function specializeAnimationInterpolants(source,{runtimeModule,quaternionSource,maxMemoryPages=2048,maxIterations=100000000}={}) {
+export function specializeAnimationInterpolants(source,{runtimeModule,quaternionSource,maxMemoryPages=2048,maxIterations=100000000,rustActionSamples=false}={}) {
   const role=animationInterpolantSourceRole(source);
   if(!role)return {changed:false,edits:[],header:'',tail:''};
   if(role==='core')quaternionSource=source;
@@ -97,9 +98,33 @@ export function specializeAnimationInterpolants(source,{runtimeModule,quaternion
     tails.push(`${token}=${create}(${Class},${JSON.stringify(mode)},${JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))},()=>Math,${maxMemoryPages*65536}`+
       `${mode==='quaternion'?',Quaternion':''});`);
   }
+  let actionImports='';
+  if(rustActionSamples&&role==='core'){
+    const action=classes.get('AnimationAction'),run=fresh(source,'sampleAction'),dispatch=fresh(source,'actionDispatch');
+    const register=fresh(source,'registerMember'),list=fresh(source,'actionList');
+    for(const name of ['Interpolant','PropertyMixer']){
+      const start=normalMethod(classes.get(name),'constructor').body.start+1;
+      edits.push({start,end:start,text:`\n${register}(this);\n`});
+    }
+    walk.simple(normalMethod(action,'constructor'),{NewExpression(node){
+      if(node.callee.name==='Array'&&node.arguments[0]?.name==='nTracks')
+        edits.push({start:node.start,end:node.end,text:`${list}(Array,nTracks)`});
+    }});
+    // Only the normal case, after _updateTime (including event dispatch),
+    // _updateWeight and the original reads of the two lists and blend mode.
+    const branch=normalMethod(action,'_update').body.body.at(-1).consequent.body.at(-1);
+    const loop=branch.cases.find(c=>!c.test).consequent[0];
+    if(loop.body.body[1]?.expression?.callee.property.name!=='accumulate')throw Error('Missing action accumulation loop');
+    edits.push({start:loop.start,end:loop.start,text:`if(${run}?.(interpolants,propertyMixers,clipTime,accuIndex,weight))break;\n`});
+    tokens.push(run);
+    actionImports=`,registerActionMember as ${register},createActionList as ${list},createActionDispatch as ${dispatch}`;
+    const limit=Math.min(Math.floor(maxMemoryPages*65536/88),Math.floor(maxIterations/4));
+    tails.push(`${run}=${dispatch}(AnimationAction,Interpolant,LinearInterpolant,QuaternionLinearInterpolant,PropertyMixer,Quaternion,${limit});`);
+  }
   return {changed:true,edits,
-    header:`import {createAnimationInterpolantDispatch as ${create},tryAnimationInterpolant as ${attempt}} from ${JSON.stringify(runtimeModule)};var ${tokens.join(',')};\n`,
+    header:`import {createAnimationInterpolantDispatch as ${create},tryAnimationInterpolant as ${attempt}${actionImports}} from ${JSON.stringify(runtimeModule)};var ${tokens.join(',')};\n`,
     tail:'\n'+tails.join('\n')+'\n',
     report:{sourceBlob:sourceBlob(source),upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',role,
-      compiledMethods:methods,sourceDerived:true,wasmBytes,accelerationClaim:false}};
+      compiledMethods:methods,sourceDerived:true,wasmBytes,accelerationClaim:false,
+      ...(actionImports?{actionSamples:'first-contribution-linear-vec3-and-quaternion'}:{})}};
 }

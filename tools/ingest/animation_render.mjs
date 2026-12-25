@@ -2806,6 +2806,8 @@ export async function createGpuAnimationRenderer(
     {...visualQuality, pennerSss:pennerSssEnabled, shadowTiles:shadowTiles ? tileSize : 0} : null;
   if (instancing) {
     limit("maxStorageBuffersPerShaderStage", 1);
+    if (limits.maxStorageBuffersInVertexStage !== undefined) limit("maxStorageBuffersInVertexStage", 1);
+    if (limits.maxStorageBuffersInFragmentStage !== undefined) limit("maxStorageBuffersInFragmentStage", 1);
     limit("maxStorageBufferBindingSize", arenaBytes);
     limit("maxInterStageShaderVariables", 11);
   }

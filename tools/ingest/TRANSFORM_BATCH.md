@@ -62,12 +62,16 @@ arithmetic.
 The generated kernel reads changed row indices from its workspace. The shared
 Rust runtime packs the affected branches into one call when at most half the
 rows need arithmetic. Busier updates use a dense transaction. For pivot-free
-automatic updates with a single external parent, the compact Rust export
+automatic updates, unchanged parents can share the external argument when
+their cached world matrices match cell for cell, including signed zero.
+Their public objects and matrices stay distinct. The compact Rust export
 accepts 11 doubles per row (position, quaternion, scale and parent index).
 The adapter opts into a nine-double reply when every computed world matrix
 matches its local matrix bit for bit. With an identity external parent and
-identity transforms on all referenced ancestors, Rust writes the basis
-directly if the composed elements are finite and contain no negative zero.
+identity transforms on all referenced ancestors, dense and sparse packets
+can send just seven doubles per row (quaternion and scale). The adapter
+checks the translations and Rust writes the nine basis elements directly
+if the composed elements are finite and contain no negative zero.
 Otherwise Rust multiplies the matrices and compares the actual bits.
 If any row differs or the caller omits the opt-in, each
 row returns 25 doubles (nine local basis elements and the entire world matrix).
@@ -81,7 +85,8 @@ the original preorder.
 The general Rust export carries 51 doubles each way. It handles pivots,
 multiple external parents and packages without the compact export. The first
 branch uses the external parent argument. Each additional unchanged parent
-supplies one cached world matrix in a manual row. The adapter counts recomputed
+whose world differs from that argument supplies a cached world matrix in a
+manual row. The adapter counts recomputed
 objects in `rustObjects`, the compact subset in `rustAutomaticObjects` and
 additional parent rows in `rustParentRows`.
 

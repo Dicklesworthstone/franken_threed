@@ -1,4 +1,5 @@
 /** Exact source identities admit bounds scans; modified sources remain JS. */
+import * as walk from 'acorn-walk';
 import {sourceBlob} from './marching_cubes_specialization.mjs';
 import {geometryNormalSourceRole} from './geometry_normals_specialization.mjs';
 import {normalClasses,normalMethod,deriveAttributeDenormalizers,serializeGeometryVariants} from './geometry_normals_compile.mjs';
@@ -12,7 +13,7 @@ export function geometryBoundsSourceRole(source) {
   return ['core','vector','attributes','interleaved-attributes','geometry'].includes(role)?role:null;
 }
 export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vectorSource,attributeSource,mathUtilsSource,
-  boxBoundsOnly=false,ordinaryRadiusOnly=false,maxMemoryPages=2048,maxIterations=100000000}={}) {
+  boxBoundsOnly=false,ordinaryRadiusOnly=false,rustInstanceBounds=false,maxMemoryPages=2048,maxIterations=100000000}={}) {
   const role=geometryBoundsSourceRole(source);
   if(!role || (boxBoundsOnly && role==='geometry'))return {changed:false,edits:[],header:'',tail:''};
   const classes=normalClasses(source),edits=[],headers=[],tails=[];
@@ -67,6 +68,29 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
     report.compiledMethods.push('BufferGeometry.computeBoundingSphere');report.sourceDerived=true;
     report.wasmVariants=(report.wasmVariants??0)+variants.length;
     report.wasmBytes=(report.wasmBytes??0)+variants.reduce((sum,variant)=>sum+Buffer.from(variant.base64,'base64').length,0);
+  }
+  if(rustInstanceBounds && role==='core'){
+    // Keep the source setup, including any callbacks from the geometry's
+    // initial scan. Only the starting row of the final loop can change.
+    const sphere=classes.get('Sphere'),ctor=normalMethod(sphere,'constructor');
+    const loop=normalMethod(classes.get('InstancedMesh'),'computeBoundingSphere').body.body.at(-1);
+    const initial=loop.init.declarations[0].init;
+    const [read,copy]=loop.body.body.map(s=>s.expression);
+    const scratch=method=>{
+      let name;
+      walk.simple(normalMethod(sphere,method).body,{MemberExpression(node){
+        if(node.property.name==='subVectors')name=node.object.name;
+      }});
+      return name;
+    };
+    const names=[read.arguments[1].name,copy.callee.object.callee.object.name,scratch('expandByPoint'),scratch('union')];
+    const scan=fresh(source,'instances'),create=fresh(source,'create_instances');
+    headers.push('import {createInstanceSphereScan as '+create+'} from '+JSON.stringify(runtimeModule)+';var '+scan+';');
+    edits.push({start:ctor.body.start+1,end:ctor.body.start+1,text:'\n'+allocation+'(this);\n'},
+      {start:initial.start,end:initial.end,text:scan+'?.(this,geometry,count)??0'});
+    const limit=Math.min(maxIterations,maxMemoryPages*1024);
+    tails.push(scan+'='+create+'(InstancedMesh,Matrix4,Sphere,Vector3,'+names.join(',')+','+limit+');');
+    report.compiledMethods.push('InstancedMesh.computeBoundingSphere');
   }
   return {changed:true,edits,header:headers.join('\n')+'\n',tail:'\n'+tails.join('\n')+'\n',report};
 }

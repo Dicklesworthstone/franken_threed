@@ -479,6 +479,18 @@ error before `init()`), `renderAsync()`, `compileAsync()`, `setAnimationLoop()`,
 color/alpha/depth, `autoClear*`, `toneMapping`,
 `toneMappingExposure`, `shadowMap.enabled`, `info`, `dispose()`.
 
+Native WebGPU requests the r186 compatibility feature level, power preference
+and current XR flag. On owned and supplied devices, `backend.compatibilityMode`
+follows the enabled `core-features-and-limits` feature. As in r186, the
+read-only renderer sample count becomes zero on a compatibility device. This
+affects direct canvas draws and the intermediate color target. Explicit render
+targets keep their own sample counts, and the WebGL route keeps its requested
+antialiasing. The XR flag alone does not implement XR presentation.
+
+`hasFeature()` requires completed initialization. The WebGPU backend exposes
+the timestamp API to the Inspector even if `timestamp-query` is unavailable.
+In that case initialization clears `trackTimestamp` and draws issue no queries.
+
 Native `resetState()` preserves the pinned initialization error and synchronously
 delegates to the owned WebGPU backend. That backend has no shared GL state cache,
 so resetting does not discard accepted requests, uniforms, resources or prepared

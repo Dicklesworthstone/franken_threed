@@ -52,9 +52,10 @@ export function subscribeGpuDeviceLoss(lost, fulfill, reject) {
 
 /** Issue one operation synchronously and pop all its device-wide scopes before
  * awaiting anything. Each report can independently reject via failOnError,
- * including while the operation or another report is still pending. */
-export function scopedGpuOperation(device, operation, failOnError) {
-  let value, depth = 0, issued = false;
+ * including while the operation or another report is still pending. Synchronous
+ * owners can require a thrown pop to prevent publication in this turn. */
+export function scopedGpuOperation(device, operation, failOnError, {throwOnPop = false} = {}) {
+  let value, depth = 0, issued = false, failedPop;
   const reports = [];
   try {
     device.pushErrorScope('out-of-memory'); depth++;
@@ -64,12 +65,16 @@ export function scopedGpuOperation(device, operation, failOnError) {
   } finally {
     while (depth-- > 0) {
       try { reports.push(Promise.resolve(device.popErrorScope())); }
-      catch (error) { reports.push(Promise.reject(error)); }
+      catch (error) {
+        if (throwOnPop) failedPop ??= {error};
+        else reports.push(Promise.reject(error));
+      }
     }
     // A synchronous failure must reach the submitter in this turn. Observe
     // any late rejections from the scopes we already opened in that case.
-    if (!issued) Promise.all(reports).catch(() => {});
+    if (!issued || failedPop) Promise.all(reports).catch(() => {});
   }
+  if (failedPop) throw failedPop.error;
   const checks = reports.map(report => report.then(error => {
     if (error) failOnError(error);
   }));

@@ -1621,7 +1621,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (resolvedPreset.isParity && options.hizCulling === true) {
     throw new RangeError("F3D_HIZ_CULL_PRESET: hizCulling requires a non-parity visualPreset");
   }
-  let rustDevice = false, rustEuler = false;
+  let rustDevice = false, rustEuler = false, rustInstanceBounds = false, rustActionSamples = false;
   if (options.specializeRustCore) {
     // Check our own binary before publication without evaluating the binding.
     // The renderer still checks the actual JS ABI at lazy initialization.
@@ -1631,6 +1631,12 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         const exports = WebAssembly.Module.exports(module);
         rustDevice = exports.some(e => e.kind === "function" && e.name === "f3d_request_device");
         rustEuler = exports.some(e => e.kind === "function" && e.name === "f3d_euler_quaternions_into");
+        rustActionSamples = Boolean(options.specializeNumeric) &&
+          (!enabledLibraryKernels || enabledLibraryKernels.has("animationActions")) &&
+          exports.some(e => e.kind === "function" && e.name === "f3d_action_samples_into");
+        rustInstanceBounds = Boolean(options.specializeNumeric) &&
+          (!enabledLibraryKernels || enabledLibraryKernels.has("instanceBounds")) &&
+          exports.some(e => e.kind === "function" && e.name === "f3d_instance_sphere_prefix");
       } catch (cause) {
         const binary = fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustWasmPackage.moduleUrl));
         throw new Error(`RUST_CORE_WASM_INVALID: ${binary} failed WebAssembly validation on the build host`, {cause});
@@ -1675,7 +1681,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
-      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl, rustDevice} : {}),
+      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl, rustDevice, rustInstanceBounds, rustActionSamples} : {}),
       visualPreset: resolvedPreset.name,
       forwardStudio,
       surfaceLighting: Boolean(surfaceLighting),
@@ -1836,6 +1842,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
           operation: "quaternion-from-host-half-angles", retainedMath: ["cos", "sin"],
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
+      ...(integrateRustCore && rustInstanceBounds && kernels?.geometryBounds?.modules.some(
+        m => m.compiledMethods?.includes("InstancedMesh.computeBoundingSphere")) ? {instanceBounds: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-math",
+          operation: "ordered-instance-sphere-prefix", fallback: "retained-js", accelerationClaim: false,
+        }} : {}),
       ...(integrateRustCore && cubes?.compiledBallLoops > 0 &&
         cubes.modules.some(m => m.compiledBallBatch) ? {marchingCubesFields: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
@@ -1846,6 +1857,11 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         ? {marchingCubesPolygonization: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
           operation: "guarded-live-grid-update", fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
+      ...(integrateRustCore && rustActionSamples && kernels?.animationInterpolants?.modules.some(m => m.actionSamples) ? {actionSamples: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-runtime-when-export-present",
+          operation: "shared-timeline-linear-vec3-and-quaternion", retainedMath: ["acos", "sin"],
+          fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
       ...(integrateRustCore && kernels?.skeletonUpdates?.compiledModules > 0 ? {skeletonPalettes: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-runtime-when-export-present",
@@ -2477,10 +2493,10 @@ const LIBRARY_KERNEL_TRIGGERS = [
   ["geometryTangents", /\bcomputeTangents\b/],
   ["geometryBounds", /\bcomputeBoundingSphere\b/],
   ["geometryTransforms", /\b(?:applyMatrix[34]|applyNormalMatrix|transformDirection|applyQuaternion|BufferGeometryUtils|mergeGeometries)\b/],
-  ["instancedMatrixUpdates", /\b(?:InstancedMesh|setMatrixAt|instanceMatrix)\b/],
   ["skeletonUpdates", /\b(?:Skeleton|SkinnedMesh|Bone|GLTFLoader|FBXLoader|ColladaLoader)\b/],
   ["skinnedBounds", /\bSkinnedMesh\b/],
-  ["animationInterpolants", /\b(?:AnimationMixer|AnimationClip|(?:Number|Vector|Color|Quaternion)?KeyframeTrack|(?:Linear|Cubic|Bezier|QuaternionLinear)?Interpolant|GLTFLoader|FBXLoader|USDZLoader)\b/],
+  ["animationInterpolants", /\b(?:AnimationAction|AnimationMixer|clipAction|AnimationClip|(?:Number|Vector|Color|Quaternion)?KeyframeTrack|(?:Linear|Cubic|Bezier|QuaternionLinear)?Interpolant|GLTFLoader|FBXLoader|USDZLoader)\b/],
+  ["animationActions", /\b(?:AnimationAction|AnimationMixer|clipAction)\b/],
   ["propertyMixers", /\b(?:AnimationMixer|PropertyMixer|KeyframeTrack|GLTFLoader|FBXLoader)\b/],
 ];
 
@@ -2497,7 +2513,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     "quaternionFlat",
   ]);
   let constructedNormals = false, indirectTransforms = false;
-  let boxScan = false, radiusScan = false;
+  let boxScan = false, radiusScan = false, instanceMesh = false;
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -2508,11 +2524,13 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
   for (const id of Object.keys(graph.modules || {})) {
     const requested = numericRuntimeModules.kernelForUrl(id);
     if (requested) enabled.add(requested);
-    // Euler dispatch only runs at rewritten loop sites. The graph has
+    // Update dispatch only runs at rewritten loop sites. The graph has
     // already run the emitter's matcher on each normalized source module.
     const mod = graph.modules[id];
     if (mod.analysis_complete === false || mod.update_candidates?.some(site => site.kind === "euler"))
       enabled.add("eulerUpdates");
+    if (mod.analysis_complete === false || mod.update_candidates?.some(site => site.kind === "instanced-matrix"))
+      enabled.add("instancedMatrixUpdates");
     if (!id.startsWith("file:") || MONOLITHIC_THREE_BUILD_RE.test(id)) continue;
     let source = "";
     try {
@@ -2520,6 +2538,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     } catch {
       continue;
     }
+    if (!instanceMesh && /\bInstancedMesh\b/.test(source)) instanceMesh = true;
     const control = hasOnlyControlVectorTransforms(graph.modules[id].content_hash);
     for (const [kernelName, pattern] of LIBRARY_KERNEL_TRIGGERS) {
       if (control && kernelName === "geometryTransforms") continue;
@@ -2594,6 +2613,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
   // A direct request in ANY module, including an adapter import, wins.
   // Instance updates also consume the Euler constructor and data witnesses.
   if (enabled.has("instancedMatrixUpdates")) enabled.add("eulerUpdates");
+  if (instanceMesh && enabled.has("geometryBounds")) enabled.add("instanceBounds");
   if ((boxScan || radiusScan) && !enabled.has("geometryBounds")) {
     enabled.add("geometryBounds");
     enabled.add(radiusScan ? "ordinaryRadiusOnly" : "boxBoundsOnly");
