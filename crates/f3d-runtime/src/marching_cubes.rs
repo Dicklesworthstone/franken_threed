@@ -301,6 +301,91 @@ pub fn f3d_marching_cubes_update_reset(
     js_sys::Float32Array::from(mesh.as_slice())
 }
 
+/// One synchronous ball batch followed immediately by its verified update.
+/// No Wasm view escapes. The caller releases this owner even on a guard miss.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub struct MarchingCubesStep {
+    size: u32,
+    field: Vec<f32>,
+    palette: Vec<f32>,
+}
+
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+impl MarchingCubesStep {
+    /// Consume the samples once. A second attempt fails the grid length check.
+    pub fn finish(
+        &mut self,
+        scratch: &[f32],
+        isolation: f64,
+        flat_shading: bool,
+        enable_uvs: bool,
+        max_polys: u32,
+        storage: js_sys::ArrayBuffer,
+    ) -> js_sys::Float32Array {
+        let colors = !self.palette.is_empty();
+        f3d_marching_cubes_update_reset(
+            core::mem::take(&mut self.field),
+            core::mem::take(&mut self.palette),
+            scratch,
+            self.size,
+            isolation,
+            flat_shading,
+            enable_uvs,
+            colors,
+            max_polys,
+            Some(storage),
+        )
+    }
+}
+
+/// Publish only the touched windows to private JS storage. Retain the exact
+/// grid allocations needed by the next polygonizer in this application.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn f3d_marching_cubes_begin_step(
+    field_len: u32,
+    palette_len: u32,
+    size: u32,
+    balls: &[f64],
+    planes: &[f64],
+    field_base: u32,
+    palette_base: u32,
+    max_iterations: u32,
+    storage: js_sys::ArrayBuffer,
+    colors: bool,
+) -> Result<MarchingCubesStep, wasm_bindgen::JsValue> {
+    let len = field_len.saturating_add(palette_len);
+    if len > storage.byte_length() / 4 {
+        return Err(wasm_bindgen::JsValue::from_str("field reply too small"));
+    }
+    let range = |base: u32, n| base as usize..base.saturating_add(n) as usize;
+    let samples = range(field_base, field_len);
+    let rgb = range(palette_base, palette_len);
+    let (field, palette) = f3d_scene::marching_cubes::marching_cubes_cleared_grid(
+        size,
+        balls,
+        planes,
+        samples.clone(),
+        rgb.clone(),
+        colors,
+        max_iterations,
+    )
+    .map_err(|error| wasm_bindgen::JsValue::from_str(&error.to_string()))?;
+    let reply = js_sys::Float32Array::new_with_byte_offset_and_length(&storage, 0, len);
+    reply.subarray(0, field_len).copy_from(&field[samples]);
+    reply
+        .subarray(field_len, len)
+        .copy_from(if colors { &palette[rgb] } else { &palette });
+    Ok(MarchingCubesStep {
+        size,
+        field,
+        palette: if colors { palette } else { Vec::new() },
+    })
+}
+
 /// Copy both completed windows into one private JS result without first
 /// concatenating them in linear memory. No public grid is touched here.
 #[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
