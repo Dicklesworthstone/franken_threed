@@ -14,7 +14,7 @@ async function fixture(t, options = {}, initialize = true) {
   const device = geometryDevice(), events = [], textures = [];
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxTextureDimension3D: 256, maxTextureArrayLayers: 256,
     maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
-  device.features = new Set(['float32-filterable', 'float32-blendable']);
+  device.features = new Set(['core-features-and-limits', 'float32-filterable', 'float32-blendable']);
   device.createTexture = descriptor => {
     const width = descriptor.size.width ?? descriptor.size[0], height = descriptor.size.height ?? descriptor.size[1];
     const texture = {dimension: '2d', sampleCount: 1, mipLevelCount: 1, ...descriptor, width, height,
@@ -118,6 +118,71 @@ test('ordinary target color versions and implicit depth follow pinned Inspector 
     renderer.setRenderTarget(null);
     reference.dispose(); target.dispose();
   }
+});
+
+test('native color and owned depth follow r186 versions across sample changes, resize and reuse', async t => {
+  const f = await fixture(t), {renderer, scene, camera} = f;
+  const mesh = f.mesh(new THREE.MeshBasicNodeMaterial());
+  const info = new SourceInfo();
+  const textures = new SourceTextures({}, {createTexture() {}, destroyTexture() {}, delete() {}}, info);
+  const snapshot = (info, rt) => [
+    info.memory.renderTargets, info.memory.textures, info.memory.texturesSize,
+    ...[...rt.textures, rt.depthTexture].map(image => [image.version, image.source.version,
+      image.image.width, image.image.height, image.image.depth, image.isArrayTexture, info.memoryMap.get(image)]),
+  ];
+  for (const kind of ['float', 'u16', 'stencil', 'disabled', 'mrt']) {
+    const make = () => {
+      const depthTexture = new THREE.DepthTexture(2, 3, kind === 'u16' ? THREE.UnsignedShortType
+        : kind === 'stencil' ? THREE.UnsignedInt248Type : THREE.FloatType);
+      if (kind === 'stencil') depthTexture.format = THREE.DepthStencilFormat;
+      return new THREE.RenderTarget(8, 8, {depthTexture, stencilBuffer: kind === 'stencil',
+        depthBuffer: kind !== 'disabled', count: kind === 'mrt' ? 2 : 1});
+    };
+    const reference = make(), target = make();
+    t.after(() => { reference.dispose(); target.dispose(); });
+    let before, during;
+    scene.onBeforeRender = () => { before = snapshot(renderer.info, target); };
+    mesh.onBeforeRender = () => { during = snapshot(renderer.info, target); };
+    for (const samples of [0, 1, 2, 3, 4, 8, 8, 0]) {
+      reference.samples = target.samples = samples;
+      renderer.setRenderTarget(target);
+      const initial = snapshot(info, reference);
+      assert.deepEqual(snapshot(renderer.info, target), initial, `${kind} selection ${samples}`);
+      textures.updateRenderTarget(reference);
+      if (kind === 'float') {
+        renderer.render(scene, camera);
+        assert.deepEqual(before, initial);
+        assert.deepEqual(during, snapshot(info, reference));
+        await renderer.waitForGPU();
+      } else renderer.initRenderTarget(target);
+      assert.deepEqual(snapshot(renderer.info, target), snapshot(info, reference), `${kind} update ${samples}`);
+    }
+    renderer.setRenderTarget(null);
+    for (const phase of ['resize', 'dispose', 'reuse', 'dispose']) {
+      if (phase === 'resize') for (const rt of [reference, target]) rt.setSize(12, 8);
+      if (phase === 'dispose') { reference.dispose(); target.dispose(); }
+      else { textures.updateRenderTarget(reference); renderer.initRenderTarget(target); }
+      assert.deepEqual(snapshot(renderer.info, target), snapshot(info, reference), `${kind} ${phase}`);
+    }
+  }
+});
+
+test('a native depth borrower only publishes and releases its own color', async t => {
+  const {renderer} = await fixture(t);
+  const depthTexture = new THREE.DepthTexture(8, 8, THREE.UnsignedShortType);
+  const owner = new THREE.RenderTarget(8, 8, {depthTexture});
+  const borrower = new THREE.RenderTarget(8, 8, {depthTexture});
+  t.after(() => { borrower.dispose(); owner.dispose(); });
+  const {memory, memoryMap} = renderer.info;
+  renderer.initRenderTarget(owner);
+  const state = () => [memory.renderTargets, memory.textures, memory.texturesSize, memoryMap.get(depthTexture), depthTexture.version];
+  assert.deepEqual(state(), [1, 2, 384, 128, 2]);
+  renderer.initRenderTarget(borrower);
+  assert.deepEqual(state(), [2, 3, 640, 128, 2]);
+  borrower.dispose();
+  assert.deepEqual(state(), [1, 2, 384, 128, 2]);
+  owner.dispose();
+  assert.deepEqual(state(), [0, 0, 0, undefined, 2]);
 });
 
 test('cold public canvas copy stays between producer and sampled consumer', async t => {
@@ -565,9 +630,12 @@ test('mip depth snapshots reject base-sized destinations before capturing a copy
   assert.equal(renderer._getSampledTextureInputs().diagnostics.depth?.bindings ?? 0, 0);
 });
 
-for (const [samples, stencil] of [[0, false], [4, false], [4, true]])
-test(`public converted canvas depth copies retain scene samples and aspects (${samples || 1}, stencil=${stencil})`, async t => {
-  const f = await fixture(t, {samples, stencil}), {renderer, scene, camera, canvas} = f;
+for (const [samples, stencil, expected, core = true] of [[0, false, 1], [2, false, 1], [4, false, 4], [4, true, 4], [8, true, 4], [8, false, 1, false]])
+test(`public converted canvas depth copies retain scene samples and aspects (${samples}, stencil=${stencil}, core=${core})`, async t => {
+  const f = await fixture(t, {samples, stencil}, false), {renderer, scene, camera, canvas} = f;
+  if (!core) f.device.features.delete('core-features-and-limits');
+  await renderer.init();
+  assert.equal(renderer.samples, core ? samples : 0);
   f.mesh(new THREE.MeshBasicMaterial()); await renderer.renderAsync(scene, camera);
   const depth = new THREE.DepthTexture(16, 16, stencil ? THREE.UnsignedInt248Type : THREE.UnsignedIntType);
   if (stencil) depth.format = THREE.DepthStencilFormat;
@@ -581,8 +649,8 @@ test(`public converted canvas depth copies retain scene samples and aspects (${s
   const [copy] = copies(f.events); assert.ok(copy, 'prepared copies submit synchronously');
   const producer = f.events.find(event => event.draws.some(draw => draw.indexed));
   assert.equal(copy.source.texture, producer.desc.depthStencilAttachment.view.texture);
-  assert.equal(copy.source.texture.sampleCount, samples || 1);
-  assert.equal(copy.destination.texture.sampleCount, samples || 1);
+  assert.equal(copy.source.texture.sampleCount, expected);
+  assert.equal(copy.destination.texture.sampleCount, expected);
   assert.equal(copy.destination.texture.format, stencil ? 'depth24plus-stencil8' : 'depth24plus');
   assert.equal(depth.type, stencil ? THREE.UnsignedInt248Type : THREE.UnsignedIntType);
   assert.equal(canvas.acquisitions, acquired, 'scene depth copies never acquire the presentation texture');

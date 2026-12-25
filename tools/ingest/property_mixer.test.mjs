@@ -248,6 +248,40 @@ test('binding method lookup, reentry and thrown callbacks observe all published 
   }
 });
 
+test('unit-weight apply uses the source comparison and sees changes from earlier bindings',()=>{
+  for(const {api}of fixtures){
+    const before=api.diagnostics(api.PropertyMixer);
+    const run=T=>{
+      const first=direct(T),next=direct(T,4,'quaternion'),log=[];
+      first.mixer.cumulativeWeight=next.mixer.cumulativeWeight=1;
+      first.mixer.buffer.set([1,2,3],3);
+      next.mixer.buffer.set([0,.6,0,.8],4);
+      next.mixer.buffer.set([0,0,0,1],12);
+      Object.defineProperty(first.binding,'setValue',{get(){
+        log.push([first.mixer.cumulativeWeight,first.mixer.cumulativeWeightAdditive]);
+        return function(buffer,offset){
+          log.push([this===first.binding,buffer===first.mixer.buffer,offset]);
+          next.mixer.cumulativeWeight=.25;
+          next.mixer.apply(0);
+          throw Error('after nested blend');
+        };
+      }});
+      assert.throws(()=>first.mixer.apply(0),/after nested blend/);
+      next.mixer.cumulativeWeight=1;
+      next.mixer.buffer.copyWithin(8,4,8);
+      next.mixer.apply(1); // equal accumulators must skip the setter
+      return {first,next,log};
+    };
+    const a=run(api),b=run(reference);
+    same(a.first,b.first);same(a.next,b.next);
+    assert.deepEqual(a.log,b.log);assert.equal(a.next.writes.length,1);
+    const after=api.diagnostics(api.PropertyMixer);
+    assert.equal(after.directApplyCalls-before.directApplyCalls,2);
+    assert.equal(after.operations.apply-before.operations.apply,1);
+    assert.equal(after.fallbackCalls,before.fallbackCalls);
+  }
+});
+
 test('shared, resized, differently typed, nonnumeric and exceptional buffers keep their source path',()=>{
   for(const {api}of fixtures)for(const mode of ['shared','resizable','f32','array','nan','infinity','readonly']) {
     const pair=[direct(api),direct(reference)],errors=[];
@@ -364,7 +398,7 @@ test('application builds report all three kernels and remain executable without 
     mixer.buffer.set([2,4,6]);mixer.accumulate(0,.5);mixer.accumulateAdditive(.25);mixer.apply(0);export const result=values;`;
   fs.writeFileSync(entry,source);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric') && name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.equal(report.libraryKernels.propertyMixers.compiledModules,1);
   const actual=await import(pathToFileURL(path.join(out,built.entryFiles[0])));
   assert.deepEqual(actual.result,[[1.5,3,4.5]]);

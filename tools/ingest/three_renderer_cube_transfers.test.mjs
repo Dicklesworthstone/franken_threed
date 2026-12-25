@@ -15,6 +15,82 @@ const counts = (f, requests, bytes = 0) => {
 };
 const faceError = error => error.code?.endsWith('_FACE');
 
+for (const depth of [false, true]) test(`one queue completion per submitted ${depth ? 'depth' : 'color'} copy across both owners`, async t => {
+  const f = setup(t), r = f.renderer, a = target({cube: false}), b = target({cube: false});
+  r._device = f.device;
+  seedDepth(f, a); seedDepth(f, b);
+  const copy = options => depth ? r.copyRenderTargetDepthPixelsAsync(a, b, options) : r.copyRenderTargetPixelsAsync(a, b, options);
+  const first = deferred(), second = deferred();
+  let gate = first, calls = 0;
+  f.device.queue.onSubmittedWorkDone = () => { calls++; return gate.promise; };
+  const before = copy();
+  gate = second;
+  const after = copy();
+  assert.equal(calls, 2);
+  counts(f, 2);
+  first.resolve();
+  await before;
+  counts(f, 1);
+  if (depth) assert.deepEqual(f.buffers.map(b => b.destroyCount), [1, 0]);
+  second.resolve();
+  await after;
+  counts(f, 0);
+  if (depth) assert.deepEqual(f.buffers.map(b => b.destroyCount), [1, 1]);
+  assert.equal(await copy({width: 0}), false);
+  assert.equal(calls, 2, 'empty regions never submitted work');
+});
+
+test('depth copies through two borrowed attachments wait for the native write after the alias is accepted', async t => {
+  const f = setup(t), a = target({cube: false}), b = target({cube: false});
+  f.renderer._device = f.device;
+  const alias = target({cube: false}), other = target({cube: false});
+  alias.depthTexture = a.depthTexture;
+  other.depthTexture = b.depthTexture;
+  seedDepth(f, a); seedDepth(f, b);
+  const gate = deferred();
+  f.control.fence = gate.promise;
+  const pending = f.renderer.copyRenderTargetDepthPixelsAsync(alias, other);
+  await flush();
+  counts(f, 1);
+  assert.equal(f.buffers.at(-1).destroyCount, 0);
+  gate.reject(Error('depth completion failed'));
+  await assert.rejects(pending, /depth completion failed/);
+  counts(f, 0);
+  assert.equal(f.buffers.at(-1).destroyCount, 1);
+});
+
+for (const fault of ['group', 'finish', 'fence']) test(`native notification fails or is unnecessary after ${fault} failure`, async t => {
+  const f = setup(t), a = target(), b = target();
+  f.renderer._device = f.device;
+  seedDepth(f, a); seedDepth(f, b);
+  let writes = 0, calls = 0;
+  const {writeBuffer, onSubmittedWorkDone} = f.device.queue;
+  f.device.queue.writeBuffer = (...args) => { writes++; writeBuffer(...args); };
+  f.device.queue.onSubmittedWorkDone = () => { calls++; return onSubmittedWorkDone(); };
+  f.control.fault = fault;
+  await assert.rejects(f.renderer.copyRenderTargetDepthPixelsAsync(a, b, {sourceFace: 1, face: 2}), new RegExp('injected ' + fault));
+  await flush();
+  counts(f, 0);
+  const issued = Number(fault === 'fence');
+  assert.deepEqual([writes, f.submissions.length, calls], [issued, issued, issued]);
+  assert.equal(f.buffers.at(-1).destroyCount, 1);
+});
+
+test('submitted depth cancellation releases public leases but not the pending uniform', async t => {
+  const f = setup(t), a = target(), b = target(), signal = new AbortController(), gate = deferred();
+  f.renderer._device = f.device;
+  f.control.fence = gate.promise;
+  const pending = f.renderer.copyRenderTargetDepthPixelsAsync(a, b, {sourceFace: 0, face: 3, signal: signal.signal});
+  signal.abort(Error('cancel after issue'));
+  await assert.rejects(pending, /cancel after issue/);
+  counts(f, 0);
+  assert.equal(f.submissions.length, 1);
+  assert.equal(f.buffers.at(-1).destroyCount, 0);
+  gate.resolve();
+  await flush();
+  assert.equal(f.buffers.at(-1).destroyCount, 1);
+});
+
 for (const flipY of [false, true]) test(`six cube color faces upload/read through both owners; flipY=${flipY}`, async t => {
   const f = setup(t, {flipY}), source = target(), r = f.renderer;
   assert.equal(source.texture.renderTarget, null, 'preserve pinned CubeRenderTarget color ownership');

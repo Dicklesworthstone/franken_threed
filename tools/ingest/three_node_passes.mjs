@@ -189,13 +189,15 @@ export function inspectThreeMRT(three, renderer, material = null) {
       textures.length > (renderer._device?.limits?.maxColorAttachments ?? 8))
     fail('MRT outputs require a bounded source color attachment array', 'MRT');
   const nodes = [mrt, materialMRT].filter(Boolean), source = three.MRTNode?.prototype;
+  const independentBlends = renderer.backend?.compatibilityMode !== true;
   const signatures = nodes.map(node => {
     if (!source || Object.getPrototypeOf(node) !== source ||
-        ['setup', 'merge', 'has', 'get', 'getBlendMode', 'getClearColor'].some(key => node[key] !== source[key]))
+        independentBlends && node.getBlendMode !== source.getBlendMode ||
+        ['setup', 'merge', 'has', 'get', 'getClearColor'].some(key => node[key] !== source[key]))
       fail('Native MRT contexts require the pinned source MRTNode', 'MRT');
     if (!node.outputNodes || Object.values(node.outputNodes).some(value => value?.isNode !== true))
       fail('Native MRT output values must be source nodes', 'MRT');
-    const blends = textures.map(texture => {
+    const blends = !independentBlends ? null : textures.map(texture => {
       const mode = node.getBlendMode(texture.name);
       if (!(mode instanceof three.BlendMode) || Object.getPrototypeOf(mode) !== three.BlendMode.prototype)
         fail('Native MRT blending requires source BlendMode values', 'MRT');
@@ -294,7 +296,8 @@ export function inspectThreeNativePass(three, renderer, node) {
   }
   if (Object.keys(node._previousTextureNodes).some(name => node._previousTextures[name] === undefined))
     fail('Native color histories require their source previous textures');
-  inspectThreeMRT(three, {getRenderTarget: () => node.renderTarget, getMRT: () => node._mrt, _device: renderer._device});
+  inspectThreeMRT(three, {getRenderTarget: () => node.renderTarget, getMRT: () => node._mrt,
+    _device: renderer._device, backend: renderer.backend});
   inspectThreeLightingContext(three, node.contextNode, 'PASS');
   if (renderer.xr?.isPresenting)
     fail('Native scene passes do not yet admit XR output');

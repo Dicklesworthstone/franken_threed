@@ -15,7 +15,7 @@ import {captureComputeAttributeView, refreshComputeAttributeView} from './gpu_co
 import {copyComputeBufferToTarget} from './gpu_compute_texture_copy.mjs';
 import {createThreeStorageTextures, inspectThreeStorageTexture} from './three_storage_textures.mjs';
 import {createGpuThreeTextures} from './three_textures.mjs';
-import {createThreeComputeTextures} from './three_compute_textures.mjs';
+import {createThreeComputeTextures, nativeShaderTextureLayout} from './three_compute_textures.mjs';
 import {createThreeComputeTargets} from './three_compute_targets.mjs';
 import {createThreeFramebufferTextures} from './three_framebuffer_textures.mjs';
 import {createThreeDepthTextures} from './three_depth_textures.mjs';
@@ -414,11 +414,9 @@ function createThreeCompute(renderer, three) {
         binding.textureNode?.isSampleCompare?.() === true && renderer.hasCompatibility(three.Compatibility.TEXTURE_COMPARE),
       store: binding.store, access: binding.access, mipLevel: binding.mipLevel};
   }
-  function captureTexture(binding, resources = null, validateSelection = null) {
-    const selection = textureBinding(binding);
-    validateSelection?.(selection.texture);
-    resources?.push(selection.texture);
-    return textureOwner.captureBinding(selection);
+  function shaderLayout(selection, layout) {
+    const texture = nativeShaderTextureLayout(renderer, selection.texture, layout.texture);
+    return texture === layout.texture ? layout : {...layout, texture};
   }
   function textureLayout(binding) {
     const selection = textureBinding(binding);
@@ -427,7 +425,7 @@ function createThreeCompute(renderer, three) {
     // capture follows later and must preserve the same accepted residency.
     assertThreeNativeComputeOutsideCapture(renderer, [selection.texture], null,
       texture => textureOwner.storageIdentityOf?.(texture) ?? null);
-    return textureOwner.layoutOf(selection);
+    return shaderLayout(selection, textureOwner.layoutOf(selection));
   }
   function textureSignature(groups) {
     return JSON.stringify(groups.map(group => group.bindings.map(binding =>
@@ -520,10 +518,13 @@ function createThreeCompute(renderer, three) {
           binding.update?.();
           // A binding update can retarget or resize its source. Recheck before
           // the texture owner may retire any earlier draw's captured residency.
-          const texture = captureTexture(binding, acceptedResources, parentCapture ? selected =>
-            assertThreeNativeComputeOutsideCapture(renderer, [selected], storageUploadIdentity, storageTextureIdentity) : null);
+          const selection = textureBinding(binding);
+          if (parentCapture) assertThreeNativeComputeOutsideCapture(renderer, [selection.texture], storageUploadIdentity, storageTextureIdentity);
+          acceptedResources?.push(selection.texture);
+          const texture = textureOwner.captureBinding(selection);
           textureUses.push(texture);
-          return {binding: slot, texture, layout: {binding: slot, visibility: 4, ...textureOwner.layout(texture)}};
+          const layout = shaderLayout(selection, textureOwner.layout(texture));
+          return {binding: slot, texture, layout: {binding: slot, visibility: 4, ...layout}};
         }
         let record;
         if (binding.isStorageBuffer) {

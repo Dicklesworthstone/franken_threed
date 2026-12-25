@@ -20,6 +20,23 @@ test('native depth24plus, depth32float and packed depth/stencil retain scalar de
     await r.renderer.waitForGPU(); r.renderer.dispose();
   }
 });
+test('compatibility mode captures each depth load layout before a pending comparison change', async () => {
+  const r = await rig(), target = depthTarget(), depth = target.depthTexture;
+  r.renderer.backend = r.renderer._backend;
+  r.renderer.backend.compatibilityMode = true;
+  r.renderer.produce(target, 0, .25);
+  const node = kernel([sampled(depth)]);
+  r.renderer._preparing = true;
+  const first = r.renderer.computeAsync(node);
+  depth.compareFunction = THREE.LessEqualCompare;
+  const second = r.renderer.computeAsync(node);
+  await r.renderer.flush(); await Promise.all([first, second]);
+  const calls = dispatches(r);
+  assert.deepEqual(calls.map(e => e[1].bindGroupLayouts[0].entries[0].texture.sampleType), ['unfilterable-float', 'depth']);
+  assert.equal(calls[0][2][0].entries[0].resource, calls[1][2][0].entries[0].resource);
+  assert.equal(r.builds, 2);
+  r.renderer.dispose();
+});
 test('one compute dispatch reads both attachments of the same source target under one native guard', async () => {
   const r = await rig(), target = depthTarget(); r.renderer.produce(target, 11, 0.75);
   r.renderer.compute(kernel([sampled(target.depthTexture), sampled(target.texture), sampler(target.depthTexture), sampled(target.depthTexture)]));

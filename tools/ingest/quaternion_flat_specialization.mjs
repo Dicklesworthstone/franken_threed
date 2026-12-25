@@ -85,7 +85,7 @@ export function specializeQuaternionFlat(source,{runtimeModule,maxMemoryPages=20
   }));
   return {changed:true,edits,
     header:`import {createQuaternionFlatDispatch as ${create},tryQuaternionFlat as ${attempt}} from ${JSON.stringify(runtimeModule)};var ${token};\n`,
-    tail:`\nfunction ${prepare}(src0,src1,t,${derived.values}) {const srcOffset0=0,srcOffset1=0;${derived.prepareBody}\n}\n`+
+    tail:`\nfunction ${prepare}(src0,src1,t,${derived.values},srcOffset0=0,srcOffset1=0) {${derived.prepareBody}\n}\n`+
       `${token}=${create}(Quaternion,${JSON.stringify(variants)},${prepare},()=>Math);\n`,
     report:{sourceBlob:sourceBlob(source),upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',
       role,compiledMethods:Object.keys(variants),sourceDerived:true,retainedMath:['acos','sin'],

@@ -97,8 +97,8 @@ function deviceEventsFixture() {
   device.destroy = () => { destroyed++; loss.resolve({reason: 'destroyed', message: ''}); };
   return {device, loss, destroyed: () => destroyed};
 }
-async function sourceDeviceEvents(t, fixture) {
-  const source = new T.WebGPURenderer({canvas: canvasFixture().canvas, device: fixture.device});
+async function sourceDeviceEvents(t, fixture, options = {}) {
+  const source = new T.WebGPURenderer({canvas: canvasFixture().canvas, device: fixture.device, ...options});
   // The actual pinned backend wires its events without needing source render
   // managers or rasterization. GPU objects are the same recording boundary.
   await source.backend.init(source);
@@ -108,6 +108,108 @@ async function sourceDeviceEvents(t, fixture) {
   });
   return source;
 }
+
+for (const core of [true, false])
+test(`native device features match r186 canvas and target sample selection (core=${core})`, async t => {
+  const reference = deviceEventsFixture(), {device} = deviceEventsFixture();
+  if (!core) for (const d of [reference.device, device]) d.features.clear();
+  const options = {antialias: true, trackTimestamp: true};
+  const source = await sourceDeviceEvents(t, reference, options);
+  const renderer = new WebGPURenderer({canvas: canvasFixture().canvas, device, ...options});
+  const target = new T.RenderTarget(32, 32, {samples: 4});
+  t.after(async () => { target.dispose(); await renderer.dispose(); });
+  const backend = renderer.backend;
+  assert.equal(backend.device, null);
+  assert.equal(backend.compatibilityMode, null);
+  assert.equal(renderer.samples, 4);
+  assert.throws(() => { renderer.samples = 1; }, TypeError);
+  await renderer.init();
+  assert.equal(backend.device, device, 'a previously observed backend receives its device without another lookup');
+  assert.equal(backend, renderer.backend);
+  assert.equal(backend.compatibilityMode, source.backend.compatibilityMode);
+  assert.equal(renderer.backend.trackTimestamp, source.backend.trackTimestamp);
+  assert.equal(renderer.backend.hasTimestamp, source.backend.hasTimestamp);
+  assert.equal(renderer.samples, source.samples);
+  const {scene, camera} = sceneFixture();
+  for (const colorSpace of [T.SRGBColorSpace, T.LinearSRGBColorSpace]) {
+    source.outputColorSpace = renderer.outputColorSpace = colorSpace;
+    assert.equal(renderer.currentSamples, source.currentSamples);
+    device.passes.length = 0;
+    await renderer.renderAsync(scene, camera);
+    const pass = device.passes.find(p => p.desc.depthStencilAttachment && p.draws.length);
+    const expected = source.backend.utils.getSampleCount(source.samples);
+    assert.equal(pass.desc.depthStencilAttachment.view.attachment.sampleCount, expected);
+    assert.equal(pass.draws[0].pipeline.multisample.count, expected);
+    assert.equal(!!pass.desc.colorAttachments[0].resolveTarget, expected === 4);
+  }
+  renderer.setRenderTarget(target);
+  assert.equal(renderer.currentSamples, target.samples);
+  await renderer.renderAsync(scene, camera);
+  assert.equal(device.passes.at(-1).desc.depthStencilAttachment.view.attachment.sampleCount, 4);
+});
+
+for (const samples of [2, 3, 8])
+test(`native canvas conversion and explicit targets follow r186 sample mapping (${samples})`, async t => {
+  const source = await sourceDeviceEvents(t, deviceEventsFixture(), {samples});
+  const {device} = deviceEventsFixture();
+  const renderer = new WebGPURenderer({canvas: canvasFixture().canvas, device, samples});
+  const target = new T.RenderTarget(16, 8, {samples, storeMultisampledDepthBuffer: false});
+  t.after(async () => { target.dispose(); await renderer.dispose(); });
+  await renderer.init();
+  const {scene, camera} = sceneFixture(), expected = source.backend.utils.getSampleCount(samples);
+  assert.equal(renderer.backend.utils.getSampleCount(samples), expected);
+  for (const output of [null, target]) {
+    device.passes.length = 0;
+    renderer.setRenderTarget(output);
+    await renderer.renderAsync(scene, camera);
+    assert.equal(renderer.samples, samples);
+    assert.equal(renderer.currentSamples, output ? samples : 0);
+    const pass = privatePasses(device)[0];
+    assert.equal(pass.desc.colorAttachments[0].view.attachment.sampleCount, expected);
+    assert.equal(!!pass.desc.colorAttachments[0].resolveTarget, expected === 4);
+    assert.equal(pass.desc.depthStencilAttachment.view.attachment.sampleCount, expected);
+    assert.equal(pass.draws[0].pipeline.multisample.count, expected);
+    if (output) assert.equal(pass.desc.depthStencilAttachment.depthStoreOp, 'discard');
+    else assert.equal(canvasPasses(device).length, 1);
+  }
+  for (const type of [T.FloatType, T.UnsignedIntType]) {
+    const integer = type === T.UnsignedIntType;
+    const output = new T.RenderTarget(4, 4, {samples, type, format: integer ? T.RedIntegerFormat : T.RGBAFormat});
+    t.after(() => output.dispose());
+    if (expected === 4) assert.throws(() => renderer.setRenderTarget(output), {code: 'THREE_TARGET_UNSUPPORTED'});
+    else assert.doesNotThrow(() => renderer.setRenderTarget(output));
+  }
+});
+
+test('native adapter requests r186 compatibility and XR options while WebGL preserves its profile', async t => {
+  for (const native of [true, false]) {
+    const requests = [], {device} = deviceEventsFixture();
+    device.features.clear();
+    const gpu = {async requestAdapter(options) {
+      requests.push(options);
+      return {features: new Set(['texture-compression-bc']), requestDevice: async () => device};
+    }};
+    const Renderer = (native ? createWebGPURendererClass : createWebGLRendererClass)(T, {gpu});
+    const renderer = new Renderer({canvas: canvasFixture().canvas, powerPreference: 'low-power', antialias: true});
+    t.after(() => renderer.dispose());
+    if (native) renderer.xr.enabled = true;
+    await renderer.init();
+    assert.deepEqual(requests, [{powerPreference: 'low-power', ...(native ? {featureLevel: 'compatibility', xrCompatible: true} : {})}]);
+    assert.equal(renderer.samples, native ? 0 : 4);
+    assert.equal(renderer.hasFeature('texture-compression-bc'), false, 'adapter support is not an enabled device feature');
+  }
+});
+
+test('native hasFeature preserves the r186 initialization guard', async t => {
+  const {renderer} = await create();
+  t.after(() => renderer.dispose());
+  const query = () => renderer.hasFeature('timestamp-query');
+  assert.throws(query, /\.hasFeature\(\) called before the backend is initialized/);
+  const pending = renderer.init();
+  assert.throws(query, /\.hasFeature\(\) called before the backend is initialized/);
+  await pending;
+  assert.equal(query(), false);
+});
 
 test('source construction surface: render before init throws the source error', async () => {
   const {renderer, canvas} = await create();
@@ -639,7 +741,7 @@ test('unsupported source content surfaces as an explicit error instead of a sile
   assert.throws(() => renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_MATERIAL'});
   f.mesh.material = f.material;
   renderer.setRenderTarget(null);
-  assert.throws(() => renderer.setRenderTarget(new T.RenderTarget(4, 4, {samples: 2})), {code: 'THREE_TARGET_UNSUPPORTED'});
+  assert.throws(() => renderer.setRenderTarget(new T.RenderTarget(4, 4, {samples: -1})), {code: 'THREE_TARGET_UNSUPPORTED'});
   renderer.outputColorSpace = T.DisplayP3ColorSpace;
   assert.throws(() => renderer.render(f.scene, f.camera), F3DRendererError);
   renderer.dispose();

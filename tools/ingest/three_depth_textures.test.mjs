@@ -20,6 +20,21 @@ function fixture(t, options = {}) {
   return {...f, owner, use};
 }
 
+test('detached depth preserves the caller scope when the second push fails', async t => {
+  const f = fixture(t), marker = Error('depth scope failed'), push = f.device.pushErrorScope;
+  const token = f.owner.captureBinding(sampled(new T.DepthTexture(2, 2)));
+  push('internal');
+  f.device.pushErrorScope = filter => {
+    if (filter === 'validation') throw marker;
+    push(filter);
+  };
+  assert.throws(() => f.use([token]), error => error === marker);
+  assert.deepEqual(f.scopes, ['internal']);
+  await assert.rejects(f.owner.whenIdle(), error => error === marker);
+  assert.equal(f.textures.length, 0);
+  assert.equal(f.owner.diagnostics.bytes, 0);
+});
+
 test('depth compilation validation excludes in-flight GPU fences and reports delayed native errors', async t => {
   const f = fixture(t), validation = deferred(), completion = deferred(), texture = new T.DepthTexture(2, 2);
   const pop = f.device.popErrorScope; let held = false;

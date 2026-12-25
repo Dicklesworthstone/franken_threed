@@ -37,6 +37,11 @@ export function quaternionFlatMethodsIntact(Class) {
   return !!record && data(Class,'slerpFlat')===record.methods.slerpFlat &&
     data(Class,'multiplyQuaternionsFlat')===record.methods.multiplyQuaternionsFlat;
 }
+/** The generated helper evaluates just the pinned acos/sin expressions. */
+export function quaternionFlatPreparation(Class) {
+  const record=apply(get,classes,[Class]);
+  return record&&quaternionFlatMethodsIntact(Class)&&platform(record,true)?record.prepare:null;
+}
 function platform(record,slerp) {
   if(!nativeWasm || !matrixNumericPlatformIntact())return false;
   if(!slerp)return true;

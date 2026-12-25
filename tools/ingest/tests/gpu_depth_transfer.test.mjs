@@ -48,12 +48,14 @@ test('planner rejects unsafe options, unsupported profiles and implicit precisio
 for (const depthFormat of ['depth16unorm', 'depth24plus', 'depth32float', 'depth24plus-stencil8', 'depth32float-stencil8']) {
   test(`native ${depthFormat} copy submits depth-only pass and preserves untouched regions`, async () => {
     const f = depthDevice(), {source, destination, a, b} = targets(f, {depthFormat}, {depthFormat});
-    const color = f.textures.find(texture => texture.label === 'Offscreen render target color');
-    color.data.fill(0.4); const savedColor = color.data.slice(), before = b.data.slice();
+    let savedColor;
+    destination.withTexture(color => { color.data.fill(0.4); savedColor = color.data.slice(); });
+    const before = b.data.slice();
     assert.equal(destination.copyDepthFrom(source, {sourceX: 1, sourceY: 1, x: 0, y: 0, width: 2, height: 1}), true);
     assert.equal(f.submissions.length, 1, 'submission happens before any await');
     assert.equal(b.data[0], a.data[5]); assert.equal(b.data[1], a.data[6]);
-    assert.deepEqual(b.data.slice(2), before.slice(2)); assert.deepEqual(color.data, savedColor);
+    assert.deepEqual(b.data.slice(2), before.slice(2));
+    destination.withTexture(color => assert.deepEqual(color.data, savedColor));
     assert.ok(b.stencil.every(value => value === 93));
     const pass = f.submissions[0][0][0], pipeline = pass.pipeline.desc;
     assert.deepEqual(pass.desc.colorAttachments, []); assert.deepEqual(pipeline.fragment.targets, []);

@@ -272,7 +272,7 @@ test('a compiled application emits the quaternion report and keeps full executio
     'const mixer=new AnimationMixer(root);mixer.clipAction(clip).play();mixer.update(0.37);export const result=root.quaternion.toArray();');
   const built=await buildApplication(entry,outDir,{specializeNumeric:true});
   // The emitted report is authoritative across the CLI and application API.
-  const reportFile=fs.readdirSync(outDir).find(name=>name.includes('numeric') && name.endsWith('.json'));
+  const reportFile=built.numericSpecialization.reportFile;
   assert.ok(reportFile);const emitted=JSON.parse(fs.readFileSync(path.join(outDir,reportFile),'utf8'));
   assert.equal(emitted.libraryKernels.quaternionFlat.compiledModules,1);
   const builtEntry=pathToFileURL(path.join(outDir,built.entryFiles[0])).href;

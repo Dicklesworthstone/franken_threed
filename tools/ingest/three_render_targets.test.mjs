@@ -144,12 +144,46 @@ test('global allocation budget includes sampling replicas and remains retryable'
   owner.dispose();
 });
 
+test('native target sample edits reset storage even when hardware counts match', async t => {
+  const {owner, target} = fixture({flipY: false});
+  t.after(() => owner.dispose());
+  let prior = owner.capture(target);
+  target.samples = 1;
+  assert.equal(owner.capture(target), prior, 'zero and one share the initial source allocation');
+  for (const samples of [2, 3, 4, 8, 2]) {
+    target.samples = samples;
+    assert.throws(() => owner.assertCurrent(prior), {code: 'THREE_TARGET_STALE'});
+    const entry = owner.capture(target), actual = samples >= 4 ? 4 : 1;
+    assert.notEqual(entry, prior);
+    assert.equal(entry.shape.sampleCount, actual);
+    assert.equal(entry.shape.bytes, 4 * 2 * 4 * (actual === 4 ? 9 : 2));
+    owner.render(entry, frame => {
+      assert.equal(frame.colorView.texture.sampleCount, actual);
+      assert.equal(!!frame.resolveTarget, actual === 4);
+    });
+    assert.equal(owner.capture(target), entry);
+    await owner.whenIdle();
+    assert.equal(owner.allocatedBytes, entry.shape.bytes);
+    prior = entry;
+  }
+});
+
+test('WebGL targets keep their own sample admission before allocation', t => {
+  const {owner, target, calls} = fixture();
+  t.after(() => owner.dispose());
+  for (const samples of [2, 3, 8]) {
+    target.samples = samples;
+    assert.throws(() => owner.capture(target), {code: 'THREE_TARGET_UNSUPPORTED'});
+  }
+  assert.equal(calls.textures.length, 0);
+});
+
 test('allocation-free feedback/format refusals and bounded target count', () => {
   const {owner, target, calls} = fixture({maxTargets: 1});
   assert.throws(() => owner.bindingsFor(target).get(target.texture), {code: 'THREE_TARGET_FEEDBACK'});
   assert.equal(calls.textures.length, 0);
   owner.capture(target); assert.throws(() => owner.capture(new T.RenderTarget()), {code: 'THREE_TARGET_BUDGET'});
-  for (const mutate of [t => { t.stencilBuffer = true; t.depthBuffer = false; }, t => t.depthTexture = {}, t => t.samples = 2,
+  for (const mutate of [t => { t.stencilBuffer = true; t.depthBuffer = false; }, t => t.depthTexture = {}, t => t.samples = 2.5,
     t => t.texture.generateMipmaps = 1, t => t.texture.type = 999, t => t.textures.push(t.texture), t => t.depth = 6]) {
     const t = new T.RenderTarget(); mutate(t); assert.throws(() => inspectThreeRenderTarget(t, T), /THREE_TARGET_/);
   }
@@ -162,6 +196,24 @@ test('asynchronous GPU rejection fails the owner rather than publishing success'
   await assert.rejects(owner.whenIdle(), /invalid UV pipeline/);
   await Promise.resolve(); await assert.rejects(owner.whenIdle(), /invalid UV pipeline/);
   owner.dispose(); assert.ok(calls.textures.every(t => t.destroyed === 1));
+});
+
+test('source sampling preserves the caller scope and retires its textures when pop throws', async t => {
+  const {owner, target, calls, device} = fixture(), marker = Error('sampler pop failed');
+  t.after(() => owner.dispose());
+  owner.ensure(owner.capture(target)); await owner.whenIdle();
+  const pop = device.popErrorScope;
+  device.pushErrorScope('internal');
+  device.popErrorScope = () => {
+    const first = calls.scopes.at(-1) === 'validation', report = pop();
+    if (first) throw marker;
+    return report;
+  };
+  assert.throws(() => owner.bindingsFor().get(target.texture), error => error === marker);
+  assert.deepEqual(calls.scopes, ['internal']);
+  await assert.rejects(owner.whenIdle(), error => error === marker);
+  assert.equal(owner.allocatedBytes, 0);
+  assert.ok(calls.textures.every(t => t.destroyed === 1));
 });
 
 for (const blocked of ['sibling', 'earlier operation']) for (const failedScope of ['validation', 'out-of-memory'])
@@ -227,6 +279,39 @@ test('device loss cannot turn dead native textures into usable sampling bindings
   assert.throws(() => owner.bindingsFor().get(target.texture), {code: 'THREE_TARGET_GPU'});
   await assert.rejects(owner.whenIdle(), /lost device/); owner.dispose();
 });
+
+for (const action of ['loss', 'dispose']) for (const pendingQueue of [false, true])
+  test(`target ${action} stops pending sampler validation with queue pending=${pendingQueue}`, async t => {
+    const {owner, target, device, calls, lose} = fixture(), bindings = owner.bindingsFor();
+    bindings.get(target.texture); await owner.whenIdle();
+    const entry = owner.capture(target), pop = device.popErrorScope;
+    let resolveReport, resolveQueue;
+    const report = new Promise(resolve => { resolveReport = resolve; });
+    const queue = new Promise(resolve => { resolveQueue = resolve; });
+    t.after(() => { resolveReport(null); resolveQueue(); owner.dispose(); });
+    device.popErrorScope = () => { pop(); return report; };
+    if (pendingQueue) device.queue.onSubmittedWorkDone = () => queue;
+    target.texture.wrapT = T.RepeatWrapping;
+    bindings.get(target.texture);
+    const failures = [], observe = promise => promise.then(() => failures.push(null), e => failures.push(e));
+    const waits = [observe(owner.whenIdle()), observe(entry.validation)];
+    await new Promise(resolve => setImmediate(resolve)); // Storage can finish before sampler validation.
+    assert.deepEqual(failures, []);
+    if (action === 'loss') lose({message: 'lost after sampling'});
+    else owner.dispose();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(failures.length, 2, 'neither wait depends on stalled native reports');
+    const expected = action === 'loss' ? 'THREE_TARGET_GPU' : 'THREE_TARGET_DISPOSED';
+    assert.ok(failures.every(error => error?.code === expected));
+    assert.throws(() => bindings.get(target.texture), {code: expected});
+    assert.equal(owner.size, 0); assert.equal(owner.allocatedBytes, 0);
+    assert.ok(calls.textures.every(texture => texture.destroyed === 1));
+    resolveQueue(); resolveReport({message: 'late sampler error'});
+    await Promise.all(waits); await new Promise(resolve => setImmediate(resolve));
+    await assert.rejects(owner.whenIdle(), action === 'loss' ? /lost after sampling/ : /disposed/);
+    assert.ok(calls.textures.every(texture => texture.destroyed === 1));
+    assert.equal(calls.destroyed, 0, 'target ownership does not include the device');
+  });
 
 test('target bindings retain externally owned ordinary texture bindings', () => {
   const {owner, target} = fixture(), texture = new T.Texture(), borrowed = {view: {}, sampler: {}};

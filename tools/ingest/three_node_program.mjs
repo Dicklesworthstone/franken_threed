@@ -34,6 +34,7 @@
  * asynchronous pipeline preparation and retain the resulting byte arrays.
  */
 import {createThreeNodeAttributes, inspectThreeNodeStorageAttribute, inspectThreeNodeSharedAttribute} from './three_node_attributes.mjs';
+import {nativeShaderTextureLayout} from './three_compute_textures.mjs';
 import {inspectThreeNativeShadowFilter, inspectThreeNativeShadowGraph, captureThreeNativeShadowGraphs, installThreeNativeShadowTargets,
   registerThreeNativeShadow, updateThreeNativeShadow, withThreeNativeComputePrerequisites,
   assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
@@ -1286,7 +1287,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (layout && (layout.texture?.sampleType !== sampleType || layout.texture.viewDimension !== viewDimension ||
         (layout.texture.multisampled === true) !== multisampled))
       fail('TEXTURE', 'Native graphics texture bindings must match the source dimension and sample count');
-    return layout?.texture ?? {sampleType, viewDimension, multisampled};
+    return nativeShaderTextureLayout(renderer, texture, layout?.texture ?? {sampleType, viewDimension, multisampled});
   }
   function comparison(node, texture = node.value) {
     return texture.isDepthTexture === true && texture.compareFunction !== null &&

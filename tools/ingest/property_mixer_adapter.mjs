@@ -15,7 +15,7 @@ const tag=descriptor(typed,Symbol.toStringTag).get,bufferLength=descriptor(Array
 const resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get,immutable=descriptor(ArrayBuffer.prototype,'immutable')?.get;
 const wasm=data(host,'WebAssembly'),nativeWasm=wasm && ['Module','Instance','Memory'].every(name=>
   isNumericIntrinsic(data(wasm,name),name));
-const statistics=()=>({wasmCalls:0,quaternionCalls:0,fallbackCalls:0,lastFailure:null,operations:{accumulate:0,accumulateAdditive:0,apply:0}});
+const statistics=()=>({wasmCalls:0,quaternionCalls:0,directApplyCalls:0,fallbackCalls:0,lastFailure:null,operations:{accumulate:0,accumulateAdditive:0,apply:0}});
 
 export function registerPropertyMixer(object){apply(add,objects,[object]);}
 export function createPropertyMixerDispatch(Class,variants,maxMemoryBytes,Quaternion=null,resolveMath=null) {
@@ -104,7 +104,17 @@ function kernel(record,name) {
 }
 export function tryPropertyMixer(owner,token,name,...args) {
   const record=apply(get,records,[token]);if(!record)return null;
-  const stats=record.statistics,fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return null;};
+  const stats=record.statistics;
+  // A full-weight vector or quaternion needs only the source's short
+  // comparison and setter. Recheck each call, since the previous setter
+  // may have changed the next binding's weights.
+  if(name==='apply' && apply(has,objects,[owner])){
+    const size=data(owner,'valueSize');
+    if((size===3||size===4) && data(owner,'cumulativeWeight')===1 && data(owner,'cumulativeWeightAdditive')===0){
+      stats.directApplyCalls++;stats.lastFailure=null;return null;
+    }
+  }
+  const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return null;};
   if(!platform())return fallback('PROPERTY_MIXER_PLATFORM');
   let input=inputs(owner,record,name,args);if(!input)return fallback('PROPERTY_MIXER_GUARD');
   const variant=input.quaternion?'quaternion:'+name:name;

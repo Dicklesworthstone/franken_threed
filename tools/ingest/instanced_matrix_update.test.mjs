@@ -187,6 +187,37 @@ test('split Euler premultiply preserves the final full-precision row and invalid
   assert.equal(f.api.diagnostics(a.mesh).reusedRotations,before.reusedRotations+630);
 });
 
+test('split updates recheck live storage size, precision and Euler prototypes each frame',()=>{
+  const f=pair(639),a=f.actual,b=f.expected;
+  for(const Type of [Float32Array,Float64Array]){
+    for(const side of [a,b])side.mesh.instanceMatrix.array=new Type(side.mesh.instanceMatrix.array);
+    const storage=a.mesh.instanceMatrix.array;
+    for(const count of [631,639,639,632]){
+      for(const side of [a,b]){
+        side.mesh.count=count;
+        side.speeds[count-1].y-=.125;
+      }
+      advance(f);
+      assert.equal(a.mesh.instanceMatrix.array,storage);
+    }
+  }
+  assert.equal(f.api.diagnostics(a.mesh).wasmCalls,16);
+  const prototypes=[f.api.T.Euler.prototype,reference.Euler.prototype],calls=[0,0];
+  const descriptors=prototypes.map(proto=>Object.getOwnPropertyDescriptor(proto,'order'));
+  try{
+    prototypes.forEach((proto,i)=>Object.defineProperty(proto,'order',{...descriptors[i],get(){
+      calls[i]++;return descriptors[i].get.call(this);
+    }}));
+    advance(f);
+    assert.ok(calls[0]>=632);assert.equal(calls[0],calls[1]);
+    assert.equal(f.api.diagnostics(a.mesh).wasmCalls,16);
+  }finally{
+    prototypes.forEach((proto,i)=>Object.defineProperty(proto,'order',descriptors[i]));
+  }
+  advance(f);
+  assert.equal(f.api.diagnostics(a.mesh).wasmCalls,18);
+});
+
 test('a late Euler accessor observes exactly one source prefix after a speculative window',()=>{
   const f=pair(633),a=f.actual,b=f.expected,traces=[[],[]];
   advance(f);

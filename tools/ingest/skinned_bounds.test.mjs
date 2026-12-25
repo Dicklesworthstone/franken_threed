@@ -351,7 +351,7 @@ test('ordinary relocated application reports and executes skinned bounds with ma
     const mesh=morph(api,make(api,5),true);mesh.computeBoundingBox();mesh.computeBoundingSphere();
     export const result={box:[...mesh.boundingBox.min,...mesh.boundingBox.max],sphere:[...mesh.boundingSphere.center,mesh.boundingSphere.radius]};`);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.equal(report.libraryKernels.skinnedBounds.compiledModules,1);
   const moved=path.join(root,'relocated');fs.renameSync(out,moved);
   const url=pathToFileURL(path.join(moved,built.entryFiles[0])).href;

@@ -5,7 +5,7 @@
  * readers share its GPU storage until their submitted-work fences release it;
  * dispose invalidates queued uses.
  */
-import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeDepthTextureError extends Error {
   constructor(code, message) {
@@ -65,18 +65,12 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
     task.finally(() => { pending.delete(task); validations.delete(task); }).catch(() => {}); return task;
   }
   function checked(run) {
-    device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-    let result, error;
-    try { result = run(); } catch (cause) { error = cause; }
-    const scopes = [device.popErrorScope(), device.popErrorScope()];
-    // Observe failures independently; successful preparation still joins both
-    // reports, and every popped scope retains a rejection handler after stop.
-    track(Promise.all(scopes.map(scope => Promise.resolve(scope).then(invalid => {
-      if (error) throw error;
-      if (invalid) throw new ThreeDepthTextureError('GPU', invalid.message ?? 'Depth texture allocation or binding failed');
-    }))), true);
-    if (error) { stop(error); throw error; }
-    return result;
+    try {
+      const {value, checks} = scopedGpuOperation(device, run,
+        error => fail('GPU', error.message ?? 'Depth texture allocation or binding failed'), {throwOnPop: true});
+      track(Promise.all(checks), true);
+      return value;
+    } catch (error) { stop(error); throw error; }
   }
   function watch(texture) {
     if (watches.has(texture)) return;

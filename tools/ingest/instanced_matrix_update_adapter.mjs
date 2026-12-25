@@ -8,7 +8,7 @@ import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
 const hasOwn=Object.hasOwn,freeze=Object.freeze,create=Object.create,integer=Number.isSafeInteger,same=Object.is;
 const get=WeakMap.prototype.get,set=WeakMap.prototype.set,has=WeakSet.prototype.has,add=WeakSet.prototype.add;
-const F32=Float32Array,F64=Float64Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
+const F32=Float32Array,F64=Float64Array,U8=Uint8Array,WeakMapType=WeakMap,decode=host.atob,charCode=String.prototype.charCodeAt;
 const typed=prototype(F64.prototype),tag=descriptor(typed,Symbol.toStringTag).get;
 const length=descriptor(typed,'length').get,buffer=descriptor(typed,'buffer').get;
 const byteLength=descriptor(ArrayBuffer.prototype,'byteLength').get,resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get;
@@ -23,7 +23,7 @@ const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrice
 export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout){
   const token=freeze({}),capacity=maxMemoryPages*65536/(layout.stride*8);
   apply(set,records,[token,{base64,orders,layout,maxRows:capacity-capacity%1,maxSharedRows:maxMemoryPages*512-1,
-    maxIndexedRows:maxMemoryPages*256,classes:create(null),attempted:false,kernel:null,workspace:null}]);
+    maxIndexedRows:maxMemoryPages*256,classes:create(null),attempted:false,kernel:null,workspace:null,staging:null}]);
   return token;
 }
 export function registerInstancedMatrixClass(token,name,Class){
@@ -122,7 +122,8 @@ function input(record,mesh,operand,rotation,scratch,reverse,mode,field){
   const reuse=count===rows && resident && previous?.resident===resident;
   const workspace=count===rows && resident && (reuse?previous:{resident,angles:new F64(count*4)});
   const state=resident?.views[0];
-  return {__proto__:null,count,rows,kind,state,storage,rotate,result,resident,workspace,reuse,reusedRotations:0};
+  return {__proto__:null,count,rows,kind,state,storage,rotate,result,resident,workspace,reuse,reusedRotations:0,
+    classes:new WeakMapType(),velocity:[0,0,0]};
 }
 function pack(record,prepared,operand,start,count){
   const {state,storage,rotate,resident,workspace,reuse}=prepared;
@@ -145,19 +146,18 @@ function pack(record,prepared,operand,start,count){
     if(state)for(let j=0;j<count*16;j++)state[16+j]=storage[start*16+j];
     return true;
   }
-  const stride=record.layout.stride,angles=workspace?.angles;
+  const stride=record.layout.stride,angles=workspace?.angles,{classes,velocity}=prepared;
   for(let i=0;i<count;i++){
-    const speed=data(operand,start+i),angle=eulerUpdateNumericSnapshot(speed);
-    if(!angle)return null;
+    const sourceOrder=eulerUpdateNumericSnapshot(data(operand,start+i),classes,velocity);
     let order=-1;
-    for(let j=0;j<record.orders.length;j++)if(angle.order===record.orders[j]){order=j;break;}
+    for(let j=0;j<record.orders.length;j++)if(sourceOrder===record.orders[j]){order=j;break;}
     if(order<0)return null;
     // Cold admission checks every speed before initializing Wasm. The caller
     // repeats admission after initialization, then packs into the private rows.
     if(!resident)continue;
     const offset=i*stride;
     for(let j=0;j<16;j++)state[offset+j]=storage[(start+i)*16+j];
-    const key=i*4,x=angle.values[0],y=angle.values[1],z=angle.values[2];
+    const key=i*4,x=velocity[0],y=velocity[1],z=velocity[2];
     // Keep signed zeros distinct and recompute NaNs, whose payload bits can
     // differ even when Object.is reports equality. Always reread live angles,
     // their getters' identities, source instance storage and the rotation order.
@@ -168,7 +168,7 @@ function pack(record,prepared,operand,start,count){
     }else{
       // On a miss, stage the six source trig results in coefficient cells.
       // The kernel loads all six into locals before writing the new rotation.
-      for(let j=0;j<3;j++){state[offset+16+j*2]=cos(angle.values[j]);state[offset+17+j*2]=sin(angle.values[j]);}
+      for(let j=0;j<3;j++){state[offset+16+j*2]=cos(velocity[j]);state[offset+17+j*2]=sin(velocity[j]);}
       state[offset+stride-1]=order;
       if(angles){angles[key]=x;angles[key+1]=y;angles[key+2]=z;angles[key+3]=order;}
     }
@@ -194,7 +194,7 @@ export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=fal
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   if(!eulerUpdatePlatformIntact()||data(host,'Math')!==math||data(math,'cos')!==cos||data(math,'sin')!==sin)
     return fallback('INSTANCE_MATRIX_PLATFORM');
-  let prepared,runtime,staged,last;
+  let prepared,runtime,staged,staging,last;
   const indexed=mode==='indexed',stride=indexed?32:mode==='euler'?record.layout.stride:16,base=stride===16?16:0;
   try{
     prepared=input(record,mesh,operand,rotation,scratch,reverse,mode,field);if(!prepared)return fallback('INSTANCE_MATRIX_GUARD');
@@ -206,11 +206,22 @@ export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=fal
     if(!initialized&&!(prepared=input(record,mesh,operand,rotation,scratch,reverse,mode,field)))return fallback('INSTANCE_MATRIX_GUARD');
     if(prepared.count===0)return true;
     const {count,rows,state,resident}=prepared;
+    // Keep at most one split result, weakly keyed by its live destination.
+    // Take it out of circulation until every row has been overwritten and
+    // published. A late refusal drops the partial result before source reentry.
+    staging=record.staging;
+    record.staging=null;
     if(count>rows){
       // The generated loop spends one iteration per instance. Windowing must
       // not reset that budget or expose earlier writes on a late refusal.
       if(count>runtime.manifest.maxIterations)return fallback('INSTANCE_MATRIX_ITERATION_LIMIT');
-      staged=!indexed&&prepared.kind==='Float32Array'?new F32(count*16):new F64(count*16);
+      const kind=indexed?'Float64Array':prepared.kind;
+      staged=staging&&lookup(staging,prepared.storage);
+      if(!staged||apply(length,staged,[])!==count*16||apply(tag,staged,[])!==kind){
+        staged=kind==='Float32Array'?new F32(count*16):new F64(count*16);
+        staging=new WeakMapType();
+        apply(set,staging,[prepared.storage,staged]);
+      }
     }
     for(let start=0;start<count;start+=rows){
       const size=count-start<rows?count-start:rows;
@@ -244,6 +255,7 @@ export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=fal
     for(let j=0;j<constants.length;j++)prepared.rotate[constants[j][0]]=constants[j][1];
     record.workspace=prepared.workspace;
   }
+  if(staged)record.staging=staging;
   stats.instances+=prepared.count;stats.reusedRotations+=prepared.reusedRotations;stats.lastFailure=null;return true;
 }
 export function instancedMatrixUpdateDiagnostics(mesh){

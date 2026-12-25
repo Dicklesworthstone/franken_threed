@@ -491,7 +491,9 @@ test('Inspector Viewer state reset and restoration preserve independent output t
   assert.equal(r.toneMapping, T.ReinhardToneMapping); assert.equal(r.outputColorSpace, T.SRGBColorSpace);
   assert.equal(f.main.counts.configure, 1, 'preview output does not rebuild the main canvas');
   assert.equal(f.preview.counts.configure, 1);
-  assert.equal(r.backend.hasTimestamp, false, 'canvas support does not invent GPU timing data');
+  assert.equal(r.backend.hasTimestamp, true, 'WebGPUBackend exposes the Inspector API');
+  assert.equal(r.hasFeature('timestamp-query'), false);
+  assert.equal(r.info.render.timestamp, 0, 'canvas support does not invent GPU timing data');
 });
 
 test('backend.delete waits for accepted preview work then releases and recreates only that canvas', async t => {

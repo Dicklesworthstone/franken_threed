@@ -304,7 +304,7 @@ test('loaded Xbot clones keep independent palette updates and preserve customize
   };
   const a=await run(api),b=await run({GLTFLoader,clone,AnimationMixer:reference.AnimationMixer});
   for(let i=0;i<a.palettes.length;i++)same(a.palettes[i],b.palettes[i]);
-  assert.deepEqual(api.diagnostics(api.Skeleton),{wasmCalls:4,bones:268,fallbackCalls:0,lastFailure:null});
+  assert.deepEqual(api.diagnostics(api.Skeleton),{wasmCalls:4,bones:268,rustCalls:0,rustBones:0,packedCalls:0,fallbackCalls:0,lastFailure:null});
   for(const mode of ['map','species']){
     const traces=[[],[]],before=api.diagnostics(api.Skeleton);
     const remap=({scene,source},copy,trace)=>{
@@ -410,6 +410,7 @@ test('f3d-runtime Rust palettes replace the kernel for Float32 bones and match t
   assert.equal(ours.length,theirs.length);ours.forEach((skeleton,i)=>same(skeleton,theirs[i]));
   assert.equal(app.diagnostics(app.Skeleton).fallbackCalls,0);
   assert.equal(calls-before,app.diagnostics(app.Skeleton).wasmCalls);
+  assert.equal(app.diagnostics(app.Skeleton).rustCalls,calls-before);
   assert.ok(calls>before);
 
   // The Rust result is what reaches the palette, and a NaN result reruns the source loop.
@@ -424,6 +425,58 @@ test('f3d-runtime Rust palettes replace the kernel for Float32 bones and match t
   for(const skeleton of values)skeleton.boneMatrices=new Float64Array(skeleton.boneMatrices.length);
   both(values);
   assert.equal(calls,rustBefore);assert.equal(api.diagnostics(api.Skeleton).wasmCalls,wasmBefore+1);
+  assert.equal(api.diagnostics(api.Skeleton).packedCalls,0);
+});
+
+test('the current runtime reuses private palette storage and rejects invalid replies before publication',{skip:rustMissing},async()=>{
+  const wasm=await import(pathToFileURL(path.join(rustPackage,'f3d_runtime.js')));
+  wasm.initSync({module:fs.readFileSync(path.join(rustPackage,'f3d_runtime_bg.wasm'))});
+  const {api}=await fixture(true,{},'published palette');
+  const into=wasm.f3d_batch_skeleton_palette_into;
+  const replies=new Set(),packets=new Set();
+  let mode='valid';
+  const owner=into?{...wasm,f3d_batch_skeleton_palette_into(packet,reply){
+    packets.add(packet);replies.add(reply);
+    const result=into(packet,reply);
+    if(mode==='nan')reply[3]=NaN;
+    if(mode==='replace')return result.slice();
+    if(mode==='throw')throw Error('refuse');
+    return result;
+  }}:wasm;
+  assert.equal(api.installRustSkeletonPalette(owner),true);
+  assert.equal(api.installRustSkeletonPalette(owner),true);
+  for(const count of [49,2,67]){
+    const values=pair(api,count),output=values[0].boneMatrices;
+    Object.defineProperty(output,'set',{get(){throw Error('unexpected destination method');}});
+    packets.clear();replies.clear();
+    for(let frame=0;frame<4;frame++){
+      for(const s of values){
+        s.boneMatrices.fill(-37,count*16);s.boneInverses[count-1].elements[12]+=.125;
+        pose(s,frame/5);
+      }
+      both(values);assert.equal(values[0].boneMatrices,output);
+    }
+    if(into){
+      assert.equal(packets.size,1);assert.equal(replies.size,1);
+      const [packet]=packets,[reply]=replies;
+      assert.equal(packet.length,32*count);assert.equal(reply.length,16*count);
+      assert.notEqual(reply.buffer,output.buffer);
+      reply.fill(92);same(...values);
+      for(mode of ['replace','throw','nan']){
+        for(const s of values)pose(s,.875);
+        both(values);
+      }
+      mode='valid';
+    }
+  }
+  const stats=api.diagnostics(api.Skeleton);
+  assert.equal(stats.rustCalls,12);assert.equal(stats.rustBones,4*(49+2+67));
+  assert.equal(stats.packedCalls,into?12:0);assert.equal(stats.fallbackCalls,into?9:0);
+  if(into){
+    const reply=new Float32Array(16).fill(17);
+    for(const n of [31,33,64])assert.throws(()=>into(new Float64Array(n),reply));
+    assert.ok(reply.every(x=>x===17));
+  }
 });
 
 test('application builds report the palette island and execute their original path without WebAssembly',async()=>{
@@ -434,7 +487,7 @@ test('application builds report the palette island and execute their original pa
     const skeleton=new Skeleton(bones);bones[1].position.y=2;bones[0].updateMatrixWorld(true);skeleton.update();
     export const result=Array.from(skeleton.boneMatrices);`);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.equal(report.libraryKernels.skeletonUpdates.compiledModules,1);
   const actual=await import(pathToFileURL(path.join(out,built.entryFiles[0])));
   assert.equal(actual.result[29],2);assert.equal(actual.result.length,32);

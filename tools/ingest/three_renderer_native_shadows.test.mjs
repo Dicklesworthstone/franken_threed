@@ -887,7 +887,10 @@ test('native shadow refresh preserves source callback identity, alpha cutoff and
   await f.renderer.compileAsync(f.scene, f.camera); assert.equal(events.length, 0);
   f.renderer.render(f.scene, f.camera);
   assert.deepEqual(events.map(event => event.kind), ['before', 'after'], 'source callbacks run synchronously once around capture');
-  assert.equal(f.light.shadow.needsUpdate, false);
+  // r186 ShadowNode only clears needsUpdate when the depth version stays
+  // unchanged across updateShadow. The first draw initializes the depth image.
+  assert.equal(f.light.shadow.map.depthTexture.version, 2);
+  assert.equal(f.light.shadow.needsUpdate, true);
   for (const event of events) {
     assert.equal(event.object, f.caster);
     assert.equal(event.args[0], f.renderer); assert.equal(event.args[1], f.caster);
@@ -907,19 +910,23 @@ test('native shadow refresh preserves source callback identity, alpha cutoff and
   assert.ok(uniformValues(deformed[1]).includes(.8125), 'after-shadow mutation reaches the later visible capture');
   f.deformation.value = .75; f.caster.position.x = 1;
   f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 1, 'autoUpdate=false preserves the previous map');
-  assert.equal(events.length, 2); assert.equal(f.light.shadow.map, originalMap);
+  assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 2);
+  assert.equal(f.light.shadow.needsUpdate, false);
+  assert.equal(f.light.shadow.map.depthTexture.version, 2);
+  f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 2, 'autoUpdate=false preserves the previous map');
+  assert.equal(events.length, 4); assert.equal(f.light.shadow.map, originalMap);
   f.light.shadow.needsUpdate = true;
   f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 2);
-  assert.deepEqual(events.map(event => event.kind), ['before', 'after', 'before', 'after']);
-  assert.deepEqual(events.map(e => [e.cutoff, e.version]), [[0, 0], [.5, 1], [.5, 1], [.5, 1]],
+  assert.equal(targetPasses(f.device).flatMap(pass => pass.draws).length, 3);
+  assert.deepEqual(events.map(event => event.kind), ['before', 'after', 'before', 'after', 'before', 'after']);
+  assert.deepEqual(events.map(e => [e.cutoff, e.version]), [[0, 0], [.5, 1], [.5, 1], [.5, 1], [.5, 1], [.5, 1]],
     'only the source renderObject cutoff transition advances the shared shadow material version');
   assert.equal(f.light.shadow.needsUpdate, false); assert.equal(f.caster.material, f.casterMaterial);
-  assert.equal(receiverDraws(f.device).length, 3); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  assert.equal(receiverDraws(f.device).length, 4); assert.equal(f.renderer._nodeCaptureBytes, 0);
   f.casterMaterial.alphaTest = 0; f.light.shadow.needsUpdate = true;
   f.renderer._nodes.nodeFrame.update(); f.renderer.render(f.scene, f.camera); await drain(f.renderer);
-  assert.deepEqual(events.slice(4).map(e => [e.cutoff, e.version]), [[.5, 1], [0, 2]]);
+  assert.deepEqual(events.slice(6).map(e => [e.cutoff, e.version]), [[.5, 1], [0, 2]]);
   assert.doesNotMatch(shader(targetPasses(f.device).flatMap(pass => pass.draws).at(-1)), /discard/);
 });
 

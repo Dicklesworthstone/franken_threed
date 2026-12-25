@@ -8,25 +8,24 @@ const hasOwn=Object.hasOwn,freeze=Object.freeze,integer=Number.isSafeInteger;
 const has=WeakSet.prototype.has,add=WeakSet.prototype.add,get=WeakMap.prototype.get,set=WeakMap.prototype.set;
 const F32=Float32Array,F64=Float64Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
 const arrayPrototype=Array.prototype,slice=Array.prototype.slice,map=Array.prototype.map;
-const typed=prototype(F64.prototype),tag=descriptor(typed,Symbol.toStringTag).get;
+const typed=prototype(F64.prototype),tag=descriptor(typed,Symbol.toStringTag).get,copy=typed.set;
 const length=descriptor(typed,'length').get,buffer=descriptor(typed,'buffer').get;
 const byteLength=descriptor(ArrayBuffer.prototype,'byteLength').get,resizable=descriptor(ArrayBuffer.prototype,'resizable')?.get;
 const immutable=descriptor(ArrayBuffer.prototype,'immutable')?.get;
 const own=(object,key)=>{const d=descriptor(object,key);return d&&hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object&&own(object,key)?.value;
 const objects=new WeakSet(),owners=new WeakSet(),arrays=new WeakSet(),records=new WeakMap(),classes=new WeakMap();
-const statistics=()=>({wasmCalls:0,bones:0,fallbackCalls:0,lastFailure:null});
-let rustPalette=null;
-/** Compiler-private registration once a routed renderer has initialized the
- * application's f3d-runtime package. Float32 palettes then come from Rust's
- * `f3d_batch_skeleton_palette`; Float64 palettes and older packages keep the
- * source-derived kernel. */
+const statistics=()=>({wasmCalls:0,bones:0,rustCalls:0,rustBones:0,packedCalls:0,fallbackCalls:0,lastFailure:null});
+let rustPalette=null,packed=false;
+/** Prefer one input packet and a reusable private reply. Older runtimes
+ * take two inputs and return an owned Float32Array. */
 export function installRustSkeletonPalette(wasm){
-  const entry=wasm?.f3d_batch_skeleton_palette;
+  const into=wasm?.f3d_batch_skeleton_palette_into,usePacket=typeof into==='function';
+  const entry=usePacket?into:wasm?.f3d_batch_skeleton_palette;
   if(typeof entry!=='function')return false;
-  if(rustPalette&&rustPalette!==entry)
+  if(rustPalette&&(rustPalette!==entry||packed!==usePacket))
     throw new Error('SKELETON_RUNTIME: one application runtime must own skeleton palettes');
-  rustPalette=entry;return true;
+  rustPalette=entry;packed=usePacket;return true;
 }
 export function registerSkeletonObject(object){
   // A replaced superclass may return a proxy to Object3D. Only the original
@@ -88,12 +87,12 @@ function inputs(record,bones,inverses,output,scratch,identity) {
   if(inverseCount===null||inverseCount<count||!kind||!target||
     !matrixMethod(scratch,'multiplyMatrices',record.multiply,record)||!matrixMethod(scratch,'toArray',record.toArray,record))return null;
   const rust=kind==='f32'&&rustPalette!==null,values=count*16;
-  // The Rust binding copies two dense inputs synchronously. Refill every row,
-  // even for the same skeleton, since both public matrices can change in place.
-  if(rust&&(!record.rustInputs||apply(length,record.rustInputs[0],[])!==values))
-    record.rustInputs=[new F64(values),new F64(values)];
+  // Refill even for the same skeleton. Public matrices can change in place.
+  if(rust&&(!record.rustInputs||apply(length,record.rustInputs[1],[])!==values))
+    record.rustInputs=packed?[new F64(values*2),new F32(values)]:[new F64(values),new F64(values)];
   const state=rust?null:new F64(count*48),result=rust?null:kind==='f32'?new F32(values):new F64(values);
-  const worlds=rust?record.rustInputs[0]:state,binds=rust?record.rustInputs[1]:state;
+  const worlds=rust?record.rustInputs[0]:state,binds=rust&&!packed?record.rustInputs[1]:worlds;
+  const stride=rust?16:48,inverseBase=rust?(packed?values:0):16;
   let lastLeft,lastRight;
   for(let i=0;i<count;i++) {
     const boneEntry=descriptor(bones,i),inverseEntry=own(inverses,i);
@@ -105,7 +104,7 @@ function inputs(record,bones,inverses,output,scratch,identity) {
     // The source scratch can escape through a previously replaced method. Its
     // sequential feedback is deliberately left to JS if reused as an operand.
     if(!left||!right||left===target||right===target)return null;
-    const offset=i*(rust?16:48),inverseOffset=rust?offset:offset+16;
+    const offset=i*stride,inverseOffset=offset+inverseBase;
     for(let j=0;j<16;j++){worlds[offset+j]=left[j];binds[inverseOffset+j]=right[j];}
   }
   return {count,kind,state,result,output,target,lastLeft,lastRight,rust};
@@ -113,7 +112,8 @@ function inputs(record,bones,inverses,output,scratch,identity) {
 /** Rust multiplies in f64 and narrows once, as `toArray` into a Float32Array does. */
 function rustResult(operands,count) {
   const result=apply(rustPalette,undefined,operands);
-  if(!(result instanceof F32)||apply(length,result,[])!==count*16)throw new Error('SKELETON_WASM_OUTPUT');
+  if((packed?result!==operands[1]:!(result instanceof F32))||apply(length,result,[])!==count*16)
+    throw new Error('SKELETON_WASM_OUTPUT');
   return result;
 }
 function kernel(record,kind) {
@@ -151,13 +151,15 @@ export function trySkeletonUpdate(owner,token,bones,inverses,output,scratch,iden
   for(let i=0;i<values;i++)if(input.result[i]!==input.result[i])return fallback('SKELETON_NAN');
   const last=(input.count-1)*48+32;
   if(!input.rust)for(let j=0;j<16;j++)if(input.state[last+j]!==input.state[last+j])return fallback('SKELETON_NAN');
-  for(let i=0;i<values;i++)input.output[i]=input.result[i];
+  // The public bank may contain texture padding or shadow its own set method.
+  apply(copy,input.output,[input.result]);
   // The scratch keeps the last product, as in the source loop. Rust returns only
   // the narrowed palette, so the verified pinned method computes that one matrix.
   if(input.rust)apply(record.multiply,scratch,[input.lastLeft,input.lastRight]);
   else for(let row=0;row<4;row++)for(let column=0;column<4;column++) {
     const index=row+column*4;input.target[index]=input.state[last+index];
   }
+  if(input.rust){stats.rustCalls++;stats.rustBones+=input.count;if(packed)stats.packedCalls++;}
   stats.wasmCalls++;stats.bones+=input.count;stats.lastFailure=null;return true;
 }
 export function skeletonUpdateDiagnostics(Class) {

@@ -134,7 +134,13 @@ export function createThreeOcclusionQueries({getDevice, maxContexts = 1024, maxQ
     });
   }
   return Object.freeze({context, begin,
-    async whenIdle() { live(); while (pending.size) await wait(Promise.all([...pending])); live(); },
+    async whenIdle() {
+      live();
+      // Each mapping already joins every part of its frame. A successor
+      // submitted after this wait belongs to the next renderer credit.
+      if (pending.size) await wait(Promise.all(pending));
+      live();
+    },
     dispose() { if (disposed) return; disposed = true; stop(new Error('THREE_OCCLUSION_DISPOSED: Occlusion owner disposed')); },
     get pendingCount() { return records.size; },
   });

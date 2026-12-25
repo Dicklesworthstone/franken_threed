@@ -3,7 +3,7 @@
  * Baselines and retained views share array generations, charged once per copy.
  */
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
-import {declareImmutableGeometrySource, firstChangedWord} from './gpu_buffer_geometry.mjs';
+import {declareImmutableGeometrySource, firstChangedWord, nativePaddedItemSize} from './gpu_buffer_geometry.mjs';
 import {generatedViewLifetime} from './three_node_attributes.mjs';
 
 // Each captured view's geometry, so a consumer can tell a retired view (no
@@ -196,9 +196,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       ? array.constructor === Int8Array || array.constructor === Int16Array ? Int32Array
         : array.constructor === Uint8Array || array.constructor === Uint16Array ? Uint32Array : null
       : null;
-    const rangeItemSize = !interleaved && attribute.itemSize > 1 &&
-      (half || attribute.normalized === true && [Int8Array, Uint8Array, Int16Array, Uint16Array].includes(array.constructor)) &&
-      attribute.itemSize * array.BYTES_PER_ELEMENT % 4 ? attribute.itemSize : 0;
+    const rangeItemSize = nativePaddedItemSize(attribute, array);
     return {attribute, owner, array, interleaved, stride, offset, usage: owner.usage, rangeItemSize, half, promoted,
       shape: [attribute.count, attribute.itemSize, stride, offset, attribute.normalized, attribute.gpuType,
         attribute.isFloat16BufferAttribute === true, attribute.isInstancedBufferAttribute === true,

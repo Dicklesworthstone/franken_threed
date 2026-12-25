@@ -36,7 +36,7 @@ import {createThreeRendererCanvases} from './three_renderer_canvas.mjs';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuThreeScene, intersectsDaylightMesh} from './three_scene.mjs';
 import {createSurfaceLight, captureRoomLayout, captureRoomMasks, captureRoomSky, independentRoomSky, createFixtureCapture, createStudioFootprint, selectFixtures, isRoomPanel, isRoomProp, rememberPanelEmission, roomCandidate} from './gpu_surface_light.mjs';
-import {createThreeRenderTargets, inspectThreeRenderTargetMip} from './three_render_targets.mjs';
+import {createThreeRenderTargets, inspectThreeRenderTargetMip, webGPUSampleCount} from './three_render_targets.mjs';
 import {createThreeRendererTransfers} from './three_renderer_transfers.mjs';
 import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGridUs} from './three_timestamp_queries.mjs';
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
@@ -76,8 +76,7 @@ import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
 const R186_GPU_FEATURES = ['core-features-and-limits', 'depth-clip-control', 'depth32float-stencil8', 'texture-compression-bc',
   'texture-compression-bc-sliced-3d', 'texture-compression-etc2', 'texture-compression-astc', 'texture-compression-astc-sliced-3d',
   'timestamp-query', 'indirect-first-instance', 'shader-f16', 'rg11b10ufloat-renderable', 'bgra8unorm-storage', 'float32-filterable',
-  'float32-blendable', 'clip-distances', 'dual-source-blending', 'subgroups', 'texture-formats-tier1', 'texture-formats-tier2',
-  'texture-compression-s3tc', 'texture-compression-etc1'];
+  'float32-blendable', 'clip-distances', 'dual-source-blending', 'subgroups', 'texture-formats-tier1', 'texture-formats-tier2'];
 // r186 src/renderers/webgpu/utils/WebGPUConstants.js GPUFeatureMap aliases.
 const R186_GPU_FEATURE_MAP = Object.freeze({
   'texture-compression-s3tc': 'texture-compression-bc',
@@ -579,6 +578,12 @@ function createRendererClass(THREE, classOptions, onConstruct) {
   function createDispatcher(owner, destination = owner) {
     return (device, attachments, {signal}) => {
       const entries = new Map();
+      // The optional fixed draw table is visible to both shader stages.
+      // Compatibility devices can expose storage to compute alone. Keep
+      // source InstancedMesh draws independent of automatic draw grouping.
+      const {maxStorageBuffersPerShaderStage: storage, maxStorageBuffersInVertexStage: vertex,
+        maxStorageBuffersInFragmentStage: fragment, maxInterStageShaderVariables: varyings} = device.limits;
+      const storageDraws = storage >= 1 && (vertex ?? storage) >= 1 && (fragment ?? storage) >= 1 && varyings >= 11;
       const warmRows = destination === owner && classOptions.pretranslatedShaders?.length ? new Map() : null;
       let disposed = false;
       const dispatcher = {
@@ -724,7 +729,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
               textures: owner._targets.bindingsFor(destination === owner ? null : destination.target,
                 owner._shaderEncodedOutput ? owner._framebufferBindings(sceneLimits.textures) : sceneLimits.textures,
                 owner._shaderEncodedOutput ? texture => owner._programFrame?.passTextureEntries?.get(texture) : null),
-              renderer: {...attachments, instancing: true, renderBundles: true, maxDraws, glRows,
+              renderer: {...attachments, instancing: storageDraws, renderBundles: true, maxDraws, glRows,
                 createUniformPageAllocator: owner._rustUniformOwner?.createUniformPageAllocator,
                 fixedMaterials: destination === owner ? classOptions.fixedMaterials : undefined,
                 preparedPrograms: warmRows?.get(glRows),
@@ -877,7 +882,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       this.depth = depth;
       this.stencil = stencil;
       this.antialias = antialias;
-      this.samples = samples || (antialias === true ? 4 : 0);
+      this._samples = samples || (antialias === true ? 4 : 0);
       this.logarithmicDepthBuffer = logarithmicDepthBuffer;
       this.reversedDepthBuffer = reversedDepthBuffer;
       this.outputColorSpace = SRGBColorSpace;
@@ -1109,7 +1114,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       // Read each included adapter's counters on demand. The renderer retains
       // no scene here, and a Rust allocation never counts as a loop update.
       for (const key of ['transformBatchDiagnostics', 'eulerUpdateDiagnostics', 'instancedMatrixUpdateDiagnostics',
-        'marchingCubesDiagnostics']) {
+        'geometryBoundsDiagnostics', 'skeletonUpdateDiagnostics', 'animationActionDiagnostics', 'marchingCubesDiagnostics']) {
         const read = Object.getOwnPropertyDescriptor(classOptions, key)?.value;
         if (typeof read === 'function') Object.defineProperty(this.info.f3d, key, {value: read});
       }
@@ -1117,7 +1122,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
         enabled: () => this._backend?.trackTimestamp === true, signal: this._targetLifetime.signal, warn: THREE.warnOnce});
       this._backend = Object.defineProperties(createThreeBackendOperations(this), Object.getOwnPropertyDescriptors({isWebGPUBackend: true, isF3DBackend: true, device: null, trackTimestamp: parameters.trackTimestamp === true,
-        get hasTimestamp() { return timestamps.supported; },
+        compatibilityMode: null, utils: {getSampleCount: webGPUSampleCount},
+        // WebGPUBackend exposes the API independently of query enablement.
+        get hasTimestamp() { return true; },
         capabilities: {getUniformBufferLimit: () => this._device.limits.maxUniformBufferBindingSize},
         hasTimestampQuery: timestamps.hasTimestampQuery, getTimestampUID: timestamps.getTimestampUID,
         getTimestamp: timestamps.getTimestamp, getTimestampFrames: timestamps.getTimestampFrames,
@@ -1178,10 +1185,16 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       sourceError(message);
     }
     hasFeature(name) {
+      if (this.isWebGPURenderer && !this._initialized)
+        throw new Error('THREE.Renderer: .hasFeature() called before the backend is initialized. Use "await renderer.init();" before using this method.');
       const mapped = Object.hasOwn(R186_GPU_FEATURE_MAP, name) ? R186_GPU_FEATURE_MAP[name] : name;
       return !!this._device?.features?.has(mapped);
     }
-    async hasFeatureAsync(name) { await this.init(); return this.hasFeature(name); }
+    async hasFeatureAsync(name) {
+      THREE.warnOnce?.('Renderer: "hasFeatureAsync()" has been deprecated. Use "hasFeature()" and "await renderer.init();" when creating the renderer.');
+      await this.init();
+      return this.hasFeature(name);
+    }
     async resolveTimestampsAsync(type = 'render') {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (!this._initialized) await this.init();
@@ -1205,8 +1218,9 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       THREE.ColorManagement?.workingColorSpace ?? THREE.LinearSRGBColorSpace; }
     get currentColorSpace() { return this.isOutputTarget ? this.outputColorSpace : this._workingColorSpace(); }
     get needsFrameBufferTarget() { return this.currentToneMapping !== NoToneMapping || this.currentColorSpace !== this._workingColorSpace(); }
+    get samples() { return this._samples; }
     get currentSamples() { return this._renderTarget ? this._renderTarget.samples : this.needsFrameBufferTarget ? 0 : this.samples; }
-    get backend() { this._backend.device = this._device; return this._backend; }
+    get backend() { return this._backend; }
 
     init() {
       if (retainedInitReceivers.has(this)) return exactInit.call(this);
@@ -1269,9 +1283,12 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         if (!gpu || typeof gpu.requestAdapter !== 'function') fail('UNAVAILABLE', 'WebGPU is unavailable in this host');
         // Consume the startup adapter at most once, before any concurrent
         // init can request a second device from the same adapter.
-        const ready = firstAdapter?.gpu === gpu && !p.powerPreference ? firstAdapter.adapter : null;
+        const powerPreference = p.powerPreference;
+        const ready = firstAdapter?.gpu === gpu && !powerPreference ? firstAdapter.adapter : null;
         firstAdapter = undefined;
-        const adapter = ready ?? await wait(gpu.requestAdapter(p.powerPreference ? {powerPreference: p.powerPreference} : {}));
+        const adapter = ready ?? await wait(gpu.requestAdapter(this.isWebGPURenderer
+          ? {powerPreference, featureLevel: 'compatibility', xrCompatible: this.xr.enabled}
+          : powerPreference ? {powerPreference} : {}));
         live();
         if (!adapter) fail('UNAVAILABLE', 'No WebGPU adapter is available');
         // As r186 WebGPUBackend: request every GPUFeatureName the adapter supports.
@@ -1312,6 +1329,14 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         if (rustDevice) this.info.f3d.devicePreparation = 'rust-wasm-asupersync';
         this._device = pendingDevice; this._ownsDevice = true;
         pendingDevice = null;
+      }
+      this._backend.device = this._device;
+      if (this.isWebGPURenderer) {
+        // Like WebGPUBackend.init, consult the enabled device, including a
+        // borrowed one. Explicit RenderTargets retain their own sample count.
+        this._backend.compatibilityMode = this._device.features?.has('core-features-and-limits') === false;
+        if (this._backend.compatibilityMode) this._samples = 0;
+        this._backend.trackTimestamp &&= this._timestamps.supported;
       }
       if (loadRustCore) {
         sharedWasm ??= await wait(loadRustCore());
@@ -1425,7 +1450,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       this._hdrVisualPreset = Boolean(webglPreset && hdr && !visualReason);
       const taaVisualCanvas = !forwardStudio && !resolvedVisualPreset.isParity && resolvedVisualPreset.taa?.enabled === true &&
         (this._hdrVisualPreset || this._usesVisualPipelineCanvas());
-      const sampleCount = sourceCanvasOutput || taaVisualCanvas ? 1 : this.antialias || this.samples > 0 ? 4 : 1;
+      const sampleCount = sourceCanvasOutput || taaVisualCanvas ? 1 : webGPUSampleCount(this.samples);
       const useFloat32Depth = !resolvedVisualPreset.isParity && hdr && !this._shaderEncodedOutput && !this.logarithmicDepthBuffer && this.depth;
       const depthFormat = !this.depth
         ? null
@@ -2575,7 +2600,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         // per-view policy without executing the scene lifecycle.
         request.onBeginRender = () => {
           request.resolveColor = this._targets.captureResolvePolicy(destination, {mipLevel, face});
-          if (clearOnly || destination.shape.sampleCount === 1) return;
+          if (clearOnly || destination.shape.sourceSamples === 1) return;
           // Unlike the cached resolve descriptor, source store flags are live
           // on every beginRender. Freeze them before object/node callbacks and
           // deferred preparation; each discarded aspect starts with a clear.
@@ -3084,7 +3109,8 @@ function createRendererClass(THREE, classOptions, onConstruct) {
       let sourceRaster = this._nodeRaster.get(stencilAttachment);
       if (!sourceRaster) { sourceRaster = createThreeSceneRaster(THREE, {stencilAttachment, fail}).program; this._nodeRaster.set(stencilAttachment, sourceRaster); }
       const reversedDepthBuffer = this.reversedDepthBuffer === true;
-      const raster = (material, options) => sourceRaster(material, {...options, reversedDepthBuffer});
+      const compatibilityMode = this._backend.compatibilityMode === true;
+      const raster = (material, options) => sourceRaster(material, {...options, reversedDepthBuffer, compatibilityMode});
       const backgroundMesh = (this._nodeBackgrounds ??= createThreeNodeBackgrounds(THREE, this)).get(sceneLifecycle?.backgroundScene ?? scene);
       // Pre-init requests can be captured after a PassNode restored the public
       // renderer state. Build and update against that request's source context.

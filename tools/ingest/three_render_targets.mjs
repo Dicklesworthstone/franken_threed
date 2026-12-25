@@ -60,6 +60,7 @@
  * This is general WebGPU execution, not Rust specialization or a speedup claim.
  */
 import * as gpuTargets from './gpu_render_target.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 import {inspectGpuTargetWrite, inspectGpuTargetCopy, gpuTargetCopyOverlaps} from './gpu_target_transfer.mjs';
 import {inspectGpuDepthCopy} from './gpu_depth_transfer.mjs';
 import {threeDepthTextureFormat} from './three_depth_textures.mjs';
@@ -112,6 +113,10 @@ function captureWebGLTargetSampler(texture, volume = false) {
     ...(volume ? {isData3DTexture: true, wrapR: texture.wrapR} : {})});
 }
 
+// r186 WebGPUUtils.getSampleCount. Textures.updateRenderTarget and the pass
+// store controls still use the source count (zero normalized to one).
+export const webGPUSampleCount = samples => samples >= 4 ? 4 : 1;
+
 function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount = null, mipProfile = null, prior = null) {
   if (!three?.RenderTarget || !(target instanceof three.RenderTarget)) fail('SOURCE', 'Expected a source RenderTarget');
   const webglCube = target.isWebGLCubeRenderTarget === true;
@@ -132,7 +137,9 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   if (volume ? typeof three.Data3DTexture !== 'function' || !(texture instanceof three.Data3DTexture) || texture.isData3DTexture !== true
       : texture?.isData3DTexture)
     fail('SOURCE', 'Volume targets require source Data3DTexture color attachments');
-  if (volume && (![0, 1].includes(target.samples) || !webglVolume && texture.generateMipmaps))
+  if (!extent(target.samples)) fail('UNSUPPORTED', 'Target samples must be a non-negative integer');
+  const sourceSamples = target.samples || 1, sampleCount = webGPUSampleCount(sourceSamples);
+  if (volume && (sampleCount !== 1 || !webglVolume && texture.generateMipmaps))
     fail('UNSUPPORTED', 'Volume targets require one sample; native WebGPU volumes require authored mip levels');
   if (cube && target.depth !== 1) fail('UNSUPPORTED', 'Cube targets use six faces, not an array depth');
   if (cube && (typeof three[webglCube ? 'WebGLCubeRenderTarget' : 'CubeRenderTarget'] !== 'function' ||
@@ -152,7 +159,7 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
     // WebGPUUtils.getTextureSampleData reads the texture's owner, not the
     // current render target. A null pointer produces a single-sample color
     // even when the source target requests four samples. Do not repair it.
-    if (target.samples === 4 && texture.renderTarget !== target)
+    if (sampleCount === 4 && texture.renderTarget !== target)
       fail('UNSUPPORTED', 'Multisampled native cube colors require their explicit source renderTarget owner');
     // WebGLTextures.setupFrameBufferTexture uses the target's extent. Native
     // Textures.getSize instead reads image[0], even after RenderTarget.setSize.
@@ -167,7 +174,6 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   }
   if (target.stencilBuffer && !target.depthBuffer)
     fail('UNSUPPORTED', 'Source stencil targets require depthBuffer');
-  if (![0, 1, 4].includes(target.samples)) fail('UNSUPPORTED', 'Target samples must be zero, one or four');
   const float32 = three.FloatType !== undefined && texture.type === three.FloatType;
   const halfFloat = three.HalfFloatType !== undefined && texture.type === three.HalfFloatType;
   const floatChannels = texture.format === three.RGBAFormat ? 'rgba'
@@ -201,10 +207,10 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   else if (floatFormat && linear) format = floatFormat;
   else if (integerFormat && texture.colorSpace === three.NoColorSpace && texture.normalized !== true) format = integerFormat;
   else fail('UNSUPPORTED', 'Target color must be RGBA8, linear R8/RGB11F, linear R/RG/RGBA16F/32F or unnormalized R/RG/RGBA32 integer storage with NoColorSpace');
-  if (float32 && target.samples === 4) fail('UNSUPPORTED', 'Float32 targets currently require zero or one source samples');
-  if (integerType && (target.samples === 4 || texture.generateMipmaps))
+  if (float32 && sampleCount === 4) fail('UNSUPPORTED', 'Float32 targets currently require single-sample storage');
+  if (integerType && (sampleCount === 4 || texture.generateMipmaps))
     fail('UNSUPPORTED', 'Integer targets require one sample and authored mip levels');
-  const sampleCount = target.samples === 4 ? 4 : 1, depthTexture = target.depthTexture ?? null;
+  const depthTexture = target.depthTexture ?? null;
   const layers = cube ? 6 : array || volume ? target.depth : 1;
   const depthArray = cube ? webglCube || target.useArrayDepthTexture === true || depthTexture?.isCubeTexture === true
     : (array || volume) && layers > 1 && (target.useArrayDepthTexture === true || (depthTexture?.image?.depth ?? 1) > 1);
@@ -294,7 +300,7 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   const bytes = colorBytes + (sampleCount === 4 ? baseColorBytes * 4 : 0) +
     (depthFormat && !sharedDepth ? width * height * (depthFormat.endsWith('-stencil8') ? 8 : depthFormat === 'depth16unorm' ? 2 : 4) * sampleCount * depthLayers : 0);
   if (!Number.isSafeInteger(bytes)) fail('BUDGET', 'Target byte size exceeds safe integer precision');
-  const layoutKey = `${cube ? `cube/${webglCube}/${width}/${height}/${depthArray}/` : volume ? `volume/${webglVolume}/${layers}/${depthArray}/` : array ? `array/${webglArray}/${layers}/${depthArray}/` : ''}${target.width}/${target.height}/${format}/${depthFormat}/${depthAttachment}/${sampleCount}`;
+  const layoutKey = `${cube ? `cube/${webglCube}/${width}/${height}/${depthArray}/` : volume ? `volume/${webglVolume}/${layers}/${depthArray}/` : array ? `array/${webglArray}/${layers}/${depthArray}/` : ''}${target.width}/${target.height}/${format}/${depthFormat}/${depthAttachment}/${sourceSamples}`;
   const mipKey = `${mipLevelCount}${webglCube ? `/authored/${authoredMipLevelCount}` : ''}`;
   const key = `${layoutKey}/${cube ? texture.version : generateMipmaps}/${mipKey}`;
   // CubeTexture.clone() advances its own version. History layout equality must
@@ -310,7 +316,7 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
       prior.depthTexture === depthTexture && prior.depthOwner === depthOwner &&
       prior.sourceVersion === sourceVersion && prior.authoredMipLevelCount === authoredMipLevelCount)
     return prior;
-  return {width, height, format, depthFormat, depthAttachment, sampleCount, bytes, colorBytes, baseColorBytes, texture, generateMipmaps,
+  return {width, height, format, depthFormat, depthAttachment, sourceSamples, sampleCount, bytes, colorBytes, baseColorBytes, texture, generateMipmaps,
     mipLevelCount, authoredMipLevelCount, maximumMipLevels, float32, integerType,
     ...(webglSampler ? {webglSampler} : {}),
     cube, webglCube, webglArray, webglVolume, array, volume, depth: volume ? layers : 1, layers, depthArray, depthLayers, viewDimension: cube ? 'cube' : volume ? '3d' : array ? '2d-array' : '2d',
@@ -474,6 +480,17 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   const allEntries = () => new Set([...entries.values(), ...historyEntries, ...preserved]);
   let disposed = false, allocatedBytes = 0, terminal = null;
   const live = () => { if (disposed) fail('DISPOSED', 'Render target owner is disposed'); if (terminal) throw terminal; };
+  // Storage may already be idle while a sampler scope or replica retirement
+  // is still pending. These belong to the target owner, not to its storage.
+  let releaseLoss, stopWaits;
+  const stopped = new Promise(resolve => { stopWaits = resolve; });
+  function stopOwner(error) {
+    terminal ??= error;
+    stopWaits(terminal);
+    releaseLoss?.(); releaseLoss = null;
+    try { finishAll(allEntries(), retire); }
+    finally { pipelines.clear(); }
+  }
   function release(entry) {
     if (entry.busy || entry.programReferences || entry.depthReferences || entry.historyGroup?.busy || entry.historyGroup?.frame || entry.released) return;
     entry.released = true;
@@ -520,7 +537,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     if (!entry.alive) return;
     forgetSourceTextures(entry);
     entry.alive = false;
-    entry.lifetime.abort(new ThreeRenderTargetError('STALE', 'Source render target disposed or replaced'));
+    entry.lifetime.abort(terminal ?? new ThreeRenderTargetError('STALE', 'Source render target disposed or replaced'));
     entry.target.removeEventListener('dispose', entry.onDispose);
     for (const texture of entry.shape.textures) texture.removeEventListener('dispose', entry.onDispose);
     entry.shape.depthTexture?.removeEventListener('dispose', entry.onDispose);
@@ -574,7 +591,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       const shape = resize.shape ??= sourceShape(entry.target, entry);
       if ((entry.historyGroup ? shape.textures.every((texture, index) => entry.historyGroup.pairs[index]?.includes(texture)) : sameColors(shape, entry.shape)) && shape.depthTexture === entry.shape.depthTexture &&
           shape.depthFormat === entry.shape.depthFormat &&
-          shape.sampleCount === entry.shape.sampleCount && (entry.historyGroup || shape.generateMipmaps === entry.shape.generateMipmaps)) {
+          shape.sourceSamples === entry.shape.sourceSamples && (entry.historyGroup || shape.generateMipmaps === entry.shape.generateMipmaps)) {
         resize.event = event;
         forgetSourceTextures(entry);
         // Capture leases can end before submitted GPU validation/fence
@@ -613,10 +630,12 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     };
   }
   function sourceShape(target, entry = entries.get(target)) {
+    const sourceSamples = target.samples || 1;
     // CubeCamera disables generation for faces 0-4, then restores it for face 5.
     // Pinned Textures.updateTexture preserves the allocation until a version
     // update. Selection/layout queries alone have not initialized that image.
-    const frozenCube = entry?.alive && entry.shape.cube && !entry.shape.webglCube && (entry.cubeInitialized || entry.storage);
+    const frozenCube = entry?.alive && entry.shape.cube && !entry.shape.webglCube &&
+      entry.shape.sourceSamples === sourceSamples && (entry.cubeInitialized || entry.storage);
     // Each cube attachment has its own source version and allocated pyramid.
     // A primary flag change (including CubeCamera's temporary suppression) must
     // not impose the primary mip count on another color or reallocate its chain.
@@ -633,18 +652,21 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     const frozenMrt = capturedMips && entry?.alive && (entry.mrtInitialized || entry.storage) &&
       entry.shape.width === targetWidth && entry.shape.height === targetHeight &&
       (!entry.shape.volume || entry.shape.layers === target.depth) &&
-      entry.shape.sampleCount === (target.samples === 4 ? 4 : 1) && entry.shape.textures.length === target.textures.length &&
+      entry.shape.sourceSamples === sourceSamples && entry.shape.textures.length === target.textures.length &&
       entry.shape.colors.every((color, index) => color.texture === target.textures[index] &&
         (flipY || color.sourceVersion === color.texture.version));
     const base = group?.sourceShape ?? group?.shape;
     const frozenHistory = group?.mipInitialized && base.width === targetWidth && base.height === targetHeight &&
       (!base.volume || base.layers === target.depth) &&
-      base.sampleCount === (target.samples === 4 ? 4 : 1) && base.textures.length === target.textures.length &&
+      base.sourceSamples === sourceSamples && base.textures.length === target.textures.length &&
       target.textures.every(texture => group.mipProfiles.get(texture)?.sourceVersion === texture.version);
     const prior = !flipY && frozenMrt && !group && entry.shape.viewDimension === '2d' &&
       entry.shape.colors.length === 1 && entry.shape.mipLevelCount === 1 ? entry.shape : null;
     const shape = inspectTarget(target, three, null,
       frozenHistory ? base.colors : cubeMipProfiles ?? (frozenMrt ? entry.shape.colors : null), prior);
+    // WebGLTextures clamps against its own context's MAX_SAMPLES.
+    if (flipY && shape.sourceSamples !== shape.sampleCount)
+      fail('UNSUPPORTED', 'WebGL target samples must be zero, one or four');
     if (shape === prior) return shape;
     if (flipY && (shape.textures.length > 1 || shape.webglVolume)) for (const color of shape.colors)
       color.webglSampler ??= captureWebGLTargetSampler(color.texture, color.webglVolume);
@@ -705,7 +727,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       return entry;
     }
     let entry = entries.get(target);
-    if (entry && !sameShape(entry.shape, shape)) entry = refreshCubeGeneration(entry, shape);
+    if (entry && !sameShape(entry.shape, shape)) entry = refreshGeneration(entry, shape);
     if (entry && entry.depthEntry && !entry.depthEntry.alive) { retire(entry); entry = null; }
     if (entry) {
       if (initialize && shape.cube) entry.cubeInitialized = true;
@@ -718,14 +740,34 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entries.set(target, entry);
     return entry;
   }
-  function refreshCubeGeneration(previous, shape) {
+  function refreshGeneration(previous, shape) {
     const before = previous.shape, storage = previous.storage;
+    // A sample edit replaces GPU storage, but does not dispose the source
+    // images. Scene hooks must still see the last published versions and Info
+    // until Textures.updateRenderTarget would run for the new selection.
+    if (previous.sourceTextures && before.sourceSamples !== shape.sourceSamples && sameColors(before, shape) &&
+        tracksSourceImages(shape) && ['width', 'height', 'depthFormat', 'depthAttachment', 'depthTexture', 'depthOwner']
+          .every(key => before[key] === shape[key])) {
+      const images = previous.sourceTextures;
+      previous.sourceTextures = null;
+      try {
+        retire(previous);
+        const entry = createEntry(previous.target, shape);
+        entry.sourceTextures = images;
+        entries.set(entry.target, entry);
+        return entry;
+      } catch (error) {
+        previous.sourceTextures = images;
+        forgetSourceTextures(previous);
+        throw error;
+      }
+    }
     // Source private depth retains its allocated array extent. Flipping the
     // public flag alone neither recreates it nor reliably clears array mode.
     if (before.cube && !before.webglCube && storage && before.depthArray !== shape.depthArray)
       fail('UNSUPPORTED', 'Changing initialized cube depth layout requires disposing the source target');
     const compatible = !flipY && shape.cube && !shape.webglCube && storage && sameColors(before, shape) &&
-      ['width', 'height', 'sampleCount', 'depthFormat', 'depthAttachment', 'depthTexture', 'depthOwner', 'depthArray', 'depthLayers']
+      ['width', 'height', 'sourceSamples', 'depthFormat', 'depthAttachment', 'depthTexture', 'depthOwner', 'depthArray', 'depthLayers']
         .every(key => before[key] === shape[key]);
     const changed = compatible ? shape.colors.flatMap((color, index) =>
       color.sourceVersion !== before.colors[index].sourceVersion ? [index] : []) : [];
@@ -904,37 +946,53 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // r186 Textures.updateRenderTarget runs after scene hooks and sorting, before
   // object callbacks. The source descriptors belong to this dispose epoch even
   // when the underlying WebGPU allocation outlives it for queued readers.
+  function tracksSourceImages(shape) {
+    return !shape.cube && !shape.volume && !shape.array && shape.colors.every(color =>
+      !color.generateMipmaps && !color.authoredMipLevelCount && color.mipLevelCount === 1);
+  }
   function updateSourceTextures(entry) {
-    if (!info || flipY || entry.sourceTextures) return;
-    const {shape, target} = entry;
+    if (!info || flipY) return;
+    const {shape, target, sourceTextures} = entry;
+    if (sourceTextures?.samples === shape.sourceSamples) return;
     if (preserved.has(entry) || entry.historyGroup || nativePasses.has(target) ||
-        shape.cube || shape.volume || shape.array || shape.depthTexture || shape.colors.length !== 1 ||
-        shape.generateMipmaps || shape.authoredMipLevelCount || shape.mipLevelCount !== 1) return;
-    const {texture, width, height, baseColorBytes} = shape;
-    let depth = null;
-    if (shape.depthAttachment) {
+        !tracksSourceImages(shape)) return;
+    const {width, height, colors} = shape;
+    // The original owner alone initializes and charges a shared depth image.
+    let depth = shape.sharedDepth ? null : sourceTextures?.depth ?? shape.depthTexture;
+    if (!depth && !shape.sharedDepth && shape.depthAttachment) {
       depth = new three.DepthTexture();
       depth.format = target.stencilBuffer ? three.DepthStencilFormat : three.DepthFormat;
       depth.type = target.stencilBuffer ? three.UnsignedInt248Type : three.UnsignedIntType;
       depth.renderTarget = target;
+    }
+    if (depth) {
       depth.isArrayTexture = false;
-      Object.assign(depth.image, {width, height, depth: 1});
-      // Initial size and initial sample count each invalidate source depth.
-      depth.needsUpdate = true;
+      if (!sourceTextures) {
+        depth.needsUpdate = true;
+        Object.assign(depth.image, {width, height, depth: 1});
+      }
+      // The first sample count and every subsequent change invalidate depth.
       depth.needsUpdate = true;
     }
-    texture.needsUpdate = true;
-    shape.colors[0].sourceVersion = shape.sourceVersion = texture.version;
+    for (const color of colors) {
+      color.texture.needsUpdate = true;
+      color.sourceVersion = color.texture.version;
+    }
+    shape.sourceVersion = colors[0].sourceVersion;
+    if (sourceTextures) { sourceTextures.samples = shape.sourceSamples; return; }
     // Info counts the source images once, independently of MSAA storage.
     const {memory, memoryMap} = info;
-    const bytes = baseColorBytes + (depth ? width * height * 4 : 0);
-    memoryMap.set(texture, baseColorBytes);
-    if (depth) memoryMap.set(depth, bytes - baseColorBytes);
+    let bytes = depth ? width * height * (depth.type === three.UnsignedShortType ? 2 : 4) : 0;
+    if (depth) memoryMap.set(depth, bytes);
+    for (const color of colors) {
+      memoryMap.set(color.texture, color.baseColorBytes);
+      bytes += color.baseColorBytes;
+    }
     memory.renderTargets++;
-    memory.textures += depth ? 2 : 1;
+    memory.textures += colors.length + (depth ? 1 : 0);
     memory.texturesSize += bytes;
     memory.total += bytes;
-    entry.sourceTextures = {memoryMap, texture, depth, bytes};
+    entry.sourceTextures = {memoryMap, depth, bytes, samples: shape.sourceSamples};
   }
   function forgetSourceTextures(entry) {
     const images = entry.sourceTextures;
@@ -942,10 +1000,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entry.sourceTextures = null;
     const {memory, memoryMap} = info;
     if (images.memoryMap !== memoryMap) return; // Info.dispose already reset it.
-    memoryMap.delete(images.texture);
+    for (const texture of entry.shape.textures) memoryMap.delete(texture);
     if (images.depth) memoryMap.delete(images.depth);
     memory.renderTargets--;
-    memory.textures -= images.depth ? 2 : 1;
+    memory.textures -= entry.shape.textures.length + (images.depth ? 1 : 0);
     memory.texturesSize -= images.bytes;
     memory.total -= images.bytes;
   }
@@ -961,8 +1019,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       if (sample.retirement) continue;
       let epoch;
       const task = Promise.resolve().then(() => {
+        live();
         epoch = entry.programLeaseEpoch;
-        return getDevice().queue.onSubmittedWorkDone();
+        return waitForGpuWork(getDevice().queue.onSubmittedWorkDone(), stopped);
       }).then(() => {
         if (entry.programReferences || entry.programLeaseEpoch !== epoch) {
           sample.retirement = null; retireSamples(entry); return;
@@ -1104,6 +1163,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, depthArray, ...depthOptions, ...(array ? {arrayLayers: layers} : volume ? {volumeDepth: layers} : {})});
       entry.charged += entry.shape.bytes; allocatedBytes += entry.shape.bytes;
     }
+    if (!releaseLoss && device.lost?.then)
+      releaseLoss = subscribeGpuDeviceLoss(device.lost,
+        info => stopOwner(new ThreeRenderTargetError('GPU', info?.message || 'Device lost')), stopOwner);
     // The readback helper consumes this session-shaped object. It copies the
     // original attachment, not the UV-oriented sampling replica.
     entry.session = {device, get width() { return width; }, get height() { return height; },
@@ -1120,21 +1182,14 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   function checked(entry, operation) {
     const device = getDevice();
-    device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-    let result, error;
-    try { result = operation(device); } catch (cause) { error = cause; }
-    const invalid = device.popErrorScope(), oom = device.popErrorScope();
-    // A reported failure is terminal even if its sibling scope or an older
-    // operation is still pending. Successful sampling still joins every check.
-    const checks = [invalid, oom].map(scope => Promise.resolve(scope).then(cause => {
-      if (cause) throw new ThreeRenderTargetError('GPU', cause.message ?? 'Target sampling failed');
-    }));
-    entry.validation = Promise.all([entry.validation, ...checks]).then(() => {
-      if (error) throw error;
-    });
-    entry.validation.catch(cause => { terminal ??= cause; entry.error = cause; retire(entry); });
-    if (error) { terminal ??= error; entry.error = error; retire(entry); throw error; }
-    return result;
+    const stop = error => { terminal ??= error; entry.error ??= error; retire(entry); };
+    try {
+      const {value, checks} = scopedGpuOperation(device, () => operation(device),
+        error => fail('GPU', error.message ?? 'Target sampling failed'), {throwOnPop: true});
+      entry.validation = waitForGpuWork(Promise.all([entry.validation, ...checks]), stopped).then(() => {});
+      entry.validation.catch(stop);
+      return value;
+    } catch (error) { stop(error); throw error; }
   }
   function colorSampler(entry, texture, samplerState = texture, {native = true} = {}) {
     const device = getDevice();
@@ -1455,7 +1510,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entry.depthDirty = true;
     if (entry.depthComparison) entry.depthComparison.dirty = true;
   }
-  function copyTarget(source, destination, options, depth = false, generateMipmaps = null) {
+  function copyTarget(source, destination, options, {depth = false, generateMipmaps = null, submission}) {
     assertCurrent(source); assertCurrent(destination);
     if (generateMipmaps !== null && typeof generateMipmaps !== 'boolean')
       fail('MIP', 'Color copy generation must be a captured boolean');
@@ -1486,7 +1541,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     else dirtyColor(destination, plan.colorIndex);
     const allocatedBefore = destination.storage.allocatedBytes;
     try {
-      const result = destination.storage[depth ? 'copyDepthFrom' : 'copyFrom'](source.storage, options);
+      const result = depth ? destination.storage.copyDepthFrom(source.storage, options, submission)
+        : destination.storage.copyFrom(source.storage, options);
       if (!depth && generateMipmaps && plan.destinationMipLevel === 0) {
         growColorMipmaps(destination, [plan.colorIndex]);
         destination.storage.generateMipmaps([plan.colorIndex]);
@@ -1821,9 +1877,11 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       finally { entry.busy = false; if (!entry.alive) release(entry); }
     },
     copyColor(source, destination, options = {}, {generateMipmaps = null} = {}) {
-      return copyTarget(source, destination, options, false, generateMipmaps);
+      return copyTarget(source, destination, options, {generateMipmaps});
     },
-    copyDepth(source, destination, options = {}) { return copyTarget(source, destination, options, true); },
+    copyDepth(source, destination, options = {}, submission) {
+      return copyTarget(source, destination, options, {depth: true, submission});
+    },
     get allocatedBytes() { return allocatedBytes; }, get size() { return allEntries().size; },
     // A selection alone and older, still-queued resize generations are not
     // separate live targets in the source Inspector.
@@ -1903,16 +1961,15 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     },
     async whenIdle(fence) {
       live();
-      try { await Promise.all([...allEntries()].flatMap(entry =>
-        entry.retirement ? [entry.retirement] : [entry.validation, entry.storage?.whenIdle(fence), entry._dispatcher?.whenIdle(fence)]).concat([...retiring])); }
+      try { await waitForGpuWork(Promise.all([...allEntries()].flatMap(entry =>
+        entry.retirement ? [entry.retirement] : [entry.validation, entry.storage?.whenIdle(fence), entry._dispatcher?.whenIdle(fence)]).concat([...retiring])), stopped); }
       catch (error) { throw terminal ?? error; }
       live();
     },
     dispose() {
       if (disposed) return;
       disposed = true;
-      try { finishAll(allEntries(), retire); }
-      finally { pipelines.clear(); }
+      stopOwner(new ThreeRenderTargetError('DISPOSED', 'Render target owner is disposed'));
     },
   };
 }

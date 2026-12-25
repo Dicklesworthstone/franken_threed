@@ -14,6 +14,16 @@
  */
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
+// r186 WGSLNodeBuilder declares a plain 2D depth read as texture_2d<f32>
+// (or its multisampled form) in compatibility mode. Match WebGPUBindingUtils
+// at the shader boundary without changing the depth view or its ownership.
+export function nativeShaderTextureLayout(renderer, texture, layout) {
+  if (layout?.sampleType === 'depth' && layout.viewDimension === '2d' &&
+      renderer.backend?.compatibilityMode && texture.compareFunction === null)
+    return {...layout, sampleType: 'unfilterable-float'};
+  return layout;
+}
+
 export class ThreeComputeTextureError extends Error {
   constructor(code, message) {
     super(`THREE_COMPUTE_TEXTURE_${code}: ${message}`);

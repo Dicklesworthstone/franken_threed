@@ -485,7 +485,7 @@ for(const [name,marchingCubesField,specializeNumeric]of[
 });
 
 const XBOT=pathToFileURL(path.join(upstream,'examples/models/gltf/Xbot.glb')).href;
-const SKELETON_PROGRAM=`import {AnimationMixer,WebGPURenderer} from 'three/webgpu';
+const SKELETON_PROGRAM=`import {AnimationMixer,Skeleton,WebGPURenderer} from 'three/webgpu';
 import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
 const host=globalThis.__f3dRust,calls=[],matches=[];
 const asset=host.readAsset(${JSON.stringify(XBOT)});
@@ -506,7 +506,8 @@ host.constructed();await host.gate;
 await renderer.init();calls.push(host.paletteCalls);
 capture(.2);capture(.3);
 renderer.dispose();capture(.4);
-export const observed={calls,matches,returns:host.paletteReturns,bones:skeleton.bones.length};
+export const observed={calls,matches,returns:host.paletteReturns,bones:skeleton.bones.length,
+  stats:renderer.info.f3d.skeletonUpdateDiagnostics?.(Skeleton)};
 `;
 
 for(const [name,skeletonPalette,specializeNumeric]of[
@@ -532,6 +533,12 @@ for(const [name,skeletonPalette,specializeNumeric]of[
     assert.equal(result.ok,true,result.message);
     assert.equal(result.initializations,1);
     assert.ok(result.observed.bones>40,`Xbot has ${result.observed.bones} bones`);
+    const {stats}=result.observed;
+    if(specializeNumeric){
+      assert.equal(stats.wasmCalls,4);assert.equal(stats.rustCalls,rust?3:0);
+      assert.equal(stats.rustBones,rust?3*result.observed.bones:0);
+      assert.equal(stats.packedCalls,0);assert.equal(stats.fallbackCalls,0);
+    }else assert.equal(stats,undefined);
     assert.deepEqual(result.observed.calls,rust?[0,0,1,2,3]:[0,0,0,0,0]);
     assert.equal(result.observed.returns,rust?3:0);
     assert.deepEqual(result.observed.matches,[true,true,true,true]);

@@ -102,7 +102,7 @@ function addAllocationWitnesses(code, enabled, edits, headers) {
 export function marchingCubesRollupPlugin(options={}) {
   if (!options || typeof options!=='object' || Array.isArray(options)) throw new TypeError('Expected marching-cubes options');
   for (const key of Object.keys(options)) {
-    if (!['maxMemoryPages','maxIterations','enabledKernels','marchingCubesKernels'].includes(key)) throw new TypeError(`Unknown marching-cubes option: ${key}`);
+    if (!['maxMemoryPages','maxIterations','enabledKernels','marchingCubesKernels','rustInstanceBounds','rustActionSamples'].includes(key)) throw new TypeError(`Unknown marching-cubes option: ${key}`);
   }
   const {maxMemoryPages=2048,maxIterations=100000000,enabledKernels=null}=options;
   const {marchingCubesKernels}=options;
@@ -164,6 +164,7 @@ export function marchingCubesRollupPlugin(options={}) {
         }
         if(kernelEnabled('geometryBounds') && (normalCandidate || code.includes('class Box3') || code.includes('class InterleavedBuffer'))) {
           const bounds=specializeGeometryBounds(code,{...sources,runtimeModule:BOUNDS,objectsModule:OBJECTS,maxMemoryPages,maxIterations,
+            rustInstanceBounds:options.rustInstanceBounds===true && kernelEnabled('matrixMultiplication'),
             boxBoundsOnly:enabledKernels?.has('boxBoundsOnly'),ordinaryRadiusOnly:enabledKernels?.has('ordinaryRadiusOnly')});
           if(bounds.report)boundsReports.push({id,...bounds.report});
           if(bounds.changed){edits.push(...bounds.edits);headers.push(bounds.header);tail+=bounds.tail;}
@@ -179,7 +180,8 @@ export function marchingCubesRollupPlugin(options={}) {
           if(quaternion.changed){edits.push(...quaternion.edits);headers.push(quaternion.header);tail+=quaternion.tail;}
         }
         if(kernelEnabled('animationInterpolants') && ['LinearInterpolant','CubicInterpolant','BezierInterpolant','QuaternionLinearInterpolant','GLTFCubicSplineInterpolant'].some(name=>code.includes('class '+name))) {
-          const interpolants=specializeAnimationInterpolants(code,{...sources,runtimeModule:INTERPOLANTS,maxMemoryPages,maxIterations});
+          const interpolants=specializeAnimationInterpolants(code,{...sources,runtimeModule:INTERPOLANTS,maxMemoryPages,maxIterations,
+            rustActionSamples:options.rustActionSamples===true && kernelEnabled('quaternionFlat')});
           if(interpolants.report)interpolantReports.push({id,...interpolants.report});
           if(interpolants.changed){edits.push(...interpolants.edits);headers.push(interpolants.header);tail+=interpolants.tail;}
         }
