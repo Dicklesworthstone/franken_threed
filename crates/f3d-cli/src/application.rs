@@ -182,6 +182,13 @@ impl Application {
                         {
                             summary
                                 .push_str(&format!("\n{name} guarded loop at {url}:{line}:{col}."));
+                            if region["cancellationBoundary"]
+                                == "after-source-operation-returns-or-throws"
+                            {
+                                summary.push_str(
+                                    " Browser cancellation must wait for the synchronous update to return or throw, including any remaining source iterations.",
+                                );
+                            }
                         }
                     }
                 }
@@ -415,7 +422,8 @@ mod tests {
                 "marchingCubes": {"modules":[{}], "compiledPolygonizers":1, "compiledFieldKernels":6, "compiledBallLoops":1},
                 "transformBatches": {"compiledModules":1},
                 "eulerUpdates": {"compiledModules":1,"modules":[{"id":"demo.html#inline-module-1","loops":[
-                  {"sourceSpan":{"line":230,"column":5},"documentSpan":{"url":"demo.html","line":268,"column":5}}]}]},
+                  {"sourceSpan":{"line":230,"column":5},"documentSpan":{"url":"demo.html","line":268,"column":5},
+                   "cancellationBoundary":"after-source-operation-returns-or-throws"}]}]},
                 "instancedMatrixUpdates":{"modules":[{"id":"demo.js","loops":[{"sourceSpan":{"line":5,"column":1}}]}]}
             }"#,
         );
@@ -424,6 +432,7 @@ mod tests {
         assert!(text.contains("polygonizers=1, field kernels=6, ball loops=1"));
         assert!(text.contains("transformBatches compiled in 1 module."));
         assert!(text.contains("eulerUpdates guarded loop at demo.html:268:5."));
+        assert_eq!(text.matches("Browser cancellation must wait").count(), 1);
         assert!(text.contains("instancedMatrixUpdates guarded loop at demo.js:5:1."));
         assert!(!text.contains("230:5"));
         assert!(text.contains("Runtime execution was not observed"));
