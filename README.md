@@ -154,10 +154,17 @@ For a routed numeric build, read the included adapters on `renderer.info.f3d`.
 `transformBatchDiagnostics(root)` counts published transforms, with
 `rustObjects` for the Rust portion. Within that count, `rustAutomaticObjects`
 records rows sent through the compact Rust export, including sparse edits
-whose affected branches share a single external parent. For H2, read
+whose affected branches share a single external parent.
+`rustIdentityBasisObjects` counts rows that sent only quaternion and scale
+because the parent transforms were identity.
+
+For H2, read
 `marchingCubesDiagnostics(effect)`. Its `rustWasmCalls` counts polygonizer
-publications and `ballLoops.rustWasmCalls` counts field batches. The
-`fields` stage alone uses source-derived Wasm. Read these counters before and after
+publications and `ballLoops.rustWasmCalls` counts field batches.
+`rustGridReuses` counts polygonizations that used the Rust grid from the
+immediately preceding batch. The original `update()` still runs and publishes
+geometry synchronously. The `fields` stage alone uses source-derived Wasm.
+Read these counters before and after
 the interaction. A guard refusal can leave the original loop in charge.
 
 Browser builds route eligible Three.js constructors to WebGPU automatically.
