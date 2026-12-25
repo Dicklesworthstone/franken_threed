@@ -36,6 +36,14 @@ function build(name) {
   assert.equal(result.status, 0, result.stderr);
   const manifest = JSON.parse(fs.readFileSync(report, 'utf8'));
   assert.equal(manifest.rendererRoute?.routed, true, `${name} failed to route: ${JSON.stringify(manifest.rendererRoute)}`);
+  if (name === bundles) {
+    const route = manifest.rustCore?.eulerQuaternions;
+    assert.equal(!!route, !!rustExports?.has('f3d_euler_quaternions_into'));
+    if (route) {
+      assert.deepEqual(route.retainedMath, ['cos', 'sin']);
+      assert.equal(route.accelerationClaim, false);
+    }
+  }
   const moved = path.join(dir, 'deployed');
   fs.renameSync(out, moved);
   const artifact = {manifest, moved, single};
@@ -258,6 +266,11 @@ function checkH1Motion(before, moving) {
   // loops. Neither a rendered frame nor a Rust allocation proves they ran.
   const updatesRun = moving.version - before.version;
   assert.equal(moving.rotations.objects - before.rotations.objects, 4000 * updatesRun);
+  if (rustExports.has('f3d_euler_quaternions_into')) {
+    assert.equal(moving.rotations.implementationOwner, 'rust-wasm-f3d-math');
+    assert.equal(moving.rotations.rustWasmCalls - (before.rotations.rustWasmCalls ?? 0), updatesRun);
+    assert.equal(moving.rotations.rustObjects - (before.rotations.rustObjects ?? 0), 4000 * updatesRun);
+  }
   assert.equal(moving.matrices.instances - before.matrices.instances, 10 * updatesRun);
   for (const loop of ['rotations', 'matrices']) {
     assert.ok(moving[loop].wasmCalls > before[loop].wasmCalls);
