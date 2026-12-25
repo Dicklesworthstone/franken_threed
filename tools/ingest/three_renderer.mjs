@@ -1354,6 +1354,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
         // Texture-native Hillaire multi-scatter sky + 32^3 aerial perspective run
         // directly in createGpuTextureVisualPipeline with zero storage ingress.
         const vpPromise = createGpuTextureVisualPipeline(this._device, {
+          signal,
           visualPreset: resolvedVisualPreset.name,
           agxLook: resolvedAgxLook,
           sampleCount: resolvedVisualPreset.taa?.enabled && (this._shaderEncodedOutput || this._usesVisualPipelineCanvas()) ? 1 : null,

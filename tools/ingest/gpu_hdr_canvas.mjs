@@ -1072,7 +1072,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
         sensorGlare: !activePreset && hdr.format==='rgba16float',
       } : null);
       if (meter?.auto && typeof device.createComputePipelineAsync === 'function') {
-        const expReady = createGpuAutoExposure(device, meter, bloomWgsl).then(
+        const expReady = createGpuAutoExposure(device, {...meter, checkLive: live}, bloomWgsl).then(
           ae => {
             if (closed()) { ae.dispose(); throw terminal; }
             autoExposure = ae;
@@ -1097,6 +1097,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
           // Hillaire multi-scatter sky + 32^3 aerial perspective now run natively
           // on the zero-storage-ingress texture-native visual pipeline.
           const vpReady = createGpuTextureVisualPipeline(device, {
+            signal,
             visualPreset: activePreset.name,
             temporalAge: requested.maxBytes === undefined,
             sampleCount: hdr.sampleCount,

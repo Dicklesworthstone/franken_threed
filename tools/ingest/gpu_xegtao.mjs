@@ -16,7 +16,7 @@
  * `--visual-preset parity` or r186 parity benchmarks.
  */
 
-import {createVisualBindings, createVisualUniformSlots} from './gpu_visual_bindings.mjs';
+import {allocateVisualResources, createVisualBindings, createVisualUniformSlots} from './gpu_visual_bindings.mjs';
 import {SVGF_ATROUS_WAVELET_WGSL, SVGF_TEMPORAL_MOMENTS_WGSL} from './gpu_svgf_motion_blur.mjs';
 
 export const XEGTAO_VISUAL_PRESET_POLICY = Object.freeze({
@@ -892,7 +892,7 @@ export async function createGpuSsgiBitmaskPass(
   preset,
   bilateralUpsampleWgsl,
   depthShader = code => code,
-  { temporalAccumWgsl = SSGI_TEMPORAL_ACCUM_WGSL, singleUpsample, pairedUpsample } = {},
+  { temporalAccumWgsl = SSGI_TEMPORAL_ACCUM_WGSL, singleUpsample, pairedUpsample, checkLive } = {},
 ) {
   const TEX_USE = (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04) |
     (globalThis.GPUTextureUsage?.STORAGE_BINDING ?? 0x08) |
@@ -927,61 +927,52 @@ export async function createGpuSsgiBitmaskPass(
     }),
     pairedUpsample,
   ]);
+  checkLive?.();
 
   const bindings = createVisualBindings(device);
   // Radiance and bent normals retain independent temporal histories.
   const bentHistoryBindings = createVisualBindings(device);
-  const uniforms = createVisualUniformSlots(() => ({
-    uBitmask: device.createBuffer({label: 'f3d-ssgi-u-bm', size: SSGI_BITMASK_UNIFORM_BYTES, usage: BUF_U}),
-    uTemp: device.createBuffer({label: 'f3d-ssgi-u-temp', size: 48, usage: BUF_U}),
-    uTempBn: device.createBuffer({label: 'f3d-ssgi-u-temp-bn', size: 48, usage: BUF_U}),
-    uMoments: device.createBuffer({label: 'f3d-svgf-u-mom', size: 32, usage: BUF_U}),
-    uAtrous1: device.createBuffer({label: 'f3d-svgf-u-at1', size: 32, usage: BUF_U}),
-    uAtrous2: device.createBuffer({label: 'f3d-svgf-u-at2', size: 32, usage: BUF_U}),
-    uUp: device.createBuffer({label: 'f3d-ssgi-u-up', size: 32, usage: BUF_U}),
-  }));
-  let halfW = 0, halfH = 0, prevActiveHW = 0, prevActiveHH = 0, allocationCount = 0;
-  let ownedRaw = null, bnRawTex = null, hist = [null, null], bnHist = [null, null], momentsHist = [null, null], atrousPing = null, atrousPong = null, flip = 0, disposed = false;
-  const retiredTextures = new Set();
-
-  function retireTextures(textures) {
-    const liveList = textures.filter(Boolean);
-    if (!liveList.length) return;
-    for (const t of liveList) retiredTextures.add(t);
-    const cleanup = () => {
-      for (const t of liveList) {
-        if (retiredTextures.delete(t)) t.destroy?.();
-      }
-    };
-    if (typeof device.queue.onSubmittedWorkDone === 'function') {
-      device.queue.onSubmittedWorkDone().finally(cleanup).catch(() => {});
-    } else {
-      cleanup();
-    }
-  }
+  const uniforms = allocateVisualResources(device, fixed => {
+    const buffer = (label, size = 32) => fixed.buffer({label, size, usage: BUF_U});
+    const slots = createVisualUniformSlots(() => fixed.group(() => ({
+      uBitmask: buffer('f3d-ssgi-u-bm', SSGI_BITMASK_UNIFORM_BYTES),
+      uTemp: buffer('f3d-ssgi-u-temp', 48),
+      uTempBn: buffer('f3d-ssgi-u-temp-bn', 48),
+      uMoments: buffer('f3d-svgf-u-mom'),
+      uAtrous1: buffer('f3d-svgf-u-at1'),
+      uAtrous2: buffer('f3d-svgf-u-at2'),
+      uUp: buffer('f3d-ssgi-u-up'),
+    })));
+    return {next: slots.next, destroy: fixed.destroy};
+  });
+  let half, prevActiveHW = 0, prevActiveHH = 0, allocationCount = 0, flip = 0, disposed = false;
+  const retired = new Set();
 
   function ensureHalf(hw, hh, rawScratch) {
-    if (halfW === hw && halfH === hh && (rawScratch || ownedRaw) && bnRawTex && atrousPing) return false;
+    if (half?.hw === hw && half.hh === hh && (rawScratch || half.ownedRaw)) return false;
+    const old = half;
+    let fence;
+    // Publish all history pairs together. The caller retains its scratch texture.
+    half = allocateVisualResources(device, fixed => {
+      const texture = label => fixed.texture({label, size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
+      const pair = label => [texture(label + '0'), texture(label + '1')];
+      const next = {
+        hw, hh, ownedRaw: rawScratch ? null : texture('f3d-ssgi-raw'), bnRawTex: texture('f3d-ssgi-bn-raw'),
+        hist: pair('f3d-ssgi-hist'), bnHist: pair('f3d-ssgi-bnhist'), momentsHist: pair('f3d-svgf-mom'),
+        atrousPing: texture('f3d-svgf-atrous0'), atrousPong: texture('f3d-svgf-atrous1'),
+        destroy: fixed.destroy,
+      };
+      if (old) fence = device.queue.onSubmittedWorkDone?.();
+      return next;
+    });
     bindings.clear();
     bentHistoryBindings.clear();
-    retireTextures([ownedRaw, bnRawTex, hist[0], hist[1], bnHist[0], bnHist[1], momentsHist[0], momentsHist[1], atrousPing, atrousPong]);
-    ownedRaw = rawScratch ? null : device.createTexture({label: 'f3d-ssgi-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
-    bnRawTex = device.createTexture({label: 'f3d-ssgi-bn-raw', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
-    hist = [
-      device.createTexture({label: 'f3d-ssgi-hist0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
-      device.createTexture({label: 'f3d-ssgi-hist1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
-    ];
-    bnHist = [
-      device.createTexture({label: 'f3d-ssgi-bnhist0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
-      device.createTexture({label: 'f3d-ssgi-bnhist1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
-    ];
-    momentsHist = [
-      device.createTexture({label: 'f3d-svgf-mom0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
-      device.createTexture({label: 'f3d-svgf-mom1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE}),
-    ];
-    atrousPing = device.createTexture({label: 'f3d-svgf-atrous0', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
-    atrousPong = device.createTexture({label: 'f3d-svgf-atrous1', size: [hw, hh, 1], format: 'rgba16float', usage: TEX_USE});
-    halfW = hw; halfH = hh; flip = 0;
+    if (fence) {
+      retired.add(old);
+      const cleanup = () => { if (retired.delete(old)) old.destroy(); };
+      fence.then(cleanup, cleanup);
+    } else old?.destroy();
+    flip = 0;
     allocationCount += 1;
     return true;
   }
@@ -1004,11 +995,12 @@ export async function createGpuSsgiBitmaskPass(
       } = args;
       const allocW = Math.max(hw, maxHalfW);
       const allocH = Math.max(hh, maxHalfH);
+      const {uBitmask, uTemp, uTempBn, uMoments, uAtrous1, uAtrous2, uUp} = uniforms.next(commandEncoder);
       const didResize = ensureHalf(allocW, allocH, args.rawScratch);
+      const {ownedRaw, bnRawTex, hist, bnHist, momentsHist, atrousPing, atrousPong} = half;
       const prevHW = didResize || prevActiveHW === 0 ? hw : prevActiveHW;
       const prevHH = didResize || prevActiveHH === 0 ? hh : prevActiveHH;
       const rawTex = args.rawScratch ?? ownedRaw;
-      const {uBitmask, uTemp, uTempBn, uMoments, uAtrous1, uAtrous2, uUp} = uniforms.next(commandEncoder);
       const wgHX = Math.max(1, Math.ceil(hw / 8));
       const wgHY = Math.max(1, Math.ceil(hh / 8));
       const wgFX = Math.max(1, Math.ceil(inW / 8));
@@ -1118,21 +1110,13 @@ export async function createGpuSsgiBitmaskPass(
     dispose() {
       if (disposed) return;
       disposed = true;
-      for (const t of retiredTextures) t.destroy?.();
-      retiredTextures.clear();
-      ownedRaw?.destroy?.();
-      bnRawTex?.destroy?.();
-      hist[0]?.destroy?.();
-      hist[1]?.destroy?.();
-      bnHist[0]?.destroy?.();
-      bnHist[1]?.destroy?.();
-      momentsHist[0]?.destroy?.();
-      momentsHist[1]?.destroy?.();
-      atrousPing?.destroy?.();
-      atrousPong?.destroy?.();
+      for (const old of retired) old.destroy();
+      retired.clear();
+      half?.destroy();
+      half = null;
       bindings.clear();
       bentHistoryBindings.clear();
-      for (const slot of uniforms.slots) for (const buffer of Object.values(slot)) buffer.destroy?.();
+      uniforms.destroy();
     },
   });
 }

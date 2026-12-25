@@ -13,24 +13,26 @@ import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 // Compare representations, including NaN payloads and signed zero. A caller
 // may reuse and mutate the same Uint8Array between two logical draws.
-function samePacket(page, offset, bytes, shared) {
+function samePacket(page, offset, bytes, shared, retained) {
   if (bytes.byteOffset % 4 === 0 && bytes.length >= 32) {
     // Animated transforms can follow a stable material prefix. Probe the
     // previous differing word first. Only a full comparison proves equality.
     const at = page.probe < bytes.length ? page.probe : 0;
     if (page.staged[offset + at] !== bytes[at]) return false;
-    // Keep one view of a shared camera until begin(). A subview could pin
-    // a larger allocation or point at a different packet in the same buffer.
-    let words = shared?.words;
-    if (words?.buffer !== bytes.buffer) {
-      words = new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4);
-      if (shared && bytes.byteLength === bytes.buffer.byteLength) shared.words = words;
-    }
+    // Keep a camera view until begin(). Static bundles also retain individual
+    // object packets across frames. Remember the view, never the comparison.
+    const buffer = bytes.buffer, whole = bytes.byteLength === buffer.byteLength;
+    const cached = whole && (shared?.words?.buffer === buffer ? shared.words : retained?.get(buffer));
+    const words = cached || new Uint32Array(buffer, bytes.byteOffset, bytes.length / 4);
+    if (shared && whole && !cached) shared.words = words;
     const start = offset / 4;
     for (let i = 0; i < words.length; i++) if (page.words[start + i] !== words[i]) {
       page.probe = i * 4;
       return false;
     }
+    // A moving object often has a fresh packet every frame. Only keep views
+    // that already matched a previous use. Subranges never enter this cache.
+    if (retained && whole && !cached) retained.set(buffer, words);
     return true;
   }
   for (let i = 0; i < bytes.length; i++) if (page.staged[offset + i] !== bytes[i]) return false;
@@ -53,6 +55,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
   if (createUniformPageAllocator !== null && typeof createUniformPageAllocator !== 'function')
     fail('ANIMATION_RENDER_OPTIONS', 'Uniform page allocator must be a factory');
   const pages = [], resources = new Set(), bindings = new Map(), slices = [];
+  const retainedWords = new WeakMap();
   const preparedLayouts = new Map();
   let reserved = initialDraws, largestPacket = 0, drawCapacity = 0;
   let lastShared = null, allocator = null, runEnd = 0, runLimit = maxDraws;
@@ -310,7 +313,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       }
       if (!page) limit('Program uniform byte budget exhausted for this frame');
       const end = offset + binding.size;
-      if (end > page.uploadedEnd || !samePacket(page, offset, bytes)) {
+      if (end > page.uploadedEnd || !samePacket(page, offset, bytes, null, shared ? null : retainedWords)) {
         page.staged.set(bytes, offset);
         // Extending the known prefix includes alignment padding. It can
         // become shader-visible if a later draw uses a different block size.

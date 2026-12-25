@@ -573,7 +573,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField,executeInto,executeUpdate,executeReset;
+  let executeField,executeInto,executeCleared,executeUpdate,executeReset;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
@@ -581,6 +581,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.equal(typeof wasm.f3d_marching_cubes_field,'function');
     executeField=wasm.f3d_marching_cubes_field_windows??wasm.f3d_marching_cubes_field;
     executeInto=wasm.f3d_marching_cubes_field_into;
+    executeCleared=wasm.f3d_marching_cubes_cleared_field_into;
     executeUpdate=wasm.f3d_marching_cubes_update;
     executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
@@ -867,5 +868,44 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
       }finally{if(original)Object.defineProperty(object,key,original);else delete object[key];}
       assert.equal(calls,before,String(key));assert.equal(hooks,0,String(key));equal(a.effect,b.effect);
     }
+  });
+  if(executeCleared)await t.test('only positive-zero windows cross as lengths, including after a custom reset',()=>{
+    let cleared=0,packet;
+    const clear=(...args)=>{
+      cleared++;packet=args;
+      return executeCleared(...args);
+    };
+    actual.installRustField({...runtime,f3d_marching_cubes_cleared_field_into:clear});
+    assert.throws(()=>actual.installRustField(runtime),/one application runtime/);
+    const [a,b]=pair(17);
+    for(const {effect} of [a,b])for(const key of ['field','palette']){
+      const storage=new Float32Array(effect[key].length+5).fill(-0);
+      effect[key]=storage.subarray(1);
+    }
+    const before=calls;
+    update(a,b,0,1);
+    assert.equal(cleared,1);assert.equal(calls,before);
+    assert.ok(packet[0]>0 && packet[1]===3*packet[0] && packet[5]>0);
+    assert.ok(Number.isInteger(packet[0]) && packet[8] instanceof ArrayBuffer);
+    for(const [i,key,word] of [[0,'field',0x80000000],[1,'palette',0x7fc01234],[1,'palette',1]]){
+      const end=packet[5+i]+packet[i]-1;
+      const resets=[a.effect.reset,b.effect.reset];
+      for(const [j,{effect}] of [a,b].entries())effect.reset=function(){
+        resets[j].call(this);
+        new Uint32Array(this[key].buffer,this[key].byteOffset)[end]=word;
+      };
+      update(a,b,0,1);
+      assert.equal(cleared,1);
+      assert.equal(new Uint32Array(a.effect[key].buffer,a.effect[key].byteOffset)[end],word);
+      [a.effect.reset,b.effect.reset]=resets;
+    }
+    assert.equal(calls,before+3);
+    update(a,b,.25,11,true,true,true);
+    assert.equal(cleared,2);assert.equal(actual.diagnostics(a.effect).ballLoops.fallbackCalls,0);
+    const short=new ArrayBuffer(4);new Uint8Array(short).fill(7);
+    assert.throws(()=>executeCleared(...packet.slice(0,8),short),/invalid cleared windows/);
+    assert.throws(()=>executeCleared(0xffffffff,...packet.slice(1)),/invalid cleared windows/);
+    assert.throws(()=>executeCleared(packet[0],packet[1],0,...packet.slice(3)),/invalid field size/);
+    assert.ok(new Uint8Array(short).every(byte=>byte===7));
   });
 });

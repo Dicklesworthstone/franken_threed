@@ -593,6 +593,27 @@ test('incompatible Rust package rejects at renderer.init without running its ini
   assert.deepEqual(observed.fetches, []);
 });
 
+test('a paired numeric and Rust request routes verified Inspector bundles at parity without a backend flag', async () => {
+  const f = fixture('', {transformBatch: true});
+  f.entry = path.join(upstream, 'examples/webgpu_performance_renderbundle.html');
+  const options = {routeWebGPURenderer: undefined, specializeNumeric: true, inMemory: true};
+  const result = await build(f, options);
+  const route = result.rendererRoute;
+  assert.equal(route.routed, true);
+  assert.equal(route.visualRequest, 'automatic');
+  assert.equal(route.visualPipeline, 'parity');
+  assert.equal(route.visualFallback, 'inspector-bundle-cost');
+  assert.equal(route.decisions[0].route, 'general-webgpu');
+  assert.ok(route.decisions[0].reasons.includes('inspector-backend-at-construction'));
+  assert.ok(route.decisions[0].reasons.includes('requested-rust-numeric'));
+  assert.equal(result.rustCore.runtimeIntegrated, true);
+  assert.equal(result.rustCore.transformBatches.initialization, 'renderer-init');
+  const missing = await build(f, {...options, requireRustWasm: false, rustWasmPkgDir: f.sourceDir});
+  assert.equal(missing.rendererRoute.routed, false);
+  assert.deepEqual(missing.rendererRoute.decisions[0].reasons, ['inspector-bundle-cost']);
+  assert.equal(missing.rustCore.wasmBundled, false);
+});
+
 test('a packaged Rust runtime cannot overwrite a different application resource at the public URL', async () => {
   const f = fixture("export const load = () => fetch('./f3d_wasm/f3d_runtime_bg.wasm');");
   fs.mkdirSync(path.join(f.sourceDir, 'f3d_wasm'));

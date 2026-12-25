@@ -9,6 +9,12 @@
  * WebGPU validation/loss handling belongs to that caller's error scopes.
  */
 import {hasAnimationStencil} from './animation_raster.mjs';
+// A late hook can retain bindings from any draw, even if it throws. The
+// renderer reuses its command array, so exposure lasts for that array's life.
+const exposedCommands = new WeakSet();
+export function exposeAnimationCommands(commands) { exposedCommands.add(commands); return commands; }
+export function canRecycleNodeBindings(commands) { return !exposedCommands.has(commands); }
+
 const blended = record => record.alphaMode === 'BLEND' || record.blended === true;
 const nodeOffsets = binding => binding.offsets ?? (binding.offset === null ? [] : [binding.offset]);
 const fixedOffset = (command, index, stride) => command.uniformOffset ?? index * stride;
@@ -136,6 +142,7 @@ export function encodeAnimationDraws(encoder, commands, length, parameters) {
       while (i + instances < end && compatible(command, commands[i + instances]) &&
           fixedOffset(commands[i + instances], i + instances, stride) === fixedOffset(command, i, stride) + instances * stride) instances++;
     if (operations && command.source && !operations.canEncodeDirectly?.()) {
+      exposeAnimationCommands(commands);
       calls += operations.backend.draw(operations.backend._drawObject(commands, i, instances, parameters), encoder, command, parameters, i, instances);
       previous = null;
     } else {

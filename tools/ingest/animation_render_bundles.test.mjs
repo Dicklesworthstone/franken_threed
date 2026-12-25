@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {createAnimationRenderBundleCache, encodeAnimationDraws} from './animation_render_bundles.mjs';
+import {canRecycleNodeBindings, createAnimationRenderBundleCache, encodeAnimationDraws} from './animation_render_bundles.mjs';
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
 
 // Models bundle isolation and records actual host encoding calls. It is NOT a
@@ -246,10 +246,28 @@ test('native state never crosses observed draws or fixed draws sharing a pipelin
     return calls;
   };
   const commands = [node, {...node, source: {object: 1}}, node, node, draw({pipeline}), node];
+  assert.ok(canRecycleNodeBindings(commands));
   assert.equal(encodeAnimationDraws(pass, commands, commands.length, config), commands.length);
+  assert.equal(canRecycleNodeBindings(commands), false);
   assert.equal(device.pipelines, 5);
   assert.equal(pass.record.draws[4].groups.get(0).group, config.bindGroup);
   assert.equal(pass.record.draws[5].groups.get(0).group, node.nodeProgram.groups[0].group);
+});
+
+test('a throwing draw observer can retain bindings from earlier commands', () => {
+  const device = bundleDevice(), backend = createThreeBackendOperations({info: {frame: 1}, inspector: {}});
+  const config = {...parameters(), operations: backend._capture({})};
+  const node = draw({instanceCount: 1, nodeProgram: {groups: [{group: {}, offset: 256}]}});
+  const commands = [node, {...node, source: {object: 1}}];
+  encodeAnimationDraws(device.pass(), commands, 2, config);
+  assert.ok(canRecycleNodeBindings(commands));
+  backend._drawObject = list => {
+    assert.equal(list[0].nodeProgram, node.nodeProgram);
+    assert.equal(canRecycleNodeBindings(list), false);
+    throw Error('observer');
+  };
+  assert.throws(() => encodeAnimationDraws(device.pass(), commands, 2, config), /observer/);
+  assert.equal(canRecycleNodeBindings(commands), false);
 });
 
 test('direct and bundled native draws encode every dynamic offset and own their cache snapshots', () => {

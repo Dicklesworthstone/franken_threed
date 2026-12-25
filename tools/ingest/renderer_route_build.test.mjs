@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { buildApplication as buildSourceApplication, readsGlContextState } from "./build_application.mjs";
 import { decideRendererRoute } from "../compat/route_decider.mjs";
 import { geometryDevice } from "./fixtures/gpu_geometry_device.mjs";
-import { rendererRoutePlugin } from "./bundler.mjs";
+import { bundleWithRollup, rendererRoutePlugin } from "./bundler.mjs";
 import { analyzeModuleAst } from "./ast_analyzer.mjs";
 import { buildModuleGraph } from "./module_graph.mjs";
 import { inspectorRendererContract } from "./renderer_consumer_contracts.mjs";
@@ -111,11 +111,15 @@ test("decider admits the general route only when the implementation is supplied"
   assert.equal(decideRendererRoute({ ...input, generalWebGPUAvailable: true, options: { forceWebGL: true } }).route, "exact-backend");
 });
 
+const shipsTexturePipeline = result => result.chunks.some(chunk =>
+  chunk.modules.some(id => id.endsWith('/gpu_texture_visual_pipeline.mjs')));
+
 test("an ordinary WebGPURenderer application is routed and keeps upstream class identity", async () => {
   const a = app(PROGRAM);
   const result = await buildApplication(a.entry, a.out, { routeWebGPURenderer: true });
   assert.equal(result.rendererRoute.routed, true);
   assert.equal(result.rendererRoute.reason, "routed");
+  assert.equal(shipsTexturePipeline(result), false);
   assert.deepEqual(result.rendererRoute.substitutedModules, [pathToFileURL(path.join(upstreamBuild, "three.webgpu.js")).href]);
   assert.equal(result.rendererRoute.decisions[0].route, "general-webgpu");
   // Import the emitted bundle: the application receives the new-backend class
@@ -128,6 +132,22 @@ test("an ordinary WebGPURenderer application is routed and keeps upstream class 
   assert.ok(emitted.scene instanceof emitted.Scene);
   assert.equal(typeof emitted.MeshStandardNodeMaterial, "function");
   assert.equal(emitted.REVISION, "186");
+});
+
+test('the parity bundler preserves a separately imported HDR canvas and its texture pipeline', async () => {
+  const hdr = new URL('./gpu_hdr_canvas.mjs', import.meta.url).href;
+  const a = app(PROGRAM + `export {createGpuHdrCanvasRenderer as customCanvas} from ${JSON.stringify(hdr)};`);
+  // Test module retention at the bundler boundary. The route decider may
+  // itself retain this graph before it reaches a generated renderer.
+  const graph = await buildModuleGraph(a.entry);
+  assert.ok(Object.hasOwn(graph.modules, hdr));
+  const result = await bundleWithRollup(a.entry, {rendererRoute: {
+    targets: [{url: pathToFileURL(path.join(upstreamBuild, 'three.webgpu.js')).href, exportName: 'WebGPURenderer'}],
+    visualPreset: 'parity', applicationModules: graph.modules,
+  }});
+  assert.ok(result.chunks.some(chunk => chunk.fileName.startsWith('f3d-renderer-runtime-')));
+  assert.equal(shipsTexturePipeline(result), true);
+  assert.ok(result.chunks.some(chunk => chunk.code.includes('f3d-tv-hdr-mips')));
 });
 
 test('local renderer factories route through the production builder and preserve construction effects', async () => {
@@ -947,6 +967,7 @@ test("automatic forward lighting and explicit presets reach eligible browser con
     const a = app(source + "export const preset = renderer.info.f3d?.visualPreset;");
     const result = await buildApplication(a.entry, a.out, {visualPreset});
     assert.deepEqual(result.rendererRoute.targets.map(t => t.exportName), [name]);
+    assert.equal(shipsTexturePipeline(result), visualPreset !== undefined);
     const emitted = await import(pathToFileURL(path.join(a.out, "main.js")).href);
     assert.equal(emitted.isF3DRenderer, true);
     assert.equal(emitted.preset.name, visualPreset ?? "studio");

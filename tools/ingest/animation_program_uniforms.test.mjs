@@ -479,6 +479,27 @@ test('one repeated camera view still observes writes and distinct subranges of t
   assert.ok(views <= 1, `created ${views} comparison views of the same camera`);
 });
 
+test('retained object packets reuse comparison views across frames without reusing equality', async t => {
+  const arena = fixture(t).arena(), binding = await arena.registerPacket(144);
+  const packet = new Uint8Array(144), other = new Uint8Array(144).fill(7);
+  function draw() {
+    arena.begin();
+    const slice = arena.stage(binding, packet);
+    arena.stage(binding, other);
+    arena.write();
+    return slice.resource.buffer.bytes.slice(slice.offset, slice.offset + 144);
+  }
+  draw();
+  const views = countWordViews(packet, () => {
+    for (let i = 0; i < 5; i++) assert.deepEqual(draw(), packet);
+    packet[143] = 128; // +0 to -0 in the last word.
+    assert.deepEqual(draw(), packet);
+    packet[0] = 1;
+    assert.deepEqual(draw(), packet);
+  });
+  assert.ok(views <= 1, `created ${views} views for the same retained object`);
+});
+
 test('a moving uniform behind a stable prefix can reject unequal packets before making word views', async t => {
   const arena = fixture(t).arena(), binding = await arena.registerPacket(144);
   const packet = new Uint8Array(144);

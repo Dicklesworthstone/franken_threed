@@ -1552,6 +1552,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   const automatic = target === "browser" && options.visualPreset === undefined &&
     options.routeWebGPURenderer === undefined && options.routeWebGLRenderer === undefined;
   const requestedPreset = resolveVisualPreset(options.visualPreset ?? (automatic ? "studio" : "parity"));
+  const rustWasmPackage = options.specializeRustCore ? resolveRustWasmPackage(options.rustWasmPkgDir) : null;
   // A look needs a renderer. Only infer the request when callers left both
   // switches unset. The normal whole-graph checks still decide each target.
   const routeForPreset = target === "browser" && !requestedPreset.isParity &&
@@ -1560,12 +1561,14 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     routeForPreset || options.routeWebGPURenderer || options.routeWebGLRenderer
       ? decideRendererRoutes(await getModuleGraph(), resolvedEntryAbs, options.packageRootUrl, {
           automatic,
+          rustNumeric: Boolean(options.specializeNumeric && rustWasmPackage),
           webgpu: routeForPreset || Boolean(options.routeWebGPURenderer),
           webgl: routeForPreset || Boolean(options.routeWebGLRenderer),
         }, moduleSources, documentRoot)
       : null;
   const automaticFallback = !automatic ? null :
     !rendererRoute?.routed ? "source-renderer" :
+    rendererRoute.inspectorBundle ? "inspector-bundle-cost" :
     rendererRoute.webglFramebufferCopy ? "framebuffer-copy" :
     rendererRoute.postprocessingTransforms?.length ? "authored-postprocessing" :
     rendererRoute.webglManualComposition ? "manual-composition" : null;
@@ -1618,15 +1621,16 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (resolvedPreset.isParity && options.hizCulling === true) {
     throw new RangeError("F3D_HIZ_CULL_PRESET: hizCulling requires a non-parity visualPreset");
   }
-  let rustWasmPackage = null, rustDevice = false;
+  let rustDevice = false, rustEuler = false;
   if (options.specializeRustCore) {
-    rustWasmPackage = resolveRustWasmPackage(options.rustWasmPkgDir);
     // Check our own binary before publication without evaluating the binding.
     // The renderer still checks the actual JS ABI at lazy initialization.
     if (rustWasmPackage) {
       try {
         const module = new WebAssembly.Module(rustWasmPackage.binary);
-        rustDevice = WebAssembly.Module.exports(module).some(e => e.kind === "function" && e.name === "f3d_request_device");
+        const exports = WebAssembly.Module.exports(module);
+        rustDevice = exports.some(e => e.kind === "function" && e.name === "f3d_request_device");
+        rustEuler = exports.some(e => e.kind === "function" && e.name === "f3d_euler_quaternions_into");
       } catch (cause) {
         const binary = fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustWasmPackage.moduleUrl));
         throw new Error(`RUST_CORE_WASM_INVALID: ${binary} failed WebAssembly validation on the build host`, {cause});
@@ -1667,6 +1671,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     networkedImports: options.networkedImports,
     surfaceModule: surfaceLighting && !rendererRoute.routed ? rendererRoute.surfaceModule : undefined,
     ...(rendererRoute?.routed ? { rendererRoute: { targets: rendererRoute.targets, exactSites: rendererRoute.exactSites,
+      applicationModules: (await getModuleGraph()).modules,
       pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
@@ -1823,6 +1828,12 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       } : {}),
       ...(integrateRustCore && kernels?.transformBatches?.compiledModules > 0 ? {transformBatches: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-scene-when-export-present",
+          fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
+        }} : {}),
+      ...(integrateRustCore && rustEuler && kernels?.eulerUpdates?.compiledModules > 0 &&
+        kernels.eulerUpdates.compiledLoops > 0 ? {eulerQuaternions: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-math-when-export-present",
+          operation: "quaternion-from-host-half-angles", retainedMath: ["cos", "sin"],
           fallback: "source-derived-wasm-or-retained-js", accelerationClaim: false,
         }} : {}),
       ...(integrateRustCore && cubes?.compiledBallLoops > 0 &&
@@ -2068,16 +2079,14 @@ async function prepareShaderLibrary(graph, moduleSources, parity, materialSets, 
  */
 function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSources, documentRoot) {
   let routingGraph = graph;
-  let retainInspectorBundle = false;
+  let inspectorBundle = false;
   const inspector = enabled.webgpu && inspectorRendererContract(graph);
   if (inspector) {
     const {entry, callers, contract} = inspector;
     const input = moduleSources.read(entry.id);
     if (input.contentHash === entry.content_hash) {
       const facts = analyzeModuleAst(input.code, entry.id, {}, contract).routing_facts;
-      // H1 still spends most of each warm frame rebuilding CPU draw data.
-      // Keep authored bundles on their original backend for automatic builds.
-      retainInspectorBundle = enabled.automatic && facts.constructsBundleGroup;
+      inspectorBundle = enabled.automatic && facts.constructsBundleGroup;
       callers.set(entry.id, {...entry, routing_facts: facts, routingFacts: facts});
       routingGraph = {...graph, modules: Object.fromEntries(callers)};
     }
@@ -2097,9 +2106,14 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     sourceSpan: decision.sourceSpan,
   }));
   const fileIds = Object.keys(graph.modules).filter((id) => id.startsWith("file:"));
-  if (retainInspectorBundle && decisions.length === 1 && decisions[0].route === 'general-webgpu') {
-    decisions[0].route = 'exact-backend';
-    decisions[0].reasons = ['inspector-bundle-cost'];
+  if (inspectorBundle && decisions.length === 1 && decisions[0].route === 'general-webgpu') {
+    // Keep the source bundle by default. A requested Rust numeric owner needs
+    // the admitted renderer's init boundary, but does not request Studio grading.
+    if (enabled.rustNumeric) decisions[0].reasons.push('requested-rust-numeric');
+    else {
+      decisions[0].route = 'exact-backend';
+      decisions[0].reasons = ['inspector-bundle-cost'];
+    }
   }
   const buildFile = (name) => fileIds.filter((id) => new URL(id).pathname.endsWith(`/build/${name}`));
   const candidates = [
@@ -2196,6 +2210,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
       facts?.escapes?.some(e => e.type === 'opaque_gl_method_call' && e.method === 'readPixels');
   });
   return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites, surfaceModule, readsImageData,
+    inspectorBundle,
     probeAdapter: enabled.automatic && targets.length === 1 && targets[0].exportName === 'WebGLRenderer' &&
       glUsage.singleEntry === true && !glUsage.observesStartup,
     postprocessingTransforms, gpuComputationTransforms, materialSets: glUsage.materialSets,
@@ -2479,7 +2494,6 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
   const enabled = new Set([
     "matrixMultiplication",
     "transformBatches",
-    "eulerUpdates",
     "quaternionFlat",
   ]);
   let constructedNormals = false, indirectTransforms = false;
@@ -2494,6 +2508,11 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
   for (const id of Object.keys(graph.modules || {})) {
     const requested = numericRuntimeModules.kernelForUrl(id);
     if (requested) enabled.add(requested);
+    // Euler dispatch only runs at rewritten loop sites. The graph has
+    // already run the emitter's matcher on each normalized source module.
+    const mod = graph.modules[id];
+    if (mod.analysis_complete === false || mod.update_candidates?.some(site => site.kind === "euler"))
+      enabled.add("eulerUpdates");
     if (!id.startsWith("file:") || MONOLITHIC_THREE_BUILD_RE.test(id)) continue;
     let source = "";
     try {
@@ -2573,6 +2592,8 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     });
   }
   // A direct request in ANY module, including an adapter import, wins.
+  // Instance updates also consume the Euler constructor and data witnesses.
+  if (enabled.has("instancedMatrixUpdates")) enabled.add("eulerUpdates");
   if ((boxScan || radiusScan) && !enabled.has("geometryBounds")) {
     enabled.add("geometryBounds");
     enabled.add(radiusScan ? "ordinaryRadiusOnly" : "boxBoundsOnly");

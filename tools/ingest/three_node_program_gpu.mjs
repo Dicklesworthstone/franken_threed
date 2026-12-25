@@ -45,6 +45,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   const bufferUsages = new Map(), geometryReads = new Map();
   let hasStorageWrites = false;
   const maxResourceGroups = maxDraws * maxBindGroups;
+  const availablePrograms = [];
   let pendingGroups = [], stagedDraws = 0, nextResourceId = 0;
   if (!Array.isArray(colorFormats) || (colorFormats[0] ?? null) !== format)
     fail('ANIMATION_RENDER_OPTIONS', 'Native attachment formats must retain their primary format');
@@ -62,6 +63,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     for (const record of records) record.disposed = true;
     for (const entry of pipelineEntries.values()) releaseShared(entry);
     lastPipelineKey = null;
+    availablePrograms.length = 0;
     pendingGroups = []; resourceGroups.clear(); pipelineEntries.clear(); bufferUsages.clear(); geometryReads.clear();
     records.clear(); for (const arena of arenas.values()) arena.dispose(); arenas.clear();
   }
@@ -528,27 +530,33 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       if (geometry.indexBuffer) checkBufferUsage(geometry.indexBuffer, false, buffers);
     }
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
-    const groups = record.groups.map((group, index) => {
+    const nodeProgram = availablePrograms.pop() ?? {groups: []}, {groups} = nodeProgram;
+    groups.length = record.groups.length;
+    for (let index = 0; index < groups.length; index++) {
+      const group = record.groups[index];
       // Views of one side also share object data. The arena compares the
       // actual bytes, so a changed camera index or object gets a new slice.
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms || cameraViews) : null;
-      if (group.arenaLayout) return packet;
+      if (group.arenaLayout) { groups[index] = packet; continue; }
       // Only the integer offsets repeat. Every use still stages its own bytes
       // and resolves the bind group against the selected page and resources.
       if (group.dynamicCount && group.offsets[0] !== packet.offset)
         group.offsets = Object.freeze(Array(group.dynamicCount).fill(packet.offset));
-      const offsets = group.offsets;
+      const output = groups[index] ?? (groups[index] = {group: null, offset: null, offsets: null});
+      output.offset = packet?.offset ?? null;
+      output.offsets = group.offsets;
       // Uniform-only layouts have fixed member ranges for this record. A
       // previous preparation is usable across frames while the arena page,
       // any baked-in base and the bounded resource-cache entry all survive.
       const prior = group.uniformPage;
       if (prior?.cached.group && prior.page === packet.resource.buffer &&
-          (group.dynamicCount === group.uniforms.length || prior.base === packet.offset))
-        return {group: prior.cached.group, offset: packet.offset, offsets};
-      const output = {group: null, offset: packet?.offset ?? null, offsets};
+          (group.dynamicCount === group.uniforms.length || prior.base === packet.offset)) {
+        output.group = prior.cached.group;
+        continue;
+      }
+      output.group = null;
       pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});
-      return output;
-    });
+    }
     // Publish only after the entire draw has staged successfully.
     if (buffers) for (const [buffer, uses] of buffers) {
       bufferUsages.set(buffer, uses[0].writable);
@@ -563,12 +571,23 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     stagedDraws++;
     Object.assign(command, {record, first, count: Math.max(0, end - first),
       pipeline: input.frontFaceCW ? record.pipelines.flipped : record.pipelines.normal,
-      nodeProgram: {groups}, nodeIndirect: indirect, vertexBuffers: geometry.vertexBuffers,
+      nodeProgram, nodeIndirect: indirect, vertexBuffers: geometry.vertexBuffers,
       indexBuffer: geometry.indexBuffer, indexFormat: geometry.indexFormat,
       instanceCount, firstInstance, instanceBindGroup: null, blendConstant: record.blendConstant, stencilReference: record.stencilReference});
     return geometry;
   }
   return Object.freeze({add, stage, prepare, validateCommands,
+    // Only after recording or discarding the entire private command list.
+    // Arena slices are immutable and remain owned by their uniform page.
+    releaseCommand(command) {
+      const {nodeProgram, record} = command, {groups} = nodeProgram;
+      command.nodeProgram = null;
+      for (let i = 0; i < groups.length; i++) {
+        if (record.groups[i].arenaLayout) groups[i] = null;
+        else groups[i].group = groups[i].offset = groups[i].offsets = null;
+      }
+      if (!stoppedError && availablePrograms.length < maxDraws) availablePrograms.push(nodeProgram);
+    },
     get drawCapacity() {
       let count = maxDraws;
       for (const arena of arenas.values()) count = Math.min(count, arena.drawCapacity);

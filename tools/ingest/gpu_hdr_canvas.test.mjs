@@ -6,6 +6,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createGpuHdrCanvasRenderer} from './gpu_hdr_canvas.mjs';
 import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
+import {createGpuProbeGiEngine} from './gpu_probe_gi.mjs';
+import {createGpuReflectionProbeSystem} from './gpu_reflection_probes.mjs';
+import {createGpuSsgiBitmaskPass} from './gpu_xegtao.mjs';
+import {createGpuAutoExposure} from './gpu_auto_exposure.mjs';
+import {createGpuHillaireAtmosphere} from './gpu_atmosphere_froxel.mjs';
+import {BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL} from './gpu_hiz_ssr.mjs';
 import {ANIMATION_TONE_MAPPINGS} from './animation_output.mjs';
 import {gpuPostprocessFixture, deferred} from './fixtures/animation/gpu_postprocess_fixture.mjs';
 
@@ -121,6 +127,138 @@ function studioFixture() {
   device.queue.writeTexture = () => {};
   return {f, compute, intermediateViews: () => intermediateViews};
 }
+
+test('texture setup releases finished effects and buffers when fused output compilation fails', async () => {
+  const {f} = studioFixture(), failure = new Error('fused output rejected');
+  const compile = f.device.createRenderPipelineAsync;
+  f.device.createRenderPipelineAsync = async d => {
+    if (d.label.startsWith('f3d-texvis-fused-')) throw failure;
+    return compile(d);
+  };
+  let disposals = 0;
+  await assert.rejects(createGpuTextureVisualPipeline(f.device, {
+    ssgiPassBuilder: () => ({dispose() { disposals++; }}),
+  }), error => error === failure);
+  assert.equal(disposals, 1);
+  drained(f);
+});
+
+test('texture setup releases a late effect even after another shader has failed', async () => {
+  const {f} = studioFixture(), late = deferred(), failure = new Error('motion rejected');
+  const compile = f.device.createComputePipelineAsync;
+  f.device.createComputePipelineAsync = async d => {
+    if (d.label === 'f3d-texvis-motion-merge') throw failure;
+    return compile(d);
+  };
+  let disposals = 0;
+  await assert.rejects(createGpuTextureVisualPipeline(f.device, {
+    ssgiPassBuilder: () => late.promise,
+  }), error => error === failure);
+  late.resolve({dispose() { disposals++; }});
+  await new Promise(setImmediate);
+  assert.equal(disposals, 1);
+  drained(f);
+});
+
+for (const mode of ['abort', 'lost', 'rejected']) test(`texture setup stops during fused compilation on ${mode}`, async () => {
+  const {f} = studioFixture(), controller = new AbortController();
+  const started = deferred(), pending = deferred(), failure = new Error('lost during output setup');
+  const compile = f.device.createRenderPipelineAsync;
+  f.device.createRenderPipelineAsync = d => {
+    if (!d.label.startsWith('f3d-texvis-fused-')) return compile(d);
+    started.resolve();
+    return pending.promise;
+  };
+  const building = mode === 'abort'
+    ? make(f, {visualPreset: 'studio', signal: controller.signal})
+    : createGpuTextureVisualPipeline(f.device);
+  await started.promise;
+  const count = f.calls.buffers.length;
+  if (mode === 'abort') controller.abort();
+  else if (mode === 'lost') f.lost.resolve({message: failure.message});
+  else f.lost.reject(failure);
+  await assert.rejects(building, mode === 'abort' ? {code: 'GPU_CANVAS_ABORTED'}
+    : mode === 'lost' ? /F3D_TEX_VISUAL_DEVICE_LOST: lost during output setup/ : e => e === failure);
+  drained(f);
+  pending.resolve({});
+  await new Promise(setImmediate);
+  assert.equal(f.calls.buffers.length, count);
+  drained(f);
+});
+
+test('texture setup unwinds partially allocated buffers and loss disposes a ready pipeline once', async () => {
+  const {f} = studioFixture(), allocate = f.device.createBuffer;
+  f.device.createBuffer = d => {
+    if (d.label === 'f3d-tv-dummy-ae') throw new Error('allocation stopped');
+    return allocate(d);
+  };
+  await assert.rejects(createGpuTextureVisualPipeline(f.device), /allocation stopped/);
+  drained(f);
+  f.device.createBuffer = allocate;
+  const owner = await createGpuTextureVisualPipeline(f.device);
+  f.lost.resolve({message: 'device replaced'});
+  await new Promise(setImmediate);
+  assert.equal(owner.disposed, true);
+  owner.dispose();
+  drained(f);
+});
+
+for (const create of [createGpuProbeGiEngine, createGpuReflectionProbeSystem]) {
+  test(`${create.name} leaves no fixed allocations on shader rejection or a late binding failure`, async () => {
+    const {f} = studioFixture(), compile = f.device.createRenderPipelineAsync;
+    f.device.createRenderPipelineAsync = async () => { throw new Error('capture shader failed'); };
+    await assert.rejects(create(f.device), /capture shader failed/);
+    assert.equal(f.calls.buffers.length + f.calls.textures.length, 0);
+    f.device.createRenderPipelineAsync = compile;
+    f.device.createBindGroup = () => { throw new Error('probe binding failed'); };
+    await assert.rejects(create(f.device), /probe binding failed/);
+    assert.ok(f.calls.buffers.length && f.calls.textures.length);
+    drained(f);
+  });
+}
+
+for (const [name, create, last] of [
+  ['local exposure', device => createGpuAutoExposure(device, {localExposure: true}), 'f3d-auto-exposure-probe-read'],
+  ['froxel atmosphere', device => createGpuHillaireAtmosphere(device, {enableFroxelFog: true}), 'u-froxel-integrate'],
+]) test(`${name} releases textures and uniforms on late buffer failure`, async () => {
+  const {f} = studioFixture(), allocate = f.device.createBuffer;
+  f.device.createBuffer = d => {
+    if (d.label.endsWith(last)) throw new Error('buffer unavailable');
+    return allocate(d);
+  };
+  await assert.rejects(create(f.device), /buffer unavailable/);
+  assert.ok(f.calls.textures.length && f.calls.buffers.length);
+  drained(f);
+});
+
+for (const route of ['forward', 'texture']) test(`late ${route} effect compiles after cancellation issue no allocations, uploads or submits`, async () => {
+  const {f} = studioFixture(), controller = new AbortController(), gate = deferred();
+  const compile = f.device.createRenderPipelineAsync, started = deferred();
+  const captures = [];
+  f.device.createRenderPipelineAsync = f.device.createComputePipelineAsync = async d => {
+    const label = d.label ?? d.compute?.module.label;
+    if (label?.endsWith('/capture') || label === 'f3d-ssgi-temporal' ||
+        label === 'f3d-auto-exposure-adapt' || label?.endsWith('/transmittance')) {
+      captures.push(label);
+      if (captures.length === (route === 'forward' ? 1 : 5)) started.resolve();
+      await gate.promise;
+    }
+    return compile(d);
+  };
+  const building = route === 'forward'
+    ? make(f, {signal: controller.signal, forwardExposure: true})
+    : createGpuTextureVisualPipeline(f.device, {signal: controller.signal, enableAtmosphere: true});
+  await started.promise;
+  controller.abort();
+  await assert.rejects(building, route === 'forward' ? {code: 'GPU_CANVAS_ABORTED'} : {name: 'AbortError'});
+  drained(f);
+  const counts = () => [f.calls.textures.length, f.calls.buffers.length, f.calls.writes.length, f.calls.submissions.length];
+  const before = counts();
+  gate.resolve();
+  await new Promise(setImmediate);
+  assert.deepEqual(counts(), before);
+  drained(f);
+});
 
 test('wider object motion preserves the existing HDR resize capacity and explicit caps',async()=>{
   for(const capped of [false,true]){
@@ -319,6 +457,55 @@ test('one velocity pass clears a stopped pan while object motion survives until 
   drained(f);
 });
 
+test('SSGI keeps its last complete history when a texture pair cannot be allocated', async () => {
+  const {f} = studioFixture(), pass = await createGpuSsgiBitmaskPass(f.device, null, BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL);
+  const rawScratch = f.texture(8, 4);
+  const draw = w => {
+    const encoder = f.device.createCommandEncoder();
+    pass.execute(encoder, {inW: w, inH: 8, halfW: w / 2, halfH: 4,
+      prevHdrTexture: f.texture(), linearDepthTexture: f.texture(), halfDepthTexture: f.texture(),
+      normalMaterialTexture: f.texture(), velocityTexture: f.texture(), linearSampler: {},
+      tanHalfFovX: 1, tanHalfFovY: 1, near: .1, far: 10, frameIndex: f.calls.submissions.length,
+      outFullTexture: f.texture(), rawScratch: w === 16 ? rawScratch : null});
+    f.device.queue.submit([encoder.finish()]);
+    const temporal = f.calls.writes.findLast(w => w.buffer.descriptor.label === 'f3d-ssgi-u-temp');
+    return new Uint32Array(temporal.bytes.buffer)[2];
+  };
+  assert.equal(draw(16), 1);
+  const previous = f.calls.textures.slice(), create = f.device.createTexture;
+  f.device.createTexture = d => {
+    if (d.label === 'f3d-svgf-mom1') throw new Error('failed history pair');
+    return create(d);
+  };
+  assert.throws(() => draw(32), /failed history pair/);
+  await new Promise(setImmediate);
+  previous.forEach(t => assert.equal(t.destroyed, 0));
+  f.calls.textures.slice(previous.length).forEach(t => assert.equal(t.destroyed, 1));
+  assert.equal(draw(16), 0);
+  assert.equal(pass.allocationCount, 1);
+  f.device.createTexture = create;
+  f.controls.completion = deferred();
+  assert.equal(draw(32), 1);
+  previous.forEach(t => assert.equal(t.destroyed, 0));
+  f.controls.completion.reject(new Error('lost after submission'));
+  await new Promise(setImmediate);
+  previous.forEach(t => assert.equal(t.destroyed, 1));
+  pass.dispose();
+  assert.equal(rawScratch.destroyed, 0);
+  drained(f);
+});
+
+test('SSGI releases uniforms after a partial second bank', async () => {
+  const {f} = studioFixture(), create = f.device.createBuffer;
+  let banks = 0;
+  f.device.createBuffer = d => {
+    if (d.label === 'f3d-ssgi-u-up' && ++banks === 2) throw new Error('incomplete bank');
+    return create(d);
+  };
+  await assert.rejects(createGpuSsgiBitmaskPass(f.device, null, BILATERAL_HALF_TO_FULL_UPSAMPLE_WGSL), /incomplete bank/);
+  drained(f);
+});
+
 test('only private MRT upsampling can skip the same sky pixels as the compositor', async t => {
   const {f, compute} = studioFixture();
   const pipeline = await createGpuTextureVisualPipeline(f.device, {
@@ -396,6 +583,47 @@ test('a near camera folds empty fog and keeps black scatter history for a later 
   inputs.compositeOnly = true;
   inputs.isCompositedAlpha = false;
   render(4, false, 2); // Painting a new sky still requires atmosphere.
+});
+
+for (const fault of ['texture', 'uniform', 'extra slot']) test(`recover the previous HDR history after a failed ${fault} allocation`, async () => {
+  const {f} = studioFixture();
+  const pipeline = await createGpuTextureVisualPipeline(f.device, {
+    outputFormat: 'rgba16float', sampleCount: 1, enableAutoExposure: false,
+  });
+  const encoder = f.device.createCommandEncoder();
+  const frame = width => pipeline.executeTextureFrame(encoder, {
+    colorTexture: f.texture(width, 8), targetTexture: null, hdrPassThrough: true,
+  });
+  const initial = frame(16);
+  const textures = f.calls.textures.length, buffers = f.calls.buffers.length;
+  const method = fault === 'texture' ? 'createTexture' : 'createBuffer';
+  const allocate = f.device[method], width = fault === 'extra slot' ? 16 : 32;
+  let remaining = fault === 'uniform' ? 2 : 1;
+  f.device[method] = d => {
+    if (d.label === (method === 'createTexture' ? 'f3d-tv-ssr-full' : 'f3d-tv-u-fout') && !--remaining)
+      throw new Error('interrupted allocation');
+    return allocate(d);
+  };
+  assert.throws(() => frame(width), /interrupted allocation/);
+  f.device[method] = allocate;
+  const partial = [...f.calls.textures.slice(textures), ...f.calls.buffers.slice(buffers)];
+  assert.ok(partial.length > 0);
+  partial.forEach(value => assert.equal(value.destroyed, 1));
+  const retry = frame(16);
+  assert.equal(retry.effectiveReset, false);
+  assert.equal(retry.allocationCount, initial.allocationCount);
+  assert.equal(f.calls.buffers.filter(b => b.descriptor.label === 'f3d-tv-u-fout' && !b.destroyed).length, 3);
+  f.device.queue.submit([encoder.finish()]);
+  const replacement = f.device.createCommandEncoder();
+  const resized = pipeline.executeTextureFrame(replacement, {
+    colorTexture: f.texture(32, 8), targetTexture: null, hdrPassThrough: true,
+  });
+  assert.equal(resized.effectiveReset, true);
+  assert.equal(resized.allocationCount, initial.allocationCount + 1);
+  f.device.queue.submit([replacement.finish()]);
+  pipeline.dispose();
+  await new Promise(setImmediate);
+  drained(f);
 });
 
 test('optional visual textures follow actual draws and are shared between uniform slots', async () => {

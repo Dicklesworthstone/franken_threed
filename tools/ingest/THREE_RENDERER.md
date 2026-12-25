@@ -96,6 +96,12 @@ exercise the generated export. The default host ABI cases verify adapter behavio
 against unmodified Three.js objects; they do not establish actual Rust execution.
 This component does not establish full scene ownership, pixel parity or speedup.
 
+For admitted Euler updates the host evaluates the source expressions and
+native half-angle trigonometry. `f3d_euler_quaternions_into` then assembles
+one batch in the shared runtime. `eulerUpdateDiagnostics(group)` counts
+completed Rust calls and objects separately from generated Wasm. A rejected
+chunk returns to the first unpublished source iteration.
+
 ### Executing Rust MarchingCubes field updates
 
 The same package and numeric-specialization flags connect admitted MarchingCubes
@@ -105,6 +111,11 @@ guarded floor/wall updates. The existing source proof still owns color conversio
 method identity, callback exclusion and the affected grid windows. Each numerical
 addition narrows at the original Float32 store; public field/palette arrays keep
 their identities, offsets, untouched bytes and synchronous visibility.
+
+With `f3d_marching_cubes_cleared_field_into` the host scans both live input
+windows as raw words. Only all-positive-zero inputs cross as lengths. Rust
+initializes those windows locally. Any other bit pattern, including negative
+zero, keeps the ordinary input copies. Both paths return the full windows.
 
 The runtime checks grid dimensions, record shapes, cell bounds and the source
 loop budget. The host checks transport memory, independent writable windows and
@@ -400,17 +411,21 @@ local aliases, `getRenderer`/`setRenderer`, frame observations and supported
 settings. An emitted-application regression submits native draws and verifies
 that the unchanged Inspector records the original scene and camera. Custom
 hooks, private state, unknown renderer owners, escaped inspectors, changed
-dependencies and open import graphs retain exact routing. This covers the
-RendererInspector consumer; the full Settings/TSL Graph Inspector used by H1
-retains its separate open-code and backend-mutation boundaries.
+dependencies and open import graphs retain exact routing.
 
-H1 still retains the exact renderer: its Inspector Settings component replaces
-`WebGPURenderer.prototype.init` to select a real WebGL backend from persisted
-settings, and the TSL Graph extension evaluates user-authored code with the full
-Three namespace. Closing imported helpers and verified RendererInspector
-attachments does not close those native and dynamic ownership boundaries.
-Direct new-backend tests establish renderer functionality separately from
-automatic application routing and do not establish an H1 acceleration claim.
+The full Inspector has a separate contract. H1 keeps the source renderer by
+default because of the cost of tracking authored bundles. With both numeric
+specialization and a Rust core package requested, an admitted Inspector
+bundle uses the general WebGPU renderer at parity. Look for
+`requested-rust-numeric` in the construction decision. This lets the numeric
+adapters share the renderer's lazy initialization. An explicit backend or
+visual preset still follows its own selection rules.
+
+The pinned Settings module can choose real WebGL from persisted settings
+before initialization. That branch keeps its native renderer and leaves
+the Rust core cold. Changed Inspector code still requires fresh analysis.
+Use networked HTML for the live extension loader. These route choices do
+not establish acceleration.
 
 ## Supported surface
 

@@ -8,7 +8,7 @@
  */
 
 import {AUTO_IBL_MODES, evaluateContinuousLightingLaw} from './visual_preset.mjs';
-import {createVisualBindings, createVisualUniformSlots, VisualDepth} from './gpu_visual_bindings.mjs';
+import {allocateVisualResources, createVisualBindings, createVisualUniformSlots, VisualDepth} from './gpu_visual_bindings.mjs';
 export {AUTO_IBL_MODES, evaluateContinuousLightingLaw};
 
 export const ATMOSPHERE_VISUAL_PRESET_POLICY = Object.freeze({
@@ -1419,11 +1419,9 @@ export async function createGpuHillaireAtmosphere(device, {
   transformApplyWgsl = null,
   enableFroxelFog = false,
   mobileTier = false,
+  checkLive,
 } = {}) {
-  const USAGE_TEX = 4 | 8; // TEXTURE_BINDING | STORAGE_BINDING
-  const USAGE_UNI = 64 | 8; // UNIFORM | COPY_DST
   const wantFroxel = enableFroxelFog === true;
-  const [froxelW, froxelH, froxelD] = mobileTier ? FROXEL_MOBILE_DIMS : FROXEL_DESKTOP_DIMS;
 
   const makeCompute = async (name, code) => {
     const module = device.createShaderModule({ label: `${label}/${name}`, code });
@@ -1452,6 +1450,20 @@ export async function createGpuHillaireAtmosphere(device, {
     ] : [Promise.resolve(null), Promise.resolve(null)]),
   ]);
 
+  checkLive?.();
+  return allocateVisualResources(device, fixed => prepareAtmosphere(device, fixed, {
+    label, wantFroxel, mobileTier, usesInlineDepth, transPipe, msPipe, skyPipe, depthScalePipe,
+    aerial3dPipe, applyPipe, froxelInjectPipe, froxelIntegratePipe,
+  }));
+}
+
+function prepareAtmosphere(device, fixed, {
+  label, wantFroxel, mobileTier, usesInlineDepth, transPipe, msPipe, skyPipe, depthScalePipe,
+  aerial3dPipe, applyPipe, froxelInjectPipe, froxelIntegratePipe,
+}) {
+  const USAGE_TEX = 4 | 8; // TEXTURE_BINDING | STORAGE_BINDING
+  const USAGE_UNI = 64 | 8; // UNIFORM | COPY_DST
+  const [froxelW, froxelH, froxelD] = mobileTier ? FROXEL_MOBILE_DIMS : FROXEL_DESKTOP_DIMS;
   const linearSampler = device.createSampler({
     label: `${label}/linear`,
     magFilter: 'linear',
@@ -1474,31 +1486,31 @@ export async function createGpuHillaireAtmosphere(device, {
     minFilter: 'linear',
   }) : null;
 
-  const transTex = device.createTexture({
+  const transTex = fixed.texture({
     label: `${label}/transmittance-256x64`,
     size: [HILLAIRE_TRANS_WIDTH, HILLAIRE_TRANS_HEIGHT, 1],
     format: 'rgba16float',
     usage: USAGE_TEX,
   });
-  const msTex = device.createTexture({
+  const msTex = fixed.texture({
     label: `${label}/multiscatter-32x32`,
     size: [HILLAIRE_MS_SIZE, HILLAIRE_MS_SIZE, 1],
     format: 'rgba16float',
     usage: USAGE_TEX,
   });
-  const skyViewTex = device.createTexture({
+  const skyViewTex = fixed.texture({
     label: `${label}/sky-view-192x108`,
     size: [HILLAIRE_SKY_WIDTH, HILLAIRE_SKY_HEIGHT, 1],
     format: 'rgba16float',
     usage: USAGE_TEX,
   });
-  const scaleTex = device.createTexture({
+  const scaleTex = fixed.texture({
     label: `${label}/aerial-scale-1x1`,
     size: [1, 1, 1],
     format: 'rgba16float',
     usage: USAGE_TEX,
   });
-  const aerial3dTex = device.createTexture({
+  const aerial3dTex = fixed.texture({
     label: `${label}/aerial-32x32x32`,
     dimension: '3d',
     size: [HILLAIRE_AERIAL_SIZE, HILLAIRE_AERIAL_SIZE, HILLAIRE_AERIAL_SIZE],
@@ -1512,28 +1524,28 @@ export async function createGpuHillaireAtmosphere(device, {
   let froxelScatterViewA = null, froxelScatterViewB = null, froxelIntegratedView = null, froxelDummyDepthView = null;
   let froxelFallback1x1x1 = null, froxelFallbackView = null;
   if (wantFroxel) {
-    froxelScatterA = device.createTexture({
+    froxelScatterA = fixed.texture({
       label: `${label}/froxel-scatter-a-${froxelW}x${froxelH}x${froxelD}`,
       dimension: '3d',
       size: [froxelW, froxelH, froxelD],
       format: 'rgba16float',
       usage: USAGE_TEX,
     });
-    froxelScatterB = device.createTexture({
+    froxelScatterB = fixed.texture({
       label: `${label}/froxel-scatter-b-${froxelW}x${froxelH}x${froxelD}`,
       dimension: '3d',
       size: [froxelW, froxelH, froxelD],
       format: 'rgba16float',
       usage: USAGE_TEX,
     });
-    froxelIntegratedTex = device.createTexture({
+    froxelIntegratedTex = fixed.texture({
       label: `${label}/froxel-integrated-${froxelW}x${froxelH}x${froxelD}`,
       dimension: '3d',
       size: [froxelW, froxelH, froxelD],
       format: 'rgba16float',
       usage: USAGE_TEX,
     });
-    froxelDummyDepth = device.createTexture({
+    froxelDummyDepth = fixed.texture({
       label: `${label}/froxel-dummy-csm3`,
       size: [1, 1, 3],
       format: 'depth32float',
@@ -1544,7 +1556,7 @@ export async function createGpuHillaireAtmosphere(device, {
     froxelIntegratedView = froxelIntegratedTex.createView({ dimension: '3d' });
     froxelDummyDepthView = froxelDummyDepth.createView({ dimension: '2d-array', arrayLayerCount: 3 });
   } else {
-    froxelFallback1x1x1 = device.createTexture({
+    froxelFallback1x1x1 = fixed.texture({
       label: `${label}/froxel-fallback-1x1x1`,
       dimension: '3d',
       size: [1, 1, 1],
@@ -1574,16 +1586,16 @@ export async function createGpuHillaireAtmosphere(device, {
 
   // Queue writes precede all draws in a batch. Each encoded sky and camera
   // therefore needs its own parameters even when the LUT textures are reused.
-  const uniforms = createVisualUniformSlots(() => ({
-    uSky: device.createBuffer({ label: `${label}/u-sky`, size: 32, usage: USAGE_UNI }),
-    uScale: device.createBuffer({ label: `${label}/u-scale`, size: 32, usage: USAGE_UNI }),
-    uAerial: device.createBuffer({ label: `${label}/u-aerial`, size: 96, usage: USAGE_UNI }),
-    uApply: device.createBuffer({ label: `${label}/u-apply`, size: 112, usage: USAGE_UNI }),
+  const uniforms = createVisualUniformSlots(() => fixed.group(() => ({
+    uSky: fixed.buffer({ label: `${label}/u-sky`, size: 32, usage: USAGE_UNI }),
+    uScale: fixed.buffer({ label: `${label}/u-scale`, size: 32, usage: USAGE_UNI }),
+    uAerial: fixed.buffer({ label: `${label}/u-aerial`, size: 96, usage: USAGE_UNI }),
+    uApply: fixed.buffer({ label: `${label}/u-apply`, size: 112, usage: USAGE_UNI }),
     ...(wantFroxel ? {
-      uFroxelInject: device.createBuffer({ label: `${label}/u-froxel-inject`, size: FROXEL_INJECT_UNIFORM_BYTES, usage: USAGE_UNI }),
-      uFroxelIntegrate: device.createBuffer({ label: `${label}/u-froxel-integrate`, size: FROXEL_INTEGRATE_UNIFORM_BYTES, usage: USAGE_UNI }),
+      uFroxelInject: fixed.buffer({ label: `${label}/u-froxel-inject`, size: FROXEL_INJECT_UNIFORM_BYTES, usage: USAGE_UNI }),
+      uFroxelIntegrate: fixed.buffer({ label: `${label}/u-froxel-integrate`, size: FROXEL_INTEGRATE_UNIFORM_BYTES, usage: USAGE_UNI }),
     } : {}),
-  }));
+  })));
 
   const transBg = device.createBindGroup({
     layout: transPipe.getBindGroupLayout(0),
@@ -2041,24 +2053,8 @@ export async function createGpuHillaireAtmosphere(device, {
       if (disposed) return;
       disposed = true;
       atmoBindings.clear();
-      transTex.destroy();
-      msTex.destroy();
-      skyViewTex.destroy();
-      scaleTex.destroy();
-      aerial3dTex.destroy();
-      froxelScatterA?.destroy();
-      froxelScatterB?.destroy();
-      froxelIntegratedTex?.destroy();
-      froxelDummyDepth?.destroy();
-      froxelFallback1x1x1?.destroy();
-      for (const s of uniforms.slots) {
-        s.uSky.destroy();
-        s.uScale.destroy();
-        s.uAerial.destroy();
-        s.uApply.destroy();
-        s.uFroxelInject?.destroy();
-        s.uFroxelIntegrate?.destroy();
-      }
+      fixed.destroy();
+      uniforms.slots.length = 0;
     },
   });
 }

@@ -11,7 +11,7 @@
  * The optional convergence probe reads back state outside this GPU path.
  */
 
-import {createVisualUniformSlots} from './gpu_visual_bindings.mjs';
+import {allocateVisualResources, createVisualUniformSlots} from './gpu_visual_bindings.mjs';
 
 export const AUTO_EXPOSURE_VISUAL_PRESET_POLICY = Object.freeze({
   optInOnly: false,
@@ -671,6 +671,7 @@ export async function createGpuAutoExposure(device, {
   compactMeter = false,
   premultiplied = false,
   sensorGlare = false,
+  checkLive,
 } = {}, bloomWgsl = null) {
   const compact = compactMeter && !bloomWgsl && !localExposure;
   const glare = compact && sensorGlare && typeof device.createSampler === 'function';
@@ -708,15 +709,30 @@ export async function createGpuAutoExposure(device, {
     ] : []),
   ]);
 
-  const atlas = glare ? device.createTexture({label:'F3D sensor glare', size:[384,144],
+  checkLive?.();
+  return allocateVisualResources(device, fixed => prepareExposure(device, fixed, {
+    withBloom: Boolean(bloomWgsl),
+    histTexPipe, histBufPipe, adaptPipe, splatPipe, blurPipe, glare, compact, wantLocalExp,
+    minLogLum, maxLogLum, keyValue, minExposure, maxExposure, speedUp, speedDown,
+    lowPercent, highPercent, centerWeighted, highlightCap, localExposureStrength,
+  }));
+}
+
+function prepareExposure(device, fixed, {
+  withBloom,
+  histTexPipe, histBufPipe, adaptPipe, splatPipe, blurPipe, glare, compact, wantLocalExp,
+  minLogLum, maxLogLum, keyValue, minExposure, maxExposure, speedUp, speedDown,
+  lowPercent, highPercent, centerWeighted, highlightCap, localExposureStrength,
+}) {
+  const atlas = glare ? fixed.texture({label:'F3D sensor glare', size:[384,144],
     format:'rgba16float', usage: 8 | 4}) : null;
   const glareAtlas = atlas ? {view:atlas.createView(), sampler:device.createSampler({minFilter:'linear',magFilter:'linear'})} : null;
-  const histogramBuffer = device.createBuffer({
+  const histogramBuffer = fixed.buffer({
     label: 'f3d-auto-exposure-hist',
     size: AUTO_EXPOSURE_HISTOGRAM_BINS * 4 + (glare ? 144 * 16 : 0),
     usage: 128 | 8, // STORAGE | COPY_DST
   });
-  const stateBuffer = device.createBuffer({
+  const stateBuffer = fixed.buffer({
     label: 'f3d-auto-exposure-state',
     size: AUTO_EXPOSURE_STATE_BYTES,
     usage: 128 | 8 | 4, // STORAGE | COPY_DST | COPY_SRC
@@ -732,14 +748,14 @@ export async function createGpuAutoExposure(device, {
   const bilateralBytes = wantLocalExp ? 2 * BILATERAL_GRID_W * BILATERAL_GRID_H * BILATERAL_GRID_D * 8 : 0;
   if (wantLocalExp) {
     const TEX_3D_USAGE = (globalThis.GPUTextureUsage?.TEXTURE_BINDING ?? 0x04) | (globalThis.GPUTextureUsage?.STORAGE_BINDING ?? 0x08);
-    bilateralTexA = device.createTexture({
+    bilateralTexA = fixed.texture({
       label: 'f3d-local-exp-grid-a',
       dimension: '3d',
       size: [BILATERAL_GRID_W, BILATERAL_GRID_H, BILATERAL_GRID_D],
       format: 'rgba16float',
       usage: TEX_3D_USAGE,
     });
-    bilateralTexB = device.createTexture({
+    bilateralTexB = fixed.texture({
       label: 'f3d-local-exp-grid-b',
       dimension: '3d',
       size: [BILATERAL_GRID_W, BILATERAL_GRID_H, BILATERAL_GRID_D],
@@ -757,7 +773,7 @@ export async function createGpuAutoExposure(device, {
       addressModeW: 'clamp-to-edge',
     });
     for (let axis = 0; axis < 3; axis++) {
-      const b = device.createBuffer({label: `f3d-local-exp-blur-u-${axis}`, size: 16, usage: 64 | 8});
+      const b = fixed.buffer({label: `f3d-local-exp-blur-u-${axis}`, size: 16, usage: 64 | 8});
       device.queue.writeBuffer(b, 0, new Uint32Array([axis, BILATERAL_GRID_W, BILATERAL_GRID_H, BILATERAL_GRID_D]));
       blurUniformBufs.push(b);
     }
@@ -790,12 +806,12 @@ export async function createGpuAutoExposure(device, {
 
   // Histogram and adaptation are ordered GPU effects. Queue-written
   // parameters need their own slots even when reset() restarts frameCount.
-  const uniforms = createVisualUniformSlots(() => {
-    const uniformBuffer = device.createBuffer({
+  const uniforms = createVisualUniformSlots(() => fixed.group(() => {
+    const uniformBuffer = fixed.buffer({
       label: 'f3d-auto-exposure-u', size: AUTO_EXPOSURE_UNIFORM_BYTES, usage: 64 | 8,
     });
     const splatUniformBuf = wantLocalExp
-      ? device.createBuffer({label: 'f3d-local-exp-splat-u', size: 32, usage: 64 | 8})
+      ? fixed.buffer({label: 'f3d-local-exp-splat-u', size: 32, usage: 64 | 8})
       : null;
     const adaptBindGroup = device.createBindGroup({
       layout: adaptPipe.getBindGroupLayout(0),
@@ -807,7 +823,7 @@ export async function createGpuAutoExposure(device, {
       ],
     });
     return {uniformBuffer, splatUniformBuf, adaptBindGroup, input: null, pipeline: null, histBg: null, splatInput: null, splatBg: null};
-  });
+  }));
 
   let disposed = false;
   let lastTimestamp = null;
@@ -815,7 +831,7 @@ export async function createGpuAutoExposure(device, {
   const MAP_READ = globalThis.GPUBufferUsage?.MAP_READ ?? 1;
   const COPY_DST_FLAG = globalThis.GPUBufferUsage?.COPY_DST ?? 8;
   const probeReadBuf = typeof device.createBuffer === 'function'
-    ? device.createBuffer({
+    ? fixed.buffer({
         label: 'f3d-auto-exposure-probe-read',
         size: AUTO_EXPOSURE_STATE_BYTES,
         usage: COPY_DST_FLAG | MAP_READ,
@@ -902,7 +918,7 @@ export async function createGpuAutoExposure(device, {
           ...(pipeline === histTexPipe && glareAtlas ? [
             {binding: 3, resource: glareAtlas.view}, {binding: 4, resource: glareAtlas.sampler},
           ] : []),
-          ...(pipeline === histTexPipe && bloomWgsl ? [
+          ...(pipeline === histTexPipe && withBloom ? [
             {binding: 3, resource: bloom.view},
             {binding: 4, resource: {buffer: bloom.uniform}},
           ] : []),
@@ -1036,18 +1052,8 @@ export async function createGpuAutoExposure(device, {
     dispose() {
       if (disposed) return;
       disposed = true;
-      probeReadBuf?.destroy?.();
-      for (const slot of uniforms.slots) {
-        slot.uniformBuffer.destroy?.();
-        slot.splatUniformBuf?.destroy?.();
-      }
+      fixed.destroy();
       uniforms.slots.length = 0;
-      histogramBuffer.destroy?.();
-      atlas?.destroy?.();
-      stateBuffer.destroy?.();
-      bilateralTexA?.destroy?.();
-      bilateralTexB?.destroy?.();
-      for (const b of blurUniformBufs) b.destroy?.();
       blurUniformBufs.length = 0;
     },
   });

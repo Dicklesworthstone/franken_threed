@@ -79,7 +79,7 @@ async function fixture({modified=null,maxIterations,withCore=false}={}) {
     .map(([name,file])=>'export {'+name+'} from '+JSON.stringify(path.join(upstream,'src',file+'.js'))+';').join('\n');
   const body=imports+(withCore?'export {Object3D as CoreObject3D,Group as CoreGroup,Euler as CoreEuler} from '+
     JSON.stringify(path.join(upstream,'build/three.core.js'))+';':'')+
-    'export {eulerUpdateDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-euler-update-adapter')+';'+
+    'export {eulerUpdateDiagnostics as diagnostics,installRustEulerUpdate} from '+JSON.stringify('\0f3d-euler-update-adapter')+';'+
     'export function update(group){'+loop+'}';
   const bundle=await rollup({input:entry,plugins:[{name:'source-euler-fixture',
     resolveId(id){return id===entry?id:null;},load(id){return id===entry?body:null;},
@@ -143,6 +143,26 @@ test('source Euler kernels require the exact Object3D and both actual numeric de
   assert.equal(compiled.report.compiledModules,1);assert.equal(compiled.report.compiledLoops,1);
   assert.equal(compiled.report.modules.find(entry=>entry.kind==='pinned-euler-kernel').role,'Object3D');
   assert.equal(compiled.report.accelerationClaim,false);
+});
+
+test('split source imports can share the Rust quaternion batch and still refuse an observable callback',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+  const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')).href);
+  if(!wasm.f3d_euler_quaternions_into)return t.skip('older runtime package');
+  await wasm.default({module_or_path:fs.readFileSync(path.join(pkg,'f3d_runtime_bg.wasm'))});
+  const {api}=await fixture(),actual=group(api),expected=group(reference);
+  assert.ok(api.installRustEulerUpdate(wasm));
+  advance(api,actual,expected);
+  const calls=[[],[]];
+  for(const [i,root] of [actual,expected].entries()){
+    const e=root.children[17].rotation,original=e._onChangeCallback;
+    e._onChange(()=>{calls[i].push(root.children[0].rotation.y);original();});
+  }
+  advance(api,actual,expected);
+  assert.deepEqual(calls[0],calls[1]);assert.equal(calls[0].length,1);
+  assert.equal(api.diagnostics(actual).rustObjects,36);
+  assert.equal(api.diagnostics(actual).fallbackCalls,1);
 });
 
 test('source-module objects execute one native transaction and retain all six Euler orders and public identity',()=>{
@@ -230,7 +250,7 @@ test('production source-import builds keep Euler updates after relocation with a
   fs.writeFileSync(entry,`import {Group} from 'three/src/objects/Group.js';
     import {Object3D} from 'three/src/core/Object3D.js';import {Euler} from 'three/src/math/Euler.js';import {Vector3} from 'three/src/math/Vector3.js';${body}`);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.equal(report.libraryKernels.eulerUpdates.compiledModules,1);
   assert.equal(report.libraryKernels.eulerUpdates.compiledLoops,2);
   assert.equal(report.libraryKernels.eulerUpdates.modules.find(record=>record.kind==='pinned-euler-kernel').role,'Object3D');

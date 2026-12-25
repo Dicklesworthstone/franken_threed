@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {before,test} from 'node:test';
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
@@ -73,7 +73,7 @@ async function fixture(options={}){
   const entry='\0euler-update-fixture',plugin=marchingCubesRollupPlugin(options);
   const text='export {Object3D,Group,Mesh,Vector3,Euler,Quaternion,BufferGeometry,MeshBasicMaterial} from '+
     JSON.stringify(path.join(upstream,'build/three.core.js'))+';'+
-    'export {eulerUpdateDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-euler-update-adapter')+';'+
+    'export {eulerUpdateDiagnostics as diagnostics,installRustEulerUpdate} from '+JSON.stringify('\0f3d-euler-update-adapter')+';'+
     'let group;const api={count:0};export function update(next,count){group=next;api.count=count;'+originalLoop+'}\n'+
     'export function mixed(assembly,bound){'+mixedLoop+'}\n'+
     'export function all(group){'+childrenLoop+'}\n'+
@@ -123,6 +123,71 @@ test('only pinned core arithmetic registers the Euler kernel and the unchanged H
   const kernel=compiled.report.modules.find(record=>record.kind==='pinned-euler-kernel');
   assert.ok(kernel.wasmBytes>0);assert.equal(kernel.bytesPerObject,56);assert.deepEqual(kernel.retainedMath,['cos','sin']);
   assert.equal(specializeEulerUpdateLoops(moduleSource,{runtimeModule:'./runtime.mjs'}).report.compiledLoops,1);
+});
+
+async function rustFixture(t,options){
+  const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+  const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')).href);
+  if(!wasm.f3d_euler_quaternions_into)return t.skip('older runtime package');
+  await wasm.default({module_or_path:fs.readFileSync(path.join(pkg,'f3d_runtime_bg.wasm'))});
+  return {wasm,...await fixture(options)};
+}
+test('one application Wasm call assembles all H1 quaternions from exact host trig',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const loaded=await rustFixture(t,{maxMemoryPages:4,maxIterations:4000});if(!loaded)return;
+  const {api,wasm}=loaded,f=pair(api,4001);
+  assert.equal(api.installRustEulerUpdate({}),false);
+  advance(f,1); // A generated call before the lazy application runtime is ready.
+  const packets=[];
+  const entry={f3d_euler_quaternions_into(state,reply){
+    assert.equal(reply.buffer,state.buffer);
+    packets.push([state.length,reply.length,state.buffer]);
+    return wasm.f3d_euler_quaternions_into(state,reply);
+  }};
+  assert.ok(api.installRustEulerUpdate(entry));
+  assert.throws(()=>api.installRustEulerUpdate(wasm),/one application runtime/);
+  advance(f);
+  assert.equal(api.diagnostics(f.actual).lastFailure,'EULER_UPDATE_ITERATION_LIMIT');
+  assert.equal(packets.length,0);
+  advance(f,4000);advance(f,4000);
+  assert.deepEqual(packets.map(([n,m])=>[n,m]),[[28000,16000],[28000,16000]]);
+  assert.equal(packets[0][2],packets[1][2]);
+  assert.deepEqual(api.diagnostics(f.actual),{wasmCalls:3,objects:8001,rustWasmCalls:2,rustObjects:8000,
+    implementationOwner:'rust-wasm-f3d-math',fallbackCalls:1,lastFailure:null});
+  const {actual,expected}=pair(api,12);
+  for(const root of [actual,expected]){
+    root.children[0].rotation.z=-0;
+    root.children[1].userData.rotationSpeed.y=Infinity;
+    root.children[2].userData.rotationSpeed.z=NaN;
+  }
+  api.mixed(actual,12);sourceMixed(expected,12);same(actual,expected);
+  api.scaled(actual,-.75);sourceScaled(expected,-.75);same(actual,expected);
+  for(const {name} of axisExamples){
+    api[name](actual);axisReference[name](expected);same(actual,expected);
+  }
+  assert.equal(api.diagnostics(actual).rustObjects,12*(2+axisExamples.length));
+  const reply=new Float64Array(8).fill(17);
+  const bad=new Float64Array(14);bad[13]=.5;
+  assert.throws(()=>wasm.f3d_euler_quaternions_into(bad,reply),/invalid Euler order/);
+  assert.throws(()=>wasm.f3d_euler_quaternions_into(bad.subarray(0,7),reply),/invalid Euler reply/);
+  assert.ok(reply.every(value=>value===17));
+});
+
+test('a failed second Rust packet resumes the source at the first uncommitted row',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const loaded=await rustFixture(t,{maxMemoryPages:1,maxIterations:5000});if(!loaded)return;
+  const {api,wasm}=loaded;
+  const f=pair(api,1500);
+  let calls=0;
+  api.installRustEulerUpdate({f3d_euler_quaternions_into(state,reply){
+    if(++calls===2)throw new Error('injected before publication');
+    return wasm.f3d_euler_quaternions_into(state,reply);
+  }});
+  const rows=Math.floor((65536-9*8)/56);
+  advance(f);
+  assert.equal(calls,2);
+  assert.equal(api.diagnostics(f.actual).rustObjects,rows);
+  assert.equal(api.diagnostics(f.actual).lastFailure,'EULER_UPDATE_EXECUTION');
 });
 
 test('pinned per-axis rotation loops publish only the changed angles and preserve the final quaternion',()=>{

@@ -932,6 +932,29 @@ const RUST_CORE_LOADER_ID = "\0f3d-rust-core-loader";
 export const RUST_CORE_ENTRY = "f3d_wasm/f3d_runtime.js";
 export const RUST_CORE_BINARY = "f3d_wasm/f3d_runtime_bg.wasm";
 const THREE_RENDERER_URL = new URL("./three_renderer.mjs", import.meta.url).href;
+const HDR_CANVAS_URL = new URL("./gpu_hdr_canvas.mjs", import.meta.url).href;
+
+// In a parity or forward-only facade neither renderer initialization nor its
+// HDR canvas can request a texture pipeline. Drop only the guarded acquisition
+// and its private import. Preserve exposure, tone mapping and the canvas itself.
+function omitTextureSetup(code, id, ast) {
+  const binding = 'createGpuTextureVisualPipeline';
+  const source = ast.body.find(node => node.type === 'ImportDeclaration' &&
+    node.source.value === './gpu_texture_visual_pipeline.mjs');
+  if (source?.specifiers.length !== 1 || source.specifiers[0].local.name !== binding) return null;
+  let branch, uses = 0;
+  walk.ancestor(ast, {Identifier(node, parents) {
+    if (node.name !== binding || node.start < source.end) return;
+    uses++;
+    if (parents.at(-2)?.callee !== node) return;
+    branch = parents.find(parent => parent.type === 'IfStatement' && !parent.alternate &&
+      (id === HDR_CANVAS_URL ? parent.test.name === 'activePreset' :
+        code.startsWith('!forwardStudio && !resolvedVisualPreset.isParity &&', parent.test.start)));
+  }});
+  if (!branch || uses !== 1 || branch.start < source.end) return null;
+  return {code: code.slice(0, source.start) + code.slice(source.end, branch.start) + code.slice(branch.end), map: null};
+}
+
 // These anchors operate on a verified r186 renderer build in the emitted
 // bundle only. Preserve public ShaderChunk strings, native objects, renderer
 // construction, render passes, color management and the app's effect chain.
@@ -1294,6 +1317,7 @@ const RENDERER_FACTORIES = {
  * @returns {import('rollup').Plugin}
  */
 export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTransforms = [], gpuComputationTransforms = [], visualPreset = "parity", forwardStudio = false, visualStaging, agxLook, dof = null, renderScale, idleRefine, shaderF16, adaptiveGovernor, motionBlur, hizCulling, skyBackdrop = false,
+  privateForwardCanvas = false,
   rustCoreModuleUrl = null, rustDevice = false, rustTransformBatches = false, rustMarchingCubesFields = false, rustSkeletonPalettes = false,
   eulerUpdates = false, instancedMatrixUpdates = false, marchingCubes = false,
   visualWasm = false, requireRustWasm = false, webglFramebufferCopy = false, pretranslatedShaders = [], fixedMaterials = [],
@@ -1327,6 +1351,8 @@ export function rendererRoutePlugin({ targets, exactSites = [], postprocessingTr
   return {
     name: "f3d-renderer-route",
     transform(code, id) {
+      if (privateForwardCanvas && (id === THREE_RENDERER_URL || id === HDR_CANVAS_URL))
+        return omitTextureSetup(code, id, this.parse(code));
       // Only the pinned r186 loader owns this async publication site.
       // Leave application-defined decoders and the screen-space AO route alone.
       if (forwardStudio && code.includes("function DRACOWorker()") &&
@@ -1405,13 +1431,21 @@ const f3dOcclusion = import.meta.f3dDracoOcclusion;
         // One lazy edge and one initialization promise serve every routed
         // renderer in this graph. Constructor/import evaluation stays sync;
         // renderer.init() owns both initialization and ABI failures.
-        return `${rustTransformBatches ? 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";\n' : ''}${rustMarchingCubesFields ? 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";\n' : ''}${rustSkeletonPalettes ? 'import {installRustSkeletonPalette} from "\\u0000f3d-skeleton-update-adapter";\n' : ''}let pending;
+        const imports = [
+          rustTransformBatches && 'import {installRustTransformBatch} from "\\u0000f3d-transform-batch-adapter";',
+          eulerUpdates && 'import {installRustEulerUpdate} from "\\u0000f3d-euler-update-adapter";',
+          rustMarchingCubesFields && 'import {installRustMarchingCubesField} from "\\u0000f3d-marching-cubes-adapter";',
+          rustSkeletonPalettes && 'import {installRustSkeletonPalette} from "\\u0000f3d-skeleton-update-adapter";',
+        ];
+        return `${imports.filter(Boolean).join('\n')}
+let pending;
 export function loadRustCore() {
   return pending ??= import(${JSON.stringify(rustCoreModuleUrl)}).then(async module => {
     if (typeof module.default !== 'function' || typeof module.WasmUniformPageAllocator !== 'function')
       throw new Error('RUST_CORE_ABI: expected wasm-bindgen initializer and WasmUniformPageAllocator');
     await module.default();
     ${rustTransformBatches ? 'installRustTransformBatch(module);' : ''}
+    ${eulerUpdates ? 'installRustEulerUpdate(module);' : ''}
     ${rustMarchingCubesFields ? 'installRustMarchingCubesField(module);' : ''}
     ${rustSkeletonPalettes ? 'installRustSkeletonPalette(module);' : ''}
     return module;
@@ -1623,7 +1657,11 @@ export async function bundleWithRollup(entryPath, options = {}) {
 
   const includesKernel = name => Boolean(marchingPlugin && (!options.enabledLibraryKernels || options.enabledLibraryKernels.has(name)));
   const cubeStages = includesKernel('marchingCubes') ? marchingPlugin.api.getReport().requestedStages : [];
-  const routePlugin = options.rendererRoute ? rendererRoutePlugin({...options.rendererRoute,
+  const route = options.rendererRoute;
+  const privateForwardCanvas = route?.applicationModules && (route.visualPreset === 'parity' || route.forwardStudio) &&
+    [THREE_RENDERER_URL, HDR_CANVAS_URL].every(id => !Object.hasOwn(route.applicationModules, id) &&
+      !moduleSources.read(id).changed);
+  const routePlugin = route ? rendererRoutePlugin({...route, privateForwardCanvas,
     rustTransformBatches: includesKernel('transformBatches'),
     // Individual field methods use source-derived Wasm. Only a batch or
     // the grid update can call the application's Rust exports.

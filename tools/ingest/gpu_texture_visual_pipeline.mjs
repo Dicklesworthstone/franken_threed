@@ -56,7 +56,8 @@ import {
   MOTION_TILE_MAX_WGSL,
   SVGF_MOTION_BLUR_POLICY,
 } from './gpu_svgf_motion_blur.mjs';
-import {createVisualBindings, createVisualUniformSlots, VisualDepth} from './gpu_visual_bindings.mjs';
+import {allocateVisualResources, createVisualBindings, createVisualUniformSlots, VisualDepth} from './gpu_visual_bindings.mjs';
+import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 import {
   createGpuProbeGiEngine,
   PROBE_GI_COMPOSITE_SAMPLE_WGSL,
@@ -1628,7 +1629,67 @@ fn fo_tonemap(input_color: vec3<f32>, exposure: f32, uv: vec2<f32>) -> vec3<f32>
 /**
  * Creates a zero-ingress, zero-blit 2D Texture-Native Visual Quality Pipeline owner.
  */
-export async function createGpuTextureVisualPipeline(device, {
+export async function createGpuTextureVisualPipeline(device, options = {}) {
+  const {signal} = options;
+  if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+  // Promise.all can fail before a sibling even finishes acquiring its resources.
+  // Take each effect as soon as it settles, including after its owner has stopped.
+  const acquired = new Set();
+  let active, closed = false, terminal, rejectSetup, unsubscribe;
+  const stopped = new Promise((_, reject) => { rejectSetup = reject; });
+  function drop(value) {
+    if (value.dispose) value.dispose();
+    else value.destroy?.();
+  }
+  function live() { if (closed) throw terminal; }
+  function own(value) {
+    if (value && closed) drop(value);
+    else if (value) acquired.add(value);
+    live();
+    return value;
+  }
+  function release() {
+    closed = true;
+    active = null;
+    unsubscribe?.();
+    let failure;
+    for (const value of acquired) {
+      try { drop(value); } catch (error) { failure ??= error; }
+    }
+    acquired.clear();
+    if (failure && !terminal) throw failure;
+  }
+  function stop(error) {
+    if (closed) return;
+    terminal = error;
+    rejectSetup(error);
+    if (active) active.dispose();
+    else release();
+  }
+  const abort = () => stop(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  if (device?.lost?.then) unsubscribe = subscribeGpuDeviceLoss(device.lost,
+    info => stop(new Error(`F3D_TEX_VISUAL_DEVICE_LOST: ${info?.message ?? 'Device lost'}`)), stop);
+  try {
+    signal?.addEventListener('abort', abort, {once: true});
+    const preparing = prepareTexturePipeline(device, options, {
+      live, release,
+      buffer: descriptor => own(device.createBuffer(descriptor)),
+      effect: async create => { live(); return own(await create()); },
+    });
+    const result = await Promise.race([preparing, stopped]);
+    live();
+    active = result;
+    return active;
+  } catch (error) {
+    stop(error);
+    throw error;
+  } finally {
+    // Once published, the renderer owns teardown at a safe frame boundary.
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
+async function prepareTexturePipeline(device, {
   visualPreset = 'studio',
   temporalAge = true,
   outputFormat = 'rgba8unorm',
@@ -1639,7 +1700,7 @@ export async function createGpuTextureVisualPipeline(device, {
   wasm = null,
   sampleCount = null,
   shaderF16 = 'auto',
-} = {}) {
+}, {live, release, buffer, effect}) {
   const preset = resolveVisualPreset(visualPreset);
   const resolvedAgxLook = resolveAgxLook(agxLook, preset);
   const provenance = visualPresetProvenance(preset);
@@ -1716,40 +1777,44 @@ export async function createGpuTextureVisualPipeline(device, {
     compileCompute('motion-tile-max', MOTION_TILE_MAX_WGSL),
     compileCompute('motion-neighbor-max', MOTION_NEIGHBOR_MAX_WGSL),
     compileCompute('motion-blur-tile', MOTION_BLUR_TILE_GATHER_WGSL),
-    enableAutoExposure && preset.exposure?.auto ? createGpuAutoExposure(device, preset.exposure) : Promise.resolve(null),
+    enableAutoExposure && preset.exposure?.auto ? effect(() => createGpuAutoExposure(device, {...preset.exposure, checkLive: live})) : null,
     typeof ssgiPassBuilder === 'function'
-      ? ssgiPassBuilder(device, preset)
+      ? effect(() => ssgiPassBuilder(device, preset))
       : preset.ao?.ssgi
-        ? createGpuSsgiBitmaskPass(device, preset, null, depthShader, {
-            temporalAccumWgsl: activeSsgiTemporalWgsl, singleUpsample,
+        ? effect(() => createGpuSsgiBitmaskPass(device, preset, null, depthShader, {
+            temporalAccumWgsl: activeSsgiTemporalWgsl, singleUpsample, checkLive: live,
             pairedUpsample: compileCompute('ssgi-upsample-paired',
               usingShaderF16 ? bilateralUpsampleF16Wgsl(true) : bilateralUpsampleWgsl(true)),
-          })
-        : Promise.resolve(null),
+          }))
+        : null,
     // Studio packages omit this module. Resolve it only for an atmosphere owner.
     wantAtmosphere
-      ? import('./gpu_atmosphere_froxel.mjs').then(({createGpuHillaireAtmosphere}) => createGpuHillaireAtmosphere(device, {
+      ? import('./gpu_atmosphere_froxel.mjs').then(({createGpuHillaireAtmosphere}) => effect(() => createGpuHillaireAtmosphere(device, {
           label: 'f3d-texvis-hillaire',
+          checkLive: live,
           enableFroxelFog: preset.atmosphere?.froxelFog === true && preset.name === 'cinematic',
           transformApplyWgsl: inlineDepth ? (code => inlineDepthShader(code, 'linear_depth')) : null,
-        }))
-      : Promise.resolve(null),
+        })))
+      : null,
     preset.gi?.enabled === true
-      ? createGpuProbeGiEngine(device, {
+      ? effect(() => createGpuProbeGiEngine(device, {
+          checkLive: live,
           grid: preset.gi.probeGrid ?? [8, 4, 8],
           label: 'f3d-texvis-probe-gi',
-        })
-      : Promise.resolve(null),
+        }))
+      : null,
     typeof device.createRenderPipelineAsync === 'function'
-      ? createGpuReflectionProbeSystem(device, {
+      ? effect(() => createGpuReflectionProbeSystem(device, {
+          checkLive: live,
           depthShaderTransform: inlineDepth ? inlineDepthShader : null,
           // The probe path requires MRT, depth and normals. With SSR enabled
           // these are exactly the prerequisites for producing ssrHalf below.
           ssrUpsample: preset.ssr.enabled ? (usingShaderF16 ? bilateralUpsampleF16Wgsl : bilateralUpsampleWgsl) : null,
           label: 'f3d-texvis-refl-probes',
-        })
-      : Promise.resolve(null),
+        }))
+      : null,
   ]);
+  live();
 
   const linearSampler = device.createSampler({
     label: 'f3d-texvis-linear-sampler',
@@ -1768,9 +1833,9 @@ export async function createGpuTextureVisualPipeline(device, {
     addressModeV: 'clamp-to-edge',
   });
 
-  const probeUniformBuf = device.createBuffer({label: 'f3d-tv-interior-probe-u', size: 64, usage: 64 | 8});
-  const probeOutBuf = device.createBuffer({label: 'f3d-tv-interior-probe-out', size: 8, usage: 128 | 4}); // STORAGE | COPY_SRC
-  const probeReadBuf = device.createBuffer({label: 'f3d-tv-interior-probe-read', size: 8, usage: 8 | 1}); // COPY_DST | MAP_READ
+  const probeUniformBuf = buffer({label: 'f3d-tv-interior-probe-u', size: 64, usage: 64 | 8});
+  const probeOutBuf = buffer({label: 'f3d-tv-interior-probe-out', size: 8, usage: 128 | 4}); // STORAGE | COPY_SRC
+  const probeReadBuf = buffer({label: 'f3d-tv-interior-probe-read', size: 8, usage: 8 | 1}); // COPY_DST | MAP_READ
   let probeReadbackInFlight = false;
   let probePendingCallback = null;
 
@@ -1789,6 +1854,7 @@ export async function createGpuTextureVisualPipeline(device, {
     return p;
   }
   await ensureFusedPipeline(outputFormat);
+  live();
 
   let disposed = false;
   let res = null;
@@ -1809,31 +1875,14 @@ export async function createGpuTextureVisualPipeline(device, {
   const bindings = createVisualBindings(device);
   const retiredSets = new Set();
 
-  function mkTex(label, w, h, format, extraUsage = 0) {
-    return device.createTexture({
+  function allocateExtent(fixed, inW, inH, outW, outH) {
+    const trackT = (label, w, h, format, extraUsage = 0) => fixed.texture({
       label,
       size: [Math.max(1, w), Math.max(1, h), 1],
       format,
       usage: TEX_BINDING | STORAGE_BINDING | COPY_SRC | extraUsage,
     });
-  }
-
-  function ensureResources(inW, inH, outW, outH, encoder) {
-    if (res && res.inW === inW && res.inH === inH && res.outW === outW && res.outH === outH) {
-      return {r: res.slots.next(encoder), didResize: false};
-    }
-    const ownedTextures = [];
-    const ownedBuffers = [];
-    const trackT = (label, w, h, fmt, extra = 0) => {
-      const t = mkTex(label, w, h, fmt, extra);
-      ownedTextures.push(t);
-      return t;
-    };
-    const trackU = (label, size) => {
-      const b = device.createBuffer({label, size: Math.max(16, size), usage: BUF_UNIFORM | BUF_COPY_DST});
-      ownedBuffers.push(b);
-      return b;
-    };
+    const trackU = (label, size) => fixed.buffer({label, size: Math.max(16, size), usage: BUF_UNIFORM | BUF_COPY_DST});
 
     const m1W = Math.max(inW >> 1, 1), m1H = Math.max(inH >> 1, 1);
     const m2W = Math.max(m1W >> 1, 1), m2H = Math.max(m1H >> 1, 1);
@@ -1849,20 +1898,17 @@ export async function createGpuTextureVisualPipeline(device, {
     // Only levels 1..6 need storage. All uniform slots reuse the same chain
     // in command order. Retire it with the other extent-dependent textures.
     let radiance;
-    const hdrPyramid = () => {
-      if (radiance) return radiance;
+    const hdrPyramid = () => radiance ??= fixed.group(() => {
       const width = Math.max(1, outW >> 1), height = Math.max(1, outH >> 1);
       const levels = Math.min(6, 1 + Math.floor(Math.log2(Math.max(width, height))));
-      const texture = device.createTexture({label: 'f3d-tv-hdr-mips', size: [width, height],
+      const texture = fixed.texture({label: 'f3d-tv-hdr-mips', size: [width, height],
         mipLevelCount: levels, format: 'rgba16float', usage: TEX_BINDING | STORAGE_BINDING | COPY_SRC});
-      ownedTextures.push(texture);
       // Incomplete tails still bind distinct writable views on tiny canvases.
       const views = Array.from({length: levels <= 4 ? 4 : 6}, (_, i) => i < levels
         ? texture.createView({baseMipLevel: i, mipLevelCount: 1})
         : trackT('f3d-tv-hdr-unused', 1, 1, 'rgba16float').createView());
-      radiance = {levels, views, texture};
-      return radiance;
-    };
+      return {levels, views, texture};
+    });
     const blurSlot = (reuse & 2) ? ssrFull : (reuse & 4) ? ssrHalf : null;
     const shareBlur = blurSlot?.width === outW && blurSlot?.height === outH;
     const compositedHdr = trackT('f3d-tv-comp-hdr', inW, inH, 'rgba16float', RENDER_ATTACHMENT);
@@ -1879,8 +1925,6 @@ export async function createGpuTextureVisualPipeline(device, {
     const textures = {
       inW, inH, outW, outH, m1W, m1H, m2W, m2H, m3W, m3H, m4W, m4H,
       shareRaw, shareBlur,
-      ownedTextures,
-      ownedBuffers,
       linearDepth: linearDepthTex,
       linearDepthView: linearDepthTex ? linearDepthTex.createView() : null,
       hizMip1: trackT('f3d-tv-hiz1', m1W, m1H, 'r32float'),
@@ -1921,7 +1965,7 @@ export async function createGpuTextureVisualPipeline(device, {
         return () => texture ??= trackT('f3d-tv-mb-nmax', ceilDiv(outW, 16), ceilDiv(outH, 16), 'rgba16float');
       })(),
     };
-    const slots = createVisualUniformSlots(() => ({
+    const slots = createVisualUniformSlots(() => fixed.group(() => ({
       ...textures,
       uDepthLin: trackU('f3d-tv-u-dlin', 32),
       uSpd: trackU('f3d-tv-u-spd', 16),
@@ -1937,26 +1981,33 @@ export async function createGpuTextureVisualPipeline(device, {
       uMotionNeighbor: trackU('f3d-tv-u-mneigh', 16),
       uMotionBlur: trackU('f3d-tv-u-mblur', 48),
       uFusedOut: trackU('f3d-tv-u-fout', FUSED_OUTPUT_UNIFORM_BYTES),
-    }));
+    })));
+    return {inW, inH, outW, outH, fixed, slots, hdrPyramid, ssrHalf};
+  }
+
+  function ensureResources(inW, inH, outW, outH, encoder) {
+    if (res && res.inW === inW && res.inH === inH && res.outW === outW && res.outH === outH) {
+      return {r: res.slots.next(encoder), didResize: false};
+    }
     const old = res;
+    const {next, r, fence} = allocateVisualResources(device, fixed => {
+      const next = allocateExtent(fixed, inW, inH, outW, outH);
+      const r = next.slots.next(encoder);
+      return {next, r, fence: old && device.queue.onSubmittedWorkDone?.()};
+    });
     bindings.clear();
     allocationCount += 1;
-    res = {inW, inH, outW, outH, ownedBuffers, ownedTextures, slots, hdrPyramid, ssrHalf};
+    res = next;
     if (old) {
       retiredSets.add(old);
       const cleanup = () => {
-        if (!retiredSets.delete(old)) return;
-        for (const t of old.ownedTextures) t.destroy?.();
-        for (const b of old.ownedBuffers) b.destroy?.();
+        if (retiredSets.delete(old)) old.fixed.destroy();
       };
-      if (typeof device.queue.onSubmittedWorkDone === 'function') {
-        device.queue.onSubmittedWorkDone().finally(cleanup).catch(() => {});
-      } else {
-        cleanup();
-      }
+      if (fence) fence.then(cleanup, cleanup);
+      else cleanup();
     }
     historyFlip = 0;
-    return {r: slots.next(encoder), didResize: true};
+    return {r, didResize: true};
   }
 
   function ensureFallbacks() {
@@ -2024,20 +2075,20 @@ export async function createGpuTextureVisualPipeline(device, {
     pass.end();
   }
 
-  const dummyProbeGiBuf = device.createBuffer({
+  const dummyProbeGiBuf = buffer({
     label: 'f3d-tv-dummy-probe-gi-u',
     size: PROBE_GI_SAMPLE_UNIFORM_BYTES,
     usage: BUF_UNIFORM | BUF_COPY_DST,
   });
   device.queue.writeBuffer(dummyProbeGiBuf, 0, packProbeGiSampleUniforms({active: false}));
-  const dummyProbeOffsetsBuf = device.createBuffer({
+  const dummyProbeOffsetsBuf = buffer({
     label: 'f3d-tv-dummy-probe-offsets',
     size: 16,
     usage: (globalThis.GPUBufferUsage?.STORAGE ?? 0x80) | BUF_COPY_DST,
   });
   const dummyProbeOffsetsBinding = {buffer: dummyProbeOffsetsBuf};
 
-  const dummyAutoExpBuf = device.createBuffer({
+  const dummyAutoExpBuf = buffer({
     label: 'f3d-tv-dummy-ae',
     size: 16,
     usage: (globalThis.GPUBufferUsage?.STORAGE ?? 0x80) | BUF_COPY_DST,
@@ -2070,10 +2121,11 @@ export async function createGpuTextureVisualPipeline(device, {
       data[3] = pyramid.levels;
       data.set([outW, outH, pyramid.levels], 13);
       floats.set([outW, outH], 18);
-      const uniform = device.createBuffer({label: 'f3d-tv-u-halo', size: 80, usage: BUF_UNIFORM | BUF_COPY_DST});
-      res.ownedBuffers.push(uniform);
-      device.queue.writeBuffer(uniform, 0, data);
-      res.bloom = {uniform, view: ssrHalf.createView(), passes: pyramid.levels > 4 ? 3 : 2};
+      res.bloom = res.fixed.group(fixed => {
+        const uniform = fixed.buffer({label: 'f3d-tv-u-halo', size: 80, usage: BUF_UNIFORM | BUF_COPY_DST});
+        device.queue.writeBuffer(uniform, 0, data);
+        return {uniform, view: ssrHalf.createView(), passes: pyramid.levels > 4 ? 3 : 2};
+      });
     }
     const {uniform} = res.bloom;
     totalPasses += encodePyramid(encoder, pyramid, uniform, source, fallbackBlack1x1, outW, outH);
@@ -2943,34 +2995,18 @@ export async function createGpuTextureVisualPipeline(device, {
     dispose() {
       if (disposed) return;
       disposed = true;
-      hillaireAtmo?.dispose?.();
-      probeGi?.dispose?.();
-      reflectionProbes?.dispose?.();
-      dummyProbeGiBuf.destroy?.();
-      dummyProbeOffsetsBuf.destroy?.();
       probePendingCallback = null;
-      probeUniformBuf?.destroy?.();
-      probeOutBuf?.destroy?.();
-      probeReadBuf?.destroy?.();
-      for (const old of retiredSets) {
-        for (const t of old.ownedTextures) t.destroy?.();
-        for (const b of old.ownedBuffers) b.destroy?.();
-      }
+      for (const old of retiredSets) old.fixed.destroy();
       retiredSets.clear();
-      if (res) {
-        for (const t of res.ownedTextures) t.destroy?.();
-        for (const b of res.ownedBuffers) b.destroy?.();
-        res = null;
-      }
+      res?.fixed.destroy();
+      res = null;
       fallbackTex1x1?.destroy?.(); fallbackTex1x1 = null;
       fallbackBlack1x1?.destroy?.(); fallbackBlack1x1 = null;
       bindings.clear();
       fallbackCube1x1?.destroy?.(); fallbackCube1x1 = fallbackCubeView = null;
       fallbackDepth1x1?.destroy?.(); fallbackDepth1x1 = null;
       fallback3d1x1?.destroy?.(); fallback3d1x1 = fallback3dView = null;
-      dummyAutoExpBuf.destroy?.();
-      autoExposure?.dispose?.();
-      ssgiPass?.dispose?.();
+      release();
     },
   });
 }

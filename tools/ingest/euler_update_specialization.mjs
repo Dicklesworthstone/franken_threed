@@ -101,7 +101,7 @@ export function specializeEulerUpdateBase(source,{runtimeModule,eulerSource,quat
   return {changed:true,edits,header:'import {createEulerUpdateKernel as '+create+',registerEulerUpdateClass as '+register+
     ',registerEulerUpdateNumeric as '+numeric+',registerEulerUpdateOwner as '+owner+',registerEulerUpdateData as '+data+',bindEulerUpdateClass as '+bind+
     '} from '+JSON.stringify(runtimeModule)+';\nvar '+token+'='+create+'('+JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+
-    ','+JSON.stringify(orders)+','+maxMemoryPages+','+EULER_UPDATE_STRIDE+');\n',
+    ','+JSON.stringify(orders)+','+maxMemoryPages+','+EULER_UPDATE_STRIDE+','+artifact.manifest.maxIterations+');\n',
     report:{kind:'pinned-euler-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,bytesPerObject:EULER_UPDATE_STRIDE*8,
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
 }

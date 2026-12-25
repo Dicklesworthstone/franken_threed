@@ -178,6 +178,7 @@ async function application(command, args) {
       component: app.rustCore.component, instance_scope: app.rustCore.instanceScope,
       new_device_preparation: rustCoreBytes ? app.rustCore.newDevicePreparation : undefined,
       transform_batches: app.rustCore.transformBatches, skeleton_palettes: app.rustCore.skeletonPalettes,
+      euler_quaternions: app.rustCore.eulerQuaternions,
       marching_cubes_fields: app.rustCore.marchingCubesFields,
       marching_cubes_polygonization: app.rustCore.marchingCubesPolygonization,
     }} : {}),

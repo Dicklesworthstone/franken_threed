@@ -62,7 +62,7 @@ const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Obje
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
 const typedSet=typedPrototype.set;
 let rustMarchingCubesField=null,rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
-let recycleFieldReply=false;
+let recycleFieldReply=false,rustClearedField=null;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -628,12 +628,15 @@ export function installRustMarchingCubesField(wasm) {
   if(typeof entry!=='function')return false;
   const update=wasm.f3d_marching_cubes_update;
   const reset=wasm.f3d_marching_cubes_update_reset;
+  const cleared=wasm.f3d_marching_cubes_cleared_field_into;
   if(rustMarchingCubesField && rustMarchingCubesField!==entry ||
+     rustClearedField && rustClearedField!==cleared ||
      rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update ||
      rustMarchingCubesUpdateReset && rustMarchingCubesUpdateReset!==reset)
     throw new Error('MARCHING_CUBES_RUNTIME: one application runtime must own field execution');
   rustMarchingCubesField=entry;
   recycleFieldReply=entry===into;
+  if(recycleFieldReply && typeof cleared==='function')rustClearedField=cleared;
   if(typeof update==='function')rustMarchingCubesUpdate=update;
   if(typeof reset==='function')rustMarchingCubesUpdateReset=reset;
   return true;
@@ -785,6 +788,18 @@ function stageBallSlices(kernel,input,windows,balls,count,planes,planeCount,budg
   return {field,palette};
 }
 
+// A public reset can be replaced, and even the pinned loop constructs
+// colors between reset and addBall. Prove the exact live bytes here. A
+// single negative zero, NaN payload or nonzero edit needs the ordinary ABI.
+function clearedWindow(view) {
+  const n=view.length,words=new I32(view.buffer,view.byteOffset,n);
+  let i=0;
+  for(;i+8<=n;i+=8)if(words[i]|words[i+1]|words[i+2]|words[i+3]|
+    words[i+4]|words[i+5]|words[i+6]|words[i+7])return false;
+  for(;i<n;i++)if(words[i]!==0)return false;
+  return true;
+}
+
 function runRustBallField(record,input,windows,balls,planes) {
   const {field,palette,fieldBase,paletteBase}=windows;
   // These private subviews have already passed native-slot checks for fixed,
@@ -814,7 +829,9 @@ function runRustBallField(record,input,windows,balls,planes) {
     record.replyGrid=input.size;record.windowBytes=need;record.meshBytes=0;
     args.push(record.fieldReply);
   }
-  const result=apply(rustMarchingCubesField,undefined,args);
+  const cleared=recycleFieldReply && rustClearedField && clearedWindow(field) && clearedWindow(palette);
+  if(cleared){args[0]=field.length;args[1]=palette.length;}
+  const result=apply(cleared?rustClearedField:rustMarchingCubesField,undefined,args);
   // Both bindings return private storage. Check both destinations before the
   // first public write; malformed output or a thrown Rust error replays source.
   if(apply(typedLength,result,[])!==elements ||

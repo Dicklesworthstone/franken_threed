@@ -434,10 +434,23 @@ test('resource packet mismatches fail before uniform staging or any GPU allocati
 test('mixed bind group cache is bounded while stable resource selections retain their identity', async t => {
   const f = rig(t, {maxDraws: 1, maxBindGroups: 1}), record = await f.add([], {nodeProgram: texturedProgram(f)});
   const a = sampled(), b = sampled();
-  const render = resources => { f.owner.begin(); const command = f.stage(record, [1], {nodeResources: resources});
-    f.owner.prepare(); return command.nodeProgram.groups[0].group; };
+  let binding;
+  const render = resources => {
+    f.owner.begin();
+    const command = f.stage(record, [1], {nodeResources: resources});
+    binding ??= command.nodeProgram.groups[0];
+    assert.equal(command.nodeProgram.groups[0], binding);
+    assert.equal(binding.group, null);
+    try { f.owner.prepare(); return binding.group; }
+    finally { f.owner.releaseCommand(command); }
+  };
   const first = render(a), second = render(b), groups = f.bindGroups.length;
   assert.equal(render(b), second); assert.equal(f.bindGroups.length, groups);
+  const create = f.device.createBindGroup;
+  f.device.createBindGroup = () => { throw Error('bind failure'); };
+  assert.throws(() => render(a), /bind failure/);
+  assert.deepEqual(binding, {group: null, offset: null, offsets: null});
+  f.device.createBindGroup = create;
   assert.notEqual(render(a), first, 'the older resource group leaves the bounded cache');
   assert.equal(f.bindGroups.length, groups + 1);
 });
@@ -718,6 +731,38 @@ function uniformBytes(command, binding) {
   const packet = command.nodeProgram.groups[0], resource = packet.group.entries.find(entry => entry.binding === binding).resource;
   return resource.buffer.bytes.slice(packet.offset + resource.offset, packet.offset + resource.offset + resource.size);
 }
+
+test('only released node commands reuse binding storage across draws and layouts', async t => {
+  const f = rig(t), explicit = await f.add([], {nodeProgram: multiUniformProgram(f)}), arena = await f.add([128]);
+  const a = f.stage(explicit, [11]), b = f.stage(explicit, [19]);
+  f.owner.prepare(); f.owner.write();
+  const program = a.nodeProgram, groups = program.groups, binding = groups[0];
+  assert.notEqual(binding, b.nodeProgram.groups[0]);
+  assert.deepEqual(b.nodeProgram.groups[0].offsets, [512, 512]);
+  assert.equal(uniformBytes(b, 5)[0], 19);
+  f.owner.releaseCommand(a);
+  assert.equal(a.nodeProgram, null);
+  assert.deepEqual(binding, {group: null, offset: null, offsets: null});
+  f.owner.begin();
+  const warm = f.stage(explicit, [29]);
+  assert.equal(warm.nodeProgram, program);
+  assert.equal(warm.nodeProgram.groups, groups);
+  assert.equal(groups[0], binding);
+  f.owner.prepare(); f.owner.write();
+  assert.equal(uniformBytes(warm, 5)[0], 29);
+  assert.deepEqual(b.nodeProgram.groups[0].offsets, [512, 512]);
+  f.owner.releaseCommand(warm);
+  f.owner.begin();
+  const direct = f.stage(arena), frozen = direct.nodeProgram.groups[0];
+  assert.ok(Object.isFrozen(frozen));
+  f.owner.releaseCommand(direct);
+  assert.equal(groups[0], null);
+  assert.ok(frozen.group);
+  f.owner.begin();
+  const again = f.stage(explicit, [31]);
+  f.owner.prepare(); f.owner.write();
+  assert.equal(uniformBytes(again, 1)[0], 31);
+});
 
 test('uniform-only preparation follows arena pages even when dynamic offsets repeat', async t => {
   const f = rig(t, {maxDraws: 130, initialDraws: 128});

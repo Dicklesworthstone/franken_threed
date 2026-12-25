@@ -247,7 +247,7 @@ import {animationUvBytes, animationUvFields, snapshotAnimationMapTransforms,
   animationMapChannelKey, packAnimationMapTransforms} from "./animation_uv.mjs";
 import {animationClippingBytes, animationClippingFields, animationClippingWgsl,
   snapshotAnimationClipping, packAnimationClipping} from "./animation_clipping.mjs";
-import {createAnimationRenderBundleCache, encodeAnimationRenderSpans} from "./animation_render_bundles.mjs";
+import {canRecycleNodeBindings, createAnimationRenderBundleCache, encodeAnimationRenderSpans, exposeAnimationCommands} from "./animation_render_bundles.mjs";
 import {createProgramMeshes} from "./animation_program_mesh.mjs";
 import {createThreeNodeProgramMeshes} from "./three_node_program_gpu.mjs";
 import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
@@ -5254,7 +5254,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           if (frame.operations) frame.operations.backend.finishRender(frame.operations.context, clearPass);
           else clearPass.end();
         }
-        const queryPlan = frame.occlusion?.session.plan(frame.occlusion.objects, commands, draws.length);
+        const queryPlan = frame.occlusion?.session.plan(frame.occlusion.objects, exposeAnimationCommands(commands), draws.length);
         const descriptor = {
           label,
           timestampWrites: frame.timestamp?.writes(),
@@ -5510,8 +5510,11 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
     } finally {
       // A small pass after a large one touches only its own slots. Include a
       // partially staged command when a later input getter throws.
+      const recycle = nodePrograms && canRecycleNodeBindings(commands);
       for (let i = 0; i < usedCommands; i++) {
         const command = commands[i];
+        if (recycle && command.nodeProgram) nodePrograms.releaseCommand(command);
+        else command.nodeProgram = null;
         command.record = null;
         command.pipeline = null;
         command.lightGroup = undefined;
@@ -5526,7 +5529,6 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
         command.instanceBindGroup = null;
         command.uniformOffset = null;
         command.program = null;
-        command.nodeProgram = null;
         command.source = null;
         command.cullIndirect = null;
       }

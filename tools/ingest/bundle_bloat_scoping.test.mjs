@@ -105,9 +105,39 @@ test("ordinary attribute and interpolation calls select their pinned kernels wit
   assert.equal(families.animationInterpolants.compiledModules, 1);
   assert.equal(families.geometryTangents.compiledModules, 0);
   assert.equal(families.geometryNormals.compiledModules, 0);
+  assert.equal(families.eulerUpdates.compiledModules, 0);
+  assert.equal(families.eulerUpdates.compiledLoops, 0);
   const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
   assert.deepEqual(api.values, [2, 6, 12]);
   assert.equal(api.sample, 3);
+});
+
+test("a renamed Euler loop in a separate module selects its kernel without a diagnostic import", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-euler-scope-"));
+  const entry = path.join(dir, "entry.mjs");
+  fs.writeFileSync(entry, `
+    import {Group, Object3D} from "three";
+    import {turn} from "./update.mjs";
+    const assembly = new Group(), part = new Object3D();
+    assembly.add(part); turn(assembly);
+    export const value = part.rotation.x;
+  `);
+  fs.writeFileSync(path.join(dir, "update.mjs"), `
+    export function turn(owner) {
+      for (let i = 0; i < owner.children.length; i++) {
+        const part = owner.children[i];
+        part.rotation.x += 0.25;
+      }
+    }
+  `);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: new URL("../../upstream/three.js/", import.meta.url).href,
+  });
+  const {eulerUpdates} = built.numericSpecialization.libraryKernels;
+  assert.equal(eulerUpdates.compiledModules, 1);
+  assert.equal(eulerUpdates.compiledLoops, 1);
+  const api = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  assert.equal(api.value, 0.25);
 });
 
 function observeGeometryKernels(t, prefix) {
@@ -549,6 +579,13 @@ const mixer = new THREE.AnimationMixer(sk);`,
   assert.equal(minimalSet.has("geometryTransforms"), false);
   assert.equal(minimalSet.has("geometryBounds"), false);
   assert.equal(minimalSet.has("marchingCubes"), false);
+  assert.equal(minimalSet.has("eulerUpdates"), false);
+  const requested = numericRuntimeModules.graphUrl("\0f3d-euler-update-adapter");
+  assert.ok(inferReachableLibraryKernels({ modules: { [requested]: {} } }, minimalPath, reader).has("eulerUpdates"));
+  const needsEuler = mod => inferReachableLibraryKernels({ modules: { [minimalUrl]: mod } }, minimalPath, reader).has("eulerUpdates");
+  assert.equal(needsEuler({ analysis_complete: false }), true);
+  assert.equal(needsEuler({ update_refusals: [{kind: "euler"}] }), false);
+  assert.equal(needsEuler({ update_candidates: [{kind: "euler"}] }), true);
   assert.equal(minimalSet.has("transformBatches"), true);
   assert.equal(minimalSet.has("matrixMultiplication"), true);
 
@@ -564,6 +601,7 @@ const mixer = new THREE.AnimationMixer(sk);`,
     "geometryTangents",
     "geometryBounds",
     "instancedMatrixUpdates",
+    "eulerUpdates",
     "skeletonUpdates",
     "skinnedBounds",
     "animationInterpolants",

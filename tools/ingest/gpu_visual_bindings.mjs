@@ -1,3 +1,24 @@
+// Allocate synchronously after compilation. A failed extension (e.g. another
+// uniform slot) releases only its new resources, preserving the active frame.
+export function allocateVisualResources(device, build) {
+  const owned = [];
+  const keep = resource => { owned.push(resource); return resource; };
+  function release(start) {
+    while (owned.length > start) owned.pop().destroy();
+  }
+  const resources = {
+    texture: descriptor => keep(device.createTexture(descriptor)),
+    buffer: descriptor => keep(device.createBuffer(descriptor)),
+    destroy: () => release(0),
+    group(allocate) {
+      const start = owned.length;
+      try { return allocate(resources); }
+      catch (error) { release(start); throw error; }
+    },
+  };
+  return resources.group(build);
+}
+
 // Two independent encoders may be outstanding. A longer batch on either
 // encoder needs another uniform per use, even for the same logical frame.
 export function createVisualUniformSlots(allocate) {
@@ -12,8 +33,8 @@ export function createVisualUniformSlots(allocate) {
         index = bank;
         bank ^= 1;
       }
-      offsets.set(encoder, index + 2);
       while (slots.length <= index) slots.push(allocate());
+      offsets.set(encoder, index + 2);
       return slots[index];
     },
   };

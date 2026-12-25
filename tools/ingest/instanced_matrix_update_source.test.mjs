@@ -177,7 +177,7 @@ test('production source-import instance builds survive relocation with and witho
     return [Array.from(mesh.instanceMatrix.array),rotation.elements,scratch.elements,mesh.instanceMatrix.version];}`;
   fs.writeFileSync(entry,classes.map(([name,file])=>`import {${name}} from 'three/src/${file}.js';`).join('\n')+body);
   const built=await buildApplication(entry,out,{specializeNumeric:true,packageRootUrl:pathToFileURL(upstream+path.sep).href});
-  const report=JSON.parse(fs.readFileSync(path.join(out,fs.readdirSync(out).find(name=>name.includes('numeric')&&name.endsWith('.json'))),'utf8'));
+  const report=JSON.parse(fs.readFileSync(path.join(out,built.numericSpecialization.reportFile),'utf8'));
   assert.equal(report.libraryKernels.instancedMatrixUpdates.compiledModules,1);
   assert.equal(report.libraryKernels.instancedMatrixUpdates.compiledLoops,2);
   assert.equal(report.libraryKernels.instancedMatrixUpdates.modules.find(record=>record.kind==='pinned-instanced-matrix-kernel').role,'InstancedMesh');

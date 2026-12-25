@@ -316,6 +316,44 @@ test('warm Toon draws reuse empty and single-light keys while checking live ligh
   assert.throws(() => f.capture(), /Native light selection/);
 });
 
+test('unchanged bundle draws borrow one context without leaking into later updates or queued frames', t => {
+  const f = fixture(t), geometry = new T.BoxGeometry();
+  f.scene.add(new T.DirectionalLight());
+  for (let i = 0; i < 5; i++) f.mesh(new T.MeshToonNodeMaterial({color: i + 1}), f.group, geometry);
+  const first = f.capture().draws;
+  const {NONE, SHARED, FULL} = T.RenderObjectRefreshType;
+  const capture = () => {
+    const contexts = [], kinds = [], sizes = [];
+    const observe = {...f.programs, refresh(descriptor, context) {
+      const draw = first[contexts.length];
+      assert.equal(context.object, draw.object);
+      assert.equal(context.material, draw.material);
+      assert.equal(context.bundleToken, draw.binding.bundleToken);
+      assert.equal(context.refreshType, undefined);
+      assert.equal(context.beforeDone, undefined);
+      contexts.push(context); sizes.push(context.renderContext);
+      const kind = f.programs.refresh(descriptor, context);
+      kinds.push(kind); return kind;
+    }};
+    const draws = f.capture({getPrograms: () => observe}).draws;
+    assert.equal(new Set(sizes).size, draws.length);
+    return {contexts, draws, kinds};
+  };
+  f.camera.position.y++;
+  const warm = capture();
+  assert.deepEqual(warm.kinds, [SHARED, NONE, NONE, NONE, NONE]);
+  assert.equal(new Set(warm.contexts).size, 2);
+  assert.equal(warm.contexts[0].object, first[0].object);
+  const prior = uniform(warm.draws[3], 'object').slice();
+  f.group.static = false;
+  for (const object of f.group.children) object.position.x++;
+  const moving = capture();
+  assert.deepEqual(moving.kinds, Array(5).fill(FULL));
+  assert.equal(new Set([...warm.contexts, ...moving.contexts]).size, 7);
+  assert.notDeepEqual(uniform(moving.draws[3], 'object'), prior);
+  assert.deepEqual(uniform(warm.draws[3], 'object'), prior);
+});
+
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
   const light = new T.DirectionalLight();

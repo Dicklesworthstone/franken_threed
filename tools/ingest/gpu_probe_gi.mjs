@@ -31,7 +31,7 @@
  *   - Discloses CSM2 range attenuation (>120-160m) and dynamic-geometry
  *     re-capture latency (~0.2-0.8s, covered near-field by bitmask SSGI).
  */
-import { createVisualBindings } from './gpu_visual_bindings.mjs';
+import { allocateVisualResources, createVisualBindings } from './gpu_visual_bindings.mjs';
 
 export const PROBE_GI_POLICY = Object.freeze({
   optInOnly: true,
@@ -1680,70 +1680,11 @@ export async function createGpuProbeGiEngine(device, {
   maxProbesPerFrame = 4,
   maxTrianglesPerFrame = 200000,
   label = 'f3d-probe-gi',
+  checkLive,
 } = {}) {
   const gx = Math.max(2, grid[0] | 0);
   const gy = Math.max(2, grid[1] | 0);
   const gz = Math.max(2, grid[2] | 0);
-  const probeCount = gx * gy * gz;
-  const cols = probeCount >= 512 ? 32 : 16;
-  const rows = Math.ceil(probeCount / cols);
-
-  const linearSampler = device.createSampler({
-    label: `${label}/linear`, magFilter: 'linear', minFilter: 'linear',
-    addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
-  });
-  const shadowCmp = device.createSampler({
-    label: `${label}/shadow-cmp`, compare: 'less-equal', magFilter: 'linear', minFilter: 'linear',
-  });
-
-  // Fallback 1x1 white texture, dummy 1x1x3 depth array, dummy 1x1 cube
-  const whiteTex = device.createTexture({ size: [1, 1, 1], format: 'rgba8unorm', usage: TEX_BINDING | COPY_DST });
-  device.queue.writeTexture({ texture: whiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1]);
-  const whiteView = whiteTex.createView();
-
-  const dummyShadowTex = device.createTexture({ size: [1, 1, 3], format: 'depth32float', usage: TEX_BINDING | RENDER_ATTACHMENT });
-  const dummyShadowView = dummyShadowTex.createView({ dimension: '2d-array' });
-  const dummyCubeTex = device.createTexture({ size: [1, 1, 6], format: 'rgba16float', usage: TEX_BINDING });
-  const dummyCubeView = dummyCubeTex.createView({ dimension: 'cube' });
-
-  // Persistent steady-state GI resources (~1.09 MB for 256 probes / ~2.18 MB for 512 probes!)
-  const rayBuf = device.createBuffer({ label: `${label}/rays`, size: probeCount * 128 * 12, usage: BUF_STORAGE | BUF_COPY_DST });
-  const offsetsBuf = device.createBuffer({ label: `${label}/offsets`, size: probeCount * 16, usage: BUF_STORAGE | BUF_COPY_DST });
-  const deltaBuf = device.createBuffer({ label: `${label}/delta`, size: 16, usage: BUF_STORAGE | BUF_COPY_SRC | BUF_COPY_DST });
-  const deltaReadBuf = device.createBuffer({ label: `${label}/delta-read`, size: 16, usage: BUF_COPY_DST | BUF_MAP_READ });
-  const rayBufBinding = { buffer: rayBuf };
-  const offsetsBufBinding = { buffer: offsetsBuf };
-  const deltaBufBinding = { buffer: deltaBuf };
-
-  const irrTex = [0, 1].map((i) => device.createTexture({
-    label: `${label}/irr-${i}`, size: [cols * 10, rows * 10, 1], format: 'rgba16float', usage: TEX_BINDING | STORAGE_BINDING,
-  }));
-  const irrViews = irrTex.map((t) => t.createView());
-  const visTex = device.createTexture({
-    label: `${label}/vis-rg16f`, size: [cols * 18, rows * 18, 1], format: 'rg16float', usage: RENDER_ATTACHMENT | TEX_BINDING,
-  });
-  const visView = visTex.createView();
-
-  // Transient 96x64 mini-cube capture scratch (~147 KB)
-  const scratchAlb = device.createTexture({ label: `${label}/sc-alb`, size: [96, 64, 1], format: 'rgba8unorm', usage: RENDER_ATTACHMENT | TEX_BINDING });
-  const scratchNd = device.createTexture({ label: `${label}/sc-nd`, size: [96, 64, 1], format: 'rgba16float', usage: RENDER_ATTACHMENT | TEX_BINDING });
-  const scratchEm = device.createTexture({ label: `${label}/sc-em`, size: [96, 64, 1], format: 'rgba16float', usage: RENDER_ATTACHMENT | TEX_BINDING });
-  const scratchDepth = device.createTexture({ label: `${label}/sc-depth`, size: [96, 64, 1], format: 'depth24plus', usage: RENDER_ATTACHMENT });
-  const scratchAlbView = scratchAlb.createView();
-  const scratchNdView = scratchNd.createView();
-  const scratchEmView = scratchEm.createView();
-  const scratchDepthView = scratchDepth.createView();
-
-  const faceUniBuf = device.createBuffer({ label: `${label}/u-face`, size: 24 * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const MAX_PROBE_DRAWS = 256;
-  const drawUniBuf = device.createBuffer({ label: `${label}/u-draw`, size: MAX_PROBE_DRAWS * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const compactUniBuf = device.createBuffer({ label: `${label}/u-compact`, size: 48, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const seedUniBuf = device.createBuffer({ label: `${label}/u-seed`, size: 16, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const visUniBuf = device.createBuffer({ label: `${label}/u-vis`, size: 32, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const relightUniforms = createProbeRelightUniforms();
-  const relightUniBuf = device.createBuffer({ label: `${label}/u-relight`, size: relightUniforms.u32.byteLength, usage: BUF_UNIFORM | BUF_COPY_DST });
-  const sampleUniBuf = device.createBuffer({ label: `${label}/u-sample`, size: PROBE_GI_SAMPLE_UNIFORM_BYTES, usage: BUF_UNIFORM | BUF_COPY_DST });
-
   const faceLayout = device.createBindGroupLayout({
     entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 80 } }],
   });
@@ -1791,6 +1732,76 @@ export async function createGpuProbeGiEngine(device, {
     device.createComputePipelineAsync({ label: `${label}/relight`, layout: 'auto', compute: { module: device.createShaderModule({ code: PROBE_RELIGHT_WGSL }), entryPoint: 'main' } }),
     device.createComputePipelineAsync({ label: `${label}/copy-irr`, layout: 'auto', compute: { module: device.createShaderModule({ code: COPY_IRR_ATLAS_WGSL }), entryPoint: 'main' } }),
   ]);
+  checkLive?.();
+  return allocateVisualResources(device, fixed => prepareProbeGi(device, fixed, {
+    gx, gy, gz, maxSpan, maxProbesPerFrame, maxTrianglesPerFrame, label,
+    faceLayout, drawLayout, capPipe, compactPipe, seedPipe, visPipe, relightPipe, copyIrrPipe,
+  }));
+}
+
+function prepareProbeGi(device, fixed, {
+  gx, gy, gz, maxSpan, maxProbesPerFrame, maxTrianglesPerFrame, label,
+  faceLayout, drawLayout, capPipe, compactPipe, seedPipe, visPipe, relightPipe, copyIrrPipe,
+}) {
+  const probeCount = gx * gy * gz;
+  const cols = probeCount >= 512 ? 32 : 16;
+  const rows = Math.ceil(probeCount / cols);
+
+  const linearSampler = device.createSampler({
+    label: `${label}/linear`, magFilter: 'linear', minFilter: 'linear',
+    addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+  });
+  const shadowCmp = device.createSampler({
+    label: `${label}/shadow-cmp`, compare: 'less-equal', magFilter: 'linear', minFilter: 'linear',
+  });
+
+  // Fallback 1x1 white texture, dummy 1x1x3 depth array, dummy 1x1 cube
+  const whiteTex = fixed.texture({ size: [1, 1, 1], format: 'rgba8unorm', usage: TEX_BINDING | COPY_DST });
+  device.queue.writeTexture({ texture: whiteTex }, new Uint8Array([255, 255, 255, 255]), { bytesPerRow: 4 }, [1, 1, 1]);
+  const whiteView = whiteTex.createView();
+
+  const dummyShadowTex = fixed.texture({ size: [1, 1, 3], format: 'depth32float', usage: TEX_BINDING | RENDER_ATTACHMENT });
+  const dummyShadowView = dummyShadowTex.createView({ dimension: '2d-array' });
+  const dummyCubeTex = fixed.texture({ size: [1, 1, 6], format: 'rgba16float', usage: TEX_BINDING });
+  const dummyCubeView = dummyCubeTex.createView({ dimension: 'cube' });
+
+  // Persistent steady-state GI resources (~1.09 MB for 256 probes / ~2.18 MB for 512 probes!)
+  const rayBuf = fixed.buffer({ label: `${label}/rays`, size: probeCount * 128 * 12, usage: BUF_STORAGE | BUF_COPY_DST });
+  const offsetsBuf = fixed.buffer({ label: `${label}/offsets`, size: probeCount * 16, usage: BUF_STORAGE | BUF_COPY_DST });
+  const deltaBuf = fixed.buffer({ label: `${label}/delta`, size: 16, usage: BUF_STORAGE | BUF_COPY_SRC | BUF_COPY_DST });
+  const deltaReadBuf = fixed.buffer({ label: `${label}/delta-read`, size: 16, usage: BUF_COPY_DST | BUF_MAP_READ });
+  const rayBufBinding = { buffer: rayBuf };
+  const offsetsBufBinding = { buffer: offsetsBuf };
+  const deltaBufBinding = { buffer: deltaBuf };
+
+  const irrTex = [0, 1].map((i) => fixed.texture({
+    label: `${label}/irr-${i}`, size: [cols * 10, rows * 10, 1], format: 'rgba16float', usage: TEX_BINDING | STORAGE_BINDING,
+  }));
+  const irrViews = irrTex.map((t) => t.createView());
+  const visTex = fixed.texture({
+    label: `${label}/vis-rg16f`, size: [cols * 18, rows * 18, 1], format: 'rg16float', usage: RENDER_ATTACHMENT | TEX_BINDING,
+  });
+  const visView = visTex.createView();
+
+  // Transient 96x64 mini-cube capture scratch (~147 KB)
+  const scratchAlb = fixed.texture({ label: `${label}/sc-alb`, size: [96, 64, 1], format: 'rgba8unorm', usage: RENDER_ATTACHMENT | TEX_BINDING });
+  const scratchNd = fixed.texture({ label: `${label}/sc-nd`, size: [96, 64, 1], format: 'rgba16float', usage: RENDER_ATTACHMENT | TEX_BINDING });
+  const scratchEm = fixed.texture({ label: `${label}/sc-em`, size: [96, 64, 1], format: 'rgba16float', usage: RENDER_ATTACHMENT | TEX_BINDING });
+  const scratchDepth = fixed.texture({ label: `${label}/sc-depth`, size: [96, 64, 1], format: 'depth24plus', usage: RENDER_ATTACHMENT });
+  const scratchAlbView = scratchAlb.createView();
+  const scratchNdView = scratchNd.createView();
+  const scratchEmView = scratchEm.createView();
+  const scratchDepthView = scratchDepth.createView();
+
+  const faceUniBuf = fixed.buffer({ label: `${label}/u-face`, size: 24 * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const MAX_PROBE_DRAWS = 256;
+  const drawUniBuf = fixed.buffer({ label: `${label}/u-draw`, size: MAX_PROBE_DRAWS * 256, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const compactUniBuf = fixed.buffer({ label: `${label}/u-compact`, size: 48, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const seedUniBuf = fixed.buffer({ label: `${label}/u-seed`, size: 16, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const visUniBuf = fixed.buffer({ label: `${label}/u-vis`, size: 32, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const relightUniforms = createProbeRelightUniforms();
+  const relightUniBuf = fixed.buffer({ label: `${label}/u-relight`, size: relightUniforms.u32.byteLength, usage: BUF_UNIFORM | BUF_COPY_DST });
+  const sampleUniBuf = fixed.buffer({ label: `${label}/u-sample`, size: PROBE_GI_SAMPLE_UNIFORM_BYTES, usage: BUF_UNIFORM | BUF_COPY_DST });
 
   const faceBg = device.createBindGroup({
     layout: faceLayout,
@@ -2243,27 +2254,7 @@ export async function createGpuProbeGiEngine(device, {
       bindings.clear();
       drawBgCache.clear();
       geometryCache.dispose();
-      whiteTex.destroy();
-      dummyShadowTex.destroy();
-      dummyCubeTex.destroy();
-      rayBuf.destroy();
-      offsetsBuf.destroy();
-      deltaBuf.destroy();
-      deltaReadBuf.destroy();
-      irrTex[0].destroy();
-      irrTex[1].destroy();
-      visTex.destroy();
-      scratchAlb.destroy();
-      scratchNd.destroy();
-      scratchEm.destroy();
-      scratchDepth.destroy();
-      faceUniBuf.destroy();
-      drawUniBuf.destroy();
-      compactUniBuf.destroy();
-      seedUniBuf.destroy();
-      visUniBuf.destroy();
-      relightUniBuf.destroy();
-      sampleUniBuf.destroy();
+      fixed.destroy();
     },
   });
 }

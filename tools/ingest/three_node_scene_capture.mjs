@@ -1370,6 +1370,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return record;
   };
   let recordTexture = () => {}, recordBuffer = () => {};
+  const captureGeometry = bundles ? (view, attributes, inputs, held) =>
+    bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held) : undefined;
+  let idleBundleContext = null;
   const captureDraw = draw => {
     // RenderObject receives the geometry's current range before this physical
     // pass's node lifecycle. A preceding pass may replace the range object.
@@ -1387,11 +1390,24 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         draw.object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, draw.object.matrixWorld);
         draw.object.normalMatrix.getNormalMatrix(draw.object.modelViewMatrix);
       }
-      const updateContext = {...frameContext, scene: draw.bundleScene ?? root, object: draw.object, material: draw.material,
-        sceneEnvironment: draw.binding.sceneEnvironment,
-        ...(draw.binding.lights ? {lights: draw.binding.lights} : {}),
-        captureVertexAttribute, clippingContext: draw.binding.clippingContext, retained: draw.binding.retained === true,
-        captureIndirect: () => captureIndirectUpload(draw.object, draw.geometry),
+      const updateContext = (draw.bundleWarm ? idleBundleContext : null) ??
+        {...frameContext, captureVertexAttribute, captureGeometry};
+      if (draw.bundleWarm) idleBundleContext = null;
+      updateContext.scene = draw.bundleScene ?? root;
+      updateContext.object = draw.object;
+      updateContext.material = draw.material;
+      updateContext.sceneEnvironment = draw.binding.sceneEnvironment;
+      updateContext.lights = draw.binding.lights || frameContext.lights;
+      updateContext.clippingContext = draw.binding.clippingContext;
+      updateContext.retained = draw.binding.retained === true;
+      if (draw.nodeBundle) {
+        updateContext.bundle = draw.binding.bundle;
+        updateContext.bundleToken = draw.binding.bundleToken;
+        updateContext.reuseBundleUniforms = true;
+      } else if (sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
+          !preferFixedVisualPipeline && draw.binding.sampled && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput ||
+          (environment && !environmentNode || draw.binding.nodeProgram.usesPMREM) && nativeEnvironmentMaterial(draw.material) ||
+          draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)) {
         // The source observer selects FULL for animated skins and changed
         // morph weights. Unchanged ordinary object uniforms remain retained
         // on SHARED refresh, including the small instance-matrix buffer.
@@ -1400,18 +1416,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // Ordinary WebGPU maps update their public texture matrix on SHARED,
         // but only FULL publishes that matrix to the object uniform group.
         // Studio's live map controls use the fixed visual refresh policy.
-        ...(!draw.nodeBundle && sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
-          !preferFixedVisualPipeline && draw.binding.sampled && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput ||
-          (environment && !environmentNode || draw.binding.nodeProgram.usesPMREM) && nativeEnvironmentMaterial(draw.material) ||
-          draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)
-          ? {fogRenderContext: sourceRenderContext,
-          renderContext: {width: destination?.width ?? renderer.domElement?.width ?? 1,
-            height: destination?.height ?? renderer.domElement?.height ?? 1}} : {}),
-        ...(draw.nodeBundle ? {bundle: draw.binding.bundle, bundleToken: draw.binding.bundleToken, reuseBundleUniforms: true,
-          renderContext: {width: destination?.width ?? renderer.domElement?.width ?? 1,
-            height: destination?.height ?? renderer.domElement?.height ?? 1}} : {}),
-        ...(bundles ? {captureGeometry: (view, attributes, inputs, held) =>
-          bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held)} : {})};
+        updateContext.fogRenderContext = sourceRenderContext;
+      }
+      // The observer may retain the dimensions on the render object.
+      if (draw.nodeBundle || updateContext.fogRenderContext !== undefined)
+        updateContext.renderContext = {width: destination?.width ?? renderer.domElement?.width ?? 1,
+          height: destination?.height ?? renderer.domElement?.height ?? 1};
       // A preceding draw can change a different probe's pixels. Filter only
       // this draw's inputs, after earlier callbacks and before its own updates.
       if (orderedEnvironment && !draw.nodeBundle && draw.binding.nodeProgram.usesPMREM)
@@ -1422,6 +1432,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       // sequence outside this draw's resource transaction, without hoisting it
       // ahead of the preceding draw or replaying false-returning callbacks.
       const unchanged = draw.bundleWarm && updateContext.refreshType === three.RenderObjectRefreshType.NONE;
+      if (!unchanged) updateContext.captureIndirect = () => captureIndirectUpload(draw.object, draw.geometry);
       const beforeDone = !unchanged && typeof programs.before === 'function';
       if (beforeDone) programs.before(draw.binding.nodeProgram, updateContext);
       const capture = () => {
@@ -1746,6 +1757,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const captureStorage = () => storageOwner ? storageOwner.captureDispatch(capture) : capture();
       if (textureOwner) textureOwner.captureDispatch(captureStorage);
       else captureStorage();
+      // NONE ran no node hooks. Its per-frame packet keeps the accepted
+      // bytes and leases, never this synchronous observer context.
+      if (unchanged) {
+        updateContext.refreshType = updateContext.beforeDone = undefined;
+        idleBundleContext = updateContext;
+      }
     };
     if (withFramebufferCopies) withFramebufferCopies(recordCopy, run);
     else run();

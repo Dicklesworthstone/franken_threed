@@ -20,9 +20,19 @@ const nativeWasm=wasm && ['Module','Instance','Memory'].every(name=>native(data(
 const fields=['_x','_y','_z'],quaternionFields=['_x','_y','_z','_w'];
 const lookup=(map,key)=>apply(get,map,[key]);
 
-export function createEulerUpdateKernel(base64,orders,maxMemoryPages,stride){
+let rustEuler=null;
+export function installRustEulerUpdate(wasm){
+  const entry=wasm?.f3d_euler_quaternions_into;
+  if(typeof entry!=='function')return false;
+  if(rustEuler && rustEuler!==entry)throw new Error('EULER_UPDATE_RUNTIME: one application runtime must own Euler updates');
+  rustEuler=entry;
+  return true;
+}
+
+export function createEulerUpdateKernel(base64,orders,maxMemoryPages,stride,maxIterations){
   const token=freeze({}),capacity=(maxMemoryPages*65536-9*8)/(stride*8);
-  apply(set,kernels,[token,{base64,orders,stride,classes:create(null),maxRows:capacity-capacity%1,attempted:false,kernel:null}]);
+  apply(set,kernels,[token,{base64,orders,stride,maxIterations,classes:create(null),maxRows:capacity-capacity%1,
+    attempted:false,kernel:null,scratch:null}]);
   return token;
 }
 export function registerEulerUpdateClass(token,name,Class){
@@ -104,6 +114,33 @@ function method(object,key,proof){
   const value=descriptor(object,key)??proof.inherited,expected=proof.cls.properties[key];
   return !!value && hasOwn(value,'value') && value.value===expected?.value && typeof value.value==='function';
 }
+function rustWorkspace(record,count){
+  // No application identities or Wasm views survive the call. The reply
+  // aliases the private packet only after the binding has copied its inputs.
+  let scratch=record.scratch;
+  if(!scratch || scratch.count<count){
+    const state=new F64(count*7);
+    scratch=record.scratch={count,state,angles:new F64(count*3),reply:new F64(state.buffer,0,count*4)};
+  }
+  if(scratch.count===count)return scratch;
+  return {state:scratch.state.subarray(0,count*7),angles:scratch.angles,reply:scratch.reply.subarray(0,count*4)};
+}
+function component(state,offset,ops,axis){
+  const left=state[offset+ops[3*axis]],right=state[offset+3+axis],op=ops[3*axis+2];
+  return op===0?left+right:op===1?left-right:op===2?left*right:op===3?left/right:left;
+}
+function rustUpdate({state,count,rust},ops){
+  for(let i=0;i<count;i++){
+    const p=i*7,a=i*3;
+    // A rotation.set argument may read any original axis. Finish all three
+    // expressions before reusing the input cells for the host half angles.
+    const x=component(state,p,ops,0),y=component(state,p,ops,1),z=component(state,p,ops,2);
+    rust.angles[a]=x;rust.angles[a+1]=y;rust.angles[a+2]=z;
+    state[p]=cos(x/2);state[p+1]=cos(y/2);state[p+2]=cos(z/2);
+    state[p+3]=sin(x/2);state[p+4]=sin(y/2);state[p+5]=sin(z/2);
+  }
+  return rustEuler(state,rust.reply)===rust.reply;
+}
 function input(group,bound,plan,scale,start){
   if(typeof scale!=='number')return null;
   const children=plan.direct?group:data(group,'children');
@@ -124,8 +161,9 @@ function input(group,bound,plan,scale,start){
   const total=count,remaining=total-start;
   count=remaining>root.record.maxRows?root.record.maxRows:remaining;
   const {stride}=root.record;
-  const workspace=count && root.record.kernel?.reserveF64(count*stride,plan.operations.length);
-  const state=workspace?workspace.views[0]:new F64(count*stride);
+  const rust=rustEuler && rustWorkspace(root.record,count);
+  const workspace=!rust && count && root.record.kernel?.reserveF64(count*stride,plan.operations.length);
+  const state=rust?rust.state:workspace?workspace.views[0]:new F64(count*stride);
   // Use the same identity to mark every input and output during this one
   // admission pass. Witnesses only retain an empty token: a removed child
   // cannot keep its former siblings alive. A failed pass needs no cleanup.
@@ -169,7 +207,7 @@ function input(group,bound,plan,scale,start){
     }
   }
   if(workspace)for(let i=0;i<plan.operations.length;i++)workspace.views[1][i]=plan.operations[i];
-  return {record:root.record,workspace,state,count,total,entries};
+  return {record:root.record,workspace,rust,state,count,total,entries};
 }
 function kernel(record){
   if(!record.attempted){
@@ -199,25 +237,34 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
     try{
       prepared=input(group,bound,plan,scale,start);if(!prepared)return fallback('EULER_UPDATE_GUARD');
       if(prepared.count===0)return -1;
-      const initialized=prepared.record.attempted;
-      runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
-      if(!platform())return fallback('EULER_UPDATE_PLATFORM');
-      if(!initialized && !(prepared=input(group,bound,plan,scale,start)))return fallback('EULER_UPDATE_GUARD');
-      // One generated iteration per child. Check split loops before the first
-      // publication, since each resident call gets a fresh Wasm counter.
-      if(start===0 && prepared.total>prepared.count && prepared.total>runtime.manifest.maxIterations)
+      // Charge every child once, even when a loop crosses packet boundaries.
+      if(start===0 && (prepared.rust || prepared.total>prepared.count) && prepared.total>prepared.record.maxIterations)
         return fallback('EULER_UPDATE_ITERATION_LIMIT');
-      if(prepared.workspace)prepared.workspace.run(prepared.count);
-      else runtime.run(prepared.state,plan.operations,prepared.count);
+      if(prepared.rust){
+        if(!rustUpdate(prepared,plan.operations))return fallback('EULER_UPDATE_WASM_OUTPUT');
+      }else{
+        const initialized=prepared.record.attempted;
+        runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
+        if(!platform())return fallback('EULER_UPDATE_PLATFORM');
+        if(!initialized && !(prepared=input(group,bound,plan,scale,start)))return fallback('EULER_UPDATE_GUARD');
+        if(prepared.workspace)prepared.workspace.run(prepared.count);
+        else runtime.run(prepared.state,plan.operations,prepared.count);
+      }
     }catch{return fallback(runtime?.diagnostics.lastGuardFailure??'EULER_UPDATE_EXECUTION');}
     // Only a completed chunk publishes. A later alias reads these updated
     // cells just as the source would, and a later getter/callback executes in
     // the original suffix with all preceding effects visible.
+    const {rust,state}=prepared,angles=rust?rust.angles:state,quaternions=rust?rust.reply:state;
     for(let i=0;i<prepared.entries.length;i++){
-      const entry=prepared.entries[i],offset=i*prepared.record.stride;
+      const entry=prepared.entries[i],offset=rust?i*3:i*prepared.record.stride,q=rust?i*4:offset+3;
       for(let j=0;j<3;j++)if(!plan.constants || plan.constants[j]!==null)
-        entry.rotation[fields[j]]=prepared.state[offset+j];
-      for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=prepared.state[offset+3+j];
+        entry.rotation[fields[j]]=angles[offset+j];
+      for(let j=0;j<4;j++)entry.quaternion[quaternionFields[j]]=quaternions[q+j];
+    }
+    if(rust){
+      stats.rustWasmCalls=(stats.rustWasmCalls??0)+1;
+      stats.rustObjects=(stats.rustObjects??0)+prepared.count;
+      stats.implementationOwner='rust-wasm-f3d-math';
     }
     stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;
     start+=prepared.count;
