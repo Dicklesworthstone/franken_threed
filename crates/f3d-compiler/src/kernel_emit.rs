@@ -61,7 +61,7 @@ pub struct EmittedKernelBundle {
     /// Generated static JavaScript host glue with non-trapping guards, synchronous kernel
     /// invocation, conservative fallback, and materialization calls.
     pub js_host_glue: String,
-    /// Per-island synchronous run-to-completion verification reports.
+    /// Checked islands, including any rejected by the final synchronous check.
     pub sync_reports: Vec<SyncContractReport>,
     /// Line-count & source-map summary for build reporting.
     pub summary: GeneratedCodeSummary,
@@ -299,6 +299,17 @@ pub fn emit_application_kernels(
     plans: &[DualEmissionPlan],
     workspace_root_path: &str,
 ) -> EmittedKernelBundle {
+    emit_indexed_kernels(ir, candidates, plans, workspace_root_path).0
+}
+
+// Names need not be unique across modules. Keep the input positions of the
+// checked candidates for the build report, without changing the bundle format.
+pub(crate) fn emit_indexed_kernels(
+    ir: &SemanticIr,
+    candidates: &[IslandCandidate],
+    plans: &[DualEmissionPlan],
+    workspace_root_path: &str,
+) -> (EmittedKernelBundle, Vec<usize>) {
     let cargo_toml = format!(
         "# Generated per-application FrankenThreeD kernel crate (build-cache artifact; NOT a workspace crate)\n\
          [package]\n\
@@ -335,8 +346,9 @@ pub fn emit_application_kernels(
     let mut symbols = Vec::new();
     let mut source_map = Vec::new();
     let mut sync_reports = Vec::new();
+    let mut checked = Vec::new();
 
-    for (cand, plan) in candidates.iter().zip(plans.iter()) {
+    for (index, (cand, plan)) in candidates.iter().zip(plans).enumerate() {
         if !plan.emit_specialized
             || !cand.admitted
             || cand.name != plan.island_name
@@ -361,6 +373,9 @@ pub fn emit_application_kernels(
         let Some(PackedLoop { count, lines }) = lower_packed_loop(ir, cand) else {
             continue;
         };
+        // Stage the candidate, including any first-kernel prelude. No other
+        // kernel may inherit its source lines or bindings if the glue fails.
+        let start = (rust_lib_rs.len(), js_host_glue.len(), source_map.len());
         if symbols.is_empty() {
             rust_lib_rs.push_str(
                 r#"#[cfg(not(target_arch = "wasm32"))]
@@ -511,15 +526,23 @@ mod host_math {
              \x20 }}\n"
         ));
 
+        js_host_glue.push_str(&js_island);
         let sync_rep = verify_synchronous_island(
             ir,
             cand,
             plan.cost.estimated_total_specialized_us,
-            Some(&js_island),
+            Some(&js_host_glue[start.1..]),
         );
+        checked.push(index);
+        let valid = sync_rep.is_synchronous_valid;
         sync_reports.push(sync_rep);
+        if !valid {
+            rust_lib_rs.truncate(start.0);
+            js_host_glue.truncate(start.1);
+            source_map.truncate(start.2);
+            continue;
+        }
 
-        js_host_glue.push_str(&js_island);
         source_map.push(GeneratedSourceMapEntry {
             target: String::from("js_host_glue"),
             generated_line: js_start_line,
@@ -553,11 +576,12 @@ mod host_math {
         source_map,
     };
 
-    EmittedKernelBundle {
+    let bundle = EmittedKernelBundle {
         cargo_toml,
         rust_lib_rs,
         js_host_glue,
         sync_reports,
         summary,
-    }
+    };
+    (bundle, checked)
 }

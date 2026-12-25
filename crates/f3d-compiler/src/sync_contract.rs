@@ -125,6 +125,21 @@ fn lint_emitted_js_text(js_src: &str, span: &SourceSpan, violations: &mut Vec<Sy
         if trimmed.starts_with("//") {
             continue;
         }
+        // The template only inserts sanitized ASCII identifiers. Match whole
+        // tokens so a source name such as setTimeoutCounter stays eligible.
+        let Some(kind) = trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .find_map(|token| match token {
+                "async" | "await" | "Promise" => Some(SyncViolationKind::AwaitOrPromiseSuspension),
+                "setTimeout" | "setInterval" | "requestAnimationFrame" | "queueMicrotask" => {
+                    Some(SyncViolationKind::TimerOrHostYield)
+                }
+                "yield" => Some(SyncViolationKind::GeneratorYield),
+                _ => None,
+            })
+        else {
+            continue;
+        };
         let line_span = SourceSpan {
             file: span.file.clone(),
             start_line: (line_idx as u32) + 1,
@@ -132,29 +147,11 @@ fn lint_emitted_js_text(js_src: &str, span: &SourceSpan, violations: &mut Vec<Sy
             end_line: (line_idx as u32) + 1,
             end_col: (line.len() as u32).max(1),
         };
-        if trimmed.contains("await ")
-            || trimmed.contains("async function")
-            || trimmed.contains("Promise.resolve")
-        {
-            violations.push(SyncViolation {
-                kind: SyncViolationKind::AwaitOrPromiseSuspension,
-                detail: format!(
-                    "emitted synchronous glue contains illegal async/await: '{trimmed}'"
-                ),
-                span: line_span,
-            });
-        } else if trimmed.contains("setTimeout")
-            || trimmed.contains("setInterval")
-            || trimmed.contains("queueMicrotask")
-        {
-            violations.push(SyncViolation {
-                kind: SyncViolationKind::TimerOrHostYield,
-                detail: format!(
-                    "emitted synchronous glue contains illegal timer/yield: '{trimmed}'"
-                ),
-                span: line_span,
-            });
-        }
+        violations.push(SyncViolation {
+            kind,
+            detail: format!("emitted synchronous glue contains {kind:?} in '{trimmed}'"),
+            span: line_span,
+        });
     }
 }
 

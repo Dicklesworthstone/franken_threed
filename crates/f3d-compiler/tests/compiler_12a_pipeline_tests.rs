@@ -608,6 +608,50 @@ fn t12a5_locals_follow_bindings_and_nonfinite_numbers_keep_their_bits() {
 // ============================================================================
 
 #[test]
+fn t12a8_invalid_glue_never_publishes_code_or_reserves_its_neighbors_symbol() {
+    let mut out = WorklistOptimizer::default().run(build_h1_loop_ir(4000.0));
+    let mut constants = CostModelConstants::m5_diagnostic_calibrated();
+    constants.wasm_kernel_per_item_us = 0.5; // Trigger the long-kernel disclosure.
+    let candidate = out.islands.candidates[0].clone();
+    let plan = synthesize_guard_plan(&out.ir, &candidate, &constants);
+    let emit = |plans: &[f3d_compiler::DualEmissionPlan]| {
+        emit_application_kernels(&out.ir, &[candidate.clone(), candidate.clone()], plans, ".")
+    };
+    let valid = emit(std::slice::from_ref(&plan));
+    // A stale plan with a forbidden token trips the *emitted* JS check.
+    let mut bad = plan.clone();
+    bad.deopt.plan_segment_id = "segment:await resume".into();
+    let rejected = emit(std::slice::from_ref(&bad));
+    assert!(!rejected.sync_reports[0].is_synchronous_valid);
+    assert!(rejected.summary.islands.is_empty());
+    assert!(rejected.summary.source_map.is_empty());
+    assert!(!rejected.js_host_glue.contains("run_f3d_kernel_"));
+    assert!(!rejected.rust_lib_rs.contains("fn f3d_kernel_"));
+    for plans in [[bad.clone(), plan.clone()], [plan.clone(), plan]] {
+        let mixed = emit(&plans);
+        assert_eq!(mixed.js_host_glue, valid.js_host_glue);
+        assert_eq!(mixed.rust_lib_rs, valid.rust_lib_rs);
+        assert_eq!(mixed.summary, valid.summary);
+    }
+
+    // Only one export can own this symbol, even when the source names match.
+    out.islands.candidates.push(candidate);
+    let report = build_compiler_report(&out, VisualPresetMode::Parity, &constants, true, ".");
+    assert_eq!(
+        report
+            .render_text()
+            .matches("cancellation cannot be observed")
+            .count(),
+        1
+    );
+    let plans = report.estimates.island_plans;
+    assert!(plans[0].emit_specialized);
+    assert!(!plans[1].emit_specialized);
+    assert!(plans[1].optimized_kernel_symbol.is_none());
+    assert_eq!(report.generated_code.unwrap(), valid.summary);
+}
+
+#[test]
 fn t12a8_sync_lint_rejects_yielding_kernel_and_preserves_exception_partial_state() {
     let out = WorklistOptimizer::default().run(build_h1_loop_ir(4000.0));
     let cand = &out.islands.candidates[0];
@@ -628,6 +672,17 @@ fn t12a8_sync_lint_rejects_yielding_kernel_and_preserves_exception_partial_state
     let bad_js = "async function chunked() { await Promise.resolve(); setTimeout(fn, 0); }";
     let bad = verify_synchronous_island(&out.ir, cand, 100.0, Some(bad_js));
     assert!(!bad.is_synchronous_valid);
+    for statement in [
+        "await(next)",
+        "requestAnimationFrame(draw)",
+        "queueMicrotask(f)",
+    ] {
+        assert!(
+            !verify_synchronous_island(&out.ir, cand, 1.0, Some(statement)).is_synchronous_valid
+        );
+    }
+    let name = "function run_f3d_kernel_setTimeoutCounter() { return 0; }";
+    assert!(verify_synchronous_island(&out.ir, cand, 1.0, Some(name)).is_synchronous_valid);
     assert!(
         bad.violations
             .iter()
@@ -721,9 +776,13 @@ fn t12a9_build_report_on_real_h1_h2_and_plan_3_5_escape_copy_fixture() {
     assert!(!emitted.rust_lib_rs.contains("pub fn "));
     assert!(!emitted.js_host_glue.contains("wasm."));
 
-    // Plan §3.5 canonical example: typed array / object escapes to unknown plugin ->
-    // conservative copy reported with byte count, exact span, and actionable unlock hint!
+    // The source location and reason are known, but this IR has no storage extent.
     let mut esc_ir = build_h1_loop_ir(4000.0);
+    esc_ir
+        .objects
+        .get_mut(f3d_compiler::ObjectId(0))
+        .unwrap()
+        .has_captured_alias = true;
     let _ = esc_ir.effects.push(IrEffect {
         function: Some(f3d_compiler::FunctionId(0)),
         kind: EffectKind::UncoveredEscapeWrite {
@@ -741,17 +800,16 @@ fn t12a9_build_report_on_real_h1_h2_and_plan_3_5_escape_copy_fixture() {
         .find(|b| b.span.file == "plugin_host.js" && b.span.start_line == 77)
         .expect("Plan §3.5 escape barrier must appear with exact span");
     assert_eq!(esc_barrier.category, BarrierCategory::OptimizationBarrier);
-    assert_eq!(esc_barrier.conservative_copy_bytes, Some(4096));
+    assert_eq!(esc_barrier.conservative_copy_bytes, None);
+    assert!(esc_rep.barriers.optimization_barriers.iter().any(|entry| {
+        entry.reason.starts_with("CapturedAlias:") && entry.conservative_copy_bytes.is_none()
+    }));
     assert!(
         esc_barrier
             .unlock_suggestion
             .contains("unknown external plugins")
     );
-    assert!(
-        esc_rep
-            .render_text()
-            .contains("[conservative_copy_bytes=4096]")
-    );
+    assert!(!esc_rep.render_text().contains("[conservative_copy_bytes="));
 }
 
 // ============================================================================
@@ -815,30 +873,28 @@ fn t12a3_write_barriers_preserve_eval_order_avoid_proxies_and_report_escaped_sca
     assert_eq!(plan.total_scan_copy_bytes, 2048);
     assert!(plan.rewrites.iter().all(|r| !r.uses_proxy_or_accessor));
 
-    // Simple write: no unnecessary temp, barrier strictly AFTER write.
+    // The mark must stay inside an unbraced conditional or loop.
     assert!(!plan.rewrites[0].uses_receiver_temporary);
     assert!(plan.rewrites[0].barrier_after_write);
     assert_eq!(
         plan.rewrites[0].rewritten_js,
-        "mesh.position.x = 1.5; __f3d_mark_dirty(0, 0);"
+        r#"{ (mesh.position)["x"] = (1.5); __f3d_mark_dirty(0, 0); }"#
     );
 
-    // Side-effecting receiver: uses single temp `__f3d_r`, compound `+=`, barrier AFTER write.
-    assert!(plan.rewrites[1].uses_receiver_temporary);
-    assert!(
-        plan.rewrites[1]
-            .rewritten_js
-            .contains("const __f3d_r = getObj().position;")
-    );
-    assert!(
-        plan.rewrites[1]
-            .rewritten_js
-            .contains("__f3d_r.y += f(); __f3d_mark_dirty(0, 1);")
+    // Native compound assignment evaluates the receiver once without a new binding.
+    assert!(!plan.rewrites[1].uses_receiver_temporary);
+    assert_eq!(
+        plan.rewrites[1].rewritten_js,
+        r#"{ (getObj().position)["y"] += (f()); __f3d_mark_dirty(0, 1); }"#
     );
 
     // Escaped alias routed to scan/copy with exact byte count.
     assert!(plan.rewrites[3].routed_to_scan_copy);
     assert_eq!(plan.rewrites[3].scan_copy_bytes, 2048);
+    assert_eq!(
+        plan.rewrites[3].rewritten_js,
+        r#"(escapedArray)["0"] = (9.0);"#
+    );
 
     // DirtyBatchBitset deduplicates writes and drains in deterministic order.
     let mut batch = DirtyBatchBitset::new(16, 6);
@@ -850,4 +906,19 @@ fn t12a3_write_barriers_preserve_eval_order_avoid_proxies_and_report_escaped_sca
     assert!(batch.is_dirty(3, 2));
     assert_eq!(batch.drain_dirty(), vec![(0, 5), (1, 0), (3, 2)]);
     assert_eq!(batch.dirty_count(), 0);
+}
+
+#[test]
+fn t12a3_dirty_batches_reject_phantom_objects_fields_and_word_padding() {
+    for (count, fields) in [(0, 1), (2, 0), (1, 64), (13, 5), (16, 6)] {
+        let mut batch = DirtyBatchBitset::new(count, fields);
+        assert!(!batch.mark_dirty(count as u32, 0));
+        assert!(!batch.mark_dirty(0, fields));
+        assert!(!batch.is_dirty(count as u32, 0));
+        assert!(batch.drain_dirty().is_empty());
+    }
+    let mut batch = DirtyBatchBitset::new(13, 5);
+    assert!(batch.mark_dirty(12, 4));
+    assert!(batch.mark_dirty(12, 3));
+    assert_eq!(batch.drain_dirty(), [(12, 3), (12, 4)]);
 }

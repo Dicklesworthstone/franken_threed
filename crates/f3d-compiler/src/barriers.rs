@@ -7,12 +7,12 @@
 //! - A barrier NEVER precedes its write: if evaluating the RHS throws, no dirty bit is
 //!   recorded for the unexecuted write, while earlier completed writes remain dirty (no
 //!   false rollback).
-//! - Temporaries (`const __f3d_recv = ...`) are inserted ONLY when the receiver expression
-//!   itself has side effects (`getObj().x = f()`), preserving JavaScript evaluation order.
+//! - Native assignment and method calls evaluate the receiver exactly once. A block
+//!   keeps the mark in the same conditional branch without introducing bindings.
 //! - Never introduces `Proxy` wrappers or getter/setter accessors where descriptors or
 //!   enumeration are observable.
 //! - Uncovered / escaped-alias writes route the region to conservative JS ownership with
-//!   explicit scan/copy byte cost reported in [`crate::report::BuildReport`].
+//!   the supplied region size recorded in [`BarrierPlanSummary`].
 
 extern crate alloc;
 
@@ -113,10 +113,11 @@ pub struct EmittedWriteRewrite {
     pub scan_copy_bytes: usize,
 }
 
-/// Packed zero-allocation dirty bitset recording `(object_id, field_id)` changes flushed
+/// Packed dirty bitset recording `(object_id, field_id)` changes flushed
 /// at the next frame or observation boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DirtyBatchBitset {
+    object_count: usize,
     fields_per_object: u16,
     words: Vec<u64>,
     dirty_count: usize,
@@ -125,18 +126,17 @@ pub struct DirtyBatchBitset {
 impl DirtyBatchBitset {
     /// Creates a dirty bitset covering `object_count * fields_per_object` slots.
     pub fn new(object_count: usize, fields_per_object: u16) -> Self {
-        let fpo = fields_per_object.max(1);
-        let total_bits = object_count.saturating_mul(fpo as usize);
-        let word_count = total_bits.div_ceil(64).max(1);
+        let total_bits = object_count.saturating_mul(usize::from(fields_per_object));
         Self {
-            fields_per_object: fpo,
-            words: vec![0u64; word_count],
+            object_count,
+            fields_per_object,
+            words: vec![0u64; total_bits.div_ceil(64)],
             dirty_count: 0,
         }
     }
 
     fn bit_index(&self, object_id: u32, field_id: u16) -> Option<(usize, u64)> {
-        if field_id >= self.fields_per_object {
+        if object_id as usize >= self.object_count || field_id >= self.fields_per_object {
             return None;
         }
         let bit = (object_id as usize)
@@ -216,76 +216,40 @@ pub struct BarrierPlanSummary {
 /// JavaScript evaluation order and exception semantics, OR routes escaped aliases to
 /// conservative scan/copy with disclosed byte cost.
 pub fn rewrite_write_site(site: &WriteSiteSpec) -> EmittedWriteRewrite {
-    if site.kind == WriteSiteKind::EscapedAliasWrite {
-        let original = format!(
-            "{}.{} = {};",
-            site.receiver_expr, site.member, site.rhs_expr
-        );
-        return EmittedWriteRewrite {
-            span: site.span.clone(),
-            rewritten_js: original,
-            uses_receiver_temporary: false,
-            barrier_after_write: false,
-            uses_proxy_or_accessor: false,
-            routed_to_scan_copy: true,
-            scan_copy_bytes: site.region_bytes,
-        };
-    }
-
-    let mark_call = format!("__f3d_mark_dirty({}, {});", site.object_id, site.field_id);
-    let uses_temp = site.receiver_has_side_effects;
-    let target_ref = if uses_temp {
-        "__f3d_r"
+    // Computed string keys cover both array indices and non-identifier names.
+    // Preserve the original reference for compound reads and method calls.
+    let receiver = if site.receiver_expr.trim() == "super" {
+        String::from("super")
     } else {
-        site.receiver_expr.as_str()
+        format!("({})", site.receiver_expr)
     };
-
-    let core_stmt = match site.kind {
-        WriteSiteKind::SimplePropertyWrite => {
-            format!(
-                "{target_ref}.{} = {}; {mark_call}",
-                site.member, site.rhs_expr
-            )
-        }
-        WriteSiteKind::CompoundAssignment { op } => {
-            format!(
-                "{target_ref}.{} {} {}; {mark_call}",
-                site.member,
-                op.token(),
-                site.rhs_expr
-            )
-        }
-        WriteSiteKind::EulerQuaternionSetter => {
-            // Execute the source Euler/Quaternion write once (preserving its native `_onChange`
-            // callback without duplicating it), then record the dirty field bit.
-            format!(
-                "{target_ref}.{} = {}; /* integrates with _onChange */ {mark_call}",
-                site.member, site.rhs_expr
-            )
-        }
-        WriteSiteKind::MutatingMethodCall => {
-            format!(
-                "{target_ref}.{}({}); {mark_call}",
-                site.member, site.rhs_expr
-            )
-        }
-        WriteSiteKind::EscapedAliasWrite => unreachable!("handled above"),
+    let target = format!(r#"{receiver}["{}"]"#, site.member.escape_default());
+    let rhs = &site.rhs_expr;
+    let write = match site.kind {
+        WriteSiteKind::MutatingMethodCall => format!("{target}({rhs});"),
+        WriteSiteKind::CompoundAssignment { op } => format!("{target} {} ({rhs});", op.token()),
+        WriteSiteKind::SimplePropertyWrite
+        | WriteSiteKind::EulerQuaternionSetter
+        | WriteSiteKind::EscapedAliasWrite => format!("{target} = ({rhs});"),
     };
-
-    let rewritten_js = if uses_temp {
-        format!("{{ const __f3d_r = {}; {core_stmt} }}", site.receiver_expr)
+    let escaped = site.kind == WriteSiteKind::EscapedAliasWrite;
+    let rewritten_js = if escaped {
+        write
     } else {
-        core_stmt
+        format!(
+            "{{ {write} __f3d_mark_dirty({}, {}); }}",
+            site.object_id, site.field_id
+        )
     };
 
     EmittedWriteRewrite {
         span: site.span.clone(),
         rewritten_js,
-        uses_receiver_temporary: uses_temp,
-        barrier_after_write: true,
+        uses_receiver_temporary: false,
+        barrier_after_write: !escaped,
         uses_proxy_or_accessor: false,
-        routed_to_scan_copy: false,
-        scan_copy_bytes: 0,
+        routed_to_scan_copy: escaped,
+        scan_copy_bytes: if escaped { site.region_bytes } else { 0 },
     }
 }
 

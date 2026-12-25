@@ -21,7 +21,7 @@ use f3d_core::manifest::{FeatureRoute, PINNED_UPSTREAM_COMMIT, PINNED_UPSTREAM_R
 use crate::guards::{CostModelConstants, DualEmissionPlan, synthesize_guard_plan};
 use crate::ir::IrSummary;
 use crate::island_analysis::{IslandKind, IslandRefusalReason, ObjectOwnershipDecision};
-use crate::kernel_emit::{GeneratedCodeSummary, emit_application_kernels};
+use crate::kernel_emit::{GeneratedCodeSummary, emit_indexed_kernels};
 use crate::partial_eval::PartialEvalReport;
 use crate::route::{RendererSiteDecision, SiteRouteClass, SiteRouteReason, VisualPresetMode};
 use crate::sync_contract::{SyncContractReport, verify_synchronous_island};
@@ -174,56 +174,44 @@ pub struct BuildReport {
     pub measurement_status: String,
 }
 
-fn unlock_hint_for_refusal(reason: IslandRefusalReason) -> (&'static str, Option<usize>) {
+fn unlock_hint_for_refusal(reason: IslandRefusalReason) -> &'static str {
     match reason {
-        IslandRefusalReason::CapturedAlias => (
-            "Avoid retaining external aliases to mutable object sub-properties (e.g. `obj.position`) or typed arrays across the loop; keep mutations inside the closed update block to eliminate the conservative copy.",
-            Some(48 * 64),
-        ),
-        IslandRefusalReason::EscapedObject => (
-            "Keep the typed array / Three.js object private from unknown external plugins, or isolate the plugin boundary so conservative scan/copy is no longer required.",
-            Some(4096),
-        ),
-        IslandRefusalReason::ReplacedMethod => (
-            "Avoid monkey-patching core Three.js methods like `updateMatrixWorld` on hot-loop objects.",
-            None,
-        ),
-        IslandRefusalReason::ProxyWrappedObject => (
-            "Pass ordinary Three.js objects instead of Proxy wrappers into the hot update loop.",
-            None,
-        ),
-        IslandRefusalReason::DynamicEval => (
-            "Remove `eval` / `new Function` from the animation loop module.",
-            None,
-        ),
-        IslandRefusalReason::PrototypeMutation => (
-            "Avoid mutating Three.js built-in prototypes (`Object3D.prototype.*`).",
-            None,
-        ),
-        IslandRefusalReason::ReflectiveAccess => (
-            "Replace dynamic `Reflect.*` / computed property writes inside the loop with direct property updates.",
-            None,
-        ),
-        IslandRefusalReason::UnknownCallback => (
-            "Move unknown user callbacks outside the counted numeric loop so pure transform math can batch.",
-            None,
-        ),
-        IslandRefusalReason::OpaqueOperation => (
-            "Restrict hot-loop arithmetic to direct numeric updates on Three.js transform/attribute fields.",
-            None,
-        ),
-        IslandRefusalReason::UnrecognizedAddonModification => (
-            "Import the unmodified pinned r186 `three/addons/objects/MarchingCubes.js` to unlock the specialized addon kernel.",
-            None,
-        ),
-        IslandRefusalReason::NonOrdinaryProperty => (
-            "Use ordinary data properties instead of custom getter/setter accessors on hot-loop objects.",
-            None,
-        ),
-        IslandRefusalReason::NoAdmissibleKernel => (
-            "Function contains no covered numeric/transform kernel; retained in JS with zero functional loss.",
-            None,
-        ),
+        IslandRefusalReason::CapturedAlias => {
+            "Keep mutable properties and typed arrays inside the loop. The size of the aliased region is unknown."
+        }
+        IslandRefusalReason::EscapedObject => {
+            "Keep the object private from unknown external plugins. The size of the escaped region is unknown."
+        }
+        IslandRefusalReason::ReplacedMethod => {
+            "Avoid monkey-patching core Three.js methods like `updateMatrixWorld` on hot-loop objects."
+        }
+        IslandRefusalReason::ProxyWrappedObject => {
+            "Pass ordinary Three.js objects instead of Proxy wrappers into the hot update loop."
+        }
+        IslandRefusalReason::DynamicEval => {
+            "Remove `eval` / `new Function` from the animation loop module."
+        }
+        IslandRefusalReason::PrototypeMutation => {
+            "Avoid mutating Three.js built-in prototypes (`Object3D.prototype.*`)."
+        }
+        IslandRefusalReason::ReflectiveAccess => {
+            "Replace dynamic `Reflect.*` / computed property writes inside the loop with direct property updates."
+        }
+        IslandRefusalReason::UnknownCallback => {
+            "Move unknown user callbacks outside the counted numeric loop so pure transform math can batch."
+        }
+        IslandRefusalReason::OpaqueOperation => {
+            "Restrict hot-loop arithmetic to direct numeric updates on Three.js transform/attribute fields."
+        }
+        IslandRefusalReason::UnrecognizedAddonModification => {
+            "Import the unmodified pinned r186 `three/addons/objects/MarchingCubes.js` to unlock the specialized addon kernel."
+        }
+        IslandRefusalReason::NonOrdinaryProperty => {
+            "Use ordinary data properties instead of custom getter/setter accessors on hot-loop objects."
+        }
+        IslandRefusalReason::NoAdmissibleKernel => {
+            "The function remains in JavaScript because no numeric or transform kernel was admitted."
+        }
     }
 }
 
@@ -314,14 +302,14 @@ pub fn build_compiler_report(
             });
         }
         for r in &cand.refusals {
-            let (hint, copy_bytes) = unlock_hint_for_refusal(r.reason);
+            // A refusal alone says nothing about the byte extent of the storage.
             optimization_barriers.push(BarrierReportEntry {
                 category: BarrierCategory::OptimizationBarrier,
                 target: cand.name.clone(),
                 reason: format!("{:?}: {}", r.reason, r.detail),
                 span: r.span.clone(),
-                conservative_copy_bytes: copy_bytes,
-                unlock_suggestion: String::from(hint),
+                conservative_copy_bytes: None,
+                unlock_suggestion: String::from(unlock_hint_for_refusal(r.reason)),
             });
         }
         island_plans.push(plan);
@@ -352,20 +340,42 @@ pub fn build_compiler_report(
     }
 
     let generated_code = if include_codegen {
-        let emitted = emit_application_kernels(
+        let (emitted, checked) = emit_indexed_kernels(
             &outcome.ir,
             &outcome.islands.candidates,
             &island_plans,
             workspace_root_path,
         );
-        // Replace pre-codegen sync reports with post-codegen JS-linted reports where emitted.
-        for emitted_sync in emitted.sync_reports {
-            if let Some(slot) = sync_contracts
-                .iter_mut()
-                .find(|s| s.island_name == emitted_sync.island_name)
-            {
-                *slot = emitted_sync;
+        let mut checks = checked.into_iter().zip(emitted.sync_reports).peekable();
+        for (i, plan) in island_plans.iter_mut().enumerate() {
+            if !plan.emit_specialized {
+                continue;
             }
+            let reason = if let Some((_, check)) = checks.next_if(|(index, _)| *index == i) {
+                sync_contracts[i] = check;
+                if sync_contracts[i].is_synchronous_valid {
+                    continue;
+                }
+                String::from(
+                    "Generated code failed the synchronous check. The original loop retains all writes.",
+                )
+            } else {
+                String::from(
+                    "No distinct packed kernel was emitted for this loop. The original JavaScript retains all writes.",
+                )
+            };
+            plan.emit_specialized = false;
+            plan.optimized_kernel_symbol = None;
+            optimization_barriers.push(BarrierReportEntry {
+                category: BarrierCategory::OptimizationBarrier,
+                target: plan.island_name.clone(),
+                reason,
+                span: plan.span.clone(),
+                conservative_copy_bytes: None,
+                unlock_suggestion: String::from(
+                    "Check synchronous diagnostics and generated kernel names.",
+                ),
+            });
         }
         Some(emitted.summary)
     } else {
@@ -522,7 +532,7 @@ impl BuildReport {
             "\nStructural Cost Estimates (structural_estimate_only={}, profile={}):\n",
             self.estimates.structural_estimate_only, self.estimates.device_profile
         ));
-        for p in &self.estimates.island_plans {
+        for (i, p) in self.estimates.island_plans.iter().enumerate() {
             out.push_str(&format!(
                 "  - island '{}' emit_specialized={} guards={} materialized_bytes={} | {}\n",
                 p.island_name,
@@ -531,6 +541,17 @@ impl BuildReport {
                 p.materialization.total_materialized_bytes_per_frame,
                 p.cost.rationale
             ));
+            if let Some(sync) = self.estimates.sync_contracts.get(i) {
+                for violation in &sync.violations {
+                    out.push_str(&format!(
+                        "      {} at {}\n",
+                        violation.detail, violation.span
+                    ));
+                }
+                if p.emit_specialized && sync.cancellation_bound.requires_long_kernel_disclosure {
+                    out.push_str(&format!("      {}\n", sync.cancellation_bound.disclosure));
+                }
+            }
         }
         if let Some(ref generated) = self.generated_code {
             out.push_str(&format!(
