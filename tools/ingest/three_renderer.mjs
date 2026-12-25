@@ -2498,6 +2498,7 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           fail('UNSUPPORTED', 'Pinned pass capture requires ordinary callback-free scene and camera state');
         requiredMaterialFrame.shadowOnly = shadowOnly;
         requiredShadows = this._passShadows.inspect(scene, requiredMaterialFrame, this.shadowMap, {
+          camera, pixelRatio: this._pixelRatio,
           maxValues: MAX_MATERIAL_CAPTURE_VALUES - this._materialCaptureValues - requiredMaterialFrame.values,
           maxTextureSize: this._device?.limits.maxTextureDimension2D ?? 8192,
           reversedDepth: this.reversedDepthBuffer === true,
@@ -3292,6 +3293,8 @@ function createRendererClass(THREE, classOptions, onConstruct) {
     _submitFrame({scene, camera, frame, destination, mipLevel = 0, face = 0, generateCubeMipmaps = false, generateColorMipmaps = null, programFrame, programTextures, snapshot, overrideSnapshot, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, hiddenObjects = null, sortState, clearOnly, outputPass = false, initializeOutputDepth = null, canvasFrameToken = null,
       webglSourceCamera = null, passCameraRequired = false, resolveColor = true, visualCamera, visualScene,
       sourceTarget = destination === this ? null : destination.target, deferred = false, resetFrame = null}) {
+      // An earlier queued color draw can finish after shadow admission.
+      materialFrame?.shadowFrame?.checkPointHistory?.();
       const cameraSafe = webglSourceCamera || programFrame?.toneMappingChunk !== undefined || programFrame?.uniformSnapshots
         ? materialFrame?.cameraSafe?.() : true;
       if (materialFrame && !cameraSafe && programFrame?.toneMappingChunk !== undefined) delete programFrame.toneMappingChunk;
@@ -3608,6 +3611,8 @@ function createRendererClass(THREE, classOptions, onConstruct) {
           render.triangles += d.sourcePrimitives?.triangles ?? 0;
           render.lines += d.sourcePrimitives?.lines ?? 0;
           render.points += d.sourcePrimitives?.points ?? 0;
+          if (d.sourcePrimitives?.points && !materialFrame?.shadowFrame?.unitPoints)
+            this._passShadows.noteUnverifiedPoints();
         }
         if (resetFrame === this._nodes.nodeFrame.frameId) {
           // Packets already contain the accepted subdraw ranges. Restore only

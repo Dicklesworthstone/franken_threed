@@ -573,7 +573,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   // This fixture exercises the generated binding contract. The opt-in package
   // runs the actual Rust export; the default uses the existing source-derived
   // executable and does not claim Rust or browser rendering evidence.
-  let executeField,executeInto,executeCleared,executeUpdate,executeReset,executeStep;
+  let executeField,executeInto,executeCleared,executeUpdate,executeReset,executeStep,executeDirect;
   if(process.env.F3D_TEST_RUNTIME_PACKAGE){
     const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
     const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
@@ -583,6 +583,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     executeInto=wasm.f3d_marching_cubes_field_into;
     executeCleared=wasm.f3d_marching_cubes_cleared_field_into;
     executeStep=wasm.f3d_marching_cubes_begin_step;
+    executeDirect=wasm.f3d_marching_cubes_begin_step_into;
     executeUpdate=wasm.f3d_marching_cubes_update;
     executeReset=wasm.f3d_marching_cubes_update_reset;
     assert.equal(typeof executeUpdate,'function');
@@ -913,7 +914,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
   if(executeStep)await t.test('a single Rust grid can reach only the immediate verified update',()=>{
     const [a,b]=pair(18),initial=resetCalls;
     let begins=0,finishes=0,frees=0,fail,packet;
-    actual.installRustField({...runtime,f3d_marching_cubes_begin_step(...args){
+    runtime.f3d_marching_cubes_begin_step=(...args)=>{
       if(fail==='begin')throw Error('begin');
       const step=executeStep(...args);packet=args;begins++;
       return {
@@ -924,7 +925,8 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
         },
         free(){frees++;step.free();},
       };
-    }});
+    };
+    actual.installRustField(runtime);
     for(const material of ['shiny','textured','multiColors']){
       actual.select(a,material);expected.select(b,material);
       update(a,b,.4,9,true,false,true);
@@ -973,5 +975,65 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     update(a,b,.4,8,true,true,true);
     assert.deepEqual([begins,finishes,frees],[10,10,10]);
     assert.equal(actual.diagnostics(a.effect).rustGridReuses,9,'a refused mesh never counts');
+  });
+  if(executeDirect)await t.test('direct Rust publication restores both cleared windows before a source retry',()=>{
+    const [a,b]=pair(18);
+    for(const {effect} of [a,b])for(const key of ['field','palette']){
+      const buffer=new Float32Array(effect[key].length+9).fill(-17);
+      effect[key]=buffer.subarray(3,buffer.length-3);
+    }
+    let fail,packet,storage,mesh,calls=0;
+    const direct=(...args)=>{
+      packet=args;calls++;
+      if(fail==='field'){args[0].fill(31);throw Error('interrupted');}
+      const step=executeDirect(...args);
+      if(fail==='both'){step.free();return null;}
+      return {
+        finish(...args){storage=args[5];mesh=step.finish(...args);return mesh;},
+        free(){step.free();},
+      };
+    };
+    actual.installRustField({...runtime,f3d_marching_cubes_begin_step_into:direct});
+    assert.throws(()=>actual.installRustField(runtime),/one application runtime/);
+    for(const material of ['shiny','multiColors']){
+      actual.select(a,material);expected.select(b,material);
+      for(fail of [null,'field','both',null]){
+        update(a,b,.23,9,true,false,true);
+        for(const [i,key] of ['field','palette'].entries()){
+          assert.notEqual(packet[i],a.effect[key]);
+          assert.equal(packet[i].buffer,a.effect[key].buffer);
+          assert.equal(packet[i].byteOffset,12+4*packet[5+i]);
+          assert.deepEqual(new Uint32Array(a.effect[key].buffer),new Uint32Array(b.effect[key].buffer));
+        }
+      }
+    }
+    const stats=actual.diagnostics(a.effect);
+    assert.deepEqual([calls,stats.rustGridReuses,stats.ballLoops.fallbackCalls],[8,4,4]);
+    assert.equal(stats.ballLoops.rustDirectPublications,4);
+    const untouched=packet[0].slice();
+    assert.throws(()=>executeDirect(packet[0],packet[0],...packet.slice(2)),/overlapping/);
+    assert.throws(()=>executeDirect(...packet.slice(0,6),0xffffffff,...packet.slice(7)),/window/);
+    assert.deepEqual(packet[0],untouched,'invalid palette bounds must precede any field store');
+    for(const {effect} of [a,b]){
+      const reset=effect.reset;
+      effect.reset=function(){reset.call(this);this.field[0]=-0;};
+    }
+    update(a,b,.23,9,true,false,true);
+    assert.equal(calls,8,'even negative zero requires the ordinary input path');
+    const [large,ref]=pair(80);
+    actual.select(large,'shiny');expected.select(ref,'shiny');
+    update(large,ref,0,1);
+    assert.equal(mesh.buffer,storage);
+    assert.equal(storage.byteLength,4*(108+6+80**3/16+12*80**2*18),'mask, edges, positions and normals');
+    const [dense,reference]=pair(18);
+    actual.select(dense,'multiColors');expected.select(reference,'multiColors');
+    update(dense,reference,2.226,50,true,true,true);
+    const first=mesh,saved=first.slice();
+    assert.ok(first.byteLength>storage.byteLength,'extra vertex colors can exceed the base reservation');
+    update(dense,reference,2.226,50,true,true,true);
+    assert.equal(storage.byteLength,first.byteLength);
+    assert.equal(mesh.buffer,storage);
+    assert.notEqual(first.buffer,storage);
+    assert.deepEqual(first,saved);
   });
 });

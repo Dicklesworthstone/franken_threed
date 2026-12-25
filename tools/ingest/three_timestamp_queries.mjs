@@ -96,8 +96,8 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
   const live = () => { if (terminal) throw terminal; };
   const stateOf = type => { if (!states.has(type)) fail('TYPE', 'Timestamp type must be render or compute'); return states.get(type); };
   // One Metal sample buffer per logical call can exhaust the device in a
-  // handful of frames. Pack adjacent pairs, sealing each page at resolve.
-  // A later submission cannot reuse it until validation and unmap finish.
+  // handful of frames. Seal only the used range at resolve. Later passes
+  // may write unused pairs, but no live index or mapping can be recycled.
   const pageSize = Math.min(maxQueries, 2048);
   function acquire(d, type, state) {
     if (state.page && state.page.next < pageSize) return state.page;
@@ -118,7 +118,7 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     const {page, state} = record;
     if (--page.owners) return;
     if (state.page === page) state.page = null;
-    // Keep room for one pending batch and one asynchronous read per type.
+    // Keep room for a second page when the first fills during a read.
     if (terminal || state.idle.length >= 2) destroyPage(page);
     else {
       page.next = 0;
@@ -221,37 +221,45 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     if (state.resolving) return state.resolving;
     const batch = [...state.pending], skipped = [...state.skipped];
     if (!batch.length && !skipped.length) return Promise.resolve(state.seen ? state.last : undefined);
-    const pages = [...new Set(batch.map(record => record.page))];
-    state.pending.clear(); state.skipped.clear(); state.page = null;
+    // Pending records are in allocation order. Freeze each span before
+    // page.next can advance. state.resolving serializes the copies and
+    // mappings for this type, while rendering can keep appending pairs.
+    const ranges = new Map();
+    for (const {page, index} of batch) {
+      if (!ranges.has(page)) ranges.set(page, {first: index, count: page.next - index});
+    }
+    state.pending.clear(); state.skipped.clear();
     const run = (async () => {
       try {
         const d = device();
         const submitted = checked(d, () => {
           if (!batch.length) return;
           const encoder = d.createCommandEncoder({label: `f3d-${type}-timestamp-readback`});
-          for (const page of pages) {
+          for (const [page, {first, count}] of ranges) {
             page.resolve ??= d.createBuffer({label: 'f3d-timestamp-resolve', size: pageSize * 8, usage: 512 | 4});
             page.read ??= d.createBuffer({label: 'f3d-timestamp-readback', size: pageSize * 8, usage: 8 | 1});
-            encoder.resolveQuerySet(page.query, 0, page.next, page.resolve, 0);
-            encoder.copyBufferToBuffer(page.resolve, 0, page.read, 0, page.next * 8);
+            encoder.resolveQuerySet(page.query, first, count, page.resolve, 0);
+            encoder.copyBufferToBuffer(page.resolve, 0, page.read, 0, count * 8);
           }
           d.queue.submit([encoder.finish()]);
         });
         await waitForGpuWork(Promise.all([submitted.validation, ...batch.map(record => record.validation),
-          ...pages.map(page => page.read.mapAsync(1, 0, page.next * 8))]), stopped);
+          ...Array.from(ranges, ([page, {count}]) => page.read.mapAsync(1, 0, count * 8))]), stopped);
         live();
         const values = new Map(), totals = new Map(), frames = new Set(skipped);
-        const samples = new Map(pages.map(page => [page, new BigUint64Array(page.read.getMappedRange(0, page.next * 8))]));
+        for (const [page, range] of ranges)
+          range.times = new BigUint64Array(page.read.getMappedRange(0, range.count * 8));
         for (const record of batch) {
           frames.add(record.frame);
           if (record.cancelled) continue;
-          const times = samples.get(record.page);
-          const duration = Number(times[record.index + 1] - times[record.index]) / 1e6;
+          const {first, times} = ranges.get(record.page);
+          const index = record.index - first;
+          const duration = Number(times[index + 1] - times[index]) / 1e6;
           if (!Number.isFinite(duration) || duration < 0) fail('VALUE', 'GPU returned invalid timestamp ordering');
           values.set(record.uid, (values.get(record.uid) ?? 0) + duration);
           totals.set(record.frame, (totals.get(record.frame) ?? 0) + duration);
         }
-        for (const page of pages) page.read.unmap();
+        for (const page of ranges.keys()) page.read.unmap();
         state.frames = [...frames].sort((a, b) => a - b).slice(-maxFrames);
         const kept = new Set(state.frames);
         state.values = new Map([...values].filter(([uid]) => kept.has(Number(uid.match(/:f(\d+)$/)[1]))));

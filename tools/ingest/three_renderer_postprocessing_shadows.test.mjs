@@ -939,13 +939,13 @@ test('wireframe source overrides retain triangle-index uploads for the original 
   assert.equal(f.renderer._passInstances.pendingBytes, 0);
 });
 
-for (const Type of [T.Line, T.LineSegments, T.LineLoop])
+for (const Type of [T.Line, T.LineSegments, T.LineLoop, T.Points])
 for (const Light of [T.DirectionalLight, T.PointLight])
 test(`pinned SSAA preserves queued ${Type.name} ${Light.name} shadow inputs`, async t => {
   const f = await fixture(t, Light), geometry = new T.BufferGeometry();
   geometry.setAttribute('position', new T.Float32BufferAttribute([-1, 0, 0, -.5, 0, 0, .5, 0, 0, 1, 0, 0], 3));
   geometry.setDrawRange(1, 2);
-  const material = new T.LineBasicMaterial();
+  const material = Type === T.Points ? new T.PointsMaterial({sizeAttenuation: false}) : new T.LineBasicMaterial();
   const object = new Type(geometry, material); object.castShadow = true; object.frustumCulled = false;
   f.scene.remove(f.mesh); f.scene.add(object); f.mesh = object;
   const pass = new SSAARenderPass(f.scene, f.camera); pass.sampleLevel = 1;
@@ -968,9 +968,9 @@ test(`pinned SSAA preserves queued ${Type.name} ${Light.name} shadow inputs`, as
   assert.equal(shadows.length, 4 * faces); assert.equal(expected.length, shadows.length);
   shadows.forEach((draw, index) => assertShadowProgram(draw, expected[index]));
   assert.deepEqual(shadows.map(positionStream), [first, second].flatMap(value => Array.from({length: 2 * faces}, () => value)));
-  const topology = Type === T.LineSegments ? 'line-list' : 'line-strip';
+  const topology = Type === T.Points ? 'triangle-list' : Type === T.LineSegments ? 'line-list' : 'line-strip';
   assert.ok(shadows.every(draw => draw.pipeline.primitive.topology === topology));
-  const args = Type === T.LineLoop ? [3, 1, 0, 0, 0] : [2, 1, 1, 0];
+  const args = Type === T.Points ? [6, 2, 0, 1] : Type === T.LineLoop ? [3, 1, 0, 0, 0] : [2, 1, 1, 0];
   assert.ok(shadows.every(draw => JSON.stringify(draw.args) === JSON.stringify(args)));
   if (Type === T.LineLoop) for (const draw of shadows)
     assert.deepEqual([...new Uint16Array(draw.contents.get(draw.index.buffer).buffer)].slice(0, 3), [1, 2, 1]);
@@ -1003,6 +1003,23 @@ test(`queued wireframe casters preserve source edge versions${override ? ' under
   const colors = f.device.snapshots.flat().filter(draw => draw.pipeline.fragment.targets.length === 1);
   assert.ok(colors.every(draw => draw.pipeline.primitive.topology === (override ? 'triangle-list' : 'line-list')));
   assert.equal(f.renderer._materialCaptureValues, 0); assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('VSM captures the accepted index order of receiver-only points', async t => {
+  const f = await fixture(t, T.DirectionalLight, T.VSMShadowMap);
+  const geometry = new T.BufferGeometry();
+  geometry.setAttribute('position', new T.Float32BufferAttribute([-.5, 0, 0, 0, 0, 0, .5, 0, 0], 3));
+  geometry.setIndex([2, 0, 1]);
+  const points = new T.Points(geometry, new T.PointsMaterial({sizeAttenuation: false}));
+  points.receiveShadow = true;
+  f.scene.remove(f.mesh); f.scene.add(points);
+  t.after(() => { geometry.dispose(); points.material.dispose(); });
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  points.receiveShadow = false;
+  geometry.index.array.fill(0); geometry.index.needsUpdate = true;
+  await drain(f.renderer);
+  assert.deepEqual(shadowDraws(f.device).map(draw => draw.args), [[6, 1, 0, 2], [6, 2, 0, 0]]);
+  assert.equal(vsmDraws(f.device).length, 2);
 });
 
 test('VSM captured passes retain receiver-only wireframes and ignore sprite shadow flags', async t => {
@@ -1041,16 +1058,54 @@ test('accepted reversed-depth shadows publish the source camera convention and k
   assert.deepEqual(f.light.shadow.matrix.elements, expected);
 });
 
+test('point shadows refuse ambiguous sizes before retaining samples', async t => {
+  const f = await fixture(t);
+  const points = new T.Points(f.mesh.geometry, new T.PointsMaterial());
+  const wide = new T.Points(f.mesh.geometry, new T.PointsMaterial({size: 3, sizeAttenuation: false}));
+  points.castShadow = true; f.scene.add(points);
+  t.after(() => { points.material.dispose(); wide.material.dispose(); });
+  const refused = () => {
+    assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), /one-pixel point materials/);
+    assert.equal(f.renderer._pending.length, 0);
+    assert.equal(f.renderer._passInstances.pendingBytes, 0);
+  };
+  refused(); // perspective attenuation
+  points.material.sizeAttenuation = false;
+  f.renderer.setPixelRatio(2); refused();
+  f.renderer.setPixelRatio(1); points.material.size = 3; refused();
+  points.material.size = 1; f.scene.add(wide); refused();
+});
+
+for (const queued of [false, true])
+test(`point shadows account for a previous wide draw after removal (queued=${queued})`, async t => {
+  const f = await fixture(t);
+  const wide = new T.Points(f.mesh.geometry, new T.PointsMaterial({size: 3, sizeAttenuation: false}));
+  const unit = new T.Points(f.mesh.geometry, new T.PointsMaterial({sizeAttenuation: false}));
+  t.after(() => { wide.material.dispose(); unit.material.dispose(); });
+  f.scene.remove(f.mesh); f.scene.add(wide);
+  renderThreePassScene(f.renderer, f.scene, f.camera);
+  if (!queued) await drain(f.renderer);
+  f.scene.remove(wide); f.scene.add(unit); unit.castShadow = true;
+  if (queued) {
+    renderThreePassScene(f.renderer, f.scene, f.camera);
+    await assert.rejects(drain(f.renderer), /previous point draw/);
+  } else assert.throws(() => renderThreePassScene(f.renderer, f.scene, f.camera), /previous point draw/);
+  assert.equal(f.renderer._pending.length, 0);
+  assert.equal(f.renderer._materialCaptureValues, 0);
+});
+
 test('required shadow capture refuses unproven histories and hooks before resource retention', async t => {
   for (const mutate of [f => { f.mesh.material.clippingPlanes = [new T.Plane(new T.Vector3(1, 0, 0), 0)]; },
     f => { f.mesh.onBeforeShadow = () => {}; },
     f => {
       const points = new T.Points(f.mesh.geometry, new T.PointsMaterial()); points.castShadow = true;
+      points.onAfterShadow = () => {};
       f.scene.add(points); t.after(() => points.material.dispose());
     },
     f => {
       f.renderer.shadowMap.type = T.VSMShadowMap;
       const points = new T.Points(f.mesh.geometry, new T.PointsMaterial()); points.receiveShadow = true;
+      points.onBeforeShadow = () => {};
       f.scene.add(points); t.after(() => points.material.dispose());
     },
     f => { f.mesh.customDepthMaterial = new T.MeshDepthMaterial(); t.after(() => f.mesh.customDepthMaterial.dispose()); },

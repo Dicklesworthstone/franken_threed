@@ -95,6 +95,39 @@ test('automatic ring sizing fits a declared H1 scene, bounded by device limits a
   }
 });
 
+test('scalar poses send the validated indexed values once, regardless of array iterators', () => {
+  const f = fixture();
+  let reads = 0;
+  const position = [0, 2, -0];
+  Object.defineProperty(position, 0, {get: () => ++reads});
+  const node = add(f, position);
+  assert.deepEqual(f.core.nodes[node].xyz, [1, 2, -0]);
+  const quaternion = new Float64Array(rotation);
+  quaternion[Symbol.iterator] = () => { throw Error('unexpected iterator'); };
+  f.bridge.setTrs(node, position, quaternion, scale);
+  assert.equal(reads, 2);
+  assert.deepEqual(f.core.nodes[node].xyz, [2, 2, -0]);
+  const invalid = [1, '2', 3];
+  invalid[Symbol.iterator] = () => [1, 2, 3].values();
+  assert.throws(() => add(f, invalid), /RUST_CORE_VALUE/);
+  assert.throws(() => f.bridge.setTrs(node, invalid, rotation, scale), /RUST_CORE_VALUE/);
+  assert.equal(f.core.nodes.length, 1);
+  assert.deepEqual(f.core.nodes[node].xyz, [2, 2, -0]);
+  f.bridge.dispose();
+});
+
+test('disposal from a pose getter cannot call back into a freed scene', () => {
+  for (const adding of [true, false]) {
+    const f = fixture(), node = add(f, [1, 2, 3]);
+    const position = [4, 5, 6];
+    Object.defineProperty(position, 2, {get() { f.bridge.dispose(); return 6; }});
+    assert.throws(() => adding ? add(f, position) : f.bridge.setTrs(node, position, rotation, scale), /RUST_CORE_DISPOSED/);
+    assert.equal(f.core.freed, 1);
+    assert.equal(f.core.nodes.length, 1);
+    assert.deepEqual(f.core.nodes[node].xyz, [1, 2, 3]);
+  }
+});
+
 test('dense pose packets preserve active captures, scalar compatibility and source subviews', async () => {
   for (const bulk of [true, false]) {
     const f = fixture(), encoder = f.encoder(), calls = [];

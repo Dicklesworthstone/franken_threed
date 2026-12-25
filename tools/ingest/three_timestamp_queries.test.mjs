@@ -14,7 +14,11 @@ function fixture(t, options = {}) {
     },
     createBuffer(descriptor) {
       const buffer = {...descriptor, data: new ArrayBuffer(descriptor.size),
-        async mapAsync() { if (d.map) await d.map; }, getMappedRange() {return this.data;},
+        async mapAsync(_mode, offset, size) { this.mapped = [offset, size]; if (d.map) await d.map; },
+        getMappedRange(offset, size) {
+          assert.deepEqual([offset, size], this.mapped);
+          return this.data.slice(offset, offset + size);
+        },
         unmap() {this.unmapped = true;}, destroy() {this.destroyed = true;}};
       buffers.push(buffer); return buffer;
     },
@@ -82,12 +86,13 @@ test('cancelling during readback preserves the remaining calls in the same mappi
   assert.equal(f.owner.pendingCount, 0);
 });
 
-test('failed readback retires both the sealed page and later pending calls', async t => {
+test('failed readback retires both the sealed range and later pending calls', async t => {
   const f = fixture(t), gate = deferred(); f.d.map = gate.promise;
   const first = f.owner.begin('compute', 'a:f0').writes();
   const pending = f.owner.resolve('compute');
   const second = f.owner.begin('compute', 'b:f1').writes();
-  assert.notEqual(first.querySet, second.querySet);
+  assert.equal(first.querySet, second.querySet);
+  assert.ok(second.beginningOfPassWriteIndex > first.endOfPassWriteIndex);
   gate.reject(new Error('map failed'));
   await assert.rejects(pending, /map failed/);
   assert.equal(f.owner.pendingCount, 0);
@@ -95,22 +100,51 @@ test('failed readback retires both the sealed page and later pending calls', asy
   assert.deepEqual(f.owner.getTimestampFrames('compute'), []);
 });
 
-test('intermittently overlapping frames alternate between two allocations without recycling a live map', async t => {
+test('overlapping frames use disjoint slots and never overwrite a live readback', async t => {
   const f = fixture(t);
   for (let frame = 0; frame < 12; frame += 2) {
     const gate = deferred(); f.d.map = gate.promise;
     const a = f.owner.begin('render', `r:f${frame}`).writes();
+    a.querySet.values[a.endOfPassWriteIndex] = 2500000n;
     const pending = f.owner.resolve();
     const b = f.owner.begin('render', `r:f${frame + 1}`).writes();
-    assert.notEqual(a.querySet, b.querySet);
+    assert.equal(a.querySet, b.querySet);
+    assert.ok(b.beginningOfPassWriteIndex > a.endOfPassWriteIndex);
+    b.querySet.values[b.endOfPassWriteIndex] = 3750000n;
+    assert.equal(f.owner.resolve(), pending);
     gate.resolve();
-    assert.equal(await pending, .75);
-    assert.equal(await f.owner.resolve(), .75);
+    assert.equal(await pending, 1.5);
+    assert.equal(f.owner.hasTimestampQuery(`r:f${frame + 1}`), false);
+    assert.equal(await f.owner.resolve(), 2.75);
   }
-  assert.equal(f.queries.length, 2);
-  assert.equal(f.buffers.length, 4);
+  assert.equal(f.queries.length, 1);
+  assert.equal(f.buffers.length, 2);
   f.owner.dispose();
   assert.ok([...f.queries, ...f.buffers].every(resource => resource.destroyed));
+});
+
+test('a live tail can span a full page and a fresh page after cancellation', async t => {
+  const f = fixture(t, {maxQueries: 6}), gate = deferred();
+  f.d.map = gate.promise;
+  const first = f.owner.begin('render', 'a:f1').writes();
+  const pending = f.owner.resolve();
+  const cancelled = f.owner.begin('render', 'b:f2');
+  cancelled.writes(); cancelled.cancel();
+  const tail = f.owner.begin('render', 'c:f2').writes();
+  const next = f.owner.begin('render', 'd:f2').writes();
+  assert.equal(tail.querySet, first.querySet);
+  assert.equal(tail.beginningOfPassWriteIndex, 4);
+  assert.notEqual(next.querySet, tail.querySet);
+  assert.equal(f.owner.begin('render', 'e:f2').writes(), undefined);
+  tail.querySet.values[5] = 4000000n;
+  next.querySet.values[1] = 6000000n;
+  gate.resolve();
+  assert.equal(await pending, .75);
+  assert.equal(await f.owner.resolve(), 8);
+  assert.equal(f.owner.getTimestamp('c:f2'), 3);
+  assert.equal(f.owner.getTimestamp('d:f2'), 5);
+  assert.equal(f.owner.hasTimestampQuery('b:f2'), false);
+  assert.equal(f.owner.pendingCount, 0);
 });
 
 test('render and compute snapshots remain independent while later calls continue during mapping', async t => {

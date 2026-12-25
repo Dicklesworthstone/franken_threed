@@ -45,13 +45,16 @@ function epochValue(value) {
   return value;
 }
 
-function transformValues(t, r, s, radius = 0) {
-  for (const [value, length] of [[t, 3], [r, 4], [s, 3]]) {
-    if ((!Array.isArray(value) && !ArrayBuffer.isView(value)) || value.length !== length ||
-        Array.from(value).some(number => typeof number !== 'number' || !Number.isFinite(number)))
-      throw new TypeError('RUST_CORE_VALUE: TRS needs finite position[3], quaternion[4] and scale[3]');
+// The scalar ABI consumes indexed values. An iterator can disagree with
+// them, and a getter can change a component (or dispose the owner) on read.
+function transformVector(value, length) {
+  const size = Array.isArray(value) ? value.length : typedArrayKind.call(value) && typedArrayLength.call(value);
+  if (size === length) {
+    const copy = [value[0], value[1], value[2]];
+    if (length === 4) copy[3] = value[3];
+    if (copy.every(Number.isFinite)) return copy;
   }
-  if (!Number.isFinite(radius) || radius < 0) throw new RangeError('RUST_CORE_VALUE: radius must be finite and nonnegative');
+  throw new TypeError('RUST_CORE_VALUE: TRS needs finite position[3], quaternion[4] and scale[3]');
 }
 
 /**
@@ -215,7 +218,11 @@ export function createRustCoreWebGpuBridge({
   return Object.freeze({
     addNode(parentIdx, t, r, s, localRadius = 1.0) {
       ensureLive();
-      transformValues(t, r, s, localRadius);
+      t = transformVector(t, 3);
+      r = transformVector(r, 4);
+      s = transformVector(s, 3);
+      ensureLive();
+      if (!Number.isFinite(localRadius) || localRadius < 0) throw new RangeError('RUST_CORE_VALUE: radius must be finite and nonnegative');
       parentIdx ??= -1;
       uint(parentIdx, 'parent index', Math.min(nodeCount - 1, 0x7fffffff), -1);
       if ((nodeCount + 1) * RUST_CORE_TRANSFORM_BYTES > maxSceneBytes)
@@ -235,7 +242,10 @@ export function createRustCoreWebGpuBridge({
     setTrs(idx, t, r, s) {
       ensureLive();
       uint(idx, 'node index', nodeCount - 1);
-      transformValues(t, r, s);
+      t = transformVector(t, 3);
+      r = transformVector(r, 4);
+      s = transformVector(s, 3);
+      ensureLive();
       core.set_trs(
         idx,
         t[0], t[1], t[2],

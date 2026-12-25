@@ -60,9 +60,9 @@ const objects={has:isNumericObject},dispatches=privateMap(),updates=privateMap()
 const ballOwners=privateMap(),ballColors=privateMap(),ballManagements=privateMap(),ballRecipes=privateMap(),ballArrays=new WeakSet(),ballUpdates=privateMap();
 const F64=Float64Array,functionPrototype=Function.prototype,objectPrototype=Object.prototype;
 const typedPrototype=prototype(F32.prototype),typedLength=descriptor(typedPrototype,'length').get;
-const typedSet=typedPrototype.set;
+const typedSet=typedPrototype.set,typedFill=data(typedPrototype,'fill');
 let rustMarchingCubesField=null,rustMarchingCubesUpdate=null,rustMarchingCubesUpdateReset=null;
-let recycleFieldReply=false,rustClearedField=null,rustBeginStep=null;
+let recycleFieldReply=false,rustClearedField=null,rustBeginStep=null,rustBeginInto=null;
 const instanceCheck=data(functionPrototype,Symbol.hasInstance);
 const mathObject=data(globalThis,'Math'),ballMath=new Map();
 const leadingZeros=data(mathObject,'clz32');
@@ -193,6 +193,7 @@ function publishEdgeColors(edges,field,palette,isolation,colors,origin) {
 }
 
 const maskLength=points=>6+((points+15)>>>4);
+const polygonCapacity=area=>area*12>100000?100000:area*12;
 
 // reset() only clears X. Inspect the live, isolated view on every call:
 // any nonzero or NaN X could supply a gradient edited by the application.
@@ -434,7 +435,7 @@ function stageRustUpdate(record,input,positions,normals,colors,step) {
   const v=input.values,points=v.size3;
   // Three nested loops and at most five triangles per source cell. Bound
   // scratch output by surface area. Dense surfaces keep the existing path.
-  const capacity=v.size2*12>100000?100000:v.size2*12;
+  const capacity=polygonCapacity(v.size2);
   const width=6+(v.enableUvs?2:0)+(v.enableColors?3:0);
   const fixed=(v.enableColors?16:4)*points+24*capacity*width+65536;
   if(v.size>128 || !(record.maxIterations>=8*points) || !(record.byteBudget>=fixed) ||
@@ -644,8 +645,10 @@ export function installRustMarchingCubesField(wasm) {
   const reset=wasm.f3d_marching_cubes_update_reset;
   const cleared=wasm.f3d_marching_cubes_cleared_field_into;
   const begin=wasm.f3d_marching_cubes_begin_step;
+  const direct=wasm.f3d_marching_cubes_begin_step_into;
   if(rustMarchingCubesField && rustMarchingCubesField!==entry ||
      rustBeginStep && rustBeginStep!==begin ||
+     rustBeginInto && rustBeginInto!==direct ||
      rustClearedField && rustClearedField!==cleared ||
      rustMarchingCubesUpdate && rustMarchingCubesUpdate!==update ||
      rustMarchingCubesUpdateReset && rustMarchingCubesUpdateReset!==reset)
@@ -656,6 +659,7 @@ export function installRustMarchingCubesField(wasm) {
   if(typeof update==='function')rustMarchingCubesUpdate=update;
   if(typeof reset==='function')rustMarchingCubesUpdateReset=reset;
   if(rustClearedField && rustMarchingCubesUpdate && rustMarchingCubesUpdateReset && typeof begin==='function')rustBeginStep=begin;
+  if(rustBeginStep && typeof direct==='function' && isNumericIntrinsic(typedFill,'fill'))rustBeginInto=direct;
   return true;
 }
 /** Invoked at allocation of the verified function, BEFORE assignment to the
@@ -819,7 +823,7 @@ function clearedWindow(view) {
 }
 
 const registry=data(globalThis,'FinalizationRegistry'),registryProto=data(registry,'prototype');
-function canBeginStep(next,record,input,windows,recordBytes) {
+function stepReplyLimit(next,record,input,windows,recordBytes) {
   const {size,size2}=input,points=size*size2;
   const {field,palette,fieldBase,paletteBase}=windows;
   // The generated owner uses Object.create and the registry until free().
@@ -827,10 +831,10 @@ function canBeginStep(next,record,input,windows,recordBytes) {
   if(size>128 || points<=1 || typeof next.colors!=='boolean' ||
      data(Object,'create')!==create || data(globalThis,'FinalizationRegistry')!==registry ||
      !isNumericIntrinsic(data(registryProto,'register'),'register') ||
-     !isNumericIntrinsic(data(registryProto,'unregister'),'unregister'))return false;
+     !isNumericIntrinsic(data(registryProto,'unregister'),'unregister'))return -1;
   const grid=points+(next.colors?points*3:palette.length);
-  if(recordBytes+4*grid+record.fieldReply.byteLength>record.byteBudget ||
-     field.buffer===palette.buffer || !isolatedNumericF32View(next.cache,points*3,[field,palette]))return false;
+  const limit=record.byteBudget-recordBytes-4*grid;
+  if(limit<0 || field.buffer===palette.buffer || !isolatedNumericF32View(next.cache,points*3,[field,palette]))return -1;
   // Both windows are already checked. A custom reset can leave live samples
   // elsewhere, including signed zero. Only colored meshes read the whole RGB grid.
   const outside=(view,base,n,end)=>apply(typedLength,view,[])>=end &&
@@ -838,7 +842,7 @@ function canBeginStep(next,record,input,windows,recordBytes) {
     (base+n===end || clearedWindow(numericF32Window(view,base+n,end)));
   return outside(input.field,fieldBase,field.length,points) &&
     (!next.colors || outside(input.palette,paletteBase,palette.length,3*points)) &&
-    resetNormals(numericF32Window(next.cache,0,3*points),points);
+    resetNormals(numericF32Window(next.cache,0,3*points),points)?limit:-1;
 }
 
 function runRustBallField(record,input,windows,balls,planes,next) {
@@ -856,24 +860,44 @@ function runRustBallField(record,input,windows,balls,planes,next) {
     !isInteger(record.maxIterations)||record.maxIterations<1||record.maxIterations>1000000000)
     throw new Error('MARCHING_CUBES_FIELD_BUDGET');
   const args=[field,palette,input.size,balls,planes,fieldBase,paletteBase,record.maxIterations];
+  const cleared=recycleFieldReply && rustClearedField && clearedWindow(field) && clearedWindow(palette);
+  const stepLimit=cleared && next?stepReplyLimit(next,record,input,windows,recordBytes):-1;
+  const direct=stepLimit>=0 && rustBeginInto;
   if(recycleFieldReply){
-    // Keep the same private allocation across narrower windows. Grow for
-    // the preceding mesh only on a comparable field at the same resolution
-    // and only when the extra capacity fits the current transport budget.
-    const need=elements*4,capacity=record.fieldReply?.byteLength;
+    // Direct publication needs a reply only for the mesh. Reserve the mask,
+    // three edge lists and six mandatory floats per vertex. Optional UVs or
+    // colors can grow the next reply from an actual validated result.
+    const points=input.size*input.size2,capacity=record.fieldReply?.byteLength;
+    const limit=direct?stepLimit:record.byteBudget-bytes+elements*4;
+    const base=direct?4*(maskLength(points)+108+18*polygonCapacity(input.size2)):elements*4;
+    const need=base>limit?limit:base;
     const sameGrid=record.replyGrid===input.size;
-    const limit=record.byteBudget-bytes+need;
     const target=sameGrid && need>=record.windowBytes && record.meshBytes>need &&
       record.meshBytes<=limit?record.meshBytes:need;
     if(capacity===undefined || capacity<target || capacity>limit ||
-        (!sameGrid && capacity>16*input.size*input.size2))record.fieldReply=new BufferType(target);
+        (!sameGrid && capacity>(direct?target:16*points)))record.fieldReply=new BufferType(target);
     record.replyGrid=input.size;record.windowBytes=need;record.meshBytes=0;
     args.push(record.fieldReply);
   }
-  const cleared=recycleFieldReply && rustClearedField && clearedWindow(field) && clearedWindow(palette);
+  if(direct){
+    // These are fresh, fixed subviews, never the application's view objects.
+    // Both windows were entirely +0. If publication is interrupted, restore
+    // that exact state before the source can retry its additive operations.
+    args[8]=next.colors;
+    try{
+      next.step=apply(rustBeginInto,undefined,args);
+      if(typeof next.step?.finish!=='function' || typeof next.step?.free!=='function')
+        throw new Error('MARCHING_CUBES_FIELD_OWNER');
+      return;
+    }catch(error){
+      apply(typedFill,field,[0]);
+      apply(typedFill,palette,[0]);
+      throw error;
+    }
+  }
   if(cleared){args[0]=field.length;args[1]=palette.length;}
   let result;
-  if(cleared && next && canBeginStep(next,record,input,windows,recordBytes)){
+  if(stepLimit>=0 && record.fieldReply.byteLength<=stepLimit){
     args.push(next.colors);
     next.step=apply(rustBeginStep,undefined,args);
     if(typeof next.step?.finish!=='function' || typeof next.step?.free!=='function')
@@ -905,7 +929,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=fa
   const recipe=ballRecipes.get(token),owner=ballOwners.get(object);
   if(!recipe||!owner?.record?.balls)return false;
   let stats=ballUpdates.get(object);
-  if(!stats){stats={wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
+  if(!stats){stats={wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,rustDirectPublications:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   const flagStart=recipe.scalarCount+(recipe.condition?1:0);
   if(values.length!==flagStart+recipe.planes.length)return fallback('MARCHING_CUBES_BALL_CAPTURE');
@@ -967,13 +991,14 @@ export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=fa
   if(rust){stats.rustWasmCalls++;stats.rustBalls+=count;stats.rustPlanes+=planeCount;}
   stats.implementationOwner=rust?'rust-wasm-f3d-scene':'source-derived-wasm';
   if(!next?.step)return true;
+  if(rustBeginInto)stats.rustDirectPublications++;
   owner.step=next.step;
   try {apply(owner.update,object,[]);}
   finally {if(owner.step){owner.step=null;next.step.free();}}
   return 2;
 }
 function ballDiagnostics(object) {
-  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,fallbackCalls:0,lastFailure:null},
+  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,rustDirectPublications:0,fallbackCalls:0,lastFailure:null},
     kernel:ballOwners.get(object)?.record?.balls?.kernel?.diagnostics??null});
 }
 

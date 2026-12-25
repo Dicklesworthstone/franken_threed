@@ -624,6 +624,27 @@ test('sparse transform indices survive earlier rows, pivot edits and transitions
   advance(0,()=>{});
 });
 
+test('an equal-pose child replacement repairs only the new public matrices',()=>{
+  const {api}=native,actual=group(api),expected=group(reference);
+  const advance=()=>{actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);};
+  advance();
+  const removed=actual.children.at(-1);
+  for(const [root,T] of [[actual,api],[expected,reference]]){
+    const old=root.children.at(-1),next=new T.Object3D();
+    next.position.copy(old.position);next.quaternion.copy(old.quaternion);next.scale.copy(old.scale);
+    root.remove(old);root.add(next);
+    old.matrix.elements[0]=71;old.matrixWorld.elements[7]=-77;old.matrixWorldNeedsUpdate=true;
+  }
+  advance();
+  assert.equal(api.diagnostics(actual).reusedCalls,1);
+  assert.ok(api.diagnostics(actual).repairedMatrixCells>0);
+  for(const root of [actual,expected])root.children.at(-1).position.set(-3,4,8);
+  advance();
+  assert.equal(removed.matrix.elements[0],71);
+  assert.equal(removed.matrixWorld.elements[7],-77);
+  assert.equal(removed.matrixWorldNeedsUpdate,true);
+});
+
 test('static transform reuse checks signed zeros, parent matrices, topology and public write guards',()=>{
   const {api}=native,actual=subtree(api),expected=subtree(reference);
   const advance=()=>{actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);};

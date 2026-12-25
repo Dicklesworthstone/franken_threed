@@ -37,7 +37,7 @@ export function createTransformBatchDispatch(base64,stride,maxMemoryPages,Matrix
   const matrix=Matrix4 && apply(mapGet,registeredConstructors,[Matrix4]);
   if(matrix?.name==='Matrix4')classes.Matrix4=matrix;
   apply(mapSet,dispatches,[token,{base64,stride,maxIterations,maxRows:floor((maxMemoryPages*65536-128)/(stride*8)),
-    attempted:false,kernel:null,classes,cachedWorkspace:null,cacheOwner:null}]);
+    attempted:false,kernel:null,classes,cachedBatch:null,cacheOwner:null}]);
   return token;
 }
 /** Compiler-private registration after the application's shared runtime has
@@ -83,7 +83,8 @@ function rustKernel(record){
       const from=i*record.stride,p=state[from+45];
       if(p>=0 && p!==verified){
         const base=p*record.stride+3;
-        for(let j=0;j<10;j++)if(state[base+j]!== (j<6?0:1))return;
+        // Position and quaternion XYZ are zero, quaternion W and scale are one.
+        for(let j=0;j<10;j++)if(state[base+j]!==(j<6?0:1))return;
         verified=p;
       }
       for(let j=3;j<6;j++){
@@ -254,12 +255,12 @@ function vector(object,keys,state,offset,seen,match){
   }
   return true;
 }
-function hierarchy(record,owner,children,methodName,start,end,partial,prepare,methods){
-  const entries=[],nodes=new S(),objectClass=record.classes.Object3D;
+function hierarchy(record,owner,children,methodName,start,end,partial,prepare,methods,entries=[]){
+  const nodes=new S(),objectClass=record.classes.Object3D;
   if(!objectClass || start>=end || (!partial && end-start>record.maxRows))return null;
   apply(setAdd,nodes,[owner]);
   const stack=[{owner,children,count:end,index:start,parent:-1}];
-  let root=start,checkpoint=0;
+  let root=start,checkpoint=0,used=0;
   const stop=()=>{
     if(!partial)return null;
     // A subtree is indivisible here. Its owner must run before any descendant
@@ -270,21 +271,24 @@ function hierarchy(record,owner,children,methodName,start,end,partial,prepare,me
   while(stack.length){
     const frame=stack[stack.length-1];
     if(frame.index===frame.count){stack.length--;continue;}
-    if(frame.parent<0){root=frame.index;checkpoint=entries.length;}
+    if(frame.parent<0){root=frame.index;checkpoint=used;}
     const child=own(frame.children,frame.index++)?.value;
-    if(entries.length>=record.maxRows || !apply(weakHas,objects,[child]) ||
+    if(used>=record.maxRows || !apply(weakHas,objects,[child]) ||
       apply(setHas,nodes,[child]) || data(child,'parent')!==frame.owner)return stop();
     apply(setAdd,nodes,[child]);
     if(!method(child,methodName,objectClass[methodName],nodeKinds,methods))return stop();
     const descendants=data(child,'children');
     if(!apply(weakHas,arrays,[descendants]))return stop();
-    const row=entries.length,descendantCount=data(descendants,'length');
-    entries[row]={child,parent:frame.parent,reuse:false};
+    const row=used++,descendantCount=data(descendants,'length');
+    if(row===entries.length)entries[row]={child,parent:frame.parent,reuse:false,
+      elements:null,worldElements:null,localWrite:false,worldWrite:false,dirtyWrite:false,offset:0};
+    else{entries[row].child=child;entries[row].parent=frame.parent;}
     if(prepare && !prepare(entries[row],row,entries))return stop();
     // Source traversal is pre-order, with each child's local force inherited
     // from its own parent. A DFS stack bounds depth without native recursion.
     if(descendantCount)stack[stack.length]={owner:child,children:descendants,count:descendantCount,index:0,parent:row};
   }
+  if(entries.length!==used)entries.length=used;
   return {entries,end};
 }
 function input(record,owner,children,force,methodName,start,end,partial,previous){
@@ -367,7 +371,10 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     entry.worldWrite=worldWrite;entry.dirtyWrite=update;entry.offset=offset;
     return true;
   }
-  const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null,methods);
+  // Only reuse record storage. Traversal and prepare refill every field from
+  // the current tree, even when the numeric workspace still matches.
+  const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null,methods,
+    partial?undefined:previous?.entries);
   if(!tree || tree.entries.length<2)return null;
   const entries=tree.entries,count=entries.length;
   if(partial){
@@ -384,7 +391,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   }else{
     workspace=record.kernel?.reserveF64(count*record.stride,16);
     state=workspace?workspace.views[0]:new F64(count*record.stride);
-    canReuse=!!workspace && workspace===previous;
+    canReuse=!!workspace && workspace===previous?.workspace;
   }
   const parentState=workspace?workspace.views[1]:new F64(16);
   for(let i=0;i<16;i++){
@@ -432,13 +439,13 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   // publication logic still own every observable property and callback boundary.
   if(rustTransformBatch && record.stride===51 && !record.kernel?.rust){
     record.kernel=rustKernel(record);record.attempted=true;
-    record.cachedWorkspace=null;record.cacheOwner=null;
+    record.cachedBatch=null;record.cacheOwner=null;
   }
   // Keep just the last successful whole automatic batch per kernel. The
   // diagnostics record identifies the owner without retaining its scene.
   // A partial run or late refusal can overwrite scratch before returning.
-  const previous=record.cacheOwner===stats?record.cachedWorkspace:null;
-  record.cachedWorkspace=null;record.cacheOwner=null;
+  const previous=record.cacheOwner===stats?record.cachedBatch:null;
+  record.cachedBatch=null;record.cacheOwner=null;
   let prepared,runtime,rustRows,compact=false,basisOnly=false;
   try{
     prepared=input(record,owner,children,force,methodName,start,end,partial,previous);
@@ -461,24 +468,26 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
   // callbacks in the borrowed interval. Publish only fields the source writes.
   let repaired=0;
   for(let i=0;i<prepared.entries.length;i++){
-    const entry=prepared.entries[i],offset=entry.offset;
+    const entry=prepared.entries[i],{child,elements,worldElements,offset}=entry;
+    // Never keep the scene or its public arrays alive through the dispatch.
+    entry.child=entry.elements=entry.worldElements=null;
     if(prepared.sparse && entry.reuse){
       // Public element arrays remain authoritative and may have been edited
       // since the preceding call. The source overwrites both in an automatic
       // update. Repair changed cells; an ordinary matching cell needs no write.
       for(let j=0;j<16;j++){
         const local=prepared.state[offset+13+j],world=prepared.state[offset+29+j];
-        if(!sameNumber(entry.elements[j],local)){entry.elements[j]=local;repaired++;}
-        if(!sameNumber(entry.worldElements[j],world)){entry.worldElements[j]=world;repaired++;}
+        if(!sameNumber(elements[j],local)){elements[j]=local;repaired++;}
+        if(!sameNumber(worldElements[j],world)){worldElements[j]=world;repaired++;}
       }
-      if(entry.child.matrixWorldNeedsUpdate)entry.child.matrixWorldNeedsUpdate=false;
+      if(child.matrixWorldNeedsUpdate)child.matrixWorldNeedsUpdate=false;
       continue;
     }
-    if(entry.localWrite)for(let j=0;j<16;j++)entry.elements[j]=prepared.state[offset+13+j];
+    if(entry.localWrite)for(let j=0;j<16;j++)elements[j]=prepared.state[offset+13+j];
     if(entry.worldWrite)for(let row=0;row<4;row++)for(let column=0;column<4;column++){
-      const j=row+column*4;entry.worldElements[j]=prepared.state[offset+29+j];
+      const j=row+column*4;worldElements[j]=prepared.state[offset+29+j];
     }
-    if(entry.dirtyWrite)entry.child.matrixWorldNeedsUpdate=false;
+    if(entry.dirtyWrite)child.matrixWorldNeedsUpdate=false;
   }
   if(!prepared.count)stats.reusedCalls=(stats.reusedCalls??0)+1;
   else{stats.wasmCalls++;stats.objects+=prepared.count;}
@@ -492,7 +501,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
       stats.implementationOwner='rust-wasm-f3d-scene';
   }
   if(prepared.allAutomatic && prepared.workspace){
-    record.cachedWorkspace=prepared.workspace;record.cacheOwner=stats;
+    record.cachedBatch=prepared;record.cacheOwner=stats;
   }
   stats.lastFailure=null;
   return partial?prepared.end-start:1;

@@ -59,7 +59,26 @@ export function createThreePassShadows(T) {
     }
     return view;
   }
-  function inspect(root, frame, settings, {maxValues = 1048576, clipping = false, maxTextureSize = 8192, reversedDepth = false} = {}) {
+  let unverifiedPoints = false;
+  function checkPointHistory() {
+    if (unverifiedPoints) fail('A previous point draw has no one-pixel size proof for captured shadows');
+  }
+  function unitPointMaterials(frame, camera, pixelRatio) {
+    for (const [object, selected] of frame.objects) {
+      if (!object.isPoints) continue;
+      for (const source of Array.isArray(selected) ? selected : [selected]) {
+        const material = frame.overrideMaterial && source?.allowOverride ? frame.overrideMaterial : source;
+        const size = data(material, 'size');
+        if (!material || Object.getPrototypeOf(material) !== T.PointsMaterial.prototype ||
+            typeof size !== 'number' || typeof pixelRatio !== 'number' || size * pixelRatio !== 1 ||
+            data(material, 'sizeAttenuation') !== false && data(camera, 'isOrthographicCamera') !== true)
+          return false;
+      }
+    }
+    return true;
+  }
+  function inspect(root, frame, settings, {maxValues = 1048576, clipping = false, maxTextureSize = 8192, reversedDepth = false,
+    camera: colorCamera, pixelRatio = 1} = {}) {
     if (!settings.enabled) return null;
     if (![T.BasicShadowMap, T.PCFShadowMap, T.VSMShadowMap].includes(settings.type) || clipping)
       fail('Captured pass shadows require Basic/PCF/VSM maps without clipping');
@@ -67,6 +86,7 @@ export function createThreePassShadows(T) {
     const controls = {...acceptedControls};
     const rendersShadows = !(controls.autoUpdate === false && controls.needsUpdate === false);
     const nodes = [], lightSources = [], casters = new Set(), stack = [root], shadowMaterials = new Map(), materialTextures = new Set();
+    let hasPoints = false, pointShadows = false;
     while (stack.length) {
       const source = stack.pop(); nodes.push(source);
       if (!plain(source) || data(source, 'traverse') !== T.Object3D.prototype.traverse)
@@ -108,16 +128,18 @@ export function createThreePassShadows(T) {
       // original material need the same capture as explicit shadow casters.
       // WebGLShadowMap ignores sprites and non-renderable hierarchy nodes even
       // if their public castShadow/receiveShadow flags are set.
+      if (source.isPoints) hasPoints = true;
       if (!(source.isMesh || source.isLine || source.isPoints) ||
           !(source.castShadow || source.receiveShadow && settings.type === T.VSMShadowMap)) continue;
-      if (source.isPoints || !frame.objects.has(source) || source.isBatchedMesh ||
+      if (!frame.objects.has(source) || source.isBatchedMesh ||
           source.isInstancedMesh && !frame.instances.has(source) ||
           !frame.allowDeformations && (source.isSkinnedMesh || source.morphTexture != null ||
             Object.values(source.geometry?.morphAttributes ?? {}).some(values => values.length)) ||
           source.customDepthMaterial !== undefined || source.customDistanceMaterial !== undefined ||
           source.onBeforeShadow !== T.Object3D.prototype.onBeforeShadow || source.onAfterShadow !== T.Object3D.prototype.onAfterShadow)
-        fail('Captured pass shadows require admitted mesh or line geometry and deformation without shadow hooks');
+        fail('Captured pass shadows require admitted geometry and deformation without shadow hooks');
       casters.add(source);
+      if (source.isPoints) pointShadows = true;
       const selected = frame.objects.get(source), materials = Array.isArray(selected) ? selected : [selected];
       for (const material of materials) if (material && !shadowMaterials.has(material)) {
         // Projection already admitted this exact material and its source
@@ -155,6 +177,14 @@ export function createThreePassShadows(T) {
       const previous = textureSources.get(texture.source);
       if (previous && previous !== texture) fail('Captured shadow Source aliases require per-draw ordered texture histories');
       textureSources.set(texture.source, texture);
+    }
+    // The stock depth and distance shaders omit gl_PointSize. Chrome on
+    // Metal reads one pixel, but SwiftShader can carry the previous color
+    // draw's size into the next sample. Check non-casters in the scene too.
+    const unitPoints = hasPoints && unitPointMaterials(frame, colorCamera, pixelRatio);
+    if (pointShadows) {
+      checkPointHistory();
+      if (!unitPoints) fail('Captured point shadows require one-pixel point materials throughout the pass');
     }
     // A sibling color sampler can advance the same Source with a different
     // Texture.version gate. This bounded snapshot cannot reorder those gates.
@@ -246,7 +276,8 @@ export function createThreePassShadows(T) {
           if (inputs.has(material[key])) material[key] = inputs.get(material[key]).texture;
       } catch (error) { for (const input of inputs.values()) input.release(); throw error; }
       let published = false, released = false;
-      return {root: objects.get(root), objects, values, settings: controls, camera,
+      return {root: objects.get(root), objects, values, settings: controls, camera, unitPoints,
+        checkPointHistory: pointShadows ? checkPointHistory : null,
         lights: () => selectedLights.map(packet => packet.view),
         preparation() {
           const pending = [...inputs.values()].map(input => input.owner.preparation([input.lease])).filter(Boolean);
@@ -346,5 +377,6 @@ export function createThreePassShadows(T) {
       };
     }};
   }
-  return {inspect, dispose() { views = new WeakMap(); lights = new WeakMap(); }};
+  return {inspect, noteUnverifiedPoints() { unverifiedPoints = true; },
+    dispose() { views = new WeakMap(); lights = new WeakMap(); }};
 }
