@@ -47,7 +47,8 @@ wasm-bindgen --target web --remove-name-section --out-dir "$stage" "$wasm"
 for name in WasmUniformPageAllocator WasmSceneCoreBridge f3d_visual_scratch_reuse \
     f3d_update_transform_batch f3d_update_automatic_transforms f3d_automatic_identity_bases_into f3d_euler_quaternions_into \
     f3d_marching_cubes_field f3d_marching_cubes_field_windows f3d_marching_cubes_cleared_field_into \
-    f3d_marching_cubes_begin_step MarchingCubesStep f3d_marching_cubes_update f3d_marching_cubes_update_reset f3d_batch_skeleton_palette; do
+    f3d_marching_cubes_begin_step f3d_marching_cubes_begin_step_into MarchingCubesStep \
+    f3d_marching_cubes_update f3d_marching_cubes_update_reset f3d_batch_skeleton_palette; do
   grep -qE "^export (class|function) $name\b" "$stage/f3d_runtime.js" ||
     { echo "built package lacks $name; left in $stage" >&2; exit 1; }
 done
