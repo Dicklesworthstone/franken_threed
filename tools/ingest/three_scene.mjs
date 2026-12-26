@@ -961,7 +961,7 @@ export async function createGpuThreeScene(device,scene,{
     return textureOwner?.mapSamplers(object,m,materialState(m),passMaterialFrame?.mapLifetimes?.get(m));
   }
   const ownedTextures=()=>textureOwner??=textureState.owner??=createGpuThreeTextures(device,{...textureOptions,three,webglVersioning:!!programSupport,
-    ...textureReaders(textureState,conditioningHints),watchMap:textureState.watchMap,webgpuMaps});
+    ...textureReaders(textureState,conditioningHints),watchMap:textureState.watchMap,webgpuMaps,webglInfo:textureState.webglInfo});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
     get textureScan(){return textureScan;},
@@ -1726,7 +1726,11 @@ export async function createGpuThreeScene(device,scene,{
   // WebGLObjects.update runs before material visibility is tested. A shared
   // skeleton updates once per source frame, even across several draws.
   const updateObject=o=>{
-    if(!sourceAttributeCallbacks||!o.isSkinnedMesh)return;
+    if(!sourceAttributeCallbacks)return;
+    // Queued draws already projected at capture. Repeating that step here
+    // could revive a source disposed while its private view was in flight.
+    if(!passMaterialFrame?.instanceFrame)instanceHistory?.projectGeometry?.(o.geometry);
+    if(!o.isSkinnedMesh)return;
     const skeleton=o.skeleton;
     if(!skeleton||frameSkeletons?.has(skeleton))return;
     skeleton.update();

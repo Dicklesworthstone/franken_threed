@@ -1851,10 +1851,73 @@ test('waitForGPU captures owner high-water marks synchronously so pipelined fram
   } finally { renderer.dispose(); }
 });
 
-for(const webgl of [true,false])
-test(`Studio keeps queued ${webgl?'WebGL':'WebGPU'} texture lifetimes separate when dispose precedes upload`,async t=>{
+test('WebGL shares marked map pixels across scenes and targets until disposal, independently per renderer', async t => {
+  const GL = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(GL), device = recordingDevice(), writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.label === 'f3d-three-textures') writes.push([texture, ...bytes]);
+  };
+  const renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const other = new Renderer({canvas: canvasFixture().canvas, device});
+  const data = Uint8Array.of(32, 54, 213, 255), map = new GL.DataTexture(data, 1, 1);
+  const camera = new GL.OrthographicCamera(-1, 1, 1, -1, 0, 2);
+  const a = new GL.WebGLRenderTarget(2, 2, {depthBuffer: false}), b = a.clone();
+  const material = new GL.MeshBasicMaterial({map}), geometry = new GL.PlaneGeometry(2, 2);
+  const first = new GL.Scene(), second = new GL.Scene();
+  first.add(new GL.Mesh(geometry, material)); second.add(new GL.Mesh(geometry, material));
+  t.after(() => {
+    map.dispose(); a.dispose(); b.dispose(); material.dispose(); geometry.dispose();
+    renderer.dispose(); other.dispose();
+  });
+  camera.position.z = 1;
+  map.needsUpdate = true;
+  const draw = async (scene, target, r = renderer) => {
+    r.setRenderTarget(target); r.render(scene, camera); await r.waitForGPU();
+  };
+  await draw(first, a);
+  data[0] = 191;
+  await draw(second, a); await draw(second, b);
+  assert.deepEqual(writes.map(w => w.slice(1)), [[32, 54, 213, 255]]);
+  assert.equal(renderer.info.memory.textures, 3);
+  await draw(first, null, other);
+  assert.equal(other.info.memory.textures, 1);
+  assert.notEqual(writes[0][0], writes[1][0]);
+  map.needsUpdate = true;
+  await draw(second, b);
+  data[1] = 231;
+  await draw(first, a);
+  material.map = null; material.needsUpdate = true;
+  await draw(first, a); await draw(second, a); await draw(second, b);
+  material.map = map; material.needsUpdate = true;
+  await draw(first, a);
+  assert.equal(writes.length, 3);
+  assert.equal(writes[0][0], writes[2][0]);
+  assert.deepEqual(writes[2].slice(1), [191, 54, 213, 255]);
+  map.dispose();
+  assert.equal(renderer.info.memory.textures, 2);
+  assert.equal(other.info.memory.textures, 0);
+  assert.ok(writes.every(([texture]) => texture.destroyed));
+  await draw(first, a);
+  assert.deepEqual(writes[3].slice(1), [191, 231, 213, 255]);
+  assert.equal(renderer.info.memory.textures, 3);
+  // Aliases sharing a WebGL upload key own one image until the final
+  // release. Changing a sampler and requesting it splits the storage.
+  const alias = material.map = map.clone();
+  await draw(second, b);
+  assert.equal(renderer.info.memory.textures, 3);
+  alias.wrapS = GL.RepeatWrapping; alias.needsUpdate = true;
+  await draw(second, b);
+  assert.equal(renderer.info.memory.textures, 4);
+  map.dispose();
+  assert.equal(renderer.info.memory.textures, 3);
+  alias.dispose();
+  assert.equal(renderer.info.memory.textures, 2);
+});
+
+for(const [webgl,studio] of [[true,true],[false,true],[true,false]])
+test(`${studio?'Studio':'Parity'} keeps queued ${webgl?'WebGL':'WebGPU'} texture lifetimes separate when dispose precedes upload`,async t=>{
   const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
-  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,studio?{visualPreset:'studio',forwardStudio:true}:{});
   const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
   t.after(()=>renderer.dispose());
   const camera=new TC.PerspectiveCamera(50,1,.1,20),scene=new TC.Scene();
@@ -1891,10 +1954,101 @@ test(`Studio keeps queued ${webgl?'WebGL':'WebGPU'} texture lifetimes separate w
   assert.equal(map._listeners.dispose.length,0);
 });
 
-for(const webgl of [true,false])
-test(`Studio shares published ${webgl?'WebGL':'WebGPU'} pixels with queued UVs after buffer transfer`,async t=>{
+test('WebGL geometry memory follows projection and disposal across queued scenes and targets', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC), device = recordingDevice();
+  const r = new Renderer({canvas: canvasFixture().canvas, device}), memory = r.info.memory;
+  t.after(() => r.dispose());
+  const camera = new TC.PerspectiveCamera(60, 1, .1, 10), first = new TC.Scene(), second = new TC.Scene();
+  camera.position.z = 3;
+  const a = new TC.BoxGeometry(), b = new TC.PlaneGeometry(), mat = new TC.MeshBasicMaterial();
+  const mesh = new TC.Mesh(b, mat.clone());
+  first.add(new TC.Mesh(a, mat), new TC.Mesh(a, mat));
+  second.add(mesh);
+  r.render(first, camera);
+  assert.equal(memory.geometries, 1, 'a shared source is live as soon as render returns');
+  const target = new TC.WebGLRenderTarget(8, 8);
+  r.setRenderTarget(target);
+  r.render(second, camera);
+  assert.equal(memory.geometries, 2);
+  a.dispose(); a.dispose();
+  assert.equal(memory.geometries, 1);
+  await r.waitForGPU();
+  assert.equal(memory.geometries, 1, 'retiring a private snapshot does not republish its source');
+  r.render(first, camera);
+  await r.waitForGPU();
+  assert.equal(memory.geometries, 2, 'reuse starts a fresh residency');
+  r.setRenderTarget(null); target.dispose();
+  const other = new Renderer({canvas: canvasFixture().canvas, device});
+  t.after(() => other.dispose());
+  other.render(first, camera);
+  await other.waitForGPU();
+  assert.equal(other.info.memory.geometries, 1);
+  a.dispose();
+  assert.deepEqual([memory.geometries, other.info.memory.geometries], [1, 0]);
+  b.dispose();
+  assert.equal(memory.geometries, 0);
+});
+
+test('WebGL geometry memory includes the shared sprite quad on mixed and sprite-only draws', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC);
+  const r = new Renderer({canvas: canvasFixture().canvas, device: recordingDevice()});
+  t.after(() => r.dispose());
+  const camera = new TC.PerspectiveCamera(60, 1, .1, 10), scene = new TC.Scene();
+  camera.position.z = 3;
+  const mesh = new TC.Mesh(new TC.PlaneGeometry(), new TC.MeshBasicMaterial());
+  const sprite = new TC.Sprite();
+  scene.add(mesh, sprite, new TC.Sprite());
+  r.render(scene, camera);
+  const accepted = r.info.memory.geometries;
+  const quad = r._pending[0].materialFrame.instanceFrame.objects.get(sprite);
+  sprite.center.set(0, .75);
+  await r.waitForGPU();
+  assert.deepEqual([accepted, r.info.memory.geometries], [2, 2]);
+  assert.deepEqual(quad.center.toArray(), [.5, .5]);
+  assert.deepEqual(sprite.center.toArray(), [0, .75]);
+  scene.remove(mesh);
+  mesh.geometry.dispose(); sprite.geometry.dispose();
+  r.render(scene, camera);
+  const reused = r.info.memory.geometries;
+  await r.waitForGPU();
+  assert.deepEqual([reused, r.info.memory.geometries], [1, 1]);
+});
+
+test('WebGL geometry memory counts projected inputs before material visibility and draw callbacks', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const r = new (createWebGLRendererClass(TC))({canvas: canvasFixture().canvas, device: recordingDevice()});
+  t.after(() => r.dispose());
+  const camera = new TC.PerspectiveCamera(60, 1, .1, 10), scene = new TC.Scene();
+  camera.position.z = 3;
+  const [shown, hidden, culled, masked, unpainted] = Array.from({length: 5}, () =>
+    new TC.Mesh(new TC.PlaneGeometry(), new TC.MeshBasicMaterial()));
+  hidden.visible = false;
+  culled.position.x = 20;
+  masked.layers.set(1);
+  unpainted.material.visible = false;
+  const observed = [];
+  shown.onBeforeRender = renderer => observed.push(renderer.info.memory.geometries);
+  scene.add(shown, hidden, culled, masked, unpainted);
+  await r.init();
+  await r.compileAsync(scene, camera);
+  assert.equal(r.info.memory.geometries, 0, 'compile does not project');
+  r.render(scene, camera);
+  await r.waitForGPU();
+  assert.deepEqual(observed, [2]);
+  culled.position.x = 0;
+  r.render(scene, camera);
+  await r.waitForGPU();
+  assert.deepEqual(observed, [2, 3]);
+  unpainted.geometry.dispose();
+  assert.equal(r.info.memory.geometries, 2);
+});
+
+for(const [webgl,studio] of [[true,true],[false,true],[true,false]])
+test(`${studio?'Studio':'Parity'} shares published ${webgl?'WebGL':'WebGPU'} pixels with queued UVs after buffer transfer`,async t=>{
   const TC=webgl?await import(pathToFileURL(path.join(root,'build/three.module.js'))):T;
-  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,{visualPreset:'studio',forwardStudio:true});
+  const Renderer=(webgl?createWebGLRendererClass:createWebGPURendererClass)(TC,studio?{visualPreset:'studio',forwardStudio:true}:{});
   const device=recordingDevice(),renderer=new Renderer({canvas:canvasFixture().canvas,device});
   t.after(()=>renderer.dispose());
   const camera=new TC.PerspectiveCamera(50,1,.1,20),scene=new TC.Scene();

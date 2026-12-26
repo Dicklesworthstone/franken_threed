@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
+import {RendererInspector} from '../../upstream/three.js/examples/jsm/inspector/RendererInspector.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
@@ -298,6 +299,72 @@ test('a queued compute group measures its actual kernels under the captured Insp
   assert.equal(f.device.computePasses.length, 1);
   assert.equal(f.querySets.length, 1);
   assert.equal(f.device.computePasses[0].timestampWrites.querySet, f.querySets[0]);
+});
+
+test('Inspector observes the converted scene and child output with their own queued GPU timestamps', async t => {
+  const {renderer: r, scene, camera} = fixture(t);
+  const inspector = new RendererInspector();
+  inspector.resolveTimestamp = () => {};
+  r.inspector = inspector;
+  r.outputColorSpace = T.SRGBColorSpace;
+  const passes = [], begin = r.backend.beginRender;
+  r.backend.beginRender = function (context, ...args) {
+    passes.push([inspector.currentRender, this.getTimestampUID(context), context.camera, context.renderTarget]);
+    return begin.call(this, context, ...args);
+  };
+  await r.init();
+  r.info.frame = 7;
+  inspector.begin();
+  let target, after;
+  scene.onBeforeRender = (renderer, root, view, value) => { target = value; };
+  scene.onAfterRender = () => { after = inspector.currentRender; };
+  r.render(scene, camera);
+  const [parent, output] = inspector.currentFrame.renders;
+  assert.ok(target?.isPostProcessingRenderTarget);
+  assert.equal(parent.renderTarget, target);
+  assert.equal(parent.scene, scene);
+  assert.equal(parent.camera, camera);
+  assert.equal(after, parent);
+  assert.equal(output.scene.isQuadMesh, true);
+  assert.equal(output.camera, output.scene.camera);
+  assert.equal(output.name, 'Output Color Transform');
+  assert.equal(output.renderTarget, null);
+  assert.equal(output.parent, parent);
+  assert.deepEqual(parent.children, [output]);
+  assert.notEqual(parent.uid, output.uid);
+  assert.equal(inspector.currentRender, null);
+  inspector.finish();
+  assert.equal(await r.resolveTimestampsAsync(), .5);
+  for (const record of [parent, output]) {
+    const pass = passes.find(([accepted]) => accepted === record);
+    assert.ok(pass, record.name);
+    assert.equal(pass[1], record.uid);
+    assert.equal(pass[2], record.camera);
+    assert.equal(pass[3], record.renderTarget);
+    assert.equal(r.backend.getTimestamp(record.uid), .25);
+  }
+  assert.equal(inspector.currentRender, null);
+});
+
+test('Studio exposes the logical output quad without inventing a second native timestamp', async t => {
+  const {renderer: r, scene, camera} = fixture(t, {adaptive: true});
+  r.outputColorSpace = T.SRGBColorSpace;
+  r.inspector = new RendererInspector();
+  r.inspector.resolveTimestamp = () => {};
+  await r.init();
+  r.inspector.begin();
+  let target;
+  scene.onBeforeRender = (renderer, root, view, value) => { target = value; };
+  r.render(scene, camera);
+  const [parent, output] = r.inspector.currentFrame.renders;
+  assert.ok(target?.isPostProcessingRenderTarget);
+  assert.equal(parent.renderTarget, target);
+  assert.equal(output.parent, parent);
+  assert.equal(output.scene.isQuadMesh, true);
+  assert.equal(output.renderTarget, null);
+  await r.resolveTimestampsAsync();
+  assert.equal(r.backend.hasTimestampQuery(parent.uid), true);
+  assert.equal(r.backend.hasTimestampQuery(output.uid), false);
 });
 
 test('queued CanvasTarget switches preserve separate call timestamps in one logical frame', async t => {

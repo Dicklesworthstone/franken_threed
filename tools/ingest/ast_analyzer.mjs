@@ -939,6 +939,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const GUI_CTOR = 1n << 41n, GUI_NAMESPACE = 1n << 42n;
   const CSS_RENDERER_CTOR = 1n << 43n, CSS_RENDERER_NAMESPACE = 1n << 44n;
   const INSPECTOR_GROUP = 1n << 45n;
+  // These aliases alone never expose the renderer. A WebGL upload hook
+  // can synchronously release the source image before render() returns.
+  const IMAGE_CTOR = 1n << 46n, IMAGE_TEXTURE = 1n << 47n;
+  const imageConstructors = new Set(["Texture", "CanvasTexture", "CubeTexture", "VideoTexture", "VideoFrameTexture", "HTMLTexture"]);
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
@@ -968,6 +972,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const scopes = new WeakMap(), enclosing = new WeakMap(), parents = new WeakMap();
   const nodes = [], globals = new Map(), escapes = [], reported = new WeakSet();
   const ctorKind = name => name === "WebGLRenderer" ? WEBGL : name === "WebGPURenderer" ? WEBGPU : 0n;
+  const trackedKind = name => imageConstructors.has(name) ? IMAGE_CTOR : ctorKind(name);
   const declare = (scope, names) => {
     if (!scopes.has(scope)) scopes.set(scope, new Map());
     const bindings = scopes.get(scope);
@@ -1003,7 +1008,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (role === "pure-loader") cell.pureLoader = true;
           if ((role === "SunLight" || role === "SunLightNode") && spec.imported.name === role) cell.sunImport = role;
           cell.consumerSource = consumerKind(role);
-          cell.kind |= ctorKind(spec.imported.name ?? spec.imported.value) | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
+          cell.kind |= trackedKind(spec.imported.name ?? spec.imported.value) | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
         } else if (spec.type === "ImportDefaultSpecifier") {
           const role = consumerContract?.bindings.get(spec.local.name);
           if (role === "gui") scopes.get(ast).get(spec.local.name).consumerSource = GUI_CTOR;
@@ -1044,7 +1049,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       const found = scopes.get(chain[index])?.get(node.name);
       if (found) return found;
     }
-    if (!globals.has(node.name)) globals.set(node.name, {kind: ctorKind(node.name), consumerSource: 0n, local: false});
+    if (!globals.has(node.name)) globals.set(node.name, {kind: trackedKind(node.name), consumerSource: 0n, local: false});
     return globals.get(node.name);
   };
   const report = (node, reason) => {
@@ -1055,7 +1060,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   };
   const propertyKind = (object, names) => {
     if (!names) return 0n;
-    let result = names.reduce((kind, name) => kind | ctorKind(name), 0n);
+    let result = names.reduce((kind, name) => kind | trackedKind(name), 0n);
     if (object & ORBIT_NAMESPACE && names.includes("OrbitControls")) result |= ORBIT_CTOR;
     if (object & FIRST_PERSON_NAMESPACE && names.includes("FirstPersonControls")) result |= FIRST_PERSON_CTOR;
     if (object & MAP_NAMESPACE && names.includes("MapControls")) result |= MAP_CTOR;
@@ -1226,6 +1231,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       case "NewExpression": {
         const constructor = child(node.callee);
         value = (constructor & CONSTRUCTOR ? RENDERER : 0n) | (constructor & CONTROL_CONSTRUCTORS ? CONTROLS : 0n) |
+          (constructor & IMAGE_CTOR ? IMAGE_TEXTURE : 0n) |
           (constructor & COMPOSER_CTOR ? COMPOSER : 0n) | (constructor & PASS_CTOR ? PASS : 0n) |
           (constructor & GPGPU_CTOR ? GPGPU : 0n) | (constructor & INSPECTOR_CTOR ? INSPECTOR : 0n) |
           (constructor & PIPELINE_CTOR ? PIPELINE : 0n) | (constructor & PMREM_CTOR ? PMREM : 0n) |
@@ -1246,6 +1252,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         const callee = node.callee;
         const helper = localHelper(node);
         if (closedHelpers.has(helper)) value |= helperReturns.get(helper).reduce((bits, result) => bits | child(result), 0n);
+        if (callee.type === "MemberExpression" && child(callee.object) & IMAGE_TEXTURE &&
+            staticPropertyNames(callee)?.includes("clone")) value |= IMAGE_TEXTURE;
         if (callee.type === "MemberExpression" && child(callee.object) & DOM &&
             staticPropertyNames(callee)?.every(name => ["createElement", "createElementNS", "getElementById", "querySelector"].includes(name))) value = DOM;
         // init() resolves to its renderer. The promise itself can publish that
@@ -2731,7 +2739,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     "clearColor", "clearDepth", "clearStencil", "setRenderTarget", "getRenderTarget", "getActiveCubeFace",
     "getActiveMipmapLevel", "setViewport", "getViewport", "setScissor", "getScissor", "setScissorTest",
     "getScissorTest", "setOpaqueSort", "setTransparentSort", "readRenderTargetPixelsAsync",
-    "copyTextureToTexture", "copyFramebufferToTexture", "initTexture", "initTextureAsync", "initRenderTarget", "hasFeature",
+    "copyTextureToTexture", "copyFramebufferToTexture", "initRenderTarget", "hasFeature",
     "hasFeatureAsync", "hasInitialized", "getMaxAnisotropy", "clearAsync", "clearColorAsync",
     "clearDepthAsync", "clearStencilAsync", "getClearDepth", "setClearDepth", "getClearStencil",
     // getCanvasTarget() exposes the owned canvas through its domElement and
@@ -2744,10 +2752,15 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // WebGL method exposes an actual GL state-cache boundary and must retain
   // that renderer. Do not discharge a mixed or unproved receiver by name.
   const nativeMethods = new Set(["resetState", "getColorBufferType", "compileComputeAsync", "getArrayBufferAsync",
-    "copyStorageBufferToRenderTargetAsync", "resolveTimestampsAsync", "hasCompatibility", "isOccluded"]);
+    "copyStorageBufferToRenderTargetAsync", "resolveTimestampsAsync", "hasCompatibility", "isOccluded",
+    "initTexture", "initTextureAsync"]);
+  // WebGL initTexture can synchronously upload before the first draw. Its
+  // callbacks and later draws must share that exact texture residency.
   const admittedRendererMethod = (receiver, name) => publicMethods.has(name) ||
-    nativeMethods.has(name) && closedConsumerValue(receiver, WEBGPU);
+    nativeMethods.has(name) && (name === "initTexture" || name === "initTextureAsync"
+      ? isDirectWebGPURenderer(receiver) : closedConsumerValue(receiver, WEBGPU));
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);
+  const mayUseWebGL = !hasRenderer || nodes.some(node => node.type === "NewExpression" && kind(node.callee) & WEBGL);
   const closedReturn = (node, visiting = new Set(), depth = 0) => {
     if (!node || depth > 64) return false;
     const visit = value => closedReturn(value, visiting, depth + 1);
@@ -3022,6 +3035,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           report(node, "opaque-call-argument");
       }
     } else if (node.type === "AssignmentExpression") {
+      if (mayUseWebGL && node.left.type === "MemberExpression" && kind(node.left.object) & IMAGE_TEXTURE &&
+          !(node.right.type === "Literal" && node.right.value === null) &&
+          (staticPropertyNames(node.left)?.includes("onUpdate") ?? true))
+        report(node, "webgl-image-upload-callback");
       if (kind(node.right) & RESOURCE &&
           (node.left.type !== "Identifier" || !binding(node.left).local) && !inspectorAttachment(node) && !isClosedRecordStore(node)) report(node, "external-store");
       if (node.left.type === "MemberExpression" && kind(node.left.object) & RENDERER &&

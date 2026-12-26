@@ -31,6 +31,50 @@ test('texture initialization and its retained async alias admit native renderer 
   }
 });
 
+test('texture preloads keep synchronous WebGL semantics unless the receiver is purely WebGPU', () => {
+  const contract = {bindings: new Map([['WebGPURenderer', 'webgpu'], ['WebGLRenderer', 'webgl']])};
+  const check = (code, imports) => decision(analyzeModuleAst(`
+    import {WebGPURenderer} from 'three/webgpu';
+    import {WebGLRenderer} from 'three';
+    ${code}`, moduleUrl, {}, imports)).route;
+  for (const imports of [null, contract]) {
+    assert.equal(check('const gl = new WebGLRenderer(); gl.render(scene, camera);', imports), 'general-webgpu');
+    for (const code of [
+      'const gl = new WebGLRenderer(); gl.initTexture(map);',
+      'const gl = new WebGLRenderer(), alias = gl; alias?.["init" + "Texture"](map);',
+      'const gl = new WebGLRenderer(); const init = gl.initTexture; init.call(gl, map);',
+      'const r = flag ? new WebGPURenderer() : new WebGLRenderer(); r.initTexture(map);',
+      'const r = new WebGLRenderer(); r.initTextureAsync?.(map);',
+      'const r = new WebGPURenderer(); r.initTexture = custom; r.initTexture(map);',
+    ]) assert.equal(check(code, imports), 'exact-backend', code);
+    for (const name of ['initTexture', 'initTextureAsync'])
+      assert.equal(check(`const r = new WebGPURenderer(), alias = r; alias.${name}(map);`, imports), 'general-webgpu');
+  }
+});
+
+test('WebGL image uploads with synchronous callbacks retain the source renderer from construction', () => {
+  const check = (body, ctor = 'WebGLRenderer') => analyzeModuleAst(`
+    import * as T from 'three';
+    import {CanvasTexture as ImageMap} from 'three';
+    const renderer = new T.${ctor}();
+    ${body}
+    renderer.render(scene, camera);
+  `, moduleUrl);
+  for (const body of [
+    'const image = new T.CanvasTexture(bitmap); image.onUpdate = texture => texture.image.close();',
+    'const image = new ImageMap(canvas), alias = image; alias["on" + "Update"] = callback;',
+    'const Make = T.Texture; const image = new Make(bitmap); image.clone().onUpdate = callback;',
+    'const image = flag ? new T.VideoTexture(video) : other; image.onUpdate = callback;',
+  ]) {
+    const result = check(body);
+    assert.equal(decision(result).route, 'exact-backend', body);
+    assert.ok(result.routingFacts.escapes.some(e => e.reason === 'webgl-image-upload-callback'));
+  }
+  assert.equal(decision(check('const image = new ImageMap(bitmap); image.needsUpdate = true;')).route, 'general-webgpu');
+  assert.equal(decision(check('const image = new T.Texture(); image.onUpdate = null; widget.onUpdate = callback;')).route, 'general-webgpu');
+  assert.equal(decision(check('new T.CanvasTexture(bitmap).onUpdate = callback;', 'WebGPURenderer')).route, 'general-webgpu');
+});
+
 for (const [method, args] of [
   ['copyStorageBufferToRenderTargetAsync', 'data, target'],
   ['hasCompatibility', "'depthTextureCompare'"],

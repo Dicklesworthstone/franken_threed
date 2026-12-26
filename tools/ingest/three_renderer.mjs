@@ -206,7 +206,7 @@ function inspectorStub() {
 // A queued draw can predate both disposal and its first GPU allocation.
 // Forget its pixels immediately for new requests, but keep the accepted
 // upload alive until the last draw of that lifetime has been submitted.
-function studioTextureHistory() {
+function rendererTextureHistory() {
   const watches = new WeakMap(), refs = new Set(), pending = new WeakMap();
   const collected = new FinalizationRegistry(lifetime => {
     refs.delete(lifetime.ref);
@@ -399,6 +399,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
   if (foldFlatAmbient !== undefined && typeof foldFlatAmbient !== 'boolean') fail('OPTIONS', 'Expected boolean foldFlatAmbient');
   const resolvedVisualPreset = resolveVisualPreset(visualPreset);
   const forwardStudio = classOptions.forwardStudio === true && resolvedVisualPreset.name === 'studio';
+  const sharedWebGLMaps = webgl && resolvedVisualPreset.isParity;
   // Ordinary builds skip light that scatters inside skin, wax and leaves. A portrait asks for it, or
   // only for the light that comes 'through' from behind if it spreads the light in front by itself.
   const scatterThrough = classOptions.skinScattering === 'through';
@@ -804,8 +805,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             const surfaceLight = room ? createSurfaceLight(device,room,owner._roomMaps,owner._roomSkies,owner._roomShapes) : null;
             // A second scene can use the same Texture without asking Three
             // to publish new pixels. Only the renderer owns that history.
-            const textureState = enhance && forwardStudio && sourceScene ? owner._studioTextures.textures : undefined;
-            if (textureState) textureState.rememberEmitter ??=
+            const textureState = sourceScene && (sharedWebGLMaps || enhance && forwardStudio)
+              ? owner._textureHistory.textures : undefined;
+            if (textureState && forwardStudio) textureState.rememberEmitter ??=
               rememberPanelEmission.bind(null, owner._roomMaps, owner._roomShapes, owner._shaderEncodedOutput);
             let bridge;
             try { bridge = await createGpuThreeScene(device, scene, {
@@ -817,6 +819,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               // Source renderers have no texture budget: bound residency by a
               // device-scale default (1 GiB) rather than the bridge's 128 MiB.
               textureState, texture: {maxTextureBytes: 1024 * 1024 * 1024,
+                ...(sharedWebGLMaps && textureState ? {maxTextures: Math.min(65536, Math.max(256, maxBindings))} : {}),
                 ...(!enhance ? {} : {
                   minAnisotropy: resolvedVisualPreset.textures.minAnisotropy,
                   visualConditioning: true,
@@ -1266,11 +1269,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._occlusionObjects = new WeakSet();
       this._nodeCaptureBytes = 0;
       this._materialCaptureValues = 0;
-      if (forwardStudio) {
-        const history = this._studioTextures = studioTextureHistory();
-        this._roomShapes = history.shapes;
-        this._roomMaps = history.maps;
-        this._roomSkies = history.skies;
+      if (forwardStudio || sharedWebGLMaps) {
+        const history = this._textureHistory = rendererTextureHistory();
+        if (sharedWebGLMaps) history.textures.webglInfo = this.info;
+        if (forwardStudio) {
+          this._roomShapes = history.shapes;
+          this._roomMaps = history.maps;
+          this._roomSkies = history.skies;
+        }
         this._pendingDataMaps = history.pending;
         this._dataMapBytes = 0;
       }
@@ -1812,8 +1818,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       dispose(() => this._canvases.dispose());
       dispose(() => this._rustUniformOwner?.dispose());
       this._wanted.clear();
-      dispose(() => this._studioTextures?.dispose());
-      this._studioTextures = null;
+      dispose(() => this._textureHistory?.dispose());
+      this._textureHistory = null;
       this._roomShapes = null;
       this._roomMaps = null;
       this._roomSkies = null;
@@ -2768,15 +2774,35 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // that survive group, geometry and instance range selection.
       if (!this._shaderEncodedOutput) this.info.render.calls++;
       this.info.render.frameCalls++;
+      // The Inspector, source hooks and queued work must all observe the
+      // same attachment, including the private linear input to _renderOutput.
+      const frameBuffer = !this._shaderEncodedOutput && this.needsFrameBufferTarget
+        ? this._getNativeFrameBufferTarget() : null;
+      return this._inspectRender(scene, camera, frameBuffer ?? this._renderTarget ?? this._outputRenderTarget,
+        () => this._renderFrame(scene, camera, null, frameBuffer), frameBuffer !== null);
+    }
+    _inspectRender(scene, camera, renderTarget, run, selectInput = false) {
       // Source timestamp UID shape `<call id>:f<frame>` (Inspector groups by call id).
       const uid = `render:${++this._renderUid}:f${this.info.frame}`, previousTimestamp = this._timestampScope,
         previousOperations = this._operationScope;
-      const timestamp = this._timestamps.begin('render', uid);
-      this._inspector.beginRender(uid, scene, camera, this._renderTarget);
-      this._timestampScope = timestamp;
-      this._operationScope = this._backend._capture({camera, renderTarget: this._renderTarget});
-      try { return this._renderFrame(scene, camera); }
-      finally { this._timestampScope = previousTimestamp; this._operationScope = previousOperations; this._inspector.finishRender(uid); }
+      const context = {camera, renderTarget};
+      const timestamp = this._timestamps.begin('render', uid, context);
+      if (selectInput) {
+        // r186 selects the linear input before calling the Inspector. Capture
+        // still needs the original output selector to plan all output layers.
+        const target = this._renderTarget, face = this._activeCubeFace, mip = this._activeMipmapLevel;
+        this._renderTarget = renderTarget; this._activeCubeFace = this._activeMipmapLevel = 0;
+        try { this._inspector.beginRender(uid, scene, camera, renderTarget); }
+        finally { this._renderTarget = target; this._activeCubeFace = face; this._activeMipmapLevel = mip; }
+      } else this._inspector.beginRender(uid, scene, camera, renderTarget);
+      try {
+        this._timestampScope = timestamp;
+        this._operationScope = this._backend._capture(context);
+        return run();
+      } finally {
+        this._timestampScope = previousTimestamp; this._operationScope = previousOperations;
+        this._inspector.finishRender(uid);
+      }
     }
     // A warm draw can still queue on a new binding. Its lighting must
     // retain the same off-camera inputs as a cold capture.
@@ -2808,8 +2834,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       };
     }
     _makeRequest(scene, camera, clearOnly = null, captureCameras = true, sourceTarget = this._renderTarget,
-      sceneLifecycle = null, sourceCanvasOutput = false) {
-      const target = this._renderTarget, mipLevel = this._activeMipmapLevel, face = this._activeCubeFace, mrt = this._mrt;
+      sceneLifecycle = null, sourceCanvasOutput = false, target = this._renderTarget) {
+      const mipLevel = this._activeMipmapLevel, face = this._activeCubeFace, mrt = this._mrt;
       const renderId = this.info.calls;
       const previousNativeRenderDepth = this._nativeRenderDepth;
       const nativeRender = !this._shaderEncodedOutput && !clearOnly && captureCameras;
@@ -3179,7 +3205,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // the public selector. The owned canvas still submits through its session.
       let callbackTarget = target;
       if (target === null && this.needsFrameBufferTarget && typeof THREE.Renderer?.prototype?._getFrameBufferTarget === 'function') {
-        callbackTarget = this._getNativeFrameBufferTarget();
+        callbackTarget = lifecycle.visualTarget ?? this._getNativeFrameBufferTarget();
         lifecycle.visualTarget = callbackTarget;
         if (!compilation) {
           lifecycle.outputSelection = {target: sourceTarget, face: this._activeCubeFace, mip: this._activeMipmapLevel};
@@ -3249,15 +3275,17 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // actual native draw count. Source onAfterRender observes both calls.
       const quad = this._outputQuad(target);
       this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
-      // QuadMesh shares its geometry with application-created quads. Only
-      // position has a source upload here. No GPU draw holds this view.
-      this._getNodeBundles().captureGeometry(quad.geometry, null, this.info.calls, [{name: 'position'}]).release();
-      this.info.update(quad, quad.geometry.attributes.position.count, 1);
+      this._inspectRender(quad, quad.camera, null, () => {
+        // QuadMesh shares its geometry with application-created quads. Only
+        // position has a source upload here. No GPU draw holds this view.
+        this._getNodeBundles().captureGeometry(quad.geometry, null, this.info.calls, [{name: 'position'}]).release();
+        this.info.update(quad, quad.geometry.attributes.position.count, 1);
+      });
     }
-    _renderFrame(scene, camera, clearOnly = null) {
+    _renderFrame(scene, camera, clearOnly = null, frameBuffer = null) {
       const capture = () => {
         const lifecycle = clearOnly ? null : this._sceneLifecycle(scene, camera);
-        const requests = this._makeOutputRequests(scene, camera, clearOnly, true, lifecycle);
+        const requests = this._makeOutputRequests(scene, camera, clearOnly, true, lifecycle, frameBuffer);
         if (lifecycle) lifecycle.lastRequest = requests.at(-1);
         for (let i = 0; i < requests.length; i++) {
           try { this._dispatchRequest(requests[i]); }
@@ -3345,13 +3373,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           ? this._targets.withNativePassResize(previous, width, height, construct) : construct();
       } finally { if (cache) cache.resizing = false; }
     }
-    _makeOutputRequests(scene, camera, clearOnly = null, captureCameras = true, sceneLifecycle = null) {
+    _makeOutputRequests(scene, camera, clearOnly = null, captureCameras = true, sceneLifecycle = null, frameBuffer = null) {
       if (this._shaderEncodedOutput || !this._outputRenderTarget && !this.needsFrameBufferTarget)
         return [this._makeRequest(scene, camera, clearOnly, captureCameras, this._renderTarget, sceneLifecycle)];
       if (this._usesVisualPipelineCanvas()) {
         // Direct meshes and clear() have no scene hooks to publish these
         // objects. A compile registers its images but never draws the quad.
-        const target = !sceneLifecycle && this._getNativeFrameBufferTarget();
+        if (sceneLifecycle) sceneLifecycle.visualTarget = frameBuffer;
+        const target = !sceneLifecycle && (frameBuffer ?? this._getNativeFrameBufferTarget());
         if (target) this._targets.updateSourceTextures(this._targets.capture(target));
         const request = this._makeRequest(scene, camera, clearOnly, captureCameras, null, sceneLifecycle);
         if (target && captureCameras) this._finishVisualOutput(target);
@@ -3396,7 +3425,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           this._renderTarget = outputTarget;
           requests.push(this._makeRequest(scene, camera, clearOnly, captureCameras, previousTarget, sceneLifecycle));
         } else {
-          const internal = this._getNativeFrameBufferTarget();
+          const internal = frameBuffer ?? this._getNativeFrameBufferTarget();
           this._renderTarget = internal; this._activeCubeFace = 0; this._activeMipmapLevel = 0;
           if (sceneLifecycle && captureCameras && !clearOnly) sceneLifecycle.outputSelection = {
             target: outputTarget, face: previousFace, mip: previousMip,
@@ -3405,7 +3434,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           // Source resets its public selector before callbacks, but its saved
           // render context still writes the selected private array layer.
           input.face = previousFace; input.sourceFace = 0; requests.push(input);
-          this._renderTarget = outputTarget; this._activeCubeFace = previousFace; this._activeMipmapLevel = previousMip;
+          // clear() keeps the public selector null even when the backend
+          // writes to a custom default output.
+          this._renderTarget = clearOnly ? previousTarget : outputTarget;
+          this._activeCubeFace = previousFace; this._activeMipmapLevel = previousMip;
           outputState = {autoClear: this.autoClear, xrEnabled: this.xr.enabled};
           this.autoClear = false; this.xr.enabled = false;
           // Source _renderOutputLayers converts every private array layer,
@@ -3419,16 +3451,20 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               if (this._initialized) normalizeNativeShadowMap(this);
               this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
             }
-            const releaseOutputQuad = this._retainOutputQuad(quad);
-            let output;
-            try { output = this._makeRequest(quad, quad.camera, null, captureCameras,
-              clearOnly ? previousTarget : outputTarget, null, outputTarget === null); }
-            catch (error) { releaseOutputQuad(); throw error; }
-            output.releaseOutputQuad = releaseOutputQuad;
-            this._outputQuadLeases.get(quad).destinations.add(output.destination);
-            output.outputTransform = {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
-              outputColorSpace: this.outputColorSpace};
-            requests.push(output);
+            const captureOutput = () => {
+              const releaseOutputQuad = this._retainOutputQuad(quad);
+              let output;
+              try { output = this._makeRequest(quad, quad.camera, null, captureCameras,
+                this._renderTarget, null, outputTarget === null, outputTarget); }
+              catch (error) { releaseOutputQuad(); throw error; }
+              output.releaseOutputQuad = releaseOutputQuad;
+              requests.push(output);
+              this._outputQuadLeases.get(quad).destinations.add(output.destination);
+              output.outputTransform = {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
+                outputColorSpace: this.outputColorSpace};
+            };
+            if (captureCameras) this._inspectRender(quad, quad.camera, outputTarget, captureOutput);
+            else captureOutput();
           }
         }
         for (const request of requests) request.outputPass = true;
@@ -4078,7 +4114,6 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         const memory = this.info.memory;
         memory.renderTargets = this._shaderEncodedOutput ? this._targets.size : this._targets.initializedCount;
         if (this._shaderEncodedOutput) {
-          memory.geometries = d.geometryCount;
           memory.attributesSize = d.geometryBytes + d.instanceBytes + d.deformationBytes;
           memory.uniformBuffersSize = d.rendererBytes;
           memory.total = memory.attributesSize + memory.uniformBuffersSize + this._targets.allocatedBytes + memory.readbackBuffersSize +
@@ -4104,15 +4139,17 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       try { await Promise.race([stopped, ready]); }
       finally { release?.(); signal.removeEventListener('abort', abort); }
     }
-    _captureStudioTextures(request) {
+    _captureTextureInputs(request) {
       const frame = request.materialFrame;
-      if (!this._roomMaps || !frame || request.destination !== this || request.overrideMaterial ||
+      if (!this._textureHistory || !frame || request.overrideMaterial ||
           !request.scene.isScene || !frame.instanceFrame && !request.nodeFrame) return;
-      if (this._shaderEncodedOutput ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
-        : !this._usesVisualPipelineCanvas()) return;
+      if (forwardStudio && (request.destination !== this || (this._shaderEncodedOutput
+        ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))
+        : !this._usesVisualPipelineCanvas()))) return;
       const inputs = captureThreeDataMaps(THREE, frame, request.nodeFrame, this._pendingDataMaps,
         (sceneLimits.texture?.maxTextureBytes ?? 1024 * 1024 * 1024) - this._dataMapBytes, this._shaderEncodedOutput,
-        this._studioTextures.textures.owner?.publishedMapSource);
+        this._textureHistory.textures.owner?.publishedMapSource);
+      if (sharedWebGLMaps) return this._retainDataMaps(request, inputs);
       const background = request.backgroundState, sky = background?.background;
       let profile = background?.roomProfile;
       if (profile === undefined) profile = this._dispatcher?.entry(request.scene)?.room ?? undefined;
@@ -4138,12 +4175,26 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       }
       if (frame.mapLifetimes) {
         for (const material of frame.mapLifetimes.keys())
-          frame.mapLifetimes.set(material, this._studioTextures.watch(material));
+          frame.mapLifetimes.set(material, this._textureHistory.watch(material));
       }
+      this._retainDataMaps(request, inputs);
+      if (captured) {
+        for (const [texture, {record}] of captured.masks)
+          if (record) this._roomMaps.set(texture, record);
+        frame.roomMasks = captured.masks;
+        for (const [texture, binding] of captured.masks) {
+          if (binding.record?.storage) binding.record = this._roomMaps.get(texture);
+          if (binding.record?.pixels) {
+            if (binding.record.pending++ === 0) this._nodeCaptureBytes += binding.record.pixels.byteLength;
+          } else binding.record = null;
+        }
+      }
+    }
+    _retainDataMaps(request, inputs) {
       if (inputs) {
         for (const [texture, {publication}] of inputs)
-          publication.lifetime ??= this._studioTextures.watch(texture);
-        frame.dataMaps = inputs;
+          publication.lifetime ??= this._textureHistory.watch(texture);
+        request.materialFrame.dataMaps = inputs;
         if (request.programFrame) request.programFrame.dataMaps = inputs;
         for (const [texture, {publication}] of inputs) {
           publication.lifetime.pending++;
@@ -4177,17 +4228,6 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             publication.input.data = publication.bitmap = bitmap;
           });
           publication.ready.catch(() => {}); // The renderer can retire before delivery.
-        }
-      }
-      if (captured) {
-        for (const [texture, {record}] of captured.masks)
-          if (record) this._roomMaps.set(texture, record);
-        frame.roomMasks = captured.masks;
-        for (const [texture, binding] of captured.masks) {
-          if (binding.record?.storage) binding.record = this._roomMaps.get(texture);
-          if (binding.record?.pixels) {
-            if (binding.record.pending++ === 0) this._nodeCaptureBytes += binding.record.pixels.byteLength;
-          } else binding.record = null;
         }
       }
     }
@@ -4244,7 +4284,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           this._pending.filter(request => !request.gpuWait).length >= maxPendingRenders)
         fail('LIMIT', 'Too many render operations are waiting for preparation');
       // A rejected frame cannot publish a new lighting texture version.
-      this._captureStudioTextures(request);
+      this._captureTextureInputs(request);
       if (request.destination === this && request.canvasFrameToken) request.canvasFrameToken.pending++;
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
@@ -4475,7 +4515,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               request.matricesUpdated = true;
             }
             request.materialFrame = this._captureMaterialFrame(request);
-            this._captureStudioTextures(request);
+            this._captureTextureInputs(request);
             this._restoreSceneLifecycle(request.sceneLifecycle);
             this._nativeRenderDepth = previousNativeRenderDepth;
             pendingAfterCapture = this._pending.length;
@@ -4985,6 +5025,20 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
         ...(powerPreference === 'default' ? {} : {powerPreference})});
       this.isWebGPURenderer = false;
       this.isWebGLRenderer = true;
+      // WebGLGeometries counts projected public sources once per renderer,
+      // independently of scene caches, program variants and queued views.
+      const geometries = new WeakSet(), memory = this.info.memory;
+      const releaseGeometry = ({target}) => {
+        if (!geometries.delete(target)) return;
+        target.removeEventListener('dispose', releaseGeometry);
+        memory.geometries--;
+      };
+      this._passInstances.history.projectGeometry = geometry => {
+        if (geometries.has(geometry)) return;
+        geometries.add(geometry);
+        geometry.addEventListener('dispose', releaseGeometry);
+        memory.geometries++;
+      };
       Object.defineProperty(this, '_webglConstructorStencil', {value: !!this.stencil});
       delete this.library; // WebGLRenderer has no node library.
       this.premultipliedAlpha = premultipliedAlpha;

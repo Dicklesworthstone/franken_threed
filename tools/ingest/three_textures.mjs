@@ -768,7 +768,7 @@ function textureInspector(T,{
 export function createGpuThreeTextures(device,{
   three:T,maxTextureBytes=128*1024*1024,maxTextures=256,maxPixels=16*1024*1024,label='f3d-three-textures',
   imageSnapshots=null,mediaSnapshots=null,nativeTargetDescriptors=null,nativeCube=false,nativeMedia=false,webglVersioning=false,minAnisotropy=1,
-  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,webgpuMaps=false,watchMap=null,
+  visualConditioning=false,conditioningHints=null,roughnessSources=null,cutoutSources=null,queuedDataMap=null,webgpuMaps=false,watchMap=null,webglInfo=null,
 }={}) {
   if(T?.REVISION!=='186'||typeof T.Texture!=='function')fail('SOURCE','Supply the pinned r186 module');
   integer(maxTextureBytes,1,Number.MAX_SAFE_INTEGER,'texture budget');integer(maxTextures,1,65536,'texture capacity');
@@ -882,7 +882,7 @@ export function createGpuThreeTextures(device,{
     r.description=Object.freeze({...description,sampler:Object.freeze({...d.sampler})});
   }
   function live(){if(disposed)fail('DISPOSED','Texture owner is disposed');if(terminal)throw terminal;}
-  // Studio's lifetime holds only a WeakRef. A material can switch away
+  // The renderer's lifetime record holds a WeakRef. A material can switch away
   // and then back without publishing new pixels. Charge the resident
   // allocation until the last source owner releases it.
   const target=r=>r.texture??r.lifetime.ref.deref();
@@ -901,6 +901,7 @@ export function createGpuThreeTextures(device,{
       }
     }
     if(--r.resource.refs===0){const a=r.resource;if(!a.external)a.texture.destroy();textureBytes-=a.bytes;sources.get(a.source)?.delete(a.key);
+      if(webglInfo && a.memoryMap===webglInfo.memoryMap)webglInfo.memory.textures--;
       replaceShape(a,null);a.conditioned=null;
       if(sources.get(a.source)?.size===0)sources.delete(a.source);}}
   function release(){releaseDeviceLoss?.();releaseDeviceLoss=null;for(const r of residents)drop(target(r),r);
@@ -1724,6 +1725,12 @@ export function createGpuThreeTextures(device,{
             }
             catch(e){if(!d.externalTexture)texture.destroy();keys.delete(d.key);textureBytes=Math.max(0,textureBytes-d.bytes);throw e;}
             if(!d.externalTexture)stats.allocations++;
+            // WebGLInfo counts one image per Source and cache key, even
+            // when several public Texture objects share that allocation.
+            if(webglInfo && !d.externalTexture){
+              resource.memoryMap=webglInfo.memoryMap;
+              webglInfo.memory.textures++;
+            }
             created=true;
           }
           resource.refs++;drop(t);
@@ -1866,8 +1873,8 @@ export function createGpuThreeTextures(device,{
       if(group&&group.revision===state.version&&(lifetime?group.lifetime===lifetime:!group.lifetime?.retired))
         return group.objects.get(object)?.fields;
     },
-    // Only Studio's watched textures survive both a scene switch and a
-    // dispose that follows queue admission. A new lifetime must upload.
+    // Watched textures survive a scene switch. A disposal after queue
+    // admission keeps accepted reads alive but starts a new upload lifetime.
     publishedMapSource(t){
       const r=records.get(t);
       if(!disposed&&!terminal&&r?.lifetime&&!r.lifetime.retired&&r.version>0&&

@@ -296,6 +296,69 @@ test('geometry disposal separates queued generations and admits fresh versionles
   assert.equal(f.renderer._passInstances.pendingBytes, 0); assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
+test('queued WebGL vertex uploads release CPU arrays synchronously and preserve the accepted bytes', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {position, normal} = mesh.geometry.attributes;
+  const issued = [], source = position.array;
+  source[0] = -.75;
+  position.onUpload(function () { issued.push([this, f.renderer.info.memory.geometries]); this.array = null; });
+  normal.onUpload(function () { issued.push([this, f.renderer.info.memory.geometries]); this.array = null; });
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(issued, [[position, 1], [normal, 1]]);
+  assert.equal(position.array, null);
+  source.fill(7);
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  assert.equal(issued.length, 2);
+  assert.deepEqual(rigidPackets(f.device).map(({draw}) => {
+    const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(attribute => attribute.shaderLocation === 0));
+    return new Float32Array(draw.contents.get(draw.streams.get(slot)).buffer)[0];
+  }), [-.75, -.75, -.75]);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('a failed first WebGL vertex upload preserves preceding callbacks and retries only the failed stream', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {position, normal} = mesh.geometry.attributes;
+  const error = new Error('normal upload'), issued = [];
+  position.onUpload(function () { issued.push('position'); });
+  normal.onUpload(function () { issued.push('normal'); if (issued.length === 2) throw error; });
+  assert.throws(() => f.renderer.render(f.scene, f.camera), e => e === error);
+  assert.deepEqual(issued, ['position', 'normal']);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+  assert.equal(f.renderer._materialCaptureValues, 0);
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(issued, ['position', 'normal', 'normal']);
+  await drain(f.renderer);
+  assert.equal(rigidPackets(f.device).length, 1);
+});
+
+test('WebGL projection runs a nested upload draw before the outer scene and keeps per-source counts', async t => {
+  const f = await fixture(t), first = ordinaryMesh(f), nested = new T.Scene(), visits = [];
+  const add = (scene, label, x) => {
+    const mesh = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial());
+    mesh.position.x = x;
+    scene.add(mesh);
+    t.after(() => { mesh.geometry.dispose(); mesh.material.dispose(); });
+    mesh.geometry.attributes.position.onUpload(() => visits.push([label, f.renderer.info.memory.geometries]));
+    return mesh;
+  };
+  const inside = add(nested, 'nested', -.5), next = add(f.scene, 'next', .5);
+  first.geometry.attributes.position.onUpload(() => {
+    visits.push(['first', f.renderer.info.memory.geometries]);
+    f.renderer.render(nested, f.camera);
+    first.material.color.setRGB(.5, .25, .75);
+  });
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(visits, [['first', 1], ['nested', 2], ['next', 3]]);
+  first.material.color.setRGB(0, 0, 0);
+  await drain(f.renderer);
+  assert.equal(visits.length, 3);
+  assert.deepEqual(rigidPackets(f.device).map(({words}) => words.slice(0, 16)),
+    [inside, first, next].map(mesh => clipMatrix(f.camera, mesh)));
+  assert.deepEqual(rigidPackets(f.device)[1].words.slice(16, 19), [.5, .25, .75]);
+});
+
 test('an upload hook introduced during preparation keeps its original receiver and updated source bytes', async t => {
   const f = await fixture(t), mesh = ordinaryMesh(f), position = mesh.geometry.attributes.position;
   f.renderer.render(f.scene, f.camera);

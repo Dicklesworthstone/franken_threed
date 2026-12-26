@@ -116,6 +116,77 @@ test('Inspector render completion receives the UID of the accepted render', asyn
   await flush(f.renderer);
 });
 
+test('Inspector reports only executed output layers and preserves clear, compile and direct selectors', async t => {
+  const {renderer: r, scene, camera, device} = fixture(t);
+  device.limits.maxTextureArrayLayers = 256;
+  const target = new T.RenderTarget(8, 6, {depth: 3});
+  t.after(() => target.dispose());
+  r.inspector = new RendererInspector();
+  r.inspector.resolveTimestamp = () => {};
+  const selectors = [], begin = r.inspector.beginRender;
+  r.inspector.beginRender = function (...args) {
+    selectors.push([r.getRenderTarget(), r.getActiveCubeFace()]);
+    return begin.apply(this, args);
+  };
+  r.setOutputRenderTarget(target);
+  await r.init();
+  r.inspector.begin();
+  r.render(scene, camera);
+  const records = r.inspector.currentFrame.renders;
+  assert.equal(records.length, 1);
+  assert.equal(records[0].renderTarget, target);
+  assert.equal(selectors[0][0], null);
+  assert.equal(r.getRenderTarget(), null);
+  r.outputColorSpace = T.SRGBColorSpace;
+  await r.compileAsync(scene, camera);
+  assert.equal(records.length, 1);
+  r.clear();
+  assert.equal(records.length, 4);
+  assert.equal(r.getRenderTarget(), null);
+  r.render(scene, camera);
+  assert.equal(records.length, 8);
+  assert.equal(r.getRenderTarget(), target);
+  assert.ok(records[4].renderTarget.isPostProcessingRenderTarget);
+  assert.equal(selectors[4][0], records[4].renderTarget);
+  for (const i of [1, 2, 3, 5, 6, 7]) {
+    assert.equal(records[i].renderTarget, target);
+    assert.equal(selectors[i][0], i < 4 ? null : target);
+    assert.equal(selectors[i][1], i < 4 ? i - 1 : i - 5);
+    assert.equal(records[i].parent, i < 4 ? r.inspector.currentFrame : records[4]);
+    assert.equal(records[i].scene.isQuadMesh, true);
+  }
+  assert.equal(new Set(records.map(p => p.uid)).size, records.length);
+  await flush(r);
+});
+
+test('throwing output inspection unwinds both scopes and releases the failed capture', async t => {
+  const {renderer: r, scene, camera, device} = fixture(t);
+  r.outputColorSpace = T.SRGBColorSpace;
+  const inspector = new RendererInspector();
+  inspector.resolveTimestamp = () => {};
+  r.inspector = inspector;
+  await r.init();
+  inspector.begin();
+  const finish = inspector.finishRender;
+  inspector.finishRender = function (uid) {
+    const output = this.currentRender.scene.isQuadMesh;
+    finish.call(this, uid);
+    if (output) throw Error('output observation');
+  };
+  assert.throws(() => r.render(scene, camera), /output observation/);
+  assert.equal(inspector.currentContext, inspector.currentFrame);
+  assert.equal(r.getRenderTarget(), null);
+  assert.equal(r.autoClear, true);
+  assert.equal(device.passes.length, 0);
+  const quad = inspector.currentFrame.renders[1].scene;
+  assert.equal(r._outputQuadLeases.get(quad).references, 0);
+  inspector.finishRender = finish;
+  r.render(scene, camera);
+  await flush(r);
+  assert.equal(device.passes.length, 2);
+  assert.equal(inspector.currentContext, inspector.currentFrame);
+});
+
 for (const [kind, material] of [
   ['ordinary MeshToon', () => new T.MeshToonNodeMaterial()],
   ['authored node', () => new T.MeshBasicNodeMaterial({colorNode: T.TSL.vec3(.2, .4, .6)})],

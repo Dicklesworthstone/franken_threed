@@ -171,6 +171,10 @@ function ownerOf(attribute) { return attribute.isInterleavedBufferAttribute ? at
 const RELEASED = new WeakMap();
 // Recorded before the upload callback, which may release the array.
 const remember = (owner, array) => RELEASED.set(owner, {version: owner.version, length: array.length, byteLength: array.byteLength, witness: new array.constructor(0)});
+export function notifyWebGLAttributeUpload(owner, array) {
+  remember(owner, array);
+  owner.onUploadCallback();
+}
 function sourceArray(owner) {
   const array = owner?.array;
   if (array != null) { storage(array); return {array, kind: array, length: array.length, byteLength: array.byteLength, elementType: array.constructor}; }
@@ -1061,9 +1065,7 @@ function createResidency(device, geometry, {
             for (const {start, count} of ranges) {
               write(record, accepted, start, count === 0 ? accepted.length : start + count);
             }
-          }, () => {
-            remember(owner, array); owner.onUploadCallback();
-          }, record.historyRevision, writeSpan);
+          }, () => notifyWebGLAttributeUpload(owner, array), record.historyRevision, writeSpan);
           record.version = state.version; record.historyRevision = state.revision;
         } else if (fresh && !sky) {
           if (!imageResident) write(record, array, 0, array.length, true);
