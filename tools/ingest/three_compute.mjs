@@ -49,6 +49,7 @@ function createThreeCompute(renderer, three) {
       memory.readbackBuffers = count; memory.readbackBuffersSize = bytes;
     }});
   const programs = new Map(), initialized = new Set(), listeners = new Map(), building = new Set();
+  const uniformKeys = new WeakMap(), uniformVersions = new WeakMap();
   const captured = new WeakMap(), uploaded = new WeakMap(), payloads = new Set(), compiling = new Set();
   const uploadLayouts = new WeakMap();
   const readLeases = new WeakMap(), readResources = new WeakMap();
@@ -102,6 +103,7 @@ function createThreeCompute(renderer, three) {
   }
   function free(record) {
     if (!record.data) return;
+    if (record.pendingUniform) carryUniformRanges(record);
     gpu.releaseUpload(record.admission); record.admission = null;
     snapshotBytes -= record.charged; record.charged = 0; record.data = null; payloads.delete(record);
   }
@@ -123,8 +125,51 @@ function createThreeCompute(renderer, three) {
     const record = {key, proof, source: array, byteLength: array.byteLength, scalar: array.constructor,
       itemSize: key.itemSize, count: key.count, version, uniform, dynamic, data, charged, ranges, admission, refs: 0};
     snapshotBytes += charged; payloads.add(record);
-    if (!uniform) captured.set(key, record);
+    captured.set(key, record);
     return record;
+  }
+  function uniformRecord(binding, key, deferred, changed) {
+    // A false result refers to the last capture, which may still be in
+    // the FIFO, not the older GPU bytes.
+    const previous = captured.get(key);
+    if (changed === false && previous &&
+        (previous.data || uploaded.get(key) === previous && gpu.getBuffer(key))) return previous;
+    const source = binding.buffer;
+    const array = source instanceof ArrayBuffer ? new Uint8Array(source) : source;
+    // null means allocation without an upload. An empty range list on a
+    // changed buffer, in contrast, requests every word.
+    const ranges = changed === false ? null : [];
+    // r186 reuses the range objects and clears the list after binding.
+    // Capture by value and join neighbours only. CPU edits in gaps stay private.
+    if (ranges) for (const {start, count} of binding.updateRanges ?? []) {
+      const last = ranges.at(-1);
+      if (last && last.start + last.count === start) last.count += count;
+      else ranges.push({start, count});
+    }
+    const record = snapshot(key, array, ++uniformVersion, true, deferred, ranges);
+    if (previous && !previous.issued && previous.scalar === record.scalar &&
+        previous.byteLength === record.byteLength && ranges?.length !== 0) record.pendingUniform = previous;
+    return record;
+  }
+  function carryUniformRanges(record) {
+    // A synchronous write can throw after update() has advanced the source
+    // value cache. Resolve the predecessor at issuance, since an earlier
+    // queued dispatch may have succeeded in between. Never fill a gap.
+    const pending = record.pendingUniform;
+    record.pendingUniform = null;
+    if (pending.issued) return;
+    if (pending.pendingUniform) carryUniformRanges(pending);
+    if (!pending.ranges) return;
+    if (!record.ranges || !pending.ranges.length) record.ranges = pending.ranges;
+    else {
+      const combined = pending.ranges.concat(record.ranges).sort((a, b) => a.start - b.start);
+      record.ranges = [];
+      for (const {start, count} of combined) {
+        const last = record.ranges.at(-1);
+        if (last && start <= last.start + last.count) last.count = Math.max(last.count, start + count - last.start);
+        else record.ranges.push({start, count});
+      }
+    }
   }
   function deferUpload(record) {
     if (!record.data || record.charged) return;
@@ -136,6 +181,7 @@ function createThreeCompute(renderer, three) {
     snapshotBytes += charged;
   }
   function upload(record) {
+    if (record.pendingUniform) carryUniformRanges(record);
     const {key, version, uniform, ranges} = record;
     if (uploaded.get(key) === record) {
       const buffer = gpu.getBuffer(key);
@@ -143,6 +189,7 @@ function createThreeCompute(renderer, three) {
     }
     if (!record.data) fail('STALE', 'A consumed upload snapshot cannot recreate released storage');
     const buffer = gpu.upload(key, record.data, version, {uniform, ranges, admission: record.admission});
+    if (uniform) record.issued = true;
     uploaded.set(key, record);
     // Ranges are consumed at capture, where the source admits the update.
     // Deferred submission must not erase newer requests at the same version.
@@ -371,13 +418,33 @@ function createThreeCompute(renderer, three) {
       if (--value.record.refs === 0) free(value.record);
     },
   });
+  function retainUniforms(groups) {
+    // WGSLNodeBuilder can return the same binding to several kernels.
+    // The last live program ends the allocation generation. An older FIFO
+    // request may still need that generation until it submits.
+    const uniforms = new Map();
+    for (const group of groups) for (const binding of group.bindings) {
+      if (!binding.isUniformBuffer || uniforms.has(binding)) continue;
+      let key = uniformKeys.get(binding);
+      if (!key) uniformKeys.set(binding, key = {programs: 0, retained: 0});
+      key.programs++; key.retained++;
+      uniforms.set(binding, key);
+    }
+    return uniforms;
+  }
   function releaseUniforms(entry) {
-    for (const group of entry.groups) for (const binding of group.bindings)
-      if (binding.isUniformBuffer) { gpu.release(binding); uploaded.delete(binding); }
+    for (const key of entry.uniforms.values()) if (--key.retained === 0) gpu.release(key);
   }
   function forget(node) {
     const entry = programs.get(node);
-    if (entry) { entry.retired = true; if (!entry.uses) releaseUniforms(entry); }
+    if (entry) {
+      entry.retired = true;
+      for (const [binding, key] of entry.uniforms) if (--key.programs === 0) {
+        uniformKeys.delete(binding);
+        binding.release?.();
+      }
+      if (!entry.uses) releaseUniforms(entry);
+    }
     // Storage is renderer-owned, not owned by one kernel.
     programs.delete(node);
   }
@@ -432,6 +499,18 @@ function createThreeCompute(renderer, three) {
       binding.isSampledTexture || binding.isSampler
         ? textureLayout(binding) : null)));
   }
+  function matchesLayout({groups, bufferCounts, signature}) {
+    if (!bufferCounts) return textureSignature(groups) === signature;
+    // Auto-layout kernels need no texture descriptors. Check their shape
+    // and live binding kinds both before and after source update callbacks.
+    if (groups.length !== bufferCounts.length) return false;
+    for (let i = 0; i < groups.length; i++) {
+      const bindings = groups[i].bindings;
+      if (bindings.length !== bufferCounts[i]) return false;
+      for (const binding of bindings) if (binding.isSampledTexture || binding.isSampler) return false;
+    }
+    return true;
+  }
   class NativeComputeNodeBuilder extends three.WGSLNodeBuilder {
     getUniformFromNode(node, ...args) {
       // TextureNode asks for its uniform before selecting array coordinates.
@@ -450,17 +529,21 @@ function createThreeCompute(renderer, three) {
       initialize(node);
       const key = `${node.version}/${node.workgroupSize.join(',')}`;
       let entry = programs.get(node);
-      if (entry?.key === key && entry.textureSignature === textureSignature(entry.groups)) return entry;
+      if (entry?.key === key && matchesLayout(entry)) return entry;
       const builder = new NativeComputeNodeBuilder(null, renderer);
       builder.compute = node; builder.build();
       const groups = builder.getBindings();
+      let textures = false;
       for (const group of groups) for (const binding of group.bindings) {
         if (binding.isStorageBuffer) validateAttribute(binding.attribute);
-        else if (binding.isSampledTexture || binding.isSampler) textureLayout(binding);
+        else if (binding.isSampledTexture || binding.isSampler) { textures = true; textureLayout(binding); }
         else if (!binding.isUniformBuffer) fail('BINDING', 'Expected storage/uniform buffers or admitted texture bindings');
       }
       forget(node);
-      entry = {key, builder, groups, uses: 0, retired: false, textureSignature: textureSignature(groups),
+      entry = {key, builder, groups, uses: 0, retired: false,
+        bufferCounts: textures ? null : groups.map(group => group.bindings.length),
+        signature: textures ? textureSignature(groups) : null,
+        uniforms: retainUniforms(groups),
         shader: {code: builder.computeShader, label: node.name || 'f3d-tsl-compute'}};
       programs.set(node, entry); return entry;
     } finally { building.delete(node); }
@@ -532,15 +615,25 @@ function createThreeCompute(renderer, three) {
           acceptedResources?.push(record.key);
         }
         else {
-          binding.update?.();
-          const array = binding.buffer instanceof ArrayBuffer ? new Uint8Array(binding.buffer) : binding.buffer;
-          record = hold(snapshot(binding, array, ++uniformVersion, true, deferred));
-          binding.clearUpdateRanges?.();
+          // r186 NodeManager.updateGroup gates both the source update and
+          // consumption of ranges. A manual group can keep edits pending
+          // across dispatches, including ones queued after compilation.
+          const group = binding.groupNode;
+          const versioned = group && group.updateType !== 'object';
+          const version = versioned ? group.version : null;
+          const key = entry.uniforms.get(binding);
+          if (!key) fail('PREPARE', 'Compute uniform binding changed during node updates');
+          const update = !versioned || uniformVersions.get(binding) !== version;
+          if (versioned && update) uniformVersions.set(binding, version);
+          record = hold(uniformRecord(binding, key, deferred, update ? binding.update?.() : false));
+          if (update && binding.updateRanges?.length) binding.clearUpdateRanges?.();
         }
-        return {binding: slot, record, layout: {binding: slot, visibility: 4,
-          buffer: {type: binding.isStorageBuffer ? (binding.access === 'readOnly' ? 'read-only-storage' : 'storage') : 'uniform'}}};
+        const writable = binding.isStorageBuffer && binding.access !== 'readOnly';
+        if (entry.bufferCounts) return {binding: slot, record, writable};
+        return {binding: slot, record, writable, layout: {binding: slot, visibility: 4,
+          buffer: {type: binding.isStorageBuffer ? (writable ? 'storage' : 'read-only-storage') : 'uniform'}}};
       })}));
-      if (textureSignature(entry.groups) !== entry.textureSignature)
+      if (!matchesLayout(entry))
         fail('PREPARE', 'Texture binding layout changed during node updates; prepare the new node layout before dispatch');
       textureOwner.validateDispatch(textureUses);
       const shader = textureUses.length ? {...entry.shader,
@@ -600,8 +693,8 @@ function createThreeCompute(renderer, three) {
         textureOwner.validateDispatch(textureUses);
         issuing = true;
         try { textureOwner.withDispatch(textureUses, () => {
-          const bindings = groups.map(group => ({index: group.index, entries: group.entries.map(({binding, record, texture}) =>
-            ({binding, resource: texture ? textureOwner.resolveForCompute(texture) : {buffer: upload(record)}}))}));
+          const bindings = groups.map(group => ({index: group.index, entries: group.entries.map(({binding, record, texture, writable}) =>
+            ({binding, writable, resource: texture ? textureOwner.resolveForCompute(texture) : {buffer: upload(record)}}))}));
           const dimensions = indirect ? {buffer: upload(indirect), offset: 0} : direct;
           textureOwner.validateDispatch(textureUses);
           if (dispatch) {
@@ -815,6 +908,7 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       this.debug.diagnostics.keywords ??= false;
       this._storageTextures = createThreeStorageTextures(THREE, {
         getDevice: () => this._device, signal: this._targetLifetime.signal,
+        info: !this._shaderEncodedOutput && this.info?._trackTexture ? this.info : null,
       });
       // Compose the renderer's existing borrowed-texture seam once, before any
       // scene dispatcher is prepared. No source objects or GPU APIs are patched.
@@ -879,7 +973,7 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
         try {
           if (textures.preparation([captured]))
             fail('NOT_READY', 'Synchronous texture initialization requires an immutable decoded image or ready data');
-          textures.withDispatch([captured], () => textures.resolve(captured));
+          textures.withDispatch([captured], () => textures.resolve(captured), {preload: true});
         } finally { textures.release(captured); }
       });
     }
@@ -897,7 +991,9 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       if (this._shaderEncodedOutput) { if (this._disposed) fail('DISPOSED', 'Renderer is disposed'); }
       else check(this);
       if (!this._device) fail('DEVICE', 'Initialize the renderer before capturing sampled texture inputs');
+      const info = !this._shaderEncodedOutput && this.info?._trackTexture ? this.info : null;
       return this._sampledTextureInputs ??= createThreeComputeTextures({storage: this._storageTextures, lost: this._device.lost,
+        info,
         waitForImage: this._waitForImage?.bind(this),
         htmlCanvas: this._shaderEncodedOutput ? null : () => this.domElement,
         poolFactory: ({imageSnapshots, mediaSnapshots, nativeTargetDescriptors}) => createGpuThreeTextures(this._device, {three: THREE, imageSnapshots, mediaSnapshots, nativeTargetDescriptors,
@@ -906,7 +1002,7 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
           nativeCube: this._shaderEncodedOutput !== true, nativeMedia: this._shaderEncodedOutput !== true}),
         targetFactory: () => createThreeComputeTargets({targets: this._targets, device: this._device,
           signal: this._targetLifetime.signal}),
-        framebufferFactory: () => createThreeFramebufferTextures({three: THREE, device: this._device,
+        framebufferFactory: () => createThreeFramebufferTextures({three: THREE, device: this._device, info,
           // Only a copy supplies a source attachment format. Ordinary
           // binding, initTexture and compileAsync use the canvas preference.
           getFormat: () => this._preferredFormat ?? 'bgra8unorm', signal: this._targetLifetime.signal, webgl: this._shaderEncodedOutput === true,
@@ -920,7 +1016,7 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
               try { request.issue(); } finally { this._releaseRequest(request); }
             } else this._enqueue(request);
           }}),
-        depthFactory: () => createThreeDepthTextures({three: THREE, device: this._device,
+        depthFactory: () => createThreeDepthTextures({three: THREE, device: this._device, info,
           getSamples: () => this._framebufferCopySamples ?? this.currentSamples, signal: this._targetLifetime.signal})});
     }
     /** Graphics leases share compute's authoritative allocation and upload
@@ -930,6 +1026,14 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       check(this);
       if (!this._device) fail('DEVICE', 'Initialize the renderer before capturing storage inputs');
       return owner(this).storageReads;
+    }
+    _computeLoss() {
+      // Match the stateful compute policy in f3d-gpu's loss table. Keep
+      // only public attribute IDs and sizes, never dead GPU or scene handles.
+      const storage = owners.get(this)?.gpu.gpuWrittenStorage();
+      if (!storage?.length) return null;
+      return {recoveryClass: 'ReportLoss', state: 'stateful_compute_simulation_buffers',
+        buffers: storage.map(({key, byteLength}) => ({attributeId: key.id, byteLength}))};
     }
     compute(nodes, dispatchSize = null) {
       if (this._isDeviceLost === true) return;

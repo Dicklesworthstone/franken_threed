@@ -5,7 +5,7 @@
 import {submitStorageArrayMips} from './gpu_storage_array_mips.mjs';
 import {submitStorageVolumeMips} from './gpu_storage_volume_mips.mjs';
 import {inspectStorageTextureCopy} from './three_texture_copy_plan.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
 export class ThreeStorageTextureError extends Error {
   constructor(code, message) {
@@ -114,7 +114,7 @@ const MIPS = `
   return mix(mix(a,b,f.x), mix(c,d,f.x), f.y);
 }`;
 
-export function createThreeStorageTextures(three, {getDevice, signal = null, maxTextures = 256, maxBytes = 256 * 1024 * 1024} = {}) {
+export function createThreeStorageTextures(three, {getDevice, signal = null, info = null, maxTextures = 256, maxBytes = 256 * 1024 * 1024} = {}) {
   if (typeof getDevice !== 'function' || !positive(maxTextures) || !positive(maxBytes)) fail('OPTIONS', 'Expected storage texture owner options');
   const entries = new Map(), mipPipelines = new Map(), pending = new Set(), borrowed = new Set();
   let allocatedBytes = 0, terminal = null, watchedDevice = null, releaseDeviceLoss = null;
@@ -123,6 +123,7 @@ export function createThreeStorageTextures(three, {getDevice, signal = null, max
   function retire(entry) {
     if (!entry.alive) return;
     entry.alive = false; entry.texture.removeEventListener('dispose', entry.onDispose);
+    info?._releaseTexture(entry.texture, entry);
     entry.native?.destroy(); allocatedBytes -= entry.charged; entry.charged = 0;
     if (entries.get(entry.texture) === entry) entries.delete(entry.texture);
   }
@@ -148,22 +149,27 @@ export function createThreeStorageTextures(three, {getDevice, signal = null, max
     return value;
   }
   function checked(run, validation) {
-    const d = device(); d.pushErrorScope('out-of-memory'); d.pushErrorScope('validation');
-    try { return run(d); }
-    catch (error) { stop(error); throw error; }
-    finally {
-      const scopes = [d.popErrorScope(), d.popErrorScope()];
+    const d = device();
+    try {
+      const {value, checks} = scopedGpuOperation(d, () => run(d),
+        error => { throw new ThreeStorageTextureError('GPU', error.message); }, {throwOnPop: true});
       // A reported destination failure must not wait for another native scope
       // or an unfinished producer. Successful work still joins every check.
-      const task = Promise.all([validation, ...scopes.map(scope => Promise.resolve(scope).then(error => {
-        if (error) throw new ThreeStorageTextureError('GPU', error.message);
-      }))]).then(() => {}).catch(error => { stop(error); throw error; });
+      const task = Promise.all([validation, ...checks]).then(() => {}).catch(error => { stop(error); throw error; });
       pending.add(task); task.finally(() => pending.delete(task)).catch(() => {});
+      return value;
+    } catch (error) {
+      Promise.resolve(validation).catch(() => {});
+      stop(error); throw error;
     }
   }
   function capture(texture) {
     live(); const shape = inspectThreeStorageTexture(texture, three);
     let entry = entries.get(texture);
+    // r186 updateTexture calls WebGPUTextureUtils.createTexture again on a
+    // new version. StorageTexture.setSize disposes first, needsUpdate does not.
+    if (entry?.native && entry.version !== texture.version)
+      throw new Error('THREE.WebGPUTextureUtils: Texture already initialized.');
     if (entry && entry.shape.key !== shape.key) { retire(entry); entry = null; }
     if (!entry) {
       if (entries.size >= maxTextures) fail('BUDGET', 'Storage texture count exceeds maxTextures');
@@ -263,6 +269,7 @@ export function createThreeStorageTextures(three, {getDevice, signal = null, max
       allocatedBytes += bytes; entry.charged = bytes;
       entry.view = entry.native.createView(viewDimension === '2d' ? {} : {dimension: viewDimension});
     });
+    info?._trackTexture(entry.texture, entry);
     return entry;
   }
   function bindingSnapshot(binding, entry) {

@@ -4,7 +4,7 @@
  * or own/destroy the renderer's target storage. All native views are borrowed
  * through submission, including every source in a multi-target dispatch.
  */
-import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeComputeTargetError extends Error {
   constructor(code, message) {
@@ -106,16 +106,14 @@ export function createThreeComputeTargets({targets, device, signal = null,
     try { return run(); } catch (error) { stop(error); throw error; }
   }
   function checked(run) {
-    native(() => { device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation'); });
-    try { return run(); }
-    finally {
-      const scopes = native(() => [device.popErrorScope(), device.popErrorScope()]);
-      // GPUError is a fulfilled scope result. Reject each report before joining
-      // so a known failure cannot wait for an unrelated, unresolved scope.
-      watch(Promise.all(scopes.map(scope => Promise.resolve(scope).then(error => {
-        if (error) throw new ThreeComputeTargetError('GPU', error.message ?? 'Native compute target binding failed');
-      }))), true);
-    }
+    // A callback exception is local to this borrow. Still watch its device
+    // reports, and only stop the owner on a native operation or scope failure.
+    let failure;
+    const {checks} = native(() => scopedGpuOperation(device, () => {
+      try { run(); } catch (error) { failure = {error}; }
+    }, error => fail('GPU', error.message ?? 'Native compute target binding failed'), {throwOnPop: true}));
+    watch(Promise.all(checks), true);
+    if (failure) throw failure.error;
   }
   return {
     owns(snapshot) { return leases.has(snapshot); },
@@ -199,7 +197,7 @@ export function createThreeComputeTargets({targets, device, signal = null,
           borrowed.set(source.entry, source.entry.storage);
           for (const member of group) active.textures.set(member.entry, textures);
           visit(i + 1);
-        });
+        }, targetRead);
       };
       const previousFence = targetRead?.fence;
       let drawFence;
@@ -216,7 +214,12 @@ export function createThreeComputeTargets({targets, device, signal = null,
           ? {device, get done() { return (done ??= device.queue.onSubmittedWorkDone()); }}
           : undefined);
         for (const [entry, storage] of borrowed) {
-          try { watch(Promise.all([entry.validation, storage.whenIdle(fence)])); }
+          // initTexture creates a view, with no submitted consumer. Snapshot its
+          // checks without tying later reads to the lifetime of that allocation.
+          try {
+            const completion = targetRead?.preload ? storage.validation : storage.whenIdle(fence, {submitted: true});
+            watch(Promise.all([entry.validation, completion]));
+          }
           catch (error) { watch(Promise.reject(error)); }
         }
       }

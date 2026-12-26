@@ -647,10 +647,10 @@ export function createGpuRenderTarget(device, options = {}) {
     plan.mipLevels = colorFormats.map((_, index) => plan.colors.includes(index) ? plan.maximum : current?.colorMipLevelCounts[index]);
     return replaceColors(plan, true);
   }
-  function reinitializeCubeColors(colorIndices, mipLevels) {
+  function reinitializeColors(colorIndices, mipLevels) {
     exclusive();
     const colors = selectedMipColors(colorIndices), maximum = 1 + Math.floor(Math.log2(Math.max(width, height)));
-    if (!cube || historyIndices.size) fail('MIP', 'Color reinitialization requires cube storage without history alternatives');
+    if (array || volume || historyIndices.size) fail('MIP', 'Color reinitialization requires 2D or cube storage without history alternatives');
     if (!Array.isArray(mipLevels) || mipLevels.length !== colorFormats.length || mipLevels.some((count, index) =>
       !Number.isSafeInteger(count) || count < 1 || count > maximum || !colors.includes(index) && count !== current?.colorMipLevelCounts[index]))
       fail('MIP', 'Replacement mip counts must preserve all unselected attachments');
@@ -972,7 +972,7 @@ export function createGpuRenderTarget(device, options = {}) {
     frameAllocationBytes,
     mipmapGrowthBytes,
     growMipmaps,
-    reinitializeCubeColors,
+    reinitializeColors,
     reserveColorHistory,
     generateMipmaps(colorIndices, colorSlots = null) {
       exclusive();
@@ -1115,11 +1115,16 @@ export function createGpuRenderTarget(device, options = {}) {
     },
     readPixels(options = {}, colorSlots = null) { return read(readGpuTargetPixels, options, colorSlots); },
     readDepthPixels(options = {}) { return read(readGpuTargetDepth, options); },
-    async whenIdle(fence) {
+    async whenIdle(fence, {submitted = false} = {}) {
       exclusive();
       try {
         const done = fence?.device === device ? fence.done : device.queue.onSubmittedWorkDone();
-        await waitForGpuWork(Promise.all([dependencyValidation(), retirement, done]), stopped);
+        const work = Promise.all([dependencyValidation(), retirement, done]);
+        // A renderer that already submitted a read owns its own loss and
+        // shutdown signal. Disposing the source cannot cancel queued work,
+        // or turn a real validation error into a disposal error.
+        if (submitted) { await work; return; }
+        await waitForGpuWork(work, stopped);
         live(); return api;
       } catch (error) { stop(error); throw error; }
     },

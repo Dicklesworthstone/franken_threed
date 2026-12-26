@@ -472,6 +472,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   const flipSampleRows = flipY && !glRows;
   const entries = new Map(), pipelines = new Map(), preserved = new Set(), retiring = new Set(), nativeResizes = new WeakMap();
   const historyGroups = new Map(), historyEntries = new Set(), nativePasses = new WeakMap();
+  const preloads = new Map();
   const depthInitialized = new WeakSet();
   // r186 cube and WebGL array target constructors replace their color texture
   // without assigning its renderTarget pointer. Register the exact identities
@@ -491,13 +492,28 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     stopWaits(terminal);
     releaseLoss?.(); releaseLoss = null;
     try { finishAll(allEntries(), retire); }
-    finally { pipelines.clear(); }
+    finally {
+      for (const release of preloads.values()) release();
+      pipelines.clear();
+    }
+  }
+  // Transfers stop immediately on disposal. A scene dispatcher already
+  // reporting submitted work still owns its validation and queue wait.
+  async function waitDispatcher(entry, fence) {
+    entry.dispatchWaits = (entry.dispatchWaits ?? 0) + 1;
+    try { await waitForGpuWork(entry._dispatcher.whenIdle(fence), stopped); }
+    finally {
+      if (--entry.dispatchWaits === 0 && !entry.alive) {
+        entry.dispatchLifetime?.abort(entry.lifetime.signal.reason);
+        if (entry.released) entry._dispatcher.dispose();
+      }
+    }
   }
   function release(entry) {
     if (entry.busy || entry.programReferences || entry.depthReferences || entry.historyGroup?.busy || entry.historyGroup?.frame || entry.released) return;
     entry.released = true;
     try {
-      try { entry._dispatcher?.dispose(); }
+      try { if (!entry.dispatchWaits) entry._dispatcher?.dispose(); }
       finally { const program = entry._programSupport; entry._programSupport = null; program?.dispose(); }
     }
     finally {
@@ -540,6 +556,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     forgetSourceTextures(entry);
     entry.alive = false;
     entry.lifetime.abort(terminal ?? new ThreeRenderTargetError('STALE', 'Source render target disposed or replaced'));
+    if (!entry.dispatchWaits) entry.dispatchLifetime?.abort(entry.lifetime.signal.reason);
     entry.target.removeEventListener('dispose', entry.onDispose);
     for (const texture of entry.shape.textures) texture.removeEventListener('dispose', entry.onDispose);
     entry.shape.depthTexture?.removeEventListener('dispose', entry.onDispose);
@@ -581,6 +598,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   function retireHistory(group) { finishAll([...group.entries], retire); }
   function sourceDisposed(entry, event) {
+    // Textures._destroyTexture releases only this image. Invalidate captured
+    // uses now, but leave the sibling colors and private depth resident. No
+    // GPU allocation belongs in a source dispose listener.
+    if (entry.alive && entry.sourceTextures && !entry.busy && !entry.depthReferences && !entry.depthEntry &&
+        entry.shape.textures.includes(event?.target)) {
+      const index = entry.shape.textures.indexOf(event.target);
+      if (entry.sourceTextures.memoryMap === info.memoryMap) info.destroyTexture(event.target);
+      entry.sourceTextures.missing = true;
+      const keep = entry.storage && (entry.shape.colors.length > 1 || entry.shape.depthAttachment);
+      const next = nextGeneration(entry, entry.shape, keep);
+      if (keep) (next.resetColors ??= new Set()).add(index);
+      return;
+    }
     if (event?.target === entry.target) depthInitialized.delete(entry.target);
     const resize = nativeResizes.get(entry.target);
     const volumeResize = resize?.dynamic && entry.shape.volume && positive(entry.target.depth);
@@ -742,6 +772,29 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entries.set(target, entry);
     return entry;
   }
+  function nextGeneration(previous, shape, keepStorage) {
+    const {sourceTextures, storage, charged} = previous;
+    previous.sourceTextures = null;
+    if (keepStorage) { previous.storage = null; previous.charged = 0; }
+    try {
+      retire(previous);
+      const entry = createEntry(previous.target, shape);
+      entry.sourceTextures = sourceTextures;
+      if (keepStorage) {
+        entry.storage = storage; entry.charged = charged;
+        entry.validation = previous.validation;
+        entry.cubeInitialized = shape.cube; entry.mrtInitialized = true;
+        entry.resetColors = previous.resetColors;
+      }
+      entries.set(entry.target, entry);
+      return entry;
+    } catch (error) {
+      previous.sourceTextures = sourceTextures;
+      forgetSourceTextures(previous);
+      if (keepStorage) { allocatedBytes -= charged; storage.dispose(); }
+      throw error;
+    }
+  }
   function refreshGeneration(previous, shape) {
     const before = previous.shape, storage = previous.storage;
     // A sample edit replaces GPU storage, but does not dispose the source
@@ -750,19 +803,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     if (previous.sourceTextures && before.sourceSamples !== shape.sourceSamples && sameColors(before, shape) &&
         tracksSourceImages(shape) && ['width', 'height', 'depthFormat', 'depthAttachment', 'depthTexture', 'depthOwner']
           .every(key => before[key] === shape[key])) {
-      const images = previous.sourceTextures;
-      previous.sourceTextures = null;
-      try {
-        retire(previous);
-        const entry = createEntry(previous.target, shape);
-        entry.sourceTextures = images;
-        entries.set(entry.target, entry);
-        return entry;
-      } catch (error) {
-        previous.sourceTextures = images;
-        forgetSourceTextures(previous);
-        throw error;
-      }
+      return nextGeneration(previous, shape, false);
     }
     // Source private depth retains its allocated array extent. Flipping the
     // public flag alone neither recreates it nor reliably clears array mode.
@@ -778,6 +819,11 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       fail('UNSUPPORTED', 'Changing initialized cube MRT storage layout requires disposing the source target');
     if (!changed.length) { retire(previous); return null; }
     if (previous.busy) fail('REENTRANT', 'Cannot reinitialize cube colors during a target submission');
+    replaceColors(previous, shape, changed);
+    return nextGeneration(previous, shape, true);
+  }
+  function replaceColors(entry, shape, changed) {
+    const {shape: before, storage} = entry;
     const physicalColorBytes = color => color.colorBytes + (color.sampleCount === 4 ? color.baseColorBytes * 4 : 0);
     const added = changed.reduce((sum, index) => sum + physicalColorBytes(shape.colors[index]), 0);
     const retiredBytes = changed.reduce((sum, index) => sum + physicalColorBytes(before.colors[index]), 0);
@@ -785,21 +831,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     // Source updateTexture destroys only the color whose version changed.
     // Replace that resolved color and its per-face MSAA surfaces under the
     // same fence; sibling colors, base depth and initialized mip depth stay live.
-    storage.reinitializeCubeColors(changed, shape.colorMipLevelCounts);
-    const charged = previous.charged + added;
-    allocatedBytes += added;
-    previous.storage = null; previous.charged = 0;
-    retire(previous);
-    const entry = createEntry(previous.target, shape);
-    entry.storage = storage; entry.charged = charged;
-    entry.validation = previous.validation;
-    entry.cubeInitialized = entry.mrtInitialized = true;
-    entries.set(entry.target, entry);
+    storage.reinitializeColors(changed, shape.colorMipLevelCounts);
+    entry.charged += added; allocatedBytes += added;
     // A later update can hand this storage to another generation before the
     // fence resolves. Debit its current holder exactly once, or do nothing if
     // disposal already released the complete charge.
     const holder = () => [...allEntries()].find(candidate => candidate.storage === storage);
-    const task = storage.whenIdle().then(() => {
+    const task = storage.whenIdle(undefined, {submitted: true}).then(() => {
       const current = holder();
       if (current && !current.released) { current.charged -= retiredBytes; allocatedBytes -= retiredBytes; }
     }, error => {
@@ -808,7 +846,6 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       if (current) { current.error = error; retire(current); }
     }).finally(() => retiring.delete(task));
     retiring.add(task);
-    return entry;
   }
   function createEntry(target, shape) {
     const depthEntry = shape.sharedDepth ? capture(shape.depthOwner) : null;
@@ -952,9 +989,27 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     return !shape.cube && !shape.volume && !shape.array && shape.colors.every(color =>
       !color.generateMipmaps && !color.authoredMipLevelCount && color.mipLevelCount === 1);
   }
+  // Before the first render each preloaded attachment has an independent
+  // source lifetime. Replacing the MRT allocation must not release siblings.
+  function preloadImage(texture) {
+    if (info.memoryMap.has(texture)) return;
+    const release = () => {
+      texture.removeEventListener('dispose', release);
+      preloads.delete(texture);
+      info._releaseTexture(texture, release);
+    };
+    info._trackTexture(texture, release);
+    preloads.set(texture, release);
+    texture.addEventListener('dispose', release);
+  }
   function updateSourceTextures(entry) {
     if (!info || flipY) return;
     const {shape, target, sourceTextures} = entry;
+    if (sourceTextures?.missing && sourceTextures.memoryMap === info.memoryMap) {
+      for (const color of shape.colors)
+        if (!info.memoryMap.has(color.texture)) info.createTexture(color.texture, color.baseColorBytes);
+      sourceTextures.missing = false;
+    }
     if (sourceTextures?.samples === shape.sourceSamples) return;
     if (preserved.has(entry) || entry.historyGroup || nativePasses.has(target) ||
         !tracksSourceImages(shape)) return;
@@ -983,18 +1038,20 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     shape.sourceVersion = colors[0].sourceVersion;
     if (sourceTextures) { sourceTextures.samples = shape.sourceSamples; return; }
     // Info counts the source images once, independently of MSAA storage.
-    const {memory, memoryMap} = info;
-    let bytes = depth ? width * height * (depth.type === three.UnsignedShortType ? 2 : 4) : 0;
-    if (depth) memoryMap.set(depth, bytes);
-    for (const color of colors) {
-      memoryMap.set(color.texture, color.baseColorBytes);
-      bytes += color.baseColorBytes;
+    const {memoryMap} = info;
+    function adopt(texture, size) {
+      const release = preloads.get(texture);
+      if (release) {
+        texture.removeEventListener('dispose', release);
+        preloads.delete(texture);
+        if (release.memoryMap === memoryMap) return;
+      }
+      info.createTexture(texture, size);
     }
-    memory.renderTargets++;
-    memory.textures += colors.length + (depth ? 1 : 0);
-    memory.texturesSize += bytes;
-    memory.total += bytes;
-    entry.sourceTextures = {memoryMap, depth, bytes, samples: shape.sourceSamples};
+    if (depth) adopt(depth, width * height * (depth.type === three.UnsignedShortType ? 2 : 4));
+    for (const color of colors) adopt(color.texture, color.baseColorBytes);
+    info.memory.renderTargets++;
+    entry.sourceTextures = {memoryMap, depth, samples: shape.sourceSamples};
   }
   function forgetSourceTextures(entry) {
     const images = entry.sourceTextures;
@@ -1002,12 +1059,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entry.sourceTextures = null;
     const {memory, memoryMap} = info;
     if (images.memoryMap !== memoryMap) return; // Info.dispose already reset it.
-    for (const texture of entry.shape.textures) memoryMap.delete(texture);
-    if (images.depth) memoryMap.delete(images.depth);
+    for (const texture of entry.shape.textures) info.destroyTexture(texture);
+    if (images.depth) info.destroyTexture(images.depth);
     memory.renderTargets--;
-    memory.textures -= entry.shape.textures.length + (images.depth ? 1 : 0);
-    memory.texturesSize -= images.bytes;
-    memory.total -= images.bytes;
   }
   function budget(bytes) {
     if (bytes > maxBytes - allocatedBytes) fail('BUDGET', 'Render targets exceed their shared byte budget');
@@ -1128,6 +1182,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   function ensure(entry) {
     assertCurrent(entry);
+    if (entry.resetColors) {
+      replaceColors(entry, entry.shape, [...entry.resetColors]);
+      entry.resetColors = null;
+    }
     const depthEntry = entry.depthEntry;
     if (depthEntry) {
       // The source does not initialize an owning target through its borrower.
@@ -1798,7 +1856,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       if (typeof callback !== 'function') fail('CALLBACK', 'Expected a synchronous submitted-use callback');
       return this.withNativeTextures([source], textures => callback(textures.get(source.texture)));
     },
-    withNativeTextures(sources, callback) {
+    withNativeTextures(sources, callback, targetRead) {
       if (!Array.isArray(sources) || !sources.length || typeof callback !== 'function')
         fail('CALLBACK', 'Expected captured native inputs and a synchronous submitted-use callback');
       const {entry, device} = sources[0];
@@ -1807,10 +1865,25 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       if (sources.some(source => group ? source.entry.historyGroup !== group : source.entry !== entry))
         fail('SOURCE', 'A native borrow group must belong to one target allocation');
       const color = sources.some(source => !source.depth), depth = sources.some(source => source.depth);
+      // initTexture updates one public image. Plain readback and copy borrows
+      // still see the previous content after needsUpdate until that boundary.
+      const preload = targetRead?.preload && color && !flipY && !group && tracksSourceImages(entry.shape)
+        ? entry.shape.colors[sources[0].colorIndex] : null;
+      if (preload && entry.storage && preload.sourceVersion !== preload.texture.version)
+        (entry.resetColors ??= new Set()).add(sources[0].colorIndex);
       ensure(entry);
+      if (preload) {
+        preload.sourceVersion = preload.texture.version;
+        if (sources[0].colorIndex === 0) entry.shape.sourceVersion = preload.sourceVersion;
+      }
       if (entry.session.device !== device) fail('DEVICE', 'Native target storage belongs to another GPUDevice');
       const invoke = (nativeColors, nativeDepth) => {
         const textures = new Map(sources.map(source => [source.texture, source.depth ? nativeDepth : nativeColors[source.colorIndex]]));
+        if (entry.sourceTextures?.missing && entry.sourceTextures.memoryMap === info.memoryMap) {
+          for (const source of sources) if (!source.depth && !info.memoryMap.has(source.texture))
+            info.createTexture(source.texture, entry.shape.colors[source.colorIndex].baseColorBytes);
+        } else if (!flipY && info?._trackTexture && !entry.sourceTextures && !preserved.has(entry) && !nativePasses.has(entry.target))
+          for (const texture of textures.keys()) preloadImage(texture);
         const result = callback(textures); assertCurrent(entry); return result;
       };
       if (group) {
@@ -1975,7 +2048,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     async whenIdle(fence) {
       live();
       try { await waitForGpuWork(Promise.all([...allEntries()].flatMap(entry =>
-        entry.retirement ? [entry.retirement] : [entry.validation, entry.storage?.whenIdle(fence), entry._dispatcher?.whenIdle(fence)]).concat([...retiring])), stopped); }
+        entry.retirement ? [entry.retirement] : [entry.validation, entry.storage?.whenIdle(fence, {submitted: true}),
+          entry._dispatcher && waitDispatcher(entry, fence)]).concat([...retiring])), stopped); }
       catch (error) { throw terminal ?? error; }
       live();
     },

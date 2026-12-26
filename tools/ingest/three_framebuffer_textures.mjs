@@ -17,7 +17,7 @@ const positive = value => Number.isSafeInteger(value) && value > 0;
 const texelBytes = new Map([['rgba8unorm', 4], ['bgra8unorm', 4], ['rgba8unorm-srgb', 4],
   ['bgra8unorm-srgb', 4], ['rgba16float', 8], ['r32float', 4], ['rg32float', 8], ['rgba32float', 16]]);
 
-export function createThreeFramebufferTextures({three, device, getFormat, signal = null,
+export function createThreeFramebufferTextures({three, device, getFormat, signal = null, info = null,
   maxTextures = 256, maxBytes = 256 * 1024 * 1024, maxBindings = 4096, maxSamplers = 256, webgl = false, submitInitialization = null} = {}) {
   if (typeof three?.FramebufferTexture !== 'function' || !device?.queue || typeof getFormat !== 'function' ||
       ![maxTextures, maxBytes, maxBindings, maxSamplers].every(positive) || typeof webgl !== 'boolean' ||
@@ -47,6 +47,7 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
   function watch(texture) {
     if (watches.has(texture)) return;
     const listener = () => {
+      info?._releaseTexture(texture, listener);
       for (const entry of entries) if (entry.texture === texture) discard(entry);
       texture.removeEventListener('dispose', listener); watches.delete(texture);
     };
@@ -57,7 +58,10 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     rejectStopped(terminal);
     for (const entry of entries) discard(entry);
-    for (const [texture, listener] of watches) texture.removeEventListener('dispose', listener);
+    for (const [texture, listener] of watches) {
+      info?._releaseTexture(texture, listener);
+      texture.removeEventListener('dispose', listener);
+    }
     watches.clear(); samplers.clear(); copyPipelines.clear(); signal?.removeEventListener('abort', abort);
   }
   const abort = () => stop(signal.reason ?? new ThreeFramebufferTextureError('ABORTED', 'Renderer lifetime ended'));
@@ -143,6 +147,7 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       fail('BUDGET', 'Captured framebuffer generations exceed texture or byte capacity');
     const next = {texture, version: texture.version, source: texture.source, key, shape, refs: 0, storage: null, view: null,
       sampler: webgl ? samplerOf(texture, shape) : null, uploadedSourceVersion: -1, alive: true, borrowed: false, retiring: false};
+    if (info && !info.memoryMap.has(texture)) next.infoSize = info._getTextureMemorySize(texture);
     watch(texture); entries.add(next); current.set(texture, next); bytes += shape.bytes;
     if (entry?.refs === 0) discard(entry);
     return next;
@@ -157,9 +162,11 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
     return state;
   }
   function ensure(entry) {
-    if (!entry.storage) entry.storage = createGpuRenderTarget(device, {width: entry.shape.width, height: entry.shape.height,
+    if (entry.storage) return;
+    entry.storage = createGpuRenderTarget(device, {width: entry.shape.width, height: entry.shape.height,
       format: entry.shape.format, depthFormat: null, sampleCount: 1, copyDestination: true,
       mipLevelCount: entry.shape.mipLevelCount, maxBytes: entry.shape.bytes, label: 'f3d-framebuffer-texture'});
+    info?._trackTexture(entry.texture, watches.get(entry.texture), entry.infoSize);
   }
   function borrow(entry, run, validation) {
     if (entry.borrowed) fail('REENTRY', 'Framebuffer texture is already in use');

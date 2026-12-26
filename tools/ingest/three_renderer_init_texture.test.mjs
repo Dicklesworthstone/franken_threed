@@ -66,7 +66,8 @@ function data(t, value = 17) {
 }
 function view(renderer, texture) {
   const owner = renderer._getSampledTextureInputs(), lease = owner.captureBinding({texture, isSampledTexture: true});
-  try {return owner.withDispatch([lease], () => owner.resolve(lease));} finally {owner.release(lease);}
+  let result;
+  try {owner.withDispatch([lease], () => {result = owner.resolve(lease);}); return result;} finally {owner.release(lease);}
 }
 
 test('initTexture preserves the synchronous initialized prerequisite and upload callback boundary', async t => {
@@ -159,6 +160,224 @@ test('storage, target, depth and framebuffer preloads use their existing allocat
   assert.equal(framebuffer.type, T.UnsignedByteType); assert.equal(f.uploads.length, 0);
 });
 
+for (const [kind, make] of [
+  ['storage', () => new T.StorageTexture(4, 2)],
+  ['depth', () => new T.DepthTexture(4, 2, T.UnsignedShortType)],
+  ['framebuffer', () => Object.assign(new T.FramebufferTexture(4, 2), {type: T.HalfFloatType})],
+  ['target color', () => new T.RenderTarget(4, 2, {depthBuffer: false}).texture],
+]) test(kind + ' Info matches r186 across preload, rebind, disposal and reuse', async t => {
+  const {device, renderer} = fixture(t); await renderer.init();
+  const input = make(), oracle = make(), source = sourceTextureOwner(t, device);
+  const state = (info, texture) => [info.memory.textures, info.memory.texturesSize, info.memory.total,
+    info.memory.renderTargets, info.memoryMap.get(texture)];
+  const compare = () => assert.deepEqual(state(renderer.info, input), state(source.info, oracle));
+  const update = () => {source.update(oracle); renderer.initTexture(input); compare();};
+  const dispose = () => {oracle.dispose(); input.dispose(); compare();};
+  t.after(() => {input.renderTarget?.dispose(); oracle.renderTarget?.dispose();});
+  update(); update();
+  view(renderer, input); compare();
+  input.needsUpdate = oracle.needsUpdate = true;
+  if (kind === 'storage') {
+    let failure;
+    try { source.update(oracle); } catch (error) { failure = error; }
+    assert.match(failure.message, /Texture already initialized/);
+    assert.throws(() => renderer.initTexture(input), {name: failure.name, message: failure.message});
+    compare();
+  } else update();
+  dispose(); update(); dispose();
+});
+
+test('rendering a preloaded target adopts its attachment once without a second Info charge', async t => {
+  const {renderer} = fixture(t); await renderer.init();
+  const target = new T.RenderTarget(4, 2, {depthBuffer: false}); t.after(() => target.dispose());
+  const {memory} = renderer.info;
+  const state = () => [memory.renderTargets, memory.textures, memory.texturesSize];
+  renderer.initTexture(target.texture);
+  assert.deepEqual(state(), [0, 1, 32]);
+  renderer.setRenderTarget(target);
+  renderer.clear();
+  await renderer.waitForGPU();
+  assert.deepEqual(state(), [1, 1, 32]);
+  renderer.initTexture(target.texture);
+  assert.deepEqual(state(), [1, 1, 32]);
+  renderer.setRenderTarget(null); target.dispose();
+  assert.deepEqual(state(), [0, 0, 0]);
+});
+
+test('immediate disposal of one preloaded color leaves its sibling and future target reads usable', async t => {
+  const {renderer, device} = fixture(t);
+  Object.assign(device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
+  await renderer.init();
+  const target = new T.RenderTarget(4, 2, {count: 2, depthBuffer: false}); t.after(() => target.dispose());
+  const [first, second] = target.textures, {memory, memoryMap} = renderer.info;
+  const state = () => [memory.renderTargets, memory.textures, memory.texturesSize, memoryMap.get(first), memoryMap.get(second)];
+  renderer.initTexture(first); renderer.initTexture(second);
+  assert.deepEqual(state(), [0, 2, 64, 32, 32]);
+  first.dispose();
+  assert.deepEqual(state(), [0, 1, 32, undefined, 32]);
+  renderer.initTexture(first);
+  await renderer.waitForGPU();
+  assert.deepEqual(state(), [0, 2, 64, 32, 32]);
+  renderer.setRenderTarget(target); renderer.clear(); await renderer.waitForGPU();
+  assert.deepEqual(state(), [1, 2, 64, 32, 32]);
+  renderer.setRenderTarget(null); target.dispose();
+  assert.deepEqual(state(), [0, 0, 0, undefined, undefined]);
+});
+
+for (const samples of [0, 4]) test('disposing one rendered color preserves its sibling and target at samples=' + samples, async t => {
+  const {renderer, device, textures} = fixture(t);
+  Object.assign(device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
+  await renderer.init();
+  const target = new T.RenderTarget(4, 2, {count: 2, depthBuffer: false, samples});
+  t.after(() => target.dispose());
+  const [first, second] = target.textures, {memory, memoryMap} = renderer.info;
+  const state = () => [memory.renderTargets, memory.textures, memory.texturesSize, memoryMap.get(first), memoryMap.get(second)];
+  renderer.setRenderTarget(target); renderer.clear(); renderer.setRenderTarget(null);
+  await renderer.waitForGPU();
+  const a = view(renderer, first).texture, b = view(renderer, second).texture;
+  const inputs = renderer._getSampledTextureInputs(), old = inputs.captureBinding({texture: first, isSampledTexture: true});
+  const versions = [first.version, second.version], allocated = textures.length, gate = deferred();
+  const bytes = renderer._targets.allocatedBytes;
+  device.completion = gate.promise;
+  try {
+    first.dispose();
+    assert.deepEqual(state(), [1, 1, 32, undefined, 32]);
+    assert.equal(textures.length, allocated, 'disposal must not allocate');
+    assert.throws(() => inputs.withDispatch([old], () => inputs.resolve(old)), {code: 'THREE_TARGET_STALE'});
+    assert.equal(view(renderer, second).texture, b);
+    assert.deepEqual(state(), [1, 1, 32, undefined, 32]);
+    renderer.initTexture(first);
+    assert.notEqual(view(renderer, first).texture, a);
+    assert.deepEqual(state(), [1, 2, 64, 32, 32]);
+    assert.ok(!a.destroyed && !b.destroyed);
+    assert.ok(renderer._targets.allocatedBytes > bytes);
+  } finally { inputs.release(old); gate.resolve(); }
+  await renderer.waitForGPU();
+  assert.ok(a.destroyed && !b.destroyed);
+  assert.equal(renderer._targets.allocatedBytes, bytes);
+  second.dispose();
+  renderer.setRenderTarget(target); renderer.clear(); renderer.setRenderTarget(null);
+  await renderer.waitForGPU();
+  assert.deepEqual([first.version, second.version], versions);
+  assert.deepEqual(state(), [1, 2, 64, 32, 32]);
+  first.dispose(); renderer.initTexture(first);
+  second.dispose(); renderer.initTexture(second);
+  target.dispose();
+  await renderer.waitForGPU();
+  assert.deepEqual(state(), [0, 0, 0, undefined, undefined]);
+  assert.equal(renderer._targets.allocatedBytes, 0);
+});
+
+for (const samples of [0, 4]) test('initTexture consumes only the requested rendered color version at samples=' + samples, async t => {
+  const {renderer, device, textures} = fixture(t);
+  Object.assign(device.limits, {maxColorAttachments: 8, maxColorAttachmentBytesPerSample: 32});
+  const target = new T.RenderTarget(4, 2, {count: 2, samples});
+  const [a, b] = target.textures;
+  t.after(() => target.dispose());
+  await renderer.init();
+  renderer.setRenderTarget(target); renderer.clear(); renderer.setRenderTarget(null);
+  await renderer.waitForGPU();
+  const raw = texture => {
+    const owner = renderer._targets, source = owner.captureNativeTexture(texture, {sampled: false});
+    let result;
+    owner.withNativeTexture(source, native => {result = native;});
+    return result;
+  };
+  const first = raw(a), second = raw(b), before = textures.length;
+  const bytes = renderer._targets.allocatedBytes, memory = {...renderer.info.memory};
+  a.needsUpdate = b.needsUpdate = true;
+  assert.equal(raw(b), second);
+  renderer.initTexture(b);
+  const changed = raw(b);
+  assert.notEqual(changed, second);
+  assert.equal(raw(a), first);
+  renderer.initTexture(b);
+  assert.equal(raw(b), changed);
+  assert.equal(textures.length - before, samples ? 2 : 1);
+  renderer.initTexture(a);
+  assert.notEqual(raw(a), first);
+  assert.equal(raw(b), changed);
+  await renderer.waitForGPU();
+  assert.ok(first.destroyed && second.destroyed && !changed.destroyed);
+  assert.equal(renderer._targets.allocatedBytes, bytes);
+  assert.deepEqual(renderer.info.memory, memory);
+});
+
+test('disposing a preloaded attachment still reports its outstanding allocation error', async t => {
+  const {renderer, device} = fixture(t); await renderer.init();
+  const target = new T.RenderTarget(4, 2, {depthBuffer: false}); t.after(() => target.dispose());
+  const report = deferred(), pop = device.popErrorScope.bind(device);
+  let first = true;
+  device.popErrorScope = () => {
+    const result = pop();
+    if (!first) return result;
+    first = false; return report.promise;
+  };
+  renderer.initTexture(target.texture);
+  target.texture.dispose();
+  report.resolve({message: 'preload allocation'});
+  await assert.rejects(renderer.waitForGPU(), /preload allocation/);
+});
+
+for (const when of ['before', 'during', 'before rejected']) test('submitted source draw preserves completion across target disposal ' +
+  when + ' GPU wait', async t => {
+  const {renderer, device, scene, camera, material} = fixture(t);
+  const target = new T.RenderTarget(4, 2, {depthBuffer: false}), gate = deferred();
+  const failure = when === 'before rejected' ? new Error('queue completion failed') : null;
+  t.after(() => target.dispose());
+  await renderer.init();
+  renderer.setRenderTarget(target); renderer.clear(); renderer.setRenderTarget(null);
+  await renderer.waitForGPU();
+  material.colorNode = N.texture(target.texture).rgb;
+  device.completion = gate.promise;
+  let wait, settled = false;
+  try {
+    await renderer.renderAsync(scene, camera);
+    if (when !== 'during') target.dispose();
+    wait = renderer.waitForGPU().then(() => {settled = true;}, error => {settled = error;});
+    if (when === 'during') target.dispose();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(settled, false);
+  } finally { gate.resolve(failure ? Promise.reject(failure) : undefined); await wait; }
+  assert.equal(settled, failure ?? true);
+  if (failure) return;
+  renderer.initTexture(target.texture); await renderer.waitForGPU();
+  assert.equal(renderer.info.memoryMap.get(target.texture), 32);
+  target.texture.dispose();
+});
+
+for (const point of ['push', 'view', 'pop']) test('storage preload unwinds a failed ' + point + ' on a borrowed device', async t => {
+  const {renderer, device, textures} = fixture(t); await renderer.init();
+  const texture = new T.StorageTexture(4, 2); t.after(() => texture.dispose());
+  const stack = ['caller'], failure = new Error(point), create = device.createTexture;
+  let pops = 0;
+  device.pushErrorScope = filter => {
+    if (point === 'push' && filter === 'validation') throw failure;
+    stack.push(filter);
+  };
+  device.popErrorScope = () => {
+    const filter = stack.pop(); pops++;
+    if (filter === 'validation') {
+      if (point === 'pop') throw failure;
+      return Promise.resolve(null);
+    }
+    return Promise.reject(new Error('late scope'));
+  };
+  device.createTexture = descriptor => {
+    const allocation = create(descriptor);
+    if (point === 'view') allocation.createView = () => { throw failure; };
+    return allocation;
+  };
+  assert.throws(() => renderer.initTexture(texture), error => error === failure);
+  assert.deepEqual(stack, ['caller']);
+  assert.equal(pops, point === 'push' ? 1 : 2);
+  const allocated = textures.filter(value => value.label === 'f3d-storage-texture');
+  assert.equal(allocated.length, point === 'push' ? 0 : 1);
+  assert.ok(allocated.every(value => value.destroyed));
+  assert.equal(renderer.info.memory.textures, 0);
+  assert.equal(renderer.info.memoryMap.has(texture), false);
+});
+
 test('requested versions upload again and disposal releases preloaded residency', async t => {
   const f = fixture(t), texture = data(t, 31); await f.renderer.init();
   f.renderer.initTexture(texture); const first = view(f.renderer, texture).texture;
@@ -187,6 +406,8 @@ test('native data preloads keep full two-dimensional uploads and accepted partia
   f.renderer.initTexture(array);
   const bytes = view(f.renderer, array).texture.uploads[0].bytes;
   assert.deepEqual([...bytes], [...Array(16).fill(19), ...Array(16).fill(83)]);
+  assert.equal(f.renderer.info.memoryMap.get(array), 32);
+  assert.equal(f.renderer.info.memory.texturesSize, 48);
   assert.equal(array.layerUpdates.size, 0, 'the acknowledged source layer request is consumed');
   assert.equal(array.updateRanges[0], row);
 });
@@ -293,7 +514,8 @@ function sourceTextureOwner(t, device) {
   t.after(() => {if (previous) Object.defineProperty(globalThis, 'GPUTextureUsage', previous); else delete globalThis.GPUTextureUsage;});
   const data = new WeakMap(), operations = [];
   const backend = {device, get(texture) {let value = data.get(texture); if (!value) data.set(texture, value = {}); return value;},
-    delete: texture => data.delete(texture), utils: {getTextureSampleData: () => ({samples: 1, primarySamples: 1, isMSAA: false})}};
+    delete: texture => data.delete(texture), utils: {getPreferredCanvasFormat: () => 'bgra8unorm',
+      getTextureSampleData: () => ({samples: 1, primarySamples: 1, isMSAA: false})}};
   const gpu = new SourceTextureUtils(backend);
   Object.assign(backend, {createDefaultTexture(texture) {gpu.createDefaultTexture(texture); operations.push('default');},
     createTexture(texture, options) {gpu.createTexture(texture, options); operations.push('allocate');},
@@ -340,6 +562,25 @@ test('sampled Info publishes only after a successful upload callback and resets 
   assert.equal(info.memoryMap.has(texture), false);
   assert.equal(info.memory.textures, 0);
   assert.equal(info.memory.texturesSize, 0);
+});
+
+test('a disposed queued sample cannot publish or retire the replacement Info entry', async t => {
+  const {renderer, device} = fixture(t), texture = data(t); await renderer.init();
+  const inputs = renderer._getSampledTextureInputs(), info = renderer.info;
+  const read = inputs.captureBinding({texture, isSampledTexture: true}, {sceneRead: true});
+  const uses = [read]; inputs.retainSceneReads(uses);
+  texture.dispose();
+  texture.image = {data: new Uint8Array(32), width: 4, height: 2}; texture.needsUpdate = true;
+  renderer.initTexture(texture);
+  try {
+    const view = inputs.withDispatch(uses, () => inputs.resolve(read));
+    assert.equal(view.texture.width, 2);
+  } finally { inputs.releaseSceneReads(uses); inputs.release(read); }
+  assert.equal(info.memoryMap.get(texture), 32);
+  assert.equal(info.memory.textures, 1);
+  device.lose(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(info.memoryMap.has(texture), false);
+  assert.equal(info.memory.textures, 0);
 });
 
 test('native version-zero placeholders match source allocation formats without reading CPU pixels', async t => {

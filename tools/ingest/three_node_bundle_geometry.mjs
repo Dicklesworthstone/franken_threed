@@ -39,7 +39,7 @@ export const isSameResidencyBundleReplacement = (prev, next) => {
   return true;
 };
 
-export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 1024, fail} = {}) {
+export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 1024, fail, onGeometry} = {}) {
   const reject = (code, message) => {
     if (fail) return fail(code, message);
     const error = new Error(`THREE_NODE_BUNDLE_GEOMETRY_${code}: ${message}`);
@@ -293,9 +293,15 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const attributes = attributeNames === null ? Object.entries(geometry.attributes)
       : [...new Set(attributeNames)].map(name => [name, geometry.attributes[name]]).filter(([, attribute]) => attribute !== undefined);
     const selection = attributes.map(([name, attribute]) => ({name, ...inspect(attribute)}));
-    // Index promotion has separate primitive-restart rules owned by the index
-    // path. The public transition here belongs only to vertex attributes.
-    if (geometry.index) selection.push({name: null, ...inspectIndex(geometry.index, captureIndexAttribute), promoted: null});
+    const index = geometry.index;
+    if (index) {
+      const source = inspectIndex(index, captureIndexAttribute);
+      // Private generated edges keep their own representation. Only a
+      // public unsigned index goes through the source INDEX upload.
+      if (source.promoted !== Uint32Array || index.itemSize !== 1 ||
+          geometry.geometry && geometry.geometry.index !== index) source.promoted = null;
+      selection.push({name: null, ...source});
+    }
     const unique = new Map();
     for (const source of selection) if (!source.gpu) unique.set(source.owner, source);
     let addedBytes = 0;
@@ -350,7 +356,14 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           // attributes on their first upload. Preserve that public mutation at
           // capture, after admission, rather than at deferred GPU submission.
           // Interleaved storage and subsequent uploads keep the source type.
-          if (source.promoted) source.owner.array = source.array = new source.promoted(source.array);
+          if (source.promoted) {
+            const array = new source.promoted(source.array);
+            // WebGPUAttributeUtils converts 0xffff during widening alone.
+            // Byte 255 and later writes of 65535 are ordinary vertex indices.
+            if (source.name === null && source.array instanceof Uint16Array)
+              for (let i = 0; i < array.length; i++) if (array[i] === 0xffff) array[i] = 0xffffffff;
+            source.owner.array = source.array = array;
+          }
           // r186 pads separate normalized narrow and Float16Array vectors to
           // a four-byte vertex stride. Its later ranges upload whole affected vertices,
           // including edited components outside the requested component span.
@@ -386,6 +399,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const lifetime = generatedViewLifetime(geometry);
     const base = geometryState(lifetime ? geometry.geometry : geometry, lifetime?.nodeInputs);
     const state = lifetime ? generatedState(base, geometry, lifetime) : base;
+    // Report the selected public inputs after promotion, including during
+    // compileAsync. Immutable copies and storage views are separate owners.
+    onGeometry?.(base.source, selection, lifetime?.privateInputs);
     // The descriptors belong to this capture. Resolve generations only after
     // upload and range processing, including interleaved aliases.
     for (const source of selection) {

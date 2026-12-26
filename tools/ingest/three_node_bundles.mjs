@@ -4,11 +4,11 @@
  */
 import {createThreeNodeBundleGeometry} from './three_node_bundle_geometry.mjs';
 
-export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64 * 1024 * 1024,
+export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64 * 1024 * 1024, onGeometry,
   fail = (code, message) => { throw new Error(`${code}: ${message}`); }} = {}) {
   let groups = new WeakMap(), disposed = false;
   const entries = new Set(), wrappers = new WeakMap();
-  const geometry = createThreeNodeBundleGeometry(three, {maxBytes, fail});
+  const geometry = createThreeNodeBundleGeometry(three, {maxBytes, fail, onGeometry});
   const contextKey = (target, mrt, depth) => `${target === null ? 'default' :
     [target.textures.length, target.texture.format, target.texture.type, target.samples,
       target.depthBuffer, target.stencilBuffer].join(':')}-${mrt?.id ?? 'default'}-${depth}`;

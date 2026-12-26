@@ -205,16 +205,18 @@ test('dynamic shadow and color passes reuse full index images, including narrow 
     const index = new T.BufferAttribute(array, 1).setUsage(T.DynamicDrawUsage);
     source.setIndex(index); source.setDrawRange(0, 3);
     const first = owner.capture(source, 1);
+    assert.ok(index.array instanceof Uint32Array);
+    assert.equal(index.array === array, Type === Uint32Array);
     index.needsUpdate = true;
     const same = owner.capture(source, 2);
     assert.equal(same.geometry, first.geometry);
     assert.equal(same.takeUploadedBytes(), 0);
-    array[length - 1] = 0xffff;
+    index.array[length - 1] = 0xffff;
     const edited = owner.capture(source, 3);
-    assert.equal(edited.geometry.index.array[length - 1], array[length - 1]);
+    assert.equal(edited.geometry.index.array[length - 1], 0xffff);
     assert.equal(same.geometry.index.array[length - 1], 0);
     index.addUpdateRange(0, 2);
-    array[0] = 1; array[2] = 0;
+    index.array[0] = 1; index.array[2] = 0;
     const partial = owner.capture(source, 4);
     assert.deepEqual([...partial.geometry.index.array.subarray(0, 3)], [1, 1, 2]);
     assert.deepEqual(index.updateRanges, []);
@@ -824,6 +826,26 @@ test('source bundle capture forwards the index upload owner after generated attr
   retained.release();
 });
 
+test('public index promotion converts restart on first upload only and respects the capture budget', t => {
+  const source = geometry().setIndex(new T.BufferAttribute(new Uint16Array([0, 1, 0xffff]), 1));
+  const index = source.index, original = index.array;
+  const small = histories(t, {maxBytes: 47});
+  assert.throws(() => small.capture(source, 1), {code: 'THREE_NODE_BUNDLE_GEOMETRY_LIMIT'});
+  assert.equal(index.array, original);
+  const owner = histories(t), first = owner.capture(source, 1);
+  assert.equal(source.index, index);
+  assert.deepEqual(index.array, new Uint32Array([0, 1, 0xffffffff]));
+  assert.equal(first.takeUploadedBytes(), 48);
+  assert.equal(index.version, 0);
+  original[0] = 2;
+  index.array[2] = 0xffff;
+  index.needsUpdate = true;
+  const next = owner.capture(source, 2);
+  assert.deepEqual(first.geometry.index.array, new Uint32Array([0, 1, 0xffffffff]));
+  assert.deepEqual(next.geometry.index.array, new Uint32Array([0, 1, 0xffff]));
+  first.release(); next.release();
+});
+
 test('moving vertices keep the captured widened triangle indices until the source requests an index update', t => {
   const owner = histories(t), source = geometry().setIndex([0, 1, 2]), device = geometryDevice();
   const first = owner.capture(source, 1);
@@ -853,7 +875,7 @@ test('moving vertices keep the captured widened triangle indices until the sourc
   const last = programGeometrySnapshot(gpu, device);
   assert.equal(device.writes.length, writes + 2);
   assert.equal(last.indexRevision, initial.indexRevision + 1);
-  assert.equal(last.readIndex(1), 0xffffffff);
+  assert.equal(last.readIndex(1), 0xffff, 'a later edit to the widened array is a vertex index');
   changed.release();
 });
 

@@ -150,6 +150,10 @@ export function retainWebGLGeometryAttributes(device, attributes) {
   };
 }
 const FIELDS = Object.freeze({position: [0, 3], normal: [1, 3], tangent: [2, 4], uv: [3, 2], color: [4, 0], uv1: [10, 2], uv2: [11, 2], uv3: [12, 2]});
+const fixedInputs = Object.keys(FIELDS).map(name => Object.freeze({name}));
+export function fixedGeometryInputs(attributes) {
+  return fixedInputs.filter(input => Object.hasOwn(attributes, input.name));
+}
 const align4 = n => Math.ceil(n / 4) * 4;
 function integer(n, min, max, name) {
   if (!Number.isSafeInteger(n) || n < min || n > max) fail('SHAPE', `Invalid ${name}`);

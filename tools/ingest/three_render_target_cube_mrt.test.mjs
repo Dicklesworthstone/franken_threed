@@ -194,7 +194,7 @@ test('cube replacement releases reused mip depth exactly once after a view failu
   t.after(() => target.dispose());
   let depth;
   target.withFrame(frame => { depth = frame.depthView.texture; }, {mipLevel: 1, face: 3});
-  target.reinitializeCubeColors([1], [3, 1]); target.reinitializeCubeColors([1], [3, 3]);
+  target.reinitializeColors([1], [3, 1]); target.reinitializeColors([1], [3, 3]);
   const error = new Error('cached cube depth view failed'); depth.createView = () => { throw error; };
   assert.throws(() => target.withFrame(() => {}, {mipLevel: 1, face: 3}), cause => cause === error);
   await assert.rejects(target.whenIdle(), cause => cause === error);

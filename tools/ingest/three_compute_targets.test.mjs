@@ -222,6 +222,33 @@ test('target binding scopes reject native validation and synchronous driver erro
   assert.throws(() => q.renderer.compute(kernel([sampler(other.texture)])), e => e === error);
   assert.equal(dispatches(q).length, 0); assert.ok(q.storages.every(s => !s.texture.borrowed)); q.renderer.dispose();
 });
+for (const point of ['push', 'pop', 'callback']) test('target binding recovers caller scopes on a thrown ' + point, async t => {
+  const r = await rig(), target = new RenderTarget(), error = new Error(point);
+  t.after(() => { r.adapter.dispose(); r.renderer.dispose(); });
+  r.renderer.produce(target, 17);
+  const binding = r.adapter.captureBinding(sampled(target.texture)), stack = ['caller'];
+  r.device.pushErrorScope = filter => {
+    if (point === 'push' && filter === 'validation') throw error;
+    stack.push(filter);
+  };
+  r.device.popErrorScope = () => {
+    const filter = stack.pop();
+    if (point === 'pop' && filter === 'validation') throw error;
+    if (point !== 'callback') return Promise.reject(new Error('late device report'));
+    return Promise.resolve(null);
+  };
+  const draw = () => r.adapter.resolve(binding);
+  assert.throws(() => r.adapter.withDispatch([binding], () => {
+    draw();
+    if (point === 'callback') throw error;
+  }), e => e === error);
+  assert.deepEqual(stack, ['caller']);
+  assert.equal(r.storages[0].texture.borrowed, false);
+  if (point === 'callback') {
+    r.adapter.withDispatch([binding], draw);
+    await r.adapter.whenIdle();
+  } else await assert.rejects(r.adapter.whenIdle(), e => e === error);
+});
 test('source disposal during native buffer upload unwinds the borrow safely before storage release', async () => {
   const r = await rig(), target = new RenderTarget();
   const attribute = {isStorageBufferAttribute: true, array: new Float32Array(1), itemSize: 1, count: 1};

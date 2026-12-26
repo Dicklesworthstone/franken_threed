@@ -128,14 +128,22 @@ test('late fixed Basic objects can select a different color input from the same 
   f.scene.add(other); other.visible = false;
   await f.renderer.init();
   f.renderer.render(f.scene, f.camera);
+  f.geometry.attributes.color.array.fill(.75);
   f.material.vertexColors = true;
   other.visible = true;
   f.renderer.render(f.scene, f.camera);
+  f.geometry.attributes.color.array.fill(.5);
   f.material.needsUpdate = true;
   f.renderer.render(f.scene, f.camera);
   await drain(f.renderer);
-  assert.deepEqual(fixedPackets(f.device).map(({draw}) => draw.pipeline.vertex.module.code.includes('@location(4) color:')),
+  const packets = fixedPackets(f.device);
+  assert.deepEqual(packets.map(({draw}) => draw.pipeline.vertex.module.code.includes('@location(4) color:')),
     [false, false, true, true, true]);
+  for (const {draw} of packets.slice(2)) {
+    const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(a => a.shaderLocation === 4));
+    const bytes = draw.contents.get(draw.streams.get(slot));
+    assert.equal(new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0], .75, 'first color upload belongs to the late object');
+  }
 });
 
 test('queued fixed colors survive a later authored node on the same physical material', async t => {
@@ -690,6 +698,29 @@ for (const transparent of [false, true]) test(`mixed captures keep NodeFrame eff
     'a shared attribute uploads once per source render, before the intervening node writes');
   assert.deepEqual([updates, after], [1, 1], 'deferred preparation never replays node effects');
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('fixed draws leave custom attributes fresh until the first TSL use', async t => {
+  const f = fixture(t, T.MeshBasicNodeMaterial);
+  const temperature = new T.Float32BufferAttribute([0, 0, 0, 0], 1);
+  f.geometry.setAttribute('temperature', temperature);
+  temperature.addUpdateRange(0, 1);
+  await f.renderer.init();
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(fixedPackets(f.device).length, 1);
+  assert.equal(f.geometry.getAttribute('temperature'), temperature);
+  assert.deepEqual(temperature.updateRanges, [{start: 0, count: 1}]);
+
+  // No needsUpdate. The first shader that reads this input must see all
+  // four current values, even outside the pending update range.
+  temperature.array.set([.125, .25, .5, .75]);
+  f.material.colorNode = T.TSL.vec3(T.TSL.attribute('temperature', 'float'));
+  f.material.needsUpdate = true;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  const [draw] = nativePackets(f.device);
+  const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(a => a.format === 'float32'));
+  const bytes = draw.contents.get(draw.streams.get(slot));
+  assert.deepEqual([...new Float32Array(bytes.buffer, bytes.byteOffset, 4)], [...temperature.array]);
 });
 
 test('fixed-to-mixed transition shares uploaded attribute generations and preserves partial ranges', async t => {

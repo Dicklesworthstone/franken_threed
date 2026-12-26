@@ -118,8 +118,9 @@ const topologyOf = (object, material) => object.isPoints === true ? 'points'
   : object.isLine === true ? 'line-strip' : 'triangles';
 const primitiveLayout = (object, material) => {
   const topology = topologyOf(object, material), index = object.geometry.index;
-  return {topology, stripIndexFormat: topology === 'line-strip' && index
-    ? index.array instanceof Uint16Array ? 'uint16' : 'uint32' : null,
+  // The strip pipeline is chosen before the native uploader promotes a
+  // public index. Its format must describe the eventual binding.
+  return {topology, stripIndexFormat: topology === 'line-strip' && index ? 'uint32' : null,
     wireframe: object.isMesh === true && material.wireframe === true};
 };
 // These source material accessors lower to ordinary 2D texture bindings. AO and
@@ -2086,7 +2087,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (--record.program.references === 0) fixedPrograms.delete(record.key);
   }
   const fixedFinalizer = new FinalizationRegistry(releaseFixedDraw);
-  function fixedVertexColors(material, object, context) {
+  function fixedVertexProgram(material, object, context) {
     live();
     const {chain, attachment} = context.scope ??= builderScope(context);
     let materials = fixedObjects.get(object);
@@ -2096,7 +2097,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const prior = passes.get(chain);
     const slot = object.receiveShadow ? 'receiver' : 'ordinary';
     const dynamic = context[slot] ??= sharedDynamicKey(object, context, context.lights, false).dynamic;
-    if (prior && prior.version === material.version && prior.dynamic === dynamic) return prior.program.vertexColors;
+    if (prior && prior.version === material.version && prior.dynamic === dynamic) return prior.program;
     // Do not introduce a new evaluation of an application getter on the
     // fixed route. Custom keys and registered materials use the full builder.
     if (Object.values(Object.getOwnPropertyDescriptors(material)).some(p => p.enumerable && !Object.hasOwn(p, 'value')) ||
@@ -2104,7 +2105,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     const key = threeNodeBuilderMaterialKey(three, renderer, object, material, builderContextId(attachment)) + dynamic;
     if (prior?.key === key) {
       prior.version = material.version; prior.dynamic = dynamic;
-      return prior.program.vertexColors;
+      return prior.program;
     }
     prior?.dispose();
     let program = fixedPrograms.get(key);
@@ -2118,6 +2119,18 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         if (!(name in material)) defaults[name] = converted[name];
       program = {references: 0, defaults, unmapped: !hasThreeNativeTexture(converted, value => value != null),
         vertexColors: converted.vertexColors === true && object.geometry.hasAttribute('color')};
+      if (program.unmapped) {
+        // Keep the selection with the same source program as vertexColors.
+        // Standard and matcap use normals without direct lighting. Even
+        // Basic reads a normal for the hemisphere irradiance calculation.
+        const normal = !converted.flatShading && (converted.isMeshStandardNodeMaterial ||
+          converted.isMeshPhysicalNodeMaterial || converted.isMeshMatcapNodeMaterial ||
+          context.lights.some(light => light.isHemisphereLight ||
+            !converted.isMeshBasicNodeMaterial && !light.isAmbientLight));
+        program.attributes = [{name: 'position'}];
+        if (normal) program.attributes.push({name: 'normal'});
+        if (program.vertexColors) program.attributes.push({name: 'color'});
+      }
       fixedPrograms.set(key, program);
     }
     program.references++;
@@ -2132,7 +2145,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     fixedFinalizer.register(draw, record, record);
     material.addEventListener('dispose', draw.dispose);
     object.addEventListener('dispose', draw.dispose);
-    return program.vertexColors;
+    return program;
   }
   function sharedDynamicKey(object, context, lights, materialProfile) {
     const {hash, hashArray} = three.NodeUtils;
@@ -4027,7 +4040,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   const guarded = (descriptor, run) => {
     try { return run(); } catch (error) { staleDraws.add(descriptor); throw error; }
   };
-  const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, fixedVertexColors, preparePMREM, refresh,
+  const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, fixedVertexProgram, preparePMREM, refresh,
     before: (descriptor, context) => guarded(descriptor, () => before(descriptor, context)),
     capture: (descriptor, context) => guarded(descriptor, () => capture(descriptor, context)),
     captureDraw: (descriptor, context) => guarded(descriptor, () => captureDraw(descriptor, context)), after, retainFogResources,

@@ -26,7 +26,7 @@ export function threeDepthTextureFormat(texture, three) {
     : texture.type === three.UnsignedIntType ? 'depth24plus' : texture.type === three.FloatType ? 'depth32float' : null;
 }
 
-export function createThreeDepthTextures({three, device, getSamples = () => 1, signal = null, maxTextures = 256,
+export function createThreeDepthTextures({three, device, getSamples = () => 1, signal = null, info = null, maxTextures = 256,
   maxBytes = 64 * 1024 * 1024, maxBindings = 4096, maxSamplers = 256, maxPending = 1024} = {}) {
   if (typeof three?.DepthTexture !== 'function' || !device?.queue || typeof getSamples !== 'function' ||
       ![maxTextures, maxBytes, maxBindings, maxSamplers, maxPending].every(positive))
@@ -52,7 +52,10 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
     releaseDeviceLoss?.(); releaseDeviceLoss = null;
     rejectStopped(terminal);
     for (const entry of entries) discard(entry);
-    for (const [texture, listener] of watches) texture.removeEventListener('dispose', listener);
+    for (const [texture, listener] of watches) {
+      info?._releaseTexture(texture, listener);
+      texture.removeEventListener('dispose', listener);
+    }
     watches.clear(); samplers.clear(); signal?.removeEventListener('abort', abort);
   }
   const abort = () => stop(signal.reason ?? new ThreeDepthTextureError('ABORTED', 'Renderer lifetime ended'));
@@ -75,6 +78,7 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
   function watch(texture) {
     if (watches.has(texture)) return;
     const listener = () => {
+      info?._releaseTexture(texture, listener);
       for (const entry of entries) if (entry.texture === texture) discard(entry);
       texture.removeEventListener('dispose', listener); watches.delete(texture);
     };
@@ -138,6 +142,7 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
     if (entries.size >= maxTextures || shape.bytes > maxBytes - bytes)
       fail('BUDGET', 'Detached depth generations exceed texture or byte capacity');
     const next = {texture, version: texture.version, shape, refs: 0, native: null, view: null, alive: true, borrowed: false, inFlight: 0};
+    if (info && !info.memoryMap.has(texture)) next.infoSize = info._getTextureMemorySize(texture);
     watch(texture); entries.add(next); current.set(texture, next); bytes += shape.bytes;
     if (entry?.refs === 0) discard(entry);
     return next;
@@ -148,10 +153,12 @@ export function createThreeDepthTextures({three, device, getSamples = () => 1, s
     return record;
   }
   function ensure(entry) {
-    if (!entry.native) checked(() => {
+    if (entry.native) return;
+    checked(() => {
       entry.native = device.createTexture({label: 'f3d-detached-depth', size: {width: entry.shape.width, height: entry.shape.height, depthOrArrayLayers: 1},
         dimension: '2d', format: entry.shape.format, sampleCount: entry.shape.sampleCount, mipLevelCount: 1, usage: 1 | 2 | 4 | 16});
     });
+    info?._trackTexture(entry.texture, watches.get(entry.texture), entry.infoSize);
   }
   return {
     owns(token) { return tokens.has(token); },

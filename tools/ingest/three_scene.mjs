@@ -2006,7 +2006,10 @@ export async function createGpuThreeScene(device,scene,{
   const implicitFlatOf=(m,topology,object,selected)=>{
     const mat=materialState(m);
     if(topology!=='triangles'||!object||wireframeMaterial(mat)||mat?.normalMap)return false;
-    if(!(mat?.isMeshLambertMaterial||mat?.isMeshPhongMaterial||mat?.isMeshStandardMaterial||mat?.isMeshPhysicalMaterial))return false;
+    // Ordinary WebGPU toon programs without directional lighting can omit
+    // the normal stream. Keep the fixed shader on its geometric normal path.
+    const fixedToon=fixedGeometry(object)?.inputs&&(mat?.isMeshToonMaterial||mat?.isMeshToonNodeMaterial);
+    if(!(fixedToon||mat?.isMeshLambertMaterial||mat?.isMeshPhongMaterial||mat?.isMeshStandardMaterial||mat?.isMeshPhysicalMaterial))return false;
     const g=selected??fixedGeometry(object)?.geometry??executionGeometry(object.geometry);
     return Boolean(g?.attributes&&g.attributes.normal===undefined);
   };

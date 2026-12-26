@@ -44,7 +44,7 @@ const mutableImage = image => instance(image, 'HTMLImageElement') || instance(im
  * The storage owner is borrowed and is not disposed by this adapter.
  */
 export function createThreeComputeTextures({storage, poolFactory, targetFactory = null, framebufferFactory = null, depthFactory = null, htmlCanvas = null,
-  lost = null, waitForImage = null, maxTextures = 256, maxSnapshotBytes = 128 * 1024 * 1024} = {}) {
+  info = null, lost = null, waitForImage = null, maxTextures = 256, maxSnapshotBytes = 128 * 1024 * 1024} = {}) {
   if (!storage || typeof poolFactory !== 'function' || !positive(maxTextures) || !positive(maxSnapshotBytes))
     fail('OPTIONS', 'Expected storage, source texture pool and positive texture budgets');
   const current = new Map(), records = new Set(), watches = new Map(), sources = new Map(), histories = new Map();
@@ -389,7 +389,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (current.get(record.original) === record) current.delete(record.original);
     if (![...records].some(other => other.original === record.original)) {
       const listener = watches.get(record.original);
-      if (listener) record.original.removeEventListener('dispose', listener);
+      if (listener) {
+        info?._releaseTexture(record.original, listener);
+        record.original.removeEventListener('dispose', listener);
+      }
       watches.delete(record.original);
     }
     releaseCopyBase(record);
@@ -398,6 +401,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     if (watches.has(original)) return;
     const listener = () => {
       preserveCapture();
+      info?._releaseTexture(original, listener);
       htmlTextures.delete(original);
       if (listener.samplerLifetime) listener.samplerLifetime.disposed = true;
       if (nativeRetirements.has(original)) {
@@ -463,6 +467,9 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // A queued scene upload belongs to the selected texture lifetime. Reuse
     // can install a different callback before the original pipeline is ready.
     const callback = sceneRead ? original.onUpdate : null;
+    // Queued scene draws can resolve after the application replaces the image.
+    const infoSize = sceneRead && info?.memoryMap && !info.memoryMap.has(original)
+      ? info._getTextureMemorySize(original) : undefined;
     const texture = privateDescriptor(original);
     const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
     const rangesAtCapture = shape.nativeUpload ? null : original.updateRanges;
@@ -707,7 +714,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       cube: shape.cube, layered: shape.layered,
       partialRanges: updates && rangeValues.length ? rangeValues.map(({start, count}) => ({start, count})) : null,
       partialLayers: updates && layerValues.length ? layerValues : null,
-      pixels, acknowledge, refs: 0, alive: true, binding: null};
+      pixels, acknowledge, infoSize, refs: 0, alive: true, binding: null};
   }
   // A rejected dispatch must not make the next use of a sampler look warm.
   const samplerHistory = identity => captureState?.samplers?.has(identity)
@@ -1413,6 +1420,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           if (record.nativeUpload && !record.uploaded && record.pixels.uploaded && !record.copyOnly)
             record.texture.onUpdate();
           validate(snapshot);
+          // The upload callback precedes the first source Info entry. Old
+          // scene leases may still resolve after dispose, outside that lifetime.
+          if (info && !record.detached && current.has(record.original))
+            info._trackTexture(record.original, watches.get(record.original), record.infoSize);
           record.binding = sourcePool().binding(record.texture);
           // A later detached descriptor can retain this accepted image before
           // it has native residency of its own. Keep one prepared descriptor
@@ -1469,7 +1480,10 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       releaseLoss?.();
       pendingScenes.clear();
       htmlTextures.clear();
-      for (const [original, listener] of watches) original.removeEventListener('dispose', listener);
+      for (const [original, listener] of watches) {
+        info?._releaseTexture(original, listener);
+        original.removeEventListener('dispose', listener);
+      }
       watches.clear();
       for (const record of records) retire(record);
       current.clear(); syncPool(); targetInputs?.dispose(); framebufferInputs?.dispose(); depthInputs?.dispose();

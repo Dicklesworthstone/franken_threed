@@ -101,18 +101,19 @@ test('point billboard attenuation changes rebuild before executing a draw callba
   assert.notEqual(f.compile(), descriptor);
 });
 
-test('native line strip index-width changes rebuild before observable node updates', t => {
+test('removing a native line strip index rebuilds before observable node updates', t => {
   const material = new T.LineBasicNodeMaterial(); let updates = 0;
   material.colorNode = N.uniform(.25).onObjectUpdate(() => { updates++; return .25; });
   const object = new T.Line(geometry(Uint16Array), material), f = compiler(t, material, object);
   const descriptor = f.compile(); f.owner.capture(descriptor, f.context); const before = updates;
-  object.geometry.setIndex(new T.BufferAttribute(new Uint32Array([0, 1, 2, 3]), 1));
+  assert.equal(descriptor.stripIndexFormat, 'uint32');
+  object.geometry.setIndex(null);
   assert.throws(() => f.owner.capture(descriptor, {...f.context, renderId: 2}), {code: 'THREE_NODE_PROGRAM_CHANGED'});
   assert.equal(updates, before);
-  const next = f.compile(); assert.notEqual(next, descriptor); assert.equal(next.stripIndexFormat, 'uint32');
+  const next = f.compile(); assert.notEqual(next, descriptor); assert.equal(next.stripIndexFormat, null);
 });
 
-test('default node point and line materials submit native point-list, line-list and both indexed strip formats', async t => {
+test('default node point and line materials submit native point-list, line-list and promoted strips', async t => {
   const f = fixture(t), objects = [
     new T.Points(geometry(Uint16Array), new T.PointsNodeMaterial({size: 99})),
     new T.LineSegments(geometry(), new T.LineBasicNodeMaterial({linewidth: 9})),
@@ -130,11 +131,11 @@ test('default node point and line materials submit native point-list, line-list 
   assert.equal(points.indexed, true); assert.deepEqual(points.args.slice(0, 3), [3, 1, 1]);
   assert.equal(points.pipeline.vertex.buffers[0].stepMode, 'vertex');
   assert.deepEqual(draws.filter(draw => draw.pipeline.primitive.topology === 'line-strip')
-    .map(draw => [draw.index.format, draw.pipeline.primitive.stripIndexFormat]).sort(), [['uint16', 'uint16'], ['uint32', 'uint32']]);
+    .map(draw => [draw.index.format, draw.pipeline.primitive.stripIndexFormat]), [['uint32', 'uint32'], ['uint32', 'uint32']]);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('one source index feeds widened native triangles and a compact line strip', async t => {
+test('one promoted source index feeds both native triangles and a line strip', async t => {
   const f = fixture(t), shared = geometry(Uint16Array);
   shared.setDrawRange(0, 3);
   const mesh = new T.Mesh(shared, new T.MeshBasicNodeMaterial());
@@ -145,9 +146,12 @@ test('one source index feeds widened native triangles and a compact line strip',
   await f.renderer.waitForGPU();
   const draws = f.device.snapshots.flat().filter(draw => draw.indexed);
   assert.deepEqual(draws.map(draw => [draw.pipeline.primitive.topology, draw.index.format]).sort(),
-    [['line-strip', 'uint16'], ['triangle-list', 'uint32']]);
-  assert.notEqual(draws[0].index.buffer, draws[1].index.buffer);
-  assert.ok(shared.index.array instanceof Uint16Array);
+    [['line-strip', 'uint32'], ['triangle-list', 'uint32']]);
+  assert.ok(shared.index.array instanceof Uint32Array);
+  for (const draw of draws) {
+    const data = draw.contents.get(draw.index.buffer);
+    assert.deepEqual(new Uint32Array(data.buffer, data.byteOffset, 4), shared.index.array);
+  }
 });
 
 test('queued point draws own immutable source ranges, instance counts and uniforms', async t => {
@@ -167,7 +171,7 @@ test('queued point draws own immutable source ranges, instance counts and unifor
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('queued indexed strips retain each captured index width and source upload bytes', async t => {
+test('queued indexed strips keep promoted and already-wide source uploads distinct', async t => {
   const f = fixture(t), material = new T.LineBasicNodeMaterial();
   const object = new T.Line(geometry(Uint16Array), material); object.frustumCulled = false; f.scene.add(object);
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
@@ -176,7 +180,7 @@ test('queued indexed strips retain each captured index width and source upload b
   object.geometry.index.array.fill(0);
   await f.renderer.waitForGPU();
   const draws = f.device.snapshots.flat().filter(draw => draw.pipeline.primitive.topology === 'line-strip');
-  assert.deepEqual(draws.map(draw => draw.pipeline.primitive.stripIndexFormat), ['uint16', 'uint32']);
+  assert.deepEqual(draws.map(draw => draw.pipeline.primitive.stripIndexFormat), ['uint32', 'uint32']);
   assert.deepEqual(draws.map(draw => {
     const data = draw.contents.get(draw.index.buffer), Type = draw.index.format === 'uint16' ? Uint16Array : Uint32Array;
     return [...new Type(data.buffer, data.byteOffset, 4)];
@@ -191,12 +195,13 @@ test('queued byte-indexed strips widen without losing captured versions or nativ
   const object = new T.Line(source, material); object.frustumCulled = false; f.scene.add(object);
   const bytes = source.index.array;
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
-  bytes.set([3, 255, 1, 0]); source.index.needsUpdate = true; f.renderer.render(f.scene, f.camera);
+  assert.ok(source.index.array instanceof Uint32Array);
+  source.index.array.set([3, 255, 1, 0]); source.index.needsUpdate = true; f.renderer.render(f.scene, f.camera);
   source.setIndex(new T.BufferAttribute(new Uint16Array([1, 0, 3, 2]), 1)); f.renderer.render(f.scene, f.camera);
   bytes.fill(73); source.index.array.fill(73); await f.renderer.waitForGPU();
   const draws = f.device.snapshots.flat().filter(draw => draw.pipeline.primitive.topology === 'line-strip');
   assert.deepEqual(draws.map(draw => [draw.index.format, draw.pipeline.primitive.stripIndexFormat]),
-    [['uint32', 'uint32'], ['uint32', 'uint32'], ['uint16', 'uint16']]);
+    [['uint32', 'uint32'], ['uint32', 'uint32'], ['uint32', 'uint32']]);
   assert.deepEqual(draws.map(draw => {
     const data = draw.contents.get(draw.index.buffer), Type = draw.index.format === 'uint16' ? Uint16Array : Uint32Array;
     return [...new Type(data.buffer, data.byteOffset, 4)];
@@ -214,7 +219,8 @@ test(`ordinary ${Material.name} byte indices use native vertex 255 and immutable
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
   assert.ok(f.captures.at(-1).draws.find(draw => draw.object === object)?.binding.nodeProgram,
     'ordinary byte-index materials must reach the source WebGPU owner');
-  bytes.set([255, 1, 0]); source.index.needsUpdate = true; f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(source.index.array, new Uint32Array([0, 1, 255]));
+  source.index.array.set([255, 1, 0]); source.index.needsUpdate = true; f.renderer.render(f.scene, f.camera);
   bytes.fill(73); await f.renderer.waitForGPU();
   const draws = f.device.snapshots.flat().filter(draw => draw.index && draw.streams.size);
   assert.deepEqual(draws.map(draw => draw.index.format), ['uint32', 'uint32']);
@@ -222,7 +228,9 @@ test(`ordinary ${Material.name} byte indices use native vertex 255 and immutable
     const data = draw.contents.get(draw.index.buffer);
     return [...new Uint32Array(data.buffer, data.byteOffset, 3)];
   }), [[0, 1, 255], [255, 1, 0]]);
-  assert.equal(source.index.array, bytes); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  assert.notEqual(source.index.array, bytes);
+  assert.deepEqual(source.index.array, new Uint32Array([255, 1, 0]), 'writes through the old byte array stay detached');
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('sized point sprites retain source instancing and live viewport, pixel ratio and size uniforms', async t => {
