@@ -6,7 +6,7 @@
  * upload version. External/unknown texture resources are never cached.
  * General WebGPU execution, not a Rust specialization or a speedup claim. */
 import {createComputeAttributeOwner} from './gpu_compute_attributes.mjs';
-import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
 
 export class GpuComputeError extends Error {
   constructor(code, message) {
@@ -137,24 +137,21 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
   // is shared with rendering, uploads and other asynchronous pipeline builds.
   function checked(run, validations = null) {
     live();
-    device.pushErrorScope?.('out-of-memory');
-    device.pushErrorScope?.('internal');
-    device.pushErrorScope?.('validation');
-    try { return run(); }
-    finally {
-      if (device.popErrorScope) {
-        // Allocation and driver failures can return invalid native objects just
-        // like validation failures. Pop every scope in the issuing turn; none
-        // may capture another owner's later operations while results settle.
-        const scopes = [['VALIDATION', device.popErrorScope()],
-          ['INTERNAL', device.popErrorScope()], ['OUT_OF_MEMORY', device.popErrorScope()]];
-        // Reject on the first failed result even if another scope is delayed.
-        // Waiting for all raw results before checking errors can strand cleanup.
-        const validation = watch(Promise.all(scopes.map(([code, result]) => Promise.resolve(result).then(error => {
-          if (error) throw new GpuComputeError(code, error.message);
-        }))));
-        validations?.push(validation);
-      }
+    if (!device.pushErrorScope && !device.popErrorScope) return run();
+    let result;
+    try {
+      const {checks} = scopedGpuOperation(device, () => result = run(), (error, filter) => {
+        fail(filter === 'out-of-memory' ? 'OUT_OF_MEMORY' : filter === 'internal' ? 'INTERNAL' : 'VALIDATION', error.message);
+      }, {internal: true, throwOnPop: true});
+      const validation = watch(Promise.all(checks));
+      validations?.push(validation);
+      return result;
+    } catch (error) {
+      // A thrown pop can strand a newly created, still-unregistered buffer
+      // or an asynchronous compilation that can later reject.
+      result?.destroy?.();
+      result?.catch?.(() => {});
+      throw error;
     }
   }
   function budget(bytes) {
@@ -205,6 +202,16 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
         } else device.queue.writeBuffer(entry.buffer, offset, source, offset, length);
       }
     });
+    // A full CPU upload restores authority. A partial one can leave GPU-only
+    // words on either side of the requested range. Never reorder the writes.
+    if (entry.gpuWritten) {
+      let end = 0;
+      for (const [offset, length] of writes.length > 1 ? writes.toSorted((a, b) => a[0] - b[0]) : writes) {
+        if (offset > end) break;
+        end = Math.max(end, offset + length);
+      }
+      if (end >= bytes) entry.gpuWritten = false;
+    }
     entry.array = array; entry.version = version; entry.bytes = bytes;
     if (!uniform) attributeOwner.publish(key, entry.buffer, array, version, live, whenIdle, admission);
     else attributeOwner.release(key);
@@ -247,7 +254,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
   function invalidateBindings(buffer) {
     for (const key of bindingUsers.get(buffer) ?? []) evictBindings(key);
   }
-  function captureGroups(groups) {
+  function captureGroups(groups, outputs) {
     const groupLimit = device.limits?.maxBindGroups ?? 4;
     const bindingLimit = device.limits?.maxBindingsPerBindGroup ?? 1000;
     if (!Array.isArray(groups) || groups.length > groupLimit)
@@ -278,6 +285,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
               size !== undefined && (!Number.isSafeInteger(size) || size < 1))
             fail('BINDINGS', 'Expected a native buffer and nonnegative offset with optional positive size');
           resources.add(buffer);
+          if (outputs && entry.writable === true) outputs.push(buffer);
           keys.push([binding, 'buffer', bindingId(buffer), offset, size ?? null]);
           return {binding, resource: {buffer, offset, ...(size === undefined ? {} : {size})}};
         }
@@ -443,12 +451,13 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     live();
     let encoder = null, pass = null, state = 'open', failure = null;
     const validations = timestamp ? [] : null;
-    const heldBuffers = new Set();
+    const heldBuffers = new Set(), outputs = [];
     const retainBuffer = buffer => {
       const entry = allocations.get(buffer);
       if (entry && !heldBuffers.has(entry)) { heldBuffers.add(entry); entry.references++; }
     };
     const releaseBuffers = () => {
+      outputs.length = 0;
       for (const entry of heldBuffers) {
         if (--entry.references === 0 && entry.retired) destroyBuffer(entry);
       }
@@ -507,7 +516,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
               fail('DISPATCH', 'Indirect dispatch requires twelve in-bounds bytes of owned storage');
             indirect = Object.freeze({buffer, offset});
           }
-          const snapshots = captureGroups(groups);
+          const snapshots = captureGroups(groups, direct?.includes(0) ? null : outputs);
           for (const snapshot of snapshots) for (const buffer of snapshot.resources) retainBuffer(buffer);
           if (indirect) retainBuffer(indirect.buffer);
           issue(() => {
@@ -532,6 +541,12 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
             if (operationScope) operationScope.backend.finishCompute(operationScope.context, pass);
             else pass.end();
             device.queue.submit([encoder.finish()]);
+            // Only a submitted group may have changed storage. A writable
+            // binding is a possibility, not proof the shader wrote every byte.
+            for (const buffer of outputs) {
+              const entry = allocations.get(buffer);
+              if (entry && !entry.retired && !entry.uniform) entry.gpuWritten = true;
+            }
           });
           else timestamp?.cancel();
           state = 'submitted';
@@ -677,6 +692,11 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     captureUpload: (key, array, version) => { live(); return attributeOwner.capture(key, array, version); },
     releaseUpload: admission => attributeOwner.releaseCapture(admission),
     getBuffer: key => { live(); return buffers.get(key)?.buffer ?? null; },
+    gpuWrittenStorage() {
+      const result = [];
+      for (const [key, entry] of buffers) if (entry.gpuWritten) result.push({key, byteLength: entry.bytes});
+      return result;
+    },
     get allocatedBytes() { return allocatedBytes; }, get bufferCount() { return allocations.size; },
     get readbackBufferCount() { return readbacks.size; }, get readbackBytes() { return readbackBytes; },
     get cachedBindGroupCount() { return bindGroups.size; },

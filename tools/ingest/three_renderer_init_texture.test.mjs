@@ -5,6 +5,7 @@ import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
+import SourceInfo from '../../upstream/three.js/src/renderers/common/Info.js';
 import SourceTextures from '../../upstream/three.js/src/renderers/common/Textures.js';
 import SourceTextureUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUTextureUtils.js';
 import SourceRenderLists from '../../upstream/three.js/src/renderers/common/RenderLists.js';
@@ -104,6 +105,8 @@ test('preloaded texture history and residency feed both native graphics and comp
   const sampled = [...f.computes.at(-1).groups.values()].flatMap(group => group.entries).map(entry => entry.resource);
   assert.ok(sampled.some(value => value?.texture === first.texture));
   assert.equal(f.uploads.length, 1); assert.deepEqual([...f.uploads[0].bytes], Array(16).fill(39));
+  assert.equal(f.renderer.info.memoryMap.get(texture), 16);
+  assert.equal(f.renderer.info.memory.textures, 1);
 });
 
 test('preloading during queued draw preparation keeps earlier and later accepted upload versions', async t => {
@@ -296,9 +299,48 @@ function sourceTextureOwner(t, device) {
     createTexture(texture, options) {gpu.createTexture(texture, options); operations.push('allocate');},
     updateTexture() {operations.push('upload');}, generateMipmaps() {operations.push('mips');},
     destroyTexture: (texture, isDefault) => gpu.destroyTexture(texture, isDefault)});
-  const owner = new SourceTextures({getRenderTarget: () => null}, backend, {createTexture() {}, destroyTexture() {}});
-  return {update: texture => owner.updateTexture(texture), view: texture => backend.get(texture).texture, operations};
+  const info = new SourceInfo();
+  const owner = new SourceTextures({getRenderTarget: () => null}, backend, info);
+  return {update: texture => owner.updateTexture(texture), view: texture => backend.get(texture).texture, operations, info};
 }
+
+test('sampled Info follows r186 public texture lifetimes across versions and shared uploads', async t => {
+  const {renderer, device} = fixture(t); await renderer.init();
+  const source = sourceTextureOwner(t, device), actual = renderer.info, expected = source.info;
+  const pair = [data(t), data(t)], aliases = pair.map(texture => texture.clone());
+  const state = (info, i) => [info.memory.textures, info.memory.texturesSize, info.memory.total,
+    info.memoryMap.get(pair[i]), info.memoryMap.get(aliases[i])];
+  const compare = () => assert.deepEqual(state(actual, 0), state(expected, 1));
+  const update = ([input, oracle]) => {source.update(oracle); renderer.initTexture(input); compare();};
+  const events = [[], []];
+  pair.forEach((texture, i) => {
+    texture.generateMipmaps = true;
+    texture.onUpdate = () => events[i].push(state(i ? expected : actual, i));
+  });
+  update(pair); update(pair);
+  pair.forEach(texture => {texture.needsUpdate = true;}); update(pair);
+  update(aliases);
+  pair.forEach(texture => texture.dispose()); compare();
+  update(pair);
+  assert.deepEqual(events[0], events[1]);
+  aliases.forEach(texture => texture.dispose()); compare();
+  pair.forEach(texture => texture.dispose()); compare();
+});
+
+test('sampled Info publishes only after a successful upload callback and resets on renderer disposal', async t => {
+  const {renderer} = fixture(t), texture = data(t); await renderer.init();
+  const {info} = renderer, failure = new Error('failed update');
+  texture.onUpdate = () => { throw failure; };
+  assert.throws(() => renderer.initTexture(texture), error => error === failure);
+  assert.equal(info.memory.textures, 0);
+  texture.onUpdate = null; texture.needsUpdate = true;
+  renderer.initTexture(texture);
+  assert.equal(info.memoryMap.get(texture), 16);
+  await renderer.dispose(); texture.dispose();
+  assert.equal(info.memoryMap.has(texture), false);
+  assert.equal(info.memory.textures, 0);
+  assert.equal(info.memory.texturesSize, 0);
+});
 
 test('native version-zero placeholders match source allocation formats without reading CPU pixels', async t => {
   const f = fixture(t); await f.renderer.init(); const source = sourceTextureOwner(t, f.device);
@@ -308,6 +350,7 @@ test('native version-zero placeholders match source allocation formats without r
     let callbacks = 0; input.onUpdate = () => {callbacks++;};
     source.update(oracle); f.renderer.initTexture(input);
     const actual = view(f.renderer, input).texture, expected = source.view(oracle);
+    assert.equal(f.renderer.info.memoryMap.get(input), source.info.memoryMap.get(oracle));
     assert.deepEqual([actual.width, actual.height, actual.format], [expected.width, expected.height, expected.format]);
     assert.deepEqual([actual.width, actual.height], [1, 1]); assert.equal(callbacks, 0);
     assert.equal(f.renderer._getSampledTextureInputs().diagnostics.snapshotBytes, 0);

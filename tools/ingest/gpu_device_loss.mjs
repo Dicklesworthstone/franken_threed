@@ -50,16 +50,20 @@ export function subscribeGpuDeviceLoss(lost, fulfill, reject) {
   };
 }
 
+const commonFilters = ['out-of-memory', 'validation'];
+const internalFilters = ['out-of-memory', 'internal', 'validation'];
+
 /** Issue one operation synchronously and pop all its device-wide scopes before
  * awaiting anything. Each report can independently reject via failOnError,
  * including while the operation or another report is still pending. Synchronous
- * owners can require a thrown pop to prevent publication in this turn. */
-export function scopedGpuOperation(device, operation, failOnError, {throwOnPop = false} = {}) {
+ * owners can require a thrown pop to prevent publication in this turn.
+ * Pass the matching filter with each error, in reverse push order. */
+export function scopedGpuOperation(device, operation, failOnError, {throwOnPop = false, internal = false} = {}) {
   let value, depth = 0, issued = false, failedPop;
+  const filters = internal ? internalFilters : commonFilters;
   const reports = [];
   try {
-    device.pushErrorScope('out-of-memory'); depth++;
-    device.pushErrorScope('validation'); depth++;
+    for (const filter of filters) { device.pushErrorScope(filter); depth++; }
     value = operation();
     issued = true;
   } finally {
@@ -75,8 +79,8 @@ export function scopedGpuOperation(device, operation, failOnError, {throwOnPop =
     if (!issued || failedPop) Promise.all(reports).catch(() => {});
   }
   if (failedPop) throw failedPop.error;
-  const checks = reports.map(report => report.then(error => {
-    if (error) failOnError(error);
+  const checks = reports.map((report, i) => report.then(error => {
+    if (error) failOnError(error, filters[filters.length - 1 - i]);
   }));
   return {value, checks};
 }

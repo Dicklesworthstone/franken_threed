@@ -17,6 +17,7 @@
  * staging plus internally allocated output for all unfinished reads. At most 64
  * reads may be in flight per device; budget failures are retryable after drain.
  */
+import {scopedGpuOperation} from './gpu_device_loss.mjs';
 import {gpuTargetColorFormat} from './gpu_target_transfer.mjs';
 
 export class GpuTargetReadbackError extends Error {
@@ -26,6 +27,16 @@ export class GpuTargetReadbackError extends Error {
   }
 }
 const fail = (code, message) => { throw new GpuTargetReadbackError(code, message); };
+
+// A failed submission must escape the synchronous borrow before mapAsync,
+// including when a host wrapper throws a falsy value.
+function submitReadback(device, message, submit) {
+  const {checks} = scopedGpuOperation(device, submit, cause => fail('GPU', cause.message ?? message), {throwOnPop: true});
+  const validation = Promise.all(checks);
+  validation.catch(() => {});
+  return validation;
+}
+
 const FORMATS = new Map([
   ['r8unorm', [Uint8Array, 1, false]], ['rg11b10ufloat', [Uint32Array, 1, false]],
   ['rgba8unorm', [Uint8Array, 4, false]], ['rgba8unorm-srgb', [Uint8Array, 4, false]],
@@ -154,26 +165,18 @@ export async function readGpuTargetPixels(session, {x = 0, y = 0, width, height,
     signal?.addEventListener('abort', abort, {once: true});
     checkAbort();
     const result = output ?? new Type(resultBytes / Type.BYTES_PER_ELEMENT);
-    let validation, error;
+    let validation;
     session.withTexture(texture => {
       if (colorIndex !== 0 && texture.format !== format)
         fail('SOURCE', 'Borrowed color attachment does not match its selected format');
-      device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-      try {
+      validation = submitReadback(device, 'GPU rejected the readback copy', () => {
         buffer = device.createBuffer({label: 'Render target pixel readback', size, usage: 1 | 8});
         const encoder = device.createCommandEncoder();
         encoder.copyTextureToBuffer({texture, mipLevel, origin: {x, y: flipY ? mipHeight - y - height : y, z: face}},
           {buffer, bytesPerRow, rowsPerImage: height}, {width, height, depthOrArrayLayers: 1});
         device.queue.submit([encoder.finish()]);
-      } catch (cause) { error = cause; }
-      const invalid = device.popErrorScope(), oom = device.popErrorScope();
-      // A known failure must release staging even if another scope stalls.
-      validation = Promise.all([invalid, oom].map(scope => Promise.resolve(scope).then(cause => {
-        if (cause) fail('GPU', cause.message ?? 'GPU rejected the readback copy');
-      })));
-      validation.catch(() => {});
+      });
     }, {colorIndex});
-    if (error) throw error;
     if (!buffer) fail('SOURCE', 'Target storage was suspended before the copy');
     await Promise.race([Promise.all([validation, session.validation, buffer.mapAsync(1)]), stopped]);
     // Mapping may win Promise.race in the same turn as cancellation/device loss.
@@ -310,10 +313,9 @@ export async function readGpuTargetDepth(session, {x = 0, y = 0, width, height, 
     signal?.addEventListener('abort', abort, {once: true});
     checkAbort();
     const result = output ?? new Float32Array(elements);
-    let validation, error;
+    let validation;
     session.withDepthTexture(texture => {
-      device.pushErrorScope('out-of-memory'); device.pushErrorScope('validation');
-      try {
+      validation = submitReadback(device, 'GPU rejected depth readback', () => {
         pipeline = depthReadbackPipeline(device, state, samples > 1);
         storage = device.createBuffer({label: 'Depth readback compute output', size: bytes, usage: 128 | 4});
         staging = device.createBuffer({label: 'Depth readback mapping', size: bytes, usage: 1 | 8});
@@ -330,15 +332,8 @@ export async function readGpuTargetDepth(session, {x = 0, y = 0, width, height, 
         pass.dispatchWorkgroups(groupsX, groupsY); pass.end();
         encoder.copyBufferToBuffer(storage, 0, staging, 0, bytes);
         device.queue.submit([encoder.finish()]);
-      } catch (cause) { error = cause; }
-      const invalid = device.popErrorScope(), oom = device.popErrorScope();
-      // Reject each scope independently; only successful reads wait for all.
-      validation = Promise.all([invalid, oom].map(scope => Promise.resolve(scope).then(cause => {
-        if (cause) fail('GPU', cause.message ?? 'GPU rejected depth readback');
-      })));
-      validation.catch(() => {});
+      });
     });
-    if (error) throw error;
     if (!staging) fail('SOURCE', 'Depth storage was suspended before submission');
     await Promise.race([Promise.all([validation, session.validation, staging.mapAsync(1)]), stopped]);
     checkAbort();

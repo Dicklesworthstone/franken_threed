@@ -754,6 +754,48 @@ for (const [filter, code] of [['out-of-memory', 'GPU_COMPUTE_OUT_OF_MEMORY'], ['
   });
 }
 
+for (const stage of ['internal', 'validation', 'pop', 'operation + pop'])
+test(`compute preserves the borrowed scope and original error on failed ${stage}`, async () => {
+  const {device, scopes, calls} = gpu(), owner = createGpuCompute(device);
+  const push = device.pushErrorScope.bind(device), pop = device.popErrorScope.bind(device);
+  const operation = Error('allocate'), scope = Error(stage);
+  push('internal');
+  device.pushErrorScope = type => { if (type === stage) throw scope; push(type); };
+  device.popErrorScope = () => {
+    const type = scopes.at(-1).filter;
+    const result = pop();
+    if (stage.endsWith('pop') && type === 'validation') throw scope;
+    return result;
+  };
+  if (stage === 'operation + pop') device.createBuffer = () => { throw operation; };
+  assert.throws(() => owner.upload({}, new Uint32Array(4)), e => e === (stage === 'operation + pop' ? operation : scope));
+  assert.deepEqual(scopes.map(s => s.filter), ['internal']);
+  assert.equal(owner.bufferCount, 0);
+  assert.ok(calls.buffers.every(b => b.destroyed), 'a failed pop must not leak an unregistered buffer');
+  assert.equal(await pop(), null);
+  owner.dispose();
+});
+
+test('a thrown pop abandons asynchronous compilation and observes its late rejection', async () => {
+  const {device, scopes} = gpu(), owner = createGpuCompute(device);
+  const pop = device.popErrorScope.bind(device), compile = device.createComputePipelineAsync;
+  const scope = Error('pop'), pending = Promise.withResolvers();
+  device.createComputePipelineAsync = () => {
+    device.popErrorScope = () => { device.popErrorScope = pop; pop(); throw scope; };
+    return pending.promise;
+  };
+  const shader = {code: 'delayed pipeline'};
+  await assert.rejects(owner.prepare(shader), error => error === scope);
+  assert.equal(scopes.length, 0);
+  assert.equal(owner.cachedPipelineCount, 0);
+  device.createComputePipelineAsync = compile;
+  const pipeline = await owner.prepare(shader);
+  pending.reject(Error('abandoned compilation'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(owner.prepareSync(shader), pipeline);
+  owner.dispose();
+});
+
 test('a failed error scope retires compute without waiting for another scope result', async () => {
   const {device, scopes, uncaptured} = gpu(), owner = createGpuCompute(device);
   let finishValidation;

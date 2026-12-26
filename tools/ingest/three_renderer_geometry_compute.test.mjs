@@ -326,6 +326,231 @@ test(`disjoint ${hook} compute follows earlier compute and precedes the pending 
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('compute keeps unchanged uniforms and uploads only the source ranges around an unrequested edit', async t => {
+  const f = fixture(t), out = N.instancedArray(1, 'vec4');
+  const a = N.uniform(.125), b = N.uniform(.375), c = N.uniform(.625);
+  let builder;
+  const kernel = N.Fn(current => {
+    builder = current;
+    out.element(0).assign(N.vec4(a, b, c, 1));
+  })().compute(1);
+  t.after(() => kernel.dispose());
+  await f.renderer.init();
+  f.renderer.compute(kernel);
+  const group = builder.getBindings().flatMap(g => g.bindings).find(v => v.isUniformBuffer);
+  const slot = group.buffer.indexOf(.375);
+  assert.equal(slot, 1);
+  const buffer = f.device.writes.find(w => w.buffer.usage & 64).buffer;
+  const writes = () => f.device.writes.filter(w => w.buffer === buffer);
+  const initial = writes().length;
+  // Only the cached CPU backing changes. r186's update() leaves this word
+  // untouched, including when either of its neighbours has a new range.
+  group.buffer[slot] = 99;
+  f.renderer.compute(kernel);
+  assert.equal(writes().length, initial);
+  a.value = .25; c.value = .875;
+  f.renderer.compute(kernel);
+  assert.deepEqual(writes().slice(initial).map(w => [w.offset, w.input.length]), [[0, 4], [8, 4]]);
+  assert.deepEqual([...new Float32Array(buffer.data).slice(0, 3)], [.25, .375, .875]);
+  assert.equal(group.updateRanges.length, 0);
+  assert.equal(f.computes.length, 3);
+});
+
+test('compute starts partial raw uniforms at zero and consumes adjacent ranges from the captured view', async t => {
+  const f = fixture(t), out = N.instancedArray(1, 'vec4');
+  const values = N.buffer(Float32Array.from([1, 2, 3, 4, 5, 6, 7, 8]), 'vec4', 2);
+  const kernel = N.Fn(() => { out.element(0).assign(values.element(0).add(values.element(1))); })().compute(1);
+  t.after(() => kernel.dispose());
+  await f.renderer.init();
+  values.addUpdateRange(1, 2);
+  f.renderer.compute(kernel);
+  const uniform = f.device.writes.find(w => w.buffer.usage & 64).buffer;
+  const words = () => [...new Float32Array(uniform.data)];
+  assert.deepEqual(words(), [0, 2, 3, 0, 0, 0, 0, 0]);
+  f.material.colorNode = N.vec3(.25);
+  f.renderer.render(f.scene, f.camera);
+  values.value.fill(9); values.addUpdateRange(4, 2); values.addUpdateRange(6, 2);
+  f.renderer.compute(kernel);
+  assert.deepEqual(values.updateRanges, []);
+  values.value.fill(42); values.addUpdateRange(0, 1);
+  await drain(f.renderer);
+  assert.deepEqual(words(), [0, 2, 3, 0, 9, 9, 9, 9]);
+  assert.deepEqual(f.device.writes.filter(w => w.buffer === uniform).map(w => [w.offset, w.input.length]), [[4, 8], [16, 16]]);
+  f.renderer.compute(kernel);
+  assert.deepEqual(words(), [42, 2, 3, 0, 9, 9, 9, 9]);
+});
+
+for (const shared of [false, true]) test(`compute keeps manual uniform groups GPU-stale until their version changes, shared=${shared}`, async t => {
+  const f = fixture(t), out = N.instancedArray(1, 'vec4');
+  const group = (shared ? N.sharedUniformGroup : N.uniformGroup)('manual');
+  const a = N.uniform(.125).setGroup(group);
+  const b = N.buffer(Float32Array.of(1, 2, 3, 4), 'vec4', 1).setGroup(group);
+  const kernel = N.Fn(() => { out.element(0).assign(b.element(0).mul(a)); })().compute([1], [1]);
+  t.after(() => kernel.dispose());
+  await f.renderer.init();
+  await f.renderer.compileComputeAsync(kernel);
+  const initial = f.device.writes.filter(w => w.buffer.usage & 64).length;
+  a.value = b.value[1] = .375; b.addUpdateRange(1, 1);
+  f.renderer.compute(kernel);
+  assert.equal(f.device.writes.filter(w => w.buffer.usage & 64).length, initial);
+  assert.deepEqual(b.updateRanges, [{start: 1, count: 1}]);
+  f.material.colorNode = N.vec3(.25);
+  f.renderer.render(f.scene, f.camera);
+  b.value[2] = 99; a.value = b.value[1] = .625;
+  group.needsUpdate = true;
+  f.renderer.compute(kernel);
+  assert.deepEqual(b.updateRanges, []);
+  a.value = b.value[1] = .875; b.addUpdateRange(1, 1);
+  f.renderer.compute(kernel);
+  assert.equal(b.updateRanges.length, 1);
+  group.needsUpdate = true;
+  f.renderer.compute(kernel);
+  assert.deepEqual(b.updateRanges, []);
+  await drain(f.renderer);
+  const scalar = f.computes[0].bytes.findIndex(bytes => new Float32Array(bytes.buffer)[0] === .125);
+  const raw = f.computes[0].bytes.findIndex(bytes => new Float32Array(bytes.buffer)[0] === 1);
+  const words = pass => [new Float32Array(pass.bytes[scalar].buffer)[0], ...new Float32Array(pass.bytes[raw].buffer)];
+  assert.deepEqual(f.computes.map(words), [
+    [.125, 1, 2, 3, 4], [.625, 1, .625, 3, 4], [.625, 1, .625, 3, 4], [.875, 1, .875, 3, 4],
+  ]);
+  kernel.dispose();
+  f.renderer.compute(kernel);
+  // r186's shared binding survives, including its group version, but its
+  // native allocation was released. Non-shared binding objects are new.
+  assert.deepEqual(words(f.computes.at(-1)), shared ? [0, 0, 0, 0, 0] : [.875, 1, .875, 99, 4]);
+  group.needsUpdate = true;
+  f.renderer.compute(kernel);
+  assert.deepEqual(words(f.computes.at(-1)), [.875, 1, .875, 99, 4]);
+});
+
+test('shared compute uniforms remain live for another kernel and separate queued generations', async t => {
+  const f = fixture(t), group = N.sharedUniformGroup('sharedAmount'), value = N.uniform(.125).setGroup(group);
+  const out = N.instancedArray(1, 'vec4');
+  const make = () => N.Fn(() => { out.element(0).assign(N.vec4(value)); })().compute([1], [1]);
+  const a = make(), b = make();
+  t.after(() => { a.dispose(); b.dispose(); });
+  await f.renderer.init();
+  f.renderer.compute(a); f.renderer.compute(b);
+  const uniform = pass => [...pass.groups.values()].flatMap(group => group.entries)
+    .map(entry => entry.resource.buffer).find(buffer => buffer.usage & 64);
+  const first = uniform(f.computes[0]);
+  assert.equal(uniform(f.computes[1]), first);
+  a.dispose();
+  assert.equal(first.destroyed, false);
+  f.renderer.compute(b);
+  assert.equal(uniform(f.computes[2]), first);
+  f.material.colorNode = N.vec3(.25);
+  f.renderer.render(f.scene, f.camera);
+  value.value = .5; group.needsUpdate = true;
+  f.renderer.compute(b);
+  b.dispose();
+  f.renderer.compute(a);
+  await drain(f.renderer);
+  assert.equal(uniform(f.computes[3]), first);
+  assert.ok(f.computes[3].bytes.some(bytes => new Float32Array(bytes.buffer)[0] === .5));
+  assert.ok(f.computes[4].bytes.every(bytes => bytes.every(byte => byte === 0)));
+  assert.equal(first.destroyed, true);
+  assert.notEqual(uniform(f.computes[4]), first);
+  assert.equal(uniform(f.computes[4]).destroyed, false);
+});
+
+test('a failed compute uniform write retries its dirty words without exposing the CPU gap', async t => {
+  const f = fixture(t), out = N.instancedArray(1, 'vec4'), a = N.uniform(.125), b = N.uniform(.375), c = N.uniform(.625);
+  let builder;
+  const kernel = N.Fn(current => {
+    builder = current;
+    out.element(0).assign(N.vec4(a, b, c, 1));
+  })().compute(1);
+  t.after(() => kernel.dispose());
+  await f.renderer.init(); f.renderer.compute(kernel);
+  const group = builder.getBindings().flatMap(g => g.bindings).find(v => v.isUniformBuffer);
+  const uniform = f.device.writes.find(w => w.buffer.usage & 64).buffer;
+  group.buffer[1] = 99; a.value = .25;
+  f.device.writeError = new Error('uniform write');
+  assert.throws(() => f.renderer.compute(kernel), /uniform write/);
+  f.device.writeError = null; c.value = .875;
+  f.renderer.compute(kernel);
+  assert.deepEqual([...new Float32Array(uniform.data).slice(0, 3)], [.25, .375, .875]);
+  a.value = .5;
+  assert.throws(() => f.renderer.compute(kernel, [-1]), {code: 'THREE_COMPUTE_DISPATCH'});
+  c.value = 1;
+  f.renderer.compute(kernel);
+  assert.deepEqual([...new Float32Array(uniform.data).slice(0, 3)], [.5, .375, 1]);
+  const write = f.device.queue.writeBuffer;
+  let fail = true;
+  f.device.queue.writeBuffer = (buffer, ...args) => {
+    if (buffer === uniform && fail) { fail = false; throw new Error('queued uniform'); }
+    write(buffer, ...args);
+  };
+  f.material.colorNode = N.vec3(.25);
+  f.renderer.render(f.scene, f.camera);
+  a.value = .75;
+  const failed = assert.rejects(f.renderer.computeAsync(kernel), /queued uniform/);
+  c.value = .125;
+  await Promise.all([failed, f.renderer.computeAsync(kernel)]);
+  assert.deepEqual([...new Float32Array(uniform.data).slice(0, 3)], [.75, .375, .125]);
+});
+
+test('device loss reports submitted compute storage before the source handler, without replay', async t => {
+  const f = fixture(t);
+  const src = N.instancedArray(2, 'vec4').toReadOnly(), dst = N.instancedArray(2, 'vec4');
+  const reset = N.instancedArray(2, 'vec4'), pending = N.instancedArray(2, 'vec4');
+  const kernel = N.Fn(() => {
+    dst.element(0).assign(src.element(0));
+    reset.element(0).assign(N.vec4(.75));
+  })().compute([1], [1]);
+  const later = N.Fn(() => { pending.element(0).assign(N.vec4(.25)); })().compute([1], [1]);
+  t.after(() => { kernel.dispose(); later.dispose(); });
+  await f.renderer.init();
+  await f.renderer.compileComputeAsync(later);
+  f.renderer.compute(kernel);
+  // Only reset is fully CPU-authoritative again. A ranged upload cannot
+  // replace the other words in dst that may have been written by the GPU.
+  dst.value.addUpdateRange(4, 4); dst.value.needsUpdate = true; reset.value.needsUpdate = true;
+  await f.renderer.compileComputeAsync(kernel);
+  f.renderer.compute(later, [0]);
+  const rejected = N.Fn(() => {})().compute(1).onInit(() => { throw new Error('abandon'); });
+  t.after(() => rejected.dispose());
+  assert.throws(() => f.renderer.compute([later, rejected]), /abandon/);
+  assert.equal(f.renderer.info.f3d.computeLoss, null);
+  const events = [];
+  f.renderer.onDeviceLost = info => events.push({info, state: f.renderer.info.f3d.computeLoss});
+  const before = f.computes.length;
+  f.device.lose();
+  const loss = await f.device.lost;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.length, 1);
+  assert.deepEqual(events[0].info, {api: 'WebGPU', message: 'removed', reason: null, originalEvent: loss});
+  assert.deepEqual(events[0].state, {recoveryClass: 'ReportLoss', state: 'stateful_compute_simulation_buffers',
+    buffers: [{attributeId: dst.value.id, byteLength: 32}]});
+  assert.equal(f.renderer.info.f3d.computeLoss, events[0].state);
+  assert.equal(f.computes.length, before);
+  assert.ok(f.device.buffers.filter(b => b.label === 'f3d-compute-buffer').every(b => b.destroyed));
+});
+
+test('queued compute shares only the latest accepted uniform payload and retains its dispatch order', async t => {
+  const f = fixture(t), out = N.instancedArray(1, 'vec4'), amount = N.uniform(.125);
+  // Explicit workgroups leave amount as the only uniform, including at zero.
+  const kernel = N.Fn(() => { out.element(0).assign(N.vec4(amount)); })().compute([1], [1]);
+  t.after(() => kernel.dispose());
+  await f.renderer.init();
+  f.material.colorNode = N.vec3(.25);
+  f.renderer.render(f.scene, f.camera);
+  for (const value of [0, .125, .125, .625, .625, .125]) {
+    amount.value = value;
+    f.renderer.compute(kernel);
+  }
+  amount.value = 99;
+  assert.equal(f.computes.length, 0);
+  await drain(f.renderer);
+  const buffers = [...f.computes[0].groups.values()].flatMap(group => group.entries)
+    .map(entry => entry.resource.buffer);
+  const slot = buffers.findIndex(buffer => buffer.usage & 64);
+  const uniform = buffers[slot];
+  assert.deepEqual(f.computes.map(pass => new Float32Array(pass.bytes[slot].buffer)[0]), [0, .125, .125, .625, .625, .125]);
+  assert.equal(f.device.writes.filter(w => w.buffer === uniform).length, 3);
+});
+
 test('queued callback kernels retain per-call uniforms and storage consumers in the renderer FIFO', async t => {
   const f = fixture(t, {background: false}), values = N.instancedArray(1, 'vec4');
   const step = N.uniform(.125).setName('callbackStep'); let dispatch = 0;
@@ -1838,6 +2063,7 @@ test('geometry compute rechecks the storage identity selected by a late uniform 
   }});
   // The warmed graph enumerates the original storage before binding.update()
   // reads the uniform; the actual captured storage now names the earlier draw.
+  step.groupNode.needsUpdate = true;
   assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_COMPUTE_REENTRY'});
   assert.equal(changes, 1); assert.equal(values.value, earlier);
   assert.equal(f.computes.length, 0); assert.equal(draws(f).length, 0);
@@ -2159,6 +2385,7 @@ test('shared texture compute rechecks late binding selection before retiring an 
     return .125;
   }});
   const writes = f.device.writes.length;
+  step.groupNode.needsUpdate = true;
   assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_COMPUTE_REENTRY'});
   assert.equal(changes, 1); assert.equal(f.computes.length, 0); assert.equal(draws(f).length, 0);
   assert.equal(f.device.writes.length, writes); assert.equal(f.renderer._nodeCaptureBytes, 0);

@@ -88,6 +88,35 @@ function fixture({cube = true, format = 'rgba8unorm', Type = Uint8Array, compone
 const words = array => [...array];
 const noLeaks = f => assert.ok(f.buffers.every(buffer => buffer.destroyed), 'all temporary buffers must be destroyed');
 
+for (const read of [readGpuTargetPixels, readGpuTargetDepth]) {
+  for (const fault of ['push', 'submit', 'pop']) test(`${read.name} readback protects caller output and outer scope on ${fault} failure`, async () => {
+    const f = fixture(), {device} = f, scopes = ['outer'], submit = device.queue.submit;
+    const output = (read === readGpuTargetDepth ? new Float32Array(9) : new Uint8Array(36)).fill(247);
+    const failure = fault === 'submit' ? null : new Error(fault);
+    device.pushErrorScope = kind => {
+      if (kind === 'validation' && fault === 'push') throw failure;
+      scopes.push(kind);
+    };
+    device.popErrorScope = () => {
+      if (scopes.pop() === 'validation' && fault === 'pop') throw failure;
+      return Promise.resolve(null);
+    };
+    if (fault === 'submit') device.queue.submit = () => { throw failure; };
+    const pending = read(f.session, {face: 2, output});
+    await assert.rejects(pending, cause => cause === failure);
+    assert.deepEqual(scopes, ['outer']);
+    assert.ok(output.every(value => value === 247));
+    noLeaks(f);
+    device.queue.submit = submit;
+    device.pushErrorScope = kind => scopes.push(kind);
+    device.popErrorScope = () => { scopes.pop(); return Promise.resolve(null); };
+    assert.equal(await read(f.session, {face: 2, output}), output);
+    assert.deepEqual(output, read === readGpuTargetDepth ? f.depth.depth[2][0] : f.color.levels[0][2]);
+    assert.deepEqual(scopes, ['outer']);
+    noLeaks(f);
+  });
+}
+
 for (const [format, Type, components] of [['rgba8unorm', Uint8Array, 4], ['rgba16float', Uint16Array, 4],
   ['r32float', Float32Array, 1], ['rg32float', Float32Array, 2], ['rgba32float', Float32Array, 4]]) {
   test(`all six ${format} faces retain distinct contents and compact rows`, async () => {

@@ -33,17 +33,26 @@ async function rig() {
   const gpu = {
     prepareSync(shader) { events.push(['prepare', shader]); return shader; },
     async prepare(shader) { events.push(['compile', shader]); return shader; },
-    dispatch(shader, bindings, dimensions) { events.push(['dispatch', shader, bindings, dimensions]); },
+    createDispatchGroup() {
+      const commands = [];
+      return {begin() {}, dispatch(...args) { commands.push(['dispatch', ...args]); },
+        submit() { events.push(...commands); }, abort() { commands.length = 0; }};
+    },
+    async validationSnapshot() {},
     async whenIdle() { events.push(['gpuIdle']); },
-    async read() { events.push(['read']); return new ArrayBuffer(4); },
+    async readCaptured(_attribute, _request, sourceCompletion) {
+      events.push(['read']); await sourceCompletion(); return new ArrayBuffer(4);
+    },
     getBuffer() { return {}; }, release() {}, dispose() { events.push(['gpuDispose']); },
   };
   const storage = {
     captureBinding(binding) { return {storage: true, binding}; },
     layout(snapshot) { assert.equal(snapshot.storage, true); return {storageTexture: {access: 'write-only', format: 'rgba8unorm'}}; },
-    resolve() { return {storageView: true}; },
+    resolveForCompute(snapshot) {
+      if (snapshot.binding.store) events.push(['writeBinding', snapshot.binding.texture]);
+      return {storageView: true};
+    },
     validateDispatch(snapshots) { assert.ok(snapshots.every(s => s.storage)); },
-    written(snapshots) { events.push(['written', snapshots.length]); },
     async whenIdle() {}, bindingsFor(retained) { return retained; },
     dispose() { events.push(['storageDispose']); },
   };
@@ -70,7 +79,11 @@ async function rig() {
     for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
   }, {context});
   const dependencies = new Map([
-    ['./gpu_compute.mjs', synthetic({createGpuCompute: () => gpu})],
+    ['./gpu_compute.mjs', synthetic({...await import('./gpu_compute.mjs'), createGpuCompute: () => gpu})],
+    ['./gpu_compute_attributes.mjs', synthetic(await import('./gpu_compute_attributes.mjs'))],
+    ['./gpu_device_loss.mjs', synthetic(await import('./gpu_device_loss.mjs'))],
+    ['./three_storage_texture_copy.mjs', synthetic(await import('./three_storage_texture_copy.mjs'))],
+    ['./three_node_shadows.mjs', synthetic(await import('./three_node_shadows.mjs'))],
     ['./gpu_compute_texture_copy.mjs', synthetic({copyComputeBufferToTarget: async (_d, _b, _o, _t, _p, options) => {
       events.push(['copy']); await options.sourceCompletion();
     }})],
@@ -101,12 +114,12 @@ async function rig() {
       this.isF3DRenderer = this.isWebGPURenderer = this._initialized = true;
       this._device = {limits: {}, features: new Set()}; this._targetLifetime = new AbortController();
       this._nodes = {nodeFrame: {updateNode() {}, updateBeforeNode() {}, updateAfterNode() {}}};
-      this._backend = {}; this._targets = {capture(t) { return t; }}; this.queue = [];
+      this._backend = {}; this._targets = {capture(t) { return t; }, retainGeneration: () => () => {}}; this.queue = [];
       this.info = {calls: 0, compute: {calls: 0, frameCalls: 0}};
     }
-    _enqueue(request) { this.queue.push(request); }
-    async flush() {
-      while (this.queue.length) {
+    _enqueue(request) { this.queue.push(request); if (!this._preparing) void this.flush(); }
+    async flush(count = Infinity) {
+      while (this.queue.length && count-- > 0) {
         const request = this.queue.shift();
         try { request.resolve(await request.issue()); } catch (error) { request.reject(error); }
       }
@@ -129,7 +142,9 @@ test('public compute binds sampled input, sampler and existing writable storage 
   assert.equal(shader.bindGroupLayouts[0].entries[0].texture.sampleType, 'float');
   assert.equal(shader.bindGroupLayouts[0].entries[1].sampler.type, 'filtering');
   assert.deepEqual(plain(dimensions), [1, 1, 1]);
-  assert.deepEqual(r.events.filter(e => e[0] === 'written'), [['written', 1]]);
+  // r186 records the write intent at binding time. The group submits later.
+  assert.deepEqual(r.events.filter(e => e[0] === 'writeBinding'), [['writeBinding', output]]);
+  assert.ok(r.events.findIndex(e => e[0] === 'writeBinding') < r.events.indexOf(dispatches(r)[0]));
   assert.equal(r.events.filter(e => e[0] === 'textureUpload').length, 1);
   await r.renderer.waitForGPU(); r.renderer.dispose();
 });
@@ -137,9 +152,14 @@ test('blocked public FIFO preserves every call-time pixel version and dispatch s
   const r = await rig(), texture = new Texture(1), node = kernel([sampled(texture)]);
   r.renderer._preparing = true;
   const size = [2, 1, 1], first = r.renderer.computeAsync(node, size);
+  // Each group reserves its binding/encode step and a separate submit.
+  assert.equal(r.renderer.queue.length, 2);
   texture.touch(9); size[0] = 3; const second = r.renderer.computeAsync(node, size);
   texture.image.data[0] = 77; size[0] = 88;
-  assert.equal(dispatches(r).length, 0); assert.equal(r.renderer.queue.length, 2);
+  assert.equal(dispatches(r).length, 0); assert.equal(r.renderer.queue.length, 4);
+  await r.renderer.flush(1); assert.equal(dispatches(r).length, 0);
+  await r.renderer.flush(1); await first;
+  assert.equal(dispatches(r).length, 1); assert.equal(r.renderer.queue.length, 2);
   await r.renderer.flush(); await Promise.all([first, second]);
   assert.deepEqual(dispatches(r).map(d => d[2][0].entries[0].resource.pixels[0]), [1, 9]);
   assert.deepEqual(dispatches(r).map(d => d[3][0]), [2, 3]);

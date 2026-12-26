@@ -517,6 +517,28 @@ test('canvas dimension setters run after the renderer pops its own error scopes'
   target.dispose();
 });
 
+for (const stage of ['push', 'pop', 'operation + pop'])
+test(`canvas preserves the outer scope during a failed resize at ${stage}`, async () => {
+  const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {sampleCount: 4});
+  await target.whenIdle();
+  const {device, scopes} = f, push = device.pushErrorScope, pop = device.popErrorScope, failure = Error(stage);
+  push('internal');
+  device.pushErrorScope = type => { if (stage === 'push' && type === 'validation') throw failure; push(type); };
+  device.popErrorScope = () => {
+    const type = scopes.at(-1), result = pop();
+    if (type === 'validation') throw failure;
+    return result;
+  };
+  if (stage === 'operation + pop') f.allocationFailsAt(3);
+  const expected = stage === 'operation + pop' ? /allocation failed/ : e => e === failure;
+  assert.throws(() => target.resize(32, 24), expected);
+  assert.deepEqual(scopes, ['internal']);
+  assert.equal(await pop(), null);
+  await assert.rejects(target.whenIdle(), expected);
+  assert.ok(f.textures.every(texture => texture.destroyed === 1));
+  target.dispose();
+});
+
 test('a throwing canvas setter releases both generations without publishing the resize', async () => {
   for (const reason of [new Error('setter'), null]) {
     const f = fixture(), target = createGpuCanvasTarget(f.device, f.canvas, {sampleCount: 4});

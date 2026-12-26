@@ -125,6 +125,7 @@ async function publicRig() {
   const modules = new Map([
     ['./gpu_compute.mjs', synthetic({...await import('./gpu_compute.mjs'), createGpuCompute: () => gpu})],
     ['./gpu_compute_attributes.mjs', synthetic(await import('./gpu_compute_attributes.mjs'))],
+    ['./gpu_device_loss.mjs', synthetic(await import('./gpu_device_loss.mjs'))],
     ['./three_storage_texture_copy.mjs', synthetic(await import('./three_storage_texture_copy.mjs'))],
     ['./three_node_shadows.mjs', synthetic(await import('./three_node_shadows.mjs'))],
     ['./gpu_compute_texture_copy.mjs', synthetic({copyComputeBufferToTarget: async (_a, _b, _c, _d, _e, o) => o.sourceCompletion()})],

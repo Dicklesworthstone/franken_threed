@@ -9,7 +9,7 @@ import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const Renderer = createWebGPURendererClass(T);
-function fixture(t, options = {}) {
+function fixture(t, options = {}, RendererClass = Renderer) {
   const device = geometryDevice(); device.limits.maxTextureDimension2D = 8192; device.limits.maxBindingsPerBindGroup = 1000;
   device.limits.maxTextureArrayLayers = 256; device.limits.maxTextureDimension3D = 256;
   device.limits.maxColorAttachments = 8; device.limits.maxColorAttachmentBytesPerSample = 32;
@@ -30,7 +30,7 @@ function fixture(t, options = {}) {
     configure(value) { configured = value; }, unconfigure() {},
     getCurrentTexture() { acquired++; return device.createTexture({size: [canvas.width, canvas.height], format: configured.format, usage: 16}); },
   })};
-  const renderer = new Renderer({canvas, device, ...options}); t.after(() => renderer.dispose());
+  const renderer = new RendererClass({canvas, device, ...options}); t.after(() => renderer.dispose());
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 30); camera.position.z = 4;
   const material = new T.MeshBasicNodeMaterial(); material.colorNode = T.TSL.vec3(.125, .375, .625);
   scene.add(new T.Mesh(new T.PlaneGeometry(), material));
@@ -556,6 +556,76 @@ test('queued working-space output changes retain the source intermediate tag and
   assert.equal(T.ColorManagement.workingColorSpace, LinearDisplayP3ColorSpace);
   assert.equal(f.renderer.outputColorSpace, T.LinearSRGBColorSpace);
   assert.equal(f.acquired(), 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('Studio canvas preserves source target and quad lifetime without a second scene submission', async t => {
+  const Studio = createWebGPURendererClass(T, {visualPreset: 'studio', forwardStudio: true});
+  const {renderer: r, scene, camera, acquired} = fixture(t, {}, Studio);
+  const {memory, render} = r.info, before = [], after = [];
+  scene.onBeforeRender = (renderer, root, view, target) => before.push([target, target.texture.version, memory.textures]);
+  scene.onAfterRender = () => after.push([r.getRenderTarget(), render.calls, render.drawCalls]);
+  await r.init();
+  await r.compileAsync(scene, camera);
+  const target = r._frameBufferTargets.get(r.getCanvasTarget());
+  assert.equal(memory.renderTargets, 1);
+  assert.equal(memory.textures, 2);
+  assert.equal(r.info.memoryMap.get(target.texture), 64 * 64 * 8);
+  assert.equal(target.texture.version, before[0][1] + 1);
+  assert.equal(r._outputQuads.size, 0);
+  assert.equal(acquired(), 0);
+  const cache = () => r._outputQuads.get(target)?.quads.values().next().value;
+  await r.renderAsync(scene, camera);
+  const quad = cache();
+  assert.ok(quad?.isQuadMesh);
+  assert.equal(quad.name, 'Output Color Transform');
+  assert.equal(acquired(), 1);
+  await r.renderAsync(scene, camera);
+  assert.equal(cache(), quad);
+  assert.deepEqual(before.map(([t,, n]) => [t === target, n]), [[true, 0], [true, 2], [true, 2]]);
+  assert.deepEqual(after, [[null, 2, 2], [null, 4, 4]]);
+  assert.equal(render.triangles, 6);
+  r.setSize(48, 24);
+  await r.renderAsync(scene, camera);
+  assert.equal(cache(), quad);
+  assert.equal(r.info.memoryMap.get(target.texture), 48 * 24 * 8);
+  assert.equal(memory.textures, 2);
+  assert.equal(acquired(), 3);
+  await r.dispose();
+  assert.equal(r._outputQuads.size, 0);
+  assert.equal(memory.textures, 0);
+});
+
+test('Studio canvas reuses the same output objects for clear and a direct mesh', async t => {
+  const Studio = createWebGPURendererClass(T, {visualPreset: 'studio', forwardStudio: true});
+  const {renderer: r, scene, camera, acquired} = fixture(t, {depth: false}, Studio);
+  await r.init();
+  await r.clearAsync();
+  const target = r._frameBufferTargets?.get(r.getCanvasTarget());
+  assert.equal(r.info.memory.textures, 1);
+  assert.equal(r.info.render.calls, 1);
+  const cache = r._outputQuads.get(target);
+  assert.equal(cache.quads.size, 1);
+  await r.renderAsync(scene.children[0], camera);
+  assert.equal(r._outputQuads.get(target), cache);
+  assert.equal(r.info.render.calls, 3);
+  assert.equal(acquired(), 2);
+});
+
+test('Studio canvas keeps the source output draw when a custom dispatcher can skip it', async t => {
+  const Studio = createWebGPURendererClass(T, {visualPreset: 'studio', forwardStudio: true});
+  const {renderer: r, scene, camera, device} = fixture(t, {}, Studio);
+  const calls = [];
+  r.setRenderObjectFunction(function (...args) {
+    const object = args[0];
+    calls.push([object.isQuadMesh === true, this.getRenderTarget(), this.autoClear]);
+    if (!object.isQuadMesh) this.renderObject(...args);
+  });
+  await r.init();
+  await r.renderAsync(scene, camera);
+  const privateTarget = r._frameBufferTargets.get(r.getCanvasTarget());
+  assert.deepEqual(calls, [[false, privateTarget, true], [true, null, false]]);
+  assert.equal(r.info.render.drawCalls, 1);
+  assert.equal(nativeDraws(device).length, 1);
 });
 
 test('sRGB default output runs a linear scene then the retained output graph into the selected target', async t => {

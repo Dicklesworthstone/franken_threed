@@ -11,7 +11,7 @@
  * Straight-alpha presentation keeps encoded drawing-buffer texels separate
  * from the premultiplied page image, including framebuffer-copy sources.
  */
-import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class GpuCanvasError extends Error {
   constructor(code, message) {
@@ -156,20 +156,13 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     try { return operation(); } finally { busy = false; }
   }
   function checked(operation) {
-    device.pushErrorScope('out-of-memory');
-    device.pushErrorScope('validation');
-    let result, failure;
-    try { result = operation(); } catch (error) { failure = {error}; }
-    const invalid = device.popErrorScope(), oom = device.popErrorScope();
-    // A known error must stop this owner even when its sibling scope or an
-    // earlier native operation never finishes validation.
-    const checks = [invalid, oom].map(scope => Promise.resolve(scope).then(cause => {
-      if (cause) throw new GpuCanvasError('GPU', cause.message ?? 'Native canvas validation failed');
-    }));
-    validation = Promise.all([validation, ...checks]).then(() => {});
-    validation.catch(stop);
-    if (failure) { stop(failure.error); throw failure.error; }
-    return result;
+    try {
+      const {value, checks} = scopedGpuOperation(device, operation,
+        error => fail('GPU', error.message ?? 'Native canvas validation failed'), {throwOnPop: true});
+      validation = Promise.all([validation, ...checks]).then(() => {});
+      validation.catch(stop);
+      return value;
+    } catch (error) { stop(error); throw error; }
   }
   function allocatePreserved(allocation, w, h) {
     allocation.preserved = device.createTexture({size: [w, h], sampleCount: 1,
