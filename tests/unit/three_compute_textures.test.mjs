@@ -53,7 +53,9 @@ function setup(options = {}) {
         }
       })().finally(() => { this._drain = null; });
     }
-    renderTexture(texture) {
+    async renderTexture(texture) {
+      // Like native renderAsync, select the binding after the public init.
+      await this.init();
       const issue = () => { const binding = this._targets.bindingsFor(null).get(texture); device.calls.push(['render', binding.view]); return binding; };
       return this._drain ? new Promise((resolve,reject) => this._enqueue({issue,resolve,reject})) : issue();
     }

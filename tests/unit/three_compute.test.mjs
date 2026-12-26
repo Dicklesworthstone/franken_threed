@@ -286,11 +286,23 @@ test('disposing during async compilation rejects rather than publishing a stale 
   compilation.resolve(); assert.equal(kernel.listenerCount, 0);
 });
 
-test('ignored queued compute failures are surfaced on the next public compute call', async () => {
+test('pre-init compute reports a capture failure on the source Promise exactly once', async () => {
   const initialization = deferred(), {renderer} = setup({initialization});
-  renderer.compute(node([{}])); initialization.resolve();
-  await renderer.waitForGPU(); await Promise.resolve();
-  assert.throws(() => renderer.compute(node()), /BINDING/); renderer.dispose();
+  const failed = assert.rejects(renderer.compute(node([{}])), /BINDING/);
+  initialization.resolve(); await failed;
+  assert.equal(renderer.compute(node()), undefined);
+  renderer.dispose();
+});
+
+test('ignored queued compute failures are surfaced on the next public compute call', async () => {
+  const {renderer, gpu} = setup(), failure = new Error('submission failed');
+  const earlier = new Promise((resolve, reject) => renderer._enqueue({resolve, reject, issue() {}}));
+  gpu.queue.submit = () => { throw failure; };
+  assert.equal(renderer.compute(node()), undefined);
+  await earlier; await renderer.waitForGPU();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.throws(() => renderer.compute(node()), error => error === failure);
+  renderer.dispose();
 });
 
 test('the WebGL surface does not pretend to implement WebGPU-only compute', () => {
