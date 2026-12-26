@@ -144,6 +144,7 @@ async function capture(mode) {
         phase.value = 7; renderer.compute(kernels);
         const second = renderer.getArrayBufferAsync(values.value, handle, summaryOffset, 8);
         check(handle._mapped && handle.buffer === null, 'handle must be reserved before mapping completes');
+        equal(renderer.info.memoryMap.get(handle), {size: 32, type: 'readbackBuffers'}, 'reserved readback identity');
         const busy = renderer.getArrayBufferAsync(values.value, handle, summaryOffset, 8).then(() => false, () => true);
         check(await first === caller, 'caller ArrayBuffer identity');
         equal(words(caller), [...expected(3), 0x12345678, 0x87654321], 'earlier reduction and caller tail');
@@ -156,6 +157,7 @@ async function capture(mode) {
         handle.maxByteLength = 4; // The source retains its initial native capacity until disposal.
         phase.value = 11; renderer.compute(kernels);
         await renderer.getArrayBufferAsync(values.value, handle, summaryOffset, 8);
+        equal(renderer.info.memoryMap.get(handle), {size: 32, type: 'readbackBuffers'}, 'original capacity until disposal');
         equal(words(handle.buffer), expected(11), 'reused handle reduction'); observations.push(words(handle.buffer));
         handle.release();
         const tail = await renderer.getArrayBufferAsync(values.value, null, summaryOffset);
@@ -165,6 +167,7 @@ async function capture(mode) {
         await renderer.getArrayBufferAsync(values.value, handle, size * 4, 0);
         check(handle._mapped && handle.buffer.byteLength === 0, 'zero byte mapped handle'); handle.release();
         handle.dispose();
+        check(!renderer.info.memoryMap.has(handle), 'disposed readback identity');
         check(renderer.info.memory.readbackBuffers === 0 && renderer.info.memory.readbackBuffersSize === 0, 'disposed staging accounting');
         handle.maxByteLength = 32;
         await renderer.getArrayBufferAsync(values.value, handle, 0, 4);

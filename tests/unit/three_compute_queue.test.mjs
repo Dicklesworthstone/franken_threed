@@ -344,12 +344,14 @@ test('node disposal still invalidates outstanding asynchronous compilation', asy
   assert.ok(buffers.every(buffer => buffer.destroyed === 1));
 });
 
-test('zero workgroup dimensions and zero count remain zero; invalid grids do not truncate', () => {
+test('zero count and x suppress work while r186 defaults falsy y and z to one', () => {
   const {renderer, events} = setup(), kernel = node([], {count: 0, name: 'noop'});
-  renderer.compute(kernel); renderer.compute(kernel, [2, 0, 1]); renderer.compute(kernel, [1, 1, 0]);
+  renderer.compute(kernel);
+  for (const counts of [[0, 2, 3], [2, 0, 1], [1, 1, 0], [1, NaN]]) renderer.compute(kernel, counts);
   assert.deepEqual(events.filter(e => e[0] === 'dispatch'), [
-    ['dispatch', 'noop', 0, 1, 1], ['dispatch', 'noop', 2, 0, 1], ['dispatch', 'noop', 1, 1, 0]]);
-  for (const counts of [[], [1, 2, 3, 4], [1, NaN], [-1], [Infinity], [65536]])
+    ['dispatch', 'noop', 0, 1, 1], ['dispatch', 'noop', 0, 2, 3], ['dispatch', 'noop', 2, 1, 1],
+    ['dispatch', 'noop', 1, 1, 1], ['dispatch', 'noop', 1, 1, 1]]);
+  for (const counts of [[], [1, 2, 3, 4], [NaN], [1, Infinity], [-1], [Infinity], [65536]])
     assert.throws(() => renderer.compute(kernel, counts), /DISPATCH/);
   renderer.dispose();
 });
