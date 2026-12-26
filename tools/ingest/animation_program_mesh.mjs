@@ -37,6 +37,18 @@ import {waitForGpuWork} from './gpu_device_loss.mjs';
 
 const VERTEX = 1, FRAGMENT = 2;
 
+// Reserve an unused input only for the expanded variant. The ordinary indexed
+// pipeline remains available for draws that cannot fit the corner cache.
+function cornerIdLocation(device, layouts, reflection, vertex) {
+  if (!reflection.viewPositionDerivatives || !reflection.usesVertexIndex ||
+      !vertex.includes('@builtin(vertex_index) f3d_vertex_index: u32') ||
+      layouts.length >= (device.limits.maxVertexBuffers ?? 8) ||
+      layouts.length + 1 + (reflection.textures.length ? 2 : 1) > (device.limits.maxBindGroupsPlusVertexBuffers ?? 24)) return null;
+  const used = new Set(layouts.flatMap(l => l.attributes.map(a => a.shaderLocation)));
+  for (let i = 0; i < (device.limits.maxVertexAttributes ?? 16); i++) if (!used.has(i)) return i;
+  return null;
+}
+
 export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms = [], prepareFixedLayout, createUniformPageAllocator, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
   if (!Array.isArray(colorFormats) || (format === null ? colorFormats.length !== 0 : colorFormats[0] !== format))
     fail('ANIMATION_RENDER_OPTIONS', 'Program color attachments must match the renderer target');
@@ -107,12 +119,14 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       const sampleTypeOf = (t, i) => t.sampleType === 'float' && textures?.[i].sampleType === 'unfilterable-float' ? 'unfilterable-float' : t.sampleType;
       const vertexModule = gpuProgramModule(device, {label: `${label}/vertex`, code: vertex});
       const fragmentModule = gpuProgramModule(device, {label: `${label}/fragment`, code: fragment});
+      const idLocation = topology === 'triangles' && !provoking && geometry.corners
+        ? cornerIdLocation(device, layouts, reflection, vertex) : null;
       const primitiveTopology = points ? 'triangle-list' : provoking === 'line-strip' ? 'line-list' : {triangles: 'triangle-list', lines: 'line-list', 'line-strip': 'line-strip', points: 'point-list'}[topology];
       if (!primitiveTopology) fail('ANIMATION_RENDER_OPTIONS', 'Invalid program topology');
       // Geometry signatures include missing attribute locations. Point programs
       // change stepMode. Neither a live stencil reference nor a blend constant
       // is baked into a pipeline.
-      const key = [vertexModule, fragmentModule, uniformLayout, geometry.signature, points,
+      const key = [vertexModule, fragmentModule, uniformLayout, geometry.signature, points, idLocation,
         primitiveTopology, stripIndexFormat, raster.frontFace, raster.cullMode, raster.writeMask,
         raster.depthWriteEnabled, raster.depthCompare, raster.depthBias, raster.depthBiasSlopeScale,
         raster.alphaToCoverage, !!raster.blend, stencil?.stencilReadMask, stencil?.stencilWriteMask];
@@ -162,10 +176,12 @@ export function createProgramMeshes({device, format, colorFormats = format === n
         return {textureGroup, ready: hit.pipelines, hit, bindings};
       }
       const layout = device.createPipelineLayout({label, bindGroupLayouts: textureLayout ? [uniformLayout, textureLayout] : [uniformLayout]});
-      const modulesReady = Promise.all([vertexModule.ready, fragmentModule.ready]);
+      const cornerModule = idLocation === null ? null : gpuProgramModule(device, {label: `${label}/corner-vertex`,
+        code: vertex.replace('@builtin(vertex_index) f3d_vertex_index: u32', `@location(${idLocation}) f3d_vertex_index: u32`)});
+      const modulesReady = Promise.all([vertexModule.ready, fragmentModule.ready, cornerModule?.ready]);
       modulesReady.catch(() => {});
-      const pipeline = frontFace => device[immediate ? 'createRenderPipeline' : 'createRenderPipelineAsync']({label, layout,
-        vertex: {module: vertexModule.module, entryPoint: 'f3d_vertex', buffers: layouts},
+      const pipeline = (frontFace, module = vertexModule.module, buffers = layouts) => device[immediate ? 'createRenderPipeline' : 'createRenderPipelineAsync']({label, layout,
+        vertex: {module, entryPoint: 'f3d_vertex', buffers},
         fragment: {module: fragmentModule.module, entryPoint: 'f3d_fragment', targets: colorFormats.map((format, location) =>
           outputLocations.has(location) ? {format, ...(raster.blend ? {blend: raster.blend} : {}), writeMask: raster.writeMask}
             : {format, writeMask: 0})},
@@ -175,6 +191,11 @@ export function createProgramMeshes({device, format, colorFormats = format === n
           depthBias: raster.depthBias ?? 0, depthBiasSlopeScale: raster.depthBiasSlopeScale ?? 0, ...stencil}} : {}),
         multisample: {count: sampleCount, alphaToCoverageEnabled: raster.alphaToCoverage === true && sampleCount > 1 && format !== null}});
       const pair = programWindingPair(pipeline, raster.frontFace);
+      if (cornerModule) {
+        const buffers = [...layouts, {arrayStride: 4, attributes: [{shaderLocation: idLocation, offset: 0, format: 'uint32'}]}];
+        try { pair.push(...programWindingPair(face => pipeline(face, cornerModule.module, buffers), raster.frontFace)); }
+        catch (error) { if (!immediate) Promise.all(pair).catch(() => {}); throw error; }
+      }
       const ready = immediate ? pair : Promise.all(pair);
       if (!immediate) ready.catch(() => {});
       return {textureGroup, ready, modulesReady, key: cacheable ? key : null, textureLayout, bindings};
@@ -228,12 +249,13 @@ export function createProgramMeshes({device, format, colorFormats = format === n
       shaderSource: {vertex, fragment},
       pipelines: {normal: pipelines[0], flipped: pipelines[1]}, geometrySignature: geometry.signature,
       points, provoking, topology,
-      // On Metal, shared indexed corners can change implicit cube-map mip
-      // selection across adjacent triangles. Keep the source's vertex IDs
-      // whenever the shader observes them or needs a provoking vertex.
-      independentCorners: topology === 'triangles' && !provoking && reflection.implicitCubeLod === true &&
-        !reflection.usesVertexIndex && reflection.textures.some((t,i) =>
-          t.dimension === 'cube' && textures[i].samplerDescriptor?.lodMaxClamp !== 0),
+      // Shared indexed corners on Metal can change both flat face normals
+      // and implicit cube-map LOD. Preserve the provoking-vertex path.
+      cornerPipelines: pipelines[2] ? {normal: pipelines[2], flipped: pipelines[3]} : null,
+      independentCorners: topology === 'triangles' && !provoking && (pipelines[2] != null ||
+        !reflection.usesVertexIndex && (reflection.viewPositionDerivatives === true ||
+          reflection.implicitCubeLod === true && reflection.textures.some((t,i) =>
+            t.dimension === 'cube' && textures[i].samplerDescriptor?.lodMaxClamp !== 0))),
       blended: !!raster.blend, alphaMode: raster.blend ? 'BLEND' : 'OPAQUE', blendConstant: raster.blendConstant ?? null, stencilReference,
       surfaceBuffer: null, lit: false, raster: {}, disposed: false,
       };
@@ -307,13 +329,17 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     // WebGL2 restarts every indexed topology, but native WebGPU only restarts
     // strips. Smooth lists use the original buffer unless markers need removal.
     const lowerTopology = record.provoking ?? (geometry.indexBuffer && ['triangles', 'lines', 'points'].includes(record.topology) ? record.topology : null);
-    const rotated = lowerTopology ? indices.prepare(record.gpu, geometry, lowerTopology, first, Math.max(first, end), record.provoking !== null, record.independentCorners) : null;
+    const rotated = lowerTopology ? indices.prepare(record.gpu, geometry, lowerTopology, first, Math.max(first, end),
+      record.provoking !== null, record.independentCorners, !!record.cornerPipelines) : null;
+    const pipelines = rotated?.sourceIds ? record.cornerPipelines : record.pipelines;
+    const vertexBuffers = [...(rotated?.vertexBuffers ?? geometry.vertexBuffers), ...geometry.channels.missing.map(() => constant)];
+    if (rotated?.sourceIds) vertexBuffers.push(rotated.sourceIds);
     const packet = uniforms.stage(record.uniformBinding, bytes);
     Object.assign(command, {
       record, first: rotated ? 0 : first, count: rotated ? rotated.count : Math.max(0, end - first),
-      pipeline: input.frontFaceCW ? record.pipelines.flipped : record.pipelines.normal,
+      pipeline: input.frontFaceCW ? pipelines.flipped : pipelines.normal,
       program: packet,
-      vertexBuffers: [...(rotated?.vertexBuffers ?? geometry.vertexBuffers), ...geometry.channels.missing.map(() => constant)],
+      vertexBuffers,
       indexBuffer: rotated ? rotated.buffer : geometry.indexBuffer, indexFormat: rotated ? (rotated.buffer ? 'uint32' : null) : geometry.indexFormat,
       instanceCount, firstInstance: 0, instanceBindGroup: null,
       blendConstant: record.blendConstant, stencilReference: record.stencilReference,

@@ -1526,7 +1526,7 @@ export function loadRustCore() {
         (pretranslatedShaders.length ? `, pretranslatedShaders: ${shaderTable}` : "") +
         (fixedMaterials.length ? `, fixedMaterials: ${JSON.stringify(fixedMaterials)}` : "") +
         (visualPreset === "parity" && postprocessingTransforms.some(pass => pass.name === "EffectComposer.js")
-          ? ", glTargetRows: true" : "") : "";
+          ? ", webglComposer: true" : "") : "";
       const runtimeArg = encodedCopy ? ", webglFramebufferCopy: true" : visualWasm && presetArg
         ? `, loadVisualWasm: () => import(${JSON.stringify(runtime)}), requireRustWasm: ${Boolean(requireRustWasm)}` : "";
       // Both routed constructors acquire WebGPU devices. Exact WebGL returns

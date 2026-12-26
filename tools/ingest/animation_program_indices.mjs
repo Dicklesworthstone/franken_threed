@@ -2,7 +2,7 @@
  * Build immutable index buffers from synchronous resident-history readers.
  * Smooth list programs also use this path when fixed restart markers occur;
  * preserve their vertex order and cache a no-allocation result otherwise,
- * except for independent corners needed by implicit cube-map sampling.
+ * except for independent corners needed by derivative-sensitive shading.
  * Line strips become ordered line-list pairs. Lists restart their grouping at
  * each fixed-index marker and at the selected draw's first index. Vertex IDs,
  * triangle winding, primitive order and per-instance streams stay unchanged.
@@ -62,16 +62,37 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     }
     return count;
   }
-  function selectDraw(entry, geometry, corners) {
+  function expandedDraw(entry, geometry, sourceIds, order) {
+    const expanded = entry.expanded;
+    expanded.frame = frame;
+    if (!sourceIds) return expanded.result;
+    if (expanded.withIds) return expanded.withIds;
+    // A deindexed draw's builtin vertex_index counts corners. Morph textures
+    // and other gl_VertexID users still address the original resident vertex.
+    const size = expanded.result.count * 4;
+    if (size > maxBytes - allocatedBytes) return entry.result;
+    const ids = device.createBuffer({label: `${label}/corner-ids`, size, usage: 32, mappedAtCreation: true});
+    try {
+      const words = new Uint32Array(ids.getMappedRange());
+      if (order) words.set(order);
+      else visit(geometry, entry.topology, entry.first, entry.end, (i, v) => { words[i] = v; }, false);
+      ids.unmap();
+    } catch (error) { ids.destroy(); throw error; }
+    expanded.owned.push(ids);
+    expanded.size += size; allocatedBytes += size;
+    expanded.withIds = Object.freeze({...expanded.result, sourceIds: ids});
+    return expanded.withIds;
+  }
+  function selectDraw(entry, geometry, corners, sourceIds) {
     // Restart indices depend only on topology. Keep them available while
     // superseded vertex streams are still charged to earlier draws.
     if (!corners) return entry.result;
-    if (entry.expanded) { entry.expanded.frame = frame; return entry.expanded.result; }
+    if (entry.expanded) return expandedDraw(entry, geometry, sourceIds);
     const {first, end, topology, flat} = entry;
     const vertices = entry.result ? entry.result.count : end - first - (end - first) % 3;
     const size = vertices * geometry.layouts.reduce((n, layout) =>
       layout.stepMode === 'instance' ? n : n + layout.arrayStride, 0);
-    if (!size || size > maximum || size > maxBytes - allocatedBytes) return entry.result;
+    if (!size || size > maximum || size + (sourceIds ? vertices * 4 : 0) > maxBytes - allocatedBytes) return entry.result;
     // Restart markers reset triangle grouping. Reuse the resident-index
     // walker so incomplete runs cannot contribute vertices across a break.
     const order = entry.result ? new Uint32Array(vertices) : null;
@@ -96,11 +117,11 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
     const result = Object.freeze({buffer: null, count: vertices, vertexBuffers: Object.freeze(vertexBuffers)});
     entry.expanded = {size, result, corners, frame, owned};
     resources.add(entry.expanded); allocatedBytes += size;
-    return result;
+    return expandedDraw(entry, geometry, sourceIds, order);
   }
   return Object.freeze({
     begin() { frame++; drain(); },
-    prepare(gpu, geometry, topology, first, end, flat = true, independentCorners = false) {
+    prepare(gpu, geometry, topology, first, end, flat = true, independentCorners = false, sourceIds = false) {
       if (disposed) fail('ANIMATION_RENDER_DISPOSED', 'Program index cache is disposed');
       const extent = geometry.indexBuffer ? geometry.indexCount : geometry.vertexCount;
       if (!['triangles', 'lines', 'line-strip', 'points'].includes(topology) || typeof flat !== 'boolean' ||
@@ -123,7 +144,7 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
       if (hit) {
         if (stale) drain();
         hit.frame = frame; entries.delete(hit); entries.add(hit);
-        return selectDraw(hit, geometry, corners);
+        return selectDraw(hit, geometry, corners, sourceIds);
       }
       // Unchanged smooth lists keep the original native index buffer. Cache the
       // negative scan by uploaded revision, so a stable frame never rescans it.
@@ -147,7 +168,7 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
         revision, generation: geometry.generation, frame, result: null, expanded: null};
       if (passthrough) {
         entries.add(entry);
-        return selectDraw(entry, geometry, corners);
+        return selectDraw(entry, geometry, corners, sourceIds);
       }
       const size = count * 4;
       if (allocatedBytes + size > maxBytes) fail('ANIMATION_RENDER_LIMIT', 'Program index budget includes unfinished retired buffers');
@@ -160,7 +181,7 @@ export function createProgramIndexLowering(device, {label, fail, maxBytes = 64 *
       const result = Object.freeze({buffer, count});
       Object.assign(entry, {size, buffer, result});
       entries.add(entry); resources.add(entry); allocatedBytes += size;
-      return selectDraw(entry, geometry, corners);
+      return selectDraw(entry, geometry, corners, sourceIds);
     },
     dispose() {
       disposed = true; entries.clear(); retired.clear();

@@ -109,7 +109,26 @@ const INSPECTOR_TREE = 'f4dbb2ca75896988c04db1076d07e685693be177ad3c43e387e5a39a
 // HDR decoder uses its own 2D canvas. Neither owns the application canvas.
 const WEBGPU_CAPABILITY = 'sha256:cdf50407d9fa4ce1af66fd380b030069262ee896eee64dde233bd22339556b5a';
 const ULTRA_HDR_LOADER = 'sha256:fd67cf0e861d9f4eeb02e3b5acc62896658edafb6410eb4fc4c178352c0a6971';
-const INSPECTOR_ADDONS = new Set([ORBIT, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER]);
+const SUN_LIGHT = 'sha256:b5ac54e816c3e8231c1b52009b950f26f03f5ed28b6119a8e7940e052f417996';
+const SUN_LIGHT_NODE = 'sha256:9a065585b0891f293e8a4cd18647cbf24c098443894f92e79c5ac8eee74fdb83';
+const SUN_LIGHT_SHADOW = 'sha256:fd3ecd1e7d426813607f2829a1f767c0473ddbf3b3507d1cc9cca888a6839e31';
+const SUN_SHADOW_NODE = 'sha256:3e5e7f347c49f59b946b6958f2b88863fc7ee38fd6b992917f4a6c2f2190654c';
+const ROOM_ENVIRONMENT = 'sha256:55f466192cc84298755a424c5e040345006b2ee1455589b3b54126c2ea4123f4';
+const GLTF_LOADER = 'sha256:131c0f78c01d19368ae495caa65b3adaa10487810a36a05bb5901b769a35ac16';
+const SKELETON_UTILS = 'sha256:b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50afa6d2c3298c86f';
+// Verify each resolved edge, including both shadow implementations and the
+// loader's helper imports. The Inspector and the scene must share Three/TSL.
+const threeImport = ['three', WEBGPU];
+const nodeImports = [['three/webgpu', WEBGPU], ['three/tsl', TSL]];
+const INSPECTOR_ADDONS = new Map([
+  [WEBGPU_CAPABILITY, []],
+  ...[ORBIT, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
+    .map(hash => [hash, [threeImport]]),
+  [GLTF_LOADER, [threeImport, ['../utils/BufferGeometryUtils.js', BUFFER_GEOMETRY_UTILS], ['../utils/SkeletonUtils.js', SKELETON_UTILS]]],
+  [SUN_LIGHT, [threeImport, ['./SunLightShadow.js', SUN_LIGHT_SHADOW]]],
+  [SUN_LIGHT_NODE, [...nodeImports, ['./SunShadowNode.js', SUN_SHADOW_NODE]]],
+  [SUN_SHADOW_NODE, nodeImports],
+]);
 function inspectorTree(modules, root) {
   const ids = new Map([[root, 0]]), rows = [];
   function index(id) {
@@ -146,14 +165,12 @@ export function inspectorRendererContract(graph) {
       if (shared.has(mod.content_hash)) callers.set(id, mod);
     } else if (id !== entry.id) {
       if (mod.analysis_complete === false || mod.dynamic_imports.length) return null;
-      if (mod.content_hash === WEBGPU_CAPABILITY) {
-        if (mod.static_imports.length) return null;
-      } else {
-        const [source] = mod.static_imports;
-        if (!INSPECTOR_ADDONS.has(mod.content_hash) || mod.static_imports.length !== 1 ||
-            source.specifier !== 'three' || modules.get(source.resolved_id)?.content_hash !== WEBGPU ||
-            !tree.ids.has(source.resolved_id)) return null;
-      }
+      const deps = INSPECTOR_ADDONS.get(mod.content_hash);
+      if (!deps || mod.static_imports.length !== deps.length || !deps.every(([name, hash], i) => {
+        const edge = mod.static_imports[i];
+        return edge.specifier === name && modules.get(edge.resolved_id)?.content_hash === hash &&
+          (!shared.has(hash) || tree.ids.has(edge.resolved_id));
+      })) return null;
       callers.set(id, mod);
     }
   }
@@ -174,6 +191,12 @@ export function inspectorRendererContract(graph) {
   // A dynamic forceWebGL choice can still select a GL backend at init.
   // Keep that path confined to the existing forward canvas contract.
   const inspectorCompute = entry.renderer_construction_sites[0].force_webgl === false;
+  if (inspectorCompute) for (const edge of imports) {
+    const hash = callers.get(edge.resolved_id)?.content_hash;
+    const name = hash === SUN_LIGHT ? 'SunLight' : hash === SUN_LIGHT_NODE ? 'SunLightNode' : null;
+    if (name) for (const binding of edge.imported_bindings)
+      if (binding.imported === name) contract.bindings.set(binding.local, name);
+  }
   return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true, inspectorCompute}};
 }
 

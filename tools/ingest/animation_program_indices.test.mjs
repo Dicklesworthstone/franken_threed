@@ -99,6 +99,60 @@ test('ordinary index residency also survives an onUpload array release', t => {
   const g = createGpuBufferGeometry(f.device, {attributes: {position}, index}); f.cleanup.push(() => g.dispose());
   assert.doesNotThrow(() => g.update()); assert.equal(g.bufferBytes, 44);
 });
+async function faceFixture(t, {ids = true, maxBytes, limits, both = true} = {}) {
+  const f = fixture(t, {maxBytes, data: [1, 3, 0, 2, 65535, 2, 0, 3]});
+  Object.assign(f.device.limits, limits);
+  const program = compileEsslProgram(
+    `#version 300 es
+    in vec3 position; in vec3 normal; out vec3 vViewPosition;
+    void main() { vViewPosition = position + normal; gl_Position = vec4(position, ${ids ? 'float(gl_VertexID)' : '1.0'}); }`,
+    `#version 300 es
+    precision highp float; in vec3 vViewPosition; out vec4 color;
+    void main() { color = vec4(normalize(cross(dFdx(vViewPosition), ${both ? 'dFdy(vViewPosition)' : 'vViewPosition'})), 1.0); }`);
+  assert.equal(!!program.reflection.viewPositionDerivatives, both);
+  f.source.attributes.position = attribute(Float32Array.from({length: 12}, (_, i) => i), {itemSize:3, count:4});
+  const gpu = createGpuProgramGeometry(f.device, f.source, program.reflection.attributes, {sceneOwnedBuffers:true});
+  f.cleanup.push(() => gpu.dispose());
+  const record = await f.owner.add(gpu, {program, raster});
+  f.owner.begin();
+  return {...f, gpu, draw: (opts = {}) => f.stage(record, {first: 1, ...opts})};
+}
+test('view derivatives keep source vertex IDs across restarts, winding changes and later uploads', async t => {
+  const f = await faceFixture(t);
+  const a = f.draw(), ids = c => [...new Uint32Array(c.vertexBuffers.at(-1).bytes.buffer)];
+  assert.equal(a.indexBuffer, null);
+  assert.equal(a.count, 6);
+  assert.deepEqual(ids(a), [3, 0, 2, 2, 0, 3]);
+  assert.deepEqual([...new Float32Array(a.vertexBuffers[0].bytes.buffer)].slice(0, 6), [9, 10, 11, 0, 1, 2]);
+  assert.equal(a.pipeline.vertex.buffers[1].arrayStride, 0);
+  assert.equal(a.pipeline.vertex.buffers[2].attributes[0].format, 'uint32');
+  assert.match(a.pipeline.vertex.module.code, /@location\(2\) f3d_vertex_index: u32/);
+  f.source.index.array[1] = 1;
+  const b = f.draw({frontFaceCW: true});
+  assert.equal(b.vertexBuffers[2], a.vertexBuffers[2]);
+  assert.equal(b.pipeline.primitive.frontFace, 'cw');
+  f.source.index.version++; f.source.index.updateRanges.push({start: 1, count: 1});
+  f.gpu.update();
+  assert.deepEqual(ids(f.draw()), [1, 0, 2, 2, 0, 3]);
+  assert.deepEqual(ids(a), [3, 0, 2, 2, 0, 3]);
+  assert.equal(a.vertexBuffers[2].dead, false);
+});
+test('view derivatives without IDs reuse the normal vertex layout and preserve default attributes', async t => {
+  const f = await faceFixture(t, {ids: false}), c = f.draw();
+  assert.equal(c.indexBuffer, null);
+  assert.equal(c.vertexBuffers.length, 2);
+  assert.equal(f.descriptors.length, 2);
+});
+test('source ID draws keep native indexing when input slots or corner bytes run out, or only one derivative is used', async t => {
+  // 24 restart bytes + 72 position bytes fit, but a further 24 ID bytes do not.
+  for (const options of [{maxBytes: 119}, {limits: {maxVertexBuffers: 2}}, {limits: {maxVertexAttributes: 2}}, {both: false}]) {
+    const f = await faceFixture(t, options), c = f.draw();
+    assert.deepEqual(words(c), [3, 0, 2, 2, 0, 3]);
+    assert.equal(c.vertexBuffers.length, 2);
+    assert.match(c.pipeline.vertex.module.code, /@builtin\(vertex_index\) f3d_vertex_index: u32/);
+    assert.equal(f.buffers.some(b => /\/(cube-corners|corner-ids)$/.test(b.label)), false);
+  }
+});
 async function cubeFixture(t, maxBytes, vertexIndex = false, explicitLod = false, {
   data = [3, 1, 2, 0, 2, 1], vertices = 4, instanceHistory, C = Uint16Array, instanced,
 } = {}) {

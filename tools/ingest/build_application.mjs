@@ -2182,7 +2182,8 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (gl && glUsage.integerTarget) reason = "webgl-integer-render-target";
     else if (gl && enabled.automatic && (glUsage.sharedCapture || (glUsage.composers > 1 && glUsage.viewport &&
         (sites.length !== 1 || sites[0].moduleId !== glUsage.composerLoop ||
-          !Object.values(graph.modules).some(mod => mod.postprocessing_transform?.name === 'EffectComposer.js'))))) {
+          !graph.modules[glUsage.composerLoop].static_imports.some(edge =>
+            graph.modules[edge.resolved_id]?.postprocessing_transform?.name === 'EffectComposer.js'))))) {
       // Only the renderer's own loop groups deferred viewport presentations.
       // External frame boundaries and shared PMREM inputs stay source-owned.
       reason = glUsage.sharedCapture ? "webgl-pmrem-shared-geometry" : "webgl-composer-viewports";
@@ -2313,7 +2314,8 @@ function materialPalette(ast, mod, pinned, source, document) {
 // wrapper. Any additional caller (including a resize handler) keeps WebGL.
 function ownsComposerFrame(ast, sourceNames) {
   if (ast.body.some(n => n.type.startsWith('Export'))) return false;
-  const receivers = new Set(), frames = new Set(), uses = new Map();
+  const receivers = new Set(), frames = new Set(), uses = new Map(), reassigned = new Set();
+  let constructed = false;
   const functions = new Set(ast.body.filter(n => n.type === 'FunctionDeclaration' && !n.async && !n.generator));
   const names = new Set([...functions].map(fn => fn.id.name));
   walk.fullAncestor(ast, (node, _, parents) => {
@@ -2323,8 +2325,14 @@ function ownsComposerFrame(ast, sourceNames) {
       !isIdentifierShadowedAtAncestors(id.name, parents.slice(1)) ? id.name : null);
     if (node.type === 'NewExpression') {
       const types = sourceNames(node.callee);
-      if (types?.includes('WebGLRenderer')) owner(parent.init === node ? parent.id : parent.right === node ? parent.left : null);
+      if (types?.includes('WebGLRenderer')) {
+        constructed = true;
+        owner(parent.init === node ? parent.id : parent.right === node && parent.operator === '=' ? parent.left : null);
+      }
       if (types?.includes('EffectComposer')) owner(node.arguments[0]);
+    } else if (node.type === 'AssignmentExpression' && node.left.type === 'Identifier' &&
+        !(node.right.type === 'NewExpression' && sourceNames(node.right.callee)?.includes('WebGLRenderer'))) {
+      reassigned.add(node.left.name);
     } else if (node.type === 'MemberExpression') {
       const keys = sourceNames(node);
       if (keys?.includes('setViewport')) owner(node.object);
@@ -2333,14 +2341,16 @@ function ownsComposerFrame(ast, sourceNames) {
       if (keys?.some(k => k === 'render' || k === 'setViewport' || (called && k === 'clear')))
         frames.add(called ? enclosing() : null);
     } else if (node.type === 'Identifier' && names.has(node.name) && parent.id !== node) {
-      const call = parent.type === 'CallExpression' && parent;
+      const call = parent.type === 'CallExpression' ? parent : null;
       const loop = call && call.arguments.length === 1 && call.arguments[0] === node &&
         call.callee.type === 'MemberExpression' && !call.callee.computed && call.callee.property.name === 'setAnimationLoop';
       if (loop) owner(call.callee.object);
-      uses.set(node.name, uses.has(node.name) ? null : loop ? 'loop' : call.callee === node ? enclosing() : null);
+      const ambiguous = uses.has(node.name) || isIdentifierShadowedAtAncestors(node.name, parents.slice(1));
+      uses.set(node.name, ambiguous ? null : loop ? 'loop' : call?.callee === node ? enclosing() : null);
     }
   });
-  if (frames.size !== 1 || receivers.size !== 1 || receivers.has(null)) return false;
+  const [renderer] = receivers;
+  if (!constructed || frames.size !== 1 || receivers.size !== 1 || !renderer || reassigned.has(renderer)) return false;
   const [draw] = frames;
   const caller = functions.has(draw) && uses.get(draw.id.name);
   return caller === 'loop' || (functions.has(caller) && uses.get(caller.id.name) === 'loop');

@@ -298,6 +298,8 @@ function reflect(shared, units, varyings) {
     writesPointSize: units.vertex.used.has('gl_PointSize'),
     usesFragCoord: units.fragment.used.has('gl_FragCoord'),
     ...(shared.implicitCubeLod ? {implicitCubeLod: true} : {}),
+    ...(shared.viewDx && shared.viewDy && varyings.some(v => v.name === 'vViewPosition' && same(v.type, V('float', 3)))
+      ? {viewPositionDerivatives: true} : {}),
     writesFragDepth: units.fragment.used.has('gl_FragDepth'),
     usesFrontFacing: units.fragment.used.has('gl_FrontFacing'),
     discards: units.fragment.discards,
@@ -1798,9 +1800,14 @@ class Unit {
       case 'unpackSnorm2x16': need(1); return {c: `unpack2x16snorm(${args[0].c})`, t: V('float', 2)};
       case 'packUnorm2x16': need(1); return {c: `pack2x16unorm(${args[0].c})`, t: UINT};
       case 'unpackUnorm2x16': need(1); return {c: `unpack2x16unorm(${args[0].c})`, t: V('float', 2)};
-      case 'dFdx': need(1); return {c: `dpdx(${args[0].c})`, t: args[0].t};
-      // WebGPU framebuffer Y grows downward; GL's dFdy is with respect to upward Y.
-      case 'dFdy': need(1); return {c: this.shared.glRows ? `dpdy(${args[0].c})` : `(-dpdy(${args[0].c}))`, t: args[0].t};
+      case 'dFdx': case 'dFdy': {
+        need(1);
+        // r186's flat normal uses both derivatives of this linked varying.
+        const dx = name === 'dFdx';
+        if (this.stage === 'fragment' && args[0].c === 'vViewPosition') this.shared[dx ? 'viewDx' : 'viewDy'] = true;
+        const code = `${dx ? 'dpdx' : 'dpdy'}(${args[0].c})`;
+        return {c: dx || this.shared.glRows ? code : `(-${code})`, t: args[0].t};
+      }
       case 'fwidth': need(1); return {c: `fwidth(${args[0].c})`, t: args[0].t};
     }
     if (this.version === 100 && ESSL1_TEXTURE[name]) return this.textureCall(ESSL1_TEXTURE[name], args, ctx, line, e.args);

@@ -3097,7 +3097,7 @@ test('WebGL fractional >= 1 render targets and odd-viewport canvas quadrants kee
 test('WebGL composer targets rasterize and scissor in GL rows without changing the transfer function', async t => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const device = recordingDevice(), c = canvasFixture();
-  const Renderer = createWebGLRendererClass(TC, {glTargetRows: true});
+  const Renderer = createWebGLRendererClass(TC, {webglComposer: true});
   const renderer = new Renderer({canvas: c.canvas, device});
   const camera = new TC.PerspectiveCamera(50, 2, .1, 10); camera.position.z = 3;
   const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshBasicMaterial()), scene = new TC.Scene().add(mesh);
@@ -3122,6 +3122,31 @@ test('WebGL composer targets rasterize and scissor in GL rows without changing t
   await renderer.copyRenderTargetPixelsAsync(rt, to, {sourceY: 3, y: 1, width: 1, height: 2});
   const {source, destination} = device.canvasCopies.at(-1);
   assert.deepEqual([source.origin.y, destination.origin.y], [3, 1]);
+});
+
+test('WebGL composer keeps Phong lighting on the first draw before the first stencil mask', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), c = canvasFixture();
+  const Renderer = createWebGLRendererClass(TC, {webglComposer: true, surfaceLighting: true});
+  const renderer = new Renderer({canvas: c.canvas, device});
+  const camera = new TC.PerspectiveCamera(50, 2, .1, 10); camera.position.z = 3;
+  const mesh = new TC.Mesh(new TC.BoxGeometry(), new TC.MeshPhongMaterial());
+  const scene = new TC.Scene().add(mesh, new TC.DirectionalLight());
+  const rt = new TC.WebGLRenderTarget(32, 24, {stencilBuffer: true});
+  t.after(() => { rt.dispose(); renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); });
+  renderer.setRenderTarget(rt);
+  renderer.render(scene, camera);
+  const {color} = getThreePassState(renderer).buffers;
+  color.setMask(false); color.setLocked(true);
+  renderer.render(scene, camera);
+  color.setLocked(false); color.setMask(true);
+  renderer.render(scene, camera);
+  await flush(renderer);
+  const pipelines = device.passes.flatMap(p => p.draws.map(draw => draw.pipeline));
+  assert.equal(pipelines.length, 3);
+  assert.deepEqual(pipelines.map(p => p.fragment.targets[0].writeMask ?? 15), [15, 0, 15]);
+  assert.ok(pipelines.every(p => p.fragment.module.code.includes('f3dAxial')));
+  assert.equal(pipelines[0].fragment.module, pipelines[2].fragment.module);
 });
 
 test('WebGL composer rounds direct setters and floors each restored canvas rectangle', async t => {

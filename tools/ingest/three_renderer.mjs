@@ -45,7 +45,7 @@ import {captureThreeMaterialState, captureThreeLodSource, captureThreeDataMaps} 
 import {captureThreePassLight, createThreePassInstances} from './three_pass_instances.mjs';
 import {createThreePassShadows} from './three_pass_shadows.mjs';
 import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
-import {registerThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects, renderThreePassScene, withThreeComposerResize} from './three_pass_state.mjs';
+import {registerThreePassState, getThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects, renderThreePassScene, withThreeComposerResize} from './three_pass_state.mjs';
 import {createThreeWebGLOutput} from './three_webgl_output.mjs';
 import {registerThreeGpuComputation} from './three_gpu_computation.mjs';
 import {createThreeProgramSupport} from './three_program.mjs';
@@ -359,7 +359,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
   if (typeof targetTextureFlipY !== 'boolean') fail('OPTIONS', 'Expected a target sampling orientation');
   // FilmPass uses the interpolated UV as a noise seed. Reversing rows after
   // rasterization cannot recover the source interpolation at each sample.
-  const glTargetRows = webgl && classOptions.glTargetRows === true;
+  const glTargetRows = webgl && classOptions.webglComposer === true;
   if (!Number.isSafeInteger(maxDraws) || maxDraws < 1 || !Number.isSafeInteger(maxBindings) || maxBindings < 1)
     fail('OPTIONS', 'Expected positive draw and binding capacities');
   const {NoToneMapping, SRGBColorSpace} = THREE;
@@ -772,9 +772,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
                   logarithmicDepthBuffer: owner.logarithmicDepthBuffer === true,
                   reversedDepthBuffer: owner.reversedDepthBuffer === true,
                   floatLinear: device.features?.has?.('float32-filterable') === true, ...owner._programFrame,
-                  // Public targets keep top-down native storage (the target owner
-                  // provides UV-oriented sampling). Do not use the compiler's
-                  // renderTarget:true/GL-row profile reserved for shadow/PMREM maps.
+                  // Offscreen color transfer is independent of the raster row
+                  // order. Only shadow/PMREM maps use renderTarget:true.
                   // Native sRGB attachments perform their own transfer function.
                   // Keep source point-material size/scale uniforms tied to the
                   // renderer's pixel ratio and logical height, even offscreen.
@@ -4655,6 +4654,9 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       this._contextAlpha = true;
       this._viewportRound = this._scissorRound = Math.round;
       registerThreePassState(this, THREE);
+      // A MaskPass would otherwise switch from core shading to ShaderLib
+      // partway through the first frame and leave later frames on ShaderLib.
+      if (options.webglComposer === true) getThreePassState(this);
       registerThreeGpuComputation(this);
       this._webglOutput = this._outputBufferType === THREE.UnsignedByteType ? null : createThreeWebGLOutput(THREE, {
         type: this._outputBufferType, width: this.domElement.width, height: this.domElement.height,
