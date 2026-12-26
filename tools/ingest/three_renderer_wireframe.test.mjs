@@ -72,6 +72,32 @@ test('wireframe groups keep distinct source ranges and line pipelines suppress p
   }
 });
 
+test('native Info replaces widened wireframe indices independently from the fill index', async t => {
+  const {renderer, geometry, material, scene, camera, device} = await fixture(t);
+  const {memory, memoryMap} = renderer.info;
+  const check = (count, bytes) => assert.deepEqual([memory.indexAttributes, memory.indexAttributesSize], [count, bytes]);
+  const fill = geometry.index.array;
+  renderer.render(scene, camera);
+  check(1, 48);
+  assert.equal(memoryMap.has(geometry.index), false);
+  assert.equal(geometry.index.array, fill);
+  geometry.index.needsUpdate = true;
+  renderer.render(scene, camera);
+  check(1, 48);
+  material.wireframe = false; material.needsUpdate = true;
+  renderer.render(scene, camera);
+  check(2, 72);
+  assert.deepEqual(memoryMap.get(geometry.index), {type: 'indexAttributes', size: 24});
+  material.wireframe = true; material.needsUpdate = true;
+  renderer.render(scene, camera);
+  check(2, 72);
+  await renderer.waitForGPU();
+  assert.deepEqual(draws(device).filter(draw => draw.pipeline.primitive.topology === 'line-list')
+    .map(draw => draw.index.format), ['uint32', 'uint32', 'uint32']);
+  geometry.dispose();
+  check(0, 0);
+});
+
 test('queued wireframe, fill and range changes retain each accepted topology and draw', async t => {
   const f = await fixture(t); f.material.colorNode = N.vec3(.2, .5, .8);
   f.renderer.render(f.scene, f.camera);

@@ -2,7 +2,15 @@
  * Source attributes stay public and unchanged. Each program view has one private
  * index owner; accepted packets install immutable arrays before GPU preparation.
  */
+const edgeIndices = new WeakSet();
+export const isWireframeIndex = index => edgeIndices.has(index);
+
 export function createThreeNodeWireframes(three, {maxBytes = 64 * 1024 * 1024, fail} = {}) {
+  function edgeIndex(array) {
+    const index = new three.BufferAttribute(array, 1);
+    edgeIndices.add(index);
+    return index;
+  }
   const reject = (code, message) => {
     if (fail) return fail(code, message);
     const error = new Error(`THREE_NODE_WIREFRAME_${code}: ${message}`);
@@ -65,7 +73,7 @@ export function createThreeNodeWireframes(three, {maxBytes = 64 * 1024 * 1024, f
     let initial = matches(record, source) ? record.snapshot : record.placeholder;
     if (!(initial instanceof layout.ArrayType) || initial.length !== layout.indexCount)
       initial = record.placeholder = new layout.ArrayType(layout.indexCount);
-    const index = new three.BufferAttribute(initial, 1);
+    const index = edgeIndex(initial);
     const makeView = index => Object.freeze({geometry, get attributes() { return base.attributes; }, get index() { return index; },
       get drawRange() { const range = geometry.drawRange; return {start: range.start * 2, count: range.count * 2}; },
       get morphAttributes() { return base.morphAttributes; },
@@ -105,7 +113,7 @@ export function createThreeNodeWireframes(three, {maxBytes = 64 * 1024 * 1024, f
     // program. Weak snapshot keys retire old views with their accepted packets.
     let geometry = state.snapshots.get(data);
     if (!geometry) {
-      geometry = state.makeView(new three.BufferAttribute(data, 1));
+      geometry = state.makeView(edgeIndex(data));
       state.snapshots.set(data, geometry);
     }
     return Object.freeze({bytes: layout.bytes, indexCount: layout.indexCount, geometry, install() {

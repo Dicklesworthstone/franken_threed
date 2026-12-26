@@ -922,45 +922,52 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           getCamera() { return this._cameraXR; }});
       }
       const nativeGeometries = new Map();
-      let disposedGeometries = new WeakSet();
-      const resetPendingInfo = () => {
-        if (this._shaderEncodedOutput) this.info.render.calls = 0;
-        // A manual reset before the FIFO drains starts a new counting window
-        // for outstanding work. Never carry it across animation frames.
-        for (const request of this._pending) {
-          if (request.nodeFrame?.countedNativeDraws) request.resetFrame = this._nodes.nodeFrame.frameId;
-        }
-      };
+      let disposedGeometries = new WeakSet(), wireframeIndices = new WeakMap();
       const releaseGeometry = ({target}) => {
-        const extra = nativeGeometries.get(target);
+        const record = nativeGeometries.get(target);
         if (!nativeGeometries.delete(target)) return;
         disposedGeometries.add(target);
         target.removeEventListener('dispose', releaseGeometry);
         this.info.memory.geometries--;
         if (target.index) this.info.destroyAttribute(target.index);
+        const edges = wireframeIndices.get(target);
+        if (edges) {
+          this.info.destroyAttribute(edges);
+          wireframeIndices.delete(target);
+        }
         for (const attribute of Object.values(target.attributes)) this.info.destroyAttribute(attribute);
-        if (extra) for (const attribute of extra) this.info.destroyAttribute(attribute);
+        if (record.initial?.retired)
+          for (const [, attribute] of record.initial.named) this.info.destroyAttribute(attribute);
+        if (record.extra) for (const attribute of record.extra) this.info.destroyAttribute(attribute);
       };
-      this._trackNativeGeometry = (geometry, selected, privateInputs) => {
+      this._trackNativeGeometry = (geometry, selected, privateInputs, initial) => {
         // Geometries.initGeometry installs the listener only once. Reusing
         // a disposed geometry recreates attributes without recounting it.
         const first = !nativeGeometries.has(geometry) && !disposedGeometries.has(geometry);
-        let extra;
+        let record;
         if (first) {
           geometry.addEventListener('dispose', releaseGeometry);
-          nativeGeometries.set(geometry, null);
+          nativeGeometries.set(geometry, record = {initial});
           this.info.memory.geometries++;
         }
         if (!selected) return;
-        for (const {name, attribute, owner, gpu} of selected) {
+        for (const {name, attribute, owner, gpu, wireframe} of selected) {
           if (gpu || privateInputs?.has(owner)) continue;
-          if (first && (name === null ? attribute !== geometry.index : !Object.hasOwn(geometry.attributes, name)))
-            (extra ??= []).push(attribute);
+          if (wireframe) {
+            // Geometries.getIndex replaces the generated edges independently
+            // of the mesh's fill index. Queued draws keep their old snapshots.
+            const previous = wireframeIndices.get(geometry);
+            if (previous !== attribute) {
+              if (previous) this.info.destroyAttribute(previous);
+              wireframeIndices.set(geometry, attribute);
+            }
+          } else if (first && name !== null && !Object.hasOwn(geometry.attributes, name)) {
+            (record.extra ??= []).push(attribute);
+          }
           if (this.info.memoryMap.has(attribute)) continue;
           if (name === null) this.info.createIndexAttribute(attribute);
           else this.info.createAttribute(attribute);
         }
-        if (extra) nativeGeometries.set(geometry, extra);
       };
       this.info = {
         autoReset: true, calls: 0, frame: 0,
@@ -1068,7 +1075,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           else sourceError('WebGPUInfo: Unknown object type.');
         },
         reset() {
-          resetPendingInfo();
+          if (webgl) this.render.calls = 0;
           this.render.drawCalls = this.render.frameCalls = this.compute.frameCalls = 0;
           this.render.triangles = this.render.points = this.render.lines = 0;
         },
@@ -1077,6 +1084,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           for (const geometry of nativeGeometries.keys()) geometry.removeEventListener('dispose', releaseGeometry);
           nativeGeometries.clear();
           disposedGeometries = new WeakSet();
+          wireframeIndices = new WeakMap();
           this.calls = this.render.calls = this.compute.calls = 0;
           this.render.timestamp = this.compute.timestamp = 0;
           for (const key in this.memory) this.memory[key] = 0;
@@ -3283,6 +3291,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           environmentState: sceneRef === scene ? backgroundState : undefined,
           fixedLightCapacity: backgroundState?.clustered ? 64 : 8,
           preferFixedVisualPipeline: !resolvedVisualPreset.isParity && destination === this && !this._shaderEncodedOutput && !this._outputRenderTarget && this._toneMapping() !== 'source' && !mrt,
+          foldFlatAmbient: resolvedFoldFlatAmbient && resolvedAutoIbl !== 'none',
           matricesUpdated: sceneLifecycle?.begun === true, sceneHooks: sceneLifecycle?.hooked === true,
           clippingView: sceneLifecycle?.clippingView, renderRoot: scene, extraLights: sceneLifecycle?.extraLights,
           renderObjectFunction,
@@ -3433,7 +3442,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     }
     _submitFrame({scene, camera, frame, destination, mipLevel = 0, face = 0, generateCubeMipmaps = false, generateColorMipmaps = null, programFrame, programTextures, snapshot, overrideSnapshot, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, hiddenObjects = null, sortState, clearOnly, outputPass = false, initializeOutputDepth = null, canvasFrameToken = null,
       webglSourceCamera = null, passCameraRequired = false, resolveColor = true, visualCamera, visualScene,
-      sourceTarget = destination === this ? null : destination.target, deferred = false, resetFrame = null}) {
+      sourceTarget = destination === this ? null : destination.target, deferred = false}) {
       // An earlier queued color draw can finish after shadow admission.
       materialFrame?.shadowFrame?.checkPointHistory?.();
       const cameraSafe = webglSourceCamera || programFrame?.toneMappingChunk !== undefined || programFrame?.uniformSnapshots
@@ -3742,9 +3751,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         this.info.f3d.nativeDrawCalls = 0;
         if (this._lastIdleSnapshot) this.info.f3d.idle = this._lastIdleSnapshot;
       } else if (d && !this._disposed) {
-        // Source node draws were accounted synchronously, before preparation
-        // and any retries. Other paths still report their draws at submission.
-        this.info.render.drawCalls += d.sourceDraws - (nodeFrame?.countedNativeDraws ?? 0);
+        // Fully captured fixed passes already counted their source group and
+        // side draws. Submission may batch them or complete after info.reset().
+        if (!nodeFrame?.fixedDrawsCounted)
+          this.info.render.drawCalls += d.sourceDraws - (nodeFrame?.countedNativeDraws ?? 0);
         if (this._shaderEncodedOutput) {
           const render = this.info.render;
           if (this.info.autoReset === true) render.calls = render.triangles = render.lines = render.points = 0;
@@ -3754,15 +3764,6 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           render.points += d.sourcePrimitives?.points ?? 0;
           if (d.sourcePrimitives?.points && !materialFrame?.shadowFrame?.unitPoints)
             this._passShadows.noteUnverifiedPoints();
-        }
-        if (resetFrame === this._nodes.nodeFrame.frameId) {
-          // Packets already contain the accepted subdraw ranges. Restore only
-          // their counters, without invoking object hooks or acquiring geometry.
-          for (const draw of nodeFrame.draws) {
-            if (draw.bundleWarm || !draw.instanceCount || draw.nodeIndirect?.skip) continue;
-            const views = draw.nodeViews?.length ?? 1;
-            for (let i = 0; i < views; i++) this.info.update(draw.object, draw.count, draw.instanceCount);
-          }
         }
         this.info.f3d.nativeDrawCalls = d.drawCalls;
         this.info.f3d.autoIbl = resolvedVisualPreset.isParity ? null : (d.autoIbl ?? null);

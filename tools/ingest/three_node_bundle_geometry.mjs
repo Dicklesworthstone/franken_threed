@@ -5,6 +5,7 @@
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
 import {declareImmutableGeometrySource, firstChangedWord, nativePaddedItemSize} from './gpu_buffer_geometry.mjs';
 import {generatedViewLifetime} from './three_node_attributes.mjs';
+import {isWireframeIndex} from './three_node_wireframe.mjs';
 
 // Each captured view's geometry, so a consumer can tell a retired view (no
 // cache variant or lease holds it) from one a later draw can still select,
@@ -279,11 +280,12 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const next = new Int32Array(array.buffer, array.byteOffset, count);
     return firstChangedWord(prev, next, 0, count) === count;
   }
-  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null) {
+  const ambientNormals = new WeakMap();
+  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null, draw = null, ambientNormal = false) {
     live();
     if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
       reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
-    if (Array.isArray(attributeNames)) {
+    if (!ambientNormal && Array.isArray(attributeNames)) {
       const resident = residentView(geometry, attributeNames, renderId, held);
       if (resident) return resident;
     }
@@ -296,14 +298,31 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const index = geometry.index;
     if (index) {
       const source = inspectIndex(index, captureIndexAttribute);
-      // Private generated edges keep their own representation. Only a
-      // public unsigned index goes through the source INDEX upload.
+      // Source-generated edges have their own INDEX upload. Widen the
+      // edge buffer without touching the unselected fill index.
+      const wireframe = isWireframeIndex(index);
       if (source.promoted !== Uint32Array || index.itemSize !== 1 ||
-          geometry.geometry && geometry.geometry.index !== index) source.promoted = null;
-      selection.push({name: null, ...source});
+          !wireframe && geometry.geometry && geometry.geometry.index !== index) source.promoted = null;
+      selection.push({name: null, wireframe, ...source});
     }
     const unique = new Map();
     for (const source of selection) if (!source.gpu) unique.set(source.owner, source);
+    if (ambientNormal) {
+      // Reuse a selected interleaved owner or an existing public generation
+      // without acknowledging a pending source update. Before first use keep
+      // a separate history, with the same version and range rules.
+      const normal = {name: 'normal', ...inspect(geometry.attributes.normal)};
+      const owner = normal.owner;
+      if (!normal.gpu && !unique.has(owner) && !owners.get(owner)?.generation) {
+        let privateOwner = ambientNormals.get(owner);
+        if (!privateOwner) ambientNormals.set(owner, privateOwner = {clearUpdateRanges() {}});
+        privateOwner.version = owner.version; privateOwner.usage = owner.usage;
+        privateOwner.updateRanges = owner.updateRanges;
+        normal.owner = privateOwner; normal.promoted = null;
+        unique.set(privateOwner, normal);
+      }
+      selection.push(normal);
+    }
     let addedBytes = 0;
     let created;
     for (const source of unique.values()) {
@@ -397,11 +416,19 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       record.renderId = renderId;
     }
     const lifetime = generatedViewLifetime(geometry);
-    const base = geometryState(lifetime ? geometry.geometry : geometry, lifetime?.nodeInputs);
+    const base = geometryState(lifetime ? geometry.geometry : geometry, lifetime?.nodeInputs, draw);
     const state = lifetime ? generatedState(base, geometry, lifetime) : base;
+    const initial = base.initialInputs;
+    if (initial && !initial.retired && draw?.initialInputs?.deref() === initial) {
+      initial.named = [];
+      for (const {name, attribute, owner, gpu} of selection)
+        if (name !== null && !gpu && !lifetime?.privateInputs.has(owner) &&
+            (!draw.program?.attributes || draw.program.attributes.some(input => input.name === name)) &&
+            (geometry === base.source || Object.hasOwn(base.source.attributes, name))) initial.named.push([name, attribute]);
+    }
     // Report the selected public inputs after promotion, including during
     // compileAsync. Immutable copies and storage views are separate owners.
-    onGeometry?.(base.source, selection, lifetime?.privateInputs);
+    onGeometry?.(base.source, ambientNormal ? selection.slice(0, -1) : selection, lifetime?.privateInputs, initial);
     // The descriptors belong to this capture. Resolve generations only after
     // upload and range processing, including interleaved aliases.
     for (const source of selection) {
@@ -466,13 +493,17 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     lifetime.listeners?.add(state.retire);
     return state;
   }
-  function geometryState(geometry, nodeInputs) {
+  function geometryState(geometry, nodeInputs, draw) {
     let state = geometries.get(geometry);
     if (!state) {
       let source = geometry;
       const seen = new Set();
       while (source.geometry && source.geometry !== source && !seen.has(source.geometry)) { seen.add(source); source = source.geometry; }
       state = {source, owned: new Set(), variants: new Map(), active: true};
+      if (draw && !disposedSources.has(source)) {
+        state.initialInputs = {geometry: source, retired: false};
+        draw.initialInputs = new WeakRef(state.initialInputs);
+      }
       state.onDispose = () => {
         // r186 Geometries removes its first disposal listener but retains the
         // initialized record. Later uses upload missing residency without
@@ -487,13 +518,21 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         // identities here; unused arrays must not acquire an upload history.
         const attributes = Object.values(source.attributes ?? {});
         if (geometry !== source) attributes.push(...Object.values(geometry.attributes));
+        // A live RenderObject clears its selection before Geometries runs.
+        // A retired one has removed that listener and retains its last inputs.
+        if (state.initialInputs?.retired)
+          for (const [, attribute] of state.initialInputs.named) attributes.push(attribute);
         const current = attributes.map(attribute =>
           attribute.isInterleavedBufferAttribute ? attribute.data : attribute);
         if (source.index) current.push(source.index);
         // Geometries.onDispose also visits the initializing render object's
-        // node attributes. A detached ordinary input retains its old upload.
+        // node attributes.
         if (nodeInputs) for (const ref of nodeInputs) current.push(ref.deref());
         const removed = new Set(current.map(owner => owners.get(owner)).filter(Boolean));
+        for (const owner of current) {
+          const extra = owners.get(ambientNormals.get(owner));
+          if (extra) removed.add(extra);
+        }
         for (const record of state.owned) record.geometries.delete(state);
         state.owned.clear();
         for (const record of removed) {

@@ -710,11 +710,15 @@ test('structural edits defer only the affected frames and preserve application c
   assert.equal(acquired(), 1, 'a frame needing preparation does not present');
   renderer.render(f.scene, f.camera); // Both calls remain observable, including callbacks and target dependencies.
   assert.equal(renderer.info.f3d.deferredRenders, 4, 'each accepted frame retains its scene and output requests');
+  // The first mesh and its output quad, then two meshes and a quad twice.
+  assert.deepEqual([renderer.info.render.drawCalls, renderer.info.render.triangles], [8, 1959]);
   renderer.info.reset();
   await flush(renderer);
-  assert.equal(acquired(), 3); assert.equal(renderer.info.render.drawCalls, 6);
+  assert.equal(acquired(), 3);
+  assert.deepEqual([renderer.info.render.drawCalls, renderer.info.render.triangles], [0, 0]);
   renderer.render(f.scene, f.camera);
   assert.equal(acquired(), 4); assert.equal(renderer.info.f3d.deferredRenders, 4);
+  assert.deepEqual([renderer.info.render.drawCalls, renderer.info.render.triangles], [3, 973]);
   renderer.dispose();
 });
 

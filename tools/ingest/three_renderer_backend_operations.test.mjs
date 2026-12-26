@@ -315,6 +315,11 @@ test('native Info is visible in source callbacks and tracks shared geometry acro
   await renderer.compileAsync(scene, camera);
   const counters = () => [info.render.drawCalls, info.render.triangles, info.memory.geometries];
   assert.equal(info.render.drawCalls, 0);
+  const inputs = () => [info.memory.attributes, info.memory.attributesSize, info.memory.indexAttributes,
+    info.memory.indexAttributesSize];
+  assert.deepEqual(inputs(), [2, 96, 1, 24], 'compile selects position and the instanced position view');
+  assert.equal(info.memoryMap.has(geometry.attributes.uv), false);
+  assert.deepEqual(info.memoryMap.get(geometry.index), {type: 'indexAttributes', size: 24});
   const seen = [];
   f.mesh.onAfterRender = instances.onAfterRender = () => seen.push(counters());
   renderer.render(scene, camera);
@@ -325,13 +330,49 @@ test('native Info is visible in source callbacks and tracks shared geometry acro
   assert.equal(info.memory.geometries, 1);
   geometry.dispose();
   assert.equal(info.memory.geometries, 0);
+  assert.deepEqual(inputs(), [0, 0, 0, 0]);
   info.reset(); renderer.render(scene, camera); await flush(renderer);
-  assert.deepEqual(counters(), [2, 8, 1]);
+  // r186 keeps the initialized geometry record after removing its listener.
+  // Reuse creates new buffers without a second initGeometry call.
+  assert.deepEqual(counters(), [2, 8, 0]);
+  assert.deepEqual(inputs(), [2, 96, 1, 24]);
+  geometry.dispose();
+  assert.deepEqual(inputs(), [2, 96, 1, 24]);
   await renderer.dispose();
   assert.deepEqual(counters(), [0, 0, 0]);
+  assert.deepEqual(inputs(), [0, 0, 0, 0]);
 });
 
-test('reset during preparation counts pending recording once without replaying hooks or warm draws', async t => {
+test('ordinary draw counters capture both sides and the accepted group ranges before submission', async t => {
+  const {renderer, mesh, scene, camera, geometry, material} = fixture(t);
+  const other = new T.MeshBasicMaterial({transparent: true, side: T.DoubleSide, forceSinglePass: false});
+  t.after(() => other.dispose());
+  geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 1);
+  mesh.material = [material, other];
+  await renderer.init();
+  const info = renderer.info, counts = () => [info.render.drawCalls, info.render.triangles];
+  info.autoReset = false;
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [3, 3]);
+  geometry.setDrawRange(0, 3);
+  renderer.render(scene, camera);
+  // A touching range still calls draw with zero vertices on each side.
+  assert.deepEqual(counts(), [6, 4]);
+  geometry.setDrawRange(10, 3);
+  await flush(renderer);
+  assert.deepEqual(counts(), [6, 4]);
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [6, 4]);
+  geometry.setDrawRange(0, Infinity);
+  other.visible = false;
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [7, 5]);
+  info.reset();
+  await flush(renderer);
+  assert.deepEqual(counts(), [0, 0]);
+});
+
+test('reset during preparation keeps prior bundle counts cleared without replaying hooks or warm draws', async t => {
   const f = fixture(t), {renderer, scene, camera} = f, {info} = renderer;
   const group = new T.BundleGroup();
   group.add(f.mesh); scene.add(group);
@@ -341,11 +382,12 @@ test('reset during preparation counts pending recording once without replaying h
   renderer.render(scene, camera);
   renderer.render(scene, camera);
   assert.equal(info.render.drawCalls, 1);
+  assert.equal(info.render.triangles, 2);
   info.reset();
   assert.equal(info.render.drawCalls, 0);
   await flush(renderer);
-  assert.equal(info.render.drawCalls, 1);
-  assert.equal(info.render.triangles, 2);
+  assert.equal(info.render.drawCalls, 0);
+  assert.equal(info.render.triangles, 0);
   assert.equal(hooks, 1);
   assert.equal(f.device.snapshots.flat().length, 2);
 });

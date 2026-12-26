@@ -2024,9 +2024,13 @@ export async function createGpuThreeScene(device,scene,{
   }
   // Two meshes sharing a material and every stream can still require
   // different execution paths. Only program draws run object callbacks.
-  const colorVariant=object=>fixedGeometry(object)?.vertexColors===true?'|vertexColors':'';
+  const fixedProgram=(object,material)=>{
+    const fixed=fixedGeometry(object);
+    return fixed?.groupPrograms?.get(material)??fixed?.vertexProgram;
+  };
+  const vertexVariant=(object,material)=>fixedProgram(object,material)?.variant??'';
   const descriptionKey=(m,topology,object,selected)=>(programCapable(m)&&object?topology+'|'+programVariant(object,selected):topology)+
-    colorVariant(object)+
+    vertexVariant(object,m)+
     (programHooked.has(object)?'|hooks':'')+(implicitFlatOf(m,topology,object,selected)?'|flat':'')+
     (poolInterface(m,object)?'|water':'')+panelKey(m,object)+mapVariant(object,m);
   function materialDescription(m,clippingFrame,topology='triangles',object=null,selected){
@@ -2166,7 +2170,8 @@ export async function createGpuThreeScene(device,scene,{
     }
     const hashedAlphaKind=hashedAlphaKindOf(m);
     const promoteBimodal=hashedAlphaKind==='bimodal-blend';
-    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:fixedGeometry(object)?.vertexColors??m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
+    const vertex=fixedProgram(object,source);
+    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:vertex?.vertexColors??m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.
       // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
@@ -2225,6 +2230,7 @@ export async function createGpuThreeScene(device,scene,{
     }
     let transform=null,mapChannels,mapTransforms,roughnessBinding;const textureKey=[];
     function texture(t,field,name){
+      if(vertex?.unmapped||vertex?.mapChannel!==undefined&&name!=='map')return;
       const generated=field==='matcapTexture',input=passMaterialFrame?.dataMaps?.get(t)?.view??t;
       if(!(t instanceof three.Texture)||t.isCubeTexture||(t.isCompressedTexture===true&&!t.isCompressedArrayTexture&&Array.isArray(t.image))||t.isVideoTexture||(!generated&&!textureTransforms&&input.channel!==0))fail('TEXTURE','Expected a current, ordinary UV0 texture binding');
       const binding=textureBinding(t,null,false,webgpuMaps&&!textureScan?
@@ -2234,7 +2240,10 @@ export async function createGpuThreeScene(device,scene,{
       options[field]={view:binding.view,sampler:binding.sampler};textureKey.push(field,t,binding.view,binding.sampler);
       if(textureTransforms&&field!=='gradientTexture'){
         const coordinate=uvApi.threeTextureCoordinates(input,three,{generated});
-        if(!generated){(mapChannels??={})[field]=coordinate.channel;textureKey.push(coordinate.channel);}
+        if(!generated){
+          const channel=vertex?.mapChannel??coordinate.channel;
+          (mapChannels??={})[field]=channel;textureKey.push(channel);
+        }
         (mapTransforms??={})[field]=coordinate.transform;
       }else if(field!=='gradientTexture'){
         if(input.matrixAutoUpdate)input.updateMatrix();const e=input.matrix.elements,next=[e[0],e[1],e[3],e[4],e[6],e[7]];
@@ -2492,12 +2501,13 @@ export async function createGpuThreeScene(device,scene,{
         // The original controls list admission, not the selected program. Do not
         // compile its shader or upload its maps when an override suppresses them.
         const m=colorMaterial(original);
+        if(fixed?.groupPrograms&&!fixed.groupPrograms.has(m))continue;
         const wire=object.isMesh&&wireframeMaterial(m);
         const isProgram=programCapable(m)&&get(m,wire?'lines':topology,object).some(d=>d.program);
         if(wire&&!isProgram&&(instanceSource||deformationSource))fail('MATERIAL','Wireframe instanced or deformed meshes are not admitted');
         const t=wire?'lines':topology,geometry=wire?wireframeGeometry(g):g,itemKey=isProgram?programKeyOf(object):wire?geometry:key;
         let set=seen.get(itemKey);if(!set)seen.set(itemKey,set=new Map());
-        const route=isProgram?t+'|program':t+colorVariant(object)+mapVariant(object,m);
+        const route=isProgram?t+'|program':t+vertexVariant(object,m)+mapVariant(object,m);
         const topologies=set.get(m)??new Set();if(topologies.has(route))continue;topologies.add(route);set.set(m,topologies);
         usedGeometry.add(geometry);if(instanceSource&&!isProgram)usedInstances.add(instanceSource);
         if(deformationSource)usedDeformations.add(deformationSource);

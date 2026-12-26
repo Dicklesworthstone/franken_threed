@@ -12,7 +12,7 @@ import {threeSpriteWorldMatrix} from './three_sprites.mjs';
 
 const Renderer = createWebGPURendererClass(T);
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
-function fixture(t, Material = T.MeshBasicMaterial) {
+function fixture(t, Material = T.MeshBasicMaterial, RendererClass = Renderer) {
   const device = geometryDevice();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.createTexture = descriptor => {
@@ -27,7 +27,8 @@ function fixture(t, Material = T.MeshBasicMaterial) {
     configure(value) { configured = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [64, 64], format: configured.format, usage: 16}); },
   })};
-  const renderer = new Renderer({canvas, device}); renderer.outputColorSpace = T.LinearSRGBColorSpace;
+  const renderer = new RendererClass({canvas, device});
+  if (RendererClass === Renderer) renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 100);
   camera.position.z = 4;
   const geometry = new T.PlaneGeometry(), material = new Material({color: new T.Color(.125, .375, .625)});
@@ -102,6 +103,55 @@ test(`fixed ${Material.name} keeps its color input until the source program chan
   assert.deepEqual(counts, f.material.isNodeMaterial ? [0, 0, 0, 0, 0, 0] : [1, 0, 1, 0, 1, 0]);
 });
 
+const Studio = createWebGPURendererClass(T, {visualPreset: 'studio'});
+for (const mode of ['studio', 'fog', 'override', 'mapped', 'group', 'line', 'points'])
+test(`fixed ${mode} canvas first uploads the colors selected by its source program`, async t => {
+  const Material = mode === 'points' ? T.PointsMaterial : mode === 'line' ? T.LineBasicMaterial : T.MeshBasicMaterial;
+  const {renderer, scene, camera, geometry, material, mesh, device} = fixture(t, Material, Studio);
+  if (mode === 'points' || mode === 'line') {
+    const ObjectType = mode === 'points' ? T.Points : T.Line;
+    scene.remove(mesh); scene.add(new ObjectType(geometry, material));
+  }
+  const color = new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3);
+  geometry.setAttribute('color', color);
+  if (mode === 'mapped') geometry.setAttribute('uv1', geometry.attributes.uv.clone());
+  if (mode === 'group' || mode === 'override') {
+    const other = new T.MeshBasicMaterial({vertexColors: true});
+    t.after(() => other.dispose());
+    if (mode === 'override') { mesh.material = other; scene.overrideMaterial = material; }
+    else {
+      mesh.material = [material, other]; other.visible = false;
+      geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 1);
+    }
+  }
+  await renderer.init();
+  const values = [];
+  for (let i = 0; i < 5; i++) {
+    if (i === 1) { color.array.fill(.75); material.vertexColors = true; }
+    if (i === 1 && mode === 'mapped') {
+      material.map = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+      material.map.channel = 1; material.map.needsUpdate = true;
+      t.after(() => material.map.dispose());
+    }
+    if (i === 2 && mode === 'fog') scene.fog = new T.Fog(0x303030, 3, 7);
+    else if (i === 2) material.needsUpdate = true;
+    if (i === 3) color.array.fill(.5);
+    if (i === 3 && mode === 'mapped') material.map.channel = 0;
+    if (i === 4) color.needsUpdate = true;
+    renderer.render(scene, camera);
+    await renderer.waitForGPU();
+    if (mode === 'mapped') {
+      assert.equal(renderer.info.memoryMap.has(geometry.attributes.uv1), i >= 2);
+      assert.equal(renderer.info.memoryMap.has(geometry.attributes.uv), false);
+    }
+    const {draw} = fixedPackets(device).at(-1);
+    const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(a => a.shaderLocation === 4));
+    const bytes = slot < 0 ? null : draw.contents.get(draw.streams.get(slot));
+    values.push([renderer.info.memoryMap.has(color), bytes && new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0]]);
+  }
+  assert.deepEqual(values, [[false, null], [false, null], [true, .75], [true, .75], [true, .5]]);
+});
+
 test('fixed Basic shares one source conversion until its last user releases it', async t => {
   const f = fixture(t), other = new T.Mesh(f.geometry, new T.MeshBasicMaterial());
   f.scene.add(other);
@@ -144,6 +194,98 @@ test('late fixed Basic objects can select a different color input from the same 
     const bytes = draw.contents.get(draw.streams.get(slot));
     assert.equal(new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0], .75, 'first color upload belongs to the late object');
   }
+});
+
+for (const mode of ['hidden group', 'unused material', 'visible group', 'double side'])
+test(`fixed ${mode} selects colors only at the first requesting draw`, async t => {
+  const {mesh, geometry, material, scene, camera, renderer, device} = fixture(t);
+  const color = new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3);
+  geometry.setAttribute('color', color);
+  const grouped = mode !== 'double side';
+  const other = grouped ? new T.MeshBasicMaterial() : material;
+  if (grouped) {
+    t.after(() => other.dispose());
+    mesh.material = [material, other];
+    geometry.addGroup(0, 3, 0);
+    if (mode !== 'unused material') geometry.addGroup(3, 3, 1);
+    other.visible = mode !== 'hidden group';
+    other.vertexColors = mode !== 'visible group';
+  } else Object.assign(other, {transparent: true, side: T.DoubleSide, forceSinglePass: false});
+  await renderer.init();
+  const snapshots = [];
+  for (const i of [0, 1, 2, 3]) {
+    if (i === 1) {
+      color.array.fill(.75); other.visible = true; other.vertexColors = true;
+      if (mode === 'unused material') geometry.addGroup(3, 3, 1);
+    }
+    if (i === 2) { color.array.fill(.5); other.needsUpdate = true; }
+    if (i === 3) other.vertexColors = false;
+    const start = fixedPackets(device).length;
+    await renderer.renderAsync(scene, camera);
+    snapshots.push(fixedPackets(device).slice(start).map(({draw}) => {
+      if (!draw.pipeline.vertex.module.code.includes('@location(4) color:')) return null;
+      const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(a => a.shaderLocation === 4));
+      assert.notEqual(slot, -1);
+      const bytes = draw.contents.get(draw.streams.get(slot));
+      return new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0];
+    }));
+  }
+  const late = mode === 'hidden group' || mode === 'unused material';
+  const value = late ? .75 : .5;
+  assert.deepEqual(snapshots, grouped ? [late ? [null] : [null, null], [null, late ? value : null],
+    [null, value], [null, value]] : [[null, null], [null, null], [value, value], [value, value]]);
+  if (!grouped) assert.equal(material.side, T.DoubleSide);
+});
+
+for (const forceSinglePass of [false, true])
+test(`transparent materials retain color selection with a node companion, single pass=${forceSinglePass}`, async t => {
+  const {geometry, material, scene, camera, renderer} = fixture(t);
+  const color = new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3);
+  geometry.setAttribute('color', color);
+  Object.assign(material, {transparent: true, side: T.DoubleSide, forceSinglePass});
+  const shader = new T.MeshBasicNodeMaterial();
+  shader.colorNode = T.TSL.vec3(.25);
+  scene.add(new T.Mesh(geometry, shader));
+  t.after(() => shader.dispose());
+  await renderer.init();
+  await renderer.renderAsync(scene, camera);
+  material.vertexColors = true;
+  await renderer.renderAsync(scene, camera);
+  assert.equal(renderer.info.memoryMap.has(color), false);
+  color.array.fill(.75);
+  material.needsUpdate = true;
+  await renderer.renderAsync(scene, camera);
+  assert.equal(renderer.info.memoryMap.has(color), true);
+  assert.equal(material.side, T.DoubleSide);
+});
+
+test('ordinary Mesh.count reaches the queued indexed draw without an instance buffer', async t => {
+  const {renderer, mesh, material, scene, camera, device} = fixture(t);
+  Object.assign(material, {transparent: true, opacity: .25, depthWrite: false});
+  await renderer.init();
+  for (const count of [1, 2, 4, 0, 1, 3]) {
+    mesh.count = count;
+    renderer.render(scene, camera);
+  }
+  mesh.count = 7;
+  await drain(renderer);
+  const draws = device.snapshots.flat().filter(draw => draw.indexed && draw.streams.size);
+  assert.deepEqual(draws.map(draw => draw.args[1]), [1, 2, 4, 1, 3]);
+  assert.ok(draws.every(draw => draw.pipeline.vertex.buffers.every(layout => layout.stepMode !== 'instance')));
+});
+
+test('repeating a fixed draw keeps its color selection through the native handoff', async t => {
+  const {renderer, mesh, material, scene, camera, geometry} = fixture(t);
+  const color = new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3);
+  geometry.setAttribute('color', color);
+  await renderer.init();
+  await renderer.renderAsync(scene, camera);
+  mesh.count = 3; material.vertexColors = true;
+  await renderer.renderAsync(scene, camera);
+  assert.equal(renderer.info.memoryMap.has(color), false);
+  material.needsUpdate = true;
+  await renderer.renderAsync(scene, camera);
+  assert.equal(renderer.info.memoryMap.has(color), true);
 });
 
 test('queued fixed colors survive a later authored node on the same physical material', async t => {
@@ -698,6 +840,39 @@ for (const transparent of [false, true]) test(`mixed captures keep NodeFrame eff
     'a shared attribute uploads once per source render, before the intervening node writes');
   assert.deepEqual([updates, after], [1, 1], 'deferred preparation never replays node effects');
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+for (const retire of ['none', 'shader', 'material', 'simultaneous', 'different object'])
+test(`detached colors on geometry disposal follow the initializing draw: ${retire}`, async t => {
+  const f = fixture(t, T.MeshBasicNodeMaterial), {geometry, material, renderer, scene, camera, device} = f;
+  const color = new T.Float32BufferAttribute(new Float32Array(12).fill(.25), 3);
+  material.vertexColors = true; geometry.setAttribute('color', color);
+  await renderer.init();
+  await renderer.renderAsync(scene, camera);
+  if (retire === 'material') material.dispose();
+  if (retire === 'different object') {
+    scene.remove(f.mesh);
+    scene.add(new T.Mesh(geometry, material));
+  }
+  if (retire === 'shader' || retire === 'simultaneous') {
+    material.vertexColors = false; material.needsUpdate = true;
+    if (retire === 'shader') await renderer.renderAsync(scene, camera);
+  }
+  geometry.setAttribute('color', color.clone());
+  await renderer.renderAsync(scene, camera);
+  geometry.dispose();
+  const fresh = retire === 'shader' || retire === 'material';
+  assert.equal(renderer.info.memoryMap.has(color), !fresh);
+  color.array.fill(.75);
+  const next = new T.PlaneGeometry().setAttribute('color', color);
+  const other = new T.MeshBasicNodeMaterial({vertexColors: true});
+  t.after(() => { next.dispose(); other.dispose(); });
+  scene.clear(); scene.add(new T.Mesh(next, other));
+  await renderer.renderAsync(scene, camera);
+  const {draw} = fixedPackets(device).at(-1);
+  const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(a => a.shaderLocation === 4));
+  const bytes = draw.contents.get(draw.streams.get(slot));
+  assert.equal(new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0], fresh ? .75 : .25);
 });
 
 test('fixed draws leave custom attributes fresh until the first TSL use', async t => {

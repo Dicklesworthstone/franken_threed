@@ -67,7 +67,7 @@ const nativeFeatures = material => hasThreeNodeProgram(material) || hasThreeNati
   material.isVolumeNodeMaterial === true ||
   material.isPointsNodeMaterial === true || material.isLineBasicNodeMaterial === true ||
   material.isLineDashedNodeMaterial === true || material.isLineDashedMaterial === true || material.isLine2NodeMaterial === true ||
-  material.isPointsMaterial === true && (material.map != null || material.alphaMap != null) ||
+  (material.isPointsMaterial === true || material.isLineBasicMaterial === true) && (material.map != null || material.alphaMap != null) ||
   material.wireframe === true &&
     ['MeshBasic', 'MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical', 'MeshNormal', 'MeshMatcap'].some(name =>
       material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) ||
@@ -168,7 +168,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [], pmremBackground = false,
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
-  preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, webgpuMaps = false,
+  preferFixedVisualPipeline = false, foldFlatAmbient = false, fixedLightCapacity = 8, environmentState, webgpuMaps = false,
   selectRoomPanel = null, selectRoomSky = null} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
     fail('LIMIT', 'Invalid native scene capture capacity');
@@ -188,7 +188,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !texture.isFramebufferTexture && !texture.isExternalTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
     if (!hasThreeNativeTexture(material, sampled2D)) return false;
-    if (preferFixedVisualPipeline && !hasThreeNativeTexture(material, texture =>
+    // The Studio mesh shader has no textured point or line variant. Keep
+    // the existing sampled owner, including its fixed-to-native handoff.
+    if (preferFixedVisualPipeline && !material.isPointsMaterial && !material.isLineBasicMaterial &&
+        !hasThreeNativeTexture(material, texture =>
         sampled2D(texture) && (
           copied?.(texture) ||
           texture.isHTMLTexture === true ||
@@ -395,8 +398,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   for (const object of extraLights) projectedLights.add(object);
   // A fixed draw has already selected the source shader without an
   // environment. A later envMap assignment alone does not rebuild it.
-  const ordinaryLighting = lightingEnabled && !environment && !environmentNode && !shadowPass && !overrideMaterial &&
-    !preferFixedVisualPipeline && bundles && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput;
+  const fixedLighting = lightingEnabled && !environment && !environmentNode && !shadowPass &&
+    bundles && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput;
+  const ordinaryLighting = fixedLighting && !overrideMaterial && !preferFixedVisualPipeline;
   // RenderObjects separates the lighting root and the attachment layout.
   // Two equal targets share a selection, while a canvas or another scene
   // must not replace it. Keep roots weak like the source Lighting owner.
@@ -610,6 +614,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)));
   const nativeSelection = (object, effective) => bundleMembers.has(object) ||
     object.geometry?.isInstancedBufferGeometry === true || object.isBatchedMesh === true ||
+    // An ordinary Mesh can repeat its vertices without an instance matrix.
+    // Capture that count with the native draw, including a suppressed zero.
+    object.isMesh && !object.isInstancedMesh && object.count !== undefined && object.count !== 1 ||
     nativeNormalScene && effective.some(material => material?.isMeshNormalMaterial === true || material?.isMeshNormalNodeMaterial === true) ||
     // Ordinary native-WebGPU instances need the source uniform/attribute
     // split from their first draw. A later node or callback must reuse those
@@ -956,37 +963,91 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     };
     // Keep the selected mesh vertex input with the accepted geometry, even
     // if a later draw changes the same material before submission.
-    const selectInputs = ordinaryLighting && sourceLighting && !customLighting && !bindings.length &&
-      !nativeLights.size && !dataProperty(root, 'fog') && !sceneFogNode && typeof getPrograms === 'function';
-    let inputContext;
+    const selectInputs = fixedLighting && sourceLighting && !customLighting && !bindings.length &&
+      !nativeLights.size && !sceneFogNode && typeof getPrograms === 'function';
+    const effective = original => original?.allowOverride && overrideMaterial !== null ? overrideMaterial : original;
+    const folded = preferFixedVisualPipeline && foldFlatAmbient && [...projectedLights].some(light => light.isAmbientLight);
+    const lit = material => material.isMeshPhongMaterial || material.isMeshLambertMaterial || material.isMeshToonMaterial ||
+      material.isMeshPhongNodeMaterial || material.isMeshLambertNodeMaterial || material.isMeshToonNodeMaterial;
+    function inputsFor(draw, source) {
+      if (!draw) return;
+      const {attributes, vertexColors} = draw.program;
+      // Mapped materials still need the fixed texture adapter's UV and
+      // tangent selection. It must not advance an inactive color stream.
+      return attributes ?? fixedGeometryInputs(source.attributes).filter(input => input.name !== 'color' || vertexColors);
+    }
+    let inputContext, backContext;
+    function selectDraw(material, object) {
+      if (!material || !(supportsEnvironment(material) || material.isMeshToonMaterial || material.isMeshToonNodeMaterial ||
+          material.isMeshMatcapMaterial || material.isMeshMatcapNodeMaterial ||
+          object.isLine && material.isLineBasicMaterial && !material.isLineDashedMaterial ||
+          object.isPoints && material.isPointsMaterial)) return;
+      if (!inputContext) {
+        const lights = [...projectedLights], sourceLightsNode = lightManager.getNode(lightingRoot);
+        if (uniforms) lightManager.beginRender(lightingRoot);
+        inputContext = {scene: lightingRoot, camera, lights, sourceLightsNode, sourceRenderContext,
+          fixedFog: dataProperty(lightingRoot, 'fog')};
+        sourceLightsNode.setLights(lights);
+      }
+      const programs = getPrograms();
+      if (!material.transparent || material.side !== three.DoubleSide || material.forceSinglePass)
+        return programs.fixedVertexProgram(material, object, inputContext);
+      // r186 selects two builder keys with different sides and pass IDs.
+      // The back draw owns first use. Both select the same vertex inputs.
+      if (!Object.getOwnPropertyDescriptor(material, 'side')?.writable) return;
+      try {
+        material.side = three.BackSide;
+        const back = programs.fixedVertexProgram(material, object,
+          backContext ??= {...inputContext, passId: 'backSide', scope: null});
+        material.side = three.FrontSide;
+        programs.fixedVertexProgram(material, object, inputContext);
+        return back;
+      } finally {
+        material.side = three.DoubleSide;
+      }
+    }
     try {
       if (roomPanels) charge(roomPanels.size * 48 * 8);
       for (const {object, source, eligible, z} of candidates) {
         if (!eligible) continue;
-        let program;
-        const material = selectInputs && object.isMesh === true && dataProperty(object, 'material');
-        if (material && (supportsEnvironment(material) || material.isMeshToonMaterial || material.isMeshToonNodeMaterial ||
-            material.isMeshMatcapMaterial || material.isMeshMatcapNodeMaterial) &&
-            !(material.transparent && material.side === three.DoubleSide && !material.forceSinglePass)) {
-          if (!inputContext) {
-            const lights = [...projectedLights], sourceLightsNode = lightManager.getNode(lightingRoot);
-            if (uniforms) lightManager.beginRender(lightingRoot);
-            inputContext = {scene: lightingRoot, camera, lights, sourceLightsNode, sourceRenderContext};
-            sourceLightsNode.setLights(lights);
+        let fixedDraw, inputs, groupPrograms;
+        const material = selectInputs && !object.isSprite && dataProperty(object, 'material');
+        if (Array.isArray(material)) {
+          // All groups share a geometry snapshot. Only the projected groups
+          // contribute streams, and each keeps its own cached shader choice.
+          const attributes = new Map();
+          groupPrograms = new Map();
+          for (const group of source.groups) {
+            const original = material[group.materialIndex];
+            if (!selected(original)) continue;
+            const m = effective(original);
+            if (groupPrograms.has(m)) continue;
+            const draw = selectDraw(m, object);
+            if (!draw) { groupPrograms = fixedDraw = undefined; break; }
+            fixedDraw ??= draw;
+            groupPrograms.set(m, draw.program);
+            for (const input of inputsFor(draw, source)) attributes.set(input.name, input);
           }
-          program = getPrograms().fixedVertexProgram(material, object, inputContext);
+          if (groupPrograms) inputs = [...attributes.values()];
+        } else if (material) {
+          fixedDraw = selectDraw(effective(material), object);
+          inputs = inputsFor(fixedDraw, source);
         }
-        const inputs = program?.attributes;
+        // Studio can turn flat ambient light into a directional environment.
+        // Its normal is not necessarily a source shader input.
+        const ambientNormal = !!(folded && inputs && source.attributes.normal &&
+          !inputs.some(input => input.name === 'normal') &&
+          (groupPrograms ? [...groupPrograms.keys()].some(lit) : lit(effective(material))));
         let view = captured.get(source);
-        if (!view || view.inputs !== inputs) {
+        if (!view || view.inputs !== inputs || view.ambientNormal !== ambientNormal) {
           // Start in the existing renderer-wide raw attribute owner. Native
           // callbacks added later therefore see the same uploaded generations,
           // including when this fixed draw is still waiting for its pipeline.
           // A custom attribute belongs to the shader that first requests it.
           // Capturing it here would acknowledge edits before that first use.
-          const lease = bundles.captureGeometry(source, null, renderId, inputs ?? fixedGeometryInputs(source.attributes));
+          const lease = bundles.captureGeometry(source, null, renderId, inputs ?? fixedGeometryInputs(source.attributes), null, null, fixedDraw, ambientNormal);
           bundleGeometries.push(lease); charge(lease.takeUploadedBytes());
-          view = Object.freeze({source, geometry: lease.geometry, inputs,
+          view = Object.freeze({source, geometry: lease.geometry, inputs, ambientNormal,
             groups: Object.freeze(source.groups.map(group => Object.freeze({...group})))});
           captured.set(source, view);
         }
@@ -997,7 +1058,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           charge(3 * 8); state.center = object.center.clone(); state.count = object.count;
           Object.freeze(state.center);
         }
-        fixedGeometries.set(object, Object.freeze({...view, z, vertexColors: program?.vertexColors, object: Object.freeze(state)}));
+        fixedGeometries.set(object, Object.freeze({...view, z, groupPrograms,
+          vertexProgram: groupPrograms ? undefined : fixedDraw?.program, object: Object.freeze(state)}));
       }
       // A complete ordinary fixed scene can also retain list membership and
       // standard light values without taking over native, shadow or deformed
@@ -1021,7 +1083,34 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
         fixedScene = Object.freeze({hierarchy, states, lights});
       }
-      return {fixedGeometries, roomPanels, bundleGeometries: Object.freeze(bundleGeometries), fixedScene, bytes};
+      // Only a complete fixed list owns all counts here. Other passes have
+      // native hooks, shadow projections or retained submission accounting.
+      const fixedDrawsCounted = !!(uniforms && info && fixedScene && !bindings.length && !renderer._shaderEncodedOutput);
+      if (fixedDrawsCounted) {
+        const record = (object, geometry, original, group = null) => {
+          if (!selected(original)) return;
+          const material = original.allowOverride && overrideMaterial !== null ? overrideMaterial : original;
+          const range = geometry.drawRange, extent = geometry.index?.count ?? geometry.vertexCount;
+          const first = Math.max(0, range.start, group?.start ?? 0);
+          const last = Math.min(extent, range.start + range.count, group ? group.start + group.count : Infinity);
+          // RenderObject.getDrawParameters skips disjoint ranges. A range
+          // touching a boundary still encodes a draw with zero vertices.
+          const count = (last - first) * (object.isMesh && material.wireframe ? 2 : 1);
+          const instances = Math.max(0, object.count ?? 1);
+          if (count < 0 || !Number.isFinite(count) || !instances) return;
+          const sides = material.transparent && material.side === three.DoubleSide && !material.forceSinglePass ? 2 : 1;
+          const views = camera.isArrayCamera && camera.cameras.length
+            ? camera.cameras.reduce((n, child) => n + Number(object.layers.test(child.layers)), 0) : 1;
+          for (let i = 0; i < views * sides; i++) info.update(object, count, instances);
+        };
+        for (const [object, view] of fixedGeometries) if (view) {
+          const material = object.material;
+          if (Array.isArray(material)) {
+            for (const group of view.groups) record(object, view.geometry, material[group.materialIndex], group);
+          } else record(object, view.geometry, material);
+        }
+      }
+      return {fixedGeometries, roomPanels, bundleGeometries: Object.freeze(bundleGeometries), fixedScene, fixedDrawsCounted, bytes};
     } catch (error) {
       for (const lease of bundleGeometries) lease.release();
       throw error;
@@ -1080,7 +1169,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderId};
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
-    sampledFromFixed: ordinaryLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
+    sampledFromFixed: fixedLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
     // A null input keeps ordinary PBR construction through a later envMap
     // assignment. Authored lights, shadows and environments own their setup.
     lightingEnabled, scenePMREM: environmentNode ? undefined :
@@ -1400,8 +1489,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return record;
   };
   let recordTexture = () => {}, recordBuffer = () => {};
-  const captureGeometry = bundles ? (view, attributes, inputs, held) =>
-    bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held) : undefined;
+  const captureGeometry = bundles ? (view, attributes, inputs, held, owner) =>
+    bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held, owner) : undefined;
   // captureDraw calls this on its own update context after the before hooks.
   // Keep the selected draw there, so nested updates cannot change the source.
   function captureIndirect() {
@@ -2109,7 +2198,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const updateContext = {...frameContext, ...(updateNodes ? {renderId: frame.renderId, frameId: frame.frameId, time: frame.time, deltaTime: frame.deltaTime} : {}),
           object: binding.object, material: binding.material, clippingContext: binding.clippingContext, captureVertexAttribute,
           indirectSource: binding, captureIndirect,
-          ...(bundles ? {captureGeometry: (view, attributes, inputs) => bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute)} : {})};
+          ...(bundles ? {captureGeometry} : {})};
         withBinding(binding, () => {
           // Public source compilation executes before -> geometry -> current;
           // raw graph/pipeline preparation remains inert. Keep the immutable
@@ -2129,7 +2218,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const indirect = updateNodes ? captured.indirect : captureIndirectUpload(binding.object, binding.geometry);
           if (indirect) preparedIndirectUses.push(indirect.lease);
           if (bundles) {
-            const lease = captured?.bundleGeometry ?? bundles.captureGeometry(attributes?.geometry ?? binding.programGeometry, null, renderId, binding.nodeProgram.attributes, captureVertexAttribute);
+            const lease = captured?.bundleGeometry ?? captureGeometry(attributes?.geometry ?? binding.programGeometry,
+              null, binding.nodeProgram.attributes, null, programs.inputOwner?.(binding.nodeProgram));
             bundleGeometries.push(lease);
             ready.push(Object.freeze({...binding, programGeometry: lease.geometry}));
           } else ready.push(binding);

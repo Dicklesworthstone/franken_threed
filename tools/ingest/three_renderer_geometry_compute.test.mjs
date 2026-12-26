@@ -275,12 +275,15 @@ test('native Info tracks shared storage and indirect words from compile through 
   info.reset(); move.dispose();
   assert.deepEqual([memory.storageAttributes, memory.storageAttributesSize,
     memory.indirectStorageAttributes, memory.indirectStorageAttributesSize], [1, 32, 1, 12]);
-  assert.equal(memory.total, memory.attributesSize + memory.uniformBuffersSize + renderer._targets.allocatedBytes + 44);
+  assert.deepEqual(info.memoryMap.get(object.geometry.attributes.position), {type: 'attributes', size: 288});
+  assert.deepEqual(info.memoryMap.get(object.geometry.index), {type: 'indexAttributes', size: 144});
+  assert.equal(memory.total, 288 + 144 + 44 + memory.uniformBuffersSize + memory.programsSize);
   object.geometry.setAttribute('simulation', position);
   object.geometry.dispose();
   assert.equal(info.memoryMap.has(position), false);
   assert.equal(memory.storageAttributesSize, 0);
   assert.equal(memory.indirectStorageAttributesSize, 12);
+  assert.equal(memory.total, 12 + memory.uniformBuffersSize + memory.programsSize);
   await renderer.dispose();
   assert.equal(info.memoryMap.has(indirect), false);
   assert.equal(memory.total, 0);
