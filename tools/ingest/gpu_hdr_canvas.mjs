@@ -92,7 +92,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
       throw new GpuRenderTargetError('BUDGET', 'Forward HDR canvas exceeds the single-surface pixel budget');
   }
   const target = capture(session.target ?? {}, ['format', 'depthFormat', 'sampleCount', 'alphaMode', 'srgbView',
-    'maxBytes', 'width', 'height', 'toneMappingMode', 'colorSpace'], 'presentation target');
+    'maxBytes', 'width', 'height', 'toneMappingMode', 'colorSpace', 'contextOwner'], 'presentation target');
   if (outputColorSpace !== undefined && !['linear', 'srgb'].includes(outputColorSpace) || typeof sourceOutput !== 'boolean')
     fail('OPTIONS', 'Expected a linear/sRGB output transfer and boolean source-output selection');
   if (!ANIMATION_DITHER_MODES.includes(dither))

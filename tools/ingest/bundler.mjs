@@ -1597,6 +1597,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
   const marchingPlugin = numericPlugin
     ? marchingCubesRollupPlugin({
         rustInstanceBounds: options.rendererRoute?.rustInstanceBounds,
+        rustInstanceRaycast: options.rendererRoute?.rustInstanceRaycast,
         rustActionSamples: options.rendererRoute?.rustActionSamples,
         marchingCubesKernels: options.marchingCubesKernels,
         maxMemoryPages: specialization === true ? undefined : specialization.maxMemoryPages,

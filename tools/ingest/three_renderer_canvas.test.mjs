@@ -450,6 +450,103 @@ test('source CanvasTarget owns public size, pixel ratio, viewport and scissor st
   assert.equal(r.getCanvasTarget(), f.mainTarget);
 });
 
+test('the selected native context is usable before a preview draw and leased through queued work', async t => {
+  const f = fixture(t), r = f.renderer, b = r.backend;
+  assert.equal(f.mainTarget.isDefaultCanvasTarget, true);
+  assert.equal(b.getDomElement(), f.main.canvas);
+  assert.throws(() => r.getContext(), TypeError);
+  assert.equal(f.main.counts.configure, 0);
+  await r.init();
+  const main = r.getContext();
+  assert.equal(main, b.context);
+  assert.equal(main, f.main.canvas.getContext('webgpu'));
+  r.setCanvasTarget(f.previewTarget);
+  const preview = b.getContext();
+  assert.equal(r.getContext(), preview);
+  assert.notEqual(preview, main);
+  assert.equal(b.getDomElement(), f.main.canvas);
+  assert.equal(f.preview.configuration.device, f.device);
+  assert.equal(f.preview.configuration.format, b.utils.getPreferredCanvasFormat());
+  assert.equal(f.preview.configuration.usage, 16 | 1);
+  assert.deepEqual(f.preview.counts, {configure: 1, unconfigure: 0, acquire: 0});
+  assert.equal(preview.getCurrentTexture().canvasName, 'preview');
+  // Reassigning an unchanged HTML canvas dimension discards its current texture.
+  let resets = 0;
+  for (const key of ['width', 'height']) {
+    let value = f.preview.canvas[key];
+    Object.defineProperty(f.preview.canvas, key, {get: () => value, set(n) { value = n; resets++; }});
+  }
+  f.quad.render(r);
+  r.setCanvasTarget(f.mainTarget);
+  assert.equal(r.getContext(), main);
+  f.previewTarget.dispose();
+  assert.equal(f.preview.counts.unconfigure, 0, 'the pending draw owns the preview');
+  await r.waitForGPU();
+  assert.equal(resets, 0);
+  assert.deepEqual(f.preview.counts, {configure: 1, unconfigure: 1, acquire: 2});
+  assert.equal(f.main.counts.unconfigure, 0);
+});
+
+test('a prepared canvas switch submits before the next application queue operation', async t => {
+  const {renderer: r, mainTarget, previewTarget, main, preview, quad} = fixture(t);
+  const marks = [];
+  preview.canvas.setAttribute = (...args) => marks.push(args);
+  await r.init();
+  quad.render(r); r.setCanvasTarget(previewTarget); quad.render(r);
+  await r.waitForGPU();
+  assert.deepEqual(marks, [['data-engine', `three.js r${T.REVISION} webgpu`]]);
+  assert.equal(r.getContext(), preview.canvas.getContext('webgpu'));
+  for (const [target, output] of [[mainTarget, main], [previewTarget, preview]]) {
+    const before = output.counts.acquire;
+    r.setCanvasTarget(target);
+    quad.render(r);
+    assert.equal(output.counts.acquire, before + 1);
+    assert.equal(r._drain, null);
+    assert.equal(output.counts.configure, 1);
+  }
+  assert.equal(marks.length, 1);
+});
+
+test('a preview retired from its configure hook cannot publish a stale context', async t => {
+  const {renderer: r, previewTarget, preview} = fixture(t);
+  await r.init();
+  r.setCanvasTarget(previewTarget);
+  const context = preview.canvas.getContext('webgpu'), configure = context.configure;
+  context.configure = options => { configure(options); previewTarget.dispose(); };
+  assert.throws(() => r.getContext(), {code: 'GPU_CANVAS_DISPOSED'});
+  assert.deepEqual(preview.counts, {configure: 1, unconfigure: 1, acquire: 0});
+  context.configure = configure;
+  assert.equal(r.getContext(), context);
+  assert.equal(preview.counts.configure, 2);
+});
+
+test('context-only preview cannot be stolen or retired by a competing renderer', async t => {
+  const f = fixture(t), other = fixture(t);
+  await f.renderer.init(); await other.renderer.init();
+  f.renderer.setCanvasTarget(f.previewTarget);
+  other.renderer.setCanvasTarget(new T.CanvasTarget(f.preview.canvas));
+  const context = f.renderer.getContext();
+  assert.throws(() => other.renderer.getContext(), {code: 'GPU_CANVAS_OWNERSHIP'});
+  await other.renderer.dispose();
+  assert.equal(f.preview.counts.unconfigure, 0);
+  assert.equal(f.renderer.getContext(), context);
+  await f.renderer.dispose();
+  assert.equal(f.preview.counts.unconfigure, 1);
+});
+
+test('renderer forwards native context, capability and scissor calls with their original receivers', async t => {
+  const {renderer: r} = fixture(t), b = r.backend;
+  assert.equal(b.coordinateSystem, T.WebGPUCoordinateSystem);
+  assert.equal(b.capabilities.backend, b);
+  b.capabilities.getMaxAnisotropy = function () { assert.equal(this, b.capabilities); return 7; };
+  b.getContext = function () { assert.equal(this, b); return 23; };
+  const seen = [];
+  b.setScissorTest = function (flag) { assert.equal(this, b); seen.push([flag, r.getScissorTest()]); };
+  assert.equal(r.getMaxAnisotropy(), 7); assert.equal(r.getContext(), 23);
+  r.setScissorTest(true); r.setScissorTest(false);
+  assert.deepEqual(seen, [[true, true], [false, false]]);
+});
+
 test('queued main/preview/main QuadMesh draws retain their canvas, size and raster state', async t => {
   const f = fixture(t), r = f.renderer;
   await r.init();

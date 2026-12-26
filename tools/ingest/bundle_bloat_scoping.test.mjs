@@ -451,6 +451,20 @@ test("scene framing and picking only scan uncached bounds and preserve r186 hit 
 });
 
 test("box, picking and explicit sphere scans select increasingly broad bounds kernels in either order", () => {
+  const instances = "const mesh = new THREE.InstancedMesh(g, m, n);";
+  for (const code of ["ray.intersectObject(mesh)", "ray.intersectObjects(children)",
+    "frustum.intersectsObject(mesh)", "mesh.intersectsFrustum(frustum)"]) {
+    assert.equal(discover(code).has("instanceBounds"), false);
+    for (const app of [[instances, code], [code, instances], [instances + code]]) {
+      const lazy = discover(...app);
+      assert.ok(lazy.has("ordinaryRadiusOnly") && lazy.has("instanceBounds"), code);
+      assert.equal(lazy.has("instanceRaycast"), code.startsWith("ray."), code);
+    }
+  }
+  assert.equal(discover(instances, "box.setFromObject(mesh)").has("instanceBounds"), false);
+  const explicit = instances + "mesh.computeBoundingSphere(); g.applyMatrix4(m);";
+  assert.ok(discover(explicit, "picker.intersectObjects(items)").has("instanceRaycast"));
+  assert.equal(discover(explicit, "/* picker.intersectObjects(items) */").has("instanceRaycast"), false);
   for (const source of ["box['setFromBufferAttribute'](a)", "box.setFromObject(obj)", "box.expandByObject(obj)",
     "g.computeBoundingBox()", "const scan = g.computeBoundingBox.bind(g)"]) {
     const box = discover(source);

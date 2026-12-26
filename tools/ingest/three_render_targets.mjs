@@ -598,6 +598,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   function retireHistory(group) { finishAll([...group.entries], retire); }
   function sourceDisposed(entry, event) {
+    // WebGLTextures.setupRenderTarget owns the color handles through the
+    // framebuffer. It listens to target disposal, not color Texture.dispose().
+    if (entry.webglImages && entry.shape.textures.includes(event?.target)) return;
     // Textures._destroyTexture releases only this image. Invalidate captured
     // uses now, but leave the sibling colors and private depth resident. No
     // GPU allocation belongs in a source dispose listener.
@@ -710,8 +713,14 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     if (nativePasses.has(target)) shape.key = shape.colors.map(color => color.historyKey).join('|');
     return shape;
   }
-  function capture(target, {initialize = false} = {}) {
+  function capture(target, {initialize = false, readColorIndex} = {}) {
     live();
+    if (readColorIndex !== undefined) {
+      const current = entries.get(target);
+      if ((!current && knownColorAttachments.has(target.textures[readColorIndex])) ||
+          current?.resetColors?.has(readColorIndex))
+        fail('STALE', 'Cannot read an attachment whose GPU image was disposed');
+    }
     const shape = sourceShape(target);
     // r186's native WebGPU mip utility has no 3D entry point, including when
     // given a legacy target class. WebGL's generateMipmap(TEXTURE_3D) does.
@@ -1003,8 +1012,24 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     texture.addEventListener('dispose', release);
   }
   function updateSourceTextures(entry) {
-    if (!info || flipY) return;
+    if (!info) return;
     const {shape, target, sourceTextures} = entry;
+    if (flipY) {
+      // WebGLTextures.setupRenderTarget creates one image per color and
+      // no texture for an implicit depth renderbuffer. A preload and the
+      // first public bind share the target's dispose epoch.
+      if (preserved.has(entry) || entry.webglImages?.memoryMap === info.memoryMap) return;
+      const depth = shape.depthAttachment && !shape.sharedDepth && shape.depthTexture;
+      const count = shape.textures.length + (depth && !shape.cube ? 1 : 0);
+      entry.webglImages = {memoryMap: info.memoryMap, count};
+      info.memory.textures += count;
+      if (depth) {
+        depth.image.width = shape.width;
+        depth.image.height = shape.height;
+        depth.needsUpdate = true;
+      }
+      return;
+    }
     if (sourceTextures?.missing && sourceTextures.memoryMap === info.memoryMap) {
       for (const color of shape.colors)
         if (!info.memoryMap.has(color.texture)) info.createTexture(color.texture, color.baseColorBytes);
@@ -1054,6 +1079,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entry.sourceTextures = {memoryMap, depth, samples: shape.sourceSamples};
   }
   function forgetSourceTextures(entry) {
+    if (entry.webglImages) {
+      if (entry.webglImages.memoryMap === info.memoryMap) info.memory.textures -= entry.webglImages.count;
+      entry.webglImages = null;
+    }
     const images = entry.sourceTextures;
     if (!images) return;
     entry.sourceTextures = null;

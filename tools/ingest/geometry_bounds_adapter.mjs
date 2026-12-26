@@ -188,12 +188,13 @@ export function geometryBoundsDiagnostics(owner) {
   return freeze({...get(statistics,owner)??{wasmCalls:0,fallbackCalls:0,lastFailure:null}});
 }
 
-let instancePrefix=null;
+let instancePrefix=null,rayPrefix=null;
 export function installRustInstanceBounds(wasm) {
   const entry=wasm?.f3d_instance_sphere_prefix;
   if(typeof entry!=='function')return false;
   if(instancePrefix && instancePrefix!==entry)throw new Error('INSTANCE_BOUNDS_RUNTIME: expected one application runtime');
   instancePrefix=entry;
+  rayPrefix=typeof wasm.f3d_instance_ray_prefix==='function'?wasm.f3d_instance_ray_prefix:null;
   return true;
 }
 
@@ -261,6 +262,65 @@ export function createInstanceSphereScan(Mesh,Matrix,Sphere,Vector,matrix,temp,p
     center.x=reply[0];center.y=reply[1];center.z=reply[2];target.radius=reply[3];
     stats.wasmCalls++;stats.rustInstances+=resume;stats.lastFailure=null;
     return resume;
+  };
+}
+
+/** Only the rows between the first source visit and the last definite
+ * sphere miss may be elided. The source owns the entire suffix, including
+ * all possible hits, material/geometry access and user intersection writes. */
+export function createInstanceRayScan(Instanced,Mesh,Matrix,Sphere,Vector,Ray,
+  local,world,single,hits,tempRay,tempSphere,point,limit) {
+  const instanced=instanceClass(Instanced,['getMatrixAt']),mesh=instanceClass(Mesh,['raycast']);
+  const matrix=instanceClass(Matrix,['fromArray','multiplyMatrices','getMaxScaleOnAxis']);
+  const sphere=instanceClass(Sphere,['copy','applyMatrix4','containsPoint']);
+  const ray=instanceClass(Ray,['copy','recast','at','intersectSphere']);
+  const vector=instanceClass(Vector,['copy','applyMatrix4','addScaledVector','distanceToSquared','subVectors','dot']);
+  const host=globalThis,math=data(host,'Math'),max=data(math,'max'),sqrt=data(math,'sqrt');
+  const native=isNumericIntrinsic(max,'max') && isNumericIntrinsic(sqrt,'sqrt');
+  const query=new F64(27);
+  return (owner,caster,parent,count)=>{
+    if(!rayPrefix || !integer(count) || count<3 || count>limit || !native ||
+      !isNumericObject(owner) || !isNumericObject(caster) || !matrixNumericPlatformIntact() ||
+      data(host,'Math')!==math || data(math,'max')!==max || data(math,'sqrt')!==sqrt)return 0;
+    try{
+      // These private objects may have escaped during an earlier override.
+      if(!instanced([owner]) || !mesh([single]) || !matrix([local,world]) ||
+        !sphere([tempSphere]) || !ray([tempRay]) || hits.length!==0 || !own(hits,'length')?.writable ||
+        !own(single,'matrixWorld')?.writable || data(single,'material')===undefined ||
+        !own(tempSphere,'radius')?.writable)return 0;
+      const base=matrixNumericElements(parent),a=matrixNumericElements(local,true),b=matrixNumericElements(world,true);
+      if(!base || !a || !b || a===b || a===base || b===base)return 0;
+      const attribute=data(owner,'instanceMatrix'),geometry=data(single,'geometry'),input=data(caster,'ray');
+      if(!isNumericObject(attribute) || !isNumericObject(geometry) || !isNumericObject(input))return 0;
+      const bounds=data(geometry,'boundingSphere'),near=data(caster,'near');
+      if(!isNumericObject(bounds) || typeof near!=='number')return 0;
+      const radius=data(bounds,'radius');
+      if(typeof radius!=='number')return 0;
+      const vectors=[data(bounds,'center'),data(input,'origin'),data(input,'direction'),
+        data(tempSphere,'center'),data(tempRay,'origin'),data(tempRay,'direction'),point];
+      for(let i=0;i<vectors.length;i++){
+        const v=vectors[i];
+        if(!isNumericObject(v))return 0;
+        for(let j=0;j<i;j++)if(v===vectors[j])return 0;
+        for(const key of ['x','y','z']){
+          const cell=own(v,key);
+          if(typeof cell?.value!=='number' || i>=3&&!cell.writable)return 0;
+        }
+      }
+      if(!vector(vectors))return 0;
+      const rows=numericArrayWindow(data(attribute,'array'),'f32[]',16,count*16);
+      for(let i=0;i<16;i++)query[i]=base[i];
+      const [center,origin,direction]=vectors;
+      query.set([center.x,center.y,center.z,radius,origin.x,origin.y,origin.z,
+        direction.x,direction.y,direction.z,near],16);
+      const skipped=rayPrefix(rows,query);
+      if(!integer(skipped) || skipped<1 || skipped>=count-1)return 0;
+      let stats=get(statistics,owner);
+      if(!stats){stats={wasmCalls:0,rustInstances:0,fallbackCalls:0,lastFailure:null};set(statistics,owner,stats);}
+      stats.rustRayMisses=(stats.rustRayMisses??0)+skipped;
+      stats.wasmCalls++;
+      return skipped;
+    }catch{return 0;}
   };
 }
 

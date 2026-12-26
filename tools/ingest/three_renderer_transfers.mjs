@@ -26,7 +26,7 @@
  */
 import {inspectGpuTargetWrite, inspectGpuTargetCopy, gpuTargetColorFormat, gpuTargetCopyOverlaps} from './gpu_target_transfer.mjs';
 import {inspectGpuDepthCopy} from './gpu_depth_transfer.mjs';
-import {GpuTargetReadbackError, webGPUReadbackBytes} from './gpu_target_readback.mjs';
+import {GpuTargetReadbackError, readGpuTargetPixels, webGPUReadbackBytes} from './gpu_target_readback.mjs';
 import {assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
 
 export function createThreeRendererTransfers(renderer, ErrorType, {
@@ -139,6 +139,15 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
           // await here: the next render/copy can submit while mapping is pending.
           const submission = {};
           const result = action(submission);
+          if (submission.snapshot && !state.done) {
+            // The copy now belongs to a private staging buffer. Source
+            // disposal cannot change its bytes or cancel its validation.
+            unwatch(state);
+            state.signals = [renderer._targetLifetime.signal];
+            if (entries.length && signal) state.signals.push(signal);
+            state.snapshot = true;
+            watch(state);
+          }
           if (result && typeof result.then === 'function') {
             Promise.resolve(result).catch(() => {});
             if (!readback) fail('TRANSFER', 'Target transfer submission must be synchronous');
@@ -163,15 +172,15 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
           // validation outcomes, but no new queue position to acknowledge.
           const unissued = result === false || submission.fence === null;
           const completion = Promise.all([ready, ...entries.flatMap(entry => [entry.validation,
-            unissued ? entry.storage?.validation : entry.storage?.whenIdle(submission.fence)])]);
+            unissued ? entry.storage?.validation : entry.storage?.whenIdle(submission.fence, {submitted: state.snapshot})])]);
           return completion.then(([value]) => value);
         },
         resolve(result) { Promise.resolve(result).then(value => {
           if (state.done) return;
           try {
             if (readback) {
-              for (const current of signals) if (current.aborted) throw stopped(current);
-              for (const entry of entries) renderer._targets.assertCurrent(entry);
+              for (const current of state.signals) if (current.aborted) throw stopped(current);
+              if (!state.snapshot) for (const entry of entries) renderer._targets.assertCurrent(entry);
               value = state.publish ? state.publish(state.value) : state.value;
             }
             finish(null, value);
@@ -191,9 +200,36 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     get pendingRequests() { return active.size; },
     get allocatedBytes() { return allocatedBytes; },
     async whenIdle() { await Promise.all([...active].map(state => state.promise)); },
+    preloadTarget(entry) {
+      if (entry.preloading) return;
+      const pending = initializeEntry(entry);
+      entry.preloading = true;
+      pending.catch(error => {
+        // A disposed preload has no observer and no bytes to publish. Do
+        // not poison the next generation. Actual device failures still surface.
+        if (error !== entry.lifetime.signal.reason || error?.code !== 'THREE_TARGET_STALE') deferred(error);
+      }).finally(() => { entry.preloading = false; });
+    },
     // Renderer mixins can delegate source-shaped target copies to this same
     // owner even when their prototype method prevents instance installation.
     copyTexture(...args) { return copyTexture(...args); },
+    async readTexture(texture, region) {
+      live();
+      const source = renderer._getSampledTextureInputs().captureReadback(texture);
+      const controller = new AbortController();
+      const dispose = () => controller.abort(new GpuTargetReadbackError('STALE', 'Texture disposed during readback'));
+      try {
+        texture.addEventListener('dispose', dispose);
+        const {width, height, depth, format, viewDimension} = source.shape;
+        const shape = {width, height, format, layers: depth, volume: viewDimension === '3d', mipLevelCount: 1};
+        const resident = {shape, withTexture: run => source.withTexture(run),
+          get validation() { return source.validation(); }};
+        return await readPixels(null, {...region, signal: controller.signal}, {resident, sourceLayout: true});
+      } finally {
+        texture.removeEventListener('dispose', dispose);
+        source.release?.();
+      }
+    },
     readPixels(target, supplied = {}) {
       try { return readPixels(target, supplied, {sourceLayout: renderer._bottomLeftOrigin !== true}); }
       catch (error) { return Promise.reject(error); }
@@ -280,7 +316,9 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
   }
   function initialize(target) {
     live();
-    const entry = renderer._targets.capture(target);
+    return initializeEntry(renderer._targets.capture(target));
+  }
+  function initializeEntry(entry) {
     return schedule([entry], undefined, 0, () => () => { renderer._targets.ensure(entry); });
   }
   function copyTexture(source, destination, sourceRegion = null, destinationPosition = null,
@@ -335,14 +373,15 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     return copyColor(source.renderTarget, destination.renderTarget,
       {...value, width: plan.size.width, height: plan.size.height}, generateMipmaps);
   }
-  function readPixels(target, supplied, {mipLevel = 0, depth = false, sourceLayout = false}) {
+  function readPixels(target, supplied, {mipLevel = 0, depth = false, sourceLayout = false, resident = null}) {
     live();
-    const {value, signal} = options(supplied), entry = transferEntry(target);
+    const {value, signal} = options(supplied);
     const allowed = ['x', 'y', 'width', 'height', 'face', 'flipY', 'output', 'maxBytes', 'maxInFlightBytes',
       ...(depth ? ['sampleIndex'] : ['colorIndex'])];
     for (const name of Object.keys(value))
       if (!allowed.includes(name)) fail('OPTIONS', `Unknown renderer readback option: ${name}`);
     const colorIndex = value.colorIndex === undefined ? 0 : value.colorIndex;
+    const entry = resident ?? renderer._targets.capture(target, sourceLayout ? {readColorIndex: colorIndex} : undefined);
     const format = depth ? null : gpuTargetColorFormat(entry.shape, colorIndex, fail);
     // Never infer a cube layer from mutable renderer state, even for an empty
     // read. Validate before queueing or allocating native storage/staging.
@@ -392,8 +431,17 @@ export function createThreeRendererTransfers(renderer, ErrorType, {
     };
     validateOutput();
     const captured = Object.freeze({...value, output: undefined, x, y, width, height, mipLevel, face, ...(depth ? {} : {colorIndex})});
-    return schedule([entry], signal, bytes, combinedSignal => () => {
-      renderer._targets.ensure(entry);
+    return schedule(resident ? [] : [entry], signal, bytes, combinedSignal => submission => {
+      if (!resident) renderer._targets.ensure(entry);
+      if (sourceLayout && output === undefined) {
+        const storage = resident ?? entry.storage;
+        return readGpuTargetPixels({device: renderer._device, width: entry.shape.width, height: entry.shape.height,
+          diagnostics: entry.shape, get validation() { return storage.validation; },
+          withTexture(run, options) {
+            storage.withTexture(run, options);
+            submission.snapshot = true;
+          }}, {...captured, sourceLayout, signal: combinedSignal});
+      }
       return depth ? entry.storage.readDepthPixels({...captured, signal: combinedSignal})
         : entry.storage.readPixels({...captured, sourceLayout, signal: combinedSignal});
     }, true, output === undefined ? null : result => {

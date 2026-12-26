@@ -251,6 +251,85 @@ function sourceCode(f) {
   builder.scene = f.scene; builder.camera = f.camera; builder.lightsNode = N.lights([]); builder.build(); return builder;
 }
 
+test('public storage reads validate and account before dispatching to the live backend', async t => {
+  const {renderer: r} = fixture(t), b = r.backend;
+  const handle = new T.ReadbackBuffer(16), data = new T.StorageBufferAttribute(4, 1);
+  t.after(() => handle.dispose());
+  const seen = [], read = b.getArrayBufferAsync;
+  b.getArrayBufferAsync = function (...args) {
+    assert.equal(this, b);
+    assert.equal(r.info.memoryMap.has(handle), true);
+    assert.equal(handle._mapped, false);
+    seen.push(args); return read.apply(this, args);
+  };
+  b.attributeUtils.getArrayBufferAsync = function (...args) {
+    assert.equal(this.backend, b);
+    seen.push(args); return args[1] ?? data.array.buffer;
+  };
+  assert.equal(await r.getArrayBufferAsync(data, handle, 4, 8), handle);
+  assert.equal(await read.call(b, data), data.array.buffer);
+  await assert.rejects(r.getArrayBufferAsync(data, handle, 4, 3), /multiple of 4/);
+  assert.deepEqual(seen, [[data, handle, 4, 8], [data, handle, 4, 8], [data, null, 0, -1]]);
+});
+
+test('readback Info tracks the public handle across failed reads, release and disposal per renderer', async t => {
+  const a = fixture(t).renderer, b = fixture(t).renderer, handle = new T.ReadbackBuffer(32);
+  t.after(() => handle.dispose());
+  const read = renderer => assert.rejects(renderer.getArrayBufferAsync(null, handle, 1, 4),
+    {name: 'Error', message: 'THREE.Renderer: "getArrayBufferAsync()" offset and count must be a multiple of 4.'});
+  const usage = ({info}) => [info.memory.readbackBuffers, info.memory.readbackBuffersSize, info.memory.total];
+  const first = read(a);
+  assert.deepEqual(a.info.memoryMap.get(handle), {size: 32, type: 'readbackBuffers'});
+  await first;
+  handle.release();
+  handle.maxByteLength = 16;
+  await read(a);
+  await read(b);
+  assert.deepEqual(usage(a), [1, 32, 32]);
+  assert.deepEqual(usage(b), [1, 16, 16]);
+  a.info.dispose();
+  await read(a);
+  assert.deepEqual(usage(a), [1, 16, 16]);
+  handle.dispose();
+  for (const renderer of [a, b]) {
+    assert.equal(renderer.info.memoryMap.has(handle), false);
+    assert.deepEqual(usage(renderer), [0, 0, 0]);
+  }
+});
+
+test('graphics compilation calls public init only before the first scene capture', async t => {
+  const {renderer, scene, camera} = fixture(t), init = renderer.init, calls = [];
+  renderer.init = function() {
+    calls.push('init');
+    if (this._initialized) throw new Error('unexpected second init');
+    return init.call(this);
+  };
+  scene.onBeforeRender = () => calls.push('before');
+  const cold = renderer.compileAsync(scene, camera);
+  assert.deepEqual(calls, ['init']);
+  await cold;
+  const hot = renderer.compileAsync(scene, camera);
+  assert.deepEqual(calls, ['init', 'before', 'before']);
+  await hot;
+  assert.equal(renderer._nodeCaptureBytes, 0);
+});
+
+test('each cold compute compilation observes its own init rejection before running a kernel', async t => {
+  const {renderer} = fixture(t), init = renderer.init, calls = [], failure = new Error('second init');
+  const first = N.Fn(() => {})().compute(1).onInit(() => calls.push('first'));
+  const second = N.Fn(() => {})().compute(1).onInit(() => calls.push('second'));
+  t.after(() => { first.dispose(); second.dispose(); });
+  renderer.init = function() {
+    calls.push('init');
+    return calls.length === 2 ? Promise.reject(failure) : init.call(this);
+  };
+  const one = renderer.compileComputeAsync(first), two = renderer.compileComputeAsync(second);
+  await Promise.all([one, assert.rejects(two, error => error === failure)]);
+  assert.deepEqual(calls, ['init', 'init', 'first']);
+  await renderer.compileComputeAsync(second);
+  assert.deepEqual(calls, ['init', 'init', 'first', 'second']);
+});
+
 test('compileAsync reports each selected group after its node phases and stops on callback failure', async t => {
   const {scene, camera, renderer, object, material, device} = fixture(t, {background: false});
   const events = [], record = name => events.push([name, renderer._isPreCompiling]);
@@ -1130,6 +1209,67 @@ test('disposing initialized kernels after compute retains source dispatch order 
   f.renderer.dispose(); assert.equal(buffer.destroyed, true);
 });
 
+test('pre-init compute forwards the original request to the public async override without dispatching', t => {
+  const {renderer, events} = fixture(t, {background: false}), nodes = [], result = {};
+  const previous = T.getConsoleFunction(), warnings = [];
+  T.setConsoleFunction((level, message) => warnings.push([level, message]));
+  renderer.computeAsync = function(input, size) {
+    assert.equal(this, renderer); assert.equal(input, nodes); assert.equal(size, null);
+    assert.equal(warnings.length, 1);
+    return result;
+  };
+  try { assert.equal(renderer.compute(nodes), result); }
+  finally { T.setConsoleFunction(previous); }
+  assert.deepEqual(warnings, [['warn', 'THREE.Renderer: ".compute()" called before the backend is initialized. Try using ".computeAsync()" instead.']]);
+  assert.equal(renderer._initialized, false);
+  assert.deepEqual(events, []);
+});
+
+test('pre-init computeAsync selects the public compute method after init in the accepted queue position', async t => {
+  const {renderer, events} = fixture(t, {background: false});
+  const nodes = [], size = [1], calls = [];
+  renderer.compute = () => calls.push('early');
+  const request = renderer.computeAsync(nodes, size);
+  assert.deepEqual(calls, []);
+  renderer.compute = function(input, dispatch) {
+    assert.equal(this, renderer); assert.equal(this._initialized, true);
+    assert.equal(input, nodes); assert.equal(dispatch, size);
+    calls.push('ready');
+    throw new Error('override failed');
+  };
+  const later = new Promise((resolve, reject) => renderer._enqueue({transfer: true, resolve, reject,
+    issue: () => calls.push('later')}));
+  await assert.rejects(request, /override failed/);
+  await later; await drain(renderer);
+  assert.deepEqual(calls, ['ready', 'later']);
+  assert.deepEqual(events, []);
+});
+
+test('concurrent computeAsync calls follow the source init and microtask order, ignoring override return values', async t => {
+  const {renderer} = fixture(t, {background: false});
+  async function observe(r) {
+    const calls = [], init = r.init;
+    let ready;
+    r.init = function() { calls.push('init'); return ready = init.call(this); };
+    r.compute = function(input) {
+      calls.push(input);
+      return {get then() { assert.fail('the source ignores the override return value'); }};
+    };
+    const one = r.computeAsync(1).then(() => calls.push('one'));
+    const two = r.computeAsync(2).then(() => calls.push('two'));
+    calls.push('returned');
+    await ready; calls.push('ready');
+    await Promise.all([one, two]);
+    const three = r.computeAsync(3).then(() => calls.push('three'));
+    queueMicrotask(() => calls.push('microtask'));
+    await three;
+    return calls;
+  }
+  const source = {_initialized: false, computeAsync: SourceRenderer.prototype.computeAsync,
+    init() { return this.pending ??= Promise.resolve().then(() => { this._initialized = true; }); }};
+  assert.deepEqual(await observe(renderer), await observe(source));
+});
+
 test('pre-init compute retains its source Promise and completes its accepted dispatch', async t => {
   const f = fixture(t, {background: false}), values = N.instancedArray(1, 'vec4');
   const kernel = N.Fn(() => { values.element(0).assign(N.vec4(.25)); })().compute(1).setName('before-init');
@@ -1138,6 +1278,20 @@ test('pre-init compute retains its source Promise and completes its accepted dis
   assert.ok(pending instanceof Promise); assert.equal(f.computes.length, 0);
   await pending; await drain(f.renderer);
   assert.equal(f.renderer._initialized, true); assert.deepEqual(f.events, ['before-init']);
+});
+
+for (const order of [['render', 'compute'], ['compute', 'render'], ['render', 'compute', 'render']])
+test(`cold renderAsync and computeAsync submit shared storage in source order: ${order.join(' ')}`, async t => {
+  const f = fixture(t, {background: false}), color = N.instancedArray(1, 'vec4');
+  color.value.array.set([1, 0, 0, 1]);
+  f.material.colorNode = color.element(0).xyz;
+  const kernel = N.Fn(() => { color.element(0).assign(N.vec4(0, 1, 0, 1)); })().compute(1).setName('compute');
+  t.after(() => kernel.dispose());
+  const calls = order.map(method => method === 'render'
+    ? f.renderer.renderAsync(f.scene, f.camera) : f.renderer.computeAsync(kernel));
+  assert.deepEqual(f.events, []);
+  await Promise.all(calls);
+  assert.deepEqual(f.events, order);
 });
 
 test('nested async compute and a caught capture failure retain the outer submission completion', async t => {

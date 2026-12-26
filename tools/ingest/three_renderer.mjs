@@ -302,6 +302,84 @@ function observeRenderer(renderer) {
     __THREE_DEVTOOLS__.dispatchEvent(new CustomEvent('observe', {detail: renderer}));
 }
 
+// Ordinary WebGPU callbacks receive the animation owner as their receiver.
+// Keep its context, live callback and queued host request on that same owner.
+class Animation {
+  #tick = null;
+  constructor(renderer) {
+    this.renderer = renderer;
+    this.nodes = renderer._nodes;
+    this.info = renderer.info;
+    this._context = globalThis.self ?? renderer.domElement.ownerDocument?.defaultView ?? globalThis;
+    this._animationLoop = null;
+    this._requestId = null;
+  }
+  getAnimationLoop() { return this._animationLoop; }
+  setAnimationLoop(callback) { this._animationLoop = callback; }
+  getContext() { return this._context; }
+  setContext(context) { this._context = context; }
+  start() {
+    const renderer = this.renderer;
+    if (this.#tick || renderer._disposed) return;
+    let initial = true;
+    const schedule = () => {
+      if (this.#tick === tick && !renderer._disposed)
+        this._requestId = this._context.requestAnimationFrame?.(tick) ?? null;
+    };
+    const tick = (time, xrFrame) => {
+      if (this.#tick !== tick || renderer._disposed) return;
+      this._requestId = null;
+      // Wait for accepted draws and image kernels to submit before admitting
+      // another user update. Compilation, readbacks and the passive node clock
+      // do not stall. A stopped loop cannot be revived by a stale completion.
+      if (!initial && this._animationLoop !== null && renderer._drain && renderer._pending.some(request =>
+        request.animationBarrier === true || !request.transfer && !request.readback)) {
+        renderer._drain.then(schedule, schedule);
+        return;
+      }
+      initial = false;
+      schedule();
+      renderer._advanceAnimationFrame(this.nodes, this.info);
+      if (this._animationLoop !== null) this._animationLoop(time, xrFrame);
+    };
+    this.#tick = tick;
+    tick();
+  }
+  stop() {
+    this.#tick = null;
+    const inspector = this.renderer._inspector;
+    try { if (inspector.isRunning) inspector.finish(); }
+    finally {
+      this._context?.cancelAnimationFrame?.(this._requestId);
+      this._requestId = null;
+    }
+  }
+  dispose() { this.stop(); }
+}
+
+// A public async draw may submit several passes, throw after acceptance or
+// submit nothing at all. Later transfers may depend on this call completing.
+function submitDraw(renderer, invoke) {
+  const first = renderer._pending?.length ?? 0;
+  let failure;
+  try { invoke(); }
+  catch (error) { failure = {error}; }
+  for (let i = (renderer._pending?.length ?? 0) - 1; i >= first; i--) {
+    const request = renderer._pending[i];
+    if (!request.scene || !request.destination) continue;
+    // An override can call another async clear on the same stack.
+    const completion = request.drawCompletion ??= new Promise((resolve, reject) => {
+      request.resolve = resolve;
+      request.reject = reject;
+    });
+    if (!failure) return completion;
+    // Preserve an after-hook's exception even if preparation also fails.
+    const rethrow = () => { throw failure.error; };
+    return completion.then(rethrow, rethrow);
+  }
+  if (failure) throw failure.error;
+}
+
 export function createWebGPURendererClass(THREE, classOptions = {}) {
   return createRendererClass(THREE, classOptions);
 }
@@ -389,15 +467,31 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
   // dispatch the captured native init back into the retained implementation.
   const retainedInitReceivers = new WeakSet();
   const exactInit = exactBackend?.prototype?.init;
+  // r186's async init adopts the shared promise afresh on every call. Its
+  // reaction order determines which application edits a ready render sees.
+  const initResult = webgl ? pending => pending : async pending => pending;
+  function warnAsync(method) {
+    if (!webgl) THREE.warnOnce?.(`Renderer: "${method}Async()" has been deprecated. Use "${method}()" and "await renderer.init();" when creating the renderer.`);
+  }
+  function submitClear(renderer, color, depth, stencil) {
+    if (!webgl) return submitDraw(renderer, () => renderer.clear(color, depth, stencil));
+    renderer.clear(color, depth, stencil);
+    return drainWebGL(renderer);
+  }
+  async function drainWebGL(renderer) {
+    while (renderer._drain) await renderer._drain;
+  }
+  // Route selection must not run a getter before the source method read.
+  const usesMethod = (receiver, name, method) => {
+    for (let current = receiver; current !== null; current = Object.getPrototypeOf(current)) {
+      const descriptor = Object.getOwnPropertyDescriptor(current, name);
+      if (descriptor) return descriptor.value === method;
+    }
+    return false;
+  };
   const overriddenInitPrototype = receiver => {
     const prototype = Object.getPrototypeOf(receiver);
-    for (let current = prototype; current !== null; current = Object.getPrototypeOf(current)) {
-      const descriptor = Object.getOwnPropertyDescriptor(current, 'init');
-      // Do not invoke an accessor early. Its ordinary getter must run only
-      // when the application reads init on the constructed source instance.
-      if (descriptor) return descriptor.value === nativeInit ? null : prototype;
-    }
-    return prototype;
+    return usesMethod(prototype, 'init', nativeInit) ? null : prototype;
   };
 
   function usesCsm3Shadow(scene, shadowEnabled, backgroundState) {
@@ -880,7 +974,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this.isRenderer = true;
       this.isWebGPURenderer = true;
       this.isF3DRenderer = true;
-      this._canvases = createThreeRendererCanvases(THREE, this, canvas ?? THREE.createCanvasElement(), fail);
+      this._canvases = createThreeRendererCanvases(THREE, this, canvas ?? THREE.createCanvasElement(), fail, webgl);
       this.autoClear = true;
       this.autoClearColor = true;
       this.autoClearDepth = true;
@@ -1061,6 +1155,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         createStorageAttribute(attribute) { this._createAttribute(attribute, 'storageAttributes'); },
         createIndirectStorageAttribute(attribute) { this._createAttribute(attribute, 'indirectStorageAttributes'); },
         createUniformBuffer(buffer) { this._createBuffer(buffer, 'uniformBuffers', buffer.byteLength); },
+        createReadbackBuffer(buffer) { this._createBuffer(buffer, 'readbackBuffers', buffer.maxByteLength); },
+        destroyReadbackBuffer(buffer) { this._destroyBuffer(buffer); },
         destroyUniformBuffer(buffer) { this._destroyBuffer(buffer); },
         destroyAttribute(attribute) { this._destroyBuffer(attribute); },
         _destroyBuffer(buffer) {
@@ -1112,7 +1208,12 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           this.memoryMap = new WeakMap();
         },
       };
-      this._parameters = Object.freeze({...parameters});
+      this._parameters = {...parameters};
+      if (webgl) Object.freeze(this._parameters);
+      else {
+        this._parameters.alpha = alpha;
+        if (this._parameters.requiredLimits === undefined) this._parameters.requiredLimits = {};
+      }
       this._clearColor = new THREE.Color(0, 0, 0);
       this._clearAlpha = alpha === true ? 0 : 1;
       this._clearDepth = 1;
@@ -1203,11 +1304,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._pending = [];
       this._drain = null;
       this._deferredError = null;
-      this._animationCallback = null;
-      this._animationHandle = null;
-      this._animationWaiting = null;
-      this._animationStarted = false;
-      this._animationHost = null;
+      if (webgl) {
+        this._animationCallback = null;
+        this._animationHandle = null;
+        this._animationWaiting = null;
+      } else this._animation = null;
       this._disposed = false;
       this._disposePromise = null;
       this._transfers = createThreeRendererTransfers(this, F3DRendererError, {maxBytes: maxTransferBytes, maxRequests: maxTransfers, glTargetRows});
@@ -1230,16 +1331,67 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       const timestamps = this._timestamps = createThreeTimestampQueries({getDevice: () => this._device,
         enabled: () => this._backend?.trackTimestamp === true, signal: this._targetLifetime.signal, warn: THREE.warnOnce});
       this._backend = Object.defineProperties(createThreeBackendOperations(this), Object.getOwnPropertyDescriptors({isWebGPUBackend: true, isF3DBackend: true, device: null, trackTimestamp: parameters.trackTimestamp === true,
-        compatibilityMode: null, utils: {getSampleCount: webGPUSampleCount},
+        renderer: null, parameters: this._parameters, domElement: this._canvasTarget.domElement,
+        getDomElement() { return this.domElement; },
+        get context() { return this.renderer._nativeCanvasContext(); },
+        getContext() { return this.context; },
+        async getArrayBufferAsync(attribute, target = null, offset = 0, count = -1) {
+          return await this.attributeUtils.getArrayBufferAsync(attribute, target, offset, count);
+        },
+        attributeUtils: {
+          getArrayBufferAsync(attribute, target = null, offset = 0, count = -1) {
+            return this.backend._renderer._readStorageBuffer(attribute, target, offset, count);
+          },
+        },
+        async copyTextureToBuffer(texture, x, y, width, height, faceIndex) {
+          return this.textureUtils.copyTextureToBuffer(texture, x, y, width, height, faceIndex);
+        },
+        textureUtils: {
+          async copyTextureToBuffer(texture, x, y, width, height, faceIndex) {
+            const renderer = this.backend._renderer;
+            const selected = renderer._readingTarget;
+            const face = faceIndex === undefined ? 0 : faceIndex;
+            if (selected && selected.texture === texture)
+              return renderer._readTargetPixels(selected.target, {x, y, width, height, colorIndex: selected.index, face});
+            const target = renderer._targets.getTextureTarget(texture);
+            if (!target) return renderer._transfers.readTexture(texture, {x, y, width, height, face});
+            return renderer._readTargetPixels(target, {x, y, width, height, colorIndex: target.textures.indexOf(texture), face});
+          },
+        },
+        get coordinateSystem() { return THREE.WebGPUCoordinateSystem; },
+        // WebGPU applies the scissor when encoding each pass. The public
+        // CanvasTarget holds the value even before a pass exists.
+        setScissorTest() {},
+        isOccluded(context, object) { return context.occluded?.has(object); },
+        hasFeature(name) {
+          const mapped = Object.hasOwn(R186_GPU_FEATURE_MAP, name) ? R186_GPU_FEATURE_MAP[name] : name;
+          return this.device.features?.has(mapped) ?? false;
+        },
+        compatibilityMode: null, utils: {getSampleCount: webGPUSampleCount,
+          getPreferredCanvasFormat: () => this._preferredFormat ?? (this._parameters.outputType === THREE.HalfFloatType ?
+            'rgba16float' : this._parameters.outputType === THREE.UnsignedByteType ? 'bgra8unorm' :
+            (defaultGpu ?? globalThis.navigator?.gpu)?.getPreferredCanvasFormat?.() ?? 'bgra8unorm')},
         // WebGPUBackend exposes the API independently of query enablement.
         get hasTimestamp() { return true; },
-        capabilities: {getUniformBufferLimit: () => this._device.limits.maxUniformBufferBindingSize},
+        capabilities: {getMaxAnisotropy() { return 16; },
+          getUniformBufferLimit() { return this.backend.device.limits.maxUniformBufferBindingSize; }},
         hasTimestampQuery: timestamps.hasTimestampQuery, getTimestampUID: timestamps.getTimestampUID,
-        getTimestamp: timestamps.getTimestamp, getTimestampFrames: timestamps.getTimestampFrames,
-        resolveTimestampsAsync: type => this.resolveTimestampsAsync(type), delete: target => this._canvases.forget(target),
+        getTimestamp: timestamps.getTimestamp,
+        getTimestampFrames: type => type === 'render' || type === 'compute' ? timestamps.getTimestampFrames(type) : [],
+        async resolveTimestampsAsync(type = 'render') {
+          if (!this.trackTimestamp) {
+            THREE.warnOnce?.('WebGPURenderer: Timestamp tracking is disabled.');
+            return;
+          }
+          if (type === 'render' || type === 'compute') return this.renderer?._resolveTimestamps(type);
+        },
+        delete: target => this._canvases.forget(target),
         // Like the pinned WebGPU backend, there is no shared GL state cache to
         // reset. Accepted render/compute requests and their resources stay live.
         resetState() {}}));
+      this._backend.capabilities.backend = this._backend;
+      this._backend.attributeUtils.backend = this._backend;
+      this._backend.textureUtils.backend = this._backend;
       // The source frame clock (Animation advances it once per loop tick).
       this._nodes = {nodeFrame: typeof THREE.NodeFrame === 'function' ? new THREE.NodeFrame() : {frameId: 0, time: 0, deltaTime: 0, update() { this.frameId++; }}};
       this._inspector = typeof THREE.InspectorBase === 'function' ? new THREE.InspectorBase() : inspectorStub();
@@ -1295,8 +1447,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     hasFeature(name) {
       if (this.isWebGPURenderer && !this._initialized)
         throw new Error('THREE.Renderer: .hasFeature() called before the backend is initialized. Use "await renderer.init();" before using this method.');
-      const mapped = Object.hasOwn(R186_GPU_FEATURE_MAP, name) ? R186_GPU_FEATURE_MAP[name] : name;
-      return !!this._device?.features?.has(mapped);
+      if (webgl && !this._device) return false;
+      return this.backend.hasFeature(name);
     }
     async hasFeatureAsync(name) {
       THREE.warnOnce?.('Renderer: "hasFeatureAsync()" has been deprecated. Use "hasFeature()" and "await renderer.init();" when creating the renderer.');
@@ -1306,6 +1458,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     async resolveTimestampsAsync(type = 'render') {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (!this._initialized) await this.init();
+      return this.backend.resolveTimestampsAsync(type);
+    }
+    async _resolveTimestamps(type) {
       // Resolve at this FIFO position, after already accepted native passes.
       // Mapping the result never holds later render/compute submissions up.
       const issue = () => this._timestamps.resolveForInspector(type, sourceError);
@@ -1319,7 +1474,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     get domElement() { return this._canvasTarget.domElement; }
     get initialized() { return this._initialized; }
     hasInitialized() { return this._initialized; }
-    get coordinateSystem() { return THREE.WebGPUCoordinateSystem; }
+    get coordinateSystem() { return this.backend.coordinateSystem; }
     get isOutputTarget() { return this._renderTarget === null || this._renderTarget === this._outputRenderTarget; }
     get currentToneMapping() { return this.isOutputTarget ? this.toneMapping : NoToneMapping; }
     _workingColorSpace() { return this._shaderEncodedOutput ? THREE.LinearSRGBColorSpace :
@@ -1332,9 +1487,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
 
     init() {
       if (retainedInitReceivers.has(this)) return exactInit.call(this);
-      if (this._initPromise) return this._initPromise;
-      // Publish the pending initialization before any synchronous host hook
-      // can reenter. Start the adapter request in the caller's turn.
+      if (this._initPromise) return initResult(this._initPromise);
+      // Publish the pending initialization before any host hook can reenter.
       let resolve, reject;
       const pending = this._initPromise = new Promise((yes, no) => { resolve = yes; reject = no; });
       try { resolve(this._init()); }
@@ -1346,12 +1500,16 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         reject(error);
         throw error;
       }
-      return pending;
+      return initResult(pending);
     }
     async _init() {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (this.stencil && !this.depth) fail('UNSUPPORTED', 'Stencil framebuffers currently require a depth attachment');
-      const p = this._parameters;
+      this._backend.renderer = this;
+      // r186 WebGPUBackend awaits super.init(renderer) before reading the
+      // device options. The renderer is visible immediately, the device isn't.
+      if (!webgl) await undefined;
+      const p = this._backend.parameters;
       if (p.outputType !== undefined && ![THREE.UnsignedByteType, THREE.HalfFloatType].includes(p.outputType))
         fail('UNSUPPORTED', 'Native canvas output requires unsigned-byte or half-float storage');
       if (this.isWebGPURenderer && ![THREE.UnsignedByteType, THREE.HalfFloatType, THREE.FloatType].includes(this._outputBufferType))
@@ -1444,7 +1602,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         // borrowed one. Explicit RenderTargets retain their own sample count.
         this._backend.compatibilityMode = this._device.features?.has('core-features-and-limits') === false;
         if (this._backend.compatibilityMode) this._samples = 0;
-        this._backend.trackTimestamp &&= this._timestamps.supported;
+        this._backend.trackTimestamp &&= this._backend.hasFeature('timestamp-query');
       }
       if (loadRustCore) {
         sharedWasm ??= await wait(loadRustCore());
@@ -1465,9 +1623,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         p.outputType === undefined &&
         typeof globalThis.matchMedia === 'function' &&
         globalThis.matchMedia('(dynamic-range: high)').matches === true;
-      this._preferredFormat = p.outputType === THREE.HalfFloatType || autoExtendedHdr ? 'rgba16float' :
-        p.outputType === THREE.UnsignedByteType ? 'bgra8unorm' :
-        (defaultGpu ?? globalThis.navigator?.gpu)?.getPreferredCanvasFormat?.();
+      this._preferredFormat = autoExtendedHdr ? 'rgba16float' : this._backend.utils.getPreferredCanvasFormat();
       const outputProfile = this._captureOutputProfile(this.outputColorSpace,
         !this._shaderEncodedOutput && !this._usesVisualPipelineCanvas() && this.needsFrameBufferTarget);
       const hdr = !outputProfile.sourceCanvasOutput && this._wantsHdr(this._toneMapping());
@@ -1518,12 +1674,20 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       await wait(this._createSession(hdr, this._canvasSrgbView(this.outputColorSpace, hdr, outputProfile),
         this.getCanvasTarget(), this._bufferSize(), this.domElement, outputProfile));
       live();
+      // r186 starts the passive clock before publishing initialization.
+      if (!webgl) {
+        this._animation = new Animation(this);
+        this._animation.start();
+        live();
+      }
       this._initialized = true;
-      // Source Animation.start() advances once during initialization and keeps
-      // the node clock running even without a user animation callback.
-      if (this.isWebGPURenderer) this._setLoop(null);
       return this;
       } catch (error) {
+        // A failing Inspector hook may already have scheduled the next tick.
+        if (this._animation) {
+          try { this._animation.stop(); } catch { /* preserve initialization failure */ }
+          this._animation = null;
+        }
         // A failed session never transfers device ownership to a usable
         // renderer. Canvas children borrow that device and cannot retire it.
         this._visualPipeline?.dispose?.(); this._visualPipeline = null;
@@ -1577,7 +1741,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       const extended = this._preferredFormat === 'rgba16float';
       // Half-float presentation has no sRGB attachment view. Its output pass
       // performs the selected transfer while keeping the source HDR range.
-      const presentation = {...format, srgbView: srgbView && !extended,
+      const presentation = {...format, contextOwner: this._canvases.contextOwner, srgbView: srgbView && !extended,
         colorSpace: outputProfile?.canvasColorSpace ?? 'srgb',
         toneMappingMode: extended ? 'extended' : 'standard'};
       this._hdr = hdr;
@@ -1675,7 +1839,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // A custom dispatcher may suppress or replace the source output quad.
       // Keep its real second pass in that case.
       return !resolvedVisualPreset.isParity && !this._shaderEncodedOutput &&
-        !this._renderObjectFunction && !this._outputRenderTarget && this._renderTarget === null &&
+        !this._renderObjectFunction && usesMethod(this, 'renderObject', nativeRenderObject) &&
+        !this._outputRenderTarget && this._renderTarget === null &&
         this._toneMapping() !== 'source';
     }
     _webglVisualReason(tone) {
@@ -1929,10 +2094,15 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (x.isVector4) this._scissor.copy(x); else this._scissor.set(x, y, width, height);
       if (this._shaderEncodedOutput) this._scissorRound = Math.round;
     }
-    getScissorTest() { return this._scissorTest; }
-    setScissorTest(value) { this._scissorTest = value; }
-    // WebGPU's maximum sampler anisotropy, as the source WebGPU backend reports.
-    getMaxAnisotropy() { return 16; }
+    getScissorTest() { return webgl ? this._scissorTest : this._canvasTarget.getScissorTest(); }
+    setScissorTest(value) {
+      if (webgl) this._scissorTest = value;
+      else {
+        this._canvasTarget.setScissorTest(value);
+        this.backend.setScissorTest(value);
+      }
+    }
+    getMaxAnisotropy() { return this.backend.capabilities.getMaxAnisotropy(); }
     getActiveCubeFace() { return this._activeCubeFace; }
     getActiveMipmapLevel() { return this._activeMipmapLevel; }
     /** WebGPU clears whole attachments. WebGL clears honor the active scissor. */
@@ -1961,12 +2131,26 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     clearDepth() { this.clear(false, true, false); }
     clearStencil() { this.clear(false, false, true); }
     async clearAsync(color = true, depth = true, stencil = true) {
-      await this.init(); this.clear(color, depth, stencil);
-      while (this._drain) await this._drain;
+      warnAsync('clear');
+      await this.init();
+      const pending = submitClear(this, color, depth, stencil);
+      if (pending) await pending;
     }
-    async clearColorAsync() { this.clear(true, false, false); while (this._drain) await this._drain; }
-    async clearDepthAsync() { this.clear(false, true, false); while (this._drain) await this._drain; }
-    async clearStencilAsync() { this.clear(false, false, true); while (this._drain) await this._drain; }
+    async clearColorAsync() {
+      warnAsync('clearColor');
+      const pending = submitClear(this, true, false, false);
+      if (pending) await pending;
+    }
+    async clearDepthAsync() {
+      warnAsync('clearDepth');
+      const pending = submitClear(this, false, true, false);
+      if (pending) await pending;
+    }
+    async clearStencilAsync() {
+      warnAsync('clearStencil');
+      const pending = submitClear(this, false, false, true);
+      if (pending) await pending;
+    }
     getClearColor(target) { target.copy(this._clearColor); if ('a' in target) target.a = this._clearAlpha; return target; }
     setClearColor(color, alpha = 1) { this._clearColor.set(color); this._clearAlpha = alpha; }
     getClearAlpha() { return this._clearAlpha; }
@@ -2308,19 +2492,25 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     getMRT() { return this._mrt; }
     setMRT(value) { this._mrt = value; return this; }
     initRenderTarget(target) {
-      if (this._initialized === false)
+      if (!webgl && this._initialized === false)
         throw new Error('THREE.Renderer: .initRenderTarget() called before the backend is initialized. Use "await renderer.init();" before using this method.');
       const entry = this._targets.capture(target, {initialize: true});
+      // WebGL construction starts negotiation but exposes a synchronous
+      // renderer. A copy accepted next must see this generation in the FIFO.
+      if (webgl && !this._initialized) this._transfers.preloadTarget(entry);
       this._targets.updateSourceTextures(entry);
-      this._targets.ensure(entry);
+      if (this._initialized) this._targets.ensure(entry);
     }
     setRenderTarget(renderTarget, activeCubeFace = 0, activeMipmapLevel = 0) {
-      if (renderTarget !== null) inspectThreeRenderTargetMip(this._targets.capture(renderTarget).shape,
-        activeMipmapLevel, activeCubeFace, {webgl: this._shaderEncodedOutput, generateMipmaps: renderTarget.texture.generateMipmaps,
-          // Converted outputs also bind the private framebuffer. Keep their
-          // depth-layout check at selection, before staging any output work.
-          selectionOnly: !this._shaderEncodedOutput && renderTarget !== this._outputRenderTarget});
-      else if (activeMipmapLevel !== 0 || activeCubeFace !== 0) fail('UNSUPPORTED', 'The canvas has only mip level and face zero');
+      if (renderTarget !== null) {
+        const entry = this._targets.capture(renderTarget);
+        inspectThreeRenderTargetMip(entry.shape, activeMipmapLevel, activeCubeFace,
+          {webgl: this._shaderEncodedOutput, generateMipmaps: renderTarget.texture.generateMipmaps,
+            // Converted outputs also bind the private framebuffer. Keep their
+            // depth-layout check at selection, before staging any output work.
+            selectionOnly: !this._shaderEncodedOutput && renderTarget !== this._outputRenderTarget});
+        if (webgl) this._targets.updateSourceTextures(entry);
+      } else if (activeMipmapLevel !== 0 || activeCubeFace !== 0) fail('UNSUPPORTED', 'The canvas has only mip level and face zero');
       this._renderTarget = renderTarget;
       this._activeCubeFace = activeCubeFace;
       this._activeMipmapLevel = activeMipmapLevel;
@@ -2339,8 +2529,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     copyRenderTargetPixelsAsync(source, destination, options = {}) {
       return this._transfers.copyColor(source, destination, options);
     }
-    readRenderTargetPixelsAsync(target, x, y, width, height, textureIndex = 0, faceIndex = 0) {
-      return this._readTargetPixels(target, {x, y, width, height, colorIndex: textureIndex, face: faceIndex});
+    async readRenderTargetPixelsAsync(renderTarget, x, y, width, height, textureIndex = 0, faceIndex = 0) {
+      // Some r186 cube textures have no renderTarget back-pointer. Retain the
+      // source owner through synchronous delegation only. The transfer takes
+      // its own generation lease before returning the mapping promise.
+      const previous = this._readingTarget, texture = renderTarget.textures[textureIndex];
+      this._readingTarget = {target: renderTarget, index: textureIndex, texture};
+      try { return this.backend.copyTextureToBuffer(texture, x, y, width, height, faceIndex); }
+      finally { this._readingTarget = previous; }
     }
     _readTargetPixels(target, options) {
       // Source-shaped reads share target generation/cancellation, request
@@ -2348,7 +2544,19 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Mapping never holds the FIFO up after its texture copy was submitted.
       return this._transfers.readPixels(target, options);
     }
-    getContext() { return this._initialized ? this.domElement.getContext('webgpu') : null; }
+    getContext() { return this.backend.getContext(); }
+    _nativeCanvasContext() {
+      if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
+      return this._canvases.context(this.getCanvasTarget(), () => {
+        const format = this.backend.utils.getPreferredCanvasFormat(), extended = format === 'rgba16float';
+        const profile = this._captureOutputProfile(this.outputColorSpace,
+          !this._usesVisualPipelineCanvas() && this.needsFrameBufferTarget);
+        const srgb = !extended && this._canvasSrgbView(this.outputColorSpace, undefined, profile);
+        return {device: this.backend.device, format, usage: 16 | 1, colorSpace: profile.canvasColorSpace ?? 'srgb',
+          alphaMode: this._compositedAlpha() ? 'premultiplied' : 'opaque', viewFormats: srgb ? [`${format}-srgb`] : [],
+          toneMapping: {mode: extended ? 'extended' : 'standard'}};
+      });
+    }
     resetState() {
       if (this._initialized === false)
         throw new Error('THREE.Renderer: .resetState() called before the backend is initialized. Use "await renderer.init();" before using this method.');
@@ -2528,20 +2736,18 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     _beforeRender() {}
     setOpaqueSort(method) { this._opaqueSort = method; }
     setTransparentSort(method) { this._transparentSort = method; }
-    isOccluded(object) { return this._occlusionContext && this._occlusionContext.occluded?.has(object); }
+    isOccluded(object) { return this._occlusionContext && this.backend.isOccluded(this._occlusionContext, object); }
     getRenderObjectFunction() { return this._renderObjectFunction; }
-    setRenderObjectFunction(value) {
-      if (value !== null && typeof value !== 'function') fail('SOURCE', 'A render object function must be callable or null');
-      this._renderObjectFunction = value;
-    }
+    setRenderObjectFunction(value) { this._renderObjectFunction = value; }
     _getShadowNodes(material) { return THREE.Renderer.prototype._getShadowNodes.call(this, material); }
-    renderObject(...args) {
+    renderObject(object, scene, camera, geometry, source, group, lightsNode, clippingContext = null, passId = null) {
       if (typeof this._handleObjectFunction !== 'function')
         fail('SOURCE', 'Native renderObject requires an active source draw capture');
-      const scene = args[1], material = scene.overrideMaterial;
+      const material = scene.overrideMaterial;
       const state = material ? captureThreeShadowMaterialState(material) : null;
       const sourceMaterial = this._currentSourceMaterial;
-      try { return THREE.Renderer.prototype.renderObject.apply(this, args); }
+      try { return THREE.Renderer.prototype.renderObject.call(this, object, scene, camera, geometry, source, group,
+        lightsNode, clippingContext, passId); }
       catch (error) {
         // The retained lifecycle restores its overrides on normal completion.
         // A native admission failure must not leak the last caster into later
@@ -2960,8 +3166,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       const frame = this._nodes.nodeFrame;
       lifecycle.previousRenderId = frame.renderId;
       lifecycle.previousDispatcher = this._currentRenderObjectFunction;
-      lifecycle.renderObjectFunction = compilation ? null : this.getRenderObjectFunction();
-      this._currentRenderObjectFunction = lifecycle.renderObjectFunction || this.renderObject;
+      // Select once, before the scene hook. Compilation ignores the explicit
+      // dispatcher but still uses a subclass or instance renderObject override.
+      lifecycle.renderObjectFunction = (!compilation && this._renderObjectFunction) || this.renderObject;
+      this._currentRenderObjectFunction = lifecycle.renderObjectFunction;
       lifecycle.restoreRenderId = true;
       lifecycle.begun = true;
       const selection = compilation ? lifecycle.entrySelection : {target: sourceTarget, face: sourceFace, mip: sourceMip};
@@ -2981,6 +3189,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       lifecycle.target = callbackTarget;
       frame.renderId = compilation ? frame.renderId + 1 : renderId;
       try {
+        // r186 compileAsync projects the clipping view before updating
+        // the camera. Rendering selects the newly updated view instead.
+        if (compilation) lifecycle.clippingView = camera.matrixWorldInverse.clone();
         this._updateNativeMatrices(lifecycle.root, camera);
         // Source viewport/scissor and the global clipping view precede the
         // scene callback. Its material, background and list edits come later.
@@ -2996,7 +3207,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           // textures are updated afterward and may have been resized by it.
           bufferSize: callbackTarget ? null : this._bufferSize(),
         };
-        lifecycle.clippingView = camera.matrixWorldInverse.clone();
+        if (!compilation) lifecycle.clippingView = camera.matrixWorldInverse.clone();
         lifecycle.hooked = lifecycle.targetScene !== null || scene.onBeforeRender !== THREE.Object3D.prototype.onBeforeRender ||
           scene.onAfterRender !== THREE.Object3D.prototype.onAfterRender;
         scene.onBeforeRender(this, lifecycle.root, camera, callbackTarget);
@@ -3292,9 +3503,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           maxQueries: maxDraws, maxContexts: maxBindings, fail});
         this._occlusionContext = queries.context(destination === this ? this._renderTarget : target, mrt,
           captureCameras ? bundleDepth : 0);
-        const renderObjectFunction = !captureCameras ? null :
-          sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction : this.getRenderObjectFunction();
-        this._currentRenderObjectFunction = renderObjectFunction || this.renderObject;
+        const dispatcher = sceneLifecycle?.begun ? sceneLifecycle.renderObjectFunction :
+          (captureCameras && this._renderObjectFunction) || this.renderObject;
+        this._currentRenderObjectFunction = dispatcher;
+        const renderObjectFunction = dispatcher === nativeRenderObject ? null : dispatcher;
         let sceneRef = sceneLifecycle?.scene ?? scene;
         if (renderObjectFunction && !sceneRef.isScene) {
           sceneRef = dispatchScenes.get(THREE.Renderer);
@@ -3435,6 +3647,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     _dispatchRequest(request) {
       const {scene, destination, snapshot} = request;
       destination._wanted.set(scene, request.key);
+      // A native copy issued by the application immediately after render()
+      // must see this draw even when returning to a different prepared canvas.
+      if (destination === this && !this._drain && !this._preparing && !this._programDrawContext && !this._pending.length)
+        this._canvases.resume(request.canvasTarget, request.canvas);
       const entry = destination._dispatcher?.entry(scene);
       if (this._drain || this._preparing || (destination === this &&
           (!this._canvases.matches(request.canvasTarget, ...request.canvasSize, request.canvas) ||
@@ -4055,7 +4271,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       }
     }
     async _drainPending() {
-      await this.init();
+      // Preserve the queue's first await without calling a user init
+      // override again when accepting work on an initialized renderer.
+      await (this._initialized ? this._initPromise : this.init());
       pending: while (this._pending.length && !this._disposed) {
         const request = this._pending[0];
         if (request.sceneHookFailure) throw request.sceneHookFailure;
@@ -4071,7 +4289,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           // GPU-completion fences must not stall later commands.
           try {
             const result = request.issue();
-            request.resolve(request.awaitSubmission ? await result : result);
+            // A synchronous dispatch has no preparation to join. Yielding
+            // here would move the next ready compute past init observers.
+            request.resolve(request.awaitSubmission && result !== undefined ? await result : result);
           } catch (error) { request.reject(error); }
           this._pending.shift(); continue;
         }
@@ -4125,14 +4345,25 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           request.canvasFrameToken.flush();
         this._releaseRequest(request);
         this._pending.shift();
+        // When this ends the queue, finish canvas and drain cleanup before
+        // a subsequent synchronous framebuffer copy observes the renderer.
+        request.resolve?.(this._pending.length ? undefined : this._drain);
       }
       if (!this._disposed) this._canvases.finishResizes();
     }
     async renderAsync(scene, camera) {
-      // Enqueue at the call, before the first await: a following draw/readback
-      // must not overtake this draw while initialization is still pending.
-      this._renderCall(scene, camera);
-      while (this._drain) await this._drain;
+      if (webgl) {
+        // The WebGL adapter reserves a queue slot even before initialization.
+        this._renderCall(scene, camera);
+        while (this._drain) await this._drain;
+        return;
+      }
+      warnAsync('render');
+      // r186 selects the public method and reads the scene and target only
+      // after init, including on a ready renderer.
+      await this.init();
+      const pending = submitDraw(this, () => this.render(scene, camera));
+      if (pending) await pending;
     }
     get compile() { return this.compileAsync; }
     async compileAsync(scene, camera, targetScene = null, onProgress = null) {
@@ -4146,8 +4377,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Once admitted, retries consume its capture without replaying hooks.
       if (!this._shaderEncodedOutput && !this._initialized) await this.init();
       normalizeNativeShadowMap(this);
-      // Capture before initialization or another compile can yield. Preparation
-      // and later draws address the same stable execution root.
+      // Capture before another compile can yield. The WebGL adapter reserves
+      // its scene even before initialization.
       if (!this._shaderEncodedOutput) this._nodes.nodeFrame.update();
       const lifecycle = this._sceneLifecycle(compiled, camera, true, targetScene);
       const requests = this._makeOutputRequests(compiled, camera, null, false, lifecycle), compilation = {frameAdvanced: !this._shaderEncodedOutput};
@@ -4160,7 +4391,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             : {type: 'progress', lengthComputable: true, loaded, total});
       }
       try {
-        await this.init();
+        if (this._shaderEncodedOutput) await this.init();
         if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
         while (this._drain) await this._drain;
         for (const request of requests) {
@@ -4507,52 +4738,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     // ---- animation loop (source Animation semantics: callback(time, xrFrame)) ----
     async setAnimationLoop(callback) {
       if (this._initialized === false) await this.init();
-      this._setLoop(callback);
+      this._animation.setAnimationLoop(callback);
     }
-    _setLoop(callback) {
+    _setWebGLLoop(callback) {
       const host = this.domElement.ownerDocument?.defaultView ?? globalThis;
-      if (this.isWebGPURenderer) {
-        this._animationCallback = callback;
-        if (!this._initialized || this._animationStarted || this._disposed) return;
-        this._animationStarted = true; this._animationHost = host;
-        let starting = true;
-        const schedule = () => {
-          if (this._animationStarted && !this._disposed)
-            this._animationHandle = host.requestAnimationFrame?.(tick) ?? null;
-        };
-        const tick = (time, xrFrame = null) => {
-          if (!this._animationStarted || this._disposed) return;
-          const initial = starting; starting = false;
-          this._animationHandle = null;
-          // With an external RAF there is no application callback to throttle.
-          // An upload can be pending at every tick. Stalling the passive clock
-          // would freeze frame-scoped nodes (including camera shadow updates).
-          if (!initial && this._animationCallback && this._drain && this._pending.some(request =>
-            request.animationBarrier === true || !request.transfer && !request.readback)) {
-            // Source render preparation blocks its callback synchronously.
-            // Our asynchronous equivalent must finish submitting that accepted
-            // work before another animation callback can fill the bounded FIFO.
-            // Explicit asynchronous compilation/readbacks alone do not block
-            // the source frame clock, including Animation.start() during init.
-            // Resume on a fresh RAF timestamp, without replaying this host tick
-            // or waiting for execution of the submitted GPU commands.
-            if (!this._animationWaiting) {
-              const pending = this._animationWaiting = this._drain;
-              const resume = () => {
-                if (this._animationWaiting !== pending) return;
-                this._animationWaiting = null; schedule();
-              };
-              pending.then(resume, resume);
-            }
-            return;
-          }
-          schedule();
-          this._advanceAnimationFrame();
-          this._animationCallback?.(time, xrFrame);
-        };
-        tick();
-        return;
-      }
       if (this._animationHandle !== null) { host.cancelAnimationFrame?.(this._animationHandle); this._animationHandle = null; }
       // Replacing/stopping the WebGL loop also invalidates a suspended resume,
       // even when the caller reuses the same callback function.
@@ -4587,21 +4776,25 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         // one private image, while a later callback starts a fresh buffer.
         const previous = this._webglFrameToken;
         this._webglFrameToken = new GpuCanvasFrame();
-        try { this._advanceAnimationFrame(); callback(time, null); }
+        try { this._advanceAnimationFrame(); callback(time); }
         finally { this._webglFrameToken = previous; }
       };
       schedule();
     }
-    _advanceAnimationFrame() {
+    _advanceAnimationFrame(nodes = this._nodes, info = this.info) {
       // Source Animation order: finish the previous inspected frame, then begin.
       if (this._inspector.isRunning) this._inspector.finish();
-      if (this.info.autoReset === true) this.info.reset();
-      this._nodes.nodeFrame.update();
+      if (info.autoReset === true) info.reset();
+      nodes.nodeFrame.update();
       this._renderUid = 0;
-      this.info.frame = this._nodes.nodeFrame.frameId;
+      info.frame = nodes.nodeFrame.frameId;
       this._inspector.begin();
     }
-    getAnimationLoop() { return this._animationCallback; }
+    getAnimationLoop() {
+      if (webgl) return this._animationCallback;
+      if (this._disposed && !this._animation) return null;
+      return this._animation.getAnimationLoop();
+    }
 
     dispose() { return this._disposeWithResources(); }
     _disposeWithResources() {
@@ -4626,12 +4819,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Disposal must stop the current loop without starting initialization or
       // adding an asynchronous setter behind an already pending start.
       this._disposed = true;
-      this._animationCallback = null; this._animationWaiting = null;
-      dispose(() => this._setLoop(null));
-      this._animationStarted = false;
-      if (this._animationHandle !== null)
-        dispose(() => this._animationHost?.cancelAnimationFrame?.(this._animationHandle));
-      this._animationHandle = null;
+      if (webgl) {
+        this._animationCallback = null; this._animationWaiting = null;
+        dispose(() => this._setWebGLLoop(null));
+      }
       dispose(() => this._releaseDeviceEvents?.()); this._releaseDeviceEvents = null;
       // The pinned native renderer clears public Info before Inspector sees
       // disposal. Neither component is disposed before initialization there.
@@ -4639,6 +4830,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (asynchronous && this._initialized) this.info.dispose();
         if (!asynchronous || this._initialized) this._inspector.dispose?.();
       });
+      if (this._animation) dispose(() => this._animation.dispose());
       const stopped = new F3DRendererError('DISPOSED', 'Renderer is disposed');
       // Owners keep their established operation-specific cancellation errors.
       // Admission has already stopped; abort the shared lifetime only after
@@ -4657,7 +4849,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       dispose(() => this._targets.dispose());
       for (const request of requests) {
         dispose(() => this._releaseRequest(request));
-        dispose(() => request.reject?.(stopped));
+        // Preserve the in-flight scene or canvas owner's cancellation error.
+        if (request.drawCompletion && requests[0].scene && this._preparing)
+          request.resolve(this._drain.then(() => { throw stopped; }));
+        else dispose(() => request.reject?.(stopped));
       }
       const finish = async () => {
         // Cancellation settles these renderer-owned tasks without waiting for
@@ -4667,7 +4862,12 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         dispose(() => this._release(dispose));
         for (const result of await Promise.allSettled(cleanup))
           if (result.status === 'rejected') record(result.reason);
-        if (!failed && asynchronous) dispose(() => { this.setRenderTarget(null); });
+        if (!failed && asynchronous) dispose(() => {
+          this.setRenderTarget(null);
+          // A device-only subclass can finish initialization without ever
+          // installing an animation owner. Only clear the loop we stopped.
+          if (this._animation) this.setAnimationLoop(null);
+        });
         if (failed) reject(failure); else resolve();
       };
       finish().catch(reject);
@@ -4676,6 +4876,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     }
   }
   const nativeInit = WebGPURenderer.prototype.init;
+  const nativeRenderObject = WebGPURenderer.prototype.renderObject;
   const Routed = withThreeCompute(WebGPURenderer, THREE, sceneLimits.texture, webgl ? undefined : observeRenderer);
   if (exactBackend) {
     SOURCE_RENDERER_CONSTRUCTORS.set(Routed, exactBackend);
@@ -4903,7 +5104,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
       this._clippingControls.localClippingEnabled = this.localClippingEnabled;
     }
     init() { return super.init(); }
-    setAnimationLoop(callback) { this._setLoop(callback); }
+    setAnimationLoop(callback) { this._setWebGLLoop(callback); }
     getContext() { fail('UNSUPPORTED', 'This WebGLRenderer route has no GL context'); }
     resetState() { fail('UNSUPPORTED', 'This WebGLRenderer route has no GL state cache'); }
     setClearStencil(value) {

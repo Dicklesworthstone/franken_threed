@@ -169,6 +169,55 @@ test('native renderer exposes asynchronous GPU timestamp resolution and honors t
   assert.equal(f.querySets.length, 0);
 });
 
+test('native backend queries do not initialize the renderer and use the device selected at init', async t => {
+  const {renderer, device} = fixture(t), {backend} = renderer;
+  assert.equal(backend.renderer, null);
+  assert.equal(backend.parameters.device, device);
+  assert.equal(backend.parameters.alpha, true);
+  assert.deepEqual(backend.parameters.requiredLimits, {});
+  assert.throws(() => backend.hasFeature('timestamp-query'), TypeError);
+  assert.equal(await backend.resolveTimestampsAsync(), undefined);
+  assert.equal(renderer.hasInitialized(), false);
+  const replacement = {...device, features: new Set(['texture-compression-bc'])};
+  const feature = backend.hasFeature, calls = [];
+  backend.hasFeature = function (name) {
+    assert.equal(this, backend);
+    assert.equal(this.renderer, renderer);
+    assert.equal(this.device, replacement);
+    calls.push(name);
+    return feature.call(this, name);
+  };
+  const ready = renderer.init();
+  assert.equal(backend.renderer, renderer);
+  assert.equal(backend.device, null);
+  assert.deepEqual(calls, []);
+  backend.parameters.device = replacement;
+  await ready;
+  assert.deepEqual(calls, ['timestamp-query']);
+  assert.equal(backend.trackTimestamp, false);
+  renderer.hasFeature = renderer.resolveTimestampsAsync = () => assert.fail('direct backend call reentered renderer');
+  assert.equal(backend.hasFeature('texture-compression-s3tc'), true);
+  assert.equal(await backend.resolveTimestampsAsync(), undefined);
+  assert.deepEqual(backend.getTimestampFrames('missing'), []);
+  backend.trackTimestamp = true;
+  assert.equal(await backend.resolveTimestampsAsync('missing'), undefined);
+});
+
+test('native renderer delegates queries to the live backend with the pinned receiver and defaults', async t => {
+  const {renderer} = fixture(t, {enabled: false}), {backend} = renderer, calls = [];
+  backend.hasFeature = function (name) { calls.push([this === backend, name]); return 17; };
+  backend.resolveTimestampsAsync = function (type) { calls.push([this === backend, type]); return 31; };
+  assert.throws(() => renderer.hasFeature('early'), /before the backend is initialized/);
+  assert.equal(await renderer.resolveTimestampsAsync(), 31);
+  assert.equal(renderer.hasFeature('sync'), 17);
+  assert.equal(await renderer.hasFeatureAsync('async'), 17);
+  assert.equal(await renderer.resolveTimestampsAsync('compute'), 31);
+  assert.deepEqual(calls, [[true, 'render'], [true, 'sync'], [true, 'async'], [true, 'compute']]);
+  const error = new Error('Inspector backend');
+  backend.resolveTimestampsAsync = () => { throw error; };
+  await assert.rejects(renderer.resolveTimestampsAsync(), value => value === error);
+});
+
 test('cold queued renders retain their captured frame and publish only mapped GPU duration', async t => {
   const f = fixture(t);
   const uids = [];

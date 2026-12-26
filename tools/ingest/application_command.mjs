@@ -181,6 +181,7 @@ async function application(command, args) {
       action_samples: app.rustCore.actionSamples,
       euler_quaternions: app.rustCore.eulerQuaternions,
       instance_bounds: app.rustCore.instanceBounds,
+      instance_raycast: app.rustCore.instanceRaycast,
       marching_cubes_fields: app.rustCore.marchingCubesFields,
       marching_cubes_polygonization: app.rustCore.marchingCubesPolygonization,
     }} : {}),

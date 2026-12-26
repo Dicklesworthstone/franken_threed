@@ -101,10 +101,18 @@ for (const legacy of [false, true]) test(`HTMLTexture keeps the live element and
   const f = fixture(t, {}, T.MeshBasicMaterial), copies = [], canvas = f.renderer.domElement;
   const a = {parentNode: null, offsetWidth: 12, offsetHeight: 6}, b = {parentNode: null, offsetWidth: 5, offsetHeight: 2};
   const map = new T.HTMLTexture(a), other = new T.HTMLTexture(b); map.flipY = other.flipY = false;
-  let paints = 0, layouts = 0, updates = 0;
+  let paints = 0, layouts = 0, updates = 0, engineMarks = 0;
   Object.assign(canvas, {
     hasAttribute(name) { return name === 'layoutsubtree' && layouts !== 0; },
-    setAttribute(name, value) { assert.deepEqual([name, value], ['layoutsubtree', 'true']); layouts++; },
+    setAttribute(name, value) {
+      if (name === 'data-engine') {
+        assert.equal(value, `three.js r${T.REVISION} webgpu`);
+        engineMarks++;
+      } else {
+        assert.deepEqual([name, value], ['layoutsubtree', 'true']);
+        layouts++;
+      }
+    },
     appendChild(image) { image.parentNode = this; },
     requestPaint() { paints++; },
   });
@@ -114,6 +122,7 @@ for (const legacy of [false, true]) test(`HTMLTexture keeps the live element and
   map.onUpdate = () => updates++; f.material.map = map;
   await f.renderer.init();
   f.renderer.initTexture(other); f.renderer.render(f.scene, f.camera);
+  assert.equal(engineMarks, 1, 'first context acquisition marks the canvas independently of HTML layout');
   assert.equal(a.parentNode, canvas); assert.equal(b.parentNode, canvas); assert.equal(layouts, 1);
   assert.equal(paints, 2); assert.equal(copies.length, 0); assert.equal(updates, 1);
   canvas.onpaint({changedElements: [a]});

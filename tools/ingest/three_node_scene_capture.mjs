@@ -8,7 +8,7 @@ import {hasThreeNodeProgram, hasThreeNativeMedia, hasThreeNativeTexture, hasThre
 import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMaterialState,
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
-import {captureThreeNodeClipping} from './three_node_clipping.mjs';
+import {captureThreeNodeClipping, liveThreeNodeClipping, snapshotThreeNodeClipping} from './three_node_clipping.mjs';
 import {sameBundleBindings} from './three_node_bundle_geometry.mjs';
 import {inspectThreeNativeBatch, captureThreeNativeBatch} from './three_node_batch.mjs';
 import {updateThreeCameraProjection} from './three_pass_snapshot.mjs';
@@ -168,7 +168,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   renderLists = null, renderId = renderer?.info?.calls,
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [], pmremBackground = false,
-  renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
+  renderObjectFunction: selectedRenderObject = uniforms ? renderer?.getRenderObjectFunction?.() ?? null : null,
   preferFixedVisualPipeline = false, foldFlatAmbient = false, fixedLightCapacity = 8, environmentState, webgpuMaps = false,
   selectRoomPanel = null, selectRoomSky = null} = {}) {
   if (!integer(maxNodes) || maxNodes < 1 || !integer(maxDraws) || maxDraws < 1 || !integer(maxUniformBytes))
@@ -289,8 +289,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       backgroundMesh.parent !== null || backgroundMesh.children.length || Array.isArray(backgroundMesh.material) ||
       !hasThreeNodeProgram(backgroundMesh.material)))
     fail('BACKGROUND', 'Native backgrounds require a separate childless mesh with one authored node material');
-  // Renderer fixes its current dispatcher once per render. compileAsync uses
-  // the default lifecycle even when the application has installed a dispatcher.
+  // Compilation may carry a direct renderObject override. The renderer
+  // already excluded the render-only setRenderObjectFunction callback.
   const renderObjectFunction = selectedRenderObject;
   const shadowPass = uniforms ? getThreeNativeShadowPass(renderer, overrideMaterial, renderObjectFunction) : null;
   const customRenderObject = !shadowPass && renderObjectFunction;
@@ -1947,18 +1947,20 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!uniforms && !nativeLifecycle) return;
     const captureSource = (draw, transmissionBack = false) => {
       const previous = renderer._handleObjectFunction;
+      const selectedClipping = customRenderObject ? liveThreeNodeClipping(draw.binding.clippingContext) : draw.binding.clippingContext;
       renderer._handleObjectFunction = (object, material, scene, selectedCamera, selectedLights, group, clippingContext, passId = null) =>
         withThreeNativeObjectHooks(renderer, () => {
           if (object !== draw.object || scene !== root || selectedCamera !== camera || group !== draw.sourceGroup)
             fail('HOOK', 'An object callback changed its source draw selection');
-          if (customRenderObject && (selectedLights !== lightsNode || clippingContext !== draw.binding.clippingContext))
+          if (customRenderObject && (selectedLights !== lightsNode || clippingContext !== selectedClipping))
             fail('HOOK', 'Custom object dispatch must retain the selected lights and clipping contexts');
           // Hooks receive the projected geometry, but each physical source
           // draw reads object.geometry after those hooks and preceding passes.
           const geometry = uniforms ? inspectGeometry(object) : draw.geometry;
           const binding = {...draw.binding, geometry, material, nodeProgram: null, raster: null, passId,
             ...(lightsNode ? {lights: Object.freeze(lightsNode.getLights().slice())} : {}),
-            clippingContext: clippingContext ?? draw.binding.clippingContext,
+            clippingContext: customRenderObject && clippingContext ? snapshotThreeNodeClipping(clippingContext) :
+              clippingContext ?? draw.binding.clippingContext,
             ...(shadowPass ? {original: draw.sourceMaterial, shadowSide: material.side} : {colorSide: material.side}),
             ...(draw.nodeBundle ? {bundleToken: bundles.token(draw.bundleSelection.entry, object, material, passId)} : {})};
           if (!uniforms) {
@@ -1975,8 +1977,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }, false);
       try {
         withThreeNativeObjectHooks(renderer, () => {
-          if (uniforms && customRenderObject) customRenderObject.call(renderer, draw.object, root, camera, draw.geometry,
-            draw.sourceMaterial, draw.sourceGroup, lightsNode, draw.binding.clippingContext, transmissionBack ? 'backSide' : null);
+          if (customRenderObject) customRenderObject.call(renderer, draw.object, root, camera, draw.geometry,
+            draw.sourceMaterial, draw.sourceGroup, lightsNode, selectedClipping, transmissionBack ? 'backSide' : null);
           else if (shadowPass) shadowPass.renderObject(draw.object, root, camera, draw.geometry,
             draw.sourceMaterial, draw.sourceGroup, lightsNode, draw.binding.clippingContext, transmissionBack ? 'backSide' : null);
           else three.Renderer.prototype.renderObject.call(renderer, draw.object, root, camera, draw.geometry,
@@ -2114,7 +2116,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const installOverride = nativeLifecycle && previousOverride !== overrideMaterial;
   if (installOverride) root.overrideMaterial = overrideMaterial;
   const previousDispatcher = renderer._currentRenderObjectFunction;
-  renderer._currentRenderObjectFunction = uniforms && renderObjectFunction || renderer.renderObject;
+  renderer._currentRenderObjectFunction = renderObjectFunction || previousDispatcher || renderer.renderObject;
   if (lightsNode) {
     if (uniforms) lighting.beginRender(renderRoot);
     lightsNode.setLights(context.lightingEnabled ? lights.slice() : []);

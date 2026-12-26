@@ -3,10 +3,14 @@
  * The public target is independent of the canvas currently being submitted.
  * Accepted requests lease their destination until FIFO submission finishes;
  * removing an Inspector preview cannot unconfigure a queued producer.
- * Accepted work leases its actual canvas; live rebinding of the source
- * backend's CanvasTarget context cache is outside this contract.
+ * A context requested by the application can precede a drawing session.
  */
-export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
+import {getGpuCanvasContext, releaseGpuCanvasContext} from './gpu_canvas.mjs';
+
+export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl) {
+  const mark = element => element.setAttribute?.('data-engine', `three.js r${THREE.REVISION} webgpu`);
+  const contextOwner = webgl ? undefined : {mark};
+  if (!webgl) mark(canvas);
   // The WebGL-authored facade also uses these sessions, but its source module
   // does not export CanvasTarget. Keep its existing private canvas state; the
   // native WebGPU facade always uses the actual source CanvasTarget class.
@@ -16,6 +20,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
       _scissor: new THREE.Vector4(0, 0, canvas.width, canvas.height), _scissorTest: false,
       dispose() { this.dispatchEvent({type: 'dispose'}); }});
   renderer._canvasTarget = initial;
+  if (!webgl) initial.isDefaultCanvasTarget = true;
   // Source CanvasTarget is authoritative, including direct changes made by
   // Inspector's Viewer. No second copy of viewport or logical size can drift.
   for (const key of ['_width', '_height', '_pixelRatio', '_viewport', '_scissor', '_scissorTest'])
@@ -30,7 +35,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
   const entries = new Map();
   const deferredSizes = new Map();
   let active = null;
-  const fields = ['_session', '_dispatcher', '_hdr', '_sourceCanvasOutput', '_srgbView', '_outputProfileKey', '_canvasOutputKey'];
+  const fields = ['_session', '_dispatcher', '_hdr', '_sourceCanvasOutput', '_srgbView', '_outputProfileKey', '_canvasOutputKey', '_canvasColorSpace'];
   const validate = (target, canvas = target?.domElement) => {
     if ((target !== initial && !(typeof THREE.CanvasTarget === 'function' && target instanceof THREE.CanvasTarget)) ||
         typeof canvas?.getContext !== 'function')
@@ -42,6 +47,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
   };
   function release(entry) {
     entry._session?.dispose();
+    releaseGpuCanvasContext(entry.canvas, contextOwner);
     for (const [target, listener] of entry.targets) target.removeEventListener('dispose', listener);
     entry.targets.clear();
     entries.delete(entry.canvas);
@@ -65,7 +71,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
     if (!entry) {
       entry = {canvas, targets: new Map(), references: 0, retired: false,
         _session: null, _dispatcher: null, _hdr: false, _sourceCanvasOutput: false,
-        _srgbView: true, _outputProfileKey: null, _canvasOutputKey: null};
+        _srgbView: true, _outputProfileKey: null, _canvasOutputKey: null, _canvasColorSpace: 'srgb'};
       entries.set(entry.canvas, entry);
     }
     if (!entry.targets.has(target)) {
@@ -75,6 +81,11 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
     return entry;
   }
   return {
+    contextOwner,
+    context(target, configuration) {
+      const entry = get(target);
+      return getGpuCanvasContext(entry.canvas, contextOwner, configuration);
+    },
     select(target) { renderer._canvasTarget = validate(target); },
     retain(target, canvas = target.domElement) {
       const entry = get(target, canvas); entry.references++;
@@ -91,6 +102,9 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail) {
         save(); active = entry;
         for (const field of fields) renderer[field] = entry[field];
       }
+    },
+    resume(target, canvas) {
+      if (active?.canvas !== canvas && entries.get(canvas)?._session) this.activate(target, canvas);
     },
     matches(target, width, height, canvas = target.domElement) {
       return active?.canvas === canvas && renderer._session !== null &&

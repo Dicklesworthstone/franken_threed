@@ -467,6 +467,13 @@ export function createThreeStorageTextures(three, {getDevice, signal = null, inf
     finally { stopped.signal.removeEventListener('abort', abort); }
   }
   return {capture, assertCurrent, identityOf, capturedIdentity, ensure, validateAllocations, withTexture, captureBinding, captureCopy, copy, layoutOf, layout, resolve, resolveForCompute, validateDispatch, written, bindingsFor, whenIdle,
+    captureReadback(texture) {
+      const entry = assertCurrent(entries.get(texture));
+      return {shape: entry.shape, validation: validationSnapshot, withTexture(run) {
+        if (!entry.native) fail('STALE', 'Storage texture has no submitted allocation');
+        return withTexture(entry, run);
+      }};
+    },
     // A queue-free snapshot for cross-owner consumers. Capture synchronously:
     // awaiting whenIdle here would insert a fence into every GPU-only copy.
     get validation() { return validationSnapshot(); },

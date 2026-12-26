@@ -121,6 +121,7 @@ test('native custom object dispatch captures queued prepasses and skips source i
   skipped.renderOrder=1;f.scene.add(skipped);
   skipped.onBeforeRender=skipped.onAfterRender=()=>assert.fail('a skipped source item has no object lifecycle');
   const light=new T.AmbientLight(),unusedArea=new T.RectAreaLight();f.scene.add(light,unusedArea);
+  await f.renderer.init(); // The source builder queries device features even on a cold LTC cache.
   const source=new T.WGSLNodeBuilder(f.mesh,f.renderer);source.scene=f.scene;source.camera=f.camera;
   source.lightsNode=new T.LightsNode().setLights([light,unusedArea]);
   // Even Basic's source lighting model constructs analytic nodes before
@@ -149,7 +150,7 @@ test('native custom object dispatch captures queued prepasses and skips source i
     selected.color.setRGB(phase===0?.25:.75,.375,.875);
     this.renderObject(object,scene,camera,geometry,selected,group,lights,clipping,passId);
   };
-  f.renderer.setRenderObjectFunction(dispatch);await f.renderer.init();
+  f.renderer.setRenderObjectFunction(dispatch);
   f.renderer.render(f.scene,f.camera);phase=1;f.renderer.render(f.scene,f.camera);
   prepass.color.setRGB(0,0,0);material.color.setRGB(0,0,0);position.array.fill(-99);
   const accepted=events.slice();assert.equal(f.acquired(),0);await drain(f.renderer);
@@ -224,6 +225,70 @@ test('native custom object dispatch fixes its function per render and retains hi
     assert.equal(new Float32Array(bytes.buffer,bytes.byteOffset,bytes.byteLength/4)[0],.25);}
   assert.equal(f.renderer.getRenderObjectFunction(),null);assert.equal(f.renderer._currentRenderObjectFunction,null);
   assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
+test('renderObject overrides own compilation and each source-ordered render until the next selection',async t=>{
+  const {renderer:r,scene,camera,mesh,device}=fixture(t),other=mesh.clone(),events=[];
+  mesh.name='a';other.name='b';scene.add(other);
+  r.outputColorSpace=T.LinearSRGBColorSpace;
+  const original=r.renderObject;
+  assert.equal(original.length,T.Renderer.prototype.renderObject.length);
+  const second=function(...args){events.push('second '+args[0].name);return original.apply(this,args);};
+  const first=function(...args){
+    const [object,root,view,geometry,material,group,lights,clipping,pass]=args;
+    assert.equal(this,r);assert.equal(root,scene);assert.equal(view,camera);
+    assert.equal(geometry,mesh.geometry);assert.equal(material,mesh.material);assert.equal(group,null);
+    assert.ok(lights instanceof T.LightsNode);assert.ok(clipping);assert.equal(pass,null);
+    events.push('first '+object.name);
+    if(object===other)return;
+    r.renderObject=second;
+    return original.apply(this,args);
+  };
+  r.renderObject=first;
+  r.setRenderObjectFunction(()=>assert.fail('compile must ignore the explicit render dispatcher'));
+  await r.compileAsync(scene,camera);
+  assert.deepEqual(events.splice(0),['first a','first b']);
+  r.setRenderObjectFunction(null);r.renderObject=first;
+  r.render(scene,camera);await r.waitForGPU();
+  assert.deepEqual(events.splice(0),['first a','first b']);
+  assert.equal(nativeDraws(device).length,1,'the override suppressed b');
+  r.render(scene,camera);await r.waitForGPU();
+  assert.deepEqual(events.splice(0),['second a','second b']);
+  assert.equal(nativeDraws(device).length,3);
+  const error=new Error('override threw');
+  r.renderObject=()=>{throw error;};
+  assert.throws(()=>r.render(scene,camera),value=>value===error);
+  assert.equal(r._currentRenderObjectFunction,null);
+  r.renderObject=original;r.setRenderObjectFunction(false);
+  assert.equal(r.getRenderObjectFunction(),false);
+  r.render(scene,camera);await r.waitForGPU();
+  assert.equal(nativeDraws(device).length,5);
+});
+
+test('object dispatch reuses live clipping contexts and selects the r186 view for each phase',async t=>{
+  const {renderer:r,scene,camera,mesh}=fixture(t),group=new T.ClippingGroup(),child=mesh.clone();
+  group.clippingPlanes=[new T.Plane(new T.Vector3(0,0,-1),2)];
+  group.add(child);scene.add(group);r.outputColorSpace=T.LinearSRGBColorSpace;
+  const contexts=new Map(),seen=[],original=r.renderObject;
+  r.renderObject=function(...args){
+    const object=args[0],clipping=args[7];
+    if(contexts.has(object))assert.equal(clipping,contexts.get(object));
+    contexts.set(object,clipping);
+    if(object===child){
+      const parent=contexts.get(mesh);
+      assert.equal(parent.getGroupContext(group),clipping);
+      assert.equal(parent.viewMatrix,clipping.viewMatrix);
+      assert.equal(clipping.unionClippingCount,1);
+      assert.equal(clipping.version,1);
+      seen.push([clipping.viewMatrix.elements[14],clipping.unionPlanes[0].w]);
+    }
+    return original.apply(this,args);
+  };
+  await r.compileAsync(scene,camera);
+  r.render(scene,camera);
+  camera.position.z=6;group.clippingPlanes[0].constant=3;
+  r.render(scene,camera);await r.waitForGPU();
+  assert.deepEqual(seen,[[0,2],[-4,-2],[-6,-3]]);
 });
 
 test('native compileAsync ignores custom dispatch while preserving the source default lifecycle and uploads',async t=>{

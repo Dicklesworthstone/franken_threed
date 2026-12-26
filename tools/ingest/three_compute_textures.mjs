@@ -1224,6 +1224,26 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         }, {validation, generateMipmaps: destination.generateMipmaps});
       } finally { resolving = false; if (poolDirty) syncPool(); }
     },
+    // A read does not call updateTexture. Lease the last accepted version even
+    // when the caller has since replaced its image or requested a new upload.
+    captureReadback(texture) {
+      live();
+      if (texture?.isStorageTexture) return storage.captureReadback(texture);
+      if (texture?.isFramebufferTexture && framebufferInputs)
+        return framebufferInputs.captureReadback(texture);
+      const record = current.get(texture);
+      if (!record?.alive) fail('STALE', 'Texture has no accepted GPU version');
+      const snapshot = {record, sampler: false, released: false};
+      record.refs++; leases.add(snapshot);
+      try {
+        return {shape: api.copyShape(snapshot), release: () => releaseLease(snapshot),
+          validation: () => sourcePool().validation,
+          withTexture(run) {
+            if (!record.binding) fail('STALE', 'Texture has no submitted allocation');
+            return api.withTexture(snapshot, run);
+          }};
+      } catch (error) { releaseLease(snapshot); throw error; }
+    },
     /** Metadata and a synchronous native borrow for source-shaped copies.
      * These use the SAME immutable upload history as material/compute reads.
      * Never expose the caller's mutable CPU image as the queued copy source. */

@@ -13,7 +13,8 @@ export function geometryBoundsSourceRole(source) {
   return ['core','vector','attributes','interleaved-attributes','geometry'].includes(role)?role:null;
 }
 export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vectorSource,attributeSource,mathUtilsSource,
-  boxBoundsOnly=false,ordinaryRadiusOnly=false,rustInstanceBounds=false,maxMemoryPages=2048,maxIterations=100000000}={}) {
+  boxBoundsOnly=false,ordinaryRadiusOnly=false,rustInstanceBounds=false,rustInstanceRaycast=false,
+  maxMemoryPages=2048,maxIterations=100000000}={}) {
   const role=geometryBoundsSourceRole(source);
   if(!role || (boxBoundsOnly && role==='geometry'))return {changed:false,edits:[],header:'',tail:''};
   const classes=normalClasses(source),edits=[],headers=[],tails=[];
@@ -91,6 +92,35 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
     const limit=Math.min(maxIterations,maxMemoryPages*1024);
     tails.push(scan+'='+create+'(InstancedMesh,Matrix4,Sphere,Vector3,'+names.join(',')+','+limit+');');
     report.compiledMethods.push('InstancedMesh.computeBoundingSphere');
+    if(rustInstanceRaycast){
+      for(const type of ['Ray','Raycaster']){
+        const start=normalMethod(classes.get(type),'constructor').body.start+1;
+        edits.push({start,end:start,text:'\n'+allocation+'(this);\n'});
+      }
+      // Resolve private names in the pinned core build, where Rollup renames
+      // the scratch variables shared by Ray, Mesh and InstancedMesh.
+      const call=(type,method,member)=>{
+        let found;
+        walk.simple(normalMethod(classes.get(type),method).body,{CallExpression(node){
+          if(node.callee.property?.name===member)found=node;
+        }});
+        return found;
+      };
+      const test=call('Mesh','raycast','intersectSphere'),recast=call('Ray','recast','at');
+      const instances=normalMethod(classes.get('InstancedMesh'),'raycast').body.body.at(-1);
+      const [read,multiply,,invoke]=instances.body.body.map(node=>node.expression);
+      const scratch=[read.arguments[1],multiply.callee.object,invoke.callee.object,invoke.arguments[1],
+        test.callee.object,test.arguments[0],recast.arguments[1]].map(node=>node.name);
+      const index=instances.init.declarations[0].id.name,start=instances.body.start+1;
+      const seek=fresh(source,'ray_misses'),factory=fresh(source,'create_ray_misses');
+      headers.push('import {createInstanceRayScan as '+factory+'} from '+JSON.stringify(runtimeModule)+';var '+seek+';');
+      tails.push(seek+'='+factory+'(InstancedMesh,Mesh,Matrix4,Sphere,Vector3,Ray,'+scratch.join(',')+','+limit+');');
+      // The first iteration handles lazy geometry bounds and matrix dispatch.
+      // Snapshot only after its callbacks. Never revisit the prefix on a hit.
+      const args=['this',invoke.arguments[0].name,multiply.arguments[0].name,instances.test.right.name];
+      edits.push({start,end:start,text:'\nif('+index+'===1) '+index+'+=('+seek+'?.('+args.join(',')+')??0);\n'});
+      report.compiledMethods.push('InstancedMesh.raycast');
+    }
   }
   return {changed:true,edits,header:headers.join('\n')+'\n',tail:'\n'+tails.join('\n')+'\n',report};
 }

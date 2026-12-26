@@ -46,6 +46,20 @@ const listOf = (nodes, compile = false) => {
   return list;
 };
 
+// r186 accounts for the public handle on first use, even if range validation
+// fails. A release only unmaps it. Disposal ends this renderer's entry.
+function trackReadback(info, target) {
+  if (!target?.isReadbackBuffer || !info.createReadbackBuffer || info.memoryMap.has(target)) return;
+  info.createReadbackBuffer(target);
+  const owner = new WeakRef(info), entry = info.memoryMap.get(target);
+  function dispose() {
+    target.removeEventListener('dispose', dispose);
+    const current = owner.deref();
+    if (current?.memoryMap.get(target) === entry) current.destroyReadbackBuffer(target);
+  }
+  target.addEventListener('dispose', dispose);
+}
+
 function createThreeCompute(renderer, three) {
   if (three.REVISION !== '186' || typeof three.WGSLNodeBuilder !== 'function' || !renderer._nodes?.nodeFrame?.updateNode)
     fail('SOURCE', 'Supply the pinned r186 three/webgpu namespace for TSL compute');
@@ -54,7 +68,8 @@ function createThreeCompute(renderer, three) {
   const gpu = createGpuCompute(device, {signal: renderer._targetLifetime.signal,
     onReadbackChange(count, bytes) {
       const memory = renderer.info.memory;
-      if (!memory || renderer._disposed) return;
+      // Standalone adapters without r186 Info expose physical totals only.
+      if (!memory || renderer._disposed || renderer.info.createReadbackBuffer) return;
       memory.total += bytes - memory.readbackBuffersSize;
       memory.readbackBuffers = count; memory.readbackBuffersSize = bytes;
     }});
@@ -969,27 +984,6 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
     if (!renderer.isWebGPURenderer) fail('ROUTE', 'TSL compute requires the WebGPU renderer surface');
     if (renderer._deferredError) { const error = renderer._deferredError; renderer._deferredError = null; throw error; }
   }
-  function createTurn() {
-    return {pending: null, submit(issue, awaitSubmission = false) {
-      if (!this.pending) {
-        const result = issue();
-        if (awaitSubmission && result?.then) {
-          this.pending = Promise.resolve(result); this.pending.catch(() => {});
-        }
-        return result;
-      }
-      let resolve, reject;
-      const result = new Promise((a, b) => { resolve = a; reject = b; });
-      // Completion can include a readback map or GPU fence. Only readiness
-      // before submission belongs to the turn's ordering chain.
-      this.pending = this.pending.then(() => {
-        const value = issue(); resolve(value);
-        return awaitSubmission ? value : undefined;
-      });
-      this.pending.catch(reject);
-      return result;
-    }};
-  }
   function submit(renderer, issue, awaitSubmission = false, animationBarrier = false) {
     check(renderer);
     if (renderer._computeTurn) return renderer._computeTurn.submit(issue, awaitSubmission);
@@ -1000,6 +994,18 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
     // capture failure, not an accepted texture version with a rejected promise.
     renderer._enqueue({transfer: true, awaitSubmission, animationBarrier, issue, resolve, reject});
     return pending;
+  }
+  // r186 calls the public compute method and ignores its return value. Wait
+  // for the actual submission it made, without joining later renderer work.
+  function dispatch(renderer, nodes, dispatchSize) {
+    const previous = computeCompletions.get(renderer), completion = {};
+    computeCompletions.set(renderer, completion);
+    try { renderer.compute(nodes, dispatchSize); }
+    finally {
+      if (previous) computeCompletions.set(renderer, previous);
+      else computeCompletions.delete(renderer);
+    }
+    return completion.pending;
   }
   return class WebGPURenderer extends Base {
     constructor(...args) {
@@ -1037,7 +1043,7 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
         // query and its layout query only while this exact owner answers it.
         Object.defineProperty(getTextureSampleData, Symbol.for('f3d.nativeSampleData'), {value: true});
         this._backend.utils.getTextureSampleData = getTextureSampleData;
-        this._backend.hasFeature = name => this.hasFeature(name);
+        this._backend.hasFeature ??= name => this.hasFeature(name);
         // Match the pinned WebGPU backend's depth comparison compatibility
         // policy. TextureNode retains its source shader fallback on Android.
         const textureCompare = typeof navigator === 'undefined' || !/Android/.test(navigator.userAgent);
@@ -1144,44 +1150,24 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
     compute(nodes, dispatchSize = null) {
       if (this._isDeviceLost === true) return;
       check(this);
+      if (!this._initialized) {
+        (THREE.warn ?? (message => console.warn('THREE.' + message)))(
+          'Renderer: ".compute()" called before the backend is initialized. Try using ".computeAsync()" instead.');
+        return this.computeAsync(nodes, dispatchSize);
+      }
       assertThreeNativeComputeOutsideCapture(this);
-      const initialized = this._initialized, completion = computeCompletions.get(this);
-      const run = () => owner(this).compute(nodes, dispatchSize, (issue, asynchronous) => submit(this, issue, asynchronous, true),
+      const completion = computeCompletions.get(this);
+      const result = owner(this).compute(nodes, dispatchSize, (issue, asynchronous) => submit(this, issue, asynchronous, true),
         () => this._computeTurn ? !!this._computeTurn.pending : !!(this._drain || this._preparing));
-      const result = this._initialized ? run() : submit(this, () => {
-        // Nested onInit/before/after compute calls belong to this submit slot,
-        // ahead of requests already queued after the pre-initialization call.
-        const previous = this._computeTurn, turn = this._computeTurn = createTurn();
-        try {
-          const value = run(); value?.catch(() => {});
-          return turn.pending ? turn.pending.then(() => value) : value;
-        } catch (error) {
-          // Earlier queue writes and nested calls keep their reserved positions
-          // even though a source callback abandons its parent compute encoder.
-          if (turn.pending) return turn.pending.then(() => { throw error; }, () => { throw error; });
-          throw error;
-        } finally { this._computeTurn = previous; }
-      }, true, true);
       if (completion) completion.pending = result;
       result?.catch(error => { this._deferredError ??= error; });
-      // The initialized source API is synchronous even when F3D must wait for
-      // an earlier render. Only the pre-init source call returns a Promise.
-      return initialized ? undefined : result;
     }
     async computeAsync(nodes, dispatchSize = null) {
-      // Keep the public override call while observing its exact internal
-      // submission. Waiting for the whole renderer FIFO would also join later
-      // unrelated work. Restore the observer before yielding, including across
-      // nested computeAsync calls made by source initialization/update hooks.
-      const previous = computeCompletions.get(this), completion = {};
-      computeCompletions.set(this, completion);
-      let result;
-      try { result = this.compute(nodes, dispatchSize); }
-      finally {
-        if (previous) computeCompletions.set(this, previous);
-        else computeCompletions.delete(this);
-      }
-      await (result === undefined ? completion.pending : result);
+      // Join the same initialization boundary as renderAsync. Reserving a
+      // slot sooner lets a later kernel overwrite an earlier draw's input.
+      if (!this._initialized) await this.init();
+      const pending = dispatch(this, nodes, dispatchSize);
+      if (pending) await pending;
     }
     async compileComputeAsync(nodes, onProgress = null) {
       if (this._isDeviceLost === true) return;
@@ -1191,8 +1177,8 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       assertThreeNativeComputeOutsideCapture(this, null, null, null, false);
       check(this);
       if (onProgress !== null && typeof onProgress !== 'function') fail('OPTIONS', 'onProgress must be a function');
-      if (!this._initialized) return submit(this, () => owner(this).compile(nodes, onProgress), true);
-      // The first iteration and onInit run before the public call returns.
+      if (!this._initialized) await this.init();
+      // Once initialized, the first iteration and onInit run synchronously.
       // Queue only the binding and upload work behind earlier submissions.
       let enter;
       const turn = new Promise(resolve => { enter = resolve; });
@@ -1219,11 +1205,22 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
     }
     async getArrayBufferAsync(attribute, target = null, offset = 0, count = -1) {
       check(this);
+      trackReadback(this.info, target);
+      if (offset % 4 !== 0 || count > 0 && count % 4 !== 0)
+        throw new Error('THREE.Renderer: "getArrayBufferAsync()" offset and count must be a multiple of 4.');
+      // The standalone compute adapter has no renderer backend. In a complete
+      // renderer an override can satisfy the read without mapping any handle.
+      if (this._backend?.isF3DBackend) return await this.backend.getArrayBufferAsync(attribute, target, offset, count);
+      return this._readStorageBuffer(attribute, target, offset, count);
+    }
+    async _readStorageBuffer(attribute, target, offset, count) {
+      check(this);
       // Reserve source ReadbackBuffer state at the public call, even when an
       // earlier render/compile has delayed this copy's FIFO submission slot.
       const request = captureGpuReadback(target, offset, count);
       let success = false;
       try {
+        if (!this._initialized) await this.init();
         const result = await submit(this, () => owner(this).read(attribute, request));
         success = true; return result;
       } finally { request.finish(success); }

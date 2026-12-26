@@ -129,6 +129,63 @@ test('instance sphere prefix preserves H5 rows, public identities and earlier es
     assert.deepEqual(run(api),run(reference),mode);
   }
 });
+test('instanced picking skips only witnessed misses and resumes before any hit or user access',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+  const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
+  if(!wasm.f3d_instance_ray_prefix)return t.skip('older runtime package');
+  await wasm.default({module_or_path:fs.readFileSync(path.join(pkg,'f3d_runtime_bg.wasm'))});
+  const {api}=await fixture(true,{rustInstanceBounds:true,rustInstanceRaycast:true,
+    enabledKernels:new Set(['geometryBounds','matrixMultiplication'])});
+  api.installRustInstanceBounds(wasm);
+  function run(T,mode){
+    const geometry=new T.BufferGeometry();
+    geometry.setAttribute('position',new T.Float32BufferAttribute([-1,-1,0,1,-1,0,0,1,0],3));
+    geometry.setAttribute('uv',new T.Float32BufferAttribute([0,0,1,0,.5,1],2));
+    const mesh=new T.InstancedMesh(geometry,new T.MeshBasicMaterial({side:2}),8);
+    const caster=new T.Raycaster(new T.Vector3(0,0,5),new T.Vector3(0,0,-1));
+    const rows=mesh.instanceMatrix.array,trace=[];
+    for(let i=0;i<mesh.count;i++){
+      rows[16*i]=i%2?-1:1;
+      rows[16*i+12]=i===0?-30:i<6||mode==='miss'?30:0;
+    }
+    mesh.visible=false;
+    mesh.computeBoundingSphere();
+    const original=T.Mesh.prototype.raycast;
+    let world;
+    T.Mesh.prototype.raycast=function(...args){world=this.matrixWorld;return original.apply(this,args);};
+    try{caster.intersectObject(mesh);}finally{T.Mesh.prototype.raycast=original;}
+    if(mode==='changed')rows[2*16+12]=0;
+    if(mode==='accessor'){
+      const origin=caster.ray.origin;
+      Object.defineProperty(caster.ray,'origin',{get(){trace.push(world.elements[12]);return origin;}});
+    }
+    if(mode==='callback'||mode==='throw'){
+      const read=mesh.getMatrixAt;
+      mesh.getMatrixAt=function(i,matrix){
+        trace.push([i,matrix.elements[12],world.elements[12]]);
+        if(i===3){
+          if(mode==='throw')throw Error('at 3');
+          rows[4*16+12]=0;
+        }
+        return read.call(this,i,matrix);
+      };
+    }
+    const target=[];
+    if(mode==='mutate-on-hit')target.push=function(hit){
+      trace.push([hit.instanceId,world.elements[12]]);rows[7*16+12]=30;
+      return Array.prototype.push.call(this,hit);
+    };
+    if(mode==='throw')assert.throws(()=>caster.intersectObject(mesh,false,target),/at 3/);
+    else caster.intersectObject(mesh,false,target);
+    if(T===api)assert.equal(api.diagnostics(mesh).rustRayMisses??0,
+      mode==='miss'?6:mode==='ties'||mode==='mutate-on-hit'?4:0,mode);
+    return [trace,world.toArray(),target.map(h=>[h.object===mesh,h.instanceId,h.faceIndex,h.distance,
+      h.point.toArray(),h.uv.toArray(),h.face.normal.toArray()])];
+  }
+  for(const mode of ['ties','miss','changed','mutate-on-hit','accessor','callback','throw'])
+    assert.deepEqual(run(api,mode),run(reference,mode),mode);
+});
 const same=(actual,expected)=>{
   assert.equal(actual.length,expected.length);
   for(let i=0;i<actual.length;i++)assert.ok(Object.is(actual[i],expected[i]),'component '+i+': '+actual[i]+' != '+expected[i]);

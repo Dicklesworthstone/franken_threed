@@ -1621,7 +1621,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
   if (resolvedPreset.isParity && options.hizCulling === true) {
     throw new RangeError("F3D_HIZ_CULL_PRESET: hizCulling requires a non-parity visualPreset");
   }
-  let rustDevice = false, rustEuler = false, rustInstanceBounds = false, rustActionSamples = false;
+  let rustDevice = false, rustEuler = false, rustInstanceBounds = false, rustInstanceRaycast = false, rustActionSamples = false;
   if (options.specializeRustCore) {
     // Check our own binary before publication without evaluating the binding.
     // The renderer still checks the actual JS ABI at lazy initialization.
@@ -1637,6 +1637,9 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         rustInstanceBounds = Boolean(options.specializeNumeric) &&
           (!enabledLibraryKernels || enabledLibraryKernels.has("instanceBounds")) &&
           exports.some(e => e.kind === "function" && e.name === "f3d_instance_sphere_prefix");
+        rustInstanceRaycast = rustInstanceBounds &&
+          (!enabledLibraryKernels || enabledLibraryKernels.has("instanceRaycast")) &&
+          exports.some(e => e.kind === "function" && e.name === "f3d_instance_ray_prefix");
       } catch (cause) {
         const binary = fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustWasmPackage.moduleUrl));
         throw new Error(`RUST_CORE_WASM_INVALID: ${binary} failed WebAssembly validation on the build host`, {cause});
@@ -1681,7 +1684,7 @@ export async function buildApplication(entryPath, outDir, options = {}) {
       pretranslatedShaders, fixedMaterials,
       postprocessingTransforms: rendererRoute.postprocessingTransforms,
       gpuComputationTransforms: rendererRoute.gpuComputationTransforms,
-      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl, rustDevice, rustInstanceBounds, rustActionSamples} : {}),
+      ...(integrateRustCore ? {rustCoreModuleUrl: rustWasmPackage.moduleUrl, rustDevice, rustInstanceBounds, rustInstanceRaycast, rustActionSamples} : {}),
       visualPreset: resolvedPreset.name,
       forwardStudio,
       surfaceLighting: Boolean(surfaceLighting),
@@ -1846,6 +1849,12 @@ export async function buildApplication(entryPath, outDir, options = {}) {
         m => m.compiledMethods?.includes("InstancedMesh.computeBoundingSphere")) ? {instanceBounds: {
           initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-math",
           operation: "ordered-instance-sphere-prefix", fallback: "retained-js", accelerationClaim: false,
+        }} : {}),
+      ...(integrateRustCore && rustInstanceRaycast && kernels?.geometryBounds?.modules.some(
+        m => m.compiledMethods?.includes("InstancedMesh.raycast")) ? {instanceRaycast: {
+          initialization: "renderer-init", implementationOwner: "rust-wasm-f3d-math",
+          operation: "ordered-instance-sphere-miss-prefix", hitTesting: "retained-js",
+          fallback: "retained-js", accelerationClaim: false,
         }} : {}),
       ...(integrateRustCore && cubes?.compiledBallLoops > 0 &&
         cubes.modules.some(m => m.compiledBallBatch) ? {marchingCubesFields: {
@@ -2568,7 +2577,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     "quaternionFlat",
   ]);
   let constructedNormals = false, indirectTransforms = false, instanceTranslation = false;
-  let boxScan = false, radiusScan = false, instanceMesh = false;
+  let boxScan = false, radiusScan = false, instanceMesh = false, rayScan = false;
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -2615,7 +2624,8 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     const checkTransforms = !control && !indirectTransforms && !enabled.has("geometryTransforms") &&
       /[gG]eometry/.test(source) &&
       /\b(?:rotate[XYZ]|translate|scale|lookAt)\b/.test(source);
-    if (!checkBounds && !checkNormals && !checkTransforms) continue;
+    const checkPicking = !rayScan && /\bintersectObjects?\b/.test(source);
+    if (!checkBounds && !checkNormals && !checkTransforms && !checkPicking) continue;
     let ast;
     try { ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" }); }
     catch { continue; }
@@ -2660,8 +2670,8 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
         }
         if (method === "setFromBufferAttribute" || method === "setFromObject" || method === "expandByObject") boxScan = true;
         // r186 frustum and ray tests lazily populate missing geometry spheres.
-        if (method === "intersectObject" || method === "intersectObjects" ||
-            method === "intersectsObject" || method === "intersectsFrustum") radiusScan = true;
+        if (method === "intersectObject" || method === "intersectObjects") rayScan = radiusScan = true;
+        if (method === "intersectsObject" || method === "intersectsFrustum") radiusScan = true;
         if (method === "center" && !args.length) {
           boxScan = true;
           enabled.add("geometryTransforms");
@@ -2682,10 +2692,15 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     enabled.add("eulerUpdates");
     enabled.add("eulerWitnessesOnly");
   }
-  if (instanceMesh && enabled.has("geometryBounds")) enabled.add("instanceBounds");
   if ((boxScan || radiusScan) && !enabled.has("geometryBounds")) {
     enabled.add("geometryBounds");
     enabled.add(radiusScan ? "ordinaryRadiusOnly" : "boxBoundsOnly");
+  }
+  // InstancedMesh.raycast and Frustum.intersectsObject both populate a
+  // missing instance sphere, even without an explicit computeBoundingSphere.
+  if (instanceMesh && enabled.has("geometryBounds") && !enabled.has("boxBoundsOnly")) {
+    enabled.add("instanceBounds");
+    if (rayScan) enabled.add("instanceRaycast");
   }
   if (constructedNormals && !enabled.has("geometryNormals")) {
     enabled.add("geometryNormals");

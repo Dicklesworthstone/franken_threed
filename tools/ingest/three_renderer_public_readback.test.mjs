@@ -50,6 +50,66 @@ function payload(format, pixels = 12, seed = 7) {
   return output;
 }
 
+test('WebGL startup preloads one target generation before the first ordered copy', async t => {
+  const f = fixture(t, {gl: true}), {r} = f;
+  const a = target(['rgba8unorm'], true), b = target(['rgba8unorm'], true);
+  const version = a.texture.version;
+  assert.equal(r.initRenderTarget(a), undefined);
+  r.initRenderTarget(a);
+  assert.equal(r.info.memory.textures, 1);
+  assert.equal(r.info.f3d.pendingTransfers, 1);
+  r.initRenderTarget(b);
+  assert.equal(r.info.memory.textures, 2);
+  assert.equal(a.texture.version, version);
+  assert.equal(r._targets.allocatedBytes, 0);
+  assert.equal(r.getRenderTarget(), null);
+  const data = payload('rgba8unorm'), out = new Uint8Array(data.length);
+  const write = r.writeRenderTargetPixelsAsync(a, data, {flipY: true});
+  assert.equal(r.copyTextureToTexture(a.texture, b.texture), undefined);
+  const read = r.readRenderTargetPixelsAsync(b, 0, 0, 4, 3, out);
+  await f.ready(); await write;
+  assert.equal(await read, out);
+  assert.deepEqual(out, data);
+  const storage = r._targets.capture(a).storage;
+  assert.ok(storage);
+  a.texture.dispose();
+  assert.equal(r.info.memory.textures, 2);
+  assert.deepEqual(await r.readRenderTargetPixelsAsync(a, 0, 0, 4, 3, new Uint8Array(data.length)), data);
+  r.initRenderTarget(a);
+  assert.equal(r._targets.capture(a).storage, storage);
+  a.dispose(); b.dispose();
+  assert.equal(r.info.memory.textures, 0);
+});
+
+test('WebGL startup disposal retires only the pending preload and permits immediate reuse', async t => {
+  const f = fixture(t, {gl: true, maxTransfers: 1}), {r} = f;
+  const a = target(['rgba8unorm', 'rgba8unorm'], true);
+  r.initRenderTarget(a);
+  const old = r._targets.capture(a);
+  assert.equal(r.info.memory.textures, 2);
+  a.setSize(2, 2);
+  assert.equal(r.info.memory.textures, 0);
+  r.initRenderTarget(a);
+  await f.ready(); await f.drain(); await r.waitForGPU();
+  assert.equal(old.storage, null);
+  assert.ok(r._targets.capture(a).storage);
+  assert.equal(r.info.memory.textures, 2);
+  a.dispose();
+  r.setRenderTarget(a); r.initRenderTarget(a);
+  assert.equal(r.info.memory.textures, 2);
+  r.setRenderTarget(null); a.dispose();
+  assert.equal(r.info.memory.textures, 0);
+});
+
+test('WebGL startup preload reports a device allocation failure even without a following draw', async t => {
+  const f = fixture(t, {gl: true}), {r} = f;
+  r.initRenderTarget(target(['rgba8unorm'], true));
+  f.device.createTexture = () => { throw Error('preload allocation failed'); };
+  await f.ready(); await f.drain();
+  await assert.rejects(r.waitForGPU(), /preload allocation failed/);
+  assert.equal(r.info.f3d.pendingTransfers, 0);
+});
+
 function mipTarget(width, height, gl = true) {
   const result = new (gl ? T.WebGLRenderTarget : T.RenderTarget)(width, height, textureOptions);
   result.texture.mipmaps = Array.from({length: 1 + Math.floor(Math.log2(Math.max(width, height)))}, () => ({}));
@@ -197,6 +257,83 @@ test('WebGL destination mip copies preserve empty default source tails while exp
     new T.Box2(new T.Vector2(), new T.Vector2(4, 1)), null, 1, 1);
   assert.equal(f.copies.length, 1); assert.equal(f.copies[0].source.mipLevel, 1); assert.equal(f.copies[0].destination.mipLevel, 1);
   assert.deepEqual(f.copies[0].size, {width: 4, height: 1, depthOrArrayLayers: 1});
+});
+
+test('public readbacks forward the selected texture to the current backend and utility', async t => {
+  const f = fixture(t), r = f.r, b = r.backend, src = target(['rgba8unorm', 'rgba8unorm']);
+  await f.ready();
+  const data = payload('rgba8unorm');
+  await r.writeRenderTargetPixelsAsync(src, data, {colorIndex: 1});
+  const copy = b.copyTextureToBuffer, util = b.textureUtils, issue = util.copyTextureToBuffer;
+  const args = [src.textures[1], 0, 0, 4, 3, 0], calls = [];
+  b.copyTextureToBuffer = function (...a) {
+    assert.equal(this, b); calls.push(['backend', ...a]); return copy.apply(this, a);
+  };
+  util.copyTextureToBuffer = function (...a) {
+    assert.equal(this.backend, b); calls.push(['utility', ...a]); return issue.apply(this, a);
+  };
+  const result = r.readRenderTargetPixelsAsync(src, 0, 0, 4, 3, 1);
+  assert.deepEqual(calls, [['backend', ...args], ['utility', ...args]]);
+  assert.deepEqual(await result, sourceRows(data, 3));
+  assert.deepEqual(await b.copyTextureToBuffer(...args), sourceRows(data, 3));
+  const failure = new Error('cancel from backend');
+  b.copyTextureToBuffer = () => { throw failure; };
+  await assert.rejects(r.readRenderTargetPixelsAsync(src, 0, 0, 4, 3), error => error === failure);
+  assert.equal(f.reads.length, 2);
+});
+
+test('direct framebuffer readback borrows submitted pixels and never creates a replacement', async t => {
+  const f = fixture(t), r = f.r, src = target(['rgba8unorm']), fb = new T.FramebufferTexture(4, 3);
+  const data = payload('rgba8unorm'), read = () => r.backend.copyTextureToBuffer(fb, 0, 0, 4, 3, 0);
+  t.after(() => { fb.dispose(); src.dispose(); });
+  await f.ready();
+  await r.writeRenderTargetPixelsAsync(src, data);
+  r.setRenderTarget(src); r.copyFramebufferToTexture(fb); r.setRenderTarget(null);
+  assert.deepEqual(await read(), sourceRows(data, 3));
+  const count = f.calls.textures.length;
+  fb.needsUpdate = true;
+  assert.deepEqual(await read(), sourceRows(data, 3));
+  f.controls.mapping = deferred();
+  const issued = read();
+  assert.equal(f.reads.length, 3);
+  fb.dispose();
+  f.controls.mapping.resolve();
+  assert.deepEqual(await issued, sourceRows(data, 3));
+  await assert.rejects(read(), {code: 'THREE_FRAMEBUFFER_TEXTURE_STALE'});
+  assert.equal(f.calls.textures.length, count);
+  assert.equal(r.info.f3d.pendingTransfers, 0);
+});
+
+test('a submitted native read returns its own generation after disposal and reuse', async t => {
+  const f = fixture(t), r = f.r, src = target(['rgba8unorm']), before = payload('rgba8unorm');
+  await f.ready(); await r.writeRenderTargetPixelsAsync(src, before);
+  f.controls.mapping = deferred();
+  const read = () => r.readRenderTargetPixelsAsync(src, 0, 0, 4, 3);
+  const issued = read(); issued.catch(() => {});
+  assert.equal(f.reads.length, 1);
+  src.dispose();
+  const count = f.calls.textures.length;
+  await assert.rejects(read(), {code: 'THREE_TARGET_STALE'});
+  assert.equal(f.calls.textures.length, count);
+  const after = payload('rgba8unorm', 12, 19);
+  await r.writeRenderTargetPixelsAsync(src, after);
+  const next = read();
+  f.controls.mapping.resolve();
+  assert.deepEqual(await issued, sourceRows(before, 3));
+  assert.deepEqual(await next, sourceRows(after, 3));
+  assert.equal(r.info.f3d.pendingTransfers, 0);
+});
+
+test('source disposal does not mask a later failure of a submitted native read', async t => {
+  const f = fixture(t), r = f.r, src = target(['rgba8unorm']);
+  await f.ready(); await r.writeRenderTargetPixelsAsync(src, payload('rgba8unorm'));
+  f.controls.completion = deferred();
+  const failure = new Error('late native copy failure');
+  const rejected = assert.rejects(r.readRenderTargetPixelsAsync(src, 0, 0, 4, 3), error => error === failure);
+  src.dispose();
+  f.controls.completion.reject(failure);
+  await rejected;
+  assert.equal(r.info.f3d.pendingTransfers, 0);
 });
 
 test('native public readback reads all six source cube faces and defaults to +X', async t => {

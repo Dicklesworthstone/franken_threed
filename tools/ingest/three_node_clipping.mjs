@@ -1,12 +1,88 @@
 /** Native ClippingGroup projection. The source NodeMaterial/ClippingNode owns
- * all shader equations; this adapter supplies the projected plane arrays that
- * the private r186 ClippingContext normally records during scene traversal.
- * Project before draw callbacks, and retain those values for an accepted render.
+ * all shader equations. Dispatchers see stable live contexts. Accepted draws
+ * retain the projected values selected at their own call boundary.
  */
-const contextOwners = new WeakMap(), snapshotSources = new WeakMap();
-let contextSerial = 0;
-const contextState = () => ({id: contextSerial++, version: 0, cacheKey: '', parentVersion: null,
-  clipIntersection: null, unionPlanes: [], intersectionPlanes: []});
+const contextOwners = new WeakMap(), snapshotSources = new WeakMap(), types = new WeakMap();
+
+// ClippingContext is private in three.webgpu.js. Use the application's actual
+// math classes and keep its context IDs and shared projection scratch local.
+function createRoot(three) {
+  if (types.has(three)) return new (types.get(three))();
+  let nextId = 0;
+  const plane = new three.Plane();
+  class ClippingContext {
+    constructor(parent = null) {
+      this.id = nextId++;
+      this.version = 0;
+      this.clipIntersection = null;
+      this.cacheKey = '';
+      this.shadowPass = parent?.shadowPass ?? false;
+      this.viewMatrix = parent?.viewMatrix ?? new three.Matrix4();
+      this.viewNormalMatrix = parent?.viewNormalMatrix ?? new three.Matrix3();
+      this.clippingGroupContexts = parent?.clippingGroupContexts ?? new WeakMap();
+      this.intersectionPlanes = [];
+      this.unionPlanes = [];
+      this.parentVersion = null;
+    }
+    get unionClippingCount() { return this.unionPlanes.length; }
+    updateGlobal(scene, camera, shadow = scene.overrideMaterial !== null && scene.overrideMaterial.isShadowPassMaterial) {
+      this.shadowPass = shadow;
+      this.viewMatrix.copy(camera.matrixWorldInverse);
+      this.viewNormalMatrix.getNormalMatrix(this.viewMatrix);
+    }
+    projectPlanes(source, destination, offset) {
+      for (let i = 0, n = source.length; i < n; i++) {
+        plane.copy(source[i]).applyMatrix4(this.viewMatrix, this.viewNormalMatrix);
+        const point = destination[offset + i];
+        point.x = -plane.normal.x; point.y = -plane.normal.y; point.z = -plane.normal.z; point.w = plane.constant;
+      }
+    }
+    getGroupContext(group) {
+      if (this.shadowPass && !group.clipShadows) return this;
+      let context = this.clippingGroupContexts.get(group);
+      if (!context) this.clippingGroupContexts.set(group, context = new ClippingContext(this));
+      context.update(this, group);
+      return context;
+    }
+    update(parent, group) {
+      if (this.parentVersion !== parent.version) {
+        this.unionPlanes = Array.from(parent.unionPlanes);
+        this.intersectionPlanes = Array.from(parent.intersectionPlanes);
+        this.parentVersion = parent.version;
+      }
+      if (this.clipIntersection !== group.clipIntersection) {
+        this.clipIntersection = group.clipIntersection;
+        const other = this.clipIntersection ? 'unionPlanes' : 'intersectionPlanes';
+        this[other].length = parent[other].length;
+      }
+      const key = this.clipIntersection ? 'intersectionPlanes' : 'unionPlanes';
+      const values = this[key], offset = parent[key].length, source = group.clippingPlanes;
+      const changed = values.length !== offset + source.length;
+      if (changed) {
+        values.length = offset + source.length;
+        for (let i = offset; i < values.length; i++) values[i] = new three.Vector4();
+      }
+      this.projectPlanes(source, values, offset);
+      if (changed) {
+        this.version++;
+        this.cacheKey = `${this.id}:${this.intersectionPlanes.length}:${this.unionPlanes.length}`;
+      }
+    }
+  }
+  types.set(three, ClippingContext);
+  return new ClippingContext();
+}
+
+export function liveThreeNodeClipping(snapshot) {
+  return snapshotSources.get(snapshot) ?? snapshot;
+}
+
+export function snapshotThreeNodeClipping(context) {
+  const value = {cacheKey: context.cacheKey, unionPlanes: context.unionPlanes.map(plane => plane.clone()),
+    intersectionPlanes: context.intersectionPlanes.map(plane => plane.clone())};
+  snapshotSources.set(value, context);
+  return value;
+}
 
 /** Renderer disposal clears source RenderContexts. Already captured snapshots
  * and builders retain their arrays; later ownership starts fresh contexts. */
@@ -19,26 +95,21 @@ export function captureThreeNodeClipping(three, {root, camera, hierarchy, visibi
   renderContext = 'default', fail} = {}) {
   let scopes = contextOwners.get(contextOwner);
   if (!scopes) contextOwners.set(contextOwner, scopes = new Map());
-  let scope = scopes.get(renderContext);
-  if (!scope) scopes.set(renderContext, scope = {root: contextState(), groups: new WeakMap()});
+  let global = scopes.get(renderContext);
+  if (!global) scopes.set(renderContext, global = createRoot(three));
+  global.updateGlobal(root, camera, shadowPass);
   const contexts = new Map(), snapshots = new Map();
   // Source ClippingContext owns stable group IDs and plane arrays per render
   // context. Snapshot those arrays for this accepted call; later projection
   // must not change either queued coefficients or the captured cache key.
   const snapshot = context => {
     let value = snapshots.get(context);
-    if (!value) {
-      snapshots.set(context, value = {cacheKey: context.cacheKey,
-        unionPlanes: context.unionPlanes.map(plane => plane.clone()),
-        intersectionPlanes: context.intersectionPlanes.map(plane => plane.clone())});
-      snapshotSources.set(value, context);
-    }
+    if (!value) snapshots.set(context, value = snapshotThreeNodeClipping(context));
     return value;
   };
-  const normalMatrix = new three.Matrix3().getNormalMatrix(camera.matrixWorldInverse);
-  const plane = new three.Plane(), stack = [{object: root, context: scope.root}];
+  const stack = [{object: root, context: global}];
   let planeCount = 0;
-  if (backgroundMesh) contexts.set(backgroundMesh, snapshot(scope.root));
+  if (backgroundMesh) contexts.set(backgroundMesh, snapshot(global));
   while (stack.length) {
     const item = stack.pop(), object = item.object;
     let context = item.context;
@@ -53,34 +124,7 @@ export function captureThreeNodeClipping(three, {root, camera, hierarchy, visibi
         fail('CLIPPING', 'Native clipping requires source ClippingGroup Plane arrays');
       planeCount += object.clippingPlanes.length;
       if (planeCount > maxPlanes) fail('LIMIT', 'Native clipping exceeds its projected plane budget');
-      const parent = context;
-      context = scope.groups.get(object);
-      if (!context) scope.groups.set(object, context = contextState());
-      if (context.parentVersion !== parent.version) {
-        context.unionPlanes = Array.from(parent.unionPlanes);
-        context.intersectionPlanes = Array.from(parent.intersectionPlanes);
-        context.parentVersion = parent.version;
-      }
-      if (context.clipIntersection !== object.clipIntersection) {
-        context.clipIntersection = object.clipIntersection;
-        const other = object.clipIntersection ? 'unionPlanes' : 'intersectionPlanes';
-        context[other].length = parent[other].length;
-      }
-      const key = object.clipIntersection ? 'intersectionPlanes' : 'unionPlanes';
-      const values = context[key], offset = parent[key].length, count = object.clippingPlanes.length;
-      const changed = values.length !== offset + count;
-      if (changed) {
-        values.length = offset + count;
-        for (let i = 0; i < count; i++) values[offset + i] = new three.Vector4();
-      }
-      for (let i = 0; i < count; i++) {
-        plane.copy(object.clippingPlanes[i]).applyMatrix4(camera.matrixWorldInverse, normalMatrix);
-        values[offset + i].set(-plane.normal.x, -plane.normal.y, -plane.normal.z, plane.constant);
-      }
-      if (changed) {
-        context.version++;
-        context.cacheKey = `${context.id}:${context.intersectionPlanes.length}:${context.unionPlanes.length}`;
-      }
+      context = context.getGroupContext(object);
     }
     contexts.set(object, snapshot(context));
     const children = hierarchy.get(object);
@@ -109,7 +153,7 @@ export function threeNodeClippingCacheKey(context, fail) {
  * relationship private while public captures retain detached plane values. */
 export function threeNodeClippingSource(context) {
   const clipping = context.clippingContext;
-  const source = snapshotSources.get(clipping) ?? clipping;
+  const source = liveThreeNodeClipping(clipping);
   return {unionPlanes: source?.unionPlanes ?? [], intersectionPlanes: source?.intersectionPlanes ?? []};
 }
 

@@ -91,6 +91,30 @@ const deferred = () => {
 };
 const hostTurn = () => new Promise(resolve => setImmediate(resolve));
 
+test('async clears warn once per method, with init only for clearAsync', async t => {
+  const {renderer} = await create(), previous = T.getConsoleFunction(), events = [];
+  t.after(() => renderer.dispose());
+  const init = renderer.init;
+  renderer.init = function () { events.push('init'); return init.call(this); };
+  renderer.clear = (...args) => { events.push(args); return {get then() { assert.fail('clear result observed'); }}; };
+  T.setConsoleFunction((level, message) => {
+    if (level === 'warn') events.push(message.match(/"(clear\w+Async|clearAsync)\(\)"/)?.[1]);
+  });
+  try {
+    for (let i = 0; i < 2; i++) {
+      const full = renderer.clearAsync(false, true, true);
+      const color = renderer.clearColorAsync(), depth = renderer.clearDepthAsync(), stencil = renderer.clearStencilAsync();
+      events.push('returned');
+      await Promise.all([full, color, depth, stencil]);
+    }
+  } finally { T.setConsoleFunction(previous); }
+  const color = [true, false, false], depth = [false, true, false], stencil = [false, false, true];
+  assert.deepEqual(events, [
+    'clearAsync', 'init', 'clearColorAsync', color, 'clearDepthAsync', depth, 'clearStencilAsync', stencil, 'returned', [false, true, true],
+    'init', color, depth, stencil, 'returned', [false, true, true],
+  ]);
+});
+
 test('native renderAsync warns once and dispatches through the public method only after init', async t => {
   const {renderer, acquired} = await create(), {scene, camera} = sceneFixture();
   const events = [], previous = T.getConsoleFunction(), init = renderer.init;
@@ -113,6 +137,27 @@ test('native renderAsync warns once and dispatches through the public method onl
   } finally { T.setConsoleFunction(previous); }
   assert.deepEqual(events, ['warn', 'init', 'returned', 'render', 'init', 'replaced']);
   assert.equal(acquired(), 0);
+});
+
+test('a nested async clear shares its submission and both calls finish ahead of a later upload', async t => {
+  const {renderer, device} = await create(), started = deferred(), upload = deferred(), completed = [];
+  t.after(() => { upload.resolve(); return renderer.dispose(); });
+  await renderer.init();
+  let nested;
+  renderer.render = () => { nested = renderer.clearColorAsync().then(() => completed.push('clear')); };
+  const drawing = renderer.renderAsync().then(() => completed.push('draw'));
+  await renderer.init();
+  const later = new Promise((resolve, reject) => renderer._enqueue({transfer: true, awaitSubmission: true,
+    issue() { started.resolve(); return upload.promise; }, resolve, reject}));
+  await started.promise;
+  renderer.clear = () => {};
+  const ignored = renderer.clearDepthAsync().then(() => completed.push('ignored'));
+  await hostTurn();
+  const submitted = device.submissions.length, finished = completed.slice();
+  upload.resolve();
+  await Promise.all([nested, drawing, ignored, later]);
+  assert.ok(submitted);
+  assert.deepEqual(finished, ['clear', 'draw', 'ignored']);
 });
 
 test('a ready native renderAsync reads the scene and render target on resumption', async t => {
@@ -402,14 +447,17 @@ test('native public Info reset and disposal retain the pinned counters and objec
 
 test('native disposal matches pinned Info, Inspector and target ordering and shares cleanup completion', async t => {
   const {renderer, canvas} = await create(), host = animationHost(canvas);
-  await renderer.setAnimationLoop(() => assert.fail('Disposal must stop the next callback'));
+  const callback = () => assert.fail('Disposal must stop the next callback');
+  await renderer.setAnimationLoop(callback);
   const source = new T.WebGPURenderer({canvas: canvasFixture().canvas}), gates = [deferred(), deferred()], events = [[], []];
   // Execute the actual pinned dispose method. Its private managers and backend
   // are controlled cleanup boundaries; no source GPU initialization is claimed.
   source._initialized = true;
-  for (const name of ['_animation', '_objects', '_geometries', '_pipelines', '_nodes', '_bindings', '_renderLists', '_renderContexts', '_textures'])
+  for (const name of ['_objects', '_geometries', '_pipelines', '_nodes', '_bindings', '_renderLists', '_renderContexts', '_textures'])
     source[name] = {dispose() {}};
-  source.setAnimationLoop = () => {};
+  const {default: SourceAnimation} = await import(pathToFileURL(path.join(root, 'src/renderers/common/Animation.js')));
+  source._animation = new SourceAnimation(source, source._nodes, source.info);
+  await source.setAnimationLoop(callback);
   source.backend = {dispose() { events[0].push('backend'); return gates[0].promise; }};
   const release = renderer._release;
   renderer._release = function (dispose) { release.call(this, dispose); events[1].push('backend'); return gates[1].promise; };
@@ -424,17 +472,22 @@ test('native disposal matches pinned Info, Inspector and target ordering and sha
       assert.equal(value.getRenderTarget(), target); events[index].push('inspector');
     };
     value.setRenderTarget = function (...args) { events[index].push('target'); return select.apply(this, args); };
+    const setLoop = value.setAnimationLoop;
+    value.setAnimationLoop = function (next) { events[index].push('loop'); return setLoop.call(this, next); };
   }
   const original = source.dispose(), completion = renderer.dispose();
   assert.ok(original instanceof Promise); assert.ok(completion instanceof Promise);
   assert.equal(renderer.dispose(), completion);
   assert.deepEqual(events[1], events[0]); assert.deepEqual(events[1], ['info', 'inspector', 'backend']);
-  assert.equal(host.scheduled.size, 0); assert.equal(renderer.getAnimationLoop(), null);
+  assert.equal(host.scheduled.size, 0, 'stop cancels the next frame immediately');
+  assert.equal(source.getAnimationLoop(), callback, 'the public selection survives until backend cleanup');
+  assert.equal(renderer.getAnimationLoop(), source.getAnimationLoop());
   let complete = false; completion.then(() => { complete = true; });
   await hostTurn(); assert.equal(complete, false);
   for (const gate of gates) gate.resolve();
   assert.equal(await original, undefined); assert.equal(await completion, undefined);
-  assert.deepEqual(events[1], events[0]); assert.deepEqual(events[1], ['info', 'inspector', 'backend', 'target']);
+  assert.deepEqual(events[1], events[0]); assert.deepEqual(events[1], ['info', 'inspector', 'backend', 'target', 'loop']);
+  assert.equal(source.getAnimationLoop(), null); assert.equal(renderer.getAnimationLoop(), null);
   assert.equal(renderer.getRenderTarget(), null);
   assert.equal(renderer.getActiveCubeFace(), 0); assert.equal(renderer.getActiveMipmapLevel(), 0);
   assert.equal(renderer.dispose(), completion, 'completed disposal retains its original promise');
@@ -520,7 +573,9 @@ test('synchronous adapter reentry shares one initialization and one owned device
     loadRustCore() { loads++; loading.resolve(); return core.promise; },
   });
   const renderer = new Renderer({canvas: c.canvas}), init = renderer.init();
-  assert.ok(nested, 'the host request starts before init returns');
+  assert.equal(requests, 0, 'r186 awaits the base backend before requesting the adapter');
+  await Promise.resolve();
+  assert.ok(nested, 'the adapter request can reenter init before acquisition settles');
   const results = Promise.allSettled([init, nested]);
   await loading.promise;
   await renderer.dispose();
@@ -930,6 +985,72 @@ function animationHost(canvas) {
     scheduled.delete(id); callback(time);
   }};
 }
+
+test('native animation callbacks own the loop, its contexts and the live next request', async t => {
+  const {renderer, canvas} = await create(), host = animationHost(canvas);
+  t.after(() => renderer.dispose());
+  assert.throws(() => renderer.getAnimationLoop(), TypeError);
+  const inspector = renderer.inspector, begin = inspector.begin, startup = [];
+  inspector.begin = function (...args) {
+    startup.push([renderer.initialized, renderer.getAnimationLoop(), renderer.info.frame]);
+    return begin.apply(this, args);
+  };
+  let owner, next, stale;
+  const frames = [], calls = [], frame = {};
+  const context = {
+    requestAnimationFrame(callback) { next = callback; return 13; },
+    cancelAnimationFrame(id) { calls.push(['cancel', id]); },
+  };
+  function first(...args) {
+    owner = this;
+    assert.equal(this.renderer, renderer);
+    assert.equal(this.info, renderer.info);
+    assert.equal(this.nodes, renderer._nodes);
+    assert.equal(this.getAnimationLoop(), first);
+    assert.equal(this.getContext(), canvas.ownerDocument.defaultView);
+    assert.equal(host.scheduled.has(this._requestId), true);
+    stale = host.scheduled.get(this._requestId);
+    frames.push(args);
+    this.stop();
+    this.setContext(context);
+    this.setAnimationLoop(second);
+    this.start();
+  }
+  function second(...args) { assert.equal(this, owner); frames.push(args); }
+  await renderer.setAnimationLoop(first);
+  inspector.begin = begin;
+  assert.deepEqual(startup, [[false, null, 1]]);
+  host.step(12);
+  assert.equal(renderer.getAnimationLoop(), second);
+  assert.equal(host.scheduled.size, 0);
+  stale(15);
+  next(21, frame);
+  assert.deepEqual(frames, [[12, undefined], [undefined, undefined], [21, frame]]);
+  owner.stop();
+  next(24, frame);
+  assert.equal(frames.length, 3);
+  assert.deepEqual(calls, [['cancel', 13]]);
+});
+
+test('initial Inspector failure cancels the scheduled native tick', async t => {
+  const {renderer, canvas} = await create(), host = animationHost(canvas);
+  t.after(() => renderer.dispose());
+  const failure = new Error('Inspector startup');
+  renderer.inspector.begin = () => { throw failure; };
+  await assert.rejects(renderer.init(), error => error === failure);
+  assert.equal(renderer.initialized, false);
+  assert.equal(host.scheduled.size, 0);
+});
+
+test('routed WebGL animation passes the single r186 timestamp argument', async t => {
+  const c = canvasFixture(), host = animationHost(c.canvas), Renderer = createWebGLRendererClass(T);
+  const renderer = new Renderer({canvas: c.canvas, device: recordingDevice()});
+  t.after(() => renderer.dispose());
+  let observed;
+  renderer.setAnimationLoop(function (...args) { observed = [this, ...args]; });
+  host.step(16);
+  assert.deepEqual(observed, [undefined, 16]);
+});
 
 test('native animation stopped during initialization stays stopped like the pinned source', async t => {
   const gate = deferred(), c = canvasFixture(), device = recordingDevice(), host = animationHost(c.canvas);

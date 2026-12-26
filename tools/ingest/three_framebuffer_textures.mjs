@@ -168,10 +168,13 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       mipLevelCount: entry.shape.mipLevelCount, maxBytes: entry.shape.bytes, label: 'f3d-framebuffer-texture'});
     info?._trackTexture(entry.texture, watches.get(entry.texture), entry.infoSize);
   }
-  function borrow(entry, run, validation) {
+  function borrow(entry, run, validation, read = false) {
     if (entry.borrowed) fail('REENTRY', 'Framebuffer texture is already in use');
-    ensure(entry); entry.borrowed = true;
+    if (!read) ensure(entry);
+    else if (!entry.storage) fail('STALE', 'Framebuffer texture has no submitted allocation');
+    entry.borrowed = true;
     try {
+      if (read) return entry.storage.withTexture(run);
       let result;
       entry.storage.withColorDestination((native, encodeMips) => {
         result = run(native, encodeMips); return result;
@@ -286,6 +289,15 @@ export function createThreeFramebufferTextures({three, device, getFormat, signal
       // A sampled binding can initialize storage before the first copy. A
       // fresh viewport without dimensions changes version on its first draw.
       if (initialize && texture.image?.width != null && texture.image.height != null) ensure(entryOf(texture));
+    },
+    captureReadback(texture) {
+      live();
+      const entry = current.get(texture);
+      if (!entry) fail('STALE', 'Framebuffer texture has no accepted GPU version');
+      const token = lease(entry, {copy: true});
+      return {shape: {...entry.shape, depth: 1}, release: () => api.release(token),
+        validation: () => entry.storage.validation,
+        withTexture(run) { validate(token); return borrow(entry, run, undefined, true); }};
     },
     // Raw copyTextureToTexture endpoints share the exact image written by
     // copyFramebufferToTexture. No sampler or CPU upload participates.

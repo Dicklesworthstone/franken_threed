@@ -38,6 +38,61 @@ const RENDER_ATTACHMENT = 16;
 const COPY_SRC = 1;
 const COPY_DST = 2;
 const TEXTURE_BINDING = 4;
+
+function canvasContext(canvas, owner) {
+  const context = canvas.getContext('webgpu');
+  if (!context || typeof context.configure !== 'function' || typeof context.unconfigure !== 'function' ||
+      typeof context.getCurrentTexture !== 'function') fail('CONTEXT', 'The canvas cannot provide a WebGPU context');
+  owner?.mark?.(canvas);
+  return context;
+}
+
+// A public context can be requested before the first render to a new canvas.
+// Reserve the same exclusive owner as a full target, without acquiring a
+// presentation texture. Only that renderer can subsequently adopt the lease.
+export function getGpuCanvasContext(canvas, owner, configuration) {
+  const existing = owners.get(canvas);
+  if (!owner || existing && existing.owner !== owner)
+    fail('OWNERSHIP', 'The canvas already belongs to a different renderer');
+  if (existing) {
+    if (!existing.context) fail('REENTRANT', 'Canvas context acquisition is already in progress');
+    return existing.context;
+  }
+  const token = {owner, pending: true};
+  owners.set(canvas, token);
+  try {
+    const context = canvasContext(canvas, owner);
+    const options = configuration();
+    if (token.retired) fail('DISPOSED', 'Canvas retired during context acquisition');
+    context.configure(options);
+    if (token.retired) {
+      context.unconfigure();
+      fail('DISPOSED', 'Canvas retired during configuration');
+    }
+    token.context = context;
+    token.configuration = options;
+    return context;
+  } catch (error) {
+    if (owners.get(canvas) === token) owners.delete(canvas);
+    throw error;
+  }
+}
+
+export function releaseGpuCanvasContext(canvas, owner) {
+  const token = owners.get(canvas);
+  if (token?.pending && token.owner === owner) {
+    // A user-supplied canvas may retire itself during getContext/configure.
+    // Keep its reservation until that call returns, preventing a second owner.
+    if (!token.context) { token.retired = true; return; }
+    token.pending = false;
+    token.configuration = null;
+    const context = token.context;
+    token.context = null;
+    try { context.unconfigure(); }
+    finally { owners.delete(canvas); }
+  }
+}
+
 // Owned GL drawing buffers can keep row zero at the bottom through rasterization.
 // Convert to the page's top-down order only at the existing presentation boundary.
 const presentationShader = (glRows, premultiply) => `
@@ -55,14 +110,14 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options))
     fail('OPTIONS', 'Expected canvas options');
   for (const key of Object.keys(options))
-    if (!['format', 'depthFormat', 'sampleCount', 'alphaMode', 'maxBytes', 'width', 'height', 'srgbView', 'toneMappingMode', 'colorSpace', 'preserveDrawingBuffer', 'frameHistory', 'premultiplyPresentation', 'glHistoryRows'].includes(key))
+    if (!['format', 'depthFormat', 'sampleCount', 'alphaMode', 'maxBytes', 'width', 'height', 'srgbView', 'toneMappingMode', 'colorSpace', 'preserveDrawingBuffer', 'frameHistory', 'premultiplyPresentation', 'glHistoryRows', 'contextOwner'].includes(key))
       fail('OPTIONS', `Unknown canvas option: ${key}`);
   const {
     format: canvasFormat = 'bgra8unorm', depthFormat = 'depth24plus', sampleCount = 1,
     alphaMode = 'opaque', maxBytes = 128 * 1024 * 1024,
     width: initialWidth = canvas?.width, height: initialHeight = canvas?.height,
     srgbView = canvasFormat !== 'rgba16float', toneMappingMode = 'standard', preserveDrawingBuffer = false, frameHistory = false,
-    premultiplyPresentation = false, glHistoryRows = false, colorSpace = 'srgb',
+    premultiplyPresentation = false, glHistoryRows = false, colorSpace = 'srgb', contextOwner,
   } = options;
   if (typeof srgbView !== 'boolean') fail('OPTIONS', 'srgbView must be boolean');
   if (typeof preserveDrawingBuffer !== 'boolean') fail('OPTIONS', 'preserveDrawingBuffer must be boolean');
@@ -87,7 +142,9 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   if (premultiplyPresentation && (srgbView || canvasFormat === 'rgba16float' || alphaMode !== 'premultiplied'))
     fail('ALPHA', 'Straight-alpha presentation requires a plain 8-bit view and premultiplied canvas');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) fail('BUDGET', 'Invalid attachment budget');
-  if (!canvas || typeof canvas.getContext !== 'function' || owners.has(canvas))
+  const reserved = owners.get(canvas);
+  if (!canvas || typeof canvas.getContext !== 'function' ||
+      reserved && (!reserved.configuration || reserved.owner !== contextOwner || reserved.configuration.device !== device))
     fail('OWNERSHIP', 'Supply an exclusively owned canvas without another live canvas target');
   if (!device || typeof device.createTexture !== 'function' ||
       typeof device.pushErrorScope !== 'function' || typeof device.popErrorScope !== 'function' ||
@@ -121,7 +178,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   // replacement. Weak keys identify direct drawing-buffer lifetimes without
   // retaining a swapchain texture or view across host turns.
   const presentationTokens = new WeakMap();
-  const retired = new Set(), token = {};
+  const retired = new Set(), token = {owner: contextOwner};
   const stopped = new Promise((_, reject) => { rejectStopped = reject; });
   stopped.catch(() => {});
   const bytes = () => (current?.bytes ?? 0) + [...retired].reduce((n, t) => n + t.bytes, 0);
@@ -202,7 +259,9 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       });
       // A supplied canvas can run application code from either setter.
       // Pop the device scopes before those writes, but keep resize exclusive.
-      canvas.width = w; canvas.height = h;
+      if (version || !reserved || canvas.width !== w || canvas.height !== h) {
+        canvas.width = w; canvas.height = h;
+      }
     } catch (error) { destroy(next); stop(error); throw error; }
     const previous = current;
     current = next; width = w; height = h; version++;
@@ -397,16 +456,18 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   });
   owners.set(canvas, token);
   try {
-    context = canvas.getContext('webgpu');
-    if (!context || typeof context.configure !== 'function' || typeof context.unconfigure !== 'function' ||
-        typeof context.getCurrentTexture !== 'function') fail('CONTEXT', 'The canvas cannot provide a WebGPU context');
+    context = reserved?.context ?? canvasContext(canvas, contextOwner);
+    const prior = reserved?.configuration;
+    const usage = RENDER_ATTACHMENT | COPY_SRC | (contextOwner ? 0 : TEXTURE_BINDING) |
+      (preserveDrawingBuffer || frameHistory ? COPY_DST : 0);
     // Guard native operations just like subsequent resizes and submissions.
     exclusive(() => {
-      checked(() => {
-        configured = true;
-        context.configure({device, format: canvasFormat, usage: RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING | (preserveDrawingBuffer || frameHistory ? COPY_DST : 0),
-          alphaMode, colorSpace, viewFormats: srgbView ? [format] : [], toneMapping: {mode: toneMappingMode}});
-      });
+      configured = true;
+      if (!prior || prior.format !== canvasFormat || prior.alphaMode !== alphaMode || prior.usage !== usage ||
+          prior.colorSpace !== colorSpace || prior.toneMapping.mode !== toneMappingMode || prior.viewFormats[0] !== (srgbView ? format : undefined))
+        checked(() => context.configure({device, format: canvasFormat, usage,
+          alphaMode, colorSpace, viewFormats: srgbView ? [format] : [], toneMapping: {mode: toneMappingMode}}));
+      token.context = context;
       resize(initialWidth, initialHeight);
     });
     if (device.lost && typeof device.lost.then === 'function')

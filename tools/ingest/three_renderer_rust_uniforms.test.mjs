@@ -278,9 +278,11 @@ test(`the browser runtime negotiates before issuing and drains cancelled device 
   await assert.rejects(make({requiredLimits: {maxBufferSize: 2**33 + 1}}).init(), {name: 'OperationError'});
   await assert.rejects(make({requiredLimits: {minUniformBufferOffsetAlignment: 128}}).init(), {name: 'OperationError'});
   assert.equal(requests.length, 0);
-  const first = make(), pending = first.init();
-  assert.equal(first.init(), pending);
-  const cancelled = assert.rejects(pending, {code: 'F3D_RENDERER_DISPOSED'});
+  const first = make(), pending = first.init(), concurrent = first.init();
+  if (family === 'node') assert.notEqual(concurrent, pending, 'r186 async init adopts the shared result');
+  else assert.equal(concurrent, pending);
+  const cancelled = Promise.all([pending, concurrent].map(call =>
+    assert.rejects(call, {code: 'F3D_RENDERER_DISPOSED'})));
   await started.promise;
   const suspended = wasm.pump_turns();
   assert.ok(suspended > before);
@@ -354,6 +356,9 @@ test('GPU callbacks remain live while runtime initialization is pending', async 
   const errors = [], losses = [];
   f.renderer.onError = info => errors.push(info); f.renderer.onDeviceLost = info => losses.push(info);
   const initialized = f.renderer.init();
+  assert.equal(f.renderer.backend.device, null);
+  await Promise.resolve(); // WebGPUBackend awaits the base backend before borrowing the device.
+  assert.equal(typeof resolve, 'function', 'runtime initialization has started');
   assert.equal(typeof f.device.onuncapturederror, 'function');
   const event = {error: new Error('GPU failure during Wasm loading')};
   f.device.onuncapturederror(event); f.device.lose(); await Promise.resolve();
