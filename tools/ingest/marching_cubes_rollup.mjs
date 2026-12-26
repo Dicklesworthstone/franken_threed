@@ -203,12 +203,14 @@ export function marchingCubesRollupPlugin(options={}) {
           if(batch.changed){edits.push(...batch.edits);headers.push(batch.header);}
         }
         if(kernelEnabled('eulerUpdates') && ['Object3D','Euler','Quaternion'].some(name=>code.includes('class '+name))) {
-          const euler=specializeEulerUpdateBase(code,{...sources,runtimeModule:EULER_UPDATES,maxMemoryPages,maxIterations});
+          const euler=specializeEulerUpdateBase(code,{...sources,runtimeModule:EULER_UPDATES,maxMemoryPages,maxIterations,
+            witnessesOnly:enabledKernels?.has('eulerWitnessesOnly')});
           if(euler.report)eulerReports.push({id,...euler.report});
           if(euler.changed){edits.push(...euler.edits);headers.push(euler.header);}
         }
         if(kernelEnabled('instancedMatrixUpdates') && ['InstancedMesh','Matrix4'].some(name=>code.includes('class '+name))) {
-          const instance=specializeInstancedMatrixBase(code,{...sources,runtimeModule:INSTANCE_UPDATES,maxMemoryPages,maxIterations});
+          const instance=specializeInstancedMatrixBase(code,{...sources,runtimeModule:INSTANCE_UPDATES,maxMemoryPages,maxIterations,
+            translationOnly:enabledKernels?.has('instanceTranslationOnly')});
           if(instance.report)instanceReports.push({id,...instance.report});
           if(instance.changed){edits.push(...instance.edits);headers.push(instance.header);}
         }
@@ -218,7 +220,7 @@ export function marchingCubesRollupPlugin(options={}) {
           if(attributes.report)attributeReports.push({id,...attributes.report});
           if(attributes.changed){edits.push(...attributes.edits);headers.push(attributes.header);tail+=attributes.tail;}
         }
-        if(kernelEnabled('eulerUpdates')) {
+        if(kernelEnabled('eulerUpdates') && !enabledKernels?.has('eulerWitnessesOnly')) {
           const eulerLoops=specializeEulerUpdateLoops(code,{runtimeModule:EULER_UPDATES});
           if(eulerLoops.report)eulerReports.push({id,...eulerLoops.report});
           if(eulerLoops.changed){edits.push(...eulerLoops.edits);headers.push(eulerLoops.header);}

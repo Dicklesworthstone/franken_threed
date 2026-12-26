@@ -166,7 +166,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   withFramebufferCopies = null, onBeginRender = null, onGeometry = null, info = null,
   renderLists = null, renderId = renderer?.info?.calls,
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
-  sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [],
+  sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [], pmremBackground = false,
   renderObjectFunction: selectedRenderObject = renderer?.getRenderObjectFunction?.() ?? null,
   preferFixedVisualPipeline = false, fixedLightCapacity = 8, environmentState, webgpuMaps = false,
   selectRoomPanel = null, selectRoomSky = null} = {}) {
@@ -860,7 +860,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     let bytes = 0;
     // Fixed shadows project a separate caster list, including geometry outside
     // this camera. Keep that complete pass on its existing guarded owner.
-    if (!bundles || !renderer || renderer.shadowMap?.enabled === true) {
+    // A PMREM solid background is an isolated mesh without a shadow pass.
+    // Keep its source material selection even when the main view casts shadows.
+    const backgroundOnly = pmremBackground && !projectedLights.size && activeObjects.length === 1;
+    if (!bundles || !renderer || renderer.shadowMap?.enabled === true && !backgroundOnly) {
       rememberFixedAttributes(phases, null, true);
       return {fixedGeometries, bundleGeometries, fixedScene: null, bytes};
     }

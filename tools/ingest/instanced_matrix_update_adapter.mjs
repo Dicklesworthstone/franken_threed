@@ -23,7 +23,10 @@ const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrice
   'decompose','determinantAffine','copy','compose','makeRotationFromQuaternion','updateMatrix','setFromRotationMatrix','setFromQuaternion','set','length'];
 
 export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout){
-  const token=freeze({}),capacity=maxMemoryPages*65536/(layout.stride*8);
+  const token=freeze({});
+  // A translation-only build owns the Wasm at the loop site.
+  if(base64===undefined){apply(set,records,[token,{classes:create(null)}]);return token;}
+  const capacity=maxMemoryPages*65536/(layout.stride*8);
   apply(set,records,[token,{base64,orders,layout,maxRows:capacity-capacity%1,maxSharedRows:maxMemoryPages*512-1,
     maxIndexedRows:maxMemoryPages*256,classes:create(null),attempted:false,kernel:null,workspace:null,staging:null}]);
   return token;
@@ -198,7 +201,7 @@ function counters(mesh){
   return stats;
 }
 export function tryInstancedMatrixLoop(mesh,operand,rotation,scratch,reverse=false,mode='euler',field=null){
-  const record=lookup(owners,mesh);if(!record)return false;
+  const record=lookup(owners,mesh);if(!record?.layout)return false;
   const stats=counters(mesh);
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   if(!eulerUpdatePlatformIntact()||data(host,'Math')!==math||data(math,'cos')!==cos||data(math,'sin')!==sin)

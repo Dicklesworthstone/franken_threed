@@ -31,7 +31,10 @@ export function installRustEulerUpdate(wasm){
 }
 
 export function createEulerUpdateKernel(base64,orders,maxMemoryPages,stride,maxIterations){
-  const token=freeze({}),capacity=(maxMemoryPages*65536-9*8)/(stride*8);
+  const token=freeze({});
+  // Instance-only callers still need source class and callback identities.
+  if(base64===undefined){apply(set,kernels,[token,{classes:create(null)}]);return token;}
+  const capacity=(maxMemoryPages*65536-9*8)/(stride*8);
   apply(set,kernels,[token,{base64,orders,stride,maxIterations,classes:create(null),maxRows:capacity-capacity%1,
     attempted:false,kernel:null,scratch:null}]);
   return token;
@@ -168,7 +171,7 @@ function input(group,bound,plan,scale,start){
   // A direct list has no parent to provide the kernel. Use its first
   // witnessed object and check every row against that same registration.
   const root=lookup(owners,plan.direct?data(children,0):group);
-  if(!root)return null;
+  if(!root?.record.stride)return null;
   const total=count,remaining=total-start;
   count=remaining>root.record.maxRows?root.record.maxRows:remaining;
   const {stride}=root.record;

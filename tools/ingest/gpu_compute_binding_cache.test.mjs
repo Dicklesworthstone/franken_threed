@@ -219,6 +219,38 @@ test('asynchronously prepared pipelines use the same binding cache', async () =>
   assert.equal(calls.groups.length, 1); await owner.whenIdle(); owner.dispose();
 });
 
+test('repeated auto-layout dispatch reuses its shader key but respects edits and eviction', async () => {
+  const {device} = gpu(), owner = createGpuCompute(device, {maxPipelines: 2});
+  const shader = {code: 'stable source'};
+  const first = await owner.prepare(shader);
+  const stringify = JSON.stringify;
+  let repeated = 0;
+  JSON.stringify = function (value, ...rest) {
+    if (value?.[0] === shader.code) repeated++;
+    return stringify(value, ...rest);
+  };
+  try {
+    assert.equal(owner.prepareSync(shader), first);
+    assert.equal(await owner.prepare(shader), first);
+  } finally { JSON.stringify = stringify; }
+  assert.equal(repeated, 0);
+  assert.equal(owner.prepareSync({...shader}), first);
+  shader.entryPoint = 'second';
+  const second = owner.prepareSync(shader);
+  assert.notEqual(second, first);
+  const tuple = JSON.stringify([shader.code, shader.entryPoint, null]);
+  assert.notEqual(owner.prepareSync({code: tuple}), second);
+  shader.code = 'changed source';
+  assert.notEqual(owner.prepareSync(shader), second);
+  const original = {code: 'stable source'};
+  assert.notEqual(owner.prepareSync(original), first);
+  shader.bindGroupLayouts = [{entries: [{binding: 0, visibility: 4, buffer: {type: 'uniform'}}]}];
+  const explicit = owner.prepareSync(shader);
+  shader.bindGroupLayouts[0].entries[0].buffer.type = 'storage';
+  assert.notEqual(owner.prepareSync(shader), explicit);
+  await owner.whenIdle(); owner.dispose();
+});
+
 test('pipeline residency is an LRU cache, not a lifetime shader quota', async () => {
   const {owner, pipeline, a, calls} = setup({maxPipelines: 2});
   owner.dispatch(pipeline, group(a), [1]);
@@ -332,6 +364,26 @@ test('entry order and fresh wrapper identity do not prevent reuse', () => {
   owner.dispatch(pipeline, [{index: 0, entries: entries(a, b).reverse()}], [1]);
   assert.equal(calls.groups.length, 1);
   assert.deepEqual(calls.groups[0].entries.map(entry => entry.binding), [0, 1]); owner.dispose();
+});
+
+test('a warm group reuses its binding key across dispatches and fresh descriptors', () => {
+  const {owner, pipeline, a, b, calls} = setup({maxCachedBindGroups: 1});
+  owner.dispatch(pipeline, group(a, b), [1]);
+  const stringify = JSON.stringify;
+  let rebuilt = 0;
+  JSON.stringify = function (value, ...rest) {
+    if (value?.[0]?.[1] === 'buffer') rebuilt++;
+    return stringify(value, ...rest);
+  };
+  try {
+    owner.dispatch(pipeline, group(a, b), [2]);
+    owner.dispatch(pipeline, [{index: 0, entries: entries(a, b).reverse()}], [3]);
+  } finally { JSON.stringify = stringify; }
+  assert.equal(rebuilt, 0);
+  owner.dispatch(pipeline, group(a, b, 1), [4]);
+  owner.dispatch(pipeline, group(a, b), [5]);
+  assert.equal(calls.groups.length, 3, 'another slot can evict the last group');
+  owner.dispose();
 });
 
 test('binding slots distinguish resource alias partitions', () => {
@@ -541,6 +593,22 @@ test('invalid indirect arguments leave cached bindings and submissions unchanged
   owner.dispatch(pipeline, group(a), [1]);
   assert.throws(() => owner.dispatch(pipeline, group(a), {buffer: a, offset: 8}), {code: 'GPU_COMPUTE_DISPATCH'});
   assert.equal(calls.groups.length, 1); assert.equal(calls.submits.length, 1); owner.dispose();
+});
+
+test('an encoded indirect dispatch retains its buffer without admitting new uses after retirement', () => {
+  const {owner, pipeline, a, aKey, b, calls} = setup();
+  const pending = owner.createDispatchGroup();
+  pending.dispatch(pipeline, group(b), {buffer: a});
+  owner.release(aKey);
+  assert.equal(a.destroyed, false);
+  const uniform = owner.upload(aKey, new Uint32Array([1, 1, 1]), 1, {uniform: true});
+  for (const buffer of [a, uniform])
+    assert.throws(() => owner.dispatch(pipeline, group(b), {buffer}), {code: 'GPU_COMPUTE_DISPATCH'});
+  pending.submit();
+  assert.equal(calls.passes.length, 1);
+  assert.equal(calls.passes[0].indirect.buffer, a);
+  assert.equal(a.destroyed, true);
+  owner.dispose();
 });
 
 test('partial updates preserve untouched bytes while retaining the binding', () => {

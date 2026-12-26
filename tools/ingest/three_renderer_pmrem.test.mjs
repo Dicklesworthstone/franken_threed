@@ -144,6 +144,37 @@ test('native public fromScene renders RoomEnvironment, sigma blur and GGX throug
   assert.equal(renderer.info.f3d.presentedRenders, 1); assert.equal(renderer._nodeCaptureBytes, 0);
 });
 
+test('the native clear preceding a cube capture creates no public scene or camera', async t => {
+  const {renderer} = fixture(t); await renderer.init();
+  const target = new THREE.RenderTarget(16, 16); t.after(() => target.dispose());
+  renderer.setRenderTarget(target);
+  const before = new THREE.Object3D().id;
+  renderer.clear();
+  assert.equal(new THREE.Object3D().id, before + 1);
+  assert.equal(renderer._clearScene.uuid, undefined);
+  assert.equal(renderer._clearCamera.uuid, undefined);
+  await renderer.waitForGPU();
+});
+
+test('the solid cube background selects its source material with shadow mapping enabled', async t => {
+  const {renderer, device} = fixture(t); await renderer.init();
+  renderer.shadowMap.enabled = true;
+  const generator = new PMREMGenerator(renderer), scene = new THREE.Scene();
+  const render = renderer.render.bind(renderer), conversions = [];
+  renderer.render = (root, camera) => {
+    if (root !== generator._backgroundBox) return render(root, camera);
+    const before = new THREE.Material().id;
+    const value = render(root, camera);
+    conversions.push(new THREE.Material().id - before - 1);
+    return value;
+  };
+  const output = generator.fromScene(scene, 0, .1, 100, {size:16});
+  t.after(() => output.dispose());
+  generator.dispose(); await renderer.waitForGPU();
+  assert.deepEqual(conversions, [1]);
+  assert.equal(fixedDraws(device).length, 1);
+});
+
 test('fromScene submits six captured face matrices and preserves its temporary null background', async t => {
   const {renderer, device} = fixture(t); await renderer.init();
   const generator = new PMREMGenerator(renderer), scene = new THREE.Scene();

@@ -172,12 +172,15 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     const old = buffers.get(key), replacement = !old || old.size !== size || old.uniform !== uniform;
     if (old && !replacement && old.array === array && old.version === version) return old.buffer;
     // Validate the complete range list before allocating or issuing any writes.
-    const partial = !replacement && ranges.length > 0;
-    const writes = partial ? ranges.map(({start, count}) => {
+    // Source storage initializes from the whole attribute. A fresh uniform
+    // buffer starts zeroed and receives only the binding's declared ranges.
+    const skip = uniform && ranges === null;
+    const partial = !skip && (uniform || !replacement) && ranges.length > 0;
+    const writes = skip ? [] : partial ? ranges.map(({start, count}) => {
       const offset = start * array.BYTES_PER_ELEMENT, length = count * array.BYTES_PER_ELEMENT;
       if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 0 ||
           !Number.isSafeInteger(offset + length) || offset + length > bytes || offset % 4 || length % 4)
-        fail('RANGE', 'Storage update ranges must be in bounds and aligned to four bytes');
+        fail('RANGE', 'Buffer update ranges must be in bounds and aligned to four bytes');
       return [offset, length];
     }) : [[0, size]];
     let entry = old;
@@ -193,7 +196,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
       if (old) retireBuffer(old);
     }
     const source = new Uint8Array(array.buffer, array.byteOffset, bytes);
-    checked(() => {
+    if (writes.length) checked(() => {
       for (const [offset, length] of writes) {
         if (!length) continue;
         if (length > bytes) {
@@ -234,6 +237,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     const record = bindGroups.get(key);
     if (!record) return;
     bindGroups.delete(key);
+    if (record.slot.last === record) record.slot.last = null;
     for (const buffer of record.buffers) {
       const users = bindingUsers.get(buffer);
       users.delete(key);
@@ -284,28 +288,41 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
         return {binding, resource};
       });
       keys.sort((a, b) => a[0] - b[0]);
-      return {index, entries: captured, resources, key: cacheable ? JSON.stringify(keys) : null};
+      return {index, entries: captured, resources, keys: cacheable ? keys : null};
     });
   }
+  function sameBindings(keys, previous) {
+    if (keys.length !== previous.length) return false;
+    for (let i = 0; i < keys.length; i++) {
+      const a = keys[i], b = previous[i];
+      if (a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2] || a[3] !== b[3] || a[4] !== b[4]) return false;
+    }
+    return true;
+  }
   function resolveGroup(pipeline, snapshot) {
-    const {index, entries, resources} = snapshot;
+    const {index, entries, resources, keys} = snapshot;
+    let layouts = bindingLayouts.get(pipeline);
+    if (!layouts) bindingLayouts.set(pipeline, layouts = new Map());
+    if (!layouts.has(index)) layouts.set(index, {layout: pipeline.getBindGroupLayout(index), last: null});
+    const slot = layouts.get(index);
     // Auto layouts are exclusive to their pipeline, even for identical WGSL
-    // binding declarations. Never share groups across pipeline identities.
-    const key = snapshot.key === null ? null : `${bindingId(pipeline)}/${index}/${snapshot.key}`;
+    // binding declarations. A stable slot can reuse the LRU key after checking
+    // every binding number, kind, native identity, offset and size.
+    const key = keys === null ? null : slot.last && sameBindings(keys, slot.last.keys)
+      ? slot.last.key : `${bindingId(pipeline)}/${index}/${JSON.stringify(keys)}`;
     const existing = key === null ? null : bindGroups.get(key);
     if (existing) {
       bindGroups.delete(key); bindGroups.set(key, existing);
+      slot.last = existing;
       return {index, group: existing.group};
     }
-    let layouts = bindingLayouts.get(pipeline);
-    if (!layouts) bindingLayouts.set(pipeline, layouts = new Map());
-    if (!layouts.has(index)) layouts.set(index, pipeline.getBindGroupLayout(index));
     live();
-    const group = device.createBindGroup({layout: layouts.get(index), entries});
+    const group = device.createBindGroup({layout: slot.layout, entries});
     live();
     if (key !== null) {
       while (bindGroups.size >= maxCachedBindGroups) evictBindings(bindGroups.keys().next().value);
-      bindGroups.set(key, {group, buffers: resources, pipeline});
+      slot.last = {group, buffers: resources, pipeline, slot, key, keys};
+      bindGroups.set(key, slot.last);
       for (const buffer of resources) {
         let users = bindingUsers.get(buffer);
         if (!users) bindingUsers.set(buffer, users = new Set());
@@ -328,6 +345,13 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     return layouts === null ? 'auto' : device.createPipelineLayout({
       bindGroupLayouts: layouts.map(group => device.createBindGroupLayout(group)),
     });
+  }
+  function pipelineKey(code, entryPoint, layouts) {
+    // The default dispatch already has an immutable key, the WGSL string.
+    // Keep '[' reserved for tuple keys, even if arbitrary input is itself
+    // the exact serialization of another pipeline's descriptor.
+    if (layouts === null && entryPoint === 'main' && code[0] !== '[') return code;
+    return JSON.stringify([code, entryPoint, layouts]);
   }
   function touchPipeline(key) {
     const promise = pipelines.get(key);
@@ -354,7 +378,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     if (typeof code !== 'string' || !code.trim() || typeof entryPoint !== 'string' || !entryPoint)
       fail('SHADER', 'Expected WGSL source and an entry point');
     const layouts = captureLayouts(bindGroupLayouts);
-    const key = JSON.stringify([code, entryPoint, layouts]);
+    const key = pipelineKey(code, entryPoint, layouts);
     if (pipelines.has(key)) return touchPipeline(key);
     if (preparing.size >= maxPipelines) fail('BUDGET', 'Unresolved compute pipeline preparations exceed maxPipelines');
     reservePipeline(key);
@@ -395,7 +419,7 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
     if (typeof code !== 'string' || !code.trim() || typeof entryPoint !== 'string' || !entryPoint)
       fail('SHADER', 'Expected WGSL source and an entry point');
     const layouts = captureLayouts(bindGroupLayouts);
-    const key = JSON.stringify([code, entryPoint, layouts]);
+    const key = pipelineKey(code, entryPoint, layouts);
     if (compiled.has(key)) { touchPipeline(key); return compiled.get(key); }
     reservePipeline(key);
     const validations = [];
@@ -477,8 +501,9 @@ export function createGpuCompute(device, {maxBytes = 256 * 1024 * 1024, maxBuffe
             direct = [workgroups[0], workgroups[1] ?? 1, workgroups[2] ?? 1];
           } else {
             const {buffer, offset = 0} = workgroups ?? {};
-            const entry = [...buffers.values()].find(e => e.buffer === buffer && !e.uniform);
-            if (!entry || !Number.isSafeInteger(offset) || offset < 0 || offset % 4 || offset + 12 > entry.bytes)
+            const entry = allocations.get(buffer);
+            if (!entry || entry.retired || entry.uniform ||
+                !Number.isSafeInteger(offset) || offset < 0 || offset % 4 || offset + 12 > entry.bytes)
               fail('DISPATCH', 'Indirect dispatch requires twelve in-bounds bytes of owned storage');
             indirect = Object.freeze({buffer, offset});
           }

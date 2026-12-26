@@ -1001,6 +1001,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           const cell = scopes.get(ast).get(spec.local.name);
           const role = consumerContract?.bindings.get(spec.local.name);
           if (role === "pure-loader") cell.pureLoader = true;
+          if ((role === "SunLight" || role === "SunLightNode") && spec.imported.name === role) cell.sunImport = role;
           cell.consumerSource = consumerKind(role);
           cell.kind |= ctorKind(spec.imported.name ?? spec.imported.value) | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
         } else if (spec.type === "ImportDefaultSpecifier") {
@@ -2087,6 +2088,23 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   ]);
   if (inspectorCanvas && consumerContract.inspectorCompute)
     for (const name of ["compileAsync", "compileComputeAsync", "compute"]) inspectorCanvas.add(name);
+  // Only the direct, source-verified registration consumes the library.
+  // Detaching it, replacing a method or exposing the shadow map stays opaque.
+  function inspectorLightUse(node) {
+    if (!consumerContract.inspectorCompute || node.computed ||
+        (node.property.name !== "library" && node.property.name !== "shadowMap")) return false;
+    const field = parents.get(node), use = parents.get(field);
+    if (field?.type !== "MemberExpression" || field.object !== node || field.computed ||
+        !closedConsumerValue(node.object, WEBGPU)) return false;
+    if (node.property.name === "shadowMap" && field.property.name === "enabled")
+      return use?.type === "AssignmentExpression" && use.operator === "=" && use.left === field &&
+        use.right.type === "Literal" && typeof use.right.value === "boolean";
+    if (node.property.name !== "library" || field.property.name !== "addLight" ||
+        use?.type !== "CallExpression" || use.callee !== field || use.arguments.length !== 2 ||
+        parents.get(use)?.type !== "ExpressionStatement") return false;
+    return use.arguments.every((arg, i) => arg.type === "Identifier" &&
+      binding(arg).sunImport === (i ? "SunLight" : "SunLightNode"));
+  }
   if (inspectorCanvas) inspectorMethods.add("createParameters");
   const inspectorViews = new Set([...inspectorSettings, "isRunning", "isAvailable", "isRendererInspector", "fps", "frames",
     "lastFrame", "currentFrame", "currentContext", "currentRender", "currentCompute", "currentNodes"]);
@@ -2873,6 +2891,15 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         node.type === "Identifier" && ["eval", "Function", "Reflect"].includes(node.name) && !binding(node).local))
       report(node, "controls-contract-reflection");
     if (consumerContract) {
+      if (consumerContract.inspectorCompute && node.type === "Identifier" &&
+          consumerContract.bindings.has(node.name) && binding(node).sunImport) {
+        const use = parents.get(node);
+        if (use?.type !== "ImportSpecifier" &&
+            !(use?.type === "NewExpression" && use.callee === node && binding(node).sunImport === "SunLight") &&
+            !(use?.type === "CallExpression" && use.callee.type === "MemberExpression" &&
+              use.callee.object.type === "MemberExpression" && inspectorLightUse(use.callee.object)))
+          report(node, "opaque-inspector-light-registration");
+      }
       const write = node.type === "AssignmentExpression" ? node.left :
         node.type === "UpdateExpression" || node.type === "UnaryExpression" && node.operator === "delete" ? node.argument : null;
       if (write?.type === "MemberExpression") {
@@ -3077,7 +3104,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     } else if (node.type === "MemberExpression" && kind(node.object) & RESOURCE) {
       const names = staticPropertyNames(node);
       if (!names) report(node, "unresolved-resource-member");
-      else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)))
+      else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)) && !inspectorLightUse(node))
         report(node, "unsupported-inspector-renderer-member");
       else if (kind(node.object) & INSPECTOR_GROUP && !(names.every(name => name === "add" || name === "addColor" || name === "addFolder") &&
           parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
@@ -3480,6 +3507,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
     }
     updateCandidates.push({
       kind: euler ? "euler" : "instanced-matrix", module: moduleUrl,
+      ...(matrix ? {mode: matrix.mode} : {}),
       line: start.line, column: start.column, start: start.offset, end: end.offset,
       inputs: candidate.captures.filter(name => name !== null), writes,
       fallback: euler ? EULER_FALLBACK : INSTANCE_FALLBACK,

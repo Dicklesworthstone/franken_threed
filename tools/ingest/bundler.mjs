@@ -1738,7 +1738,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
     marchingCubes: cubeStages.length > 0,
     rustMarchingCubesFields: cubeStages.includes('batch') || cubeStages.includes('polygonize'),
     rustSkeletonPalettes: includesKernel('skeletonUpdates'),
-    eulerUpdates: includesKernel('eulerUpdates'),
+    eulerUpdates: includesKernel('eulerUpdates') && !options.enabledLibraryKernels?.has('eulerWitnessesOnly'),
     instancedMatrixUpdates: includesKernel('instancedMatrixUpdates'),
   }) : null;
   const publicPeers = new Map();

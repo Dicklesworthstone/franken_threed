@@ -31,18 +31,7 @@ export function instancedMatrixSourceRole(source) {
   return createHash('sha256').update(source).digest('hex')===CORE_HASH?'core':null;
 }
 
-export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource,maxMemoryPages=2048,maxIterations=100000000}={}) {
-  const role=instancedMatrixSourceRole(source),unchanged={changed:false,edits:[],header:''};
-  if(!role)return unchanged;
-  const classes=normalClasses(source),register=fresh(source,'class');
-  if(role==='Matrix4') {
-    const cls=classes.get(role);
-    return {changed:true,header:'import {registerInstancedMatrixClass as '+register+'} from '+JSON.stringify(runtimeModule)+';\n',
-      edits:[{start:cls.end,end:cls.end,text:'\n'+register+'(null,"Matrix4",Matrix4);\n'}]};
-  }
-  if(role!=='core'&&instancedMatrixSourceRole(matrixSource)!=='Matrix4')return unchanged;
-  const matrixText=role==='core'?source:matrixSource;
-  const matrix=(role==='core'?classes:normalClasses(matrixText)).get('Matrix4'),mesh=classes.get('InstancedMesh');
+function compileInstancedRotation(matrix,matrixText,maxMemoryPages,maxIterations) {
   const rotation=normalMethod(matrix,'makeRotationFromEuler'),multiply=normalMethod(matrix,'multiplyMatrices');
   const branch=rotation.body.body.find(node=>node.type==='IfStatement'),orders=[];
   for(let current=branch;current?.type==='IfStatement';current=current.alternate)orders.push(current.test.right.value);
@@ -83,14 +72,28 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
     rotate+'}\n'+product+'}}';
   const artifact=compileNumericKernel(kernelSource,{parameterTypes:['f64[]','f64','f64','f64'],generalControl:true,
     maxMemoryPages,maxIterations,sourceName:'pinned Matrix4.makeRotationFromEuler / multiplyMatrices instanced loop'});
+  return {bytes:artifact.wasm.length,args:JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+','+
+    JSON.stringify(orders)+','+maxMemoryPages+','+JSON.stringify({stride:INSTANCE_MATRIX_STRIDE,coefficients,constants:[...constants]})};
+}
+
+export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource,maxMemoryPages=2048,maxIterations=100000000,translationOnly=false}={}) {
+  const role=instancedMatrixSourceRole(source),unchanged={changed:false,edits:[],header:''};
+  if(!role)return unchanged;
+  const classes=normalClasses(source),register=fresh(source,'class');
+  if(role==='Matrix4') {
+    const cls=classes.get(role);
+    return {changed:true,header:'import {registerInstancedMatrixClass as '+register+'} from '+JSON.stringify(runtimeModule)+';\n',
+      edits:[{start:cls.end,end:cls.end,text:'\n'+register+'(null,"Matrix4",Matrix4);\n'}]};
+  }
+  if(role!=='core'&&instancedMatrixSourceRole(matrixSource)!=='Matrix4')return unchanged;
+  const matrixText=role==='core'?source:matrixSource;
+  const matrix=(role==='core'?classes:normalClasses(matrixText)).get('Matrix4'),mesh=classes.get('InstancedMesh');
+  const kernel=translationOnly?null:compileInstancedRotation(matrix,matrixText,maxMemoryPages,maxIterations);
   const token=fresh(source,'kernel'),create=fresh(source,'create'),owner=fresh(source,'owner'),bind=fresh(source,'bind');
   const constructor=normalMethod(mesh,'constructor'),superCall=constructor.body.body.find(node=>node.expression?.callee?.type==='Super');
   const indexed=[],witness=fresh(source,'data'),registered=role==='core'?[matrix,mesh]:[mesh];
   let scratch='';
   if(role==='core'){
-    // Only the pinned core closes the BatchedMesh / texture class graph.
-    const batch=classes.get('BatchedMesh'),texture=classes.get('DataTexture'),sourceClass=classes.get('TextureSource');
-    registered.push(batch,texture,classes.get('Texture'),sourceClass);
     registered.push(...['Object3D','Euler','Quaternion','Vector3'].map(name=>classes.get(name)));
     // These private temporaries can themselves have escaped through an
     // earlier method override. Capture their actual core-local identities.
@@ -104,6 +107,11 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
     const defaults=normalMethod(matrix,'makeRotationFromQuaternion').body.body[0].argument.arguments;
     scratch=',['+[receiver(matrix,'decompose','set'),receiver(matrix,'decompose','copy'),
       receiver(classes.get('Euler'),'setFromQuaternion','makeRotationFromQuaternion'),defaults[0].name,defaults[2].name].join(',')+']';
+  }
+  if(role==='core'&&!translationOnly){
+    // Only the pinned core closes the BatchedMesh / texture class graph.
+    const batch=classes.get('BatchedMesh'),texture=classes.get('DataTexture'),sourceClass=classes.get('TextureSource');
+    registered.push(batch,texture,classes.get('Texture'),sourceClass);
     const ctor=normalMethod(batch,'constructor').body.body;
     const afterSuper=ctor.find(node=>node.expression?.callee?.type==='Super').end;
     indexed.push({start:afterSuper,end:afterSuper,text:'\n'+owner+'(this,'+token+');\n'});
@@ -118,13 +126,12 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
   return {changed:true,header:'import {createInstancedMatrixKernel as '+create+',registerInstancedMatrixClass as '+register+
     ',registerInstancedMatrixData as '+witness+
     ',registerInstancedMatrixOwner as '+owner+',bindInstancedMatrixClass as '+bind+'} from '+JSON.stringify(runtimeModule)+';\nvar '+token+'='+create+'('+
-    JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+','+JSON.stringify(orders)+','+maxMemoryPages+','+
-    JSON.stringify({stride:INSTANCE_MATRIX_STRIDE,coefficients,constants:[...constants]})+');\n',
+    (kernel?.args??'')+');\n',
     edits:[{start:superCall.end,end:superCall.end,text:'\n'+owner+'(this,'+token+');\n'},
       ...indexed,...registered.map(cls=>({start:cls.end,end:cls.end,text:'\n'+register+'('+token+','+JSON.stringify(cls.id.name)+','+
         cls.id.name+(cls.id.name==='Object3D'?scratch:'')+');\n'})),
       ...(role==='core'?[]:[{start:mesh.end,end:mesh.end,text:'\n'+bind+'('+token+',"Matrix4",Matrix4);\n'}])],
-    report:{kind:'pinned-instanced-matrix-kernel',role,sourceDerived:true,wasmBytes:artifact.wasm.length,bytesPerInstance:INSTANCE_MATRIX_STRIDE*8,
+    report:kernel&&{kind:'pinned-instanced-matrix-kernel',role,sourceDerived:true,wasmBytes:kernel.bytes,bytesPerInstance:INSTANCE_MATRIX_STRIDE*8,
       sharedMatrixLayout:{fixedBytes:128,bytesPerInstance:128},
       ...(role==='core'?{indexedMatrixLayout:{bytesPerInstance:256}}:{}),
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};

@@ -73,12 +73,14 @@ async function fixture(options={},escaped=false,extra=''){
   const entry='\0instance-update-fixture',plugin=marchingCubesRollupPlugin(options);
   let code='import * as T from '+JSON.stringify(path.join(upstream,'build/three.core.js'))+';export {T};\n'+
     'export {instancedMatrixUpdateDiagnostics as diagnostics} from '+JSON.stringify('\0f3d-instanced-matrix-update-adapter')+';\n'+
-    'export {matrixMultiplyDiagnostics as multiplyDiagnostics} from '+JSON.stringify('\0f3d-matrix-multiply-adapter')+';\n'+
+    'export {matrixMultiplyDiagnostics as multiplyDiagnostics} from '+JSON.stringify('\0f3d-matrix-multiply-adapter')+';\n';
+  if(!options.enabledKernels?.has('instanceTranslationOnly'))code+=
     'export function speeds(count){const list=[];for(let i=0;i<count;i++)list.push(new T.Euler((i+1)/107,(i+2)/211,-(i+3)/307,["XYZ","YXZ","ZXY","ZYX","YZX","XZY"][i%6]));return list;}\n'+
     'export function update(instancedMesh,rotationSpeeds,rotationMatrix,instanceMatrix){'+originalLoop+'\ninstancedMesh.instanceMatrix.needsUpdate=true;}\n'+
     'export function shared(mesh,instances,tmpM,currentM){'+sharedLoop+'}\n'+
     'export '+sharedPre.toString()+'\n'+
-    'export function reverse(instances,speeds,turn,temp){'+renamed+'}\nexport '+constructorsSource+extra;
+    'export function reverse(instances,speeds,turn,temp){'+renamed+'}\nexport '+constructorsSource;
+  code+=extra;
   if(escaped)code='export const __f3d_instance_update_try_l\\u006fop=17,__f3d_instance_update_arr\\u0061y=23;\n'+
     code.replaceAll('instancedMesh','__f3d_instance_update_inp\\u0075ts_0');
   const bundle=await rollup({input:entry,plugins:[{name:'instance-update-fixture',resolveId:id=>id===entry?id:null,
@@ -156,7 +158,14 @@ export function translate(mesh,dummy,seeds,time,animation,baseColors,colors,colo
 }`;
 const motionSource=await import('data:text/javascript;base64,'+Buffer.from(motion).toString('base64'));
 let motionFixture;
-const motionApi=()=>motionFixture??=fixture({maxMemoryPages:2},false,motion).then(({api})=>api);
+// Ask for diagnostics only in this fixture. A diagnostic import in an
+// ordinary application deliberately keeps the entire adapter reachable.
+const motionApi=()=>motionFixture??=fixture({maxMemoryPages:2,enabledKernels:new Set([
+  'matrixMultiplication','transformBatches','instancedMatrixUpdates','instanceTranslationOnly','eulerUpdates','eulerWitnessesOnly',
+])},false,motion).then(({api,report})=>{
+  assert.equal(report.compiledModules,0);
+  return api;
+});
 function motionPair(api,count){
   return [[api,api.T],[motionSource,reference]].map(([mod,T])=>{
     const mesh=new T.InstancedMesh(new T.BufferGeometry(),new T.MeshBasicMaterial(),count);

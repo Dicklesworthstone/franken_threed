@@ -742,7 +742,7 @@ export const dispose=()=>renderer.dispose();
 });
 
 test("the pinned Inspector and its caller share the init-aware constructor in the emitted application", async () => {
-  for (const name of ['performance_renderbundle', 'materials_lightmap', 'compute_particles_fluid']) {
+  for (const name of ['performance_renderbundle', 'materials_lightmap', 'compute_particles_fluid', 'skinning_instancing_individual']) {
     const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d-inspector-route-'));
     const entry = path.resolve(upstreamBuild, '../examples/webgpu_' + name + '.html');
     const bundled = name === 'performance_renderbundle';
@@ -765,6 +765,32 @@ test("the pinned Inspector and its caller share the init-aware constructor in th
     if (name === 'compute_particles_fluid') {
       assert.ok(result.emittedFiles.includes('textures/equirectangular/royal_esplanade_2k.hdr.jpg'));
     }
+  }
+});
+
+test("Inspector SunLight registration requires the original imports, shadow helpers and closed receivers", async () => {
+  const file = path.resolve(upstreamBuild, '../examples/webgpu_skinning_instancing_individual.html');
+  const graph = await buildModuleGraph(file);
+  const {entry, contract} = inspectorRendererContract(graph);
+  const html = await fs.promises.readFile(file, 'utf8');
+  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
+  const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+  assert.equal(opaque('renderer.shadowMap.enabled = false;'), false);
+  for (const tail of [
+    'plugin(renderer.library)', 'renderer.library.addLight = plugin', 'plugin(renderer.library.addLight)',
+    'renderer.library.addLight(Other, SunLight)', 'renderer.library.addLight(SunLight, SunLightNode)',
+    'function trap(SunLightNode) { renderer.library.addLight(SunLightNode, SunLight); }',
+    'plugin(SunLightNode)', 'renderer.shadowMap.enabled = plugin()', 'plugin(renderer.shadowMap)',
+    'renderer.shadowMap.render = plugin', 'renderer.backend.device', 'plugin(renderer)',
+  ]) assert.equal(opaque(tail), true, tail);
+  for (const filename of ['SunLight.js', 'SunLightNode.js', 'SunShadowNode.js', 'SunLightShadow.js',
+    'GLTFLoader.js', 'SkeletonUtils.js', 'BufferGeometryUtils.js', 'RoomEnvironment.js']) {
+    const mod = Object.values(graph.modules).find(m => m.id.endsWith('/' + filename));
+    const changed = patch => inspectorRendererContract({...graph, modules: {
+      ...graph.modules, [mod.id]: {...mod, ...patch},
+    }});
+    assert.equal(changed({content_hash: 'modified'}), null, filename);
+    assert.equal(changed({static_imports: mod.static_imports.map(edge => ({...edge, resolved_id: entry.id}))}), null, filename);
   }
 });
 
@@ -2209,7 +2235,7 @@ test('automatic split composer viewports use one renderer frame and keep authore
   assert.equal(result.rendererRoute.decisions[0].route, 'general-webgpu');
   assert.equal(result.rendererRoute.visualFallback, 'authored-postprocessing');
   assert.equal(result.rendererRoute.surfaceEnhancement, 'webgpu-materials');
-  assert.ok(result.chunks.some(c => /glTargetRows:\s*true/.test(fs.readFileSync(path.join(out, c.fileName), 'utf8'))));
+  assert.ok(result.chunks.some(c => /webglComposer:\s*true/.test(fs.readFileSync(path.join(out, c.fileName), 'utf8'))));
 });
 
 test('split composer viewports require one synchronous renderer-owned callback', () => {
@@ -2219,17 +2245,26 @@ test('split composer viewports require one synchronous renderer-owned callback',
     ['function animate(){draw()} r.setAnimationLoop(animate)', true],
     ['requestAnimationFrame(draw)', false],
     ['other.setAnimationLoop(draw)', false],
+    ['r = other; r.setAnimationLoop(draw)', false],
+    ['const retained = draw; r.setAnimationLoop(draw)', false],
+    ['function tick(draw){r.setAnimationLoop(draw)} tick(other)', false],
     ['r.setAnimationLoop(draw); addEventListener("resize", draw)', false],
     ['function tick(){draw()} r.setAnimationLoop(tick); draw()', false],
     ['async function tick(){await delay(); draw()} r.setAnimationLoop(tick)', false],
     ['function tick(r){ r.setAnimationLoop(draw) } tick(other)', false],
   ]) {
-    const code = `const r = new WebGLRenderer(), a = new EffectComposer(r), b = new EffectComposer(r);
+    const code = `let r = new WebGLRenderer(), a = new EffectComposer(r), b = new EffectComposer(r);
       function draw(){r.setViewport(0,0,8,8);a.render();r.setViewport(8,0,8,8);b.render()}
       ${registration}`;
     const usage = {};
     readsGlContextState({modules:{[id]:{}}}, '/app.mjs', undefined, {read:()=>({code})}, undefined, usage);
     assert.equal(usage.composerLoop === id, owned, registration);
+    if (owned) {
+      const other = 'file:///other.mjs';
+      readsGlContextState({modules:{[other]:{}}}, '/other.mjs', undefined,
+        {read:()=>({code:'renderer.setViewport(0,0,8,8)'})}, undefined, usage);
+      assert.equal(usage.composerLoop, null, 'a second module can set its own frame boundary');
+    }
   }
 });
 

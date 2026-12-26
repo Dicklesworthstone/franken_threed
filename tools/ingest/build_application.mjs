@@ -2567,7 +2567,7 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     "transformBatches",
     "quaternionFlat",
   ]);
-  let constructedNormals = false, indirectTransforms = false;
+  let constructedNormals = false, indirectTransforms = false, instanceTranslation = false;
   let boxScan = false, radiusScan = false, instanceMesh = false;
   const inline = new Map();
   if (/\.html?$/.test(entryAbs)) {
@@ -2584,8 +2584,12 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     const mod = graph.modules[id];
     if (mod.analysis_complete === false || mod.update_candidates?.some(site => site.kind === "euler"))
       enabled.add("eulerUpdates");
-    if (mod.analysis_complete === false || mod.update_candidates?.some(site => site.kind === "instanced-matrix"))
-      enabled.add("instancedMatrixUpdates");
+    if (mod.analysis_complete === false) enabled.add("instancedMatrixUpdates");
+    for (const site of mod.update_candidates ?? []) {
+      if (site.kind !== "instanced-matrix") continue;
+      if (site.mode === "translation") instanceTranslation = true;
+      else enabled.add("instancedMatrixUpdates");
+    }
     if (!id.startsWith("file:") || MONOLITHIC_THREE_BUILD_RE.test(id)) continue;
     let source = "";
     try {
@@ -2666,8 +2670,18 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     });
   }
   // A direct request in ANY module, including an adapter import, wins.
-  // Instance updates also consume the Euler constructor and data witnesses.
-  if (enabled.has("instancedMatrixUpdates")) enabled.add("eulerUpdates");
+  // Translation has its own site kernel. It needs the mesh and scratch
+  // identities but never dispatches the base matrix multiply kernel.
+  if (instanceTranslation && !enabled.has("instancedMatrixUpdates")) {
+    enabled.add("instancedMatrixUpdates");
+    enabled.add("instanceTranslationOnly");
+  }
+  // All instance updates consume Euler witnesses, independently of whether
+  // an Object3D rotation loop actually calls the Euler arithmetic.
+  if (enabled.has("instancedMatrixUpdates") && !enabled.has("eulerUpdates")) {
+    enabled.add("eulerUpdates");
+    enabled.add("eulerWitnessesOnly");
+  }
   if (instanceMesh && enabled.has("geometryBounds")) enabled.add("instanceBounds");
   if ((boxScan || radiusScan) && !enabled.has("geometryBounds")) {
     enabled.add("geometryBounds");

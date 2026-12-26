@@ -159,6 +159,36 @@ function observeGeometryKernels(t, prefix) {
   return calls;
 }
 
+test("H5 builds its translation site without the two unused update kernels", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-translation-"));
+  const entry = path.join(dir, "entry.mjs");
+  const upstream = new URL("../../upstream/three.js/", import.meta.url);
+  const html = fs.readFileSync(new URL("examples/webgl_instancing_dynamic.html", upstream), "utf8");
+  const loop = html.slice(html.indexOf("for ( let i = 0; i < mesh.count;"), html.indexOf("mesh.computeBoundingSphere();"));
+  fs.writeFileSync(entry, `
+    import {InstancedMesh, BufferGeometry, MeshBasicMaterial, Object3D} from "three";
+    export const mesh = new InstancedMesh(new BufferGeometry(), new MeshBasicMaterial(), 3);
+    export const dummy = new Object3D();
+    const seeds = [0, .25, .5], animation = {t: 0};
+    export function step(time) { ${loop} }
+  `);
+  const built = await buildApplication(entry, path.join(dir, "out"), {
+    specializeNumeric: true, packageRootUrl: upstream.href,
+  });
+  const {instancedMatrixUpdates: matrices, eulerUpdates} = built.numericSpecialization.libraryKernels;
+  assert.equal(matrices.compiledLoops, 1);
+  assert.equal(matrices.compiledModules, 0);
+  assert.equal(eulerUpdates.compiledModules, 0);
+  const {mesh, dummy, step} = await import(pathToFileURL(path.join(built.outDir, built.entryFiles[0])));
+  step(1);
+  assert.equal(mesh.instanceMatrix.array[13], Math.fround(Math.abs(Math.sin(2))));
+  const changes = [];
+  dummy.quaternion._onChange(() => changes.push(dummy.position.y));
+  step(2);
+  assert.equal(changes.length, 3);
+  assert.equal(mesh.instanceMatrix.array[13], Math.fround(Math.abs(Math.sin(4))));
+});
+
 test("H1 polyhedra and extrusions execute only the two constructor normal variants", async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "f3d-solid-"));
   const entry = path.join(dir, "entry.mjs");
@@ -588,6 +618,15 @@ const mixer = new THREE.AnimationMixer(sk);`,
   assert.equal(needsEuler({ update_candidates: [{kind: "euler"}] }), true);
   const matrixLoop = { update_candidates: [{kind: "instanced-matrix"}] };
   assert.equal(needsEuler(matrixLoop), true);
+  const translation = { update_candidates: [{kind: "instanced-matrix", mode: "translation"}] };
+  const withTranslation = extra => inferReachableLibraryKernels({modules: {[minimalUrl]: translation, ...extra}}, minimalPath, reader);
+  assert.ok(withTranslation().has("instanceTranslationOnly"));
+  assert.ok(withTranslation().has("eulerWitnessesOnly"));
+  assert.ok(!withTranslation({[richUrl]: matrixLoop}).has("instanceTranslationOnly"));
+  assert.ok(!withTranslation({[richUrl]: {analysis_complete: false}}).has("instanceTranslationOnly"));
+  assert.ok(!withTranslation({[requested]: {}}).has("eulerWitnessesOnly"));
+  assert.ok(!withTranslation({[richUrl]: {update_candidates: [{kind: "euler"}]}}).has("eulerWitnessesOnly"));
+  assert.ok(!withTranslation({[numericRuntimeModules.graphUrl("\0f3d-instanced-matrix-update-adapter")]: {}}).has("instanceTranslationOnly"));
   for (const mod of [matrixLoop, {analysis_complete: false}]) {
     assert.ok(inferReachableLibraryKernels({modules:{[minimalUrl]:mod}}, minimalPath, reader).has("instancedMatrixUpdates"));
   }

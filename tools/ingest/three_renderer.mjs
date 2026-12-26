@@ -1841,12 +1841,13 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // it resolves the stored samples and establishes the descriptor policy.
       if (!color && !(depth && hasDepth) && !(stencil && hasStencil) &&
           (this._shaderEncodedOutput || !(targetShape?.sampleCount > 1))) return;
-      this._clearScene ??= webgl ? threeClearScene(THREE) : new THREE.Scene();
+      // A backend clear has no public Object3D allocations or Scene events.
+      this._clearScene ??= threeClearScene(THREE);
       if (this._programDrawContext?.matches?.(this._renderTarget, this._activeCubeFace, this._activeMipmapLevel)) {
         this._programDrawContext.clear(this._frame(this._clearScene, {color, depth, stencil}));
         return;
       }
-      this._clearCamera ??= webgl ? threePassPerspective(THREE) : new THREE.PerspectiveCamera();
+      this._clearCamera ??= threePassPerspective(THREE);
       this._renderFrame(this._clearScene, this._clearCamera, {color, depth, stencil});
     }
     clearColor() { this.clear(true, false, false); }
@@ -3168,6 +3169,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           return roomProfile;
         };
         captured = captureThreeNodeScene(THREE, sceneRef, camera, {renderer: this, overrideMaterial, raster, backgroundMesh, renderLists: this, renderId, sortState,
+          pmremBackground: PMREM_CAPTURES.get(this)?.generator._backgroundBox === scene,
           webgpuMaps: studioRoom,
           selectRoomPanel: studioRoom ? object => roomProfile !== null && isRoomPanel(object, this._roomShapes) && Boolean(room()) : null,
           selectRoomSky: studioRoom && backgroundMesh ? sky => {
@@ -4962,7 +4964,15 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
           try { renderer.setClearDepth(1); renderer.setRenderTarget(args[3]); renderer.clearDepth(); }
           finally { renderer.setClearDepth(depth); renderer.setRenderTarget(target, face, mip); }
         }
-        return source._sceneToCubeUV.apply(generator, args);
+        if (renderer._shaderEncodedOutput) return source._sceneToCubeUV.apply(generator, args);
+        // Identify only the generator's own solid background draw, including
+        // its first lazy construction inside the pinned helper.
+        const previous = PMREM_CAPTURES.get(renderer);
+        PMREM_CAPTURES.set(renderer, {generator});
+        try { return source._sceneToCubeUV.apply(generator, args); }
+        finally {
+          if (previous) PMREM_CAPTURES.set(renderer, previous); else PMREM_CAPTURES.delete(renderer);
+        }
       }},
     });
     if (renderer._shaderEncodedOutput) {
