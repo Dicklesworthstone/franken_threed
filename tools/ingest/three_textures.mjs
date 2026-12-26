@@ -864,8 +864,8 @@ export function createGpuThreeTextures(device,{
     // when they lower to the same sampler (e.g. wrapR on a 2D texture).
     if(webglVersioning && d.viewDimension==='2d' && !d.video){
       const tex=input?.view??t;
-      d.key+='/'+[tex.wrapS,tex.wrapT,tex.wrapR||0,tex.magFilter,tex.minFilter,tex.anisotropy,tex.internalFormat,
-        tex.format,tex.type,tex.generateMipmaps,tex.premultiplyAlpha,tex.flipY,tex.unpackAlignment,tex.colorSpace].join();
+      d.webglKey=webglTextureCacheKey(tex);
+      d.key+='/'+d.webglKey;
     }
     // A ready rVFC video has no source upload until its first requested version.
     // Automatic bindings use their existing default texture while it is pending.
@@ -1463,7 +1463,12 @@ export function createGpuThreeTextures(device,{
     // source Textures.updateTexture target branch, allocation never uploads an
     // image, generates mips, or invokes the ordinary upload callback.
     if(d.nativeAllocation==='target'){r.version=t.version;return;}
-    if(a.sourceVersion!==input.source.version){
+    // WebGLTextures tests Source.version across sampler keys. Keep the
+    // actual uploaded version on each image for its own visible pixels.
+    const variants=d.webglKey && sources.get(d.source);
+    const lifetime=variants && !captured && (r.lifetime || webglInfo && watchMap?.(t));
+    lifetime?.projectImage?.(d.source,d.webglKey,input.version,input.source.version);
+    if((variants && a.sourceVersion!==-1?variants.sourceVersion:a.sourceVersion)!==input.source.version){
       let mask=null,roughness=null,matchedBase=false,changed=RGBA;
       const previousTail=a.filterShape?.tail;
       const previous=replaceShape(a,filterShape(input,d)),old=a.conditioned;
@@ -1537,7 +1542,7 @@ export function createGpuThreeTextures(device,{
             if(width)stats.writeCalls++;
           }
           if(!captured)t.clearUpdateRanges();
-          else{
+          else if(!captured.publication.rangesCleared){
             // A later render may already have added or replaced a request.
             // Only acknowledge the unchanged rows actually uploaded here.
             const {rows,writes}=captured.publication,done=new Set(writes);
@@ -1669,6 +1674,7 @@ export function createGpuThreeTextures(device,{
         if(!d.nativeMedia||(d.videoReady&&!d.nativeAllocation))downsample(a,d);
       }
       if(!d.nativeAllocation)stats.uploads++;a.sourceVersion=input.source.version;
+      if(variants)variants.sourceVersion=a.sourceVersion;
       // WebGLTextures.uploadTexture: authored 2D mips turn generation off.
       if(d.manual&&!d.cube&&!d.native2D)t.generateMipmaps=false;
       // Upstream acknowledges the source BEFORE onUpdate, and the texture AFTER.
@@ -1676,6 +1682,7 @@ export function createGpuThreeTextures(device,{
       if(input.onUpdate){flushWaiting();t.onUpdate(t);}
     }
     r.version=input.version;
+    if(lifetime?.projectImage)lifetime.imageVersion=r.version;
   }
   // initialize:true reserves ready storage for a version-zero source without
   // uploading its CPU bytes or mutating source versions. Built-in BatchedMesh
@@ -1725,9 +1732,9 @@ export function createGpuThreeTextures(device,{
             }
             catch(e){if(!d.externalTexture)texture.destroy();keys.delete(d.key);textureBytes=Math.max(0,textureBytes-d.bytes);throw e;}
             if(!d.externalTexture)stats.allocations++;
-            // WebGLInfo counts one image per Source and cache key, even
-            // when several public Texture objects share that allocation.
-            if(webglInfo && !d.externalTexture){
+            // Ordinary 2D images follow the public bind and dispose epoch,
+            // which can precede this physical allocation by several draws.
+            if(webglInfo && !d.externalTexture && !(watchMap && d.webglKey)){
               resource.memoryMap=webglInfo.memoryMap;
               webglInfo.memory.textures++;
             }
@@ -1940,6 +1947,11 @@ export function createGpuThreeTextures(device,{
   return api;
 }
 
+export function webglTextureCacheKey(tex){
+  return [tex.wrapS,tex.wrapT,tex.wrapR||0,tex.magFilter,tex.minFilter,tex.anisotropy,tex.internalFormat,
+    tex.format,tex.type,tex.generateMipmaps,tex.premultiplyAlpha,tex.flipY,tex.unpackAlignment,tex.colorSpace].join();
+}
+
 /** Source-scene binding policy over an existing shared texture owner.
  * `state` exposes the bridge's borrowed bindings, lazy owner, and current scan,
  * pending and frame sets. Getters keep those sets live across preparation retries.
@@ -2000,7 +2012,8 @@ export function createThreeTextureBindings(device,state) {
       return checked(b);
     }
     if(!state.autoTextures)fail('TEXTURE','Supply an acknowledged binding or enable automatic textures');
-    if(t.onUpdate!==null)fail('HOOK','Custom texture upload callbacks require the explicit texture owner');
+    if(t.onUpdate!==null && !(t.isDataTexture===true && typeof t.onUpdate==='function' && state.webglDataHook?.(t)))
+      fail('HOOK','Custom texture upload callbacks require the explicit texture owner');
     const owner=state.ownedTextures(),scan=state.textureScan,pending=state.pendingTextures;
     if(scan||pending.has(t)){
       let shape;

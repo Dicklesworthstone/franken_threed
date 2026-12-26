@@ -942,7 +942,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // These aliases alone never expose the renderer. A WebGL upload hook
   // can synchronously release the source image before render() returns.
   const IMAGE_CTOR = 1n << 46n, IMAGE_TEXTURE = 1n << 47n;
+  const LOADER_CTOR = 1n << 48n, IMAGE_LOADER = 1n << 49n, IMAGE_PROMISE = 1n << 50n;
+  const DRAW_CTOR = 1n << 51n, DRAW_OBJECT = 1n << 52n;
+  const drawConstructors = new Set(["Mesh", "SkinnedMesh", "InstancedMesh", "BatchedMesh", "Sprite", "Points", "Line", "LineSegments", "LineLoop"]);
+  const drawHookAssignment = node => node.type === "AssignmentExpression" && node.left.type === "MemberExpression" &&
+    staticPropertyNames(node.left)?.some(name => name === "onBeforeRender" || name === "onAfterRender") &&
+    kind(node.left.object) & DRAW_OBJECT;
   const imageConstructors = new Set(["Texture", "CanvasTexture", "CubeTexture", "VideoTexture", "VideoFrameTexture", "HTMLTexture"]);
+  const loaderSettings = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
   const CONTROL_CONSTRUCTORS = ORBIT_CTOR | DRAG_CTOR;
@@ -972,7 +979,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const scopes = new WeakMap(), enclosing = new WeakMap(), parents = new WeakMap();
   const nodes = [], globals = new Map(), escapes = [], reported = new WeakSet();
   const ctorKind = name => name === "WebGLRenderer" ? WEBGL : name === "WebGPURenderer" ? WEBGPU : 0n;
-  const trackedKind = name => imageConstructors.has(name) ? IMAGE_CTOR : ctorKind(name);
+  const trackedKind = name => drawConstructors.has(name) ? DRAW_CTOR : imageConstructors.has(name) ? IMAGE_CTOR :
+    name === "TextureLoader" || name === "CubeTextureLoader" ? LOADER_CTOR : ctorKind(name);
   const declare = (scope, names) => {
     if (!scopes.has(scope)) scopes.set(scope, new Map());
     const bindings = scopes.get(scope);
@@ -1232,6 +1240,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         const constructor = child(node.callee);
         value = (constructor & CONSTRUCTOR ? RENDERER : 0n) | (constructor & CONTROL_CONSTRUCTORS ? CONTROLS : 0n) |
           (constructor & IMAGE_CTOR ? IMAGE_TEXTURE : 0n) |
+          (constructor & DRAW_CTOR ? DRAW_OBJECT : 0n) |
+          (constructor & LOADER_CTOR ? IMAGE_LOADER : 0n) |
           (constructor & COMPOSER_CTOR ? COMPOSER : 0n) | (constructor & PASS_CTOR ? PASS : 0n) |
           (constructor & GPGPU_CTOR ? GPGPU : 0n) | (constructor & INSPECTOR_CTOR ? INSPECTOR : 0n) |
           (constructor & PIPELINE_CTOR ? PIPELINE : 0n) | (constructor & PMREM_CTOR ? PMREM : 0n) |
@@ -1243,7 +1253,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         value = field ? child(field) : propertyKind(child(node.object), staticPropertyNames(node));
         break;
       }
-      case "ChainExpression": case "AwaitExpression": value = child(node.expression ?? node.argument); break;
+      case "ChainExpression": value = child(node.expression); break;
+      case "AwaitExpression":
+        value = child(node.argument);
+        if (value & IMAGE_PROMISE) value = (value & ~IMAGE_PROMISE) | IMAGE_TEXTURE;
+        break;
       case "SequenceExpression": value = child(node.expressions.at(-1)); break;
       case "ConditionalExpression": value = child(node.consequent) | child(node.alternate); break;
       case "LogicalExpression": value = child(node.left) | child(node.right); break;
@@ -1252,8 +1266,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         const callee = node.callee;
         const helper = localHelper(node);
         if (closedHelpers.has(helper)) value |= helperReturns.get(helper).reduce((bits, result) => bits | child(result), 0n);
-        if (callee.type === "MemberExpression" && child(callee.object) & IMAGE_TEXTURE &&
-            staticPropertyNames(callee)?.includes("clone")) value |= IMAGE_TEXTURE;
+        if (callee.type === "MemberExpression" && staticPropertyNames(callee)?.includes("clone"))
+          value |= child(callee.object) & (IMAGE_TEXTURE | DRAW_OBJECT);
+        if (callee.type === "MemberExpression" && child(callee.object) & IMAGE_LOADER) {
+          const names = staticPropertyNames(callee);
+          if (names?.includes("load")) value |= IMAGE_TEXTURE;
+          if (names?.includes("loadAsync")) value |= IMAGE_PROMISE;
+          if (names?.some(name => loaderSettings.has(name))) value |= IMAGE_LOADER;
+        }
         if (callee.type === "MemberExpression" && child(callee.object) & DOM &&
             staticPropertyNames(callee)?.every(name => ["createElement", "createElementNS", "getElementById", "querySelector"].includes(name))) value = DOM;
         // init() resolves to its renderer. The promise itself can publish that
@@ -1540,6 +1560,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       } else if (node.type === "AssignmentExpression") {
         assign(node.left, kind(node.right), node.right);
         if (kind(node.left) & CANVAS) markCanvas(node.right);
+        if (drawHookAssignment(node)) {
+          const fn = node.right.type === "Identifier" ? helperTargets.get(binding(node.right)) : node.right;
+          if (functions.has(fn?.type)) mark(helperParamId(fn.params[0]), RENDERER);
+        }
       }
       else if (node.type === "NewExpression" && kind(node.callee) & CONSTRUCTOR) {
         const canvas = sourceOptionValue(node.arguments[0], "canvas");
@@ -1553,6 +1577,15 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & CONTROLS && staticPropertyNames(node.callee)?.every(name => name === "connect")) {
         markCanvas(node.arguments[0]);
+      } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+          kind(node.callee.object) & (IMAGE_LOADER | IMAGE_PROMISE)) {
+        // load() publishes the same texture to its return value and onLoad.
+        // loadAsync() delivers it to await or the fulfillment handler.
+        const receiver = kind(node.callee.object), names = staticPropertyNames(node.callee);
+        const callback = receiver & IMAGE_LOADER && names?.includes("load") ? node.arguments[1] :
+          receiver & IMAGE_PROMISE && names?.includes("then") ? node.arguments[0] : null;
+        const fn = callback?.type === "Identifier" ? helperTargets.get(binding(callback)) : callback;
+        if (functions.has(fn?.type)) mark(helperParamId(fn.params[0]), IMAGE_TEXTURE);
       }
       const helper = localHelper(node);
       if (helper) for (let index = 0; index < helper.params.length; index++) {
@@ -2695,7 +2728,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         grand?.type === "TaggedTemplateExpression" && grand.tag === outer) return false;
     return true;
   };
-  const isNativeInfoProgramsAccess = node => {
+  const usesInfoField = (node, fields) => {
     const unwrapChain = n => parents.get(n)?.type === "ChainExpression" && parents.get(n).expression === n ? parents.get(n) : n;
     const checkInfoRef = (ref, depth = 0) => {
       if (depth > 8) return true;
@@ -2703,12 +2736,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (!p) return false;
       if (p.type === "MemberExpression" && p.object === wrapped) {
         const outerNames = staticPropertyNames(p);
-        return !outerNames || outerNames.includes("programs");
+        return !outerNames || outerNames.some(name => fields.has(name));
       }
       if (p.type === "VariableDeclarator" && p.init === wrapped) {
         if (p.id.type === "ObjectPattern") {
           return p.id.properties.some(prop => prop.type === "RestElement" ||
-            !(staticPropertyNames(prop)?.every(name => name !== "programs")));
+            !(staticPropertyNames(prop)?.every(name => !fields.has(name))));
         }
         if (p.id.type === "Identifier") {
           const cell = binding(p.id);
@@ -2718,7 +2751,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (p.type === "AssignmentExpression" && p.right === wrapped && p.operator === "=") {
         if (p.left.type === "ObjectPattern") {
           return p.left.properties.some(prop => prop.type === "RestElement" ||
-            !(staticPropertyNames(prop)?.every(name => name !== "programs")));
+            !(staticPropertyNames(prop)?.every(name => !fields.has(name))));
         }
         if (p.left.type === "Identifier") {
           const cell = binding(p.left);
@@ -2761,6 +2794,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       ? isDirectWebGPURenderer(receiver) : closedConsumerValue(receiver, WEBGPU));
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);
   const mayUseWebGL = !hasRenderer || nodes.some(node => node.type === "NewExpression" && kind(node.callee) & WEBGL);
+  const nativeInfo = new Set(["programs"]);
+  const renderInfo = new Set(["render", "reset", "update", "autoReset"]);
+  // Adding draw hooks can change a fixed draw into a program requiring
+  // asynchronous preparation. WebGL callers can observe the counters in
+  // those hooks and again immediately after render() returns.
+  const drawHook = mayUseWebGL && nodes.find(drawHookAssignment);
   const closedReturn = (node, visiting = new Set(), depth = 0) => {
     if (!node || depth > 64) return false;
     const visit = value => closedReturn(value, visiting, depth + 1);
@@ -3133,10 +3172,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         report(node, "opaque-renderer-method");
       else if (kind(node.object) & RENDERER && names.includes("setEffects") && recordWrite(node))
         report(node, "renderer-method-replacement");
+      else if (drawHook && names.includes("info") && kind(node.object) & RENDERER &&
+          !isDirectWebGPURenderer(node.object) && usesInfoField(node, renderInfo))
+        report(drawHook, "webgl-draw-hook-counters");
       else if (kind(node.object) & RENDERER && names.some(name => name === "inspector" && consumerContract?.inspectors
           ? !closedConsumerValue(node.object, WEBGPU) || recordWrite(node) && !inspectorAttachment(parents.get(node))
           : name === "backend" && isClosedWebGPUBackendFlag(node) ? false
-          : name === "info" && !isDirectWebGPURenderer(node.object) && isNativeInfoProgramsAccess(node) ? true
+          : name === "info" && !isDirectWebGPURenderer(node.object) && usesInfoField(node, nativeInfo) ? true
           : nativeState.has(name) || name.startsWith("_")))
         report(node, "native-renderer-state");
       else if (kind(node.object) & ALL_CONSTRUCTORS && names.some(name => name === "prototype"))

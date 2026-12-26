@@ -30,6 +30,62 @@ async function fixture(t, RendererType = Renderer) {
   return {renderer, device, scene, camera, mesh};
 }
 const drain = async renderer => { await renderer.waitForGPU(); await Promise.resolve(); };
+
+test('WebGL info follows render return and manual resets while groups and instances queue', async t => {
+  const {renderer, scene, camera, mesh: original} = await fixture(t);
+  const {info} = renderer, {render} = info;
+  const read = () => [render.frame, render.calls, render.triangles, render.lines, render.points];
+  assert.deepEqual(read(), [0, 0, 0, 0, 0]);
+  const {geometry, material} = original;
+  geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 1);
+  const mesh = new T.InstancedMesh(geometry, [material, material], 3);
+  mesh.frustumCulled = false;
+  scene.remove(original); scene.add(mesh);
+  t.after(() => mesh.dispose());
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [1, 2, 6, 0, 0]);
+  geometry.setDrawRange(3, 3); mesh.count = 2;
+  material.transparent = true; material.side = T.DoubleSide;
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [2, 4, 4, 0, 0], 'both sides of a touching group count');
+  info.reset();
+  await drain(renderer);
+  assert.deepEqual(read(), [2, 0, 0, 0, 0]);
+  info.autoReset = false;
+  material.forceSinglePass = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [3, 2, 2, 0, 0]);
+  mesh.count = 0;
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [4, 2, 2, 0, 0]);
+  await drain(renderer);
+  assert.deepEqual(read(), [4, 2, 2, 0, 0]);
+  info.autoReset = true; mesh.visible = false;
+  renderer.render(scene, camera);
+  assert.deepEqual(read(), [5, 0, 0, 0, 0]);
+  assert.equal(info.render, render);
+});
+
+test('WebGL info survives a clear and the next animation tick until another render', async t => {
+  const {renderer, scene, camera} = await fixture(t);
+  const {info} = renderer;
+  const read = () => [info.render.frame, info.render.calls, info.render.triangles, info.render.lines, info.render.points];
+  renderer.render(scene, camera);
+  renderer.clear();
+  await drain(renderer);
+  assert.deepEqual(read(), [1, 1, 6, 0, 0]);
+  let tick, seen;
+  renderer.domElement.ownerDocument = {defaultView: {requestAnimationFrame(callback) { tick = callback; return 1; }, cancelAnimationFrame() {}}};
+  renderer.setAnimationLoop(() => { seen = read(); });
+  tick(32); renderer.setAnimationLoop(null);
+  assert.deepEqual(seen, read());
+  assert.deepEqual(seen, [1, 1, 6, 0, 0]);
+  const {reset, update} = info;
+  reset();
+  update(3, 0, 4); update(4, 1, 3); update(4, 2, 2); update(4, 3, 2); update(9, 4, 2);
+  assert.deepEqual(read(), [1, 5, 6, 20, 12]);
+});
+
 function instanceDraws(device) {
   return device.snapshots.flat().flatMap(draw => {
     const layouts = draw.pipeline.vertex.buffers ?? [];
@@ -59,6 +115,26 @@ function ordinaryMesh(f) {
   mesh.frustumCulled = false; f.scene.remove(f.mesh); f.scene.add(mesh);
   return mesh;
 }
+
+test('WebGL info exposes each preceding draw to hooks and respects a reset between draws', async t => {
+  const f = await fixture(t), first = ordinaryMesh(f), second = new T.Mesh(first.geometry, first.material);
+  second.renderOrder = 1;
+  f.scene.add(second);
+  const {renderer, scene, camera} = f, {info} = renderer;
+  const counts = () => [info.render.frame, info.render.calls, info.render.triangles];
+  const log = [];
+  first.onBeforeRender = () => log.push(counts());
+  first.onAfterRender = () => { log.push(counts()); info.reset(); };
+  second.onBeforeRender = () => log.push(counts());
+  second.onAfterRender = () => log.push(counts());
+  for (const frame of [1, 2]) {
+    renderer.render(scene, camera);
+    await drain(renderer);
+    assert.deepEqual(log.splice(0), [[frame, 0, 0], [frame, 1, 2], [frame, 0, 0], [frame, 1, 2]]);
+    assert.deepEqual(counts(), [frame, 1, 2]);
+  }
+});
+
 const clipMatrix = (camera, mesh) => {
   const projection = new T.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
   for (let column = 0; column < 4; column++)
@@ -300,6 +376,7 @@ test('queued WebGL vertex uploads release CPU arrays synchronously and preserve 
   const f = await fixture(t), mesh = ordinaryMesh(f), {position, normal} = mesh.geometry.attributes;
   const issued = [], source = position.array;
   source[0] = -.75;
+  mesh.geometry.computeBoundingSphere();
   position.onUpload(function () { issued.push([this, f.renderer.info.memory.geometries]); this.array = null; });
   normal.onUpload(function () { issued.push([this, f.renderer.info.memory.geometries]); this.array = null; });
   f.renderer.render(f.scene, f.camera);
@@ -333,6 +410,31 @@ test('a failed first WebGL vertex upload preserves preceding callbacks and retri
   assert.equal(rigidPackets(f.device).length, 1);
 });
 
+test('shared interleaved WebGL upload callbacks follow projection and requested ranges', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), geometry = mesh.geometry;
+  const values = new Float32Array(4 * 5), seen = [];
+  for (let i = 0; i < 4; i++) values.set(geometry.attributes.position.array.subarray(i * 3, i * 3 + 3), i * 5);
+  const owner = new T.InterleavedBuffer(values, 5);
+  owner.onUpload(function () { assert.equal(this, owner); seen.push([this.version, this.updateRanges.length]); });
+  geometry.setAttribute('position', new T.InterleavedBufferAttribute(owner, 3, 0));
+  geometry.setAttribute('uv', new T.InterleavedBufferAttribute(owner, 2, 3));
+  mesh.visible = false;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(seen, []);
+  mesh.visible = true;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(seen, [[0, 0]]);
+  values[0] = .75; owner.addUpdateRange(0, 1); owner.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(seen, [[0, 0], [1, 0]]);
+  await drain(f.renderer);
+  values[0] = -.25; owner.addUpdateRange(0, 1); owner.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(seen, [[0, 0], [1, 0], [2, 0]]);
+  await drain(f.renderer);
+  assert.equal(seen.length, 3);
+});
+
 test('WebGL projection runs a nested upload draw before the outer scene and keeps per-source counts', async t => {
   const f = await fixture(t), first = ordinaryMesh(f), nested = new T.Scene(), visits = [];
   const add = (scene, label, x) => {
@@ -347,10 +449,12 @@ test('WebGL projection runs a nested upload draw before the outer scene and keep
   first.geometry.attributes.position.onUpload(() => {
     visits.push(['first', f.renderer.info.memory.geometries]);
     f.renderer.render(nested, f.camera);
+    assert.deepEqual([f.renderer.info.render.frame, f.renderer.info.render.triangles], [1, 2]);
     first.material.color.setRGB(.5, .25, .75);
   });
   f.renderer.render(f.scene, f.camera);
   assert.deepEqual(visits, [['first', 1], ['nested', 2], ['next', 3]]);
+  assert.deepEqual([f.renderer.info.render.frame, f.renderer.info.render.triangles], [2, 4]);
   first.material.color.setRGB(0, 0, 0);
   await drain(f.renderer);
   assert.equal(visits.length, 3);
@@ -532,6 +636,108 @@ test('queued Studio views keep original instance indices and the captured frustu
   boxes.material.needsUpdate=true;
   renderer.render(scene,camera);await drain(renderer);
   assert.deepEqual(rows().at(-1),[36,768,0,0,0]);
+});
+
+for (const warm of [false, true])
+test(`WebGL projection accepts matrix then color between two meshes (warm=${warm})`, async t => {
+  const {renderer, scene, camera, mesh, device} = await fixture(t);
+  const next = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial());
+  scene.add(next);
+  t.after(() => { next.geometry.dispose(); next.material.dispose(); });
+  if (warm) { renderer.render(scene, camera); await drain(renderer); }
+  const matrix = mesh.instanceMatrix, color = mesh.instanceColor, events = [];
+  for (const [key, attribute] of [['vertex', mesh.geometry.attributes.position], ['matrix', matrix],
+      ['color', color], ['next', next.geometry.attributes.position]]) {
+    attribute.onUpload(function () {
+      assert.equal(this, attribute);
+      events.push([key, renderer.info.memory.geometries, this.updateRanges.length]);
+      if (key === 'matrix') color.array[0] = .125;
+    });
+    attribute.needsUpdate = true;
+  }
+  matrix.array[12] = 2;
+  renderer.render(scene, camera);
+  assert.deepEqual(events, [['vertex', warm ? 2 : 1, 0], ['matrix', warm ? 2 : 1, 0],
+    ['color', warm ? 2 : 1, 0], ['next', 2, 0]]);
+  matrix.array[12] = 9; color.array[0] = .75;
+  renderer.render(scene, camera);
+  assert.equal(events.length, 4);
+  await drain(renderer);
+  assert.deepEqual(instanceDraws(device).slice(-2).map(d => [d.matrix[12], d.color[0]]), [[2, .125], [2, .125]]);
+  matrix.array[13] = 3; matrix.addUpdateRange(13, 1); matrix.needsUpdate = true;
+  color.array[1] = .25; color.addUpdateRange(1, 1); color.needsUpdate = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(events.slice(4), [['matrix', 2, 0], ['color', 2, 0]]);
+  await drain(renderer);
+  const last = instanceDraws(device).at(-1);
+  assert.deepEqual([last.matrix[12], last.matrix[13], last.color[0], last.color[1]], [2, 3, .125, .25]);
+});
+
+for (const dispose of [false, true])
+test(`WebGL instance upload retries after a color exception and CPU release (dispose=${dispose})`, async t => {
+  const {renderer, scene, camera, mesh, device} = await fixture(t);
+  const matrix = mesh.instanceMatrix, color = mesh.instanceColor;
+  const a = matrix.array, b = color.array, events = [], error = new Error('color upload');
+  a[12] = .25;
+  mesh.computeBoundingSphere();
+  matrix.onUpload(function () { events.push('matrix'); this.array = null; });
+  color.onUpload(function () {
+    events.push('color');
+    if (events.length === 2) throw error;
+    this.array = null;
+  });
+  assert.throws(() => renderer.render(scene, camera), e => e === error);
+  assert.equal(renderer._passInstances.pendingBytes, 0);
+  assert.equal(renderer._materialCaptureValues, 0);
+  if (dispose) {
+    mesh.dispose();
+    matrix.array = a.slice();
+    matrix.array[12] = .75;
+  }
+  a.fill(9); b[0] = .375;
+  renderer.render(scene, camera);
+  const expected = dispose ? ['matrix', 'color', 'matrix', 'color'] : ['matrix', 'color', 'color'];
+  assert.deepEqual(events, expected);
+  assert.equal(color.array, null);
+  b.fill(7);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(events, expected);
+  assert.deepEqual(instanceDraws(device).map(d => [d.matrix[12], d.color[0]]),
+    Array(3).fill([dispose ? .75 : .25, .375]));
+});
+
+test('WebGL instance upload precedes lazy sort bounds and selects color after the matrix callback', async t => {
+  const {renderer, scene, camera, mesh, device} = await fixture(t), events = [];
+  mesh.instanceColor.onUpload(() => events.push('abandoned'));
+  mesh.instanceMatrix.onUpload(() => {
+    events.push(mesh.boundingSphere);
+    mesh.instanceColor = null;
+    mesh.setColorAt(0, new T.Color(.25, .5, .75));
+    mesh.instanceColor.onUpload(function () {
+      events.push(this === mesh.instanceColor);
+      this.array = null;
+    });
+  });
+  renderer.render(scene, camera);
+  assert.deepEqual(events, [null, true]);
+  assert.equal(mesh.instanceColor.array, null);
+  assert.ok(mesh.boundingSphere);
+  await drain(renderer);
+  renderer.render(scene, camera); await drain(renderer);
+  assert.deepEqual(events, [null, true]);
+  assert.deepEqual(instanceDraws(device).map(draw => draw.color[0]), [.25, .25]);
+});
+
+test('WebGL instance upload cannot hide a missing CPU matrix from the sort that follows it', async t => {
+  const {renderer, scene, camera, mesh} = await fixture(t);
+  mesh.instanceMatrix.onUpload(function () { this.array = null; });
+  assert.throws(() => renderer.render(scene, camera), TypeError);
+  assert.ok(mesh.boundingSphere.isEmpty());
+  assert.equal(renderer._passInstances.pendingBytes, 0);
+  assert.equal(renderer._materialCaptureValues, 0);
 });
 
 test('warm WebGL instances submit immediately across captured and live upload histories', async t => {

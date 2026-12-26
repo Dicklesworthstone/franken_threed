@@ -42,7 +42,7 @@ import {createThreeTimestampQueries, createVisualPassTimings, nominalTimestampGr
 import {createThreeBackendOperations} from './three_backend_operations.mjs';
 import {createThreePassSnapshots, captureThreeArrayCamera, captureThreeCamera, captureThreeBackground, threeClearScene, threePassPerspective, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {captureThreeMaterialState, captureThreeLodSource, captureThreeDataMaps} from './three_material_snapshot.mjs';
-import {captureThreePassLight, createThreePassInstances} from './three_pass_instances.mjs';
+import {captureThreePassLight, createThreePassInstances, updateWebGLInfo} from './three_pass_instances.mjs';
 import {createThreePassShadows} from './three_pass_shadows.mjs';
 import {threeWebGPUStencilValue} from './three_program_stencil.mjs';
 import {registerThreePassState, getThreePassState, captureThreePassState, finishThreePassState, requiresThreePassCamera, getThreePassExcludedObjects, renderThreePassScene, withThreeComposerResize} from './three_pass_state.mjs';
@@ -52,7 +52,7 @@ import {createThreeProgramSupport} from './three_program.mjs';
 import {createThreeProgramUniformSnapshots} from './three_program_uniform_snapshots.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 import {createThreeProgramPMREM} from './three_program_pmrem.mjs';
-import {hasThreeWebGLTextureResidency} from './three_textures.mjs';
+import {hasThreeWebGLTextureResidency, webglTextureCacheKey} from './three_textures.mjs';
 import {createThreeProgramShadows, createThreeProgramShadowState} from './three_program_shadows.mjs';
 import {createThreeProgramTransmission} from './three_program_transmission.mjs';
 import {withThreeCompute, yieldThreeCompilation} from './three_compute.mjs';
@@ -206,10 +206,44 @@ function inspectorStub() {
 // A queued draw can predate both disposal and its first GPU allocation.
 // Forget its pixels immediately for new requests, but keep the accepted
 // upload alive until the last draw of that lifetime has been submitted.
-function rendererTextureHistory() {
+function rendererTextureHistory(webglInfo) {
   const watches = new WeakMap(), refs = new Set(), pending = new WeakMap();
+  // WebGLTextures counts shared images at bind time. A disposed public
+  // texture releases its share even while queued draws still need its bytes.
+  const images = webglInfo && new WeakMap();
+  function releaseImage(lifetime) {
+    const image = lifetime.image;
+    if (!image) return;
+    lifetime.image = null;
+    if (--image.users === 0) {
+      image.keys.delete(image.key);
+      if (image.memoryMap === webglInfo.memoryMap) webglInfo.memory.textures--;
+    }
+  }
+  function projectImage(source, key, version, sourceVersion) {
+    if (this.retired || !version || this.imageVersion === version) return false;
+    this.imageVersion = version;
+    let keys = images.get(source);
+    if (!keys) images.set(source, keys = new Map());
+    let image = keys.get(key);
+    // A newly created image forces an upload. Existing sampler variants
+    // compete for one Source.version even though they store distinct texels.
+    const upload = !image || keys.sourceVersion !== sourceVersion;
+    keys.sourceVersion = sourceVersion;
+    if (image && this.image === image) return upload;
+    releaseImage(this);
+    if (!image) {
+      image = {keys, key, users: 0, memoryMap: webglInfo.memoryMap};
+      keys.set(key, image);
+      webglInfo.memory.textures++;
+    }
+    image.users++;
+    this.image = image;
+    return upload;
+  }
   const collected = new FinalizationRegistry(lifetime => {
     refs.delete(lifetime.ref);
+    releaseImage(lifetime);
     for (const release of lifetime.releases) release();
   });
   function retire() {
@@ -221,6 +255,7 @@ function rendererTextureHistory() {
     // Keep pending row identities until their upload acknowledges them.
     // A retired entry may supply that history, never its pixels.
     lifetime.retired = true;
+    releaseImage(lifetime);
     if (!lifetime.pending) for (const release of lifetime.releases) release();
   }
   function watch(texture) {
@@ -228,6 +263,7 @@ function rendererTextureHistory() {
     if (!lifetime) {
       const ref = new WeakRef(texture);
       lifetime = {ref, pending: 0, retired: false, releases: new Set()};
+      if (webglInfo) lifetime.projectImage = projectImage;
       texture.addEventListener('dispose', retire);
       watches.set(texture, lifetime); refs.add(ref); collected.register(texture, lifetime, ref);
     }
@@ -275,7 +311,11 @@ function rendererTextureHistory() {
     textures.owner?.dispose();
     textures.bindings.clear();
     for (const ref of refs) {
-      ref.deref()?.removeEventListener('dispose', retire);
+      const texture = ref.deref();
+      if (texture) {
+        releaseImage(watches.get(texture));
+        texture.removeEventListener('dispose', retire);
+      }
       collected.unregister(ref);
     }
     refs.clear();
@@ -1270,7 +1310,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._nodeCaptureBytes = 0;
       this._materialCaptureValues = 0;
       if (forwardStudio || sharedWebGLMaps) {
-        const history = this._textureHistory = rendererTextureHistory();
+        const history = this._textureHistory = rendererTextureHistory(webgl && this.info);
         if (sharedWebGLMaps) history.textures.webglInfo = this.info;
         if (forwardStudio) {
           this._roomShapes = history.shapes;
@@ -3665,6 +3705,19 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (lifetime && --lifetime.pending === 0 && lifetime.retired)
           for (const release of lifetime.releases) release();
         if (--publication.pending === 0) {
+          if (publication.retryUpload && !lifetime.retired && this._pendingDataMaps.get(texture) === publication) {
+            // Source pixels precede onUpdate. Keep the charged bytes until a
+            // retry takes them, the application replaces them, or disposal.
+            publication.unclaim = () => {
+              lifetime.releases.delete(publication.unclaim);
+              const original = lifetime.ref.deref();
+              if (this._pendingDataMaps.get(original) === publication) this._pendingDataMaps.delete(original);
+              this._dataMapBytes -= publication.bytes;
+              publication.unclaim = null;
+            };
+            lifetime.releases.add(publication.unclaim);
+            continue;
+          }
           if (this._pendingDataMaps.get(texture) === publication) this._pendingDataMaps.delete(texture);
           this._dataMapBytes -= publication.bytes;
           publication.bitmap?.close();
@@ -3774,6 +3827,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Immediate source callbacks must still be able to change live program
       // state. Only deferred calls need the queued renderer-state snapshot.
       this._programFrame = deferred ? programFrame : this._shaderEncodedOutput ? {
+        infoFrame: clearOnly || materialFrame?.shadowOnly ? null : programFrame,
         passState: programFrame.passState, passClear: programFrame.passClear, passBackgroundClear: programFrame.passBackgroundClear,
         passTextureEntries: programFrame.passTextureEntries,
         uniformSnapshots: programFrame.uniformSnapshots,
@@ -4035,13 +4089,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         // side draws. Submission may batch them or complete after info.reset().
         if (!nodeFrame?.fixedDrawsCounted)
           this.info.render.drawCalls += d.sourceDraws - (nodeFrame?.countedNativeDraws ?? 0);
-        if (this._shaderEncodedOutput) {
-          const render = this.info.render;
-          if (this.info.autoReset === true) render.calls = render.triangles = render.lines = render.points = 0;
-          render.calls += d.sourcePrimitives?.calls ?? d.sourceDraws;
-          render.triangles += d.sourcePrimitives?.triangles ?? 0;
-          render.lines += d.sourcePrimitives?.lines ?? 0;
-          render.points += d.sourcePrimitives?.points ?? 0;
+        if (this._shaderEncodedOutput && !clearOnly) {
+          this._countWebGLRender(programFrame, d.sourcePrimitives ?? {calls: d.sourceDraws});
           if (d.sourcePrimitives?.points && !materialFrame?.shadowFrame?.unitPoints)
             this._passShadows.noteUnverifiedPoints();
         }
@@ -4197,6 +4246,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         request.materialFrame.dataMaps = inputs;
         if (request.programFrame) request.programFrame.dataMaps = inputs;
         for (const [texture, {publication}] of inputs) {
+          this._pendingDataMaps.get(texture)?.unclaim?.();
           publication.lifetime.pending++;
           if (publication.pending++ === 0) this._dataMapBytes += publication.bytes;
           this._pendingDataMaps.set(texture, publication);
@@ -4285,6 +4335,13 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         fail('LIMIT', 'Too many render operations are waiting for preparation');
       // A rejected frame cannot publish a new lighting texture version.
       this._captureTextureInputs(request);
+      if (this._shaderEncodedOutput && request.programFrame && !request.clearOnly && !request.materialFrame?.shadowOnly) {
+        if (request.materialFrame?.dataMaps) {
+          this._countWebGLRender(request.programFrame);
+          this._acceptDataUploads(request.materialFrame.dataMaps);
+        }
+        this._countWebGLRender(request.programFrame, request.materialFrame?.instanceFrame?.primitives);
+      }
       if (request.destination === this && request.canvasFrameToken) request.canvasFrameToken.pending++;
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
@@ -4824,7 +4881,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     _advanceAnimationFrame(nodes = this._nodes, info = this.info) {
       // Source Animation order: finish the previous inspected frame, then begin.
       if (this._inspector.isRunning) this._inspector.finish();
-      if (info.autoReset === true) info.reset();
+      if (!this._shaderEncodedOutput && info.autoReset === true) info.reset();
       nodes.nodeFrame.update();
       this._renderUid = 0;
       info.frame = nodes.nodeFrame.frameId;
@@ -5025,6 +5082,22 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
         ...(powerPreference === 'default' ? {} : {powerPreference})});
       this.isWebGPURenderer = false;
       this.isWebGLRenderer = true;
+      this.info.render.frame = 0;
+      this._webglInfoEpoch = 0;
+      const {info} = this, reset = info.reset;
+      const activeFrame = () => this._programFrame?.infoFrame ?? this._programFrame;
+      info.reset = () => {
+        const frame = activeFrame();
+        if (frame?.infoEpoch === this._webglInfoEpoch) frame.infoEpoch++;
+        this._webglInfoEpoch++;
+        reset.call(info);
+      };
+      info.update = (count, mode, instances) => updateWebGLInfo(THREE, info.render, count, mode, instances);
+      this._passInstances.history.observeRender = (primitives, opaque) => {
+        const frame = activeFrame();
+        if (this._programFrame?.infoFrame || frame?.infoEpoch !== undefined)
+          this._countWebGLRender(frame, primitives, true, opaque);
+      };
       // WebGLGeometries counts projected public sources once per renderer,
       // independently of scene caches, program variants and queued views.
       const geometries = new WeakSet(), memory = this.info.memory;
@@ -5151,6 +5224,60 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
     _release(dispose) {
       dispose(() => this._webglOutput?.dispose());
       super._release(dispose);
+    }
+    _acceptDataUploads(inputs) {
+      // The queued owner has independent bytes and ranges. WebGL callbacks
+      // may immediately release them or start writing the next version.
+      for (const [texture, input] of inputs) {
+        const {view, publication, onUpdate} = input;
+        const lifetime = publication.lifetime;
+        if (publication.retryUpload) { publication.retryUpload = false; continue; }
+        if (publication.pending !== 1 || publication.resident || !view.version || lifetime.imageVersion === view.version) continue;
+        const upload = lifetime.projectImage(publication.source, webglTextureCacheKey(view), view.version, view.source.version);
+        if (!upload || !onUpdate) continue;
+        if (publication.writes.length) {
+          texture.clearUpdateRanges();
+          publication.rangesCleared = true;
+        }
+        try { onUpdate.call(texture, texture); }
+        catch (error) {
+          // Each preceding upload already took effect in WebGL. A hook can
+          // have released any of those arrays before a later map throws.
+          for (const accepted of inputs.values()) {
+            const {publication: earlier, view} = accepted;
+            if (earlier.pending === 1 && view.isDataTexture && view.version && !earlier.resident)
+              earlier.retryUpload = true;
+            if (accepted === input) break;
+          }
+          throw error;
+        }
+        // r186 acknowledges Source.version before the callback, Texture.version after.
+        lifetime.imageVersion = publication.version = view.version = texture.version;
+      }
+    }
+    _countWebGLRender(frame, primitives, partial = false, opaque = null) {
+      // Reset once per source projection, including empty scenes. A renderer
+      // reset while a pipeline is pending invalidates its unpublished counts.
+      const {info} = this, {render} = info;
+      if (frame.infoEpoch === undefined) {
+        render.frame++;
+        if (info.autoReset === true) info.reset();
+        frame.infoEpoch = this._webglInfoEpoch;
+      }
+      if (!primitives || frame.infoCounted || frame.infoEpoch !== this._webglInfoEpoch) return;
+      // Hooks can read or reset the counters between draws. Remember how
+      // much was already visible, including the opaque half of a split pass.
+      const seen = frame.infoPartial;
+      const calls = primitives.calls + (opaque?.calls ?? 0);
+      const triangles = (primitives.triangles ?? 0) + (opaque?.triangles ?? 0);
+      const lines = (primitives.lines ?? 0) + (opaque?.lines ?? 0);
+      const points = (primitives.points ?? 0) + (opaque?.points ?? 0);
+      render.calls += calls - (seen?.calls ?? 0);
+      render.triangles += triangles - (seen?.triangles ?? 0);
+      render.lines += lines - (seen?.lines ?? 0);
+      render.points += points - (seen?.points ?? 0);
+      if (partial) frame.infoPartial = {calls, triangles, lines, points};
+      else frame.infoCounted = true;
     }
     _needsGlobalClipping() { return this.clippingPlanes.length > 0; }
     _beforeRender() {

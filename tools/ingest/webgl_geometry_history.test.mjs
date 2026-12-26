@@ -234,6 +234,62 @@ test('disposing a private wireframe view preserves replaced attributes still sha
   first.dispose(); second.dispose(); captures.dispose(); history.dispose(); b.dispose();
 });
 
+test('identical full Float32 requests reuse queued bytes and preserve later uploads to other residents', () => {
+  const history = createWebGLInstanceHistory({geometry: true});
+  const words = new Uint32Array(30004).subarray(2, 30002);
+  words[10] = 0x7fc00021;
+  words[27] = 0x80000000;
+  const source = new T.BufferAttribute(new Float32Array(words.buffer, words.byteOffset, words.length), 3);
+  let calls = 0;
+  const callback = () => { calls++; };
+  source.onUpload(callback);
+  const first = history.capture(source);
+  assert.deepEqual(new Uint32Array(first.buffer), words);
+  source.needsUpdate = true;
+  const queued = history.upload(source, image => assert.ok(image === first), callback);
+  assert.ok(queued.array === first);
+  const unexpected = () => assert.fail('unchanged bytes already resident');
+  source.needsUpdate = true;
+  const current = history.upload(source, unexpected, callback, queued.revision, unexpected);
+  assert.ok(current.revision > queued.revision);
+  source.needsUpdate = true;
+  const behind = history.upload(source, image => assert.ok(image === first), callback, queued.revision, unexpected);
+  assert.equal(behind.version, source.version);
+  assert.equal(calls, 4);
+  // The unused end of a full-capacity mesh still belongs to the upload.
+  words[words.length - 1] = 0x80000000;
+  source.needsUpdate = true;
+  const second = history.capture(source);
+  assert.ok(Object.is(second.at(-1), -0));
+  assert.ok(Object.is(first.at(-1), 0));
+  words[10] = 0x7fc00022;
+  words[27] = 1;
+  words[words.length - 1] = 0;
+  source.needsUpdate = true;
+  const third = history.capture(source);
+  assert.deepEqual(new Uint32Array(third.buffer), words);
+  assert.ok(Object.is(second.at(-1), -0));
+  assert.equal(new Uint32Array(second.buffer)[10], 0x7fc00021);
+  assert.equal(new Uint32Array(third.buffer)[10], 0x7fc00022);
+  assert.equal(calls, 6);
+  history.dispose();
+});
+
+test('a lagging destination sees one full Float32 image throughout a nested write', () => {
+  const history = createWebGLInstanceHistory({geometry: true});
+  const source = new T.BufferAttribute(new Float32Array(30000), 3);
+  const noop = () => {};
+  const live = history.upload(source, noop, null, -1, noop);
+  source.needsUpdate = true;
+  history.upload(source, image => {
+    source.array[9] = 5;
+    source.needsUpdate = true;
+    history.upload(source, noop, null, live.revision, noop);
+    assert.equal(image[9], 0);
+  }, null, -1, noop);
+  history.dispose();
+});
+
 test('resident uploads snapshot only the merged words before any device call', () => {
   const history = createWebGLInstanceHistory({geometry: true}), gl = oracle();
   const a = new T.BufferAttribute(new Float32Array(30001).subarray(1), 3), b = a.clone();

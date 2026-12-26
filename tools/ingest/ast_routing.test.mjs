@@ -52,10 +52,37 @@ test('texture preloads keep synchronous WebGL semantics unless the receiver is p
   }
 });
 
+test('WebGL draw hooks cannot defer an observation of the source render counters', () => {
+  const check = (body, ctor = 'WebGLRenderer') => analyzeModuleAst(`
+    import * as T from 'three';
+    import {InstancedMesh as Batch} from 'three';
+    const r = new T.${ctor}(), object = new T.Mesh(g, m);
+    ${body}
+    r.render(scene, camera);
+  `, moduleUrl);
+  for (const code of [
+    'const info = r.info; object.onBeforeRender = () => seen.push(info.render.frame);',
+    'const alias = object; alias["onAfterRender"] = record; const {render} = r.info;',
+    'const batch = new Batch(g, m, 2); batch.onAfterRender = () => r.info.reset();',
+    'object.onBeforeRender = record; r.info.autoReset = false;',
+    'object.clone().onAfterRender = current => seen.push(current.info.render.calls);',
+    'function draw(current) { current.info.reset(); } object.onBeforeRender = draw;',
+  ]) {
+    const result = check(code);
+    assert.ok(result.routingFacts.escapes.some(e => e.reason === 'webgl-draw-hook-counters'), code);
+    assert.equal(decision(result).route, 'exact-backend');
+    assert.equal(decision(check(code, 'WebGPURenderer')).route, 'general-webgpu');
+  }
+  assert.equal(decision(check('object.onAfterRender = renderer => renderer.clearStencil();')).route, 'general-webgpu');
+  assert.equal(decision(check('object.onBeforeRender = update; const f = r.info.f3d;')).route, 'general-webgpu');
+  assert.equal(decision(check('widget.onBeforeRender = update; const count = r.info.render.calls;')).route, 'general-webgpu');
+});
+
 test('WebGL image uploads with synchronous callbacks retain the source renderer from construction', () => {
   const check = (body, ctor = 'WebGLRenderer') => analyzeModuleAst(`
     import * as T from 'three';
     import {CanvasTexture as ImageMap} from 'three';
+    import {TextureLoader as Loader} from 'three';
     const renderer = new T.${ctor}();
     ${body}
     renderer.render(scene, camera);
@@ -65,6 +92,12 @@ test('WebGL image uploads with synchronous callbacks retain the source renderer 
     'const image = new ImageMap(canvas), alias = image; alias["on" + "Update"] = callback;',
     'const Make = T.Texture; const image = new Make(bitmap); image.clone().onUpdate = callback;',
     'const image = flag ? new T.VideoTexture(video) : other; image.onUpdate = callback;',
+    'const image = await new T.TextureLoader().loadAsync(url); image.onUpdate = callback;',
+    'const loader = new Loader().setPath(dir).setCrossOrigin("anonymous"); loader.load(url).onUpdate = callback;',
+    'const Make = T.CubeTextureLoader; const image = new Make().load(urls).clone(); image.onUpdate = callback;',
+    'new Loader().load(url, texture => { const alias = texture; alias.onUpdate = callback; });',
+    'function loaded(image) { image.onUpdate = callback; } new T.TextureLoader().load(url, loaded);',
+    'new Loader().loadAsync(url).then(texture => { texture.onUpdate = callback; });',
   ]) {
     const result = check(body);
     assert.equal(decision(result).route, 'exact-backend', body);
@@ -73,6 +106,9 @@ test('WebGL image uploads with synchronous callbacks retain the source renderer 
   assert.equal(decision(check('const image = new ImageMap(bitmap); image.needsUpdate = true;')).route, 'general-webgpu');
   assert.equal(decision(check('const image = new T.Texture(); image.onUpdate = null; widget.onUpdate = callback;')).route, 'general-webgpu');
   assert.equal(decision(check('new T.CanvasTexture(bitmap).onUpdate = callback;', 'WebGPURenderer')).route, 'general-webgpu');
+  assert.equal(decision(check('new Loader().load(url, image => { image.needsUpdate = true; });')).route, 'general-webgpu');
+  assert.equal(decision(check('new T.ImageLoader().load(url, image => { image.onUpdate = callback; });')).route, 'general-webgpu');
+  assert.equal(decision(check('new Loader().load(url).onUpdate = callback;', 'WebGPURenderer')).route, 'general-webgpu');
 });
 
 for (const [method, args] of [

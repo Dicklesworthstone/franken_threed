@@ -1,3 +1,5 @@
+import {firstChangedWord} from './gpu_buffer_geometry.mjs';
+
 // Tiny 4x-unrolled Wasm simd128 zero-byte verifier over a reusable 256 KiB
 // L2-resident scratch window. Lazily compiled with safe fallback to JS int32
 // when WebAssembly SIMD is unavailable or disallowed.
@@ -94,9 +96,17 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     (geometry ? types.has(entry.source?.elementType) : entry.owner?.isInstancedBufferAttribute === true &&
       [3, 16].includes(entry.owner.itemSize) && entry.source?.elementType === Float32Array &&
       !entry.conversion && (entry.divisor ?? 1) === 1);
-  const copy = source => {
+  const copy = (source, fullRequest = false) => {
     const array = new source.constructor(source.length);
-    new Uint8Array(array.buffer).set(new Uint8Array(source.buffer, source.byteOffset, source.byteLength));
+    let bytes = source.byteLength;
+    if (fullRequest && geometry && source instanceof Float32Array && bytes >= 64 * 1024) {
+      // A fresh typed array already has a positive-zero tail. Inspect all
+      // source words, including any surviving vertices beyond drawRange.
+      const end = computeZeroTailFrom(new Int32Array(source.buffer, source.byteOffset, source.length));
+      zeroTailFrom.set(array, end);
+      bytes = end * 4;
+    }
+    if (bytes) new Uint8Array(array.buffer).set(new Uint8Array(source.buffer, source.byteOffset, bytes));
     return array;
   };
   function validateOne(attribute) {
@@ -192,11 +202,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       (next[end - 5] ^ prior[end - 5]) | (next[end - 6] ^ prior[end - 6]) |
       (next[end - 7] ^ prior[end - 7]) | (next[end - 8] ^ prior[end - 8])) === 0) end -= 8;
     while (end > start && next[end - 1] === prior[end - 1]) end--;
-    while (start + 8 <= end && ((next[start] ^ prior[start]) | (next[start + 1] ^ prior[start + 1]) |
-      (next[start + 2] ^ prior[start + 2]) | (next[start + 3] ^ prior[start + 3]) |
-      (next[start + 4] ^ prior[start + 4]) | (next[start + 5] ^ prior[start + 5]) |
-      (next[start + 6] ^ prior[start + 6]) | (next[start + 7] ^ prior[start + 7])) === 0) start += 8;
-    while (start < end && next[start] === prior[start]) start++;
+    start = firstChangedWord(prior, next, start, end);
     if (start === end) return image;
     // Two distant edits can bracket an entire unchanged mesh. Probe only
     // the middle gap and require at least 64 KiB of identical raw words
@@ -296,9 +302,9 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     }
     const source = attribute.array, ranges = attribute.updateRanges;
     const partial = previous && previous.version !== -1 && ranges.length !== 0;
-    const residentFloat32 = writeSpan && geometry && previous?.revision === residentRevision &&
-      previous?.version >= 0 && source instanceof Float32Array && source.byteLength >= 64 * 1024 &&
-      !retained.has(previous.array) && !writing.has(previous.array);
+    const largeFloat32 = geometry && previous?.version >= 0 && source instanceof Float32Array &&
+      source.byteLength >= 64 * 1024 && !writing.has(previous.array);
+    const residentFloat32 = largeFloat32 && writeSpan && previous.revision === residentRevision && !retained.has(previous.array);
     let array;
     if (partial) {
       // r186 merges with +1, including the otherwise untouched element between
@@ -316,9 +322,21 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       if (residentFloat32) array = updateRangesFloat32(source, previous.array, merged, writeSpan);
     } else if (residentFloat32) {
       array = updateFloat32(source, previous.array, writeSpan);
+    } else if (largeFloat32) {
+      // A queued draw can freeze an unchanged surface. Reuse the complete
+      // byte image, including the tail beyond drawRange. A different
+      // destination still needs that image, and onUpload still runs below.
+      const prior = new Int32Array(previous.array.buffer, previous.array.byteOffset, source.length);
+      const next = new Int32Array(source.buffer, source.byteOffset, source.length);
+      if (firstChangedWord(prior, next, 0, next.length) === next.length) {
+        array = previous.array;
+        // A lagging destination can reenter the live owner from its sink.
+        retained.add(array);
+        if (!writeSpan || previous.revision !== residentRevision) sink(array, null);
+      }
     }
     if (!array) {
-      array = copy(partial ? previous.array : source);
+      array = partial ? copy(previous.array) : copy(source, true);
       if (partial) {
         const width = source.BYTES_PER_ELEMENT;
         for (let i = 0; i < ranges.length; i++) {
@@ -372,6 +390,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
   return {
     eligible, validate, upload,
     hasImage: attribute => histories.has(attribute),
+    isCurrent: attribute => histories.get(attribute)?.version >= attribute.version,
     isUntracked: attribute => untrackedAttributes.has(attribute),
     prepareRaw(entries) {
       // Optional capture cannot impose a new aggregate limit on ordinary live

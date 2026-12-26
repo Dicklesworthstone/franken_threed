@@ -191,8 +191,9 @@ test('static source bundles retain local uniforms while shared camera state adva
   assert.deepEqual(uniform(first, 'object'), local, 'earlier accepted frames retain their bytes');
 });
 
-test('warm replay protects recorded vertex and index reads without inspecting replacements', t => {
+test('each warm replay protects shared vertex and index reads without inspecting replacements', t => {
   const f = fixture(t), mesh = f.mesh(new T.MeshToonNodeMaterial()), geometry = mesh.geometry;
+  f.mesh(new T.MeshToonNodeMaterial(), f.group, geometry);
   const position = geometry.attributes.position, index = geometry.index;
   const replacement = position.clone(), material = new T.MeshBasicNodeMaterial();
   let check = false, checks = 0;
@@ -216,8 +217,11 @@ test('warm replay protects recorded vertex and index reads without inspecting re
     Object.defineProperty(owner, name, {configurable: true, get() { reads.push(name); return value; }});
   }
   check = true;
-  f.capture();
-  assert.equal(checks, 1);
+  for (let i = 0; i < 2; i++) {
+    const {draws} = f.capture();
+    assert.equal(draws[0].bundleGeometry.geometry, draws[1].bundleGeometry.geometry);
+  }
+  assert.equal(checks, 2);
   assert.deepEqual(reads, []);
 });
 

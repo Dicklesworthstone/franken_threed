@@ -964,6 +964,8 @@ export async function createGpuThreeScene(device,scene,{
     ...textureReaders(textureState,conditioningHints),watchMap:textureState.watchMap,webgpuMaps,webglInfo:textureState.webglInfo});
   const textureBindings=createThreeTextureBindings(device,{
     three,textures,autoTextures,ownedTextures,fail,
+    webglDataHook:programSupport && textureState.watchMap ?
+      t=>textureUses.inputs?.has(t) || busy && !preparing && !passMaterialFrame : null,
     get textureScan(){return textureScan;},
     get frameTextures(){return frameTextures;},
     get pendingTextures(){return pendingTextures;},
@@ -1136,8 +1138,16 @@ export async function createGpuThreeScene(device,scene,{
     if(typeof three.InstancedMesh!=='function'||!(object instanceof three.InstancedMesh))
       fail('OBJECT','Expected a source InstancedMesh from the supplied module');
     const shape=inspectInstanceAttributes(object);
-    for(const a of [object.instanceMatrix,object.instanceColor])if(sourceAttributeCallbacks&&a&&a.onUploadCallback!==three.BufferAttribute.prototype.onUploadCallback)
+    for(const a of [object.instanceMatrix,object.instanceColor])if(sourceAttributeCallbacks&&a&&a.onUploadCallback!==three.BufferAttribute.prototype.onUploadCallback){
+      // The ordinary WebGL facade can still take its synchronous projection
+      // snapshot before this warm draw issues any effects. An unchanged image
+      // has no callback to deliver and can stay on the live path.
+      if(instanceHistory?.projectGeometry&&typeof a.onUploadCallback==='function'){
+        if(instanceHistory.isCurrent(a))continue;
+        if(busy&&!preparing&&!passMaterialFrame)fail('PREPARE','Capture pending instance uploads before drawing');
+      }
       fail('HOOK','Effectful instance upload callbacks require the explicit instance API');
+    }
     return shape;
   }
   function graph(camera=programCamera){
@@ -3517,7 +3527,10 @@ export async function createGpuThreeScene(device,scene,{
       // r186 advances info.render.frame after projection and before shadows.
       // A shadow update also covers the next projection. The transparent half
       // of a split submission belongs to the same source render.
-      if(phase!=='transparent')frameSkeletons=null;
+      if(phase!=='transparent'){
+        frameSkeletons=null;
+        instanceHistory?.observeRender?.();
+      }
       if(lighting.lights.length>fixedLightCapacity)fail('LIMIT','Visible source lights exceed the renderer capacity');
       if(surfaceLight && phase!=='transparent')
         surfaceLight.update(probeGiObjects,lighting.lights,lighting.cameraPosition,programPoint,undefined,
@@ -3858,6 +3871,7 @@ export async function createGpuThreeScene(device,scene,{
       // Accumulate privately until the complete source draw succeeds. Auxiliary
       // source passes count even when the backend reuses their physical work.
       const primitives=programSupport?{calls:0,triangles:0,lines:0,points:0}:null;
+      const previousPrimitives=phase==='transparent'?temporalShadow?.opaquePrimitives:null;
       let submitShadows=null;
       if(programShadowMode){
         try{submitShadows=programShadows().render(castingLights(camera),shadowScene(),camera,shadowControls(),shadowRenderer(),
@@ -4207,13 +4221,17 @@ export async function createGpuThreeScene(device,scene,{
               item.material.onBeforeRender===three.Material.prototype.onBeforeRender ? shape : null;
           if(hasBeforeRender&&!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
             publicRenderer._programDrawContext.flush();
-          if(hasBeforeRender){drawCallbacksRan=true;object.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);}
+          if(hasBeforeRender){
+            instanceHistory?.observeRender?.(primitives,previousPrimitives);
+            drawCallbacksRan=true;object.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);
+          }
           object.modelViewMatrix.multiplyMatrices(drawCamera.matrixWorldInverse,object.matrixWorld);
           object.normalMatrix.getNormalMatrix(object.modelViewMatrix);
           // renderBufferDirect: material.onBeforeRender(renderer, scene, camera, geometry, object, group).
           if(item.material.onBeforeRender!==three.Material.prototype.onBeforeRender){
             if(!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
               publicRenderer._programDrawContext.flush();
+            instanceHistory?.observeRender?.(primitives,previousPrimitives);
             drawCallbacksRan=true;item.material.onBeforeRender(shadowRenderer(),root,drawCamera,object.geometry,object,item.group);
           }
           const span=programGroupRange(item.group,item.wire),start=span?.start??0,count=span?.count??0xffffffff;
@@ -4304,6 +4322,7 @@ export async function createGpuThreeScene(device,scene,{
             if(!object.isBatchedMesh&&pendingTargetRead&&draws.length>boundary.first&&publicRenderer?._programDrawContext)
               publicRenderer._programDrawContext.flush();
             drawCallbacksRan=true;
+            instanceHistory?.observeRender?.(primitives,previousPrimitives);
             object.onAfterRender(shadowRenderer(),root,drawCamera,object.geometry,item.material,item.group);
           }
           continue;

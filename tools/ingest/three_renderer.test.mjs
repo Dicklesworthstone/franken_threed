@@ -1851,6 +1851,82 @@ test('waitForGPU captures owner high-water marks synchronously so pipelined fram
   } finally { renderer.dispose(); }
 });
 
+test('WebGL sampler variants share the source upload version but keep separate pixels', async t => {
+  const GL = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(GL, {visualPreset: 'parity'});
+  const device = recordingDevice(), renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const a = new GL.DataTexture(Uint8Array.of(181, 2, 33, 255), 1, 1);
+  a.needsUpdate = true;
+  const b = a.clone();
+  b.wrapS = GL.RepeatWrapping; b.needsUpdate = true;
+  const scene = new GL.Scene(), camera = new GL.OrthographicCamera(-1, 1, 1, -1, 0, 2);
+  camera.position.z = 1;
+  const mesh = new GL.Mesh(new GL.PlaneGeometry(2, 2), new GL.MeshBasicMaterial({map: a}));
+  scene.add(mesh);
+  t.after(() => { a.dispose(); b.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); renderer.dispose(); });
+  const events = [], writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.label === 'f3d-three-textures') writes.push([texture, bytes[0]]);
+  };
+  a.onUpdate = b.onUpdate = texture => events.push(texture === a ? 'A' : 'B');
+  const draw = map => { mesh.material.map = map; renderer.render(scene, camera); };
+  draw(a); draw(b);
+  a.image.data[0] = 33;
+  a.needsUpdate = b.needsUpdate = true;
+  draw(a); draw(b);
+  assert.deepEqual(events, ['A', 'B', 'A']);
+  await renderer.waitForGPU();
+  const [[first], [second]] = writes;
+  assert.notEqual(first, second);
+  assert.deepEqual(writes, [[first, 181], [second, 181], [first, 33]]);
+  a.image.data[0] = 60;
+  a.needsUpdate = b.needsUpdate = true;
+  draw(b); draw(a);
+  await renderer.waitForGPU();
+  assert.deepEqual(events, ['A', 'B', 'A', 'B']);
+  assert.deepEqual(writes.slice(3), [[second, 60]]);
+});
+
+test('WebGL counts sampled images before upload callbacks and releases the last alias even with queued draws', async t => {
+  const GL = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(GL, {visualPreset: 'parity'});
+  const renderer = new Renderer({canvas: canvasFixture().canvas, device: recordingDevice()});
+  const scene = new GL.Scene(), camera = new GL.OrthographicCamera(-1, 1, 1, -1, 0, 2);
+  camera.position.z = 1;
+  const map = new GL.DataTexture(Uint8Array.of(79, 82, 88, 255), 1, 1);
+  const material = new GL.MeshBasicMaterial({map}), mesh = new GL.Mesh(new GL.PlaneGeometry(2, 2), material);
+  scene.add(mesh);
+  t.after(() => { map.dispose(); mesh.geometry.dispose(); material.dispose(); renderer.dispose(); });
+  const {memory} = renderer.info, events = [];
+  map.needsUpdate = true;
+  map.onUpdate = () => events.push(memory.textures);
+  const draw = () => { renderer.render(scene, camera); return memory.textures; };
+  mesh.visible = false;
+  assert.equal(draw(), 0);
+  mesh.visible = true;
+  assert.equal(draw(), 1);
+  assert.equal(draw(), 1);
+  const alias = material.map = map.clone();
+  t.after(() => alias.dispose());
+  alias.onUpdate = map.onUpdate;
+  assert.equal(draw(), 1);
+  alias.wrapS = GL.RepeatWrapping;
+  assert.equal(draw(), 1, 'a sampler edit needs a new upload request');
+  alias.needsUpdate = true;
+  assert.equal(draw(), 2);
+  assert.deepEqual(events, [1, 1, 2]);
+  map.dispose();
+  assert.equal(memory.textures, 1);
+  await renderer.waitForGPU();
+  assert.equal(memory.textures, 1);
+  material.map = map;
+  assert.equal(draw(), 2);
+  await renderer.waitForGPU();
+  assert.equal(memory.textures, 2);
+  alias.dispose(); map.dispose();
+  assert.equal(memory.textures, 0);
+});
+
 test('WebGL shares marked map pixels across scenes and targets until disposal, independently per renderer', async t => {
   const GL = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const Renderer = createWebGLRendererClass(GL), device = recordingDevice(), writes = [];
@@ -2090,6 +2166,141 @@ test(`${studio?'Studio':'Parity'} shares published ${webgl?'WebGL':'WebGPU'} pix
   assert.equal(writes[0].texture.destroyed,true);
   assert.notEqual(writes[2].texture,writes[0].texture);
   assert.equal(map.updateRanges.length,webgl?0:1);
+});
+
+test('WebGL DataTexture upload is not replayed after a callback throws or a second material shares its storage', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset: 'parity'});
+  const device = recordingDevice(), renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const camera = new TC.PerspectiveCamera(50, 1, .1, 20), scene = new TC.Scene();
+  camera.position.z = 2;
+  const pixels = Uint8Array.of(13, 57, 32, 255), map = new TC.DataTexture(pixels, 1, 1);
+  map.needsUpdate = true;
+  const mesh = new TC.Mesh(new TC.PlaneGeometry(), new TC.MeshBasicMaterial({map}));
+  scene.add(mesh);
+  t.after(() => { renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); map.dispose(); });
+  const stop = new Error('after upload'), events = [], writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.label === 'f3d-three-textures') writes.push([...bytes].slice(0, 4));
+  };
+  map.onUpdate = () => { events.push('original'); pixels.fill(0); if (events.length === 1) throw stop; };
+  const draw = () => renderer.render(scene, camera);
+  assert.throws(draw, error => error === stop);
+  assert.equal(renderer.info.render.calls, 0);
+  draw();
+  await renderer.waitForGPU();
+  assert.deepEqual(events, ['original']);
+  assert.deepEqual(writes, [[13, 57, 32, 255]]);
+  const other = map.clone(), material = new TC.MeshBasicMaterial({map: other});
+  t.after(() => { material.dispose(); other.dispose(); });
+  other.onUpdate = () => events.push('peer');
+  const pair = new TC.Scene();
+  pair.add(mesh, new TC.Mesh(mesh.geometry, material));
+  pixels.set([0, 80, 90, 255]); map.needsUpdate = true;
+  renderer.render(pair, camera);
+  assert.deepEqual(events, ['original', 'original']);
+  await renderer.waitForGPU();
+  assert.deepEqual(writes[1], [0, 80, 90, 255]);
+  assert.equal(renderer._dataMapBytes, 0);
+  const rejected = new TC.Scene();
+  rejected.add(mesh);
+  map.dispose();
+  map.onUpdate = () => { throw stop; };
+  map.wrapS = TC.RepeatWrapping;
+  map.needsUpdate = true;
+  assert.throws(() => renderer.render(rejected, camera), error => error === stop);
+  assert.equal(renderer._dataMapBytes, 4);
+  map.dispose();
+  assert.equal(renderer._dataMapBytes, 0);
+  assert.equal(renderer._pendingDataMaps.has(map), false);
+});
+
+test('WebGL retry keeps the color upload that preceded a throwing alpha map callback', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset: 'parity'});
+  const device = recordingDevice(), renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const camera = new TC.PerspectiveCamera(50, 1, .1, 20), scene = new TC.Scene();
+  camera.position.z = 2;
+  const map = new TC.DataTexture(Uint8Array.of(79, 82, 88, 255), 1, 1);
+  const alphaMap = new TC.DataTexture(Uint8Array.of(0, 255, 0, 255), 1, 1);
+  const mesh = new TC.Mesh(new TC.PlaneGeometry(), new TC.MeshBasicMaterial({map, alphaMap}));
+  scene.add(mesh);
+  t.after(() => { renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); map.dispose(); alphaMap.dispose(); });
+  const stop = new Error('alpha map uploaded'), events = [], writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.label === 'f3d-three-textures') writes.push([...bytes].slice(0, 4));
+  };
+  map.needsUpdate = alphaMap.needsUpdate = true;
+  map.onUpdate = () => { events.push('color'); map.image.data.fill(0); };
+  alphaMap.onUpdate = () => { events.push('alpha'); alphaMap.image.data.fill(0); throw stop; };
+  const draw = () => renderer.render(scene, camera);
+  assert.throws(draw, error => error === stop);
+  assert.deepEqual(events, ['color', 'alpha']);
+  assert.equal(renderer._dataMapBytes, 8);
+  draw();
+  await renderer.waitForGPU();
+  assert.deepEqual(events, ['color', 'alpha']);
+  assert.deepEqual(writes, [[79, 82, 88, 255], [0, 255, 0, 255]]);
+  assert.equal(renderer._dataMapBytes, 0);
+  map.image.data.set([19, 43, 11, 255]);
+  map.needsUpdate = true;
+  draw();
+  await renderer.waitForGPU();
+  assert.deepEqual(events, ['color', 'alpha', 'color']);
+  assert.deepEqual(writes[2], [19, 43, 11, 255]);
+});
+
+test('WebGL DataTexture upload callbacks observe accepted bytes, versions and shared source residency', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const Renderer = createWebGLRendererClass(TC, {visualPreset: 'parity'});
+  const device = recordingDevice(), renderer = new Renderer({canvas: canvasFixture().canvas, device});
+  const camera = new TC.PerspectiveCamera(50, 1, .1, 20), scene = new TC.Scene();
+  camera.position.z = 2;
+  const data = Uint8Array.of(255, 0, 0, 255), map = new TC.DataTexture(data, 1, 1);
+  const mesh = new TC.Mesh(new TC.PlaneGeometry(), new TC.MeshBasicMaterial({map}));
+  scene.add(mesh);
+  t.after(() => { renderer.dispose(); mesh.geometry.dispose(); mesh.material.dispose(); map.dispose(); });
+  const events = [], writes = [];
+  device.queue.writeTexture = ({texture}, bytes) => {
+    if (texture.label === 'f3d-three-textures') writes.push([...bytes].slice(0, 4));
+  };
+  map.needsUpdate = true;
+  let nextRange;
+  function update(texture) {
+    assert.equal(this, texture);
+    events.push([texture === map, texture.version, texture.updateRanges.length, renderer.info.render.frame]);
+    if (texture.version === 2 && nextRange) texture.updateRanges.push(nextRange);
+    data.fill(0);
+  }
+  map.onUpdate = update;
+  const draw = () => renderer.render(scene, camera);
+  mesh.visible = false; draw();
+  assert.deepEqual(events, []);
+  mesh.visible = true; draw(); draw();
+  assert.deepEqual(events, [[true, 1, 0, 2]]);
+  data.set([0, 255, 0, 255]); map.addUpdateRange(0, 4); map.needsUpdate = true;
+  nextRange = map.updateRanges[0];
+  draw();
+  assert.deepEqual(events[1], [true, 2, 0, 4]);
+  await renderer.waitForGPU();
+  assert.deepEqual(writes, [[255, 0, 0, 255], [0, 255, 0, 255]]);
+  assert.equal(map.updateRanges[0], nextRange);
+  data.set([0, 0, 255, 255]); map.needsUpdate = true; draw();
+  assert.deepEqual(events[2], [true, 3, 0, 5]);
+  await renderer.waitForGPU();
+  const peer = map.clone(); peer.onUpdate = update;
+  t.after(() => peer.dispose());
+  data.set([0, 31, 255, 255]); mesh.material.map = peer; draw();
+  assert.deepEqual(events[3], [false, 1, 0, 6]);
+  map.dispose(); mesh.material.map = map; draw();
+  await renderer.waitForGPU();
+  assert.equal(events.length, 4, 'a live clone already published this source');
+  map.dispose(); peer.dispose();
+  data.set([253, 40, 30, 255]); draw();
+  assert.deepEqual(events[4], [true, 3, 0, 8]);
+  await renderer.waitForGPU();
+  assert.deepEqual(writes.slice(2), [[0, 0, 255, 255], [0, 31, 255, 255], [253, 40, 30, 255]]);
+  assert.equal(renderer._dataMapBytes, 0);
 });
 
 for(const webgl of [true,false])

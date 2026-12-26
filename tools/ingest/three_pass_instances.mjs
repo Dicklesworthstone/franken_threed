@@ -5,6 +5,21 @@ import {createThreePassSkeletons, isOrdinaryPassMorphTexture} from './three_pass
 const applyLodUpdate = Reflect.apply;
 const forwardProperties = Object.freeze(Object.create(null));
 
+// WebGLInfo.update accepts GLenum values even when called independently of
+// the renderer. Keep the same arithmetic for the accepted public draws.
+const POINTS = 0, LINES = 1, LINE_LOOP = 2, LINE_STRIP = 3, TRIANGLES = 4;
+export function updateWebGLInfo(three, render, count, mode, instances) {
+  render.calls++;
+  switch (mode) {
+    case TRIANGLES: render.triangles += instances * (count / 3); break;
+    case LINES: render.lines += instances * (count / 2); break;
+    case LINE_STRIP: render.lines += instances * (count - 1); break;
+    case LINE_LOOP: render.lines += instances * count; break;
+    case POINTS: render.points += instances * count; break;
+    default: three.error('WebGLInfo: Unknown draw mode:', mode);
+  }
+}
+
 // Keep light identity (including id and resource references) while freezing
 // the values consumed by the fixed packet and WebGLLights for this draw.
 export function captureThreePassLight(three, source) {
@@ -109,7 +124,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       const instanced = frame.instances.has(source);
       const morph = Object.values(source.geometry?.morphAttributes ?? {}).some(values => values.length);
       const skinned = source.isSkinnedMesh === true;
-      if (instanced || (source.isMesh || source.isLine || source.isPoints) && (frame.allowDeformations || !morph && !skinned)) {
+      if (instanced || (source.isMesh || source.isLine || source.isPoints || source.isSprite) && (frame.allowDeformations || !morph && !skinned)) {
         candidates.set(source, {instanced, skinned, morph, geometry: source.geometry});
         if (morph || skinned) deformationObjects.add(source);
         if (skinned) skeletonSources.add(source.skeleton);
@@ -172,7 +187,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     const stack = [{object: root, visible: true}], objects = new Map(), packets = [], streams = new Set(), shapes = new Map(), selectedMaterials = new Map();
     const vp = new three.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
     const frustum = new three.Frustum().setFromProjectionMatrix(vp, three.WebGLCoordinateSystem, camera.reversedDepth);
-    let bytes = 0, geometryValues = 0, deformationValues = 0;
+    let bytes = 0, instanceBytes = 0, geometryValues = 0, deformationValues = 0;
+    const projectUploads = frame.vertexUploads && history.projectGeometry;
     for (const skeleton of skeletonSources) {
       const size = Math.max(4, Math.ceil(Math.sqrt(skeleton.bones.length * 4) / 4) * 4);
       bytes += size * size * 16; deformationValues += skeleton.bones.length * 32;
@@ -218,9 +234,14 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       const candidate = candidates.get(object);
       if (!candidate) continue;
       geometries.set(object, candidate.geometry);
-      if (candidate.instanced)
-        for (const attribute of [object.instanceMatrix, object.instanceColor]) if (attribute) bytes += attribute.array.byteLength;
+      if (candidate.instanced) for (const attribute of [object.instanceMatrix, object.instanceColor]) if (attribute) {
+        const array = attribute.array ?? (history.isCurrent(attribute) && history.capture(attribute));
+        if (!array || array.length !== attribute.itemSize * attribute.count)
+          return refuse('Released instance storage requires a matching upload in this renderer');
+        instanceBytes += array.byteLength;
+      }
     }
+    bytes += instanceBytes;
     // Light selection needs the complete accepted hierarchy, including private
     // LOD results. Resolve it before a shadow-only object can acknowledge an
     // upload: a hidden or layer-excluded updating light cannot thaw a map.
@@ -248,15 +269,37 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         if (candidate.instanced)
           for (const attribute of [object.instanceMatrix, object.instanceColor]) if (attribute) streams.add(attribute);
         const bounds = candidate.instanced || candidate.skinned ? object : candidate.geometry;
-        if (colorVisible && sortObjects && bounds.boundingSphere === null) bounds.computeBoundingSphere();
+        if (!projectUploads && colorVisible && sortObjects && !object.isSprite && bounds.boundingSphere === null) bounds.computeBoundingSphere();
       }
+    }
+    let primitives = required || shadowCasters ? null : {calls: 0, triangles: 0, lines: 0, points: 0};
+    function countDraw(source, shape, material, group) {
+      if (!material || !primitives) return;
+      const selectedMaterial = frame.overrideMaterial && material.allowOverride === true ? frame.overrideMaterial : material;
+      const effective = materialState(selectedMaterial);
+      if (effective.transmission > 0 || shape.instanced) { primitives = null; return; }
+      const instances = source.isInstancedMesh ? source.count : 1;
+      if (!instances) return;
+      const wire = source.isMesh && wireframes.get(selectedMaterial);
+      const factor = wire ? 2 : 1;
+      const limit = wire ? shape.edgePlan.cached?.array.length ?? shape.edgePlan.length : shape.limit;
+      const start = Math.max(shape.drawRange.start, group?.start ?? 0);
+      const end = Math.min(shape.drawRange.start + shape.drawRange.count, group ? group.start + group.count : Infinity);
+      const count = Math.min(end * factor, limit) - start * factor;
+      if (count < 0 || !Number.isFinite(count)) return;
+      const mode = source.isPoints ? POINTS : wire || source.isLineSegments ? LINES :
+        source.isLine ? source.isLineLoop ? LINE_LOOP : LINE_STRIP : TRIANGLES;
+      updateWebGLInfo(three, primitives, count, mode, instances);
+      if (effective.transparent === true && effective.side === three.DoubleSide && effective.forceSinglePass === false)
+        updateWebGLInfo(three, primitives, count, mode, instances);
     }
     try {
       for (const source of selected) {
         const selectedGeometry = candidates.get(source).geometry;
         if (!shapes.has(selectedGeometry)) {
-          const shape = geometry.inspect(selectedGeometry, maxValues - geometryValues);
+          const shape = geometry.inspect(selectedGeometry, maxValues - geometryValues, frame.vertexUploads);
           shape.uploadIndex = false;
+          shape.limit = shape.index?.count ?? shape.attributes.find(([name]) => name === 'position')?.[1].count ?? Infinity;
           shapes.set(selectedGeometry, shape); geometryValues += shape.values;
         }
         const shape = shapes.get(selectedGeometry), materials = frame.objects.get(source);
@@ -297,7 +340,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (required) return refuse(error.message);
       // An exotic geometry keeps its existing live upload path. Its ordinary
       // object's already-supported pose and membership capture still applies.
-      shapes.clear(); selectedMaterials.clear(); geometryValues = 0;
+      shapes.clear(); selectedMaterials.clear(); geometryValues = 0; primitives = null;
     }
     // Collect in shape order, with each selected index after its attributes.
     // A geometry owner shared with an instance still needs its geometry charge.
@@ -308,7 +351,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (shape.uploadIndex) geometryStreams.add(shape.index.owner);
     }
     for (const owner of geometryStreams) {
-      bytes += owner.array.byteLength;
+      bytes += (owner.array ?? history.capture(owner)).byteLength;
       if (geometryStreams !== streams) streams.add(owner);
     }
     for (const shape of shapes.values()) bytes += (shape.edgePlan?.bytes ?? 0) + (shape.morphSelected ? shape.morphBytes : 0);
@@ -340,7 +383,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
             if (Object.hasOwn(descriptor, 'value')) pending.push(descriptor.value);
       }
     }
-    const values = hierarchy.size * 4 + candidates.size * 40 + lights.size * 48 + geometryValues + deformationValues;
+    let values = hierarchy.size * 4 + candidates.size * 40 + lights.size * 48 + geometryValues + deformationValues;
     if (values > maxValues || bytes > maxBytes - pendingBytes) return refuse('Pending instanced pass snapshot capacity exceeded');
     try { history.validate(streams); }
     catch (error) { if (error.code !== 'GEOMETRY_GPU_HISTORY') throw error; return refuse(error.message); }
@@ -358,8 +401,38 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         morphInputs.set(texture, captureTexture(texture));
       }
     }
+    // Record source projection at acceptance. Studio can also retain private
+    // off-camera room inputs that WebGLObjects never visited.
     const accepted = new Map();
-    for (const attribute of streams) accepted.set(attribute, history.capture(attribute));
+    let uploaded = false;
+    if (history.projectGeometry) for (const object of selected) {
+      if (roomOnly?.has(object)) continue;
+      const {geometry: source, instanced, skinned} = candidates.get(object);
+      history.projectGeometry(source);
+      // WebGLObjects uploads a geometry's attributes before the next object
+      // is projected. A callback can observe the count or release the array.
+      if (!frame.vertexUploads) continue;
+      if (shapes.has(source) && geometry.captureVertices(shapes.get(source), accepted)) uploaded = true;
+      if (instanced) {
+        // WebGLObjects installs disposal before uploading the matrix. A
+        // throwing color callback can leave that matrix as the only resident.
+        privateObject(object, true, false);
+        if (geometry.captureVertex(object.instanceMatrix, frame.vertexUploads, accepted)) uploaded = true;
+        if (object.instanceColor && geometry.captureVertex(object.instanceColor, frame.vertexUploads, accepted)) uploaded = true;
+      }
+      // Frustum checks precede upload, but projectObject asks for missing
+      // sorting bounds afterwards, even when the callback released the CPU data.
+      const bounds = instanced || skinned ? object : source;
+      if (colorSelected.has(object) && sortObjects && !object.isSprite && bounds.boundingSphere === null) bounds.computeBoundingSphere();
+    }
+    if (uploaded) {
+      values += frame.afterVertexUpload();
+      if (values > maxValues) fail('Pending material snapshot value capacity exceeded after vertex upload');
+    }
+    // A matrix callback may have replaced or removed its color stream.
+    // Never upload the abandoned preflight selection on the way out.
+    for (const attribute of projectUploads ? geometryStreams : streams)
+      if (!accepted.has(attribute)) accepted.set(attribute, history.capture(attribute));
     // Preserve the source's public update and lazy texture creation effects at
     // acceptance. Private views recompute only from frozen bones during draws.
     for (const skeleton of selectedSkeletons) skeleton.update();
@@ -370,6 +443,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // Queued views skip a second whole-object frustum test. Preserve the
     // original decision separately for pass-local instance range tests.
     let trimInstances;
+    if (projectUploads) bytes -= instanceBytes;
     for (const [source, candidate] of candidates) {
       const state = privateObject(source, candidate.instanced, candidate.skinned), view = state.view, active = colorSelected.has(source);
       if (candidate.trimInstances) (trimInstances ??= new WeakSet()).add(view);
@@ -377,7 +451,8 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (captured) for (const key of ['instanceMatrix', 'instanceColor']) {
         const attribute = source[key];
         if (!attribute) { captured.push([key, null, null]); continue; }
-        if (!accepted.has(attribute)) accepted.set(attribute, attribute.array.slice());
+        if (!accepted.has(attribute)) accepted.set(attribute, attribute.array?.slice() ?? history.capture(attribute));
+        if (projectUploads) bytes += accepted.get(attribute).byteLength;
         captured.push([key, privateAttribute(state, attribute), accepted.get(attribute)]);
       }
       objects.set(source, view);
@@ -415,6 +490,14 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         materials = Array.isArray(materials)
           ? materials.map((material, index) => picked?.has(index) ? material : null)
           : picked === true ? materials : null;
+        // Count ordinary color packets after upload callbacks have selected
+        // the final material values, before private instance trimming.
+        if (active && primitives) {
+          const shape = shapes.get(candidate.geometry);
+          if (Array.isArray(materials)) {
+            for (const group of shape.groups) countDraw(source, shape, materials[group.materialIndex], group);
+          } else countDraw(source, shape, materials, null);
+        }
       } else if (required || deformationObjects.has(source)) {
         // WebGL projects a skinned mesh (updating its skeleton) before it
         // selects visible materials. An unselected material must not prepare
@@ -430,6 +513,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       const bounds = candidate.instanced || candidate.skinned ? source : candidate.geometry;
       if (deformationObjects.has(source)) deformations.add(view);
       packets.push({state, captured, count: source.count, geometry: geometryPackets.get(candidate.geometry)?.view ?? candidate.geometry,
+        center: source.isSprite ? new three.Vector2().copy(source.center) : null,
         morphTexture: candidate.instanced ? morphInputs.get(source.morphTexture)?.texture ?? null : null,
         influences: candidate.morph && !candidate.instanced ? source.morphTargetInfluences.slice() : undefined, skin: candidate.skinned ? {
           skeleton: skeletonPackets.get(source.skeleton).view, bindMode: source.bindMode,
@@ -443,13 +527,14 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // hidden after the captured preorder, including inherited visibility.
     if (frame.lods?.size && frame.excludedObjects)
       frame.excludedObjects = new Set([...frame.excludedObjects].filter(object => visibility.get(object) !== true));
+    if (bytes > maxBytes - pendingBytes) fail('Pending instance capacity exceeded after vertex upload');
     for (const {state, captured} of packets) if (captured) {
       state.refs++;
       history.markPrivateGeometry(state.view);
     }
     pendingBytes += bytes;
     let released = false, publishedLod = false;
-    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, trimInstances, deformations, deformationObjects, lods: frame.lods, roomOnly, staging,
+    return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, trimInstances, deformations, deformationObjects, lods: frame.lods, roomOnly, staging, primitives,
       geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: () => [...geometryPackets.values()].every(packet => packet.safe()),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
@@ -470,6 +555,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         for (const packet of packets) {
           const view = packet.state.view;
           view.count = packet.count; view.geometry = packet.geometry;
+          if (packet.center) view.center = packet.center;
           view.morphTargetInfluences = packet.influences; view.morphTexture = packet.morphTexture;
           if (packet.skin) {
             view.skeleton = packet.skin.skeleton; view.bindMode = packet.skin.bindMode;

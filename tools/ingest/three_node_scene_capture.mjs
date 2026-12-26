@@ -1517,6 +1517,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return record;
   };
   let recordTexture = () => {}, recordBuffer = () => {};
+  let plainBundleReads;
+  const recordBundleReads = (lease, uploads) => {
+    // In this capture a plain read permanently rules out a shared storage
+    // upload proof for every selected buffer. An immutable geometry view
+    // always names those same owners, even if the public attributes change.
+    if (!uploads) {
+      plainBundleReads ??= new Set();
+      if (plainBundleReads.has(lease.geometry)) return;
+      plainBundleReads.add(lease.geometry);
+    }
+    lease.recordReads(recordBuffer, uploads);
+  };
   const captureGeometry = bundles ? function (view, attributes, inputs, held, owner) {
     const draw = this?.indirectSource;
     return bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held, owner, false,
@@ -1650,7 +1662,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           !draw.nodeIndirect && !draw.nodeViews && !draw.bundleRanges &&
           !draw.nodeTextures.length && !draw.nodeStorage.length && !draw.nodeVertexStorage?.length &&
           !draw.nodeFramebufferCopies.length && !draw.nodeFramebufferAfterCopies.length) {
-        draw.bundleGeometry.recordReads(recordBuffer, null);
+        recordBundleReads(draw.bundleGeometry, null);
         if (capturedDraws.length >= maxDraws) fail('LIMIT', 'Native source draw list exceeds its capacity');
         if (uniforms && info && draw.instanceCount !== 0) countedNativeDraws++;
         Object.freeze(draw.nodeUniforms); Object.freeze(draw);
@@ -1813,7 +1825,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (proof) (vertexProofs ??= new Map()).set(proof.attribute, proof.identity);
       }
       if (draw.bundleWarm && draw.bundleGeometry) {
-        draw.bundleGeometry.recordReads(recordBuffer, vertexProofs);
+        recordBundleReads(draw.bundleGeometry, vertexProofs);
         if (draw.nodeIndirect) recordBuffer(draw.nodeIndirect.attribute);
       } else {
         for (const attribute of Object.values(draw.geometry.attributes)) {

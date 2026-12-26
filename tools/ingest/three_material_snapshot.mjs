@@ -192,6 +192,16 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   const excludedObjects = excluded ? new Set(excluded) : null;
   if (excludedRoots) claim(excludedRoots.size);
   if (excludedObjects) claim(excludedObjects.size);
+  let selection, vertexUploads;
+  const ordinaryUpload = (owner, prototype, vertex = true) => {
+    const callback = data(owner, 'onUploadCallback');
+    if (callback === prototype.onUploadCallback) return true;
+    // Only ordinary WebGL render captures own synchronous vertex and instance
+    // uploads. Required passes, index buffers and morph textures keep their guards.
+    if (!copyMaterialValues || !vertex || typeof callback !== 'function') return false;
+    if (!selection) (vertexUploads ??= new Map()).set(owner, callback);
+    return vertexUploads?.get(owner) === callback;
+  };
   const ordinaryInstances = object => {
     if (!allowInstances || !(object instanceof three.InstancedMesh) || !allowDeformations && data(object, 'morphTexture') !== null ||
         data(object, 'computeBoundingSphere') !== three.InstancedMesh.prototype.computeBoundingSphere ||
@@ -207,18 +217,23 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
       if (!(attribute instanceof three.InstancedBufferAttribute) || !dataOnly(attribute) ||
           data(attribute, 'itemSize') !== width || data(attribute, 'normalized') !== false || data(attribute, 'meshPerAttribute') !== 1 ||
           data(attribute, 'isStorageInstancedBufferAttribute') ||
-          data(attribute, 'onUploadCallback') !== three.BufferAttribute.prototype.onUploadCallback ||
+          !ordinaryUpload(attribute, three.BufferAttribute.prototype) ||
           data(attribute, 'clearUpdateRanges') !== three.BufferAttribute.prototype.clearUpdateRanges) return false;
       const array = data(attribute, 'array'), capacity = data(attribute, 'count'), version = data(attribute, 'version');
-      if (!(array instanceof Float32Array) || Object.getPrototypeOf(array) !== Float32Array.prototype ||
-          ['buffer', 'byteOffset', 'byteLength', 'length', 'constructor', 'slice', 'subarray'].some(key => Object.hasOwn(array, key)) ||
-          !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable ||
-          !Number.isSafeInteger(capacity) || capacity < count || capacity * width !== array.length ||
+      if (!Number.isSafeInteger(capacity) || capacity < count ||
           !Number.isSafeInteger(version) || version < 0) return false;
+      const length = capacity * width;
+      if (!Number.isSafeInteger(length)) return false;
+      // onUpload can release CPU storage. Projection verifies its shape and
+      // version against this renderer's accepted image before using it.
+      if (!(copyMaterialValues && array === null) &&
+          (!(array instanceof Float32Array) || Object.getPrototypeOf(array) !== Float32Array.prototype ||
+          ['buffer', 'byteOffset', 'byteLength', 'length', 'constructor', 'slice', 'subarray'].some(key => Object.hasOwn(array, key)) ||
+          !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable || length !== array.length)) return false;
       const ranges = selectorArray(data(attribute, 'updateRanges'), maxValues);
       if (!ranges || ranges.some(range => !range || Object.getPrototypeOf(range) !== Object.prototype || !dataOnly(range) ||
           !Number.isSafeInteger(data(range, 'start')) || !Number.isSafeInteger(data(range, 'count')) ||
-          data(range, 'start') < 0 || data(range, 'count') < 0 || data(range, 'start') + data(range, 'count') > array.length)) return false;
+          data(range, 'start') < 0 || data(range, 'count') < 0 || data(range, 'start') + data(range, 'count') > length)) return false;
     }
     const morphs = data(data(object, 'geometry'), 'morphAttributes');
     return morphs && dataOnly(morphs) && (allowDeformations || Object.values(morphs).every(value => Array.isArray(value) && value.length === 0));
@@ -254,19 +269,21 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     const groups = selectorArray(data(geometry, 'groups'), maxValues);
     if (!groups || groups.some(group => !group || typeof group !== 'object' ||
         ![Object.prototype, null].includes(Object.getPrototypeOf(group)) || !dataOnly(group))) return false;
-    const sources = [...Object.values(attributes), data(geometry, 'index')];
+    const sources = Object.values(attributes), vertices = sources.length;
+    sources.push(data(geometry, 'index'));
     for (const group of Object.values(morphs)) {
       const array = selectorArray(group, maxValues);
       if (!array) return false;
       for (const attribute of array) sources.push(attribute);
     }
-    for (const attribute of sources) {
+    for (let i = 0; i < sources.length; i++) {
+      const attribute = sources[i];
       if (attribute == null) continue;
       const interleaved = data(attribute, 'isInterleavedBufferAttribute');
       if (interleaved === accessor) return false;
       const owner = interleaved ? data(attribute, 'data') : attribute;
       const prototype = interleaved ? three.InterleavedBuffer?.prototype : three.BufferAttribute?.prototype;
-      if (!owner || owner === accessor || !prototype || data(owner, 'onUploadCallback') !== prototype.onUploadCallback) return false;
+      if (!owner || owner === accessor || !prototype || !ordinaryUpload(owner, prototype, i < vertices)) return false;
     }
     return true;
   };
@@ -275,12 +292,15 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     data(material, 'onBeforeCompile') === three.Material.prototype.onBeforeCompile &&
     data(material, 'customProgramCacheKey') === three.Material.prototype.customProgramCacheKey;
   const copyValue = copyMaterialValues ? makeValueCopier(three, claim) : null;
+  let materialValues = 0;
   const captureMaterial = material => {
     if (material == null || materials.has(material)) return true;
     if (!ordinaryMaterial(material)) return false;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
     if (copyValue && data(material, 'isShaderMaterial') !== true) {
+      const before = values;
       copyMaterialState(material, materials, claim, copyValue);
+      materialValues += values - before;
     } else {
       claim(1); materials.set(material, material);
     }
@@ -366,7 +386,6 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     return true;
   };
   if (allowLod && !ordinaryLods()) return null;
-  let selection;
   const cameraSafe = () => {
     if (allowLod && lods.size && (!lodSource?.safe() || [...lods].some(lod => data(lod, 'update') !== lodSource.update))) return false;
     // Once the packet owns hierarchy/visibility, later ordinary level edits
@@ -397,7 +416,16 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     claim(lods.size);
     for (const lod of lods) claim(data(lod, 'levels').length * 3);
   }
-  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
+  // A vertex upload can change colors and other uniforms before the first
+  // draw. Recopy only after an actual callback, using a fresh alias table.
+  const afterVertexUpload = vertexUploads && (() => {
+    const before = values, copy = makeValueCopier(three, claim);
+    values -= materialValues;
+    for (const [material, snapshot] of materials) if (material !== snapshot)
+      copyMaterialState(material, materials, claim, copy);
+    return Math.max(0, values - before);
+  });
+  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, vertexUploads, afterVertexUpload, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
     lods: allowLod ? lods : null, lodUpdate: lodSource?.update} : null;
   return selection;
 }
@@ -485,7 +513,10 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
     if (inputs?.has(texture)) { sampled = true; return; }
     const prototype = Object.getPrototypeOf(texture), typed = prototype === three.DataTexture?.prototype;
     if (!typed && prototype !== three.CanvasTexture?.prototype && prototype !== three.Texture?.prototype) return;
-    if (!dataOnly(texture) || texture.onUpdate !== null || texture.isRenderTargetTexture ||
+    // Only the WebGL projection owns a synchronous draw. A fixed node
+    // selection alone cannot acknowledge the application's upload.
+    if (!dataOnly(texture) || texture.isRenderTargetTexture ||
+        texture.onUpdate !== null && !(webgl && instances && typed && typeof texture.onUpdate === 'function') ||
         !Array.isArray(texture.mipmaps) || texture.mipmaps.length || texture.format !== three.RGBAFormat ||
         data(texture, 'updateMatrix') !== three.Texture.prototype.updateMatrix ||
         data(texture, 'clearUpdateRanges') !== three.Texture.prototype.clearUpdateRanges) return;
@@ -530,8 +561,12 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
       offset: new three.Vector2().copy(texture.offset), repeat: new three.Vector2().copy(texture.repeat),
       center: new three.Vector2().copy(texture.center), matrix: new three.Matrix3().copy(texture.matrix)};
     for (const [key, value] of Object.entries(values)) descriptors[key] = {value, enumerable: true};
-    const view = Object.create(prototype, descriptors);
-    (inputs ??= new Map()).set(texture, {view, publication});
+    // The renderer runs the source hook before returning. The private view
+    // must not replay it when the WebGPU upload catches up.
+    const onUpdate = texture.onUpdate;
+    if (onUpdate) descriptors.onUpdate = {value: null, enumerable: true};
+    const input = {view: Object.create(prototype, descriptors), publication, onUpdate};
+    (inputs ??= new Map()).set(texture, input);
     sampled = true;
   }
   const visited = new Set();
