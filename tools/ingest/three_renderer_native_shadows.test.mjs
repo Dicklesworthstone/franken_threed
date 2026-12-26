@@ -172,7 +172,13 @@ test(`${method} normalizes the current source shadow setting only after initiali
     const gate = new Promise(resolve => { resume = resolve; });
     f.renderer.init = async () => { await gate; return init(); };
     f.renderer.shadowMap.type = T.PCFSoftShadowMap;
-    const previousWarnings = warnings.length, pending = f.renderer[method](f.scene, f.camera);
+    const before = warnings.length, pending = f.renderer[method](f.scene, f.camera);
+    const deprecated = method === 'renderAsync' && !reset;
+    if (deprecated) {
+      assert.equal(warnings[0]?.[0], 'warn');
+      assert.match(warnings[0][1], /"renderAsync\(\)" has been deprecated/);
+    }
+    const previousWarnings = before + Number(deprecated);
     assert.equal(f.renderer.shadowMap.type, T.PCFSoftShadowMap);
     assert.equal(warnings.length, previousWarnings);
     if (reset) f.renderer.shadowMap.type = T.BasicShadowMap;
@@ -647,7 +653,7 @@ for (const point of [false, true]) {
   });
 }
 
-test('failed first renderAsync preserves accepted point faces before rejecting its parent and later work', async t => {
+test('failed first renderAsync preserves accepted point faces and leaves the next render independent', async t => {
   const f = pointFixture(t), failure = new Error('deferred point face failed'), faces = [];
   f.receiver.renderOrder = -1;
   f.caster.onBeforeShadow = () => {
@@ -656,11 +662,11 @@ test('failed first renderAsync preserves accepted point faces before rejecting i
   };
   const first = f.renderer.renderAsync(f.scene, f.camera);
   const later = f.renderer.renderAsync(new T.Scene(), f.camera);
-  await Promise.all([assert.rejects(first, error => error === failure), assert.rejects(later, error => error === failure)]);
+  await Promise.all([assert.rejects(first, error => error === failure), later]);
   const accepted = targetPasses(f.device, 16, 16).filter(pass => pass.draws.length);
   assert.deepEqual(accepted.map(pass => pass.desc.depthStencilAttachment.view.baseArrayLayer), [0, 1]);
   assert.deepEqual(faces, [0, 1, 2]);
-  assert.equal(receiverDraws(f.device).length, 0); assert.equal(f.renderer.info.f3d.presentedRenders, 0);
+  assert.equal(receiverDraws(f.device).length, 0); assert.equal(f.renderer.info.f3d.presentedRenders, 1);
   assert.equal(f.renderer._pending.length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
   assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer.getActiveCubeFace(), 0);
   assert.equal(f.scene.overrideMaterial, null); assert.equal(f.renderer.getRenderObjectFunction(), null);

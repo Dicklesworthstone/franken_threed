@@ -305,13 +305,13 @@ test(`${registered ? 'registered' : 'inherited'} native MRT draws capture queued
   const graph = N.mrt({output: N.output, normal: N.normalView,
     payload: N.uvec4(N.materialReference('applicationPayload', 'uint'))});
   f.renderer.setMRT(graph); f.renderer.setRenderTarget(a); await f.renderer.init();
-  const first = f.renderer.renderAsync(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
   material.applicationGain = .875; material.applicationPayload = 4294967295;
-  f.renderer.setRenderTarget(b); const second = f.renderer.renderAsync(f.scene, f.camera);
+  f.renderer.setRenderTarget(b); f.renderer.render(f.scene, f.camera);
   material.applicationGain = .625; material.applicationPayload = 2147483648;
-  f.renderer.setRenderTarget(a); const third = f.renderer.renderAsync(f.scene, f.camera);
+  f.renderer.setRenderTarget(a); f.renderer.render(f.scene, f.camera);
   material.applicationGain = .9375; material.applicationPayload = 1;
-  await Promise.all([first, second, third]);
+  await f.renderer.waitForGPU();
   a.setSize(24, 10); await f.renderer.renderAsync(f.scene, f.camera);
   const draws = nativeDraws(f.device), passes = f.device.passes.filter(pass => pass.draws.length);
   assert.equal(draws.length, 4); assert.equal(passes.length, 4); assert.equal(f.acquired(), 0);

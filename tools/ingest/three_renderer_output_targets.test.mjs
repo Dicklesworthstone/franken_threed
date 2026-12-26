@@ -132,13 +132,14 @@ test('registered output operators capture queued exposure and graph uniforms wit
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('registered output mapping keeps pre-init exposures and clear selection semantics', async t => {
+test('registered output mapping keeps accepted exposures and clear selection semantics', async t => {
   const f = fixture(t); registeredToneMapping(f.renderer, T.CustomToneMapping);
   f.renderer.setOutputRenderTarget(f.target); f.renderer.toneMapping = T.CustomToneMapping;
   f.renderer.toneMappingExposure = .375; const first = f.renderer.renderAsync(f.scene, f.camera);
+  await f.renderer.init();
   f.renderer.setRenderTarget(null); f.renderer.toneMappingExposure = 1.875;
-  const second = f.renderer.renderAsync(f.scene, f.camera); f.renderer.toneMappingExposure = 3.5;
-  await Promise.all([first, second]);
+  f.renderer.render(f.scene, f.camera); f.renderer.toneMappingExposure = 3.5;
+  await first; await drain(f.renderer);
   const draws = nativeDraws(f.device); assert.equal(draws.length, 4);
   assert.ok(uniformWords(draws[1]).includes(.375)); assert.ok(uniformWords(draws[3]).includes(1.875));
   f.renderer.setRenderTarget(null); f.renderer.clear(); await drain(f.renderer);
@@ -292,12 +293,13 @@ test('queued native canvas operators retain their accepted exposures and graph u
   assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('pre-init native canvas output retains each accepted exposure through asynchronous preparation', async t => {
+test('native canvas output reads exposure after init and retains it through asynchronous preparation', async t => {
   const f = fixture(t); registeredToneMapping(f.renderer, T.CustomToneMapping);
-  f.renderer.toneMapping = T.CustomToneMapping; f.renderer.toneMappingExposure = .375;
+  f.renderer.toneMapping = T.CustomToneMapping; f.renderer.toneMappingExposure = .125;
   const first = f.renderer.renderAsync(f.scene, f.camera);
-  f.renderer.toneMappingExposure = 1.875; const second = f.renderer.renderAsync(f.scene, f.camera);
-  f.renderer.toneMappingExposure = 3.5; await Promise.all([first, second]);
+  f.renderer.toneMappingExposure = .375; await f.renderer.init();
+  f.renderer.toneMappingExposure = 1.875; f.renderer.render(f.scene, f.camera);
+  f.renderer.toneMappingExposure = 3.5; await first; await drain(f.renderer);
   const draws = nativeDraws(f.device);
   assert.equal(draws.length, 4); assert.equal(f.acquired(), 2);
   assert.ok(uniformWords(draws[1]).includes(.375)); assert.ok(uniformWords(draws[3]).includes(1.875));
@@ -712,11 +714,12 @@ test('disposing a queued default output rejects the pair and releases captured r
   assert.equal(f.renderer._outputQuads.size, 0); assert.equal(f.renderer._frameBufferTargets.size, 0);
 });
 
-test('pre-init output requests retain their accepted transform uniforms through asynchronous preparation', async t => {
+test('queued output requests retain their accepted transform uniforms through asynchronous preparation', async t => {
   const f = fixture(t); f.renderer.setOutputRenderTarget(f.target); f.renderer.toneMapping = T.ReinhardToneMapping;
-  f.renderer.toneMappingExposure = .375; const first = f.renderer.renderAsync(f.scene, f.camera);
-  f.renderer.toneMappingExposure = 1.875; const second = f.renderer.renderAsync(f.scene, f.camera);
-  f.renderer.toneMappingExposure = 3.5; await Promise.all([first, second]);
+  await f.renderer.init();
+  f.renderer.toneMappingExposure = .375; f.renderer.render(f.scene, f.camera);
+  f.renderer.toneMappingExposure = 1.875; f.renderer.render(f.scene, f.camera);
+  f.renderer.toneMappingExposure = 3.5; await drain(f.renderer);
   const draws = nativeDraws(f.device); assert.equal(draws.length, 4);
   assert.ok(uniformWords(draws[1]).includes(.375)); assert.ok(uniformWords(draws[3]).includes(1.875));
   assert.equal(f.renderer.toneMappingExposure, 3.5); assert.equal(f.acquired(), 0);
@@ -976,6 +979,7 @@ test('deferred MRT output captures physical attachment count and invalidates a m
   f.scene.children[0].material = material; t.after(() => material.dispose());
   f.renderer.outputColorSpace = T.LinearSRGBColorSpace; f.renderer.setOutputRenderTarget(target);
   const accepted = f.renderer.renderAsync(f.scene, f.camera);
+  await f.renderer.init();
   f.renderer.setOutputRenderTarget(f.target); await accepted;
   assert.equal(drawPasses(f.device)[0].desc.colorAttachments.length, 2);
   assert.equal(f.renderer.getOutputRenderTarget(), f.target); assert.equal(f.renderer.getRenderTarget(), null);

@@ -9,6 +9,7 @@ import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMat
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
 import {captureThreeNodeClipping} from './three_node_clipping.mjs';
+import {sameBundleBindings} from './three_node_bundle_geometry.mjs';
 import {inspectThreeNativeBatch, captureThreeNativeBatch} from './three_node_batch.mjs';
 import {updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {someThreeStudioMap} from './three_material_snapshot.mjs';
@@ -1516,8 +1517,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return record;
   };
   let recordTexture = () => {}, recordBuffer = () => {};
-  const captureGeometry = bundles ? (view, attributes, inputs, held, owner) =>
-    bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held, owner) : undefined;
+  const captureGeometry = bundles ? function (view, attributes, inputs, held, owner) {
+    const draw = this?.indirectSource;
+    return bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held, owner, false,
+      draw?.bundleWarm ? draw.bundleGeometry?.geometry : null);
+  } : undefined;
   // captureDraw calls this on its own update context after the before hooks.
   // Keep the selected draw there, so nested updates cannot change the source.
   function captureIndirect() {
@@ -1609,7 +1613,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (captured.bundleGeometry) {
         // A frame owns one hold on each immutable bundle view, independent of
         // the observers and other frames. Storage vertices refresh per draw.
-        const source = captured.bundleGeometry;
+        // Source uploads and the buffers named by a recorded command can
+        // differ. Charge the upload, but only expose bytes of the latter.
+        const keepBindings = draw.bundleWarm && draw.bundleGeometry &&
+          !sameBundleBindings(draw.bundleGeometry.geometry, captured.bundleGeometry.geometry);
+        const source = keepBindings ? draw.bundleGeometry : captured.bundleGeometry;
+        if (keepBindings) draw.nodeSharedGeometry = true;
         const shared = draw.nodeBundle && captured.refreshType !== undefined &&
           vertexStorageUses.length === vertexStart && !draw.nodeVertexStorage?.length;
         let lease = shared && frameGeometry.get(source.geometry);
@@ -1803,7 +1812,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const proof = storageOwner.uploadIdentity?.(lease);
         if (proof) (vertexProofs ??= new Map()).set(proof.attribute, proof.identity);
       }
-      if (reuseResources && draw.bundleGeometry) {
+      if (draw.bundleWarm && draw.bundleGeometry) {
         draw.bundleGeometry.recordReads(recordBuffer, vertexProofs);
         if (draw.nodeIndirect) recordBuffer(draw.nodeIndirect.attribute);
       } else {

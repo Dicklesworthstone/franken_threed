@@ -131,7 +131,9 @@ test('queued loading and loaded draws retain separate native generations without
   input.onUpdate = function (texture) {
     assert.equal(this, input); assert.equal(texture, input); assert.equal(mapUploads(f).length, 1); events.push('uploaded');
   };
-  const second = f.renderer.renderAsync(f.scene, f.camera); accepted.fill(91);
+  const second = f.renderer.renderAsync(f.scene, f.camera);
+  await f.renderer.init(); // The second render has accepted its upload, still behind the gate.
+  accepted.fill(91);
   gate.resolve(); await Promise.all([first, second]);
   const [loading, loaded] = draws(f).map(sampled);
   assert.notEqual(loading, loaded); assert.deepEqual([loading.width, loading.height], [1, 1]);

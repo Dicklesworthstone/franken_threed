@@ -301,8 +301,8 @@ test('MRT volume output retains the selected slice on every color attachment aft
   volume.textures[0].name = 'output'; volume.textures[1].name = 'auxiliary';
   await f.renderer.init(); f.renderer.setRenderTarget(volume, 3);
   f.renderer.setMRT(N.mrt({output: N.output, auxiliary: N.vec4(.2, .4, .6, 1)}));
-  const rendering = f.renderer.renderAsync(f.scene, f.camera);
-  f.renderer.setRenderTarget(null); f.renderer.setMRT(null); await rendering; await f.renderer.waitForGPU();
+  f.renderer.render(f.scene, f.camera);
+  f.renderer.setRenderTarget(null); f.renderer.setMRT(null); await f.renderer.waitForGPU();
   const [pass] = drawPasses(f.device), colors = pass.desc.colorAttachments;
   assert.equal(colors.length, 2); assert.deepEqual(colors.map(color => color.depthSlice), [3, 3]);
   assert.ok(colors.every(color => color.view.dimension === '3d' && color.view.texture.format === 'rgba16float'));

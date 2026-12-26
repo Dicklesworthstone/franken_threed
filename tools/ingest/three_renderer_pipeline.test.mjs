@@ -1050,6 +1050,7 @@ test('deferred MRT capture retains its target and output context after public st
   const mrt = N.mrt({output: N.output, normal: N.normalView});
   f.renderer.setRenderTarget(target); f.renderer.setMRT(mrt);
   const accepted = f.renderer.renderAsync(f.scene, f.camera);
+  await f.renderer.init();
   f.renderer.setRenderTarget(null); f.renderer.setMRT(null);
   await accepted; await f.renderer.waitForGPU();
   const draw = nativeDraws(f.device).find(draw => shader(draw).includes('pipelineSceneColor'));

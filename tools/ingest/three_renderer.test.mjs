@@ -91,6 +91,85 @@ const deferred = () => {
 };
 const hostTurn = () => new Promise(resolve => setImmediate(resolve));
 
+test('native renderAsync warns once and dispatches through the public method only after init', async t => {
+  const {renderer, acquired} = await create(), {scene, camera} = sceneFixture();
+  const events = [], previous = T.getConsoleFunction(), init = renderer.init;
+  t.after(() => renderer.dispose());
+  renderer.init = function() { events.push('init'); return init.call(this); };
+  renderer.render = function(root, view) {
+    assert.equal(this, renderer); assert.equal(root, scene); assert.equal(view, camera);
+    assert.equal(renderer._initialized, true); events.push('render');
+    return {get then() { assert.fail('r186 ignores the render return value'); }};
+  };
+  T.setConsoleFunction((level, message) => {
+    if (level === 'warn' && message.includes('renderAsync()')) events.push('warn');
+  });
+  try {
+    const first = renderer.renderAsync(scene, camera);
+    events.push('returned'); await first;
+    const marker = new Error('render replaced'), second = renderer.renderAsync(scene, camera);
+    renderer.render = () => { events.push('replaced'); throw marker; };
+    await assert.rejects(second, error => error === marker);
+  } finally { T.setConsoleFunction(previous); }
+  assert.deepEqual(events, ['warn', 'init', 'returned', 'render', 'init', 'replaced']);
+  assert.equal(acquired(), 0);
+});
+
+test('a ready native renderAsync reads the scene and render target on resumption', async t => {
+  const {renderer, acquired, device} = await create(), {scene, mesh, camera} = sceneFixture();
+  const target = new T.RenderTarget(16, 16), seen = [];
+  t.after(async () => { target.dispose(); await renderer.dispose(); });
+  await renderer.init();
+  const init = t.mock.method(renderer, 'init');
+  mesh.onBeforeRender = () => seen.push(mesh.position.x);
+  const task = renderer.renderAsync(scene, camera);
+  mesh.position.x = .25; renderer.setRenderTarget(target);
+  await task;
+  assert.equal(init.mock.callCount(), 1, 'preparing the first submission does not call public init again');
+  assert.deepEqual(seen, [.25]);
+  assert.ok(device.submissions.length);
+  assert.equal(acquired(), 0);
+});
+
+test('native renderAsync completes its own submission independently of a later upload', async t => {
+  const {renderer, acquired} = await create(), {scene, camera} = sceneFixture();
+  const started = deferred(), upload = deferred(), completed = [];
+  t.after(() => { upload.resolve(); return renderer.dispose(); });
+  const drawing = renderer.renderAsync(scene, camera).then(() => completed.push('draw'));
+  await renderer.init();
+  const later = new Promise((resolve, reject) => renderer._enqueue({transfer: true, awaitSubmission: true,
+    issue() { started.resolve(); return upload.promise; }, resolve, reject}));
+  await started.promise;
+  renderer.render = () => {};
+  const ignored = renderer.renderAsync(scene, camera).then(() => completed.push('override'));
+  await hostTurn();
+  const beforeRelease = completed.slice();
+  upload.resolve();
+  await Promise.all([drawing, later, ignored]);
+  assert.equal(acquired(), 1);
+  assert.deepEqual(beforeRelease, ['draw', 'override']);
+});
+
+test('ready native init adopts the shared result at the same microtask as r186', async t => {
+  const {renderer} = await create();
+  t.after(() => renderer.dispose());
+  await renderer.init();
+  async function observe(r) {
+    const events = [], scene = {}, camera = {};
+    r.render = () => { events.push('draw'); };
+    const a = r.init(), b = r.init();
+    assert.notEqual(a, b);
+    const drawing = r.renderAsync(scene, camera);
+    const ready = b.then(value => { assert.equal(value, r); events.push('ready'); });
+    for (let i = 0; i < 4; i++) { await Promise.resolve(); events.push(i); }
+    await Promise.all([a, ready, drawing]);
+    return events;
+  }
+  const source = Object.create(T.WebGPURenderer.prototype);
+  source._initPromise = Promise.resolve(source);
+  assert.deepEqual(await observe(renderer), await observe(source));
+});
+
 function deviceEventsFixture() {
   const device = recordingDevice(), loss = deferred(); let destroyed = 0;
   device.features = new Set(['core-features-and-limits']); device.lost = loss.promise;
@@ -446,9 +525,11 @@ test('synchronous adapter reentry shares one initialization and one owned device
   await loading.promise;
   await renderer.dispose();
   core.resolve(null);
-  for (const result of await results) assert.equal(result.reason?.code, 'F3D_RENDERER_DISPOSED');
+  const [outer, inner] = await results;
+  assert.equal(outer.reason?.code, 'F3D_RENDERER_DISPOSED');
+  assert.equal(inner.reason, outer.reason, 'both calls observe the same initialization failure');
   assert.deepEqual([requests, devices, loads], [1, 1, 1]);
-  assert.equal(nested, init);
+  assert.notEqual(nested, init);
   assert.deepEqual(retired, [1]);
   assert.deepEqual(c.calls, []);
   assert.equal(renderer.initialized, false);
@@ -464,7 +545,9 @@ test('initialization disposal rejects a pending adapter without requesting a lat
   const animation = renderer.setAnimationLoop(() => assert.fail('A disposed initialization cannot install a callback'));
   animation.catch(() => {});
   init.catch(error => { rejected = error; });
-  assert.equal(renderer.init(), init, 'concurrent callers share initialization');
+  const concurrent = renderer.init();
+  assert.notEqual(concurrent, init);
+  concurrent.catch(() => {});
   const disposal = renderer.dispose();
   await disposal;
   await hostTurn();
@@ -480,7 +563,8 @@ test('initialization disposal rejects a pending adapter without requesting a lat
   assert.equal(renderer.initialized, false);
   assert.equal(renderer.getAnimationLoop(), null);
   assert.equal(renderer.info.frame, 0);
-  assert.equal(renderer.init(), init, 'a disposed initialization cannot restart');
+  await assert.rejects(concurrent, error => error === stopped);
+  await assert.rejects(renderer.init(), error => error === stopped, 'a disposed initialization cannot restart');
 });
 
 test('initialization disposal retires a late owned device once without publishing it', async () => {
@@ -536,7 +620,8 @@ test('initialization failure releases its canvas and owned device while preservi
     assert.equal(c.calls.filter(call => call[0] === 'unconfigure').length, 1);
     assert.ok(device.textures.every(texture => texture.destroyed));
     assert.ok(device.buffers.every(buffer => buffer.destroyed));
-    assert.equal(renderer.init(), init, 'failure retains its original result and does not renegotiate');
+    await assert.rejects(renderer.init(), error => error === failure, 'subsequent calls retain the original failure');
+    assert.equal(requests, borrowed ? 0 : 1);
     renderer.dispose();
     assert.equal(destroyed, borrowed ? 0 : 1);
   }
@@ -888,6 +973,7 @@ test('external renders spanning passive RAF ticks keep native shadows updating',
   // The app owns its RAF and can finish each draw just after our internal
   // clock ticks. No renderer callback is waiting for submission here.
   const pending = renderer.renderAsync(scene, camera);
+  await renderer.init(); // Resume renderAsync before advancing the source frame.
   assert.ok(renderer._pending.length);
   host.step(16);
   await pending;

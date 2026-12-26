@@ -207,8 +207,9 @@ for (const create of [createWebGPURendererClass, createWebGLRendererClass])
     }
   });
 
-test('public pre-init uploads, draw, copy and readback retain a single submission order', async () => {
-  const f = fixture(), r = f.renderer, a = target(), b = target(), gate = deferred();
+for (const gl of [false, true])
+test(`${gl ? 'WebGL' : 'WebGPU'} pre-init uploads, draw, copy and readback submit in acceptance order`, async () => {
+  const f = fixture({gl}), r = f.renderer, a = target(), b = target(), gate = deferred();
   const input = new Uint8Array(a.bytes.length).fill(3);
   const upload = r.writeRenderTargetPixelsAsync(a, input);
   const scene = new Scene(); scene.onSubmit = () => a.bytes.fill(9);
@@ -221,9 +222,14 @@ test('public pre-init uploads, draw, copy and readback retain a single submissio
   counts(r, 3, a.bytes.length + b.bytes.length);
   assert.equal(f.calls.length, 0);
   await f.ready(); await f.drain();
-  assert.deepEqual(f.calls.map(c => c.kind), ['upload', 'draw', 'copy', 'readback', 'upload']);
+  // A WebGPU renderAsync starts its draw only after init. The WebGL adapter
+  // accepts the draw immediately, so the copy already sees the draw's bytes.
+  assert.deepEqual(f.calls.map(c => c.kind), gl
+    ? ['upload', 'draw', 'copy', 'readback', 'upload']
+    : ['upload', 'copy', 'readback', 'upload', 'draw']);
+  assert.ok(a.bytes.every(n => n === 9));
   assert.ok(b.bytes.every(n => n === 17));
-  gate.resolve(); assert.ok((await read).every(n => n === 9));
+  gate.resolve(); assert.ok((await read).every(n => n === (gl ? 9 : 3)));
   await Promise.all([upload, draw, copy, next]); counts(r, 0, 0); r.dispose();
 });
 
@@ -269,9 +275,10 @@ test('pre-init image kernels serialize nested/list submissions and preserve queu
     r.compute(nested);
   }];
   const compute = r.compute([image, last]);
+  await f.ready(); // The kernel list has entered the queue, with the image still pending.
   const following = new Promise((resolve, reject) => r._enqueue({transfer: true, resolve, reject,
     issue() { f.calls.push({kind: 'following'}); }}));
-  await f.ready(); await flush();
+  await flush();
   assert.deepEqual(f.calls.map(call => call.kind), ['initial']); assert.equal(f.deliveries.length, 1);
   f.uniform.buffer[0] = 77; f.attribute.array[0] = 88; f.attribute.needsUpdate = true; f.image.value = 99;
   f.deliveries[0](); await Promise.all([compute, following]); await f.drain();
@@ -427,9 +434,11 @@ test('native completion errors and source validation errors reach the public pro
 
 test('deferred draw failure rejects following transfers and is not silently bypassed', async () => {
   const f = fixture(), r = f.renderer, gate = deferred(); f.controls.prepare = gate;
+  await f.ready();
   const draw = r.renderAsync(new Scene(), new Camera()); draw.catch(() => {});
+  await r.init();
   const pending = r.writeRenderTargetPixelsAsync(target(), new Uint8Array(24));
-  await f.ready(); gate.reject(Error('prepare failed'));
+  gate.reject(Error('prepare failed'));
   await assert.rejects(draw, /prepare failed/); await assert.rejects(pending, /prepare failed/);
   counts(r, 0, 0); assert.equal(f.calls.length, 0);
   await assert.rejects(r.copyRenderTargetPixelsAsync(target(), target()), /prepare failed/); r.dispose();
@@ -503,7 +512,8 @@ for (const gl of [false, true]) test(`${gl ? 'WebGL' : 'pre-init WebGPU'} public
   assert.throws(() => r.copyTextureToTexture(a.texture, b.texture, null, null, 0, 1), {code: 'GPU_TRANSFER_REGION'});
   if (!gl) await f.ready();
   gate.resolve(); await Promise.all([draw, before, after]); await r.waitForGPU();
-  assert.deepEqual(f.calls.map(call => call.kind), ['draw', 'upload', 'copy', 'upload']);
+  assert.deepEqual(f.calls.map(call => call.kind), gl
+    ? ['draw', 'upload', 'copy', 'upload'] : ['upload', 'copy', 'upload', 'draw']);
   const call = f.calls.find(call => call.kind === 'copy');
   assert.equal(call.options.width, 2); assert.equal(call.options.height, 2); assert.equal(call.options.x, 0);
   assert.equal(call.options.sourceMipLevel, 0); assert.equal(call.options.flipY, gl);

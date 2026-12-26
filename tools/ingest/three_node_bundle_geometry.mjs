@@ -15,6 +15,18 @@ const viewsOf = new WeakMap();
 export const isRetiredBundleGeometry = geometry => viewsOf.get(geometry)?.refs === 0;
 /** For a storage view's geometry, the geometry of the view it refreshes; otherwise null. */
 export const bundleGeometryBase = geometry => viewsOf.get(geometry)?.base?.geometry ?? null;
+// A FULL update can upload the current index while the bundle still binds
+// the old one. Neither an allocation change nor disposal rewrites a command.
+export function sameBundleBindings(recorded, uploaded) {
+  if (recorded === uploaded) return true;
+  const a = viewsOf.get(recorded), b = viewsOf.get(uploaded);
+  if (!a || !b || a.selected.length !== b.selected.length) return false;
+  return a.selected.every((source, i) => {
+    const next = b.selected[i];
+    return source.name === next.name && source.owner === next.owner &&
+      source.generation.residency === next.generation.residency;
+  });
+}
 function sameLayout(view, selected, vertexCount, instanced) {
   return view.geometry.vertexCount === vertexCount && view.geometry.isInstancedBufferGeometry === instanced &&
     view.selected.length === selected.length && selected.every(({name, shape}, i) => {
@@ -281,21 +293,30 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     return firstChangedWord(prev, next, 0, count) === count;
   }
   const ambientNormals = new WeakMap();
-  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null, draw = null, ambientNormal = false) {
+  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null, draw = null, ambientNormal = false,
+      recorded = null) {
     live();
     if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
       reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
     // compileAsync prewarms the output pass. Its QuadMesh shares public
     // geometry, but r186 first selects those attributes on an actual draw.
     const privateOutput = draw?.privateOutput === true;
-    if (!privateOutput && !ambientNormal && Array.isArray(attributeNames)) {
+    // _renderBundle refreshes the recorded RenderObject directly. Its vertex
+    // selection stays cached until RenderObjects.get runs on re-recording.
+    // Geometries.getIndex, in contrast, selects the live index for uploads.
+    const cached = recorded && viewsOf.get(recorded)?.selected;
+    const replaced = cached && cached.some(source => source.name !== null && !source.gpu &&
+      geometry.attributes[source.name] !== source.attribute);
+    if (!replaced && !privateOutput && !ambientNormal && Array.isArray(attributeNames)) {
       const resident = residentView(geometry, attributeNames, renderId, held);
       if (resident) return resident;
     }
     // Geometries.updateAttributes uploads only the RenderObject's shader inputs.
     // An unused attribute must remain fresh until its first selected draw; one
     // selected interleaved view still uploads its complete shared owner.
-    const attributes = attributeNames === null ? Object.entries(geometry.attributes)
+    const attributes = replaced ? cached.filter(source => source.name !== null)
+      .map(({name, attribute, gpu}) => [name, gpu ? geometry.attributes[name] : attribute])
+      : attributeNames === null ? Object.entries(geometry.attributes)
       : [...new Set(attributeNames)].map(name => [name, geometry.attributes[name]]).filter(([, attribute]) => attribute !== undefined);
     const selection = attributes.map(([name, attribute]) => ({name, ...inspect(attribute)}));
     const index = geometry.index;

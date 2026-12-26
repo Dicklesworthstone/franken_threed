@@ -721,13 +721,21 @@ test('depth snapshots retain queued generations and reject disposed destinations
   assert.equal(owner.diagnostics.depth.bindings, 0);
 });
 
+// Exercise the internal pre-init capture path directly. Public WebGPU
+// renderAsync waits for initialization before accepting a target selection.
+function deferredCapture(renderer, scene, camera) {
+  renderer._renderCall(scene, camera);
+  assert.ok(renderer._pending.some(request => request.nodeCaptureDeferred));
+  return renderer._drain;
+}
+
 for (const acceptedMip of [0, 1]) test(`deferred depth capture retains accepted mip ${acceptedMip} and restores the public selector`, async t => {
   const f = await fixture(t, {}, false), {renderer, scene, camera} = f;
   const target = new THREE.RenderTarget(16, 16); target.texture.generateMipmaps = true;
   t.after(() => target.dispose()); renderer.setRenderTarget(target, 0, acceptedMip);
   const material = new THREE.MeshBasicNodeMaterial(); material.colorNode = N.vec3(N.viewportDepthTexture().r);
   f.mesh(material);
-  const pending = renderer.renderAsync(scene, camera);
+  const pending = deferredCapture(renderer, scene, camera);
   renderer.setRenderTarget(target, 0, 1 - acceptedMip);
   if (acceptedMip === 0) {
     await pending; await renderer.waitForGPU();
@@ -768,7 +776,7 @@ for (const changed of ['target', 'face', 'mip']) test(`deferred scene capture pr
   scene.onBeforeRender = () => observed.push(['before', ...selection()]);
   scene.onAfterRender = () => observed.push(['after', ...selection()]);
   f.mesh(new THREE.MeshBasicMaterial()); renderer.setRenderTarget(...accepted);
-  const pending = renderer.renderAsync(scene, camera);
+  const pending = deferredCapture(renderer, scene, camera);
   renderer.setRenderTarget(...later);
   assert.deepEqual(selection(), later);
   await pending; await renderer.waitForGPU();
@@ -793,7 +801,7 @@ test(`deferred ${phase} preserves an explicit ${sameView ? 'same-view' : 'differ
     renderer.setRenderTarget(...desired);
   };
   f.mesh(new THREE.MeshBasicMaterial()); renderer.setRenderTarget(target);
-  const pending = renderer.renderAsync(scene, camera); renderer.setRenderTarget(later);
+  const pending = deferredCapture(renderer, scene, camera); renderer.setRenderTarget(later);
   await pending; await renderer.waitForGPU();
   assert.equal(calls, 1);
   assert.deepEqual([renderer.getRenderTarget(), renderer.getActiveCubeFace(), renderer.getActiveMipmapLevel()], desired);
@@ -813,7 +821,7 @@ test(`throwing deferred ${phase} ${select ? 'retains its explicit selection' : '
     throw failure;
   };
   f.mesh(new THREE.MeshBasicMaterial()); renderer.setRenderTarget(target);
-  const pending = renderer.renderAsync(scene, camera); renderer.setRenderTarget(later);
+  const pending = deferredCapture(renderer, scene, camera); renderer.setRenderTarget(later);
   await assert.rejects(pending, error => error === failure);
   assert.equal(calls, 1);
   assert.equal(renderer.getRenderTarget(), select ? target : later);

@@ -173,15 +173,16 @@ test('cold queued renders retain their captured frame and publish only mapped GP
   const f = fixture(t);
   const uids = [];
   f.renderer.inspector.beginRender = uid => uids.push(uid);
+  await f.renderer.init();
   f.renderer.info.frame = 3;
-  const first = f.renderer.renderAsync(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
   f.renderer.info.frame = 4;
-  const second = f.renderer.renderAsync(f.scene, f.camera);
+  f.renderer.render(f.scene, f.camera);
   const resolving = f.renderer.resolveTimestampsAsync();
   assert.ok(resolving instanceof Promise);
   assert.equal(f.renderer.info.render.timestamp, 0);
   assert.equal(await resolving, .25);
-  await Promise.all([first, second]);
+  await f.renderer.waitForGPU();
   assert.deepEqual(f.renderer.backend.getTimestampFrames('render'), [3, 4]);
   for (const uid of uids) {
     assert.equal(f.renderer.backend.hasTimestampQuery(uid), true);

@@ -259,8 +259,12 @@ test('pre-init native rendering captures background selection with deferred node
   let removedUpdates = 0; renderer.autoClear = false;
   scene.background = new THREE.Color(0xff0000);
   scene.backgroundNode = N.uniform(new THREE.Color(0x00ff00)).onRenderUpdate(() => { removedUpdates++; });
-  const rendering = renderer.renderAsync(scene, camera), request = renderer._pending[0];
+  const rendering = renderer.renderAsync(scene, camera);
+  assert.equal(renderer._pending.length, 0);
   const texture = panorama(); scene.background = texture; scene.backgroundNode = null; scene.backgroundIntensity = .375;
+  await renderer.init();
+  const request = renderer._pending.find(entry => entry.sceneLifecycle?.scene === scene);
+  assert.ok(request, 'the main scene is queued behind the six conversion faces');
   await rendering;
   assert.equal(removedUpdates, 0); assert.equal(request.backgroundState.background, texture);
   assert.equal(request.backgroundState.backgroundNode, null); assert.equal(request.key[2], '1');

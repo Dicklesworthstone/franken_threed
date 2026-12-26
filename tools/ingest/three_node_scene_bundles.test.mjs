@@ -595,6 +595,71 @@ test('a failed outer capture keeps the geometry selected by a reentrant refresh'
   assert.equal(isRetiredBundleGeometry(holds[1].geometry), true);
 });
 
+test('static bundle draws see shared vertex and index uploads without reading private CPU edits', t => {
+  const f = fixture(t), geometry = new T.PlaneGeometry(), position = geometry.attributes.position;
+  const a = f.mesh(new T.MeshBasicNodeMaterial(), f.group, geometry);
+  const b = f.mesh(new T.MeshBasicNodeMaterial(), f.group, geometry);
+  const alias = new T.BufferGeometry().setAttribute('position', position).setIndex(geometry.index);
+  const other = f.mesh(new T.MeshBasicNodeMaterial(), f.scene, alias);
+  other.visible = false;
+  let callbacks = 0;
+  a.onBeforeRender = b.onBeforeRender = () => callbacks++;
+  const sample = draw => {
+    const view = draw.binding.programGeometry;
+    assert.equal(view, draw.bundleGeometry.geometry);
+    return [view.attributes.position.array[0], view.attributes.position.array[1], view.index.array[0], draw.count];
+  };
+  const original = f.capture(), old = sample(original.draws[0]);
+  position.array[0] = 3; position.array[1] = 7;
+  position.addUpdateRange(0, 1); position.needsUpdate = true;
+  geometry.index.array[0] = 2; geometry.index.needsUpdate = true;
+  geometry.setDrawRange(0, 3);
+  assert.deepEqual(f.capture().draws.map(sample), [old, old]);
+  other.visible = true;
+  const upload = f.capture(), expected = [3, old[1], 2, 6];
+  assert.deepEqual(upload.draws.map(sample), [expected, expected, expected]);
+  assert.equal(upload.draws[0].bundleGeometry, upload.draws[1].bundleGeometry);
+  other.visible = false;
+  position.array[0] = 9; geometry.index.array[0] = 1;
+  assert.deepEqual(f.capture().draws.map(sample), [expected, expected]);
+  assert.deepEqual(original.draws.map(sample), [old, old]);
+  assert.equal(callbacks, 2);
+});
+
+test('dynamic bundles upload cached vertices and the current index while replaying the recorded bindings', t => {
+  const f = fixture(t), object = f.mesh(new T.MeshBasicNodeMaterial());
+  const {geometry} = object, position = geometry.attributes.position;
+  f.group.static = false;
+  const capture = () => {
+    const draw = f.capture().draws[0];
+    assert.equal(draw.binding.programGeometry, draw.bundleGeometry.geometry);
+    return draw.binding.programGeometry;
+  };
+  const first = capture(), replacement = position.clone();
+  replacement.setX(0, 8);
+  const index = new T.Uint16BufferAttribute(geometry.index.array, 1);
+  index.setX(0, 2);
+  geometry.setAttribute('position', replacement);
+  geometry.setIndex(index);
+  object.rotation.z = .01;
+  const replay = capture();
+  assert.ok(index.array instanceof Uint32Array, 'the live index is uploaded even before re-recording');
+  assert.equal(replay.attributes.position.getX(0), -.5);
+  assert.equal(replay.index.getX(0), 0);
+  position.setX(0, 3); position.needsUpdate = true;
+  object.rotation.z = .02;
+  const changed = capture();
+  assert.equal(changed.attributes.position.getX(0), 3);
+  assert.equal(changed.index.getX(0), 0);
+  assert.equal(first.attributes.position.getX(0), -.5);
+  assert.equal(replay.attributes.position.getX(0), -.5);
+  f.group.needsUpdate = true;
+  object.rotation.z = .03;
+  const rebuilt = capture();
+  assert.equal(rebuilt.attributes.position.getX(0), 8);
+  assert.equal(rebuilt.index.getX(0), 2);
+});
+
 test('dynamic source bundles refresh vertex bytes while recorded commands remain fixed', t => {
   const f = fixture(t), object = f.mesh(); f.group.static = false;
   const first = f.capture().draws[0], old = first.bundleGeometry.geometry.attributes.position.array.slice();
