@@ -155,7 +155,7 @@ test('a transparent callback cannot retroactively disable either accepted source
   assert.deepEqual(names(f), ['opaqueNode', 'fixed', 'alphaNode', 'alphaSecond', 'fixed']);
 });
 
-test('compileAsync constructs only enabled native phases and never executes their updates', async t => {
+test('compileAsync constructs and updates only enabled native phases without drawing', async t => {
   const f = await fixture(t), {renderer, scene, camera} = f, built = [], updates = [];
   for (const [name, transparent] of [['opaqueNode', false], ['alphaNode', true]]) {
     const material = native(name, transparent, () => updates.push(name)), color = material.colorNode;
@@ -163,10 +163,10 @@ test('compileAsync constructs only enabled native phases and never executes thei
     f.mesh(material);
   }
   renderer.opaque = false; await renderer.compileAsync(scene, camera);
-  assert.deepEqual([...new Set(built)], ['alphaNode']); assert.deepEqual(updates, []);
+  assert.deepEqual([...new Set(built)], ['alphaNode']); assert.deepEqual(updates.splice(0), ['alphaNode']);
   const count = built.length;
   renderer.opaque = true; renderer.transparent = false; await renderer.compileAsync(scene, camera);
-  assert.deepEqual([...new Set(built.slice(count))], ['opaqueNode']); assert.deepEqual(updates, []);
+  assert.deepEqual([...new Set(built.slice(count))], ['opaqueNode']); assert.deepEqual(updates, ['opaqueNode']);
   assert.equal(meshDraws(f.events).length, 0);
 });
 

@@ -111,10 +111,11 @@ function submittedCameraIndex(draw, location) {
 }
 
 for (const indexed of [false, true]) test(`ArrayCamera executes every ${indexed ? 'indexed' : 'nonindexed'} batch subdraw before advancing views`, async t => {
-  let updates = 0, selections = 0;
+  const updates = [];
+  let selections = 0;
   const material = new T.MeshBasicNodeMaterial({transparent: true, side: T.DoubleSide, opacity: .5, depthWrite: false});
-  material.colorNode = N.uniform(new T.Color(1, 1, 1)).onObjectUpdate(({camera}) => {
-    assert.equal(camera, f.camera); updates++; return new T.Color(1, 1, 1);
+  material.colorNode = N.uniform(new T.Color(1, 1, 1)).onObjectUpdate(({camera, renderer}) => {
+    assert.equal(camera, f.camera); updates.push(renderer._isPreCompiling); return new T.Color(1, 1, 1);
   });
   const f = await fixture(t, {indexed, material}); f.camera = batchArrayCamera(); recordViewports(f.device);
   f.mesh.sortObjects = true;
@@ -122,7 +123,7 @@ for (const indexed of [false, true]) test(`ArrayCamera executes every ${indexed 
     assert.equal(camera, f.camera); selections++; list.sort((a, b) => b.index - a.index);
   };
   await f.renderer.compileAsync(f.scene, f.camera);
-  assert.equal(selections, 1); assert.equal(updates, 0);
+  assert.equal(selections, 1); assert.deepEqual(updates, [true, true]);
   let location;
   const capture = f.renderer._captureNodeFrame;
   f.renderer._captureNodeFrame = function (...args) {
@@ -133,7 +134,7 @@ for (const indexed of [false, true]) test(`ArrayCamera executes every ${indexed 
   f.renderer.render(f.scene, f.camera);
   await f.renderer.waitForGPU();
   const submitted = draws(f.device);
-  assert.equal(submitted.length, 12); assert.equal(selections, 2); assert.equal(updates, 2);
+  assert.equal(submitted.length, 12); assert.equal(selections, 2); assert.deepEqual(updates, [true, true, false, false]);
   assert.deepEqual(submitted.map(firstInstance), [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2]);
   assert.ok(location);
   assert.deepEqual(submitted.map(draw => submittedCameraIndex(draw, location)), [0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1]);
@@ -230,10 +231,11 @@ test('source per-instance culling and custom sorting run before one node update 
     list.sort((a, b) => b.index - a.index);
   };
   await f.renderer.compileAsync(f.scene, f.camera);
-  assert.equal(sortCalls, 1, 'source precompilation runs the object selection callback'); assert.equal(updates, 0);
+  assert.equal(sortCalls, 1, 'source precompilation runs the object selection callback');
+  assert.equal(updates, 2, 'compilation updates each material side once');
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
   assert.equal(sortCalls, 2, 'the source object callback precedes the double-side split');
-  assert.equal(updates, 2, 'two material sides, not four subdraw callbacks');
+  assert.equal(updates, 4, 'drawing adds one update for each material side');
   const submitted = draws(f.device); assert.equal(submitted.length, 4);
   assert.deepEqual(submitted.map(firstInstance), [0, 1, 0, 1]);
   for (const draw of submitted)

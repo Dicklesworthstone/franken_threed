@@ -55,7 +55,7 @@ import {createThreeProgramPMREM} from './three_program_pmrem.mjs';
 import {hasThreeWebGLTextureResidency} from './three_textures.mjs';
 import {createThreeProgramShadows, createThreeProgramShadowState} from './three_program_shadows.mjs';
 import {createThreeProgramTransmission} from './three_program_transmission.mjs';
-import {withThreeCompute} from './three_compute.mjs';
+import {withThreeCompute, yieldThreeCompilation} from './three_compute.mjs';
 import {createThreeNodePrograms, closeThreeNodeFreeSnapshot} from './three_node_program.mjs';
 import {inspectThreeMRT} from './three_node_passes.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
@@ -1046,25 +1046,46 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           if (owner.memoryMap === this.memoryMap) this.destroyTexture(texture);
           owner.memoryMap = null;
         },
-        _createAttribute(attribute, type) {
-          const data = attribute.isInterleavedBufferAttribute ? attribute.data : attribute;
-          const size = data.array?.byteLength ?? data.count * data.itemSize * 4;
-          this.memoryMap.set(attribute, {size, type});
+        _createBuffer(buffer, type, size) {
+          this.memoryMap.set(buffer, {size, type});
           this.memory[type]++;
           this.memory[type + 'Size'] += size;
           this.memory.total += size;
+        },
+        _createAttribute(attribute, type) {
+          const data = attribute.isInterleavedBufferAttribute ? attribute.data : attribute;
+          this._createBuffer(attribute, type, data.array?.byteLength ?? data.count * data.itemSize * 4);
         },
         createAttribute(attribute) { this._createAttribute(attribute, 'attributes'); },
         createIndexAttribute(attribute) { this._createAttribute(attribute, 'indexAttributes'); },
         createStorageAttribute(attribute) { this._createAttribute(attribute, 'storageAttributes'); },
         createIndirectStorageAttribute(attribute) { this._createAttribute(attribute, 'indirectStorageAttributes'); },
-        destroyAttribute(attribute) {
-          const entry = this.memoryMap.get(attribute);
+        createUniformBuffer(buffer) { this._createBuffer(buffer, 'uniformBuffers', buffer.byteLength); },
+        destroyUniformBuffer(buffer) { this._destroyBuffer(buffer); },
+        destroyAttribute(attribute) { this._destroyBuffer(attribute); },
+        _destroyBuffer(buffer) {
+          const entry = this.memoryMap.get(buffer);
           if (!entry) return;
-          this.memoryMap.delete(attribute);
+          this.memoryMap.delete(buffer);
           this.memory[entry.type]--;
           this.memory[entry.type + 'Size'] -= entry.size;
           this.memory.total -= entry.size;
+        },
+        createProgram(program) {
+          // r186 estimates program memory by source length, independently
+          // of compiled module storage or F3D's private shader cache budget.
+          const size = program.code.length;
+          this.memoryMap.set(program, size);
+          this.memory.programs++;
+          this.memory.programsSize += size;
+          this.memory.total += size;
+        },
+        destroyProgram(program) {
+          const size = this.memoryMap.get(program) ?? 0;
+          this.memoryMap.delete(program);
+          this.memory.programs--;
+          this.memory.programsSize -= size;
+          this.memory.total -= size;
         },
         update(object, count, instanceCount) {
           this.render.drawCalls++;
@@ -1163,6 +1184,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this.onDeviceLost = this._onDeviceLost;
       this.onError = this._onError;
       this._initialized = false;
+      this._isPreCompiling = false;
       this._initPromise = null;
       this._session = null;
       this._dispatcher = null;
@@ -3006,13 +3028,19 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Accepted parent requests already precede any nested after-hook work.
       lifecycle.scene.onAfterRender(this, lifecycle.root, lifecycle.camera, lifecycle.target);
     }
+    _getNodeBundles() {
+      return this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws,
+        maxBytes: sceneLimits.maxGeometryBytes, onGeometry: this._trackNativeGeometry, fail});
+    }
     _finishVisualOutput(target) {
       // Studio's presentation pass owns the conversion. Keep r186's
       // observable quad identity and logical statistics separate from the
       // actual native draw count. Source onAfterRender observes both calls.
       const quad = this._outputQuad(target);
-      this._trackNativeGeometry(quad.geometry);
       this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
+      // QuadMesh shares its geometry with application-created quads. Only
+      // position has a source upload here. No GPU draw holds this view.
+      this._getNodeBundles().captureGeometry(quad.geometry, null, this.info.calls, [{name: 'position'}]).release();
       this.info.update(quad, quad.geometry.attributes.position.count, 1);
     }
     _renderFrame(scene, camera, clearOnly = null) {
@@ -3295,8 +3323,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           matricesUpdated: sceneLifecycle?.begun === true, sceneHooks: sceneLifecycle?.hooked === true,
           clippingView: sceneLifecycle?.clippingView, renderRoot: scene, extraLights: sceneLifecycle?.extraLights,
           renderObjectFunction,
-          bundles: this._nodeBundles ??= createThreeNodeBundles(THREE, {maxEntries: maxDraws, maxBytes: sceneLimits.maxGeometryBytes,
-            onGeometry: this._trackNativeGeometry, fail}),
+          bundles: this._getNodeBundles(),
           bundleDepth, onBeginRender, implicitBundles: classOptions.renderBundles === true,
           info: this.info,
           getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
@@ -3307,6 +3334,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             try { return run(); } finally { this._nodeFramebufferCopyRecorder = previous; }
           },
           maxNodes: sceneLimits.maxNodes ?? 16384, maxDraws, uniforms: captureCameras,
+          compileInOrder: !captureCameras && !this._shaderEncodedOutput,
           maxUniformBytes: (() => {
             // Nested captures (a shadow map inside a camera's render) admit
             // against what earlier unfinished captures left; say so plainly.
@@ -4107,7 +4135,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       while (this._drain) await this._drain;
     }
     get compile() { return this.compileAsync; }
-    async compileAsync(scene, camera, targetScene = null) {
+    async compileAsync(scene, camera, targetScene = null, onProgress = null) {
       if (this._disposed) fail('DISPOSED', 'Renderer is disposed');
       if (this._isDeviceLost === true) return;
       if (camera !== undefined && !(camera instanceof THREE.Camera)) fail('SOURCE', 'Expected a source camera');
@@ -4123,7 +4151,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (!this._shaderEncodedOutput) this._nodes.nodeFrame.update();
       const lifecycle = this._sceneLifecycle(compiled, camera, true, targetScene);
       const requests = this._makeOutputRequests(compiled, camera, null, false, lifecycle), compilation = {frameAdvanced: !this._shaderEncodedOutput};
-      for (const request of requests) request.compilation = compilation;
+      for (const request of requests) {
+        request.compilation = compilation;
+        // The internal canvas conversion has no item in the source render list.
+        if (!this._shaderEncodedOutput && request.scene === compiled && onProgress !== null)
+          request.compileProgress = (loaded, total) => onProgress(typeof ProgressEvent === 'function'
+            ? new ProgressEvent('progress', {lengthComputable: true, loaded, total})
+            : {type: 'progress', lengthComputable: true, loaded, total});
+      }
       try {
         await this.init();
         if (this._deferredError) { const error = this._deferredError; this._deferredError = null; throw error; }
@@ -4369,8 +4404,17 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           }
           this.info.f3d.preparations++;
           };
-          if (captured?.compileAttributes) await captured.compileAttributes(prepare);
-          else { captured?.prepareAttributes?.(); await prepare(); }
+          const progress = request?.compileProgress;
+          const pause = request?.compilation && !request.outputTransform && !this._shaderEncodedOutput ? yieldThreeCompilation : null;
+          if (captured?.compileAttributes && !request.outputTransform) await captured.compileAttributes(prepare, progress, pause);
+          else {
+            captured?.prepareAttributes?.(!!request?.outputTransform); await prepare();
+            if (pause) for (let i = 1; i <= captured?.compilationCount; i++) {
+              progress?.(i, captured.compilationCount);
+              const turn = pause();
+              if (turn) await turn;
+            }
+          }
         } finally { this._programFrame = previous; this._programFramebufferFrame = previousFramebufferFrame; destination._preparationRoot = previousRoot; destination._preparationOptions = previousOptions; }
       });
       this._preparing = run;

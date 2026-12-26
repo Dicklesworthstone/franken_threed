@@ -64,6 +64,12 @@ const entries = draw => [...draw.groups.values()].flatMap(({group}) => group.ent
 const storageEntries = draw => entries(draw).filter(entry => entry.resource?.buffer?.usage & 128);
 const draws = f => f.device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
 const storageWrites = f => f.device.writes.filter(write => write.buffer.label === 'f3d-compute-buffer' && write.buffer.usage & 128);
+function assertCompiledStorage(f, storage) {
+  const writes = storageWrites(f);
+  assert.equal(writes.length, 1, 'compilation initializes the fragment binding');
+  assert.deepEqual(new Uint32Array(writes[0].buffer.data), new Uint32Array(storage.value.array.buffer));
+  assert.equal(draws(f).length, 0, 'compilation does not execute the fragment producer');
+}
 const counter = (type = 'uint', values = [7, 11, 13, 17]) => N.storage(new T.StorageBufferAttribute(
   new (type === 'int' ? Int32Array : Uint32Array)(values), 1), type, values.length).toAtomic();
 const graph = (storage, value = 1) => N.Fn(() => N.vec3(N.atomicAdd(storage.element(0),
@@ -94,7 +100,7 @@ test(`${Type.name} atomic structs preserve source shaders, padded mixed fields a
   assert.match(source.fragmentShader, /hits : atomic<\s*u32\s*>/);
   assert.match(source.fragmentShader, /balance : atomic<\s*i32\s*>/);
   assert.match(source.fragmentShader, /var<storage, read_write>/);
-  await f.renderer.compileAsync(f.scene, f.camera); assert.equal(storageWrites(f).length, 0);
+  await f.renderer.compileAsync(f.scene, f.camera); assertCompiledStorage(f, storage);
   await f.renderer.renderAsync(f.scene, f.camera);
   const descriptor = f.captures.find(frame => frame.draws.length).draws[0].binding.nodeProgram;
   const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
@@ -129,7 +135,7 @@ test(`${Type.name} atomic records admit source ordinary member assignments and c
   const source = new T.WGSLNodeBuilder(f.mesh, f.renderer);
   source.scene = f.scene; source.camera = f.camera; source.build();
   await f.renderer.compileAsync(f.scene, f.camera);
-  assert.equal(storageWrites(f).length, 0, 'compilation does not run the fragment producer');
+  assertCompiledStorage(f, storage);
   await f.renderer.renderAsync(f.scene, f.camera);
   const descriptor = f.captures.find(frame => frame.draws.length).draws[0].binding.nodeProgram;
   const canonical = code => code.replace(/NodeBuffer_\d+/g, 'NodeBuffer');
@@ -286,7 +292,7 @@ test(`atomic struct ${invalid} refuses before native effects`, async t => {
 
 for (const type of ['uint', 'int']) test(`${type} fragment atomic graphs retain source WGSL, writable layout and cache transitions`, async t => {
   const f = fixture(t), storage = counter(type); f.material.colorNode = graph(storage, type === 'int' ? -3 : 3);
-  await f.renderer.compileAsync(f.scene, f.camera); assert.equal(storageWrites(f).length, 0);
+  await f.renderer.compileAsync(f.scene, f.camera); assertCompiledStorage(f, storage);
   await f.renderer.renderAsync(f.scene, f.camera);
   const descriptor = f.captures.find(frame => frame.draws.length).draws[0].binding.nodeProgram;
   const source = new T.WGSLNodeBuilder(f.mesh, f.renderer); source.scene = f.scene; source.camera = f.camera; source.build();

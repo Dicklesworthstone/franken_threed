@@ -90,19 +90,23 @@ test('native views preserve source side-major order and parent callback/NodeFram
   const reference = object.clone(); reference.onBeforeRender = reference.onAfterRender = T.Object3D.prototype.onBeforeRender;
   const expected = sourceOrder(reference, f.scene, f.camera);
   await f.renderer.compileAsync(f.scene, f.camera);
-  assert.deepEqual(counts, {frame: 0, render: 0, object: 0, after: 0, beforeHook: 1, afterHook: 1});
-  counts.beforeHook = counts.afterHook = 0; cameras.length = 0;
+  assert.deepEqual(counts, {frame: 1, render: 0, object: 2, after: 2, beforeHook: 1, afterHook: 1});
+  assert.ok(cameras.every(camera => camera === f.camera));
+  cameras.length = 0;
   object.modelViewMatrix.elements[12] = 123; object.normalMatrix.elements[0] = 456;
   f.renderer.render(f.scene, f.camera); await drain(f.renderer);
   assert.deepEqual(indices(f.device), expected.map(item => item.index));
   assert.ok(native(f.device).every(draw => draw.pipeline.primitive.cullMode === 'back'));
   assert.deepEqual(native(f.device).map(draw => draw.pipeline.primitive.frontFace), expected.map(item => item.side === T.BackSide ? 'cw' : 'ccw'));
   assert.deepEqual(viewports(f.device), expected.map(item => item.viewport));
-  assert.deepEqual(counts, {frame: 1, render: 1, object: 2, after: 2, beforeHook: 1, afterHook: 1});
+  assert.deepEqual(counts, {frame: 1, render: 1, object: 4, after: 4, beforeHook: 2, afterHook: 2});
   assert.ok(cameras.every(camera => camera === f.camera));
   assert.equal(object.modelViewMatrix.elements[12], 123); assert.equal(object.normalMatrix.elements[0], 456);
   assert.equal(f.device.passes.filter(pass => pass.desc.colorAttachments[0].loadOp === 'clear').length, 1);
   assert.equal(f.renderer.info.render.drawCalls, 4); assert.equal(f.acquired(), 1);
+  f.renderer._nodes.nodeFrame.update();
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.deepEqual(counts, {frame: 2, render: 2, object: 6, after: 6, beforeHook: 3, afterHook: 3});
 });
 
 test('node and built-in materials share parent-layer sorting and union culling before child filtering', async t => {

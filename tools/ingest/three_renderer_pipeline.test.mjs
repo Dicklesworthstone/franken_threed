@@ -735,15 +735,18 @@ test('native Float32 Gaussian blur refuses missing float filtering without lower
   assert.equal(input.type, T.FloatType); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('compileAsync builds the retained effect graph without executing its frame passes', async t => {
+test('compileAsync executes the two retained blur passes without drawing the parent scene', async t => {
   const f = fixture(t), input = new T.DataTexture(new Uint8Array(4 * 4 * 4), 4, 4);
   input.needsUpdate = true; const effect = gaussianBlur(N.texture(input));
   t.after(() => { effect.dispose(); input.dispose(); });
   f.material.fragmentNode = effect;
   await f.renderer.compileAsync(f.scene, f.camera);
   assert.ok(effect._hMaterial?.fragmentNode && effect._vMaterial?.fragmentNode);
-  assert.deepEqual([effect._horizontalRT.width, effect._verticalRT.height], [1, 1]);
-  assert.equal(f.device.submissions.length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  assert.deepEqual([effect._horizontalRT.width, effect._verticalRT.height], [4, 4]);
+  await drain(f.renderer);
+  assert.equal(nativeDraws(f.device).length, 2);
+  assert.equal(f.renderer.info.f3d.presentedRenders, 0);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('disposing a queued source effect invalidates its dependent output and releases captured resources', async t => {

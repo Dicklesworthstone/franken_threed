@@ -112,13 +112,16 @@ test('disabled or unused scene environments keep existing fixed ArrayCamera rend
   }
 });
 
-test('compiling a scene environment runs no draw callbacks and later draws keep their source updates', async t => {
+test('compilation updates the scene environment once and later draws keep their source updates', async t => {
   const f = await fixture(t);
-  await f.renderer.compileAsync(f.scene, f.camera); assert.equal(f.updates.length, 0);
+  await f.renderer.compileAsync(f.scene, f.camera);
+  assert.equal(f.updates.length, 1);
+  for (const key of ['scene', 'camera', 'object', 'material']) assert.equal(f.updates[0][key], f[key]);
+  assert.equal(f.device.snapshots.flat().filter(isEnvironment).length, 0);
   f.renderer.render(f.scene, f.camera);
   f.scene.userData.irradiance = new THREE.Color(.6875, .8125, .9375); f.renderer.render(f.scene, f.camera);
   await f.renderer.waitForGPU();
-  assert.equal(f.updates.length, 2); assert.equal(f.device.snapshots.flat().filter(isEnvironment).length, 2);
+  assert.equal(f.updates.length, 3); assert.equal(f.device.snapshots.flat().filter(isEnvironment).length, 2);
 });
 
 test('scene-environment consumers share the native shadow owner with ordinary casters', async t => {

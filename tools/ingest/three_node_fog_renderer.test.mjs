@@ -146,11 +146,14 @@ test('fog-disabled scenes retain fixed ArrayCamera rendering without evaluating 
   assert.equal(f.device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'vertex_main').length, 1);
 });
 
-test('compileAsync prepares authored fog without invoking its draw updates', async t => {
+test('compileAsync updates authored fog for the selected object without drawing it', async t => {
   const f = await fixture(t);
-  await f.renderer.compileAsync(f.scene, f.camera); assert.equal(f.updates.length, 0);
+  await f.renderer.compileAsync(f.scene, f.camera);
+  assert.equal(f.updates.length, 1);
+  for (const key of ['scene', 'camera', 'object', 'material']) assert.equal(f.updates[0][key], f[key]);
+  assert.equal(f.device.snapshots.flat().filter(isFog).length, 0);
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
-  assert.equal(f.updates.length, 1); assert.equal(f.device.snapshots.flat().filter(isFog).length, 1);
+  assert.equal(f.updates.length, 2); assert.equal(f.device.snapshots.flat().filter(isFog).length, 1);
 });
 
 test('authored fog shares native shadow ownership while shadow passes keep fog inactive', async t => {

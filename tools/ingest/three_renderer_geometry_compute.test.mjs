@@ -251,6 +251,346 @@ function sourceCode(f) {
   builder.scene = f.scene; builder.camera = f.camera; builder.lightsNode = N.lights([]); builder.build(); return builder;
 }
 
+test('compileAsync reports each selected group after its node phases and stops on callback failure', async t => {
+  const {scene, camera, renderer, object, material, device} = fixture(t, {background: false});
+  const events = [], record = name => events.push([name, renderer._isPreCompiling]);
+  const tint = N.uniform(new T.Color()).onObjectUpdate(() => { record('update'); return new T.Color(); });
+  tint.updateBeforeType = tint.updateAfterType = 'object';
+  tint.updateBefore = () => record('before'); tint.updateAfter = () => record('after');
+  material.colorNode = tint;
+  object.material = [material];
+  object.geometry.clearGroups();
+  object.geometry.addGroup(0, 3, 0); object.geometry.addGroup(3, 3, 0);
+  const compile = stop => renderer.compileAsync(scene, camera, null, event => {
+    record(`${event.loaded}/${event.total}`);
+    if (stop) throw Error('stop here');
+  });
+  const item = progress => [['before', true], ['update', true], ['after', true], [progress, false]];
+  await assert.rejects(compile(true), /stop here/);
+  assert.deepEqual(events.splice(0), item('1/2'));
+  assert.equal(renderer._nodeCaptureBytes, 0);
+  await compile(false);
+  assert.deepEqual(events.splice(0), [...item('1/2'), ...item('2/2')]);
+  renderer.opaque = false; await compile(false); renderer.opaque = true;
+  assert.deepEqual(events, []);
+  material.transparent = true; material.side = T.DoubleSide; material.needsUpdate = true;
+  await compile(false);
+  assert.deepEqual(events.splice(0), [1, 2, 3, 4].flatMap(i => item(i + '/4')));
+  object.layers.set(2); await compile(false);
+  assert.deepEqual(events, []);
+  assert.equal(device.snapshots.flat().length, 0);
+});
+
+function withScheduler(t, pause) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'self');
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'self', original);
+    else Reflect.deleteProperty(globalThis, 'self');
+  });
+  globalThis.self = {scheduler: {yield: pause}};
+}
+
+test('public compile yields after each graphics item and only between compute kernels', async t => {
+  const {renderer, scene, camera, object, material} = fixture(t, {background: false});
+  const log = [];
+  let turn = 0;
+  material.colorNode = N.uniform(new T.Color()).onObjectUpdate(() => {
+    log.push(['update', turn]); return new T.Color(turn / 8, 0, 0);
+  });
+  scene.add(new T.Mesh(object.geometry, material));
+  const kernels = [1, 2].map(() => N.Fn(() => {})().compute(1));
+  await renderer.compileAsync(scene, camera);
+  await renderer.compileComputeAsync(kernels);
+  log.length = 0;
+  withScheduler(t, async () => {
+    assert.equal(renderer._isPreCompiling, false);
+    await Promise.resolve(); log.push(['turn', ++turn]);
+  });
+  const progress = e => log.push([e.loaded, turn]);
+  await renderer.compileAsync(scene, camera, null, progress);
+  assert.deepEqual(log.splice(0), [['update', 0], [1, 0], ['turn', 1], ['update', 1], [2, 1], ['turn', 2]]);
+  await renderer.compileComputeAsync(kernels, progress);
+  assert.deepEqual(log.splice(0), [[1, 2], ['turn', 3], [2, 3]]);
+  await renderer.compileAsync(scene, camera);
+  assert.deepEqual(log.splice(0), [['update', 3], ['turn', 4], ['update', 4], ['turn', 5]]);
+  await assert.rejects(renderer.compileAsync(scene, camera, null, () => { throw Error('stop'); }), /stop/);
+  assert.deepEqual(log.splice(0), [['update', 5]]);
+  renderer.render(scene, camera);
+  renderer.compute(kernels);
+  await drain(renderer);
+  assert.deepEqual(log, [['update', 5], ['update', 5]]);
+});
+
+test('public graphics compilation selects the next graph after progress and uses the real builder stages', async t => {
+  const {renderer, scene, camera, object, material} = fixture(t, {background: false});
+  const log = [], other = new T.MeshBasicNodeMaterial();
+  t.after(() => other.dispose());
+  let turn = 0;
+  withScheduler(t, async () => { turn++; });
+  const graph = name => N.Fn(() => {
+    log.push(['setup', name, turn]);
+    return N.uniform(new T.Color()).onObjectUpdate(() => { log.push(['update', name, turn]); return new T.Color(); });
+  })();
+  material.colorNode = graph('a'); other.colorNode = graph('unused');
+  scene.add(new T.Mesh(object.geometry, other));
+  await renderer.compileAsync(scene, camera, null, e => {
+    log.push(['progress', e.loaded, turn]);
+    if (e.loaded === 1) { other.colorNode = graph('b'); other.needsUpdate = true; }
+  });
+  assert.deepEqual(log.splice(0), [['setup', 'a', 0], ['update', 'a', 9], ['progress', 1, 9],
+    ['setup', 'b', 10], ['update', 'b', 19], ['progress', 2, 19]]);
+  assert.equal(turn, 20);
+  await renderer.compileAsync(scene, camera);
+  assert.deepEqual(log.splice(0), [['update', 'a', 20], ['update', 'b', 21]]);
+  renderer.render(scene, camera); await drain(renderer);
+  assert.deepEqual(log, [['update', 'a', 22], ['update', 'b', 22]]);
+});
+
+test('a draw during cold compilation keeps its selected node callbacks when the build resumes', async t => {
+  const {renderer, scene, camera, material} = fixture(t, {background: false});
+  let builds = 0, first = true;
+  const updates = [];
+  material.colorNode = N.Fn(() => {
+    const id = ++builds;
+    return N.uniform(new T.Color()).onObjectUpdate(() => {
+      updates.push([id, renderer._isPreCompiling]); return new T.Color(.125, .25, .5);
+    });
+  })();
+  withScheduler(t, async () => {
+    await Promise.resolve();
+    if (first) { first = false; renderer.render(scene, camera); }
+  });
+  await renderer.compileAsync(scene, camera);
+  renderer.render(scene, camera); await drain(renderer);
+  assert.equal(builds, 2);
+  assert.deepEqual(updates, [[2, false], [2, true], [2, false]]);
+  assert.equal(renderer.info.memory.uniformBuffers, 2);
+  material.dispose();
+  assert.equal(renderer.info.memory.uniformBuffers, 0);
+  assert.equal(renderer.info.memory.programs, 0);
+});
+
+test('disposing a material while the browser builds it cannot publish a stale graphics selection', async t => {
+  const {renderer, scene, camera, material} = fixture(t, {background: false});
+  let first = true;
+  withScheduler(t, async () => {
+    await Promise.resolve();
+    if (first) { first = false; material.dispose(); }
+  });
+  material.colorNode = N.uniform(new T.Color());
+  await assert.rejects(renderer.compileAsync(scene, camera), {code: 'THREE_NODE_PROGRAM_CHANGED'});
+  assert.equal(renderer.info.memory.programs, 0);
+  assert.equal(renderer.info.memory.uniformBuffers, 0);
+  assert.equal(renderer._nodeCaptureBytes, 0);
+  await renderer.compileAsync(scene, camera);
+  assert.equal(renderer.info.memory.programs, 2);
+  material.dispose();
+  assert.equal(renderer.info.memory.programs, 0);
+});
+
+test('cold compute uses r186 build stages, including setup after a rejected builder and retry', async t => {
+  const {renderer} = fixture(t);
+  const log = [];
+  let turns = 0;
+  withScheduler(t, async () => { turns++; });
+  const kernel = N.Fn(() => { log.push(['setup', turns]); })().compute(1).onInit(() => log.push(['init', turns]));
+  renderer.debug.onNodeBuilderCreated = function (builder, owner) {
+    assert.equal(this, undefined);
+    assert.equal(owner, kernel); assert.equal(builder.compute, kernel); assert.equal(builder.renderer, renderer);
+    log.push(['builder', turns]);
+    if (log.length === 2) throw Error('stop');
+  };
+  await assert.rejects(renderer.compileComputeAsync(kernel), /stop/);
+  assert.equal(renderer.info.memory.programs, 0);
+  await renderer.compileComputeAsync(kernel);
+  await renderer.compileComputeAsync(kernel);
+  assert.deepEqual(log, [['init', 0], ['builder', 0], ['init', 0], ['builder', 0], ['setup', 2]]);
+  assert.equal(turns, 9);
+  kernel.dispose();
+  assert.deepEqual(log.slice(-2), [['builder', 9], ['setup', 9]]);
+  assert.equal(renderer.info.memory.programs, 0);
+});
+
+test('a suspended compute builder cannot publish after disposal or replace a newer dispatch', async t => {
+  const {renderer, computes} = fixture(t);
+  await renderer.init();
+  let next;
+  withScheduler(t, async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    const action = next; next = null; action?.();
+  });
+  const kernel = N.Fn(() => {})().compute(1);
+  next = () => kernel.dispose();
+  await assert.rejects(renderer.compileComputeAsync(kernel), {code: 'THREE_COMPUTE_STALE'});
+  assert.equal(renderer.info.memory.programs, 0);
+  next = () => { kernel.needsUpdate = true; renderer.compute(kernel); };
+  await assert.rejects(renderer.compileComputeAsync(kernel), {code: 'THREE_COMPUTE_STALE'});
+  await renderer.waitForGPU();
+  assert.equal(computes.length, 1);
+  assert.equal(renderer.info.memory.programs, 1);
+  await renderer.compileComputeAsync(kernel);
+  kernel.dispose();
+  assert.equal(renderer.info.memory.programs, 0);
+});
+
+test('shared camera updates prepare one scene while selecting every native mesh', async t => {
+  const f = fixture(t, {background: false}), {renderer, object, scene, camera, material} = f;
+  material.colorNode = N.uniform(new T.Color(.2, .4, .6));
+  for (let i = 1; i < 16; i++) scene.add(new T.Mesh(object.geometry, material));
+  await renderer.init();
+  const before = renderer.info.f3d.preparations;
+  await renderer.compileAsync(scene, camera);
+  assert.equal(renderer.info.f3d.preparations - before, 1);
+  assert.equal(renderer.info.memory.uniformBuffers, 17, 'one camera and sixteen distinct object groups');
+  renderer.render(scene, camera);
+  assert.ok(!renderer._drain);
+  assert.equal(draws(f).length, 16);
+});
+
+test('compileAsync counts visible fixed materials without reporting the private output quad', async t => {
+  const {scene, camera, renderer, object} = fixture(t, {background: false});
+  renderer.outputColorSpace = T.SRGBColorSpace;
+  const visible = new T.MeshBasicMaterial(), hidden = new T.MeshBasicMaterial({visible: false});
+  t.after(() => { visible.dispose(); hidden.dispose(); });
+  object.material = [visible, hidden, visible, hidden, hidden, visible];
+  const progress = [];
+  const compile = () => renderer.compileAsync(scene, camera, null, e => progress.push([e.loaded, e.total]));
+  await compile();
+  assert.deepEqual(progress.splice(0), [[1, 3], [2, 3], [3, 3]]);
+  object.visible = false; await compile();
+  assert.deepEqual(progress, []);
+});
+
+test('preparing output leaves shared QuadMesh positions fresh until the first public draw', async t => {
+  const f = fixture(t, {background: false}), {renderer, object, scene, camera} = f;
+  object.visible = false;
+  renderer.outputColorSpace = T.SRGBColorSpace;
+  const {geometry} = new T.QuadMesh(f.material), position = geometry.attributes.position;
+  const first = position.array[0], {memory, memoryMap} = renderer.info;
+  t.after(() => { position.array[0] = first; geometry.dispose(); });
+  for (let i = 0; i < 2; i++) {
+    await renderer.compileAsync(scene, camera);
+    assert.equal(memoryMap.has(position), false);
+    assert.deepEqual([memory.geometries, memory.attributes, memory.attributesSize], [0, 0, 0]);
+  }
+  position.array[0] = .875;
+  renderer.render(scene, camera);
+  assert.ok(!renderer._drain, 'a first-use position edit reuses the prepared output pass');
+  const [draw] = draws(f);
+  assert.equal(new Float32Array(draw.contents.get(draw.streams.get(0)).buffer)[0], .875);
+  assert.deepEqual([memory.geometries, memory.attributes, memory.attributesSize], [1, 1, 36]);
+  assert.ok(memoryMap.has(position));
+  geometry.dispose();
+  assert.deepEqual([memory.geometries, memory.attributes, memory.attributesSize], [0, 0, 0]);
+});
+
+test('native graphics Info shares selected stages and retains material bindings across geometry disposal', async t => {
+  const f = fixture(t, {background: false}), {renderer, object, scene, camera, material} = f;
+  const {memory} = renderer.info;
+  const counts = () => [memory.programs, memory.uniformBuffers, memory.uniformBuffersSize];
+  material.colorNode = N.uniform(new T.Color(0xff0000));
+  await renderer.init();
+  await renderer.compileAsync(scene, camera);
+  assert.deepEqual(counts(), [2, 2, 208]);
+  const bytes = memory.programsSize;
+  const shader = await renderer.debug.getShaderAsync(scene, camera, object);
+  assert.equal(bytes, shader.vertexShader.length + shader.fragmentShader.length);
+  const other = new T.Mesh(new T.BoxGeometry(), material);
+  scene.add(other);
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [2, 3, 288]);
+  assert.equal(memory.programsSize, bytes);
+  const next = other.material = new T.MeshBasicNodeMaterial();
+  next.colorNode = N.uniform(new T.Color(0x00ff00));
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [2, 5, 496]);
+  next.colorNode = N.vec3(.125, .25, .1);
+  next.needsUpdate = true;
+  renderer.render(scene, camera);
+  await renderer.waitForGPU();
+  assert.deepEqual(counts(), [4, 5, 496]);
+  const target = new T.RenderTarget(16, 16);
+  renderer.setRenderTarget(target); renderer.render(scene, camera);
+  renderer.setRenderTarget(null); renderer.render(scene, camera);
+  await renderer.waitForGPU();
+  assert.deepEqual(counts(), [4, 8, 784]);
+  target.dispose();
+  other.geometry.dispose(); renderer.info.reset();
+  assert.deepEqual(counts(), [4, 8, 784]);
+  next.dispose(); next.dispose();
+  assert.deepEqual(counts(), [2, 5, 496]);
+  assert.equal(memory.programsSize, bytes);
+  material.dispose();
+  assert.deepEqual(counts(), [0, 0, 0]);
+  assert.equal(memory.programsSize, 0);
+});
+
+test('compileAsync retains the call lighting and the next draw reselects each object in order', async t => {
+  const {renderer, scene, camera, object, material} = fixture(t, {background: false});
+  const lit = object.material = new T.MeshToonNodeMaterial(), observations = [];
+  t.after(() => lit.dispose());
+  const {memory} = renderer.info;
+  const counts = () => [memory.programs, memory.uniformBuffers];
+  const observe = name => N.uniform(new T.Color(0xff0000)).onObjectUpdate(() => {
+    observations.push([name, ...counts()]);
+  });
+  lit.colorNode = observe('lit'); material.colorNode = observe('flat');
+  scene.add(new T.AmbientLight(0xffffff, .5));
+  const compile = () => renderer.compileAsync(scene, camera);
+  const draw = async () => { renderer.render(scene, camera); await drain(renderer); };
+  await compile(); await draw();
+  const bytes = memory.programsSize;
+  renderer.lighting.enabled = false;
+  await compile();
+  assert.equal(memory.programsSize, bytes, 'compilation reuses the current lighting key');
+  await draw();
+  assert.notEqual(memory.programsSize, bytes);
+  scene.add(new T.Mesh(object.geometry, material));
+  await compile(); await draw();
+  assert.deepEqual(counts(), [4, 4]);
+  observations.length = 0;
+  renderer.lighting.enabled = true;
+  await compile(); await draw();
+  assert.deepEqual(observations, [['lit', 4, 4], ['flat', 4, 4], ['lit', 2, 2], ['flat', 2, 2]]);
+  assert.deepEqual(counts(), [4, 3], 'the new render context shares its camera binding');
+});
+
+test('compute Info shares stages by source and keeps uniforms live through their last owner', async t => {
+  const f = fixture(t, {background: false}), {renderer} = f, {info} = renderer;
+  await renderer.init();
+  const values = new T.StorageBufferAttribute(4, 1), data = N.storage(values, 'float', 4);
+  const counts = () => [info.memory.programs, info.memory.uniformBuffers];
+  const observed = [], gain = N.uniform(2).onObjectUpdate(() => { observed.push(counts()); return 2; });
+  const make = n => N.Fn(() => {
+    data.element(N.instanceIndex).assign(gain.mul(n).add(N.float(N.instanceIndex)));
+  })().compute(4, [4]);
+  const a = make(1), b = make(1), c = make(2);
+  const progress = [];
+  await renderer.compileComputeAsync(a, () => progress.push(counts()));
+  assert.deepEqual(observed, [[0, 0]]);
+  assert.deepEqual(progress, [[1, 1]]);
+  renderer.compute([a, b, b]);
+  renderer.compute(c);
+  assert.deepEqual(counts(), [2, 3]);
+  await renderer.waitForGPU();
+  const code = new Set(f.computes.map(pass => pass.pipeline.compute.module.code));
+  assert.equal(code.size, 2);
+  const size = [...code].reduce((sum, shader) => sum + shader.length, 0);
+  assert.equal(info.memory.programsSize, size);
+  assert.equal(info.memory.uniformBuffersSize, 48);
+  assert.equal(info.memory.total, size + 48 + values.array.byteLength);
+  a.needsUpdate = true; renderer.compute(a);
+  assert.deepEqual(observed.at(-1), [2, 3], 'the previous selection survives through update');
+  info.reset(); assert.deepEqual(counts(), [2, 3]);
+  a.dispose(); a.dispose(); assert.deepEqual(counts(), [2, 2]);
+  b.dispose(); assert.deepEqual(counts(), [1, 1]);
+  c.dispose(); assert.deepEqual(counts(), [0, 0]);
+  assert.equal(info.memory.total, values.array.byteLength);
+  renderer.compute(a); assert.deepEqual(counts(), [1, 1]);
+  a.dispose(); await renderer.waitForGPU();
+  assert.deepEqual(counts(), [0, 0]);
+});
+
 test('native Info tracks shared storage and indirect words from compile through draw and disposal', async t => {
   const f = fixture(t, {background: false}), {renderer, material, object} = f;
   const {info} = renderer, {memory} = info;
@@ -264,10 +604,10 @@ test('native Info tracks shared storage and indirect words from compile through 
   const initial = memory.total;
   await renderer.compileComputeAsync(move);
   assert.deepEqual(info.memoryMap.get(position), {type: 'storageAttributes', size: 32}, 'padded vec3');
-  assert.equal(memory.total, initial + 32);
+  assert.equal(memory.total, initial + 32 + memory.uniformBuffersSize + memory.programsSize);
   renderer.compute(resize);
   assert.deepEqual(info.memoryMap.get(indirect), {type: 'indirectStorageAttributes', size: 12});
-  assert.equal(memory.total, initial + 44);
+  assert.equal(memory.total, initial + 44 + memory.uniformBuffersSize + memory.programsSize);
   position.needsUpdate = true;
   renderer.compute([move, resize]);
   material.colorNode = positions.element(0);
@@ -433,12 +773,26 @@ test('shared compute uniforms remain live for another kernel and separate queued
   const a = make(), b = make();
   t.after(() => { a.dispose(); b.dispose(); });
   await f.renderer.init();
+  const {info} = f.renderer, events = [];
+  for (const method of ['createUniformBuffer', 'destroyUniformBuffer', 'createProgram', 'destroyProgram']) {
+    const invoke = info[method];
+    info[method] = function (resource) {
+      invoke.call(this, resource);
+      if (resource.stage === 'compute' || resource.name === 'sharedAmount')
+        events.push([method, this.memoryMap.get(resource), this.memory.storageAttributes]);
+    };
+  }
   f.renderer.compute(a); f.renderer.compute(b);
+  assert.deepEqual(events, [
+    ['createUniformBuffer', {type: 'uniformBuffers', size: 16}, 0],
+    ['createProgram', f.computes[0].pipeline.compute.module.code.length, 1],
+  ]);
   const uniform = pass => [...pass.groups.values()].flatMap(group => group.entries)
     .map(entry => entry.resource.buffer).find(buffer => buffer.usage & 64);
   const first = uniform(f.computes[0]);
   assert.equal(uniform(f.computes[1]), first);
   a.dispose();
+  assert.equal(events.length, 2);
   assert.equal(first.destroyed, false);
   f.renderer.compute(b);
   assert.equal(uniform(f.computes[2]), first);
@@ -447,7 +801,10 @@ test('shared compute uniforms remain live for another kernel and separate queued
   value.value = .5; group.needsUpdate = true;
   f.renderer.compute(b);
   b.dispose();
+  assert.deepEqual(events.slice(2), [['destroyProgram', undefined, 1], ['destroyUniformBuffer', undefined, 1]]);
+  assert.equal(first.destroyed, false, 'queued work still needs the retired allocation');
   f.renderer.compute(a);
+  assert.deepEqual(events.slice(4).map(event => event[0]), ['createUniformBuffer', 'createProgram']);
   await drain(f.renderer);
   assert.equal(uniform(f.computes[3]), first);
   assert.ok(f.computes[3].bytes.some(bytes => new Float32Array(bytes.buffer)[0] === .5));
@@ -529,6 +886,87 @@ test('device loss reports submitted compute storage before the source handler, w
   assert.equal(f.renderer.info.f3d.computeLoss, events[0].state);
   assert.equal(f.computes.length, before);
   assert.ok(f.device.buffers.filter(b => b.label === 'f3d-compute-buffer').every(b => b.destroyed));
+});
+
+test('compute accepts live kernel and dispatch changes up to each queued use', async t => {
+  const f = fixture(t), {renderer} = f;
+  await renderer.init();
+  const size = [1, 1, 1], seen = [];
+  const kernel = (name, run) => {
+    const node = N.Fn(() => {})().compute([1], [1]).onInit(() => { seen.push(name); run?.(); });
+    t.after(() => node.dispose());
+    return node;
+  };
+  const first = kernel('first', () => {
+    size[0] = 2; size[1] = 0; list[1] = replacement; list.push(last);
+  });
+  const replacement = kernel('replacement', () => { size[0] = 3; size[1] = 1; size[2] = 0; });
+  const last = kernel('last', () => { size[0] = 4; size[2] = 1; });
+  const list = [first, null]; // The second slot becomes valid during the first onInit.
+  renderer.render(f.scene, f.camera);
+  renderer.compute(list, size);
+  size[0] = 99; list.length = 0;
+  assert.deepEqual(seen, ['first', 'replacement', 'last']);
+  assert.equal(f.computes.length, 0);
+  await drain(renderer);
+  assert.deepEqual(f.computes.map(pass => pass.dispatches), [[[2, 1, 1], [3, 1, 1], [4, 1, 1]]]);
+  renderer.compute([first], [0, 0, 0]);
+  assert.deepEqual(f.computes.at(-1).dispatches, [[0, 1, 1]]);
+});
+
+test('compileComputeAsync starts the first live item synchronously and freezes only the progress total', async t => {
+  const {renderer} = fixture(t);
+  await renderer.init();
+  const trace = [];
+  const [first, old, next, last] = ['first', 'old', 'next', 'last'].map(name => {
+    const node = N.Fn(() => {})().compute(1).onInit(() => trace.push(name));
+    t.after(() => node.dispose());
+    return node;
+  });
+  const list = [first, old];
+  const pending = renderer.compileComputeAsync(list, ({loaded, total}) => {
+    trace.push([loaded, total]);
+    if (loaded === 1) list.push(last);
+  });
+  trace.push('returned'); list[0] = old; list[1] = next;
+  await pending;
+  assert.deepEqual(trace.splice(0), ['first', 'returned', [1, 2], 'next', [2, 2], 'last', [3, 2]]);
+  list[0] = first;
+  await renderer.compileComputeAsync(list, ({loaded, total}) => {
+    trace.push([loaded, total]);
+    if (loaded === 1) list.pop();
+  });
+  assert.deepEqual(trace.splice(0), [[1, 3], [2, 3]]);
+  list[Symbol.iterator] = function* () { trace.push('enter'); yield old; };
+  await renderer.compileComputeAsync(list, ({loaded, total}) => trace.push([loaded, total]));
+  renderer.compute(list);
+  assert.deepEqual(trace, ['enter', 'old', [1, 2], 'enter']);
+  await assert.rejects(renderer.compileComputeAsync([first, null]), {code: 'THREE_COMPUTE_SOURCE'});
+  assert.throws(() => renderer.compute([]), {code: 'THREE_COMPUTE_SOURCE'});
+});
+
+test('a pending compile starts onInit but never binds a disposed kernel behind earlier work', async t => {
+  const {renderer, device} = fixture(t);
+  await renderer.init();
+  const trace = [], held = Promise.withResolvers(), entered = Promise.withResolvers();
+  const create = device.createComputePipelineAsync;
+  device.createComputePipelineAsync = descriptor => {
+    entered.resolve();
+    return held.promise.then(() => create(descriptor));
+  };
+  t.after(held.resolve);
+  const first = N.Fn(() => {})().compute(1), second = N.Fn(() => {})().compute(2).onInit(() => trace.push('init'));
+  t.after(() => { first.dispose(); second.dispose(); });
+  const active = renderer.compileComputeAsync(first);
+  await entered.promise;
+  const pending = renderer.compileComputeAsync(second, () => trace.push('bound'));
+  assert.deepEqual(trace, ['init']);
+  second.dispose(); held.resolve();
+  await active;
+  await assert.rejects(pending, {code: 'THREE_COMPUTE_STALE'});
+  assert.deepEqual(trace, ['init']);
+  await renderer.compileComputeAsync(second, () => trace.push('bound'));
+  assert.deepEqual(trace, ['init', 'init', 'bound']);
 });
 
 test('queued compute shares only the latest accepted uniform payload and retains its dispatch order', async t => {

@@ -251,7 +251,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
             (a.isInstancedBufferAttribute === true) !== shape[7] || a.isInstancedInterleavedBuffer || a.meshPerAttribute !== shape[9] ||
             !Array.isArray(a.updateRanges) || a.updateRanges.length) continue variants;
         const record = owners.get(a);
-        if (record?.generation !== source.generation || record.version !== a.version ||
+        if (record?.generation !== source.generation || record.provisional || record.version !== a.version ||
             a.usage === three.DynamicDrawUsage && record.renderId !== renderId ||
             record.type !== a.array.constructor || record.length !== a.array.length) continue variants;
       }
@@ -263,9 +263,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     }
     return null;
   }
-  function sameDynamicImage(source, record, ranges) {
+  function sameUploadImage(source, record, ranges) {
     const {array} = source;
-    if (ranges.length || source.usage !== three.DynamicDrawUsage || array.byteLength < 16 * 1024) return false;
+    if (ranges.length || !record.provisional && (source.usage !== three.DynamicDrawUsage || array.byteLength < 16 * 1024)) return false;
     // Compare indices before widening. Identical raw indices imply identical
     // restart tokens and the same complete GPU image, even outside drawRange.
     const index = source.name === null && (array instanceof Uint16Array || array instanceof Uint32Array || array instanceof Uint8Array);
@@ -285,7 +285,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     live();
     if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
       reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
-    if (!ambientNormal && Array.isArray(attributeNames)) {
+    // compileAsync prewarms the output pass. Its QuadMesh shares public
+    // geometry, but r186 first selects those attributes on an actual draw.
+    const privateOutput = draw?.privateOutput === true;
+    if (!privateOutput && !ambientNormal && Array.isArray(attributeNames)) {
       const resident = residentView(geometry, attributeNames, renderId, held);
       if (resident) return resident;
     }
@@ -315,10 +318,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       const owner = normal.owner;
       if (!normal.gpu && !unique.has(owner) && !owners.get(owner)?.generation) {
         let privateOwner = ambientNormals.get(owner);
-        if (!privateOwner) ambientNormals.set(owner, privateOwner = {clearUpdateRanges() {}});
+        if (!privateOwner) ambientNormals.set(owner, privateOwner = {});
         privateOwner.version = owner.version; privateOwner.usage = owner.usage;
         privateOwner.updateRanges = owner.updateRanges;
-        normal.owner = privateOwner; normal.promoted = null;
+        normal.owner = privateOwner; normal.promoted = null; normal.privateNormal = true;
         unique.set(privateOwner, normal);
       }
       selection.push(normal);
@@ -332,14 +335,14 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       if (record?.generation && record.rangeItemSize !== source.rangeItemSize)
         reject('CHANGED', 'Replace a native attribute when changing its resident padded vertex layout');
       source.previous = record;
-      source.upload = !record?.generation || record.renderId !== renderId &&
-        (record.version < source.owner.version || source.owner.usage === three.DynamicDrawUsage);
-      if (source.upload && record?.generation && !record.rangeItemSize &&
+      source.upload = !record?.generation || !privateOutput && (record.provisional || record.renderId !== renderId &&
+        (record.version < source.owner.version || source.owner.usage === three.DynamicDrawUsage));
+      if (source.upload && record?.generation && !record.provisional && !record.rangeItemSize &&
           (source.attribute.normalized === true || source.interleaved || source.half) &&
           source.array.BYTES_PER_ELEMENT < 4 && source.owner.updateRanges.some(({start, count}) =>
             start * source.array.BYTES_PER_ELEMENT % 4 || count * source.array.BYTES_PER_ELEMENT % 4))
         reject('ATTRIBUTE', 'Native unpadded attribute update ranges require four-byte offsets and sizes');
-      if (source.upload) addedBytes += !record?.generation && source.promoted
+      if (source.upload) addedBytes += !privateOutput && (!record?.generation || record.provisional) && source.promoted
         ? source.array.length * source.promoted.BYTES_PER_ELEMENT : source.array.byteLength;
     }
     // A shadow pass and a color pass can request exactly the same dynamic
@@ -347,9 +350,9 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     // actual upload: its range hooks can edit subsequent attributes.
     for (const source of unique.values()) if (source.upload) {
       const record = source.previous;
-      if (!record?.generation || source.usage !== three.DynamicDrawUsage) break;
-      source.ranges = source.owner.updateRanges;
-      if (!sameDynamicImage(source, record, source.ranges)) break;
+      if (!record?.generation || !record.provisional && source.usage !== three.DynamicDrawUsage) break;
+      source.ranges = record.provisional ? [] : source.owner.updateRanges;
+      if (!sameUploadImage(source, record, source.ranges)) break;
       source.acceptedVersion = source.owner.version;
       addedBytes -= source.array.byteLength;
       source.upload = false;
@@ -367,15 +370,16 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         owners.set(source.owner, record); records.add(record);
         finalizer.register(source.owner, record, record);
       }
+      if (privateOutput && record.generation) continue;
       if (source.acceptedVersion !== undefined) record.version = source.acceptedVersion;
       if (source.upload) {
-        const first = !record.generation, ranges = source.ranges ?? source.owner.updateRanges;
+        const first = !record.generation || record.provisional, ranges = source.ranges ?? source.owner.updateRanges;
         if (first) {
           // WebGPUAttributeUtils replaces separate unnormalized byte/word
           // attributes on their first upload. Preserve that public mutation at
           // capture, after admission, rather than at deferred GPU submission.
           // Interleaved storage and subsequent uploads keep the source type.
-          if (source.promoted) {
+          if (source.promoted && !privateOutput) {
             const array = new source.promoted(source.array);
             // WebGPUAttributeUtils converts 0xffff during widening alone.
             // Byte 255 and later writes of 65535 are ordinary vertex indices.
@@ -388,13 +392,13 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           // including edited components outside the requested component span.
           record.rangeItemSize = source.rangeItemSize;
         }
-        if (!first && !source.ranges && sameDynamicImage(source, record, ranges)) {
+        if (!first && !source.ranges && sameUploadImage(source, record, ranges)) {
           record.version = source.owner.version;
           record.renderId = renderId;
           continue;
         }
         // Evict only superseded views. Accepted leases keep their own bytes.
-        if (!first) for (const state of record.geometries) for (const [key, view] of state.variants) {
+        if (record.generation) for (const state of record.geometries) for (const [key, view] of state.variants) {
           if (!view.generations.has(record.generation)) continue;
           state.variants.delete(key); dropView(view);
         }
@@ -405,15 +409,16 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
             const end = size ? Math.ceil((start + count) / size) * size : start + count;
             array.set(source.array.subarray(begin, end), begin);
           }
-          source.owner.clearUpdateRanges();
+          if (!source.privateNormal) source.owner.clearUpdateRanges();
         }
-        const residency = first ? {} : record.generation?.residency;
+        const residency = record.generation?.residency ?? {};
         if (record.generation) drop(record.generation);
         record.generation = {array, refs: 1, residency}; allocatedBytes += array.byteLength; record.version = source.owner.version;
         (created ??= new Set()).add(record.generation);
         record.type = source.array.constructor; record.length = source.array.length;
       }
-      record.renderId = renderId;
+      record.provisional = privateOutput;
+      if (!privateOutput) record.renderId = renderId;
     }
     const lifetime = generatedViewLifetime(geometry);
     const base = geometryState(lifetime ? geometry.geometry : geometry, lifetime?.nodeInputs, draw);
@@ -428,7 +433,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     }
     // Report the selected public inputs after promotion, including during
     // compileAsync. Immutable copies and storage views are separate owners.
-    onGeometry?.(base.source, ambientNormal ? selection.slice(0, -1) : selection, lifetime?.privateInputs, initial);
+    if (!privateOutput) onGeometry?.(base.source, ambientNormal ? selection.slice(0, -1) : selection, lifetime?.privateInputs, initial);
     // The descriptors belong to this capture. Resolve generations only after
     // upload and range processing, including interleaved aliases.
     for (const source of selection) {
@@ -500,10 +505,6 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       const seen = new Set();
       while (source.geometry && source.geometry !== source && !seen.has(source.geometry)) { seen.add(source); source = source.geometry; }
       state = {source, owned: new Set(), variants: new Map(), active: true};
-      if (draw && !disposedSources.has(source)) {
-        state.initialInputs = {geometry: source, retired: false};
-        draw.initialInputs = new WeakRef(state.initialInputs);
-      }
       state.onDispose = () => {
         // r186 Geometries removes its first disposal listener but retains the
         // initialized record. Later uses upload missing residency without
@@ -543,7 +544,14 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
         geometries.delete(geometry); source.removeEventListener?.('dispose', state.onDispose);
       };
       geometries.set(geometry, state);
-      if (!disposedSources.has(source)) source.addEventListener?.('dispose', state.onDispose);
+    }
+    if (!state.initialized && !draw?.privateOutput && !disposedSources.has(state.source)) {
+      state.initialized = true;
+      if (draw) {
+        state.initialInputs = {geometry: state.source, retired: false};
+        draw.initialInputs = new WeakRef(state.initialInputs);
+      }
+      state.source.addEventListener?.('dispose', state.onDispose);
     }
     return state;
   }
@@ -584,7 +592,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     viewsOf.set(geometry, view);
     return view;
   }
-  return Object.freeze({capture, hasHistory: owner => !!owners.get(owner)?.generation,
+  return Object.freeze({capture, hasHistory(owner) {
+    const record = owners.get(owner);
+    return !!record?.generation && !record.provisional;
+  },
     dispose() {
       if (disposed) return; disposed = true;
       for (const state of [...geometries.values()]) state.onDispose();

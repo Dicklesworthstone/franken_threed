@@ -29,9 +29,19 @@ export class ThreeComputeError extends Error {
   }
 }
 const fail = (code, message) => { throw new ThreeComputeError(code, message); };
-const listOf = nodes => {
-  const list = Array.isArray(nodes) ? nodes.slice() : [nodes];
-  if (!list.length || list.some(node => node?.isComputeNode !== true))
+// r186's yieldToMain is internal to the WebGPU bundle. Use its host boundary
+// only in public asynchronous compilation. Offline builders have neither API.
+export function yieldThreeCompilation() {
+  const scheduler = globalThis.self?.scheduler;
+  if (typeof scheduler?.yield === 'function') return scheduler.yield();
+  if (typeof requestAnimationFrame === 'function') return new Promise(resolve => requestAnimationFrame(resolve));
+}
+
+const listOf = (nodes, compile = false) => {
+  const list = Array.isArray(nodes) ? nodes : [nodes];
+  // r186 validates only the first dispatch up front. Initialization can
+  // replace or append later work. Public compilation checks the whole input.
+  if (compile ? !list.length || list.some(node => node?.isComputeNode !== true) : list[0]?.isComputeNode !== true)
     fail('SOURCE', 'Expected a ComputeNode or a nonempty array of ComputeNodes');
   return list;
 };
@@ -48,8 +58,8 @@ function createThreeCompute(renderer, three) {
       memory.total += bytes - memory.readbackBuffersSize;
       memory.readbackBuffers = count; memory.readbackBuffersSize = bytes;
     }});
-  const programs = new Map(), initialized = new Set(), listeners = new Map(), building = new Set();
-  const uniformKeys = new WeakMap(), uniformVersions = new WeakMap();
+  const programs = new Map(), listeners = new Map(), building = new Set();
+  const uniformKeys = new WeakMap(), uniformVersions = new WeakMap(), stages = new Map();
   const captured = new WeakMap(), uploaded = new WeakMap(), payloads = new Set(), compiling = new Set();
   const uploadLayouts = new WeakMap();
   const readLeases = new WeakMap(), readResources = new WeakMap();
@@ -426,7 +436,7 @@ function createThreeCompute(renderer, three) {
     for (const group of groups) for (const binding of group.bindings) {
       if (!binding.isUniformBuffer || uniforms.has(binding)) continue;
       let key = uniformKeys.get(binding);
-      if (!key) uniformKeys.set(binding, key = {programs: 0, retained: 0});
+      if (!key) uniformKeys.set(binding, key = {programs: 0, selected: 0, retained: 0});
       key.programs++; key.retained++;
       uniforms.set(binding, key);
     }
@@ -435,10 +445,37 @@ function createThreeCompute(renderer, three) {
   function releaseUniforms(entry) {
     for (const key of entry.uniforms.values()) if (--key.retained === 0) gpu.release(key);
   }
-  function forget(node) {
+  // A node update can still observe the previous pipeline. Publish the new
+  // bindings only on selection, independently of old uses awaiting the FIFO.
+  function releaseBuffers(selection) {
+    for (const [binding, key] of selection.buffers)
+      if (--key.selected === 0) renderer.info.destroyUniformBuffer(binding);
+    selection.buffers.clear();
+  }
+  function releaseStage(stage) {
+    if (stage && --stage.usedTimes === 0) {
+      stages.delete(stage.code);
+      if (renderer.info.memoryMap.has(stage)) renderer.info.destroyProgram(stage);
+    }
+  }
+  function selectStage({selection, shader}) {
+    if (!renderer.info.memoryMap || selection.stage?.code === shader.code) return;
+    releaseStage(selection.stage);
+    const stage = stages.get(shader.code) ?? shader;
+    selection.stage = stage;
+    if (stage.usedTimes++ === 0) {
+      stages.set(stage.code, stage);
+      renderer.info.createProgram(stage);
+    }
+  }
+  function forget(node, replacing = false) {
     const entry = programs.get(node);
     if (entry) {
       entry.retired = true;
+      if (!replacing) {
+        releaseStage(entry.selection.stage);
+        releaseBuffers(entry.selection);
+      }
       for (const [binding, key] of entry.uniforms) if (--key.programs === 0) {
         uniformKeys.delete(binding);
         binding.release?.();
@@ -449,17 +486,25 @@ function createThreeCompute(renderer, three) {
     programs.delete(node);
   }
   function initialize(node) {
-    if (initialized.has(node)) return;
-    if (initialized.size >= 256) fail('BUDGET', 'Compute nodes exceed the renderer program budget');
-    const onDispose = () => {
-      forget(node); initialized.delete(node);
-      node.removeEventListener?.('dispose', onDispose); listeners.delete(node);
-    };
-    initialized.add(node); listeners.set(node, onDispose); node.addEventListener?.('dispose', onDispose);
+    let owner = listeners.get(node);
+    if (owner?.initialized) return;
+    if (!owner) {
+      if (listeners.size >= 256) fail('BUDGET', 'Compute nodes exceed the renderer program budget');
+      owner = {unbuilt: 0, dispose() {
+        node.removeEventListener?.('dispose', owner.dispose); listeners.delete(node);
+        forget(node);
+        // Each r186 attempt installs a disposal listener before building.
+        // Bindings.deleteForCompute looks up missing bindings synchronously,
+        // which can run authored setup again without creating a pipeline.
+        for (let i = 0; i < owner.unbuilt; i++) createBuilder(node).build().getBindings();
+      }};
+      listeners.set(node, owner); node.addEventListener?.('dispose', owner.dispose);
+    }
+    owner.initialized = true;
     try { node.onInitFunction?.call(node, {renderer}); }
-    catch (error) { onDispose(); throw error; }
+    catch (error) { if (listeners.get(node) === owner) owner.dispose(); throw error; }
     live();
-    if (!initialized.has(node)) fail('STALE', 'Compute node was disposed during initialization');
+    if (listeners.get(node) !== owner) fail('STALE', 'Compute node was disposed during initialization');
   }
   function workgroupSize(node) {
     const size = node.workgroupSize, limits = device.limits ?? {};
@@ -521,32 +566,70 @@ function createThreeCompute(renderer, three) {
       return super.getUniformFromNode(node, ...args);
     }
   }
-  function program(node) {
+  function createBuilder(node) {
+    const builder = new NativeComputeNodeBuilder(null, renderer);
+    builder.compute = node;
+    const created = renderer.debug?.onNodeBuilderCreated;
+    if (created != null) created(builder, node);
+    return builder;
+  }
+  const programKey = node => `${node.version}/${node.workgroupSize.join(',')}`;
+  function program(node, asynchronous = false) {
     live(); workgroupSize(node);
     if (building.has(node)) fail('REENTRY', 'A compute node cannot initialize or compile itself recursively');
     building.add(node);
     try {
       initialize(node);
-      const key = `${node.version}/${node.workgroupSize.join(',')}`;
-      let entry = programs.get(node);
+      const key = programKey(node), owner = listeners.get(node);
+      const entry = programs.get(node);
       if (entry?.key === key && matchesLayout(entry)) return entry;
-      const builder = new NativeComputeNodeBuilder(null, renderer);
-      builder.compute = node; builder.build();
-      const groups = builder.getBindings();
-      let textures = false;
-      for (const group of groups) for (const binding of group.bindings) {
-        if (binding.isStorageBuffer) validateAttribute(binding.attribute);
-        else if (binding.isSampledTexture || binding.isSampler) { textures = true; textureLayout(binding); }
-        else if (!binding.isUniformBuffer) fail('BINDING', 'Expected storage/uniform buffers or admitted texture bindings');
-      }
-      forget(node);
-      entry = {key, builder, groups, uses: 0, retired: false,
-        bufferCounts: textures ? null : groups.map(group => group.bindings.length),
-        signature: textures ? textureSignature(groups) : null,
-        uniforms: retainUniforms(groups),
-        shader: {code: builder.computeShader, label: node.name || 'f3d-tsl-compute'}};
-      programs.set(node, entry); return entry;
+      const publish = builder => {
+        live();
+        // A synchronous dispatch can build its own current version while
+        // the async builder is suspended. Never replace a newer selection.
+        if (listeners.get(node) !== owner || programKey(node) !== key || renderer._isDeviceLost)
+          fail('STALE', 'Compute node changed during shader construction');
+        const current = programs.get(node);
+        if (current !== entry) {
+          if (current?.key === key && matchesLayout(current)) return current;
+          fail('STALE', 'Compute program replaced during shader construction');
+        }
+        return installProgram(node, key, builder, entry?.selection);
+      };
+      const failed = error => {
+        if (!entry && !programs.has(node) && listeners.get(node) === owner) {
+          owner.initialized = false;
+          owner.unbuilt++;
+        }
+        throw error;
+      };
+      let builder;
+      try {
+        builder = createBuilder(node);
+        if (asynchronous && (typeof globalThis.self?.scheduler?.yield === 'function' || typeof requestAnimationFrame === 'function'))
+          return builder.buildAsync().then(publish, failed);
+        builder.build();
+      } catch (error) { failed(error); }
+      return publish(builder);
     } finally { building.delete(node); }
+  }
+  function installProgram(node, key, builder, selection) {
+    const groups = builder.getBindings();
+    let textures = false;
+    for (const group of groups) for (const binding of group.bindings) {
+      if (binding.isStorageBuffer) validateAttribute(binding.attribute);
+      else if (binding.isSampledTexture || binding.isSampler) { textures = true; textureLayout(binding); }
+      else if (!binding.isUniformBuffer) fail('BINDING', 'Expected storage/uniform buffers or admitted texture bindings');
+    }
+    forget(node, true);
+    const entry = {key, builder, groups, uses: 0, retired: false, selected: false,
+      selection: selection ?? {stage: null, buffers: new Map()},
+      bufferCounts: textures ? null : groups.map(group => group.bindings.length),
+      signature: textures ? textureSignature(groups) : null,
+      uniforms: retainUniforms(groups),
+      shader: {code: builder.computeShader, stage: 'compute', name: node.name, usedTimes: 0,
+        label: node.name || 'f3d-tsl-compute'}};
+    programs.set(node, entry); return entry;
   }
   function withFrame(node, run, renderId = renderer.info.calls) {
     const previous = Object.fromEntries(['renderer', 'compute', 'renderId', 'scene', 'object', 'camera', 'material']
@@ -568,6 +651,7 @@ function createThreeCompute(renderer, three) {
     }
   }
   function capture(node, entry, override, deferred, timestamp = null, operations = null) {
+    if (entry.retired) fail('STALE', 'Compute node changed during its update');
     // Validate live binding identities before capturing any upload histories.
     // onInit kernels enter this same boundary independently of their parent.
     const resources = entry.groups.flatMap(group => group.bindings.map(binding => binding.isStorageBuffer
@@ -596,6 +680,10 @@ function createThreeCompute(renderer, three) {
       if (--entry.uses === 0 && entry.retired) releaseUniforms(entry);
     }
     try {
+      if (!entry.selected) {
+        releaseBuffers(entry.selection);
+        entry.selected = true;
+      }
       const groups = entry.groups.map((group, index) => ({index, entries: group.bindings.map((binding, slot) => {
         if (binding.isSampledTexture || binding.isSampler) {
           binding.update?.();
@@ -623,6 +711,10 @@ function createThreeCompute(renderer, three) {
           const version = versioned ? group.version : null;
           const key = entry.uniforms.get(binding);
           if (!key) fail('PREPARE', 'Compute uniform binding changed during node updates');
+          if (!entry.retired && renderer.info.memoryMap && !entry.selection.buffers.has(binding)) {
+            entry.selection.buffers.set(binding, key);
+            if (key.selected++ === 0) renderer.info.createUniformBuffer(binding);
+          }
           const update = !versioned || uniformVersions.get(binding) !== version;
           if (versioned && update) uniformVersions.set(binding, version);
           record = hold(uniformRecord(binding, key, deferred, update ? binding.update?.() : false));
@@ -639,14 +731,18 @@ function createThreeCompute(renderer, three) {
       const shader = textureUses.length ? {...entry.shader,
         bindGroupLayouts: groups.map(group => ({entries: group.entries.map(binding => binding.layout)}))} : entry.shader;
       const size = override ?? node.dispatchSize ?? node.count;
-      let direct, indirect;
+      let direct, indirect, dispatchSize = size;
       if (size?.isIndirectStorageBufferAttribute) {
         indirect = hold(attributeRecord(size, deferred));
         acceptedResources?.push(indirect.key);
       }
       else if (Array.isArray(size)) {
         if (size.length < 1 || size.length > 3) fail('DISPATCH', 'Expected one to three workgroup dimensions');
-        direct = [size[0], size[1] ?? 1, size[2] ?? 1];
+        // Snapshot once, after this kernel's updates. The backend uses 1
+        // for a falsy y or z, while a zero x still suppresses the dispatch.
+        direct = [size[0], size[1], size[2]];
+        if (operations) dispatchSize = direct.slice(0, size.length);
+        direct[1] ||= 1; direct[2] ||= 1;
       } else {
         if (!Number.isSafeInteger(size) || size < 0) fail('DISPATCH', 'Expected a nonnegative invocation count, workgroup dimensions or indirect storage attribute');
         const count = Math.ceil(size / workgroupSize(node).reduce((a, b) => a * b, 1));
@@ -675,13 +771,14 @@ function createThreeCompute(renderer, three) {
         }
         return identity;
       });
-      const operation = operations ? {scope: operations, node, dispatchSize: Array.isArray(size) ? size.slice() : size} : null;
+      const operation = operations ? {scope: operations, node, dispatchSize} : null;
       const preparation = textureOwner.preparation(textureUses);
       // Decide from the captured payloads: an unchanged alias can retain a
       // pending HTML snapshot after its live source becomes a canvas. Every
       // upload in this call must survive the image-readiness boundary too.
       if (preparation && !deferred) for (const record of held) deferUpload(record);
-      if (listeners.get(node) !== epoch) fail('STALE', 'Compute node was disposed while capturing its queued use');
+      if (entry.retired || listeners.get(node) !== epoch) fail('STALE', 'Compute node changed while capturing its queued use');
+      selectStage(entry);
       const issue = (dispatch = true, dispatchGroup = null) => {
         live();
         // Source compute submits before returning. A later node disposal only
@@ -714,7 +811,7 @@ function createThreeCompute(renderer, three) {
         }};
     } catch (error) { release(); throw error; }
   }
-  function compute(group, list, override, schedule, deferred) {
+  function compute(group, override, schedule, deferred) {
     live();
     assertThreeNativeComputeOutsideCapture(renderer);
     if (issuing || capturingReads) fail('REENTRY', 'Cannot compute from an upload callback or native storage capture');
@@ -726,6 +823,7 @@ function createThreeCompute(renderer, three) {
     // the final shared allocation when this group is submitted.
     const timestamp = renderer._timestamps?.begin('compute', uid, group);
     renderer.inspector?.beginCompute?.(uid, group);
+    const list = listOf(group);
     const operations = renderer.backend?._capture?.(group);
     const commands = gpu.createDispatchGroup(timestamp, operations);
     const pending = [], requests = [];
@@ -782,10 +880,15 @@ function createThreeCompute(renderer, three) {
     renderer.inspector?.finishCompute?.(uid);
     return completion;
   }
-  async function compile(list, onProgress) {
-    for (let i = 0; i < list.length; i++) {
+  async function compile(nodes, onProgress, turn) {
+    const list = listOf(nodes, true), total = list.length;
+    let loaded = 0;
+    for (const node of list) {
       live();
-      const node = list[i], entry = program(node);
+      const entry = await program(node, true);
+      if (loaded === 0 && turn && !(await turn)) return;
+      live();
+      if (programs.get(node) !== entry) fail('STALE', 'Compute node changed before binding');
       const request = withFrame(node, () => {
         update(entry, 'before'); update(entry, 'current');
         return textureOwner.captureDispatch(() => capture(node, entry, null, false));
@@ -799,14 +902,17 @@ function createThreeCompute(renderer, three) {
         live(); request.validate();
         if (programs.get(node) !== entry) fail('STALE', 'Compute node changed during asynchronous compilation');
         withFrame(node, () => update(entry, 'after'));
+        loaded++;
         if (onProgress) onProgress(typeof ProgressEvent === 'function'
-          ? new ProgressEvent('progress', {lengthComputable: true, loaded: i + 1, total: list.length})
-          : {type: 'progress', lengthComputable: true, loaded: i + 1, total: list.length});
+          ? new ProgressEvent('progress', {lengthComputable: true, loaded, total})
+          : {type: 'progress', lengthComputable: true, loaded, total});
       } catch (error) {
         // Disposal is a public compute failure even when another resource
         // owner's cancellation happens to settle before the pipeline promise.
         live(); throw error;
       } finally { request.release(); }
+      // Compute yields between kernels only, after releasing this capture.
+      if (loaded < total) await yieldThreeCompilation();
     }
   }
   return {compute, gpu, storageReads,
@@ -840,9 +946,9 @@ function createThreeCompute(renderer, three) {
     },
     dispose() {
       if (disposed) return; disposed = true;
-      for (const [node, listener] of listeners) node.removeEventListener?.('dispose', listener);
+      for (const [node, owner] of listeners) node.removeEventListener?.('dispose', owner.dispose);
       for (const record of payloads) free(record);
-      listeners.clear(); initialized.clear(); programs.clear(); gpu.dispose();
+      listeners.clear(); programs.clear(); stages.clear(); gpu.dispose();
     }};
 }
 
@@ -1040,8 +1146,7 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       check(this);
       assertThreeNativeComputeOutsideCapture(this);
       const initialized = this._initialized, completion = computeCompletions.get(this);
-      const list = listOf(nodes), size = Array.isArray(dispatchSize) ? dispatchSize.slice() : dispatchSize;
-      const run = () => owner(this).compute(nodes, list, size, (issue, asynchronous) => submit(this, issue, asynchronous, true),
+      const run = () => owner(this).compute(nodes, dispatchSize, (issue, asynchronous) => submit(this, issue, asynchronous, true),
         () => this._computeTurn ? !!this._computeTurn.pending : !!(this._drain || this._preparing));
       const result = this._initialized ? run() : submit(this, () => {
         // Nested onInit/before/after compute calls belong to this submit slot,
@@ -1084,9 +1189,17 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       // parent scope has ended. Only compute() captures and validates the full
       // dispatch synchronously, so compilation keeps its callback boundary.
       assertThreeNativeComputeOutsideCapture(this, null, null, null, false);
-      const list = listOf(nodes);
+      check(this);
       if (onProgress !== null && typeof onProgress !== 'function') fail('OPTIONS', 'onProgress must be a function');
-      await submit(this, () => owner(this).compile(list, onProgress), true);
+      if (!this._initialized) return submit(this, () => owner(this).compile(nodes, onProgress), true);
+      // The first iteration and onInit run before the public call returns.
+      // Queue only the binding and upload work behind earlier submissions.
+      let enter;
+      const turn = new Promise(resolve => { enter = resolve; });
+      const compilation = owner(this).compile(nodes, onProgress, turn);
+      compilation.catch(() => {});
+      try { await submit(this, () => { enter(true); return compilation; }, true); }
+      finally { enter(false); } // Abandoned FIFO slot or a rejected enqueue.
     }
     /** F3D extension: copy GPU storage bytes into a selected target color/mip/layer.
      * The texture can then be sampled by ordinary scene materials. No CPU

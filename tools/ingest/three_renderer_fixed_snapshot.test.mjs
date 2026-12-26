@@ -152,6 +152,90 @@ test(`fixed ${mode} canvas first uploads the colors selected by its source progr
   assert.deepEqual(values, [[false, null], [false, null], [true, .75], [true, .75], [true, .5]]);
 });
 
+test('Studio lines and points retain the UV chosen at first mapped draw', async t => {
+  const {renderer, scene, camera} = fixture(t, T.MeshBasicMaterial, Studio);
+  await renderer.init();
+  scene.clear();
+  for (const [Primitive, Material] of [[T.LineSegments, T.LineBasicMaterial], [T.Points, T.PointsMaterial]]) {
+    const geometry = new T.PlaneGeometry(), material = new Material();
+    const texture = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    texture.needsUpdate = true;
+    const {uv} = geometry.attributes, uv1 = uv.clone();
+    geometry.setAttribute('uv1', uv1);
+    scene.add(new Primitive(geometry, material));
+    const draw = async () => {
+      renderer.render(scene, camera); await renderer.waitForGPU();
+      return [renderer.info.memoryMap.has(uv), renderer.info.memoryMap.has(uv1)];
+    };
+    assert.deepEqual(await draw(), [false, false]);
+    material.map = texture;
+    assert.deepEqual(await draw(), [false, false]);
+    material.needsUpdate = true;
+    assert.deepEqual(await draw(), [true, false]);
+    texture.channel = 1; material.needsUpdate = true;
+    assert.deepEqual(await draw(), [true, false]);
+    material.map = null; material.needsUpdate = true;
+    assert.deepEqual(await draw(), [true, false]);
+    scene.clear(); geometry.dispose(); material.dispose(); texture.dispose();
+  }
+});
+
+for (const afterLine of [false, true])
+test(`a Studio map removed before invalidation still needs a UV matrix, after textured line=${afterLine}`, async t => {
+  const {renderer, scene, camera, material} = fixture(t, T.MeshBasicMaterial, Studio);
+  const map = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  t.after(() => map.dispose());
+  material.map = map; map.needsUpdate = true;
+  await renderer.init();
+  if (afterLine) {
+    const line = new T.LineSegments(new T.PlaneGeometry(), new T.LineBasicMaterial({map}));
+    scene.add(line); renderer.render(scene, camera); await renderer.waitForGPU();
+    scene.remove(line); line.geometry.dispose(); line.material.dispose();
+  }
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  material.map = null;
+  assert.throws(() => renderer.render(scene, camera), {name: 'TypeError', message: /matrix/});
+});
+
+test('Studio ambient normals do not acknowledge public edits before a direct light needs them', async t => {
+  const {renderer, scene, camera, geometry, device} = fixture(t, T.MeshPhongMaterial, Studio);
+  const normal = geometry.attributes.normal;
+  scene.add(new T.AmbientLight());
+  await renderer.init();
+  const read = async () => {
+    renderer.render(scene, camera); await renderer.waitForGPU();
+    const {draw} = fixedPackets(device).at(-1);
+    const slot = draw.pipeline.vertex.buffers.findIndex(layout => layout.attributes.some(a => a.shaderLocation === 1));
+    const bytes = draw.contents.get(draw.streams.get(slot));
+    return [renderer.info.memoryMap.has(normal), new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0]];
+  };
+  assert.deepEqual(await read(), [false, 0]);
+  normal.setX(0, .25); normal.addUpdateRange(0, 3); normal.needsUpdate = true;
+  assert.deepEqual(await read(), [false, .25]);
+  assert.deepEqual(normal.updateRanges, [{start: 0, count: 3}]);
+  normal.setX(0, .75); scene.add(new T.DirectionalLight());
+  assert.deepEqual(await read(), [true, .75]);
+  normal.setX(0, .5); normal.needsUpdate = true;
+  assert.deepEqual(await read(), [true, .5]);
+  assert.deepEqual(normal.updateRanges, []);
+});
+
+test('Studio output uses the shared QuadMesh position history and leaves its UV untouched', async t => {
+  const {renderer, scene, camera, material} = fixture(t, T.MeshBasicMaterial, Studio);
+  const quad = new T.QuadMesh(material), {position, uv} = quad.geometry.attributes;
+  scene.clear(); await renderer.init();
+  const info = renderer.info, state = () => [info.memory.geometries, info.memory.attributes,
+    info.memoryMap.get(position)?.size, info.memoryMap.has(uv)];
+  for (let i = 0; i < 2; i++) {
+    renderer.render(scene, camera); await renderer.waitForGPU();
+    assert.deepEqual(state(), [1, 1, 36, false]);
+  }
+  quad.geometry.dispose();
+  assert.deepEqual(state(), [0, 0, undefined, false]);
+  renderer.render(scene, camera); await renderer.waitForGPU();
+  assert.deepEqual(state(), [0, 1, 36, false]);
+});
+
 test('fixed Basic shares one source conversion until its last user releases it', async t => {
   const f = fixture(t), other = new T.Mesh(f.geometry, new T.MeshBasicMaterial());
   f.scene.add(other);

@@ -871,14 +871,22 @@ test('precompiled transparent DoubleSide normals survive queued side pipelines a
   assert.equal(f.material.side,T.DoubleSide);assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
-test('compilation runs no node updates; logical source callbacks run once per visible draw before awaits',async t=>{
+test('public compilation and rendering each run node updates once per visible item',async t=>{
   const f=fixture(t),calls=[],frame=f.renderer._nodes.nodeFrame;
   const other=new T.Mesh(f.mesh.geometry,f.material);other.position.x=.5;f.scene.add(other);
   const hidden=new T.Mesh(f.mesh.geometry,f.material);hidden.visible=false;f.scene.add(hidden);
   f.material.colorNode=T.TSL.uniform(new T.Color()).onObjectUpdate(context=>{
     calls.push([context.object,context.renderId,context.frameId]);return context.object===f.mesh?new T.Color(.125,.375,.625):new T.Color(.875,.625,.375);
   });
-  await f.renderer.compileAsync(f.scene,f.camera);assert.equal(calls.length,0);
+  const progress=[];
+  await f.renderer.compileAsync(f.scene,f.camera,null,event=>{
+    assert.notEqual(f.renderer._isPreCompiling,true);
+    progress.push([event.type,event.lengthComputable,event.loaded,event.total,calls.length]);
+  });
+  assert.deepEqual(progress,[['progress',true,1,2,1],['progress',true,2,2,2]]);
+  assert.deepEqual(calls.map(c=>c[0]),[f.mesh,other]);
+  assert.ok(calls.every(c=>c[1]===frame.renderId && c[2]===frame.frameId));
+  calls.length=0;
   const original={object:frame.object,material:frame.material,camera:frame.camera,renderer:frame.renderer,renderId:frame.renderId};
   const sceneId=f.renderer.info.calls+1;
   f.renderer.render(f.scene,f.camera);assert.equal(calls.length,2);
@@ -1033,7 +1041,7 @@ test('queued native graphs retain texture identity, pixel versions and sampler s
   assert.equal(f.renderer._nodeCaptureBytes,0);await f.renderer.waitForGPU();
 });
 
-test('textured compileAsync initializes without uploading pixels or replaying object updates',async t=>{
+test('textured compileAsync uploads the texture selected by each object update once',async t=>{
   const f=fixture(t),a=dataTexture(220,40,80),b=dataTexture(30,170,240),sampled=T.TSL.texture(a);
   const second=new T.Mesh(f.mesh.geometry,f.material);second.position.x=.4;f.scene.add(second);
   const seen=[];let uploads=0;a.onUpdate=b.onUpdate=()=>uploads++;
@@ -1042,7 +1050,8 @@ test('textured compileAsync initializes without uploading pixels or replaying ob
   });
   f.material.colorNode=sampled.rgb.mul(gain);
   await f.renderer.compileAsync(f.scene,f.camera);
-  assert.equal(f.renderer._initialized,true);assert.equal(uploads,0);assert.equal(seen.length,0);
+  assert.equal(f.renderer._initialized,true);assert.equal(uploads,2);assert.deepEqual(seen,[f.mesh,second]);
+  seen.length=0;
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
   assert.deepEqual(seen,[f.mesh,second]);assert.equal(uploads,2);
   assert.deepEqual(nativeDraws(f.device).map(draw=>[...textureResources(draw)[0].texture.pixels]),[
@@ -1177,14 +1186,14 @@ test('native-only scenes ignore unused lights and reject unsupported active ligh
   const g=fixture(t),material=new T.MeshToonNodeMaterial(),area=new T.RectAreaLight();let updates=0;
   material.colorNode=T.TSL.uniform(new T.Color(.25,.5,.75)).onObjectUpdate(()=>{updates++;});
   g.mesh.material=material;g.scene.add(area);g.renderer.lighting.enabled=false;
-  await g.renderer.compileAsync(g.scene,g.camera);assert.equal(updates,0);
-  g.renderer.render(g.scene,g.camera);await drain(g.renderer);assert.equal(updates,1);
+  await g.renderer.compileAsync(g.scene,g.camera);assert.equal(updates,1);
+  g.renderer.render(g.scene,g.camera);await drain(g.renderer);assert.equal(updates,2);
   const submissions=g.device.submissions.length,acquired=g.acquired();g.renderer.lighting.enabled=true;
   assert.throws(()=>g.renderer.render(g.scene,g.camera),{code:'THREE_NODE_PROGRAM_LIGHTS'});
-  assert.equal(updates,1);assert.equal(g.device.submissions.length,submissions);assert.equal(g.acquired(),acquired);
+  assert.equal(updates,2);assert.equal(g.device.submissions.length,submissions);assert.equal(g.acquired(),acquired);
   area.visible=false;g.scene.add(new T.AmbientLight(0xffffff,.5));
   g.renderer.render(g.scene,g.camera);await drain(g.renderer);
-  assert.equal(updates,2);assert.equal(nativeDraws(g.device).length,2);
+  assert.equal(updates,3);assert.equal(nativeDraws(g.device).length,2);
   assert.equal(g.renderer._nodeCaptureBytes,0);
 });
 
@@ -1197,7 +1206,7 @@ test('native Standard and Physical graphs share the source half-float DFG textur
   f.mesh.material=standard;const second=new T.Mesh(f.mesh.geometry,physical);second.position.x=.4;f.scene.add(second);
   const light=new T.DirectionalLight(0xffffff,2);light.position.set(2,3,4);f.scene.add(light,new T.AmbientLight(0xffffff,.2));
   await f.renderer.compileAsync(f.scene,f.camera);
-  assert.equal(f.device.textureWrites.length,0,'compilation captures no DFG upload');
+  assert.deepEqual(f.device.textureWrites.map(write=>write.destination.texture.format),['rg16float']);
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
   const draws=nativeDraws(f.device);assert.equal(draws.length,2);
   assert.ok(containsColor(draws[0],[.125,.25,.375]));assert.ok(containsColor(draws[1],[.625,.375,.125]));
@@ -1267,18 +1276,25 @@ test('native storage partial uploads preserve GPU-visible bytes outside requeste
   await f.renderer.waitForGPU();
 });
 
-test('native storage compilation preserves source updates until the logical render',async t=>{
+test('native storage compilation publishes the requested version before the first draw',async t=>{
   const f=fixture(t),attribute=new T.StorageBufferAttribute(new Float32Array([.25,.5,.75,1]),4);
   let updates=0;
   const gain=T.TSL.uniform(1).onObjectUpdate(()=>{updates++;return 1;});
   f.material.colorNode=T.TSL.storage(attribute,'vec4',1).toReadOnly().element(0).rgb.mul(gain);
   await f.renderer.compileAsync(f.scene,f.camera);
-  assert.equal(updates,0);
-  assert.equal(f.device.writes.filter(write=>write.buffer.label==='f3d-compute-buffer').length,0);
+  assert.equal(updates,1);
+  const initial=captureComputeStorage(f.device,attribute).resolve().buffer;
+  assert.equal(f.device.writes.filter(write=>write.buffer===initial).length,1);
+  attribute.array.fill(9);
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
   const buffer=storageResources(nativeDraws(f.device)[0])[0].buffer;
-  assert.equal(f.device.writes.filter(write=>write.buffer===buffer).length,1);assert.equal(updates,1);
+  assert.equal(initial,buffer);
+  assert.equal(f.device.writes.filter(write=>write.buffer===buffer).length,1);assert.equal(updates,2);
   assert.deepEqual(storageWords(nativeDraws(f.device)[0]),[[.25,.5,.75,1]]);
+  attribute.needsUpdate=true;
+  await f.renderer.compileAsync(f.scene,f.camera);
+  assert.equal(updates,3);
+  assert.deepEqual([...new Float32Array(initial.data)],[9,9,9,9]);
 });
 
 test('native graphics borrows compute storage without uploading stale CPU values or owning a second copy',async t=>{
@@ -1374,20 +1390,21 @@ test('native storage borrows queued compute versions in FIFO order without graph
   assert.equal(f.renderer._nodeCaptureBytes,0);await f.renderer.waitForGPU();
 });
 
-test('native storage compilation precedes publication and compileComputeAsync supplies the sole buffer',async t=>{
+test('graphics and compute compilation share the first published storage buffer',async t=>{
   const f=fixture(t);recordCompute(f.device);
   const attribute=new T.StorageBufferAttribute(4,4),storage=T.TSL.storage(attribute,'vec4',4),kernel=storageKernel(storage);
   attribute.array.fill(.375);let updates=0;
   const gain=T.TSL.uniform(1).onObjectUpdate(()=>{updates++;return 1;});
   f.material.fragmentNode=storage.element(0).mul(gain);
   await f.renderer.compileAsync(f.scene,f.camera);
-  assert.equal(updates,0);assert.throws(captureComputeStorage(f.device,attribute).resolve,/UNPREPARED/);
+  assert.equal(updates,1);
+  const initial=captureComputeStorage(f.device,attribute).resolve().buffer;
   await f.renderer.compileComputeAsync(kernel);
   assert.equal(f.device.computePasses.length,0,'compute compilation publishes upload storage without dispatching');
   const buffer=captureComputeStorage(f.device,attribute).resolve().buffer,writes=f.device.writes.filter(write=>write.buffer===buffer).length;
-  assert.ok(buffer);assert.equal(writes,1);
+  assert.equal(buffer,initial);assert.equal(writes,1);
   attribute.array.fill(99);f.renderer.render(f.scene,f.camera);await drain(f.renderer);
-  const draw=nativeDraws(f.device)[0];assert.equal(updates,1);assert.equal(storageResources(draw)[0].buffer,buffer);
+  const draw=nativeDraws(f.device)[0];assert.equal(updates,2);assert.equal(storageResources(draw)[0].buffer,buffer);
   assert.equal(new Float32Array(draw.contents.get(buffer).buffer)[0],.375);
   assert.equal(f.device.writes.filter(write=>write.buffer===buffer).length,writes);
   assert.equal(f.renderer._nodeCaptureBytes,0);
@@ -1614,7 +1631,7 @@ test('native InstancedMesh borrows compute matrices and colors while retaining q
     colorNode.element(index).addAssign(T.TSL.vec3(0));
     offsetNode.element(index).addAssign(T.TSL.vec4(0));
   })().compute(4);
-  const requested=[3,1,0],updates=[],after=[];
+  const requested=[4,3,1,0],updates=[],after=[];
   const gain=T.TSL.uniform(1).onObjectUpdate(frame=>{
     frame.object.count=requested.shift();updates.push(frame.object.count);return 1;
   });
@@ -1622,7 +1639,7 @@ test('native InstancedMesh borrows compute matrices and colors while retaining q
   const material=new T.MeshPhongNodeMaterial();material.colorNode=T.TSL.vec3(.8,.6,.4).mul(gain);
   material.positionNode=T.TSL.positionLocal.add(offsetNode.element(T.TSL.instanceIndex).xyz);
   mesh.material=material;f.scene.add(new T.DirectionalLight(0xffffff,2));
-  await f.renderer.compileAsync(f.scene,f.camera);assert.deepEqual(updates,[]);
+  await f.renderer.compileAsync(f.scene,f.camera);assert.deepEqual(updates,[4]);assert.deepEqual(after,[4]);
   const first=f.renderer.compute(kernel);f.renderer.render(f.scene,f.camera);
   matrices.array[12]=1.5;matrices.needsUpdate=true;
   colors.array[0]=.875;colors.needsUpdate=true;offsets.array[0]=.25;offsets.needsUpdate=true;
@@ -1631,7 +1648,7 @@ test('native InstancedMesh borrows compute matrices and colors while retaining q
   mesh.count=99;matrices.array.fill(99);colors.array.fill(99);offsets.array.fill(99);
   await Promise.all([first,second,drain(f.renderer)]);await f.renderer.waitForGPU();
   const draws=nativeDraws(f.device);assert.deepEqual(draws.map(draw=>draw.args[1]),[3,1]);
-  assert.deepEqual(updates,[3,1,0]);assert.deepEqual(after,[3,1,0]);
+  assert.deepEqual(updates,[4,3,1,0]);assert.deepEqual(after,[4,3,1,0]);
   assert.equal(draws[0].pipeline,draws[1].pipeline,'count, upload version and vec3 normalization retain the program');
   const buffers=[matrices,colors,offsets].map(attribute=>captureComputeStorage(f.device,attribute).resolve().buffer);
   for(const draw of draws)assert.ok(buffers.every(buffer=>storageResources(draw).some(resource=>resource.buffer===buffer)));
@@ -1888,12 +1905,13 @@ test(`Physical map ${shared?'split':'merge'} retains constructed bindings (${pre
   t.after(()=>{m.dispose();a.dispose();b.dispose();});
   await f.renderer.init();
   if(precompile)await f.renderer.compileAsync(f.scene,f.camera);
+  assert.equal(updates,Number(precompile));
   const render=()=>f.renderer.render(f.scene,f.camera);
   render();
   m.specularColorMap=shared?b:a;render();
   m.needsUpdate=true;render();
   m.map=b;m.specularColorMap=a;render();
-  assert.equal(updates,4);
+  assert.equal(updates,4+Number(precompile));
   await f.renderer.waitForGPU();
   const colors=()=>nativeDraws(f.device).map(draw=>textureResources(draw)
     .filter(view=>view.format==='rgba8unorm-srgb').map(view=>view.texture.pixels[0]));
@@ -1902,7 +1920,7 @@ test(`Physical map ${shared?'split':'merge'} retains constructed bindings (${pre
   assert.deepEqual(colors(),shared?[[240],[240],[240],[20]]:[[240,20],[240,240],[240,240],[20,240]]);
   m.dispose();render();await f.renderer.waitForGPU();
   assert.deepEqual(colors().at(-1),[20,240]);
-  assert.equal(updates,5);
+  assert.equal(updates,5+Number(precompile));
 });
 
 test('Physical map split preserves the capture boundary and validates the replacement layout',async t=>{
@@ -1976,8 +1994,10 @@ test('source material arrays preserve per-group maps alongside captured ordinary
   f.mesh.geometry.clearGroups();f.mesh.geometry.addGroup(0,3,0);f.mesh.geometry.addGroup(3,3,1);f.mesh.material=[a,b];
   const ordinary=new T.Mesh(new T.PlaneGeometry(),new T.MeshBasicMaterial({color:0xff0000}));ordinary.position.z=.25;f.scene.add(ordinary);
   f.scene.add(new T.AmbientLight(0xffffff,.5));
-  await f.renderer.compileAsync(f.scene,f.camera);assert.equal(f.device.textureWrites.length,0);
+  await f.renderer.compileAsync(f.scene,f.camera);
+  assert.deepEqual(f.device.textureWrites.map(w=>w.destination.texture.format),['rgba8unorm','rg16float','rgba8unorm']);
   f.renderer.render(f.scene,f.camera);await drain(f.renderer);
+  assert.equal(f.device.textureWrites.length,3,'all selected inputs were resident after compilation');
   const native=nativeDraws(f.device);assert.equal(native.length,3);
   assert.deepEqual(native.map(draw=>draw.args[0]),[6,3,3]);
   assert.deepEqual(native.slice(1).map(draw=>[...textureResources(draw).find(view=>view.texture.format==='rgba8unorm').texture.pixels]),

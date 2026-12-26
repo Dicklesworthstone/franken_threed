@@ -161,7 +161,7 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, 
 }
 
 export function captureThreeNodeScene(three, root, camera, {getPrograms, renderer,
-  overrideMaterial = null, maxNodes = 16384, maxDraws = 16384, uniforms = true,
+  overrideMaterial = null, maxNodes = 16384, maxDraws = 16384, uniforms = true, compileInOrder = false,
   maxUniformBytes = 64 * 1024 * 1024, raster, getTextures, getStorage, destination = null, backgroundMesh = null,
   withFramebufferCopies = null, onBeginRender = null, info = null,
   renderLists = null, renderId = renderer?.info?.calls,
@@ -878,6 +878,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const frustum = camera.isArrayCamera ? new three.FrustumArray().setFromArrayCamera(camera) :
       new three.Frustum().setFromProjectionMatrix(projection, camera.coordinateSystem, camera.reversedDepth);
     const selected = material => material?.visible && phases[transparent(material) ? 'transparent' : 'opaque'];
+    let compilationCount = 0;
+    const countMaterial = original => {
+      if (!selected(original)) return;
+      const material = original.allowOverride && overrideMaterial !== null ? overrideMaterial : original;
+      compilationCount += material.transparent && material.side === three.DoubleSide && !material.forceSinglePass ? 2 : 1;
+    };
     const center = new three.Vector4();
     let unsupported = fixedAttributeHistory.get(renderer);
     if (!unsupported) fixedAttributeHistory.set(renderer, unsupported = new WeakSet());
@@ -914,6 +920,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         fixedGeometries.set(object, null); continue;
       }
       const source = object.geometry, owners = attributeOwners(object);
+      if (!uniforms) {
+        const material = object.material;
+        if (Array.isArray(material)) for (const group of source.groups) countMaterial(material[group.materialIndex]);
+        else countMaterial(material);
+      }
       const eligible = source instanceof three.BufferGeometry && Array.isArray(source.groups) && source.groups.length <= maxDraws &&
         !object.isInstancedMesh && !object.isSkinnedMesh && !source.isInstancedBufferGeometry &&
         !Object.values(source.morphAttributes ?? {}).some(attributes => attributes.length);
@@ -986,7 +997,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const lights = [...projectedLights], sourceLightsNode = lightManager.getNode(lightingRoot);
         if (uniforms) lightManager.beginRender(lightingRoot);
         inputContext = {scene: lightingRoot, camera, lights, sourceLightsNode, sourceRenderContext,
-          fixedFog: dataProperty(lightingRoot, 'fog')};
+          fixedFog: dataProperty(lightingRoot, 'fog'), compilation: !uniforms};
         sourceLightsNode.setLights(lights);
       }
       const programs = getPrograms();
@@ -1110,7 +1121,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           } else record(object, view.geometry, material);
         }
       }
-      return {fixedGeometries, roomPanels, bundleGeometries: Object.freeze(bundleGeometries), fixedScene, fixedDrawsCounted, bytes};
+      return {fixedGeometries, roomPanels, bundleGeometries: Object.freeze(bundleGeometries), fixedScene, fixedDrawsCounted, compilationCount, bytes};
     } catch (error) {
       for (const lease of bundleGeometries) lease.release();
       throw error;
@@ -1170,6 +1181,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let programs = null;
   const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
     sampledFromFixed: fixedLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
+    studioMesh: fixedLighting && preferFixedVisualPipeline && nativeSampledTextureScene ? supportsEnvironment : null,
     // A null input keeps ordinary PBR construction through a later envMap
     // assignment. Authored lights, shadows and environments own their setup.
     lightingEnabled, scenePMREM: environmentNode ? undefined :
@@ -1210,7 +1222,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderContext: builderRenderContext, fail}) : null;
   for (const binding of bindings) if (binding.nodeProgram === null)
     binding.clippingContext = clippingContexts?.get(binding.object) ?? null;
-  const opaque = [], translucent = [], backgroundDraws = [], draws = [], lights = [], preparationBindings = new Set();
+  const opaque = [], translucent = [], backgroundDraws = [], draws = [], lights = [], preparationBindings = [];
   let fixedDrawCandidates = false, expandedDraws = 0;
   {
     const projection = new three.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -1330,20 +1342,28 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let textureOwner = null, storageOwner = null, bytes = 0;
   const textureInputs = () => bundles ? bundles.resources(getTextures()) : getTextures();
   const storageInputs = () => bundles ? bundles.resources(getStorage()) : getStorage();
-  const compileBindings = (selectedBindings, sceneSelection) => {
+  const compileBindings = (selectedBindings, sceneSelection, asyncBuild = false) => {
     for (const binding of selectedBindings) {
       compiledBindings.add(binding);
       if (binding.nodeProgram !== null) continue;
       // compileAsync queues object selections, then reads their geometry only
       // after all object hooks, including onAfterRender, have completed.
       if (!uniforms && nativeLifecycle) binding.geometry = inspectGeometry(binding.object);
-      withBinding(binding, () => {
+      const program = withBinding(binding, () => {
         context.sceneEnvironment = sceneSelection;
-        binding.nodeProgram = programs.compile(binding.material, binding.object, context,
+        // The next host turn must see the caller's restored context. A cold
+        // async builder keeps only its selected inputs across shader stages.
+        const descriptor = programs.compile(binding.material, binding.object, asyncBuild ? {...context, asyncBuild} : context,
           sceneSelection ? selectBuilderEnvironment : undefined, ordinaryLighting ? keepFixedEnvironment : undefined);
         if (sceneSelection) binding.sceneEnvironment = context.sceneEnvironment;
         // A retained draw reuses its accepted source RenderObject (r186 RenderObjects.get).
         binding.retained = programs.retainedHit === true;
+        if (asyncBuild && descriptor.then) return descriptor.then(result => withBinding(binding, () => accept(result)));
+        accept(descriptor);
+      });
+      if (program) return program;
+      function accept(descriptor) {
+        binding.nodeProgram = descriptor;
         // Removing the last map leaves its cached RenderObject in charge
         // until the source checks the material key again.
         if ((binding.material.envMap || binding.material.envNode) && supportsEnvironment(binding.material)) {
@@ -1370,7 +1390,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           if (typeof getStorage !== 'function') fail('SOURCE', 'Native storage graphs require the renderer storage owner');
           storageOwner ??= storageInputs();
         }
-      });
+      }
     }
   };
   const chargeBinding = ({nodeProgram}) => {
@@ -1405,12 +1425,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     for (const draw of selected)
       for (const binding of draw.shadowBindings ?? draw.colorBindings) {
         selectedBindings.add(binding);
-        if (!lifecycleDraw(draw)) preparationBindings.add(binding);
+        // A shared material can appear once per geometry group. Only shader
+        // construction is deduplicated, not public updates and progress.
+        if (!uniforms && !lifecycleDraw(draw)) preparationBindings.push(binding);
         if (lifecycleDraw(draw) || uniforms && draw.object.isBatchedMesh) deferred.add(binding);
       }
     if (!selectedBindings.size) return;
     programs ??= getPrograms();
-    if (deferredCompilation) return;
+    if (deferredCompilation || compileInOrder) return;
     // r186 keys the scene once per call. Preflight and retained lookups
     // use that selection. Keep live inputs across hooks and later phases.
     const sceneSelection = lightingEnabled && uniforms && !shadowPass && !bundled && !bundleSelections.length &&
@@ -1454,6 +1476,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const textureUses = [], storageUses = [], vertexStorageUses = [], bundleGeometries = [], deferredHookBindings = [];
   const frameGeometry = new Map();
   const vertexUploads = new Map();
+  const initializeStorage = (attribute, writable) => {
+    // r186 updates a new binding group at both creation and first use. A
+    // dynamic partial upload can consume ranges before the second update,
+    // which also reapplies the source layout to padded vec3 attributes.
+    storageUses.push(storageOwner.capture(attribute, {writable}));
+  };
   const captureVertexAttribute = (attribute, view, index = false) => {
     // A cold source selection runs after updateBefore, which can promote an
     // ordinary named input to storage after the initial binding inspection.
@@ -1471,7 +1499,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   };
   const capturedDraws = [], capturedBundleDraws = [], sharedFogResources = [], indirectUploads = new Map();
   let countedNativeDraws = 0;
-  const preparedIndirectUses = [];
   let indirectCalls = 0;
   const captureIndirectUpload = (object, geometry) => {
     const attribute = geometry.indirect;
@@ -1574,9 +1601,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const vertexStart = vertexStorageUses.length;
       updateContext.beforeDone = beforeDone;
       const captured = programs.captureDraw(draw.binding.nodeProgram, updateContext);
+      programs.select?.(draw.binding.nodeProgram, undefined, initializeStorage);
       draw.nodeUniforms = captured.uniforms;
       draw.nodeAttributes = captured.attributes ?? null;
-      draw.nodeSharedGeometry = !draw.nodeBundle && updateContext.fogRenderContext !== undefined &&
+      draw.nodeSharedGeometry = (draw.bundleWarm || !draw.nodeBundle && updateContext.fogRenderContext !== undefined) &&
         captured.refreshType !== undefined && captured.refreshType !== three.RenderObjectRefreshType.FULL;
       if (captured.bundleGeometry) {
         // A frame owns one hold on each immutable bundle view, independent of
@@ -1633,7 +1661,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           group ? (group.start + group.count) * 2 : Infinity);
         draw.count = Math.max(0, end - draw.first);
       }
-      if (draw.hookCapture && !draw.binding.nodeProgram.wireframe && !draw.object.isBatchedMesh) {
+      if (draw.hookCapture && !draw.bundleWarm && !draw.binding.nodeProgram.wireframe && !draw.object.isBatchedMesh) {
         const range = draw.sourceRange, group = draw.sourceGroup;
         const geometry = capturedGeometry ?? draw.geometry;
         const extent = geometry.index?.count ?? geometry.attributes.position?.count ?? geometry.vertexCount;
@@ -1930,7 +1958,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             // An object hook can select an extension or geometry override that
             // was absent from the initial projected material list.
             deferredCompilation ||= material.geometryNode != null || nativeMaterialExtension(material);
-            deferredHookBindings.push(binding); preparationBindings.add(binding); return;
+            deferredHookBindings.push(binding); preparationBindings.push(binding); return;
           }
           const current = {...draw, geometry, material};
           const prepared = prepareBatchBindings(current, [binding])[0];
@@ -2091,23 +2119,32 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (fixedDrawCandidates) markThreeNativeDrawCaptured(renderer);
       capture();
       if (!uniforms) {
-        if (!deferredCompilation) compileBindings(deferredHookBindings);
+        if (!deferredCompilation && !compileInOrder) compileBindings(deferredHookBindings);
         const captureStorage = () => storageOwner ? storageOwner.captureDispatch(() => {}) : undefined;
         if (textureOwner) textureOwner.captureDispatch(captureStorage);
         else captureStorage();
       }
     }, destination);
     // A later FULL draw can upload a shared buffer before source submission.
-    // Earlier SHARED draws see those bytes, but keep their uniforms and ranges.
+    // Earlier SHARED draws and recorded bundles see those bytes, but keep
+    // their uniforms, ranges and winding. Check each immutable view once.
     // A replaced allocation is a distinct binding, never a retroactive upload.
+    let uploadedViews;
     for (let i = 0; i < capturedDraws.length; i++) {
       const draw = capturedDraws[i];
-      if (!draw.nodeSharedGeometry) continue;
-      const geometry = draw.bundleGeometry?.refreshUploaded(true);
+      if (!draw.nodeSharedGeometry || !draw.bundleGeometry) continue;
+      const source = draw.bundleGeometry;
+      let geometry = uploadedViews?.get(source.geometry);
+      if (geometry === undefined) {
+        geometry = source.refreshUploaded(true);
+        (uploadedViews ??= new Map()).set(source.geometry, geometry);
+        // All bytes belong to generations another draw already uploaded.
+        if (geometry) {
+          bundleGeometries.push(geometry); bytes += geometry.takeUploadedBytes();
+          if (bytes > maxUniformBytes) fail('LIMIT', 'Native geometry exceeds the pending capture byte budget');
+        }
+      }
       if (!geometry) continue;
-      // Refreshed views reuse generations another draw already uploaded.
-      bundleGeometries.push(geometry); bytes += geometry.takeUploadedBytes();
-      if (bytes > maxUniformBytes) fail('LIMIT', 'Native geometry exceeds the pending capture byte budget');
       const binding = Object.freeze({...draw.binding, programGeometry: geometry.geometry});
       compiledBindings.delete(draw.binding); compiledBindings.add(binding);
       capturedDraws[i] = Object.freeze({...draw, binding, bundleGeometry: geometry});
@@ -2173,27 +2210,44 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   }
   draws.splice(0, draws.length, ...capturedDraws);
   let preparedAttributes = null, preparedBindings = null;
-  const acceptedBindings = Object.freeze([...compiledBindings]);
+  // The source fixes its projected list before compilation. Keep its visible
+  // selections available even while their shader construction is deferred.
+  const acceptedBindings = Object.freeze(compileInOrder ? [...new Set(preparationBindings)] : [...compiledBindings]);
   const precompile = run => {
     const previous = renderer._isPreCompiling; renderer._isPreCompiling = true;
     try { return run(); } finally { renderer._isPreCompiling = previous; }
   };
+  const initializeTexture = texture => {
+    if (texture?.isDataTexture && !texture.isRenderTargetTexture)
+      precompile(() => renderer.initTexture(texture));
+  };
+  let publishedStorage = 0;
   const publishAttributes = () => {
     for (const attributes of preparedAttributes ?? []) attributes.install();
     // Publish at preparation's FIFO boundary. Unchanged upload versions retain
     // GPU-authored bytes, including the buffers shared by geometry compute.
-    if (vertexStorageUses.length) storageOwner.withReads(uniforms ? storageUses : vertexStorageUses, () => {});
-    if (preparedIndirectUses.length) storageOwner.withReads(preparedIndirectUses, () => {});
+    if (uniforms) {
+      if (vertexStorageUses.length) storageOwner.withReads(storageUses, () => {});
+    } else if (storageUses.length > publishedStorage) {
+      // Each public compilation item can update a previously used buffer.
+      // Never replay an earlier upload over a later callback's queue effects.
+      storageOwner.withReads(storageUses.slice(publishedStorage), () => {});
+      publishedStorage = storageUses.length;
+    }
   };
-  function* preparationSteps(updates) {
+  function* preparationSteps(updates, progress, privateOutput = false, pause = null) {
     let dirty = true;
     if (!uniforms && preparedAttributes === null) {
       preparedAttributes = []; const ready = [];
-      for (const binding of preparationBindings) {
-        if (binding.nodeProgram === null) withThreeNativeCapture(renderer, (record, buffer) => {
-          recordTexture = record; recordBuffer = buffer;
-          compileBindings([binding]);
-        }, destination);
+      for (const [index, binding] of preparationBindings.entries()) {
+        if (binding.nodeProgram === null) {
+          const building = withThreeNativeCapture(renderer, (record, buffer) => {
+            recordTexture = record; recordBuffer = buffer;
+            return compileBindings([binding], undefined, pause != null &&
+              (typeof globalThis.self?.scheduler?.yield === 'function' || typeof requestAnimationFrame === 'function'));
+          }, destination);
+          if (building) yield building;
+        }
         const updateNodes = updates && programs.hasCompilationUpdates?.(binding.nodeProgram);
         const updateContext = {...frameContext, ...(updateNodes ? {renderId: frame.renderId, frameId: frame.frameId, time: frame.time, deltaTime: frame.deltaTime} : {}),
           object: binding.object, material: binding.material, clippingContext: binding.clippingContext, captureVertexAttribute,
@@ -2204,40 +2258,55 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // raw graph/pipeline preparation remains inert. Keep the immutable
           // geometry upload before current callbacks can mutate its CPU arrays.
           const captured = updateNodes ? precompile(() => programs.captureDraw(binding.nodeProgram, updateContext)) : null;
-          // r186 updates sampled bindings during compileAsync without a
-          // framebuffer copy. WebGPUTextureUtils uses the preferred canvas
-          // format when no copy supplied a render context for that version.
-          if (textureOwner?.prepareFramebuffer && !renderer._shaderEncodedOutput) {
-            for (const input of captured?.textures ?? programs.textures(binding.nodeProgram)) {
-              if (input.isSampledTexture && input.texture?.isFramebufferTexture)
-                textureOwner.prepareFramebuffer(input.texture, input.texture.type, {initialize: true});
-            }
-          }
           const attributes = updateNodes ? captured.attributes : programs.captureAttributes?.(binding.nodeProgram, updateContext);
           if (attributes) { preparedAttributes.push(attributes); attributes.install(); }
-          const indirect = updateNodes ? captured.indirect : captureIndirectUpload(binding.object, binding.geometry);
-          if (indirect) preparedIndirectUses.push(indirect.lease);
+          if (!updateNodes) captureIndirectUpload(binding.object, binding.geometry);
           if (bundles) {
             const lease = captured?.bundleGeometry ?? captureGeometry(attributes?.geometry ?? binding.programGeometry,
-              null, binding.nodeProgram.attributes, null, programs.inputOwner?.(binding.nodeProgram));
+              null, binding.nodeProgram.attributes, null, privateOutput ? {privateOutput} : programs.inputOwner?.(binding.nodeProgram));
             bundleGeometries.push(lease);
             ready.push(Object.freeze({...binding, programGeometry: lease.geometry}));
           } else ready.push(binding);
+          // Bindings first initializes a new group in slot order. A node
+          // update may already have selected a different texture for this
+          // object. Apply that selection through the same upload history.
+          if (updates) programs.select?.(binding.nodeProgram, initializeTexture, initializeStorage);
+          if (updates && storageOwner)
+            for (const input of captured?.storage ?? programs.storage(binding.nodeProgram))
+              storageUses.push(storageOwner.capture(input.attribute, {writable: input.writable === true}));
+          if (textureOwner?.prepareFramebuffer && !renderer._shaderEncodedOutput) {
+            for (const input of captured?.textures ?? programs.textures(binding.nodeProgram)) {
+              if (!input.isSampledTexture) continue;
+              if (input.texture?.isFramebufferTexture)
+                textureOwner.prepareFramebuffer(input.texture, input.texture.type, {initialize: true});
+              else if (updates) initializeTexture(input.texture);
+            }
+          }
         });
-        preparedBindings = Object.freeze(ready.slice()); dirty = true;
-        if (updateNodes || updates && deferredCompilation) {
+        dirty = true;
+        // Shared camera uniforms update at render frequency. Keep selecting
+        // each object, but avoid rebuilding every preceding pipeline for
+        // each matrix update. Preserve observable per-item boundaries.
+        if (updates && (deferredCompilation || progress || index + 1 === preparationBindings.length || storageUses.length > publishedStorage ||
+            updateNodes && programs.hasCompilationUpdates(binding.nodeProgram, true))) {
+          preparedBindings = Object.freeze(ready.slice());
           publishAttributes(); yield; dirty = false;
           // Pinned compileAsync completes this object's pipeline and after
           // callbacks before advancing to the next render object. No await may
           // leave the renderer's precompilation flag installed.
           if (updateNodes) withBinding(binding, () => precompile(() => programs.after(binding.nodeProgram, updateContext)));
+          progress?.(index + 1, preparationBindings.length);
         }
+        // Graphics yields even after the last item. Keep this separate from
+        // physical preparation so shared camera updates can stay batched.
+        const turn = pause?.();
+        if (turn) yield turn;
       }
+      if (dirty) preparedBindings = Object.freeze(ready);
     }
     if (dirty) { publishAttributes(); yield; }
   }
-  const nodeCompilation = !uniforms && (deferredCompilation ||
-    [...preparationBindings].some(binding => programs.hasCompilationUpdates?.(binding.nodeProgram)));
+  const nodeCompilation = !uniforms && preparationBindings.length > 0;
   rememberFixedAttributes(phases, fixedRoom?.fixedGeometries);
   // A failed admission must leave the former fixed route usable. Commit this
   // ownership only once the accepted draw captures and their histories exist.
@@ -2255,8 +2324,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
     get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,
-    prepareAttributes() { for (const step of preparationSteps(false)) { /* publish without node updates */ } },
-    ...(nodeCompilation ? {async compileAttributes(prepare) { for (const step of preparationSteps(true)) await prepare(); }} : {}),
+    prepareAttributes(privateOutput) { for (const step of preparationSteps(false, null, privateOutput)) { /* no node updates */ } },
+    ...(nodeCompilation ? {async compileAttributes(prepare, progress, pause) {
+      for (const turn of preparationSteps(true, progress, false, pause)) await (turn ?? prepare());
+    }} : {}),
     installAttributes() { for (const draw of draws) draw.nodeAttributes?.install(); },
     get textureOwner() { return textureOwner; }, textureUses: Object.freeze(textureUses),
     get storageOwner() { return storageOwner; },

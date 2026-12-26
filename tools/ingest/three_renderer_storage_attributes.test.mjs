@@ -261,6 +261,7 @@ test(`${dynamic ? 'dynamic' : 'versioned'} vec3 storage retains source padding a
     current.array.set([21, 22, 23, 24, 25, 26, 27, 28]); current.clearUpdateRanges();
     if (!dynamic) current.needsUpdate = true;
   }];
+  source.update(); // The first shader binding initializes storage before its per-draw update.
   for (const change of changes) {
     source.render([change]); change(attribute); f.renderer.render(f.scene, f.camera);
     assert.deepEqual([...attribute.array], [...source.attribute.array], 'public arrays follow the source upload layout');
@@ -597,10 +598,17 @@ test('dynamic geometry consumes ranges before shader updates without clearing la
   f.material.colorNode = N.vec3(storage.element(0).toFloat().mul(.01), marker, storage.element(2).toFloat().mul(.01));
   attribute.addUpdateRange(1, 1);
   await f.renderer.init(); await f.renderer.compileAsync(f.scene, f.camera);
-  assert.deepEqual(attribute.updateRanges, [{start: 1, count: 1}], 'first allocation leaves pending ranges intact');
-  observedRanges.length = 0;
-  const source = sourceStorage(data, {vertex: true, instanced: false});
+  assert.deepEqual(observedRanges.splice(0), [[{start: 1, count: 1}]],
+    'geometry initialization leaves the pending range visible to onObjectUpdate');
+  assert.deepEqual(attribute.updateRanges, [], 'group initialization consumes the dynamic range before first use');
+  const source = sourceStorage(new Uint32Array([1, 2, 3, 4]), {vertex: true, instanced: false});
   source.attribute.setUsage(T.DynamicDrawUsage); source.attribute.addUpdateRange(1, 1); source.update();
+  source.attribute.array[2] = 22;
+  source.update(); // Bindings._createBindings
+  source.update(); // Bindings._updateBindings
+  const compiled = captureComputeStorage(f.device, attribute).resolve().buffer;
+  assert.deepEqual(new Uint32Array(compiled.data), new Uint32Array(source.buffer.data));
+  assert.deepEqual([...new Uint32Array(compiled.data)], [1, 2, 22, 4]);
   assert.deepEqual(source.attribute.updateRanges, attribute.updateRanges);
   const change = current => {
     current.array.fill(99); current.array[0] = 11;
