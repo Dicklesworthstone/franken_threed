@@ -37,7 +37,7 @@ fn brute_force_ray_candidates(
 ) -> Vec<u32> {
     let mut out = Vec::new();
     for e in entries {
-        if !e.visible || (e.layers_mask & layers_mask) == 0 {
+        if (e.layers_mask & layers_mask) == 0 {
             continue;
         }
         let prefilter = e.kind == BvhObjectKind::RecognizedMesh && !e.world_bounds.is_empty();
@@ -225,7 +225,7 @@ fn triangle_bvh_matches_linear_scan_with_coincident_tie_breaking_and_canonical_f
                     }
                 }
             }
-            expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            expected.sort_by(|a, b| a.0.total_cmp(&b.0));
 
             assert_eq!(got.len(), expected.len(), "ray {r} hit count mismatch");
             for (g, e) in got.iter().zip(expected.iter()) {
@@ -234,13 +234,13 @@ fn triangle_bvh_matches_linear_scan_with_coincident_tie_breaking_and_canonical_f
                 assert_eq!(g.point, e.2);
             }
             if r == 0 && !backface_culling {
-                // All 4 coincident triangles at d=5.0 must appear in ascending canonical_face_index [3, 7, 19, 42]!
+                // r186 Mesh visits groups in source order, even with descending face indices.
                 let coincident: Vec<u32> = got
                     .iter()
                     .filter(|h| (h.distance - 5.0).abs() < 1e-12)
                     .map(|h| h.canonical_face_index)
                     .collect();
-                assert_eq!(coincident, vec![3, 7, 19, 42]);
+                assert_eq!(coincident, vec![42, 7, 19, 3]);
             }
         }
     }
@@ -301,8 +301,10 @@ fn refit_updates_bounds_and_triggers_sah_degradation_rebuild_heuristic() {
         m_scrambled.rebuild_reason,
         BvhRebuildReason::SahDegradationExceeded
     );
+}
 
-    // Verify stable r186 RaycastHit sort comparator with tied distances + instance_ids:
+#[test]
+fn raycaster_restores_source_order_but_keeps_equal_distance_emissions_within_an_object() {
     let mut hits = vec![
         RaycastHit {
             distance: 5.0,
@@ -329,11 +331,58 @@ fn refit_updates_bounds_and_triggers_sah_degradation_rebuild_heuristic() {
             instance_id: None,
         },
     ];
+    hits.push(RaycastHit {
+        instance_id: Some(0),
+        face_index: Some(3),
+        ..hits[0]
+    });
+    hits.push(RaycastHit {
+        face_index: Some(1),
+        ..hits[1]
+    });
     sort_raycast_hits_r186(&mut hits);
     assert_eq!(
-        hits.iter().map(|h| h.object_id).collect::<Vec<_>>(),
-        vec![3, 1, 2]
+        hits.iter()
+            .map(|h| (h.object_id, h.face_index))
+            .collect::<Vec<_>>(),
+        vec![
+            (3, None),
+            (1, Some(4)),
+            (1, Some(1)),
+            (2, Some(10)),
+            (2, Some(3))
+        ]
     );
+}
+
+#[test]
+fn hidden_meshes_and_overrides_remain_pickable_on_matching_layers_only() {
+    let mesh = BvhObjectEntry {
+        object_id: 2,
+        source_order: 1,
+        kind: BvhObjectKind::RecognizedMesh,
+        layers_mask: 1,
+        frustum_culled: true,
+        visible: false,
+        world_bounds: Box3::new(Vector3::new(-0.5, -0.5, -0.5), Vector3::new(0.5, 0.5, 0.5)),
+    };
+    let bvh = SceneBvh::build(&[
+        mesh,
+        BvhObjectEntry {
+            object_id: 7,
+            source_order: 0,
+            kind: BvhObjectKind::CustomRaycastOverride,
+            layers_mask: 2,
+            ..mesh
+        },
+    ]);
+    let ray = Ray::new(Vector3::new(0.0, 0.0, 2.0), Vector3::new(0.0, 0.0, -1.0));
+    let frustum =
+        Frustum::from_projection_matrix(&Matrix4::identity(), CoordinateSystem::WebGL, false);
+    assert!(bvh.query_frustum_visible(&frustum, 3).is_empty());
+    assert_eq!(bvh.query_ray_candidates(&ray, 3, 0.0, 4.0), [7, 2]);
+    assert_eq!(bvh.query_ray_candidates(&ray, 1, 0.0, 4.0), [2]);
+    assert_eq!(bvh.query_ray_candidates(&ray, 2, 0.0, 4.0), [7]);
 }
 
 #[test]
@@ -404,11 +453,110 @@ fn non_unit_ray_interval_and_invalid_refit_or_nan_triangle_bounds_stay_sound() {
         bad_refit.rebuild_reason,
         BvhRebuildReason::InvalidRefitBounds
     );
-    // Existing valid indexed box still hits cleanly (not poisoned by NaN):
+    // Neither a stale leaf nor a stale ancestor may prune this object while its bounds are unknown.
+    let frustum =
+        Frustum::from_projection_matrix(&Matrix4::identity(), CoordinateSystem::WebGL, false);
+    scene_bvh.refit(|_| None, DEFAULT_REBUILD_SAH_RATIO);
+    assert_eq!(scene_bvh.query_frustum_visible(&frustum, 1), [77]);
+    assert_eq!(
+        scene_bvh.query_ray_candidates(&non_unit_ray, 1, 0.0, 1.0),
+        [77]
+    );
+    assert!(
+        scene_bvh
+            .query_ray_candidates(&non_unit_ray, 2, 0.0, 1.0)
+            .is_empty()
+    );
+    assert_eq!(
+        scene_bvh.query_ray_candidates(&non_unit_ray, 1, 3.5, 6.5),
+        [77]
+    );
+    let recovered = scene_bvh.refit(|_| Some(entries[0].world_bounds), DEFAULT_REBUILD_SAH_RATIO);
+    assert!(!recovered.rebuild_recommended);
+    assert!(scene_bvh.query_frustum_visible(&frustum, 1).is_empty());
+    assert!(
+        scene_bvh
+            .query_ray_candidates(&non_unit_ray, 1, 0.0, 1.0)
+            .is_empty()
+    );
     assert_eq!(
         scene_bvh.query_ray_candidates(&non_unit_ray, 1, 3.5, 6.5),
         vec![77]
     );
+}
+
+#[test]
+fn diagonal_ray_hits_at_inclusive_distance_limits_survive_box_pruning() {
+    let tri = TrianglePrim {
+        canonical_face_index: 17,
+        a: Vector3::new(-10.0, -10.0, -1.0),
+        b: Vector3::new(10.0, -10.0, -1.0),
+        c: Vector3::new(0.0, 10.0, -1.0),
+    };
+    let scene = SceneBvh::build(&[BvhObjectEntry {
+        object_id: 3,
+        source_order: 0,
+        kind: BvhObjectKind::RecognizedMesh,
+        layers_mask: 1,
+        frustum_culled: true,
+        visible: true,
+        world_bounds: tri.bounds(),
+    }]);
+    let mesh = TriangleBvh::build(vec![tri]);
+    let mut unit = Vector3::new(1.0, 0.0, -1.0);
+    unit.normalize();
+    for direction in [unit, Vector3::new(1.0, 0.0, -3.0)] {
+        let ray = Ray::new(Vector3::new(0.0, 0.0, 0.0), direction);
+        let point = ray
+            .intersect_triangle(&tri.a, &tri.b, &tri.c, false)
+            .unwrap();
+        let distance = ray.origin.distance_to(&point);
+        assert_eq!(scene.query_ray_candidates(&ray, 1, distance, distance), [3]);
+        assert!(mesh.any_hit(&ray, distance, distance, false));
+        let hits = mesh.intersect_ray(&ray, distance, distance, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].point, point);
+        assert!(!mesh.any_hit(&ray, 0.0, distance.next_down(), false));
+        assert!(
+            mesh.intersect_ray(&ray, distance.next_up(), 10.0, false)
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn shared_edge_survives_independent_slab_rounding() {
+    let tri = TrianglePrim {
+        canonical_face_index: 7,
+        a: Vector3::new(1.0, -1.0, -3.0),
+        b: Vector3::new(1.0, 1.0, -3.0),
+        c: Vector3::new(0.0, 0.0, -3.0),
+    };
+    let mut direction = Vector3::new(1.0, 0.0, -3.0);
+    direction.normalize();
+    let ray = Ray::new(Vector3::new(0.0, 0.0, 0.0), direction);
+    let point = Vector3::new(1.0, 0.0, -3.0);
+    assert_eq!(
+        ray.intersect_triangle(&tri.a, &tri.b, &tri.c, false),
+        Some(point)
+    );
+    let mesh = TriangleBvh::build(vec![tri]);
+    assert!(mesh.any_hit(&ray, 0.0, f64::INFINITY, false));
+    assert_eq!(
+        mesh.intersect_ray(&ray, 0.0, f64::INFINITY, false)[0].point,
+        point
+    );
+
+    // The first component has an infinite reciprocal, but x / direction.x = 1.
+    let x = 1.0e-310;
+    let ray = Ray::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(x, 0.0, -1.0));
+    let mesh = TriangleBvh::build(vec![TrianglePrim {
+        canonical_face_index: 8,
+        a: Vector3::new(x, -1.0, -1.0),
+        b: Vector3::new(x, 1.0, -1.0),
+        c: Vector3::new(1.0, 0.0, -1.0),
+    }]);
+    assert!(mesh.any_hit(&ray, 1.0, 1.0, false));
 }
 
 #[test]

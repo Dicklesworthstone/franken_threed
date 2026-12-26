@@ -11,8 +11,8 @@
 //!   hittable geometry is NEVER falsely discarded.
 //! - **Canonical identity separation:** Private leaf reordering inside
 //!   [`TriangleBvh`] NEVER alters reported `canonical_face_index`; hits sort
-//!   using exact Three.js r186 ascending `distance` with stable source-order
-//!   tie-breaking (`source_order`, `instance_id`, `face_index`).
+//!   using Three.js r186 ascending `distance` with stable source traversal and
+//!   emission order. Face and instance IDs need not increase in that order.
 //! - **Refit + measured SAH degradation heuristic:** Transform-only edits refit
 //!   bottom-up in `O(N)` and report whether SAH surface-area degradation
 //!   exceeds the configured rebuild threshold.
@@ -62,7 +62,7 @@ pub struct BvhObjectEntry {
     pub layers_mask: u32,
     /// Three.js `object.frustumCulled` flag (`false` disables frustum pruning).
     pub frustum_culled: bool,
-    /// Effective hierarchy visibility (`object.visible` propagated from ancestors).
+    /// Effective hierarchy visibility for render culling. Raycaster ignores this.
     pub visible: bool,
     /// World-space AABB (ignored for non-prefiltered kinds or when empty/non-finite).
     pub world_bounds: Box3,
@@ -70,20 +70,8 @@ pub struct BvhObjectEntry {
 
 impl BvhObjectEntry {
     #[inline]
-    fn has_valid_finite_bounds(&self) -> bool {
-        let b = &self.world_bounds;
-        !b.is_empty()
-            && b.min.x.is_finite()
-            && b.min.y.is_finite()
-            && b.min.z.is_finite()
-            && b.max.x.is_finite()
-            && b.max.y.is_finite()
-            && b.max.z.is_finite()
-    }
-
-    #[inline]
     fn is_ray_prefilter_eligible(&self) -> bool {
-        self.kind == BvhObjectKind::RecognizedMesh && self.has_valid_finite_bounds()
+        self.kind == BvhObjectKind::RecognizedMesh && finite_non_empty_box(&self.world_bounds)
     }
 }
 
@@ -186,21 +174,12 @@ fn axis_val(v: Vector3, axis: usize) -> f64 {
     }
 }
 
-/// Ray-AABB slab intersection returning `Some((t_enter, t_exit))` clipped to `[near, far]`.
-///
-/// Exact edge handling for zero-direction components (IEEE-754 `1.0 / 0.0 = +-inf`).
+/// Conservative slab test against an already validated parametric interval.
 #[inline]
-fn ray_intersects_aabb_interval(
-    ray: &Ray,
-    b: &Box3,
-    t_near: f64,
-    t_far: f64,
-) -> Option<(f64, f64)> {
-    if b.is_empty() || t_near > t_far || t_near.is_nan() || t_far.is_nan() {
-        return None;
+fn ray_intersects_aabb(ray: &Ray, b: &Box3, mut tmin: f64, mut tmax: f64) -> bool {
+    if b.is_empty() {
+        return false;
     }
-    let mut tmin = t_near;
-    let mut tmax = t_far;
 
     let orig = [ray.origin.x, ray.origin.y, ray.origin.z];
     let dir = [ray.direction.x, ray.direction.y, ray.direction.z];
@@ -210,12 +189,12 @@ fn ray_intersects_aabb_interval(
     for a in 0..3 {
         if dir[a] == 0.0 {
             if orig[a] < bmin[a] || orig[a] > bmax[a] {
-                return None;
+                return false;
             }
         } else {
-            let inv = 1.0 / dir[a];
-            let mut t0 = (bmin[a] - orig[a]) * inv;
-            let mut t1 = (bmax[a] - orig[a]) * inv;
+            // A tiny component can have an infinite reciprocal and a finite crossing.
+            let mut t0 = (bmin[a] - orig[a]) / dir[a];
+            let mut t1 = (bmax[a] - orig[a]) / dir[a];
             if t0 > t1 {
                 core::mem::swap(&mut t0, &mut t1);
             }
@@ -225,16 +204,16 @@ fn ray_intersects_aabb_interval(
             if t1 < tmax {
                 tmax = t1;
             }
-            if tmin > tmax {
-                return None;
+            // Independent slab crossings and Euclidean distance conversions
+            // can round to opposite sides of the same hit. As in the animation
+            // picker, allow roundoff only here. Triangle distances stay exact.
+            if tmin > tmax && tmin * (1.0 - 8.0 * f64::EPSILON) > tmax.next_up() {
+                return false;
             }
         }
     }
 
-    if tmax < t_near || tmin > t_far {
-        return None;
-    }
-    Some((tmin, tmax))
+    true
 }
 
 #[inline]
@@ -253,16 +232,15 @@ fn finite_non_empty_box(b: &Box3) -> bool {
 #[inline]
 fn ray_parametric_interval(ray: &Ray, near: f64, far: f64) -> Option<(f64, f64)> {
     let dir_len = ray.direction.length();
-    if dir_len <= 0.0 || !dir_len.is_finite() || near > far || near.is_nan() || far.is_nan() {
+    if dir_len <= 0.0
+        || !dir_len.is_finite()
+        || near.max(0.0) > far
+        || near.is_nan()
+        || far.is_nan()
+    {
         return None;
     }
-    let t_near = (near / dir_len).max(0.0);
-    let t_far = if far.is_infinite() {
-        f64::INFINITY
-    } else {
-        far / dir_len
-    };
-    Some((t_near, t_far))
+    Some(((near / dir_len).max(0.0), far / dir_len))
 }
 
 /// Builds a binned-SAH BVH over `prim_bounds`, returning `(nodes, reordered_prim_indices, max_depth)`.
@@ -475,7 +453,8 @@ pub struct SceneBvh {
     prim_indices: Vec<usize>,
     max_depth: usize,
     initial_sah_cost: f64,
-    invalid_refit_bounds: bool,
+    // Indexed slots awaiting a valid refit must bypass even their ancestor bounds.
+    unbounded: Vec<usize>,
 }
 
 impl SceneBvh {
@@ -504,7 +483,7 @@ impl SceneBvh {
             prim_indices,
             max_depth,
             initial_sah_cost,
-            invalid_refit_bounds: false,
+            unbounded: Vec::new(),
         }
     }
 
@@ -512,7 +491,7 @@ impl SceneBvh {
     #[must_use]
     pub fn metrics(&self, rebuild_ratio: f64) -> BvhMetrics {
         let sah_cost = compute_sah_cost(&self.nodes);
-        let (rebuild_recommended, rebuild_reason) = if self.invalid_refit_bounds {
+        let (rebuild_recommended, rebuild_reason) = if !self.unbounded.is_empty() {
             (true, BvhRebuildReason::InvalidRefitBounds)
         } else if self.nodes.is_empty() {
             (false, BvhRebuildReason::None)
@@ -527,8 +506,8 @@ impl SceneBvh {
         BvhMetrics {
             node_count: self.nodes.len(),
             max_depth: self.max_depth,
-            indexed_objects: self.indexed.len(),
-            always_test_objects: self.always_test.len(),
+            indexed_objects: self.indexed.len() - self.unbounded.len(),
+            always_test_objects: self.always_test.len() + self.unbounded.len(),
             sah_cost,
             initial_sah_cost: self.initial_sah_cost,
             rebuild_recommended,
@@ -538,19 +517,23 @@ impl SceneBvh {
 
     /// Refits world bounds bottom-up in `O(N)` for transform-only updates (`object_id -> new_bounds`).
     ///
-    /// Rejects non-finite/empty refit bounds without poisoning ancestor AABBs and flags
-    /// [`BvhRebuildReason::InvalidRefitBounds`] so callers trigger a full rebuild.
+    /// Non-finite/empty updates bypass pruning until a valid refit or rebuild.
+    /// An unchanged slot (`None`) retains its current state, including a missing bound.
     pub fn refit<F>(&mut self, mut get_updated_bounds: F, rebuild_ratio: f64) -> BvhMetrics
     where
         F: FnMut(u32) -> Option<Box3>,
     {
-        for entry in &mut self.indexed {
+        self.unbounded.clear();
+        for (index, entry) in self.indexed.iter_mut().enumerate() {
             if let Some(new_bounds) = get_updated_bounds(entry.object_id) {
-                if finite_non_empty_box(&new_bounds) {
-                    entry.world_bounds = new_bounds;
+                entry.world_bounds = if finite_non_empty_box(&new_bounds) {
+                    new_bounds
                 } else {
-                    self.invalid_refit_bounds = true;
-                }
+                    Box3::empty()
+                };
+            }
+            if entry.world_bounds.is_empty() {
+                self.unbounded.push(index);
             }
         }
         // Bottom-up refit: post-order reverse scan works because build_binned_sah emits parents before children.
@@ -573,11 +556,18 @@ impl SceneBvh {
         self.metrics(rebuild_ratio)
     }
 
+    fn direct_candidates(&self) -> impl Iterator<Item = &BvhObjectEntry> {
+        self.always_test
+            .iter()
+            .chain(self.unbounded.iter().map(|&i| &self.indexed[i]))
+    }
+
     /// Queries raycast candidate `object_id`s intersecting `ray` within `[near, far]`
     /// and matching `layers_mask`, returned strictly in canonical `source_order`.
     ///
     /// Non-prefiltered objects (`CustomRaycastOverride`, `PointsOrLine`, `SpriteOrLod`,
-    /// `DeformedOrUnbounded`) are ALWAYS returned whenever visible and layer-matched.
+    /// `DeformedOrUnbounded`) are always returned on matching layers. r186
+    /// Raycaster checks layers independently of render visibility and ancestry.
     #[must_use]
     pub fn query_ray_candidates(
         &self,
@@ -588,8 +578,8 @@ impl SceneBvh {
     ) -> Vec<u32> {
         let mut hits: Vec<(u32, u32)> = Vec::new();
 
-        for obj in &self.always_test {
-            if obj.visible && (obj.layers_mask & layers_mask) != 0 {
+        for obj in self.direct_candidates() {
+            if (obj.layers_mask & layers_mask) != 0 {
                 hits.push((obj.source_order, obj.object_id));
             }
         }
@@ -600,7 +590,7 @@ impl SceneBvh {
             let mut stack = vec![0u32];
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
-                if ray_intersects_aabb_interval(ray, &node.bounds, t_near, t_far).is_none() {
+                if !ray_intersects_aabb(ray, &node.bounds, t_near, t_far) {
                     continue;
                 }
                 if node.prim_count > 0 {
@@ -608,10 +598,8 @@ impl SceneBvh {
                     let end = start + (node.prim_count as usize);
                     for &pi in &self.prim_indices[start..end] {
                         let obj = &self.indexed[pi];
-                        if obj.visible
-                            && (obj.layers_mask & layers_mask) != 0
-                            && ray_intersects_aabb_interval(ray, &obj.world_bounds, t_near, t_far)
-                                .is_some()
+                        if (obj.layers_mask & layers_mask) != 0
+                            && ray_intersects_aabb(ray, &obj.world_bounds, t_near, t_far)
                         {
                             hits.push((obj.source_order, obj.object_id));
                         }
@@ -635,7 +623,7 @@ impl SceneBvh {
     pub fn query_frustum_visible(&self, frustum: &Frustum, layers_mask: u32) -> Vec<u32> {
         let mut visible_ids: Vec<(u32, u32)> = Vec::new();
 
-        for obj in &self.always_test {
+        for obj in self.direct_candidates() {
             if obj.visible && (obj.layers_mask & layers_mask) != 0 {
                 visible_ids.push((obj.source_order, obj.object_id));
             }
@@ -644,7 +632,11 @@ impl SceneBvh {
         // Objects in `indexed` that explicitly disabled `frustum_culled` must NEVER be pruned
         // even if an ancestor AABB lies outside the frustum!
         for obj in &self.indexed {
-            if !obj.frustum_culled && obj.visible && (obj.layers_mask & layers_mask) != 0 {
+            if !obj.frustum_culled
+                && obj.visible
+                && (obj.layers_mask & layers_mask) != 0
+                && !obj.world_bounds.is_empty()
+            {
                 visible_ids.push((obj.source_order, obj.object_id));
             }
         }
@@ -653,7 +645,7 @@ impl SceneBvh {
             let mut stack = vec![0u32];
             while let Some(ni) = stack.pop() {
                 let node = &self.nodes[ni as usize];
-                if !frustum.intersects_box(&node.bounds) {
+                if node.bounds.is_empty() || !frustum.intersects_box(&node.bounds) {
                     continue;
                 }
                 if node.prim_count > 0 {
@@ -664,6 +656,7 @@ impl SceneBvh {
                         if obj.frustum_culled
                             && obj.visible
                             && (obj.layers_mask & layers_mask) != 0
+                            && !obj.world_bounds.is_empty()
                             && frustum.intersects_box(&obj.world_bounds)
                         {
                             visible_ids.push((obj.source_order, obj.object_id));
@@ -756,6 +749,7 @@ pub struct TriangleBvh {
 }
 
 impl TriangleBvh {
+    /// Supply primitives in Mesh.raycast visitation order (including geometry group order).
     /// Builds a binned-SAH [`TriangleBvh`] over finite `prims` (dropping non-finite degenerate
     /// triangles so `NaN`/`inf` vertices can never poison node AABBs while preserving exact
     /// `canonical_face_index` on every finite triangle).
@@ -819,7 +813,7 @@ impl TriangleBvh {
                 return false;
             };
             let node = &self.nodes[ni as usize];
-            if ray_intersects_aabb_interval(ray, &node.bounds, t_near, t_far).is_none() {
+            if !ray_intersects_aabb(ray, &node.bounds, t_near, t_far) {
                 continue;
             }
             if node.prim_count > 0 {
@@ -851,7 +845,7 @@ impl TriangleBvh {
 
     /// Synchronously intersects `ray` against all triangles within `[near, far]`,
     /// returning hits ordered identically to Three.js r186 `Raycaster` (`distance` ascending,
-    /// breaking exact distance ties by ascending `canonical_face_index`).
+    /// breaking exact distance ties by input primitive order).
     #[must_use]
     pub fn intersect_ray(
         &self,
@@ -860,18 +854,18 @@ impl TriangleBvh {
         far: f64,
         backface_culling: bool,
     ) -> Vec<TriangleHit> {
-        let mut hits = Vec::new();
         if self.nodes.is_empty() {
-            return hits;
+            return Vec::new();
         }
         let Some((t_near, t_far)) = ray_parametric_interval(ray, near, far) else {
-            return hits;
+            return Vec::new();
         };
 
+        let mut hits = Vec::new();
         let mut stack = vec![0u32];
         while let Some(ni) = stack.pop() {
             let node = &self.nodes[ni as usize];
-            if ray_intersects_aabb_interval(ray, &node.bounds, t_near, t_far).is_none() {
+            if !ray_intersects_aabb(ray, &node.bounds, t_near, t_far) {
                 continue;
             }
             if node.prim_count > 0 {
@@ -884,11 +878,7 @@ impl TriangleBvh {
                     {
                         let distance = ray.origin.distance_to(&point);
                         if distance >= near && distance <= far {
-                            hits.push(TriangleHit {
-                                distance,
-                                point,
-                                canonical_face_index: tri.canonical_face_index,
-                            });
+                            hits.push((distance, pi, point));
                         }
                     }
                 }
@@ -898,11 +888,16 @@ impl TriangleBvh {
             }
         }
 
-        hits.sort_by(|a, b| {
-            cmp_distance_asc(a.distance, b.distance)
-                .then_with(|| a.canonical_face_index.cmp(&b.canonical_face_index))
-        });
-        hits
+        // The BVH permutes leaf visits. Only the original slot recovers source
+        // order for coincident hits across repeated or out-of-order groups.
+        hits.sort_unstable_by(|a, b| cmp_distance_asc(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+        hits.into_iter()
+            .map(|(distance, index, point)| TriangleHit {
+                distance,
+                point,
+                canonical_face_index: self.prims[index].canonical_face_index,
+            })
+            .collect()
     }
 }
 
@@ -936,12 +931,10 @@ fn cmp_distance_asc(a: f64, b: f64) -> Ordering {
 }
 
 /// Sorts raycast hits identically to Three.js r186 `ascSort` (`a.distance - b.distance`)
-/// with deterministic stable tie-breaking over `(source_order, instance_id, face_index)`.
+/// restoring traversal order between objects and preserving emission order
+/// within each object, including custom raycast overrides.
 pub fn sort_raycast_hits_r186(hits: &mut [RaycastHit]) {
     hits.sort_by(|a, b| {
-        cmp_distance_asc(a.distance, b.distance)
-            .then_with(|| a.source_order.cmp(&b.source_order))
-            .then_with(|| a.instance_id.cmp(&b.instance_id))
-            .then_with(|| a.face_index.cmp(&b.face_index))
+        cmp_distance_asc(a.distance, b.distance).then_with(|| a.source_order.cmp(&b.source_order))
     });
 }
