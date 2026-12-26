@@ -53,6 +53,75 @@ fn instance_sphere_prefix(
     None
 }
 
+// InstancedMesh.raycast visits instances in ascending order. Stop before
+// the first Mesh.raycast that can reach the far check or any geometry code.
+// Keep the last miss in JS, too: it materializes the source's shared
+// matrices, sphere, ray and scratch vector before any observable hit.
+#[cfg(any(test, all(feature = "browser-app", target_arch = "wasm32")))]
+fn instance_ray_prefix(matrices: &[f32], query: &[f64]) -> usize {
+    use f3d_math::{Matrix4, Ray, Sphere, Vector3};
+
+    let (rows, tail) = matrices.as_chunks::<16>();
+    let Some((world, [x, y, z, radius, ox, oy, oz, dx, dy, dz, near])) =
+        query.split_first_chunk::<16>()
+    else {
+        return 0;
+    };
+    if !tail.is_empty() || *radius < 0.0 || !query.iter().all(|v| v.is_finite()) {
+        return 0;
+    }
+    let world = Matrix4 { elements: *world };
+    let local = Sphere::new(Vector3::new(*x, *y, *z), *radius);
+    let mut ray = Ray::new(Vector3::new(*ox, *oy, *oz), Vector3::new(*dx, *dy, *dz));
+    ray.recast(*near);
+    for (i, row) in rows.iter().enumerate() {
+        let mut matrix = Matrix4::identity();
+        matrix.multiply_matrices(
+            &world,
+            &Matrix4 {
+                elements: row.map(f64::from),
+            },
+        );
+        let mut sphere = local;
+        sphere.apply_matrix4(&matrix);
+        if !sphere.radius.is_finite()
+            || sphere.contains_point(&ray.origin)
+            || ray.intersect_sphere(&sphere).is_some()
+        {
+            return i.saturating_sub(1);
+        }
+    }
+    rows.len().saturating_sub(1)
+}
+
+/// Prefix of definite sphere misses. Query is world[16], sphere center/radius,
+/// ray origin/direction and near distance, in the caller's original precision.
+#[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn f3d_instance_ray_prefix(matrices: Vec<f32>, query: Vec<f64>) -> u32 {
+    instance_ray_prefix(&matrices, &query) as u32
+}
+
+#[test]
+fn instance_picking_retains_the_last_miss_and_every_possible_hit() {
+    use f3d_math::Matrix4;
+    let mut query = Matrix4::identity().elements.to_vec();
+    query.extend([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 5.0, 0.0, 0.0, -1.0, 0.0]);
+    let mut row = Matrix4::identity().elements.map(|v| v as f32);
+    row[12] = 4.0;
+    let mut rows = row.repeat(6);
+    assert_eq!(instance_ray_prefix(&rows, &query), 5);
+    rows[3 * 16 + 12] = 1.0; // Tangency is a candidate.
+    assert_eq!(instance_ray_prefix(&rows, &query), 2);
+    query[26] = 8.0; // All six are now behind the ray.
+    assert_eq!(instance_ray_prefix(&rows, &query), 5);
+    query[26] = 5.0;
+    query[12] = -4.0; // The recast origin is inside the first instance.
+    assert_eq!(instance_ray_prefix(&rows, &query), 0);
+    assert_eq!(instance_ray_prefix(&rows, &query[..26]), 0);
+    assert_eq!(instance_ray_prefix(&rows[1..], &query), 0);
+}
+
 /// Reduce complete column-major Float32 instance rows in source order.
 /// A zero return keeps the entire loop in JS and leaves the reply unchanged.
 #[cfg(all(feature = "browser-app", target_arch = "wasm32"))]
