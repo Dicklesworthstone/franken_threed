@@ -26,7 +26,7 @@
  * See THREE_SCENE.md for the supported source and preparation contract.
  */
 import {createGpuAnimationRenderer} from './animation_render.mjs';
-import {waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, waitForGpuWork} from './gpu_device_loss.mjs';
 import {createSurfaceBackdrop} from './visual_preset.mjs';
 import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
 import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes, isFixedGeometryInput,
@@ -501,7 +501,7 @@ function disjointNodeBatches(views,draws,pixelRatio,three){
     const item=draw.source.packet;
     if(!item.nodeViews||item.nodeBundle||item.nodeIndirect||item.occlusionTest||
        item.nodeStorage?.length||item.nodeVertexStorage?.length||item.listMaterial.transmission>0||
-       draw.source.desc[0].options.topology!=='triangles'||Object.getPrototypeOf(item.object)!==three.Mesh.prototype||
+       draw.source.binding.topology!=='triangles'||Object.getPrototypeOf(item.object)!==three.Mesh.prototype||
        Object.hasOwn(item.object,'onBeforeRender')||Object.hasOwn(item.object,'onAfterRender'))return null;
     for(const {index,viewport,uniforms} of item.nodeViews){
       const batch=batches[index];
@@ -657,6 +657,9 @@ export async function createGpuThreeScene(device,scene,{
     return mask!==undefined?(mask&camera.layers.mask)!==0:o.layers.test(camera.layers);
   };
   const spriteCount=o=>threeSpriteCount(fixedObject(o));
+  // Native packets already select one side and one binding. Other routes
+  // still expand double-sided materials and repeated sprites here.
+  const drawsPerView=item=>item.nodeProgram?1:item.bindings.length*(item.object.isSprite&&!item.program?spriteCount(item.object):1);
   const sourceGeometry=o=>fixedGeometry(o)?.source??o.geometry;
   if(!(textures instanceof Map)||typeof sortObjects!=='boolean'||typeof autoTextures!=='boolean')fail('OPTIONS','Expected a texture binding Map and boolean texture/sorting options');
   if(!textureOptions||typeof textureOptions!=='object'||Array.isArray(textureOptions))fail('OPTIONS','Expected texture ownership options');
@@ -1104,7 +1107,6 @@ export async function createGpuThreeScene(device,scene,{
     // Admission only reads selectors. A live execution view mirrors exactly
     // these public fields and need not be installed for every culled object.
     const fixed=fixedGeometry(object),view=fixed?.geometry??passMaterialFrame?.instanceFrame?.geometryView?.(g)??g;
-    const groups=fixed?.groups??passMaterialFrame?.instanceFrame?.projectedGroups?.get(object)??view?.groups;
     // Captured effect passes retain the source morph-atlas generation and bone
     // palette. ShaderLib consumes those accepted inputs directly; rebuilding
     // deformation from later CPU attributes would lose source upload history.
@@ -1130,7 +1132,12 @@ export async function createGpuThreeScene(device,scene,{
         programDeformed.add(object);
       }
     }
-    if(!Array.isArray(groups)||groups.length>maxNodes)fail('LIMIT','Geometry group capacity exceeded');
+    // Native projection already consumed this list. Neither its preparation
+    // nor a single-material draw is a second source group selection.
+    if(!passNodeFrame?.objects.has(object)&&Array.isArray(sourceMaterial(object))){
+      const groups=fixed?.groups??passMaterialFrame?.instanceFrame?.projectedGroups?.get(object)??view?.groups;
+      if(!Array.isArray(groups)||groups.length>maxNodes)fail('LIMIT','Geometry group capacity exceeded');
+    }
     // WebGL callbacks (e.g. onUpload(disposeArray)) run at this bridge's upload
     // boundary. The native WebGPU source surface never reads this property.
     if(sourceAttributeCallbacks){
@@ -1496,15 +1503,12 @@ export async function createGpuThreeScene(device,scene,{
   const programTextureBinding=(texture,reflection,object)=>
     textureBinding(texture,reflection,object.isBatchedMesh===true&&texture===object._indirectTexture);
   function checkedBatchHistory(operation){
-    device.pushErrorScope('out-of-memory');device.pushErrorScope('validation');
-    let result,error;
-    try{result=operation();}catch(caught){error=caught;}
-    const validation=device.popErrorScope(),memory=device.popErrorScope();
-    batchHistoryValidation=Promise.all([batchHistoryValidation,validation,memory]).then(([,a,b])=>{
-      if(a||b)throw new ThreeSceneError('DEVICE',(a||b).message??'Batched texture history failed');
-    });
+    const {value,checks}=scopedGpuOperation(device,operation,error=>{
+      throw new ThreeSceneError('DEVICE',error.message??'Batched texture history failed');
+    },{throwOnPop:true});
+    batchHistoryValidation=Promise.all([batchHistoryValidation,...checks]).then(()=>{});
     batchHistoryValidation.catch(error=>{terminal??=error;rejectStopped(terminal);if(!busy||preparing)release();});
-    if(error)throw error;return result;
+    return value;
   }
   function releaseBatchHistory(){
     for(const buffers of batchHistoryBuffers.values())for(const buffer of buffers)buffer.destroy();
@@ -1522,36 +1526,43 @@ export async function createGpuThreeScene(device,scene,{
       if(textures.has(source))fail('CAMERA','Batched texture history requires owned source texture residency');
     }
     textureOwner.update(sources);
+    // Version and descriptor reads can invoke application getters. Resolve
+    // them before opening device scopes, even for a partly reused snapshot.
+    const pending=[];
+    const snapshots=sources.map(source=>{
+      const texture=textureOwner.nativeTexture(source),{sourceVersion}=textureOwner.binding(source);
+      const previous=history.latest.get(texture);
+      if(previous?.sourceVersion===sourceVersion)return previous;
+      const shape=textureOwner.inspect(source,{initialize:true});
+      if(shape.layers!==1||shape.levels!==1||!['r32uint','rgba32float'].includes(shape.format))
+        fail('CAMERA','Batched texture histories require the source ID, matrix and color formats');
+      const bytesPerRow=Math.ceil(shape.width*shape.channels*shape.bpc/256)*256;
+      integer(bytesPerRow*shape.height,1,device.limits.maxBufferSize,'batched texture history size');
+      const snapshot={texture,buffer:null,bytesPerRow,width:shape.width,height:shape.height,sourceVersion};
+      pending.push(snapshot);history.latest.set(texture,snapshot);
+      return snapshot;
+    });
+    if(!pending.length)return snapshots;
+    const maxBytes=textureOptions.maxTextureBytes??128*1024*1024;
     return checkedBatchHistory(()=>{
-      let encoder=null;
-      const snapshots=sources.map(source=>{
-        const texture=textureOwner.nativeTexture(source),binding=textureOwner.binding(source);
-        const previous=history.latest.get(texture);
-        if(previous?.sourceVersion===binding.sourceVersion)return previous;
-        const shape=textureOwner.inspect(source,{initialize:true});
-        if(shape.layers!==1||shape.levels!==1||!['r32uint','rgba32float'].includes(shape.format))
-          fail('CAMERA','Batched texture histories require the source ID, matrix and color formats');
-        const bytesPerRow=Math.ceil(shape.width*shape.channels*shape.bpc/256)*256,size=bytesPerRow*shape.height;
-        integer(size,1,device.limits.maxBufferSize,'batched texture history size');
+      const encoder=device.createCommandEncoder({label:'f3d-program-batch-capture'});
+      if(typeof encoder.copyTextureToBuffer!=='function'||typeof encoder.copyBufferToTexture!=='function')
+        fail('CAMERA','BatchedMesh per-view indirect texture histories require both GPU texture copy directions');
+      for(const snapshot of pending){
+        const {texture,bytesPerRow,width,height}=snapshot,size=bytesPerRow*height;
         const buffers=batchHistoryBuffers.get(size)??[],index=history.used.get(size)??0;
         let buffer=buffers[index];
         if(!buffer){
-          if(size> (textureOptions.maxTextureBytes??128*1024*1024)-batchHistoryBytes-textureOwner.diagnostics.textureBytes)
+          if(size>maxBytes-batchHistoryBytes-textureOwner.diagnostics.textureBytes)
             fail('LIMIT','Batched texture histories exceed the shared texture byte budget');
           buffer=device.createBuffer({label:'f3d-program-batch-history',size,usage:4|8});
           buffers.push(buffer);batchHistoryBuffers.set(size,buffers);batchHistoryBytes+=size;
         }
         history.used.set(size,index+1);
-        const snapshot={texture,buffer,bytesPerRow,width:shape.width,height:shape.height,sourceVersion:binding.sourceVersion};
-        if(!encoder){
-          encoder=device.createCommandEncoder({label:'f3d-program-batch-capture'});
-          if(typeof encoder.copyTextureToBuffer!=='function'||typeof encoder.copyBufferToTexture!=='function')
-            fail('CAMERA','BatchedMesh per-view indirect texture histories require both GPU texture copy directions');
-        }
-        encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow,rowsPerImage:shape.height},[shape.width,shape.height,1]);
-        history.latest.set(texture,snapshot);return snapshot;
-      });
-      if(encoder)device.queue.submit([encoder.finish()]);
+        snapshot.buffer=buffer;
+        encoder.copyTextureToBuffer({texture},{buffer,bytesPerRow,rowsPerImage:height},[width,height,1]);
+      }
+      device.queue.submit([encoder.finish()]);
       return snapshots;
     });
   }
@@ -2468,27 +2479,26 @@ export async function createGpuThreeScene(device,scene,{
     // Match it once per published lookup. The mesh can still be disposed or
     // move to a newer geometry generation between preflight and submission.
     const source=packet.binding,targetSource=source.programGeometry??source.geometry;
-    const cached=packet.nodeBundle&&nativeBundleBindings.get(source),entry=cached?.binding;
+    const entry=packet.nodeBundle&&nativeBundleBindings.get(source);
     const current=entry&&entry.key===packet.object&&entry.material===packet.material&&
-      !entry.mesh.disposed&&bindingSource(entry)===targetSource&&cached.materialState?.epoch===entry.structural[0];
-    const desc=current?cached.desc:nodeDescription(source);
+      !entry.mesh.disposed&&bindingSource(entry)===targetSource&&materials.get(entry.material)?.epoch===entry.structural[0];
+    const desc=current?null:nodeDescription(source);
     const records=current?null:lookup.get(packet.object)?.get(packet.material);
-    let binding=current?entry:records?.find(e=>!e.mesh.disposed&&e.nodeProgram&&
-      bindingSource(e)===targetSource&&same(e.structural,desc.structural));
+    let binding=current?entry:null;
+    if(records)for(const candidate of records){
+      if(!candidate.mesh.disposed&&candidate.nodeProgram&&bindingSource(candidate)===targetSource&&
+          same(candidate.structural,desc.structural)){binding=candidate;break;}
+    }
     if(binding){
       if(planned?.has(binding.programGeometry)&&planned.get(binding.programGeometry).targetSource!==targetSource)
         fail('PREPARE','Prepare the captured native node program before drawing it');
-      if(current)return cached;
-      const match={desc,binding};
-      if(packet.nodeBundle&&source.bundle&&source.bundleRasterKey!==undefined&&
+      if(!current&&packet.nodeBundle&&source.bundle&&source.bundleRasterKey!==undefined&&
           source.material===packet.material&&source.object===packet.object&&Object.isFrozen(source)&&Object.isFrozen(source.nodeProgram)){
         // Publishing a new lookup clears these matches before removing any
         // material listeners. Disposal still advances the live epoch in place.
-        match.materialState=materials.get(binding.material);
-        match.bindings=Object.freeze([binding]);
-        nativeBundleBindings.set(source,match);
+        nativeBundleBindings.set(source,binding);
       }
-      return match;
+      return binding;
     }
     if(planned){
       binding=replacementBinding(records,desc,targetSource);
@@ -2498,7 +2508,7 @@ export async function createGpuThreeScene(device,scene,{
           if(existing.targetSource!==targetSource)
             fail('PREPARE','Prepare the captured native node program before drawing it');
         }else planned.set(binding.programGeometry,{oldSource:bindingSource(binding),targetSource});
-        return {desc,binding};
+        return binding;
       }
     }
     fail('PREPARE','Prepare the captured native node program before drawing it');
@@ -3744,20 +3754,20 @@ export async function createGpuThreeScene(device,scene,{
       const bundleTail = [];
       const plannedNativeGeometry=new Map();
       if(passNodeFrame)for(const packet of passNodeFrame.draws){
-        const match=nativeDrawBinding(packet,plannedNativeGeometry),{desc,binding}=match;
+        const binding=nativeDrawBinding(packet,plannedNativeGeometry);
         capturedViews ||= packet.nodeViews!=null;
         if(packet.nodeBundle){
           // Bundle order, range and resource selection are already captured.
           // Keep the immutable per-use packet, including its own uniform bytes.
           // Only the prepared binding is shared between frames.
-          bundleTail.push({packet,bindings:match.bindings??[binding],nodeProgram:true,nodeBundle:true,
+          bundleTail.push({packet,binding,nodeProgram:true,nodeBundle:true,
             object:packet.object,material:packet.material,geometry:packet.geometry,sourceGeometry:packet.sourceGeometry,
             nodeViews:packet.nodeViews,instanceCount:packet.instanceCount,nodeIndirect:packet.nodeIndirect});
           continue;
         }
         // Keep the sort keys, prepared binding and backend draw identity
         // here. Read per-use uniforms, storage and copies from the packet.
-        const draw={packet,desc:[desc],bindings:[binding],shadowPass:false,nodeProgram:true,nodeDirect:packet.nodeDirect,
+        const draw={packet,binding,shadowPass:false,nodeProgram:true,nodeDirect:packet.nodeDirect,
           object:packet.object,material:packet.material,geometry:packet.geometry,sourceGeometry:packet.sourceGeometry,group:packet.group,
           groupOrder:packet.groupOrder,renderOrder:packet.renderOrder,z:packet.z,listMaterial:packet.listMaterial,
           nodeViews:packet.nodeViews,instanceCount:packet.instanceCount,nodeIndirect:packet.nodeIndirect};
@@ -3836,7 +3846,7 @@ export async function createGpuThreeScene(device,scene,{
       const copiesAtDraw = copies => {
         if(copies?.length)framebufferCopies.push({index:draws.length,copies});
       };
-      if(items.reduce((n,item)=>n+item.bindings.length*(item.object.isSprite&&!item.program&&!item.nodeProgram?spriteCount(item.object):1)*
+      if(items.reduce((n,item)=>n+drawsPerView(item)*
           (item.nodeProgram?item.nodeViews?.length??1:programArray?arrayViews.length:arrayViews?.length?arrayViews.filter(v=>sourceLayers(item.object,v.camera)).length:1),0)>(renderOptions.maxDraws??1024))
         fail('LIMIT','Expanded source draws exceed capacity');
       // Complete texture/material preflight first, then publish requested bytes
@@ -4222,8 +4232,7 @@ export async function createGpuThreeScene(device,scene,{
             // renderObjects checks layers immediately before each renderObject;
             // previous callbacks may change this object or this child's layers.
             if(!sourceLayers(item.object,view.camera))continue;
-            const instances=item.object.isSprite&&!item.program&&!item.nodeProgram?spriteCount(item.object):1;
-            if(draws.length+item.bindings.length*instances>(renderOptions.maxDraws??1024))fail('LIMIT','Expanded source draws exceed capacity');
+            if(draws.length+drawsPerView(item)>(renderOptions.maxDraws??1024))fail('LIMIT','Expanded source draws exceed capacity');
             programSourceDraws++;yield {item:itemForView(item,view.camera),view};
           }
         }
@@ -4242,20 +4251,20 @@ export async function createGpuThreeScene(device,scene,{
         if(copies===2)replay--;
         const drawCamera=item.shadowPass?shadowLightSource.shadow.camera:view?.camera??camera;
         if(item.nodeProgram){
-          const gpu=item.bindings[0].programGeometry;
+          const {binding}=item,gpu=binding.programGeometry;
           const pendingReplace=plannedNativeGeometry.get(gpu);
           if(pendingReplace){
             plannedNativeGeometry.delete(gpu);
             commitProgramGeometryReplacement(gpu,pendingReplace.oldSource,pendingReplace.targetSource);
           }
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
-          if(item.bindings[0].signature!==programSignature(programGeometrySnapshot(gpu,device),true,item.bindings[0].topology))
+          if(binding.signature!==programSignature(programGeometrySnapshot(gpu,device),true,binding.topology))
             fail('PREPARE','Native node geometry layout changed; prepare the captured program again');
           const packet=item.packet;
           copiesAtDraw(packet.nodeFramebufferCopies);
           drawObjects?.push({object:packet.object,material:packet.material,native:true,views:packet.nodeViews,
             tested:packet.occlusionTest===true,bundle:!!packet.nodeBundle});
-          draws.push({mesh:item.bindings[0].mesh,first:packet.first,count:packet.count,instanceCount:packet.instanceCount,
+          draws.push({mesh:binding.mesh,first:packet.first,count:packet.count,instanceCount:packet.instanceCount,
             firstInstance:packet.firstInstance??0,nodeUniforms:packet.nodeUniforms,nodeResources:packet.nodeResources,
             nodeIndirect:packet.nodeIndirect,frontFaceCW:packet.frontFaceCW,nodeRangeCaptured:true,source:item,
             ...(fogEnabled?{receiveFog:false}:{}),...(shadowEnabled?{receiveShadow:false}:{}),...(environmentEnabled?{receiveEnvironment:false}:{})});
@@ -4537,7 +4546,7 @@ export async function createGpuThreeScene(device,scene,{
       // The retained WebGL behavior updates public versions twice per double-
       // sided transparent item. Native ArrayCamera rendering selects its side
       // pipelines without incrementing those source material versions.
-      for(const item of items)if(programRoute()&&!arrayViews&&item.bindings.length===2){
+      for(const item of items)if(programRoute()&&!arrayViews&&!item.nodeProgram&&item.bindings.length===2){
         item.material.side=three.BackSide;item.material.needsUpdate=true;
         item.material.side=three.FrontSide;item.material.needsUpdate=true;
         item.material.side=three.DoubleSide;
@@ -4585,7 +4594,7 @@ export async function createGpuThreeScene(device,scene,{
         if(shadowFrame?.fitted)lighting.daylight=daylight[11];
         let panes,emitters;
         for(const item of opaque){
-          if(item.object.instanceColor||item.bindings[0].deformation)continue;
+          if(item.nodeProgram||item.object.instanceColor||item.bindings[0].deformation)continue;
           const desc=item.desc[0];
           if(desc.exterior){
             item.daylight=daylight;

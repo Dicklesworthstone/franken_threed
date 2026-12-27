@@ -460,7 +460,8 @@ test('transmission partial stencil failures reject completion while mesh validat
     const pending = pop();
     if (hold) { hold--; return new Promise(resolve => held.push(resolve)); }
     if (!report) return pending;
-    report = false; return Promise.resolve({message: 'transmission stencil pipeline rejected'});
+    // The clear's other scope also stalls. Its known failure must win alone.
+    report = false; hold = 1; return Promise.resolve({message: 'transmission stencil pipeline rejected'});
   };
   lockedTransmissionState(getThreePassState(f.renderer), 0x0f); f.renderer.setRenderTarget(f.read);
   renderThreePassScene(f.renderer, f.scene, f.camera);
@@ -468,7 +469,7 @@ test('transmission partial stencil failures reject completion while mesh validat
     await assert.rejects(Promise.race([f.renderer.waitForGPU(), new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error('clear failure was hidden behind pending mesh validation')), 2000);
     })]), {code: 'THREE_PROGRAM_TRANSMISSION_DEVICE', message: /transmission stencil pipeline rejected/});
-    assert.equal(rejected, true); assert.ok(held.length > 0, 'independent mesh validation was still pending');
+    assert.equal(rejected, true); assert.ok(held.length >= 3, 'mesh and sibling clear scopes were still pending');
   } finally { clearTimeout(timer); for (const resolve of held) resolve(null); }
 });
 

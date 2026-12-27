@@ -443,10 +443,68 @@ function pendingCanvas(t) {
   return {texture, image, gate, Bitmap, get captures() {return captures;}, get closed() {return closed;}};
 }
 
-test('pending mutable-image captures fail synchronously without publishing upload history', async t => {
+for (const hook of [false, true]) test(`initTexture uploads a ready canvas once before the first draw (hook=${hook})`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const pending = pendingCanvas(t), {texture, image} = pending;
+  texture.generateMipmaps = false; image.value = 17;
+  const events = [];
+  f.device.queue.copyExternalImageToTexture = ({source}, {texture: gpu}) => {
+    assert.equal(source, image); gpu.value = source.value; events.push(gpu.value);
+  };
+  if (hook) texture.onUpdate = function (value) {
+    assert.equal(this, texture); assert.equal(value, texture); events.push('hook');
+  };
+  assert.equal(f.renderer.initTexture(texture), undefined);
+  assert.deepEqual(events, hook ? [17, 'hook'] : [17]);
+  const first = view(f.renderer, texture).texture;
+  image.value = 93; f.renderer.initTexture(texture);
+  f.material.colorNode = N.texture(texture).rgb;
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  assert.ok(f.device.snapshots.flat().some(draw => drawViews(draw).some(v => v.texture === first)));
+  assert.equal(first.value, 17); assert.deepEqual(events, hook ? [17, 'hook'] : [17]);
+  texture.needsUpdate = true; await f.renderer.initTextureAsync(texture);
+  assert.equal(view(f.renderer, texture).texture.value, 93);
+  assert.deepEqual(events, hook ? [17, 'hook', 93, 'hook'] : [17, 93]);
+  assert.equal(pending.captures, 0); assert.equal(texture.image, image);
+});
+
+for (const hook of [false, true]) test(`compileAsync uploads a canvas before progress and preserves it for the first draw (hook=${hook})`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const pending = pendingCanvas(t), {texture, image} = pending, events = [];
+  texture.generateMipmaps = false; image.value = 17;
+  f.material.colorNode = N.texture(texture).rgb;
+  f.device.queue.copyExternalImageToTexture = ({source}, {texture: gpu}) => {
+    assert.equal(source, image); gpu.value = source.value; events.push(gpu.value);
+  };
+  if (hook) texture.onUpdate = function (input) {
+    assert.equal(this, texture); assert.equal(input, texture);
+    assert.equal(f.renderer._isPreCompiling, true); events.push('hook');
+  };
+  const compile = () => f.renderer.compileAsync(f.scene, f.camera, null, ({loaded, total}) => {
+    events.push([loaded, total]); image.value = 93;
+  });
+  await compile();
+  assert.deepEqual(events.splice(0), hook ? [17, 'hook', [1, 1]] : [17, [1, 1]]);
+  await compile();
+  assert.deepEqual(events.splice(0), [[1, 1]]);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  const first = view(f.renderer, texture).texture;
+  assert.ok(f.device.snapshots.flat().some(draw => drawViews(draw).some(v => v.texture === first)));
+  assert.equal(first.value, 17); assert.deepEqual(events, []);
+  texture.needsUpdate = true; await compile();
+  assert.deepEqual(events, hook ? [93, 'hook', [1, 1]] : [93, [1, 1]]);
+  assert.equal(view(f.renderer, texture).texture.value, 93);
+  assert.equal(pending.captures, 0);
+});
+
+test('rejecting a pending compute image releases its later bitmap without publishing upload history', async t => {
   const f = fixture(t); await f.renderer.init();
   const pending = pendingCanvas(t), {texture, image, gate, Bitmap} = pending;
-  assert.throws(() => f.renderer.initTexture(texture), {code: 'THREE_COMPUTE_NOT_READY'});
+  const inputs = f.renderer._getSampledTextureInputs();
+  assert.throws(() => inputs.captureDispatch(() => {
+    const lease = inputs.captureBinding({texture, isSampledTexture: true});
+    try { inputs.resolve(lease); } finally { inputs.release(lease); }
+  }), {code: 'THREE_COMPUTE_TEXTURE_NOT_READY'});
   assert.equal(pending.captures, 1); assert.equal(f.uploads.length, 0);
   assert.deepEqual(f.renderer._getSampledTextureInputs().diagnostics, {textures: 0, versions: 0, snapshotBytes: 0});
   gate.resolve(new Bitmap()); await gate.promise; await Promise.resolve();
@@ -461,7 +519,10 @@ test(`${compute ? 'compute' : 'draw'} and a following compileAsync stop before b
   f.renderer.onDeviceLost = () => {};
   f.material.colorNode = N.texture(texture).rgb;
   let updates = 0, results, disposed = false;
-  texture.onUpdate = () => {updates++;};
+  // A hook present at scene capture requires a synchronous direct copy.
+  // Exercise the deferred bitmap and a hook installed while it is pending.
+  const updated = () => {updates++;};
+  if (compute) texture.onUpdate = updated;
   const inputs = f.renderer._getSampledTextureInputs(), submissions = f.device.submissions.length;
   let first;
   if (compute) {
@@ -477,6 +538,7 @@ test(`${compute ? 'compute' : 'draw'} and a following compileAsync stop before b
     await turn();
     assert.equal(pending.captures, 1); assert.equal(inputs.diagnostics.snapshotBytes, 16);
     assert.equal(results, undefined); assert.ok(f.renderer._drain);
+    if (!compute) texture.onUpdate = updated;
     if (lost) f.device.lose();
     else f.renderer.dispose().then(() => {disposed = true;});
     await turn();
@@ -562,6 +624,33 @@ test('sampled Info publishes only after a successful upload callback and resets 
   assert.equal(info.memoryMap.has(texture), false);
   assert.equal(info.memory.textures, 0);
   assert.equal(info.memory.texturesSize, 0);
+});
+
+for (const array of [false, true]) test(`onAfterRender sees the sampled lifetime and can request the same layer again (array=${array})`, async t => {
+  const f = fixture(t); await f.renderer.init();
+  const input = array ? layeredInput('array') : data(t), {memoryMap} = f.renderer.info;
+  if (array) { t.after(() => input.dispose()); input.addLayerUpdate(1); }
+  const size = input.image.data.byteLength, seen = [];
+  f.material.colorNode = (array ? N.texture(input, N.vec2(.5)).depth(N.int(1)) : N.texture(input)).rgb;
+  f.scene.children[0].onAfterRender = () => {
+    seen.push([memoryMap.get(input), input.layerUpdates?.size ?? 0]);
+    // Re-requesting the same layer must not be consumed by a delayed upload.
+    if (array) input.addLayerUpdate(1);
+  };
+  for (let frame = 0; frame < (array ? 4 : 3); frame++) {
+    if (frame === 1) { input.image.data.fill(94); input.needsUpdate = true; }
+    if (frame === 2) { input.dispose(); assert.equal(memoryMap.has(input), false); }
+    if (frame === 3) {
+      input.source.dataReady = false; input.needsUpdate = true; f.renderer.initTexture(input);
+      assert.deepEqual([...input.layerUpdates], [1], 'allocation alone consumes no layers');
+      input.source.dataReady = true; input.needsUpdate = true;
+    }
+    f.renderer.render(f.scene, f.camera);
+    assert.deepEqual(seen.splice(0), [[size, 0]]);
+    assert.equal(memoryMap.get(input), size);
+    await f.renderer.waitForGPU();
+    if (array) assert.deepEqual([...input.layerUpdates], [1]);
+  }
 });
 
 test('a disposed queued sample cannot publish or retire the replacement Info entry', async t => {

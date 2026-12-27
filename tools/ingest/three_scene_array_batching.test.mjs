@@ -104,6 +104,67 @@ function words(draw, source, format, Type) {
 }
 const historyBuffers = device => device.buffers.filter(buffer => buffer.label === 'f3d-program-batch-history');
 
+test('batch history reads source versions outside its device error scopes', async t => {
+  const {device,renderer,scene,camera,batch} = await fixture(t);
+  const texture = batch._matricesTexture, version = texture.version;
+  const depths = [];
+  Object.defineProperty(texture,'version',{get() { depths.push(device.scopes.length); return version; }});
+  device.pushErrorScope('internal');
+  renderer.render(scene,camera);
+  assert.equal(await device.popErrorScope(),null);
+  await renderer.waitForGPU();
+  assert.ok(depths.length);
+  assert.deepEqual([...new Set(depths)],[1]);
+  assert.equal(submitted(device).length,4);
+});
+
+test('a rejected batch history copy fails the frame before a sibling scope settles', async t => {
+  const {device,renderer,scene,camera} = await fixture(t);
+  const create = device.createCommandEncoder, pop = device.popErrorScope;
+  let reports = 0, unblock;
+  device.createCommandEncoder = desc => {
+    if (desc?.label === 'f3d-program-batch-capture' && !unblock) reports = 2;
+    return create(desc);
+  };
+  device.popErrorScope = () => {
+    const pending = pop();
+    if (reports === 2) { reports--; return Promise.resolve({message:'batch copy rejected'}); }
+    if (reports === 1) { reports--; return new Promise(resolve => { unblock = resolve; }); }
+    return pending;
+  };
+  try {
+    renderer.render(scene,camera);
+    const result = await Promise.race([renderer.waitForGPU().catch(error => error), new Promise(resolve => setImmediate(resolve))]);
+    assert.ok(unblock);
+    assert.match(result?.message ?? 'still pending', /batch copy rejected/);
+    assert.deepEqual(device.scopes, []);
+  } finally { unblock?.(null); }
+});
+
+test('a throwing shadow program pop leaves the caller scope in place', async t => {
+  const {device,renderer,scene,camera,batch} = await fixture(t,1);
+  renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.BasicShadowMap; batch.castShadow = true;
+  const light = new T.DirectionalLight(); light.position.z = 3; light.castShadow = true;
+  light.shadow.mapSize.set(8,8); scene.add(light);
+  const create = device.createBuffer, pop = device.popErrorScope, error = Error('shadow scope');
+  let armed = false;
+  device.pushErrorScope('internal');
+  device.createBuffer = desc => {
+    if (desc.label === 'f3d-program-shadows/program-uniforms') armed = true;
+    return create(desc);
+  };
+  device.popErrorScope = () => {
+    const pending = pop();
+    if (armed) { armed = false; throw error; }
+    return pending;
+  };
+  await assert.rejects(async () => {
+    renderer.render(scene,camera); await renderer.waitForGPU();
+  }, e => e === error);
+  assert.deepEqual(device.scopes, ['internal']);
+  await pop();
+});
+
 test('each camera consumes its requested batching IDs, matrices and colors before later versions overwrite them', async t => {
   const f = await fixture(t), expected = [];
   f.batch.onBeforeRender = function(renderer, scene, camera, geometry, material) {

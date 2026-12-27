@@ -2,7 +2,7 @@
  * logical call across its actual native passes: the first pass writes start,
  * each subsequent pass replaces end. No clock estimate or timing-only pass.
  * Pending queries and published frames are bounded independently. */
-import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
 export class ThreeTimestampError extends Error {
   constructor(code, message) {
@@ -104,9 +104,13 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     if (state.idle.length) {
       state.page = state.idle.pop();
     } else {
-      const {value, validation} = checked(d, () =>
-        d.createQuerySet({label: `f3d-${type}-timestamp`, type: 'timestamp', count: pageSize}));
-      state.page = {query: value, validation, next: 0, owners: 0};
+      let query;
+      try {
+        const validation = checked(d, () => {
+          query = d.createQuerySet({label: `f3d-${type}-timestamp`, type: 'timestamp', count: pageSize});
+        });
+        state.page = {query, validation, next: 0, owners: 0};
+      } catch (error) { query?.destroy(); throw error; }
     }
     return state.page;
   }
@@ -152,20 +156,12 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
     return value;
   }
   function checked(d, run) {
-    d.pushErrorScope('out-of-memory'); d.pushErrorScope('validation');
-    let value, error;
-    try { value = run(); } catch (cause) { error = cause; }
-    const scopes = [d.popErrorScope(), d.popErrorScope()];
-    // A failed query or resolve must release pending readbacks even when a
-    // sibling scope never settles. No timestamp is published until all pass.
-    const validation = Promise.all([error ? Promise.reject(error) : null,
-      ...scopes.map(scope => Promise.resolve(scope).then(invalid => {
-        if (invalid) throw new ThreeTimestampError('GPU', invalid.message ?? 'GPU timestamp validation failed');
-      })),
-    ]).then(() => {});
+    const {checks} = scopedGpuOperation(d, run, invalid => {
+      throw new ThreeTimestampError('GPU', invalid.message ?? 'GPU timestamp validation failed');
+    }, {throwOnPop:true});
+    const validation = Promise.all(checks);
     validation.catch(stop);
-    if (error) throw error;
-    return {value, validation};
+    return validation;
   }
   function skip(state, frame) {
     state.skipped.add(frame);
@@ -243,7 +239,7 @@ export function createThreeTimestampQueries({getDevice, enabled, signal = null, 
           }
           d.queue.submit([encoder.finish()]);
         });
-        await waitForGpuWork(Promise.all([submitted.validation, ...batch.map(record => record.validation),
+        await waitForGpuWork(Promise.all([submitted, ...batch.map(record => record.validation),
           ...Array.from(ranges, ([page, {count}]) => page.read.mapAsync(1, 0, count * 8))]), stopped);
         live();
         const values = new Map(), totals = new Map(), frames = new Set(skipped);

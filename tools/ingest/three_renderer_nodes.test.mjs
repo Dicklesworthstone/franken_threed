@@ -1038,12 +1038,54 @@ test('ordinary WebGPU maps update their public matrix but publish object UVs on 
   assert.equal(f.renderer._nodeCaptureBytes,0);
 });
 
+test('native scene upload accepts the version after the hook without recopying its edits',async t=>{
+  const f=fixture(t),map=dataTexture(240,30,10),calls=[];
+  t.after(()=>map.dispose());f.mesh.material=new T.MeshBasicMaterial({map});
+  map.onUpdate=function(value){
+    assert.equal(value,map);assert.equal(this,map);calls.push(map.version);
+    if(calls.length===1){map.image.data.set([20,60,230,255]);map.needsUpdate=true;}
+  };
+  await f.renderer.init();const first=map.version;
+  f.renderer.render(f.scene,f.camera);f.renderer.render(f.scene,f.camera);
+  assert.deepEqual(calls,[first]);assert.equal(f.device.textureWrites.length,1);
+  map.needsUpdate=true;f.renderer.render(f.scene,f.camera);
+  assert.deepEqual(calls,[first,first+2]);await drain(f.renderer);
+  const views=nativeDraws(f.device).map(draw=>textureResources(draw)[0].texture);
+  assert.equal(views[0],views[1]);assert.notEqual(views[1],views[2]);
+  assert.deepEqual(views.map(view=>[...view.pixels]),[[240,30,10,255],[240,30,10,255],[20,60,230,255]]);
+});
+
+test('a failed native scene upload hook throws to the caller and retries the same version',async t=>{
+  const f=fixture(t),map=dataTexture(240,30,10),error=new Error('application upload hook'),events=[];
+  t.after(()=>map.dispose());f.mesh.material=new T.MeshBasicMaterial({map});
+  let selected;
+  f.mesh.onAfterRender=()=>events.push('after');
+  map.onUpdate=()=>{selected=f.renderer.getRenderTarget();events.push('failed');throw error;};
+  await f.renderer.init();
+  assert.throws(()=>f.renderer.render(f.scene,f.camera),e=>e===error);
+  assert.equal(selected?.isPostProcessingRenderTarget,true);
+  assert.equal(f.renderer.getRenderTarget()===selected,true);
+  assert.deepEqual(events,['failed']);assert.equal(f.renderer.info.memoryMap.has(map),false);
+  assert.equal(f.device.textureWrites.length,1);
+  map.image.data.set([20,60,230,255]);map.onUpdate=()=>events.push('retry');
+  f.renderer.render(f.scene,f.camera);
+  assert.deepEqual(events,['failed','retry','after']);assert.equal(f.renderer.info.memoryMap.has(map),true);
+  await drain(f.renderer);
+  assert.deepEqual(nativeDraws(f.device).map(draw=>[...textureResources(draw)[0].texture.pixels]),[[20,60,230,255]]);
+  assert.equal(f.renderer.getRenderTarget(),selected);assert.equal(f.acquired(),0);
+  f.renderer.setRenderTarget(null);f.renderer.render(f.scene,f.camera);await drain(f.renderer);
+  assert.equal(f.acquired(),1);assert.equal(f.renderer.getRenderTarget(),null);
+  assert.equal(f.device.textureWrites.length,2);assert.equal(f.renderer._nodeCaptureBytes,0);
+});
+
 test('dispose between queued scene draws preserves accepted pixels and starts a fresh map lifetime',async t=>{
   const f=fixture(t),map=dataTexture(240,30,10),calls=[];
   f.mesh.material=new T.MeshBasicMaterial({map});map.onUpdate=texture=>calls.push(['old',texture]);
   await f.renderer.init();
   const inputs=f.renderer._getSampledTextureInputs(),version=map.version;
   f.renderer.render(f.scene,f.camera);
+  assert.deepEqual(calls.map(([name])=>name),['old']);
+  assert.equal(f.device.textureWrites.length,1);
   const copy=inputs.captureBinding({texture:map,isSampledTexture:true});
   map.dispose();map.image.data.set([20,60,230,255]);
   assert.throws(()=>inputs.copyShape(copy),{code:'THREE_COMPUTE_TEXTURE_STALE'});
@@ -1051,8 +1093,10 @@ test('dispose between queued scene draws preserves accepted pixels and starts a 
   map.onUpdate=texture=>calls.push(['new',texture]);
   f.renderer.render(f.scene,f.camera);
   assert.equal(map.version,version);
-  assert.equal(f.device.textureWrites.length,0);
+  assert.equal(f.device.textureWrites.length,2);
+  assert.deepEqual(calls.map(([name])=>name),['old','new']);
   await drain(f.renderer);
+  assert.equal(f.device.textureWrites.length,2);
   const views=nativeDraws(f.device).map(draw=>textureResources(draw)[0].texture);
   assert.deepEqual(views.map(view=>[...view.pixels]),[[240,30,10,255],[20,60,230,255]]);
   assert.notEqual(views[0],views[1]);assert.deepEqual(calls.map(([name])=>name),['old','new']);

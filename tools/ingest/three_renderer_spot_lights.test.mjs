@@ -140,17 +140,20 @@ test(`${Light.name} source shadow type ${shadowType} retains caster callbacks, u
   assert.equal(events.length, 4); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('ordinary projector Fn colors keep per-render callbacks and queued uniforms', async t => {
+for (const shared of [false, true])
+test(`ordinary projector Fn colors keep per-render callbacks and queued ${shared ? 'render' : 'object'} uniforms`, async t => {
   const f = fixture(t, T.ProjectorLight), updates = [], gain = N.uniform(.21875).setName('projectorFamilyGain');
+  if (shared) gain.setGroup(N.renderGroup);
   gain.onRenderUpdate(frame => { assert.equal(frame.renderer, f.renderer); updates.push(gain.value); return gain.value; });
-  f.light.map = {ignored: true};
+  f.light.map = map(t);
   f.light.colorNode = N.Fn(([uv]) => N.vec3(uv.xy, .5).mul(gain));
   f.light.aspect = 1.25;
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
   gain.value = .8125; f.renderer.render(f.scene, f.camera); gain.value = .96875;
   await f.renderer.waitForGPU();
   assert.deepEqual(updates, [.21875, .8125]);
-  assert.ok(uniforms(draws(f)[0]).includes(.21875)); assert.ok(uniforms(draws(f)[1]).includes(.8125));
+  assert.ok(uniforms(draws(f)[0]).includes(.21875)); assert.ok(uniforms(draws(f)[1]).includes(shared ? .8125 : .21875));
+  assert.equal(mapView(draws(f)[0]), undefined);
   assert.equal(programs(f)[0], programs(f)[1]); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 

@@ -427,7 +427,8 @@ test('array view retention respects every ordinary source framebuffer-copy disca
 });
 
 for (const registered of [false, true])
-test(`${registered ? 'registered' : 'inherited'} ArrayCamera extensions preserve queued camera and material histories across view counts`, async t => {
+for (const moving of [false, true])
+test(`${registered ? 'registered' : 'inherited'} ArrayCamera extensions preserve queued camera and material histories across view counts on ${moving ? 'moving' : 'stationary'} meshes`, async t => {
   const f = fixture(t), setups = [], keys = [];
   class Extension extends T.MeshBasicNodeMaterial {
     setupOutput(builder, output) {
@@ -443,18 +444,21 @@ test(`${registered ? 'registered' : 'inherited'} ArrayCamera extensions preserve
   material.applicationGain = .375;
   const key = material.customProgramCacheKey;
   material.customProgramCacheKey = function() { keys.push('key'); return key.call(this) + ':array'; };
-  f.mesh('queued extension', material).frustumCulled = false;
+  const object = f.mesh('queued extension', material);
+  object.frustumCulled = false;
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
   const first = f.renderer._pending[0].camera.cameras.flatMap(child => child.projectionMatrix.elements);
   f.camera.cameras[0].fov = 35; f.camera.cameras[0].updateProjectionMatrix();
   f.camera.cameras[0].position.z = 9; f.camera.cameras[0].updateMatrixWorld();
   f.camera.cameras[0].viewport.set(2, 3, 25, 30); f.camera.cameras[1].layers.set(7);
+  if (moving) object.position.x = .125;
   material.applicationGain = .875; f.renderer.render(f.scene, f.camera);
   const second = f.renderer._pending[1].camera.cameras.flatMap(child => child.projectionMatrix.elements);
   const replacement = new T.ArrayCamera(f.camera.cameras.map(child => child.clone()));
   replacement.cameras[0].layers.set(7); replacement.cameras[1].layers.set(0);
   replacement.cameras[1].fov = 25; replacement.cameras[1].updateProjectionMatrix();
   replacement.cameras[1].viewport = new T.Vector4(9, 8, 19, 18);
+  if (moving) object.position.x = .25;
   material.applicationGain = .625; f.renderer.render(f.scene, replacement);
   assert.deepEqual(setups, [2], 'same-count camera identity switches reuse source construction');
   assert.equal(keys.length, 1);
@@ -475,7 +479,10 @@ test(`${registered ? 'registered' : 'inherited'} ArrayCamera extensions preserve
   assert.deepEqual(viewports(f.device).slice(0, 5),
     [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1], [2, 3, 25, 30, 0, 1],
       [9, 8, 19, 18, 0, 1], [9, 8, 19, 18, 0, 1]]);
-  for (const [index, gain] of [.375, .375, .875, .625, .5, .25].entries())
+  // A new camera with the same view count updates the shared projection
+  // matrices. The object group sees custom fields on a full refresh only.
+  const gains = moving ? [.375, .375, .875, .625, .5, .25] : [.375, .375, .375, .375, .5, .25];
+  for (const [index, gain] of gains.entries())
     assert.ok([...block(submitted[index], 'object')].includes(gain), 'submitted custom material bytes retain their accepted value');
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });

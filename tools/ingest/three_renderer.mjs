@@ -3319,7 +3319,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       lifecycle.restoreRenderId = false;
       this._nodes.nodeFrame.renderId = lifecycle.previousRenderId;
       this._currentRenderObjectFunction = lifecycle.previousDispatcher;
-      if (restoreOutput && lifecycle.outputSelection) {
+      if (restoreOutput && lifecycle.outputSelection && !lifecycle.uploadFailed) {
         const {target, face, mip} = lifecycle.outputSelection;
         this._renderTarget = target; this._activeCubeFace = face; this._activeMipmapLevel = mip;
       }
@@ -3553,7 +3553,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         // conversion pass. clear() and compileAsync() preserve the selector.
         // A direct-output hook may select the next target. Only our temporary
         // selection is restored; the source conversion path selects its output.
-        if (sceneLifecycle?.compilation && sceneLifecycle.begun) {
+        if (sceneLifecycle?.begun && (sceneLifecycle.compilation || sceneLifecycle.uploadFailed)) {
           this._renderTarget = sceneLifecycle.publicTarget;
           this._activeCubeFace = sceneLifecycle.publicFace; this._activeMipmapLevel = sceneLifecycle.publicMip;
         } else if (convert || this._renderTarget === outputTarget && this._activeCubeFace === previousFace && this._activeMipmapLevel === previousMip) {
@@ -3646,8 +3646,12 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           matricesUpdated: sceneLifecycle?.begun === true, sceneHooks: sceneLifecycle?.hooked === true,
           clippingView: sceneLifecycle?.clippingView, renderRoot: scene, extraLights: sceneLifecycle?.extraLights,
           renderObjectFunction,
-          bundles: this._getNodeBundles(),
+          bundles: this._getNodeBundles(), shareUniformSnapshots: true,
           bundleDepth, onBeginRender, implicitBundles: classOptions.renderBundles === true,
+          // r186 selects the output only after the scene draw completes. A
+          // synchronous upload failure leaves its working target selected.
+          onUploadError: sceneLifecycle?.outputSelection && captureCameras
+            ? () => { sceneLifecycle.uploadFailed = true; } : null,
           info: this.info,
           getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,

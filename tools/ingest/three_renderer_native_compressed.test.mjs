@@ -11,6 +11,7 @@ import {DisplayP3ColorSpace, DisplayP3ColorSpaceImpl, LinearDisplayP3ColorSpace,
   LinearDisplayP3ColorSpaceImpl, LinearRec2020ColorSpace, LinearRec2020ColorSpaceImpl,
   ExtendedSRGBColorSpace, ExtendedSRGBColorSpaceImpl} from '../../upstream/three.js/examples/jsm/math/ColorSpaces.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
+import {inspectThreeTexture} from './three_textures.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const N = T.TSL, Renderer = createWebGPURendererClass(T);
@@ -133,6 +134,74 @@ for (const profile of [
       Math.ceil(mip.height / (profile.blockHeight ?? 4)) * (profile.blockHeight ?? 4), texture.isCompressedArrayTexture ? 3 : 1]);
   }
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('a version-zero compressed map starts with default storage before its first requested BC1 upload', async t => {
+  const f = fixture(t), input = new T.CompressedTexture([], 8, 8, T.RGBAFormat);
+  t.after(() => input.dispose());
+  sample(f, input); await f.renderer.init();
+  const versions = [];
+  input.onUpdate = t => versions.push(t.version);
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(versions, []);
+  assert.equal(f.renderer.info.memoryMap.get(input), 1);
+  input.format = T.RGBA_S3TC_DXT1_Format;
+  input.mipmaps = compressed(t).mipmaps;
+  input.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(versions, [1]);
+  await f.renderer.waitForGPU();
+  const [blank, ready] = draws(f).map(draw => sampledView(draw).texture);
+  assert.deepEqual([blank.width, blank.height, blank.format, uploaded(f, blank).length], [1, 1, 'rgba8unorm', 0]);
+  assert.deepEqual([ready.width, ready.height, ready.format, uploaded(f, ready).length], [8, 8, 'bc1-rgba-unorm', 3]);
+});
+
+test('deferred BC1 storage charges each block and layer without requiring CPU payloads', t => {
+  const input = compressed(t, {kind: 'array'}), features = new Set(['texture-compression-bc']);
+  input.source.dataReady = false;
+  input.mipmaps = [{}, {}, {}];
+  const inspect = maxTextureBytes => inspectThreeTexture(input, T, {nativeMedia: true, features, maxTextureBytes});
+  assert.equal(inspect(144).bytes, 144); // (32 + 8 + 8) bytes per layer
+  assert.throws(() => inspect(143), {code: 'THREE_TEXTURE_LIMIT'});
+  assert.throws(() => inspectThreeTexture(input, T, {features}), {code: 'THREE_TEXTURE_NOT_READY'});
+  input.mipmaps = [];
+  assert.equal(inspect(96).levels, 1);
+  input.source.dataReady = true;
+  assert.throws(() => inspect(96), {code: 'THREE_TEXTURE_NOT_READY'});
+});
+
+for (const kind of ['2d', 'array']) test(`deferred compressed ${kind} uploads preserve allocated mips, callbacks and pending layers`, async t => {
+  const f = fixture(t), input = compressed(t, {kind}), mips = input.mipmaps;
+  const copies = [], updates = [], encode = f.device.createCommandEncoder;
+  f.device.createCommandEncoder = desc => Object.assign(encode(desc), {
+    copyTextureToTexture(source, target, extent) { copies.push({source, target, extent}); }
+  });
+  input.onUpdate = value => updates.push([value.version, value.source.dataReady, f.renderer.info.memoryMap.get(value)]);
+  const render = () => f.renderer.render(f.scene, f.camera);
+  const deferred = mips.map(({width, height}) => ({width, height, get data() { throw Error('unrequested blocks'); }}));
+  input.mipmaps = deferred; input.source.dataReady = false;
+  sample(f, input); await f.renderer.init();
+  render();
+  assert.deepEqual(updates, [[1, false, undefined]]);
+  assert.equal(f.renderer.info.memoryMap.get(input), 1);
+  input.mipmaps = mips; input.source.dataReady = true; render();
+  input.needsUpdate = true; render();
+  input.addLayerUpdate?.(1);
+  input.source.dataReady = false; input.mipmaps = deferred; input.needsUpdate = true; render();
+  if (kind === 'array') assert.deepEqual([...input.layerUpdates], [1]);
+  input.source.dataReady = true; input.mipmaps = mips; render();
+  input.needsUpdate = true; render();
+  assert.deepEqual(updates, [[1, false, undefined], [2, true, 1], [3, false, 1], [4, true, 1]]);
+  if (kind === 'array') assert.equal(input.layerUpdates.size, 0);
+  await f.renderer.waitForGPU();
+  const [blank, untouched, ready, kept, retained, last] = draws(f).map(draw => sampledView(draw).texture);
+  assert.equal(blank.mipLevelCount, 3); assert.equal(blank, untouched); assert.equal(kept, retained);
+  assert.deepEqual([blank, ready, kept, last].map(texture => uploaded(f, texture).length), [0, 3, 0, 3]);
+  const preserved = copies.filter(copy => copy.source.texture === ready && copy.target.texture === kept);
+  const layers = kind === 'array' ? 3 : 1;
+  assert.deepEqual(preserved.map(copy => copy.extent), [[8, 8, layers], [4, 4, layers], [4, 4, layers]]);
+  assert.deepEqual(preserved.map(copy => copy.target.mipLevel), [0, 1, 2]);
+  if (kind === 'array') assert.ok(uploaded(f, last).every(write => write.destination.origin[2] === 1));
 });
 
 test('compressed material maps with authored opacity retain source UV and color conversion', async t => {

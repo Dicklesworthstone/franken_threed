@@ -34,6 +34,25 @@ function fixture(t, options = {}) {
   return {owner, d, queries, buffers, lost};
 }
 
+for (const stage of ['push', 'pop']) test('timestamp allocation restores a borrowed scope on failed ' + stage, t => {
+  const {d, queries, owner} = fixture(t);
+  const error = Error(stage), push = d.pushErrorScope, pop = d.popErrorScope;
+  push('internal');
+  if (stage === 'push') d.pushErrorScope = kind => {
+    if (kind === 'validation') throw error;
+    push(kind);
+  };
+  else d.popErrorScope = () => {
+    const pending = pop();
+    if (d.scopes.length === 2) throw error;
+    return pending;
+  };
+  assert.throws(() => owner.begin('render', 'r:1:f5').writes(), e => e === error);
+  assert.deepEqual(d.scopes, ['internal']);
+  assert.equal(owner.pendingCount, 0);
+  assert.deepEqual(queries.map(q => q.destroyed), stage === 'push' ? [] : [true]);
+});
+
 test('one logical call writes start once, preserves its last pass end and publishes milliseconds', async t => {
   const f = fixture(t), context = {}, token = f.owner.begin('render', 'r:1:f5', context);
   const first = token.writes(), last = token.writes();

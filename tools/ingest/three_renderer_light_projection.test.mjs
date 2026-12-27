@@ -119,10 +119,10 @@ test('spot projections and source PCF shadows share the native receiver and orde
 });
 
 test('spotlight TSL Fn colors preserve projection inputs, source cache keys and queued uniforms', async t => {
-  const f = fixture(t), texture = map(t), updates = [], gain = N.uniform(.21875).setName('projectedLightGain');
+  const f = fixture(t), texture = map(t), updates = [], gain = N.uniform(.21875).setName('projectedLightGain').setGroup(N.renderGroup);
   gain.onRenderUpdate(frame => { assert.equal(frame.renderer, f.renderer); assert.equal(frame.light, undefined);
     assert.equal(frame.scene, f.scene); updates.push(gain.value); return gain.value; });
-  f.light.map = {ignored: true};
+  f.light.map = map(t, 191);
   f.light.colorNode = N.Fn(([uv]) => { assert.equal(uv.isNode, true); return N.texture(texture, uv.xy).rgb.mul(gain); });
   assert.doesNotThrow(() => N.lights([f.light]).getCacheKey());
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
@@ -132,24 +132,47 @@ test('spotlight TSL Fn colors preserve projection inputs, source cache keys and 
   assert.ok(uniformValues(rendered[0]).includes(.21875)); assert.ok(uniformValues(rendered[1]).includes(.8125));
   assert.equal(programs(f)[0], programs(f)[1]);
   assert.ok(uploaded(f, colorView(rendered[0]).texture)[0].bytes.every(value => value === 17));
+  assert.equal(f.writes.some(write => write.bytes.every(value => value === 191)), false);
   f.light.colorNode = N.Fn(([uv]) => uv.x.mul(.375).add(N.vec3(.125, .25, .5)));
   f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
   assert.notEqual(programs(f)[1], programs(f)[2]);
   assert.equal(entries(draws(f)[2]).filter(entry => entry.resource?.texture).length, 0);
 });
 
+for (const Light of [T.SpotLight, T.ProjectorLight])
+test(`${Light.name} observes map lifetime even when a color function provides the projection`, async t => {
+  const f = fixture(t, {Light});
+  let updates = 0;
+  const gain = N.uniform(.21875).onRenderUpdate(() => { updates++; return .21875; });
+  f.light.colorNode = N.Fn(([uv]) => N.vec3(uv.xy, .5).mul(gain));
+  f.light.map = {ignored: true};
+  await f.renderer.init();
+  assert.throws(() => f.renderer.render(f.scene, f.camera), TypeError);
+  assert.equal(updates, 0);
+  assert.equal(draws(f).length, 0);
+});
+
 for (const Light of [T.DirectionalLight, T.PointLight, T.AmbientLight])
-test(`${Light.name} authored color graphs retain shared render updates and immutable draw uniforms`, async t => {
+for (const shared of [false, true])
+test(`${Light.name} authored color graphs retain render callbacks and immutable ${shared ? 'render' : 'object'} uniforms`, async t => {
   const f = fixture(t, {Light}), updates = [], tint = N.uniform(new T.Color(.125, .375, .625)).setName('authoredLightTint');
+  if (shared) tint.setGroup(N.renderGroup);
   tint.onRenderUpdate(frame => { assert.equal(frame.renderer, f.renderer); updates.push(tint.value.clone()); return tint.value; });
   f.light.colorNode = tint;
   const second = new T.Mesh(f.object.geometry, f.material); second.frustumCulled = false; second.position.x = 1; f.scene.add(second);
   await f.renderer.init(); f.renderer.render(f.scene, f.camera);
-  tint.value.setRGB(.875, .625, .375); f.renderer.render(f.scene, f.camera); tint.value.setRGB(0, 0, 0);
+  tint.value.setRGB(.875, .625, .375); f.renderer.render(f.scene, f.camera);
+  // A shared refresh runs the callback but only publishes the render group.
+  // Marking the common geometry forces a full refresh for both meshes.
+  f.object.geometry.attributes.position.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera); tint.value.setRGB(0, 0, 0);
   await f.renderer.waitForGPU();
-  const rendered = draws(f); assert.equal(rendered.length, 4); assert.equal(updates.length, 2);
+  const rendered = draws(f); assert.equal(rendered.length, 6);
+  assert.deepEqual(updates.map(color => color.toArray()), [[.125, .375, .625], [.875, .625, .375], [.875, .625, .375]]);
   assert.ok(rendered.slice(0, 2).every(draw => contains(uniformValues(draw), [.125, .375, .625])));
-  assert.ok(rendered.slice(2).every(draw => contains(uniformValues(draw), [.875, .625, .375])));
+  const secondColor = shared ? [.875, .625, .375] : [.125, .375, .625];
+  assert.ok(rendered.slice(2, 4).every(draw => contains(uniformValues(draw), secondColor)));
+  assert.ok(rendered.slice(4).every(draw => contains(uniformValues(draw), [.875, .625, .375])));
   assertSource(f, programs(f)[0]);
 });
 

@@ -730,6 +730,29 @@ test('before-render compute produces the current draw storage at the source call
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const selected of [false, true])
+test(`callback compute distinguishes a ${selected ? 'selected' : 'dormant'} storage attribute on the same geometry`, async t => {
+  const f = fixture(t, {background: false}), geometry = f.object.geometry;
+  const source = geometry.attributes.position, attribute = new T.StorageBufferAttribute(source.count, 3);
+  attribute.array.set(source.array);
+  geometry.setAttribute(selected ? 'position' : 'simulation', attribute);
+  const values = N.storage(attribute, 'vec3', source.count);
+  const kernel = N.Fn(() => { values.element(0).assign(N.vec3(.25)); })().compute(1).setName('simulate');
+  t.after(() => kernel.dispose());
+  f.material.colorNode = N.vec3(.5);
+  f.object.onAfterRender = () => f.renderer.compute(kernel);
+  await f.renderer.init();
+  if (selected) {
+    assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_REENTRY'});
+    assert.deepEqual(f.events, []);
+  } else {
+    for (let i = 0; i < 2; i++) { f.renderer.render(f.scene, f.camera); await drain(f.renderer); }
+    assert.deepEqual(f.events, ['simulate', 'render', 'simulate', 'render']);
+    assert.equal(draws(f).length, 2);
+  }
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 for (const hook of ['onBeforeRender', 'onAfterRender'])
 test(`disjoint ${hook} compute follows earlier compute and precedes the pending parent render`, async t => {
   const f = fixture(t, {background: false}), first = N.instancedArray(1, 'vec4'), second = N.instancedArray(1, 'vec4');

@@ -918,6 +918,31 @@ test('partial array uploads seed earlier GPU patches and replace only the reques
   assert.equal(previous.destroyed, 1);
 });
 
+for (const hook of [false, true]) test(`queued copies reach untouched layers after an inline layer upload (hook=${hook})`, t => {
+  const f = cubeSetup(t), src = new f.T.DataTexture(rgba([41]), 1, 1);
+  const dst = new f.T.DataArrayTexture(rgba([11, 22, 33, 44]), 1, 1, 4);
+  const old = sampledNative(f, dst).levels[0].data;
+  f.renderer._preparing = true;
+  f.renderer.copyTextureToTexture(src, dst, null, point(0, 0, 0));
+  f.renderer.copyTextureToTexture(src, dst, null, point(0, 0, 3));
+  dst.image.data.set(rgba([99, 99, 99, 99])); dst.layerUpdates.add(1); dst.needsUpdate = true;
+  const calls = [];
+  if (hook) dst.onUpdate = () => calls.push([dst.layerUpdates.size, f.events.at(-1)]);
+  const lease = f.inputs.captureDispatch(() =>
+    f.inputs.captureBinding({texture: dst, isSampledTexture: true}, {sceneRead: true}));
+  try {
+    assert.deepEqual(calls, hook ? [[0, 'upload']] : []);
+    assert.equal(dst.layerUpdates.size, 0);
+    dst.layerUpdates.add(1); dst.image.data.fill(72);
+    f.flush();
+    const pixels = f.inputs.withTexture(lease, value => value.levels[0].data);
+    assert.deepEqual(pixels, rgba([41, 99, 33, 41]));
+    assert.deepEqual([...dst.layerUpdates], [1]);
+    assert.deepEqual(old, rgba([11, 22, 33, 44]));
+    assert.equal(calls.length, Number(hook));
+  } finally { f.inputs.release(lease); }
+});
+
 test('queued array base copies capture generation flags and refresh every layer after each accepted write', async t => {
   const f = cubeSetup(t), passes = recordMipPasses(f);
   const source = new f.T.DataTexture(new Uint8Array(4).fill(21), 1, 1);
@@ -1026,8 +1051,8 @@ test('ordinary array self-copies select disjoint layers while volume subresource
   await f.renderer.waitForGPU();
 });
 
-for (const type of ['DataArrayTexture', 'Data3DTexture'])
-test(`actual renderer FIFO retains pinned ${type} copy versions and later layer uploads`, async t => {
+for (const [type, preload] of [['DataArrayTexture'], ['Data3DTexture'], ['DataArrayTexture', true], ['CompressedArrayTexture', true]])
+test(`actual renderer FIFO retains pinned ${type} copy versions and later layer uploads${preload ? ' through initTexture' : ''}`, async t => {
   const f = cubeSetup(t), gate = deferred();
   const initialization = geometryDevice();
   for (const [key, value] of Object.entries(initialization)) if (!(key in f.device)) f.device[key] = value;
@@ -1036,27 +1061,46 @@ test(`actual renderer FIFO retains pinned ${type} copy versions and later layer 
   const context = {configure() {}, unconfigure() {}, getCurrentTexture() { assert.fail('Copies must not acquire the canvas'); }};
   const canvas = {width: 16, height: 16, style: {}, getContext: () => context};
   const Renderer = createWebGPURendererClass(Pinned), renderer = new Renderer({canvas, device: f.device});
-  t.after(() => renderer.dispose()); await renderer.init();
+  t.after(() => { gate.resolve(); return renderer.dispose(); }); await renderer.init();
   const source = new Pinned.DataTexture(new Uint8Array(4).fill(31), 1, 1); source.needsUpdate = true;
-  const destination = new Pinned[type](new Uint8Array(2 * 2 * 3 * 4).fill(7), 2, 2, 3); destination.needsUpdate = true;
+  const pixels = new Uint8Array(48).fill(7), mip = new Uint8Array(12).fill(13);
+  const authored = type === 'CompressedArrayTexture';
+  const destination = authored ? new Pinned.CompressedArrayTexture([
+    {width: 2, height: 2, data: pixels}, {width: 1, height: 1, data: mip}], 2, 2, 3, Pinned.RGBAFormat)
+    : new Pinned[type](pixels, 2, 2, 3);
+  destination.needsUpdate = true;
+  if (preload) {
+    if (!authored) destination.mipmaps = [{width: 2, height: 2}, {width: 1, height: 1}];
+    renderer.initTexture(destination);
+  }
   renderer._enqueue({transfer: true, awaitSubmission: true, issue: () => gate.promise, resolve() {}, reject: assert.fail});
   const position = new Pinned.Vector3(0, 0, 0);
   renderer.copyTextureToTexture(source, destination, null, position);
-  if (destination.isDataArrayTexture) {
-    destination.image.data.fill(99); destination.addLayerUpdate(2); destination.needsUpdate = true;
+  if (preload) for (let layer = 0; layer < 3; layer++)
+    renderer.copyTextureToTexture(source, destination, null, new Pinned.Vector3(0, 0, layer), 0, 1);
+  if (destination.layerUpdates) {
+    pixels.fill(99); mip.fill(81); destination.addLayerUpdate(2); destination.needsUpdate = true;
+    if (preload) {
+      let uploads = 0; destination.onUpdate = () => uploads++;
+      renderer.initTexture(destination); renderer.initTexture(destination);
+      assert.equal(uploads, 1); assert.equal(destination.layerUpdates.size, 0);
+    }
   }
   source.image.data.fill(41); source.needsUpdate = true; position.set(1, 1, 1);
   renderer.copyTextureToTexture(source, destination, null, position);
-  source.image.data.fill(199); destination.image.data.fill(199); position.z = 99;
+  source.image.data.fill(199); pixels.fill(199); mip.fill(199); position.z = 99;
   assert.equal(f.commands.length, 0, 'the existing renderer FIFO blocks both copy submissions');
   gate.resolve(); while (renderer._drain) await renderer._drain;
   const inputs = renderer._getSampledTextureInputs(), lease = inputs.captureBinding({texture: destination, isSampledTexture: true});
   const native = inputs.withTexture(lease, value => value), expected = new Uint8Array(48).fill(7);
   expected.fill(31, 0, 4); expected.fill(41, 28, 32);
-  if (destination.isDataArrayTexture) expected.fill(99, 32, 48);
+  if (destination.layerUpdates) expected.fill(99, 32, 48);
   assert.deepEqual(native.levels[0].data, expected);
-  assert.ok(destination.image.data.every(value => value === 199));
-  if (destination.isDataArrayTexture) assert.equal(destination.layerUpdates.size, 0);
+  // An authored chain overwrites the requested layer at every mip. A
+  // reserved chain receives only level zero and keeps the GPU's mip copy.
+  if (preload) assert.deepEqual(native.levels[1].data, new Uint8Array(12).fill(31).fill(authored ? 81 : 31, 8));
+  assert.ok((authored ? destination.mipmaps[0] : destination.image).data.every(value => value === 199));
+  if (destination.layerUpdates) assert.equal(destination.layerUpdates.size, 0);
   inputs.release(lease); await renderer.waitForGPU();
   const owned = f.textures.slice(); renderer.dispose();
   assert.ok(owned.every(texture => texture.destroyed === 1), 'all old and current copy allocations retire once');

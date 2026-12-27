@@ -147,7 +147,7 @@ function rustKernel(record){
     }
     return basisOnly;
   }
-  function runSparse({entries,state,parent,force,count,pivotFree}){
+  function runSparse({entries,state,parent,force,count}){
     // All rows are automatic. The first changed branch can use the ABI's
     // external parent. Other unchanged parents supply one read-only world
     // matrix each, even if many changed children share that parent.
@@ -158,7 +158,7 @@ function rustKernel(record){
     // Unchanged parents supply their cached world, even when a public edit
     // will need repair. Equal worlds can share the external argument without
     // merging source objects, dirty flags or their published matrices.
-    let base,external;
+    let base,external,pivotFree=true;
     function matchesExternal(node){
       const source=node===owner?parent:state,offset=node===owner?0:node.worldOffset;
       for(let j=0;j<16;j++)if(!sameNumber(source[offset+j],external[j]))return false;
@@ -166,6 +166,9 @@ function rustKernel(record){
     }
     for(let i=0;i<entries.length;i++){
       const node=entries[i];if(node.reuse)continue;
+      // A reused parent's world already includes its pivot. Only rows
+      // recomposed in this packet can need the full pivot arithmetic.
+      if(state[node.offset+47])pivotFree=false;
       const p=ancestor(node);
       if(!base){base=p;external=world(p);}
       if(p!==base && p.reuse && apply(mapGet,indices,[p])===undefined){
@@ -325,7 +328,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   // Full transactions retain their single, exactly sized typed allocation.
   let state=partial?[]:null;
   let workspace,canReuse=false,changed=0;
-  let allAutomatic=!partial,pivotFree=true;
+  let allAutomatic=true,pivotFree=true;
   const match={unchanged:false,state:null,mask:0};
   function prepare(entry,i,entries){
     const child=entry.child;
@@ -398,7 +401,12 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     partial?undefined:previous?.entries);
   if(!tree || tree.entries.length<2)return null;
   const entries=tree.entries,count=entries.length;
-  if(partial){
+  if(partial && allAutomatic && pivotFree && record.kernel?.runAutomatic){
+    // A source callback bounds this span, but all its rows still overwrite
+    // both matrices. Pack directly from the checked rows and discard them
+    // after publication, without copying a full workspace across the boundary.
+    state.length=count*record.stride;
+  }else if(partial){
     const total=count*record.stride;
     workspace=record.kernel?.reserveF64(total,16);
     if(workspace){
@@ -518,7 +526,7 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
       if(rustRows>prepared.count)stats.rustParentRows=(stats.rustParentRows??0)+rustRows-prepared.count;
       stats.implementationOwner='rust-wasm-f3d-scene';
   }
-  if(prepared.allAutomatic && prepared.workspace){
+  if(!partial && prepared.allAutomatic && prepared.workspace){
     record.cachedBatch=prepared;record.cacheOwner=stats;
   }
   stats.lastFailure=null;

@@ -564,6 +564,25 @@ test('queued fixed scenes preserve each hierarchy, material and transform across
   assert.deepEqual(packets.map(({words}) => words[12]), [0, Math.fround(.5 * f.camera.projectionMatrix.elements[0])]);
 });
 
+test('hidden siblings preserve synchronous fixed counters and queued layer choices', async t => {
+  const {mesh, geometry, material, renderer, scene, camera, device} = fixture(t);
+  const other = new T.Mesh(geometry, material);
+  other.position.x = .5; other.visible = false; scene.add(other);
+  await renderer.init();
+  renderer.info.autoReset = false;
+  const counts = () => [renderer.info.render.drawCalls, renderer.info.render.triangles];
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [1, 2]);
+  mesh.visible = false; mesh.layers.disableAll(); other.visible = true;
+  renderer.render(scene, camera);
+  assert.deepEqual(counts(), [2, 4]);
+  other.layers.disableAll();
+  await drain(renderer);
+  assert.deepEqual(fixedPackets(device).map(({words}) => words[12]),
+    [0, Math.fround(camera.projectionMatrix.elements[0] * .5)]);
+  assert.deepEqual(counts(), [2, 4]);
+});
+
 test('fixed scene traversal retains parent layers, group order and per-object render order', async t => {
   const f = fixture(t), secondMaterial = new T.MeshBasicMaterial({color: new T.Color(.75, .5, .25), transparent: true});
   const second = new T.Mesh(f.geometry, secondMaterial), a = new T.Group(), b = new T.Group();
@@ -924,6 +943,158 @@ for (const transparent of [false, true]) test(`mixed captures keep NodeFrame eff
     'a shared attribute uploads once per source render, before the intervening node writes');
   assert.deepEqual([updates, after], [1, 1], 'deferred preparation never replays node effects');
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('compileAsync selects native ranges before updates without consuming draw arguments', async t => {
+  const {geometry, material, mesh, renderer, scene, camera, device} = fixture(t, T.MeshBasicNodeMaterial);
+  mesh.material = [material];
+  geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 0);
+  const events = [];
+  let limit = 6;
+  const range = {get start() { events.push('start'); return 0; }, get count() { events.push('count'); return limit; }};
+  Object.defineProperty(geometry, 'drawRange', {get() { events.push('range'); return range; }});
+  material.colorNode = T.TSL.vec3(T.TSL.uniform(.5).onObjectUpdate(() => { events.push('node'); return .5; }));
+  await renderer.init();
+  await renderer.compileAsync(scene, camera);
+  assert.deepEqual(events.splice(0), ['range', 'node', 'range', 'node']);
+  assert.equal(nativePackets(device).length, 0);
+  limit = 3;
+  renderer.render(scene, camera);
+  limit = 6;
+  await drain(renderer);
+  const order = ['range', 'node', 'start', 'start', 'count'];
+  assert.deepEqual(events, [...order, ...order]);
+  assert.deepEqual(nativePackets(device).map(draw => draw.args[0]), [3]);
+});
+
+for (const history of ['cold', 'fixed', 'edited'])
+test(`ordinary WebGPU meshes select observable draw ranges per use (${history})`, async t => {
+  const {geometry, material, renderer, scene, camera, device} = fixture(t);
+  scene.add(new T.Mesh(geometry, material));
+  await renderer.init();
+  renderer.info.autoReset = false;
+  if (history !== 'cold') {
+    renderer.render(scene, camera);
+    assert.equal(renderer._pending.at(-1).nodeFrame.draws.length, 0);
+    if (history === 'edited') {
+      geometry.setDrawRange(0, 3);
+      renderer.render(scene, camera);
+    }
+  }
+  const calls = [], ranges = [{start: 0, count: 3}, {start: 0, count: 6}];
+  Object.defineProperty(geometry, 'drawRange', {configurable: true, get() {
+    calls.push('range'); return ranges[(calls.length - 1) % 2];
+  }});
+  renderer.render(scene, camera);
+  // r186 selects each range, and its observer reads start and count when
+  // initializing the geometry or twice when replacing an earlier count.
+  assert.deepEqual(calls.splice(0), Array(history === 'fixed' ? 6 : 4).fill('range'));
+  let count = 0;
+  Object.defineProperty(geometry, 'drawRange', {configurable: true, value: {
+    get start() { calls.push('start'); return 0; },
+    get count() { calls.push('count'); return ranges[count++ % 2].count; }
+  }});
+  renderer.render(scene, camera);
+  assert.deepEqual(calls.splice(0), ['start', 'count', 'start', 'start', 'count', 'start', 'start', 'count']);
+  Object.defineProperty(geometry, 'drawRange', {value: {start: 0, count: 0}});
+  await drain(renderer);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(nativePackets(device).map(draw => draw.args[0]), [3, 6, 6, 3]);
+  const totals = {cold: [4, 6], fixed: [6, 10], edited: [8, 12]};
+  assert.deepEqual([renderer.info.render.drawCalls, renderer.info.render.triangles], totals[history]);
+});
+
+test('observing a range does not freeze a render-group light uniform across queued ordinary draws', async t => {
+  const {geometry, material, renderer, scene, camera, device} = fixture(t, T.MeshLambertMaterial);
+  const light = new T.AmbientLight(), range = geometry.drawRange;
+  const tint = T.TSL.uniform(new T.Color(.25, .375, .5)).setName('rangeLightTint').setGroup(T.TSL.renderGroup);
+  let reads = 0, updates = 0;
+  tint.onRenderUpdate(() => { updates++; return tint.value; });
+  light.colorNode = tint;
+  scene.add(light, new T.Mesh(geometry, material));
+  Object.defineProperty(geometry, 'drawRange', {get() { reads++; return range; }});
+  await renderer.init();
+  renderer.render(scene, camera);
+  tint.value.setRGB(.875, .625, .375);
+  renderer.render(scene, camera);
+  tint.value.setRGB(0, 0, 0);
+  await drain(renderer);
+  const packets = nativePackets(device);
+  assert.equal(reads, 8);
+  assert.equal(updates, 2);
+  assert.equal(packets.length, 4);
+  assert.ok(packets.slice(0, 2).every(draw => colorIn(draw, [.25, .375, .5])));
+  assert.ok(packets.slice(2).every(draw => colorIn(draw, [.875, .625, .375])));
+});
+
+for (const node of [false, true]) for (const getter of [false, true])
+test(`WebGPU selects group bounds only on actual draws (node=${node}, getter=${getter})`, async t => {
+  const {mesh, geometry, material, renderer, scene, camera, device} = fixture(t, node ? T.MeshBasicNodeMaterial : T.MeshBasicMaterial);
+  if (node) material.colorNode = T.TSL.color(0xff0000);
+  mesh.material = [material];
+  const calls = [], progress = [];
+  let n = 0;
+  const groups = [{get materialIndex() { calls.push('slot'); return 0; },
+    get start() { calls.push('start'); return n++ % 2 * 3; }, get count() { calls.push('count'); return 3; }}];
+  if (getter) Object.defineProperty(geometry, 'groups', {get() { calls.push('groups'); return groups; }});
+  else geometry.groups = groups;
+  const projected = getter ? ['groups', 'slot'] : ['slot'];
+  await renderer.init();
+  await renderer.compileAsync(scene, camera, null, event => progress.push([event.loaded, event.total]));
+  assert.deepEqual(progress, [[1, 1]]);
+  assert.deepEqual(calls.splice(0), projected);
+  for (const count of [1, 0, 1]) {
+    mesh.count = count;
+    renderer.render(scene, camera);
+    assert.deepEqual(calls.splice(0), count ? [...projected, 'start', 'start', 'count'] : projected);
+  }
+  await drain(renderer);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(nativePackets(device).map(draw => draw.args[0]), [6, 6]);
+});
+
+test('compiling sparse fixed groups counts only visible material slots within the draw budget', async t => {
+  const {mesh, geometry, material, renderer, scene, camera} = fixture(t, T.MeshBasicMaterial, createWebGPURendererClass(T, {maxDraws: 2}));
+  const hidden = new T.MeshBasicMaterial({visible: false}), progress = [];
+  t.after(() => hidden.dispose());
+  mesh.material = [material, hidden];
+  geometry.addGroup(0, 3, 1); geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 1);
+  await renderer.init();
+  await renderer.compileAsync(scene, camera, null, event => progress.push([event.loaded, event.total]));
+  assert.deepEqual(progress, [[1, 1]]);
+});
+
+for (const getter of [false, true])
+test(`ordinary WebGPU draws project shared geometry groups once per material array (getter=${getter})`, async t => {
+  const {mesh, geometry, material, renderer, scene, camera, device} = fixture(t);
+  const a = new T.Mesh(geometry, [material]), b = new T.Mesh(geometry, [material]);
+  let reads = 0;
+  if (getter) Object.defineProperty(geometry, 'groups', {get() {
+    return [{start: reads++ % 2 * 3, count: 3, materialIndex: 0}];
+  }});
+  else {
+    geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 1);
+    b.material = [undefined, material];
+  }
+  await renderer.init();
+  renderer.info.autoReset = false;
+  renderer.render(scene, camera);
+  assert.equal(reads, 0, 'a single material never selects groups');
+  scene.add(a, b);
+  renderer.render(scene, camera);
+  assert.equal(reads, getter ? 2 : 0);
+  const frame = renderer._pending.at(-1).nodeFrame;
+  if (getter) assert.deepEqual(frame.draws.map(draw => draw.first), [0, 0, 3]);
+  else {
+    assert.equal(frame.draws.length, 0);
+    assert.deepEqual([mesh, a, b].map(o => frame.fixedGeometries.get(o).groups.map(g => g.start)), [[], [0], [3]]);
+    geometry.clearGroups();
+  }
+  assert.deepEqual([renderer.info.render.drawCalls, renderer.info.render.triangles], [4, 6]);
+  await drain(renderer);
+  assert.equal(reads, getter ? 2 : 0, 'queued preparation only sees the selected groups');
+  const draws = [...fixedPackets(device).map(packet => packet.draw), ...nativePackets(device)];
+  assert.deepEqual(draws.map(draw => [draw.args[2], draw.args[0]]), [[0, 6], [0, 6], [0, 3], [3, 3]]);
 });
 
 for (const Material of [T.MeshBasicNodeMaterial, T.MeshBasicMaterial])

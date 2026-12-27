@@ -326,16 +326,21 @@ function textureInspector(T,{
             !(arrayCube&&typeof T.CompressedTexture==='function'&&t instanceof T.CompressedTexture):
           typeof T.CompressedTexture!=='function'||!(t instanceof T.CompressedTexture)))
       fail('SOURCE','Expected a source compressed 2D, array or cube texture');
-    if(!Number.isSafeInteger(t.version)||t.version<(initialize?0:1)||!Number.isSafeInteger(t.source?.version)||
-        t.source.version<0||t.source.dataReady!==true)fail('NOT_READY','Set needsUpdate after providing ready compressed mips');
+    // r186 WebGPU starts with a default texel. A requested version allocates
+    // all levels before testing dataReady. Neither case consumes CPU blocks.
+    const nativeAllocation=nativeMedia&&!cube
+      ?t.version===0?'default':t.source?.dataReady===false?'unready':null:null;
+    const placeholder=nativeAllocation==='default';
+    if(!Number.isSafeInteger(t.version)||t.version<(initialize||placeholder?0:1)||!Number.isSafeInteger(t.source?.version)||
+        t.source.version<0||!nativeAllocation&&t.source.dataReady!==true)fail('NOT_READY','Set needsUpdate after providing ready compressed mips');
     if(cube&&(!Array.isArray(t.image)||t.image.length!==6))fail('SOURCE','Compressed cubes require six faces');
     const chains=cube?t.image.map(face=>face?.mipmaps):[t.mipmaps];
     if(chains.some(mips=>!Array.isArray(mips)))fail('MIPS','Expected compressed mip arrays');
-    if(chains.some(mips=>mips.length===0))fail('NOT_READY','Compressed mip data has not loaded');
-    const first=chains[0][0],image=cube?(t.image[0].image??t.image[0]):t.image;
-    const width=integer(image?.width??first?.width,1,maxDimension,'compressed width');
-    const height=integer(image?.height??first?.height,1,maxDimension,'compressed height');
-    const layers=cube?6:array?integer(t.image?.depth,1,maxLayers,'compressed layers'):1;
+    if(!nativeAllocation&&chains.some(mips=>mips.length===0))fail('NOT_READY','Compressed mip data has not loaded');
+    const first=nativeAllocation?null:chains[0][0],image=cube?(t.image[0].image??t.image[0]):t.image;
+    const width=placeholder?1:integer(image?.width??first?.width,1,maxDimension,'compressed width');
+    const height=placeholder?1:integer(image?.height??first?.height,1,maxDimension,'compressed height');
+    const layers=cube?6:array&&!placeholder?integer(t.image?.depth,1,maxLayers,'compressed layers'):1;
     if(layers>maxLayers||width*height*layers>maxPixels)fail('LIMIT','Compressed texture exceeds layer or pixel capacity');
     if(cube&&width!==height)fail('SOURCE','Compressed cube faces must be square');
     const profile=compressedFormats.get(t.format);
@@ -352,8 +357,8 @@ function textureInspector(T,{
     if(t.onUpdate!==null&&typeof t.onUpdate!=='function')fail('SOURCE','Invalid upload callback');
     if(![1,2,4,8].includes(t.unpackAlignment))fail('SOURCE','Invalid unpack alignment');
     if(!nativeMedia&&(!Array.isArray(t.updateRanges)||t.updateRanges.length))fail('RANGE','Compressed textures do not use pixel updateRanges');
-    const levels=chains[0].length,full=1+Math.floor(Math.log2(Math.max(width,height)));
-    if(levels>full||chains.some(mips=>mips.length!==levels))fail('MIPS','Invalid or inconsistent compressed mip count');
+    const levels=placeholder?1:chains[0].length||1,full=1+Math.floor(Math.log2(Math.max(width,height)));
+    if(levels>full||cube&&chains.some(mips=>mips.length!==levels))fail('MIPS','Invalid or inconsistent compressed mip count');
     const filter=filters.get(t.minFilter),mag=filters.get(t.magFilter);
     if(!filter||!mag||mag[2]||!wraps.has(t.wrapS)||!wraps.has(t.wrapT)||array&&!wraps.has(t.wrapR))
       fail('SAMPLER','Unsupported compressed texture sampling');
@@ -365,8 +370,14 @@ function textureInspector(T,{
       maxAnisotropy:mag[0]==='linear'&&t.minFilter===T.LinearMipmapLinearFilter?Math.max(anisotropy,minAnisotropy):1,
       ...(array?{addressModeW:wraps.get(t.wrapR)}:{})};
     let bytes=0;const uploads=[];
-    for(const [layer,mips] of chains.entries())for(const [level,mip] of mips.entries()){
+    for(const [layer,mips] of chains.entries())for(let level=0;level<levels;level++){
       const w=Math.max(1,width>>level),h=Math.max(1,height>>level);
+      const row=Math.ceil(w/blockWidth)*blockBytes,rowsPerImage=Math.ceil(h/blockHeight);
+      const depth=array?layers:1,size=row*rowsPerImage*depth;
+      if(size>maxTextureBytes-bytes)fail('LIMIT','Compressed mip residency exceeds byte capacity');
+      bytes+=size;
+      if(nativeAllocation)continue;
+      const mip=mips[level];
       if(mip?.width!==w||mip.height!==h)fail('MIPS','Compressed mip dimensions differ from their source extent');
       const data=mip.data;
       // Compression formats describe bytes, independently of the view's element
@@ -375,18 +386,16 @@ function textureInspector(T,{
       if(!ArrayBuffer.isView(data)||!fixedBuffer(data.buffer))
         fail('STORAGE','Expected fixed unshared compressed buffer views');
       try{new Uint8Array(data.buffer,0,0);}catch{fail('STORAGE','Compressed source blocks are detached');}
-      const row=Math.ceil(w/blockWidth)*blockBytes,rowsPerImage=Math.ceil(h/blockHeight);
       const bytesPerRow=family||nativeMedia?row:Math.ceil(row/t.unpackAlignment)*t.unpackAlignment;
-      const sliceBytes=bytesPerRow*rowsPerImage,depth=array?layers:1,size=row*rowsPerImage*depth;
+      const sliceBytes=bytesPerRow*rowsPerImage;
       const required=(rowsPerImage*depth-1)*bytesPerRow+row;
       if(family?data.byteLength!==size:data.byteLength<required||data.byteLength>sliceBytes*depth)
         fail('STORAGE','Compressed mip blocks do not exactly fill every layer');
-      if(size>maxTextureBytes-bytes)fail('LIMIT','Compressed mip residency exceeds byte capacity');
-      bytes+=size;uploads.push({image:mip,level,layer,depth,bytesPerRow,rowsPerImage,sliceBytes,
+      uploads.push({image:mip,level,layer,depth,bytesPerRow,rowsPerImage,sliceBytes,
         copyWidth:Math.ceil(w/blockWidth)*blockWidth,copyHeight:rowsPerImage*blockHeight});
     }
     let layerUpdates=null;
-    if(array){
+    if(array&&!nativeAllocation){
       if(!(t.layerUpdates instanceof Set)||t.layerUpdates.size>layers||typeof t.clearLayerUpdates!=='function')
         fail('RANGE','Expected a bounded compressed layerUpdates Set');
       layerUpdates=[...t.layerUpdates];for(const layer of layerUpdates)integer(layer,0,layers-1,'updated layer');
@@ -398,6 +407,7 @@ function textureInspector(T,{
     const swizzle=rgbBC1&&features.has('texture-component-swizzle')?'rgb1':undefined;
     const key=JSON.stringify(['compressed',t.format,width,height,layers,levels,format,viewFormat,viewDimension,sampler,family?null:nativeMedia?1:t.unpackAlignment]);
     return {source:t.source,width,height,layers,levels,cube,array,layered:array,volume:false,blockUploads:true,nativeUpload:nativeMedia,
+      nativeAllocation,
       compressed:family!==null,bytes,format,viewFormat,viewDimension,sampler,key,data:true,manual:true,rgbBC1,swizzle,
       uploads,images:uploads.map(u=>u.image),layerUpdates,sampleType:'float',blockWidth,blockHeight,blockBytes};
   }
@@ -599,13 +609,16 @@ function textureInspector(T,{
     // and cube sampling still require actual hardware filtering support.
     if(!filterable&&!integerLoad&&!(nativeMedia&&(norm16||!cube&&t.type===T.FloatType))&&(mag[0]==='linear'||filter[0]==='linear'||filter[1]==='linear'))
       fail('SAMPLER','Linear filtering of float32 textures needs the float32-filterable device feature');
-    const capturedImages=new WeakSet(),pendingImages=new WeakSet();let imagesPending=false;
+    const capturedImages=new WeakSet(),imageExtents=new WeakSet();let imagesPending=false;
     const unwrap=image=>{
       const capturedMedia=nativeMedia?mediaSnapshots?.get(image):null;
       if(capturedMedia?.image){image=capturedMedia.image;capturedImages.add(image);}
       const captured=imageSnapshots?.get(image);
-      if(captured){
-        if(captured===image){pendingImages.add(image);imagesPending=true;}
+      // A direct scene copy releases its DOM source after upload. Its frozen
+      // dimensions still describe the GPU image for samplers and GPU copies.
+      if(captured===null)imageExtents.add(image);
+      else if(captured){
+        if(captured===image){imageExtents.add(image);imagesPending=true;}
         image=captured;capturedImages.add(image);
       }
       if(!cube)return image;
@@ -685,7 +698,7 @@ function textureInspector(T,{
       const {image,level}=upload;
       if(!data){
         const bitmap=instance(image,'ImageBitmap');
-        if(!(video||bitmap||pendingImages.has(image)||instance(image,'HTMLImageElement')||instance(image,'HTMLCanvasElement')||instance(image,'OffscreenCanvas')||instance(image,'ImageData')))
+        if(!(video||bitmap||imageExtents.has(image)||instance(image,'HTMLImageElement')||instance(image,'HTMLCanvasElement')||instance(image,'OffscreenCanvas')||instance(image,'ImageData')))
           fail('SOURCE','Use decoded images, ImageBitmaps, canvases or ImageData');
         // WebGL consumes ImageBitmapLoader's straight-alpha decode as-is.
         // Only the actual bitmap level ignores the public flags. A private
@@ -1625,9 +1638,12 @@ export function createGpuThreeTextures(device,{
           }
         }
       }else if(!d.video||d.videoReady)for(const {image,level,layer,decodedBitmap} of d.uploads){
-        // A live video's synchronous source error (for example a cross-origin
-        // frame) must not poison later frames. GPU scope failures stay terminal.
-        const copy=d.nativeMedia&&instance(image,'HTMLVideoElement')?checked:native;
+        if(imageSnapshots?.get(image)===null)fail('NOT_READY','A resident image extent cannot supply a new upload');
+        // A live DOM source can synchronously refuse a copy. The next source
+        // remains usable. GPU scope failures stay terminal.
+        const liveSource=d.nativeMedia&&instance(image,'HTMLVideoElement')||d.nativeUpload&&
+          (instance(image,'HTMLImageElement')||instance(image,'HTMLCanvasElement')||instance(image,'OffscreenCanvas'));
+        const copy=liveSource?checked:native;
         copy(()=>{
           try {
             device.queue.copyExternalImageToTexture({source:image,flipY:!decodedBitmap&&d.flipY},
@@ -1687,14 +1703,14 @@ export function createGpuThreeTextures(device,{
   // initialize:true reserves ready storage for a version-zero source without
   // uploading its CPU bytes or mutating source versions. Built-in BatchedMesh
   // requests its first indirect upload inside onBeforeRender, after preparation.
-  function prepare(input,{initialize=false,copyFrom=null,copyOnly=false,element=null}={}){
+  function prepare(input,{initialize=false,copyFrom=null,copyOnly=false,element=null,writtenLayers=null}={}){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     const list=plans(input,{initialize});if(busy)fail('REENTRANT','Cannot prepare during a texture operation');busy=true;
     try{
       // Immutable sampled versions normally start from their captured CPU
       // pixels. A copied destination instead preserves its preceding GPU
       // content when detaching a shared allocation or applying a partial host
-      // update. This seed is issued once, before the existing uploader runs.
+      // update. Already uploaded scene layers are excluded from a late seed.
       let seed=null;
       if(copyFrom!==null){
         if(list.length!==1)fail('OPTIONS','A GPU seed requires exactly one sampled destination');
@@ -1707,6 +1723,8 @@ export function createGpuThreeTextures(device,{
           fail('COPY','Sampled GPU seeds require matching complete mip and layer storage');
         if(d.source===s.source&&d.key===s.key)fail('COPY','A sampled GPU seed requires independent storage');
       }else if(copyOnly)fail('OPTIONS','A copy-only initialization requires a GPU seed');
+      if(writtenLayers&&(!copyOnly||!seed.d.array||!(writtenLayers instanceof Set)))
+        fail('OPTIONS','Preserving uploaded layers requires a seeded array copy');
       validatePlans(list,!copyOnly);
       for(const {t,d} of list){
         let r=match(t,d),created=false;
@@ -1760,14 +1778,23 @@ export function createGpuThreeTextures(device,{
         // texels in the copy destination before flipping the whole image.
         if(seed&&created&&!copyOnly&&d.nativeAllocation==='html'&&d.flipY){
           element={...element,seed:seed.r.resource.texture};
-        }else if(seed&&created){
+        }else if(seed&&(created||writtenLayers)){
           const encoder=native(()=>device.createCommandEncoder({label:label+'/preserve-copy'}));
-          for(let level=0;level<d.levels;level++)native(()=>encoder.copyTextureToTexture(
-            {texture:seed.r.resource.texture,mipLevel:level,origin:[0,0,0]},
-            {texture:r.resource.texture,mipLevel:level,origin:[0,0,0]},
-            [Math.ceil(Math.max(1,d.width>>level)/(d.blockWidth??1))*(d.blockWidth??1),
-              Math.ceil(Math.max(1,d.height>>level)/(d.blockHeight??1))*(d.blockHeight??1),
-              d.volume?Math.max(1,d.layers>>level):d.layers]));
+          for(let level=0;level<d.levels;level++){
+            const depth=d.volume?Math.max(1,d.layers>>level):d.layers;
+            // Reserved array mips have no CPU upload above level zero.
+            const skip=level&&d.reservedMips?null:writtenLayers;
+            let start=0;
+            for(let end=skip?0:depth;end<=depth;end++){
+              if(end<depth&&!skip.has(end))continue;
+              if(end>start)native(()=>encoder.copyTextureToTexture(
+                {texture:seed.r.resource.texture,mipLevel:level,origin:[0,0,start]},
+                {texture:r.resource.texture,mipLevel:level,origin:[0,0,start]},
+                [Math.ceil(Math.max(1,d.width>>level)/(d.blockWidth??1))*(d.blockWidth??1),
+                  Math.ceil(Math.max(1,d.height>>level)/(d.blockHeight??1))*(d.blockHeight??1),end-start]));
+              start=end+1;
+            }
+          }
           native(()=>device.queue.submit([encoder.finish()]));
           if(copyOnly){r.resource.sourceVersion=t.source.version;r.version=t.version;}
         }

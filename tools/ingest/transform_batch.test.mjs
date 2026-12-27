@@ -391,6 +391,14 @@ test('generated shared Rust transform export matches pinned source with synchron
     assert.equal(api.diagnostics(sparse).repairedMatrixCells,3);
     edited((a,b)=>{b.children[4].position.z=-0;},[88,128,replyBytes]);
     edited((a,b)=>{b.children[3].scale.x=-0;},[56,0,0],[88,128,replyBytes]);
+    // The pivot changes its whole branch. Once cached, neither edits to a
+    // sibling nor edits below that parent need to send the pivot again.
+    const pivotBranch=[6*408,128,6*408];
+    edited(a=>{a.rotation.z=.25;a.pivot=a.position.clone().set(3,-2,1);},pivotBranch);
+    edited((a,b)=>{a.matrixWorld.elements[12]=73;b.children[2].position.y++;},[56,0,72]);
+    edited(a=>{a.matrixWorld.elements[13]=74;a.children[0].position.x++;},[88,128,replyBytes]);
+    assert.equal(api.diagnostics(sparse).repairedMatrixCells,5);
+    edited(a=>{a.pivot.y=-0;},pivotBranch);
     assert.equal(api.diagnostics(sparse).fallbackCalls,0);
     const short=new ArrayBuffer(64);
     new Uint8Array(short).fill(19);
@@ -423,6 +431,28 @@ test('generated shared Rust transform export matches pinned source with synchron
     assert.equal(api.diagnostics(x).rustIdentityBasisObjects,undefined);
   }
   if(compact){
+    for(const method of ['updateMatrixWorld','updateWorldMatrix']){
+      const start=transfers.length,n=128,seen=[[],[]];
+      const scenes=[segmentedTree(api,'Object3D',n),segmentedTree(reference,'Object3D',n)];
+      for(const [i,{root,before,barrier,after}] of scenes.entries()){
+        for(const node of before){
+          node.position.y=1;node.rotation.set(0,0,0);node.scale.set(1,1,1);
+        }
+        const update=barrier[method];
+        barrier[method]=function(...args){
+          seen[i].push(before.at(-1).matrixWorld.elements[12]);
+          root.matrixWorld.elements[12]=9;
+          after[0].position.x=3;
+          return update.apply(this,args);
+        };
+        updateSubtree(root,method);
+      }
+      same(scenes[0].root,scenes[1].root);
+      assert.deepEqual(seen,[[1+(n-1)/3],[1+(n-1)/3]]);
+      assert.equal(scenes[0].after[0].matrixWorld.elements[12],12);
+      assert.deepEqual(transfers.slice(start),[bases?[n*56,0,n*72]:[n*88,128,n*sharedBytes],[n*88,128,n*replyBytes]],method);
+      assert.equal(api.diagnostics(scenes[0].root).rustAutomaticObjects,2*n);
+    }
     const root=subtree(api),ref=subtree(reference);
     function advance(edit,...expectedTransfers){
       const start=transfers.length;

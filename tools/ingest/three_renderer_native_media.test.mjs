@@ -12,7 +12,7 @@ import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const N = T.TSL, Renderer = createWebGPURendererClass(T);
 function platform(t, {frames = true} = {}) {
-  const keys = ['HTMLVideoElement', 'VideoFrame', 'createImageBitmap'];
+  const keys = ['HTMLVideoElement', 'VideoFrame', 'HTMLCanvasElement', 'createImageBitmap'];
   const saved = new Map(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const owned = [];
   class VideoElement {
@@ -41,12 +41,16 @@ function platform(t, {frames = true} = {}) {
     clone() { return new VideoFrame(this); }
     close() { this.closeCalls++; this.closed = true; }
   }
+  class Canvas {
+    width = 4; height = 2; pixels = new Uint8Array(32).fill(17);
+  }
   Object.assign(globalThis, {HTMLVideoElement: VideoElement, VideoFrame: frames ? VideoFrame : undefined,
-    createImageBitmap() { assert.fail('Video must not pass through bitmap color conversion'); }});
+    HTMLCanvasElement: Canvas,
+    createImageBitmap() { assert.fail('Direct copies must not pass through bitmap color conversion'); }});
   t.after(() => { for (const [key, descriptor] of saved) {
     if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
   }});
-  return {VideoElement, VideoFrame, owned};
+  return {VideoElement, VideoFrame, Canvas, owned};
 }
 function fixture(t, hostOptions = {}, Material = T.MeshBasicNodeMaterial) {
   const host = platform(t, hostOptions), device = geometryDevice(), copies = [], textures = [], captures = [];
@@ -216,6 +220,75 @@ test('a paused video map retains its object UVs until the next frame publication
     .filter(x => x === left || x === right));
   assert.deepEqual(offsets, [[left], [right], [right], [left]]);
   assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17, 17, 91]);
+});
+
+for (const nodes of [false, true]) test(`first ${nodes ? 'node' : 'ordinary'} frame upload precedes after-render and can close the caller frame`, async t => {
+  const f = fixture(t, {}, nodes ? T.MeshBasicNodeMaterial : T.MeshBasicMaterial);
+  const {texture, frame} = frameTexture(t, f), events = [];
+  if (nodes) sample(f, texture); else f.material.map = texture;
+  f.object.onBeforeRender = () => events.push('before');
+  f.object.onAfterRender = () => events.push('after');
+  texture.onUpdate = function (value) {
+    assert.equal(value, texture); assert.equal(this, texture);
+    events.push(['upload', f.copies.length, f.copies[0]?.pixels[0]]);
+    frame.close();
+  };
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(events, ['before', ['upload', 1, 17], 'after']);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(events, ['before', ['upload', 1, 17], 'after', 'before', 'after']);
+  assert.equal(f.copies.length, 1); assert.equal(frame.closeCalls, 1);
+  assert.deepEqual(draws(f).map(draw => view(draw).texture.pixels[0]), [17, 17]);
+});
+
+test('a native canvas hook can repaint and resize after the real copy without changing queued draws', async t => {
+  const f = fixture(t, {}, T.MeshBasicMaterial), canvas = new f.host.Canvas();
+  const texture = f.material.map = new T.CanvasTexture(canvas), events = [];
+  texture.generateMipmaps = false; t.after(() => texture.dispose());
+  texture.onUpdate = () => {
+    events.push(f.copies.at(-1).pixels[0]);
+    canvas.width = 8; canvas.pixels = new Uint8Array(64).fill(93);
+  };
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(events, [17]); assert.equal(f.copies[0].source.source, canvas);
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(f.copies.length, 1);
+  texture.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(events, [17, 93]);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(draws(f).map(draw => view(draw).texture.pixels[0]), [17, 17, 93]);
+  assert.equal(f.renderer._getSampledTextureInputs().diagnostics.snapshotBytes, 0);
+});
+
+test('a refused native canvas copy leaves the same version retryable without calling its upload hook', async t => {
+  const f = fixture(t, {}, T.MeshBasicMaterial), canvas = new f.host.Canvas();
+  const texture = f.material.map = new T.CanvasTexture(canvas), uploads = [];
+  texture.generateMipmaps = false; texture.onUpdate = () => uploads.push(texture.version);
+  t.after(() => texture.dispose()); await f.renderer.init();
+  canvas.tainted = true;
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {name: 'SecurityError'});
+  assert.deepEqual(uploads, []); assert.equal(f.copies.length, 0);
+  assert.equal(f.renderer.info.memoryMap.has(texture), false);
+  canvas.tainted = false; canvas.pixels.fill(53);
+  f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
+  assert.deepEqual(uploads, [texture.version]); assert.equal(f.copies.length, 1);
+  assert.equal(view(draws(f)[0]).texture.pixels[0], 53);
+});
+
+test('first upload hook precedes the source disposal listener and publishes exactly once', async t => {
+  const f = fixture(t), {texture} = frameTexture(t, f), events = [];
+  sample(f, texture); await f.renderer.init();
+  texture.addEventListener('dispose', () => events.push('dispose'));
+  texture.onUpdate = () => { events.push('upload'); texture.dispose(); };
+  f.renderer.render(f.scene, f.camera); f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(events, ['upload', 'dispose']); assert.ok(f.renderer.info.memoryMap.has(texture));
+  await f.renderer.waitForGPU();
+  assert.equal(f.copies.length, 1); assert.equal(draws(f).length, 2);
+  texture.dispose(); assert.equal(f.renderer.info.memoryMap.has(texture), false);
 });
 
 test('queued VideoFrameTexture versions survive public close and never close or replace caller frames', async t => {
@@ -413,7 +486,7 @@ test(`HTML video with ${frames ? 'a narrower WebCodecs frame' : 'no WebCodecs'} 
   assert.ok(f.copies.every(copy => copy.source.source === texture.image));
   assert.ok(f.host.owned.every(frame => frame.closeCalls === 1));
   assert.equal(f.renderer._getSampledTextureInputs().diagnostics.snapshotBytes, 0);
-  assert.equal(callbacks.length, 0);
+  assert.deepEqual(callbacks, [texture, texture]);
   await f.renderer.waitForGPU();
   assert.deepEqual(callbacks, [texture, texture]);
   assert.deepEqual(draws(f).map(draw => uploaded(f, view(draw).texture).pixels[0]), [17, 17, 91]);
@@ -448,12 +521,13 @@ test('rejected capture rolls back owned frames without closing the application s
   assert.equal(frame.closeCalls, 0); assert.equal(f.host.owned[1].closeCalls, 1); assert.equal(owner.diagnostics.snapshotBytes, 0);
 });
 
-test('disposing a renderer retires the direct video copy without touching playback or publishing it', async t => {
+test('disposing a renderer retires the acknowledged video copy without touching playback or replaying the hook', async t => {
   const f = fixture(t, {frames: false}), texture = video(t, f); sample(f, texture); await f.renderer.init();
   let calls = 0; texture.onUpdate = () => calls++;
-  f.renderer.render(f.scene, f.camera); const idle = f.renderer.waitForGPU(); f.renderer.dispose();
+  f.renderer.render(f.scene, f.camera); assert.equal(calls, 1);
+  const idle = f.renderer.waitForGPU(); f.renderer.dispose();
   await assert.rejects(idle);
-  assert.equal(calls, 0); assert.equal(texture.image.cancellations, 0); assert.equal(f.copies.length, 1);
+  assert.equal(calls, 1); assert.equal(texture.image.cancellations, 0); assert.equal(f.copies.length, 1);
   assert.equal(f.copies[0].destination.texture.destroyed, true);
 });
 
