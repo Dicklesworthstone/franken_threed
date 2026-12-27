@@ -458,6 +458,85 @@ test(`ordinary ${Light.name} bundles reselect changed lights and retain independ
   assert.equal(changed[1].binding.nodeProgram, relit[1].binding.nodeProgram);
 });
 
+test('moving bundle objects pack contiguous matrix ranges without publishing edits in the preceding uniforms', t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshToonNodeMaterial());
+  f.scene.add(new T.DirectionalLight()); f.group.static = false;
+  let object;
+  Object.assign(f.renderer.info, {memoryMap: new Map(), createProgram() {}, createUniformBuffer(binding) {
+    if (binding.groupNode.name === 'object') object = binding;
+  }});
+  const capture = () => uniform(f.capture().draws[0], 'object');
+  const first = capture(), saved = first.slice();
+  const words = new Uint32Array(object.buffer.buffer);
+  const set = Uint8Array.prototype.set, copies = [];
+  t.mock.method(Uint8Array.prototype, 'set', function (bytes, ...args) {
+    if (this.byteLength === first.length) copies.push(bytes.byteLength);
+    return Reflect.apply(set, this, [bytes, ...args]);
+  });
+  words[0] = 0x7fc01234; // no update requested for the material
+  mesh.rotation.x = .25;
+  const moving = capture(), prior = moving.slice();
+  assert.deepEqual(moving.slice(0, 32), saved.slice(0, 32));
+  assert.notDeepEqual(moving, saved);
+  assert.deepEqual(copies, [32, first.length - 32]);
+  mesh.rotation.y = .5;
+  const next = capture();
+  assert.notDeepEqual(next, moving);
+  mesh.material.color.setRGB(.25, .5, .75); mesh.rotation.z = 1;
+  const recolored = capture();
+  assert.equal(new Float32Array(recolored.buffer)[0], .25);
+  mesh.rotation.x = 1;
+  assert.deepEqual(capture().slice(0, 32), recolored.slice(0, 32));
+  assert.deepEqual(first, saved); assert.deepEqual(moving, prior);
+});
+
+test('unchanged generated object uniforms do not publish unrequested CPU words on a full refresh', t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshBasicNodeMaterial());
+  mesh.material.colorNode = T.TSL.uniform(new T.Color(.25, .5, .75));
+  let object;
+  Object.assign(f.renderer.info, {memoryMap: new Map(), createProgram() {}, createUniformBuffer(binding) {
+    if (binding.groupNode.name === 'object') object = binding;
+  }});
+  const capture = () => uniform(f.capture().draws[0], 'object');
+  const first = capture(), saved = first.slice();
+  const update = t.mock.method(object, 'update');
+  const words = new Uint32Array(object.buffer.buffer);
+  words[0] = 0x7fc01234;
+  const unchanged = capture();
+  assert.equal(update.mock.calls.length, 1);
+  assert.equal(update.mock.calls[0].result, false);
+  assert.deepEqual(unchanged, saved);
+  assert.deepEqual(first, saved);
+});
+
+test('a shared group version change checks its uniforms without uploading unchanged CPU words', t => {
+  const f = fixture(t), material = new T.MeshBasicNodeMaterial();
+  const group = T.TSL.sharedUniformGroup('palette');
+  const color = T.TSL.uniform(new T.Vector4(1, 2, 3, 4)).setGroup(group);
+  material.fragmentNode = color;
+  f.mesh(material);
+  let binding;
+  Object.assign(f.renderer.info, {memoryMap: new Map(), createProgram() {}, createUniformBuffer(value) {
+    if (value.groupNode === group) binding = value;
+  }});
+  const capture = () => uniform(f.capture().draws[0], 'palette');
+  const first = capture(), saved = first.slice();
+  const update = t.mock.method(binding, 'update');
+  binding.buffer[0] = 15;
+  binding.addUpdateRange(0, 1);
+  group.needsUpdate = true;
+  const unchanged = capture();
+  assert.equal(update.mock.calls[0].result, false);
+  assert.deepEqual(unchanged, saved);
+  assert.deepEqual(binding.updateRanges, []);
+  color.value.x = 7; group.needsUpdate = true;
+  // A shared source builder can evaluate the changed uniform first.
+  assert.equal(binding.update(), true);
+  assert.equal(new Float32Array(capture().buffer)[0], 7);
+  assert.equal(update.mock.calls.at(-1).result, false);
+  assert.deepEqual(first, saved);
+});
+
 test('a versioned shared bundle uniform publishes only requested words and leaves earlier frames intact', t => {
   const f = fixture(t), material = new T.MeshBasicNodeMaterial();
   const group = T.TSL.sharedUniformGroup('palette');

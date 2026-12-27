@@ -566,6 +566,33 @@ test('callbacks acknowledge their final version, never their post-upload CPU edi
   assert.equal(d.writes.length,1);assert.equal(new Float32Array(gpu.vertexBuffer.data)[0],0);gpu.dispose();
 });
 
+for (const refresh of [false, true])
+test(`released storage keeps the version acknowledged after onUpload (refresh=${refresh})`,()=>{
+  const d=geometryDevice(),g=geometry(),o=geometry(),gl=glReplica();
+  const position=g.attributes.position, reference=o.attributes.position;
+  const gpu=refresh ? createGpuBufferGeometry(d,g) : null;
+  if(refresh)gl.update(reference,0);
+  for(const a of [position,reference]){
+    if(refresh){a.array[1]=17;a.addUpdateRange(1,1);a.needsUpdate=true;}
+    a.onUpload(function(){
+      this.needsUpdate=true;
+      if(refresh)structuredClone(this.array,{transfer:[this.array.buffer]});
+      else this.array=null;
+    });
+  }
+  const resident=gpu??createGpuBufferGeometry(d,g);
+  if(refresh)resident.update();
+  gl.update(reference,0);
+  gl.update(reference,0);resident.update();
+  assert.equal(position.version,gl.get(reference).version);
+  same(resident.vertexBuffer,gl.get(reference).buffer);
+  assert.equal(d.writes.length,refresh?2:1);
+  assert.throws(()=>createGpuBufferGeometry(geometryDevice(),g),{code:'GEOMETRY_GPU_STORAGE'});
+  position.needsUpdate=true;
+  assert.throws(()=>resident.update(),{code:'GEOMETRY_GPU_STORAGE'});
+  resident.dispose();
+});
+
 test('throwing update callback preserves writes, cleared ranges and unacknowledged version',()=>{
   const d=geometryDevice(),g=geometry(),o=geometry(),gl=glReplica(),gpu=createGpuBufferGeometry(d,g);gl.update(o.attributes.position,0);
   const failure=new Error('callback');
@@ -903,13 +930,19 @@ test('normalized/integer/half sources upload the GL float-attribute conversion; 
   color.normalized=false;color.needsUpdate=true;assert.throws(()=>gpu.update(),{code:'GEOMETRY_GPU_FORMAT'});
 });
 
-test('onUpload(disposeArray): released arrays stay drawable until a newer version needs data',()=>{
+for(const transfer of [false,true])
+test(`onUpload(disposeArray): released arrays stay drawable until a newer version needs data (transfer=${transfer})`,()=>{
   const d=geometryDevice(),g=geometry(),position=g.attributes.position;
-  position.onUpload(function(){this.array=null;});
+  position.onUpload(function(){
+    if(transfer)structuredClone(this.array,{transfer:[this.array.buffer]});
+    else this.array=null;
+  });
   const gpu=createGpuBufferGeometry(d,g);
-  assert.equal(position.array,null,'callback ran after the upload');
+  if(transfer)assert.equal(position.array.byteLength,0);
+  else assert.equal(position.array,null,'callback ran after the upload');
   gpu.update();gpu.update();
   assert.equal(bufferGeometrySnapshot(gpu,d).vertexCount,3);
+  assert.throws(()=>createGpuBufferGeometry(geometryDevice(),g),{code:'GEOMETRY_GPU_STORAGE'});
   position.needsUpdate=true;
   assert.throws(()=>gpu.update(),{code:'GEOMETRY_GPU_STORAGE'});
 });

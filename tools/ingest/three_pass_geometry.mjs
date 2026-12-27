@@ -1,6 +1,6 @@
 import {threeMorphTargets, bindThreeMorphTargets, linkThreeMorphTargets} from './three_program.mjs';
 import {linkDracoOcclusion} from './asset_gi_bake.mjs';
-import {notifyWebGLAttributeUpload} from './gpu_buffer_geometry.mjs';
+import {liveUploadArray, notifyWebGLAttributeUpload} from './gpu_buffer_geometry.mjs';
 
 /** Private geometry selectors for queued WebGL draws. The shared upload owner
  * supplies GPU-visible raw bytes; these views never read later CPU edits and
@@ -41,7 +41,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       fail('Queued geometry requires ordinary CPU attributes without upload hooks');
     // A released source can still have current bytes in this renderer.
     // capture validates the version before returning that retained image.
-    const array = data(owner, 'array') ?? (history.hasImage(owner) ? history.capture(owner) : null);
+    const array = liveUploadArray(data(owner, 'array')) ?? (history.hasImage(owner) ? history.capture(owner) : null);
     if (!ArrayBuffer.isView(array) || array instanceof DataView || Object.getPrototypeOf(array) !== array.constructor.prototype ||
         ['buffer', 'byteOffset', 'byteLength', 'length', 'constructor', 'slice', 'subarray'].some(key => Object.hasOwn(array, key)))
       fail('Queued geometry requires ordinary typed-array storage');
@@ -63,14 +63,20 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       isInstancedInterleavedBuffer: data(owner, 'isInstancedInterleavedBuffer') === true};
     return {source, owner, array, fields, count: selectedCount, key: JSON.stringify(fields)};
   }
+  function drawRange(source) {
+    const range = data(source, 'drawRange');
+    const start = data(range, 'start'), count = data(range, 'count');
+    if (!dataOnly(range) || !integer(start) || count !== Infinity && !integer(count)) fail('Invalid queued geometry draw range');
+    return {start, count};
+  }
   function inspect(source, maxValues, vertexUploads) {
     if (!(source instanceof three.BufferGeometry) || !dataOnly(source) ||
         data(source, 'addEventListener') !== three.EventDispatcher.prototype.addEventListener ||
         data(source, 'removeEventListener') !== three.EventDispatcher.prototype.removeEventListener)
       fail('Queued geometry requires ordinary resource lifecycle methods');
-    const attributes = data(source, 'attributes'), morphs = data(source, 'morphAttributes'), groups = data(source, 'groups'), range = data(source, 'drawRange');
+    const attributes = data(source, 'attributes'), morphs = data(source, 'morphAttributes'), groups = data(source, 'groups');
     if (!dataOnly(attributes) || !Array.isArray(groups) || Object.getPrototypeOf(groups) !== Array.prototype ||
-        !dataOnly(groups) || !dataOnly(range) || !dataOnly(morphs)) fail('Queued geometry requires ordinary selectors');
+        !dataOnly(groups) || !dataOnly(morphs)) fail('Queued geometry requires ordinary selectors');
     const morphAttributes = {}, morphEntries = [];
     for (const [name, list] of Object.entries(morphs)) {
       if (!Array.isArray(list) || Object.getPrototypeOf(list) !== Array.prototype || !dataOnly(list))
@@ -86,8 +92,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     if (values > maxValues) fail('Pending geometry selector capacity exceeded');
     const selected = Object.entries(attributes).map(([name, value]) => [name, attribute(value, vertexUploads)]);
     const index = data(source, 'index') == null ? null : attribute(data(source, 'index'));
-    const start = data(range, 'start'), count = data(range, 'count');
-    if (!integer(start) || count !== Infinity && !integer(count)) fail('Invalid queued geometry draw range');
+    const range = drawRange(source);
     const selectedGroups = groups.map(group => {
       if (!dataOnly(group) || !integer(data(group, 'start')) ||
           data(group, 'count') !== Infinity && !integer(data(group, 'count')) || !integer(data(group, 'materialIndex')))
@@ -100,7 +105,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     const morphWidth = (selected.find(([name]) => name === 'position')?.[1].count ?? 0) * morphStride;
     const morphBytes = Math.min(morphWidth, 8192) * Math.ceil(morphWidth / 8192) * morphCount * 16;
     if (!Number.isSafeInteger(morphBytes) || morphBytes > maxBytes) fail('Queued morph atlas capacity exceeded');
-    return {source, attributes: selected, index, all, values, vertexUploads, groups: selectedGroups, drawRange: {start, count},
+    return {source, attributes: selected, index, all, values, vertexUploads, groups: selectedGroups, drawRange: range,
       morphAttributes, morphEntries, morphBytes, morphTargetsRelative: data(source, 'morphTargetsRelative') === true,
       instanced: data(source, 'isInstancedBufferGeometry') === true, instanceCount: data(source, 'instanceCount')};
   }
@@ -254,7 +259,10 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     views.set(geometry, state); states.add(state); return state;
   }
   function captureVertex(owner, callbacks, accepted) {
-    if (accepted.has(owner)) return false;
+    // A later attribute's callback can change the version or replace the
+    // resident image in a nested render before another geometry uses it.
+    if (accepted.has(owner) && history.isCurrent(owner) &&
+        history.imageRevision(owner, accepted.get(owner)) !== undefined) return false;
     // An earlier onUpload can install a new instanceColor, including its
     // own release callback. Guard the function selected at projection time.
     const callback = data(owner, 'onUploadCallback');
@@ -271,6 +279,10 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     return invoked;
   }
   function captureVertices(shape, accepted) {
+    // WebGLObjects visits each geometry once. Different geometries can
+    // share a buffer, and the final upload feeds all their draws.
+    if (shape.verticesCaptured) return false;
+    shape.verticesCaptured = true;
     sourceRecord(shape.source);
     let invoked = false;
     for (const [, {owner}] of shape.attributes)
@@ -302,8 +314,9 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
           if (array && view.array !== array) { view.array = array; view.needsUpdate = true; }
         }
       },
-      safe() {
-        return [...shape.all, ...shape.morphEntries].every(({owner, fields}) => data(owner, 'onUploadCallback') ===
+      safe(capturedVertices) {
+        const guarded = capturedVertices ? (shape.index ? [shape.index] : []) : shape.all;
+        return [...guarded, ...shape.morphEntries].every(({owner, fields}) => data(owner, 'onUploadCallback') ===
           (shape.vertexUploads?.get(owner) ?? (fields.interleaved ? three.InterleavedBuffer.prototype : three.BufferAttribute.prototype).onUploadCallback)) &&
           shape.morphEntries.every(({source, fields}) => {
             const prototype = fields.interleaved ? three.InterleavedBufferAttribute.prototype :
@@ -323,7 +336,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       },
     };
   }
-  return {inspect, validate, capture, captureVertex, captureVertices, edgePlan, wireframeGeometry,
+  return {inspect, validate, capture, captureVertex, captureVertices, drawRange, edgePlan, wireframeGeometry,
     live(source, previous) {
       const state = sources.get(source)?.state;
       if (!state || state.closed) return source;

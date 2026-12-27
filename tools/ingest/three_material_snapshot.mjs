@@ -193,12 +193,16 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   if (excludedRoots) claim(excludedRoots.size);
   if (excludedObjects) claim(excludedObjects.size);
   let selection, vertexUploads;
-  const ordinaryUpload = (owner, prototype, vertex = true) => {
+  const ordinaryUpload = (owner, prototype, vertexSource) => {
     const callback = data(owner, 'onUploadCallback');
     if (callback === prototype.onUploadCallback) return true;
     // Only ordinary WebGL render captures own synchronous vertex and instance
     // uploads. Required passes, index buffers and morph textures keep their guards.
-    if (!copyMaterialValues || !vertex || typeof callback !== 'function') return false;
+    if (!copyMaterialValues || !vertexSource || typeof callback !== 'function') return false;
+    // The private stream already owns this render's image. Installing or
+    // replacing a hook on its source belongs to a later upload.
+    const frame = selection?.instanceFrame;
+    if (frame?.geometryView(vertexSource) || frame?.objects.has(vertexSource)) return true;
     if (!selection) (vertexUploads ??= new Map()).set(owner, callback);
     return vertexUploads?.get(owner) === callback;
   };
@@ -217,7 +221,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
       if (!(attribute instanceof three.InstancedBufferAttribute) || !dataOnly(attribute) ||
           data(attribute, 'itemSize') !== width || data(attribute, 'normalized') !== false || data(attribute, 'meshPerAttribute') !== 1 ||
           data(attribute, 'isStorageInstancedBufferAttribute') ||
-          !ordinaryUpload(attribute, three.BufferAttribute.prototype) ||
+          !ordinaryUpload(attribute, three.BufferAttribute.prototype, object) ||
           data(attribute, 'clearUpdateRanges') !== three.BufferAttribute.prototype.clearUpdateRanges) return false;
       const array = data(attribute, 'array'), capacity = data(attribute, 'count'), version = data(attribute, 'version');
       if (!Number.isSafeInteger(capacity) || capacity < count ||
@@ -283,7 +287,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
       if (interleaved === accessor) return false;
       const owner = interleaved ? data(attribute, 'data') : attribute;
       const prototype = interleaved ? three.InterleavedBuffer?.prototype : three.BufferAttribute?.prototype;
-      if (!owner || owner === accessor || !prototype || !ordinaryUpload(owner, prototype, i < vertices)) return false;
+      if (!owner || owner === accessor || !prototype || !ordinaryUpload(owner, prototype, i < vertices ? geometry : null)) return false;
     }
     return true;
   };
@@ -391,7 +395,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     // Once the packet owns hierarchy/visibility, later ordinary level edits
     // belong to the next render and cannot retarget accepted passes.
     if (allowLod && !selection?.instanceFrame && !ordinaryLods()) return false;
-    if (selection?.instanceFrame?.geometrySafe?.() === false || selection?.instanceFrame?.deformationSafe?.() === false) return false;
+    if (selection?.instanceFrame?.geometrySafe?.(copyMaterialValues) === false || selection?.instanceFrame?.deformationSafe?.() === false) return false;
     const perspective = data(camera, 'isPerspectiveCamera') === true;
     if (!camera || !ordinaryObject(camera) || data(camera, 'isArrayCamera') || data(camera, 'isMultiViewCamera') ||
         !perspective && data(camera, 'isOrthographicCamera') !== true || data(camera, 'children')?.length !== 0) return false;

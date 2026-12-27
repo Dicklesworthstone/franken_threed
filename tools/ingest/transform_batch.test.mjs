@@ -348,9 +348,12 @@ test('generated shared Rust transform export matches pinned source with synchron
   assert.equal(api.diagnostics(scene).rustWasmCalls,4);
   assert.equal(api.diagnostics(scene).rustObjects,8008);
   assert.equal(api.diagnostics(scene).rustAutomaticObjects,compact?8008:undefined);
-  actual.children[20].matrix.elements[1]=NaN;
+  const local=actual.children[20].matrix.elements,world=actual.children[20].matrixWorld.elements;
+  assert.notEqual(local,world);
+  local[1]=NaN;world[15]=-0;
+  assert.equal(local[15],1);
   scene.updateMatrixWorld();refScene.updateMatrixWorld();same(scene,refScene);
-  assert.equal(transfers.length,4);assert.equal(api.diagnostics(scene).repairedMatrixCells,1);
+  assert.equal(transfers.length,4);assert.equal(api.diagnostics(scene).repairedMatrixCells,2);
   if(bases){
     assert.equal(api.diagnostics(scene).rustIdentityBasisObjects,8008);
     const sparse=new api.Scene(),oracle=new reference.Scene();
@@ -379,6 +382,13 @@ test('generated shared Rust transform export matches pinned source with synchron
     assert.equal(api.diagnostics(sparse).rustParentRows,1);
     // The second parent's packet index is now zero, not its preorder slot.
     edited((a,b)=>{b.position.set(0,0,0);},[6*56,0,6*72]);
+    // The translated and identity parents now have different cached layouts.
+    // Neither public matrix edit may become a child's inherited transform.
+    edited((a,b)=>{
+      a.matrix.elements[12]=41;b.matrixWorld.elements[12]=42;
+      pair(a,b);
+    },[3*408,128,3*408]);
+    assert.equal(api.diagnostics(sparse).repairedMatrixCells,3);
     edited((a,b)=>{b.children[4].position.z=-0;},[88,128,replyBytes]);
     edited((a,b)=>{b.children[3].scale.x=-0;},[56,0,0],[88,128,replyBytes]);
     assert.equal(api.diagnostics(sparse).fallbackCalls,0);
@@ -672,6 +682,26 @@ test('an equal-pose child replacement repairs only the new public matrices',()=>
   assert.equal(removed.matrix.elements[0],71);
   assert.equal(removed.matrixWorld.elements[7],-77);
   assert.equal(removed.matrixWorldNeedsUpdate,true);
+});
+
+test('static reuse repairs every local and world cell independently and clears the repair flags',()=>{
+  const {api}=native,actual=group(api),expected=group(reference);
+  const advance=()=>{actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);};
+  advance();
+  for(let i=0;i<16;i++){
+    for(const root of [actual,expected]){
+      const a=root.children[0],b=root.children[1];
+      a.matrix.elements[i]=i===3?-0:NaN;
+      b.matrixWorld.elements[15-i]=i===0?NaN:42;
+      a.matrixWorldNeedsUpdate=true;
+    }
+    advance();
+    assert.equal(api.diagnostics(actual).repairedMatrixCells,(i+1)*2);
+    advance();
+    assert.equal(api.diagnostics(actual).repairedMatrixCells,(i+1)*2);
+  }
+  assert.equal(api.diagnostics(actual).wasmCalls,1);
+  assert.equal(api.diagnostics(actual).reusedCalls,32);
 });
 
 test('static transform reuse checks signed zeros, parent matrices, topology and public write guards',()=>{

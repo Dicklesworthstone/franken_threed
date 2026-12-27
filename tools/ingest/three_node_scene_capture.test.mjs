@@ -251,11 +251,14 @@ test('private native backgrounds precede scene draws independently of sorting, l
     const background = new THREE.Mesh(new THREE.PlaneGeometry(), material);
     background.visible = false; background.layers.set(4); background.renderOrder = 100;
     background.position.x = 100; // projection traversal would also cull it
+    background.modelViewMatrix.elements[12] = 23;
+    background.normalMatrix.elements[0] = 17;
     material.colorNode = N.uniform(.25).onObjectUpdate(frame => {
       assert.equal(frame.scene, f.scene); assert.equal(frame.camera, f.camera);
       assert.equal(frame.object, background); assert.equal(frame.material, material);
-      assert.equal(frame.object.modelViewMatrix.elements[12], 100);
-      assert.equal(frame.object.modelViewMatrix.elements[14], -5);
+      assert.equal(frame.object.matrixWorld.elements[12], 100);
+      assert.equal(frame.object.modelViewMatrix.elements[12], 23);
+      assert.equal(frame.object.normalMatrix.elements[0], 17);
       seen.push(frame.object); return .25;
     });
     const children = f.scene.children.slice();
@@ -297,6 +300,8 @@ test('native draws capture source identities, matrices, frame context and indepe
   m.colorNode = tint;
   const a = f.mesh(m), b = f.mesh(m); a.userData.tint = new THREE.Color(.125, .25, .375);
   b.userData.tint = new THREE.Color(.625, .75, .875); a.position.x = -.5; b.position.x = .5; b.scale.x = -1;
+  a.modelViewMatrix.elements[14] = 27;
+  b.normalMatrix.elements[0] = 13;
   const captured = f.capture();
   assert.equal(captured.bindings.length, 2); assert.equal(captured.draws.length, 2); assert.equal(after, 2);
   assert.equal(f.camera.coordinateSystem, THREE.WebGPUCoordinateSystem);
@@ -304,7 +309,8 @@ test('native draws capture source identities, matrices, frame context and indepe
   assert.ok(floats(captured.draws[0].nodeUniforms).includes(.125));
   assert.ok(floats(captured.draws[1].nodeUniforms).includes(.875));
   assert.equal(captured.draws[1].frontFaceCW, true); assert.equal(captured.draws[0].nodeRangeCaptured, true);
-  assert.equal(a.modelViewMatrix.elements[14], -5); assert.equal(a.modelViewMatrix.elements[12], -.5);
+  assert.equal(a.matrixWorld.elements[12], -.5); assert.equal(f.camera.matrixWorldInverse.elements[14], -5);
+  assert.equal(a.modelViewMatrix.elements[14], 27); assert.equal(b.normalMatrix.elements[0], 13);
   assert.equal(captured.bytes, captured.draws.reduce((sum, draw) => sum + draw.nodeUniforms.reduce((n, bytes) => n + bytes.byteLength, 0), 0));
   for (const [index, context] of seen.entries()) assert.deepEqual(context, {object: [a, b][index], material: m,
     camera: f.camera, scene: f.scene, renderer: f.renderer, frameId: 7, renderId: 3, time: 1.25, deltaTime: .125});
@@ -403,6 +409,38 @@ test('native opaque sorting uses depth before object id, with source group and t
   assert.deepEqual(f.capture().draws.map(draw => draw.object), [ordered, nearOpaque, farOpaque, farTransparent, nearTransparent]);
   f.renderer.sortObjects = false;
   assert.deepEqual(f.capture().draws.map(draw => draw.object), [farOpaque, nearOpaque, ordered, nearTransparent, farTransparent]);
+});
+test('unsorted projection restores sibling order and group state after nested and hidden branches', t => {
+  const f = rig(t), seen = [], material = f.material();
+  f.renderer.sortObjects = false;
+  material.colorNode = N.uniform(.5).onObjectUpdate(({object}) => { seen.push(object.id); return .5; });
+  const group = (parent, order) => {
+    const g = new THREE.Group(); g.renderOrder = order; parent.add(g); return g;
+  };
+  const outer = group(f.scene, 4), first = f.mesh(material, outer);
+  const nested = group(outer, -2), second = f.mesh(material, nested);
+  const hidden = group(outer, 9); hidden.visible = false;
+  const skipped = f.mesh(material, hidden);
+  const masked = group(outer, 8); masked.layers.set(1);
+  const third = f.mesh(material, masked), fourth = f.mesh(material, outer), last = f.mesh(material);
+  const capture = f.capture();
+  const expected = [[first.id, 4], [second.id, -2], [third.id, 4], [fourth.id, 4], [last.id, 0]];
+  assert.equal(capture.visibility.get(skipped), false);
+  assert.deepEqual(capture.draws.map(draw => [draw.object.id, draw.groupOrder]), expected);
+  assert.deepEqual(seen, expected.map(([id]) => id));
+});
+test('inactive bundle siblings stay excluded from fixed draws on record and replay', t => {
+  const f = rig(t), group = new THREE.BundleGroup(); f.scene.add(group);
+  const hidden = f.mesh(undefined, group), shown = f.mesh(undefined, group);
+  hidden.visible = false;
+  for (const replay of [false, true]) {
+    const frame = f.capture({bundles: f.bundles});
+    assert.deepEqual(frame.draws.map(draw => draw.object.id), [shown.id]);
+    for (const child of [hidden, shown]) {
+      assert.ok(frame.objects.has(child) && frame.bundleObjects.has(child));
+      assert.equal(frame.excludedObjects.has(child), child === hidden || replay);
+    }
+  }
 });
 test('transparent native DoubleSide draws preserve source side order, identities and per-draw updates', t => {
   const f = rig(t), material = f.material(), seen = [];

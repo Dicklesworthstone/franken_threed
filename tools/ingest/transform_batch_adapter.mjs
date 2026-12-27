@@ -96,7 +96,7 @@ function rustKernel(record){
     }
     return rustIdentityBases(inputs.subarray(0,count*7),inputs.buffer);
   }
-  function runAutomatic({state,parent,count},rows=null,parentIndex=null){
+  function runAutomatic({state,parent,count,entries},rows=null,parentIndex=null){
     if(count>record.maxIterations)throw new Error('TRANSFORM_BATCH_BUDGET');
     // Both matrices are overwritten. Send only TRS and the preorder parent,
     // then restore the same cache slots used for sparse updates and repair.
@@ -127,7 +127,10 @@ function rustKernel(record){
     if(result.length!==count*stride)
       throw new Error('TRANSFORM_BATCH_WASM_OUTPUT');
     for(let i=0;i<count;i++){
-      const base=rows?rows[i].offset:i*record.stride,to=base+13;
+      const row=(rows??entries)[i],base=row.offset,to=base+13;
+      // A nine-cell reply certifies bit-identical local and world matrices.
+      // Share only the private cache. Sparse edits can mix both layouts.
+      row.worldOffset=stride===9?to:to+16;
       if(!into){
         for(let j=0;j<32;j++)state[to+j]=result[i*32+j];
         continue;
@@ -140,8 +143,7 @@ function rustKernel(record){
         state[to+4*c+3]=0;state[to+12+c]=state[base+3+c];
       }
       state[to+15]=1;
-      const world=stride===9?state:result,start=stride===9?to:from+9;
-      for(let j=0;j<16;j++)state[to+16+j]=world[start+j];
+      if(stride!==9)for(let j=0;j<16;j++)state[to+16+j]=result[from+9+j];
     }
     return basisOnly;
   }
@@ -152,13 +154,13 @@ function rustKernel(record){
     const rows=[],indices=new WeakMapType(),owner={reuse:true};
     const add=node=>{apply(mapSet,indices,[node,rows.length]);rows[rows.length]=node;};
     const ancestor=node=>node.parent<0?owner:entries[node.parent];
-    const world=node=>node===owner?parent:state.subarray(node.offset+29,node.offset+45);
+    const world=node=>node===owner?parent:state.subarray(node.worldOffset,node.worldOffset+16);
     // Unchanged parents supply their cached world, even when a public edit
     // will need repair. Equal worlds can share the external argument without
     // merging source objects, dirty flags or their published matrices.
     let base,external;
     function matchesExternal(node){
-      const source=node===owner?parent:state,offset=node===owner?0:node.offset+29;
+      const source=node===owner?parent:state,offset=node===owner?0:node.worldOffset;
       for(let j=0;j<16;j++)if(!sameNumber(source[offset+j],external[j]))return false;
       return true;
     }
@@ -292,8 +294,8 @@ function hierarchy(record,owner,children,methodName,start,end,partial,prepare,me
     const descendants=data(child,'children');
     if(!apply(weakHas,arrays,[descendants]))return stop();
     const row=used++,descendantCount=data(descendants,'length');
-    if(row===entries.length)entries[row]={child,parent:frame.parent,reuse:false,
-      elements:null,worldElements:null,localWrite:false,worldWrite:false,dirtyWrite:false,offset:0};
+    if(row===entries.length)entries[row]={child,parent:frame.parent,reuse:false,localRepairs:0,worldRepairs:0,
+      elements:null,worldElements:null,localWrite:false,worldWrite:false,dirtyWrite:false,offset:0,worldOffset:0};
     else{entries[row].child=child;entries[row].parent=frame.parent;}
     if(prepare && !prepare(entries[row],row,entries))return stop();
     // Source traversal is pre-order, with each child's local force inherited
@@ -324,7 +326,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   let state=partial?[]:null;
   let workspace,canReuse=false,changed=0;
   let allAutomatic=!partial,pivotFree=true;
-  const match={unchanged:false};
+  const match={unchanged:false,state:null,mask:0};
   function prepare(entry,i,entries){
     const child=entry.child;
     const automatic=data(child,'matrixAutoUpdate'),worldAutomatic=data(child,'matrixWorldAutoUpdate'),dirty=own(child,'matrixWorldNeedsUpdate');
@@ -334,13 +336,6 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     const update=automatic || dirty.value || inheritedForce,worldWrite=update && worldAutomatic;
     if(update && !dirty.writable)return null;
     if(automatic && !method(child,'updateMatrix',objectClass.updateMatrix,nodeKinds,methods))return null;
-    const matrix=data(child,'matrix'),world=data(child,'matrixWorld');
-    const elements=matrixNumericElements(matrix,automatic),worldElements=matrixNumericElements(world,worldWrite);
-    if(!elements || !worldElements || elements===worldElements ||
-      apply(setHas,references,[elements]) || apply(setHas,references,[worldElements]))return null;
-    if(automatic && !method(matrix,'compose',matrixClass.compose,matrixKinds,methods))return null;
-    if(worldWrite && !method(world,'multiplyMatrices',matrixClass.multiplyMatrices,matrixKinds,methods))return null;
-    apply(setAdd,references,[elements]);apply(setAdd,references,[worldElements]);
     const offset=i*record.stride;
     if(partial)for(let j=0;j<record.stride;j++)state[offset+j]=0;
     state[offset]=automatic?1:0;state[offset+1]=worldAutomatic?1:0;state[offset+2]=dirty.value?1:0;
@@ -368,6 +363,20 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
         apply(setAdd,references,[d.value]);
       }
     }
+    // Only unchanged rows can reuse the last private matrices. Detect edits
+    // while checking writability, but publish nothing until the batch succeeds.
+    const matrix=data(child,'matrix'),world=data(child,'matrixWorld');
+    const check=match.unchanged?match:null;
+    if(check)check.state=state;
+    const elements=matrixNumericElements(matrix,automatic,check,offset+13);
+    if(check)entry.localRepairs=check.mask;
+    const worldElements=matrixNumericElements(world,worldWrite,check,entry.worldOffset);
+    if(check)entry.worldRepairs=check.mask;
+    if(!elements || !worldElements || elements===worldElements ||
+      apply(setHas,references,[elements]) || apply(setHas,references,[worldElements]))return null;
+    if(automatic && !method(matrix,'compose',matrixClass.compose,matrixKinds,methods))return null;
+    if(worldWrite && !method(world,'multiplyMatrices',matrixClass.multiplyMatrices,matrixKinds,methods))return null;
+    apply(setAdd,references,[elements]);apply(setAdd,references,[worldElements]);
     // compose and multiply each replace the entire destination before the
     // kernel reads it. Manual matrices alone can supply incoming values.
     if(!automatic && worldWrite)for(let j=0;j<16;j++)state[offset+13+j]=elements[j];
@@ -484,20 +493,17 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     // Never keep the scene or its public arrays alive through the dispatch.
     entry.child=entry.elements=entry.worldElements=null;
     if(prepared.sparse && entry.reuse){
-      // Public element arrays remain authoritative and may have been edited
-      // since the preceding call. The source overwrites both in an automatic
-      // update. Repair changed cells; an ordinary matching cell needs no write.
-      for(let j=0;j<16;j++){
-        const local=prepared.state[offset+13+j],world=prepared.state[offset+29+j];
-        if(!sameNumber(elements[j],local)){elements[j]=local;repaired++;}
-        if(!sameNumber(worldElements[j],world)){worldElements[j]=world;repaired++;}
+      if(entry.localRepairs || entry.worldRepairs)for(let j=0;j<16;j++){
+        if(entry.localRepairs & (1<<j)){elements[j]=prepared.state[offset+13+j];repaired++;}
+        if(entry.worldRepairs & (1<<j)){worldElements[j]=prepared.state[entry.worldOffset+j];repaired++;}
       }
       if(child.matrixWorldNeedsUpdate)child.matrixWorldNeedsUpdate=false;
       continue;
     }
+    if(!compact)entry.worldOffset=offset+29;
     if(entry.localWrite)for(let j=0;j<16;j++)elements[j]=prepared.state[offset+13+j];
     if(entry.worldWrite)for(let row=0;row<4;row++)for(let column=0;column<4;column++){
-      const j=row+column*4;worldElements[j]=prepared.state[offset+29+j];
+      const j=row+column*4;worldElements[j]=prepared.state[entry.worldOffset+j];
     }
     if(entry.dirtyWrite)child.matrixWorldNeedsUpdate=false;
   }

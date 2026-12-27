@@ -1,70 +1,4 @@
-import {firstChangedWord} from './gpu_buffer_geometry.mjs';
-
-// Tiny 4x-unrolled Wasm simd128 zero-byte verifier over a reusable 256 KiB
-// L2-resident scratch window. Lazily compiled with safe fallback to JS int32
-// when WebAssembly SIMD is unavailable or disallowed.
-let simdZeroVerifier;
-function getSimdZeroVerifier() {
-  if (simdZeroVerifier !== undefined) return simdZeroVerifier;
-  simdZeroVerifier = null;
-  try {
-    const body = [
-      0x01, 0x01, 0x7b,
-      0x03, 0x40,
-      0x20, 0x00, 0x20, 0x01, 0x49,
-      0x04, 0x40,
-      0x20, 0x02,
-      0x20, 0x00, 0xfd, 0x00, 0x02, 0x00,
-      0x20, 0x00, 0xfd, 0x00, 0x02, 0x10,
-      0xfd, 0x50,
-      0x20, 0x00, 0xfd, 0x00, 0x02, 0x20,
-      0x20, 0x00, 0xfd, 0x00, 0x02, 0x30,
-      0xfd, 0x50, 0xfd, 0x50, 0xfd, 0x50,
-      0x21, 0x02,
-      0x20, 0x00, 0x41, 0xc0, 0x00, 0x6a, 0x21, 0x00,
-      0x0c, 0x01,
-      0x0b, 0x0b,
-      0x20, 0x02, 0xfd, 0x53,
-      0x0b,
-    ];
-    const codeSec = [0x01, body.length, ...body];
-    const bytes = new Uint8Array([
-      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-      0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
-      0x02, 0x08, 0x01, 0x01, 0x65, 0x01, 0x6d, 0x02, 0x00, 0x04,
-      0x03, 0x02, 0x01, 0x00,
-      0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
-      0x0a, codeSec.length, ...codeSec,
-    ]);
-    const memory = new WebAssembly.Memory({initial: 4});
-    const anyNonZero = new WebAssembly.Instance(new WebAssembly.Module(bytes), {e: {m: memory}}).exports.f;
-    const scratch = new Uint8Array(memory.buffer);
-    const chunkWords = scratch.byteLength / 4;
-    // Only the old image is known to be zero from first onwards. Work
-    // backwards so growth at first cannot discard a proven zero suffix.
-    simdZeroVerifier = (buffer, byteOffset, first, end) => {
-      while (end - first >= 16) {
-        const count = Math.min(chunkWords, end - first) & ~15;
-        const start = end - count;
-        scratch.set(new Uint8Array(buffer, byteOffset + start * 4, count * 4));
-        if (anyNonZero(0, count * 4)) {
-          // Locate the last nonzero 64-byte block in this copy. Leave
-          // that block and any unaligned prefix to the raw comparison.
-          let lo = 0, hi = count;
-          while (hi - lo > 16) {
-            const mid = ((lo + hi) >>> 1) & ~15;
-            if (anyNonZero(mid * 4, hi * 4)) lo = mid;
-            else hi = mid;
-          }
-          return start + hi;
-        }
-        end = start;
-      }
-      return end;
-    };
-  } catch { simdZeroVerifier = null; }
-  return simdZeroVerifier;
-}
+import {firstChangedWord, liveUploadArray} from './gpu_buffer_geometry.mjs';
 
 /** One WebGL upload history per public renderer, shared by its scene
  * bridges and queued pass captures. A new destination must not turn an
@@ -112,7 +46,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
   function validateOne(attribute) {
     if (untrackedAttributes.has(attribute)) fail('This instance stream retains an independent live upload history');
     const array = attribute.array, previous = histories.get(attribute);
-    if (array == null && previous && Number.isSafeInteger(attribute.version) && attribute.version >= 0 && previous.version >= attribute.version) return;
+    if (liveUploadArray(array) == null && previous && Number.isSafeInteger(attribute.version) && attribute.version >= 0 && previous.version >= attribute.version) return;
     if (!(geometry ? types.has(array?.constructor) : array instanceof Float32Array) || !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable ||
         !Number.isSafeInteger(attribute.version) || attribute.version < 0) fail('Expected fixed attribute storage and an upload version');
     if (array.buffer.detached === true) fail('Detached instance storage');
@@ -138,7 +72,7 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     for (const attribute of new Set(attributes)) {
       if (untrackedAttributes.has(attribute)) fail('This instance stream retains an independent live upload history');
       const array = attribute.array, previous = histories.get(attribute);
-      if (array == null && previous && Number.isSafeInteger(attribute.version) && attribute.version >= 0 && previous.version >= attribute.version) continue;
+      if (liveUploadArray(array) == null && previous && Number.isSafeInteger(attribute.version) && attribute.version >= 0 && previous.version >= attribute.version) continue;
       if (!(geometry ? types.has(array?.constructor) : array instanceof Float32Array) || !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable ||
           !Number.isSafeInteger(attribute.version) || attribute.version < 0) fail('Expected fixed attribute storage and an upload version');
       if (array.buffer.detached === true) fail('Detached instance storage');
@@ -172,11 +106,11 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
     }
     return scratchWords;
   }
-  function computeZeroTailFrom(words, limit = words.length) {
+  function computeZeroTailFrom(words, limit = words.length, first = 0) {
     let e = limit;
-    while (e >= 8 && (words[e - 1] | words[e - 2] | words[e - 3] | words[e - 4] |
+    while (e >= first + 8 && (words[e - 1] | words[e - 2] | words[e - 3] | words[e - 4] |
       words[e - 5] | words[e - 6] | words[e - 7] | words[e - 8]) === 0) e -= 8;
-    while (e > 0 && words[e - 1] === 0) e--;
+    while (e > first && words[e - 1] === 0) e--;
     return e;
   }
   function result(state, writeSpan) {
@@ -192,11 +126,10 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
       priorZero = computeZeroTailFrom(prior);
       zeroTailFrom.set(image, priorZero);
     }
-    let start = 0, end = next.length;
-    if (priorZero + 1024 <= end) {
-      const verifyZero = getSimdZeroVerifier();
-      if (verifyZero) end = verifyZero(source.buffer, source.byteOffset, priorZero, end);
-    }
+    // Only the accepted image is known to be zero beyond priorZero.
+    // Check the live words in place, then compare both images where the
+    // surface may have shrunk. A negative zero is a real edit.
+    let start = 0, end = computeZeroTailFrom(next, next.length, priorZero);
     while (end >= start + 8 && ((next[end - 1] ^ prior[end - 1]) | (next[end - 2] ^ prior[end - 2]) |
       (next[end - 3] ^ prior[end - 3]) | (next[end - 4] ^ prior[end - 4]) |
       (next[end - 5] ^ prior[end - 5]) | (next[end - 6] ^ prior[end - 6]) |

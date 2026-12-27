@@ -1130,8 +1130,18 @@ export async function createGpuThreeScene(device,scene,{
     // boundary. The native WebGPU source surface never reads this property.
     if(sourceAttributeCallbacks){
       const owners=new Set(Object.values(view.attributes).map(a=>a.isInterleavedBufferAttribute?a.data:a));
-      if(view.index)owners.add(view.index);
-      for(const owner of owners)if(typeof owner.onUploadCallback!=='function')fail('HOOK','Expected an attribute upload callback function');
+      const index=view.index,canCapture=instanceHistory?.canCaptureUploads?.();
+      if(index)owners.add(index);
+      for(const owner of owners){
+        const callback=owner.onUploadCallback;
+        if(typeof callback!=='function')fail('HOOK','Expected an attribute upload callback function');
+        // A warm draw uploads after projection, too late for a callback to
+        // observe the previous frame or affect the next projected geometry.
+        if(!canCapture||owner===index)continue;
+        const prototype=owner.isInterleavedBuffer?three.InterleavedBuffer.prototype:three.BufferAttribute.prototype;
+        if(callback!==prototype.onUploadCallback&&!instanceHistory.isCurrent(owner))
+          fail('PREPARE','Capture pending vertex uploads before drawing');
+      }
     }
   }
   function instanceAdmission(object){
@@ -3414,9 +3424,10 @@ export async function createGpuThreeScene(device,scene,{
         if(object.isSprite&&!programRoute()&&spriteCount(object)===0)return;
         function push(original,sourceGroup){
               const originalState=materialState(original);
-              // Required animated passes already projected their material
-              // selection. A later visible flag belongs to the next call.
-              const projected=passMaterialFrame?.instanceFrame?.deformations?.has(object);
+              // Animated passes and upload callbacks can select a material
+              // before a later object changes its public visibility.
+              const frame=passMaterialFrame?.instanceFrame;
+              const projected=frame?.deformations?.has(object)||!shadowPass&&frame?.projectedMaterials?.has(object);
               if(!originalState||!projected&&!originalState.visible||!shadowPass&&!colorPhaseEnabled(original))return;
               const originalHashedKind=originalState.transparent?hashedAlphaKindOf(originalState):null;
               if(shadowPass&&originalState.transparent&&originalHashedKind!=='bimodal-blend'){

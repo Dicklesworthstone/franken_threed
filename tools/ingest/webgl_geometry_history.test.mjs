@@ -500,9 +500,9 @@ test('growing Float32 surfaces preserve the last changed word across reverse blo
   history.dispose();
 });
 
-test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloads, and tail growth/shrinkage', () => {
+test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloads, and tail growth/shrinkage', t => {
   const history = createWebGLInstanceHistory({geometry: true});
-  const len = 80000; // 320 KiB (> 256 KiB SIMD scratch window + non-64B-aligned tail)
+  const len = 80003; // Nonaligned end of a large allocation.
   const arr = new Float32Array(len);
   const words = new Uint32Array(arr.buffer);
   arr[0] = 1.5; arr[100] = 2.5;
@@ -515,9 +515,12 @@ test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloa
   let rev = history.upload(attr, sink, null, -1, writeSpan).revision;
   assert.deepEqual(gpu, words);
 
-  // Prefix-only edit within active zero-tail bound.
+  // A prefix-only edit checks the unused capacity in place.
   arr[50] = -3.25; attr.needsUpdate = true; spans.length = 0;
+  const set = t.mock.method(Uint8Array.prototype, 'set');
   rev = history.upload(attr, sink, null, rev, writeSpan).revision;
+  set.mock.restore();
+  assert.equal(set.mock.calls.some(({arguments: [source]}) => source.buffer === arr.buffer), false);
   assert.deepEqual(spans, [[50, 1]]);
   assert.deepEqual(gpu, words);
 
@@ -548,7 +551,7 @@ test('resident Float32 zero-tail verifier preserves -0.0, subnormals, NaN payloa
   rev = history.upload(attr, sink, null, rev, writeSpan).revision;
   assert.equal(gpu[70001], 0x7fc00456);
 
-  // Nonzero byteOffset subarray past 256 KiB SIMD scratch window with large zero-tail shrink.
+  // A nonzero byteOffset with a large zero-tail shrink.
   const backing = new ArrayBuffer((len + 37) * 4);
   const sub = new Float32Array(backing, 37 * 4, len);
   const subWords = new Uint32Array(backing, 37 * 4, len);

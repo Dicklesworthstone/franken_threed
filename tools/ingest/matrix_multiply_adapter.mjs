@@ -2,7 +2,7 @@
  * This is a copying baseline, not a speedup or whole-update-island claim. */
 import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 const host=globalThis,descriptor=Object.getOwnPropertyDescriptor,hasOwn=Object.hasOwn,apply=Reflect.apply;
-const prototype=Object.getPrototypeOf,ownKeys=Reflect.ownKeys,freeze=Object.freeze;
+const prototype=Object.getPrototypeOf,ownKeys=Reflect.ownKeys,freeze=Object.freeze,same=Object.is;
 const setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add,mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
@@ -147,11 +147,16 @@ export function matrixMultiplyDiagnostics(object) {
 /** Compiler-private shared proof for a larger source-derived transform batch.
  * Callers validate the platform before borrowing these ordinary numeric cells. */
 export function matrixNumericPlatformIntact(){return platformIntact();}
-export function matrixNumericElements(matrix,writable=false){
+export function matrixNumericElements(matrix,writable=false,check=null,offset=0){
   if(!apply(setHas,owners,[matrix]))return null;
   const array=data(matrix,'elements');if(!apply(setHas,arrays,[array]))return null;
+  let mask=0;
   for(let i=0;i<16;i++){
     const d=own(array,i);if(!d || typeof d.value!=='number' || (writable && !d.writable))return null;
+    // Reuse the guarded read. Signed zeros differ and a NaN must always
+    // be republished, even if the cached value is another NaN.
+    if(check && (d.value!==d.value || !same(d.value,check.state[offset+i])))mask|=1<<i;
   }
+  if(check)check.mask=mask;
   return array;
 }

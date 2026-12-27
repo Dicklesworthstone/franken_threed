@@ -165,18 +165,36 @@ function storage(array) {
   try { new Uint8Array(array.buffer, 0, 0); } catch { fail('STORAGE', 'Detached attribute storage'); }
 }
 function ownerOf(attribute) { return attribute.isInterleavedBufferAttribute ? attribute.data : attribute; }
-// r186 onUpload(disposeArray) may null an owner's array after its upload; upstream
-// never reads it again until the version changes. Remember the uploaded shape so
-// such owners stay drawable, and fail if a newer version arrives without data.
+// An onUpload callback can release storage by transferring the backing
+// buffer. The public view stays in place. An attached empty view is still
+// real storage and must pass the ordinary shape checks.
+export function liveUploadArray(array) {
+  if (ArrayBuffer.isView(array) && !(array instanceof DataView) && array.length === 0) {
+    const buffer = array.buffer;
+    if (buffer.detached === true) return null;
+    if (buffer.detached === undefined) {
+      try { new Uint8Array(buffer, 0, 0); } catch { return null; }
+    }
+  }
+  return array;
+}
+// r186 keeps an uploaded buffer until the version changes. Remember only
+// the shape here. The renderer still has to own the accepted bytes.
 const RELEASED = new WeakMap();
-// Recorded before the upload callback, which may release the array.
-const remember = (owner, array) => RELEASED.set(owner, {version: owner.version, length: array.length, byteLength: array.byteLength, witness: new array.constructor(0)});
+function acknowledgeUpload(owner, array, notify) {
+  // The callback can detach the array and advance the public version.
+  // Keep the uploaded shape, but acknowledge only a successful return.
+  const length = array.length, byteLength = array.byteLength, witness = new array.constructor(0);
+  if (notify) owner.onUploadCallback();
+  const version = owner.version;
+  RELEASED.set(owner, {version, length, byteLength, witness});
+  return version;
+}
 export function notifyWebGLAttributeUpload(owner, array) {
-  remember(owner, array);
-  owner.onUploadCallback();
+  acknowledgeUpload(owner, array, true);
 }
 function sourceArray(owner) {
-  const array = owner?.array;
+  const array = liveUploadArray(owner?.array);
   if (array != null) { storage(array); return {array, kind: array, length: array.length, byteLength: array.byteLength, elementType: array.constructor}; }
   const r = RELEASED.get(owner);
   if (!r || !Number.isSafeInteger(owner?.version) || owner.version > r.version)
@@ -973,7 +991,7 @@ function createResidency(device, geometry, {
       if (addedBytes > maxAdditionalBytes || allocatedBytes + addedBytes > maxBytes || records.size + detached.size + addedCount > maxAttributes) fail('LIMIT', 'Geometry residency budget exceeded');
       for (const entry of shape.owners.values()) {
         const {owner, borrowed} = entry;
-        let array = owner.array;
+        let array = liveUploadArray(owner.array);
         if (borrowed) {
           borrowed.assertCurrent();
           if (records.get(owner)?.buffer !== borrowed.buffer) generation++;
@@ -981,10 +999,13 @@ function createResidency(device, geometry, {
           continue;
         }
         if (array == null) {
-          // Released after an earlier upload (onUpload disposeArray): nothing to read.
+          // A queued projection can accept a newer version and release the
+          // CPU view before this live residency catches up. Replay only that
+          // renderer's already accepted bytes, without calling onUpload again.
           const r = records.get(owner);
           if (r && r.version >= owner.version) continue;
-          if (r || !restorable(owner)) fail('STORAGE', 'Attribute array was released before its pending upload');
+          if (!restorable(owner) || !instanceHistory.isCurrent(owner))
+            fail('STORAGE', 'Attribute array was released before its pending upload');
           array = instanceHistory.capture(owner);
         }
         // A previous onUpload may replace a later view without changing its
@@ -1069,9 +1090,7 @@ function createResidency(device, geometry, {
           record.version = state.version; record.historyRevision = state.revision;
         } else if (fresh && !sky) {
           if (!imageResident) write(record, array, 0, array.length, true);
-          remember(owner, array);
-          if (sourceAttributeCallbacks) owner.onUploadCallback();
-          record.version = owner.version;
+          record.version = acknowledgeUpload(owner, array, sourceAttributeCallbacks);
         } else if (record.version < owner.version || entry.dynamicUpload) {
           const ranges = owner.updateRanges;
           if (record.version === -1 || ranges.length === 0) write(record, array, 0, array.length, true);
@@ -1096,9 +1115,7 @@ function createResidency(device, geometry, {
               .set(record.shadow.subarray(0, sky.array.byteLength));
             sky.version = owner.version;
           }
-          remember(owner, array);
-          if (sourceAttributeCallbacks) owner.onUploadCallback();
-          record.version = owner.version;
+          record.version = acknowledgeUpload(owner, array, sourceAttributeCallbacks);
         }
       }
       const indexRecord = shape.indexOwner ? records.get(shape.indexOwner) : null;

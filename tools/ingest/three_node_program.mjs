@@ -3852,7 +3852,31 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (state.generated) generatedAttributes.validate(state.attributeOwner);
     if (state.sharedAttributes.length) context?.validateAttributeOwners?.(state.sharedAttributes);
   }
-  function updateUniformBuffer(binding, byteLength) {
+  // Generated object groups often update adjacent matrices ending at the
+  // last word. Build that packet once, retaining the accepted prefix across
+  // such updates. CPU edits outside the requested ranges stay invisible.
+  function packObjectSuffix(history, buffer, byteLength, ranges) {
+    const first = ranges.length ? ranges[0].start : 0;
+    if (!Number.isSafeInteger(first) || first < 0) return false;
+    let end = first;
+    for (const {start, count} of ranges) {
+      if (start !== end || !Number.isSafeInteger(count) || count < 0) return false;
+      end += count;
+    }
+    if (ranges.length && end !== byteLength / 4) return false;
+    const offset = first * 4;
+    if (history.prefix?.byteLength !== offset)
+      history.prefix = offset ? history.bytes.subarray(0, offset) : null;
+    if (history.tail?.buffer !== buffer || history.tail.byteOffset !== offset)
+      history.tail = new Uint8Array(buffer, offset);
+    const packet = new Uint8Array(byteLength);
+    if (offset) packet.set(history.prefix);
+    packet.set(history.tail, offset);
+    history.bytes = packet;
+    history.words = history.source = history.snapshot = null;
+    return true;
+  }
+  function updateUniformBuffer(binding, byteLength, wholeObject) {
     let history = uniformBuffers.get(binding);
     if (!history) {
       // Source createUniformBuffer allocates zeroed storage without an initial
@@ -3863,16 +3887,38 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (history.bytes.byteLength !== byteLength) fail('CHANGED', 'Native uniform buffer allocation changed');
     const group = binding.groupNode;
     if (group.updateType === 'object' || history.version !== group.version) {
-      binding.update();
+      const updated = binding.update();
+      // A shared source builder can evaluate the group first. r186 records
+      // those uniforms until clearUpdateRanges. A manual range or a new
+      // group version alone cannot publish edits to the CPU buffer.
+      if (!updated && !(group.shared && binding.isNodeUniformsGroup &&
+          binding.updateRanges.length && binding._addedIndices?.size)) {
+        history.version = group.version;
+        if (binding.updateRanges.length) binding.clearUpdateRanges();
+        return history;
+      }
       const array = binding.buffer, buffer = array.buffer, offset = array.byteOffset, length = array.byteLength;
       const generated = binding.isNodeUniformsGroup;
       if (generated && length !== byteLength)
         fail('CHANGED', 'Native node uniform layout changed during its update');
+      const fixed = generated && offset === 0 && buffer instanceof ArrayBuffer && !buffer.resizable && buffer.byteLength === length;
+      if (wholeObject && fixed && group.updateType === 'object' &&
+          packObjectSuffix(history, buffer, byteLength, binding.updateRanges)) {
+        history.version = group.version;
+        binding.clearUpdateRanges();
+        return history;
+      }
+      if (history.tail) {
+        // A queued draw owns the previous packet. Detach before applying
+        // a noncontiguous update or returning to ordinary capture.
+        history.bytes = history.bytes.slice();
+        history.prefix = history.tail = null;
+      }
       // r186 UniformsGroup owns a fixed block of scalar, vector and matrix
       // words. Reuse the views, never the values. Copy the requested words
       // verbatim (including integer bit patterns, NaN payloads and -0).
       let words, bytes;
-      if (generated && offset === 0 && buffer instanceof ArrayBuffer && !buffer.resizable && buffer.byteLength === length) {
+      if (fixed) {
         if (history.source?.buffer !== buffer) history.source = new Uint32Array(buffer);
         words = history.source;
         history.words ??= new Uint32Array(history.bytes.buffer);
@@ -3912,10 +3958,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const binding = group.bindings[member.binding];
       const shared = (previous || reuse) && binding.groupNode.shared === true;
       if (previous && !shared) continue;
-      const history = refresh ? updateUniformBuffer(binding, member.byteLength) : uniformBuffers.get(binding);
+      const whole = reuse && layout.uniforms.length === 1 && member.offset === 0 && member.byteLength === layout.byteLength;
+      const history = refresh ? updateUniformBuffer(binding, member.byteLength, whole && !shared) : uniformBuffers.get(binding);
       if (!history) continue;
-      if (reuse && shared && layout.uniforms.length === 1 && member.offset === 0 && member.byteLength === layout.byteLength)
-        return history.snapshot ??= history.bytes.slice();
+      if (whole && history.tail) return history.bytes;
+      if (whole && shared) return history.snapshot ??= history.bytes.slice();
       packet ??= previous ? previous.slice() : new Uint8Array(layout.byteLength);
       packet.set(history.bytes, member.offset);
     }

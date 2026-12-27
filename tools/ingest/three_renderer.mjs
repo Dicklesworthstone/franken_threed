@@ -3775,7 +3775,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     }
     _submitFrame({scene, camera, frame, destination, mipLevel = 0, face = 0, generateCubeMipmaps = false, generateColorMipmaps = null, programFrame, programTextures, snapshot, overrideSnapshot, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, hiddenObjects = null, sortState, clearOnly, outputPass = false, initializeOutputDepth = null, canvasFrameToken = null,
       webglSourceCamera = null, passCameraRequired = false, resolveColor = true, visualCamera, visualScene,
-      sourceTarget = destination === this ? null : destination.target, deferred = false}) {
+      sourceTarget = destination === this ? null : destination.target, deferred = false, _captureWebglForDefer}) {
       // An earlier queued color draw can finish after shadow admission.
       materialFrame?.shadowFrame?.checkPointHistory?.();
       const cameraSafe = webglSourceCamera || programFrame?.toneMappingChunk !== undefined || programFrame?.uniformSnapshots
@@ -3828,6 +3828,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // state. Only deferred calls need the queued renderer-state snapshot.
       this._programFrame = deferred ? programFrame : this._shaderEncodedOutput ? {
         infoFrame: clearOnly || materialFrame?.shadowOnly ? null : programFrame,
+        canCaptureUploads: !!_captureWebglForDefer && !this.shadowMap.enabled,
         passState: programFrame.passState, passClear: programFrame.passClear, passBackgroundClear: programFrame.passBackgroundClear,
         passTextureEntries: programFrame.passTextureEntries,
         uniformSnapshots: programFrame.uniformSnapshots,
@@ -5093,6 +5094,7 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
         reset.call(info);
       };
       info.update = (count, mode, instances) => updateWebGLInfo(THREE, info.render, count, mode, instances);
+      this._passInstances.history.canCaptureUploads = () => this._programFrame?.canCaptureUploads === true;
       this._passInstances.history.observeRender = (primitives, opaque) => {
         const frame = activeFrame();
         if (this._programFrame?.infoFrame || frame?.infoEpoch !== undefined)

@@ -78,6 +78,39 @@ test('WebGL draw hooks cannot defer an observation of the source render counters
   assert.equal(decision(check('widget.onBeforeRender = update; const count = r.info.render.calls;')).route, 'general-webgpu');
 });
 
+test('WebGL index upload hooks observe binding after projection and material selection', () => {
+  const check = (body, ctor = 'WebGLRenderer') => analyzeModuleAst(`
+    import * as T from 'three';
+    const r = new T.${ctor}(), g = new T.PlaneGeometry();
+    const a = new T.Uint16BufferAttribute([0, 1, 2], 1);
+    ${body}
+    r.render(scene, camera);
+  `, moduleUrl);
+  for (const body of [
+    'g.index.onUpload(callback);',
+    'const {index: attr} = g; attr["onUploadCallback"] = callback;',
+    'const attr = g["get" + "Index"](), alias = attr; alias.onUpload(callback);',
+    'g.setIndex(a.onUpload(callback));',
+    'g.getIndex().setUsage(T.DynamicDrawUsage).onUpload(callback);',
+    'g.setIndex(a.onUpload(callback).setUsage(T.StaticDrawUsage));',
+    'const alias = a; g.index = alias; a.onUploadCallback = callback;',
+    'function bind(x) { g.setIndex(x); } a.onUpload(callback); bind(a);',
+    'const alias = a; alias.onUpload(callback); g.setIndex(flag ? a : other);',
+  ]) {
+    const result = check(body);
+    assert.ok(result.routingFacts.escapes.some(e => e.reason === 'webgl-index-upload-callback'), body);
+    assert.equal(decision(result).route, 'exact-backend');
+    assert.equal(decision(check(body, 'WebGPURenderer')).route, 'general-webgpu');
+  }
+  for (const body of [
+    'g.setIndex(a); g.attributes.position.onUpload(callback);',
+    'const n = g.index.count; mesh.instanceMatrix.onUpload(callback);',
+    'g.setAttribute("position", a.onUpload(callback));',
+    'g.setIndex(a); a.clone().onUpload(callback);',
+    'g.getIndex().needsUpdate = true;',
+  ]) assert.equal(decision(check(body)).route, 'general-webgpu', body);
+});
+
 test('WebGL image uploads with synchronous callbacks retain the source renderer from construction', () => {
   const check = (body, ctor = 'WebGLRenderer') => analyzeModuleAst(`
     import * as T from 'three';

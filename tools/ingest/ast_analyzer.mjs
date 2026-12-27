@@ -944,6 +944,9 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const IMAGE_CTOR = 1n << 46n, IMAGE_TEXTURE = 1n << 47n;
   const LOADER_CTOR = 1n << 48n, IMAGE_LOADER = 1n << 49n, IMAGE_PROMISE = 1n << 50n;
   const DRAW_CTOR = 1n << 51n, DRAW_OBJECT = 1n << 52n;
+  const INDEX_ATTRIBUTE = 1n << 53n;
+  const attributeSetters = new Set(["setUsage", "set", "copy", "copyArray", "copyAt", "setX", "setY", "setZ", "setW",
+    "setXY", "setXYZ", "setXYZW", "setComponent", "onUpload"]);
   const drawConstructors = new Set(["Mesh", "SkinnedMesh", "InstancedMesh", "BatchedMesh", "Sprite", "Points", "Line", "LineSegments", "LineLoop"]);
   const drawHookAssignment = node => node.type === "AssignmentExpression" && node.left.type === "MemberExpression" &&
     staticPropertyNames(node.left)?.some(name => name === "onBeforeRender" || name === "onAfterRender") &&
@@ -1066,9 +1069,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     const span = toSourceSpan(node, offsets);
     escapes.push({type: "renderer_resource_escape", reason, source_span: span, sourceSpan: span});
   };
+  const trackIndexUploads = nodes.some(node => node.type === "MemberExpression" &&
+    staticPropertyNames(node)?.some(name => name === "onUpload" || name === "onUploadCallback"));
   const propertyKind = (object, names) => {
     if (!names) return 0n;
     let result = names.reduce((kind, name) => kind | trackedKind(name), 0n);
+    if (trackIndexUploads && names.includes("index")) result |= INDEX_ATTRIBUTE;
     if (object & ORBIT_NAMESPACE && names.includes("OrbitControls")) result |= ORBIT_CTOR;
     if (object & FIRST_PERSON_NAMESPACE && names.includes("FirstPersonControls")) result |= FIRST_PERSON_CTOR;
     if (object & MAP_NAMESPACE && names.includes("MapControls")) result |= MAP_CTOR;
@@ -1266,8 +1272,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
         const callee = node.callee;
         const helper = localHelper(node);
         if (closedHelpers.has(helper)) value |= helperReturns.get(helper).reduce((bits, result) => bits | child(result), 0n);
-        if (callee.type === "MemberExpression" && staticPropertyNames(callee)?.includes("clone"))
-          value |= child(callee.object) & (IMAGE_TEXTURE | DRAW_OBJECT);
+        if (callee.type === "MemberExpression") {
+          const names = staticPropertyNames(callee);
+          if (names?.includes("clone")) value |= child(callee.object) & (IMAGE_TEXTURE | DRAW_OBJECT);
+          if (trackIndexUploads && names?.includes("getIndex")) value |= INDEX_ATTRIBUTE;
+          if (trackIndexUploads && names?.some(name => attributeSetters.has(name))) value |= child(callee.object) & INDEX_ATTRIBUTE;
+        }
         if (callee.type === "MemberExpression" && child(callee.object) & IMAGE_LOADER) {
           const names = staticPropertyNames(callee);
           if (names?.includes("load")) value |= IMAGE_TEXTURE;
@@ -1527,20 +1537,32 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     }
     if (!removed) break;
   }
-  const markCanvas = (node, depth = 0) => {
+  // WebGL binds the index after setting uniforms and checking drawRange.
+  // A projection-time vertex callback would mutate the current draw too
+  // early. Follow the selected attribute back through setIndex and aliases.
+  let indexUpload;
+  const markSource = (node, role = CANVAS, depth = 0) => {
     if (!node) return;
-    if (depth > 64) { report(node, "canvas-alias-limit"); return; }
-    const visit = value => markCanvas(value, depth + 1);
+    if (depth > 64) { report(node, role & CANVAS ? "canvas-alias-limit" : "index-alias-limit"); return; }
+    const visit = value => markSource(value, role, depth + 1);
     const field = recordField(node);
     if (field) visit(field);
-    else if (node.type === "Identifier") mark(node, CANVAS);
+    else if (node.type === "Identifier") mark(node, role);
     else if (node.type === "SequenceExpression") visit(node.expressions.at(-1));
     else if (node.type === "ConditionalExpression") { visit(node.consequent); visit(node.alternate); }
     else if (node.type === "LogicalExpression") { visit(node.left); visit(node.right); }
     else if (node.type === "AssignmentExpression") { visit(node.left); visit(node.right); }
     else if (node.type === "ChainExpression") visit(node.expression);
-    else if (node.type === "CallExpression" && closedHelpers.has(localHelper(node)))
+    else if (role & INDEX_ATTRIBUTE && node.type === "CallExpression" && node.callee.type === "MemberExpression") {
+      const names = staticPropertyNames(node.callee);
+      if (names?.includes("onUpload")) indexUpload ??= node;
+      else if (names?.some(name => attributeSetters.has(name))) visit(node.callee.object);
+    } else if (node.type === "CallExpression" && closedHelpers.has(localHelper(node)))
       helperReturns.get(localHelper(node)).forEach(visit);
+  };
+  const propagateUsage = (target, source) => {
+    const role = kind(target) & (CANVAS | INDEX_ATTRIBUTE);
+    if (role) markSource(source, role);
   };
   const controlsCanvasIndex = constructor => {
     const role = kind(constructor) & CONTROL_CONSTRUCTORS;
@@ -1554,12 +1576,14 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
     for (const node of nodes) {
       if (node.type === "VariableDeclarator") {
         assign(node.id, kind(node.init), node.init);
-        if (kind(node.id) & CANVAS) markCanvas(node.init);
+        propagateUsage(node.id, node.init);
         for (const [target, field] of recordSelections(node.id, node.init) ?? [])
-          if (kind(target) & CANVAS) markCanvas(field);
+          propagateUsage(target, field);
       } else if (node.type === "AssignmentExpression") {
         assign(node.left, kind(node.right), node.right);
-        if (kind(node.left) & CANVAS) markCanvas(node.right);
+        propagateUsage(node.left, node.right);
+        if (node.left.type === "MemberExpression" && kind(node.left.object) & INDEX_ATTRIBUTE &&
+            staticPropertyNames(node.left)?.includes("onUploadCallback")) indexUpload ??= node;
         if (drawHookAssignment(node)) {
           const fn = node.right.type === "Identifier" ? helperTargets.get(binding(node.right)) : node.right;
           if (functions.has(fn?.type)) mark(helperParamId(fn.params[0]), RENDERER);
@@ -1567,16 +1591,22 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       }
       else if (node.type === "NewExpression" && kind(node.callee) & CONSTRUCTOR) {
         const canvas = sourceOptionValue(node.arguments[0], "canvas");
-        markCanvas(canvas);
+        markSource(canvas);
         if (node.callee.type === "MemberExpression" && node.callee.object.type === "Identifier")
           mark(node.callee.object, NAMESPACE);
       } else if (node.type === "NewExpression" && kind(node.callee) & CONTROL_CONSTRUCTORS) {
         const index = controlsCanvasIndex(node.callee);
-        if (index < 0) { markCanvas(node.arguments[1]); markCanvas(node.arguments[2]); }
-        else markCanvas(node.arguments[index]);
+        if (index < 0) { markSource(node.arguments[1]); markSource(node.arguments[2]); }
+        else markSource(node.arguments[index]);
+      } else if (trackIndexUploads && node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+          staticPropertyNames(node.callee)?.includes("setIndex")) {
+        markSource(node.arguments[0], INDEX_ATTRIBUTE);
+      } else if (trackIndexUploads && node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
+          kind(node.callee.object) & INDEX_ATTRIBUTE && staticPropertyNames(node.callee)?.includes("onUpload")) {
+        indexUpload ??= node;
       } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & CONTROLS && staticPropertyNames(node.callee)?.every(name => name === "connect")) {
-        markCanvas(node.arguments[0]);
+        markSource(node.arguments[0]);
       } else if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & (IMAGE_LOADER | IMAGE_PROMISE)) {
         // load() publishes the same texture to its return value and onLoad.
@@ -1591,7 +1621,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       if (helper) for (let index = 0; index < helper.params.length; index++) {
         const param = helperParamId(helper.params[index]);
         mark(param, kind(node.arguments[index]));
-        if (closedHelpers.has(helper) && kind(param) & CANVAS) markCanvas(node.arguments[index]);
+        if (closedHelpers.has(helper)) propagateUsage(param, node.arguments[index]);
       }
     }
     if (!changed) break;
@@ -2794,6 +2824,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       ? isDirectWebGPURenderer(receiver) : closedConsumerValue(receiver, WEBGPU));
   const hasRenderer = nodes.some(node => node.type === "NewExpression" && kind(node) & RENDERER);
   const mayUseWebGL = !hasRenderer || nodes.some(node => node.type === "NewExpression" && kind(node.callee) & WEBGL);
+  if (mayUseWebGL && indexUpload) report(indexUpload, "webgl-index-upload-callback");
   const nativeInfo = new Set(["programs"]);
   const renderInfo = new Set(["render", "reset", "update", "autoReset"]);
   // Adding draw hooks can change a fixed draw into a program requiring

@@ -333,16 +333,20 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (camera.parent === null && camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
     matricesUpdated = true;
   };
-  const pendingVisibility = [{object: renderRoot, parentVisible: true}];
-  if (backgroundMesh) pendingVisibility.push({object: backgroundMesh, parentVisible: true});
+  // Walk the private child snapshots in preorder. Each sibling list shares
+  // its inherited state, even when a bundle has thousands of direct children.
+  const roots = backgroundMesh ? [backgroundMesh, renderRoot] : [renderRoot];
+  const pendingVisibility = [{children: roots, index: 0, parentVisible: true}];
   while (pendingVisibility.length) {
-    const {object, parentVisible, parentBundle = null, suppressed = false} = pendingVisibility.pop();
+    const siblings = pendingVisibility[pendingVisibility.length - 1];
+    const object = siblings.children[siblings.index++];
+    if (siblings.index === siblings.children.length) pendingVisibility.pop();
+    const {parentVisible, parentBundle = null, suppressed = false} = siblings;
     let bundle = parentBundle, blocked = suppressed;
     // The fixed renderer still needs to know about hidden lights. Recorded
     // bundle subtrees, however, are never projected into either light list.
     if (!suppressed) lightCandidates.push(object);
     const isBundle = !suppressed && bundles && object.isBundleGroup === true;
-    if (isBundle) { bundleObjects.add(object); objects.add(object); }
     const active = !blocked && (object === backgroundMesh || parentVisible && object.visible !== false);
     if (active && isBundle) {
       if (bundle) blocked = true; // The pinned backend does not execute nested bundles.
@@ -352,21 +356,25 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         bundleSelections.push(bundle);
       }
     }
-    if (bundle) { bundleMembers.set(object, bundle); bundleObjects.add(object); objects.add(object); }
+    // The fixed path excludes the entire subtree. Only active objects need
+    // the selection lookup for native projection and binding admission.
+    if (isBundle || bundle) bundleObjects.add(object);
+    if (active && bundle) bundleMembers.set(object, bundle);
+    const excluded = !active || blocked;
+    if (excluded) excludedObjects.add(object);
+    if (excluded || bundle) objects.add(object);
     visibility.set(object, active);
     // Same preorder as hierarchy. Warm bundle descendants are refreshed
     // from recorded draws and need no further projection feature scans.
     if (active) activeObjects.push(object);
-    if (!active || blocked) { excludedObjects.add(object); objects.add(object); }
     // LOD mutates child visibility during source projection. Run it once before
     // admitting those children, then retain that selection through preparation.
     if (active && !blocked && object.isLOD && object.autoUpdate === true && object.layers.test(camera.layers)) {
       updateMatrices(); object.update(camera); lodCaptured = true;
     }
     const children = hierarchy.get(object);
-    for (let i = children.length - 1; i >= 0; i--)
-      pendingVisibility.push({object: children[i], parentVisible: active, parentBundle: bundle,
-        suppressed: blocked || !!bundle && (bundle.warm || !uniforms)});
+    if (children.length) pendingVisibility.push({children, index: 0, parentVisible: active, parentBundle: bundle,
+      suppressed: blocked || !!bundle && (bundle.warm || !uniforms)});
   }
   // Native owners capture probe/area, authored and many-light selection. The fixed owner must not
   // reread or reject these lights, including inactive lights and lights ignored
@@ -1230,7 +1238,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const frustum = camera.isArrayCamera ? new three.FrustumArray().setFromArrayCamera(camera) :
       new three.Frustum().setFromProjectionMatrix(projection, camera.coordinateSystem, camera.reversedDepth);
     const center = new three.Vector4();
-    const visible = visibility.get(renderRoot) ? [{object: renderRoot, groupOrder: 0}] : [];
+    // The background is appended separately, so projection starts at the scene root.
+    const visible = [{children: roots, index: roots.length - 1, groupOrder: 0}];
     const append = (object, state, original, material, group, groupOrder, z, background = false) => {
       if (!original?.visible || !material) return;
       const variants = state.byMaterial.get(shadowPass ? original : material), binding = variants[0];
@@ -1264,7 +1273,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       append(backgroundMesh, state, state.originals[0], state.effective[0], null, 0, 0, true);
     }
     while (visible.length) {
-      const item = visible.pop(), object = item.object; let {groupOrder} = item;
+      const siblings = visible[visible.length - 1];
+      const object = siblings.children[siblings.index++];
+      if (siblings.index === siblings.children.length) visible.pop();
+      if (!visibility.get(object)) continue;
+      let {groupOrder} = siblings;
       if (object.layers.test(camera.layers)) {
         if (object.isGroup) groupOrder = object.renderOrder;
         else if (object.isLOD) { /* Selection was captured before binding admission. */ }
@@ -1292,9 +1305,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
       }
       const children = hierarchy.get(object);
-      if (children.length && bundleMembers.get(object)?.warm) continue;
-      for (let i = children.length - 1; i >= 0; i--)
-        if (visibility.get(children[i])) visible.push({object: children[i], groupOrder});
+      if (children.length && !bundleMembers.get(object)?.warm)
+        visible.push({children, index: 0, groupOrder});
     }
     lights.push(...extraLights);
     if (sortObjects && uniforms) {
@@ -1405,10 +1417,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   };
   const orderedEnvironment = !fixedDrawCandidates && !shadowPass && !customRenderObject;
   const prepareEnvironment = (selectedBindings, first) => {
-    if (!camera.isArrayCamera || !camera.cameras.length) {
-      first.object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, first.object.matrixWorld);
-      first.object.normalMatrix.getNormalMatrix(first.object.modelViewMatrix);
-    }
     // Earlier native reads are registered with the nested-target write
     // guard. Fixed companions can still have unobserved atlas reads.
     programs.preparePMREM(selectedBindings.map(binding => binding.nodeProgram),
@@ -1554,10 +1562,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       textureUses.push(marker.lease); (copies ??= []).push(marker);
     };
     const run = () => {
-      if (!draw.bundleWarm && (!camera.isArrayCamera || !camera.cameras.length)) {
-        draw.object.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, draw.object.matrixWorld);
-        draw.object.normalMatrix.getNormalMatrix(draw.object.modelViewMatrix);
-      }
+      // r186's ordinary nodes compose view and world in the shader. Only
+      // requested CPU matrix nodes write the public fields, at node update.
       const updateContext = (draw.bundleWarm ? idleBundleContext : null) ??
         {...frameContext, captureVertexAttribute, captureGeometry};
       if (draw.bundleWarm) idleBundleContext = null;
