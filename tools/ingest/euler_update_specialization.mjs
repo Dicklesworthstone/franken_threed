@@ -266,6 +266,8 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     // retain the original. Dispatch/publication is outside this catch so a
     // post-publication exception can never replay source effects.
     const resume=localName('resume_'+serial);
+    const cursor=localName('cursor_'+serial);
+    const restart=node.type==='ForStatement' && node.init.declarations.length===1;
     let fallback;
     if(node.type==='ForOfStatement'){
       // Only a witnessed dense prefix under the built-in iterator can have
@@ -276,11 +278,21 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
         '{if('+skip+'>0){--'+skip+';continue;}'+source.slice(node.body.start,node.end)+'}';
     }else{
       const initial=node.init.declarations[0].init;
-      fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.end);
+      const index=node.init.declarations[0].id.name;
+      // Finish the refused row in the original body before recapturing the
+      // lexical inputs. A throw exits directly. Cached limits and iterators
+      // retain their single original suffix instead of being initialized twice.
+      fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.body.start)+
+        (restart?'{'+source.slice(node.body.start,node.end)+'if('+args+'&&'+index+'==='+args+'[3]){'+
+          cursor+'='+index+'+1;break;}}':source.slice(node.body.start,node.end));
     }
-    edits.push({start:node.start,end:node.end,text:'{let '+args+';try{'+args+'=['+candidate.group+','+candidate.bound+','+(candidate.scale??'1')+'];}catch{}\n'+
-      'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]):0;'+
-      'if('+resume+'>=0){'+fallback+'}}'});
+    const offset=restart?cursor:'0';
+    edits.push({start:node.start,end:node.end,text:'{'+(restart?'let '+cursor+'=0;do{':'')+
+      'let '+args+';try{'+args+'=['+candidate.group+','+candidate.bound+','+(candidate.scale??'1')+',-1];}catch{}\n'+
+      'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]'+
+        (restart?','+cursor+','+args:'')+'):'+offset+';'+
+      (restart?cursor+'=-1;':'')+'if('+resume+'>=0){'+fallback+'}'+
+      (restart?'}while('+cursor+'>=0);':'')+'}'});
   });
   if(!plans.length)return unchanged;
   return {changed:true,edits,header:'import {createEulerUpdatePlan as '+create+',tryEulerUpdateLoop as '+attempt+

@@ -629,6 +629,63 @@ test('native transparent side state is restored when a later draw update fails',
   assert.throws(f.capture, /front-side update failure/);
   assert.equal(material.side, THREE.DoubleSide);
 });
+test('native draws select the range once and read its values after node updates', t => {
+  const f = rig(t), events = [], mesh = f.mesh();
+  let selected = {start: 0, count: 6}, replace = false, geometry;
+  Object.defineProperty(mesh.geometry, 'drawRange', {get() { events.push('range'); return selected; }});
+  mesh.material.colorNode = N.vec3(N.uniform(.5).onObjectUpdate(() => {
+    events.push('node');
+    if (replace) selected = {start: 0, count: 6};
+    else selected.count = 3;
+    return .5;
+  }));
+  const capture = () => {
+    f.renderer.info.calls++;
+    const frame = f.capture({bundles: f.bundles}), draw = frame.draws[0];
+    geometry ??= draw.bundleGeometry.geometry;
+    assert.equal(draw.bundleGeometry.geometry, geometry, 'range-only edits reuse the selected storage');
+    for (const lease of frame.bundleGeometries) lease.release();
+    return [draw.first, draw.count, events.splice(0)];
+  };
+  assert.deepEqual(capture(), [0, 3, ['range', 'node']]);
+  replace = true;
+  selected = {start: 3, count: 3};
+  assert.deepEqual(capture(), [3, 3, ['range', 'node']]);
+  assert.deepEqual(capture(), [0, 6, ['range', 'node']]);
+});
+
+test('native range and group bounds distinguish disjoint, touching and suppressed draws', t => {
+  const f = rig(t), events = [], mesh = f.mesh([f.material()]);
+  let limit = 3, groupStart = 3;
+  const range = {get start() { events.push('start'); return 0; }, get count() { events.push('count'); return limit; }};
+  Object.defineProperty(mesh.geometry, 'drawRange', {get() { events.push('range'); return range; }});
+  mesh.geometry.groups = [{
+    get materialIndex() { events.push('slot'); return 0; },
+    get start() { events.push('gs'); return groupStart; },
+    get count() { events.push('gc'); return 3; }
+  }];
+  mesh.material[0].colorNode = N.vec3(N.uniform(.5).onObjectUpdate(() => {
+    events.push('node'); groupStart = 3; return .5;
+  }));
+  const info = {update(object, count) { events.push(count); }};
+  const capture = () => {
+    f.renderer.info.calls++;
+    groupStart = 0;
+    const frame = f.capture({bundles: f.bundles, info});
+    for (const lease of frame.bundleGeometries) lease.release();
+    return [frame.countedNativeDraws, events.splice(0)];
+  };
+  const order = ['slot', 'range', 'node', 'start', 'start', 'count', 'gs', 'gs', 'gc'];
+  assert.deepEqual(capture(), [1, [...order, 0]]);
+  limit = 2;
+  assert.deepEqual(capture(), [0, order]);
+  limit = 6;
+  mesh.count = 0;
+  assert.deepEqual(capture(), [0, ['slot', 'range', 'node']]);
+  mesh.count = 1;
+  assert.deepEqual(capture(), [1, [...order, 3]]);
+});
+
 test('material groups capture their intersections and update once per logical draw', t => {
   const f = rig(t), a = f.material(), b = f.material(); let updates = 0;
   const value = N.uniform(.25).onObjectUpdate(() => { updates++; return .25; }); a.colorNode = N.vec3(value); b.colorNode = N.vec3(value);
@@ -728,6 +785,7 @@ test('native material groups read slots without dispatching to application array
   }
   const mesh = f.mesh(new Slots(a, b));
   mesh.geometry.addGroup(0, 3, 0); mesh.geometry.addGroup(3, 3, 1);
+  mesh.geometry.groups = new Slots(...mesh.geometry.groups);
   a.allowOverride = false;
   calls.length = 0;
   const captured = f.capture({overrideMaterial: override, sortObjects: false});

@@ -211,7 +211,7 @@ export function marchingCubesRollupPlugin(options={}) {
         }
         if(kernelEnabled('instancedMatrixUpdates') && ['InstancedMesh','Matrix4'].some(name=>code.includes('class '+name))) {
           const instance=specializeInstancedMatrixBase(code,{...sources,runtimeModule:INSTANCE_UPDATES,maxMemoryPages,maxIterations,
-            translationOnly:enabledKernels?.has('instanceTranslationOnly')});
+            translationOnly:enabledKernels?.has('instanceTranslationOnly'),instanceTint:kernelEnabled('instanceTint')});
           if(instance.report)instanceReports.push({id,...instance.report});
           if(instance.changed){edits.push(...instance.edits);headers.push(instance.header);}
         }

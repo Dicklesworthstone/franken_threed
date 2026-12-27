@@ -102,7 +102,7 @@ export function specializeMarchingCubesModule(source,{
       `[${field.locals.join(',')}], ${field.color?'ballColor':'null'})) {\n${source.slice(start,end)}\n}`});
   }
   if(balls) {
-    for(const name of ['addBall','addPlaneX','addPlaneY','addPlaneZ',...(artifact?['update']:[])]) {
+    for(const name of ['addBall','addPlaneX','addPlaneY','addPlaneZ',...(fields.length?['reset']:[]),...(artifact?['update']:[])]) {
       const method=assignments.find(node=>node.type==='AssignmentExpression'&&thisMember(node.left,name)).right;
       edits.push({start:method.start,end:method.start,text:`${ballOwner}(this,${token},Color,${JSON.stringify(name)},`},
         {start:method.end,end:method.end,text:')'});
@@ -189,7 +189,7 @@ export function specializeMarchingCubesBase(source,{
     // the true allocation BEFORE that call, never the returned identity.
     edits.push({at:ctor.body.start+1,text:`\n${register}(this);\n`});
     registeredClasses.push('Color');
-    if (batch) edits.push({at:declaration.end,text:`\n${registerBallColor}(Color,()=>ColorManagement);\n`});
+    if (batch) edits.push({at:declaration.end,text:`\n${registerBallColor}(Color,()=>ColorManagement,${core});\n`});
   }
   if(management) {
     const factory=ast.body.find(node=>node.type==='FunctionDeclaration' && node.id?.name==='createColorManagement');
@@ -197,6 +197,13 @@ export function specializeMarchingCubesBase(source,{
       node.declarations[0]?.id.name==='ColorManagement')?.declarations[0].init;
     if(literal?.type!=='ObjectExpression')throw new TypeError('Missing verified ColorManagement allocation');
     edits.push({at:literal.start,text:`${registerManagement}(`},{at:literal.end,text:')'});
+    if(core) {
+      // Only the pinned, self-contained core also closes the color constants
+      // and transfer functions. Witness both literal spaces before define().
+      const definition=factory.body.body.find(node=>node.expression?.callee?.property?.name==='define');
+      const spaces=definition.expression.arguments[0];
+      edits.push({at:spaces.start,text:`${registerManagement}(ColorManagement,`},{at:spaces.end,text:')'});
+    }
   }
   const prototypeClasses=!polygonize?[]:core?['EventDispatcher',...MATERIAL_PROTOTYPES.values()]:
     materialClass?[materialClass]:

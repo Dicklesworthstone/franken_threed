@@ -10,6 +10,36 @@ const id=(node,name)=>node?.type==='Identifier'&&(name===undefined||node.name===
 const property=node=>node?.type==='MemberExpression'&&!node.optional?
   (!node.computed&&id(node.property)?node.property.name:node.computed&&node.property.type==='Literal'?node.property.value:null):null;
 
+// Leave preparation in source order. A reset is useful only if no statement
+// before the first ball can call application code or change the cleared grid.
+function resetPrelude(statements,loop,owner,palette,count,ast,local) {
+  const scalar=node=>node?.type==='Literal'&&typeof node.value==='number'||id(node,count)||
+    node?.type==='BinaryExpression'&&['+','-','*','/'].includes(node.operator)&&scalar(node.left)&&scalar(node.right)||
+    node?.type==='CallExpression'&&!node.optional&&id(node.callee.object,'Math')&&
+      property(node.callee)==='sqrt'&&node.arguments.length===1&&scalar(node.arguments[0]);
+  let namespace,i=statements.indexOf(loop)-1;
+  for(;i>=0&&statements[i].type==='VariableDeclaration';i--){
+    const statement=statements[i];
+    if(statement.kind!=='const')return;
+    for(const {id:name,init} of statement.declarations){
+      if(!id(name))return;
+      if(name.name!==palette){if(!scalar(init))return;continue;}
+      if(init?.type!=='ArrayExpression'||!init.elements.length)return;
+      for(const item of init.elements){
+        if(item?.type!=='NewExpression'||property(item.callee)!=='Color'||!id(item.callee.object,namespace)||
+           item.arguments.length!==1||item.arguments[0].type!=='Literal'||typeof item.arguments[0].value!=='number')return;
+        namespace=item.callee.object.name;
+      }
+    }
+  }
+  const reset=statements[i],call=reset?.type==='ExpressionStatement'&&reset.expression;
+  if(call?.type!=='CallExpression'||call.optional||call.arguments.length||!id(call.callee.object,owner)||
+     property(call.callee)!=='reset'||!namespace||local(namespace)||
+     !ast.body.some(node=>node.type==='ImportDeclaration'&&node.specifiers.some(spec=>
+       spec.type==='ImportNamespaceSpecifier'&&spec.local.name===namespace)))return;
+  return {reset,namespace};
+}
+
 export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=32}={}) {
   const unchanged={changed:false,edits:[],header:'',report:null};
   if(!source.includes('addBall'))return unchanged;
@@ -18,6 +48,7 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
   if(evalCall)return unchanged;
   const bindings=numericLoopScopeBindings(),edits=[],reports=[];
   const attempt=fresh(source,'try'),register=fresh(source,'array'),recipe=fresh(source,'recipe');
+  const reset=fresh(source,'reset');
   const headers=[];
   walk.fullAncestor(ast,(loop,_state,ancestors)=>{
     if(loop.type!=='ForStatement'||reports.length>=maxLoops||ancestors.at(-2)?.type==='LabeledStatement')return;
@@ -125,11 +156,30 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
       [...captures].map((name,i)=>'const '+name+'='+inputs+'['+i+'];').join('')+'let '+slot+'=0;'+body+'return true;};\n'+
       'var '+token+'='+recipe+'('+prepare+','+captures.size+','+countIndex+','+JSON.stringify([...math])+','+!!condition+','+JSON.stringify(planes)+');\n');
     const values=[...captures,...(condition?['('+condition+')']:[]),...flags];
-    const invoke=attempt+'('+token+','+captured+'[0],'+captured+'[1],'+captured+'[2]'+(adjacent?',true':'')+')';
+    const prelude=adjacent&&palette&&!bound('Math')&&resetPrelude(statements,loop,owner,palette,test.right.name,ast,
+      name=>scopes.some(scope=>scope!==ast&&bindings(scope,loop).has(name)));
+    const cleared=fresh(source,'cleared_'+n);
+    // Enclose only a complete function body. No prelude binding can escape
+    // the try block, and an abrupt completion must still publish the reset.
+    const fn=ancestors.at(-3);
+    const fuse=prelude && statements[0]===prelude.reset && statements.at(-1)===next &&
+      fn?.body===ancestors.at(-2) && /Function/.test(fn.type);
+    const finish=fuse?cleared+'?.finish?.();':'';
+    if(prelude){
+      const {start,end}=prelude.reset;
+      // Keep the guard inside the same lexical scope as all source consts,
+      // including a count or owner which is still uninitialized at reset.
+      edits.push({start,end,text:(fuse?'let '+cleared+';try{':'const ')+cleared+'='+reset+'('+owner+',()=>['+
+        prelude.namespace+'.Color,'+test.right.name+',Math]'+(fuse?',true':'')+
+        ');if(!'+cleared+'){'+source.slice(start,end)+'}'});
+    }
+    const invoke=attempt+'('+token+','+captured+'[0],'+captured+'[1],'+captured+'[2]'+(adjacent?',true':'')+
+      (prelude?','+cleared:'')+')';
     const submit=adjacent?'('+captured+'='+invoke+')':invoke;
-    const tail=adjacent?'if('+captured+'!==2){'+source.slice(next.start,next.end)+'}':'';
+    const tail=adjacent?'if('+captured+'!==2){'+finish+source.slice(next.start,next.end)+'}':'';
     edits.push({start:loop.start,end:adjacent?next.end:end,text:'{let '+captured+';try{'+captured+'=['+owner+', ['+
-      values.join(',')+'], '+(palette??'null')+'];}catch{}\nif(!'+captured+'||!'+submit+'){'+source.slice(loop.start,end)+'}'+tail+'}'});
+      values.join(',')+'], '+(palette??'null')+'];}catch{}\nif(!'+captured+'||!'+submit+'){'+finish+source.slice(loop.start,end)+'}'+tail+'}'+
+      (fuse?'}finally{'+finish+'}':'')});
     reports.push({planes:planes.map(([axis])=>['addPlaneX','addPlaneY','addPlaneZ'][axis]),sourceSpan:{start:loop.start,end,line:loop.loc.start.line,column:loop.loc.start.column},
       palette:!!palette,retainedMath:[...math]});
   });
@@ -137,7 +187,8 @@ export function specializeMarchingCubesBallLoops(source,{runtimeModule,maxLoops=
   const usesPalette=reports.some(report=>report.palette);
   if(usesPalette)walk.simple(ast,{ArrayExpression(node){if(edits.some(edit=>edit.start<=node.start&&edit.end>=node.end))return;
     edits.push({start:node.start,end:node.start,text:'('+register+'('},{start:node.end,end:node.end,text:'))'});}});
-  return {changed:true,edits,header:'import {tryMarchingCubesBallLoop as '+attempt+(usesPalette?',registerMarchingCubesBallArray as '+register:'')+
+  return {changed:true,edits,header:'import {tryMarchingCubesBallLoop as '+attempt+
+    (usesPalette?',registerMarchingCubesBallArray as '+register+',tryMarchingCubesBallReset as '+reset:'')+
     ',createMarchingCubesBallRecipe as '+recipe+'} from '+JSON.stringify(runtimeModule)+';\n'+headers.join(''),
     report:{kind:'source-marching-cubes-ball-loops',compiledLoops:reports.length,sourceDerived:true,
       accelerationClaim:false,loops:reports}};

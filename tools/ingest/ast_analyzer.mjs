@@ -917,7 +917,7 @@ function freshPrototypeInstallations(nodes) {
  * dependency contract. Even then their returned resource carriers remain in
  * this alias proof. No source code is evaluated.
  */
-function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
+function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classifyKey) {
   const RENDERER = 1n << 0n, CANVAS = 1n << 1n, WEBGL = 1n << 2n, WEBGPU = 1n << 3n, NAMESPACE = 1n << 4n, DOM = 1n << 5n;
   const ORBIT_CTOR = 1n << 6n, CONTROLS = 1n << 7n, BASE_CTOR = 1n << 8n, ORBIT_NAMESPACE = 1n << 9n, BASE_NAMESPACE = 1n << 10n;
   const COMPOSER_CTOR = 1n << 11n, PASS_CTOR = 1n << 12n, COMPOSER = 1n << 13n, PASS = 1n << 14n;
@@ -945,13 +945,23 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const LOADER_CTOR = 1n << 48n, IMAGE_LOADER = 1n << 49n, IMAGE_PROMISE = 1n << 50n;
   const DRAW_CTOR = 1n << 51n, DRAW_OBJECT = 1n << 52n;
   const INDEX_ATTRIBUTE = 1n << 53n;
+  // A fresh texture canvas is independent, but a page lookup can return
+  // the renderer's canvas even through a different selector or local alias.
+  // A lookup alone is neither a renderer escape nor a read of its pixels.
+  const DOM_QUERY = 1n << 54n;
+  const VIDEO_FRAME_CTOR = 1n << 55n;
+  const imageConsumers = new Set(["drawImage", "createPattern", "createImageBitmap", "VideoFrame", "getDataURL"]);
+  const globalObjects = new Set(["globalThis", "window", "self"]);
+  const canvasMethods = node => staticPropertyNames(node) ??
+    (node.type === "MemberExpression" && node.computed ? classifyKey(node.property).candidates : null);
+  let readsCanvasImage = false, usesVideoFrameTexture = false;
   const attributeSetters = new Set(["setUsage", "set", "copy", "copyArray", "copyAt", "setX", "setY", "setZ", "setW",
     "setXY", "setXYZ", "setXYZW", "setComponent", "onUpload"]);
   const drawConstructors = new Set(["Mesh", "SkinnedMesh", "InstancedMesh", "BatchedMesh", "Sprite", "Points", "Line", "LineSegments", "LineLoop"]);
   const drawHookAssignment = node => node.type === "AssignmentExpression" && node.left.type === "MemberExpression" &&
     staticPropertyNames(node.left)?.some(name => name === "onBeforeRender" || name === "onAfterRender") &&
     kind(node.left.object) & DRAW_OBJECT;
-  const imageConstructors = new Set(["Texture", "CanvasTexture", "CubeTexture", "VideoTexture", "VideoFrameTexture", "HTMLTexture"]);
+  const imageConstructors = new Set(["Texture", "CanvasTexture", "CubeTexture", "VideoTexture", "HTMLTexture"]);
   const loaderSettings = new Set(["setPath", "setResourcePath", "setCrossOrigin", "setWithCredentials", "setRequestHeader"]);
   const pipelineConstructors = new Set(["RenderPipeline", "DirectRenderPipeline", "PostProcessing"]);
   const pmremConstructors = new Set(["PMREMGenerator"]);
@@ -982,7 +992,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   const scopes = new WeakMap(), enclosing = new WeakMap(), parents = new WeakMap();
   const nodes = [], globals = new Map(), escapes = [], reported = new WeakSet();
   const ctorKind = name => name === "WebGLRenderer" ? WEBGL : name === "WebGPURenderer" ? WEBGPU : 0n;
-  const trackedKind = name => drawConstructors.has(name) ? DRAW_CTOR : imageConstructors.has(name) ? IMAGE_CTOR :
+  const trackedKind = name => name === "VideoFrameTexture" ? IMAGE_CTOR | VIDEO_FRAME_CTOR :
+    drawConstructors.has(name) ? DRAW_CTOR : imageConstructors.has(name) ? IMAGE_CTOR :
     name === "TextureLoader" || name === "CubeTextureLoader" ? LOADER_CTOR : ctorKind(name);
   const declare = (scope, names) => {
     if (!scopes.has(scope)) scopes.set(scope, new Map());
@@ -1257,6 +1268,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       case "MemberExpression": {
         const field = recordField(node);
         value = field ? child(field) : propertyKind(child(node.object), staticPropertyNames(node));
+        if (node.object.type === "Identifier" && globalObjects.has(node.object.name) &&
+            !binding(node.object).local && staticPropertyNames(node)?.includes("document")) value |= DOM;
         break;
       }
       case "ChainExpression": value = child(node.expression); break;
@@ -1284,8 +1297,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
           if (names?.includes("loadAsync")) value |= IMAGE_PROMISE;
           if (names?.some(name => loaderSettings.has(name))) value |= IMAGE_LOADER;
         }
-        if (callee.type === "MemberExpression" && child(callee.object) & DOM &&
-            staticPropertyNames(callee)?.every(name => ["createElement", "createElementNS", "getElementById", "querySelector"].includes(name))) value = DOM;
+        if (callee.type === "MemberExpression" && child(callee.object) & DOM) {
+          const names = canvasMethods(callee);
+          if (names?.every(name => ["createElement", "createElementNS", "getElementById", "querySelector"].includes(name))) value = DOM;
+          if (names?.some(name => name === "getElementById" || name === "querySelector")) value |= DOM_QUERY;
+        }
         // init() resolves to its renderer. The promise itself can publish that
         // renderer to an opaque then/catch/finally callback, so retain the same
         // ownership bit before and after await as well as through local aliases.
@@ -2207,7 +2223,6 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   // Reuse the lexical origins already collected for renderer ownership. A node
   // graph's ordinary .assign() is not Object.assign(), but aliases of the
   // intrinsic must not hide writes to the retained component's host methods.
-  const globalObjects = new Set(["globalThis", "window", "self"]);
   // Origins and closed helper/record facts are fixed before this walk. Cache
   // both meanings separately so shared alias DAGs take bounded work; a cycle
   // or depth limit still conservatively marks an intrinsic boundary.
@@ -2996,6 +3011,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
       }
     }
     if (node.type === "CallExpression" || node.type === "NewExpression") {
+      if (node.type === "NewExpression" && kind(node.callee) & VIDEO_FRAME_CTOR) usesVideoFrameTexture = true;
+      if (!readsCanvasImage && kind(node.arguments[0]) & (CANVAS | DOM_QUERY)) {
+        const {callee} = node;
+        const names = callee.type === "Identifier" ? [callee.name] : canvasMethods(callee);
+        if (names?.some(name => imageConsumers.has(name))) readsCanvasImage = true;
+      }
       if (node.type === "NewExpression" && kind(node.callee) & CONSTRUCTOR) {
         const canvas = sourceOptionValue(node.arguments[0], "canvas");
         if (canvas === null || canvas &&
@@ -3267,6 +3288,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract = null) {
   }
   return {
     escapes,
+    readsCanvasImage,
+    usesVideoFrameTexture,
     isGpuComputationTextureCall(node) {
       return node?.type === "MemberExpression" && staticPropertyNames(node)?.every(name => name === "createTexture") &&
         closedConsumerValue(node.object, GPGPU);
@@ -3562,7 +3585,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   // 5. Renderer construction sites and WebGL escapes
   const classifyImport = createDynamicImportClassifier(ast, resolveImportedString);
   const inspectorImports = verifiedInspectorExtensionImports(code, ast);
-  const rendererResources = analyzeRendererResourceEscapes(ast, offsets, consumerContract);
+  const rendererResources = analyzeRendererResourceEscapes(ast, offsets, consumerContract, classifyImport);
   // Reuse the emitter's shape and scope proofs on this parse. Object identities,
   // live methods, numeric storage and aliases still need the synchronous guards.
   const updateCandidates = [], updateRefusals = [], bindings = numericLoopScopeBindings();
@@ -3590,6 +3613,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
       for (const field of ["position", "quaternion", "rotation", "scale", "matrix.elements", "matrixWorldNeedsUpdate"])
         writes.push(object + "." + field);
       writes.push(mesh + ".instanceMatrix.array");
+      if (matrix.tint) writes.push(matrix.tint[5] + ".r", matrix.tint[5] + ".g", matrix.tint[5] + ".b", mesh + ".instanceColor.array");
     } else {
       const [mesh, , rotation, scratch] = matrix.captures;
       if (matrix.mode === "euler") writes.push(rotation + ".elements");
@@ -3599,7 +3623,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
       kind: euler ? "euler" : "instanced-matrix", module: moduleUrl,
       ...(matrix ? {mode: matrix.mode} : {}),
       line: start.line, column: start.column, start: start.offset, end: end.offset,
-      inputs: candidate.captures.filter(name => name !== null), writes,
+      inputs: candidate.captures.concat(candidate.tint ?? []).filter(name => name !== null), writes,
       fallback: euler ? EULER_FALLBACK : INSTANCE_FALLBACK,
     });
   }
@@ -3806,6 +3830,8 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
 
   const routingFacts = {
     ...(constructsBundleGroup ? {constructsBundleGroup} : {}),
+    ...(rendererResources.readsCanvasImage ? {readsCanvasImage: true} : {}),
+    ...(rendererResources.usesVideoFrameTexture ? {usesVideoFrameTexture: true} : {}),
     has_opaque_gl_escapes: hasOpaqueGLEscapes,
     has_native_context_access: hasNativeContextAccess,
     has_unresolved_context_access: hasUnresolvedContextAccess,

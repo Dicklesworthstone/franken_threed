@@ -540,6 +540,39 @@ test("WGSL exposes every pinned operator and uses exact texel loads, no filter o
     assert.ok(ANIMATION_OUTPUT_WGSL.includes(constant));
 });
 
+for (const stage of ["push", "pop"]) test("output preserves an outer scope on failed " + stage, async () => {
+  const g = gpu(), d = g.device, out = await createGpuAnimationOutput(d);
+  const error = Error(stage), push = d.pushErrorScope, pop = d.popErrorScope;
+  push("validation");
+  if (stage === "push") d.pushErrorScope = kind => {
+    if (kind === "validation") throw error;
+    push(kind);
+  };
+  else d.popErrorScope = () => {
+    const pending = pop();
+    if (g.depth === 2) throw error;
+    return pending;
+  };
+  const frame = {source:g.texture(), target:g.texture("bgra8unorm")};
+  assert.throws(() => out.render(frame), e => e === error);
+  assert.equal(g.depth, 1);
+  assert.equal(out.version, 0);
+  assert.equal(g.calls.filter(([kind]) => kind === "submit").length, Number(stage === "pop"));
+  await assert.rejects(out.whenIdle(), e => e === error);
+  assert.equal(g.buffers[0].destroyed, 1);
+  await pop(); out.dispose();
+});
+
+test("the output timestamp writer runs outside the output owner's device scopes", async () => {
+  const g = gpu(), out = await createGpuAnimationOutput(g.device), depths = [];
+  g.device.pushErrorScope("validation");
+  out.render({source:g.texture(),target:g.texture("bgra8unorm"),
+    timestamp:{writes(){depths.push(g.depth);},validate(){depths.push(g.depth);}}});
+  await out.whenIdle(); out.dispose();
+  assert.deepEqual(depths, [1, 1]);
+  await g.device.popErrorScope();
+});
+
 test("pipeline validation failure releases preparation while compilation and another scope stall", async () => {
   const compilation = later(), validation = later(), memory = later();
   const g = gpu({compilation, scopes: [validation.promise, memory.promise]});

@@ -152,6 +152,7 @@ const dynamicPage=fs.readFileSync(path.join(upstream,'examples/webgl_instancing_
 const dynamicLoop=dynamicPage.slice(dynamicPage.indexOf('for ( let i = 0; i < mesh.count;'),dynamicPage.indexOf('mesh.computeBoundingSphere();'));
 const motion=`
 export function animationData(){const seeds=[],animation={t:0};return {seeds,animation};}
+export function tintData(current,next){return {bases:[],colors:[current,next]};}
 export function translate(mesh,dummy,seeds,time,animation,baseColors,colors,color){
   const currentColorIndex=0,nextColorIndex=1,maxDistance=75;
   ${dynamicLoop}
@@ -161,7 +162,7 @@ let motionFixture;
 // Ask for diagnostics only in this fixture. A diagnostic import in an
 // ordinary application deliberately keeps the entire adapter reachable.
 const motionApi=()=>motionFixture??=fixture({maxMemoryPages:2,enabledKernels:new Set([
-  'matrixMultiplication','transformBatches','instancedMatrixUpdates','instanceTranslationOnly','eulerUpdates','eulerWitnessesOnly',
+  'matrixMultiplication','transformBatches','instancedMatrixUpdates','instanceTranslationOnly','instanceTint','eulerUpdates','eulerWitnessesOnly',
 ])},false,motion).then(({api,report})=>{
   assert.equal(report.compiledModules,0);
   return api;
@@ -170,21 +171,22 @@ function motionPair(api,count){
   return [[api,api.T],[motionSource,reference]].map(([mod,T])=>{
     const mesh=new T.InstancedMesh(new T.BufferGeometry(),new T.MeshBasicMaterial(),count);
     const dummy=new T.Object3D(),{seeds,animation}=mod.animationData();
-    const colors=[new T.Color(0xff00ff),new T.Color(0xffff00)],bases=[],color=new T.Color();
+    const {bases,colors}=mod.tintData(new T.Color(0xff00ff),new T.Color(0xffff00)),color=new T.Color();
     for(let i=0;i<count;i++){
       dummy.position.set(i%100-49.5,0,(i%97)-48);dummy.scale.set(1,2,1);dummy.updateMatrix();
       mesh.setMatrixAt(i,dummy.matrix);mesh.setColorAt(i,color);bases.push(0x102030+i);seeds.push(i/103);
     }
     dummy.matrixWorldNeedsUpdate=false;
-    return {mesh,dummy,seeds,animation,run:time=>mod.translate(mesh,dummy,seeds,time,animation,bases,colors,color),
+    return {mesh,dummy,seeds,animation,bases,colors,color,run:time=>mod.translate(mesh,dummy,seeds,time,animation,bases,colors,color),
       state:()=>[mesh.instanceMatrix.array,mesh.instanceMatrix.version,mesh.instanceColor.array,mesh.instanceColor.version,
         dummy.position.toArray(),dummy.quaternion.toArray(),dummy.rotation.toArray(),dummy.scale.toArray(),
         dummy.matrix.elements,dummy.matrixWorldNeedsUpdate,color.toArray()]};
   });
 }
-test('H5 translation publishes only the diagonal prefix and leaves the live scratch and tint branch to source',async()=>{
+test('H5 translation keeps its diagonal prefix during a tint and leaves final scratch to source',async()=>{
   const result=specializeInstancedMatrixLoops(dynamicPage,{runtimeModule:'./runtime.mjs'});
   assert.equal(result.report?.loops[0].mode,'translation');
+  assert.equal(result.report.loops[0].retainedTint,'distance');
   const api=await motionApi();
   const [a,b]=motionPair(api,10000),matrix=a.dummy.matrix,storage=a.mesh.instanceMatrix.array;
   const stats=()=>api.diagnostics(a.mesh);
@@ -193,7 +195,55 @@ test('H5 translation publishes only the diagonal prefix and leaves the live scra
     a.run(time);b.run(time);assert.deepEqual(a.state(),b.state());
     assert.equal(a.dummy.matrix,matrix);assert.equal(a.mesh.instanceMatrix.array,storage);
   }
-  assert.equal(stats().instances,3*9999);assert.equal(stats().wasmCalls,3);assert.equal(stats().fallbackCalls,1);
+  assert.equal(stats().instances,4*9999);assert.equal(stats().wasmCalls,4);assert.equal(stats().fallbackCalls,0);
+});
+
+test('distance tint uses unrounded coordinates and reads the live palette on every call',async()=>{
+  const api=await motionApi(),[a,b]=motionPair(api,4);
+  const y=Math.abs(Math.sin(1.5));
+  assert.ok(y<Math.fround(y));
+  for(const f of [a,b]){
+    f.mesh.instanceMatrix.array[12]=f.mesh.instanceMatrix.array[14]=0;
+    f.animation.t=y/75;
+    f.run(.75);
+    assert.ok(f.mesh.instanceColor.array[1]>0);
+    f.colors.reverse();f.bases[0]=0xffffff;
+    f.run(.75);
+    assert.equal(f.mesh.instanceColor.array[1],0);
+  }
+  assert.deepEqual(a.state(),b.state());
+  assert.equal(api.diagnostics(a.mesh).instances,6);
+});
+
+test('a tint accessor, override, aliased upload, or late exception keeps all preceding source effects',async()=>{
+  const api=await motionApi();
+  for(const change of [
+    f=>{f.mesh.instanceColor.array=f.mesh.instanceMatrix.array.subarray(8,32);},
+    f=>{const set=f.mesh.setColorAt;f.mesh.setColorAt=function(i,c){f.seeds[6]+=1;return set.call(this,i,c);};},
+    f=>{const set=f.color.setHex;f.color.setHex=function(hex){f.seeds[6]+=1;return set.call(this,hex);};},
+    f=>{Object.defineProperty(f.colors[1],'r',{get(){f.seeds[6]+=1;return 1;}});},
+    f=>{Object.defineProperty(f.bases,6,{get(){throw Error('late tint');}});},
+  ]){
+    const [a,b]=motionPair(api,8);
+    for(const f of [a,b]){
+      f.animation.t=1;f.run(0);change(f);
+      try{f.run(2.5);}catch(error){assert.match(error.message,/late tint/);f.threw=true;}
+    }
+    assert.equal(a.threw,b.threw);assert.deepEqual(a.state(),b.state());assert.deepEqual(a.seeds,b.seeds);
+    assert.equal(api.diagnostics(a.mesh).instances,7);assert.equal(api.diagnostics(a.mesh).fallbackCalls,1);
+  }
+});
+
+test('a change in the working color conversion cannot observe future instance rows',async()=>{
+  const api=await motionApi(),[a,b]=motionPair(api,8);
+  for(const [f,T] of [[a,api.T],[b,reference]]){
+    const management=T.ColorManagement,convert=management.convert;
+    f.animation.t=1;f.run(0);
+    management.convert=function(...args){f.seeds[7]+=f.mesh.instanceMatrix.array[6*16+13];return convert.apply(this,args);};
+    try{f.run(.75);}finally{management.convert=convert;}
+  }
+  assert.deepEqual(a.state(),b.state());assert.deepEqual(a.seeds,b.seeds);
+  assert.equal(api.diagnostics(a.mesh).lastFailure,'INSTANCE_TINT_GUARD');
 });
 
 test('translation keeps prior scratch writes visible to the last seed getter and preserves its exception',async()=>{
@@ -238,6 +288,10 @@ test('translation compiles renamed numeric expressions but refuses effectful inp
     .replace('position.y = Math.abs( Math.sin( ( time + keys[ i ] ) * 2 + keys[ i ] ) )','position.z = keys[i] / time');
   const match=code=>specializeInstancedMatrixLoops(code,{runtimeModule:'./runtime.mjs'});
   assert.equal(match(renamed).report.loops[0].axis,'z');
+  for(const change of [motion.replace('f <=','f <'),motion.replace('nextColor );','currentColor );'),
+    motion.replace('mesh.setColorAt( i, color );','notify(); mesh.setColorAt( i, color );'),
+    motion.replace('const f =','const f = log() +'),motion.replace('baseColors[ i ]','baseColors[ i+1 ]')])
+    assert.equal(match(change).report.loops[0].retainedTint,undefined);
   for(const code of ['const Math=other;'+motion,motion.replace('seeds[ i ]','nextSeed()'),
     motion.replace('dummy.updateMatrix();','notify(dummy);dummy.updateMatrix();'),
     motion.replace('animation.t > 0','animation.t++ > 0'),motion.replace('dummy.scale','mesh.scale')])

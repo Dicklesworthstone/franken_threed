@@ -188,17 +188,21 @@ test('queued canvas cube aliases capture separate images at their first use', as
   const host = platform(t), f = fixture(t, THREE.MeshBasicNodeMaterial); await f.renderer.init();
   const a = imageCube(host, 'HTMLCanvasElement'), b = a.clone(), calls = [];
   t.after(() => { a.dispose(); b.dispose(); });
-  a.onUpdate = () => calls.push('a'); b.onUpdate = () => calls.push('b');
+  a.onUpdate = () => calls.push(['a', f.device.imageCopies.length]);
+  b.onUpdate = () => calls.push(['b', f.device.imageCopies.length]);
   const first = sourceCopies(a); useCube(f, a); f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(calls, [['a', 6]]);
   a.image.forEach((face, i) => face.pixels.fill(40 + i));
   const second = sourceCopies(b); useCube(f, b); f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(calls, [['a', 6], ['b', 12]]);
   a.image.forEach(face => face.pixels.fill(99));
   useCube(f, a); f.renderer.render(f.scene, f.camera); await f.renderer.waitForGPU();
   const textures = surfaces(f.device).map(draw => cubeView(draw).texture);
   assert.equal(textures.length, 3); assert.equal(textures[0], textures[2]); assert.notEqual(textures[0], textures[1]);
   assert.deepEqual(sortCopies(copies(f.device, textures[0])), first);
   assert.deepEqual(sortCopies(copies(f.device, textures[1])), second);
-  assert.equal(host.bitmapCaptures.length, 12); assert.deepEqual(calls, ['a', 'b']);
+  assert.equal(host.bitmapCaptures.length, 0); assert.equal(f.device.imageCopies.length, 12);
+  assert.deepEqual(calls, [['a', 6], ['b', 12]]);
 });
 
 test('generated decoded cube mipmaps retain the full per-face sRGB pyramid', async t => {

@@ -1081,11 +1081,14 @@ export function withThreeCompute(Base, THREE, textureLimits, onConstruct) {
       textures.captureDispatch(() => {
         if (texture?.isFramebufferTexture)
           textures.prepareFramebuffer(texture, this.getRenderTarget()?.texture.type ?? THREE.UnsignedByteType);
-        const captured = textures.captureBinding({texture, isSampledTexture: true});
+        const captured = textures.captureBinding({texture, isSampledTexture: true}, {preload: true});
         try {
           if (textures.preparation([captured]))
             fail('NOT_READY', 'Synchronous texture initialization requires an immutable decoded image or ready data');
-          textures.withDispatch([captured], () => textures.resolve(captured), {preload: true});
+          // A partial array upload can finish before the queued copy that
+          // supplies its untouched layers. Only an ordered read needs those.
+          if (!captured.preloadedLayers)
+            textures.withDispatch([captured], () => textures.resolve(captured), {preload: true});
         } finally { textures.release(captured); }
       });
     }

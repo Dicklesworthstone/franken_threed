@@ -2225,9 +2225,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       program.variant = (program.vertexColors ? '|vertexColors' : '') +
         (program.unmapped ? '|unmapped' : program.mapChannel !== undefined ? '|map' + program.mapChannel : '');
       fixedPrograms.set(key, program);
+      // The retained observer shares geometry data across render objects.
+      // Initialize that public history while a fixed draw still has its
+      // original bounds, before an application installs a range accessor.
+      program.observer = three.NodeMaterial.prototype.setupObserver({object, material, context: {}});
     }
     program.references++;
-    const draw = {key, program, version: material.version, dynamic, dispose(event) {
+    const draw = {key, program, material, version: material.version, dynamic, dispose(event) {
       retireInputs(draw, object.geometry, event);
       releaseFixedDraw(record);
       passes.delete(chain);
@@ -3339,6 +3343,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     const descriptor = Object.freeze({nodeProgram: true, key: `native-node-${++serial}`,
       vertex: shaders.vertex, fragment: shaders.fragment, colorCount, colorTypes,
+      // Authored node inputs always force FULL before r186 consults geometry.
+      observesObject: builder.observer?.hasNode === false,
       ...(pmremNodes.length ? {usesPMREM: true} : {}),
       cameraIndex,
       ...primitiveLayout(object, preparedMaterial),
@@ -3506,6 +3512,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // Reuse the admitted key without evaluating application node getters again.
     const fixed = fixedPasses?.get(chain);
     if (fixed && (construction ? construction.key !== fixed.key : fixed.version !== material.version)) fixed.dispose();
+    else if (fixed && fixed.observedGeometry === object.geometry) nodeStates.get(descriptor).observedFixed = true;
     if (previous && sharedBuilder && previous.sharedBuilder === sharedBuilder && previous.geometry === object.geometry) {
       // Descriptor refresh alone keeps the original RenderObject alive.
       nodeStates.get(descriptor).inputOwner = previousState.inputOwner;
@@ -3563,6 +3570,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           context: context.renderContext ?? {}, bundle: null,
           lightsNode: state.builder.lightsNode ?? {getBuiltinLights: () => []}};
         record = {renderObject, packet: null, refreshType: three.RenderObjectRefreshType.FULL, fog: true, resources: null};
+        if (state.observedFixed) state.builder.observer.firstInitialization(renderObject);
         records.set(key, record);
       }
       record.renderObject.camera = context.camera ?? state.builder.camera;
@@ -3594,8 +3602,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     // instead owns a fresh view on each call. Transmission observes resizes
     // even when the bundle's attachment formats and version stay unchanged.
     if (!record.fog) record.renderObject.context = context.renderContext ?? record.renderObject.context;
-    return withFrame(state, context, () => record.refreshType =
-      state.builder.observer.needsRefresh(record.renderObject, frame));
+    return withFrame(state, context, () => {
+      const kind = state.builder.observer.needsRefresh(record.renderObject, frame);
+      // A fixed-to-native handoff has source history but no native packet yet.
+      return record.refreshType = state.observedFixed && !record.packet ? three.RenderObjectRefreshType.FULL : kind;
+    });
   }
   function bundleRefresh(record, context) {
     const kind = context.refreshType ?? record?.refreshType ?? three.RenderObjectRefreshType.FULL;
@@ -3650,12 +3661,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     releaseFogResources(record);
     record.resources = resources; fogResourceRecords.add(record);
   }
-  function storeBundlePacket(state, record, packet) {
+  function storeBundlePacket(state, record, packet, privateUniforms) {
     const previous = record.ownedBundleGeometry, previousIndirect = record.ownedIndirect;
     // Source observer packets can survive a bundle re-recording. Keep their
     // geometry-time argument lease independently of each submitted draw lease.
     if (packet.indirect) packet.indirect.owner.retain(packet.indirect.lease);
     record.packet = packet; record.ownedBundleGeometry = packet.bundleGeometry ?? null;
+    record.privateUniforms = privateUniforms;
     record.ownedIndirect = packet.indirect;
     if (typeof record.ownedBundleGeometry?.release === 'function' || record.ownedIndirect) {
       record.leaseSet = state.bundleLeases ??= new Set();
@@ -3886,7 +3898,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     if (!history) {
       // Source createUniformBuffer allocates zeroed storage without an initial
       // upload. Even the first update may write only selected component ranges.
-      history = {bytes: new Uint8Array(byteLength), version: undefined, snapshot: null};
+      history = {bytes: new Uint8Array(byteLength), version: undefined, snapshot: null, published: false};
       uniformBuffers.set(binding, history);
     }
     if (history.bytes.byteLength !== byteLength) fail('CHANGED', 'Native uniform buffer allocation changed');
@@ -3913,11 +3925,12 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         binding.clearUpdateRanges();
         return history;
       }
-      if (history.tail) {
-        // A queued draw owns the previous packet. Detach before applying
-        // a noncontiguous update or returning to ordinary capture.
+      if (history.tail || history.published) {
+        // A queued draw owns the previous packet. Sparse writes must detach
+        // both the bytes and their word view, including after the first draw.
         history.bytes = history.bytes.slice();
-        history.prefix = history.tail = null;
+        history.prefix = history.tail = history.words = null;
+        history.published = false;
       }
       // r186 UniformsGroup owns a fixed block of scalar, vector and matrix
       // words. Reuse the views, never the values. Copy the requested words
@@ -3955,18 +3968,25 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
     }
     return history;
   }
-  function uniformPacket(group, layout, reuse, previous, refresh = true) {
-    // Only internal bundle draws borrow immutable snapshots. Direct capture
-    // callers still own their arrays, and array-camera index patching copies.
+  function uniformPacket(group, layout, reuse, previous, refresh = true, share = false) {
+    // Private direct draws and bundles can both keep a packed object suffix.
+    // Public capture callers own their arrays. Camera index patching copies.
+    const sharedLayout = share && layout.sharedUniforms;
     let packet = null;
     for (const member of layout.uniforms) {
       const binding = group.bindings[member.binding];
-      const shared = (previous || reuse) && binding.groupNode.shared === true;
+      const shared = previous || reuse ? binding.groupNode.shared === true : sharedLayout;
       if (previous && !shared) continue;
-      const whole = reuse && layout.uniforms.length === 1 && member.offset === 0 && member.byteLength === layout.byteLength;
+      const whole = (reuse || share) && layout.uniforms.length === 1 && member.offset === 0 && member.byteLength === layout.byteLength;
       const history = refresh ? updateUniformBuffer(binding, member.byteLength, whole && !shared) : uniformBuffers.get(binding);
       if (!history) continue;
       if (whole && history.tail) return history.bytes;
+      // A generated block already has its final layout. Keep the accepted
+      // storage through unchanged refreshes and detach on the next write.
+      if (whole && !shared && history.words) {
+        history.published = true;
+        return history.bytes;
+      }
       if (whole && shared) return history.snapshot ??= history.bytes.slice();
       packet ??= previous ? previous.slice() : new Uint8Array(layout.byteLength);
       packet.set(history.bytes, member.offset);
@@ -4170,6 +4190,7 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
   function captureDraw(descriptor, context = {}) {
     const state = beginSelection(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
     const reuse = record && !record.fog && Object.hasOwn(context, 'reuseBundleUniforms') && context.reuseBundleUniforms === true;
+    const share = !reuse && Object.hasOwn(context, 'shareUniformSnapshots') && context.shareUniformSnapshots === true;
     if (reuse && kind === three.RenderObjectRefreshType.NONE && Object.isFrozen(record.packet.uniforms)) {
       // No node phase runs here. A prior SHARED draw can still have published
       // a new camera packet. Copy the list only where an immutable slice
@@ -4200,16 +4221,19 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         acceptRendererContext(state);
       }
       const previous = record.packet;
+      // SHARED and NONE keep the accepted object bytes. Both ends must
+      // belong to the renderer before borrowing a direct draw's prior array.
+      const keep = reuse || (share && record.privateUniforms);
       const uniforms = state.bindings.map((group, index) => uniformPacket(group, descriptor.groups[index],
-        reuse, previous.uniforms[index], kind === three.RenderObjectRefreshType.SHARED));
+        keep, previous.uniforms[index], kind === three.RenderObjectRefreshType.SHARED, share));
       // Ordinary draws bind the current shared attribute allocation even when
       // their object uniforms remain cached. Never upload newer CPU edits here.
       const geometry = record.fog ? previous.bundleGeometry?.refreshUploaded() : null;
       const packet = {...previous, uniforms, refreshType: kind,
         ...(geometry ? {bundleGeometry: geometry} : {}),
         ...(record.fog ? {fogResources: record.resources} : {})};
-      if (geometry) storeBundlePacket(state, record, packet);
-      else record.packet = packet;
+      if (geometry) storeBundlePacket(state, record, packet, share);
+      else { record.packet = packet; record.privateUniforms = share; }
       return packet;
     });
     const retained = context.retained === true;
@@ -4281,13 +4305,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       const textures = readTextures(state, false, !retained || !!state.layeredSamplers);
       const storage = readStorage(state);
       const uniforms = state.bindings.map((group, index) =>
-        uniformPacket(group, descriptor.groups[index], reuse));
+        uniformPacket(group, descriptor.groups[index], reuse, null, true, share));
       const packet = {uniforms, textures, storage, attributes, indirect,
         ...(record ? {refreshType: kind} : {}),
         ...(context.captureGeometry ? {bundleGeometry} : {}),
         ...(state.generated ? {programGeometry: generatedAttributes.geometry(state.attributeOwner)} : {}),
         ...(descriptor.wireframe ? {wireframeIndexCount: attributes.indexCount, programGeometry: attributes.geometry} : {})};
-      if (record) storeBundlePacket(state, record, packet);
+      if (record) storeBundlePacket(state, record, packet, share);
       return packet;
       } catch (error) {
         if (bundleGeometry !== held) bundleGeometry?.release?.();

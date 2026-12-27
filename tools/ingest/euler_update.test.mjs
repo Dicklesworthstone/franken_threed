@@ -202,6 +202,49 @@ test('a failed second Rust packet resumes the source at the first uncommitted ro
   assert.equal(api.diagnostics(f.actual).lastFailure,'EULER_UPDATE_EXECUTION');
 });
 
+for(const rust of [false,true])test('a live H1 callback separates two ordinary '+(rust?'Rust':'generated')+' Euler packets',
+  {skip:rust&&!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const loaded=rust?await rustFixture(t,{maxMemoryPages:4,maxIterations:5000}):compiled;
+  if(!loaded)return;
+  const {api}=loaded;
+  if(rust)api.installRustEulerUpdate(loaded.wasm);
+  const f=pair(api,4000),events=[[],[]],control={count:4000};
+  for(const [side,root] of [f.actual,f.expected].entries()){
+    const rows=root.children,angle=rows[1274].rotation,original=angle._onChangeCallback;
+    angle._onChange(()=>{
+      events[side].push([rows[1273].rotation.x,angle.y,rows[1275].rotation.z]);
+      original();
+      rows[1275].userData.rotationSpeed=rows[1273].rotation;
+      (side?control:api.controls()).count=3900;
+    });
+  }
+  api.update(f.actual,4000);sourceUpdate(f.expected,control);
+  same(f.actual,f.expected);assert.deepEqual(events[0],events[1]);assert.equal(events[0].length,1);
+  const stats=api.diagnostics(f.actual);
+  assert.equal(stats.wasmCalls,2);assert.equal(stats.objects,3899);assert.equal(stats.fallbackCalls,1);
+  if(rust)assert.equal(stats.rustObjects,3899);
+});
+
+test('a reentrant first row and a throwing getter bracket only the committed Euler prefix',()=>{
+  const {actual,expected,api}=pair(compiled.api,512),events=[[],[]],error=Error('late velocity');
+  for(const [side,root] of [actual,expected].entries()){
+    const rows=root.children,angle=rows[0].rotation,original=angle._onChangeCallback;
+    angle._onChange(()=>{
+      original();angle._onChange(original);
+      if(side)sourceUpdate(root,{count:2});
+      else {api.update(root,2);api.controls().count=512;}
+      events[side].push(rows[1].rotation.x);
+    });
+    Object.defineProperty(rows[301].userData,'rotationSpeed',{get(){
+      events[side].push(rows[300].rotation.z,rows[302].rotation.y);
+      throw error;
+    }});
+    assert.throws(()=>side?sourceUpdate(root,{count:512}):api.update(root,512),e=>e===error);
+  }
+  same(actual,expected);assert.deepEqual(events[0],events[1]);assert.equal(events[0].length,3);
+  assert.equal(api.diagnostics(actual).objects,2+301-32);
+});
+
 test('pinned per-axis rotation loops publish only the changed angles and preserve the final quaternion',()=>{
   for(const {name,source} of axisExamples){
     const {api,actual,expected}=pair(compiled.api,12);

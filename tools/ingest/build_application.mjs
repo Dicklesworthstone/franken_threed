@@ -2191,8 +2191,11 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     // Both renderers allow an immediate canvas snapshot after render().
     // Even after init(), deferred preparation can leave the old image visible.
     else if (inspectUsage() && gl) reason = "gl-context-state-read";
-    else if (glUsage.canvasCapture) {
-      reason = gl ? "webgl-canvas-capture" : "webgpu-canvas-capture";
+    // Only the native WebGPU texture owner can retain a caller's VideoFrame
+    // across deferred draws. Keep WebGL on its source component from creation.
+    else if (glUsage.canvasCapture || gl && glUsage.videoFrameTexture) {
+      reason = !glUsage.canvasCapture ? "webgl-video-frame-texture" :
+        gl ? "webgl-canvas-capture" : "webgpu-canvas-capture";
       for (const site of sites) if (site.route === "general-webgpu") {
         site.route = "exact-backend";
         site.reasons = [reason];
@@ -2401,6 +2404,8 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
     // Pinned upstream addons are library code that receives the renderer
     // explicitly; their own GL-specific paths are guarded inside upstream.
     if (/\/upstream\/three\.js\/(examples\/jsm|src)\//.test(new URL(id).pathname)) continue;
+    if (graph.modules[id].routing_facts?.readsCanvasImage) usage.canvasCapture = true;
+    if (graph.modules[id].routing_facts?.usesVideoFrameTexture) usage.videoFrameTexture = true;
     let ast, source;
     try {
       source = moduleSources.read(id, {source: inline.get(id)}).code;
@@ -2618,8 +2623,10 @@ export function inferReachableLibraryKernels(graph, entryAbs, moduleSources, doc
     if (mod.analysis_complete === false) enabled.add("instancedMatrixUpdates");
     for (const site of mod.update_candidates ?? []) {
       if (site.kind !== "instanced-matrix") continue;
-      if (site.mode === "translation") instanceTranslation = true;
-      else enabled.add("instancedMatrixUpdates");
+      if (site.mode === "translation") {
+        instanceTranslation = true;
+        if (site.writes?.some(field => field.endsWith(".instanceColor.array"))) enabled.add("instanceTint");
+      } else enabled.add("instancedMatrixUpdates");
     }
     if (!id.startsWith("file:") || MONOLITHIC_THREE_BUILD_RE.test(id)) continue;
     let source = "";

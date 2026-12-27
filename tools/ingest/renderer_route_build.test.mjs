@@ -987,6 +987,26 @@ test("WebGLRenderer apps route only when opted in and free of GL escapes or GL-s
   }
 });
 
+test("VideoFrameTexture selects source WebGL and keeps native WebGPU with an imported media helper", async () => {
+  for (const [program, specifier, options, native] of [
+    [GL_PROGRAM, "three/legacy", {routeWebGLRenderer: true, visualPreset: "parity"}, false],
+    [GL_PROGRAM, "three/legacy", {}, false],
+    [PROGRAM, "three/webgpu", {routeWebGPURenderer: true}, true],
+  ]) {
+    const a = app(program + `import {map} from './video.js'; export const material = new THREE.MeshBasicMaterial({map});`);
+    fs.writeFileSync(path.join(a.dir, "video.js"),
+      `import {VideoFrameTexture as FrameMap} from '${specifier}'; const Make = FrameMap; export const map = new Make();`);
+    const {rendererRoute} = await buildApplication(a.entry, a.out, options);
+    assert.equal(rendererRoute.routed, native);
+    assert.equal(rendererRoute.decisions[0].route, native ? "general-webgpu" : "exact-backend");
+    if (!native) {
+      assert.deepEqual(rendererRoute.decisions[0].reasons, ["webgl-video-frame-texture"]);
+      assert.equal(rendererRoute.visualPipeline, "source");
+      assert.deepEqual(rendererRoute.substitutedModules, []);
+    }
+  }
+});
+
 test("WebGL canvas snapshots retain the source renderer before canvas acquisition", async () => {
   for (const [body, options] of [
     ["export const snapshot = () => renderer.domElement.toDataURL();", {}],
@@ -1020,6 +1040,53 @@ test("native WebGPU canvas exports retain source submission even after asynchron
     assert.deepEqual(rendererRoute.decisions[0].reasons, ["webgpu-canvas-capture"]);
     assert.deepEqual(rendererRoute.substitutedModules, []);
   }
+});
+
+test("canvas image consumers distinguish a possible renderer source from a fresh texture", () => {
+  const reads = source => analyzeModuleAst(source, "file:///main.js").routingFacts.readsCanvasImage === true;
+  for (const source of [
+    "const c = document.getElementById('c'); const alias = c; ctx.drawImage(alias, 0, 0);",
+    "const key = 'draw' + 'Image'; ctx[key](document.querySelector('canvas'), 0, 0);",
+    "const get = 'getElementById'; createImageBitmap(document[get]('screen'));",
+    "const page = window.document; ctx.drawImage(page.querySelector('canvas'), 0, 0);",
+    "window.createImageBitmap(document.body.querySelector('canvas'));",
+    "ctx.createPattern(document.querySelector('#scene'), 'repeat');",
+    "new VideoFrame(document.getElementById('scene'), {timestamp: 0});",
+    GL_PROGRAM + "ctx.drawImage(renderer.domElement, 0, 0);",
+  ]) assert.equal(reads(source), true, source);
+  for (const source of [
+    "ctx.drawImage(document.createElement('canvas'), 0, 0);",
+    "const image = new Image(); createImageBitmap(image);",
+    "function draw(document) { ctx.drawImage(document.getElementById('tile'), 0, 0); }",
+    "function draw(window) { ctx.drawImage(window.document.querySelector('canvas'), 0, 0); }",
+    "document.querySelector('canvas').getContext('2d').drawImage(sprite, 0, 0);",
+  ]) assert.equal(reads(source), false, source);
+});
+
+test("reading a canvas by DOM lookup retains source pixels on both renderer families", async () => {
+  for (const [program, copy, options] of [
+    [GL_PROGRAM, "ctx.drawImage(document.getElementById('c'), 0, 0);", {}],
+    [PROGRAM, "await renderer.init(); const c = document.querySelector('canvas'); await createImageBitmap(c);",
+      {routeWebGPURenderer: true}],
+    [GL_PROGRAM, "ctx.drawImage(renderer.domElement, 0, 0);", {}],
+  ]) {
+    const a = app(program + copy);
+    const {rendererRoute} = await buildApplication(a.entry, a.out, options);
+    assert.equal(rendererRoute.routed, false, copy);
+    assert.equal(rendererRoute.decisions[0].route, "exact-backend", copy);
+    assert.equal(rendererRoute.visualPipeline, "source", copy);
+    assert.equal(rendererRoute.surfaceEnhancement, undefined, copy);
+    assert.deepEqual(rendererRoute.substitutedModules, [], copy);
+  }
+});
+
+test("drawing a fresh texture leaves a page-supplied renderer canvas eligible", async () => {
+  const a = app(GL_PROGRAM.replace("antialias: false", "canvas: document.getElementById('screen')") + `
+    const tile = document.createElement('canvas');
+    export function stamp(ctx) { ctx.drawImage(tile, 0, 0); }`);
+  const {rendererRoute} = await buildApplication(a.entry, a.out, {routeWebGLRenderer: true, visualPreset: "parity"});
+  assert.equal(rendererRoute.routed, true, rendererRoute.reason);
+  assert.equal(rendererRoute.decisions[0].route, "general-webgpu");
 });
 
 test("an imported canvas encoder keeps an already retained renderer's original pixels", async () => {

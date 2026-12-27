@@ -10,7 +10,7 @@
  * Negative radiance is clamped before mapping unless sourceOutput retains
  * the native r186 RenderOutputNode profile. Alpha is not tone mapped.
  */
-import {subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
+import {checkedGpuOperation, scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
 import {AGX_LOOK_MODES, AGX_LOOK_PARAMS, AGX_PUNCHY_SHADOW_WGSL} from "./visual_preset.mjs";
 import {BILATERAL_LOCAL_EXPOSURE_WGSL} from "./gpu_auto_exposure.mjs";
 
@@ -1865,25 +1865,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
         ),
       stop,
     );
+  const gpuError = error => fail("GPU", error.message ?? "GPU output failure");
   function checked(operation, optional=false) {
     live();
-    device.pushErrorScope("out-of-memory");
-    device.pushErrorScope("validation");
-    let value;
-    try {
-      value = operation();
-    } catch (cause) {
-      value = Promise.reject(cause);
-    }
-    // Pop synchronously: do not capture unrelated work on this borrowed device.
-    const v = device.popErrorScope(),
-      m = device.popErrorScope();
-    // A reported error invalidates the operation even when compilation or
-    // another scope is still pending on the device.
-    const checks = [v, m].map(scope => Promise.resolve(scope).then(error => {
-      if (error) fail("GPU", error.message ?? "GPU output failure");
-    }));
-    const checked = Promise.all([value, ...checks]).then(([result]) => {
+    const checked = checkedGpuOperation(device, operation, gpuError).then(result => {
       live();
       return result;
     });
@@ -2191,9 +2176,11 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
           cachedSky=undefined;
           boundSource=undefined;
         }
-        let syncError;
-        const next = checked(() => {
-          try {
+        let syncError, next;
+        try {
+          // Query creation has its own validation and may call the Inspector.
+          const timestampWrites = frame.timestamp?.writes();
+          const {checks} = scopedGpuOperation(device, () => {
             const encoder = pendingEncoder ?? device.createCommandEncoder({ label: "Animation output" });
             const mask = studioMask?.encode(encoder,shadow,glareAtlas?.view);
             if (
@@ -2256,7 +2243,7 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
             device.queue.writeBuffer(uniform, 0, bytes);
             const pass = encoder.beginRenderPass({
               label: "Animation output",
-              timestampWrites: frame.timestamp?.writes(),
+              timestampWrites,
               colorAttachments: [
                 { view, loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] },
               ],
@@ -2266,18 +2253,20 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
             pass.draw(3);
             pass.end();
             device.queue.submit([encoder.finish()]);
-          } catch (error) {
-            syncError = error;
-            throw error;
-          }
-        });
+          }, gpuError, {throwOnPop:true});
+          next = Promise.all(checks).then(live);
+        } catch (error) {
+          syncError = {error};
+          next = Promise.reject(error);
+        }
+        next.catch(stop);
         pendingValidation.add(next);
         const settled = () => pendingValidation.delete(next);
         next.then(settled, settled);
         frame.timestamp?.validate(next);
         if (syncError) {
-          stop(syncError);
-          throw syncError;
+          stop(syncError.error);
+          throw syncError.error;
         }
         version++;
         return result;

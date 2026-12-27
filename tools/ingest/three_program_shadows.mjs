@@ -42,6 +42,7 @@
  * No performance claim.
  */
 import {createProgramMeshes} from './animation_program_mesh.mjs';
+import {scopedGpuOperation} from './gpu_device_loss.mjs';
 import {encodeAnimationProgramDraw} from './animation_render_bundles.mjs';
 import {applyThreePassClear, applyThreePassMaterial} from './three_pass_state.mjs';
 
@@ -105,20 +106,9 @@ const fail = (code, message) => { throw new ThreeProgramShadowError(code, messag
 const DEPTH_FORMAT = 'depth32float';
 
 function scoped(device, operation) {
-  device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory');
-  let value, error;
-  try { value = operation(); } catch (caught) { error = caught; }
-  // Close both scopes before yielding. Each reported error must reject on its
-  // own: a stalled sibling scope or pipeline must not hide a known failure.
-  const validation = Promise.all([device.popErrorScope(), device.popErrorScope()].map(pending =>
-    Promise.resolve(pending).then(reported => {
-      if (reported) fail('DEVICE', reported.message || 'WebGPU operation failed');
-    })));
-  // A synchronous operation failure already has its source exception. Still
-  // observe every popped scope, including results arriving after that failure.
-  validation.catch(() => {});
-  const errors = error ? Promise.reject(error) : validation;
-  return {value, error, errors};
+  const {value, checks} = scopedGpuOperation(device, operation,
+    error => fail('DEVICE', error.message || 'WebGPU operation failed'), {throwOnPop: true});
+  return {value, errors: Promise.all(checks)};
 }
 
 /** Physical shadow maps belong to the source renderer, not a destination's

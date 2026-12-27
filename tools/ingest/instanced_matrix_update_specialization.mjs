@@ -76,7 +76,7 @@ function compileInstancedRotation(matrix,matrixText,maxMemoryPages,maxIterations
     JSON.stringify(orders)+','+maxMemoryPages+','+JSON.stringify({stride:INSTANCE_MATRIX_STRIDE,coefficients,constants:[...constants]})};
 }
 
-export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource,maxMemoryPages=2048,maxIterations=100000000,translationOnly=false}={}) {
+export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource,maxMemoryPages=2048,maxIterations=100000000,translationOnly=false,instanceTint=true}={}) {
   const role=instancedMatrixSourceRole(source),unchanged={changed:false,edits:[],header:''};
   if(!role)return unchanged;
   const classes=normalClasses(source),register=fresh(source,'class');
@@ -92,7 +92,7 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
   const token=fresh(source,'kernel'),create=fresh(source,'create'),owner=fresh(source,'owner'),bind=fresh(source,'bind');
   const constructor=normalMethod(mesh,'constructor'),superCall=constructor.body.body.find(node=>node.expression?.callee?.type==='Super');
   const indexed=[],witness=fresh(source,'data'),registered=role==='core'?[matrix,mesh]:[mesh];
-  let scratch='';
+  let scratch='',tintImport='';
   if(role==='core'){
     registered.push(...['Object3D','Euler','Quaternion','Vector3'].map(name=>classes.get(name)));
     // These private temporaries can themselves have escaped through an
@@ -107,6 +107,19 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
     const defaults=normalMethod(matrix,'makeRotationFromQuaternion').body.body[0].argument.arguments;
     scratch=',['+[receiver(matrix,'decompose','set'),receiver(matrix,'decompose','copy'),
       receiver(classes.get('Euler'),'setFromQuaternion','makeRotationFromQuaternion'),defaults[0].name,defaults[2].name].join(',')+']';
+    if(instanceTint){
+      // Both allocations belong to the hash-pinned core. Capture the spaces
+      // before define() passes them to Object.assign, and the Color before
+      // its constructor can return a different object from an overridden set.
+      const color=classes.get('Color'),tint=fresh(source,'tint');
+      const start=normalMethod(color,'constructor').body.start+1;
+      const definition=acorn.parseExpressionAt(source,source.indexOf('ColorManagement.define('),{ecmaVersion:'latest'});
+      const spaces=definition.arguments[0];
+      registered.push(color);
+      tintImport=',registerInstanceTint as '+tint;
+      indexed.push({start,end:start,text:'\n'+witness+'(this);\n'},
+        {start:spaces.start,end:spaces.start,text:tint+'('+token+',ColorManagement,'},{start:spaces.end,end:spaces.end,text:')'});
+    }
   }
   if(role==='core'&&!translationOnly){
     // Only the pinned core closes the BatchedMesh / texture class graph.
@@ -124,7 +137,7 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
       indexed.push({start:node.start,end:node.end,text:witness+'('+source.slice(node.start,node.end)+')'});
   }
   return {changed:true,header:'import {createInstancedMatrixKernel as '+create+',registerInstancedMatrixClass as '+register+
-    ',registerInstancedMatrixData as '+witness+
+    ',registerInstancedMatrixData as '+witness+tintImport+
     ',registerInstancedMatrixOwner as '+owner+',bindInstancedMatrixClass as '+bind+'} from '+JSON.stringify(runtimeModule)+';\nvar '+token+'='+create+'('+
     (kernel?.args??'')+');\n',
     edits:[{start:superCall.end,end:superCall.end,text:'\n'+owner+'(this,'+token+');\n'},
@@ -135,6 +148,38 @@ export function specializeInstancedMatrixBase(source,{runtimeModule,matrixSource
       sharedMatrixLayout:{fixedBytes:128,bytesPerInstance:128},
       ...(role==='core'?{indexedMatrixLayout:{bytesPerInstance:256}}:{}),
       upstreamCommit:'148ef33ecb6d2502ff796d4554abd1549c95d519',retainedMath:['cos','sin'],accelerationClaim:false}};
+}
+
+// Only this closed side branch can share the translation prefix. Unify the
+// lexical roles, including both palette choices, rather than matching names.
+function distanceTint(branch,index,mesh,object,gate,control){
+  const body=branch.consequent.body;
+  if(!Array.isArray(body)||body.length!==5)return null;
+  const [current,next,distance]=body.slice(0,3).map(s=>s.kind==='const'&&s.declarations.length===1?s.declarations[0]:null);
+  const choice=body[3],write=body[4].expression;
+  const slot=node=>node?.type==='MemberExpression'&&node.computed&&!node.optional&&identifier(node.object)&&identifier(node.property);
+  const call=(node,key,n)=>node?.type==='CallExpression'&&!node.optional&&property(node.callee)===key&&node.arguments.length===n;
+  if(![current,next,distance].every(d=>identifier(d?.id))||!slot(current.init)||!slot(next.init)||
+    next.init.object.name!==current.init.object.name||!call(write,'setColorAt',2)||!identifier(write.callee.object,mesh)||
+    !identifier(write.arguments[0],index)||!identifier(write.arguments[1]))return null;
+  const ratio=distance.init,test=choice.test,color=write.arguments[1].name;
+  if(ratio?.operator!=='/'||!identifier(ratio.right)||!call(ratio.left,'length',0)||
+    property(ratio.left.callee.object)!=='position'||!identifier(ratio.left.callee.object.object,object)||
+    choice.type!=='IfStatement'||test.operator!=='<='||!identifier(test.left,distance.id.name)||
+    property(test.right)!==gate||!identifier(test.right.object,control))return null;
+  function base(block,tint){
+    const multiply=block?.body?.length===1&&block.body[0].expression;
+    if(!call(multiply,'multiply',1)||!identifier(multiply.arguments[0],tint))return null;
+    const set=multiply.callee.object;
+    if(!call(set,'set',1)||!identifier(set.callee.object,color)||!slot(set.arguments[0])||
+      !identifier(set.arguments[0].property,index))return null;
+    return set.arguments[0].object.name;
+  }
+  const bases=base(choice.consequent,next.id.name);
+  if(!bases||base(choice.alternate,current.id.name)!==bases)return null;
+  const captures=[bases,current.init.object.name,current.init.property.name,next.init.property.name,ratio.right.name,color];
+  const names=[index,mesh,object,control,current.id.name,next.id.name,distance.id.name,...captures];
+  return new Set(names).size===names.length?captures:null;
 }
 
 // A decompose / replace one translation / recompose loop can leave all other
@@ -178,7 +223,8 @@ function translation(loop,index){
   const expression=numeric(assign.right),captures=[mesh,object,array,scalar,control];
   const names=[index,'Math',...captures.filter(name=>name!==null)];
   if(!array||!expression||new Set(names).size!==names.length)return null;
-  return {mode:'translation',captures,gate,axis,expression};
+  const tint=branch&&distanceTint(branch,index,mesh,object,gate,control);
+  return {mode:'translation',captures,gate,axis,expression,tint};
 }
 
 function shape(loop) {
@@ -237,6 +283,7 @@ export function instancedMatrixCandidate(node,ancestors,bindings,onRefusal) {
   const candidate=shape(node);if(!candidate)return null;
   const scopes=ancestors.slice(0,-1).reverse();
   if(candidate.captures.some(name=>name!==null&&(name==='arguments'||!scopes.some(scope=>bindings(scope,node).has(name)))))return null;
+  if(candidate.tint?.some(name=>name==='arguments'||!scopes.some(scope=>bindings(scope,node).has(name))))candidate.tint=null;
   if(candidate.mode==='translation'&&scopes.some(scope=>bindings(scope,node).has('Math')))return null;
   // Passing the scratch matrix to setMatrixAt during *initialization* is
   // ordinary. Its live aliases and methods are checked again at each call.
@@ -261,7 +308,7 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
     const candidate=instancedMatrixCandidate(node,ancestors,bindings);if(!candidate)return;
     const inputs=local('inputs_'+loops.length);
     if(candidate.mode==='translation'){
-      const {expression,axis,gate,captures}=candidate;
+      const {expression,axis,gate,captures,tint}=candidate;
       const artifact=compileNumericKernel('function translate(values,count,factor){for(let i=0;i<count;i++){values[i]='+expression+';}}',
         {parameterTypes:['f64[]','f64','f64'],generalControl:true,allowMath:true,maxMemoryPages,maxIterations,
           sourceName:'instanced translation '+node.loc.start.line});
@@ -271,10 +318,10 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
       if(gate!==null)controls.add(captures[4]);
       loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},
         mode:candidate.mode,axis:'xyz'[axis],wasmBytes:artifact.wasm.length,retainedMath:artifact.manifest.mathImports??[],
-        sourceTail:1,bytesPerInstance:8});
+        ...(tint?{retainedTint:'distance'}:{}),sourceTail:1,bytesPerInstance:8});
       // Only replace the initializer. The final row materializes all source
       // scratch, including the internal matrices shared by Euler and Matrix4.
-      edits.push({start:node.start,end:initial.end,text:'{let '+inputs+';try{'+inputs+'=['+captures.map((name,i)=>name??(i===3?'0':'null')).join(',')+'];}catch{}\n'+
+      edits.push({start:node.start,end:initial.end,text:'{let '+inputs+';try{'+inputs+'=['+captures.concat(tint||[]).map((name,i)=>name??(i===3?'0':'null')).join(',')+'];}catch{}\n'+
         source.slice(node.start,initial.start)+'('+inputs+'?'+translate+'('+token+','+inputs+'):0)'},
         {start:node.end,end:node.end,text:'}'});
       return;

@@ -95,11 +95,12 @@ export function createThreeNodeBundles(three, {maxEntries = 16384, maxBytes = 64
     },
     hasGeometryHistory: owner => geometry.hasHistory(owner),
     captureGeometry(view, attributes, renderId, inputs = null, captureIndexAttribute = null, held = null, owner = null, ambientNormal = false,
-        recorded = null) {
+        recorded = null, packetRange = false) {
       // Generated streams install into private views only. Freeze all streams
       // at the same upload boundary, before ordinary NodeFrame updates.
       attributes?.install();
-      return geometry.capture(view, renderId, inputs?.map(input => input.name) ?? null, captureIndexAttribute, held, owner, ambientNormal, recorded);
+      return geometry.capture(view, renderId, inputs?.map(input => input.name) ?? null, captureIndexAttribute, held, owner,
+        ambientNormal, recorded, packetRange);
     },
     commit(selection, draws, version = selection.group.version) {
       if (disposed) fail('DISPOSED', 'Source bundle owner is disposed');

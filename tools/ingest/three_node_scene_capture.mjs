@@ -48,6 +48,17 @@ const dataProperty = (object, key) => {
     if (descriptor) return descriptor.value;
   }
 };
+const observableBounds = range =>
+  !range || dataProperty(range, 'start') === undefined || dataProperty(range, 'count') === undefined;
+const observableRange = geometry => observableBounds(dataProperty(geometry, 'drawRange'));
+const observableGroups = (geometry, limit) => {
+  const groups = dataProperty(geometry, 'groups');
+  if (!Array.isArray(groups)) return true;
+  // Route accessors to ordered dispatch without invoking them during preview.
+  for (let i = 0, n = Math.min(groups.length, limit); i < n; i++)
+    if (observableBounds(dataProperty(groups, i))) return true;
+  return false;
+};
 
 // The Studio WebGPU owner uploads the full image and leaves WebGL
 // row hints alone, just like r186 WebGPUTextureUtils. Switching to
@@ -165,7 +176,7 @@ function freshOrdinaryShadowScene(three, root, camera, renderer, activeObjects, 
 export function captureThreeNodeScene(three, root, camera, {getPrograms, renderer,
   overrideMaterial = null, maxNodes = 16384, maxDraws = 16384, uniforms = true, compileInOrder = false,
   maxUniformBytes = 64 * 1024 * 1024, raster, getTextures, getStorage, destination = null, backgroundMesh = null,
-  withFramebufferCopies = null, onBeginRender = null, info = null,
+  withFramebufferCopies = null, onBeginRender = null, onUploadError = null, info = null, shareUniformSnapshots = false,
   renderLists = null, renderId = renderer?.info?.calls,
   bundles = null, bundleDepth = 0, implicitBundles = false, sortState = null, matricesUpdated: sourceMatricesUpdated = false,
   sceneHooks = false, clippingView = null, renderRoot = root, extraLights = [], pmremBackground = false,
@@ -582,8 +593,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   }
   const inspectGeometry = object => {
     const geometry = object.geometry;
-    if (!(geometry instanceof three.BufferGeometry) || !Array.isArray(geometry.groups) || geometry.groups.length > maxDraws)
-      fail('GEOMETRY', 'Native node meshes require bounded source BufferGeometry groups');
+    if (!(geometry instanceof three.BufferGeometry))
+      fail('GEOMETRY', 'Native node meshes require source BufferGeometry');
     if (!nativeHookScene && (!nativeCompanionScene || !fixedAttributeHistory.has(renderer))) return geometry;
     const owners = new Set(Object.values(geometry.attributes).map(attribute => attribute.isInterleavedBufferAttribute ? attribute.data : attribute));
     if (geometry.index) owners.add(geometry.index);
@@ -739,7 +750,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (Array.isArray(source)) effective = effectiveSlots(object, materialSlots(source));
       else preview[0] = effectiveMaterial(object, source);
       if (nativeSelection(object, effective)) native = true;
-      else fixed = true;
+      else {
+        // A range accessor can return different bounds for two uses of one
+        // upload. Only ordered draw dispatch may invoke it, including when
+        // installed after a fixed draw. Ordinary data fields stay fixed.
+        if (renderer.isWebGPURenderer && !renderer._shaderEncodedOutput && root.isScene &&
+            (observableRange(object.geometry) || Array.isArray(source) && observableGroups(object.geometry, maxNodes)) &&
+            !sharesAttributes(object, fixedAttributeHistory)) {
+          nativeCompanionScene = true;
+          break;
+        }
+        fixed = true;
+      }
       nativeCompanionScene = native && fixed;
     }
     if (independentSky && fixed && !native && !nativeCompanionScene) {
@@ -958,10 +980,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           !(object.isMesh || object.isSprite || object.isPoints || object.isLine)) continue;
       // Preserve source list selection without reading inactive geometry. A
       // null entry also prevents later preparation from uploading a culled mesh.
-      if (!object.layers.test(camera.layers) ||
-          !(Array.isArray(object.material)
-            ? object.geometry?.groups?.some(group => selected(object.material[group.materialIndex]))
-            : selected(object.material))) {
+      if (!object.layers.test(camera.layers)) {
+        fixedGeometries.set(object, null); continue;
+      }
+      const material = object.material;
+      if (!Array.isArray(material) && !selected(material)) {
         fixedGeometries.set(object, null); continue;
       }
       if (object.frustumCulled && !object.intersectsFrustum(frustum)) {
@@ -982,13 +1005,29 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         }
         fixedGeometries.set(object, null); continue;
       }
-      const source = object.geometry, owners = attributeOwners(object);
-      if (!uniforms) {
-        const material = object.material;
-        if (Array.isArray(material)) for (const group of source.groups) countMaterial(material[group.materialIndex]);
-        else countMaterial(material);
-      }
-      const eligible = source instanceof three.BufferGeometry && Array.isArray(source.groups) && source.groups.length <= maxDraws &&
+      const source = object.geometry;
+      // Groups belong to the projected object, even when multiple objects
+      // share the same upload. A single material never consults this list.
+      let groups = NO_RESOURCES, bounded = true;
+      if (Array.isArray(material)) {
+        const list = source.groups;
+        // A group may reference a hidden or absent slot. The draw budget
+        // applies to selected draws, not to the number of source slots.
+        bounded = Array.isArray(list) && list.length <= maxNodes;
+        if (bounded) {
+          const visible = [];
+          for (let i = 0, n = list.length; i < n; i++) {
+            const group = list[i], materialIndex = group.materialIndex, original = material[materialIndex];
+            if (!selected(original)) continue;
+            if (!uniforms) countMaterial(original);
+            visible.push(Object.freeze({start: group.start, count: group.count, materialIndex}));
+          }
+          if (!visible.length) { fixedGeometries.set(object, null); continue; }
+          groups = Object.freeze(visible);
+        }
+      } else if (!uniforms) countMaterial(material);
+      const owners = attributeOwners(object);
+      const eligible = bounded && source instanceof three.BufferGeometry &&
         !object.isInstancedMesh && !object.isSkinnedMesh && !source.isInstancedBufferGeometry &&
         !Object.values(source.morphAttributes ?? {}).some(attributes => attributes.length);
       // Keep projection depth with this accepted geometry; later bounds edits
@@ -1002,7 +1041,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           z = center.copy(bounds.boundingSphere.center).applyMatrix4(object.matrixWorld).applyMatrix4(projection).z;
         }
       }
-      candidates.push({object, source, owners, eligible, z: camera.reversedDepth === true ? -z : z});
+      candidates.push({object, source, groups, owners, eligible, z: camera.reversedDepth === true ? -z : z});
       if (!eligible) for (const owner of owners) pending.add(owner);
     }
     // An unsupported fixed geometry can share owners with an otherwise rigid
@@ -1082,7 +1121,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     try {
       if (roomPanels) charge(roomPanels.size * 48 * 8);
-      for (const {object, source, eligible, z} of candidates) {
+      for (const {object, source, groups, eligible, z} of candidates) {
         if (!eligible) continue;
         let fixedDraw, inputs, groupPrograms;
         const material = selectInputs && !object.isSprite && dataProperty(object, 'material');
@@ -1091,7 +1130,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // contribute streams, and each keeps its own cached shader choice.
           const attributes = new Map();
           groupPrograms = new Map();
-          for (const group of source.groups) {
+          for (const group of groups) {
             const original = material[group.materialIndex];
             if (!selected(original)) continue;
             const m = effective(original);
@@ -1121,9 +1160,21 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // Capturing it here would acknowledge edits before that first use.
           const lease = bundles.captureGeometry(source, null, renderId, inputs ?? fixedGeometryInputs(source.attributes), null, null, fixedDraw, ambientNormal);
           bundleGeometries.push(lease); charge(lease.takeUploadedBytes());
-          view = Object.freeze({source, geometry: lease.geometry, inputs, ambientNormal,
-            groups: Object.freeze(source.groups.map(group => Object.freeze({...group})))});
+          view = Object.freeze({source, geometry: lease.geometry, inputs, ambientNormal});
           captured.set(source, view);
+        }
+        if (uniforms && fixedDraw && !fixedDraw.program.observer.hasNode) {
+          const {observer} = fixedDraw.program;
+          const prior = observer.getGeometryData(source).drawRange, current = view.geometry.drawRange;
+          // Use r186's version update only when the immutable selection has
+          // changed. Other render objects can share the same geometry history.
+          if (prior.start !== current.start || prior.count !== current.count) {
+            const renderObject = {object, geometry: source, material: fixedDraw.material, scene: lightingRoot,
+              lightsNode: inputContext.sourceLightsNode, context: sourceRenderContext, bundle: null};
+            observer.firstInitialization(renderObject);
+            observer.needsRefresh(renderObject, {renderer, renderId});
+          }
+          fixedDraw.observedGeometry = source;
         }
         // Geometry history and shader ownership stay fixed. The accepted world
         // matrix must nevertheless precede any later render or application edit.
@@ -1132,16 +1183,19 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           charge(3 * 8); state.center = object.center.clone(); state.count = object.count;
           Object.freeze(state.center);
         }
-        fixedGeometries.set(object, Object.freeze({...view, z, groupPrograms,
+        fixedGeometries.set(object, Object.freeze({...view, groups, z, groupPrograms,
           vertexProgram: groupPrograms ? undefined : fixedDraw?.program, object: Object.freeze(state)}));
       }
       // A complete ordinary fixed scene can also retain list membership and
       // standard light values without taking over native, shadow or deformed
       // owners. Source objects remain the public and cache identities.
       let fixedScene = null;
-      if ((objects.size === 0 || roomBackground) && candidates.every(candidate => candidate.eligible)) {
+      // Every excluded subtree is also in objects to suppress live traversal.
+      // Only an additional active owner can make the fixed list incomplete.
+      if ((objects.size === excludedObjects.size || roomBackground) && candidates.every(candidate => candidate.eligible)) {
         const states = new Map(), lights = new Map();
         for (const object of hierarchy.keys()) {
+          if (excludedObjects.has(object)) continue;
           charge(2 * 8);
           states.set(object, Object.freeze({layers: object.layers.mask, renderOrder: object.renderOrder}));
           if (!candidates.length || !object.isLight || nativeLights.has(object) ||
@@ -1295,25 +1349,21 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const center = new three.Vector4();
     // The background is appended separately, so projection starts at the scene root.
     const visible = [{children: roots, index: roots.length - 1, groupOrder: 0}];
-    const append = (object, state, original, material, group, groupOrder, z, background = false) => {
+    const append = (object, state, index, group, groupOrder, z, background = false) => {
+      const original = state.originals[index], material = state.effective[index];
       if (!original?.visible || !material) return;
       const variants = state.single ?? state.byMaterial.get(shadowPass ? original : material), binding = variants[0];
       expandedDraws += variants.length;
       if (expandedDraws > maxDraws) fail('LIMIT', 'Native source draw list exceeds its capacity');
-      const {geometry} = state, range = object.isBatchedMesh ? {start: 0, count: Infinity} : geometry.drawRange;
-      const extent = geometry.index ? geometry.index.count : geometry.attributes.position?.count;
-      if (!integer(extent) || !integer(range?.start) || !(range.count === Infinity || integer(range.count)) ||
-          (group && (!integer(group.start) || !(group.count === Infinity || integer(group.count)))))
-        fail('GEOMETRY', 'Native node draw ranges require nonnegative integer starts and counts');
-      const first = Math.min(extent, Math.max(range.start, object.isBatchedMesh ? 0 : group?.start ?? 0));
-      const end = Math.min(extent, range.start + range.count, group && !object.isBatchedMesh ? group.start + group.count : Infinity);
+      const {geometry} = state;
       const listMaterial = Object.freeze({id: original.id, transparent: transparent(original), transmission: original.transmission ?? 0});
       const packet = {binding, object, geometry, material, listMaterial,
-        group: group ? Object.freeze({...group}) : null, groupOrder, z: camera.reversedDepth === true ? -z : z, renderOrder: object.renderOrder,
-        first, count: Math.max(0, end - first), frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0,
+        group: null, groupOrder, z: camera.reversedDepth === true ? -z : z, renderOrder: object.renderOrder,
+        first: 0, count: 0, frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0,
         nodeRangeCaptured: true, nodeUniforms: null, background, sourceMaterial: original, sourceGroup: group,
         transmissionDoublePass: transmissive(original) && original.side === three.DoubleSide && original.forceSinglePass === false,
         ...(shadowPass ? {shadowBindings: variants} : {colorBindings: variants})};
+      if (group) packet.materialIndex = index;
       const selection = bundleMembers.get(object);
       if (selection) {
         packet.nodeBundle = true; packet.bundleSelection = selection; packet.bundleScene = root;
@@ -1326,7 +1376,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     };
     if (backgroundMesh) {
       const state = pairs.get(backgroundMesh);
-      append(backgroundMesh, state, state.originals[0], state.effective[0], null, 0, 0, true);
+      append(backgroundMesh, state, 0, null, 0, 0, true);
     }
     while (visible.length) {
       const siblings = visible[visible.length - 1];
@@ -1355,9 +1405,17 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
               z = center.copy(bounds.boundingSphere.center).applyMatrix4(object.matrixWorld).applyMatrix4(projection).z;
             }
           }
-          if (state.array) for (const group of geometry.groups)
-            append(object, state, state.originals[group.materialIndex], state.effective[group.materialIndex], group, groupOrder, z);
-          else append(object, state, state.originals[0], state.effective[0], null, groupOrder, z);
+          // r186 consults groups only for a projected material array. A
+          // single-material BoxGeometry is one draw even with six groups.
+          if (state.array) {
+            const groups = geometry.groups;
+            if (!Array.isArray(groups) || groups.length > maxDraws)
+              fail('GEOMETRY', 'Native node meshes require bounded source BufferGeometry groups');
+            for (let i = 0, n = groups.length; i < n; i++) {
+              const group = groups[i];
+              append(object, state, group.materialIndex, group, groupOrder, z);
+            }
+          } else append(object, state, 0, null, groupOrder, z);
         }
       }
       const children = hierarchy.get(object);
@@ -1563,7 +1621,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!orderedEnvironment || draw.nodeBundle) prepareEnvironment(prepared, draw);
     return prepared;
   };
-  const frameContext = {...context, ...frameStamp, validateAttributeOwners: owners => {
+  const frameContext = {...context, ...frameStamp, shareUniformSnapshots, validateAttributeOwners: owners => {
     const history = fixedAttributeHistory.get(renderer);
     if (history && owners.some(owner => history.has(owner)))
       fail('CHANGED', 'Public node attributes cannot migrate an uncaptured fixed upload history');
@@ -1626,7 +1684,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const captureGeometry = bundles ? function (view, attributes, inputs, held, owner) {
     const draw = this?.indirectSource;
     return bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held, owner, false,
-      draw?.bundleWarm ? draw.bundleGeometry?.geometry : null);
+      draw?.bundleWarm ? draw.bundleGeometry?.geometry : null, true);
   } : undefined;
   // captureDraw calls this on its own update context after the before hooks.
   // Keep the selected draw there, so nested updates cannot change the source.
@@ -1638,7 +1696,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const captureDraw = draw => {
     // RenderObject receives the geometry's current range before this physical
     // pass's node lifecycle. A preceding pass may replace the range object.
-    if (!draw.bundleWarm) draw.sourceRange = draw.geometry.drawRange;
+    const range = draw.bundleWarm ? null : draw.geometry.drawRange;
     let copies = null;
     const recordCopy = marker => {
       if (!textureOwner) {
@@ -1665,7 +1723,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         updateContext.bundleToken = draw.binding.bundleToken;
         updateContext.reuseBundleUniforms = true;
       } else if (sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
-          !preferFixedVisualPipeline && draw.binding.sampled && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput ||
+          root.isScene && draw.binding.nodeProgram.observesObject && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput &&
+            (!preferFixedVisualPipeline || !draw.binding.sampled || observableRange(draw.geometry)) ||
           (environment && !environmentNode || draw.binding.nodeProgram.usesPMREM) && nativeEnvironmentMaterial(draw.material) ||
           draw.object.isInstancedMesh === true || draw.object.isSkinnedMesh === true || draw.object.morphTargetInfluences != null)) {
         // The source observer selects FULL for animated skins and changed
@@ -1675,6 +1734,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // filter but does not invalidate an ordinary material's bindings.
         // Ordinary WebGPU maps update their public texture matrix on SHARED,
         // but only FULL publishes that matrix to the object uniform group.
+        // Light callbacks and ArrayCamera projections still run on SHARED.
+        // Their object-group uniforms retain the last full draw.
         // Studio's live map controls use the fixed visual refresh policy.
         updateContext.fogRenderContext = sourceRenderContext;
       }
@@ -1762,30 +1823,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         capturedDraws.push(draw);
         return;
       }
-      if (draw.binding.nodeProgram.wireframe && !draw.object.isBatchedMesh && !draw.bundleWarm) {
-        // The source doubles range/group bounds, then clips against the actual
-        // derived index. Node updates may edit the selected range object.
-        const range = draw.sourceRange, group = draw.sourceGroup, extent = captured.wireframeIndexCount;
-        if (!integer(extent) || !integer(range?.start) || !(range.count === Infinity || integer(range.count)) ||
-            group && (!integer(group.start) || !(group.count === Infinity || integer(group.count))))
-          fail('GEOMETRY', 'Native wireframe ranges require bounded source draw and group ranges');
-        draw.first = Math.min(extent, Math.max(range.start, group?.start ?? 0) * 2);
-        const end = Math.min(extent, (range.start + range.count) * 2,
-          group ? (group.start + group.count) * 2 : Infinity);
-        draw.count = Math.max(0, end - draw.first);
-      }
-      if (draw.hookCapture && !draw.bundleWarm && !draw.binding.nodeProgram.wireframe && !draw.object.isBatchedMesh) {
-        const range = draw.sourceRange, group = draw.sourceGroup;
-        const geometry = capturedGeometry ?? draw.geometry;
-        const extent = geometry.index?.count ?? geometry.attributes.position?.count ?? geometry.vertexCount;
-        if (!integer(extent) || !integer(range?.start) || !(range.count === Infinity || integer(range.count)) ||
-            group && (!integer(group.start) || !(group.count === Infinity || integer(group.count))))
-          fail('GEOMETRY', 'Native callback draw ranges must fit nonnegative source ranges');
-        draw.first = Math.min(extent, Math.max(range.start, group?.start ?? 0));
-        const end = Math.min(extent, range.start + range.count, group ? group.start + group.count : Infinity);
-        draw.count = Math.max(0, end - draw.first);
+      if (draw.hookCapture && !draw.bundleWarm && !draw.binding.nodeProgram.wireframe && !draw.object.isBatchedMesh)
         draw.frontFaceCW = draw.object.isMesh === true && draw.object.matrixWorld.determinant() < 0;
-      }
       // Lease each post-update texture before after() or the next logical draw
       // can edit it. The shared owner snapshots CPU upload/sampler histories;
       // target leases hold generation metadata and observe contents in the FIFO.
@@ -1816,7 +1855,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       } else {
         draw.nodeVertexStorage = vertexStorageUses.length === vertexStart ? NO_RESOURCES : Object.freeze(vertexStorageUses.slice(vertexStart));
         draw.nodeTextures = mapResources(captured.textures, binding => {
-          const lease = textureOwner.captureBinding(binding, {sceneRead: true});
+          const lease = textureOwner.captureBinding(binding, {sceneRead: true, onUploadError});
           textureUses.push(lease);
           return Object.freeze({group: binding.group, binding: binding.binding, lease});
         });
@@ -1859,6 +1898,37 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const batchDraws = draw.bundleWarm ? draw.bundleRanges ?? null : captureThreeNativeBatch(draw.object, maxDraws - capturedDraws.length, fail, draw.instanceCount,
         {wireframe: draw.binding.nodeProgram.wireframe === true, indexCount: captured.wireframeIndexCount});
       if (draw.nodeBundle) draw.bundleRanges = batchDraws;
+      let skipRange = false;
+      if (!draw.bundleWarm && batchDraws === null && draw.instanceCount !== 0) {
+        // RenderObject.getDrawParameters reads each start twice, then count.
+        // Preserve accessor order and in-place edits made by node updates.
+        const first = range?.start, start = range?.start, count = range?.count;
+        if (!integer(first) || !integer(start) || !(count === Infinity || integer(count)))
+          fail('GEOMETRY', 'Native node draw ranges require nonnegative integer starts and counts');
+        const wireframe = draw.binding.nodeProgram.wireframe, factor = wireframe ? 2 : 1;
+        let begin = first * factor, end = (start + count) * factor;
+        const group = draw.sourceGroup;
+        if (group) {
+          const first = group.start, start = group.start, count = group.count;
+          if (!integer(first) || !integer(start) || !(count === Infinity || integer(count)))
+            fail('GEOMETRY', 'Native node groups require nonnegative integer starts and counts');
+          begin = Math.max(begin, first * factor);
+          end = Math.min(end, (start + count) * factor);
+          draw.group = Object.freeze({start, count, materialIndex: draw.materialIndex});
+        }
+        const geometry = capturedGeometry ?? draw.geometry;
+        const extent = wireframe ? captured.wireframeIndexCount :
+          geometry.index?.count ?? geometry.attributes.position?.count ?? geometry.vertexCount;
+        if (!integer(extent)) fail('GEOMETRY', 'Native node draws require a bounded index or vertex count');
+        end = Math.min(end, extent);
+        draw.first = Math.min(begin, extent);
+        draw.count = Math.max(0, end - begin);
+        skipRange = end < begin;
+        // A disjoint interval returns null from getDrawParameters. Reuse the
+        // suppressed direct packet so callbacks still run. Touching endpoints
+        // instead produce a zero-vertex draw that counts in renderer.info.
+        if (skipRange && !hasIndirect) draw.instanceCount = 0;
+      }
       // Indirect arguments are read by the GPU at execution, while their
       // source identity and byte offsets are selected before after-updates.
       // BatchedMesh owns its own direct subdraws and takes source precedence.
@@ -1883,14 +1953,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           if (offsets.length > maxDraws || offsets.some(offset => !integer(offset) || offset % 4 ||
               !Number.isSafeInteger(offset + words * 4) || offset + words * 4 > byteLength))
             fail('INDIRECT', 'Indirect draw offsets require aligned, in-bounds 16-byte or indexed 20-byte records');
-          const factor = draw.binding.nodeProgram.wireframe ? 2 : 1;
-          const range = draw.sourceRange, group = draw.sourceGroup;
-          const extent = index?.count ?? geometry.attributes.position?.count ?? geometry.vertexCount;
-          const start = Math.max(range.start, group?.start ?? 0) * factor;
-          const end = Math.min(extent, (range.start + range.count) * factor,
-            group ? (group.start + group.count) * factor : Infinity);
           draw.nodeIndirect = Object.freeze({...record, lease, offsets: Object.freeze(offsets),
-            skip: draw.bundleWarm ? previousIndirect.skip : end < start});
+            skip: draw.bundleWarm ? previousIndirect.skip : skipRange});
         }
       }
       if (draw.nodeIndirect && (indirectCalls += draw.nodeIndirect.offsets.length) > maxDraws)
@@ -1916,7 +1980,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const proof = storageOwner.uploadIdentity?.(lease);
         if (proof) (vertexProofs ??= new Map()).set(proof.attribute, proof.identity);
       }
-      if (draw.bundleWarm && draw.bundleGeometry) {
+      if (draw.bundleGeometry) {
+        // Direct and first-use draws own the same immutable input selection
+        // as a warm bundle. Unused public attributes are not vertex reads,
+        // and node updates may already have replaced a selected attribute.
         recordBundleReads(draw.bundleGeometry, vertexProofs);
         if (draw.nodeIndirect) recordBuffer(draw.nodeIndirect.attribute);
       } else {
@@ -2342,8 +2409,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     try { return run(); } finally { renderer._isPreCompiling = previous; }
   };
   const initializeTexture = texture => {
-    if (texture?.isDataTexture && !texture.isRenderTargetTexture)
-      precompile(() => renderer.initTexture(texture));
+    // Bindings.updateForRender uploads ordinary sampled images before
+    // compile progress can repaint them. Keep live sources and GPU-owned
+    // allocations on their existing frame and attachment paths.
+    if (!texture?.isTexture || texture.isRenderTargetTexture || texture.isDepthTexture ||
+        texture.isFramebufferTexture || texture.isStorageTexture || texture.isExternalTexture ||
+        texture.isVideoTexture || texture.isHTMLTexture) return;
+    precompile(() => renderer.initTexture(texture));
   };
   let publishedStorage = 0;
   const publishAttributes = () => {
@@ -2364,6 +2436,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!uniforms && preparedAttributes === null) {
       preparedAttributes = []; const ready = [];
       for (const [index, binding] of preparationBindings.entries()) {
+        // compileAsync assigns the range before building each pipeline. It
+        // never calls getDrawParameters, so leave start and count untouched.
+        if (updates) void binding.object.geometry.drawRange;
         if (binding.nodeProgram === null) {
           const building = withThreeNativeCapture(renderer, (record, buffer) => {
             recordTexture = record; recordBuffer = buffer;

@@ -151,7 +151,7 @@ function rustUpdate({state,count,rust},ops){
   }
   return rustEuler(state,rust.reply)===rust.reply;
 }
-function input(group,bound,plan,scale,start){
+function input(group,bound,plan,scale,start,resume){
   if(typeof scale!=='number')return null;
   const children=plan.direct?group:data(group,'children');
   if(!plan.direct && !isTransformChildren(children))return null;
@@ -175,31 +175,37 @@ function input(group,bound,plan,scale,start){
   const total=count,remaining=total-start;
   count=remaining>root.record.maxRows?root.record.maxRows:remaining;
   const {stride}=root.record;
-  const rust=rustEuler && rustWorkspace(root.record,count);
+  let rust=rustEuler && rustWorkspace(root.record,count);
   const workspace=!rust && count && root.record.kernel?.reserveF64(count*stride,plan.operations.length);
   const state=rust?rust.state:workspace?workspace.views[0]:new F64(count*stride);
   // Use the same identity to mark every input and output during this one
   // admission pass. Witnesses only retain an empty token: a removed child
   // cannot keep its former siblings alive. A failed pass needs no cleanup.
   const admission={},entries=[],velocity=new F64(3),classes=new WeakMapType();
-  for(let i=0;i<count;i++){
+  let i=0;
+  admit:for(;i<count;i++){
     const child=data(children,start+i),owner=lookup(owners,child);
     if(!owner || owner.record!==root.record ||
-      data(child,'rotation')!==owner.rotation || data(child,'quaternion')!==owner.quaternion)return null;
+      data(child,'rotation')!==owner.rotation || data(child,'quaternion')!==owner.quaternion)break;
     const rotationWitness=lookup(numbers,owner.rotation),quaternionWitness=lookup(numbers,owner.quaternion);
     if(!rotationWitness || !quaternionWitness || rotationWitness.lastRead===admission || rotationWitness.lastWrite===admission ||
-      quaternionWitness.lastRead===admission || quaternionWitness.lastWrite===admission)return null;
+      quaternionWitness.lastRead===admission || quaternionWitness.lastWrite===admission)break;
     rotationWitness.lastWrite=admission;quaternionWitness.lastWrite=admission;
     const offset=i*stride,ops=plan.operations;
     const euler=numeric(owner.rotation,rotationWitness,'Euler',root.record,true,classes,state,offset);
     const quaternion=numeric(owner.quaternion,quaternionWitness,'Quaternion',root.record,true,classes,null);
     const order=own(owner.rotation,'_order');
-    if(!euler || !quaternion || !order || !order.writable ||
-      !method(owner.rotation,'set',euler) || !method(owner.quaternion,'setFromEuler',quaternion) ||
-      data(owner.rotation,'_onChangeCallback')!==owner.callback)return null;
+    if(!euler || !quaternion || !order || !order.writable)break;
+    if(!method(owner.rotation,'set',euler) || !method(owner.quaternion,'setFromEuler',quaternion)){
+      // A shared prototype replacement can affect every remaining child.
+      if(!sameDescriptor(euler.inherited,euler.cls.properties.set) ||
+         !sameDescriptor(quaternion.inherited,quaternion.cls.properties.setFromEuler))return null;
+      break;
+    }
+    if(data(owner.rotation,'_onChangeCallback')!==owner.callback)break;
     let orderIndex=-1;
     for(let j=0;j<root.record.orders.length;j++)if(order.value===root.record.orders[j]){orderIndex=j;break;}
-    if(orderIndex<0)return null;
+    if(orderIndex<0)break;
     state[offset+6]=orderIndex;
     entries[i]=owner;
     if(plan.constants){
@@ -208,11 +214,11 @@ function input(group,bound,plan,scale,start){
     }
     let speed=child;
     for(let j=0;j<plan.path.length;j++){
-      if(j>0 && !apply(has,dataObjects,[speed]))return null;
+      if(j>0 && !apply(has,dataObjects,[speed]))break admit;
       speed=data(speed,plan.path[j]);
     }
     const speedWitness=lookup(numbers,speed);
-    if(speedWitness?.lastWrite===admission || !readVelocity(speed,speedWitness,classes,velocity))return null;
+    if(speedWitness?.lastWrite===admission || !readVelocity(speed,speedWitness,classes,velocity))break;
     if(speedWitness)speedWitness.lastRead=admission;
     for(let j=0;j<3;j++){
       const delta=velocity[ops[j*3+1]],mode=plan.scales[j];
@@ -220,8 +226,19 @@ function input(group,bound,plan,scale,start){
       state[offset+j+3]=step;
     }
   }
+  const stopped=i<count;
+  if(stopped){
+    // Only indexed loops with a live bound can restart. Amortize repeated
+    // refusals in a dense run of custom rows across at least 32 iterations.
+    if(!resume || count<128 || total>root.record.maxIterations)return null;
+    if(i<32){resume[3]=start+31;return null;}
+    count=i;
+    // The generated loop accepts a prefix count. Rust requires two exact
+    // subviews of the already populated packet, with no second admission.
+    if(rust)rust=rustWorkspace(root.record,count);
+  }
   if(workspace)for(let i=0;i<plan.operations.length;i++)workspace.views[1][i]=plan.operations[i];
-  return {record:root.record,workspace,rust,state,count,total,entries};
+  return {record:root.record,workspace,rust,state:rust?rust.state:state,count,total,entries,stopped};
 }
 function kernel(record){
   if(!record.attempted){
@@ -237,22 +254,21 @@ function kernel(record){
 }
 // Return -1 on completion, otherwise the first iteration still owned by the
 // source loop. A runtime failure can occur after earlier chunks have committed.
-export function tryEulerUpdateLoop(group,bound,token,scale){
+export function tryEulerUpdateLoop(group,bound,token,scale,start=0,resume=null){
   const plan=lookup(plans,token);
   if(plan?.direct ? !(isTransformChildren(group) || (isEulerUpdateData(group) && isArray(group))) :
-    !lookup(owners,group))return 0;
+    !lookup(owners,group))return start;
   let stats=lookup(statistics,group);
   if(!stats){stats={wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null};apply(set,statistics,[group,stats]);}
-  let start=0;
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return start;};
   if(!plan || !platform())return fallback('EULER_UPDATE_PLATFORM');
   for(;;){
     let prepared,runtime;
     try{
-      prepared=input(group,bound,plan,scale,start);if(!prepared)return fallback('EULER_UPDATE_GUARD');
+      prepared=input(group,bound,plan,scale,start,resume);if(!prepared)return fallback('EULER_UPDATE_GUARD');
       if(prepared.count===0)return -1;
       // Charge every child once, even when a loop crosses packet boundaries.
-      if(start===0 && (prepared.rust || prepared.total>prepared.count) && prepared.total>prepared.record.maxIterations)
+      if((start>0 || prepared.rust || prepared.total>prepared.count) && prepared.total>prepared.record.maxIterations)
         return fallback('EULER_UPDATE_ITERATION_LIMIT');
       if(prepared.rust){
         if(!rustUpdate(prepared,plan.operations))return fallback('EULER_UPDATE_WASM_OUTPUT');
@@ -260,7 +276,7 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
         const initialized=prepared.record.attempted;
         runtime=kernel(prepared.record);if(!runtime)return fallback(prepared.record.failure);
         if(!platform())return fallback('EULER_UPDATE_PLATFORM');
-        if(!initialized && !(prepared=input(group,bound,plan,scale,start)))return fallback('EULER_UPDATE_GUARD');
+        if(!initialized && !(prepared=input(group,bound,plan,scale,start,resume)))return fallback('EULER_UPDATE_GUARD');
         if(prepared.workspace)prepared.workspace.run(prepared.count);
         else runtime.run(prepared.state,plan.operations,prepared.count);
       }
@@ -269,7 +285,7 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
     // cells just as the source would, and a later getter/callback executes in
     // the original suffix with all preceding effects visible.
     const {rust,state}=prepared,angles=rust?rust.angles:state,quaternions=rust?rust.reply:state;
-    for(let i=0;i<prepared.entries.length;i++){
+    for(let i=0;i<prepared.count;i++){
       const entry=prepared.entries[i],offset=rust?i*3:i*prepared.record.stride,q=rust?i*4:offset+3;
       // Opcode 4 reads the original angle for quaternion assembly only.
       for(let j=0;j<3;j++)if(plan.operations[3*j+2]!==4)
@@ -283,6 +299,7 @@ export function tryEulerUpdateLoop(group,bound,token,scale){
     }
     stats.wasmCalls++;stats.objects+=prepared.count;stats.lastFailure=null;
     start+=prepared.count;
+    if(prepared.stopped){resume[3]=start;return fallback('EULER_UPDATE_GUARD');}
     if(start===prepared.total)return -1;
   }
 }

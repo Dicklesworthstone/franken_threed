@@ -371,6 +371,53 @@ test('unchanged bundle draws borrow one context without leaking into later updat
   assert.deepEqual(uniform(warm.draws[3], 'object'), prior);
 });
 
+function directToonScene(f) {
+  const geometry = new T.BoxGeometry();
+  f.scene.add(new T.DirectionalLight());
+  for (const color of [0xff0000, 0x00ff00]) {
+    const mesh = new T.Mesh(geometry, new T.MeshToonNodeMaterial({color, side: T.DoubleSide}));
+    mesh.onBeforeRender = () => {};
+    mesh.frustumCulled = false; f.scene.add(mesh);
+  }
+}
+
+test('direct renderer draws share accepted camera bytes and keep queued camera generations separate', async t => {
+  const f = await gpuFixture(t); directToonScene(f);
+  const render = () => f.renderer.render(f.scene, f.camera);
+  render(); await f.renderer.waitForGPU();
+  const entry = f.renderer._dispatcher.entry(f.scene), {bridge} = entry, frames = [];
+  entry.bridge = Object.create(bridge, {render: {value(camera, frame, options, ...rest) {
+    frames.push(options.nodeFrame.draws);
+    return bridge.render(camera, frame, options, ...rest);
+  }}});
+  try {
+    render(); f.camera.position.y = 1; render(); await f.renderer.waitForGPU();
+    frames[0][0].object.position.x = 2;
+    render(); await f.renderer.waitForGPU();
+  } finally { entry.bridge = bridge; }
+  assert.equal(frames.length, 3);
+  for (const [a, b] of frames) {
+    assert.ok(!a.nodeBundle && !b.nodeBundle);
+    assert.ok(uniform(a, 'render') instanceof Uint8Array);
+    assert.equal(uniform(a, 'render'), uniform(b, 'render'));
+    assert.notDeepEqual(uniform(a, 'object'), uniform(b, 'object'));
+  }
+  assert.notDeepEqual(uniform(frames[0][0], 'render'), uniform(frames[1][0], 'render'));
+  const first = frames[0][0].object;
+  const objectBytes = frames.map(draws => uniform(draws.find(draw => draw.object === first), 'object'));
+  assert.equal(objectBytes[0], objectBytes[1], 'unchanged object keeps its private packet on camera motion');
+  assert.notDeepEqual(objectBytes[1], objectBytes[2]);
+});
+
+test('direct scene capture callers still own independent uniform arrays', t => {
+  const f = fixture(t); directToonScene(f);
+  const [a, b] = f.capture().draws;
+  const original = uniform(b, 'render').slice();
+  uniform(a, 'render').fill(0xff);
+  assert.deepEqual(uniform(b, 'render'), original);
+  assert.deepEqual(uniform(f.capture().draws[0], 'render'), original);
+});
+
 test('shared Toon camera packets follow the binding, independently of local object refresh', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
   const light = new T.DirectionalLight();
@@ -458,15 +505,22 @@ test(`ordinary ${Light.name} bundles reselect changed lights and retain independ
   assert.equal(changed[1].binding.nodeProgram, relit[1].binding.nodeProgram);
 });
 
-test('moving bundle objects pack contiguous matrix ranges without publishing edits in the preceding uniforms', t => {
-  const f = fixture(t), mesh = f.mesh(new T.MeshToonNodeMaterial());
+for (const direct of [false, true]) test(`moving ${direct ? 'private direct' : 'bundle'} objects pack contiguous matrix ranges without publishing edits in the preceding uniforms`, t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshToonNodeMaterial(), direct ? f.scene : f.group);
+  if (direct) mesh.material.colorNode = T.TSL.uniform(mesh.material.color);
   f.scene.add(new T.DirectionalLight()); f.group.static = false;
   let object;
   Object.assign(f.renderer.info, {memoryMap: new Map(), createProgram() {}, createUniformBuffer(binding) {
     if (binding.groupNode.name === 'object') object = binding;
   }});
-  const capture = () => uniform(f.capture().draws[0], 'object');
+  const capture = () => uniform(f.capture({shareUniformSnapshots: direct}).draws[0], 'object');
   const first = capture(), saved = first.slice();
+  assert.equal(capture(), first, 'an unchanged renderer-owned block retains the first packet');
+  mesh.material.color.setRGB(.75, .25, .5);
+  const colorOnly = capture(), savedColor = colorOnly.slice();
+  assert.equal(new Float32Array(colorOnly.buffer)[0], .75);
+  assert.equal(capture(), colorOnly);
+  assert.deepEqual(first, saved);
   const words = new Uint32Array(object.buffer.buffer);
   const set = Uint8Array.prototype.set, copies = [];
   t.mock.method(Uint8Array.prototype, 'set', function (bytes, ...args) {
@@ -476,8 +530,8 @@ test('moving bundle objects pack contiguous matrix ranges without publishing edi
   words[0] = 0x7fc01234; // no update requested for the material
   mesh.rotation.x = .25;
   const moving = capture(), prior = moving.slice();
-  assert.deepEqual(moving.slice(0, 32), saved.slice(0, 32));
-  assert.notDeepEqual(moving, saved);
+  assert.deepEqual(moving.slice(0, 32), savedColor.slice(0, 32));
+  assert.notDeepEqual(moving, savedColor);
   assert.deepEqual(copies, [32, first.length - 32]);
   mesh.rotation.y = .5;
   const next = capture();
@@ -486,8 +540,17 @@ test('moving bundle objects pack contiguous matrix ranges without publishing edi
   const recolored = capture();
   assert.equal(new Float32Array(recolored.buffer)[0], .25);
   mesh.rotation.x = 1;
-  assert.deepEqual(capture().slice(0, 32), recolored.slice(0, 32));
-  assert.deepEqual(first, saved); assert.deepEqual(moving, prior);
+  const last = capture();
+  assert.deepEqual(last.slice(0, 32), recolored.slice(0, 32));
+  if (direct) {
+    const publicBytes = uniform(f.capture().draws[0], 'object');
+    assert.deepEqual(publicBytes, last);
+    assert.notEqual(publicBytes.buffer, last.buffer);
+    publicBytes.fill(0);
+    assert.deepEqual(capture(), last);
+    assert.notDeepEqual(last, publicBytes);
+  }
+  assert.deepEqual(first, saved); assert.deepEqual(colorOnly, savedColor); assert.deepEqual(moving, prior);
 });
 
 test('unchanged generated object uniforms do not publish unrequested CPU words on a full refresh', t => {
@@ -1114,8 +1177,24 @@ test('a residency that needs the geometry budget displaces retained draws of oth
   assert.ok(f.renderer._dispatcher.entry(f.scene).bridge.diagnostics.geometryBytes <= budget);
 });
 
+test('native projection inspects geometry groups only for a material array', t => {
+  const f = fixture(t), geometry = new T.BoxGeometry(), groups = geometry.groups;
+  const material = new T.MeshBasicNodeMaterial(), mesh = f.mesh(material, f.scene, geometry);
+  material.colorNode = T.TSL.color(0x4488cc);
+  let reads = 0;
+  Object.defineProperty(geometry, 'groups', {get() { reads++; return groups; }});
+  assert.equal(f.capture({maxDraws: 1}).draws.length, 1);
+  assert.equal(reads, 0);
+  mesh.material = groups.map(() => material);
+  assert.throws(() => f.capture({maxDraws: 1}), {code: 'THREE_NODE_PROGRAM_GEOMETRY'});
+  assert.equal(reads, 1);
+  assert.deepEqual(f.capture({maxDraws: 6}).draws.map(draw => draw.first), [0, 6, 12, 18, 24, 30]);
+  assert.equal(reads, 2);
+});
+
 test('native renderer executes ordinary draws before retained bundle commands without replaying updates', async t => {
-  const f = await gpuFixture(t), seen = [];
+  // A native packet uses one prepared binding, including at exact capacity.
+  const f = await gpuFixture(t, {classOptions: {maxDraws: 3}}), seen = [];
   const add = (name, geometry, parent) => {
     const material = new T.MeshBasicNodeMaterial();
     material.colorNode = T.TSL.uniform(.5).setName(name).onObjectUpdate(() => { seen.push(name); return .5; });
@@ -1130,6 +1209,10 @@ test('native renderer executes ordinary draws before retained bundle commands wi
   await f.renderer.waitForGPU();
   assert.deepEqual(gpuDraws(f.device).map(draw => draw.args[0]), [3, 6, 36]);
   assert.deepEqual(seen, ['bundleA', 'bundleB', 'ordinary']);
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(gpuDraws(f.device).map(draw => draw.args[0]), [3, 6, 36, 3, 6, 36]);
+  assert.deepEqual(seen, ['bundleA', 'bundleB', 'ordinary', 'bundleA', 'bundleB', 'ordinary']);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 

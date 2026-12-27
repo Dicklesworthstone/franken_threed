@@ -7,6 +7,10 @@ import {declareImmutableGeometrySource, firstChangedWord, nativePaddedItemSize} 
 import {generatedViewLifetime} from './three_node_attributes.mjs';
 import {isWireframeIndex} from './three_node_wireframe.mjs';
 
+// A native scene packet owns its draw bounds. Range-only changes must not
+// invalidate the immutable vertex/index view or read the public getter again.
+const FULL_RANGE = Object.freeze({start: 0, count: Infinity});
+
 // Each captured view's geometry, so a consumer can tell a retired view (no
 // cache variant or lease holds it) from one a later draw can still select,
 // and which view a storage view's GPU metadata replaces for its draws.
@@ -242,10 +246,10 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   // The common mesh already has the exact immutable selection for its shader.
   // Match its public layout and upload owners in place. Interleaved, generated,
   // storage and ranged updates still use the full selection below.
-  function residentView(geometry, names, renderId, held) {
+  function residentView(geometry, names, renderId, held, packetRange) {
     const state = geometries.get(geometry);
     if (!state) return null;
-    const attributes = geometry.attributes, index = geometry.index, range = geometry.drawRange;
+    const attributes = geometry.attributes, index = geometry.index, range = packetRange ? FULL_RANGE : geometry.drawRange;
     if (!range) return null;
     variants: for (const view of state.variants.values()) {
       const prior = view.geometry;
@@ -294,7 +298,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
   }
   const ambientNormals = new WeakMap();
   function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null, draw = null, ambientNormal = false,
-      recorded = null) {
+      recorded = null, packetRange = false) {
     live();
     if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
       reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
@@ -308,7 +312,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const replaced = cached && cached.some(source => source.name !== null && !source.gpu &&
       geometry.attributes[source.name] !== source.attribute);
     if (!replaced && !privateOutput && !ambientNormal && Array.isArray(attributeNames)) {
-      const resident = residentView(geometry, attributeNames, renderId, held);
+      const resident = residentView(geometry, attributeNames, renderId, held, packetRange);
       if (resident) return resident;
     }
     // Geometries.updateAttributes uploads only the RenderObject's shader inputs.
@@ -463,7 +467,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       associate(state, record);
       source.generation = record.generation;
     }
-    const range = geometry.drawRange ?? {start: 0, count: Infinity};
+    const range = packetRange ? FULL_RANGE : geometry.drawRange ?? FULL_RANGE;
     // A vertex-index shader can omit position while source draw counts still
     // come from that attribute. Preserve the count without uploading its bytes.
     const vertexCount = geometry.attributes.position?.count ?? geometry.vertexCount;

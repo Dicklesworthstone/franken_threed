@@ -20,7 +20,8 @@ const math=data(host,'Math'),cos=data(math,'cos'),sin=data(math,'sin');
 const records=new WeakMap(),owners=new WeakMap(),sourceClasses=new WeakMap(),arrays=new WeakSet(),statistics=new WeakMap();
 const lookup=(map,key)=>apply(get,map,[key]);
 const methods=['makeRotationFromEuler','multiply','premultiply','multiplyMatrices','fromArray','toArray','getMatrixAt','setMatrixAt','validateInstanceId',
-  'decompose','determinantAffine','copy','compose','makeRotationFromQuaternion','updateMatrix','setFromRotationMatrix','setFromQuaternion','set','length'];
+  'decompose','determinantAffine','copy','compose','makeRotationFromQuaternion','updateMatrix','setFromRotationMatrix','setFromQuaternion','set','length',
+  'setColorAt','setHex'];
 
 export function createInstancedMatrixKernel(base64,orders,maxMemoryPages,layout){
   const token=freeze({});
@@ -76,10 +77,10 @@ function indexedInput(record,mesh,ids,field,count,result){
     data(ids,'length')<count||data(factors,'length')<count||ids===result||factors===result)return null;
   return {ids,factors,info,storage:data(image,'data'),seen:create(null)};
 }
-function storageKind(storage,count){
+function storageKind(storage,count,stride=16){
   try {
     const kind=apply(tag,storage,[]),backing=apply(buffer,storage,[]);
-    if((kind!=='Float32Array'&&kind!=='Float64Array')||apply(length,storage,[])<count*16||
+    if((kind!=='Float32Array'&&kind!=='Float64Array')||apply(length,storage,[])<count*stride||
       !apply(byteLength,backing,[])||(resizable&&apply(resizable,backing,[]))||
       (immutable&&apply(immutable,backing,[])))return null;
     return kind;
@@ -304,6 +305,36 @@ function diagonal(a,p){
     same(a[p+8],0)&&same(a[p+9],0)&&same(a[p+11],0)&&finite(a[p+12])&&finite(a[p+13])&&finite(a[p+14]);
 }
 
+export function registerInstanceTint(token,management,spaces){
+  lookup(records,token).tint={management,spaces:management.spaces,srgb:spaces.srgb,linear:spaces['srgb-linear'],
+    convert:management.convert,toWorking:management.colorSpaceToWorking};
+  return spaces;
+}
+function tintInput(record,mesh,object,args,storage,count,t){
+  const {InstancedMesh,Vector3,Color}=record.classes;
+  const bases=args[5],palette=args[6],distance=args[9],color=args[10];
+  if(!record.tint||!Color||color===args[4]||!apply(has,arrays,[bases])||!apply(has,arrays,[palette])||data(bases,'length')<count||
+    !integer(args[7])||!integer(args[8])||typeof distance!=='number'||!isEulerUpdateData(color)||
+    !method(mesh,'setColorAt',InstancedMesh)||!method(data(object,'position'),'length',Vector3)||
+    !['set','setHex','multiply','toArray'].every(key=>method(color,key,Color)))return null;
+  const current=data(palette,args[7]),next=data(palette,args[8]),attribute=data(mesh,'instanceColor');
+  if(!isEulerUpdateData(current)||!isEulerUpdateData(next)||current===color||next===color||
+    !['r','g','b'].every(k=>own(color,k)?.writable&&typeof data(current,k)==='number'&&typeof data(next,k)==='number')||
+    !isNumericObject(attribute))return null;
+  const output=data(attribute,'array');
+  if(storageKind(output,count,3)!=='Float32Array'||apply(buffer,output,[])===apply(buffer,storage,[]))return null;
+  // Color.set reads value.isColor even on a hex number. ColorManagement
+  // can also be reconfigured at runtime, including after a successful frame.
+  const numbers=prototype(0),{management,spaces,srgb,linear,convert,toWorking}=record.tint;
+  if(prototype(numbers)!==Object.prototype||descriptor(numbers,'isColor')||descriptor(Object.prototype,'isColor')||
+    !['floor','pow'].every(k=>isNumericIntrinsic(data(math,k),k))||
+    data(management,'colorSpaceToWorking')!==toWorking||data(management,'convert')!==convert||
+    !own(management,'enabled')||data(management,'workingColorSpace')!=='srgb-linear'||data(management,'spaces')!==spaces||
+    data(spaces,'srgb')!==srgb||data(spaces,'srgb-linear')!==linear||!own(srgb,'transfer')||!own(linear,'transfer')||
+    !own(srgb,'primaries')||!own(linear,'primaries')||srgb.primaries!==linear.primaries)return null;
+  return {bases,current,next,distance,color,t,position:data(object,'position')};
+}
+
 export function tryInstancedTranslation(plan,args){
   const mesh=args[0],record=lookup(owners,mesh);
   if(!record||!plan)return 0;
@@ -311,16 +342,14 @@ export function tryInstancedTranslation(plan,args){
   const fallback=(reason='INSTANCE_TRANSLATION_GUARD')=>{stats.fallbackCalls++;stats.lastFailure=reason;return 0;};
   if(!eulerUpdatePlatformIntact()||!decompositionMath.every(([key,fn])=>data(math,key)===fn&&isNumericIntrinsic(fn,key)))
     return fallback('INSTANCE_TRANSLATION_PLATFORM');
-  let storage,rows,n;
+  let storage,rows,n,tint;
   try{
     const [,object,values,factor,control]=args;
     const count=data(mesh,'count');
     if(!integer(count)||count<2||!apply(has,arrays,[values])||data(values,'length')<count||
       typeof factor!=='number')return fallback();
-    if(plan.gate!==null){
-      const flag=isEulerUpdateData(control)&&data(control,plan.gate);
-      if(typeof flag!=='number'||flag>0)return fallback();
-    }
+    const flag=plan.gate===null?0:isEulerUpdateData(control)&&data(control,plan.gate);
+    if(typeof flag!=='number'||(flag>0&&args.length!==11))return fallback();
     const runtime=kernel(plan);
     if(!runtime||!eulerUpdatePlatformIntact())return fallback('INSTANCE_TRANSLATION_INITIALIZATION');
     if(count>runtime.manifest.maxIterations)return fallback('INSTANCE_MATRIX_ITERATION_LIMIT');
@@ -329,6 +358,10 @@ export function tryInstancedTranslation(plan,args){
       !translationScratch(record.classes,object,values))return fallback();
     storage=data(attribute,'array');
     if(storageKind(storage,count)!=='Float32Array')return fallback();
+    if(flag>0){
+      tint=tintInput(record,mesh,object,args,storage,count,flag);
+      if(!tint)return fallback('INSTANCE_TINT_GUARD');
+    }
     n=count-1;
     const resident=runtime.reserveF64(n);
     rows=resident.views[0];
@@ -336,14 +369,28 @@ export function tryInstancedTranslation(plan,args){
     // could read dirty flags and scratch values from the preceding iteration.
     for(let i=0;i<count;i++){
       const value=data(values,i);
-      if(typeof value!=='number'||!diagonal(storage,i*16))return fallback();
+      if(typeof value!=='number'||!diagonal(storage,i*16)||(tint&&typeof data(tint.bases,i)!=='number'))return fallback();
       if(i<n)rows[i]=value;
     }
     resident.run(n,factor);
     for(let i=0;i<n;i++)if(!finite(rows[i]))return fallback();
   }catch{return fallback('INSTANCE_TRANSLATION_EXECUTION');}
   // No fallible operations or application calls after the first store.
-  for(let i=0;i<n;i++)storage[i*16+12+plan.axis]=rows[i];
+  if(tint){
+    // The distance sees the original Number, not the rounded Float32 store.
+    // Retain r186's length, color conversion, multiplication and color write.
+    const {bases,current,next,distance,color,t,position}=tint,axis=plan.axis;
+    for(let i=0;i<n;i++){
+      const p=i*16+12;
+      position.x=axis===0?rows[i]:storage[p];
+      position.y=axis===1?rows[i]:storage[p+1];
+      position.z=axis===2?rows[i]:storage[p+2];
+      storage[p+axis]=rows[i];
+      const selected=position.length()/distance<=t?next:current;
+      color.set(bases[i]).multiply(selected);
+      mesh.setColorAt(i,color);
+    }
+  }else for(let i=0;i<n;i++)storage[i*16+12+plan.axis]=rows[i];
   stats.wasmCalls++;stats.instances+=n;stats.lastFailure=null;
   return n;
 }

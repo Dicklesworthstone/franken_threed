@@ -116,6 +116,38 @@ test('only a contiguous call on the same binding may consume the prepared grid',
       tail.startsWith('owner["update"]()')?tail.length:0),tail);
   }
 });
+test('reset reuse requires a closed palette and no intervening effects',()=>{
+  const source=`import * as Colors from 'three';
+    function fill(grid,n){grid.reset();
+      const rgb=[new Colors.Color(0xff0000)],k=1/Math.sqrt(n);
+      for(let i=0;i<n;i++){grid.addBall(.3,.5,.4,k,12,rgb[0]);}
+      grid.update();}`;
+  const usesReset=text=>{
+    const result=transform(text);
+    assert.equal(result.report.compiledLoops,1,'the ordinary batch is still available');
+    return result.edits.some(edit=>edit.start===text.indexOf('grid.reset'));
+  };
+  assert.equal(usesReset(source),true);
+  for(const [from,to] of [['grid,n','grid,n,Colors'],['Colors.Color','UserColor'],['0xff0000','pick()'],
+    ['Math.sqrt','custom.sqrt'],['reset()','reset(1)'],['const rgb','grid.field[0]=9;const rgb'],
+    ['grid.update','visit();grid.update']])assert.equal(usesReset(source.replace(from,to)),false,to);
+});
+test('a local declared after reset still shadows the outer grid at method lookup',async()=>{
+  const module=path.join(oracle.root,'shadowed-grid.mjs');
+  const source=`import * as Colors from '${new URL('../../upstream/three.js/build/three.core.js',import.meta.url)}';
+    const grid={reset(){throw Error('outer grid observed');}};
+    export function fill(n){
+      grid.reset();
+      const grid=1,rgb=[new Colors.Color(0xff0000)];
+      for(let i=0;i<n;i++){grid.addBall(.3,.5,.4,1,12,rgb[0]);}
+      grid.update();
+    }`;
+  const result=transform(source,new URL('./marching_cubes_adapter.mjs',import.meta.url).href);
+  assert.equal(result.report.compiledLoops,1);
+  fs.writeFileSync(module,result.code,{flag:'wx'});
+  const {fill}=await import(pathToFileURL(module));
+  assert.throws(()=>fill(1),ReferenceError);
+});
 test('an ESM cycle can call the source function before its private recipe initializes',async()=>{
   const main=path.join(oracle.root,'cycle-main.mjs'),caller=path.join(oracle.root,'cycle-caller.mjs');
   fs.writeFileSync(main,transform('import "./cycle-caller.mjs"; export {observed} from "./cycle-caller.mjs";'+ordinary,

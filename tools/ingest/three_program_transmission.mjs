@@ -32,6 +32,7 @@
  * r186 skips it (no pass). No performance claim.
  */
 import {createProgramMeshes} from './animation_program_mesh.mjs';
+import {scopedGpuOperation} from './gpu_device_loss.mjs';
 import {encodeAnimationProgramDraw} from './animation_render_bundles.mjs';
 import {applyThreePassClear, applyThreePassMaterial, beginThreePassState} from './three_pass_state.mjs';
 
@@ -60,15 +61,9 @@ function acquireTargets(renderer, scene) {
 }
 
 function scoped(device, operation) {
-  device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory');
-  let value, error;
-  try { value = operation(); } catch (caught) { error = caught; }
-  const errors = Promise.all([device.popErrorScope(), device.popErrorScope()]).then(values => {
-    if (error) throw error;
-    const reported = values.find(Boolean);
-    if (reported) fail('DEVICE', reported.message || 'WebGPU operation failed');
-  });
-  return {value, error, errors};
+  const {value, checks} = scopedGpuOperation(device, operation,
+    error => fail('DEVICE', error.message || 'WebGPU operation failed'), {throwOnPop: true});
+  return {value, errors: Promise.all(checks)};
 }
 
 /** items given to prepare/render: {object, material, group, drawGroup(), side, gpu, compile(), refresh(), pack(bytes, camera, size)}
@@ -381,7 +376,6 @@ export function createThreeProgramTransmission({three: T, device, support, bindi
       });
       clearValidation = Promise.all([clearValidation, validation]);
       clearValidation.catch(() => {});
-      if (created.error) throw created.error;
       pipeline = created.value; clearPipelines.set(mask, pipeline);
     }
     return {pipeline, reference};

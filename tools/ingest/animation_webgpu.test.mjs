@@ -740,6 +740,53 @@ test("whenIdle waits for earlier submission error scopes even if later work comp
   assert.equal(error?.code, "ANIMATION_GPU_DEVICE");
 });
 
+test("different geometry waits for the creating pipeline's scopes and retries after validation fails", async () => {
+  const device = deviceSpy(), pose = scene(), cache = createGpuAnimationDeformerCache(device);
+  const validation = deferred(), pop = device.popErrorScope, create = device.createComputePipelineAsync;
+  let pipelines = 0;
+  device.createComputePipelineAsync = d => (pipelines++, create(d));
+  device.popErrorScope = () => {
+    pop();
+    device.popErrorScope = pop;
+    return validation.promise;
+  };
+  const other = geometry(0);
+  other.morphTargets[0].positions = [3, 0, 0];
+  const start = source => createGpuAnimationDeformer(device, pose, source, {cache});
+  const results = Promise.allSettled([start(geometry(0)), start(other)]);
+  await new Promise(resolve => setImmediate(resolve));
+  const early = device.submissions.length;
+  validation.resolve({message:"pipeline validation failed"});
+  const settled = await results;
+  for (const entry of settled) entry.value?.dispose();
+  assert.equal(early, 0);
+  assert.deepEqual(settled.map(entry => entry.reason?.code), ["ANIMATION_GPU_DEVICE","ANIMATION_GPU_DEVICE"]);
+  assert.equal(cache.entries, 0); assert.equal(pipelines, 1);
+  const next = await start(other);
+  assert.equal(pipelines, 2);
+  next.dispose(); pose.dispose();
+  assert.ok(device.buffers.every(buffer => buffer.destroyed === 1));
+});
+
+for (const phase of ["push","pop"]) test("deformer preserves external validation on failed " + phase, async () => {
+  const device = deviceSpy(), pose = scene(), error = Error(phase);
+  const push = device.pushErrorScope, pop = device.popErrorScope;
+  push("internal");
+  if (phase === "push") device.pushErrorScope = kind => {
+    if (device.scopes.length === 2) throw error;
+    push(kind);
+  };
+  else device.popErrorScope = () => {
+    const pending = pop();
+    if (device.scopes.length === 2) throw error;
+    return pending;
+  };
+  await assert.rejects(createGpuAnimationDeformer(device, pose, geometry()), e => e === error);
+  assert.deepEqual(device.scopes, ["internal"]);
+  assert.ok(device.buffers.every(buffer => buffer.destroyed === 1));
+  pose.dispose();
+});
+
 test("a cache shares byte-identical inputs and pipelines while poses, outputs and lifetimes stay per mesh", async () => {
   const device = deviceSpy(),
     pose = scene(),

@@ -25,7 +25,8 @@ async function applicationSource(diagnostics) {
   const functions = ast.body.filter(node => node.type === 'FunctionDeclaration' &&
     ['generateMaterials', 'createShaderMaterial', 'updateCubes'].includes(node.id.name));
   assert.equal(functions.length, 3);
-  return `import * as Library from 'three';
+  return `import * as THREE from 'three';
+const Library = THREE;
 import {MarchingCubes} from 'three/addons/objects/MarchingCubes.js';
 export {edgeTable,triTable} from 'three/addons/objects/MarchingCubes.js';
 export {Color, ColorManagement} from 'three';
@@ -33,7 +34,7 @@ import {ToonShader1,ToonShader2,ToonShaderHatching,ToonShaderDotted} from 'three
 ${diagnostics ? `export {marchingCubesDiagnostics as diagnostics,installRustMarchingCubesField as installRustField} from ${JSON.stringify('\0f3d-marching-cubes-adapter')};` : ''}
 // Only asset loading is replaced. The functions below are copied verbatim
 // from the pinned application, including all ball formulas and color branches.
-const THREE = {
+const assetLibrary = {
   Color: Library.Color, UniformsUtils: Library.UniformsUtils,
   DirectionalLight: Library.DirectionalLight, AmbientLight: Library.AmbientLight,
   MeshStandardMaterial: Library.MeshStandardMaterial, MeshLambertMaterial: Library.MeshLambertMaterial,
@@ -47,9 +48,13 @@ const light = new THREE.DirectionalLight(0xffffff, 3);
 light.position.set(.5, .5, 1);
 const ambientLight = new THREE.AmbientLight(0x323232, 3);
 let current_material = 'shiny';
-${functions.map(node => source.slice(node.start, node.end)).join('\n')}
+function loadMaterials(THREE) {
+  ${functions.filter(node => node.id.name !== 'updateCubes').map(node => source.slice(node.start, node.end)).join('\n')}
+  return generateMaterials();
+}
+${functions.filter(node => node.id.name === 'updateCubes').map(node => source.slice(node.start, node.end)).join('\n')}
 export function create(resolution = 14) {
-  const materials = generateMaterials();
+  const materials = loadMaterials(assetLibrary);
   const effect = new MarchingCubes(resolution, materials.shiny, true, true, 20000);
   effect.name = 'h2-ball-loop';
   return {effect, materials};
@@ -937,6 +942,7 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.deepEqual([begins,finishes,frees,resetCalls-initial],[6,6,6,0]);
     assert.equal(actual.diagnostics(a.effect).rustWasmCalls,6);
     assert.equal(actual.diagnostics(a.effect).rustGridReuses,6);
+    assert.equal(actual.diagnostics(a.effect).ballLoops.rustFreshResets,6);
     assert.throws(()=>executeStep(...packet.slice(0,8),new ArrayBuffer(0),true),/reply too small/);
     assert.throws(()=>executeStep(...packet.slice(0,5),0xffffffff,...packet.slice(6)),/window/);
     const resets=[a.effect.reset,b.effect.reset];
@@ -978,6 +984,32 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     assert.deepEqual([begins,finishes,frees],[10,10,10]);
     assert.equal(actual.diagnostics(a.effect).rustGridReuses,9,'a refused mesh never counts');
   });
+  if(executeStep)await t.test('self-restoring palette and arithmetic hooks can edit the live grid after reset',()=>{
+    const [a,b]=pair(16);
+    for(const mode of ['setHex','transfer','isColor','sqrt','count']){
+      for(const [api,app] of [[actual,a],[expected,b]]){
+        api.select(app,'multiColors');
+        const target=mode==='transfer'?api.ColorManagement.spaces.srgb:mode==='isColor'?Number.prototype:
+          mode==='sqrt'?Math:api.Color.prototype;
+        const original=Object.getOwnPropertyDescriptor(target,mode);
+        const restore=()=>original?Object.defineProperty(target,mode,original):Reflect.deleteProperty(target,mode);
+        let observed=0;
+        const edit=()=>{
+          observed++;restore();
+          assert.equal(app.effect.field[0],0,'reset precedes the first observation');
+          app.effect.field[0]=37;app.effect.palette[2]=-0;app.effect.normal_cache[0]=29;
+        };
+        const count=mode==='count'?{valueOf(){if(!observed)edit();return 3;}}:3;
+        if(mode!=='count')Object.defineProperty(target,mode,{configurable:true,get(){edit();return original?.value;}});
+        try{api.update(app,.25,count);}finally{if(mode!=='count')restore();}
+        assert.equal(observed,1,mode);
+      }
+      equal(a.effect,b.effect);
+      assert.equal(actual.diagnostics(a.effect).rustGridReuses,0,mode);
+    }
+    update(a,b,.25,3);
+    assert.equal(actual.diagnostics(a.effect).ballLoops.rustFreshResets,1,'the next clean call recovers');
+  });
   if(executeDirect)await t.test('direct Rust publication restores both cleared windows before a source retry',()=>{
     const [a,b]=pair(18);
     for(const {effect} of [a,b])for(const key of ['field','palette']){
@@ -985,8 +1017,10 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
       effect[key]=buffer.subarray(3,buffer.length-3);
     }
     let fail,packet,storage,mesh,calls=0;
+    const before=[];
     const direct=(...args)=>{
       packet=args;calls++;
+      before.push([args[0][0],args[1][0]]);
       if(fail==='field'){args[0].fill(31);throw Error('interrupted');}
       const step=executeDirect(...args);
       if(fail==='both'){step.free();return null;}
@@ -1012,7 +1046,11 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     }
     const stats=actual.diagnostics(a.effect);
     assert.deepEqual([calls,stats.rustGridReuses,stats.ballLoops.fallbackCalls],[8,4,4]);
+    assert.deepEqual(before[0],[-17,-17],'the two output windows need no preliminary zero stores');
+    assert.equal(stats.ballLoops.fusedResetBytes,4*(packet[0].byteLength+packet[1].byteLength),
+      'only the four completed steps can replace the original clears');
     assert.equal(stats.ballLoops.rustDirectPublications,4);
+    assert.equal(stats.ballLoops.rustFreshResets,4);
     const untouched=packet[0].slice();
     assert.throws(()=>executeDirect(packet[0],packet[0],...packet.slice(2)),/overlapping/);
     assert.throws(()=>executeDirect(...packet.slice(0,6),0xffffffff,...packet.slice(7)),/window/);
@@ -1023,6 +1061,24 @@ test('shared Rust field dispatch preserves the original H2 controls and synchron
     }
     update(a,b,.23,9,true,false,true);
     assert.equal(calls,8,'even negative zero requires the ordinary input path');
+    assert.equal(actual.diagnostics(a.effect).ballLoops.rustFreshResets,4);
+    const [guarded,oracle]=pair(12);
+    for(const {effect} of [guarded,oracle]){
+      const original=effect.addBall;
+      effect.addBall=function(...args){
+        assert.equal(this.field[0],0);
+        assert.equal(this.palette[0],0);
+        this.addBall=original;
+        return original.apply(this,args);
+      };
+    }
+    for(const count of [2,0,1]){
+      for(const {effect} of [guarded,oracle]){
+        effect.field.fill(-7);effect.palette.fill(-3);effect.normal_cache.fill(-19);
+      }
+      update(guarded,oracle,.1,count);
+    }
+    assert.equal(actual.diagnostics(guarded.effect).ballLoops.rustDirectPublications,1);
     const [large,ref]=pair(80);
     actual.select(large,'shiny');expected.select(ref,'shiny');
     update(large,ref,0,1);

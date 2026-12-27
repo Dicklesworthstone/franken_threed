@@ -36,7 +36,7 @@
  */
 import {AnimationPoseError} from './animation_runtime.mjs';
 import {createAnimationDeformer} from './animation_deformer.mjs';
-import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
+import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 const fail = (code, message) => { throw new AnimationPoseError(code, message); };
 const F32_BOUND = 3.4028234663852886e38 / 4;
 // WebGPU's stable flag values; no browser globals are needed merely to import.
@@ -102,9 +102,8 @@ export function updateGpuAnimationDeformers(deformers, {skipUnchanged = false} =
         for (let i = 0; i < count; i++) states[i].check(versions[i]);
         for (const state of pending) state.write();
         device.queue.submit([command]);
-      });
+      }, true);
       submitted.errors.catch(() => {});
-      if (submitted.error) throw submitted.error;
       const completion = Promise.all([submitted.errors, device.queue.onSubmittedWorkDone()]).catch(error => {
         for (const state of states) state.reject(error);
         throw error;
@@ -245,19 +244,10 @@ function snapshot(geometry, maxComponents) {
 }
 // Pop synchronous scopes BEFORE any await: GPUDevice's scope stack is shared
 // with other callers, not local to this asynchronous initialization function.
-function scoped(device, operation) {
-  device.pushErrorScope('validation'); device.pushErrorScope('out-of-memory');
-  let value, error;
-  try { value = operation(); } catch (caught) { error = caught; }
-  const scopes = [device.popErrorScope(), device.popErrorScope()];
-  // Recognize each failed report independently so it can release allocations
-  // and reject completion while another native scope is still unresolved.
-  const errors = Promise.all([error ? Promise.reject(error) : null,
-    ...scopes.map(scope => Promise.resolve(scope).then(reported => {
-      if (reported) fail('ANIMATION_GPU_DEVICE', reported.message || 'WebGPU operation failed');
-    })),
-  ]).then(() => {});
-  return {value, errors, error};
+function scoped(device, operation, throwOnPop = false) {
+  const {value, checks} = scopedGpuOperation(device, operation,
+    error => fail('ANIMATION_GPU_DEVICE', error.message || 'WebGPU operation failed'), {throwOnPop});
+  return {value, errors: Promise.all(checks)};
 }
 
 const cacheStates = new WeakMap();
@@ -292,15 +282,12 @@ const sameBytes = (a, b) => {
   for (let i = 0; i < x.length; i++) if (x[i] !== y[i]) return false;
   return true;
 };
-function sharedPipeline(state, key, create) {
-  let ready = state.pipelines.get(key);
-  if (!ready) {
-    ready = create();
-    state.pipelines.set(key, ready);
-    // A failed creation is not cached: the next deformer retries it.
-    ready.catch(() => { if (state.pipelines.get(key) === ready) state.pipelines.delete(key); });
-  }
-  return ready;
+function sharePipeline(state, key, pipeline, validation) {
+  // The cache spans distinct geometry allocations. A consumer need not share
+  // the creator's buffers, but must still wait for its pipeline scopes.
+  const ready = Promise.all([pipeline, validation]).then(([value]) => value);
+  state.pipelines.set(key, ready);
+  ready.catch(() => { if (state.pipelines.get(key) === ready) state.pipelines.delete(key); });
 }
 
 /** See the module contract for queue ordering and the opt-in f32 profile. */
@@ -463,6 +450,7 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
   let pipeline, bindGroup, normalPipeline, normalBindGroup;
   try {
     prepare();
+    let newDeform, newNormals;
     const allocated = scoped(device, () => {
       const initial = [...inputs, palette, weights, null,
         new Uint32Array([vertexCount, targetCount, influenceCount, groupsX])];
@@ -481,16 +469,18 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
       }
       const deformPipeline = () => device.createComputePipelineAsync({label, layout: 'auto',
         compute: {module: device.createShaderModule({label, code: ANIMATION_DEFORM_WGSL}), entryPoint: 'deform'}});
-      const deformReady = cacheState ? sharedPipeline(cacheState, 'deform', deformPipeline) : deformPipeline();
+      const deformReady = cacheState?.pipelines.get('deform') ?? (newDeform = deformPipeline());
       // A synchronous failure creating the optional pipeline must not leave the
       // already-started deformation pipeline rejection unobserved.
       deformReady.catch(() => {});
       const normalPipelineReady = () => device.createComputePipelineAsync({label: `${label}/flat-normals`, layout: 'auto', compute: {
         module: device.createShaderModule({label: `${label}/flat-normals`, code: ANIMATION_FLAT_NORMALS_WGSL}), entryPoint: 'flat_normals',
       }});
-      const normalReady = !flatNormals ? null : cacheState ? sharedPipeline(cacheState, 'flat-normals', normalPipelineReady) : normalPipelineReady();
+      const normalReady = !flatNormals ? null : cacheState?.pipelines.get('flat-normals') ?? (newNormals = normalPipelineReady());
       return Promise.all([deformReady, normalReady]);
     });
+    if (cacheState && newDeform) sharePipeline(cacheState, 'deform', newDeform, allocated.errors);
+    if (cacheState && newNormals) sharePipeline(cacheState, 'flat-normals', newNormals, allocated.errors);
     if (sharedCreated) {
       // Publish only after the creating allocation validated; concurrent users wait on it.
       shared.ready = allocated.errors;
@@ -518,7 +508,6 @@ export async function createGpuAnimationDeformer(device, pose, geometry, {
           entries: [{binding: 0, resource: {buffer}}, {binding: 1, resource: {buffer: buffers[6]}}]});
       });
       await waitForGpuWork(setup.errors, lost); live();
-      if (setup.error) throw setup.error;
     }
   } catch (error) { release(); throw error; }
   const attributes = [{shaderLocation: 0, offset: 0, format: 'float32x3'}];

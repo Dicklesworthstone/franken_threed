@@ -642,16 +642,22 @@ export function marchingCubesDiagnostics(object) {
 /** Emitted around the pinned ColorManagement literal before its initialization
  * can invoke imported code. Only this freshly allocated identity authorizes
  * inspecting the resolved dependency, including through source re-exports. */
-export function registerMarchingCubesBallManagement(management) {
-  ballManagements.set(management,{convert:data(management,'convert'),toWorking:data(management,'colorSpaceToWorking')});
+export function registerMarchingCubesBallManagement(management,definitions) {
+  if(definitions){
+    const source=ballManagements.get(management);
+    source.srgb=definitions.srgb;source.linear=definitions['srgb-linear'];
+    return definitions;
+  }
+  ballManagements.set(management,{spaces:management.spaces,srgb:null,linear:null,
+    convert:data(management,'convert'),toWorking:data(management,'colorSpaceToWorking')});
   return management;
 }
 /** Resolve the actual live import only when the application calls addBall.
  * Reading it at class evaluation would introduce a new TDZ failure in a cycle.
  * The emitted resolver contains only that lexical read, never an application call. */
-export function registerMarchingCubesBallColorClass(Class,resolveManagement) {
+export function registerMarchingCubesBallColorClass(Class,resolveManagement,core=false) {
   const proto=data(Class,'prototype');
-  ballColors.set(Class,{Class,proto,resolveManagement,set:data(proto,'set'),setRGB:data(proto,'setRGB')});
+  ballColors.set(Class,{Class,proto,resolveManagement,core,set:data(proto,'set'),setRGB:data(proto,'setRGB'),setHex:data(proto,'setHex')});
 }
 export function attachMarchingCubesBallBatch(token,base64,resolveMath,maxMemoryPages=2048,maxIterations=100000000) {
   const record=dispatches.get(token);
@@ -688,7 +694,8 @@ export function installRustMarchingCubesField(wasm) {
  * public property. A prototype setter cannot nominate its own replacement. */
 export function registerMarchingCubesBallOwner(object,token,Color,name,method) {
   if(objects.has(object)){
-    if(name==='addBall')ballOwners.set(object,{record:dispatches.get(token),Color,method,planes:new Map(),update:null,step:null});
+    if(name==='addBall')ballOwners.set(object,{record:dispatches.get(token),token,Color,method,planes:new Map(),reset:null,update:null,step:null});
+    else if(name==='reset')ballOwners.get(object).reset=method;
     else if(name==='update')ballOwners.get(object).update=method;
     else ballOwners.get(object)?.planes.set(name,method);
   }
@@ -724,6 +731,31 @@ function ballColorIntact(record) {
     const d=descriptor(owner,key);if(d&&(!hasOwn(d,'value')||!d.writable))return false;
   }
   return true;
+}
+// This proof lives only in the generated lexical span from reset to the
+// adjacent loop. Never carry it on a public grid, across a call or to a retry.
+export function tryMarchingCubesBallReset(object,resolve,fuse=false) {
+  const owner=ballOwners.get(object);
+  if(!rustBeginStep||!owner?.reset||data(object,'reset')!==owner.reset||!owner.update||
+     !matrixNumericPlatformIntact()||!platformIntact()||data(globalThis,'Math')!==mathObject)return null;
+  let args;
+  try{args=resolve();}catch{return null;} // an uninitialized lexical binding
+  if(args[0]!==owner.Color||typeof args[1]!=='number'||args[2]!==mathObject)return null;
+  const color=ballColors.get(owner.Color),size=data(object,'size');
+  if(!color?.core||!ballColorIntact(color)||data(color.proto,'setHex')!==color.setHex||
+     !isInteger(size)||size<2||size>128||data(object,'size3')!==size*size*size)return null;
+  // The pinned hex constructor reads value.isColor even for a number. Its
+  // conversion is scalar-only while the original two spaces share primaries.
+  const numbers=prototype(0),management=color.resolveManagement();
+  const {spaces,srgb,linear}=ballManagements.get(management);
+  if(prototype(numbers)!==objectPrototype||descriptor(numbers,'isColor')||descriptor(objectPrototype,'isColor')||
+     data(management,'workingColorSpace')!=='srgb-linear'||data(management,'spaces')!==spaces||
+     !srgb||!linear||data(spaces,'srgb')!==srgb||data(spaces,'srgb-linear')!==linear||
+     !own(srgb,'transfer')||!own(linear,'transfer')||!own(srgb,'primaries')||!own(linear,'primaries')||
+     srgb.primaries!==linear.primaries)return null;
+  for(const name of ['floor','pow','sqrt'])if(!ballMath.get(name)||data(mathObject,name)!==ballMath.get(name))return null;
+  const reset={object,fuse:fuse && !!rustBeginInto && data(object,'update')===owner.update,finish:null};
+  return tryMarchingCubesField(object,object,owner.token,'reset',null,null,reset)?reset:null;
 }
 const planeMethods=['addPlaneX','addPlaneY','addPlaneZ'];
 function ballInput(owner,object,palette,planes,planeCount) {
@@ -857,6 +889,7 @@ function stepReplyLimit(next,record,input,windows,recordBytes) {
   const grid=points+(next.colors?points*3:palette.length);
   const limit=record.byteBudget-recordBytes-4*grid;
   if(limit<0 || field.buffer===palette.buffer || !isolatedNumericF32View(next.cache,points*3,[field,palette]))return -1;
+  if(next.freshReset)return limit;
   // Both windows are already checked. A custom reset can leave live samples
   // elsewhere, including signed zero. Only colored meshes read the whole RGB grid.
   const outside=(view,base,n,end)=>apply(typedLength,view,[])>=end &&
@@ -898,26 +931,34 @@ function runRustBallField(record,input,windows,balls,planes,next) {
     !isInteger(record.maxIterations)||record.maxIterations<1||record.maxIterations>1000000000)
     throw new Error('MARCHING_CUBES_FIELD_BUDGET');
   const args=[field,palette,input.size,balls,planes,fieldBase,paletteBase,record.maxIterations];
-  const cleared=recycleFieldReply && rustClearedField && clearedWindow(field) && clearedWindow(palette);
+  const cleared=recycleFieldReply && rustClearedField && (next?.freshReset || clearedWindow(field) && clearedWindow(palette));
   const stepLimit=cleared && next?stepReplyLimit(next,record,input,windows,recordBytes):-1;
   const direct=stepLimit>=0 && rustBeginInto;
   if(direct){
     // These are fresh, fixed subviews, never the application's view objects.
-    // Both windows were entirely +0. If publication is interrupted, restore
-    // that exact state before the source can retry its additive operations.
+    // Rust overwrites every element without loading the two destinations.
+    // Publish the rest of the reset before the source can observe either grid.
     args[8]=next.colors;
     try{
       next.step=apply(rustBeginInto,undefined,args);
       if(typeof next.step?.finish!=='function' || typeof next.step?.free!=='function')
         throw new Error('MARCHING_CUBES_FIELD_OWNER');
       reserveFieldReply(record,input,elements,stepLimit,next.step);
+      if(next.reset?.finish){
+        next.reset.finish(windows);
+        next.fusedResetBytes=4*elements;
+      }
       return;
     }catch(error){
-      apply(typedFill,field,[0]);
-      apply(typedFill,palette,[0]);
+      if(next.reset?.finish)next.reset.finish();
+      else {
+        apply(typedFill,field,[0]);
+        apply(typedFill,palette,[0]);
+      }
       throw error;
     }
   }
+  next?.reset?.finish?.();
   if(recycleFieldReply){
     reserveFieldReply(record,input,elements,record.byteBudget-bytes+elements*4,null);
     args.push(record.fieldReply);
@@ -952,11 +993,11 @@ function runRustBallField(record,input,windows,balls,planes,next) {
 /** Every preparation expression is compiler-checked scalar arithmetic over
  * numeric lexical captures and intact native Math. No field read, callback,
  * getter or application helper can observe the deferred per-ball writes. */
-export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=false) {
+export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=false,reset=null) {
   const recipe=ballRecipes.get(token),owner=ballOwners.get(object);
   if(!recipe||!owner?.record?.balls)return false;
   let stats=ballUpdates.get(object);
-  if(!stats){stats={wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,rustDirectPublications:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
+  if(!stats){stats={wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,rustDirectPublications:0,rustFreshResets:0,fusedResetBytes:0,fallbackCalls:0,lastFailure:null};ballUpdates.set(object,stats);}
   const fallback=reason=>{stats.fallbackCalls++;stats.lastFailure=reason;return false;};
   const flagStart=recipe.scalarCount+(recipe.condition?1:0);
   if(values.length!==flagStart+recipe.planes.length)return fallback('MARCHING_CUBES_BALL_CAPTURE');
@@ -974,7 +1015,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=fa
   const record=owner.record.balls,rust=rustMarchingCubesField!==null;let kernel,input,windows,staged,next;
   try {
     if(!ballPlatform(recipe))return fallback('MARCHING_CUBES_BALL_PLATFORM');
-    if(rust&&!matrixNumericPlatformIntact())return fallback('MARCHING_CUBES_BALL_PLATFORM');
+    if(rust&&reset?.object!==object&&!matrixNumericPlatformIntact())return fallback('MARCHING_CUBES_BALL_PLATFORM');
     const planes=new F64(planeCount*3);
     let p=0;
     for(let i=0;i<recipe.planes.length;i++)if(values[flagStart+i]){
@@ -995,7 +1036,8 @@ export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=fa
     const bytes=apply(viewBytes,windows.field,[])+apply(viewBytes,windows.palette,[]);
     if(rust){
       if(adjacent && rustBeginStep && owner.update && data(object,'update')===owner.update)
-        next={colors:data(object,'enableColors'),cache:data(object,'normal_cache'),step:null};
+        next={colors:data(object,'enableColors'),cache:data(object,'normal_cache'),step:null,freshReset:reset?.object===object,reset,fusedResetBytes:0};
+      else reset?.finish?.();
       runRustBallField(record,input,windows,balls,planes,next);
     }else if(budget && bytes+(bytes%8)+count*64+planeCount*24>budget){
       staged=stageBallSlices(kernel,input,windows,balls,count,planes,planeCount,budget);
@@ -1018,6 +1060,8 @@ export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=fa
   if(rust){stats.rustWasmCalls++;stats.rustBalls+=count;stats.rustPlanes+=planeCount;}
   stats.implementationOwner=rust?'rust-wasm-f3d-scene':'source-derived-wasm';
   if(!next?.step)return true;
+  if(next.freshReset)stats.rustFreshResets++;
+  stats.fusedResetBytes+=next.fusedResetBytes;
   if(rustBeginInto)stats.rustDirectPublications++;
   owner.step=next.step;
   try {apply(owner.update,object,[]);}
@@ -1025,7 +1069,7 @@ export function tryMarchingCubesBallLoop(token,object,values,palette,adjacent=fa
   return 2;
 }
 function ballDiagnostics(object) {
-  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,rustDirectPublications:0,fallbackCalls:0,lastFailure:null},
+  return Object.freeze({...ballUpdates.get(object)??{wasmCalls:0,balls:0,planes:0,rustWasmCalls:0,rustBalls:0,rustPlanes:0,rustDirectPublications:0,rustFreshResets:0,fusedResetBytes:0,fallbackCalls:0,lastFailure:null},
     kernel:ballOwners.get(object)?.record?.balls?.kernel?.diagnostics??null});
 }
 
@@ -1060,13 +1104,29 @@ export function attachMarchingCubesFields(token,specifications,resolveMath) {
 // The independently pinned reset has exactly these zero stores. Each cache
 // entry's Y/Z lanes survive, as do all three views' unused tails. Inspect only
 // own descriptors on the witnessed object before admitting direct publication.
-function tryResetInPlace(object,limit) {
+function tryResetInPlace(object,limit,reset) {
   const count=own(object,'size3')?.value;
   if(!isInteger(count)||count<0||!isInteger(limit)||count>limit)return false;
+  const normal={view:own(object,'normal_cache')?.value,count,stride:3};
+  const field=own(object,'field')?.value,palette=own(object,'palette')?.value;
+  // The verified prelude cannot observe the old cells. Keep the cache stores
+  // at reset and defer only disjoint views on fixed, unshared buffers.
+  // A rejected loop, empty batch or exception owes the entire reset.
+  if(reset?.fuse && isolatedNumericF32View(field,count,[palette,normal.view]) &&
+     isolatedNumericF32View(palette,3*count,[normal.view])){
+    const clear=(view,end,base=0,length=0)=>{
+      if(base)apply(typedFill,view,[0,0,base]);
+      if(base+length<end)apply(typedFill,view,[0,base+length,end]);
+    };
+    reset.finish=windows=>{
+      clear(field,count,windows?.fieldBase,windows?.field.length);
+      clear(palette,3*count,windows?.paletteBase,windows?.palette.length);
+      reset.finish=null;
+    };
+    return tryZeroNumericF32Ranges([normal]);
+  }
   return tryZeroNumericF32Ranges([
-    {view:own(object,'normal_cache')?.value,count,stride:3},
-    {view:own(object,'field')?.value,count,stride:1},
-    {view:own(object,'palette')?.value,count:count*3,stride:1},
+    normal,{view:field,count,stride:1},{view:palette,count:count*3,stride:1},
   ]);
 }
 
@@ -1120,7 +1180,7 @@ function windowPlaneZ(v,s) {
  * original loop, not at the method entry. No callback, count or geometry write
  * is performed here. The shared host publishes all numerical writes or none.
  */
-export function tryMarchingCubesField(receiver,object,token,name,locals,color) {
+export function tryMarchingCubesField(receiver,object,token,name,locals,color,reset=null) {
   let methods=fieldUpdates.get(object);
   if (!methods) {methods=new Map();fieldUpdates.set(object,methods);}
   let stats=methods.get(name);
@@ -1130,9 +1190,10 @@ export function tryMarchingCubesField(receiver,object,token,name,locals,color) {
   if (receiver!==object || !objects.has(object)) return fallback('MARCHING_CUBES_RECEIVER');
   const record=dispatches.get(token)?.fields?.get(name);
   if (!record) return fallback('MARCHING_CUBES_UNREGISTERED');
-  if(name==='reset'&&data(globalThis,'Array')===arrayType&&tryResetInPlace(object,record.resetIterationLimit)){
+  if(name==='reset'&&data(globalThis,'Array')===arrayType&&tryResetInPlace(object,record.resetIterationLimit,reset)){
     stats.inPlaceCalls=(stats.inPlaceCalls??0)+1;stats.lastFailure=null;return true;
   }
+  if(reset)return false;
   if (!platformIntact()) return fallback('MARCHING_CUBES_PLATFORM');
   let values=fieldInput(record,object,locals,color);
   if (!values) return fallback('MARCHING_CUBES_FIELD_GUARD');
