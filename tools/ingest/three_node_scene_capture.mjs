@@ -818,9 +818,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       fail('HOOK', 'Native object render callbacks must be callable');
     if (objectHooks(object)) hookedObjects.add(object);
     const geometry = inspectGeometry(object);
-    const byMaterial = new Map();
+    // One slot already identifies its complete side list. Only multiple
+    // slots need to share variants by effective material (original for shadows).
+    const byMaterial = originals.length === 1 ? null : new Map();
+    const firstBinding = bindings.length;
+    let single;
     if (shadowPass) {
-      for (const original of originals) if (original && !byMaterial.has(original)) {
+      for (const original of originals) if (original && !byMaterial?.has(original)) {
         const variants = [];
         withThreeShadowMaterial(three, renderer, overrideMaterial, original, material => {
           const sides = material.transparent && material.side === three.DoubleSide && !material.forceSinglePass
@@ -832,9 +836,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             variants.push(binding); bindings.push(binding);
           }
         });
-        byMaterial.set(original, variants);
+        if (byMaterial) byMaterial.set(original, variants);
+        else single = variants;
       }
-    } else for (const material of effective) if (material && !byMaterial.has(material)) {
+    } else for (const material of effective) if (material && !byMaterial?.has(material)) {
         const doubleSide = (material.transparent === true || transmissive(material)) &&
           material.side === three.DoubleSide && material.forceSinglePass === false;
         const transmissionDoublePass = doubleSide && transmissive(material);
@@ -846,13 +851,15 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             passId: doubleSide && side === three.BackSide ? 'backSide' : null};
           variants.push(binding); bindings.push(binding);
         }
-        byMaterial.set(material, variants);
+        if (byMaterial) byMaterial.set(material, variants);
+        else single = variants;
       }
-    if (bundle) for (const variants of byMaterial.values()) for (const binding of variants) {
+    if (bundle) for (let i = firstBinding; i < bindings.length; i++) {
+      const binding = bindings[i];
       binding.bundle = bundle.group;
       binding.bundleToken = bundles.token(bundle.entry, object, binding.material, binding.passId);
     }
-    pairs.set(object, {originals, effective, byMaterial, array: Array.isArray(object.material), geometry});
+    pairs.set(object, {originals, effective, byMaterial, single, array: Array.isArray(selected), geometry});
     objects.add(object);
   }
   for (const selection of bundleSelections) if (selection.warm && uniforms)
@@ -1287,10 +1294,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const visible = [{children: roots, index: roots.length - 1, groupOrder: 0}];
     const append = (object, state, original, material, group, groupOrder, z, background = false) => {
       if (!original?.visible || !material) return;
-      const variants = state.byMaterial.get(shadowPass ? original : material), binding = variants[0];
+      const variants = state.single ?? state.byMaterial.get(shadowPass ? original : material), binding = variants[0];
       expandedDraws += variants.length;
       if (expandedDraws > maxDraws) fail('LIMIT', 'Native source draw list exceeds its capacity');
-      const {geometry, byMaterial} = state, range = object.isBatchedMesh ? {start: 0, count: Infinity} : geometry.drawRange;
+      const {geometry} = state, range = object.isBatchedMesh ? {start: 0, count: Infinity} : geometry.drawRange;
       const extent = geometry.index ? geometry.index.count : geometry.attributes.position?.count;
       if (!integer(extent) || !integer(range?.start) || !(range.count === Infinity || integer(range.count)) ||
           (group && (!integer(group.start) || !(group.count === Infinity || integer(group.count)))))

@@ -188,7 +188,7 @@ test('native admission sees interleaved storage adopted by a fixed draw after a 
   const f = rig(t), first = f.mesh();
   const frame = f.capture();
   assert.ok(frame.bindings.length);
-  frame.release?.();
+  for (const lease of frame.bundleGeometries) lease.release();
   f.scene.remove(first);
   const fixed = f.mesh(new THREE.MeshBasicMaterial());
   const data = new THREE.InterleavedBuffer(fixed.geometry.attributes.position.array, 3);
@@ -613,6 +613,18 @@ test('material groups capture their intersections and update once per logical dr
   geometry.groups[0].start = 5; geometry.setDrawRange(4, 1);
   assert.deepEqual(result.draws.map(draw => [draw.first, draw.count]), [[1, 2], [3, 2], [1, 3]]);
   assert.equal(result.draws[0].group.start, 0); assert.equal(result.draws[0].binding, result.draws[2].binding);
+});
+test('one material slot shares its selected variants only within the same mesh', t => {
+  const f = rig(t), m = f.material(), repeated = f.mesh([m]), plain = f.mesh(m);
+  repeated.geometry.addGroup(0, 3, 0);
+  repeated.geometry.addGroup(3, 3, 0);
+  const result = f.capture({sortObjects: false});
+  assert.equal(result.bindings.length, 2);
+  assert.deepEqual(result.draws.map(d => [d.object.id, d.first, d.count]),
+    [[repeated.id, 0, 3], [repeated.id, 3, 3], [plain.id, 0, 6]]);
+  assert.equal(result.draws[0].binding, result.draws[1].binding);
+  assert.notEqual(result.draws[0].binding, result.draws[2].binding);
+  for (const lease of result.bundleGeometries) lease.release();
 });
 test('unused and invisible material slots defer graph admission until their group is selected', t => {
   const f = rig(t), active = f.material(), pending = f.material();
