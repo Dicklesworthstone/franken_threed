@@ -193,7 +193,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   if (excludedRoots) claim(excludedRoots.size);
   if (excludedObjects) claim(excludedObjects.size);
   let selection, vertexUploads;
-  const ordinaryUpload = (owner, prototype, vertexSource) => {
+  const ordinaryUpload = (owner, prototype, vertexSource, projecting = false) => {
     const callback = data(owner, 'onUploadCallback');
     if (callback === prototype.onUploadCallback) return true;
     // Only ordinary WebGL render captures own synchronous vertex and instance
@@ -203,7 +203,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     // replacing a hook on its source belongs to a later upload.
     const frame = selection?.instanceFrame;
     if (frame?.geometryView(vertexSource) || frame?.objects.has(vertexSource)) return true;
-    if (!selection) (vertexUploads ??= new Map()).set(owner, callback);
+    if (!selection || projecting) (vertexUploads ??= new Map()).set(owner, callback);
     return vertexUploads?.get(owner) === callback;
   };
   const ordinaryInstances = object => {
@@ -264,7 +264,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
         !data(object, 'isInstancedMesh') && !skinned && (data(object, 'boundingSphere') !== undefined || data(object, 'computeBoundingSphere') !== undefined)) return false;
     return true;
   };
-  const ordinaryGeometry = geometry => {
+  const ordinaryGeometry = (geometry, projecting = false) => {
     if (geometry === undefined) return true;
     if (!(geometry instanceof three.BufferGeometry) || !dataOnly(geometry) ||
         data(geometry, 'computeBoundingSphere') !== three.BufferGeometry.prototype.computeBoundingSphere) return false;
@@ -287,7 +287,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
       if (interleaved === accessor) return false;
       const owner = interleaved ? data(attribute, 'data') : attribute;
       const prototype = interleaved ? three.InterleavedBuffer?.prototype : three.BufferAttribute?.prototype;
-      if (!owner || owner === accessor || !prototype || !ordinaryUpload(owner, prototype, i < vertices ? geometry : null)) return false;
+      if (!owner || owner === accessor || !prototype || !ordinaryUpload(owner, prototype, i < vertices ? geometry : null, projecting)) return false;
     }
     return true;
   };
@@ -425,6 +425,16 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     claim(lods.size);
     for (const lod of lods) claim(data(lod, 'levels').length * 3);
   }
+  // WebGLObjects selects the geometry on entry, before uploading its own
+  // vertices. A preceding object can have installed fresh vertex callbacks.
+  const projectGeometry = vertexUploads && ((object, previous) => {
+    const geometry = data(object, 'geometry');
+    if (geometry === previous) return previous;
+    if (!geometry || !ordinaryGeometry(geometry, true) ||
+        Object.values(data(geometry, 'morphAttributes')).some(targets => targets.length))
+      fail('GEOMETRY', 'Vertex uploads require ordinary rigid geometry replacements');
+    return geometry;
+  });
   // WebGLObjects updates vertices before projectObject reads object.material.
   // A shared array can change again before the next mesh enters the list.
   const projectMaterials = vertexUploads && (object => {
@@ -433,14 +443,22 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   });
   // A vertex upload can change colors and other uniforms before the first
   // draw. Recopy only after an actual callback, using a fresh alias table.
-  const afterVertexUpload = vertexUploads && (() => {
+  const afterVertexUpload = vertexUploads && (liveProjection => {
+    // WebGLRenderer.renderObjects reads the scene override after projection.
+    // A later mesh's upload can replace or clear it for the entire list.
+    if (liveProjection && data(root, 'isScene') === true) {
+      const override = data(root, 'overrideMaterial');
+      if (!captureMaterial(override)) fail('MATERIAL', 'Vertex uploads require an ordinary scene override');
+      selection.overrideMaterial = override;
+    }
     const copy = makeValueCopier(three, claim);
     values -= materialValues;
     for (const [material, snapshot] of materials) if (material !== snapshot)
       copyMaterialState(material, materials, claim, copy);
     return Math.max(0, values - selection.values);
   });
-  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, vertexUploads, projectMaterials, afterVertexUpload, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
+  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, vertexUploads, projectGeometry, projectMaterials, afterVertexUpload,
+    excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
     lods: allowLod ? lods : null, lodUpdate: lodSource?.update} : null;
   return selection;
 }
@@ -594,8 +612,13 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
     if (instances ? !instance || instances.roomOnly?.has(instance) : !nodes?.fixedGeometries?.get(object)) continue;
     const selected = instance ? frame.objects.get(instance) : material;
     for (const item of Array.isArray(selected) ? selected : [selected]) {
-      const m = frame.materials.get(item);
-      if (!m || visited.has(m) || data(m, 'visible') !== true) continue;
+      const original = frame.materials.get(item);
+      if (!original || !instances?.projectedMaterials?.has(instance) && data(original, 'visible') !== true) continue;
+      // Visibility selected the original slot. Only the material used for
+      // drawing can acknowledge its texture, even if the override is hidden.
+      const m = webgl && frame.overrideMaterial && data(original, 'allowOverride') === true
+        ? frame.materials.get(frame.overrideMaterial) : original;
+      if (!m || visited.has(m)) continue;
       visited.add(m);
       sampled = false;
       someThreeStudioMap(m, webgl, capture);

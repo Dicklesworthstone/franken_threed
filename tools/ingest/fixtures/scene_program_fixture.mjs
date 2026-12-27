@@ -1,6 +1,7 @@
 export {createThreeTextureBindings} from '../three_textures.mjs';
 export {canReplaceImmutableProgramGeometry, replaceImmutableProgramGeometry,
-  createGpuProgramGeometry, programGeometrySnapshot, createGpuResidencyAccount} from '../gpu_buffer_geometry.mjs';
+  createGpuProgramGeometry, programGeometrySnapshot, programGeometrySource, isFixedGeometryInput,
+  createGpuResidencyAccount} from '../gpu_buffer_geometry.mjs';
 // A source-object/GPU boundary double, not a shader or rasterization oracle.
 let nextId = 1;
 class Events {

@@ -29,7 +29,7 @@ import {createGpuAnimationRenderer} from './animation_render.mjs';
 import {waitForGpuWork} from './gpu_device_loss.mjs';
 import {createSurfaceBackdrop} from './visual_preset.mjs';
 import {dracoOcclusion, hasDracoOcclusion, useDracoOcclusion} from './asset_gi_bake.mjs';
-import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes,
+import {createGpuBufferGeometry, bufferGeometrySnapshot, createGpuInstanceAttributes, isFixedGeometryInput,
   instanceAttributesSnapshot, inspectInstanceAttributes,createGpuProgramGeometry,programGeometrySnapshot,programGeometrySource,
   canReplaceImmutableProgramGeometry,replaceImmutableProgramGeometry,createGpuResidencyAccount} from './gpu_buffer_geometry.mjs';
 import {createGpuThreeTextures,createThreeTextureBindings} from './three_textures.mjs';
@@ -1116,7 +1116,8 @@ export async function createGpuThreeScene(device,scene,{
     }
     // Captured fixed views already proved rigid. A later geometry replacement
     // cannot redirect an accepted draw into the live deformation owner.
-    if(!fixed&&hasThreeDeformation(object)&&!programDeformed.has(object)&&!programToneMapping()&&!programDepthMode()&&!capturedNodeObject(object)){
+    const deformed=!fixed&&hasThreeDeformation(object);
+    if(deformed&&!programDeformed.has(object)&&!programToneMapping()&&!programDepthMode()&&!capturedNodeObject(object)){
       try{inspectThreeDeformation(object,{...deformationOptions,three,sourceAttributeCallbacks});}
       catch(error){
         // WebGL surface: what the core deformer refuses, the object's ShaderLib
@@ -1130,7 +1131,14 @@ export async function createGpuThreeScene(device,scene,{
     // WebGL callbacks (e.g. onUpload(disposeArray)) run at this bridge's upload
     // boundary. The native WebGPU source surface never reads this property.
     if(sourceAttributeCallbacks){
-      const owners=new Set(Object.values(view.attributes).map(a=>a.isInterleavedBufferAttribute?a.data:a));
+      // Extra vertex slots require a program that binds inputs by name.
+      // Select all such geometries here, before the bounded preparation retries.
+      const owners=new Set(),attributes=view.attributes;
+      for(const name of Object.keys(attributes)){
+        const a=attributes[name];
+        owners.add(a.isInterleavedBufferAttribute?a.data:a);
+        if(!deformed&&programRoute()&&!isFixedGeometryInput(name))programGeometries_.add(g);
+      }
       const index=view.index,canCapture=instanceHistory?.canCaptureUploads?.();
       if(index)owners.add(index);
       for(const owner of owners){
@@ -1563,17 +1571,20 @@ export async function createGpuThreeScene(device,scene,{
     const snapshots=captureBatchHistory(object,passBatchHistory);
     return encoder=>encodeBatchHistory(encoder,snapshots);
   }
-  // Program variants depend on the object (instancing, geometry streams), not
-  // only the material: WebGLPrograms.getParameters reads both.
-  const programVariant=(object,geometry=executionGeometry(object.geometry))=>{
+  // A core layout refusal selects ShaderLib for that geometry. Another
+  // mesh with the same material and active streams can still use the core.
+  const usesProgramGeometry=(object,geometry)=>programDeformed.has(object)||programGeometries_.has(object.geometry)||
+    programGeometries_.has(geometry??fixedGeometry(object)?.geometry??executionGeometry(object.geometry));
+  const programVariant=(object,geometry=fixedGeometry(object)?.geometry??executionGeometry(object.geometry))=>{
+    const route=usesProgramGeometry(object,geometry)?'program:':'';
     const a=geometry.attributes,instanced=object.isInstancedMesh===true,instanceColor=instanced&&object.instanceColor!==null;
     const normal=!!a.normal,color=a.color?.itemSize??0,uv1=!!a.uv1,uv2=!!a.uv2,uv3=!!a.uv3;
     const index=geometry.index?.array.constructor.name??'',skin=object.isSkinnedMesh===true?'skin:'+object.id:'';
     const ao=assetAo&&hasDracoOcclusion(geometry),morph=geometry.morphAttributes;
     const positions=morph.position?.length||0,normals=morph.normal?.length||0,colors=morph.color?.length||0;
     if(!instanced&&normal&&color===0&&!uv1&&!uv2&&!uv3&&!skin&&!ao&&!positions&&!normals&&!colors)
-      return 'rigid:'+index;
-    return [instanced,instanceColor,normal,color,uv1,uv2,uv3,index,skin,ao,positions,normals,colors].join(',');
+      return route+'rigid:'+index;
+    return route+[instanced,instanceColor,normal,color,uv1,uv2,uv3,index,skin,ao,positions,normals,colors].join(',');
   };
   // The attribute source a program reads: the geometry, or for InstancedMesh a
   // per-object view adding instanceMatrix/instanceColor as WebGLRenderer binds them.
@@ -1939,11 +1950,14 @@ export async function createGpuThreeScene(device,scene,{
     }
     return enabled;
   }
-  function programDescription(m,topology,object,direct=null){
+  function programDescription(source,topology,object,direct=null){
+    // A queued WebGL draw selects the shader, raster and uniforms from
+    // the same accepted values. Hooks and disposal belong to the source.
+    const m=!direct&&passMaterialFrame?.instanceFrame?materialState(source):source;
     // Source programs expect conventional mip channels, even when a core
     // draw in the same scene would understand independent normal variance.
     if(separateVariance){
-      const hint=conditioningHints.get(materialState(m)?.roughnessMap);
+      const hint=conditioningHints.get(materialState(source)?.roughnessMap);
       if(hint)hint.separateVariance=false;
     }
     if(!programRoute())fail('MATERIAL',`Unsupported source material: ${m?.type}`);
@@ -1959,9 +1973,9 @@ export async function createGpuThreeScene(device,scene,{
     if(shadows&&object.castShadow&&!programShadowMode)fail('PROGRAM_SHADOW','Program shadow casters draw through the program shadow map');
     if(programSupport.needsLights(m)&&shadows&&!programShadowMode)
       fail('PROGRAM_SHADOW','Programs receiving shadow-casting lights read the program shadow map');
-    const epoch=trackMaterial(m);
+    const epoch=trackMaterial(source);
     const receiveShadows=programShadowMode&&(shadowStagingMode==='none'&&programSupport.needsLights(m)
-      ?shadowVariant(m,shadows,programSupport.lightsLayout,false):shadows);
+      ?shadowVariant(source,shadows,programSupport.lightsLayout,false):shadows);
     const activeScene=direct?(direct.scene??null):programScene();
     const {envMap,envMapRotation}=programEnvironment(m,activeScene);
     const sides=!direct&&m.transparent&&m.side===three.DoubleSide&&!m.forceSinglePass?[three.BackSide,three.FrontSide]:[m.side];
@@ -1975,14 +1989,16 @@ export async function createGpuThreeScene(device,scene,{
           !m.aoMap && !m.lightMap && !m.displacementMap && !m.flatShading && !object.isInstancedMesh &&
           !object.isSkinnedMesh && !object.isBatchedMesh && m.onBeforeCompile===three.Material.prototype.onBeforeCompile &&
           hasDracoOcclusion(executionGeometry(object.geometry))) compileOptions.vertexAo=true;
-      const compiled=programSupport.compile(m,object,compileOptions);
+      if(m!==source)compileOptions.materialValues=m;
+      const compiled=programSupport.compile(source,object,compileOptions);
       const reflection=compiled.program.reflection;
       const refreshOptions={fog,envMap,envMapRotation,environmentIntensity,...(m.transmission>0?{transmissionRenderTarget:transmissionTarget()}:{})};
+      if(m!==source)refreshOptions.materialValues=m;
       const previous=direct?.previous;
-      const retained=previous&&previous.material===m&&previous.camera===direct.camera&&previous.version===m.version&&
+      const retained=previous&&previous.material===source&&previous.camera===direct.camera&&previous.version===m.version&&
         previous.desc.program.key===compiled.key&&previous.desc.refreshOptions.environmentIntensity===environmentIntensity&&
         previous.desc.refreshOptions.envMap===envMap&&previous.desc.refreshOptions.fog===fog&&m.uniformsNeedUpdate!==true?previous:null;
-      const uniforms=retained?null:programSupport.refresh(m,refreshOptions);
+      const uniforms=retained?null:programSupport.refresh(source,refreshOptions);
       const sourceTextures=[],bindings=[],textureKey=[];
       const samplers=programSupport.objectSamplers?.(m,object)??null;
       for(const t of reflection.textures){
@@ -2079,8 +2095,7 @@ export async function createGpuThreeScene(device,scene,{
       if(programColorOutput(state)||programDepthMode(state))return programDescription(m,topology,object);
       if(programTransmissionMode)return programDescription(m,topology,object);
       // Shader hooks (onBeforeCompile/onBeforeRender) need the material's own program.
-      if(programDeformed.has(object)||programHooked.has(object)||
-        programGeometries_.has(object.geometry)||programGeometries_.has(selected??fixedGeometry(object)?.geometry??executionGeometry(object.geometry))||
+      if(usesProgramGeometry(object,selected)||programHooked.has(object)||
         wireframeMaterial(m)&&(object.isInstancedMesh||hasThreeDeformation(object))||
         m.onBeforeCompile!==three.Material.prototype.onBeforeCompile||m.onBeforeRender!==three.Material.prototype.onBeforeRender)return programDescription(m,topology,object);
       // Program shadow maps are only read by programs: every receiver draws one.
@@ -4279,8 +4294,9 @@ export async function createGpuThreeScene(device,scene,{
             if(programShadowMode&&shadowStagingMode==='none'&&programSupport.needsLights(item.material))
               shadowVariant(item.material,d.compileOptions.shadows,programSupport.lightsLayout,true);
             if(programArray&&item.bindings.length===2){item.material.side=d.programSide;item.material.needsUpdate=true;}
-            const mesh=passMesh(item.bindings[i],d,item.material);
-            const clip=programSupport.clippingState(programClippingControls(),item.material,drawCamera);
+            const material=d.compileOptions.materialValues??item.material;
+            const mesh=passMesh(item.bindings[i],d,material);
+            const clip=programSupport.clippingState(programClippingControls(),material,drawCamera);
             // Built-in uniforms are copies. A before hook may just have
             // repainted the material, or an earlier after hook restored it.
             // ShaderMaterial already supplies its own live uniform values.

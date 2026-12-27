@@ -151,6 +151,7 @@ export function retainWebGLGeometryAttributes(device, attributes) {
 }
 const FIELDS = Object.freeze({position: [0, 3], normal: [1, 3], tangent: [2, 4], uv: [3, 2], color: [4, 0], uv1: [10, 2], uv2: [11, 2], uv3: [12, 2]});
 const fixedInputs = Object.keys(FIELDS).map(name => Object.freeze({name}));
+export const isFixedGeometryInput = name => Object.hasOwn(FIELDS, name);
 export function fixedGeometryInputs(attributes) {
   return fixedInputs.filter(input => Object.hasOwn(attributes, input.name));
 }
@@ -265,7 +266,7 @@ function describe(geometry, device) {
   const vertexCount = integer(attributes.position.count, 0, 0xffffffff, 'vertex count');
   // Source insertion order is retained for upload callbacks, not shader slots.
   for (const name of Object.keys(attributes)) {
-    if (!Object.hasOwn(FIELDS, name)) fail('SHAPE', `Unsupported geometry attribute: ${name}`);
+    if (!isFixedGeometryInput(name)) fail('SHAPE', `Unsupported geometry attribute: ${name}`);
     const attribute = attributes[name], owner = ownerOf(attribute), source = sourceArray(owner), array = source.array;
     if (attribute.isInstancedBufferAttribute || owner.isInstancedInterleavedBuffer) fail('SHAPE', 'Instance streams require the instancing path');
     const conversion = conversionOf(source.kind, attribute.normalized === true, attribute.isFloat16BufferAttribute === true);

@@ -549,6 +549,269 @@ test(`vertex uploads choose each object's material before final value capture: $
   assert.equal(f.renderer._materialCaptureValues, 0);
 });
 
+test('the last vertex upload selects the WebGL override and its index for all projected meshes', async t => {
+  const f = await fixture(t), first = ordinaryMesh(f), {scene, camera, renderer} = f;
+  const last = new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial({color: 0x0000ff}));
+  last.frustumCulled = false; last.material.allowOverride = false;
+  first.material.color.setHex(0xff0000);
+  scene.add(last); renderer.sortObjects = false;
+  const wire = new T.MeshBasicMaterial({color: 0x00ff00, wireframe: true, visible: false});
+  t.after(() => { last.geometry.dispose(); last.material.dispose(); wire.dispose(); });
+  const trigger = last.geometry.attributes.position, index = first.geometry.index;
+  let selected, allow;
+  trigger.onUpload(() => { scene.overrideMaterial = selected; first.material.allowOverride = allow; });
+  function render(before, after, enabled) {
+    scene.overrideMaterial = before; selected = after; allow = enabled;
+    first.material.allowOverride = !enabled; trigger.needsUpdate = true;
+    renderer.render(scene, camera);
+    const {calls, triangles, lines} = renderer.info.render;
+    assert.deepEqual([calls, triangles, lines], after && enabled ? [2, 2, 6] : [2, 4, 0]);
+  }
+  render(null, null, true);
+  index.addUpdateRange(0, 3); index.needsUpdate = true;
+  render(null, wire, true);
+  assert.equal(index.updateRanges.length, 1);
+  render(wire, wire, false);
+  assert.equal(index.updateRanges.length, 0);
+  render(wire, null, true);
+  scene.overrideMaterial = wire; wire.color.setHex(0xffffff); wire.wireframe = false;
+  await drain(renderer);
+  const red = [1, 0, 0], green = [0, 1, 0], blue = [0, 0, 1];
+  assert.deepEqual(rigidPackets(f.device).map(({words}) => words.slice(16, 19)),
+    [red, blue, green, blue, red, blue, red, blue]);
+  assert.equal(renderer._passInstances.pendingBytes, 0);
+  assert.equal(renderer._materialCaptureValues, 0);
+});
+
+test('queued WebGL overrides upload the selected map once and leave the original map pending', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {scene, camera, renderer} = f;
+  const calls = [];
+  function mapped(name) {
+    const map = new T.DataTexture(new Uint8Array([0, 255, 0, 255]), 1, 1);
+    map.onUpdate = () => calls.push(name); map.needsUpdate = true;
+    t.after(() => map.dispose());
+    return map;
+  }
+  mesh.material.map = mapped('original');
+  const override = new T.MeshBasicMaterial({map: mapped('override'), visible: false});
+  t.after(() => override.dispose());
+  mesh.geometry.attributes.position.onUpload(() => { calls.push('vertex'); scene.overrideMaterial = override; });
+  renderer.render(scene, camera);
+  renderer.render(scene, camera);
+  assert.deepEqual(calls, ['vertex', 'override']);
+  scene.overrideMaterial = null;
+  renderer.render(scene, camera);
+  assert.deepEqual(calls, ['vertex', 'override', 'original']);
+  await drain(renderer);
+  assert.deepEqual(calls, ['vertex', 'override', 'original']);
+  assert.equal(renderer._dataMapBytes, 0);
+});
+
+for (const later of [false, true])
+test(`WebGL binds the index selected after vertex uploads (later sibling=${later})`, async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {geometry} = mesh;
+  const trigger = later ? new T.Mesh(new T.PlaneGeometry(), new T.MeshBasicMaterial({visible: false})) : mesh;
+  if (later) {
+    trigger.frustumCulled = false; f.scene.add(trigger);
+    t.after(() => { trigger.geometry.dispose(); trigger.material.dispose(); });
+  }
+  const original = geometry.index, replacement = new T.Uint32BufferAttribute([2, 3, 1], 1);
+  let selected;
+  trigger.geometry.attributes.position.onUpload(() => geometry.setIndex(selected));
+  function render(before, after, start = 0) {
+    geometry.setIndex(before); selected = after;
+    geometry.setDrawRange(start, 6);
+    trigger.geometry.attributes.position.needsUpdate = true;
+    f.renderer.render(f.scene, f.camera);
+    geometry.setIndex(original);
+  }
+  render(original, original);
+  original.addUpdateRange(0, 1); original.needsUpdate = true;
+  render(original, replacement);
+  assert.equal(f.renderer.info.render.triangles, 1);
+  assert.equal(original.updateRanges.length, 1);
+  replacement.array[0] = 0; replacement.addUpdateRange(0, 1); replacement.needsUpdate = true;
+  render(original, replacement, 4);
+  assert.equal(f.renderer.info.render.calls, 0);
+  assert.equal(replacement.updateRanges.length, 1);
+  render(null, replacement);
+  assert.equal(replacement.updateRanges.length, 0);
+  render(original, null);
+  assert.equal(original.updateRanges.length, 1);
+  render(replacement, original);
+  assert.equal(original.updateRanges.length, 0);
+  replacement.array.fill(0);
+  await drain(f.renderer);
+  const packets = rigidPackets(f.device);
+  assert.deepEqual(packets.map(({draw}) => [draw.indexed, draw.args[0]]),
+    [[true, 6], [true, 3], [true, 3], [false, 4], [true, 6]]);
+  assert.deepEqual(packets.slice(1, 3).map(({draw}) => {
+    const bytes = draw.contents.get(draw.index.buffer);
+    return [...new Uint32Array(bytes.buffer, bytes.byteOffset, 3)];
+  }), [[2, 3, 1], [0, 3, 1]]);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+for (const culled of [false, true])
+test(`a preceding upload changes a later mesh's geometry before projection (culling=${culled})`, async t => {
+  const f = await fixture(t), first = ordinaryMesh(f), original = new T.PlaneGeometry();
+  const later = new T.Mesh(original, first.material), replacement = new T.PlaneGeometry(1, 1, 2);
+  later.frustumCulled = culled;
+  f.scene.add(later); f.renderer.sortObjects = false;
+  t.after(() => { original.dispose(); replacement.dispose(); });
+  const calls = [], start = first.geometry.attributes.position;
+  let selected;
+  start.onUpload(() => { calls.push('first'); later.geometry = selected; });
+  original.attributes.position.onUpload(() => calls.push('old'));
+  replacement.attributes.position.onUpload(() => {
+    calls.push('new');
+    // WebGLObjects already picked the geometry for this object.
+    later.geometry = original;
+  });
+  function render(next, expected, triangles) {
+    calls.length = 0; selected = next; later.geometry = original; start.needsUpdate = true;
+    f.renderer.render(f.scene, f.camera);
+    assert.deepEqual(calls, expected);
+    assert.equal(f.renderer.info.render.triangles, triangles);
+  }
+  render(original, ['first', 'old'], 4);
+  for (const attr of [original.attributes.position, original.index]) {
+    attr.addUpdateRange(0, 1); attr.needsUpdate = true;
+  }
+  render(replacement, ['first', 'new'], 6);
+  render(first.geometry, ['first'], 4);
+  assert.deepEqual([original.attributes.position.updateRanges.length, original.index.updateRanges.length], [1, 1]);
+  render(original, ['first', 'old'], 4);
+  assert.deepEqual([original.attributes.position.updateRanges.length, original.index.updateRanges.length], [0, 0]);
+  later.geometry = replacement; replacement.setDrawRange(0, 0);
+  await drain(f.renderer);
+  assert.deepEqual(rigidPackets(f.device).map(({draw}) => draw.args[0]), [6, 6, 6, 12, 6, 6, 6, 6]);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+for (const count of [1, 12])
+test(`one WebGL material keeps independent core and ShaderLib layouts in both draw orders (extra streams=${count})`, async t => {
+  const f = await fixture(t), first = ordinaryMesh(f);
+  f.renderer.sortObjects = false;
+  for (let i = 0; i < count; i++) {
+    const geometry = new T.PlaneGeometry();
+    geometry.setAttribute('extra', geometry.attributes.position.clone());
+    const second = new T.Mesh(geometry, first.material);
+    second.frustumCulled = false; f.scene.add(second);
+    t.after(() => geometry.dispose());
+  }
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  f.scene.remove(first); f.scene.add(first);
+  f.renderer.render(f.scene, f.camera);
+  await drain(f.renderer);
+  const draws = f.device.snapshots.flat().filter(draw => draw.streams.size);
+  assert.deepEqual(draws.map(draw => draw.pipeline.vertex.entryPoint === 'vertex_main'), [true, ...Array(2 * count).fill(false), true]);
+  assert.deepEqual(draws.map(draw => draw.args[0]), Array(2 * (count + 1)).fill(6));
+});
+
+test('queued WebGL ShaderLib draws upload the accepted built-in color and opacity', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {material, geometry} = mesh;
+  geometry.setAttribute('extra', geometry.attributes.position.clone());
+  for (const color of [0x00ffff, 0xff00ff]) {
+    material.color.setHex(color);
+    material.opacity = color === 0x00ffff ? .25 : .75;
+    f.renderer.render(f.scene, f.camera);
+  }
+  material.color.setHex(0xffffff); material.opacity = 1;
+  await drain(f.renderer);
+  const {reflection} = f.renderer._programSupport.compile(material, mesh).program;
+  const field = name => reflection.uniforms.find(uniform => uniform.name === name).offset;
+  const packets = f.device.snapshots.flat().filter(draw => draw.streams.size).map(draw => {
+    const {group, offsets} = draw.groups.get(0), resource = group.entries.find(entry => entry.binding === 0).resource;
+    const bytes = draw.contents.get(resource.buffer);
+    const offset = bytes.byteOffset + (resource.offset ?? 0) + (offsets[0] ?? 0);
+    return [...new Float32Array(bytes.buffer, offset + field('diffuse'), 3),
+      ...new Float32Array(bytes.buffer, offset + field('opacity'), 1)];
+  });
+  assert.deepEqual(packets, [[0, 1, 1, .25], [1, 0, 1, .75]]);
+  assert.deepEqual([...material.color, material.opacity], [1, 1, 1, 1]);
+});
+
+test('queued WebGL ShaderLib draws choose the accepted variant, textures and raster state', async t => {
+  const f = await fixture(t), mesh = ordinaryMesh(f), {material, geometry} = mesh;
+  geometry.setAttribute('extra', geometry.attributes.position.clone());
+  geometry.setAttribute('color', geometry.attributes.normal.clone().setXYZ(0, .125, 1, .75));
+  const map = new T.DataTexture(new Uint8Array([0, 255, 255, 255]), 1, 1);
+  map.needsUpdate = true; t.after(() => map.dispose());
+  for (const mapped of [true, false, true]) {
+    material.map = mapped ? map : null; material.vertexColors = mapped;
+    material.transparent = mapped; material.side = mapped ? T.FrontSide : T.BackSide;
+    material.colorWrite = mapped; material.depthWrite = !mapped; material.needsUpdate = true;
+    f.renderer.render(f.scene, f.camera);
+  }
+  material.map = null; material.vertexColors = false; material.transparent = false;
+  material.side = T.DoubleSide; material.needsUpdate = true;
+  await drain(f.renderer);
+  const packets = f.device.snapshots.flat().filter(draw => draw.streams.size).map(draw => {
+    const {primitive, fragment, depthStencil} = draw.pipeline, target = fragment.targets[0];
+    const textures = [...draw.groups.values()].flatMap(({group}) => group.entries).filter(entry => entry.resource?.texture);
+    const vertexColor = [...draw.streams.values()].some(buffer => {
+      const bytes = draw.contents.get(buffer);
+      return new Float32Array(bytes.buffer, bytes.byteOffset, 1)[0] === .125;
+    });
+    return [primitive.frontFace, primitive.cullMode, !!target.blend, target.writeMask,
+      depthStencil.depthWriteEnabled, textures.length, vertexColor];
+  });
+  const withMap = ['ccw', 'back', true, 15, false, 1, true];
+  assert.deepEqual(packets, [withMap, ['cw', 'back', false, 0, true, 0, false], withMap]);
+  assert.equal(material.side, T.DoubleSide);
+  assert.equal(material.map, null);
+});
+
+test('WebGL projects the current vertex slots without acknowledging replaced or removed buffers', async t => {
+  const f = await fixture(t), first = ordinaryMesh(f), geometry = new T.PlaneGeometry();
+  const later = new T.Mesh(geometry, first.material), start = first.geometry.attributes.position;
+  later.frustumCulled = false; f.scene.add(later); f.renderer.sortObjects = false;
+  t.after(() => geometry.dispose());
+  const old = geometry.attributes.position, extra = old.clone(), added = old.clone(), calls = [];
+  const owner = new T.InterleavedBuffer(new Float32Array(16), 4);
+  const position = new T.InterleavedBufferAttribute(owner, 3, 1);
+  for (let i = 0; i < 4; i++) position.setXYZ(i, old.getX(i) + .25, old.getY(i), 0);
+  geometry.setAttribute('extra', extra);
+  for (const [attribute, name] of [[old, 'old'], [extra, 'removed'], [owner, 'new'], [added, 'added']])
+    attribute.onUpload(() => calls.push(name));
+  let swap = false;
+  start.onUpload(() => {
+    if (swap) geometry.setAttribute('position', position).deleteAttribute('extra').setAttribute('added', added);
+  });
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(calls, ['old', 'removed']);
+  for (const attribute of [old, extra]) { attribute.addUpdateRange(0, 1); attribute.needsUpdate = true; }
+  swap = true; start.needsUpdate = true; calls.length = 0;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(calls, ['new', 'added']);
+  assert.deepEqual([old.updateRanges.length, extra.updateRanges.length], [1, 1]);
+  const expected = [...owner.array];
+  geometry.setAttribute('position', old); owner.array.fill(99);
+  await drain(f.renderer);
+  const draws = f.device.snapshots.flat().filter(draw => draw.streams.size);
+  assert.deepEqual(draws.map(draw => draw.args[0]), [6, 6, 6, 6]);
+  const last = draws.at(-1), slot = last.pipeline.vertex.buffers.findIndex(layout => layout.arrayStride === 16);
+  const bytes = last.contents.get(last.streams.get(slot));
+  assert.deepEqual([...new Float32Array(bytes.buffer, bytes.byteOffset, expected.length)], expected);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
+test('a WebGL position upload can replace the following normal in the same geometry', async t => {
+  const f = await fixture(t), {geometry} = ordinaryMesh(f), calls = [];
+  const {position, normal} = geometry.attributes, next = normal.clone();
+  normal.onUpload(() => calls.push('old'));
+  position.onUpload(() => {
+    calls.push('position');
+    geometry.setAttribute('normal', next.onUpload(() => calls.push('new')));
+  });
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(calls, ['position', 'new']);
+  await drain(f.renderer);
+  assert.equal(f.renderer._passInstances.pendingBytes, 0);
+});
+
 test('upload visibility changes still apply when the group range is unchanged', async t => {
   const f = await fixture(t), mesh = ordinaryMesh(f), {geometry, material} = mesh;
   mesh.material = [material];

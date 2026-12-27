@@ -426,6 +426,33 @@ test('native opaque sorting uses depth before object id, with source group and t
   f.renderer.sortObjects = false;
   assert.deepEqual(f.capture().draws.map(draw => draw.object), [farOpaque, nearOpaque, ordered, nearTransparent, farTransparent]);
 });
+test('projected groups retain separate uniforms and observe phase switches after opaque updates', t => {
+  const f = rig(t), solid = f.material(), glass = f.material(), events = [];
+  glass.transparent = true;
+  const mesh = f.mesh([solid, glass]);
+  mesh.geometry.addGroup(0, 2, 0); mesh.geometry.addGroup(2, 2, 1); mesh.geometry.addGroup(4, 2, 0);
+  const renderLists = {opaque: true, transparent: true};
+  let showGlass = false;
+  solid.colorNode = N.uniform(0).onObjectUpdate(() => {
+    events.push('solid');
+    renderLists.transparent = showGlass;
+    return events.length / 16;
+  });
+  glass.colorNode = N.uniform(0).onObjectUpdate(() => { events.push('glass'); return .75; });
+  const first = f.capture({renderLists, sortObjects: false});
+  assert.deepEqual(events, ['solid', 'solid']);
+  assert.deepEqual(first.draws.map(draw => draw.first), [0, 4]);
+  assert.equal(first.draws[0].binding, first.draws[1].binding);
+  assert.notEqual(first.draws[0], first.draws[1]);
+  showGlass = true; f.renderer.info.calls++;
+  const next = f.capture({renderLists, sortObjects: false});
+  assert.deepEqual(events, ['solid', 'solid', 'solid', 'solid', 'glass']);
+  assert.deepEqual(next.draws.map(draw => draw.first), [0, 4, 2]);
+  for (const [i, draw] of [...first.draws, ...next.draws].entries()) {
+    assert.ok(Object.isFrozen(draw));
+    assert.ok(floats(draw.nodeUniforms).includes(i === 4 ? .75 : (i + 1) / 16));
+  }
+});
 test('unsorted projection restores sibling order and group state after nested and hidden branches', t => {
   const f = rig(t), seen = [], material = f.material();
   f.renderer.sortObjects = false;
@@ -748,6 +775,35 @@ test('native object callbacks surround source node updates with current uniforms
   assert.ok(floats(captured.draws[1].nodeUniforms).includes(.75));
   assert.equal(tint.value.r, 0);
   for (const lease of captured.bundleGeometries) lease.release();
+});
+
+test('dispatch reuses admitted programs but validates changed callbacks before drawing', t => {
+  const f = rig(t), material = f.material(), object = f.mesh(material);
+  const tint = material.colorNode = N.uniform(new THREE.Color());
+  let inspections = 0, before = 0, after = 0;
+  const programs = Object.create(f.owner, {inspect: {value(...args) {
+    inspections++;
+    return f.owner.inspect(...args);
+  }}});
+  object.onBeforeRender = () => {
+    tint.value.setRGB(++before / 8, .25, .75);
+    if (before === 3) material.needsUpdate = true;
+    if (before === 5) material.alphaToCoverage = null;
+  };
+  object.onAfterRender = () => { after++; };
+  const render = () => {
+    f.renderer.info.calls++;
+    const frame = f.capture({bundles: f.bundles, getPrograms: () => programs});
+    for (const lease of frame.bundleGeometries) lease.release();
+    return frame.draws[0];
+  };
+  const draws = [render(), render(), render(), render()];
+  assert.deepEqual(draws.map(draw => draw.binding.retained), [false, true, false, true]);
+  for (let i = 0; i < draws.length; i++)
+    assert.ok(floats(draws[i].nodeUniforms).includes((i + 1) / 8));
+  assert.throws(render, {code: 'THREE_NODE_PROGRAM_RASTER'});
+  assert.deepEqual([before, after], [5, 4]);
+  assert.equal(inspections, 1, 'compile checks the live token and re-admits changed inputs');
 });
 
 test('native object callbacks run once around both alpha sides and prepare graphs after the before callback', t => {

@@ -338,7 +338,6 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (!shapes.has(selectedGeometry)) {
         const shape = geometry.inspect(selectedGeometry, maxValues - geometryValues, frame.vertexUploads);
         shape.uploadIndex = false;
-        shape.limit = shape.index?.count ?? shape.attributes.find(([name]) => name === 'position')?.[1].count ?? Infinity;
         shapes.set(selectedGeometry, shape); geometryValues += shape.values;
       }
       const shape = shapes.get(selectedGeometry), materials = frame.objects.get(source);
@@ -440,7 +439,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // Record source projection at acceptance. Studio can also retain private
     // off-camera room inputs that WebGLObjects never visited.
     const accepted = new Map();
-    let uploaded = false, projectionChanged = false, projectedGroups;
+    let uploaded = false, projectionChanged = false, geometryChanged = false, projectedGroups;
     // Walk the accepted preorder, including initially hidden children. Each
     // parent's visibility is fixed on entry, but its layers do not mask children.
     if (history.projectGeometry) for (const object of liveProjection ? hierarchy.keys() : selected) {
@@ -454,13 +453,24 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           else lights.delete(object);
           values += now ? 48 : -48;
         }
-        if (candidates.has(object) && (before !== now || now && (object.frustumCulled || !selected.has(object)))) {
+        const candidate = candidates.get(object);
+        const current = candidate && now ? frame.projectGeometry(object, candidate.geometry) : candidate?.geometry;
+        const replaced = current !== candidate?.geometry;
+        if (replaced) {
+          // Keep the chosen identity through this mesh's own uploads. Later
+          // changes to object.geometry cannot redirect a projected draw.
+          candidate.geometry = current;
+          geometries.set(object, current);
+          selectedMaterials.delete(object);
+          geometryChanged = true;
+        }
+        if (candidate && (replaced || before !== now || now && (object.frustumCulled || !selected.has(object)))) {
           const previous = selected.delete(object);
           colorSelected.delete(object); roomOnly?.delete(object);
           if (now) selectObject(object);
-          if (previous !== selected.has(object)) {
+          if (replaced || previous !== selected.has(object)) {
             projectionChanged = true;
-            if (!previous) {
+            if (selected.has(object)) {
               const prior = geometryValues;
               inspectDraws(object, false);
               values += geometryValues - prior;
@@ -474,7 +484,16 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       // WebGLObjects uploads a geometry's attributes before the next object
       // is projected. A callback can observe the count or release the array.
       if (!frame.vertexUploads) continue;
-      if (shapes.has(source) && geometry.captureVertices(shapes.get(source), accepted)) uploaded = true;
+      const shape = shapes.get(source);
+      if (shape) {
+        const prior = shape.values;
+        if (geometry.captureVertices(shape, accepted, liveProjection, maxValues - values)) uploaded = true;
+        if (shape.verticesChanged) {
+          projectionChanged = true;
+          values += shape.values - prior;
+          geometryValues += shape.values - prior;
+        }
+      }
       if (instanced) {
         // WebGLObjects installs disposal before uploading the matrix. A
         // throwing color callback can leave that matrix as the only resident.
@@ -488,7 +507,6 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (colorSelected.has(object) && sortObjects && !object.isSprite && bounds.boundingSphere === null) bounds.computeBoundingSphere();
       // projectObject selects this mesh's visible slots now. A later hook
       // can change the same material without removing earlier list entries.
-      const shape = shapes.get(source);
       if (!shape || !uploaded && !deferCulling) continue;
       const previous = frame.objects.get(object), selections = candidates.get(object).selections;
       const materials = liveProjection && uploaded ? frame.projectMaterials(object) : previous;
@@ -520,10 +538,14 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       }
     }
     if (uploaded) {
-      values += frame.afterVertexUpload();
+      const previousOverride = frame.overrideMaterial;
+      values += frame.afterVertexUpload(liveProjection);
       // renderBufferDirect reads wireframe, index version and drawRange
       // after all uploads. A later sibling can change an earlier draw.
-      let topologyChanged = false, indicesChanged = projectionChanged, edgesChanged = projectionChanged;
+      // Changing allowOverride can switch between edges and solid indices
+      // even when neither material changed its wireframe flag.
+      let topologyChanged = !!(previousOverride || frame.overrideMaterial);
+      let indicesChanged = projectionChanged, edgesChanged = projectionChanged;
       for (const [material, state] of frame.materials) {
         const wire = state.wireframe === true;
         if (wireframes.get(material) === wire) continue;
@@ -531,7 +553,10 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         topologyChanged = true;
       }
       for (const shape of shapes.values()) {
-        const draws = projectedDraws.get(shape);
+        // Drop obsolete preflight slots before charging indices or edges.
+        // Other meshes may still own the original geometry.
+        const projected = projectedDraws.get(shape);
+        const draws = geometryChanged ? projected.filter(draw => candidates.get(draw.source).geometry === shape.source) : projected;
         if (projectionChanged && !draws.some(draw => selected.has(draw.source))) {
           shapes.delete(shape.source);
           values -= shape.values;
@@ -553,6 +578,10 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
             candidates.get(source).groups = selections.map(draw => draw.group);
             shape.selectionChanged = true;
           }
+        }
+        if (liveProjection && geometry.selectIndex(shape)) {
+          shape.selectionChanged = true;
+          indicesChanged = true;
         }
         const range = geometry.drawRange(shape.source);
         if (!projectionChanged && !topologyChanged && !shape.selectionChanged && !shape.edgePlan &&
@@ -576,7 +605,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (values > maxValues) fail('Pending material snapshot value capacity exceeded after vertex upload');
       if (edgesChanged) geometry.validate(shapes);
       if (indicesChanged) {
-        // Only newly referenced indices can still need storage. Shared
+        // Recompute the final streams after projection changes. Shared
         // vertices and indices retain one charge and one upload history.
         const next = collectGeometryStreams(new Set());
         const added = [...next].filter(owner => !geometryStreams.has(owner));

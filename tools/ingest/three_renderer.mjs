@@ -3121,8 +3121,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               if (mf.instanceFrame) {
                 mf.values += mf.instanceFrame.values;
                 this._materialCaptureValues += mf.instanceFrame.values;
-                if (target && mf.instanceFrame.projectedMaterials)
-                  request.hiddenObjects = collectHiddenObjects(scene, request);
+                if (mf.instanceFrame.projectedMaterials) {
+                  request.overrideMaterial = mf.overrideMaterial;
+                  if (target) request.hiddenObjects = collectHiddenObjects(scene, request);
+                }
               }
               if (!shadowOnly) {
                 request.uniformSnapshots = this._programUniformSnapshots.capture(mf.materials.keys(),
@@ -3170,7 +3172,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         const hiddenObjects = this._shaderEncodedOutput && target && !clearOnly && !snapshot
           ? collectHiddenObjects(scene, request, sceneLimits.maxNodes ?? 16384) : null;
         Object.assign(request, {scene: snapshot?.root ?? scene, camera: snapshot?.camera ?? camera, matricesUpdated, clearOnly, destination, mipLevel, face, frame, hiddenObjects,
-          overrideMaterial: snapshot?.overrideMaterial !== undefined ? snapshot.overrideMaterial : request.overrideSnapshot?.material ?? overrideMaterial, mrt,
+          overrideMaterial: snapshot?.overrideMaterial !== undefined ? snapshot.overrideMaterial :
+            materialFrame?.instanceFrame?.projectedMaterials ? materialFrame.overrideMaterial : request.overrideSnapshot?.material ?? overrideMaterial, mrt,
           webglSourceCamera, passCameraRequired,
           nodeCaptureDeferred, captureCameras, backgroundState, renderId, sourceTarget, canvasTarget, canvas, canvasSize, sortState, sceneLifecycle, sourceCanvasOutput,
           canvasFrameToken: this._shaderEncodedOutput ? this._webglFrameToken ?? null : null,
@@ -4205,7 +4208,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     }
     _captureTextureInputs(request) {
       const frame = request.materialFrame;
-      if (!this._textureHistory || !frame || request.overrideMaterial ||
+      if (!this._textureHistory || !frame || request.overrideMaterial && !(this._shaderEncodedOutput && frame.instanceFrame && !request.passCameraRequired) ||
           !request.scene.isScene || !frame.instanceFrame && !request.nodeFrame) return;
       if (forwardStudio && (request.destination !== this || (this._shaderEncodedOutput
         ? this._webglVisualReason(this._toneMapping(request.programFrame?.toneMapping ?? this.toneMapping))

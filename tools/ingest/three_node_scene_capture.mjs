@@ -843,8 +843,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         const doubleSide = (material.transparent === true || transmissive(material)) &&
           material.side === three.DoubleSide && material.forceSinglePass === false;
         const transmissionDoublePass = doubleSide && transmissive(material);
-        const sides = doubleSide ? [three.BackSide, three.FrontSide] : [material.side], variants = [];
-        for (const side of sides) {
+        const variants = [];
+        for (let i = 0; i < (doubleSide ? 2 : 1); i++) {
+          const side = doubleSide ? (i === 0 ? three.BackSide : three.FrontSide) : material.side;
           if (bindings.length >= maxDraws) fail('LIMIT', 'Native scene program binding capacity exceeded');
           const binding = {object, geometry, material, nodeProgram: null, raster: null,
             ...(doubleSide ? {colorSide: side} : {}), transmissionDoublePass,
@@ -1283,7 +1284,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderContext: builderRenderContext, fail}) : null;
   for (const binding of bindings) if (binding.nodeProgram === null)
     binding.clippingContext = clippingContexts?.get(binding.object) ?? null;
-  const opaque = [], translucent = [], backgroundDraws = [], draws = [], lights = [], preparationBindings = [];
+  const opaque = [], translucent = [], lights = [], preparationBindings = [];
+  let backgroundDraw;
   let fixedDrawCandidates = false, expandedDraws = 0;
   {
     const projection = new three.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
@@ -1317,7 +1319,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         (listMaterial.transparent ? selection.transparent : selection.opaque).push(packet);
       } else {
         packet.nodeDirect = !implicitBundles;
-        (background ? backgroundDraws : listMaterial.transparent ? translucent : opaque).push(packet);
+        if (background) backgroundDraw = packet;
+        else (listMaterial.transparent ? translucent : opaque).push(packet);
       }
     };
     if (backgroundMesh) {
@@ -1382,13 +1385,16 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       backFaces.forEach((draw, index) => { draw.transmissionBackOrder = index; });
       if (translucent.length > 1) translucent.sort(compare(transparentSort, transparentDefault));
     }
-    draws.push(...backgroundDraws, ...opaque, ...translucent);
+    // The private background precedes the sorted opaque list and never
+    // participates in the application's comparator.
+    if (backgroundDraw) opaque.unshift(backgroundDraw);
   }
   if (nativeLifecycle && fixedDrawCandidates)
     fail('HOOK', 'Object callbacks in mixed fixed/native lists require one shared source draw capture');
   // RenderList counts requests during projection, before object/node updates
   // and independently of the renderer's opaque/transparent phase switches.
-  const occlusionRequested = draws.some(draw => draw.object.occlusionTest === true);
+  const requestsOcclusion = draw => draw.object.occlusionTest === true;
+  const occlusionRequested = opaque.some(requestsOcclusion) || translucent.some(requestsOcclusion);
   // The source projects lights for compileAsync as well as rendering. Keep the
   // selected source objects (including LOD visibility), not packed radiance;
   // its shared LightsNode/NodeFrame own light uniforms and update frequencies.
@@ -1476,10 +1482,24 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       (capturedDraws.length === 0 || !customRenderObject && !capturedBundleDraws.length) &&
         (first.background || !fixedDrawCandidates));
   };
+  // A retained source RenderObject already passed admission. compile() still
+  // checks its live token and re-admits changed inputs, including selections
+  // made by an object callback immediately before this draw.
+  const inspectBinding = (binding, sceneSelection) => withBinding(binding, () => {
+    if (programs.retained?.(binding.material, binding.object, context) === true) return;
+    context.sceneEnvironment = sceneSelection;
+    programs.inspect(binding.material, binding.object, context);
+  });
   // Select a phase before constructing its programs. A disabled list must not
   // compile authored graphs, acquire resources or run node lifecycle updates.
   // Transparent selection follows opaque updates, as in Renderer._renderScene.
   const preparePhase = (selected, bundled) => {
+    // Every source hook chooses its own fresh bindings at dispatch. If the
+    // whole phase does this, no projected binding needs a preflight pass.
+    if (nativeLifecycle && selected.every(lifecycleDraw)) {
+      programs ??= getPrograms();
+      return;
+    }
     // Only projected slots can build graphs. A hidden reflector may still
     // be rendering its own cube faces or waiting for a second CubeCamera.
     const selectedBindings = new Set(), deferred = new Set();
@@ -1500,14 +1520,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !nativeLifecycle && !customSort && !capturedDraws.length && !compiledBindings.size
       ? {environment, environmentNode} : undefined;
     for (const binding of selectedBindings)
-      if (!nativeLifecycle || !deferred.has(binding)) withBinding(binding, () => {
-        // A retained source RenderObject is not admitted again; if its inputs
-        // changed, compile() re-keys it through the complete path, which admits it.
-        if (programs.retained?.(binding.material, binding.object, context) !== true) {
-          context.sceneEnvironment = sceneSelection;
-          programs.inspect(binding.material, binding.object, context);
-        }
-      });
+      if (!nativeLifecycle || !deferred.has(binding)) inspectBinding(binding, sceneSelection);
     const readyBindings = [...selectedBindings].filter(binding => !deferred.has(binding));
     compileBindings(readyBindings, sceneSelection);
     if (!uniforms) return;
@@ -1519,12 +1532,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // allocate the first colors texture or change material sides before source
   // render-object construction. Prepare fresh bindings at that exact point;
   // an earlier queued draw must keep its own immutable program and resources.
-  const prepareBatchBindings = (draw, selectedBindings) => {
+  // Each caller owns fresh per-dispatch bindings, including split sides.
+  const prepareBatchBindings = (draw, prepared) => {
     if (draw.object.geometry !== draw.geometry)
       fail('CHANGED', 'An object callback replaced its selected geometry; prepare the scene again');
-    const prepared = selectedBindings.map(binding => ({...binding, nodeProgram: null, raster: null}));
-    for (const binding of prepared)
-      withBinding(binding, () => programs.inspect(binding.material, binding.object, context));
+    for (const binding of prepared) inspectBinding(binding);
     compileBindings(prepared);
     chargeBindings(prepared);
     if (!orderedEnvironment || draw.nodeBundle) prepareEnvironment(prepared, draw);
@@ -2008,7 +2020,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (withFramebufferCopies) withFramebufferCopies(recordCopy, run);
     else run();
   };
-  const capturePhase = (selected, bundled = false) => {
+  const capturePhase = (selected, phase, bundled = false) => {
+    if (!selected.length) return;
     // Source compileAsync selects object callbacks first; geometry-node updates
     // run later at its pipeline preparation boundary. Render capture runs them
     // in draw order below, before a DoubleSide split.
@@ -2042,9 +2055,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
             deferredCompilation ||= material.geometryNode != null || nativeMaterialExtension(material);
             deferredHookBindings.push(binding); preparationBindings.push(binding); return;
           }
-          const current = {...draw, geometry, material};
-          const prepared = prepareBatchBindings(current, [binding])[0];
-          captureDraw({...current, binding: prepared, hookCapture: true, transmissionBack});
+          const current = {...draw, geometry, material, binding, hookCapture: true, transmissionBack};
+          prepareBatchBindings(current, [binding]);
+          captureDraw(current);
         }, false);
       try {
         withThreeNativeObjectHooks(renderer, () => {
@@ -2067,10 +2080,16 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const doubleSide = draw.material.transparent === true && draw.material.side === three.DoubleSide &&
             draw.material.forceSinglePass === false;
           const sides = doubleSide ? [three.BackSide, three.FrontSide] : [draw.material.side];
-          selectedBindings = prepareBatchBindings(draw, sides.map(colorSide => ({...draw.binding, colorSide,
+          selectedBindings = prepareBatchBindings(draw, sides.map(colorSide => ({...draw.binding, colorSide, nodeProgram: null, raster: null,
             passId: doubleSide && colorSide === three.BackSide || transmissionBack ? 'backSide' : null})));
+        } else if (side === null && draw.colorBindings.length === 1) {
+          // Projection made a private packet per group. A single physical
+          // draw can finish that packet in place. Split sides and replayed
+          // bundle commands still need independent per-use records.
+          draw.transmissionBack = false;
+          return withBinding(draw.binding, () => captureDraw(draw));
         } else {
-          selectedBindings = draw.colorBindings.filter(binding => side === null || binding.colorSide === side);
+          selectedBindings = side === null ? draw.colorBindings : draw.colorBindings.filter(binding => binding.colorSide === side);
         }
         // Renderer.renderObject executes both sides consecutively for ordinary
         // alpha transparency. Each physical draw receives source NodeFrame
@@ -2078,10 +2097,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         for (const binding of selectedBindings)
           withBinding(binding, () => captureDraw({...draw, binding, transmissionBack}));
       };
-      const transparentDraws = selected.filter(draw => !draw.background && draw.listMaterial.transparent);
-      const doublePassDraws = transparentDraws.filter(draw => draw.transmissionDoublePass);
+      if (phase === 'opaque') {
+        for (const draw of selected) captureColor(draw);
+        return;
+      }
+      const doublePassDraws = selected.filter(draw => draw.transmissionDoublePass);
       if (!bundled && sortObjects && uniforms) doublePassDraws.sort((a, b) => a.transmissionBackOrder - b.transmissionBackOrder);
-      for (const draw of selected) if (draw.background || !draw.listMaterial.transparent) captureColor(draw);
       // r186 _renderTransparents renders all transmissive back faces before
       // the complete transparent list. Every participating material already
       // has the selected side when any of that phase's node callbacks run.
@@ -2090,7 +2111,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         for (const material of sides.keys()) material.side = three.BackSide;
         for (const draw of doublePassDraws) captureColor(draw, three.BackSide, true);
         for (const material of sides.keys()) material.side = three.FrontSide;
-        for (const draw of transparentDraws)
+        for (const draw of selected)
           captureColor(draw, draw.transmissionDoublePass ? three.FrontSide : null);
       } finally {
         for (const [material, side] of sides) material.side = side;
@@ -2107,7 +2128,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         if (object !== draw.object || material !== draw.material || scene !== root || selectedCamera !== camera || group !== draw.sourceGroup)
           fail('SHADOW', 'A shadow callback changed the source draw selection');
         const binding = object.isBatchedMesh
-          ? prepareBatchBindings(draw, [{...draw.shadowBindings[0], shadowSide: material.side, passId}])[0]
+          ? prepareBatchBindings(draw, [{...draw.shadowBindings[0], shadowSide: material.side, passId, nodeProgram: null, raster: null}])[0]
           : draw.shadowBindings.find(candidate => candidate.shadowSide === material.side);
         if (!binding || Object.entries(binding.shadowState).some(([key, value]) => material[key] !== value))
           fail('CHANGED', 'A shadow callback changed its admitted override structure; prepare the scene again');
@@ -2137,8 +2158,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           captureDraw({...recorded, bundleSelection: selection, bundleWarm: true});
         }
       } else {
-        if (listEnabled('opaque')) capturePhase(selection.opaque, true);
-        if (listEnabled('transparent')) capturePhase(selection.transparent, true);
+        if (listEnabled('opaque')) capturePhase(selection.opaque, 'opaque', true);
+        if (listEnabled('transparent')) capturePhase(selection.transparent, 'transparent', true);
       }
       // A later ordinary draw may invalidate this group. Record the source
       // version at the end of this bundle, not at the end of the scene.
@@ -2146,9 +2167,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         version: selection.warm ? selection.entry.version : selection.group.version});
     }
     phases.opaque = listEnabled('opaque');
-    if (phases.opaque) capturePhase(draws.filter(draw => draw.background || !draw.listMaterial.transparent));
+    if (phases.opaque) capturePhase(opaque, 'opaque');
     phases.transparent = listEnabled('transparent');
-    if (phases.transparent) capturePhase(draws.filter(draw => !draw.background && draw.listMaterial.transparent));
+    if (phases.transparent) capturePhase(translucent, 'transparent');
     // The source output transform renders an opaque quad after scene updates.
     // Capture this later decision separately from the accepted scene list.
     phases.output = listEnabled('opaque');
@@ -2290,7 +2311,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     renderer._currentRenderObjectFunction = previousDispatcher;
     if (installOverride && root.overrideMaterial === overrideMaterial) root.overrideMaterial = previousOverride;
   }
-  draws.splice(0, draws.length, ...capturedDraws);
   let preparedAttributes = null, preparedBindings = null;
   // The source fixes its projected list before compilation. Keep its visible
   // selections available even while their shader construction is deferred.
@@ -2405,12 +2425,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   return Object.freeze({...fixedRoom, objects, materialArrays, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
-    get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(draws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,
+    get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(capturedDraws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,
     prepareAttributes(privateOutput) { for (const step of preparationSteps(false, null, privateOutput)) { /* no node updates */ } },
     ...(nodeCompilation ? {async compileAttributes(prepare, progress, pause) {
       for (const turn of preparationSteps(true, progress, false, pause)) await (turn ?? prepare());
     }} : {}),
-    installAttributes() { for (const draw of draws) draw.nodeAttributes?.install(); },
+    installAttributes() { for (const draw of capturedDraws) draw.nodeAttributes?.install(); },
     get textureOwner() { return textureOwner; }, textureUses: Object.freeze(textureUses),
     get storageOwner() { return storageOwner; },
     get storageUses() { return Object.freeze(storageUses.slice()); }});
