@@ -833,6 +833,23 @@ export async function testNegativeBrokenMalformedPacket(host) {
       "Negative Control Failed: Bridge decoder failed to reject invalid render pass target type!",
     );
   }
+
+  // Both records are well-formed, but only the first was declared.
+  const short = new BinaryPacketBuilder();
+  short.createBuffer(103, 16, GPUBufferUsage.COPY_DST);
+  short.createBuffer(104, 16, GPUBufferUsage.COPY_DST);
+  const bytes = short.build();
+  new DataView(bytes.buffer, bytes.byteOffset).setUint32(8, 1, true);
+  let submitted = false;
+  try {
+    await host.executePacket(bytes, null, () => { submitted = true; });
+    throw new Error("Bridge accepted an undeclared command");
+  } catch (e) {
+    if (!e.message.includes("trailing unconsumed bytes")) throw e;
+  }
+  if (submitted || host.buffers.has(103) || host.buffers.has(104)) {
+    throw new Error("A short command count submitted or published a partial packet");
+  }
 }
 
 /**

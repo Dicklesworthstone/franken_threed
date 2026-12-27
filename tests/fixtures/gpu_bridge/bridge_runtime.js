@@ -3290,6 +3290,9 @@ export class WebGpuBridgeHost {
         if (pendingDrawParameters || pendingIndexedDrawParameters || pendingIndirectDrawParameters) {
           throw new Error(`${pendingParameterName()} has no following RenderPass or RenderPassDepth`);
         }
+        if (cursor !== dataBlockStart) {
+          throw new Error("Malformed packet: trailing unconsumed bytes between command records and data payload");
+        }
         closeActivePass();
         frameCanvasTexture = null;
         frameCanvasView = null;

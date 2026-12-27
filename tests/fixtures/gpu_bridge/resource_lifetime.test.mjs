@@ -334,6 +334,30 @@ test("failed preparation retires new allocations after its cached pipeline and b
   for (const value of f.allocations) assert.equal(value.destroys, 1);
 });
 
+test("a short command count cannot submit a prefix or hide an extra record", async () => {
+  const f = fixture(), data = new Uint8Array(16).fill(9);
+  const bytes = packet([buffer(1), [2, [1, 0, 0, 16]], release(0, 1)], data);
+  new DataView(bytes.buffer).setUint32(8, 2, true);
+  let observed = false;
+  await assert.rejects(f.host.executePacket(bytes, null, () => { observed = true; }), /trailing unconsumed bytes/);
+  assert.equal(observed, false);
+  assert.equal(f.host.buffers.has(1), false);
+  assert.deepEqual(f.scopes, []);
+  assert.equal(f.events.some(([name]) => name === "write"), true);
+  assert.equal(f.events.some(([name]) => name === "submit"), false);
+  assert.equal(f.allocations[0].destroys, 0);
+  await complete(f); assert.equal(f.allocations[0].destroys, 1);
+});
+
+test("an empty command list permits declared data only", async () => {
+  const f = fixture(), bytes = packet([], new Uint8Array([1, 2, 3]));
+  await f.host.executePacket(bytes);
+  const before = f.serial;
+  new DataView(bytes.buffer).setUint32(12, 2, true);
+  await assert.rejects(f.host.executePacket(bytes), /trailing unconsumed bytes/);
+  assert.equal(f.serial, before);
+});
+
 test("cleanup after a decode failure respects an already-issued queue write", async () => {
   const f = fixture(), data = new Uint8Array(16).fill(9);
   await assert.rejects(f.host.executePacket(packet([buffer(1), [2, [1, 0, 0, 16]], [0xffff, []]], data)), /Unknown opcode/);
