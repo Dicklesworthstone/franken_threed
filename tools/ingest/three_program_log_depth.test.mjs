@@ -78,6 +78,7 @@ test('WebGL facade admits logarithmic depth and passes it to actual canvas and t
     width: desc.size.width ?? desc.size[0], height: desc.size.height ?? desc.size[1],
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
   device.createSampler = desc => ({...desc}); device.queue.writeTexture = () => {};
+  device.createRenderPipeline = desc => ({...desc, getBindGroupLayout: () => ({})});
   let configured;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({configure(value) { configured = value; },
     unconfigure() {}, getCurrentTexture() { return device.createTexture({size: [32, 32], format: configured.format, usage: 16}); }})};

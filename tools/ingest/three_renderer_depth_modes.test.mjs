@@ -4,7 +4,7 @@ import test from 'node:test';
 import * as T from '../../upstream/three.js/build/three.webgpu.js';
 import WebGPUPipelineUtils from '../../upstream/three.js/src/renderers/webgpu/utils/WebGPUPipelineUtils.js';
 import {createWebGPURendererClass} from './three_renderer.mjs';
-import {createThreeSceneRaster} from './three_scene_raster.mjs';
+import {createThreeSceneRaster, threeSceneRasterKey} from './three_scene_raster.mjs';
 import {captureThreeCamera, captureThreeArrayCamera, updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {threeBackgroundFrame} from './three_background.mjs';
@@ -53,6 +53,64 @@ test('projection transitions and captured camera views match pinned Renderer._up
     updateThreeCameraProjection(T, context, actual);
     assert.equal(actual.reversedDepth, reversedDepthBuffer, 'source reversal persists after disabling the renderer flag');
   }
+});
+
+test('native raster sharing preserves each material selection and queued values', t => {
+  const a = new T.MeshToonNodeMaterial(), b = new T.MeshBasicMaterial();
+  t.after(() => { a.dispose(); b.dispose(); });
+  const raster = createThreeSceneRaster(T, {fail(code, message) { throw Error(`${code}: ${message}`); }}).program;
+  const solid = raster(a), initial = JSON.stringify(solid);
+  assert.equal(threeSceneRasterKey(solid), initial);
+  assert.equal(raster(b), solid);
+  assert.ok(Object.isFrozen(solid));
+  for (const [key, value] of Object.entries({side: T.BackSide, depthWrite: false, colorWrite: false,
+    depthTest: false, depthFunc: T.GreaterDepth, alphaToCoverage: true, polygonOffset: true, premultipliedAlpha: true})) {
+    const old = b[key]; b[key] = value;
+    assert.notDeepEqual(raster(b), solid, key);
+    b[key] = old;
+    assert.deepEqual(raster(b), solid, key);
+  }
+  a.transparent = true; b.transparent = true;
+  const alpha = raster(a);
+  assert.equal(raster(b), alpha);
+  assert.ok(Object.isFrozen(alpha.blend.color) && Object.isFrozen(alpha.blend.alpha));
+  a.blending = b.blending = T.AdditiveBlending;
+  const additive = raster(a);
+  assert.equal(raster(b), additive);
+  assert.equal(additive.blend.color.dstFactor, 'one');
+  assert.equal(alpha.blend.color.dstFactor, 'one-minus-src-alpha');
+  assert.ok(Object.isFrozen(additive.blend.color) && Object.isFrozen(additive.blend.alpha));
+  assert.equal(threeSceneRasterKey(additive), JSON.stringify(additive));
+  b.blending = T.NormalBlending;
+  assert.equal(raster(b), alpha);
+  b.blending = T.CustomBlending; b.blendSrc = T.ConstantColorFactor;
+  b.blendColor.setRGB(1, 0, 0);
+  const custom = raster(b);
+  b.blendColor.setRGB(0, 0, 1);
+  assert.deepEqual(raster(b).blendConstant, [0, 0, 1, 0]);
+  assert.deepEqual(custom.blendConstant, [1, 0, 0, 0]);
+  assert.notEqual(threeSceneRasterKey(custom), threeSceneRasterKey(raster(b)));
+  assert.equal(JSON.stringify(solid), initial);
+});
+
+test('repeated native preparation keeps queued depth selections through disposal and reuse', async t => {
+  const {renderer, scene, camera, mesh, device} = fixture(t, {reversedDepthBuffer: true});
+  await renderer.init();
+  const material = mesh.material;
+  for (const func of [T.LessEqualDepth, T.LessEqualDepth, T.GreaterDepth, T.LessEqualDepth]) {
+    material.depthFunc = func;
+    renderer.render(scene, camera);
+  }
+  await drain(renderer);
+  material.dispose();
+  renderer.render(scene, camera);
+  material.depthWrite = false;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const depth = nativeDraws(device).map(({pipeline}) => pipeline.depthStencil);
+  assert.deepEqual(depth.map(state => state.depthCompare),
+    ['greater-equal', 'greater-equal', 'less', 'greater-equal', 'greater-equal', 'greater-equal']);
+  assert.deepEqual(depth.map(state => state.depthWriteEnabled), [true, true, true, true, true, false]);
 });
 
 test('all native depth comparisons retain the pinned reversed mapping and disabled-depth behavior', () => {

@@ -18,14 +18,22 @@
 import * as acorn from 'acorn';
 import * as walk from 'acorn-walk';
 
-const SYNC_CANVAS_GL_METHODS = new Set([
-  'getContext',
+// Encoders with asynchronous delivery can still take their snapshot at
+// invocation. The application builder needs this contract before substitution.
+const CANVAS_CAPTURE_METHODS = new Set([
   'toDataURL',
   'toBlob',
-  'readPixels',
-  'readRenderTargetPixels',
+  'convertToBlob',
+  'transferToImageBitmap',
   'transferControlToOffscreen',
   'captureStream',
+]);
+export const isCanvasCaptureMethod = name => CANVAS_CAPTURE_METHODS.has(name);
+
+const SYNC_CANVAS_GL_METHODS = new Set([
+  'getContext',
+  'readPixels',
+  'readRenderTargetPixels',
 ]);
 
 const ASYNC_BOUNDARY_METHODS = new Set([
@@ -182,7 +190,7 @@ export function classifyStartupBoundary(source, {sourceType = 'module'} = {}) {
         pushUnique(result.blockers, 'dynamic-code:eval');
         return;
       }
-      if (node.callee.type === 'MemberExpression' && SYNC_CANVAS_GL_METHODS.has(name)) {
+      if (node.callee.type === 'MemberExpression' && (SYNC_CANVAS_GL_METHODS.has(name) || isCanvasCaptureMethod(name))) {
         pushUnique(result.blockers, `sync-canvas-gl:${name}`);
         return;
       }

@@ -47,6 +47,7 @@ import {
 } from "./html_parser.mjs";
 import { normalizeSpecifierKey, resolveModuleSpecifier, urlToFilePath, withCanonicalPackageRoot } from "./resolver.mjs";
 import { buildModuleGraph } from "./module_graph.mjs";
+import { isCanvasCaptureMethod } from "./startup_boundary.mjs";
 import { numericRuntimeModules } from "./marching_cubes_rollup.mjs";
 import { hasOnlyControlVectorTransforms, inspectorRendererContract } from "./renderer_consumer_contracts.mjs";
 import { IngestionParseError } from "./types.mjs";
@@ -2187,7 +2188,16 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     else if (!grouped && decisions.some((d) => d.route === "exact-backend" && (gl || !sourceSelected(d))))
       reason = "exact-backend-renderer-present";
     else if (urls.length === 0) reason = gl ? "no-three-module-import" : "no-three-webgpu-import";
-    else if (gl && inspectUsage()) reason = "gl-context-state-read";
+    // Both renderers allow an immediate canvas snapshot after render().
+    // Even after init(), deferred preparation can leave the old image visible.
+    else if (inspectUsage() && gl) reason = "gl-context-state-read";
+    else if (glUsage.canvasCapture) {
+      reason = gl ? "webgl-canvas-capture" : "webgpu-canvas-capture";
+      for (const site of sites) if (site.route === "general-webgpu") {
+        site.route = "exact-backend";
+        site.reasons = [reason];
+      }
+    }
     else if (gl && glUsage.integerTarget) reason = "webgl-integer-render-target";
     else if (gl && enabled.automatic && (glUsage.sharedCapture || (glUsage.composers > 1 && glUsage.viewport &&
         (sites.length !== 1 || sites[0].moduleId !== glUsage.composerLoop ||
@@ -2214,10 +2224,11 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
       return {moduleId: decision.moduleId, sourceSpan: decision.sourceSpan, siteIndex, sourceHash: module.content_hash,
         ...(grouped && !sourceSelected(decision) ? {connectedGroup: decision.groupId} : {})};
     }) : [];
-  const postprocessingTransforms = targets.some(target => target.exportName === 'WebGLRenderer')
+  const routedWebGL = targets.some(target => target.exportName === 'WebGLRenderer');
+  const postprocessingTransforms = routedWebGL
     ? Object.entries(graph.modules).filter(([, mod]) => mod.postprocessing_transform)
       .map(([id, mod]) => ({id, ...mod.postprocessing_transform})) : [];
-  const gpuComputationTransforms = targets.some(target => target.exportName === 'WebGLRenderer')
+  const gpuComputationTransforms = routedWebGL
     ? Object.entries(graph.modules).filter(([, mod]) => mod.gpu_computation_transform)
       .map(([id, mod]) => ({id, ...mod.gpu_computation_transform})) : [];
   const native = candidates.find(c => c.exportName === decisions[0]?.constructorName);
@@ -2229,7 +2240,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
   // The construction-site check can retain either renderer before WebGL
   // routing inspects application calls. Check those calls before modifying
   // materials, including native WebGPU async readback.
-  const readsImageData = (surfaceModule && inspectUsage()) || glUsage.imageReadback ||
+  const readsImageData = (surfaceModule && inspectUsage()) || glUsage.imageReadback || glUsage.canvasCapture ||
     glUsage.integerTarget || glUsage.framebufferCopy || Object.values(graph.modules).some(mod => {
     if (pinned.has(mod.id) || /\/examples\/jsm\//.test(mod.id)) return false;
     const facts = mod.routing_facts;
@@ -2241,8 +2252,8 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
     probeAdapter: enabled.automatic && targets.length === 1 && targets[0].exportName === 'WebGLRenderer' &&
       glUsage.singleEntry === true && !glUsage.observesStartup,
     postprocessingTransforms, gpuComputationTransforms, materialSets: glUsage.materialSets,
-    webglManualComposition: glUsage.manualComposition === true,
-    webglFramebufferCopy: glUsage.framebufferCopy === true };
+    webglManualComposition: routedWebGL && glUsage.manualComposition === true,
+    webglFramebufferCopy: routedWebGL && glUsage.framebufferCopy === true };
 }
 
 const GL_CONTEXT_STATE = new Set(["capabilities", "extensions", "getContextAttributes", "forceContextLoss", "forceContextRestore"]);
@@ -2367,15 +2378,9 @@ function ownsComposerFrame(ast, sourceNames) {
 
 /** True when an application (non-pinned-library) module reads GL-context state. */
 export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSources, documentRoot, usage = {}) {
-  const propertyNames = node => {
-    if (!node.computed) return [node.property.name];
-    // Reuse finite string analysis without evaluating keys or their effects.
-    // Brackets and optional access expose the same source contracts as dots.
-    const key = classifyDynamicImportArgument(node.property);
-    return key.classification === "literal" ? [key.specifier] : key.candidates;
-  };
   const pinned = pinnedRendererBuilds(Object.values(graph.modules));
   const inline = new Map();
+  let readsContext = false;
   let document;
   if (/\.html?$/.test(entryAbs)) {
     const entryUrl = pathToFileURL(entryAbs).href;
@@ -2405,8 +2410,18 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
         source = transformThreeGpuComputation(source, graph.modules[id].gpu_computation_transform);
       ast = acorn.parse(source, { ecmaVersion: "latest", sourceType: "module" });
     } catch {
-      return true; // Unparseable application code cannot be cleared.
+      readsContext = true; // Unparseable application code cannot be cleared.
+      continue;
     }
+    // Include constant aliases and finite computed keys without executing
+    // application code. Object patterns can also extract a method for later use.
+    const classifyKey = createDynamicImportClassifier(ast);
+    const propertyNames = node => {
+      const property = node.property ?? node.key;
+      if (!node.computed) return [property.name ?? property.value];
+      const key = classifyKey(property);
+      return key.classification === "literal" ? [key.specifier] : key.candidates;
+    };
     // Integer picking attachments require native GL on the WebGL facade
     // (three_render_targets rejects integer storage with flipped rows).
     // Choose the owner before the application binds its canvas.
@@ -2467,7 +2482,7 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       walk.full(scope, node => { if (node.type === "Identifier" && node.name === root.name) mentions++; });
       return mentions === 2;
     }
-    let found = false, viewport = false, composers = 0;
+    let viewport = false, composers = 0;
     walk.ancestor(ast, {
       NewExpression(node) {
         const constructors = sourceNames(node.callee);
@@ -2500,8 +2515,13 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
               ["RedIntegerFormat", "RGIntegerFormat", "RGBAIntegerFormat"].includes(name))) usage.integerTarget = true;
         }
       },
+      ObjectPattern(node) {
+        if (node.properties.some(p => p.type === "Property" && propertyNames(p)?.some(isCanvasCaptureMethod)))
+          usage.canvasCapture = true;
+      },
       MemberExpression(node, _state, ancestors) {
         const names = propertyNames(node);
+        if (names?.some(isCanvasCaptureMethod)) usage.canvasCapture = true;
         // A WebGL copy can read the encoded drawing buffer. Keep that output
         // contract from construction, before any HDR scene has been submitted.
         if (names?.includes("copyFramebufferToTexture")) usage.framebufferCopy = true;
@@ -2525,10 +2545,12 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
         // renderer.capabilities.<served field> describes this route, not a GL context.
         if (names.every(name => name === "capabilities") && parent?.type === "MemberExpression" && parent.object === node &&
             propertyNames(parent)?.every(name => SERVED_CAPABILITIES.has(name))) return;
-        found = true;
+        readsContext = true;
       },
     });
-    if (found) return true;
+    // Later modules can still observe a native WebGPU canvas even when an
+    // earlier context property has already ruled out WebGL substitution.
+    if (readsContext) continue;
     if (composers || viewport) {
       usage.composerLoop = usage.composerLoop === undefined && composers > 1 && viewport &&
         ownsComposerFrame(ast, sourceNames) ? id : null;
@@ -2540,7 +2562,7 @@ export function readsGlContextState(graph, entryAbs, packageRootUrl, moduleSourc
       if (palette) usage.materialSets.push(palette);
     }
   }
-  return false;
+  return readsContext;
 }
 
 const MONOLITHIC_THREE_BUILD_RE = /\/(?:upstream\/three\.js|node_modules\/three)\/build\/three\.(?:core|module|webgpu|tsl)(?:\.min)?\.js(?:[?#]|$)/;

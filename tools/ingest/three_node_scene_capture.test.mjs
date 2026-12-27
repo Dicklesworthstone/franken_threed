@@ -777,6 +777,57 @@ test('native object callbacks surround source node updates with current uniforms
   for (const lease of captured.bundleGeometries) lease.release();
 });
 
+test('dispatch shares unchanged projected lights and snapshots live list edits in draw order', t => {
+  const f = rig(t), first = new THREE.AmbientLight(), second = new THREE.DirectionalLight();
+  f.scene.add(first, second);
+  f.renderer.lighting = new THREE.Lighting();
+  const source = f.renderer.lighting.getNode(f.scene), material = f.material();
+  const replacement = [second];
+  let live;
+  for (let index = 0; index < 6; index++) {
+    const mesh = f.mesh(material);
+    mesh.renderOrder = index;
+    mesh.onBeforeRender = () => {
+      if (index === 0) live = source.getLights();
+      if (index === 2 || index === 3) live.reverse();
+      if (index === 4) live.pop();
+      if (index === 5) source.setLights(replacement);
+    };
+  }
+  const frame = f.capture({bundles: f.bundles});
+  for (const lease of frame.bundleGeometries) lease.release();
+  const lists = frame.draws.map(draw => draw.binding.lights);
+  live.length = replacement.length = 0;
+  assert.deepEqual(lists, [[first, second], [first, second], [second, first], [first, second], [first], [second]]);
+  assert.ok(lists.every(Object.isFrozen));
+  assert.equal(lists[0], lists[1]);
+  assert.equal(lists[0], lists[3]);
+  assert.deepEqual(source.getLights(), []);
+});
+
+test('dispatch preserves light accessor order and keeps disabled lighting empty', t => {
+  const f = rig(t), first = new THREE.AmbientLight(), second = new THREE.AmbientLight();
+  f.scene.add(first, second);
+  f.renderer.lighting = new THREE.Lighting();
+  const source = f.renderer.lighting.getNode(f.scene), object = f.mesh();
+  let reads = 0;
+  object.onBeforeRender = () => {
+    const list = source.getLights();
+    if (list.length) Object.defineProperty(list, 0, {get() {
+      reads++;
+      list[1] = first;
+      return second;
+    }});
+  };
+  for (const enabled of [true, false]) {
+    f.renderer.lighting.enabled = enabled;
+    const frame = f.capture({bundles: f.bundles});
+    for (const lease of frame.bundleGeometries) lease.release();
+    assert.deepEqual(frame.draws[0].binding.lights, enabled ? [second, first] : []);
+    assert.equal(reads, 2, 'one snapshot and one r186 LightsNode cache key read, none while disabled');
+  }
+});
+
 test('dispatch reuses admitted programs but validates changed callbacks before drawing', t => {
   const f = rig(t), material = f.material(), object = f.mesh(material);
   const tint = material.colorNode = N.uniform(new THREE.Color());

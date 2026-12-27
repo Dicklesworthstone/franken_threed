@@ -3056,13 +3056,18 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
       catch (cause) {
         if (cause instanceof ThreeNodeProgramError) throw cause;
         // r186 NodeManager builds a fresh NodeMaterial after a TSL error.
-        // Recognize only the empty cube created by BasicEnvironmentNode for
-        // a non-texture graph. A failure elsewhere must still fail the draw.
+        // An output lookup or registered TSL function can throw while the
+        // source ToneMappingNode is active. Cache the replacement for that
+        // output graph just like the empty BasicEnvironmentNode cube case.
+        const outputToneError = object.isQuadMesh === true &&
+          preparedMaterial.fragmentNode instanceof three.RenderOutputNode &&
+          original.chaining.some(node => node instanceof three.ToneMappingNode);
         const cube = original.chaining.at(-2), input = preparedMaterial.envNode;
-        if (!(cause instanceof three.NodeError && basicEnvironmentMaterial(preparedMaterial) &&
-            input?.isNode && !input.isTextureNode && !input.isMaterialReferenceNode &&
-            cube?.constructor === three.CubeMapNode && cube.envNode === input &&
-            cube._cubeTextureNode === original.chaining.at(-1) && cube._cubeTextureNode.value === null))
+        const emptyEnvironment = cause instanceof three.NodeError && basicEnvironmentMaterial(preparedMaterial) &&
+          input?.isNode && !input.isTextureNode && !input.isMaterialReferenceNode &&
+          cube?.constructor === three.CubeMapNode && cube.envNode === input &&
+          cube._cubeTextureNode === original.chaining.at(-1) && cube._cubeTextureNode.value === null;
+        if (!outputToneError && !emptyEnvironment)
           throw new ThreeNodeProgramError('BUILD', `Pinned node construction failed: ${cause?.message ?? cause}`, {cause});
         builder = new three.WGSLNodeBuilder(object, renderer);
         captureShadowGraphs = captureThreeNativeShadowGraphs(three, builder);

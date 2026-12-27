@@ -2938,12 +2938,11 @@ for those scenes; they do not measure hardware acceleration.
 
 ## Registered native tone mapping in output graphs
 
-The native renderer accepts operators registered with the pinned node library's
-`addToneMapping()` API when output uses an explicit `setOutputRenderTarget()` or
-a retained `RenderPipeline` graph. `CustomToneMapping` and application-selected
-numeric IDs use the original registered TSL function, including its exposure,
-uniforms and generated graph. The existing node-program admission rules apply
-to that graph; there is no replacement with a built-in curve.
+The native renderer uses the pinned node library for direct canvas output,
+`setOutputRenderTarget()` and retained `RenderPipeline` graphs. An application
+can register `CustomToneMapping` or its own numeric ID with `addToneMapping()`
+before initialization. The registered TSL function builds the output graph with
+its exposure and uniforms. The existing node-program admission rules apply.
 
 ```js
 const curve = THREE.TSL.Fn(([color, exposure]) => {
@@ -2957,18 +2956,20 @@ await renderer.init();
 renderer.render(scene, camera);
 ```
 
-For canvas presentation, a `RenderPipeline` can perform the registered output
-conversion in its source output graph. Registering and selecting the operator
-before `init()` is supported. Ordinary `renderer.render()` or `clear()` directly
-to the canvas still rejects a registered custom operator before drawing: that
-canvas route has a fixed output shader, which cannot execute an arbitrary TSL
-function. An unrelated explicit render target retains its ordinary working-linear
-behavior and does not apply the renderer's output transform.
+For direct canvas or default target output, the first converted `render()` or
+`clear()` builds the application graph. Neither `init()` nor scene
+`compileAsync()` runs an application override of `getToneMappingFunction()`.
+An unrelated explicit render target retains its working-linear behavior.
+
+An unregistered numeric ID produces the r186 diagnostic and leaves the input
+color unchanged at the tone mapping step. If the lookup or registered function
+throws during output tone node construction, the pinned builder compiles a
+fresh `NodeMaterial` and reports the TSL error. That replacement stays cached
+until the output graph changes. Admission failures still propagate.
 
 Each accepted output draw captures exposure and custom graph uniforms before
-asynchronous preparation. Clear and compile operations retain the output target's
-existing selection rules. The source output key controls graph reconstruction:
-an unchanged key keeps its constructed function; changing the tone operator or
+asynchronous preparation. An unchanged output key keeps its constructed
+function. Changing the tone operator or
 output space and returning builds the current registration. Earlier queued graph
 generations remain alive until submission. Retired quads, their scene preparation
 entries and materials are then released, so repeatedly changing operators does

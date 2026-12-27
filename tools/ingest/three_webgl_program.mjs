@@ -276,11 +276,10 @@ function encodingFunction(T, name, colorSpace) {
   const oetf = transfer === T.SRGBTransfer ? 'sRGBTransferOETF' : 'LinearTransferOETF';
   return [`vec4 ${name}( vec4 value ) {`, `\treturn ${oetf}( vec4( value.rgb * ${matrix}, value.a ) );`, '}'].join('\n');
 }
-function toneMappingFunction(T, toneMapping) {
+function toneMappingName(T, toneMapping) {
   const names = {[T.LinearToneMapping]: 'Linear', [T.ReinhardToneMapping]: 'Reinhard', [T.CineonToneMapping]: 'Cineon',
     [T.ACESFilmicToneMapping]: 'ACESFilmic', [T.AgXToneMapping]: 'AgX', [T.NeutralToneMapping]: 'Neutral', [T.CustomToneMapping]: 'Custom'};
-  const n = names[toneMapping];
-  return n === undefined ? 'vec3 toneMapping( vec3 color ) { return LinearToneMapping( color ); }' : `vec3 toneMapping( vec3 color ) { return ${n}ToneMapping( color ); }`;
+  return names[toneMapping];
 }
 function luminanceFunction(T) {
   const v = new T.Vector3(); T.ColorManagement.getLuminanceCoefficients(v);
@@ -390,7 +389,7 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
     [T.MixOperation]: 'ENVMAP_BLENDING_MIX', [T.AddOperation]: 'ENVMAP_BLENDING_ADD'}[p.combine] || 'ENVMAP_BLENDING_NONE');
   const envMapCubeUVSize = cubeUVSize(p);
   let vertexShader = rawVertex, fragmentShader = rawFragment;
-  let prefixVertex, prefixFragment;
+  let prefixVertex, prefixFragment, fallbackTone;
   let versionString = p.glslVersion ? '#version ' + p.glslVersion + '\n' : '';
   const extraDeps = [];
   let extraDepsCacheable = cacheableTable;
@@ -402,8 +401,11 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
   } else {
     const d = (flag, name) => flag ? '#define ' + name : '';
     const uv = (value, name) => value ? `#define ${name} ${value}` : '';
-    let toneChunkStr = '';
+    let toneChunkStr = '', toneFunction = '';
     if (p.toneMapping !== T.NoToneMapping) {
+      const name = toneMappingName(T, p.toneMapping);
+      if (name === undefined) fallbackTone = p.toneMapping;
+      toneFunction = `vec3 toneMapping( vec3 color ) { return ${name ?? 'Linear'}ToneMapping( color ); }`;
       if (toneMappingChunk !== undefined) {
         toneChunkStr = toneMappingChunk;
       } else {
@@ -483,7 +485,7 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
       'uniform mat4 viewMatrix;', 'uniform vec3 cameraPosition;', 'uniform bool isOrthographic;',
       p.toneMapping !== T.NoToneMapping ? '#define TONE_MAPPING' : '',
       toneChunkStr,
-      p.toneMapping !== T.NoToneMapping ? toneMappingFunction(T, p.toneMapping) : '',
+      toneFunction,
       d(p.dithering, 'DITHERING'), d(p.opaque, 'OPAQUE'), colorspaceChunkStr,
       encodingFunction(T, 'linearToOutputTexel', p.outputColorSpace), luminanceFunction(T),
       p.useDepthPacking ? '#define DEPTH_PACKING ' + p.depthPacking : '', '\n'].filter(filterEmptyLine).join('\n');
@@ -503,6 +505,12 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
   }
   const vertex = versionString + prefixVertex + vertexShader, fragment = versionString + prefixFragment + fragmentShader;
   const result = {vertex, fragment, key: vertex + '\u0000' + fragment};
+  // WebGLPrograms keys the requested operator, even when the GLSL is
+  // identical to LinearToneMapping. Hooks run for each distinct selection.
+  if (fallbackTone !== undefined) {
+    result.fallbackTone = fallbackTone;
+    result.key += '\u0000tone:' + fallbackTone;
+  }
   if (extraDepsCacheable && vRes.deps !== null && fRes.deps !== null) {
     const depMap = new Map();
     for (let i = 0; i < extraDeps.length; i += 2) depMap.set(extraDeps[i], extraDeps[i + 1]);

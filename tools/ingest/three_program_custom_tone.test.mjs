@@ -9,7 +9,7 @@ import {WebGLProgram} from '../../upstream/three.js/src/renderers/webgl/WebGLPro
 import {ShaderChunk as sourceChunks} from '../../upstream/three.js/src/renderers/shaders/ShaderChunk.js';
 import {compileEsslProgram} from './essl_wgsl.mjs';
 import {createThreeProgramSupport, threeProgramSources} from './three_program.mjs';
-import {createWebGLRendererClass, createWebGPURendererClass} from './three_renderer.mjs';
+import {createWebGLRendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 const customCurve = 'vec3(1.0) - exp(-color * toneMappingExposure)';
@@ -37,19 +37,20 @@ function sourceProgram(parameters) {
   new WebGLProgram({getContext: () => gl}, 'custom-tone-source', parameters, {});
   return compileEsslProgram(sources.vertex, sources.fragment);
 }
-function fixture(t, native = false) {
+function fixture(t) {
   const device = geometryDevice(), canvasCalls = [];
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.createTexture = desc => ({dimension: '2d', depthOrArrayLayers: 1, sampleCount: 1, ...desc,
     width: desc.size.width ?? desc.size[0], height: desc.size.height ?? desc.size[1],
     createView(options = {}) { return {texture: this, ...options}; }, destroy() { this.destroyed = true; }});
   device.createSampler = desc => ({...desc}); device.queue.writeTexture = () => {};
+  device.createRenderPipeline = desc => ({...desc, getBindGroupLayout: () => ({})});
   let configured;
   const canvas = {width: 32, height: 32, style: {}, getContext: () => ({
     configure(value) { configured = value; canvasCalls.push('configure'); }, unconfigure() { canvasCalls.push('unconfigure'); },
     getCurrentTexture() { return device.createTexture({size: [32, 32], format: configured.format, usage: 16}); },
   })};
-  const Renderer = (native ? createWebGPURendererClass : createWebGLRendererClass)(T);
+  const Renderer = createWebGLRendererClass(T);
   const renderer = new Renderer({canvas, device}), scene = new T.Scene(), camera = new T.PerspectiveCamera(45, 1, .1, 100);
   const material = new T.MeshBasicMaterial(), mesh = new T.Mesh(new T.PlaneGeometry(), material);
   mesh.position.z = -3; scene.add(mesh);
@@ -262,10 +263,27 @@ test('queued built-in HDR fallback retains captured output settings and rejects 
   assert.equal(f.renderer._session, session); assert.deepEqual(f.canvasCalls, calls);
 });
 
-test('native output still rejects CustomToneMapping and unknown WebGL operators remain explicit errors', async t => {
-  const native = fixture(t, true); native.renderer.toneMapping = T.CustomToneMapping;
-  await assert.rejects(native.renderer.init(), {code: 'F3D_RENDERER_UNSUPPORTED'});
-  assert.equal(native.renderer._session, null);
-  const webgl = fixture(t); await webgl.renderer.init(); webgl.renderer.toneMapping = 999;
-  assert.throws(() => webgl.renderer.render(webgl.scene, webgl.camera), {code: 'F3D_RENDERER_UNSUPPORTED'});
+test('unknown WebGL tone operators warn on program creation and use the linear curve', async t => {
+  const f = fixture(t), messages = [], previous = T.getConsoleFunction();
+  T.setConsoleFunction((level, message, value) => {
+    if (message.includes('Unsupported toneMapping')) messages.push([level, message, value]);
+  });
+  t.after(() => T.setConsoleFunction(previous));
+  const target = new T.WebGLRenderTarget(32, 32); t.after(() => target.dispose());
+  f.renderer.toneMapping = 777; await f.renderer.init();
+  f.renderer.setRenderTarget(target);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  f.renderer.setRenderTarget(null); f.material.toneMapped = false;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.deepEqual(messages, []);
+  const selected = [];
+  f.material.toneMapped = true; f.material.needsUpdate = true;
+  f.material.onBeforeCompile = shader => selected.push(shader.toneMapping);
+  for (const mapping of [999, 999, T.LinearToneMapping, 888, 888, 999]) {
+    f.renderer.toneMapping = mapping;
+    await f.renderer.renderAsync(f.scene, f.camera);
+    assert.match(fragment(f.device.snapshots.flat().at(-1)), toneCall('LinearToneMapping'));
+  }
+  assert.deepEqual(selected, [999, T.LinearToneMapping, 888]);
+  assert.deepEqual(messages, [999, 888].map(value => ['warn', 'THREE.WebGLProgram: Unsupported toneMapping:', value]));
 });

@@ -545,6 +545,7 @@ export function createThreeProgramSupport({three: T, state, prepared = [], maxPr
     const key = sources.key + modeSuffix;
     entry = compiled.get(key);
     if (!entry) {
+      if (sources.fallbackTone !== undefined) T.warn('WebGLProgram: Unsupported toneMapping:', sources.fallbackTone);
       // Only the final sources, after the material hook and chunk expansion,
       // can select a prepared program. Uniforms still belong to this material.
       let vertex = sources.vertex, fragment = studio ? studioStandardFragment(sources.fragment, lights.state) : sources.fragment;

@@ -193,21 +193,27 @@ test('accepted registered output graphs survive removal of their live library en
   assert.equal(f.acquired(), 0);
 });
 
-test('a failed registered graph releases its capture and retires when a valid operator replaces it', async t => {
-  const f = fixture(t);
+test('a registered graph error uses the r186 fallback and retires when a valid operator replaces it', async t => {
+  const f = fixture(t), previous = T.getConsoleFunction(), diagnostics = [];
+  T.setConsoleFunction((level, message) => { if (level === 'error') diagnostics.push(message); });
+  t.after(() => T.setConsoleFunction(previous));
   f.renderer.library.addToneMapping(T.TSL.Fn(() => { throw new Error('registered graph failed'); }), T.CustomToneMapping);
   registeredToneMapping(f.renderer, 42);
   f.renderer.toneMapping = T.CustomToneMapping; f.renderer.setOutputRenderTarget(f.target);
   await f.renderer.init();
-  assert.throws(() => f.renderer.render(f.scene, f.camera), /registered graph failed/);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0], /^THREE\.TSL: Error: registered graph failed/);
   const internal = f.renderer._frameBufferTargets.get(f.target), cache = f.renderer._outputQuads.get(internal);
   const failed = [...cache.records][0];
   assert.equal(failed.references, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
-  assert.equal(f.renderer._pending.length, 0); assert.equal(f.device.submissions.length, 0);
+  assert.equal(f.renderer._pending.length, 0); assert.equal(nativeDraws(f.device).length, 2);
   f.renderer.toneMapping = 42; await f.renderer.renderAsync(f.scene, f.camera);
   assert.equal(cache.records.has(failed), false); assert.equal(cache.records.size, 1);
   assert.equal(f.renderer._outputQuadLeases.has(failed.quad), false);
-  assert.equal(nativeDraws(f.device).length, 2); assert.equal(f.acquired(), 0);
+  assert.equal(nativeDraws(f.device).length, 4); assert.equal(f.acquired(), 0);
+  assert.match(code(nativeDraws(f.device).at(-1)), /registeredToneMapping/);
+  assert.equal(diagnostics.length, 1);
 });
 
 test('disposing queued registered output releases every retained graph and request', async t => {
@@ -433,12 +439,13 @@ test('native canvas source graph and scene callbacks observe truthful output and
   f.scene.onAfterRender = (renderer, scene, camera, target) => callbacks.push({phase: 'after', argument: target, ...state()});
   await f.renderer.init(); await f.renderer.compileAsync(f.scene, f.camera);
   const internal = f.renderer._frameBufferTargets.get(f.renderer.getCanvasTarget());
-  assert.deepEqual(graphs, [{target: null, output: null, tone: T.CustomToneMapping,
-    currentTone: T.CustomToneMapping, exposure: .625, space: T.SRGBColorSpace, currentSpace: T.SRGBColorSpace, samples: 0}]);
+  assert.deepEqual(graphs, [], 'r186 compileAsync prepares the scene without running the application output graph');
   assert.equal(callbacks.length, 1); assert.equal(callbacks[0].phase, 'before');
   assert.equal(callbacks[0].target, null); assert.equal(callbacks[0].argument, internal);
   callbacks.length = 0;
   await f.renderer.renderAsync(f.scene, f.camera);
+  assert.deepEqual(graphs, [{target: null, output: null, tone: T.CustomToneMapping,
+    currentTone: T.CustomToneMapping, exposure: .625, space: T.SRGBColorSpace, currentSpace: T.SRGBColorSpace, samples: 0}]);
   assert.deepEqual(callbacks.map(value => value.phase), ['before', 'after']);
   assert.equal(callbacks[0].target, internal); assert.equal(callbacks[0].argument, internal);
   assert.equal(callbacks[0].tone, T.CustomToneMapping); assert.equal(callbacks[0].currentTone, T.NoToneMapping);
@@ -460,17 +467,99 @@ test('accepted native canvas output survives removal of its live registered oper
   assert.equal(f.renderer.getRenderTarget(), null); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('unregistered native operators retain explicit refusal without invoking custom library lookups', async t => {
-  const f = fixture(t); f.renderer.toneMapping = T.CustomToneMapping;
-  let calls = 0;
-  f.renderer.library.getToneMappingFunction = () => { calls++; return () => T.TSL.vec3(1); };
-  // Source initialization acquires the backend; output graphs are built only
-  // when used. Refuse unsupported library overrides at that same boundary.
+test('unregistered native tone operators retain the r186 diagnostic and input color graph', async t => {
+  const f = fixture(t), previous = T.getConsoleFunction(), diagnostics = [];
+  T.setConsoleFunction((level, message, value) => {
+    if (level === 'error') diagnostics.push([message, value]);
+  });
+  t.after(() => T.setConsoleFunction(previous));
+  f.renderer.setOutputRenderTarget(f.target); f.renderer.toneMapping = T.CustomToneMapping;
   await f.renderer.init();
-  assert.throws(() => f.renderer.render(f.scene, f.camera), /has no admitted output pass/);
-  assert.throws(() => f.renderer.clear(), /has no admitted output pass/);
-  await assert.rejects(f.renderer.compileAsync(f.scene, f.camera), /has no admitted output pass/);
-  assert.equal(calls, 0); assert.equal(f.device.submissions.length, 0); assert.equal(f.acquired(), 0);
+  assert.deepEqual(diagnostics, []);
+  for (const mapping of [T.CustomToneMapping, T.CustomToneMapping, T.LinearToneMapping, 42]) {
+    f.renderer.toneMapping = mapping; f.renderer.render(f.scene, f.camera);
+    await drain(f.renderer);
+  }
+  const output = nativeDraws(f.device).filter((_, i) => i % 2);
+  assert.equal(output.length, 4);
+  assert.doesNotMatch(code(output[0]), /linearToneMapping/);
+  assert.equal(code(output[0]), code(output[1]));
+  assert.match(code(output[2]), /linearToneMapping/);
+  assert.equal(code(output[3]), code(output[0]));
+  assert.deepEqual(diagnostics, [T.CustomToneMapping, 42].map(mapping =>
+    ['THREE.ToneMappingNode: Unsupported Tone Mapping configuration.', mapping]));
+  assert.equal(f.acquired(), 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('native output consults the application tone lookup only during source graph construction', async t => {
+  const f = fixture(t), r = f.renderer, library = r.library, calls = [];
+  const operator = registeredToneMapping(r, 99, 'applicationTone');
+  Object.defineProperty(library, 'getToneMappingFunction', {get() {
+    calls.push(['get', this === library]);
+    return function (mapping) { calls.push([mapping, this === library]); return operator; };
+  }});
+  r.toneMapping = T.CustomToneMapping;
+  await r.init();
+  assert.deepEqual(calls, []);
+  r.setOutputRenderTarget(f.target);
+  for (const mapping of [T.CustomToneMapping, T.CustomToneMapping, T.LinearToneMapping, 42, 42]) {
+    r.toneMapping = mapping;
+    r.toneMappingExposure += .125;
+    await r.renderAsync(f.scene, f.camera);
+    const output = nativeDraws(f.device).at(-1);
+    assert.match(code(output), /applicationTone/);
+    assert.ok(uniformWords(output).includes(r.toneMappingExposure));
+  }
+  assert.deepEqual(calls, [T.CustomToneMapping, T.LinearToneMapping, 42].flatMap(op => [['get', true], [op, true]]));
+  assert.equal(f.acquired(), 0); assert.equal(r._nodeCaptureBytes, 0);
+});
+
+test('a throwing tone lookup on the first clear keeps the source fallback until the operator changes', async t => {
+  const f = fixture(t), r = f.renderer, error = new Error('lookup failed');
+  const previous = T.getConsoleFunction(), diagnostics = [];
+  T.setConsoleFunction((level, message) => { if (level === 'error') diagnostics.push(message); });
+  t.after(() => T.setConsoleFunction(previous));
+  const operator = registeredToneMapping(r, 99, 'retriedTone');
+  let calls = 0;
+  r.library.getToneMappingFunction = () => {
+    if (++calls === 1) throw error;
+    return operator;
+  };
+  r.toneMapping = T.CustomToneMapping;
+  r.setOutputRenderTarget(f.target);
+  await r.compileAsync(f.scene, f.camera);
+  assert.equal(calls, 0);
+  r.clear();
+  await drain(r);
+  assert.equal(calls, 1);
+  assert.equal(diagnostics.length, 1);
+  assert.match(diagnostics[0], /^THREE\.TSL: Error: lookup failed/);
+  assert.equal(r.getRenderTarget(), null);
+  assert.equal(r._nodeCaptureBytes, 0);
+  assert.equal(r._pending.length, 0);
+  const fallback = code(nativeDraws(f.device).at(-1));
+  await r.renderAsync(f.scene, f.camera);
+  assert.equal(calls, 1);
+  assert.equal(code(nativeDraws(f.device).at(-1)), fallback);
+  r.toneMapping = 42;
+  r.setRenderTarget(null);
+  await r.renderAsync(f.scene, f.camera);
+  assert.equal(calls, 2);
+  assert.equal(diagnostics.length, 1);
+  assert.match(code(nativeDraws(f.device).at(-1)), /retriedTone/);
+  assert.equal(r._nodeCaptureBytes, 0);
+});
+
+test('Studio canvas keeps the source graph for an overridden built-in tone lookup', async t => {
+  const Studio = createWebGPURendererClass(T, {visualPreset: 'studio', forwardStudio: true});
+  const f = fixture(t, {}, Studio), r = f.renderer;
+  const operator = registeredToneMapping(r, 99, 'overriddenLinear');
+  r.toneMapping = T.LinearToneMapping;
+  r.library.getToneMappingFunction = () => operator;
+  await r.init();
+  await r.renderAsync(f.scene, f.camera);
+  assert.match(code(nativeDraws(f.device).at(-1)), /overriddenLinear/);
+  assert.equal(f.acquired(), 1);
 });
 
 test('working-linear default output renders directly to its physical target without canvas acquisition', async t => {

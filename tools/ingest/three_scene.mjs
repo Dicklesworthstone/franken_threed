@@ -36,7 +36,7 @@ import {createGpuThreeTextures,createThreeTextureBindings} from './three_texture
 import {evaluateSssActivation} from './gpu_penner_sss.mjs';
 import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
   updateGpuThreeDeformations} from './three_deformation.mjs';
-import {createThreeSceneRaster} from './three_scene_raster.mjs';
+import {createThreeSceneRaster,threeSceneRasterKey} from './three_scene_raster.mjs';
 import {threeSpriteCount,threeSpriteWorldMatrix} from './three_sprites.mjs';
 import {hasThreeNodeProgram,isClosedThreeMaterialSnapshot} from './three_node_program.mjs';
 import {isRetiredBundleGeometry,bundleGeometryBase,isSameResidencyBundleReplacement} from './three_node_bundle_geometry.mjs';
@@ -497,10 +497,11 @@ function disjointNodeBatches(views,draws,pixelRatio,three){
     batches.push({viewport,draws:[]});
   }
   for(const draw of draws){
-    const item=draw.source;
-    if(!item.nodeProgram||!item.nodeViews||item.nodeBundle||item.nodeIndirect||item.occlusionTest||
+    if(!draw.source.nodeProgram)return null;
+    const item=draw.source.packet;
+    if(!item.nodeViews||item.nodeBundle||item.nodeIndirect||item.occlusionTest||
        item.nodeStorage?.length||item.nodeVertexStorage?.length||item.listMaterial.transmission>0||
-       item.desc[0].options.topology!=='triangles'||Object.getPrototypeOf(item.object)!==three.Mesh.prototype||
+       draw.source.desc[0].options.topology!=='triangles'||Object.getPrototypeOf(item.object)!==three.Mesh.prototype||
        Object.hasOwn(item.object,'onBeforeRender')||Object.hasOwn(item.object,'onAfterRender'))return null;
     for(const {index,viewport,uniforms} of item.nodeViews){
       const batch=batches[index];
@@ -518,8 +519,10 @@ function disjointNodeBatches(views,draws,pixelRatio,three){
 // the caller explicitly selected the existing disjoint view-major order.
 function nativeViewPass(draws,batches,capacity,pixelRatio,viewport){
   let count=0;
-  for(const {source:item} of draws){
-    if(!item?.nodeProgram||!item.nodeDirect||!item.nodeViews||item.nodeBundle||item.nodeIndirect||
+  for(const {source} of draws){
+    if(!source?.nodeProgram)return null;
+    const item=source.packet;
+    if(!item.nodeDirect||!item.nodeViews||item.nodeBundle||item.nodeIndirect||
        item.occlusionTest||item.nodeStorage?.length||item.nodeVertexStorage?.length||item.listMaterial.transmission>0)return null;
     count+=item.nodeViews.length;
     if(count>capacity)return null;
@@ -2405,13 +2408,25 @@ export async function createGpuThreeScene(device,scene,{
   function placeholderBinding(texture=null,reflection=null){
     return textureBindings.placeholder(texture,reflection);
   }
+  // Texture discovery, preparation, validation and submission consult the
+  // same accepted programs. Retain one layout per program, never the mesh,
+  // geometry, uniforms or selected draw ranges.
+  const nativeDescriptions=new WeakMap();
   function nodeDescription(binding){
     const {nodeProgram,raster,material}=binding;
     const topology=nodeProgram.topology??(nodeProgram.wireframe?'lines':'triangles');
     const stripIndexFormat=nodeProgram.stripIndexFormat;
-    return {nodeProgram,options:{nodeProgram,raster,topology,...(stripIndexFormat?{stripIndexFormat}:{})},values:{},clipped:null,
-      structural:[trackMaterial(material),'native-node',nodeProgram.key,topology,stripIndexFormat,
-        binding.bundleRasterKey??JSON.stringify(raster)]};
+    const epoch=trackMaterial(material),key=nodeProgram.key,rasterKey=binding.bundleRasterKey??threeSceneRasterKey(raster);
+    const last=nativeDescriptions.get(nodeProgram);
+    if(last&&last.options.raster===raster){
+      const state=last.structural;
+      if(state[0]===epoch&&state[2]===key&&state[3]===topology&&state[4]===stripIndexFormat&&state[5]===rasterKey)
+        return last;
+    }
+    const desc={nodeProgram,options:{nodeProgram,raster,topology,...(stripIndexFormat?{stripIndexFormat}:{})},values:{},clipped:null,
+      structural:[epoch,'native-node',key,topology,stripIndexFormat,rasterKey]};
+    if(Object.isFrozen(nodeProgram)&&Object.isFrozen(raster))nativeDescriptions.set(nodeProgram,desc);
+    return desc;
   }
   function canMoveProgramGeometry(oldSource,targetSource,gpu){
     const oldMap=programGeometries.get(oldSource),targetMap=programGeometries.get(targetSource);
@@ -3725,11 +3740,12 @@ export async function createGpuThreeScene(device,scene,{
         if(!frameStagingPlan?.synthesized)updateObject(object);
         append(object,0,0,true);
       }
-      let nativeBackground = null;
+      let nativeBackground = null, capturedViews = false;
       const bundleTail = [];
       const plannedNativeGeometry=new Map();
       if(passNodeFrame)for(const packet of passNodeFrame.draws){
         const match=nativeDrawBinding(packet,plannedNativeGeometry),{desc,binding}=match;
+        capturedViews ||= packet.nodeViews!=null;
         if(packet.nodeBundle){
           // Bundle order, range and resource selection are already captured.
           // Keep the immutable per-use packet, including its own uniform bytes.
@@ -3739,7 +3755,12 @@ export async function createGpuThreeScene(device,scene,{
             nodeViews:packet.nodeViews,instanceCount:packet.instanceCount,nodeIndirect:packet.nodeIndirect});
           continue;
         }
-        const draw={...packet,desc:[desc],bindings:[binding],shadowPass:false,nodeProgram:true};
+        // Keep the sort keys, prepared binding and backend draw identity
+        // here. Read per-use uniforms, storage and copies from the packet.
+        const draw={packet,desc:[desc],bindings:[binding],shadowPass:false,nodeProgram:true,nodeDirect:packet.nodeDirect,
+          object:packet.object,material:packet.material,geometry:packet.geometry,sourceGeometry:packet.sourceGeometry,group:packet.group,
+          groupOrder:packet.groupOrder,renderOrder:packet.renderOrder,z:packet.z,listMaterial:packet.listMaterial,
+          nodeViews:packet.nodeViews,instanceCount:packet.instanceCount,nodeIndirect:packet.nodeIndirect};
         if(packet.background)nativeBackground=draw;
         else (packet.transmissionBack?transmissionBacks:packet.listMaterial.transparent?transparent:opaque).push(draw);
       }
@@ -3751,6 +3772,7 @@ export async function createGpuThreeScene(device,scene,{
         const transparentDefault=(a,b)=>order(a,b)||b.z-a.z||a.object.id-b.object.id;
         const sortItems=new Map();
         const sourceItem=item=>{
+          if(item.nodeProgram)item=item.packet;
           if(!sortItems.has(item))sortItems.set(item,{id:item.object.id,object:item.object,
             geometry:item.sourceGeometry??item.geometry,material:item.sourceMaterial??item.listMaterial,
             ...(programRoute()?{materialVariant:variant(item)}:{}),
@@ -3786,8 +3808,16 @@ export async function createGpuThreeScene(device,scene,{
         if(bindings.some(e=>!e))fail('PREPARE','Call prepare() after changing the source background');
         opaque.unshift({object:bg,geometry:bg.geometry,material:bg.material,listMaterial:bg.material,group:null,groupOrder:0,z:0,desc,bindings,shadowPass:false,program:true});
       }
-      const transparentItems=[...transmissive,...transmissionBacks,...transparent,...bundleTail];
-      const items=phase==='opaque'?[...opaque]:phase==='transparent'?transparentItems:[...opaque,...transparentItems],draws=[],drawObjects=[],framebufferCopies=[];
+      // Lists are read-only after sorting. A single populated phase already
+      // has the final order, including a scene made entirely of bundles.
+      const tailItems=()=>transmissive.length||transmissionBacks.length||transparent.length&&bundleTail.length
+        ? [...transmissive,...transmissionBacks,...transparent,...bundleTail]
+        : transparent.length?transparent:bundleTail;
+      const phaseItems=tail=>phase==='opaque'?opaque:phase==='transparent'?tail
+        : !opaque.length?tail:!tail.length?opaque:[...opaque,...tail];
+      const transparentItems=tailItems(),draws=[],framebufferCopies=[];
+      let items=phaseItems(transparentItems);
+      const drawObjects=occlusion||arrayViews||capturedViews||'hizCuller' in options?[]:null;
       const transmissionVariants=new Map();
       function itemForView(item,child){
         if(!programArray||!item.program||!(item.material.transmission>0))return item;
@@ -3883,8 +3913,8 @@ export async function createGpuThreeScene(device,scene,{
         const background=bg?opaque.shift():null;
         sortLists();
         if(background)opaque.unshift(background);
-        const sortedTransparent=[...transmissive,...transmissionBacks,...transparent,...bundleTail];
-        items.splice(0,items.length,...(phase==='opaque'?opaque:phase==='transparent'?sortedTransparent:[...opaque,...sortedTransparent]));
+        const sortedTransparent=tailItems();
+        items=phaseItems(sortedTransparent);
         if(transmissionPasses.length){
           // The prepass also renders back faces excluded from the opaque list.
           const all=phase==='all'?items:[...opaque,...sortedTransparent];
@@ -4205,7 +4235,9 @@ export async function createGpuThreeScene(device,scene,{
       // pool triggers it. Casters precede that opaque prefix in executions().
       let replay=waterTransmission&&phase!=='transparent'&&transparent.some(item=>item.object===waterTransmission)
         ? opaque.length : 0;
-      for(const {item,view} of executions()){
+      const expandViews=programArray||casterItems.length>0;
+      for(const execution of expandViews?executions():items){
+        const item=expandViews?execution.item:execution,view=expandViews?execution.view:null;
         const copies=replay>0&&!item.shadowPass?2:1;
         if(copies===2)replay--;
         const drawCamera=item.shadowPass?shadowLightSource.shadow.camera:view?.camera??camera;
@@ -4219,9 +4251,9 @@ export async function createGpuThreeScene(device,scene,{
           if(!updated.has(gpu)){gpu.update({maxAdditionalBytes:Math.max(0,maxGeometryBytes-geometryBytes())});updated.add(gpu);}
           if(item.bindings[0].signature!==programSignature(programGeometrySnapshot(gpu,device),true,item.bindings[0].topology))
             fail('PREPARE','Native node geometry layout changed; prepare the captured program again');
-          const packet=item.nodeBundle?item.packet:item;
+          const packet=item.packet;
           copiesAtDraw(packet.nodeFramebufferCopies);
-          drawObjects.push({object:packet.object,material:packet.material,native:true,views:packet.nodeViews,
+          drawObjects?.push({object:packet.object,material:packet.material,native:true,views:packet.nodeViews,
             tested:packet.occlusionTest===true,bundle:!!packet.nodeBundle});
           draws.push({mesh:item.bindings[0].mesh,first:packet.first,count:packet.count,instanceCount:packet.instanceCount,
             firstInstance:packet.firstInstance??0,nodeUniforms:packet.nodeUniforms,nodeResources:packet.nodeResources,
@@ -4490,7 +4522,7 @@ export async function createGpuThreeScene(device,scene,{
             for(let instance=0,instances=item.object.isSprite?spriteCount(item.object):1;instance<instances;instance++){
               if(primitives)countSource(item.desc[i].options.topology,shape,start,sourceCount,sourceInstances,false,copies);
               if(drawHashedFrame!==null){if(hk==='mask')hashedAlphaMaskDraws++;else if(hk==='bimodal-blend')hashedAlphaBimodalDraws++;}
-              drawObjects.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
+              drawObjects?.push({object:item.object,material:item.material,view});draws.push({mesh:item.bindings[i].mesh,...common,...values,source:item,
               ...(drawHashedFrame!==null?{hashedAlphaFrame:drawHashedFrame}:bimodalResetFallback?{alphaCutoff:0.5}:{}),
               ...(clipped?{clippingPlanes:clipped.clippingPlanes,clipIntersection:clipped.clipIntersection}:{}),
               ...(fogEnabled?{receiveFog:item.desc[i].receiveFog}:{}),
@@ -4620,7 +4652,7 @@ export async function createGpuThreeScene(device,scene,{
         // replaying the older versions consumed by preceding views.
         if(batchHistory.latest.size)restoreBatchHistory([...batchHistory.latest.values()]);
         sourceDraws=programSourceDraws;backgroundPasses=backgrounds;backgroundColorPasses=passes+backgrounds;
-      }else if(arrayViews?.length||passNodeFrame?.draws.some(draw=>draw.nodeViews!==null&&draw.nodeViews!==undefined)){
+      }else if(arrayViews?.length||capturedViews){
         // One attachment clear precedes every view. A pass per ordered view span
         // keeps camera/lighting uniforms immutable until its immediate submit,
         // including overlapping viewports and transparent double-sided draws.
@@ -4765,7 +4797,7 @@ export async function createGpuThreeScene(device,scene,{
           let eligibleCount=0;
           const tmpM=new three.Matrix4(),instM=new three.Matrix4(),worldM=new three.Matrix4();
           for(let ci=0;ci<draws.length;ci++){
-            const d=draws[ci],obj=drawObjects[ci]?.object,dMat=drawObjects[ci]?.material;
+            const d=draws[ci],obj=drawObjects?.[ci]?.object,dMat=drawObjects?.[ci]?.material;
             if(!obj||obj.frustumCulled===false||obj.isSkinnedMesh||obj.isBatchedMesh||obj.isSprite||
                 obj.isLine||obj.isPoints||obj.morphTargetInfluences?.length>0||
                 (dMat?.displacementMap&&((dMat.displacementScale??1)!==0||(dMat.displacementBias??0)!==0))||

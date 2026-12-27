@@ -2090,21 +2090,31 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         return 'custom';
       }
       const name = TONE_MAPPINGS.get(toneMapping);
+      if (!this._shaderEncodedOutput && name !== 'none') {
+        // ToneMappingNode performs the live lookup when it builds the graph.
+        // Do not run application getters during init or route selection.
+        if (name === undefined && Number.isFinite(toneMapping)) return 'source';
+        const library = Object.getOwnPropertyDescriptor(this, 'library')?.value;
+        const mappings = library && Object.getOwnPropertyDescriptor(library, 'toneMappingNodes')?.value;
+        const standard = mappings instanceof Map && usesMethod(mappings, 'get', Map.prototype.get) &&
+          usesMethod(library, 'getToneMappingFunction', THREE.StandardNodeLibrary.prototype.getToneMappingFunction);
+        const fn = standard && Map.prototype.get.call(mappings, toneMapping);
+        if (name === undefined) {
+          if (typeof fn === 'function') return 'source';
+        } else {
+          const builtin = name === 'aces-filmic' ? 'acesFilmic' : name;
+          if (!standard || fn !== THREE.TSL?.[builtin + 'ToneMapping']) return 'source';
+        }
+      }
       if (name !== undefined) {
         if (!resolvedVisualPreset.isParity && name === 'none' && resolvedVisualPreset.output.toneMappingOverride) {
           return resolvedVisualPreset.output.toneMappingOverride;
         }
         return name;
       }
-      // Keep registration/source graph construction in the retained library.
-      // A registered operator may prepare before init() without asking the
-      // fixed canvas shader to implement an unknown curve. Native output uses
-      // the same source graph for canvas and explicit output targets.
-      const library = this.library, mappings = library && Object.getOwnPropertyDescriptor(library, 'toneMappingNodes');
-      if (!this._shaderEncodedOutput && Object.getPrototypeOf(library) === THREE.StandardNodeLibrary.prototype &&
-          library.getToneMappingFunction === THREE.StandardNodeLibrary.prototype.getToneMappingFunction &&
-          mappings && Object.hasOwn(mappings, 'value') && mappings.value instanceof Map &&
-          typeof Map.prototype.get.call(mappings.value, toneMapping) === 'function') return 'source';
+      // WebGLProgram selects LinearToneMapping for unknown numbers. Let
+      // actual shader creation emit the warning (targets may bypass it).
+      if (this._shaderEncodedOutput && Number.isFinite(toneMapping)) return 'linear';
       fail('UNSUPPORTED', `Tone mapping ${toneMapping} has no admitted output pass`);
     }
     _bufferSize() {
@@ -3491,6 +3501,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           // Source resets its public selector before callbacks, but its saved
           // render context still writes the selected private array layer.
           input.face = previousFace; input.sourceFace = 0; requests.push(input);
+          // r186 compileAsync visits the scene list only. We can prepare a
+          // built-in conversion early, but running an application tone graph
+          // here would expose its lookup, effects or exceptions before use.
+          if (!captureCameras && this._toneMapping() === 'source') {
+            input.outputPass = true;
+            completed = true;
+            return requests;
+          }
           // clear() keeps the public selector null even when the backend
           // writes to a custom default output.
           this._renderTarget = clearOnly ? previousTarget : outputTarget;

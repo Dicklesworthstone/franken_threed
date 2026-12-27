@@ -839,11 +839,27 @@ export const isWebGLRenderer = renderer.isWebGLRenderer;
 export const anisotropy = renderer.capabilities.getMaxAnisotropy();
 `;
 
-function readsSourceGlState(source) {
+function readsSourceGlState(source, usage) {
   const id = 'file:///application/main.mjs';
   return readsGlContextState({modules: {[id]: {}}}, '/application/main.mjs', undefined,
-    {read(url) { assert.equal(url, id); return {code: source}; }});
+    {read(url) { assert.equal(url, id); return {code: source}; }}, undefined, usage);
 }
+
+test("canvas capture recognizes extracted methods without evaluating the source", () => {
+  for (const source of [
+    "const name = 'to' + 'Blob'; canvas[name]?.(done);",
+    "const {['to' + 'DataURL']: encode} = canvas;",
+    "const {transferToImageBitmap, convertToBlob} = canvas;",
+    "canvas.captureStream(30);",
+  ]) {
+    const usage = {};
+    assert.equal(readsSourceGlState(source, usage), false);
+    assert.equal(usage.canvasCapture, true, source);
+  }
+  const usage = {};
+  readsSourceGlState("const name = 'toDataURL'; function read(name) { return target[name](); }", usage);
+  assert.equal(usage.canvasCapture, undefined, "a shadowed spelling is not a known canvas observation");
+});
 
 test('computed GL-context properties retain source ownership before renderer construction', () => {
   for (const expression of [
@@ -969,6 +985,57 @@ test("WebGLRenderer apps route only when opted in and free of GL escapes or GL-s
     assert.equal(result.rendererRoute.routed, false, body);
     assert.equal(result.rendererRoute.reason, reason);
   }
+});
+
+test("WebGL canvas snapshots retain the source renderer before canvas acquisition", async () => {
+  for (const [body, options] of [
+    ["export const snapshot = () => renderer.domElement.toDataURL();", {}],
+    ["export const save = fn => renderer.domElement['to' + 'Blob'](fn);",
+      {routeWebGLRenderer: true, visualPreset: "parity"}],
+  ]) {
+    const a = app(GL_PROGRAM + body);
+    const {rendererRoute} = await buildApplication(a.entry, a.out, options);
+    assert.equal(rendererRoute.routed, false, body);
+    assert.match(rendererRoute.reason, /webgl-canvas-capture/);
+    assert.equal(rendererRoute.visualPipeline, "source");
+    assert.deepEqual(rendererRoute.substitutedModules, []);
+    assert.equal(rendererRoute.decisions[0].route, "exact-backend");
+    assert.deepEqual(rendererRoute.decisions[0].reasons, ["webgl-canvas-capture"]);
+  }
+});
+
+test("native WebGPU canvas exports retain source submission even after asynchronous init", async () => {
+  for (const [body, options] of [
+    ["await renderer.init(); export const png = renderer.domElement.toDataURL();",
+      {routeWebGPURenderer: true}],
+    ["import {snapshot} from './snapshot.js'; export const canRestore = typeof renderer.forceContextRestore === 'function'; export {snapshot};", {}],
+  ]) {
+    const a = app(PROGRAM + body);
+    fs.writeFileSync(path.join(a.dir, "snapshot.js"),
+      "export const snapshot = save => document.querySelector('canvas').toBlob(save);");
+    const {rendererRoute} = await buildApplication(a.entry, a.out, options);
+    assert.equal(rendererRoute.routed, false, body);
+    assert.equal(rendererRoute.visualPipeline, "source");
+    assert.equal(rendererRoute.decisions[0].route, "exact-backend");
+    assert.deepEqual(rendererRoute.decisions[0].reasons, ["webgpu-canvas-capture"]);
+    assert.deepEqual(rendererRoute.substitutedModules, []);
+  }
+});
+
+test("an imported canvas encoder keeps an already retained renderer's original pixels", async () => {
+  const a = app(GL_PROGRAM + `import {save} from './save.js';
+    export const snapshot = () => save(renderer.domElement);`);
+  fs.writeFileSync(path.join(a.dir, "save.js"), `
+    export function save(canvas) {
+      const {toDataURL: encode} = canvas;
+      return encode.call(canvas);
+    }`);
+  const {rendererRoute} = await buildApplication(a.entry, a.out);
+  assert.equal(rendererRoute.routed, false);
+  assert.equal(rendererRoute.decisions[0].route, "exact-backend");
+  assert.equal(rendererRoute.visualPipeline, "source");
+  assert.equal(rendererRoute.surfaceEnhancement, undefined);
+  assert.deepEqual(rendererRoute.substitutedModules, []);
 });
 
 test("served capability reads (getMaxAnisotropy) do not veto the WebGL route", async () => {

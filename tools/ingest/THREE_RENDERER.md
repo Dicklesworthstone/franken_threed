@@ -553,14 +553,15 @@ linear framebuffer, then executes its retained TSL output graph on the same new
 WebGPU owner. Target dimensions, viewport, scissor, attachment precision and MSAA
 come from the selected target. An explicit unrelated `setRenderTarget()` takes
 precedence. Queued output passes keep their own target generations, tone operator,
-exposure and render-frequency updates; `compileAsync()` prepares the scene and
-output passes.
+exposure and render-frequency updates. `compileAsync()` prepares the scene and
+can prepare built-in conversions ahead of time.
 
 Registered `renderer.library.addToneMapping()` operators, including
 `CustomToneMapping`, execute their retained TSL function in this output graph
-or a retained `RenderPipeline` output graph. Registration before `init()` and
-queued exposure/uniform captures are supported. Direct native canvas rendering
-still requires a built-in operator. See
+or a retained `RenderPipeline` output graph. For direct canvas and default
+target output, application tone lookups run when a converted draw or clear
+first builds that graph. Registration before `init()` and queued exposure
+and uniform captures are supported. See
 [THREE_NODE_PROGRAMS.md](./THREE_NODE_PROGRAMS.md#registered-native-tone-mapping-in-output-graphs)
 for source graph caching, lifetime and the remaining admission boundaries.
 
@@ -2532,7 +2533,7 @@ including the return to the original cube at unchanged blur.
 - Admission errors found during deferred preparation throw from the next
   `render()`/`compileAsync()`.
 - Not admitted (explicit `F3DRendererError`/`ThreeSceneError`):
-  XR, custom tone mapping in direct native canvas rendering,
+  XR,
   node graphs outside the initial unlit graphics profile, the remaining physical-material extensions,
   MeshDepth materials,
   transparent clears with tone mapping.

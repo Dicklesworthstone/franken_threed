@@ -9,6 +9,7 @@ import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMat
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
 import {captureThreeNodeClipping, liveThreeNodeClipping, snapshotThreeNodeClipping} from './three_node_clipping.mjs';
+import {threeSceneRasterKey} from './three_scene_raster.mjs';
 import {sameBundleBindings} from './three_node_bundle_geometry.mjs';
 import {inspectThreeNativeBatch, captureThreeNativeBatch} from './three_node_batch.mjs';
 import {updateThreeCameraProjection} from './three_pass_snapshot.mjs';
@@ -1410,6 +1411,26 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // A custom dispatcher can change this live list between its material passes.
   // Other captures retain the existing material-specific light admission.
   if (customRenderObject) context.lightsNode = lightsNode;
+  const acceptedLights = lightingEnabled ? lights : NO_RESOURCES;
+  let liveLights;
+  const captureLights = () => {
+    const current = lightsNode.getLights();
+    // Only the ordinary array installed by this capture can reuse its frozen
+    // projection. A callback can reorder it in place or supply a different list.
+    if (current !== liveLights || current.length !== acceptedLights.length ||
+        Object.getPrototypeOf(current) !== Array.prototype || Object.hasOwn(current, 'slice') ||
+        Object.hasOwn(current, 'constructor')) return Object.freeze(current.slice());
+    let changed;
+    for (let i = 0; i < acceptedLights.length; i++) {
+      // Read each live slot once, including when a getter changes a later slot.
+      const present = i in current, light = present ? current[i] : undefined;
+      if (present && light === acceptedLights[i]) continue;
+      changed ??= acceptedLights.slice();
+      if (present) changed[i] = light;
+      else delete changed[i];
+    }
+    return changed ? Object.freeze(changed) : acceptedLights;
+  };
   let textureOwner = null, storageOwner = null, bytes = 0;
   const textureInputs = () => bundles ? bundles.resources(getTextures()) : getTextures();
   const storageInputs = () => bundles ? bundles.resources(getStorage()) : getStorage();
@@ -1448,7 +1469,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           topology: binding.nodeProgram.topology ?? (binding.nodeProgram.wireframe ? 'lines' : 'triangles')});
         // Bundle raster state is recorded once. A version change builds a
         // new binding, while warm geometry replacements keep this snapshot.
-        if (binding.bundle) binding.bundleRasterKey = JSON.stringify(binding.raster);
+        if (binding.bundle) binding.bundleRasterKey = threeSceneRasterKey(binding.raster);
         if (shadowPass) binding.shadowState = Object.freeze(captureThreeShadowMaterialState(binding.material));
         binding.sampled = binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length;
         Object.freeze(binding);
@@ -2042,7 +2063,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           // draw reads object.geometry after those hooks and preceding passes.
           const geometry = uniforms ? inspectGeometry(object) : draw.geometry;
           const binding = {...draw.binding, geometry, material, nodeProgram: null, raster: null, passId,
-            ...(lightsNode ? {lights: Object.freeze(lightsNode.getLights().slice())} : {}),
+            ...(lightsNode ? {lights: captureLights()} : {}),
             clippingContext: customRenderObject && clippingContext ? snapshotThreeNodeClipping(clippingContext) :
               clippingContext ?? draw.binding.clippingContext,
             ...(shadowPass ? {original: draw.sourceMaterial, shadowSide: material.side} : {colorSide: material.side}),
@@ -2211,7 +2232,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   renderer._currentRenderObjectFunction = renderObjectFunction || previousDispatcher || renderer.renderObject;
   if (lightsNode) {
     if (uniforms) lighting.beginRender(renderRoot);
-    lightsNode.setLights(context.lightingEnabled ? lights.slice() : []);
+    liveLights = acceptedLights.slice();
+    lightsNode.setLights(liveLights);
   }
   let captureCompleted = false, fixedRoom;
   try {
