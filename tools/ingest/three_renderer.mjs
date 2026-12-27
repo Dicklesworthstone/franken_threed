@@ -663,6 +663,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
    * objects are excluded during deferred or immediate preparation and projection. */
   function collectHiddenObjects(root, request, maxNodes = 16384) {
     let hidden = null;
+    // Uploads can change a later subtree, or hide an already selected one.
+    // The accepted preorder owns both public groups and private mesh views.
+    const projected = request.materialFrame?.instanceFrame;
+    if (projected?.projectedMaterials) {
+      for (const [object, visible] of projected.visibility)
+        if (!visible) (hidden ??= new Set()).add(object);
+      return hidden;
+    }
     const stack = [[root, false]], seen = new Set();
     while (stack.length) {
       const [object, parentHidden] = stack.pop();
@@ -3113,6 +3121,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               if (mf.instanceFrame) {
                 mf.values += mf.instanceFrame.values;
                 this._materialCaptureValues += mf.instanceFrame.values;
+                if (target && mf.instanceFrame.projectedMaterials)
+                  request.hiddenObjects = collectHiddenObjects(scene, request);
               }
               if (!shadowOnly) {
                 request.uniformSnapshots = this._programUniformSnapshots.capture(mf.materials.keys(),

@@ -251,7 +251,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     const staging = stageCasters ? {materials: new WeakMap(), offCamera: new WeakMap(),
       visibility, layers, mask: camera.layers.mask} : null;
     const materialState = material => frame.materials.get(material) ?? material;
-    for (const object of geometries.keys()) {
+    function selectObject(object) {
       const candidate = candidates.get(object);
       if (visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0) {
         const cull = object.frustumCulled;
@@ -262,7 +262,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         // Shadows project the whole caster set from the light. An object outside
         // this pass's jittered camera can still cast into its visible image.
         if (!colorVisible && !shadowCasters?.has(object)) {
-          if (!selectRoomProp?.(object)) continue;
+          if (!selectRoomProp?.(object)) return;
           (roomOnly ??= new Map()).set(object, null);
         }
         selected.add(object);
@@ -272,6 +272,24 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         const bounds = candidate.instanced || candidate.skinned ? object : candidate.geometry;
         if (!projectUploads && colorVisible && sortObjects && !object.isSprite && bounds.boundingSphere === null) bounds.computeBoundingSphere();
       }
+    }
+    const liveProjection = projectUploads && !required && !shadowCasters && !deformationObjects.size && !frame.lods?.size;
+    function pendingHook(owner) { return frame.vertexUploads.has(owner) && !history.isCurrent(owner); }
+    function hasPendingHook(object) {
+      const candidate = candidates.get(object);
+      if (candidate.instanced && (pendingHook(object.instanceMatrix) || pendingHook(object.instanceColor))) return true;
+      for (const attribute of Object.values(candidate.geometry.attributes))
+        if (pendingHook(attribute?.isInterleavedBufferAttribute ? attribute.data : attribute)) return true;
+      return false;
+    }
+    let deferCulling = false;
+    for (const object of geometries.keys()) {
+      // intersectsFrustum can populate a public boundingSphere. Even a
+      // provisional test would expose it to an earlier upload callback.
+      if (deferCulling && object.frustumCulled) continue;
+      selectObject(object);
+      if (liveProjection && !deferCulling && selected.has(object) && !roomOnly?.has(object))
+        deferCulling = hasPendingHook(object);
     }
     let primitives = required || shadowCasters ? null : {calls: 0, triangles: 0, lines: 0, points: 0};
     function countDraw(source, shape, material, group) {
@@ -315,35 +333,39 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         activeIndices.add(group.materialIndex);
       } else selectedMaterials.set(source, true);
     }
-    try {
-      for (const source of selected) {
-        const selectedGeometry = candidates.get(source).geometry;
-        if (!shapes.has(selectedGeometry)) {
-          const shape = geometry.inspect(selectedGeometry, maxValues - geometryValues, frame.vertexUploads);
-          shape.uploadIndex = false;
-          shape.limit = shape.index?.count ?? shape.attributes.find(([name]) => name === 'position')?.[1].count ?? Infinity;
-          shapes.set(selectedGeometry, shape); geometryValues += shape.values;
-        }
-        const shape = shapes.get(selectedGeometry), materials = frame.objects.get(source);
-        const selections = Array.isArray(materials)
-          ? shape.groups.map(group => ({material: materials[group.materialIndex], group})) : [{material: materials, group: null}];
-        if (projectedDraws) {
-          candidates.get(source).selections = selections;
-          let draws = projectedDraws.get(shape);
-          if (!draws) projectedDraws.set(shape, draws = []);
-          draws.push({source, selections});
-        }
-        for (const draw of selections) {
-          const {material, group} = draw;
-          const visible = !!material?.visible;
-          if (projectedDraws) draw.visible = visible;
-          if (!visible) continue;
-          shape.morphSelected = true;
-          if (source.isSkinnedMesh) skeletonTextures.add(source.skeleton);
-          if (source.isInstancedMesh && candidates.get(source).morph) morphTextures.add(source.morphTexture);
-          selectRange(source, shape, material, group);
-        }
+    function inspectDraws(source, preflight) {
+      const candidate = candidates.get(source), selectedGeometry = candidate.geometry;
+      if (!shapes.has(selectedGeometry)) {
+        const shape = geometry.inspect(selectedGeometry, maxValues - geometryValues, frame.vertexUploads);
+        shape.uploadIndex = false;
+        shape.limit = shape.index?.count ?? shape.attributes.find(([name]) => name === 'position')?.[1].count ?? Infinity;
+        shapes.set(selectedGeometry, shape); geometryValues += shape.values;
       }
+      const shape = shapes.get(selectedGeometry), materials = frame.objects.get(source);
+      const selections = Array.isArray(materials)
+        ? shape.groups.map(group => ({material: materials[group.materialIndex], group})) : [{material: materials, group: null}];
+      if (projectedDraws) {
+        candidate.selections = selections;
+        let draws = projectedDraws.get(shape);
+        if (!draws) projectedDraws.set(shape, draws = []);
+        draws.push({source, selections});
+      }
+      // Newly revealed meshes select and charge their index only after
+      // projection, along with the other changed draws.
+      if (!preflight) return;
+      for (const draw of selections) {
+        const {material, group} = draw;
+        const visible = !!material?.visible;
+        if (projectedDraws) draw.visible = visible;
+        if (!visible) continue;
+        shape.morphSelected = true;
+        if (source.isSkinnedMesh) skeletonTextures.add(source.skeleton);
+        if (source.isInstancedMesh && candidate.morph) morphTextures.add(source.morphTexture);
+        selectRange(source, shape, material, group);
+      }
+    }
+    try {
+      for (const source of selected) inspectDraws(source, true);
       geometry.validate(shapes);
     } catch (error) {
       if (error.code !== 'GEOMETRY_GPU_HISTORY') throw error;
@@ -418,9 +440,35 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     // Record source projection at acceptance. Studio can also retain private
     // off-camera room inputs that WebGLObjects never visited.
     const accepted = new Map();
-    let uploaded = false;
-    if (history.projectGeometry) for (const object of selected) {
-      if (roomOnly?.has(object)) continue;
+    let uploaded = false, projectionChanged = false, projectedGroups;
+    // Walk the accepted preorder, including initially hidden children. Each
+    // parent's visibility is fixed on entry, but its layers do not mask children.
+    if (history.projectGeometry) for (const object of liveProjection ? hierarchy.keys() : selected) {
+      if (liveProjection && uploaded) {
+        const before = visibility.get(object) && (layers.get(object) & camera.layers.mask) !== 0;
+        const visible = visibility.get(object.parent) !== false && !frame.excludedObjects?.has(object) && object.visible !== false;
+        const mask = object.layers.mask, now = visible && (mask & camera.layers.mask) !== 0;
+        visibility.set(object, visible); layers.set(object, mask); orders.set(object, object.renderOrder);
+        if (object.isLight && before !== now) {
+          if (now) lights.set(object, captureThreePassLight(three, object));
+          else lights.delete(object);
+          values += now ? 48 : -48;
+        }
+        if (candidates.has(object) && (before !== now || now && (object.frustumCulled || !selected.has(object)))) {
+          const previous = selected.delete(object);
+          colorSelected.delete(object); roomOnly?.delete(object);
+          if (now) selectObject(object);
+          if (previous !== selected.has(object)) {
+            projectionChanged = true;
+            if (!previous) {
+              const prior = geometryValues;
+              inspectDraws(object, false);
+              values += geometryValues - prior;
+            }
+          }
+        }
+      }
+      if (liveProjection && !selected.has(object) || roomOnly?.has(object)) continue;
       const {geometry: source, instanced, skinned} = candidates.get(object);
       history.projectGeometry(source);
       // WebGLObjects uploads a geometry's attributes before the next object
@@ -440,20 +488,42 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       if (colorSelected.has(object) && sortObjects && !object.isSprite && bounds.boundingSphere === null) bounds.computeBoundingSphere();
       // projectObject selects this mesh's visible slots now. A later hook
       // can change the same material without removing earlier list entries.
-      if (uploaded && shapes.has(source)) for (const draw of candidates.get(object).selections) {
+      const shape = shapes.get(source);
+      if (!shape || !uploaded && !deferCulling) continue;
+      const previous = frame.objects.get(object), selections = candidates.get(object).selections;
+      const materials = liveProjection && uploaded ? frame.projectMaterials(object) : previous;
+      if (materials !== previous) {
+        shape.selectionChanged = true;
+        if (!Array.isArray(materials)) {
+          selections.length = 1;
+          selections[0] = {material: materials, group: null, visible: !!materials?.visible};
+          continue;
+        }
+      }
+      if (liveProjection && Array.isArray(materials)) {
+        // projectObject retains the group object and selects its material
+        // now. A later upload can replace the list or mutate the old range.
+        const groups = geometry.groupInputs(source, maxValues);
+        selections.length = groups.length;
+        for (let i = 0; i < groups.length; i++) {
+          const group = groups[i], materialIndex = group.materialIndex, material = materials[materialIndex];
+          const visible = !!material?.visible;
+          if (selections[i]?.visible !== visible) shape.selectionChanged = true;
+          selections[i] = {material, visible, group, materialIndex};
+        }
+      } else if (uploaded) for (const draw of selections) {
         const visible = !!draw.material?.visible;
         if (visible !== draw.visible) {
           draw.visible = visible;
-          shapes.get(source).visibilityChanged = true;
+          shape.selectionChanged = true;
         }
       }
     }
     if (uploaded) {
       values += frame.afterVertexUpload();
-      if (values > maxValues) fail('Pending material snapshot value capacity exceeded after vertex upload');
       // renderBufferDirect reads wireframe, index version and drawRange
       // after all uploads. A later sibling can change an earlier draw.
-      let topologyChanged = false, indicesChanged = false, edgesChanged = false;
+      let topologyChanged = false, indicesChanged = projectionChanged, edgesChanged = projectionChanged;
       for (const [material, state] of frame.materials) {
         const wire = state.wireframe === true;
         if (wireframes.get(material) === wire) continue;
@@ -461,16 +531,40 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         topologyChanged = true;
       }
       for (const shape of shapes.values()) {
+        const draws = projectedDraws.get(shape);
+        if (projectionChanged && !draws.some(draw => selected.has(draw.source))) {
+          shapes.delete(shape.source);
+          values -= shape.values;
+          bytes -= shape.edgePlan?.bytes ?? 0;
+          continue;
+        }
+        if (liveProjection) for (const {source, selections} of draws) {
+          if (!selected.has(source) || roomOnly?.has(source) || !Array.isArray(frame.objects.get(source))) continue;
+          let changed = selections.length !== shape.groups.length;
+          for (let i = 0; i < selections.length; i++) {
+            const draw = selections[i], previous = shape.groups[i];
+            const group = draw.group = geometry.groupRange(draw.group, draw.materialIndex);
+            if (!previous || group.start !== previous.start || group.count !== previous.count ||
+                group.materialIndex !== previous.materialIndex) changed = true;
+          }
+          if (changed) {
+            values += 3 * selections.length;
+            if (values > maxValues) fail('Pending group selection capacity exceeded after vertex upload');
+            candidates.get(source).groups = selections.map(draw => draw.group);
+            shape.selectionChanged = true;
+          }
+        }
         const range = geometry.drawRange(shape.source);
-        if (!topologyChanged && !shape.visibilityChanged && !shape.edgePlan &&
+        if (!projectionChanged && !topologyChanged && !shape.selectionChanged && !shape.edgePlan &&
             range.start === shape.drawRange.start && range.count === shape.drawRange.count) continue;
         shape.drawRange = range;
         const before = shape.uploadIndex;
         shape.uploadIndex = false;
         const edges = shape.edgePlan;
         shape.edgePlan = undefined;
-        for (const {source, selections} of projectedDraws.get(shape)) {
+        for (const {source, selections} of draws) {
           selectedMaterials.delete(source);
+          if (!selected.has(source)) continue;
           for (const draw of selections) if (draw.visible) selectRange(source, shape, draw.material, draw.group);
         }
         if (before !== shape.uploadIndex) indicesChanged = true;
@@ -479,6 +573,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
           bytes += (shape.edgePlan?.bytes ?? 0) - (edges?.bytes ?? 0);
         }
       }
+      if (values > maxValues) fail('Pending material snapshot value capacity exceeded after vertex upload');
       if (edgesChanged) geometry.validate(shapes);
       if (indicesChanged) {
         // Only newly referenced indices can still need storage. Shared
@@ -548,6 +643,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
       }
       if (shapes.has(candidate.geometry)) {
         if (active) projectedMaterials?.add(view);
+        if (candidate.groups) (projectedGroups ??= new WeakMap()).set(view, candidate.groups);
         // Keep only material slots that actually entered geometry capture above
         // (visible, referenced by a group when multi-material, and in-range so
         // solid index uploads ran). Unselected slots must not prepare uncaptured indices.
@@ -560,7 +656,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
         if (active && primitives) {
           const shape = shapes.get(candidate.geometry);
           if (Array.isArray(materials)) {
-            for (const group of shape.groups) countDraw(source, shape, materials[group.materialIndex], group);
+            for (const group of candidate.groups ?? shape.groups) countDraw(source, shape, materials[group.materialIndex], group);
           } else countDraw(source, shape, materials, null);
         }
       } else if (required || deformationObjects.has(source)) {
@@ -600,7 +696,7 @@ export function createThreePassInstances(three, {maxBytes = 128 * 1024 * 1024, m
     pendingBytes += bytes;
     let released = false, publishedLod = false;
     return {objects, hierarchy, visibility, layers, orders, lights, geometries, values, bytes, wireframes, trimInstances, deformations, deformationObjects, lods: frame.lods, roomOnly, staging, primitives,
-      projectedMaterials, geometryView: source => geometryPackets.get(source)?.view,
+      projectedMaterials, projectedGroups, geometryView: source => geometryPackets.get(source)?.view,
       geometrySafe: capturedVertices => [...geometryPackets.values()].every(packet => packet.safe(capturedVertices)),
       deformationSafe: () => [...skeletonPackets.values()].every(packet => packet.safe()) &&
         [...morphInputs.keys()].every(texture => isOrdinaryPassMorphTexture(three, texture)),

@@ -1101,7 +1101,7 @@ export async function createGpuThreeScene(device,scene,{
     // Admission only reads selectors. A live execution view mirrors exactly
     // these public fields and need not be installed for every culled object.
     const fixed=fixedGeometry(object),view=fixed?.geometry??passMaterialFrame?.instanceFrame?.geometryView?.(g)??g;
-    const groups=fixed?.groups??view?.groups;
+    const groups=fixed?.groups??passMaterialFrame?.instanceFrame?.projectedGroups?.get(object)??view?.groups;
     // Captured effect passes retain the source morph-atlas generation and bone
     // palette. ShaderLib consumes those accepted inputs directly; rebuilding
     // deformation from later CPU attributes would lose source upload history.
@@ -3474,7 +3474,7 @@ export async function createGpuThreeScene(device,scene,{
             }
         const selectedMaterial=sourceMaterial(object)??(shadowPass&&frameStagingPlan?.synthesized
           ?passMaterialFrame?.instanceFrame?.staging?.offCamera.get(object):null);
-        if(Array.isArray(selectedMaterial))for(const group of fixed?.groups??source.groups)push(selectedMaterial[group.materialIndex],group);
+        if(Array.isArray(selectedMaterial))for(const group of fixed?.groups??passMaterialFrame?.instanceFrame?.projectedGroups?.get(object)??source.groups)push(selectedMaterial[group.materialIndex],group);
         else push(selectedMaterial,null);
       }
       let visited=0;

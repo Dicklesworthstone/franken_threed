@@ -310,6 +310,18 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     }
     return true;
   };
+  function selectMaterials(object) {
+    const material = data(object, 'material'), previous = objects.get(object);
+    if (material === previous) return true;
+    if (material === accessor || material === undefined) return false;
+    const selected = Array.isArray(material) ? selectorArray(material, maxMaterials) : material;
+    if (Array.isArray(material) && !selected) return false;
+    if (previous !== undefined) values -= 1 + (Array.isArray(previous) ? previous.length : 1);
+    claim(1 + (Array.isArray(selected) ? selected.length : 1));
+    objects.set(object, selected);
+    for (const source of Array.isArray(selected) ? selected : [selected]) if (!captureMaterial(source)) return false;
+    return true;
+  }
   // ArrayCamera callbacks and custom camera children retain their established
   // per-view projection order. Callback-free ordinary cameras may be captured
   // independently of these live material objects.
@@ -331,14 +343,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     }
     for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
     if (!ordinaryGeometry(data(object, 'geometry'))) return null;
-    const material = data(object, 'material');
-    if (material === accessor) return null;
-    if (material === undefined) continue;
-    const selected = Array.isArray(material) ? selectorArray(material, maxMaterials) : material;
-    if (Array.isArray(material) && !selected) return null;
-    claim(1 + (Array.isArray(selected) ? selected.length : 1));
-    objects.set(object, selected);
-    for (const source of Array.isArray(selected) ? selected : [selected]) if (!captureMaterial(source)) return null;
+    if (!selectMaterials(object)) return null;
   }
   if (allowDeformations) for (const [object, selected] of objects) {
     const skinned = data(object, 'isSkinnedMesh') === true;
@@ -420,16 +425,22 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
     claim(lods.size);
     for (const lod of lods) claim(data(lod, 'levels').length * 3);
   }
+  // WebGLObjects updates vertices before projectObject reads object.material.
+  // A shared array can change again before the next mesh enters the list.
+  const projectMaterials = vertexUploads && (object => {
+    if (!selectMaterials(object)) fail('MATERIAL', 'Vertex uploads require ordinary material selections');
+    return objects.get(object);
+  });
   // A vertex upload can change colors and other uniforms before the first
   // draw. Recopy only after an actual callback, using a fresh alias table.
   const afterVertexUpload = vertexUploads && (() => {
-    const before = values, copy = makeValueCopier(three, claim);
+    const copy = makeValueCopier(three, claim);
     values -= materialValues;
     for (const [material, snapshot] of materials) if (material !== snapshot)
       copyMaterialState(material, materials, claim, copy);
-    return Math.max(0, values - before);
+    return Math.max(0, values - selection.values);
   });
-  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, vertexUploads, afterVertexUpload, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
+  selection = objects.size || allowEmpty ? {materials, objects, values, cameraSafe, vertexUploads, projectMaterials, afterVertexUpload, excludedObjects, excludedRoots, instances, overrideMaterial, allowDeformations,
     lods: allowLod ? lods : null, lodUpdate: lodSource?.update} : null;
   return selection;
 }

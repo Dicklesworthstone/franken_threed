@@ -69,14 +69,26 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     if (!dataOnly(range) || !integer(start) || count !== Infinity && !integer(count)) fail('Invalid queued geometry draw range');
     return {start, count};
   }
+  function groupInputs(source, maxValues) {
+    const groups = data(source, 'groups');
+    if (!Array.isArray(groups) || Object.getPrototypeOf(groups) !== Array.prototype || !dataOnly(groups))
+      fail('Queued geometry requires ordinary selectors');
+    if (groups.length * 3 > maxValues) fail('Pending geometry selector capacity exceeded');
+    return groups;
+  }
+  function groupRange(group, materialIndex = data(group, 'materialIndex')) {
+    const start = data(group, 'start'), count = data(group, 'count');
+    if (!dataOnly(group) || !integer(start) || count !== Infinity && !integer(count) || !integer(materialIndex))
+      fail('Invalid queued geometry group');
+    return {start, count, materialIndex};
+  }
   function inspect(source, maxValues, vertexUploads) {
     if (!(source instanceof three.BufferGeometry) || !dataOnly(source) ||
         data(source, 'addEventListener') !== three.EventDispatcher.prototype.addEventListener ||
         data(source, 'removeEventListener') !== three.EventDispatcher.prototype.removeEventListener)
       fail('Queued geometry requires ordinary resource lifecycle methods');
-    const attributes = data(source, 'attributes'), morphs = data(source, 'morphAttributes'), groups = data(source, 'groups');
-    if (!dataOnly(attributes) || !Array.isArray(groups) || Object.getPrototypeOf(groups) !== Array.prototype ||
-        !dataOnly(groups) || !dataOnly(morphs)) fail('Queued geometry requires ordinary selectors');
+    const attributes = data(source, 'attributes'), morphs = data(source, 'morphAttributes'), groups = groupInputs(source, maxValues);
+    if (!dataOnly(attributes) || !dataOnly(morphs)) fail('Queued geometry requires ordinary selectors');
     const morphAttributes = {}, morphEntries = [];
     for (const [name, list] of Object.entries(morphs)) {
       if (!Array.isArray(list) || Object.getPrototypeOf(list) !== Array.prototype || !dataOnly(list))
@@ -93,12 +105,8 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
     const selected = Object.entries(attributes).map(([name, value]) => [name, attribute(value, vertexUploads)]);
     const index = data(source, 'index') == null ? null : attribute(data(source, 'index'));
     const range = drawRange(source);
-    const selectedGroups = groups.map(group => {
-      if (!dataOnly(group) || !integer(data(group, 'start')) ||
-          data(group, 'count') !== Infinity && !integer(data(group, 'count')) || !integer(data(group, 'materialIndex')))
-        fail('Invalid queued geometry group');
-      return {start: data(group, 'start'), count: data(group, 'count'), materialIndex: data(group, 'materialIndex')};
-    });
+    const selectedGroups = [];
+    for (let i = 0; i < groups.length; i++) selectedGroups.push(groupRange(groups[i]));
     const all = [...selected.map(([, entry]) => entry), ...(index ? [index] : [])];
     const morphCount = (morphAttributes.position ?? morphAttributes.normal ?? morphAttributes.color)?.length ?? 0;
     const morphStride = morphAttributes.color ? 3 : morphAttributes.normal ? 2 : morphAttributes.position ? 1 : 0;
@@ -336,7 +344,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       },
     };
   }
-  return {inspect, validate, capture, captureVertex, captureVertices, drawRange, edgePlan, wireframeGeometry,
+  return {inspect, validate, capture, captureVertex, captureVertices, drawRange, groupInputs, groupRange, edgePlan, wireframeGeometry,
     live(source, previous) {
       const state = sources.get(source)?.state;
       if (!state || state.closed) return source;
