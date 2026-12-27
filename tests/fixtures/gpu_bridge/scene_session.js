@@ -131,7 +131,6 @@ export class WebGpuSceneSession {
           validatePacket(packet);
           await waitFor(this.submitPacket(packet, token), token.signal);
           this.check(token);
-          this.submittedFrames++;
         }
         return this.snapshot();
       } catch (error) {
@@ -196,10 +195,15 @@ export class WebGpuSceneSession {
         const disposal = this.dispose(previous);
         // GPU completion, unlike executePacket's validation receipt, permits
         // destruction of the preceding scene's resident buffers and textures.
-        const completion = this.host.device?.queue.onSubmittedWorkDone();
-        if (completion) await waitFor(completion, token.signal);
+        const device = this.host.device;
+        try {
+          if (device) await waitFor(device.queue.onSubmittedWorkDone(), token.signal);
+        } finally {
+          // A failed fence ends credits, but only success permits retirement.
+          // A superseded wait leaves the drain to the replacing generation.
+          if (!token.signal.aborted) this.endFrameCredits(device);
+        }
         this.check(token);
-        this.inFlight.clear();
         this.clearResidency();
         await waitFor(disposal, token.signal);
         this.check(token);
@@ -236,7 +240,6 @@ export class WebGpuSceneSession {
         this.check(token);
         this.scene = candidate;
         candidate = null;
-        this.submittedFrames++;
         this.state = "ready";
         this.emit();
         return this.snapshot();
@@ -258,12 +261,27 @@ export class WebGpuSceneSession {
     }
   }
 
+  endFrameCredits(device) {
+    for (const pending of this.inFlight) {
+      if (pending.device === device) this.inFlight.delete(pending);
+    }
+  }
+
   submitPacket(packet, token) {
     const device = this.host.device;
     return this.host.executePacket(packet, this.context, () => {
+      // The queue accepted this work even if validation later fails or a
+      // replacement scene cancels publication of the result.
+      this.submittedFrames++;
       // Capture the queue high-water mark at actual submission, before awaiting
       // the host's validation receipt. Validation does not release GPU credit.
-      const completion = device.queue.onSubmittedWorkDone();
+      let completion;
+      try {
+        completion = device.queue.onSubmittedWorkDone();
+      } catch (error) {
+        this.endFrameCredits(device);
+        throw error;
+      }
       const frame = { device, completion: null };
       this.inFlight.add(frame);
       frame.completion = Promise.resolve(completion).then(
@@ -279,9 +297,7 @@ export class WebGpuSceneSession {
           if (!this.inFlight.has(frame)) return;
           // A failed queue acknowledgement terminates its outstanding credits;
           // it does not count those frames as successfully completed.
-          for (const pending of this.inFlight) {
-            if (pending.device === device) this.inFlight.delete(pending);
-          }
+          this.endFrameCredits(device);
           this.failCurrent(token, error);
           throw error;
         },
@@ -329,7 +345,10 @@ export class WebGpuSceneSession {
     for (const value of this.host.textures?.values() ?? []) resources.add(value.texture ?? value);
     for (const resource of resources) {
       try {
-        resource.destroy?.();
+        // A queue acknowledgement can precede the caller's mapped read.
+        // Let the bridge keep that allocation until its final pin is gone.
+        if (this.host.retireResource) this.host.retireResource(resource);
+        else resource.destroy?.();
       } catch (error) {
         this.report(error);
       }

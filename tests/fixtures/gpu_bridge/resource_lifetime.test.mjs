@@ -301,6 +301,33 @@ test("replacing a cached bundle releases only its previous buffer pins", async (
   assert.equal(old.destroys, 1); assert.equal(current.destroys, 0);
 });
 
+test("scene resize retires an aliased readback after unmap without touching its replacement", async () => {
+  const { WebGpuSceneSession } = await import(dataUrl(await readFile(new URL("./scene_session.js", import.meta.url), "utf8")));
+  const f = fixture(), gate = deferred();
+  const canvas = { width: 64, height: 64, getContext: () => ({ configure() {}, unconfigure() {} }) };
+  f.host.capabilityRecord = { preferredCanvasFormat: "bgra8unorm" };
+  const session = new WebGpuSceneSession({ host: f.host, canvas });
+  await session.load(() => ({ packet: packet([buffer(20, 16, 9)]) }));
+  const old = f.host.buffers.get(20);
+  old.data.fill(37);
+  f.host.buffers.set(21, old);
+  await f.host.executePacket(packet([release(0, 21)]));
+  f.mappings.push(gate.promise);
+  const reading = f.host.readbackBuffer(20, 16);
+  await complete(f);
+  await session.resize(128, 128);
+  const current = f.host.buffers.get(20);
+  assert.notEqual(current, old);
+  assert.equal(old.destroys, 0);
+  gate.resolve();
+  assert.deepEqual([...await reading], Array(16).fill(37));
+  await complete(f);
+  assert.equal(old.destroys, 1);
+  assert.equal(current.destroys, 0);
+  assert.equal(f.host.retiringResources.size, 0);
+  await session.close();
+});
+
 for (const rejectMap of [false, true]) {
   test("readback lease survives ID release until mapping " + (rejectMap ? "fails" : "completes"), async () => {
     const f = fixture(), map = deferred();

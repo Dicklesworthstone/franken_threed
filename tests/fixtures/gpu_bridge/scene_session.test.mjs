@@ -178,6 +178,8 @@ test("load captures completion at submission instead of after its validation rec
   f.host.submitGate = validation;
   const loading = f.session.load(() => ({ packet: packet(1), frame: () => packet(++calls + 1) }));
   await until(() => submissions(f).length === 1);
+  assert.equal(f.session.snapshot().submittedFrames, 1);
+  assert.equal(f.session.state, "loading", "Submission alone cannot publish the scene");
   f.host.queueGate = null;
   validation.resolve();
   await loading;
@@ -187,6 +189,26 @@ test("load captures completion at submission instead of after its validation rec
   gpu.resolve();
   await rendering;
   assert.equal(calls, 1);
+  await f.session.close();
+});
+
+test("replacing a submitted load cancels publication without erasing the queue effect", async () => {
+  const f = fixture(), validation = deferred();
+  let releases = 0;
+  f.host.submitGate = validation;
+  const loading = f.session.load(() => ({ packet: packet(1), dispose() { releases++; } }));
+  const rejected = aborts(loading);
+  await until(() => submissions(f).length === 1);
+  f.host.submitGate = null;
+  const next = await f.session.load(() => ({ packet: packet(2) }));
+  await rejected;
+  assert.equal(next.submittedFrames, 2);
+  assert.equal(next.state, "ready");
+  assert.equal(releases, 1);
+  validation.resolve();
+  await tick();
+  assert.equal(f.session.snapshot().submittedFrames, 2);
+  assert.deepEqual(submissions(f), [1, 2]);
   await f.session.close();
 });
 
@@ -291,6 +313,42 @@ test("a failed queue acknowledgement terminates every outstanding credit on that
   await f.session.close();
 });
 
+for (const stage of ["submission", "replacement"]) {
+  test(`a failed ${stage} fence ends earlier credits without releasing residency or replaying source`, async () => {
+    const f = fixture({ maxFramesInFlight: 2 }), early = deferred(), recovery = deferred();
+    let frames = 0, builds = 0, retired = 0;
+    f.host.queueGate = early;
+    await f.session.load(() => {
+      builds++;
+      return { packet: packet(1), frame: () => packet(++frames + 1) };
+    });
+    f.host.buffers.set(1, { destroy() { retired++; } });
+    const queue = f.host.device.queue;
+    queue.onSubmittedWorkDone = () => {
+      if (stage === "submission") throw new Error("fence unavailable");
+      return Promise.reject(new Error("fence unavailable"));
+    };
+    await assert.rejects(stage === "submission" ? f.session.render() : f.session.reload(), /fence unavailable/);
+    assert.equal(f.session.state, "failed");
+    assert.equal(f.session.snapshot().framesInFlight, 0);
+    assert.equal(f.session.snapshot().submittedFrames, stage === "submission" ? 2 : 1);
+    assert.equal(frames, stage === "submission" ? 1 : 0);
+    queue.onSubmittedWorkDone = () => recovery.promise;
+    const reload = f.session.reload();
+    early.reject(new Error("late prior failure"));
+    await tick();
+    assert.equal(f.errors.length, 1);
+    assert.equal(retired, 0);
+    assert.equal(builds, 1);
+    recovery.resolve();
+    await reload;
+    assert.equal(retired, 1);
+    assert.equal(builds, 2);
+    assert.deepEqual(submissions(f), stage === "submission" ? [1, 2, 1] : [1, 1]);
+    await f.session.close();
+  });
+}
+
 test("failed validation stops queued callbacks and replacement still waits for submitted GPU work", async () => {
   const f = fixture(), gpu = deferred(), validation = deferred();
   let frames = 0, builds = 0;
@@ -305,6 +363,7 @@ test("failed validation stops queued callbacks and replacement still waits for s
   await until(() => submissions(f).length === 2);
   validation.reject(new Error("validation failed"));
   await failures;
+  assert.equal(f.session.snapshot().submittedFrames, 2);
   assert.equal(frames, 1);
   assert.equal(f.session.state, "failed");
   f.host.submitGate = null;
@@ -316,6 +375,7 @@ test("failed validation stops queued callbacks and replacement still waits for s
   assert.equal(builds, 2);
   assert.equal(frames, 1);
   assert.deepEqual(submissions(f), [1, 2, 1]);
+  assert.equal(f.session.snapshot().submittedFrames, 3);
   await f.session.close();
 });
 
@@ -461,6 +521,7 @@ test("close cancels a pending device request and destroys its late result", asyn
   assert.equal(f.host.device, null);
   assert.ok(f.log.some((e) => e[0] === "device-destroy"));
   assert.deepEqual(submissions(f), []);
+  assert.equal(f.session.snapshot().submittedFrames, 0);
   assert.throws(() => f.session.reload(), /closed/);
 });
 

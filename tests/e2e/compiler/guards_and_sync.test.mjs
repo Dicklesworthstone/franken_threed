@@ -56,8 +56,8 @@ async function compile(specialize) {
 }
 
 // The same probe runs in Node and in each real browser. One page holds nine
-// operation words and 1,169 rows of seven doubles. A failed second packet must
-// resume at that boundary, even if the source later throws.
+// operation words and 1,169 rows of seven doubles. An effect on the second
+// row of packet two keeps the next 32 rows in source, including any throw.
 async function exercise(reference, candidate) {
   const rows = Math.floor((65536 - 9 * 8) / (7 * 8)), n = rows * 2 + 4;
   async function run(api, mode) {
@@ -195,9 +195,10 @@ test('12a.4 / 12a.8 guarded H1 packets preserve source effects, throws and micro
   for (const [owner, {results, split, rows, n}] of Object.entries(reports)) {
     for (const [name, {trace, expected, stats}] of Object.entries(results)) {
       assert.deepEqual(trace, expected, owner + ' ' + name);
-      const packets = name === 'clean' || name === 'axes' ? 3 : name === 'method' ? 0 : 1;
+      const resumed = name === 'callback' || name === 'proxy';
+      const packets = name === 'clean' || name === 'axes' ? 3 : name === 'method' ? 0 : resumed ? 2 : 1;
       assert.equal(stats.wasmCalls, packets, JSON.stringify({owner, name, stats}));
-      assert.equal(stats.objects, packets === 3 ? n : packets * rows);
+      assert.equal(stats.objects, packets === 3 ? n : resumed ? n - 32 : packets * rows);
       assert.equal(stats.fallbackCalls, Number(packets !== 3));
       assert.equal(stats.rustWasmCalls ?? 0, owner === 'rust' ? packets : 0);
     }

@@ -588,7 +588,9 @@ function buildHarnessScript(mode) {
         if (!stats) return;
         const read = ({wasmCalls, rustWasmCalls, fallbackCalls}) => ({wasmCalls, rustWasmCalls, fallbackCalls});
         return {grid: read(stats), batch: read(stats.ballLoops),
-          reused: stats.rustGridReuses, direct: stats.ballLoops.rustDirectPublications,
+          reused: stats.rustGridReuses, freshResets: stats.ballLoops.rustFreshResets,
+          fusedResetBytes: stats.ballLoops.fusedResetBytes,
+          direct: stats.ballLoops.rustDirectPublications,
           directMeshes: stats.rustDirectMeshes};
       };
       const beforeExports = publications();
@@ -1345,10 +1347,14 @@ try {
       assert.equal(now.fallbackCalls, prior.fallbackCalls, control + ' ' + stage);
     }
     const batches = publications.batch.wasmCalls - previousCalls.batch.wasmCalls;
-    if (exported('f3d_marching_cubes_begin_step'))
+    if (exported('f3d_marching_cubes_begin_step')) {
       assert.equal(publications.reused - previousCalls.reused, batches, control + ' grid reuse');
-    if (exported('f3d_marching_cubes_begin_step_into'))
+      assert.equal(publications.freshResets - previousCalls.freshResets, batches, control + ' in-place reset reuse');
+    }
+    if (exported('f3d_marching_cubes_begin_step_into')) {
       assert.equal(publications.direct - previousCalls.direct, batches, control + ' direct publication');
+      assert.ok(publications.fusedResetBytes > previousCalls.fusedResetBytes, control + ' field reset fusion');
+    }
     if (exported('marchingcubesstep_publish_mesh'))
       assert.equal(publications.directMeshes - previousCalls.directMeshes, batches, control + ' direct mesh');
     previousCalls = publications;
