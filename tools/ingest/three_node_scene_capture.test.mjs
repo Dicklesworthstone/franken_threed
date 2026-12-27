@@ -184,6 +184,22 @@ test('ordinary scenes do not create a node compiler or change the source camera'
   assert.equal(f.capture({getPrograms() { assert.fail('unexpected native compiler'); }}), null);
   assert.equal(f.camera.coordinateSystem, THREE.WebGLCoordinateSystem); assert.equal(f.frame.frameId, 7);
 });
+test('native admission sees interleaved storage adopted by a fixed draw after a history-free capture', t => {
+  const f = rig(t), first = f.mesh();
+  const frame = f.capture();
+  assert.ok(frame.bindings.length);
+  frame.release?.();
+  f.scene.remove(first);
+  const fixed = f.mesh(new THREE.MeshBasicMaterial());
+  const data = new THREE.InterleavedBuffer(fixed.geometry.attributes.position.array, 3);
+  fixed.geometry.setAttribute('position', new THREE.InterleavedBufferAttribute(data, 3, 0));
+  assert.equal(f.capture(), null);
+  f.scene.remove(fixed);
+  const next = f.mesh();
+  next.geometry.setAttribute('position', new THREE.InterleavedBufferAttribute(data, 3, 0));
+  next.onBeforeRender = () => assert.fail('the conflicting draw must fail before callbacks');
+  assert.throws(() => f.capture(), /Object callbacks require native upload history/);
+});
 test('inactive area lights preserve fixed ArrayCamera routing and their captured selection', t => {
   for (const inactive of ['ancestor', 'layer', 'disabled']) {
     const f = rig(t), light = new THREE.RectAreaLight(), object = f.mesh(new THREE.MeshStandardMaterial());

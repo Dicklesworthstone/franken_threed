@@ -529,12 +529,18 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const hookCandidates = activeObjects.filter(object => !excludedObjects.has(object) &&
       object !== backgroundMesh && object.isLineLoop !== true &&
       (object.isMesh || object.isSprite || object.isPoints || object.isLine));
+  // A renderer that has never used the other owner cannot have an alias
+  // there. Recheck the registry on each use as scene callbacks can add one.
+  const sharesAttributes = (object, registry) => {
+    const history = registry.get(renderer);
+    return history !== undefined && attributeOwners(object).some(owner => history.has(owner));
+  };
   const nativeHookScene = sceneHooks || !!customRenderObject || hookSceneHistory.get(renderer)?.has(root) === true ||
     hookCandidates.some(object => objectHooks(object) ||
       (Array.isArray(object.material) ? object.material : [object.material]).some(material => hasThreeCustomProgramCacheKey(three, material)) ||
-      attributeOwners(object).some(owner => hookAttributeHistory.get(renderer)?.has(owner))) ||
+      sharesAttributes(object, hookAttributeHistory)) ||
     hasThreeCustomProgramCacheKey(three, overrideMaterial);
-  if (nativeHookScene && hookCandidates.some(object => attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner))))
+  if (nativeHookScene && hookCandidates.some(object => sharesAttributes(object, fixedAttributeHistory)))
     fail('HOOK', 'Object callbacks require native upload history; install them before the geometry attributes reach a fixed owner');
   if (nativeHookScene && renderer) {
     let scenes = hookSceneHistory.get(renderer);
@@ -552,6 +558,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const geometry = object.geometry;
     if (!(geometry instanceof three.BufferGeometry) || !Array.isArray(geometry.groups) || geometry.groups.length > maxDraws)
       fail('GEOMETRY', 'Native node meshes require bounded source BufferGeometry groups');
+    if (!nativeHookScene && (!nativeCompanionScene || !fixedAttributeHistory.has(renderer))) return geometry;
     const owners = new Set(Object.values(geometry.attributes).map(attribute => attribute.isInterleavedBufferAttribute ? attribute.data : attribute));
     if (geometry.index) owners.add(geometry.index);
     if (object.isInstancedMesh) {
@@ -620,7 +627,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     hookCandidates.every(object => nativeDeformationProfile(object) &&
       (!object.isInstancedMesh || object.instanceMatrix?.count > 0 &&
         (object.instanceColor == null || object.instanceColor.count > 0)) &&
-      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)));
+      !sharesAttributes(object, fixedAttributeHistory));
   const nativeSelection = (object, effective) => bundleMembers.has(object) ||
     object.geometry?.isInstancedBufferGeometry === true || object.isBatchedMesh === true ||
     // An ordinary Mesh can repeat its vertices without an instance matrix.
@@ -635,7 +642,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     object.isInstancedMesh === true && object.instanceMatrix?.count > 0 &&
       (object.instanceColor == null || object.instanceColor.count > 0) &&
       !visualMotion(object, effective) &&
-      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
+      !sharesAttributes(object, fixedAttributeHistory) ||
     // Source skinning palettes and cached morph textures must also own their
     // first draw. Later node companions reuse their uploaded base attributes
     // and source pose updates instead of migrating a generated fixed stream.
@@ -644,7 +651,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     (object.isSkinnedMesh === true || object.geometry?.morphAttributes?.position?.length > 0) &&
       nativeDeformationProfile(object) &&
       !visualMotion(object, effective) &&
-      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
+      !sharesAttributes(object, fixedAttributeHistory) ||
     // Mesh billboards and point materials need the source primitive builder.
     (object.isMesh === true || object.isSprite === true) && effective.some(material =>
       object.isMesh === true && (material?.isSpriteMaterial === true || material?.isSpriteNodeMaterial === true) ||
@@ -662,7 +669,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       attribute instanceof three.Float16BufferAttribute && attribute.constructor === three.Float16BufferAttribute &&
       attribute.isFloat16BufferAttribute === true && attribute.normalized === false && [2, 4].includes(attribute.itemSize) &&
       [Uint16Array, Uint32Array].includes(attribute.array?.constructor)) &&
-      !attributeOwners(object).some(owner => fixedAttributeHistory.get(renderer)?.has(owner)) ||
+      !sharesAttributes(object, fixedAttributeHistory) ||
     effective.some(nativeMaterial);
   // Native node updates can change ordinary companions before or after their
   // source draw. Capture the whole list through the existing ordered owner;
@@ -1479,7 +1486,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return prepared;
   };
   const frameContext = {...context, ...frameStamp, validateAttributeOwners: owners => {
-    if (owners.some(owner => fixedAttributeHistory.get(renderer)?.has(owner)))
+    const history = fixedAttributeHistory.get(renderer);
+    if (history && owners.some(owner => history.has(owner)))
       fail('CHANGED', 'Public node attributes cannot migrate an uncaptured fixed upload history');
   }};
   const textureUses = [], storageUses = [], vertexStorageUses = [], bundleGeometries = [], deferredHookBindings = [];
