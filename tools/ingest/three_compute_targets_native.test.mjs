@@ -40,7 +40,7 @@ async function rig(three = THREE, options = {}) {
     ['./gpu_target_transfer.mjs', synthetic({inspectGpuTargetWrite: missing, gpuTargetWriteData: missing, inspectGpuTargetCopy: missing, gpuTargetCopyOverlaps: missing})],
     ['./gpu_depth_transfer.mjs', synthetic({inspectGpuDepthCopy: missing, submitGpuDepthCopy: missing})],
   ]);
-  for (const name of ['gpu_device_loss', 'gpu_render_target', 'three_depth_textures', 'three_render_targets', 'three_compute_targets'])
+  for (const name of ['gpu_device_loss', 'gpu_canvas', 'gpu_render_target', 'three_depth_textures', 'three_render_targets', 'three_compute_targets'])
     modules.set(`./${name}.mjs`, new vm.SourceTextModule(await readFile(new URL(`./${name}.mjs`, import.meta.url), 'utf8'), {context}));
   const link = name => { assert.ok(modules.has(name), name); return modules.get(name); };
   for (const module of modules.values()) if (module.status === 'unlinked') await module.link(link);

@@ -186,6 +186,7 @@ function motionPair(api,count){
 test('H5 translation keeps its diagonal prefix during a tint and leaves final scratch to source',async()=>{
   const result=specializeInstancedMatrixLoops(dynamicPage,{runtimeModule:'./runtime.mjs'});
   assert.equal(result.report?.loops[0].mode,'translation');
+  assert.equal(result.report.loops[0].fallback,'original-loop-from-first-unpublished-index');
   assert.equal(result.report.loops[0].retainedTint,'distance');
   const api=await motionApi();
   const [a,b]=motionPair(api,10000),matrix=a.dummy.matrix,storage=a.mesh.instanceMatrix.array;
@@ -196,6 +197,41 @@ test('H5 translation keeps its diagonal prefix during a tint and leaves final sc
     assert.equal(a.dummy.matrix,matrix);assert.equal(a.mesh.instanceMatrix.array,storage);
   }
   assert.equal(stats().instances,4*9999);assert.equal(stats().wasmCalls,4);assert.equal(stats().fallbackCalls,0);
+});
+
+test('H5 resumes around sparse non-diagonal rows and rereads seeds, tint and count after source effects',async()=>{
+  const api=await motionApi();
+  for(const [mode,instances] of Object.entries({rotate:1021,seed:897,tint:897,throw:383,dense:383,
+    reenter:897+2*255,shrink:383,replace:897,early:867})){
+    const [a,b]=motionPair(api,1024),traces=[];
+    for(const f of [a,b]){
+      const trace=[],rows=f.mesh.instanceMatrix.array;
+      traces.push(trace);f.animation.t=.7;
+      if(mode==='rotate'||mode==='dense'){
+        for(let i=384;i<1024;i+=mode==='dense'?1:1024)rows[i*16+1]=.125;
+      }else{
+        const array=mode==='tint'?f.bases:f.seeds,index=mode==='early'?0:384,value=array[index];
+        Object.defineProperty(array,index,{get(){
+          trace.push([f.dummy.matrixWorldNeedsUpdate,f.dummy.matrix.toArray(),f.color.toArray(),
+            rows[383*16+13],rows[384*16+13],rows[385*16+13]]);
+          if(mode==='throw')throw Error('at 384');
+          if(mode==='reenter'){f.mesh.count=256;f.run(.3);}
+          if(mode==='replace')f.mesh.instanceMatrix.array=rows.slice();
+          f.mesh.count=mode==='shrink'?64:900;f.seeds[778]=-3;f.bases[821]=0x109982;
+          f.animation.t=.4;
+          return value;
+        }});
+      }
+      if(mode==='throw')assert.throws(()=>f.run(.75),/at 384/);
+      else f.run(.75);
+    }
+    assert.deepEqual(traces[0],traces[1],mode);
+    if(mode==='reenter')assert.equal(traces[0].length,2,'H5 reads the same seed on both sides of the multiplication');
+    assert.deepEqual(a.state(),b.state(),mode);
+    const stats=api.diagnostics(a.mesh);
+    assert.equal(stats.instances,instances,mode);
+    assert.ok(stats.fallbackCalls<=1+Math.ceil((1024-384)/32),mode);
+  }
 });
 
 test('distance tint uses unrounded coordinates and reads the live palette on every call',async()=>{

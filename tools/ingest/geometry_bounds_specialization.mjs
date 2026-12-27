@@ -115,10 +115,13 @@ export function specializeGeometryBounds(source,{runtimeModule,objectsModule,vec
       const seek=fresh(source,'ray_misses'),factory=fresh(source,'create_ray_misses');
       headers.push('import {createInstanceRayScan as '+factory+'} from '+JSON.stringify(runtimeModule)+';var '+seek+';');
       tails.push(seek+'='+factory+'(InstancedMesh,Mesh,Matrix4,Sphere,Vector3,Ray,'+scratch.join(',')+','+limit+');');
-      // The first iteration handles lazy geometry bounds and matrix dispatch.
-      // Snapshot only after its callbacks. Never revisit the prefix on a hit.
-      const args=['this',invoke.arguments[0].name,multiply.arguments[0].name,instances.test.right.name];
-      edits.push({start,end:start,text:'\nif('+index+'===1) '+index+'+=('+seek+'?.('+args.join(',')+')??0);\n'});
+      // Keep the cursor local to this raycast, including through reentry
+      // from intersects.push. Row zero handles lazy bounds and dispatch.
+      const next=fresh(source,'ray_next'),run=fresh(source,'ray_run');
+      const args=['this',invoke.arguments[0].name,multiply.arguments[0].name,instances.test.right.name,index];
+      edits.push({start:instances.init.end,end:instances.init.end,text:','+next+'=1'},
+        {start,end:start,text:'\nif('+index+'==='+next+'){const '+run+'='+seek+'?.('+args.join(',')+');'+
+          'if('+run+'){'+index+'+='+run+'.skipped;'+next+'='+run+'.next;}}\n'});
       report.compiledMethods.push('InstancedMesh.raycast');
     }
   }

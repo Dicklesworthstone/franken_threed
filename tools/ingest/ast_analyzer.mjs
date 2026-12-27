@@ -11,7 +11,7 @@ import { IngestionParseError } from "./types.mjs";
 import { verifiedInspectorExtensionImports } from "./inspector_extension_imports.mjs";
 import { numericLoopScopeBindings } from "./numeric_loop_islands.mjs";
 import { eulerUpdateCandidate, EULER_FALLBACK } from "./euler_update_specialization.mjs";
-import { instancedMatrixCandidate, INSTANCE_FALLBACK } from "./instanced_matrix_update_specialization.mjs";
+import { instancedMatrixCandidate, instancedMatrixFallback } from "./instanced_matrix_update_specialization.mjs";
 
 /**
  * @typedef {Object} SourceLocationPoint
@@ -3624,7 +3624,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
       ...(matrix ? {mode: matrix.mode} : {}),
       line: start.line, column: start.column, start: start.offset, end: end.offset,
       inputs: candidate.captures.concat(candidate.tint ?? []).filter(name => name !== null), writes,
-      fallback: euler ? EULER_FALLBACK : INSTANCE_FALLBACK,
+      fallback: euler ? EULER_FALLBACK : instancedMatrixFallback(matrix.mode),
     });
   }
   walk.ancestor(ast, {

@@ -265,9 +265,9 @@ export function createInstanceSphereScan(Mesh,Matrix,Sphere,Vector,matrix,temp,p
   };
 }
 
-/** Only the rows between the first source visit and the last definite
- * sphere miss may be elided. The source owns the entire suffix, including
- * all possible hits, material/geometry access and user intersection writes. */
+/** Each scan retains the last definite miss for scratch materialization.
+ * The source owns all possible hits, geometry access and intersection writes.
+ * A later scan must recheck the live inputs after those effects. */
 export function createInstanceRayScan(Instanced,Mesh,Matrix,Sphere,Vector,Ray,
   local,world,single,hits,tempRay,tempSphere,point,limit) {
   const instanced=instanceClass(Instanced,['getMatrixAt']),mesh=instanceClass(Mesh,['raycast']);
@@ -278,7 +278,7 @@ export function createInstanceRayScan(Instanced,Mesh,Matrix,Sphere,Vector,Ray,
   const host=globalThis,math=data(host,'Math'),max=data(math,'max'),sqrt=data(math,'sqrt');
   const native=isNumericIntrinsic(max,'max') && isNumericIntrinsic(sqrt,'sqrt');
   const query=new F64(27);
-  return (owner,caster,parent,count)=>{
+  return (owner,caster,parent,count,first)=>{
     if(!rayPrefix || !integer(count) || count<3 || count>limit || !native ||
       !isNumericObject(owner) || !isNumericObject(caster) || !matrixNumericPlatformIntact() ||
       data(host,'Math')!==math || data(math,'max')!==max || data(math,'sqrt')!==sqrt)return 0;
@@ -308,18 +308,27 @@ export function createInstanceRayScan(Instanced,Mesh,Matrix,Sphere,Vector,Ray,
         }
       }
       if(!vector(vectors))return 0;
-      const rows=numericArrayWindow(data(attribute,'array'),'f32[]',16,count*16);
+      // Preserve the single call for an all-miss query. After a possible
+      // hit, visit disjoint windows starting at a block of 64 matrices
+      // (4 KiB) or the progress so far. Doubling bounds the number of calls
+      // even on dense hits. No row crosses into Wasm more than twice.
+      const block=64,boundary=first+(first<block?block:first);
+      const end=first===1||boundary>count?count:boundary;
+      const rows=numericArrayWindow(data(attribute,'array'),'f32[]',first*16,end*16);
       for(let i=0;i<16;i++)query[i]=base[i];
       const [center,origin,direction]=vectors;
       query.set([center.x,center.y,center.z,radius,origin.x,origin.y,origin.z,
         direction.x,direction.y,direction.z,near],16);
       const skipped=rayPrefix(rows,query);
-      if(!integer(skipped) || skipped<1 || skipped>=count-1)return 0;
+      if(!integer(skipped) || skipped<0 || skipped>=end-first)return 0;
       let stats=get(statistics,owner);
       if(!stats){stats={wasmCalls:0,rustInstances:0,fallbackCalls:0,lastFailure:null};set(statistics,owner,stats);}
       stats.rustRayMisses=(stats.rustRayMisses??0)+skipped;
       stats.wasmCalls++;
-      return skipped;
+      // Leave both the materializing miss and the possible hit in JS.
+      // A zero prefix can also mean the first tested row was a hit.
+      const next=first===1?first+skipped+2:end;
+      return {skipped,next:count-next>=block?next:count};
     }catch{return 0;}
   };
 }

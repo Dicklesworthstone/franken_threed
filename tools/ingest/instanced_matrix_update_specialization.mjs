@@ -278,6 +278,7 @@ function shape(loop) {
 }
 
 export const INSTANCE_FALLBACK='original-loop-before-publication';
+export const instancedMatrixFallback=mode=>mode==='translation'?'original-loop-from-first-unpublished-index':INSTANCE_FALLBACK;
 export function instancedMatrixCandidate(node,ancestors,bindings,onRefusal) {
   if(ancestors.at(-2)?.type==='LabeledStatement')return null;
   const candidate=shape(node);if(!candidate)return null;
@@ -312,18 +313,21 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
       const artifact=compileNumericKernel('function translate(values,count,factor){for(let i=0;i<count;i++){values[i]='+expression+';}}',
         {parameterTypes:['f64[]','f64','f64'],generalControl:true,allowMath:true,maxMemoryPages,maxIterations,
           sourceName:'instanced translation '+node.loc.start.line});
-      const token=local('translation_'+loops.length),initial=node.init.declarations[0].init;
+      const token=local('translation_'+loops.length),index=node.init.declarations[0].id.name;
       plans.push('var '+token+'={base64:'+JSON.stringify(Buffer.from(artifact.wasm).toString('base64'))+
         ',axis:'+axis+',gate:'+JSON.stringify(gate)+',resolveMath:()=>Math,attempted:false,kernel:null};\n');
       if(gate!==null)controls.add(captures[4]);
       loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},
         mode:candidate.mode,axis:'xyz'[axis],wasmBytes:artifact.wasm.length,retainedMath:artifact.manifest.mathImports??[],
         ...(tint?{retainedTint:'distance'}:{}),sourceTail:1,bytesPerInstance:8});
-      // Only replace the initializer. The final row materializes all source
-      // scratch, including the internal matrices shared by Euler and Matrix4.
-      edits.push({start:node.start,end:initial.end,text:'{let '+inputs+';try{'+inputs+'=['+captures.concat(tint||[]).map((name,i)=>name??(i===3?'0':'null')).join(',')+'];}catch{}\n'+
-        source.slice(node.start,initial.start)+'('+inputs+'?'+translate+'('+token+','+inputs+'):0)'},
-        {start:node.end,end:node.end,text:'}'});
+      // Re-read lexical inputs after a retained row. The cursor belongs to
+      // this loop invocation, including through a reentrant seed getter.
+      const next=local('next_'+loops.length),run=local('run_'+loops.length),start=node.body.start+1;
+      const args=captures.concat(tint||[]).map((name,i)=>name??(i===3?'0':'null')).join(',');
+      edits.push({start:node.init.end,end:node.init.end,text:','+next+'=0'},
+        {start,end:start,text:'\nif('+index+'==='+next+'){let '+inputs+';try{'+inputs+'=['+args+'];}catch{}'+
+          'const '+run+'='+inputs+'&&'+translate+'('+token+','+inputs+','+index+');'+
+          'if('+run+'){'+index+'='+run+'.resume;'+next+'='+run+'.next;}}\n'});
       return;
     }
     loops.push({sourceSpan:{start:node.start,end:node.end,line:node.loc.start.line,column:node.loc.start.column},mode:candidate.mode,reverse:candidate.reverse});
@@ -347,5 +351,5 @@ export function specializeInstancedMatrixLoops(source,{runtimeModule,maxLoops=32
     (plans.length?',tryInstancedTranslation as '+translate+',registerInstancedMatrixData as '+data:'')+
     '} from '+JSON.stringify(runtimeModule)+';\n'+plans.join(''),report:{kind:'source-instanced-matrix-loops',compiledLoops:loops.length,
       sourceDerived:true,accelerationClaim:false,loops:loops.map(loop=>({retainedMath:loop.mode==='euler'?['cos','sin']:[],...loop,
-        ownership:'synchronous-copying-transaction',fallback:INSTANCE_FALLBACK}))}};
+        ownership:'synchronous-copying-transaction',fallback:instancedMatrixFallback(loop.mode)}))}};
 }

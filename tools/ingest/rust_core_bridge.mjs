@@ -24,6 +24,12 @@ export const RUST_CORE_TRANSFORM_BYTES = 48;
 const typedArray = Object.getPrototypeOf(Float64Array.prototype);
 const typedArrayKind = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
 const typedArrayLength = Object.getOwnPropertyDescriptor(typedArray, 'length').get;
+const viewAccessors = prototype => ({
+  buffer: Object.getOwnPropertyDescriptor(prototype, 'buffer').get,
+  offset: Object.getOwnPropertyDescriptor(prototype, 'byteOffset').get,
+  length: Object.getOwnPropertyDescriptor(prototype, 'byteLength').get,
+});
+const typedBytes = viewAccessors(typedArray), dataBytes = viewAccessors(DataView.prototype);
 
 // This bridge is shipped as a standalone module. Keep native promise reactions
 // outside its scope so retirement can detach both paths from the Wasm owner.
@@ -79,6 +85,7 @@ export function createRustCoreWebGpuBridge({
 
   uint(nodeCapacity, 'node capacity', 0xffffffff, 1);
   const bufferLimit = Math.min(0xffffffff, device.limits?.maxBufferSize ?? 0xffffffff);
+  const uniformLimit = device.limits?.maxUniformBufferBindingSize ?? 65536;
   const maxSceneBytes = Math.floor(Math.min(bufferLimit,
     device.limits?.maxStorageBufferBindingSize ?? 0xffffffff) / RUST_CORE_TRANSFORM_BYTES) * RUST_CORE_TRANSFORM_BYTES;
   if (maxSceneBytes < RUST_CORE_TRANSFORM_BYTES) throw new RangeError('RUST_CORE_VALUE: device cannot bind one transform');
@@ -372,14 +379,16 @@ export function createRustCoreWebGpuBridge({
      */
     stageUniformBytes(bytes, version = activeEpoch) {
       ensureFrame();
-      if (!ArrayBuffer.isView(bytes) || bytes.byteLength === 0 ||
-          bytes.byteLength > (device.limits?.maxUniformBufferBindingSize ?? 65536))
+      // Own properties can shadow all three bounds and run application code.
+      // Use the actual view slots, including for DataViews from another realm.
+      const access = typedArrayKind.call(bytes) ? typedBytes : dataBytes;
+      const rawLength = ArrayBuffer.isView(bytes) ? access.length.call(bytes) : 0;
+      if (!rawLength || rawLength > uniformLimit)
         throw new RangeError('RUST_CORE_VALUE: uniform bytes require a nonempty view within binding limits');
-      const rawLength = bytes.byteLength;
       // Preserve partial payloads while meeting queue.writeBuffer's four-byte
       // copy alignment; padding must never include bytes beyond the input view.
       const u8 = new Uint8Array(Math.ceil(rawLength / 4) * 4);
-      u8.set(new Uint8Array(bytes.buffer, bytes.byteOffset, rawLength));
+      u8.set(new Uint8Array(access.buffer.call(bytes), access.offset.call(bytes), rawLength));
       const [slot, offset, alignedLen] = core.stage_uniform_slice(u8.byteLength, epochValue(version));
       if (slot !== activeSlot || !Number.isInteger(offset) || offset < 0 || offset % 256 || offset + u8.byteLength > stagingSlotBytes)
         throw new Error('RUST_CORE_ABI: invalid uniform staging descriptor');

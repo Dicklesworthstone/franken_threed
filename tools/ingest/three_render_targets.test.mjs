@@ -170,6 +170,52 @@ test('source disposal inside a submission does not destroy a borrowed attachment
   assert.ok(calls.textures.every(t => t.destroyed === 1)); owner.dispose();
 });
 
+test('native display storage counts retained generations and leaves application limits intact', async t => {
+  const {owner, target} = fixture({flipY: false});
+  t.after(() => owner.dispose());
+  owner.registerCanvasTarget(target);
+  target.samples = 4; target.texture.type = T.HalfFloatType;
+  const resize = width => {
+    owner.withNativePassResize(target, width, 3456, () => target.setSize(width, 3456));
+    return owner.capture(target);
+  };
+  const first = resize(6144), release = owner.retainGeneration(first);
+  owner.ensure(first);
+  owner.ensure(resize(6143));
+  const other = new T.RenderTarget(6142, 3456, {samples: 4, type: T.HalfFloatType});
+  owner.registerCanvasTarget(other);
+  const third = owner.capture(other), read = owner.captureNativeTexture(other.texture);
+  assert.equal(owner.allocatedBytes, (6144 + 6143) * 3456 * 56);
+  assert.throws(() => owner.validateNativeTextures([read]), {code: 'THREE_TARGET_BUDGET'});
+  assert.throws(() => owner.ensure(third), {code: 'THREE_TARGET_BUDGET'});
+  const app = new T.RenderTarget(8192, 8192);
+  owner.ensure(owner.capture(app));
+  assert.throws(() => owner.ensure(owner.capture(new T.RenderTarget())), {code: 'THREE_TARGET_BUDGET'});
+  release(); await owner.whenIdle();
+  owner.validateNativeTextures([read, read]);
+  owner.ensure(third);
+  target.dispose();
+  assert.equal(owner.allocatedBytes, 6142 * 3456 * 56 + 512 * 1024 * 1024);
+  other.dispose(); app.dispose(); assert.equal(owner.allocatedBytes, 0);
+  assert.throws(() => owner.ensure(resize(6145)), {code: 'THREE_TARGET_BUDGET'});
+  target.setSize(6144, 3456);
+  const tight = fixture({flipY: false, maxBytes: 80}).owner;
+  t.after(() => tight.dispose());
+  tight.registerCanvasTarget(target);
+  assert.throws(() => tight.ensure(tight.capture(target)), {code: 'THREE_TARGET_BUDGET'});
+});
+
+test('native low-cost canvas images still fit the original byte limit beyond two display areas', t => {
+  const {owner} = fixture({flipY: false});
+  t.after(() => owner.dispose());
+  for (let i = 0; i < 3; i++) {
+    const target = new T.RenderTarget(6144, 3456);
+    owner.registerCanvasTarget(target);
+    owner.ensure(owner.capture(target));
+  }
+  assert.equal(owner.allocatedBytes, 3 * 6144 * 3456 * 8);
+});
+
 test('global allocation budget includes sampling replicas and remains retryable', () => {
   const {owner, target, calls} = fixture({maxBytes: 80});
   const e = owner.capture(target); owner.ensure(e); assert.equal(owner.allocatedBytes, 64);

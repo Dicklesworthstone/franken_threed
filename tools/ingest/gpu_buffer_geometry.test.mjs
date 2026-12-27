@@ -365,6 +365,43 @@ test('scene-owned full uploads compare float bits against each resident, includi
   a.dispose(); b.dispose(); history.dispose();
 });
 
+test('a shorter accepted image clears the old resident tail after a partial upload and a lagging draw', () => {
+  const d = geometryDevice(), g = new BufferGeometry(), array = new Float32Array(30000);
+  const words = new Uint32Array(array.buffer), tail = words.length - 1;
+  const position = new BufferAttribute(array, 3), history = createWebGLInstanceHistory({geometry: true});
+  const options = {sceneOwnedBuffers: true, instanceHistory: history};
+  g.setAttribute('position', position).setDrawRange(0, 3);
+  array[0] = 1;
+  const a = createGpuBufferGeometry(d, g, options);
+  const b = createGpuBufferGeometry(d, g, options);
+  words[tail] = 0x80000000;
+  position.addUpdateRange(tail, 1);
+  position.needsUpdate = true;
+  a.update();
+  const prior = history.capture(position);
+  assert.equal(new Uint32Array(a.vertexBuffer.data)[tail], 0x80000000);
+  words[tail] = 0;
+  words[20] = 0x7fc00021;
+  position.needsUpdate = true;
+  const next = history.capture(position);
+  assert.equal(history.acceptedWordEnd(next), 21);
+  words[tail] = 0x7fc00022; // Still unrequested.
+  d.writes.length = 0;
+  b.update();
+  // Hand A's idle physical buffer to a queued view with a new owner.
+  // Its source revision restarts, but the old negative zero must be cleared.
+  const buffer = a.vertexBuffer, queued = new BufferAttribute(next, 3);
+  history.markPrivateGeometry(g);
+  history.markPrivate(queued, position);
+  g.setAttribute('position', queued);
+  a.update();
+  assert.equal(a.vertexBuffer, buffer);
+  assert.deepEqual(d.writes.map(w => [w.offset, w.input.byteLength]), [[80, 4], [80, (tail - 19) * 4]]);
+  for (const gpu of [a, b]) assert.deepEqual(new Uint32Array(gpu.vertexBuffer.data), new Uint32Array(next.buffer));
+  assert.equal(new Uint32Array(prior.buffer)[tail], 0x80000000);
+  a.dispose(); b.dispose(); history.dispose();
+});
+
 test('first private upload preserves raw words outside the draw range and leaves the range list live', () => {
   for (const shared of [false, true]) {
     const d = geometryDevice(), g = new BufferGeometry();

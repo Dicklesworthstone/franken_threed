@@ -60,6 +60,7 @@
  * This is general WebGPU execution, not Rust specialization or a speedup claim.
  */
 import * as gpuTargets from './gpu_render_target.mjs';
+import {DISPLAY_CANVAS_PIXELS} from './gpu_canvas.mjs';
 import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 import {inspectGpuTargetWrite, inspectGpuTargetCopy, gpuTargetCopyOverlaps} from './gpu_target_transfer.mjs';
 import {inspectGpuDepthCopy} from './gpu_depth_transfer.mjs';
@@ -465,7 +466,8 @@ const DEPTH_FLIP_WGSL = (flipY, comparison = false) => `
 }`;
 
 /** getDevice is lazy so selecting a target before renderer.init() performs no GPU work. */
-export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, maxBytes = 512 * 1024 * 1024, flipY = true, glRows = false, info = null} = {}) {
+export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, maxBytes: requestedBytes, flipY = true, glRows = false, info = null} = {}) {
+  const maxBytes = requestedBytes === undefined ? 512 * 1024 * 1024 : requestedBytes;
   if (typeof getDevice !== 'function' || !positive(maxTargets) || !positive(maxBytes) || typeof flipY !== 'boolean' ||
       typeof glRows !== 'boolean' || glRows && !flipY)
     fail('OPTIONS', 'Invalid target owner options');
@@ -482,6 +484,19 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   const knownColorAttachments = new WeakSet();
   const allEntries = () => new Set([...entries.values(), ...historyEntries, ...preserved]);
   let disposed = false, allocatedBytes = 0, terminal = null;
+  // The native canvas resolves its scene into a linear intermediate. Allow
+  // one display plus resize overlap, separately from application images.
+  // Charge the physical storage through generation transfers and fences.
+  const canvasTargets = new WeakSet(), displayStorage = new WeakMap();
+  let displayBytes = 0, displayPixels = 0;
+  function disposeStorage(storage) {
+    const shape = displayStorage.get(storage);
+    if (shape) {
+      displayBytes -= shape.bytes; displayPixels -= shape.width * shape.height;
+      displayStorage.delete(storage);
+    }
+    storage?.dispose();
+  }
   const live = () => { if (disposed) fail('DISPOSED', 'Render target owner is disposed'); if (terminal) throw terminal; };
   // Storage may already be idle while a sampler scope or replica retirement
   // is still pending. These belong to the target owner, not to its storage.
@@ -521,11 +536,11 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       if (group) {
         group.entries.delete(entry);
         if (!group.entries.size) {
-          group.storage?.dispose(); allocatedBytes -= group.charged; group.charged = 0;
+          disposeStorage(group.storage); allocatedBytes -= group.charged; group.charged = 0;
           for (const texture of group.watched) texture.removeEventListener('dispose', group.onDispose);
           if (historyGroups.get(group.target) === group) historyGroups.delete(group.target);
         }
-      } else entry.storage?.dispose();
+      } else disposeStorage(entry.storage);
       entry.sample?.destroy(); entry.depthSample?.destroy(); entry.depthComparison?.sample?.destroy();
       for (const sample of entry.colorSamples.values()) sample.sample?.destroy();
       entry.colorSamples.clear();
@@ -800,7 +815,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     } catch (error) {
       previous.sourceTextures = sourceTextures;
       forgetSourceTextures(previous);
-      if (keepStorage) { allocatedBytes -= charged; storage.dispose(); }
+      if (keepStorage) { allocatedBytes -= charged; disposeStorage(storage); }
       throw error;
     }
   }
@@ -1092,8 +1107,12 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     if (images.depth) info.destroyTexture(images.depth);
     memory.renderTargets--;
   }
-  function budget(bytes) {
-    if (bytes > maxBytes - allocatedBytes) fail('BUDGET', 'Render targets exceed their shared byte budget');
+  function budget(bytes, pixels = 0, canvasBytes = 0) {
+    // Several inexpensive single-sample canvases can already fit in the
+    // original budget. Only apply the pixel bound to additional capacity.
+    if (bytes <= maxBytes - allocatedBytes) return;
+    if (bytes - canvasBytes > maxBytes - (allocatedBytes - displayBytes) || pixels > 2 * DISPLAY_CANVAS_PIXELS - displayPixels)
+      fail('BUDGET', 'Render targets exceed their shared byte budget');
   }
   function retireSamples(entry) {
     // A prepared source program may submit a retained old view after the
@@ -1165,6 +1184,12 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       .finally(() => retiring.delete(task));
     retiring.add(task);
   }
+  function allocationPixels(entry) {
+    if (entry.storage || entry.historyGroup || !canvasTargets.has(entry.target)) return 0;
+    const shape = entry.shape, pixels = shape.width * shape.height;
+    return pixels <= DISPLAY_CANVAS_PIXELS && shape.colors.length === 1 && shape.mipLevelCount === 1 &&
+      !shape.cube && !shape.array && !shape.volume && !shape.depthTexture ? pixels : 0;
+  }
   function allocationBytes(entry) {
     const group = entry.historyGroup;
     return group ? entry.shape.bytes + group.pairs.reduce((sum, pair, index) => sum +
@@ -1228,7 +1253,8 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     const group = entry.historyGroup;
     const additional = allocationBytes(entry), needed = group ? group.charged + additional : entry.shape.bytes;
     if (entry.storage && entry.session && (!group || group.charged === needed)) return entry;
-    budget(additional);
+    const pixels = allocationPixels(entry);
+    budget(additional, pixels, pixels ? additional : 0);
     const device = getDevice();
     if (!device) fail('DEVICE', 'Initialize the renderer before acquiring target storage');
     prepareDepthTexture(entry);
@@ -1248,8 +1274,13 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       entry.storage = group.storage.selectColorSlots(entry.colorSlots);
       initializeHistory(group);
     } else if (!entry.storage) {
-      entry.storage = gpuTargets.createGpuRenderTarget(device, {width, height, format, colorFormats, depthFormat, sampleCount, maxBytes, generateMipmaps: cube || capturedMips ? false : generateMipmaps, mipLevelCount, ...mipOptions,
+      entry.storage = gpuTargets.createGpuRenderTarget(device, {width, height, format, colorFormats, depthFormat, sampleCount,
+        maxBytes: pixels ? maxBytes + needed : maxBytes, generateMipmaps: cube || capturedMips ? false : generateMipmaps, mipLevelCount, ...mipOptions,
         sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, depthArray, ...depthOptions, ...(array ? {arrayLayers: layers} : volume ? {volumeDepth: layers} : {})});
+      if (pixels) {
+        displayStorage.set(entry.storage, entry.shape);
+        displayBytes += needed; displayPixels += pixels;
+      }
       entry.charged += entry.shape.bytes; allocatedBytes += entry.shape.bytes;
     }
     if (!releaseLoss && device.lost?.then)
@@ -1633,7 +1664,10 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
         gpuTargetCopyOverlaps(source.shape, plan))
       fail('FEEDBACK', 'Copies cannot read and write overlapping color subresources');
     if (plan.empty) return false;
-    budget(allocationBytes(source) + (sameOwner ? 0 : allocationBytes(destination)));
+    const sourcePixels = allocationPixels(source), destinationPixels = sameOwner ? 0 : allocationPixels(destination);
+    const sourceBytes = allocationBytes(source), destinationBytes = sameOwner ? 0 : allocationBytes(destination);
+    budget(sourceBytes + destinationBytes, sourcePixels + destinationPixels,
+      (sourcePixels ? sourceBytes : 0) + (destinationPixels ? destinationBytes : 0));
     ensure(source); ensure(destination);
     source.busy = destination.busy = true;
     if (group) group.busy = true;
@@ -1708,6 +1742,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   }
   return {
     capture, ensure, assertCurrent, bindingsFor, retainGeneration, registerNativePass, captureResolvePolicy, updateSourceTextures,
+    registerCanvasTarget(target) {
+      if (!flipY && requestedBytes === undefined) canvasTargets.add(target);
+    },
     markDepthInitialized(entry) {
       assertCurrent(entry);
       // Source depth initialization belongs to the target's dispose epoch,
@@ -1821,7 +1858,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     },
     validateNativeTextures(sources) {
       live();
-      let bytes = 0; const seen = new Set();
+      let bytes = 0, pixels = 0, canvasBytes = 0; const seen = new Set();
       for (const source of sources) {
         const {entry, texture, device} = source;
         assertCurrent(entry);
@@ -1848,10 +1885,14 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
           if (source.depth && group.frame.depthAttachment || group.frame.writes.has(texture)) fail('FEEDBACK', 'A pass cannot sample its active color or depth attachments');
         } else if (entry.busy || group?.busy) fail('REENTRANT', 'Cannot sample a target during its submission');
         const owner = group ?? entry;
-        if (!seen.has(owner)) bytes += allocationBytes(entry);
+        if (!seen.has(owner)) {
+          const pending = allocationPixels(entry), additional = allocationBytes(entry);
+          pixels += pending; bytes += additional;
+          if (pending) canvasBytes += additional;
+        }
         seen.add(owner);
       }
-      budget(bytes);
+      budget(bytes, pixels, canvasBytes);
     },
     withFramebufferTexture(entry, callback, {depth = false, mipLevel = 0} = {}) {
       assertCurrent(entry);

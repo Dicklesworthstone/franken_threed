@@ -1,5 +1,5 @@
-/** Guarded whole-loop instance-matrix updates. Public storage and both scratch
- * Matrix4 objects keep identity; upload requests remain in the source program. */
+/** Guarded instance-matrix updates. Public storage and scratch matrices
+ * keep their identities. The source program issues the upload requests. */
 import {instantiateNumericKernel,isNumericIntrinsic} from './numeric_kernel_runtime.mjs';
 import {matrixNumericElements} from './matrix_multiply_adapter.mjs';
 import {isTransformNumeric} from './transform_batch_adapter.mjs';
@@ -335,7 +335,7 @@ function tintInput(record,mesh,object,args,storage,count,t){
   return {bases,current,next,distance,color,t,position:data(object,'position')};
 }
 
-export function tryInstancedTranslation(plan,args){
+export function tryInstancedTranslation(plan,args,start){
   const mesh=args[0],record=lookup(owners,mesh);
   if(!record||!plan)return 0;
   const stats=counters(mesh);
@@ -346,7 +346,7 @@ export function tryInstancedTranslation(plan,args){
   try{
     const [,object,values,factor,control]=args;
     const count=data(mesh,'count');
-    if(!integer(count)||count<2||!apply(has,arrays,[values])||data(values,'length')<count||
+    if(!integer(count)||count-start<2||!apply(has,arrays,[values])||data(values,'length')<count||
       typeof factor!=='number')return fallback();
     const flag=plan.gate===null?0:isEulerUpdateData(control)&&data(control,plan.gate);
     if(typeof flag!=='number'||(flag>0&&args.length!==11))return fallback();
@@ -362,15 +362,24 @@ export function tryInstancedTranslation(plan,args){
       tint=tintInput(record,mesh,object,args,storage,count,flag);
       if(!tint)return fallback('INSTANCE_TINT_GUARD');
     }
-    n=count-1;
-    const resident=runtime.reserveF64(n);
+    // Reuse one workspace for every run of the same loop extent. The
+    // kernel reads only the admitted prefix, packed from row zero.
+    n=count-start-1;
+    const resident=runtime.reserveF64(count-1);
     rows=resident.views[0];
-    // Check the tail as well. Its seed getter or a singular-matrix callback
-    // could read dirty flags and scratch values from the preceding iteration.
-    for(let i=0;i<count;i++){
+    for(let i=start;i<count;i++){
       const value=data(values,i);
-      if(typeof value!=='number'||!diagonal(storage,i*16)||(tint&&typeof data(tint.bases,i)!=='number'))return fallback();
-      if(i<n)rows[i]=value;
+      if(typeof value!=='number'||!diagonal(storage,i*16)||(tint&&typeof data(tint.bases,i)!=='number')){
+        // Materialize the last ordinary row before any getter, singular
+        // matrix callback or throw can observe shared scratch. As in the
+        // Euler loop, bound retries on densely irregular data.
+        if(count-start<128)return fallback();
+        fallback();
+        if(i-start<=32)return {resume:start,next:start+32};
+        n=i-start-1;
+        break;
+      }
+      if(i-start<n)rows[i-start]=value;
     }
     resident.run(n,factor);
     for(let i=0;i<n;i++)if(!finite(rows[i]))return fallback();
@@ -380,19 +389,19 @@ export function tryInstancedTranslation(plan,args){
     // The distance sees the original Number, not the rounded Float32 store.
     // Retain r186's length, color conversion, multiplication and color write.
     const {bases,current,next,distance,color,t,position}=tint,axis=plan.axis;
-    for(let i=0;i<n;i++){
-      const p=i*16+12;
-      position.x=axis===0?rows[i]:storage[p];
-      position.y=axis===1?rows[i]:storage[p+1];
-      position.z=axis===2?rows[i]:storage[p+2];
-      storage[p+axis]=rows[i];
+    for(let j=0;j<n;j++){
+      const i=start+j,p=i*16+12,value=rows[j];
+      position.x=axis===0?value:storage[p];
+      position.y=axis===1?value:storage[p+1];
+      position.z=axis===2?value:storage[p+2];
+      storage[p+axis]=value;
       const selected=position.length()/distance<=t?next:current;
       color.set(bases[i]).multiply(selected);
       mesh.setColorAt(i,color);
     }
-  }else for(let i=0;i<n;i++)storage[i*16+12+plan.axis]=rows[i];
+  }else for(let i=0;i<n;i++)storage[(start+i)*16+12+plan.axis]=rows[i];
   stats.wasmCalls++;stats.instances+=n;stats.lastFailure=null;
-  return n;
+  return {resume:start+n,next:start+n+2};
 }
 export function instancedMatrixUpdateDiagnostics(mesh){
   return freeze({...lookup(statistics,mesh)??{wasmCalls:0,instances:0,reusedRotations:0,fallbackCalls:0,lastFailure:null}});

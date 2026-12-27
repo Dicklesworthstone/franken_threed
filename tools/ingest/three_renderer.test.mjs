@@ -1210,6 +1210,41 @@ test('WebGLRenderer surface: synchronous construction, frames before init are de
   renderer.dispose();
 });
 
+test('high-DPI WebGPU canvas keeps its four-sample scene and full-size output across a 4K to 5K resize', async t => {
+  const {renderer, device, acquired} = await create({antialias: true}), {scene, camera} = sceneFixture();
+  t.after(() => renderer.dispose());
+  renderer.setPixelRatio(2);
+  for (const [width, height] of [[3840, 2160], [5120, 2880]]) {
+    renderer.setSize(width / 2, height / 2);
+    await renderer.renderAsync(scene, camera);
+    const pass = privatePasses(device).at(-1).desc, color = pass.colorAttachments[0];
+    for (const [view, samples] of [[color.view, 4], [pass.depthStencilAttachment.view, 4], [color.resolveTarget, 1]]) {
+      const texture = view.attachment;
+      assert.deepEqual([texture.width, texture.height, texture.sampleCount], [width, height, samples]);
+    }
+    assert.equal(color.view.attachment.format, 'rgba16float');
+  }
+  assert.equal(acquired(), 2);
+  const explicit = new T.RenderTarget(5120, 2880, {type: T.HalfFloatType, samples: 4});
+  explicit.isPostProcessingRenderTarget = true;
+  assert.throws(() => renderer._targets.ensure(renderer._targets.capture(explicit)), {code: 'THREE_TARGET_BUDGET'});
+});
+
+test('high-DPI WebGL canvas preserves native color, depth and resolve dimensions on WebGPU', async t => {
+  const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
+  const device = recordingDevice(), {canvas} = canvasFixture(), Renderer = createWebGLRendererClass(TC);
+  const renderer = new Renderer({canvas, device, antialias: true});
+  t.after(() => renderer.dispose());
+  renderer.setPixelRatio(2);
+  renderer.setSize(1536, 1510);
+  await renderer.renderAsync(new TC.Scene(), new TC.PerspectiveCamera());
+  for (const [label, samples] of [['msaa', 4], ['depth', 4], ['preserved', 1]]) {
+    const texture = device.textures.find(item => !item.destroyed && item.label === 'f3d-canvas-' + label);
+    assert.deepEqual([texture.width, texture.height, texture.sampleCount], [3072, 3020, samples]);
+  }
+  assert.equal(device.outputPasses.at(-1).desc.label, 'f3d-canvas-gl-rows');
+});
+
 test('direct WebGL MSAA rasterizes in GL rows and flips the resolved color only at presentation', async t => {
   const TC = await import(pathToFileURL(path.join(root, 'build/three.module.js')));
   const device = recordingDevice(), c = canvasFixture(), Renderer = createWebGLRendererClass(TC);

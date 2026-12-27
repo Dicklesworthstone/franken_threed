@@ -772,6 +772,7 @@ function createResidency(device, geometry, {
   function uploadShadow(record, from, to, batch) {
     const send = () => {
       device.queue.writeBuffer(record.buffer, from, record.shadow, from, to - from);
+      if (sourceAttributeCallbacks && to > record.shadowEnd) record.shadowEnd = to;
       if (record.readonlyShadow) record.dense = to - from >= record.logicalBytes / 2;
       uploaded(record, to - from);
     };
@@ -851,7 +852,13 @@ function createResidency(device, geometry, {
          ((array.byteOffset | array.byteLength) & 3) === 0)) {
       // Two narrow indices share a queue word. Misaligned or padded views
       // retain the ordinary byte path so comparisons cannot cross the view.
-      const next = new Int32Array(array.buffer, array.byteOffset, array.byteLength / 4);
+      // A private WebGL history image can already have a verified zero
+      // suffix. Keep comparing through the last byte ever written to this
+      // buffer, including writes under a previous owner and partial uploads.
+      const acceptedEnd = sourceAttributeCallbacks && array instanceof Float32Array
+        ? instanceHistory?.acceptedWordEnd?.(array) : undefined;
+      const words = acceptedEnd === undefined ? array.byteLength / 4 : Math.max(acceptedEnd, record.shadowEnd / 4);
+      const next = new Int32Array(array.buffer, array.byteOffset, words);
       const previous = new Int32Array(record.shadow.buffer, 0, next.length);
       end = next.length;
       // Compare exact 32-bit representations (preserving signed zeros and NaN
@@ -1053,7 +1060,8 @@ function createResidency(device, geometry, {
             shadow, logicalBytes: entry.conversion ? array.length * 4 : array.byteLength, elementType: array.constructor,
             conversion: entry.conversion, divisor, stride: entry.stride, version: -1, historyRevision,
             rangeItemSize: entry.rangeItemSize,
-            lastUpload: prior?.lastUpload, revision: owner === shape.indexOwner && prior ? prior.revision : 0};
+            shadowEnd: prior?.shadowEnd ?? 0, lastUpload: prior?.lastUpload,
+            revision: owner === shape.indexOwner && prior ? prior.revision : 0};
           // Own the allocation even when an upload callback throws; retry the
           // initial upload without retaining an orphan native buffer.
           records.set(owner, record);

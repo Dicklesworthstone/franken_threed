@@ -322,6 +322,9 @@ export function createWebGLInstanceHistory({maxBytes = 128 * 1024 * 1024, maxAtt
   }
   return {
     eligible, validate, upload,
+    // Only private accepted images have a verified positive-zero suffix.
+    // Partial updates without a fresh bound invalidate the entry above.
+    acceptedWordEnd: array => zeroTailFrom.get(array),
     hasImage: attribute => histories.has(attribute),
     isCurrent: attribute => histories.get(attribute)?.version >= attribute.version,
     isUntracked: attribute => untrackedAttributes.has(attribute),

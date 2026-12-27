@@ -129,6 +129,60 @@ test('instance sphere prefix preserves H5 rows, public identities and earlier es
     assert.deepEqual(run(api),run(reference),mode);
   }
 });
+test('instanced picking resumes after early hits with live rows and bounded Wasm input',
+  {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);
+  const wasm=await import(pathToFileURL(path.join(pkg,'f3d_runtime.js')));
+  if(!wasm.f3d_instance_ray_prefix)return t.skip('older runtime package');
+  await wasm.default({module_or_path:fs.readFileSync(path.join(pkg,'f3d_runtime_bg.wasm'))});
+  const {api}=await fixture(true,{rustInstanceBounds:true,rustInstanceRaycast:true,
+    enabledKernels:new Set(['geometryBounds','matrixMultiplication'])});
+  let copied=0,calls=0;
+  api.installRustInstanceBounds({...wasm,f3d_instance_ray_prefix(rows,query){
+    copied+=rows.length/16;calls++;
+    return wasm.f3d_instance_ray_prefix(rows,query);
+  }});
+  function run(T,mode){
+    const geometry=new T.BufferGeometry();
+    geometry.setAttribute('position',new T.Float32BufferAttribute([-1,-1,0,1,-1,0,0,1,0],3));
+    const count=1024,mesh=new T.InstancedMesh(geometry,new T.MeshBasicMaterial({side:2}),count);
+    const caster=new T.Raycaster(new T.Vector3(0,0,5),new T.Vector3(0,0,-1));
+    const rows=mesh.instanceMatrix.array,hits=[],trace=[];
+    for(let i=0;i<count;i++)rows[i*16+12]=i===1||mode==='dense'?0:30;
+    const read=mesh.getMatrixAt;
+    hits.push=function(hit){
+      trace.push(hit.instanceId);
+      if(hit.instanceId===1){
+        rows[850*16+12]=0;
+        if(mode==='override')mesh.getMatrixAt=function(i,m){
+          trace.push(-i);
+          if(i===400)throw Error('stop at 400');
+          return read.call(this,i,m);
+        };
+      }
+      return Array.prototype.push.call(this,hit);
+    };
+    mesh.computeBoundingSphere();
+    const before=T===api?api.diagnostics(mesh).wasmCalls:0;
+    copied=calls=0;
+    if(mode==='override')assert.throws(()=>caster.intersectObject(mesh,false,hits),/stop at 400/);
+    else caster.intersectObject(mesh,false,hits);
+    if(T===api){
+      const skipped=api.diagnostics(mesh).rustRayMisses??0;
+      assert.equal(api.diagnostics(mesh).wasmCalls-before,calls);
+      assert.ok(calls<=1+Math.ceil(Math.log2(count)),'bounded rechecks even when no rows were skipped');
+      assert.ok(copied<=count*2,'at most two matrix sweeps, including dense hit sets');
+      if(mode==='move')assert.ok(skipped>750,'the early hit left the sparse suffix in JS: '+skipped);
+      else assert.equal(skipped,0);
+    }
+    return [trace,hits.map(h=>[h.object===mesh,h.instanceId,h.faceIndex,h.distance,h.point.toArray()])];
+  }
+  for(const mode of ['move','dense','override'])assert.deepEqual(run(api,mode),run(reference,mode),mode);
+  // An application packaged with only the sphere prefix keeps the complete
+  // source loop, including the same write from inside intersects.push.
+  assert.ok(api.installRustInstanceBounds({f3d_instance_sphere_prefix:wasm.f3d_instance_sphere_prefix}));
+  assert.deepEqual(run(api,'sphere-only'),run(reference,'sphere-only'));
+});
 test('instanced picking skips only witnessed misses and resumes before any hit or user access',
   {skip:!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
   const pkg=path.resolve(process.env.F3D_TEST_RUNTIME_PACKAGE);

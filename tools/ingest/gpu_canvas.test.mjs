@@ -430,6 +430,33 @@ test('used targets survive resize until their submitted work completes', async (
   t.dispose(); assert.ok(f.textures.every(t => t.destroyed === 1));
 });
 
+test('display-sized attachments bound each image and charge history until the resize fence', async () => {
+  const f = fixture(), pixels = 6144 * 3456;
+  f.device.limits.maxTextureDimension2D = 8192;
+  const options = {displaySized: true, sampleCount: 4, frameHistory: true, width: 6144, height: 3456};
+  const target = createGpuCanvasTarget(f.device, f.canvas, options);
+  const draw = () => target.withFrame(() => {}, {frameToken: {}});
+  draw();
+  assert.equal(target.diagnostics.attachmentBytes, pixels * 36);
+  assert.throws(() => target.resize(6145, 3456), failCode('BUDGET'));
+  target.resize(3456, 6144);
+  draw();
+  assert.equal(target.diagnostics.attachmentBytes, pixels * 72);
+  assert.throws(() => target.resize(1, 1), failCode('BUDGET'));
+  assert.equal(f.textures.length, 6);
+  f.fences[0].resolve(); await tick();
+  assert.equal(target.diagnostics.attachmentBytes, pixels * 36);
+  target.resize(1, 1);
+  target.dispose();
+  assert.throws(() => createGpuCanvasTarget(f.device, f.canvas, {...options, maxBytes: pixels * 32 - 1}), failCode('BUDGET'));
+  // A depth-only allocation this large already fit the old 128 MiB default.
+  const old = createGpuCanvasTarget(f.device, f.canvas, {displaySized: true, frameHistory: true, width: 7000, height: 4096});
+  old.withFrame(() => {});
+  assert.throws(() => old.withFrame(() => assert.fail('oversized history'), {frameToken: {}}), failCode('BUDGET'));
+  assert.equal(old.diagnostics.attachmentBytes, 7000 * 4096 * 4);
+  old.dispose();
+});
+
 test('unused targets retire without a queue fence but still count toward peak allocation', () => {
   const f = fixture(), t = createGpuCanvasTarget(f.device, f.canvas, {maxBytes: 600});
   assert.throws(() => t.resize(8, 8), failCode('BUDGET'));

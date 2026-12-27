@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {pathToFileURL} from 'node:url';
-import {createProgramUniformArena} from './animation_program_uniforms.mjs';
+import {createProgramUniformArena, snapshotSharedUniform} from './animation_program_uniforms.mjs';
 const root = process.env.F3D_UNIFORM_TEST_ROOT ? pathToFileURL(process.env.F3D_UNIFORM_TEST_ROOT + '/') : new URL('./', import.meta.url);
 const {createProgramMeshes} = await import(new URL('animation_program_mesh.mjs', root));
 const {createGpuProgramGeometry} = await import(new URL('gpu_buffer_geometry.mjs', root));
@@ -510,6 +510,39 @@ test('one repeated camera view still observes writes and distinct subranges of t
   arena.write();
   assert.deepEqual([first, changed, next].map(s => s.resource.buffer.bytes[s.offset + 175]), [0, 128, 65]);
   assert.ok(views <= 1, `created ${views} comparison views of the same camera`);
+});
+
+test('private camera snapshots keep one address and isolate source edits and per-view patches', async t => {
+  const arena = fixture(t).arena(), binding = await arena.registerPacket(176);
+  const history = {bytes: new Uint8Array(176)}, a = snapshotSharedUniform(history);
+  assert.equal(history.published, true);
+  assert.ok(a instanceof Uint8Array);
+  const first = arena.stage(binding, a, true);
+  assert.equal(countWordViews(history.bytes, () => {
+    for (let i = 0; i < 10; i++) assert.equal(arena.stage(binding, a, true), first);
+  }), 0, 'repeated private packets do not create comparison views');
+  history.bytes = history.bytes.slice();
+  history.bytes[175] = 128;
+  const patched = a.slice();
+  patched[0] = 7;
+  assert.equal(arena.stage(binding, a, true), first);
+  assert.deepEqual(a.slice(), new Uint8Array(176));
+  const b = snapshotSharedUniform(history);
+  assert.notEqual(b, a);
+  const second = arena.stage(binding, b, true);
+  const third = arena.stage(binding, patched, true);
+  const fourth = arena.stage(binding, a, true);
+  assert.throws(() => arena.stage(binding, {...a}, true), /fixed unshared/);
+  arena.write();
+  assert.equal(arena.diagnostics.draws, 15);
+  const bytes = s => s.resource.buffer.bytes.slice(s.offset, s.offset + 176);
+  assert.deepEqual([first, second, third, fourth].map(bytes), [a.slice(), history.bytes, patched, a.slice()]);
+  arena.begin();
+  assert.equal(arena.stage(binding, b, true).offset, first.offset);
+  arena.begin(); // Abandon the staged change before upload.
+  assert.equal(arena.stage(binding, a, true).offset, first.offset);
+  arena.write();
+  assert.deepEqual(bytes(first), a.slice());
 });
 
 test('retained object packets reuse comparison views across frames without reusing equality', async t => {

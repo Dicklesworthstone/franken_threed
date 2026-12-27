@@ -9,7 +9,7 @@ import {getGpuCanvasContext, releaseGpuCanvasContext} from './gpu_canvas.mjs';
 
 export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl) {
   const mark = element => element.setAttribute?.('data-engine', `three.js r${THREE.REVISION} webgpu`);
-  const contextOwner = webgl ? undefined : {mark};
+  const contextOwner = webgl ? undefined : {mark, keepConfiguration: true};
   if (!webgl) mark(canvas);
   // The WebGL-authored facade also uses these sessions, but its source module
   // does not export CanvasTarget. Keep its existing private canvas state; the
@@ -34,6 +34,8 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
   // split target on resize). Its native context still has exactly one owner.
   const entries = new Map();
   const deferredSizes = new Map();
+  const onResize = () => { if (renderer._initialized) renderer.backend.updateSize(); };
+  if (!webgl) initial.addEventListener('resize', onResize);
   let active = null;
   const fields = ['_session', '_dispatcher', '_hdr', '_sourceCanvasOutput', '_srgbView', '_outputProfileKey', '_canvasOutputKey', '_canvasColorSpace'];
   const validate = (target, canvas = target?.domElement) => {
@@ -46,15 +48,30 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
     if (active) for (const field of fields) active[field] = renderer[field];
   };
   function release(entry) {
-    entry._session?.dispose();
-    releaseGpuCanvasContext(entry.canvas, contextOwner);
-    for (const [target, listener] of entry.targets) target.removeEventListener('dispose', listener);
+    // Preserve the first teardown error without leaving the other sample
+    // count alive or stranding a configured context in the owner's name.
+    let failure;
+    const finish = operation => {
+      try { operation(); } catch (error) { failure ??= {error}; }
+    };
+    finish(() => entry._session?.dispose());
+    if (entry.programs) {
+      for (const slot of entry.programs.values()) finish(() => retire(slot));
+      entry.programs.clear();
+    }
+    finish(() => releaseGpuCanvasContext(entry.canvas, contextOwner));
+    for (const [target, listener] of entry.targets) finish(() => target.removeEventListener('dispose', listener));
     entry.targets.clear();
     entries.delete(entry.canvas);
     deferredSizes.delete(entry.canvas);
     if (active === entry) {
       active = null; renderer._session = null; renderer._dispatcher = null;
     }
+    if (failure) throw failure.error;
+  }
+  function retire(slot) {
+    slot.lifetime.abort();
+    slot.dispatcher.dispose();
   }
   function forget(target) {
     save();
@@ -82,11 +99,59 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
   }
   return {
     contextOwner,
+    // The Inspector can alternate a raw MSAA scene and a single-sample
+    // output quad every frame. The canvas owns at most one dispatcher for
+    // each supported sample count. Only the attachment session is transient.
+    nativeFactory(canvas, create) {
+      const entry = entries.get(canvas);
+      const programs = entry.programs ??= new Map();
+      return (device, attachments) => {
+        const {format, depthFormat, sampleCount} = attachments;
+        let slot = programs.get(sampleCount);
+        if (slot?.leased) fail('REENTRANT', 'Canvas programs still in use');
+        if (slot && (slot.device !== device || slot.format !== format || slot.depthFormat !== depthFormat ||
+            slot.dispatcher.disposed || slot.dispatcher.failed)) {
+          programs.delete(sampleCount);
+          retire(slot); slot = null;
+        }
+        if (!slot) {
+          const lifetime = new AbortController();
+          const dispatcher = create(device, attachments, {signal: lifetime.signal});
+          slot = {device, format, depthFormat, dispatcher, lifetime};
+          programs.set(sampleCount, slot);
+        }
+        renderer._dispatcher = slot.dispatcher;
+        slot.leased = true;
+        // Reopening a session needs the original construction result. An
+        // idle wait here would fence the previous frame on every switch.
+        return Object.create(slot.dispatcher, {
+          whenReady: {value: () => slot.ready ??= slot.dispatcher.whenIdle()},
+          dispose: {value() { slot.leased = false; }},
+        });
+      };
+    },
     context(target, configuration) {
       const entry = get(target);
       return getGpuCanvasContext(entry.canvas, contextOwner, configuration);
     },
-    select(target) { renderer._canvasTarget = validate(target); },
+    select(target) {
+      validate(target);
+      if (!webgl) renderer._canvasTarget.removeEventListener('resize', onResize);
+      renderer._canvasTarget = target;
+      if (!webgl) target.addEventListener('resize', onResize);
+    },
+    noteResize() {
+      // CanvasTarget publishes the DOM dimensions and viewport synchronously.
+      // Only the next consumer knows which sample count and format to allocate.
+      if (!renderer._drain && !renderer._governorPending) return;
+      const canvas = renderer._canvasTarget.domElement;
+      // The drawing buffer can change and change back before GPU timing
+      // resolves, without ever changing the deferred attachment generation.
+      if (renderer._governorPending && active?.canvas === canvas && renderer._session &&
+          (renderer._session.width !== canvas.width || renderer._session.height !== canvas.height))
+        renderer._governorEpoch++;
+      if (renderer._drain) deferredSizes.set(canvas, [canvas.width, canvas.height]);
+    },
     retain(target, canvas = target.domElement) {
       const entry = get(target, canvas); entry.references++;
       let released = false;
@@ -106,9 +171,9 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
     resume(target, canvas) {
       if (active?.canvas !== canvas && entries.get(canvas)?._session) this.activate(target, canvas);
     },
-    matches(target, width, height, canvas = target.domElement) {
+    matches(target, width, height, canvas = target.domElement, allowResize = false) {
       return active?.canvas === canvas && renderer._session !== null &&
-        renderer._session.width === width && renderer._session.height === height &&
+        (allowResize && !webgl || renderer._session.width === width && renderer._session.height === height) &&
         canvas.width === width && canvas.height === height;
     },
     save,
@@ -117,7 +182,11 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
       // A graph can retire while another canvas is active. Its prepared
       // bridges belong to the canvases that accepted it, not the public target
       // selected at retirement time.
-      for (const entry of entries.values()) entry._dispatcher?.retire(scene);
+      for (const entry of entries.values()) {
+        entry._dispatcher?.retire(scene);
+        if (entry.programs) for (const slot of entry.programs.values())
+          if (!slot.leased) slot.dispatcher.retire(scene);
+      }
     },
     forget,
     resize(target, width, height) {
@@ -139,14 +208,24 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
       if (!deferredSizes.size) return;
       save();
       try {
-        for (const [canvas, size] of deferredSizes) entries.get(canvas)?._session?.resize(...size);
+        for (const [canvas, size] of deferredSizes) {
+          if (webgl) entries.get(canvas)?._session?.resize(...size);
+          else if (canvas.width !== size[0] || canvas.height !== size[1]) [canvas.width, canvas.height] = size;
+        }
       } finally { deferredSizes.clear(); }
     },
     async whenIdle(fence) {
       save();
-      await Promise.all([...entries.values()].map(entry => entry._session?.whenIdle(fence)));
+      const waits = [];
+      for (const entry of entries.values()) {
+        waits.push(entry._session?.whenIdle(fence));
+        if (entry.programs) for (const slot of entry.programs.values())
+          if (!slot.leased) waits.push(slot.dispatcher.whenIdle(fence));
+      }
+      await Promise.all(waits);
     },
     dispose() {
+      if (!webgl) renderer._canvasTarget.removeEventListener('resize', onResize);
       deferredSizes.clear();
       save();
       for (const entry of [...entries.values()]) release(entry);

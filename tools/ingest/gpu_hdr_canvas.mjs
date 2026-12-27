@@ -4,6 +4,7 @@
  * the same-turn canvas texture. No readback, texture copy or frame loop.
  */
 import {waitForGpuWork} from './gpu_device_loss.mjs';
+import {DISPLAY_CANVAS_PIXELS} from './gpu_canvas.mjs';
 import {createGpuCanvasRenderer} from './gpu_canvas_renderer.mjs';
 import {createGpuRenderTarget, GpuRenderTargetError} from './gpu_render_target.mjs';
 import {BLOOM_RECOMBINE_WGSL, createGpuAnimationBloom} from './animation_bloom.mjs';
@@ -84,7 +85,7 @@ export async function createGpuHdrCanvasRenderer(canvas, createRenderer, options
   if (forwardExposure === true && !activePreset && requested.maxBytes === undefined && hdr.format === 'rgba16float') {
     const depthBytes = hdr.depthFormat === null ? 0 : hdr.depthFormat.endsWith('stencil8') ? 8 : 4;
     const bytesPerPixel = (hdr.sampleCount === 4 ? 5 : 1) * 8 + hdr.sampleCount * depthBytes;
-    maxPixels = Math.max(6144 * 3456, Math.floor(hdr.maxBytes / bytesPerPixel));
+    maxPixels = Math.max(DISPLAY_CANVAS_PIXELS, Math.floor(hdr.maxBytes / bytesPerPixel));
     hdr.maxBytes = 2 * maxPixels * bytesPerPixel;
   }
   function checkSurface(width, height) {

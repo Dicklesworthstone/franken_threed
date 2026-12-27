@@ -13,6 +13,8 @@
  */
 import {scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
+export const DISPLAY_CANVAS_PIXELS = 6144 * 3456;
+
 export class GpuCanvasError extends Error {
   constructor(code, message) {
     super(`GPU_CANVAS_${code}: ${message}`);
@@ -110,11 +112,11 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options))
     fail('OPTIONS', 'Expected canvas options');
   for (const key of Object.keys(options))
-    if (!['format', 'depthFormat', 'sampleCount', 'alphaMode', 'maxBytes', 'width', 'height', 'srgbView', 'toneMappingMode', 'colorSpace', 'preserveDrawingBuffer', 'frameHistory', 'premultiplyPresentation', 'glHistoryRows', 'contextOwner'].includes(key))
+    if (!['format', 'depthFormat', 'sampleCount', 'alphaMode', 'maxBytes', 'displaySized', 'width', 'height', 'srgbView', 'toneMappingMode', 'colorSpace', 'preserveDrawingBuffer', 'frameHistory', 'premultiplyPresentation', 'glHistoryRows', 'contextOwner'].includes(key))
       fail('OPTIONS', `Unknown canvas option: ${key}`);
   const {
     format: canvasFormat = 'bgra8unorm', depthFormat = 'depth24plus', sampleCount = 1,
-    alphaMode = 'opaque', maxBytes = 128 * 1024 * 1024,
+    alphaMode = 'opaque', maxBytes: requestedBytes, displaySized = false,
     width: initialWidth = canvas?.width, height: initialHeight = canvas?.height,
     srgbView = canvasFormat !== 'rgba16float', toneMappingMode = 'standard', preserveDrawingBuffer = false, frameHistory = false,
     premultiplyPresentation = false, glHistoryRows = false, colorSpace = 'srgb', contextOwner,
@@ -141,6 +143,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   if (!['opaque', 'premultiplied'].includes(alphaMode)) fail('ALPHA', 'Canvas alpha mode must be opaque or premultiplied');
   if (premultiplyPresentation && (srgbView || canvasFormat === 'rgba16float' || alphaMode !== 'premultiplied'))
     fail('ALPHA', 'Straight-alpha presentation requires a plain 8-bit view and premultiplied canvas');
+  if (typeof displaySized !== 'boolean') fail('OPTIONS', 'displaySized must be boolean');
+  const maxBytes = requestedBytes === undefined ? 128 * 1024 * 1024 : requestedBytes;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) fail('BUDGET', 'Invalid attachment budget');
   const reserved = owners.get(canvas);
   if (!canvas || typeof canvas.getContext !== 'function' ||
@@ -166,7 +170,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   const format = srgbView ? `${canvasFormat}-srgb` : canvasFormat;
   const colorBytes = canvasFormat === 'rgba16float' ? 8 : 4;
   const rendererOptions = Object.freeze({format, depthFormat, sampleCount});
-  let context, configured = false, current = null, width = 0, height = 0;
+  let context, configuration, configured = false, current = null, width = 0, height = 0;
   let disposed = false, terminal = null, busy = false, version = 0, frames = 0;
   let validation = Promise.resolve(), rejectStopped, releaseDeviceLoss = null;
   let presentationPipeline;
@@ -174,6 +178,17 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   // Rasterize encoded WebGL draws bottom-up and reflect the resolved image,
   // including outside setAnimationLoop. Single-sample draws can use the canvas.
   const directConversion = premultiplyPresentation || glHistoryRows && sampleCount > 1;
+  // The Three.js canvas can fill a high-DPI display. Like forward HDR, allow
+  // one replacement while the previous image retires. Keep explicit budgets
+  // strict and count lazy history only once it is actually allocated.
+  // Count combined depth/stencil at eight bytes, as the offscreen owner
+  // does. Swapchain and driver allocations fall outside this budget.
+  const display = displaySized && requestedBytes === undefined;
+  const depthBytes = depthFormat === 'depth24plus-stencil8' ? 8 : depthFormat ? 4 : 0;
+  const sampleBytes = sampleCount * (depthBytes + (sampleCount > 1 ? colorBytes : 0));
+  const fullBytes = sampleBytes + (preserveDrawingBuffer || frameHistory || directConversion ? colorBytes : 0);
+  const peakBytes = display ? 2 * Math.max(maxBytes, DISPLAY_CANVAS_PIXELS * fullBytes) : maxBytes;
+  const fitsSurface = (pixels, cost) => cost <= maxBytes || display && pixels <= DISPLAY_CANVAS_PIXELS;
   // getCurrentTexture returns the same object until browser presentation or
   // replacement. Weak keys identify direct drawing-buffer lifetimes without
   // retaining a swapchain texture or view across host turns.
@@ -190,6 +205,14 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     retired.clear();
     // A late loss/validation completion must not unconfigure a replacement owner.
     if (owners.get(canvas) === token) {
+      // A renderer may change its attachment sample count without changing
+      // the canvas configuration. Return only the context lease, never the
+      // presentation texture or a view. Its owner releases it on teardown.
+      if (disposed && !terminal && configured && contextOwner?.keepConfiguration) {
+        token.pending = true;
+        token.configuration = configuration;
+        return;
+      }
       if (configured) context.unconfigure();
       configured = false;
       owners.delete(canvas);
@@ -230,14 +253,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   function resize(w, h) {
     dimension(w); dimension(h);
     if (version && width === w && height === h && canvas.width === w && canvas.height === h) return target;
-    // Charge combined depth/stencil conservatively at eight bytes, as the
-    // offscreen owner does; depth24plus alone uses four. Swapchain/driver
-    // allocations are outside this owned-attachment budget.
-    const depthBytes = depthFormat === 'depth24plus-stencil8' ? 8 : depthFormat ? 4 : 0;
-    const cost = w * h * (sampleCount * (depthBytes + (sampleCount > 1 ? colorBytes : 0)) +
-      (preserveDrawingBuffer ? colorBytes : 0));
-    const overlap = bytes();
-    if (!Number.isSafeInteger(cost) || cost > maxBytes - overlap)
+    const cost = w * h * (sampleBytes + (preserveDrawingBuffer ? colorBytes : 0));
+    if (!Number.isSafeInteger(cost) || !fitsSurface(w * h, cost) || cost > peakBytes - bytes())
       fail('BUDGET', 'Resize exceeds the attachment budget including in-flight old targets');
     const next = {color: null, depth: null, depthView: null, colorView: null,
       preserved: null, preservedView: null, initialized: false, frameToken: null, bytes: cost, used: false};
@@ -259,7 +276,9 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       });
       // A supplied canvas can run application code from either setter.
       // Pop the device scopes before those writes, but keep resize exclusive.
-      if (version || !reserved || canvas.width !== w || canvas.height !== h) {
+      // A native CanvasTarget already wrote both dimensions and dispatched
+      // resize. Repeating even an identical DOM write resets the canvas.
+      if (!contextOwner && (version || !reserved) || canvas.width !== w || canvas.height !== h) {
         canvas.width = w; canvas.height = h;
       }
     } catch (error) { destroy(next); stop(error); throw error; }
@@ -291,7 +310,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     };
     const allocationBytes = () => {
       const extra = current.preserved ? 0 : width * height * colorBytes;
-      if (!Number.isSafeInteger(extra) || extra > maxBytes - bytes())
+      if (!Number.isSafeInteger(extra) || !fitsSurface(width * height, current.bytes + extra) || extra > peakBytes - bytes())
         fail('BUDGET', 'Frame history exceeds the attachment budget including in-flight old targets');
       return extra;
     };
@@ -463,10 +482,11 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     // Guard native operations just like subsequent resizes and submissions.
     exclusive(() => {
       configured = true;
+      configuration = {device, format: canvasFormat, usage,
+        alphaMode, colorSpace, viewFormats: srgbView ? [format] : [], toneMapping: {mode: toneMappingMode}};
       if (!prior || prior.format !== canvasFormat || prior.alphaMode !== alphaMode || prior.usage !== usage ||
           prior.colorSpace !== colorSpace || prior.toneMapping.mode !== toneMappingMode || prior.viewFormats[0] !== (srgbView ? format : undefined))
-        checked(() => context.configure({device, format: canvasFormat, usage,
-          alphaMode, colorSpace, viewFormats: srgbView ? [format] : [], toneMapping: {mode: toneMappingMode}}));
+        checked(() => context.configure(configuration));
       token.context = context;
       resize(initialWidth, initialHeight);
     });

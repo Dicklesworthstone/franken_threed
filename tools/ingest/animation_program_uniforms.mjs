@@ -11,6 +11,17 @@
  */
 import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 
+// The renderer publishes a readable packet and retains the accepted bytes
+// under its existing copy-on-write contract. ArrayCamera's patched copies
+// and ordinary caller-owned arrays never carry that proof.
+const sharedSnapshots = new WeakMap();
+export function snapshotSharedUniform(history) {
+  const snapshot = history.bytes.slice();
+  history.published = true;
+  sharedSnapshots.set(snapshot, history.bytes);
+  return snapshot;
+}
+
 // Compare representations, including NaN payloads and signed zero. A caller
 // may reuse and mutate the same Uint8Array between two logical draws.
 function samePacket(page, offset, bytes, shared, retained) {
@@ -279,10 +290,11 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
     registerImmediate,
     register(size) { return register(size, false); },
     registerPacket(size) { return register(size, true); },
-    stage(binding, bytes, shared = false) {
+    stage(binding, packet, shared = false) {
       live();
       if (!binding || bindings.get(keyOf(binding.size, binding.packet)) !== binding)
         fail('ANIMATION_RENDER_VALUE', 'Program uniform binding is not registered in this arena');
+      const bytes = shared ? sharedSnapshots.get(packet) ?? packet : packet;
       if (!(bytes instanceof Uint8Array) || bytes.byteLength !== binding.size ||
           !(bytes.buffer instanceof ArrayBuffer) || bytes.buffer.resizable)
         fail('ANIMATION_RENDER_VALUE', 'Program uniforms need exact, fixed unshared byte storage');
@@ -290,7 +302,10 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
       // Slices are append-only until begin(). Reuse an identical shared
       // camera/render packet, even if it was captured independently per draw.
       // A callback changing its bytes selects a fresh offset immediately.
-      if (shared && lastShared?.binding === binding && samePacket(lastShared.page, lastShared.offset, bytes, lastShared)) {
+      const snapshot = bytes === packet ? null : packet;
+      if (shared && lastShared?.binding === binding && ((snapshot && lastShared.snapshot === snapshot) ||
+          samePacket(lastShared.page, lastShared.offset, bytes, lastShared))) {
+        lastShared.snapshot = snapshot;
         draws++;
         return lastShared.slice;
       }
@@ -340,7 +355,7 @@ export function createProgramUniformArena(device, {maxDraws, initialDraws = maxD
         slice = slices[draws] = Object.freeze(binding.packet ? {group, offset, resource} :
           {group, offset, resource, offsets: Object.freeze([offset])});
       }
-      if (shared) lastShared = {binding, page, offset, slice};
+      if (shared) lastShared = {binding, page, offset, slice, snapshot};
       page.used = end; draws++;
       return slice;
     },

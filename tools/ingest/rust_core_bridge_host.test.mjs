@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {runInNewContext} from 'node:vm';
 import {createRustCoreWebGpuBridge} from './rust_core_bridge.mjs';
 
 // Host protocol fixture, not an implementation/parity claim for Rust transforms.
@@ -328,6 +329,31 @@ test('uniforms preserve u64 versions, copy typed-array subviews and reject lossy
   assert.deepEqual([...f.writes.at(-1).bytes], [7, 8, 9, 0]);
   assert.throws(() => f.bridge.beginFrame(), /RUST_CORE_ACTIVE_FRAME/);
   assert.throws(() => f.bridge.setTrs(0x100000000, [0, 0, 0], rotation, scale), /RUST_CORE_VALUE/);
+  f.bridge.cancelFrame(); f.bridge.dispose();
+});
+
+test('uniform staging follows native view bounds across realms without invoking shadowing getters', () => {
+  const f = fixture({limits: {maxUniformBufferBindingSize: 4}}); f.bridge.beginFrame();
+  const views = runInNewContext(`{
+    const data = Uint8Array.of(99, 11, 22, 33, 77);
+    [data.subarray(1, 4), new DataView(data.buffer, 1, 3)]
+  }`);
+  let reads = 0;
+  for (const view of views) {
+    const source = view.buffer;
+    for (const [key, value] of [['buffer', source], ['byteOffset', 0], ['byteLength', 5]])
+      Object.defineProperty(view, key, {get() { reads++; return value; }});
+    const slice = f.bridge.stageUniformBytes(view);
+    assert.equal(slice.byteLength, 3);
+    assert.deepEqual([...f.writes.at(-1).bytes], [11, 22, 33, 0]);
+  }
+  assert.equal(reads, 0);
+  for (const view of [new Uint8Array(0), new DataView(new ArrayBuffer(8))]) {
+    Object.defineProperty(view, 'byteLength', {value: 4});
+    assert.throws(() => f.bridge.stageUniformBytes(view), /RUST_CORE_VALUE/);
+  }
+  assert.equal(f.writes.length, 2);
+  assert.equal(f.versions.length, 2);
   f.bridge.cancelFrame(); f.bridge.dispose();
 });
 
