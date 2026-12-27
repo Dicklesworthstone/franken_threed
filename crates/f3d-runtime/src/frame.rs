@@ -59,7 +59,8 @@ use f3d_graph::{
 
 use crate::gpu_host::{
     GpuCommand, GpuSubmissionPacket, LOAD_OP_CLEAR, LOAD_OP_LOAD, PASS_FLAG_NEW_PASS,
-    PASS_FLAG_NONE, PlanLoweringError, STORE_OP_STORE, TARGET_CANVAS, TARGET_OFFSCREEN, lower_plan,
+    PASS_FLAG_NONE, PlanLoweringError, STORE_OP_STORE, TARGET_CANVAS, TARGET_OFFSCREEN,
+    lower_plan_with_resumptions,
 };
 
 /// Default maximum allowable depth for nested render contexts to prevent unbounded recursion.
@@ -508,6 +509,7 @@ pub struct FrameSession {
     context_stack: RenderContextStack,
     scratch: FrameScratch,
     pass_graph: PassGraph,
+    empty_resumptions: Vec<PassId>,
     active_pass: Option<ActivePass>,
     uniform_buffer_id: u32,
     next_pass_id: u32,
@@ -526,6 +528,7 @@ impl FrameSession {
             context_stack,
             scratch,
             pass_graph,
+            empty_resumptions: Vec::new(),
             active_pass: None,
             uniform_buffer_id: DEFAULT_MATERIAL_UNIFORM_BUFFER_ID,
             next_pass_id: 1,
@@ -1017,9 +1020,23 @@ impl FrameSession {
             pass = pass.with_dependency(dep);
         }
 
-        self.pass_graph.add_pass(pass)?;
-        self.last_completed_pass_id = Some(active.id);
-        Ok(active.id)
+        self.commit_render_pass(pass)
+    }
+
+    fn commit_render_pass(&mut self, pass: Pass) -> Result<PassId, FrameError> {
+        // Only resume_outer_pass starts a session pass with Load. A nested
+        // callback may be the last operation, or another callback may follow.
+        let empty_resume = pass.draws.is_empty()
+            && pass
+                .color_attachments
+                .first()
+                .is_some_and(|c| c.load_op == LoadOp::Load);
+        let id = self.pass_graph.add_pass(pass)?;
+        if empty_resume {
+            self.empty_resumptions.push(id);
+        }
+        self.last_completed_pass_id = Some(id);
+        Ok(id)
     }
 
     /// Resumes a previously split outer render pass with [`LoadOp::Load`] on the outer target (§6.7).
@@ -1126,8 +1143,7 @@ impl FrameSession {
                 pass = pass.with_dependency(dep);
             }
 
-            self.pass_graph.add_pass(pass)?;
-            self.last_completed_pass_id = Some(prefix_id);
+            self.commit_render_pass(pass)?;
 
             let ctx = self.context_stack.current();
             let scissor_used =
@@ -1219,7 +1235,7 @@ impl FrameSession {
 
         let tracker = canvas_tracker.or(self.canvas_tracker.as_ref());
         let plan = self.pass_graph.compile(tracker)?;
-        let lowered_commands = lower_plan(&plan)?;
+        let lowered_commands = lower_plan_with_resumptions(&plan, &self.empty_resumptions)?;
 
         let mut packet = GpuSubmissionPacket::new();
 
@@ -1415,6 +1431,7 @@ impl From<PlanLoweringError> for FrameError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu_host::lower_plan;
     use core::num::NonZeroU32;
 
     #[test]
@@ -1828,6 +1845,48 @@ mod tests {
         assert_eq!(stack.current(), &ctx0);
         assert_eq!(stack.depth(), 0);
         assert!(stack.is_root());
+    }
+
+    #[test]
+    fn nested_renders_after_the_last_outer_draw_keep_empty_continuations() {
+        let context = |id| RenderContext::new_offscreen(ResourceId::new(id), 32, 32, Epoch::ZERO);
+        let mut session = FrameSession::new(context(1), 256).unwrap();
+        session.begin_render_pass("main", [0.0; 4]).unwrap();
+        session.record_direct_draw(1, 0, 3, None).unwrap();
+        for id in [2, 3] {
+            session
+                .with_nested_render(context(id), |inner| {
+                    inner.begin_render_pass("inner", [1.0; 4])?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let packet = session.build_submission_packet().unwrap();
+        let passes: Vec<_> = packet
+            .commands()
+            .iter()
+            .map(|command| match command {
+                GpuCommand::RenderPass {
+                    target_id,
+                    load_op,
+                    store_op: STORE_OP_STORE,
+                    vertex_count,
+                    pass_flags: PASS_FLAG_NEW_PASS,
+                    ..
+                } => (*target_id, *load_op, *vertex_count),
+                other => panic!("unexpected command {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            passes,
+            [
+                (1, LOAD_OP_CLEAR, 3),
+                (2, LOAD_OP_CLEAR, 0),
+                (1, LOAD_OP_LOAD, 0),
+                (3, LOAD_OP_CLEAR, 0),
+                (1, LOAD_OP_LOAD, 0),
+            ]
+        );
     }
 
     #[test]

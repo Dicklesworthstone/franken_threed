@@ -4058,6 +4058,15 @@ fn validate_texture_copy_layers(
 ///   using explicit group-0 buffer binding maps (`ComputeBufferBinding`), mapping resource IDs to
 ///   buffer IDs via the shared `.get()` convention, preserving per-use data versions and epochs.
 pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringError> {
+    lower_plan_with_resumptions(plan, &[])
+}
+
+/// Session-generated continuations retain their pass boundaries even if no
+/// draw follows a nested callback. FrameSession allocates IDs in source order.
+pub(crate) fn lower_plan_with_resumptions(
+    plan: &ExecutionPlan,
+    empty_resumptions: &[PassId],
+) -> Result<Vec<GpuCommand>, PlanLoweringError> {
     let mut commands = Vec::new();
 
     for segment in plan.segments() {
@@ -4323,18 +4332,18 @@ pub fn lower_plan(plan: &ExecutionPlan) -> Result<Vec<GpuCommand>, PlanLoweringE
                 };
 
                 if segment.draws().is_empty() {
-                    let has_color_clear =
-                        color_attachment.is_some_and(|ca| ca.load_op() == LoadOp::Clear);
-                    let has_depth_clear = depth_attachment
-                        .and_then(|d| d.depth_load_op())
-                        .map_or(false, |op| op == LoadOp::Clear);
-                    // Every MRT slot has explicit operations, including discard or a resolve
-                    // confined to a secondary attachment. Preserve even an otherwise empty pass.
+                    // The host clears DontCare loads. Discard and resolve also
+                    // change attachment contents without any vertex work.
+                    let depth_effect = depth_attachment.is_some()
+                        && !depth_read_only
+                        && (depth_load_op != LOAD_OP_LOAD || depth_store_op == STORE_OP_DISCARD);
                     if is_mrt
-                        || has_color_clear
-                        || has_depth_clear
+                        || load_op != LOAD_OP_LOAD
+                        || store_op == STORE_OP_DISCARD
+                        || depth_effect
                         || resolve_target_id.is_some()
                         || color_attachment.is_none() && depth_attachment.is_some()
+                        || empty_resumptions.binary_search(&segment.pass_id()).is_ok()
                     {
                         emit_render_pass(&mut commands, 0, 0, 0, 0, 0, PASS_FLAG_NEW_PASS);
                         continue;
@@ -15059,6 +15068,62 @@ mod tests {
                 ..
             }]
         ));
+    }
+
+    #[test]
+    fn empty_single_target_pass_keeps_color_and_depth_discard_effects() {
+        use f3d_graph::{ColorAttachment, DepthStencilAttachment};
+        for (load, store, load_code, store_code) in [
+            (
+                LoadOp::Load,
+                StoreOp::Discard,
+                LOAD_OP_LOAD,
+                STORE_OP_DISCARD,
+            ),
+            (
+                LoadOp::DontCare,
+                StoreOp::Store,
+                LOAD_OP_DONT_CARE,
+                STORE_OP_STORE,
+            ),
+        ] {
+            for depth_effect in [false, true] {
+                let mut color = ColorAttachment::new_load(ResourceId::new(10));
+                if !depth_effect {
+                    color.load_op = load;
+                    color.store_op = store;
+                }
+                let mut pass =
+                    Pass::new_render(PassId::new(1), "empty_discard").with_color_attachment(color);
+                if depth_effect {
+                    let mut depth =
+                        DepthStencilAttachment::new_depth_clear(ResourceId::new(99), 0.5);
+                    depth.depth_load_op = Some(load);
+                    depth.depth_store_op = Some(store);
+                    pass.depth_stencil_attachment = Some(depth);
+                }
+                let mut graph = PassGraph::new();
+                graph.add_pass(pass).unwrap();
+                let commands = lower_plan(&graph.compile(None).unwrap()).unwrap();
+                let bytes = GpuSubmissionPacket::from_commands(commands)
+                    .encode()
+                    .unwrap();
+                let decoded = decode_and_validate_packet_wire(&bytes).unwrap();
+                assert_eq!(decoded.opcodes.len(), 1);
+                let field =
+                    |offset| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+                assert_eq!(field(50), 0, "no vertex work");
+                if depth_effect {
+                    assert_eq!(unpack_load_op(field(18)), LOAD_OP_LOAD);
+                    assert_eq!(unpack_store_op(field(18)), STORE_OP_STORE);
+                    assert_eq!(unpack_depth_load_op(field(66)), load_code);
+                    assert_eq!(unpack_depth_store_op(field(66)), store_code);
+                } else {
+                    assert_eq!(unpack_load_op(field(18)), load_code);
+                    assert_eq!(unpack_store_op(field(18)), store_code);
+                }
+            }
+        }
     }
 
     #[test]
