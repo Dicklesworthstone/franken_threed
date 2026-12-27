@@ -69,6 +69,7 @@ import {evaluateStudioGroundStaging} from './studio_cyclorama.mjs';
 import {createIdleRefinementTracker} from './idle_refinement.mjs';
 import {createAdaptiveQualityGovernor} from './gpu_vq_f16_governor.mjs';
 import {createRustUniformPageOwner} from './rust_uniform_pages.mjs';
+import {snapshotSharedUniform} from './animation_program_uniforms.mjs';
 import {createGpuVisualQualityPipeline} from './gpu_visual_pipeline.mjs';
 import {createGpuTextureVisualPipeline} from './gpu_texture_visual_pipeline.mjs';
 import {formatF3dDiagnosticHud} from './gpu_geometry_opt.mjs';
@@ -1444,6 +1445,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           if (type === 'render' || type === 'compute') return this.renderer?._resolveTimestamps(type);
         },
         delete: target => this._canvases.forget(target),
+        updateSize: () => this._canvases.noteResize(),
         // Like the pinned WebGPU backend, there is no shared GL state cache to
         // reset. Accepted render/compute requests and their resources stay live.
         resetState() {}}));
@@ -1475,7 +1477,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           object.traverseVisible(collect);
           if (scene !== object) scene.traverseVisible(collect);
           const target = this._renderTarget || this._outputRenderTarget;
-          const programs = this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this});
+          const programs = this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms,
+            three: THREE, renderer: this, snapshotSharedUniform});
           const program = programs.compile(material, object, {scene, camera, lights,
             colorAttachmentCount: target?.textures.length ?? 1, lightingEnabled: this.lighting?.enabled !== false,
             // As in compileAsync, build the default transparent pass with the
@@ -1809,8 +1812,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._canvasOutputKey = outputProfile?.canvasKey ?? null;
       this._canvasColorSpace = outputProfile?.canvasColorSpace ?? 'srgb';
       this._dispatcher = null;
+      const factory = createDispatcher(this);
       const session = hdr
-        ? await createGpuHdrCanvasRenderer(canvas, createDispatcher(this), {...common,
+        ? await createGpuHdrCanvasRenderer(canvas, factory, {...common,
           target: {width, height, ...presentation, alphaMode: this._compositedAlpha() ? 'premultiplied' : 'opaque'},
           renderTarget: {depthFormat, sampleCount, format: this._outputBufferFormat()},
           outputColorSpace: outputProfile?.transfer ?? (srgbView ? 'srgb' : 'linear'),
@@ -1839,8 +1843,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           sourceOutput: extended || outputProfile?.sourceOutput === true,
           output: {toneMapping: this._toneMapping(this._programFrame?.toneMapping ?? this.toneMapping),
             exposure: this._programFrame?.toneMappingExposure ?? this.toneMappingExposure}})
-        : await createGpuCanvasRenderer(canvas, createDispatcher(this), {...common, lazyAttachments: true,
-          target: {width, height, depthFormat, sampleCount, ...presentation,
+        : await createGpuCanvasRenderer(canvas, !webgl && resolvedVisualPreset.isParity
+          ? this._canvases.nativeFactory(canvas, factory) : factory, {...common, lazyAttachments: true,
+          target: {width, height, depthFormat, sampleCount, ...presentation, displaySized: true,
             preserveDrawingBuffer: this._shaderEncodedOutput && this.preserveDrawingBuffer === true,
             frameHistory: this._shaderEncodedOutput === true,
             glHistoryRows: this._shaderEncodedOutput === true,
@@ -2126,39 +2131,42 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     }
 
     // ---- size and clear state (source-equivalent semantics) ----
-    getPixelRatio() { return this._pixelRatio; }
+    getPixelRatio() { return webgl ? this._pixelRatio : this._canvasTarget.getPixelRatio(); }
     setPixelRatio(value = 1) {
+      if (!webgl) { this._canvasTarget.setPixelRatio(value); return; }
       if (this._pixelRatio === value) return;
       this._pixelRatio = value;
       this.setSize(this._width, this._height, false);
     }
-    getSize(target) { return target.set(this._width, this._height); }
-    getDrawingBufferSize(target) { return target.set(...this._bufferSize()); }
+    getSize(target) { return webgl ? target.set(this._width, this._height) : this._canvasTarget.getSize(target); }
+    getDrawingBufferSize(target) { return webgl ? target.set(...this._bufferSize()) : this._canvasTarget.getDrawingBufferSize(target); }
     setSize(width, height, updateStyle = true) {
-      this._width = width;
-      this._height = height;
-      this._resize();
-      this.setViewport(0, 0, width, height);
-      if (updateStyle === true && this.domElement.style) {
-        this.domElement.style.width = width + 'px';
-        this.domElement.style.height = height + 'px';
-      }
+      if (!this.xr?.isPresenting) this._canvasTarget.setSize(width, height, updateStyle);
     }
     setDrawingBufferSize(width, height, pixelRatio) {
+      if (!webgl) {
+        if (!this.xr?.isPresenting) this._canvasTarget.setDrawingBufferSize(width, height, pixelRatio);
+        return;
+      }
       this._width = width;
       this._height = height;
       this._pixelRatio = pixelRatio;
       this._resize();
       this.setViewport(0, 0, width, height);
     }
-    getViewport(target) { return target.copy(this._viewport); }
+    getViewport(target) { return webgl ? target.copy(this._viewport) : this._canvasTarget.getViewport(target); }
     setViewport(x, y, width, height, minDepth = 0, maxDepth = 1) {
+      if (!webgl) {
+        this._canvasTarget.setViewport(x, y, width, height, minDepth, maxDepth);
+        return;
+      }
       if (x.isVector4) this._viewport.copy(x); else this._viewport.set(x, y, width, height);
       if (this._shaderEncodedOutput) this._viewportRound = Math.round;
       this._viewportDepth = [minDepth, maxDepth];
     }
-    getScissor(target) { return target.copy(this._scissor); }
+    getScissor(target) { return webgl ? target.copy(this._scissor) : this._canvasTarget.getScissor(target); }
     setScissor(x, y, width, height) {
+      if (!webgl) { this._canvasTarget.setScissor(x, y, width, height); return; }
       if (x.isVector4) this._scissor.copy(x); else this._scissor.set(x, y, width, height);
       if (this._shaderEncodedOutput) this._scissorRound = Math.round;
     }
@@ -2533,7 +2541,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           // Public void calls share the render FIFO. An already prepared copy
           // submits now; pending renders keep their original producer boundary.
           if (!this._drain && !this._preparing && !this._pending.length &&
-              (source || this._canvases.matches(canvasTarget, width, height, canvas) && hdr === this._hdr &&
+              (source || this._canvases.matches(canvasTarget, width, height, canvas, true) && hdr === this._hdr &&
                 (hdr || srgbView === this._srgbView && (outputProfile?.key ?? null) === this._outputProfileKey))) {
             try { request.issue(); } finally { this._releaseRequest(request); }
           } else this._enqueue(request);
@@ -2781,8 +2789,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // unused clear must not reject signed HDR values that were valid in the
       // private floating-point framebuffer immediately preceding this pass.
       if (outputProfile?.sourceCanvasOutput && frame.loadOp === 'load') frame.clearColor = [0, 0, 0, 0];
+      // WebGPU clears at pass start, before the scissor applies to draws.
+      if (!this._shaderEncodedOutput && !clearOnly && (target || frame.scissor))
+        frame.clearAttachmentsBeforeScissor = true;
       if (target && !this._shaderEncodedOutput) {
-        if (!clearOnly) frame.clearAttachmentsBeforeScissor = true;
         const context = inspectThreeMRT(THREE, this);
         // The source background overrides the ordinary primary clear before
         // MRT defaults are selected. Capture it now, before queued preparation
@@ -3436,8 +3446,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         const construct = () => THREE.Renderer.prototype._getFrameBufferTarget.call(this);
         // Automatic source resizing retires storage only after accepted readers
         // finish. A public target disposal still invalidates the entire pair.
-        return previous
-          ? this._targets.withNativePassResize(previous, width, height, construct) : construct();
+        if (previous) return this._targets.withNativePassResize(previous, width, height, construct);
+        const target = construct();
+        if (!output && target) this._targets.registerCanvasTarget(target);
+        return target;
       } finally { if (cache) cache.resizing = false; }
     }
     _makeOutputRequests(scene, camera, clearOnly = null, captureCameras = true, sceneLifecycle = null, frameBuffer = null) {
@@ -3607,8 +3619,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             typeof THREE.Renderer?.prototype?._getFrameBufferTarget === 'function') {
           // Retain source target construction/identity for node observations;
           // actual color storage and submission stay in the owned canvas path.
-          this.getCanvasTarget(); this._frameBufferTargets ??= new Map();
-          this._renderTarget = THREE.Renderer.prototype._getFrameBufferTarget.call(this);
+          this._renderTarget = this._getNativeFrameBufferTarget();
         }
         const queries = this._occlusionQueries ??= createThreeOcclusionQueries({getDevice: () => this._device,
           maxQueries: maxDraws, maxContexts: maxBindings, fail});
@@ -3653,7 +3664,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           onUploadError: sceneLifecycle?.outputSelection && captureCameras
             ? () => { sceneLifecycle.uploadFailed = true; } : null,
           info: this.info,
-          getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms, three: THREE, renderer: this}),
+          getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms,
+            three: THREE, renderer: this, snapshotSharedUniform}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
           withFramebufferCopies: (record, run) => {
             const previous = this._nodeFramebufferCopyRecorder;
@@ -3781,7 +3793,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         this._canvases.resume(request.canvasTarget, request.canvas);
       const entry = destination._dispatcher?.entry(scene);
       if (this._drain || this._preparing || (destination === this &&
-          (!this._canvases.matches(request.canvasTarget, ...request.canvasSize, request.canvas) ||
+          (!this._canvases.matches(request.canvasTarget, ...request.canvasSize, request.canvas, true) ||
             request.hdr !== this._hdr || !request.hdr && request.srgbView !== this._srgbView ||
             request.sourceCanvasOutput !== this._sourceCanvasOutput ||
             (request.outputProfile?.key ?? null) !== this._outputProfileKey)) || !entry || entry.key !== request.key ||
@@ -3792,6 +3804,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         return this._defer(request);
       try {
         const captured = request.nodeFrame;
+        if (!webgl && destination === this &&
+            (this._session.width !== request.canvasSize[0] || this._session.height !== request.canvasSize[1]))
+          this._session.resize(...request.canvasSize);
         // A panorama resize can keep the same public texture, scene key
         // and camera program, but the room shader uses a fixed row stride.
         if (entry.surfaceLight && !entry.surfaceLight.fitsSky(request.backgroundState ? request.backgroundState.background : scene.background))

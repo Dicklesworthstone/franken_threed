@@ -183,7 +183,8 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
   let disposed = false;
   const geometries = new Map(), recordsByProgram = new Map(), lost = new Promise(() => {});
   const meshFail = (code, message) => { throw new ThreeProgramShadowError(code.replace(/^ANIMATION_RENDER_/, ''), message); };
-  const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws, label, fail: meshFail, scoped, lost, createUniformPageAllocator});
+  const meshes = createProgramMeshes({device, format: null, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws,
+    initialDraws: 1, label, fail: meshFail, scoped, lost, createUniformPageAllocator});
   // ---- VSM blur (WebGLShadowMap's shadowMaterialVertical/Horizontal + VSMPass) --
   const VSM_FORMAT = 'rg16float';
   const blurMeshes = createProgramMeshes({device, format: VSM_FORMAT, depthFormat: DEPTH_FORMAT, sampleCount: 1, maxDraws: 64, label: `${label}/vsm`, fail: meshFail, scoped, lost, createUniformPageAllocator});
@@ -710,6 +711,9 @@ export function createThreeProgramShadows({three: T, device, support, bindingOf,
     // batch for this face; later faces must not replace its uploaded texels.
     const encodeBatch = batch ? captureBatch?.(object) : null;
     if (batch && typeof encodeBatch !== 'function') fail('BATCH', 'Shadow batches require captured texture history');
+    // Culling, hooks and BatchedMesh select the actual ranges per face.
+    // Reserve their slices now, before staging or encoding any of this caster.
+    meshes.reserveAdditional(ranges.length);
     const instanceCount = object.isInstancedMesh ? object.count : g.isInstancedBufferGeometry ? g.instanceCount : 1;
     const commands = [];
     for (const {id, first, count} of ranges) {

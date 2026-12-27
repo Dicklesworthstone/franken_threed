@@ -41,11 +41,14 @@ and scene admission restrictions remain in force.
 Position/normal morph targets may be relative deltas or absolute target values.
 Absolute targets are converted to deltas at preparation. Live negative and
 extrapolating weights remain valid within the finite f32 arithmetic profile.
-Skinning follows morphing. Each joint's mesh-local palette matrix is
-`bindMatrixInverse * bone.matrixWorld * boneInverse * bindMatrix`; this preserves
-attached/detached source bind spaces without applying the mesh world transform
-twice. Base normals and tangent directions use the same skin matrix with w=0;
-tangent handedness is retained. The renderer performs the normal/world transforms.
+Skinning follows morphing. Each joint's mesh-local matrix is
+`bindMatrixInverse * joint * bindMatrix`. On the WebGL scene route the fixed
+deformer reads the requested Float32 bone texture version, including partial
+row updates. A later CPU edit stays private until the next upload request.
+Meshes sharing a skeleton keep their own bind spaces. Native WebGPU and
+standalone captures compute `joint` from `bone.matrixWorld * boneInverse`.
+Base normals and tangent directions use the same skin matrix with w=0.
+The renderer retains tangent handedness and performs the normal and world transforms.
 
 Four source skin influences per vertex are supported. Weights must already be
 nonnegative and sum to one within the existing core tolerance. Normalized native

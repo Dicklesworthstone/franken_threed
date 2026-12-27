@@ -113,6 +113,7 @@ test('a delayed adaptive sample cannot cross resize and restore, or block later 
   assert.equal(renderer.info.f3d.visualPreset.governor.samplesObserved, 0);
   assert.equal(renderer.info.f3d.visualPreset.governor.droppedSamples, 1);
   renderer.render(scene, camera);
+  renderer.getCanvasTarget().setSize(32, 32); // Same extent does not invalidate this sample.
   await renderer.waitForGPU();
   assert.equal(renderer.info.f3d.visualPreset.governor.samplesObserved, 1);
   assert.equal(renderer.getRenderScale(), 1);
@@ -245,7 +246,7 @@ test('cold queued renders retain their captured frame and publish only mapped GP
   assert.ok(f.querySets.every(query => query.destroyed));
 });
 
-test('warm render timing covers scissor-clear and geometry passes with one query pair', async t => {
+test('a warm native scissored render clears and draws in one timed pass', async t => {
   const f = fixture(t);
   await f.renderer.compileAsync(f.scene, f.camera);
   assert.equal(f.querySets.length, 0, 'compilation does not create a timing sample');
@@ -253,11 +254,11 @@ test('warm render timing covers scissor-clear and geometry passes with one query
   f.renderer.render(f.scene, f.camera);
   await f.renderer.waitForGPU();
   const writes = f.device.passes.filter(pass => pass.desc.timestampWrites).map(pass => pass.desc.timestampWrites);
-  assert.equal(writes.length, 2);
-  assert.equal(writes[0].querySet, writes[1].querySet);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].querySet, f.querySets[0]);
   assert.equal(writes[0].beginningOfPassWriteIndex, 0);
-  assert.equal(writes[1].beginningOfPassWriteIndex, undefined);
-  assert.equal(await f.renderer.backend.resolveTimestampsAsync('render'), .5);
+  assert.equal(writes[0].endOfPassWriteIndex, 1);
+  assert.equal(await f.renderer.backend.resolveTimestampsAsync('render'), .25);
 });
 
 test('unsupported devices and disabled tracking submit the same draws without query allocation', async t => {

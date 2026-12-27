@@ -3082,6 +3082,7 @@ export async function createGpuAnimationRenderer(
   stopped.catch(() => {});
   // Compiled source programs (ShaderMaterial) share this renderer's passes/order.
   const programs = createProgramMeshes({device, format, colorFormats, depthFormat, sampleCount, maxDraws, label, fail, scoped, lost,
+    initialDraws: deferDrawArena ? 1 : maxDraws,
     createUniformPageAllocator, preparedPrograms, prepareFixedLayout: fixedMaterials.length ? prepareFixedLayout : null});
   // Native Three node builders provide WGSL and bind-group layouts directly.
   // Keep their group order/uniform arenas separate from ESSL-reflected programs.
@@ -4695,7 +4696,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
           "Sampled environment views cannot also be frame attachments",
         );
       }
-      programs.begin();
+      programs.begin(draws.length);
       nodePrograms?.begin();
       const frameLighting = (projected ? 1 : 0) | (ambient ? 2 : 0);
       let usedLightingModes = 0;

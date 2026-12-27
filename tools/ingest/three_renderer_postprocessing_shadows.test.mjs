@@ -445,6 +445,35 @@ test('hidden shadow material maps do not acknowledge a requested image before th
   assert.deepEqual(sampledBytes(shadows[0], expected[0].program.reflection, 'map'), [80, 160, 20, 192]);
 });
 
+test('shadow caster uniforms grow in traversal order across page boundaries without repeating hooks', async t => {
+  const f = await fixture(t, T.DirectionalLight, T.PCFShadowMap, {maxDraws: 512});
+  const pages = () => f.device.buffers.filter(b => b.label === 'f3d-program-shadows/program-uniforms');
+  const started = [], finished = [], matrices = [];
+  function caster(mesh, i) {
+    mesh.frustumCulled = false;
+    mesh.position.x = i / 512;
+    mesh.onBeforeShadow = () => started.push(i);
+    mesh.onAfterShadow = () => {
+      finished.push(i);
+      matrices.push(Array.from(new Float32Array(mesh.modelViewMatrix.elements)));
+    };
+  }
+  caster(f.mesh, 0);
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.deepEqual(pages().map(b => b.size), [65536]);
+  for (let i = 1; i < 280; i++) {
+    const mesh = f.mesh.clone();
+    caster(mesh, i); f.scene.add(mesh);
+  }
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  const depth = new T.MeshDepthMaterial(); t.after(() => depth.dispose());
+  const reflection = f.programs.compile(depth, f.mesh, {renderTarget: true}).program.reflection;
+  assert.deepEqual(started, [0, ...Array.from({length: 280}, (_, i) => i)]);
+  assert.deepEqual(finished, started);
+  assert.ok(pages().length > 1);
+  assert.deepEqual(shadowDraws(f.device).map(d => uniform(d, reflection, 'modelViewMatrix')), matrices);
+});
+
 test('mapped shadows reject simultaneous Source aliases before retaining destination or geometry state', async t => {
   const f = await fixture(t), map = mappedTexture(t, [48, 96, 192, 224]), alpha = map.clone();
   t.after(() => alpha.dispose()); Object.assign(f.mesh.material, {map, alphaMap: alpha, alphaTest: .4});

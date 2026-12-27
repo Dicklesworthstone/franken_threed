@@ -229,6 +229,33 @@ test(`external ${staticPlan?'static':'scalar'} fixed slots compact mixed program
   r.dispose();assert.ok(planners.every(planner=>planner.freed));
 });
 
+test('deferred ESSL uniforms grow before a larger draw list without moving earlier bundle bindings',async t=>{
+  const d=geometryDevice(),gpu=createGpuProgramGeometry(d,source(),attributes);
+  const r=await createGpuAnimationRenderer(d,{maxDraws:16384,deferDrawArena:true,renderBundles:true});
+  t.after(()=>{r.dispose();gpu.dispose();});
+  const program={vertex:'// ESSL vertex',fragment:'// ESSL fragment',
+    reflection:{textures:[],outputs:[{location:0}],uniformBufferSize:768}};
+  const mesh=await r.addMesh(gpu,{program,raster:raster()});
+  const pages=()=>d.buffers.filter(b=>b.label.endsWith('/program-uniforms'));
+  const input=i=>({mesh,programUniforms:bytes(192,i)});
+  r.render(frame([input(1)]));
+  assert.deepEqual(pages().map(b=>b.size),[65536]);
+  const first=d.snapshots.at(-1)[0],group=first.groups.get(0).group;
+  const many=Array.from({length:180},(_,i)=>input(i+2));
+  r.render(frame(many));
+  const grown=pages();
+  assert.ok(grown.length>1);
+  assert.equal(d.snapshots.at(-1)[0].groups.get(0).group,group);
+  assert.equal(words(first,0)[0],1);
+  const check=()=>assert.deepEqual(d.snapshots.at(-1).map(x=>words(x,0)[0]),many.map(x=>new Float32Array(x.programUniforms.buffer)[0]));
+  check();
+  many[179]=input(999);
+  r.render(frame(many));
+  check();await r.whenIdle();
+  assert.deepEqual(pages(),grown);
+  assert.ok(r.bundleDiagnostics.reuses>0);
+});
+
 for(const instancing of [false,true]) for(const renderBundles of [false,true])
 test(`mixed builtin/native/ESSL draws preserve source order and current group bytes (${instancing}/${renderBundles})`,async()=>{
   const {d,r,ordinary,gpu,builtin,node}=await setup({instancing,renderBundles});

@@ -322,7 +322,7 @@ test('per-view fog and lighting camera packets preserve parent-selected lights',
   assert.notDeepEqual(words(draws[0], '/fog').slice(0, 4), words(draws[1], '/fog').slice(0, 4));
 });
 
-test('texture backgrounds draw through each child viewport after the single scissored clear', async t => {
+test('texture backgrounds use scissored child viewports after one full attachment clear', async t => {
   const h = fixture({stencil: true}), scene = new T.Scene(), camera = cameras(); t.after(() => h.renderer.dispose());
   scene.background = new T.DataTexture(new Uint8Array([255, 0, 0, 255, 0, 0, 255, 255]), 2, 1); scene.background.needsUpdate = true;
   h.renderer.setScissor(5, 4, 45, 30); h.renderer.setScissorTest(true);
@@ -330,9 +330,12 @@ test('texture backgrounds draw through each child viewport after the single scis
   const backgrounds = drawPasses(h.device);
   assert.equal(backgrounds.length, 1);
   assert.deepEqual(snapshots(h.device).map(draw => draw.viewport), [[0, 0, 30, 40, 0, 1], [30, 0, 30, 40, 0, 1]]);
-  assert.ok(backgrounds.every(p => p.desc.colorAttachments[0].loadOp === 'load'));
+  const pass = backgrounds[0].desc;
+  assert.equal(pass.colorAttachments[0].loadOp, 'clear');
+  assert.equal(pass.depthStencilAttachment.depthLoadOp, 'clear');
+  assert.equal(pass.depthStencilAttachment.stencilLoadOp, 'clear');
   assert.ok(h.device.passes.every(p => p.scissor?.join(',') === '5,4,45,30'));
-  assert.equal(h.device.passes.filter(p => p.desc.label?.endsWith('/scissor-clear')).length, 1);
+  assert.equal(h.device.passes.length, 1);
   // The source background node normalizes absolute fragment coordinates by
   // the whole target size. Each child must see the same screen dimensions.
   const draws = snapshots(h.device);

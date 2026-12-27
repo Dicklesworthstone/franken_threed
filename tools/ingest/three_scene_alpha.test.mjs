@@ -161,6 +161,48 @@ test(`fixed skinning publishes the shared r186 palette and texture at draw time 
   await b.whenIdle();clean(h,b);a.dispose();z.dispose();
 });
 
+test('fixed skinning consumes the requested bone texture version in each mesh bind space',async()=>{
+  const h=setup('MeshLambertMaterial','skin'),s=h.mesh.skeleton,peer=h.mesh.clone(false);
+  peer.bindMode=T.DetachedBindMode;
+  peer.bind(s,new T.Matrix4().makeScale(2,2,2));
+  h.scene.add(peer);
+  const update=s.update;
+  let publish=true;
+  s.update=function(){
+    if(publish)update.call(this);
+    // The r186 shader reads the published texture, never this later bone edit.
+    this.bones[0].matrixWorld.elements[12]=9;
+  };
+  const b=await createGpuThreeScene(h.d,h.scene,options(h));
+  const palettes=()=>h.d.computes.slice(-2).map(pass=>{
+    const buffer=pass.group.entries.find(e=>e.binding===3).resource.buffer;
+    return new Float32Array(buffer.data);
+  });
+  const translations=()=>palettes().map(p=>p[12]).sort((a,b)=>a-b);
+  s.bones[0].position.x=.5;
+  b.render(h.camera,frame());
+  assert.equal(s.boneTexture.image.data[12],.5);
+  assert.deepEqual(translations(),[.25,.5]);
+  publish=false;s.boneMatrices[12]=.75;
+  const count=h.d.computes.length;
+  b.render(h.camera,frame());
+  assert.equal(h.d.computes.length,count);
+  assert.deepEqual(translations(),[.25,.5]);
+  s.boneTexture.needsUpdate=true;
+  b.render(h.camera,frame());
+  assert.deepEqual(translations(),[.375,.75]);
+  s.boneMatrices[0]=2;s.boneMatrices[12]=1;
+  s.boneTexture.addUpdateRange(0,4);s.boneTexture.needsUpdate=true;
+  b.render(h.camera,frame());
+  assert.deepEqual(translations(),[.375,.75],'unrequested translation stays on the prior version');
+  assert.deepEqual(palettes().map(p=>p[0]),[2,2]);
+  assert.deepEqual(s.boneTexture.updateRanges,[]);
+  s.boneTexture.dispose();
+  b.render(h.camera,frame());
+  assert.deepEqual(translations(),[.5,1],'reused texture gets a fresh residency');
+  await b.whenIdle();clean(h,b);s.dispose();
+});
+
 test('native fixed deformation keeps its own pose without WebGL palette or texture effects',async()=>{
   const h=setup('MeshLambertMaterial','skin'),s=h.mesh.skeleton;
   const b=await createGpuThreeScene(h.d,h.scene,options(h,{sourceAttributeCallbacks:false}));

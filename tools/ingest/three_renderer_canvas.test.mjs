@@ -547,6 +547,30 @@ test('renderer forwards native context, capability and scissor calls with their 
   assert.deepEqual(seen, [[true, true], [false, false]]);
 });
 
+test('selected CanvasTarget maps viewport and scissor calls before queued native drawing', async t => {
+  const {renderer: r, preview, mainTarget, device, quad} = fixture(t);
+  class InsetTarget extends T.CanvasTarget {
+    setViewport(x, ...rest) { super.setViewport(x + 1, ...rest); }
+    getViewport(out) { return super.getViewport(out).setX(this._viewport.x - 1); }
+    setScissor(x, ...rest) { super.setScissor(x + 2, ...rest); }
+  }
+  const inset = new InsetTarget(preview.canvas);
+  await r.init(); r.setCanvasTarget(inset);
+  r.setViewport(2, 1, 20, 16, .25, .75);
+  r.setScissor(3, 4, 12, 8); r.setScissorTest(true);
+  const box = {};
+  assert.equal(r.getScissor(box), box);
+  assert.deepEqual(box, {x: 5, y: 4, width: 12, height: 8});
+  assert.deepEqual(r.getViewport(new T.Vector4()).toArray(), [2, 1, 20, 16]);
+  quad.render(r); r.setCanvasTarget(mainTarget); await r.waitForGPU();
+  const passes = presented(device);
+  assert.equal(passes.length, 1, 'WebGPU clears the whole attachment before scissored drawing');
+  assert.equal(passes[0].desc.colorAttachments[0].loadOp, 'clear');
+  assert.equal(passes[0].desc.depthStencilAttachment.depthLoadOp, 'clear');
+  assert.deepEqual(passes[0].viewport, [3, 1, 20, 16, .25, .75]);
+  assert.deepEqual(passes[0].scissor, [5, 4, 12, 8]);
+});
+
 test('queued main/preview/main QuadMesh draws retain their canvas, size and raster state', async t => {
   const f = fixture(t), r = f.renderer;
   await r.init();
@@ -559,12 +583,12 @@ test('queued main/preview/main QuadMesh draws retain their canvas, size and rast
   assert.equal(f.main.counts.acquire, 0); assert.equal(f.preview.counts.acquire, 0);
   await r.waitForGPU();
   const passes = presented(f.device);
-  assert.deepEqual(passes.map(pass => pass.desc.colorAttachments[0].view.texture.canvasName), ['main', 'preview', 'preview', 'main']);
+  assert.deepEqual(passes.map(pass => pass.desc.colorAttachments[0].view.texture.canvasName), ['main', 'preview', 'main']);
   assert.deepEqual(f.events.filter(event => event.acquire).map(event => event.acquire), ['main', 'preview', 'main']);
   assert.deepEqual(passes.map(pass => [pass.desc.colorAttachments[0].view.texture.width,
-    pass.desc.colorAttachments[0].view.texture.height]), [[64, 48], [56, 36], [56, 36], [64, 48]]);
+    pass.desc.colorAttachments[0].view.texture.height]), [[64, 48], [56, 36], [64, 48]]);
   assert.deepEqual(passes[0].viewport, [2, 3, 40, 30, 0, 1]);
-  assert.deepEqual(passes[2].viewport, [2, 4, 40, 20, .125, .875]);
+  assert.deepEqual(passes[1].viewport, [2, 4, 40, 20, .125, .875]);
   assert.deepEqual(passes[1].scissor, [6, 8, 16, 12]);
   assert.equal(r.getCanvasTarget(), f.mainTarget);
   assert.equal(f.main.counts.configure, 1); assert.equal(f.preview.counts.configure, 1);
@@ -615,6 +639,135 @@ test('backend.delete waits for accepted preview work then releases and recreates
   r.dispose(); assert.equal(f.main.counts.unconfigure, 1); assert.equal(f.preview.counts.unconfigure, 2);
 });
 
+test('renderer sizing dispatches the selected r186 CanvasTarget event after viewport and style updates', t => {
+  const {renderer: r, preview, previewTarget, mainTarget} = fixture(t), events = [];
+  r.setCanvasTarget(previewTarget);
+  previewTarget.addEventListener('resize', event => {
+    assert.equal(event.target, previewTarget);
+    events.push([preview.canvas.width, preview.canvas.height, preview.canvas.style.width,
+      r.getPixelRatio(), r.getViewport(new T.Vector4()).toArray()]);
+    if (events.length === 1) r.setPixelRatio(2);
+  });
+  r.setSize(33, 17);
+  r.setPixelRatio(2);
+  r.setDrawingBufferSize(25, 13, 1.5);
+  r.xr.isPresenting = true;
+  r.setSize(90, 100);
+  r.setDrawingBufferSize(91, 101, 3);
+  assert.deepEqual(events, [[33, 17, '33px', 1, [0, 0, 33, 17]],
+    [66, 34, '33px', 2, [0, 0, 33, 17]], [37, 19, '33px', 1.5, [0, 0, 25, 13]]]);
+  assert.equal(r.getPixelRatio(), 1.5);
+  r.xr.isPresenting = false;
+  r.setCanvasTarget(mainTarget);
+  const failure = new Error('resize listener stopped');
+  mainTarget.addEventListener('resize', () => { throw failure; });
+  assert.throws(() => r.setSize(64, 48), error => error === failure);
+});
+
+test('native resize selects attachments on the next draw without repeating DOM setters or deferring a ready pass', async t => {
+  const {renderer: r, device, main, quad} = fixture(t, {antialias: true});
+  await r.init(); quad.render(r); await drain(r);
+  const create = device.createTexture, images = [], setters = [];
+  device.createTexture = descriptor => {
+    if (descriptor.label?.startsWith('f3d-canvas-')) images.push(descriptor.size);
+    return create(descriptor);
+  };
+  for (const key of ['width', 'height']) {
+    let value = main.canvas[key];
+    Object.defineProperty(main.canvas, key, {get() { return value; }, set(v) { setters.push([key, v]); value = v; }});
+  }
+  r.setSize(110, 80); r.setDrawingBufferSize(80, 60, 2);
+  assert.deepEqual(images, []);
+  const before = main.counts.acquire;
+  quad.render(r);
+  assert.equal(main.counts.acquire, before + 1);
+  assert.deepEqual(images, [[160, 120], [160, 120]]);
+  assert.deepEqual(setters, [['width', 110], ['height', 80], ['width', 160], ['height', 120]]);
+});
+
+test('alternating direct and converted canvas passes keep prepared programs and acquire fresh presentations', async t => {
+  const {renderer: r, main, mainTarget, device, quad} = fixture(t, {antialias: true});
+  let pipelines = 0;
+  const build = device.createRenderPipelineAsync;
+  device.createRenderPipelineAsync = descriptor => { pipelines++; return build(descriptor); };
+  const draw = async space => {
+    r.outputColorSpace = space;
+    quad.render(r); await drain(r);
+    return r._dispatcher;
+  };
+  await r.init();
+  const direct = await draw(T.LinearSRGBColorSpace), output = await draw(T.SRGBColorSpace);
+  assert.notEqual(direct, output);
+  let waits = 0;
+  for (const dispatcher of [direct, output]) {
+    const idle = dispatcher.whenIdle;
+    dispatcher.whenIdle = fence => { waits++; return idle.call(dispatcher, fence); };
+  }
+  const prepared = pipelines;
+  assert.ok(prepared > 0);
+  for (let i = 0; i < 2; i++) {
+    assert.ok(await draw(T.LinearSRGBColorSpace) === direct);
+    assert.ok(await draw(T.SRGBColorSpace) === output);
+  }
+  assert.equal(waits, 0, 'choosing a prepared program does not wait for earlier submissions');
+  await r.waitForGPU();
+  assert.equal(waits, 2, 'the explicit wait covers both sample counts');
+  assert.equal(pipelines, prepared);
+  assert.deepEqual(main.counts, {configure: 1, unconfigure: 0, acquire: 6});
+  const images = device.passes.map(pass => pass.desc.colorAttachments[0])
+    .map(color => (color.resolveTarget ?? color.view).texture).filter(texture => texture.canvasName);
+  assert.equal(new Set(images).size, 6);
+  r.backend.delete(mainTarget);
+  assert.equal(direct.disposed, true); assert.equal(output.disposed, true);
+  assert.equal(main.counts.unconfigure, 1);
+  assert.notEqual(await draw(T.LinearSRGBColorSpace), direct);
+  assert.equal(main.counts.configure, 2);
+});
+
+test('retiring a failed parked dispatcher still releases the active program and canvas lease', async t => {
+  const {renderer: r, main, mainTarget, quad} = fixture(t, {antialias: true});
+  await r.init(); quad.render(r); await drain(r);
+  const parked = r._dispatcher;
+  r.outputColorSpace = T.SRGBColorSpace; quad.render(r); await drain(r);
+  const active = r._dispatcher, dispose = parked.dispose, failure = new Error('program cleanup failed');
+  parked.dispose = () => { parked.dispose = dispose; dispose(); throw failure; };
+  assert.throws(() => r.backend.delete(mainTarget), error => error === failure);
+  assert.equal(active.disposed, true);
+  assert.equal(main.counts.unconfigure, 1);
+  assert.equal(r._session, null);
+});
+
+test('a failing canvas unconfigure cannot strand the next preview on renderer disposal', async t => {
+  const f = fixture(t), r = new Renderer({canvas: f.preview.canvas, device: f.device});
+  await r.init();
+  const first = r.getCanvasTarget(), context = r.getContext();
+  const unconfigure = context.unconfigure, failure = new Error('canvas cleanup failed');
+  context.unconfigure = () => { unconfigure(); throw failure; };
+  r.setCanvasTarget(f.mainTarget);
+  const later = r.getContext();
+  r.setCanvasTarget(first);
+  await assert.rejects(r.dispose(), error => error === failure);
+  assert.equal(f.preview.counts.unconfigure, 1);
+  assert.equal(f.main.counts.unconfigure, 1);
+  await f.renderer.init();
+  assert.equal(f.renderer.getContext(), later);
+  assert.equal(f.main.counts.configure, 2);
+});
+
+test('retiring a replaced canvas honors a preview draw accepted by the first unconfigure hook', async t => {
+  const {renderer: r, preview, mainTarget, quad} = fixture(t);
+  await r.init();
+  const first = r.getContext(), unconfigure = first.unconfigure;
+  mainTarget.domElement = preview.canvas;
+  r.getContext();
+  first.unconfigure = () => { unconfigure(); quad.render(r); };
+  r.backend.delete(mainTarget);
+  assert.ok(r._drain);
+  assert.equal(preview.counts.unconfigure, 0);
+  await r.waitForGPU();
+  assert.deepEqual(preview.counts, {configure: 1, acquire: 1, unconfigure: 1});
+});
+
 test('direct CanvasTarget resize updates native storage before its next frame', async t => {
   const f = fixture(t), r = f.renderer;
   await r.init(); r.setCanvasTarget(f.previewTarget); f.quad.render(r); await drain(r);
@@ -624,6 +777,21 @@ test('direct CanvasTarget resize updates native storage before its next frame', 
   assert.deepEqual([texture.width, texture.height], [30, 18]);
   assert.deepEqual(pass.viewport ?? [0, 0, texture.width, texture.height, 0, 1], [0, 0, 30, 18, 0, 1]);
   assert.equal(f.preview.counts.configure, 1); assert.equal(r.domElement, f.main.canvas);
+});
+
+test('a queued preview keeps its accepted extent and restores a later source resize without a following draw', async t => {
+  const {renderer: r, device, mainTarget, previewTarget, preview, quad} = fixture(t);
+  await r.init();
+  r.setCanvasTarget(previewTarget);
+  quad.render(r);
+  assert.ok(r._drain);
+  previewTarget.setSize(27, 19);
+  r.setCanvasTarget(mainTarget);
+  await r.waitForGPU();
+  const texture = presented(device).at(-1).desc.colorAttachments[0].view.texture;
+  assert.deepEqual([texture.width, texture.height], [32, 24]);
+  assert.deepEqual([preview.canvas.width, preview.canvas.height], [27, 19]);
+  assert.equal(r.getCanvasTarget(), mainTarget);
 });
 
 test('queued converted canvas resizes retain accepted images across a zero-width request', async t => {

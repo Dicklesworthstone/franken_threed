@@ -2855,6 +2855,40 @@ test('native shader source interning distinguishes either stage and leaves same-
   f.owner.dispose(); assert.equal(f.owner.diagnostics.shaderBytes, 0);
 });
 
+test('a constant-color scene override shares construction while retaining object bindings and queued draws', t => {
+  const f = rig(t), a = f.object, b = new THREE.Mesh(new THREE.PlaneGeometry(), f.material);
+  const material = f.scene.overrideMaterial = new THREE.MeshBasicNodeMaterial({
+    colorNode: N.vec3(.25), blending: THREE.AdditiveBlending});
+  t.after(() => { material.dispose(); a.geometry.dispose(); b.geometry.dispose(); });
+  b.position.x = 7.125;
+  f.scene.add(b); f.scene.updateMatrixWorld();
+  const build = t.mock.method(THREE.WGSLNodeBuilder.prototype, 'build');
+  function draw(object) {
+    const context = {...f.context, object, material};
+    const descriptor = f.owner.compile(material, object, context);
+    return {descriptor, packet: f.owner.captureDraw(descriptor, context)};
+  }
+  const first = draw(a), second = draw(b);
+  assert.equal(build.mock.callCount(), 1);
+  assert.notEqual(first.descriptor.key, second.descriptor.key);
+  assert.ok(!floats(first.packet.uniforms).includes(7.125));
+  assert.ok(floats(second.packet.uniforms).includes(7.125));
+  material.colorNode = N.vec3(.75); material.needsUpdate = true;
+  const changed = draw(b);
+  assert.notEqual(changed.descriptor.fragment, first.descriptor.fragment);
+  assert.equal(draw(a).descriptor.fragment, changed.descriptor.fragment);
+  assert.equal(build.mock.callCount(), 2);
+  const tint = N.uniform(.625);
+  material.colorNode = N.vec3(tint); material.needsUpdate = true;
+  assert.ok(floats(draw(a).packet.uniforms).includes(.625));
+  tint.value = .875;
+  assert.ok(floats(draw(b).packet.uniforms).includes(.875));
+  assert.equal(build.mock.callCount(), 4, 'a computed input is not a literal');
+  assert.ok(floats(second.packet.uniforms).includes(7.125));
+  material.dispose();
+  assert.equal(f.owner.diagnostics.programs, 0);
+});
+
 test('4000 H1-shaped Toon objects fit the existing shader budget without sharing material state', t => {
   const f = rig(t), light = new THREE.DirectionalLight(0xffffff, 3);
   light.position.set(1, 2, 3); f.scene.add(light); f.scene.updateMatrixWorld();

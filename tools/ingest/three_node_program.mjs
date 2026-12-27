@@ -217,7 +217,7 @@ export function hasThreeNativeTexture(material, matches) {
   return false;
 }
 
-export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, maxNodes = 8192,
+export function createThreeNodePrograms({three, renderer, snapshotSharedUniform, maxPrograms = 4096, maxNodes = 8192,
   maxShaderBytes = 16 * 1024 * 1024, maxUniformBytes = 256 * 1024, maxAttributeBytes = 64 * 1024 * 1024, maxBindGroups = 4} = {}) {
   if (three?.REVISION !== '186' || typeof three.WGSLNodeBuilder !== 'function' ||
       typeof renderer?._nodes?.nodeFrame?.updateNode !== 'function')
@@ -2004,6 +2004,13 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           : materialDataProperty(node, name) !== source[name]))
       fail('LIGHTS', 'Shared native material construction requires the selected source LightsNode');
   }
+  // TSL wraps literals such as vec3(.25) in a VarNode. A literal contributes
+  // no per-object setup or resources. The source key still selects the graph.
+  function literalColor(node) {
+    if (Object.getPrototypeOf(node) === three.VarNode.prototype)
+      node = materialDataProperty(node, 'node');
+    return node != null && Object.getPrototypeOf(node) === three.ConstNode.prototype;
+  }
   function sharedConstruction(material, prepared, object, context, lights, rendererContextSignature, validationOnly = false, retainGeometry = false, retainMaterial = false) {
     const environmentScene = context.sceneEnvironment ?? context.scene;
     // Source sharing retains construction effects while each render object
@@ -2094,7 +2101,11 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !materialProfile && object.receiveShadow ||
         prepared.wireframe && (!extension || namedGeometry) || !materialProfile && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
-        excludedSlots.some(name => prepared[name] != null) ||
+        excludedSlots.some(name => {
+          const node = prepared[name];
+          return node != null && !(name === 'colorNode' && materialDataProperty(context.scene, 'overrideMaterial') === material &&
+            literalColor(node));
+        }) ||
         !materialProfile && [...MATERIAL_MAPS].some(name => prepared[name] != null) ||
         Object.values(Object.getOwnPropertyDescriptors(material)).some(property => property.enumerable && !Object.hasOwn(property, 'value')) ||
         Object.entries(object.geometry.attributes).some(([name, attribute]) =>
@@ -3987,7 +3998,8 @@ export function createThreeNodePrograms({three, renderer, maxPrograms = 4096, ma
         history.published = true;
         return history.bytes;
       }
-      if (whole && shared) return history.snapshot ??= history.bytes.slice();
+      if (whole && shared) return history.snapshot ??= snapshotSharedUniform
+        ? snapshotSharedUniform(history) : history.bytes.slice();
       packet ??= previous ? previous.slice() : new Uint8Array(layout.byteLength);
       packet.set(history.bytes, member.offset);
     }

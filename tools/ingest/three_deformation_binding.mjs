@@ -133,12 +133,16 @@ export function inspectThreeDeformation(source, options) {
 function matrix(value, out, label, inverted = false) {
   const e = value?.elements;
   if (!e || e.length !== 16) fail('SKIN', `Missing ${label}`);
-  for (let i = 0; i < 16; i++) out[i] = finite(e[i], label);
+  readMatrix(e, 0, out, label, inverted);
+}
+function readMatrix(e, offset, out, label, inverted) {
+  for (let i = 0; i < 16; i++) out[i] = finite(e[offset + i], label);
   // r186 Matrix4.invert multiplies cofactors by the reciprocal determinant.
   // Restore the affine one only in our inverse copy, never on the skeleton.
   if (inverted && Math.abs(out[15] - 1) <= 4 * Number.EPSILON) out[15] = 1;
   if (out[3] !== 0 || out[7] !== 0 || out[11] !== 0 || out[15] !== 1) fail('SKIN', `${label} must be affine`);
 }
+const identity = m => m.every((v, i) => v === (i % 5 === 0 ? 1 : 0));
 function multiply(a, b, out) {
   for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
     let v = 0;
@@ -218,7 +222,7 @@ export function createThreeDeformationBinding(source, options, retainInputs = nu
     get disposed() { return disposed; },
     matches() { return !disposed && !invalidated && same(shape.signature, inspect(source, limits).signature); },
     check,
-    capture() {
+    capture(published = null) {
       if (busy) fail('REENTRANT', 'Source pose capture cannot be reentered');
       busy = true;
       try {
@@ -230,11 +234,24 @@ export function createThreeDeformationBinding(source, options, retainInputs = nu
         for (let i = 0; i < shape.targets; i++) morphWeights[i] = finite(weights[i], 'Morph influence');
         if (shape.skeleton) {
           matrix(source.bindMatrix, bind, 'bind matrix'); matrix(source.bindMatrixInverse, inverse, 'inverse bind matrix', true);
+          if (published && (!(published instanceof Float32Array) || published.length !== palette.length))
+            fail('SKIN', 'Invalid published bone palette');
+          // In detached identity bind space the published f32 matrices already
+          // are the deformer input. Other meshes can share the same texture
+          // while retaining their own bind transforms.
+          const direct = published && identity(inverse) && identity(bind);
           for (let i = 0; i < shape.skeleton.bones.length; i++) {
-            matrix(shape.skeleton.bones[i].matrixWorld, bone, 'bone world matrix');
-            matrix(shape.skeleton.boneInverses[i], rest, 'bone inverse', true);
-            multiply(bone, rest, ab); multiply(inverse, ab, abc); multiply(abc, bind, result);
-            palette.set(result, i * 16);
+            if (published) readMatrix(published, i * 16, ab, 'bone texture matrix');
+            else {
+              matrix(shape.skeleton.bones[i].matrixWorld, bone, 'bone world matrix');
+              matrix(shape.skeleton.boneInverses[i], rest, 'bone inverse', true);
+              multiply(bone, rest, ab);
+            }
+            if (direct) palette.set(ab, i * 16);
+            else {
+              multiply(inverse, ab, abc); multiply(abc, bind, result);
+              palette.set(result, i * 16);
+            }
           }
         }
         check();

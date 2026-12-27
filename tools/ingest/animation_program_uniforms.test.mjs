@@ -387,6 +387,30 @@ test('aligned program runs keep partial tail slots and release unused padding fo
   assert.deepEqual(planner.calls, [16, 272]);
 });
 
+test('wide program runs keep the short final slot and replay a mixed prefix at its actual byte boundary', async t => {
+  const f = fixture(t, {maxDraws: 4, maxBytes: 1872}), planner = externalAllocator([[0, 1536]]), runs = [];
+  const arena = f.arena({createUniformPageAllocator: options => ({...planner.factory(options), programRuns: true,
+    allocateRun(stride, count) { runs.push([stride, count]); return {pageIndex: 0, offset: 0, stride, count}; }})});
+  const wide = await arena.register(336), small = await arena.register(16), larger = await arena.register(896);
+  function frame(bindings, offsets) {
+    arena.begin();
+    const draws = bindings.map((b, i) => arena.stage(b, new Uint8Array(b.size).fill(i + 1)));
+    arena.write();
+    assert.deepEqual(draws.map(d => d.offset), offsets);
+    draws.forEach(({offset, resource}, i) => {
+      assert.ok(resource.buffer.bytes.slice(offset, offset + resource.size).every(x => x === i + 1));
+    });
+  }
+  frame([wide, wide, wide, wide], [0, 512, 1024, 1536]);
+  assert.deepEqual(runs, [[512, 3]]);
+  assert.deepEqual(planner.calls, [336]);
+  planner.slices[0] = [0, 768];
+  for (let i = 0; i < 2; i++) frame([wide, small, larger], [0, 512, 768]);
+  assert.deepEqual(runs, [[512, 3], [512, 3], [256, 3], [256, 3]]);
+  assert.deepEqual(planner.calls, [336, 896, 896]);
+  assert.equal(planner.begins, 4, 'only the first straddle needs a cursor reset');
+});
+
 test('program runs span changing aligned widths without scalar allocation or a cursor reset', async t => {
   const f = fixture(t, {maxDraws: 8}), planner = externalAllocator([]), runs = [];
   const arena = f.arena({createUniformPageAllocator: options => ({...planner.factory(options), programRuns: true,
@@ -611,6 +635,38 @@ for (const immediate of [false, true]) test(`external allocator growth rejection
   const next = arena.stage(small, new Uint8Array(16).fill(9)); arena.write();
   assert.equal(first.resource.buffer, next.resource.buffer); assert.equal(next.offset, 256);
   await arena.register(65536); assert.equal(planner.additions.length, 2);
+});
+
+test('deferred draw reservation rolls back failed pages and retries without displacing a live binding', async t => {
+  const f = fixture(t), arena = f.arena({initialDraws: 1});
+  const block = await arena.register(4096), bytes = new Uint8Array(4096);
+  arena.begin(1);
+  const first = arena.stage(block, bytes.fill(7)); arena.write();
+  const failure = Error('new group rejected');
+  f.errors({group: failure});
+  assert.throws(() => arena.begin(32), e => e === failure);
+  assert.equal(arena.diagnostics.allocatedBytes, 65536);
+  assert.equal(f.buffers.at(-1).dead, true);
+  f.errors();
+  arena.begin(32);
+  const next = Array.from({length: 32}, (_, i) => arena.stage(block, bytes.fill(i + 1)));
+  assert.equal(next[0].group, first.group);
+  assert.equal(first.resource.buffer.bytes[0], 7);
+  arena.write(); await arena.whenIdle();
+  next.forEach((s, i) => assert.equal(s.resource.buffer.bytes[s.offset], i + 1));
+});
+
+test('a late scope rejection during synchronous page growth retires the arena', async t => {
+  const f = fixture(t), arena = f.arena({initialDraws: 1});
+  await arena.register(4096);
+  const failure = Error('late validation'), release = f.holdScopes();
+  f.errors({scope: failure});
+  arena.begin(32);
+  assert.equal(arena.drawCapacity, 32);
+  const rejected = assert.rejects(arena.whenIdle(), e => e === failure);
+  release(); await rejected;
+  assert.throws(() => arena.begin(1), e => e === failure);
+  assert.equal(arena.diagnostics.allocatedBytes, 0);
 });
 
 test('single-pass capacity accounts for alignment and wider packets under a byte cap', async t => {

@@ -47,25 +47,30 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
   const save = () => {
     if (active) for (const field of fields) active[field] = renderer[field];
   };
-  function release(entry) {
-    // Preserve the first teardown error without leaving the other sample
-    // count alive or stranding a configured context in the owner's name.
+  function release(selected, disposing = false) {
+    // A failed dispatcher or canvas hook must not strand later contexts.
     let failure;
     const finish = operation => {
       try { operation(); } catch (error) { failure ??= {error}; }
     };
-    finish(() => entry._session?.dispose());
-    if (entry.programs) {
-      for (const slot of entry.programs.values()) finish(() => retire(slot));
-      entry.programs.clear();
-    }
-    finish(() => releaseGpuCanvasContext(entry.canvas, contextOwner));
-    for (const [target, listener] of entry.targets) finish(() => target.removeEventListener('dispose', listener));
-    entry.targets.clear();
-    entries.delete(entry.canvas);
-    deferredSizes.delete(entry.canvas);
-    if (active === entry) {
-      active = null; renderer._session = null; renderer._dispatcher = null;
+    for (const entry of selected) {
+      if (entries.get(entry.canvas) !== entry) continue;
+      // An earlier unconfigure hook may have accepted work on this canvas.
+      entry.retired = true;
+      if (!disposing && entry.references) continue;
+      finish(() => entry._session?.dispose());
+      if (entry.programs) {
+        for (const slot of entry.programs.values()) finish(() => retire(slot));
+        entry.programs.clear();
+      }
+      finish(() => releaseGpuCanvasContext(entry.canvas, contextOwner));
+      for (const [target, listener] of entry.targets) finish(() => target.removeEventListener('dispose', listener));
+      entry.targets.clear();
+      entries.delete(entry.canvas);
+      deferredSizes.delete(entry.canvas);
+      if (active === entry) {
+        active = null; renderer._session = null; renderer._dispatcher = null;
+      }
     }
     if (failure) throw failure.error;
   }
@@ -77,10 +82,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
     save();
     // domElement is mutable source state. Retire every session leased through
     // this target, including an accepted destination it no longer points to.
-    for (const entry of [...entries.values()]) if (entry.targets.has(target)) {
-      entry.retired = true;
-      if (entry.references === 0) release(entry);
-    }
+    release([...entries.values()].filter(entry => entry.targets.has(target)));
   }
   function get(target, canvas = target.domElement) {
     validate(target, canvas);
@@ -158,7 +160,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
       return () => {
         if (released) return; released = true;
         entry.references--; save();
-        if (entry.retired && entry.references === 0 && entries.get(entry.canvas) === entry) release(entry);
+        if (entry.retired && entry.references === 0) release([entry]);
       };
     },
     activate(target, canvas = target.domElement) {
@@ -228,7 +230,7 @@ export function createThreeRendererCanvases(THREE, renderer, canvas, fail, webgl
       if (!webgl) renderer._canvasTarget.removeEventListener('resize', onResize);
       deferredSizes.clear();
       save();
-      for (const entry of [...entries.values()]) release(entry);
+      release([...entries.values()], true);
     },
   };
 }

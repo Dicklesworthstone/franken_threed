@@ -49,7 +49,7 @@ function cornerIdLocation(device, layouts, reflection, vertex) {
   return null;
 }
 
-export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, label, fail, scoped, lost, preparedPrograms = [], prepareFixedLayout, createUniformPageAllocator, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
+export function createProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws, label, fail, scoped, lost, preparedPrograms = [], prepareFixedLayout, createUniformPageAllocator, maxIndexBytes = 64 * 1024 * 1024, maxPointDraws = 65536, maxUniformBytes = 64 * 1024 * 1024}) {
   if (!Array.isArray(colorFormats) || (format === null ? colorFormats.length !== 0 : colorFormats[0] !== format))
     fail('ANIMATION_RENDER_OPTIONS', 'Program color attachments must match the renderer target');
   colorFormats = Object.freeze(colorFormats.slice());
@@ -60,7 +60,7 @@ export function createProgramMeshes({device, format, colorFormats = format === n
     fail('ANIMATION_RENDER_LIMIT', 'Invalid native point draw budget');
   let pointDraws = 0;
   const indices = createProgramIndexLowering(device, {label, fail, maxBytes: maxIndexBytes, maxEntries: maxDraws});
-  const uniforms = createProgramUniformArena(device, {maxDraws, label, fail, scoped, lost, maxBytes: maxUniformBytes, createUniformPageAllocator});
+  const uniforms = createProgramUniformArena(device, {maxDraws, initialDraws, label, fail, scoped, lost, maxBytes: maxUniformBytes, createUniformPageAllocator});
   // Device, attachment formats and sample count are fixed for this owner.
   // Eviction drops only our reference. Existing meshes keep their pipelines.
   const variants = [], predictions = new Set();
@@ -349,7 +349,8 @@ export function createProgramMeshes({device, format, colorFormats = format === n
   return {
     async add(gpu, options) { return add(gpu, options); }, stage,
     addImmediate(gpu, options) { return add(gpu, options, true); },
-    begin() { if (validationError) throw validationError; uniforms.begin(); pointDraws = 0; indices.begin(); },
+    reserveAdditional: uniforms.reserveAdditional,
+    begin(draws) { if (validationError) throw validationError; uniforms.begin(draws); pointDraws = 0; indices.begin(); },
     write() { uniforms.write(); },
     async whenIdle() {
       await waitForGpuWork(validation, uniforms.stopped);

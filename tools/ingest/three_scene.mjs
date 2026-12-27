@@ -3854,7 +3854,7 @@ export async function createGpuThreeScene(device,scene,{
       // valid; changing a sampler/storage description requires prepare().
       // WebGLRenderer order: shadow maps render after the render list is built,
       // then setupLights() reads their state; depth passes submit after uploads.
-      const updated=new Set(),activeDeformations=new Set();
+      const updated=new Set(),activeDeformations=new Map();
       // Camera culling does not imply invisibility to the mirror or sun.
       // Reuse prepared geometry only, without adding a camera draw or
       // firing camera callbacks on an object outside the frustum.
@@ -4033,11 +4033,11 @@ export async function createGpuThreeScene(device,scene,{
         return mesh;
       };
       const preparedFrame=()=>{
-        const added=[...activeDeformations].filter(owner=>!preparedDeformations.has(owner));
+        const added=[...activeDeformations.keys()].filter(owner=>!preparedDeformations.has(owner));
         if(added.length){
           // Scene-owned output buffers have a single writer. Keep capture and
           // validation even when the submitted palette and weights match.
-          live();updateGpuThreeDeformations(added,{skipUnchanged:true});live();
+          live();updateGpuThreeDeformations(added,{skipUnchanged:true,bonePalettes:activeDeformations});live();
           for(const owner of added)preparedDeformations.add(owner);
         }
         const revDepthClear=internalReversedZ&&!camera.reversedDepth&&!camera.isArrayCamera&&!passNodeFrame?.draws?.length;
@@ -4400,13 +4400,11 @@ export async function createGpuThreeScene(device,scene,{
         const deformation=item.rigid?null:item.bindings[0].deformation;
         let shape;
         if(deformation){
-          deformation.check();activeDeformations.add(deformation);
-          // setProgram materializes this public texture even when the fixed
-          // GPU deformer consumes a separate bind-space palette.
-          if(sourceAttributeCallbacks&&item.object.isSkinnedMesh){
-            const skeleton=item.object.skeleton;
-            if(skeleton?.boneTexture===null)skeleton.computeBoneTexture();
-          }
+          deformation.check();
+          const skeleton=sourceAttributeCallbacks&&item.object.isSkinnedMesh&&item.object.skeleton;
+          if(skeleton&&skeleton.boneTexture===null)skeleton.computeBoneTexture();
+          if(!activeDeformations.has(deformation))activeDeformations.set(deformation,
+            skeleton?textureBindings.bonePalette(skeleton,textureState):null);
           shape={signature:deformation.signature,indexBuffer:deformation.surface.indices,
             indexCount:deformation.indexCount,vertexCount:deformation.vertexCount};
         }else{

@@ -732,11 +732,7 @@ function textureInspector(T,{
     if(!nativePixels&&!Array.isArray(t.updateRanges))fail('RANGE','Expected source update ranges');
     if(!nativePixels&&t.updateRanges.length){
       if(cube||layered||!data||manual||channels!==4)fail('RANGE','Partial source uploads require RGBA base pixels');
-      for(const r of t.updateRanges){
-        integer(r.start,0,width*height*4,'range start');integer(r.count,0,width*height*4-r.start,'range count');
-        const x=Math.floor(r.start/4)%width,count=Math.ceil(r.count/4);
-        if(x+count>width)fail('RANGE','Source partial updates must fit one pixel row');
-      }
+      checkWebGLRanges(t,width,height);
     }
     let layerUpdates=null;
     if(array&&!nativeAllocation){
@@ -1017,14 +1013,6 @@ export function createGpuThreeTextures(device,{
     if(residents.size+addedCount>maxTextures||textureBytes+addedBytes>maxTextureBytes)fail('LIMIT','Aggregate texture residency budget exceeded');
   }
   function match(t,d){const r=records.get(t);return r&&r.resource.source===d.source&&r.resource.key===d.key?r:null;}
-  function ranges(t,width){
-    const rs=t.updateRanges;rs.sort((a,b)=>a.start-b.start);let last=0;
-    const row=i=>Math.floor(Math.floor(i/4)/width);
-    for(let i=1;i<rs.length;i++){const a=rs[last],b=rs[i];
-      if(b.start<=a.start+a.count+1&&row(b.start)===row(a.start)&&row(b.start+b.count-1)===row(b.start))a.count=Math.max(a.count,b.start+b.count-a.start);
-      else rs[++last]=b;}
-    rs.length=last+1;return rs;
-  }
   // WebGL UNPACK_PREMULTIPLY_ALPHA_WEBGL truncates in the encoded byte
   // domain. Pack only the requested pixels, leaving source and padding alone.
   function premultiplyRGBA8(src,row,pitch,height,flipY){
@@ -1546,7 +1534,7 @@ export function createGpuThreeTextures(device,{
           // intrinsic byte view also avoids invoking application subarray or
           // species hooks that the pinned GL upload never calls.
           const rowBytes=d.width*4*d.bpc,pitch=Math.ceil(rowBytes/d.alignment)*d.alignment;
-          for(const range of ranges(input,d.width)){
+          for(const range of webglRanges(input,d.width)){
             const pixel=Math.floor(range.start/4),x=pixel%d.width,y=Math.floor(pixel/d.width),width=Math.ceil(range.count/4);
             if(width){const source=input.image.data,offset=y*pitch+x*4*d.bpc;
               const src=new Uint8Array(source.buffer,source.byteOffset+offset,source.byteLength-offset);
@@ -1974,9 +1962,33 @@ export function createGpuThreeTextures(device,{
   return api;
 }
 
+function checkWebGLRanges(t,width,height){
+  for(const r of t.updateRanges){
+    integer(r.start,0,width*height*4,'range start');integer(r.count,0,width*height*4-r.start,'range count');
+    const x=Math.floor(r.start/4)%width,count=Math.ceil(r.count/4);
+    if(x+count>width)fail('RANGE','Source partial updates must fit one pixel row');
+  }
+}
+function webglRanges(t,width){
+  const rs=t.updateRanges;rs.sort((a,b)=>a.start-b.start);let last=0;
+  const row=i=>Math.floor(Math.floor(i/4)/width);
+  for(let i=1;i<rs.length;i++){const a=rs[last],b=rs[i];
+    if(b.start<=a.start+a.count+1&&row(b.start)===row(a.start)&&row(b.start+b.count-1)===row(b.start))a.count=Math.max(a.count,b.start+b.count-a.start);
+    else rs[++last]=b;}
+  rs.length=last+1;return rs;
+}
+
 export function webglTextureCacheKey(tex){
   return [tex.wrapS,tex.wrapT,tex.wrapR||0,tex.magFilter,tex.minFilter,tex.anisotropy,tex.internalFormat,
     tex.format,tex.type,tex.generateMipmaps,tex.premultiplyAlpha,tex.flipY,tex.unpackAlignment,tex.colorSpace].join();
+}
+
+// The fixed deformer uses a storage buffer, but WebGL setProgram selects the
+// published bone texture. Keep each renderer's requested rows until disposal.
+const boneUploads=new WeakMap();
+function forgetBoneUpload({target}){
+  boneUploads.delete(target);
+  target.removeEventListener('dispose',forgetBoneUpload);
 }
 
 /** Source-scene binding policy over an existing shared texture owner.
@@ -2069,7 +2081,37 @@ export function createThreeTextureBindings(device,state) {
     state.frameTextures?.add(t);
     return checked(result);
   }
-  return Object.freeze({binding,placeholder,dimension,
+  function bonePalette(skeleton,owner){
+    const t=skeleton.boneTexture,T=state.three;
+    if(!t?.isDataTexture)return null;
+    let owners=boneUploads.get(t);
+    const old=owners?.get(owner),size=skeleton.bones.length*16;
+    if(old&&old.version===t.version)return old.data.length===size?old.data:null;
+    const {data,width,height}=t.image??{};
+    if(t.type!==T.FloatType||t.format!==T.RGBAFormat||t.flipY||t.premultiplyAlpha||!t.source?.dataReady||
+        !t.version||!Number.isSafeInteger(width)||!Number.isSafeInteger(height)||width%4||width*height*4<size||
+        !ArrayBuffer.isView(data)||componentKind.call(data)!=='Float32Array'||
+        !fixedBuffer(data.buffer)||data.length<size)return null;
+    const words=new Float32Array(data.buffer,data.byteOffset,size);
+    let snapshot;
+    if(t.updateRanges.length){
+      if(!old||old.data.length!==size)return null;
+      checkWebGLRanges(t,width,height);
+      snapshot=old.data.slice();
+      for(const {start,count} of webglRanges(t,width)){
+        const first=Math.floor(start/4)*4;
+        if(first<size)snapshot.set(words.subarray(first,first+Math.ceil(count/4)*4),first);
+      }
+      t.clearUpdateRanges();
+    }else snapshot=words.slice();
+    if(!owners){
+      boneUploads.set(t,owners=new WeakMap());
+      t.addEventListener('dispose',forgetBoneUpload);
+    }
+    owners.set(owner,{version:t.version,data:snapshot});
+    return snapshot;
+  }
+  return Object.freeze({binding,placeholder,dimension,bonePalette,
     async prepare(){const pending=[...pendingBindings];pendingBindings.clear();await Promise.all(pending);live();},
     dispose(){if(!disposed){disposed=true;for(const b of defaults.values())b.texture.destroy();defaults.clear();}},
   });
