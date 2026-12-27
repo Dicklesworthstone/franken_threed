@@ -926,6 +926,24 @@ for (const transparent of [false, true]) test(`mixed captures keep NodeFrame eff
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+for (const Material of [T.MeshBasicNodeMaterial, T.MeshBasicMaterial])
+test(`queued ${Material.name} groups do not invoke application array methods during preparation`, async t => {
+  const {mesh, geometry, material, renderer, scene, camera, device} = fixture(t, Material);
+  const calls = [];
+  class Slots extends Array {
+    static get [Symbol.species]() { calls.push('species'); return Array; }
+    some(...args) { calls.push('some'); return super.some(...args); }
+    [Symbol.iterator]() { calls.push('iterator'); return super[Symbol.iterator](); }
+  }
+  mesh.material = new Slots(material);
+  geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 0);
+  await renderer.init();
+  await renderer.renderAsync(scene, camera);
+  await renderer.renderAsync(scene, camera);
+  assert.deepEqual(calls, []);
+  assert.equal(fixedPackets(device).length, 4);
+});
+
 for (const retire of ['none', 'shader', 'material', 'simultaneous', 'different object'])
 test(`detached colors on geometry disposal follow the initializing draw: ${retire}`, async t => {
   const f = fixture(t, T.MeshBasicNodeMaterial), {geometry, material, renderer, scene, camera, device} = f;

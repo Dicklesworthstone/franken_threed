@@ -616,7 +616,8 @@ export async function createGpuThreeScene(device,scene,{
     Object.getOwnPropertyDescriptor(o,'frustumCulled')?.value===true;
   const materialState=m=>passMaterialFrame?.materials.get(m)??m;
   const wireframeMaterial=m=>passMaterialFrame?.instanceFrame?.wireframes?.get(m)??materialState(m)?.wireframe===true;
-  const sourceMaterial=o=>passMaterialFrame?.objects.has(o)?passMaterialFrame.objects.get(o):o.material;
+  const sourceMaterial=o=>passMaterialFrame?.objects.has(o)?passMaterialFrame.objects.get(o):
+    passNodeFrame?.materialArrays?.get(o)??o.material;
   // Queued private meshes inherit live .material. Lighting must see the
   // accepted values too, including panels outside the camera frustum.
   const roomMaterial=o=>materialState(passMaterialFrame?.instanceFrame?.roomOnly?.get(o)??sourceMaterial(o));

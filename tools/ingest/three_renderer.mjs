@@ -690,9 +690,13 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (nodeFrame?.excludedObjects?.has(object) || materialFrame?.excludedObjects?.has(object) || excludedObjects?.has(object)) return;
       for (let ancestor = object; ancestor; ancestor = ancestor.parent)
         if (nodeFrame?.bundleObjects?.has(ancestor)) return;
-      const material = materialFrame?.objects.has(object) ? materialFrame.objects.get(object) : object.material;
-      const list = Array.isArray(material) ? material : material ? [material] : [];
-      if (list.some(m => state(m)?.clippingPlanes?.length)) clipping = true;
+      const material = materialFrame?.objects.has(object) ? materialFrame.objects.get(object)
+        : nodeFrame?.materialArrays?.get(object) ?? object.material;
+      if (Array.isArray(material)) {
+        for (let i = 0; i < material.length; i++) if (state(material[i])?.clippingPlanes?.length) {
+          clipping = true; break;
+        }
+      } else if (state(material)?.clippingPlanes?.length) clipping = true;
     };
     if (nodeFrame?.capturedHierarchy?.has(scene)) {
       const stack = [scene];

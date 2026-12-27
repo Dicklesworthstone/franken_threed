@@ -677,6 +677,27 @@ test('all compile and raster admission completes before callbacks, and budgets p
   assert.throws(() => f.capture({maxDraws: 1}), {code: 'THREE_NODE_PROGRAM_LIMIT'}); assert.equal(updates, 0);
   assert.equal(f.capture({maxUniformBytes: bytes}).bytes, bytes); assert.equal(updates, 2);
 });
+test('native material groups read slots without dispatching to application array methods', t => {
+  const f = rig(t), a = f.material(), b = f.material(), override = f.material(), calls = [];
+  f.renderer.isWebGPURenderer = true;
+  class Slots extends Array {
+    static get [Symbol.species]() { calls.push('species'); return Array; }
+    some(...args) { calls.push('some'); return super.some(...args); }
+    map(...args) { calls.push('map'); return super.map(...args); }
+    slice(...args) { calls.push('slice'); return super.slice(...args); }
+    [Symbol.iterator]() { calls.push('iterator'); return super[Symbol.iterator](); }
+  }
+  const mesh = f.mesh(new Slots(a, b));
+  mesh.geometry.addGroup(0, 3, 0); mesh.geometry.addGroup(3, 3, 1);
+  a.allowOverride = false;
+  calls.length = 0;
+  const captured = f.capture({overrideMaterial: override, sortObjects: false});
+  assert.deepEqual(captured.draws.map(draw => draw.material), [a, override]);
+  mesh.material[0] = b;
+  assert.deepEqual(f.capture({sortObjects: false}).draws.map(draw => draw.material), [b, b]);
+  assert.deepEqual(calls, []);
+});
+
 test('equivalent overrides preserve source allowOverride, original visibility and callback material identities', t => {
   const f = rig(t), original = f.material(), override = f.material(), excluded = f.material(); excluded.allowOverride = false;
   const a = f.mesh(original), b = f.mesh(excluded); override.visible = false;
