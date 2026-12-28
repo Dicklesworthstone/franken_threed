@@ -1366,7 +1366,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (webgl) {
         this._animationCallback = null;
         this._animationHandle = null;
-        this._animationWaiting = null;
+        this._animationTick = null;
+        this._animationHost = globalThis.self;
       } else this._animation = null;
       this._disposed = false;
       this._disposePromise = null;
@@ -4893,20 +4894,28 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._animation.setAnimationLoop(callback);
     }
     _setWebGLLoop(callback) {
-      const host = this.domElement.ownerDocument?.defaultView ?? globalThis;
+      // WebGLAnimation.start() leaves a live request in its original position
+      // in the host's RAF list. A replacement can still run in this frame.
+      if (callback !== null && this._animationHandle !== null && !this._disposed) {
+        this._animationCallback = callback;
+        return;
+      }
+      // r186 uses the creating realm even for a canvas from another window.
+      // A host without self can supply a frame clock up to the first start.
+      const host = this._animationHost ??= this.domElement.ownerDocument?.defaultView ?? globalThis;
+      // A suspended resume or cancelled request belongs to this tick, even
+      // when a later start installs the same user function again.
+      this._animationTick = null;
       if (this._animationHandle !== null) { host.cancelAnimationFrame?.(this._animationHandle); this._animationHandle = null; }
-      // Replacing/stopping the WebGL loop also invalidates a suspended resume,
-      // even when the caller reuses the same callback function.
-      this._animationWaiting = null;
       if (this._inspector.isRunning) this._inspector.finish();
       this._animationCallback = callback;
       if (callback === null || this._disposed) return;
       const schedule = () => {
-        if (this._animationCallback === callback && !this._disposed)
+        if (this._animationTick === tick && !this._disposed)
           this._animationHandle = host.requestAnimationFrame(tick);
       };
       const tick = time => {
-        if (this._animationCallback !== callback || this._disposed) return;
+        if (this._animationTick !== tick || this._disposed) return;
         this._animationHandle = null;
         if (this._drain && this._pending.some(request =>
           request.animationBarrier === true || !request.transfer && !request.readback)) {
@@ -4914,12 +4923,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           // next RAF can update procedural geometry. Preserve that boundary
           // while our device and pipelines prepare asynchronously; accepted
           // draws stay queued, without advancing another simulation frame.
-          const waiting = this._animationWaiting = {};
-          const resume = () => {
-            if (this._animationWaiting !== waiting) return;
-            this._animationWaiting = null; schedule();
-          };
-          this._drain.then(resume, resume);
+          this._drain.then(schedule, schedule);
           return;
         }
         schedule();
@@ -4928,9 +4932,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         // one private image, while a later callback starts a fresh buffer.
         const previous = this._webglFrameToken;
         this._webglFrameToken = new GpuCanvasFrame();
-        try { this._advanceAnimationFrame(); callback(time); }
+        try {
+          this._advanceAnimationFrame();
+          const current = this._animationCallback;
+          if (this._animationTick === tick && current) current(time);
+        }
         finally { this._webglFrameToken = previous; }
       };
+      this._animationTick = tick;
       schedule();
     }
     _advanceAnimationFrame(nodes = this._nodes, info = this.info) {
@@ -4972,7 +4981,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // adding an asynchronous setter behind an already pending start.
       this._disposed = true;
       if (webgl) {
-        this._animationCallback = null; this._animationWaiting = null;
+        this._animationCallback = null;
         dispose(() => this._setWebGLLoop(null));
       }
       dispose(() => this._releaseDeviceEvents?.()); this._releaseDeviceEvents = null;

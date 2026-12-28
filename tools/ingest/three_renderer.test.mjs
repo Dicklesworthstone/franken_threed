@@ -1052,6 +1052,37 @@ test('routed WebGL animation passes the single r186 timestamp argument', async t
   assert.deepEqual(observed, [undefined, 16]);
 });
 
+test('WebGL replacement keeps its pending frame ahead of a later observer', t => {
+  const c = canvasFixture(), host = animationHost(c.canvas), Renderer = createWebGLRendererClass(T);
+  const renderer = new Renderer({canvas: c.canvas, device: recordingDevice()});
+  t.after(() => renderer.dispose());
+  const events = [], raf = c.canvas.ownerDocument.defaultView;
+  function next(time) { events.push(['new', this, time]); renderer.setAnimationLoop(null); }
+  raf.requestAnimationFrame(() => renderer.setAnimationLoop(next));
+  renderer.setAnimationLoop(() => assert.fail('replaced callback'));
+  raf.requestAnimationFrame(time => events.push(['later', time]));
+  // A browser runs only callbacks pending at the start of this frame.
+  for (const [id, callback] of [...host.scheduled]) if (host.scheduled.delete(id)) callback(16);
+  assert.deepEqual(events, [['new', undefined, 16], ['later', 16]]);
+  assert.equal(host.scheduled.size, 0);
+});
+
+test('WebGL stop and restart with the same function invalidate the old tick', t => {
+  const c = canvasFixture(), host = animationHost(c.canvas), Renderer = createWebGLRendererClass(T);
+  const renderer = new Renderer({canvas: c.canvas, device: recordingDevice()});
+  t.after(() => renderer.dispose());
+  const frames = [], draw = time => frames.push(time);
+  renderer.setAnimationLoop(draw);
+  const stale = host.scheduled.values().next().value;
+  renderer.setAnimationLoop(null);
+  renderer.setAnimationLoop(draw);
+  stale(16);
+  host.step(32);
+  assert.deepEqual(frames, [32]);
+  renderer.dispose();
+  assert.equal(host.scheduled.size, 0);
+});
+
 test('native animation stopped during initialization stays stopped like the pinned source', async t => {
   const gate = deferred(), c = canvasFixture(), device = recordingDevice(), host = animationHost(c.canvas);
   device.destroy = () => {};
