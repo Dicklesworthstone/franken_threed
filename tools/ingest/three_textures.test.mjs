@@ -1656,6 +1656,32 @@ test('decoded external copies preserve explicit flip, alpha and transfer/view ch
   }finally{if(prior===undefined)delete globalThis.ImageData;else globalThis.ImageData=prior;}
 });
 
+test('another window’s bitmap keeps decoded orientation and rejects forged image brands',ctx=>{
+  const prior=globalThis.ImageBitmap;
+  ctx.after(()=>{if(prior===undefined)delete globalThis.ImageBitmap;else globalThis.ImageBitmap=prior;});
+  globalThis.ImageBitmap=class {
+    #width=2;
+    get width(){return this.#width;}
+  };
+  const image=new ImageBitmap();
+  Object.setPrototypeOf(image,{width:2,height:2});
+  assert.equal(image instanceof ImageBitmap,false);
+  const d=textureDevice(),p=pool(d,{webglVersioning:true});
+  ctx.after(()=>p.dispose());
+  const texture=new T.Texture(image);
+  texture.premultiplyAlpha=true;texture.needsUpdate=true;
+  p.prepare([texture]);
+  const copy=d.externalCopies[0];
+  assert.equal(copy.source.source,image);
+  assert.equal(copy.source.flipY,false);
+  assert.equal(copy.destination.premultipliedAlpha,false);
+  for(const fake of [{width:2,height:2,[Symbol.toStringTag]:'ImageBitmap'},
+    Object.create(ImageBitmap.prototype,{width:{value:2},height:{value:2}})]){
+    const invalid=new T.Texture(fake);invalid.needsUpdate=true;
+    assert.throws(()=>p.prepare([invalid]),{code:'THREE_TEXTURE_SOURCE'});
+  }
+});
+
 test('WebGL bitmap uploads keep decoded orientation and alpha, including on warm reuse',()=>{
   const prior=globalThis.ImageBitmap;globalThis.ImageBitmap=class {constructor(w=2){this.width=w;this.height=w;}};
   try{

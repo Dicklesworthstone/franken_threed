@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {createGpuAnimationRenderer} from './animation_render.mjs';
+import {markDirectNodeDraw} from './three_node_program_gpu.mjs';
 import {createAnimationRenderBundleCache} from './animation_render_bundles.mjs';
 import {bufferGeometrySnapshot, createGpuBufferGeometry, createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {createGpuCompute} from './gpu_compute.mjs';
@@ -177,6 +178,27 @@ test('disposal during deferred validation stops publication without waiting for 
   assert.equal(r.allocatedBytes,0);
   assert.equal(r.meshCount,0);
   ordinary.dispose();
+});
+
+test('direct uniform capacity refusal happens before submission and leaves the next frame usable',async t=>{
+  let refuse=true;
+  const {d,r,ordinary,gpu,node}=await setup({createUniformPageAllocator:()=>({
+    addPages(){},begin(){},dispose(){},
+    allocate(size){return refuse&&size===32?null:{pageIndex:0,offset:0};}
+  })});
+  t.after(()=>{r.dispose();gpu.dispose();ordinary.dispose();});
+  const object={},capture=value=>{
+    const input=draw(node,value);
+    markDirectNodeDraw(Object.freeze(input.nodeUniforms),object);
+    return frame([input]);
+  };
+  const writes=d.writes.length;
+  assert.throws(()=>r.render(capture(7)),{code:'ANIMATION_RENDER_LIMIT'});
+  assert.equal(d.snapshots.length,0);assert.equal(d.writes.length,writes);
+  refuse=false;
+  r.render(capture(8));await r.whenIdle();
+  assert.equal(d.snapshots.length,1);
+  assert.deepEqual([0,1].map(index=>words(d.snapshots[0][0],index)[0]),[8,18]);
 });
 
 for(const instancing of [false,true]) for(const staticPlan of [false,true])

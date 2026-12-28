@@ -288,6 +288,32 @@ test('dynamic Toon bundles validate both sides of the live update without repeat
   assert.equal(dynamicReads, 1 + 2 * objects.length, 'scene admission, then before and after each node update');
 });
 
+test('full bundle draws share plain material checks but read again after node updates', t => {
+  const f = fixture(t), material = new T.MeshToonMaterial(), object = f.mesh(material);
+  f.group.static = false;
+  f.capture();
+  object.position.x++;
+  // Each complete admission-view walk compares the same userData identity.
+  const is = Object.is, marker = material.userData;
+  let copies = 0;
+  try {
+    Object.is = (a, b) => {
+      if (a === marker && b === marker) copies++;
+      return is(a, b);
+    };
+    f.capture();
+  } finally { Object.is = is; }
+  assert.ok(copies > 0 && copies <= 8, `unexpected material walks: ${copies}`);
+
+  object.position.x++;
+  const frame = f.renderer._nodes.nodeFrame, update = frame.updateNode;
+  frame.updateNode = function(node) {
+    if (this.object === object) material.backdropNode ??= T.TSL.color(0xff0000);
+    return update.call(this, node);
+  };
+  assert.throws(() => f.capture(), /Native backdrop or alpha graph changed/);
+});
+
 test('warm Toon draws reuse empty and single-light keys while checking live light changes', t => {
   const f = fixture(t), frame = f.renderer._nodes.nodeFrame, light = new T.DirectionalLight();
   f.scene.add(light);

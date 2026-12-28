@@ -434,6 +434,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     maxTransferBytes = 128 * 1024 * 1024, maxTransfers = 64, maxPendingRenders = MAX_PENDING, targetTextureFlipY = false,
     nodePrograms = {}, visualPreset = 'parity', skyBackdrop = false, autoIbl, foldFlatAmbient, visualStaging, agxLook, dof = null, renderScale, idleRefine, idleMaxSamples = 64, shaderF16 = 'auto', adaptiveGovernor = false, motionBlur = false, hizCulling, wasm: suppliedWasm = null,
     loadRustCore = null, rustDevice = false, loadVisualWasm = null, requireRustWasm = false, webglFramebufferCopy = false} = classOptions;
+  // Configuring an iframe canvas with its parent's device can restart Safari's page.
+  // The animation clock still belongs to the realm creating the renderer.
+  const canvasGpu = canvas => defaultGpu ?? (canvas.ownerDocument?.defaultView?.navigator ?? globalThis.navigator)?.gpu;
   if (typeof skyBackdrop !== 'boolean') fail('OPTIONS', 'Expected boolean skyBackdrop');
   if (autoIbl !== undefined && !['auto', 'none', 'studio-softbox', 'sky-dome', 'twilight', 'nocturnal'].includes(autoIbl))
     fail('OPTIONS', `Unsupported autoIbl override: ${autoIbl}`);
@@ -1430,7 +1433,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         compatibilityMode: null, utils: {getSampleCount: webGPUSampleCount,
           getPreferredCanvasFormat: () => this._preferredFormat ?? (this._parameters.outputType === THREE.HalfFloatType ?
             'rgba16float' : this._parameters.outputType === THREE.UnsignedByteType ? 'bgra8unorm' :
-            (defaultGpu ?? globalThis.navigator?.gpu)?.getPreferredCanvasFormat?.() ?? 'bgra8unorm')},
+            canvasGpu(this.domElement)?.getPreferredCanvasFormat?.() ?? 'bgra8unorm')},
         // WebGPUBackend exposes the API independently of query enablement.
         get hasTimestamp() { return true; },
         capabilities: {getMaxAnisotropy() { return 16; },
@@ -1607,13 +1610,13 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         this._device = p.device;
         watchDevice(this._device);
       } else {
-        const gpu = defaultGpu ?? globalThis.navigator?.gpu;
+        const gpu = canvasGpu(this.domElement);
         if (!gpu || typeof gpu.requestAdapter !== 'function') fail('UNAVAILABLE', 'WebGPU is unavailable in this host');
         // Consume the startup adapter at most once, before any concurrent
         // init can request a second device from the same adapter.
         const powerPreference = p.powerPreference;
         const ready = firstAdapter?.gpu === gpu && !powerPreference ? firstAdapter.adapter : null;
-        firstAdapter = undefined;
+        if (ready) firstAdapter = undefined;
         const adapter = ready ?? await wait(gpu.requestAdapter(this.isWebGPURenderer
           ? {powerPreference, featureLevel: 'compatibility', xrCompatible: this.xr.enabled}
           : powerPreference ? {powerPreference} : {}));

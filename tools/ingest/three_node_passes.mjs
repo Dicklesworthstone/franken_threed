@@ -10,6 +10,7 @@ const fail = (message, code = 'PASS') => {
 };
 const nativePasses = new WeakMap();
 const lightingHooks = new WeakMap();
+let neutralLightingKey;
 const directPipelineContexts = new WeakMap();
 const pipelineFields = new Set(['renderPipeline', 'renderPipelineState',
   'onBeforePipelineCallbacks', 'onAfterPipelineCallbacks', 'toneMapping', 'outputColorSpace']);
@@ -90,15 +91,15 @@ export function inspectThreeNativeCamera(three, camera, code = 'CAMERA') {
 export function inspectThreeLightingContext(three, context, code = 'GRAPH', matrixValues = true, renderer = null, inspectPipelineState = null) {
   const both = matrixValues === 'both';
   if (context == null) return both ? {signature: null, cache: null} : null;
-  const seen = new Set(), signature = [];
+  let seen, signature;
   let hasHooks = false, hasMatrices = false;
   for (let node = context; node !== null;) {
     const source = three.ContextNode?.prototype;
-    if (!source || Object.getPrototypeOf(node) !== source || seen.has(node) || seen.size >= 64 ||
+    if (!source || Object.getPrototypeOf(node) !== source || seen && (seen.has(node) || seen.size >= 64) ||
         node.getFlowContextData !== source.getFlowContextData ||
-        ['traverse', 'getChildren', '_getChildren'].some(key => node[key] !== three.Node.prototype[key]))
+        node.traverse !== three.Node.prototype.traverse || node.getChildren !== three.Node.prototype.getChildren ||
+        node._getChildren !== three.Node.prototype._getChildren)
       fail('Native lighting contexts require a bounded chain of pinned ContextNode values', code);
-    seen.add(node);
     // Check all own keys (including symbols and non-enumerable fields) without
     // constructing a descriptor table for every object using this context.
     let data, child;
@@ -110,13 +111,15 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
       if (key === 'value') data = descriptor.value;
       else if (key === 'node') child = descriptor.value;
     }
-    if (!data || ![Object.prototype, null].includes(Object.getPrototypeOf(data)) ||
+    const prototype = data && Object.getPrototypeOf(data);
+    if (!data || prototype !== Object.prototype && prototype !== null ||
         child !== null && child?.isContextNode !== true)
       fail('Native lighting contexts require source data properties and ContextNode children', code);
+    if (child !== null) (seen ??= new Set()).add(node);
     const directFields = Object.hasOwn(data, 'renderPipeline')
       ? inspectDirectPipelineContext(three, node, data, child, renderer, code, inspectPipelineState) : null;
-    const hooks = [];
-    for (const key of Reflect.ownKeys(data)) {
+    const fields = Reflect.ownKeys(data), hooks = fields.length ? [] : null;
+    for (const key of fields) {
       const descriptor = Object.getOwnPropertyDescriptor(data, key);
       if (!('value' in descriptor))
         fail('Native context fields require ordinary data properties', code);
@@ -147,7 +150,22 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
         fail('Native lighting contexts cannot carry additional context graphs', code);
     // RenderObject keys the numeric node ID. Reading the lazy UUID here would
     // advance the application's random stream even for an empty context.
-    signature.push([node.id, node.version, hooks]);
+    const id = node.id, version = node.version;
+    // A single neutral context has no shader key. Still inspect its fields
+    // and children on every draw, including edits without a version bump.
+    if (!seen && !hasHooks) {
+      if (matrixValues && !both) return null;
+      // Only the encoding is shared across render objects. Keep neither a
+      // context reference nor any authored data beyond this inspection.
+      if (Number.isSafeInteger(id) && Number.isSafeInteger(version)) {
+        if (neutralLightingKey?.id !== id || neutralLightingKey.version !== version)
+          neutralLightingKey = {id, version, cache: JSON.stringify(['lighting-context', [[id, version, []]]])};
+        const {cache} = neutralLightingKey;
+        return both ? {signature: null, cache} : cache;
+      }
+    }
+    if (!signature) signature = [];
+    signature.push([id, version, hooks ?? []]);
     node = child;
   }
   // Source RenderObject keys renderer context identity/version, not these

@@ -175,7 +175,7 @@ export async function rig({features = [], maxBytes, maxTargets, adapterOptions =
     }})],
     ['./three_storage_textures.mjs', synthetic({createThreeStorageTextures: () => storage, inspectThreeStorageTexture() {}})],
     ['./three_storage_texture_copy.mjs', synthetic({withStorageTextureCopies: Base => Base})],
-    ['./three_textures.mjs', synthetic({createGpuThreeTextures() { throw new Error('Render targets must not use the CPU texture uploader'); }})],
+    ['./three_textures.mjs', synthetic({...await import('./three_textures.mjs'), createGpuThreeTextures() { throw new Error('Render targets must not use the CPU texture uploader'); }})],
     ['./three_framebuffer_textures.mjs', synthetic({createThreeFramebufferTextures() { throw new Error('No framebuffer textures in this fixture'); }})],
     ['./three_depth_textures.mjs', synthetic({threeDepthTextureFormat, createThreeDepthTextures() { throw new Error('No detached depth textures in this fixture'); }})],
   ]);

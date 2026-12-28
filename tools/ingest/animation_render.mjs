@@ -5511,6 +5511,7 @@ struct Out { ${[...colorTargets.map((target, index) => `@location(${index}) colo
       drawCallCount = submittedDrawCalls;
       return renderer;
     } finally {
+      nodePrograms?.releaseStaging();
       // A small pass after a large one touches only its own slots. Include a
       // partially staged command when a later input getter throws.
       const recycle = nodePrograms && canRecycleNodeBindings(commands);

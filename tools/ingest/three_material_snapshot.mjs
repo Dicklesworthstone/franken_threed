@@ -1,4 +1,5 @@
 import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
+import {fixedTexturePixelType, isThreeTextureSource} from './three_textures.mjs';
 
 /** Per-request values for ordinary fixed-path materials.
  * Source identities remain cache/disposal keys; only callback-free value data is
@@ -463,7 +464,7 @@ function captureSelections(three, root, {camera, overrideMaterial, exclusions, a
   return selection;
 }
 
-function cameraImage(three, texture, typed, remaining, webgl) {
+function cameraImage(three, texture, typed, channels, remaining, webgl) {
   const {version, dataReady, data: image} = texture.source;
   if (!texture.version || !dataReady || image == null)
     return {bytes: 0, input: {version, dataReady, data: null}, loading: image == null};
@@ -471,7 +472,7 @@ function cameraImage(three, texture, typed, remaining, webgl) {
   let kind;
   if (!typed) {
     if (texture.type !== three.UnsignedByteType) return;
-    const is = name => typeof globalThis[name] === 'function' && image instanceof globalThis[name];
+    const is = name => isThreeTextureSource(image, name);
     if (is('OffscreenCanvas') || is('HTMLCanvasElement')) kind = 'canvas';
     else if (is('HTMLImageElement')) {
       if (!image.complete) return {bytes: 0, input: {version, dataReady, data: null}, loading: true};
@@ -486,12 +487,24 @@ function cameraImage(three, texture, typed, remaining, webgl) {
   const height = kind === 'image' ? image.naturalHeight : image.height;
   if (!Number.isInteger(width) || !Number.isInteger(height) || !(width > 0 && height > 0)) return;
   const pixels = typed || kind === 'pixels' ? image.data : null;
-  const Type = texture.type === three.UnsignedByteType ? (pixels instanceof Uint8ClampedArray ? Uint8ClampedArray : Uint8Array) :
-    texture.type === three.HalfFloatType ? Uint16Array : texture.type === three.FloatType ? Float32Array : null;
-  if (typed && (!Type || !pixels || Object.getPrototypeOf(pixels) !== Type.prototype ||
-      !(pixels.buffer instanceof ArrayBuffer) || pixels.buffer.resizable)) return;
-  const row = width * 4 * (typed ? Type.BYTES_PER_ELEMENT : 1);
-  const pitch = typed && webgl && texture.unpackAlignment === 8 ? Math.ceil(row / 8) * 8 : row;
+  let Type;
+  if (typed) {
+    const expected = texture.type === three.UnsignedByteType ? Uint8Array : texture.type === three.HalfFloatType
+      ? Uint16Array : texture.type === three.FloatType ? Float32Array : null;
+    // Only plain views. An overridden byte range could run application code
+    // here, before the source renderer would select the upload.
+    const prototype = expected && ArrayBuffer.isView(pixels) && Object.getPrototypeOf(pixels);
+    if (!prototype || !Object.hasOwn(prototype, 'BYTES_PER_ELEMENT') ||
+        Object.hasOwn(pixels, 'buffer') || Object.hasOwn(pixels, 'byteOffset') || Object.hasOwn(pixels, 'byteLength')) return;
+    Type = fixedTexturePixelType(pixels, expected);
+    if (!Type) return;
+  }
+  // UNPACK_ALIGNMENT advances to the next row. The last row needs only its
+  // actual texels, even for a single R8 component on an eight-byte boundary.
+  const row = width * channels * (typed ? Type.BYTES_PER_ELEMENT : 1);
+  const alignment = typed && webgl ? texture.unpackAlignment : 1;
+  if (![1, 2, 4, 8].includes(alignment)) return;
+  const pitch = Math.ceil(row / alignment) * alignment;
   const bytes = kind === 'pixels' ? pixels.byteLength : pitch * (height - 1) + row;
   if (typed && pixels.byteLength < bytes) return;
   if (bytes > remaining) fail('LIMIT', 'Pending camera maps exceed the texture capture budget');
@@ -550,9 +563,12 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
     // selection alone cannot acknowledge the application's upload.
     if (!dataOnly(texture) || texture.isRenderTargetTexture ||
         texture.onUpdate !== null && !(webgl && instances && typed && typeof texture.onUpdate === 'function') ||
-        !Array.isArray(texture.mipmaps) || texture.mipmaps.length || texture.format !== three.RGBAFormat ||
+        !Array.isArray(texture.mipmaps) || texture.mipmaps.length ||
         data(texture, 'updateMatrix') !== three.Texture.prototype.updateMatrix ||
         data(texture, 'clearUpdateRanges') !== three.Texture.prototype.clearUpdateRanges) return;
+    const channels = texture.format === three.RGBAFormat ? 4 : texture.format === three.RGFormat ? 2 :
+      texture.format === three.RedFormat ? 1 : 0;
+    if (!channels || channels !== 4 && !(webgl && typed)) return;
     const source = texture.source;
     if (!source || !dataOnly(source)) return;
     for (const v of [texture.offset, texture.repeat, texture.center])
@@ -570,10 +586,11 @@ export function captureThreeDataMaps(three, frame, nodes, history, remaining, we
       // transfer. New row hints belong to the next requested upload.
       const resident = !publication && publishedMapSource?.(texture);
       const ranges = webgl && !resident ? selectorArray(texture.updateRanges, 1048576) : [];
-      if (!ranges || ranges.some(r => !r || !dataOnly(r))) return;
+      // WebGLTextures.updateTexture addresses partial requests in RGBA units.
+      if (!ranges || channels !== 4 && ranges.length || ranges.some(r => !r || !dataOnly(r))) return;
       const image = resident ? {bytes: 0, resident: true,
         input: {version: source.version, dataReady: source.dataReady, data: null}} :
-        cameraImage(three, texture, typed, remaining, webgl);
+        cameraImage(three, texture, typed, channels, remaining, webgl);
       if (!image) return;
       remaining -= image.bytes;
       // An earlier queued upload can still own part of the public range

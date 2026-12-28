@@ -112,6 +112,29 @@ test('external aliases keep their independent import lifetime and binding-specif
   second.dispose(); assert.equal(native.destroyed, 0);
 });
 
+test('an external GPUTexture may come from another window but must have native storage', t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'GPUTexture');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'GPUTexture', previous);
+    else delete globalThis.GPUTexture;
+  });
+  const native = image();
+  class GPUTexture {
+    get width() {
+      if (this !== native) throw new TypeError('Illegal invocation');
+      return 8;
+    }
+  }
+  Object.defineProperty(globalThis, 'GPUTexture', {configurable: true, value: GPUTexture});
+  const inspect = value => inspectThreeTexture(new T.ExternalTexture(value), T, {nativeMedia: true});
+  assert.equal(native instanceof GPUTexture, false);
+  assert.equal(inspect(native).width, 8);
+  const imitation = image({[Symbol.toStringTag]: 'GPUTexture'});
+  assert.throws(() => inspect(imitation), {code: 'THREE_TEXTURE_SOURCE'});
+  Object.setPrototypeOf(imitation, GPUTexture.prototype);
+  assert.throws(() => inspect(imitation), {code: 'THREE_TEXTURE_SOURCE'});
+});
+
 test('external imports validate source 2D sampling without adopting other native resource kinds', t => {
   for (const change of [{sampleCount: 4}, {dimension: '3d'}, {depthOrArrayLayers: 2}, {usage: 16}, {format: 'depth24plus'}, {format: 'rgba8uint'}]) {
     const texture = new T.ExternalTexture(image(change));
@@ -303,6 +326,28 @@ test('external destination mip generation uses only the caller-provided render a
   assert.equal(f.device.textures.length, 0); assert.equal(f.device.textureWrites.length, 0);
   f.inputs.release(destination); texture.dispose(); noRender.dispose();
   await f.inputs.whenIdle(); assert.equal(native.destroyed, 0);
+});
+
+test('a plain material samples the initialized external image until disposal, then imports its replacement', async t => {
+  const f = rendererFixture(t), first = image(), second = image(), map = new T.ExternalTexture(first);
+  const material = new T.MeshBasicMaterial({map}), object = new T.Mesh(new T.PlaneGeometry(), material);
+  const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 20);
+  scene.add(object); camera.position.z = 4;
+  t.after(() => { map.dispose(); material.dispose(); object.geometry.dispose(); });
+  await f.renderer.init();
+  f.renderer.initTexture(map);
+  map.sourceTexture = second;
+  await f.renderer.renderAsync(scene, camera);
+  map.dispose();
+  await f.renderer.renderAsync(scene, camera);
+  await f.renderer.waitForGPU();
+  const imports = f.device.snapshots.flat().flatMap(draw => [...draw.groups.values()].flatMap(value =>
+    (value.group ?? value).entries.map(entry => entry.resource?.texture).filter(t => t === first || t === second)));
+  assert.equal(imports.length, 2);
+  assert.equal(imports[0], first);
+  assert.equal(imports[1], second);
+  f.renderer.dispose();
+  assert.equal(first.destroyed + second.destroyed, 0);
 });
 
 test('public native renderer shares an external mip image between material drawing, initTexture and TSL compute', async t => {

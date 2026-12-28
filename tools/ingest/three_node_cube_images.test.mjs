@@ -151,6 +151,22 @@ for (const kind of ['ImageData', 'ImageBitmap', 'HTMLImageElement', 'HTMLCanvasE
     assert.equal(f.renderer._nodeCaptureBytes, 0);
   });
 
+test('a native cube graph retains all six canvas faces from another window at draw time', async t => {
+  const host = platform(t), f = fixture(t, THREE.MeshBasicNodeMaterial); await f.renderer.init();
+  const texture = imageCube(host, 'HTMLCanvasElement'), faces = new WeakSet(texture.image);
+  globalThis.HTMLCanvasElement = class LocalCanvas {
+    get width() { if (!faces.has(this)) throw new TypeError('not a canvas'); return 2; }
+  };
+  useCube(f, texture);
+  const expected = sourceCopies(texture);
+  f.renderer.render(f.scene, f.camera);
+  for (const face of texture.image) face.pixels.fill(99);
+  await f.renderer.waitForGPU();
+  const view = cubeView(surfaces(f.device)[0]);
+  assert.deepEqual(sortCopies(copies(f.device, view.texture)), expected);
+  assert.equal(host.bitmapCaptures.length, 6);
+});
+
 test('authored ImageBitmap cube mips retain source face swaps, orientation and premultiplication', async t => {
   const host = platform(t), f = fixture(t, THREE.MeshBasicNodeMaterial); await f.renderer.init();
   const texture = imageCube(host); texture.mipmaps = [imageCube(host, 'ImageBitmap', 1, 30)];

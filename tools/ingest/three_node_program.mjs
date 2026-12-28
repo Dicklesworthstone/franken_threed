@@ -34,7 +34,7 @@
  * asynchronous pipeline preparation and retain the resulting byte arrays.
  */
 import {createThreeNodeAttributes, inspectThreeNodeStorageAttribute, inspectThreeNodeSharedAttribute} from './three_node_attributes.mjs';
-import {nativeShaderTextureLayout} from './three_compute_textures.mjs';
+import {isThreeSampledImage, nativeShaderTextureLayout} from './three_compute_textures.mjs';
 import {inspectThreeNativeShadowFilter, inspectThreeNativeShadowGraph, captureThreeNativeShadowGraphs, installThreeNativeShadowTargets,
   registerThreeNativeShadow, updateThreeNativeShadow, withThreeNativeComputePrerequisites,
   assertThreeNativeTextureWrite} from './three_node_shadows.mjs';
@@ -1330,9 +1330,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           ? typeof renderer._getSampledTextureInputs !== 'function' : !compressed && texture.image.some(face =>
           !(face instanceof three.DataTexture && face.isDataTexture === true &&
             ArrayBuffer.isView(face.image?.data) && !(face.image.data instanceof DataView)) &&
-          !(typeof renderer._getSampledTextureInputs === 'function' &&
-            ['ImageData', 'ImageBitmap', 'HTMLImageElement', 'HTMLCanvasElement', 'OffscreenCanvas'].some(name =>
-              typeof globalThis[name] === 'function' && face instanceof globalThis[name])))))))
+          !(typeof renderer._getSampledTextureInputs === 'function' && isThreeSampledImage(face)))))))
       fail('TEXTURE', 'Native cube sampling requires six source data/image/compressed faces or a registered native cube target with reflection or refraction mapping');
     const integerType = integerTextureType(texture);
     const integerData = integerType && (dataVolume || texture.isDataArrayTexture === true || typeof three.DataTexture === 'function' &&
@@ -4041,16 +4039,21 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (fogSignature(prepareMaterial(state.material, state.preparedPrototype), {scene: context.scene ?? state.builder.scene}) !== state.fogSignature)
       fail('CHANGED', 'Native scene fog identity, graph, kind or material enable flag changed; compile the graph again');
   }
-  function checkEnvironment(state, context) {
-    const material = prepareMaterial(state.material, state.preparedPrototype), environmentContext = {scene: context.sceneEnvironment ?? context.scene ?? state.builder.scene};
+  function checkEnvironmentAndTransmission(state, context) {
+    let material = prepareMaterial(state.material, state.preparedPrototype);
+    const prototype = materialPrototype(material);
+    // Only Standard/Physical and Basic/Lambert/Phong admit environments.
+    // Transmission is a Physical graph. A family change still needs both checks.
+    if (prototype === state.preparedPrototype && !standardPrototypes.includes(prototype) &&
+        !basicEnvironmentPrototypes.includes(prototype)) return;
+    const environmentContext = {scene: context.sceneEnvironment ?? context.scene ?? state.builder.scene};
     const environment = sourceEnvironment(material, environmentContext);
     if (environment !== state.environment || materialEnvironment(material, environment) !== state.materialEnvironment ||
         environmentGraphKey(material, environmentContext) !== state.environmentGraph ||
         basicEnvironmentSignature(material, environment) !== state.basicEnvironmentSignature)
       fail('CHANGED', 'Native material or scene environment changed; compile the graph again');
-  }
-  function checkTransmission(state) {
-    const material = prepareMaterial(state.material, state.preparedPrototype);
+    // An environment node's getCacheKey can change the source material.
+    material = prepareMaterial(state.material, state.preparedPrototype);
     // Source side passes retain their construction graph after compileAsync
     // restores DoubleSide. Temporary raster sides must not invalidate that
     // graph; material versions, transmission flags and node identities still do.
@@ -4059,25 +4062,38 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (transmissionSignature(material, side) !== state.transmissionSignature)
       fail('CHANGED', 'Native transmission or dispersion graph changed; compile the physical draw variant again');
   }
-  function checkVolume(state) {
-    if (volumeSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.volumeSignature)
-      fail('CHANGED', 'Native volume scattering, emission, offset or depth graphs changed; compile the volume graph again');
-  }
-  function checkGeometry(state) {
+  function checkMaterialGraphs(state, object = null) {
+    // These four signatures are null exactly outside their material families.
+    // A matching ordinary family needs one conversion, even for plain source
+    // materials whose admission view copies every enumerable field. Keep the
+    // separate reads across authored graph keys, which can run application code.
+    let material = prepareMaterial(state.material, state.preparedPrototype);
+    if (state.spriteSignature !== null || state.wideLineSignature !== null ||
+        state.volumeSignature !== null || state.sssSignature !== null ||
+        materialPrototype(material) !== state.preparedPrototype) {
+      if (object) {
+        if (spriteSignature(material, object) !== state.spriteSignature)
+          fail('CHANGED', 'Native sprite attenuation or center reference changed; compile the billboard graph again');
+        if (wideLineSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.wideLineSignature)
+          fail('CHANGED', 'Native wide-line expansion, dashes, colors or transparency changed; compile the line graph again');
+        material = prepareMaterial(state.material, state.preparedPrototype);
+      }
+      if (volumeSignature(material) !== state.volumeSignature)
+        fail('CHANGED', 'Native volume scattering, emission, offset or depth graphs changed; compile the volume graph again');
+      if (sssSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.sssSignature)
+        fail('CHANGED', 'Native subsurface thickness graphs changed; compile the SSS graph again');
+      material = prepareMaterial(state.material, state.preparedPrototype);
+    }
     // RenderObject invalidation owns the shared graphics graph. A kernel's
     // version alone rebuilds its compute program, not its retained graphics
     // setup; queued draws still use the graph selected by their source owner.
-    if (state.sharedBuilder?.geometrySetup) return;
-    if (geometrySignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.geometrySignature)
-      fail('CHANGED', 'Native geometry graph changed; compile the source geometry constructor again');
-  }
-  function checkBackdrop(state) {
-    if (backdropSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.backdropSignature)
+    if (!state.sharedBuilder?.geometrySetup) {
+      if (geometrySignature(material) !== state.geometrySignature)
+        fail('CHANGED', 'Native geometry graph changed; compile the source geometry constructor again');
+      if (state.geometrySignature !== null) material = prepareMaterial(state.material, state.preparedPrototype);
+    }
+    if (backdropSignature(material) !== state.backdropSignature)
       fail('CHANGED', 'Native backdrop or alpha graph changed; compile the material graph again');
-  }
-  function checkSSS(state) {
-    if (sssSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.sssSignature)
-      fail('CHANGED', 'Native subsurface thickness graphs changed; compile the SSS graph again');
   }
   function checkClipping(state, context) {
     if ((state.material.alphaHash === true) !== state.alphaHash)
@@ -4114,18 +4130,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       fail('ATTRIBUTE', 'Native public attribute inputs require the shared source geometry capture owner');
     const object = context.object ?? state.object;
     checkWireframe(state, object);
-    if (spriteSignature(prepareMaterial(state.material, state.preparedPrototype), object) !== state.spriteSignature)
-      fail('CHANGED', 'Native sprite attenuation or center reference changed; compile the billboard graph again');
-    if (wideLineSignature(prepareMaterial(state.material, state.preparedPrototype)) !== state.wideLineSignature)
-      fail('CHANGED', 'Native wide-line expansion, dashes, colors or transparency changed; compile the line graph again');
-    checkVolume(state);
-    checkSSS(state);
-    checkGeometry(state);
-    checkBackdrop(state);
+    checkMaterialGraphs(state, object);
     checkPipelineContext(state, object);
     checkFog(state, context);
-    checkEnvironment(state, context);
-    checkTransmission(state);
+    checkEnvironmentAndTransmission(state, context);
     checkClipping(state, context);
     updateThreeNodeClipping(state.builder.clippingContext, context, state.sharedBuilder?.sourceClipping);
     checkMaterialMaps(state);
@@ -4263,12 +4271,8 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         assertSkinning(object, state.skinSignature);
         assertMorphs(object, state.morphSignature);
         checkFog(state, context);
-        checkEnvironment(state, context);
-        checkTransmission(state);
-        checkVolume(state);
-        checkSSS(state);
-        checkGeometry(state);
-        checkBackdrop(state);
+        checkEnvironmentAndTransmission(state, context);
+        checkMaterialGraphs(state);
       }
       selectGeometryAttributes(state);
       if (retained) { if (state.sharedAttributes.length) context.validateAttributeOwners?.(state.sharedAttributes); }
@@ -4305,12 +4309,8 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         checkAttributes(state, context);
         checkPipelineContext(state, object);
         checkFog(state, context);
-        checkEnvironment(state, context);
-        checkTransmission(state);
-        checkVolume(state);
-        checkSSS(state);
-        checkGeometry(state);
-        checkBackdrop(state);
+        checkEnvironmentAndTransmission(state, context);
+        checkMaterialGraphs(state);
         checkClipping(state, context);
         checkWireframe(state);
       }

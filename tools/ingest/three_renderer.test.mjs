@@ -324,6 +324,56 @@ test('native adapter requests r186 compatibility and XR options while WebGL pres
   }
 });
 
+for (const factory of [createWebGLRendererClass, createWebGPURendererClass])
+test(`${factory.name} requests its device and format from the canvas window`, async t => {
+  const child = deviceEventsFixture(), main = deviceEventsFixture(), requests = [];
+  const gpu = {
+    getPreferredCanvasFormat() { return 'rgba8unorm'; },
+    async requestAdapter() {
+      requests.push('child');
+      return {requestDevice: async () => child.device};
+    },
+  };
+  const firstAdapter = {gpu: {requestAdapter() { assert.fail('startup adapter was available'); }},
+    adapter: {requestDevice: async () => main.device}};
+  const Renderer = factory(T, {firstAdapter});
+  for (const [host, fixture, format] of [[gpu, child, 'rgba8unorm'], [firstAdapter.gpu, main, 'bgra8unorm']]) {
+    const {canvas, calls} = canvasFixture();
+    animationHost(canvas);
+    canvas.ownerDocument.defaultView.navigator = {gpu: host};
+    const r = new Renderer({canvas});
+    t.after(() => r.dispose());
+    await r.init();
+    const config = calls.find(([op]) => op === 'configure')[1];
+    assert.equal(config.device, fixture.device);
+    assert.equal(config.format, format);
+    await r.dispose();
+    assert.equal(fixture.destroyed(), 1);
+  }
+  assert.deepEqual(requests, ['child']);
+});
+
+test('an explicit GPU host and borrowed device take precedence over the canvas window', async t => {
+  const owned = deviceEventsFixture(), borrowed = deviceEventsFixture();
+  const gpu = {getPreferredCanvasFormat: () => 'rgba8unorm',
+    requestAdapter: async () => ({requestDevice: async () => owned.device})};
+  const Renderer = createWebGPURendererClass(T, {gpu});
+  for (const device of [undefined, borrowed.device]) {
+    const {canvas, calls} = canvasFixture();
+    animationHost(canvas);
+    canvas.ownerDocument.defaultView.navigator = {get gpu() { assert.fail('explicit host already selected'); }};
+    const r = new Renderer({canvas, device});
+    t.after(() => r.dispose());
+    await r.init();
+    const config = calls.find(([op]) => op === 'configure')[1];
+    assert.equal(config.device, device ?? owned.device);
+    assert.equal(config.format, 'rgba8unorm');
+    await r.dispose();
+  }
+  assert.equal(owned.destroyed(), 1);
+  assert.equal(borrowed.destroyed(), 0);
+});
+
 test('native hasFeature preserves the r186 initialization guard', async t => {
   const {renderer} = await create();
   t.after(() => renderer.dispose());

@@ -7,7 +7,7 @@ const setHas=WeakSet.prototype.has,setAdd=WeakSet.prototype.add,mapGet=WeakMap.p
 const own=(object,key)=>{const d=descriptor(object,key);return d && hasOwn(d,'value')?d:null;};
 const data=(object,key)=>object && own(object,key)?.value;
 const F64=Float64Array,F32=Float32Array,U8=Uint8Array,decode=host.atob,charCode=String.prototype.charCodeAt;
-const owners=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
+const owners=new WeakSet(),arrays=new WeakMap(),dispatches=new WeakMap(),statistics=new WeakMap();
 // The generic packing runtime uses ordinary collection methods and iterators.
 // Refuse late replacements BEFORE entering it: callbacks there could invalidate
 // destination proofs or observe work absent from the original matrix method.
@@ -72,7 +72,7 @@ function platformIntact() {
 /** Emitted only at verified base-constructor and array-literal allocations.
  * A proxy, replacement array or borrowed method never acquires its target's witness. */
 export function registerMatrixObject(object) {apply(setAdd,owners,[object]);}
-export function registerMatrixElements(array) {apply(setAdd,arrays,[array]);return array;}
+export function registerMatrixElements(array) {apply(mapSet,arrays,[array,null]);return array;}
 export function createMatrixMultiplyDispatch(base64) {
   const token=freeze({});
   apply(mapSet,dispatches,[token,{base64,attempted:false,kernel:null}]);
@@ -81,7 +81,7 @@ export function createMatrixMultiplyDispatch(base64) {
 function snapshot(matrix,writable,staged) {
   if(!apply(setHas,owners,[matrix]))return null;
   const array=data(matrix,'elements');
-  if(!apply(setHas,arrays,[array]))return null;
+  if(apply(mapGet,arrays,[array])===undefined)return null;
   for(let i=0;i<16;i++) {
     const d=own(array,i);
     if(!d || typeof d.value!=='number' || (writable && !d.writable))return null;
@@ -147,9 +147,13 @@ export function matrixMultiplyDiagnostics(object) {
 /** Compiler-private shared proof for a larger source-derived transform batch.
  * Callers validate the platform before borrowing these ordinary numeric cells. */
 export function matrixNumericPlatformIntact(){return platformIntact();}
-export function matrixNumericElements(matrix,writable=false,check=null,offset=0){
+export function matrixNumericElements(matrix,writable=false,check=null,offset=0,admission=undefined){
   if(!apply(setHas,owners,[matrix]))return null;
-  const array=data(matrix,'elements');if(!apply(setHas,arrays,[array]))return null;
+  const array=data(matrix,'elements'),previous=apply(mapGet,arrays,[array]);
+  // Only transform traversal needs disjoint arrays. Its empty token marks
+  // one callback-free pass. Other callers can still multiply in place.
+  if(previous===undefined || previous===admission)return null;
+  if(admission!==undefined)apply(mapSet,arrays,[array,admission]);
   let mask=0;
   for(let i=0;i<16;i++){
     const d=own(array,i);if(!d || typeof d.value!=='number' || (writable && !d.writable))return null;

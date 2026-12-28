@@ -33,6 +33,37 @@ function rig(t, options = {}) {
 }
 const floats = packets => packets.flatMap(bytes => Array.from(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)));
 
+test('an empty lighting context still observes new hooks, children and the 64-node limit', () => {
+  const root = N.context();
+  const inspect = () => inspectThreeLightingContext(THREE, root);
+  const cache = () => inspectThreeLightingContext(THREE, root, 'GRAPH', false);
+  const initial = cache();
+  assert.equal(initial, JSON.stringify(['lighting-context', [[root.id, root.version, []]]]));
+  assert.deepEqual(inspectThreeLightingContext(THREE, root, 'GRAPH', 'both'), {signature: null, cache: initial});
+  assert.equal(inspect(), null);
+  root.needsUpdate = true;
+  assert.notEqual(cache(), initial);
+  root.value.getAO = () => N.float(.25);
+  assert.notEqual(inspect(), null);
+  root.node = N.context();
+  root.node.value = root.value;
+  root.value = {};
+  assert.notEqual(inspect(), null);
+  root.node.value = {};
+  assert.equal(inspect(), null);
+  root.extra = N.float(.5);
+  assert.throws(inspect, {code: 'THREE_NODE_PROGRAM_GRAPH'});
+  root.extra = null;
+  let last = root.node;
+  for (let i = 2; i < 64; i++) {
+    last.node = N.context();
+    last = last.node;
+  }
+  assert.equal(inspect(), null);
+  last.node = N.context();
+  assert.throws(inspect, {code: 'THREE_NODE_PROGRAM_GRAPH'});
+});
+
 test('one lighting context inspection preserves both shader and RenderObject keys', t => {
   const child = N.context({getAO: () => N.float(.5)});
   const highp = N.context(child, {modelViewMatrix: N.highpModelViewMatrix, forceUVContext: false});

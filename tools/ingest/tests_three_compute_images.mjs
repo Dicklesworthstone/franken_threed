@@ -293,6 +293,22 @@ test('a host that returns the caller bitmap is rejected without closing it', t =
   assert.equal(image.closeCalls, 0); assert.equal(r.owner.diagnostics.snapshotBytes, 0);
 });
 
+test('a canvas from another window is still captured before later paints', async t => {
+  const r = rig(t), image = new r.HTMLCanvasElement();
+  Object.defineProperty(r.HTMLCanvasElement.prototype, 'width', {get() {
+    if (this !== image) throw new TypeError('not a canvas');
+    return 1;
+  }});
+  Object.setPrototypeOf(image, {});
+  const texture = new Texture(image), lease = r.owner.captureBinding(sampled(texture));
+  image.pixels.fill(0);
+  await r.owner.preparation([lease]);
+  assert.deepEqual(r.owner.resolve(lease).pixels, [[1, 2, 3, 255]]);
+  r.owner.release(lease); texture.dispose();
+  assert.equal(r.bitmapCaptures[0].closeCalls, 1);
+  assert.equal(texture.image, image);
+});
+
 test('canvas versions keep call-time pixels across redraws and resize without touching source state', async t => {
   const r = rig(t), image = new r.HTMLCanvasElement(), texture = new Texture(image, {flipY: true, premultiplyAlpha: true});
   const source = texture.source, before = ids;

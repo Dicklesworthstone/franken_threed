@@ -2,7 +2,7 @@
 // Actual WGSL execution is compared with pinned r186 in the browser parity lane.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createThreeNodeProgramMeshes} from './three_node_program_gpu.mjs';
+import {createThreeNodeProgramMeshes, markDirectNodeDraw} from './three_node_program_gpu.mjs';
 import {createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 const fail = (code, message) => { throw Object.assign(Error(message), {code}); };
@@ -220,6 +220,83 @@ test('submission writes no native allocations and empty frames write no uniform 
   assert.deepEqual([f.buffers.length, f.bindGroups.length], allocations); assert.equal(f.writes.length, writes + 2);
   f.owner.begin(); f.owner.write(); assert.equal(f.writes.length, writes + 2);
 });
+for (const visibility of [3, 7]) test(`direct depth sorting retains object bytes with visibility ${visibility}`, async t => {
+  const f = rig(t, {maxBufferSize: 1024}), program = f.program([144]);
+  program.groups[0].entries = [{binding: 0, visibility,
+    buffer: {type: 'uniform', hasDynamicOffset: true, minBindingSize: 144}}];
+  const small = await f.add([], {nodeProgram: program}), wide = await f.add([896]);
+  const a = {}, b = {}, c = {};
+  function frame(rows, write = true) {
+    f.owner.begin(); f.writes.length = 0;
+    const commands = rows.map(([object, value, record = small]) => {
+      const input = {nodeUniforms: [new Uint8Array(record.groups[0].byteLength).fill(value)]};
+      markDirectNodeDraw(input.nodeUniforms, object);
+      const command = {}; f.owner.stage(record, input, command);
+      return command;
+    });
+    f.owner.validateCommands(commands, commands.length);
+    f.owner.prepare();
+    if (write) {
+      f.owner.write();
+      for (let i = 0; i < rows.length; i++) assert.ok(packet(commands[i], 0).every(byte => byte === rows[i][1]));
+    }
+    return commands.map(cmd => cmd.nodeProgram.groups[0].offset);
+  }
+  const initial = frame([[a, 1], [b, 2], [c, 3]]);
+  const moved = frame([[c, 3], [a, 1], [b, 2]]);
+  assert.deepEqual(moved, [initial[2], initial[0], initial[1]]);
+  assert.deepEqual(f.writes, []);
+  frame([[c, 3], [b, 22], [a, 1]]);
+  assert.deepEqual(f.writes.map(w => [w.offset, w.bytes.length]), [[initial[1], 144]]);
+  frame([[b, 99], [c, 66], [a, 77]], false);
+  frame([[a, 77], [c, 66], [b, 99]]);
+  assert.ok(f.writes.length, 'staging alone did not publish the abandoned bytes');
+  const mixed = frame([[a, 1], [b, 2, wide], [c, 3]]);
+  assert.deepEqual(frame([[b, 2, wide], [c, 3], [a, 1]]), [mixed[1], mixed[2], mixed[0]]);
+  assert.deepEqual(f.writes, [], 'the 896-byte block keeps its separate page');
+  frame([[a, 4], [a, 5], [c, 6, wide], [b, 7], [c, 8]]);
+  frame([[b, 7], [a, 5], [c, 6, wide], [c, 8], [a, 4]]);
+});
+
+test('a tight last page keeps the only fitting source order even with a previous slot hint', async t => {
+  const f = rig(t, {maxBindGroups: 1, maxUniformBytes: 400}), small = await f.add([144]), large = await f.add([256]);
+  assert.equal(f.owner.drawCapacity, 1);
+  const a = {}, b = {};
+  function draw(record, object, value) {
+    const nodeUniforms = [new Uint8Array(record.groups[0].byteLength).fill(value)];
+    markDirectNodeDraw(nodeUniforms, object);
+    return f.stage(record, [], {nodeUniforms});
+  }
+  f.owner.begin(); f.owner.validateCommands([draw(small, a, 1)], 1); f.owner.prepare(); f.owner.write();
+  f.owner.begin();
+  const first = draw(large, b, 2), second = draw(small, a, 3);
+  f.owner.validateCommands([first, second], 2);
+  f.owner.prepare(); f.owner.write();
+  assert.deepEqual([first, second].map(c => c.nodeProgram.groups[0].offset), [0, 256]);
+  assert.deepEqual([packet(first, 0)[0], packet(second, 0)[0]], [2, 3]);
+});
+
+test('discarded direct commands cannot borrow the next frame or defer public input reads', async t => {
+  const f = rig(t), record = await f.add([144]);
+  const privateDraw = Object.freeze([new Uint8Array(144).fill(8)]);
+  markDirectNodeDraw(privateDraw, {});
+  f.owner.begin();
+  const abandoned = f.stage(record, [], {nodeUniforms: privateDraw});
+  f.owner.releaseStaging();
+  f.owner.releaseCommand(abandoned);
+  f.owner.begin();
+  const bytes = new Uint8Array(144).fill(1), input = {nodeUniforms: Object.freeze([bytes])};
+  const first = f.stage(record, [], input);
+  bytes.fill(2);
+  const direct = f.stage(record, [], {nodeUniforms: privateDraw});
+  const second = f.stage(record, [], input);
+  bytes.fill(3);
+  f.owner.validateCommands([first, direct, second], 3);
+  f.owner.prepare(); f.owner.write();
+  assert.deepEqual([first, direct, second].map(c => packet(c, 0)[0]), [1, 8, 2]);
+  assert.equal(first.nodeProgram.groups[0].offset, 0);
+});
+
 test('4,000 static native draws retain their object packets when only the camera moves', async t => {
   const count = 4000, f = rig(t, {maxDraws: count, maxUniformBytes: 8 * 1024 * 1024});
   const program = f.program([128, 96]); program.groups[1].sharedUniforms = true;

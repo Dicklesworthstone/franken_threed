@@ -42,7 +42,33 @@ export const hasThreeWebGLTextureResidency=(device,texture)=>
   (webglResidencies.get(device)?.get(texture)??0)>0||
   (webglSourceResidencies.get(device)?.get(texture?.source)??0)>0;
 const integer=(v,min,max,label)=>{if(!Number.isSafeInteger(v)||v<min||v>max)fail('VALUE',`Invalid ${label}`);return v;};
-const instance=(value,name)=>typeof globalThis[name]==='function'&&value instanceof globalThis[name];
+const imageBrands=new WeakMap();
+function instance(value,name){
+  const Type=globalThis[name];
+  if(typeof Type!=='function')return false;
+  // r186 Textures.getSize selects special dimensions for local media only.
+  if(name==='VideoFrame'||name==='HTMLVideoElement')return value instanceof Type;
+  // copyExternalImageToTexture accepts browser images from other windows.
+  // Check the WebIDL receiver, never a caller's own width or toStringTag.
+  // Only the kind is stable. Dimensions and pixels can change between uses.
+  const known=imageBrands.get(value);
+  if(known)return known===name;
+  const read=Object.getOwnPropertyDescriptor(Type.prototype,name==='HTMLImageElement'?'naturalWidth':'width')?.get;
+  if(!read)return value instanceof Type;
+  try{read.call(value);}catch{return false;}
+  imageBrands.set(value,name);
+  return true;
+}
+export {instance as isThreeTextureSource};
+function hasGpuTextureBrand(texture){
+  const Texture=globalThis.GPUTexture;
+  if(typeof Texture!=='function')return true; // Recording hosts have no WebGPU constructors.
+  // A device acquired in another window creates textures with that window's
+  // prototype. The WebIDL getter checks the native receiver across realms.
+  const width=Object.getOwnPropertyDescriptor(Texture.prototype,'width')?.get;
+  if(!width)return texture instanceof Texture;
+  try{width.call(texture);return true;}catch{return false;}
+}
 // Canvas pixels can come from another window. Check their built-in slots,
 // independent of that window's constructors or an own Symbol.toStringTag.
 const componentKind=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype),Symbol.toStringTag).get;
@@ -52,6 +78,13 @@ function fixedBuffer(buffer){
   // Both ArrayBuffer getters reject SharedArrayBuffer receivers.
   try{return resizable?!resizable.call(buffer):bufferLength.call(buffer)>=0;}
   catch{return false;}
+}
+// Camera capture and upload must select the same component representation
+// even when the source view and its buffer belong to another window.
+export function fixedTexturePixelType(view,Type){
+  const kind=componentKind.call(view);
+  if(Type===Uint8Array&&kind==='Uint8ClampedArray')Type=Uint8ClampedArray;
+  return kind===Type.name&&fixedBuffer(view.buffer)?Type:null;
 }
 // Same native downsample profile as gltf_textures.mjs. The source and destination
 // views select linear vs sRGB filtering; no gamma approximation or CPU mip bake.
@@ -429,7 +462,7 @@ function textureInspector(T,{
         t.isDataArrayTexture||t.isData3DTexture||t.isVideoTexture||t.isRenderTargetTexture||t.renderTarget!=null)
       fail('SOURCE','External textures require the native source 2D color or depth profile');
     if(!texture||typeof texture.createView!=='function'||
-        typeof globalThis.GPUTexture==='function'&&!(texture instanceof globalThis.GPUTexture)||
+        !hasGpuTextureBrand(texture)||
         texture.dimension!=='2d'||texture.depthOrArrayLayers!==1||texture.sampleCount!==1||
         !Number.isSafeInteger(texture.usage)||(texture.usage&4)===0)
       fail('SOURCE','ExternalTexture requires a single-sample 2D GPUTexture with TEXTURE_BINDING usage');
@@ -718,8 +751,7 @@ function textureInspector(T,{
         const a=image.data,Kind=packed?Uint32Array:integral?kind.Kind:norm?norm.Kind:bpc===1?Uint8Array:bpc===2?Uint16Array:Float32Array;
         // ImageData.data clamps on CPU assignment. Uploads read the same
         // unsigned bytes and share the same residency as a Uint8Array.
-        const actual=componentKind.call(a),clamped=Kind===Uint8Array&&actual==='Uint8ClampedArray';
-        if(!(actual===Kind.name||clamped)||!fixedBuffer(a.buffer))
+        if(!fixedTexturePixelType(a,Kind))
           fail('STORAGE',`Expected fixed, unshared ${Kind.name}${Kind===Uint8Array?' or Uint8ClampedArray':''} source`);
         try{new Uint8Array(a.buffer,0,0);}catch{fail('STORAGE','Source pixels are detached');}
         const row=image.width*channels*bpc,pitch=Math.ceil(row/alignment)*alignment;

@@ -5,8 +5,8 @@
  * Each logical draw gets independent aligned slices. No ESSL reflection, shader
  * rewriting, vertex-index rotation, upstream backend or hidden submission path.
  *
- * The core owns submission/validation and calls begin -> stage -> prepare ->
- * encode -> write -> submit. stage only captures bytes/resource identities;
+ * The core calls begin -> stage -> validateCommands -> prepare -> encode ->
+ * write -> submit. Uniform placement finishes during command validation.
  * prepare creates mixed bind groups inside the core's GPU error scope, after
  * all logical draws pass host validation. Existing geometry/texture owners
  * retain upload histories and lifetime; no texture is allocated or uploaded here.
@@ -25,6 +25,13 @@ import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 const validatedByDevice = new WeakMap(), maxSharedPipelines = 256;
 const NO_RESOURCES = Object.freeze([]);
 const EMPTY_SNAPSHOT = Object.freeze({resources: null, buffers: null});
+
+// Only renderer-owned captures can lend bytes through validation. A caller
+// can reuse the same mutable typed array even in a frozen uniform list.
+const directOwners = new WeakMap();
+export function markDirectNodeDraw(uniforms, object) {
+  directOwners.set(uniforms, object);
+}
 
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
   label, fail, scoped, lost = device.lost, maxUniformBytes = 64 * 1024 * 1024, maxBindGroups = 4, createUniformPageAllocator}) {
@@ -46,6 +53,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   let hasStorageWrites = false;
   const maxResourceGroups = maxDraws * maxBindGroups;
   const availablePrograms = [];
+  const placements = [];
   let pendingGroups = [], stagedDraws = 0, nextResourceId = 0;
   if (!Array.isArray(colorFormats) || (colorFormats[0] ?? null) !== format)
     fail('ANIMATION_RENDER_OPTIONS', 'Native attachment formats must retain their primary format');
@@ -63,7 +71,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     for (const record of records) record.disposed = true;
     for (const entry of pipelineEntries.values()) releaseShared(entry);
     lastPipelineKey = null;
-    availablePrograms.length = 0;
+    availablePrograms.length = placements.length = 0;
     pendingGroups = []; resourceGroups.clear(); pipelineEntries.clear(); bufferUsages.clear(); geometryReads.clear();
     records.clear(); for (const arena of arenas.values()) arena.dispose(); arenas.clear();
   }
@@ -224,6 +232,9 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       fail('ANIMATION_RENDER_VALUE', 'A render pass cannot mix writable storage and read-only or vertex/index uses of one buffer');
   }
   function validateCommands(commands, count) {
+    // A full arena rejects this frame, not the renderer. Finish CPU staging
+    // before entering the submission scope where failures are terminal.
+    for (const run of placements) if (run?.count) place(run, stagedDraws <= run.arena.drawCapacity);
     // Fixed and ESSL commands share the native draw's render pass. A buffer is
     // one usage-scope subresource even when vertex/index ranges are disjoint.
     if (!hasStorageWrites) return;
@@ -236,6 +247,42 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     let id = resourceIds.get(resource);
     if (id === undefined) { id = ++nextResourceId; resourceIds.set(resource, id); }
     return id;
+  }
+  // Depth sorting moves commands even when their uniform bytes are unchanged.
+  // Assign addresses in the last placement order, but stage every use and
+  // leave commands in source order. Only the last uninterrupted run can move:
+  // we must know every draw fits even if the widest blocks are allocated last.
+  function resetPlacement(run) {
+    for (let i = 0; i < run.count; i++) {
+      const row = run.rows[i];
+      row.owner = row.groups = row.record = row.bytes = null;
+      run.order[i] = null;
+    }
+    run.count = 0;
+  }
+  function place(run, reorder) {
+    const {arena, index, count, order, extra, positions} = run;
+    try {
+      let missing = 0;
+      if (reorder) for (let i = 0; i < count; i++) {
+        const row = run.rows[i], slot = positions.get(row.owner);
+        // Duplicate owners, new objects and objects outside this run take
+        // distinct holes. Identity is only an address hint, never a byte key.
+        if (slot < count && !order[slot]) order[slot] = row;
+        else extra[missing++] = row;
+      }
+      let next = 0;
+      for (let i = 0; i < count; i++) {
+        const row = reorder ? order[i] ?? extra[next++] : run.rows[i];
+        const packet = arena.stage(row.record.uniformBindings[index], row.bytes);
+        bindGroup(row.record, row.groups, index, packet, NO_RESOURCES);
+        if (reorder) positions.set(row.owner, i);
+      }
+    } finally { resetPlacement(run); }
+  }
+  function releaseStaging() {
+    if (pendingGroups.length) pendingGroups = [];
+    for (const run of placements) if (run?.count) resetPlacement(run);
   }
   function prepare() {
     live();
@@ -476,6 +523,28 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       surfaceBuffer: null, textureGroup: null, lit: false, raster: state, disposed: false};
     records.add(record); return record;
   }
+  function bindGroup(record, groups, index, packet, resources) {
+    const group = record.groups[index];
+    if (group.arenaLayout) { groups[index] = packet; return; }
+    // Only the integer offsets repeat. Every use still stages its own bytes
+    // and resolves the bind group against the selected page and resources.
+    if (group.dynamicCount && group.offsets[0] !== packet.offset)
+      group.offsets = Object.freeze(Array(group.dynamicCount).fill(packet.offset));
+    const output = groups[index] ?? (groups[index] = {group: null, offset: null, offsets: null});
+    output.offset = packet?.offset ?? null;
+    output.offsets = group.offsets;
+    // Uniform-only layouts have fixed member ranges for this record. A
+    // previous preparation is usable across frames while the arena page,
+    // any baked-in base and the bounded resource-cache entry all survive.
+    const prior = group.uniformPage;
+    if (prior?.cached.group && prior.page === packet.resource.buffer &&
+        (group.dynamicCount === group.uniforms.length || prior.base === packet.offset)) {
+      output.group = prior.cached.group;
+      return;
+    }
+    output.group = null;
+    pendingGroups.push({record, index, packet, resources, output});
+  }
   function stage(record, input, command, cameraViews = false) {
     live();
     if (!records.has(record) || record.disposed) fail('ANIMATION_RENDER_VALUE', 'Native node graphics record is not live');
@@ -532,30 +601,27 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const nodeProgram = availablePrograms.pop() ?? {groups: []}, {groups} = nodeProgram;
     groups.length = record.groups.length;
+    const owner = !cameraViews && directOwners.get(bytes);
     for (let index = 0; index < groups.length; index++) {
       const group = record.groups[index];
+      if (group.arena) {
+        const direct = owner && !group.sharedUniforms && !group.resources.length &&
+          group.dynamicCount === group.uniforms.length;
+        let run = placements[index];
+        if (direct) {
+          if (!run) placements[index] = run = {index, arena: group.arena,
+            positions: new WeakMap(), rows: [], order: [], extra: [], count: 0};
+          const row = run.rows[run.count] ??= {};
+          row.record = record; row.groups = groups; row.owner = owner; row.bytes = bytes[index];
+          run.count++;
+          continue;
+        }
+        if (run?.count) place(run, false);
+      }
       // Views of one side also share object data. The arena compares the
       // actual bytes, so a changed camera index or object gets a new slice.
       const packet = group.arena ? group.arena.stage(record.uniformBindings[index], bytes[index], group.sharedUniforms || cameraViews) : null;
-      if (group.arenaLayout) { groups[index] = packet; continue; }
-      // Only the integer offsets repeat. Every use still stages its own bytes
-      // and resolves the bind group against the selected page and resources.
-      if (group.dynamicCount && group.offsets[0] !== packet.offset)
-        group.offsets = Object.freeze(Array(group.dynamicCount).fill(packet.offset));
-      const output = groups[index] ?? (groups[index] = {group: null, offset: null, offsets: null});
-      output.offset = packet?.offset ?? null;
-      output.offsets = group.offsets;
-      // Uniform-only layouts have fixed member ranges for this record. A
-      // previous preparation is usable across frames while the arena page,
-      // any baked-in base and the bounded resource-cache entry all survive.
-      const prior = group.uniformPage;
-      if (prior?.cached.group && prior.page === packet.resource.buffer &&
-          (group.dynamicCount === group.uniforms.length || prior.base === packet.offset)) {
-        output.group = prior.cached.group;
-        continue;
-      }
-      output.group = null;
-      pendingGroups.push({record, index, packet, resources: resources?.[index] ?? NO_RESOURCES, output});
+      bindGroup(record, groups, index, packet, resources?.[index] ?? NO_RESOURCES);
     }
     // Publish only after the entire draw has staged successfully.
     if (buffers) for (const [buffer, uses] of buffers) {
@@ -576,7 +642,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       instanceCount, firstInstance, instanceBindGroup: null, blendConstant: record.blendConstant, stencilReference: record.stencilReference});
     return geometry;
   }
-  return Object.freeze({add, stage, prepare, validateCommands,
+  return Object.freeze({add, stage, prepare, validateCommands, releaseStaging,
     // Only after recording or discarding the entire private command list.
     // Arena slices are immutable and remain owned by their uniform page.
     releaseCommand(command) {
@@ -584,7 +650,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       command.nodeProgram = null;
       for (let i = 0; i < groups.length; i++) {
         if (record.groups[i].arenaLayout) groups[i] = null;
-        else groups[i].group = groups[i].offset = groups[i].offsets = null;
+        else if (groups[i]) groups[i].group = groups[i].offset = groups[i].offsets = null;
       }
       if (!stoppedError && availablePrograms.length < maxDraws) availablePrograms.push(nodeProgram);
     },
@@ -602,7 +668,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       initialDraws = Math.max(initialDraws, count);
     },
     begin() {
-      live(); pendingGroups = []; stagedDraws = 0;
+      live(); releaseStaging(); stagedDraws = 0;
       bufferUsages.clear(); geometryReads.clear(); hasStorageWrites = false;
       for (const arena of arenas.values()) arena.begin();
     },

@@ -5,10 +5,10 @@ import {instantiateNumericKernel} from './numeric_kernel_runtime.mjs';
 import {matrixNumericElements,matrixNumericPlatformIntact} from './matrix_multiply_adapter.mjs';
 import {isNumericObject} from './numeric_objects.mjs';
 const host=globalThis,apply=Reflect.apply,descriptor=Object.getOwnPropertyDescriptor,prototype=Object.getPrototypeOf;
-const ownKey=Object.hasOwn,freeze=Object.freeze,create=Object.create,F64=Float64Array,U8=Uint8Array,S=Set,WeakMapType=WeakMap;
+const ownKey=Object.hasOwn,freeze=Object.freeze,create=Object.create,F64=Float64Array,U8=Uint8Array,WeakMapType=WeakMap;
 const weakHas=WeakSet.prototype.has,weakAdd=WeakSet.prototype.add,mapGet=WeakMap.prototype.get,mapSet=WeakMap.prototype.set;
-const setHas=Set.prototype.has,setAdd=Set.prototype.add,decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
-const objects=new WeakSet(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
+const decode=host.atob,charCode=String.prototype.charCodeAt,floor=Math.floor,same=Object.is;
+const objects=new WeakMap(),numbers=new WeakSet(),arrays=new WeakSet(),dispatches=new WeakMap(),statistics=new WeakMap();
 const registeredClasses=new WeakMap(),registeredConstructors=new WeakMap();
 let rustTransformBatch=null,rustAutomaticTransforms=null,rustAutomaticInto=null,rustIdentityBases=null;
 const finite=Number.isFinite;
@@ -17,12 +17,12 @@ const data=(object,key)=>own(object,key)?.value;
 const nodeKinds=['Object3D','Group','BundleGroup','Scene','Bone','Mesh','InstancedMesh',
   'Light','AmbientLight','DirectionalLight','HemisphereLight','LightProbe','PointLight','RectAreaLight','SpotLight',
   'Line','LineLoop','LineSegments','Points','Sprite','LOD'];
-const matrixKinds=['Matrix4'],fields=['position','quaternion','scale'];
+const matrixKinds=['Matrix4'];
 const xyz=['x','y','z'],xyzw=['_x','_y','_z','_w'];
 export function registerTransformObject(object){
   // The derived Object3D constructor can receive a foreign object from super().
   // A pinned non-derived allocation must establish ordinary identity first.
-  if(isNumericObject(object))apply(weakAdd,objects,[object]);
+  if(isNumericObject(object))apply(mapSet,objects,[object,null]);
 }
 export function registerTransformNumeric(object){apply(weakAdd,numbers,[object]);}
 export function registerTransformChildren(array){apply(weakAdd,arrays,[array]);return array;}
@@ -259,9 +259,11 @@ function method(object,key,expected,kinds,cache){
 // Cached Numbers must match even at signed zero. NaNs always take the
 // arithmetic path or are republished, preserving source payloads.
 const sameNumber=(a,b)=>a===b && (a!==0 || same(a,b));
-function vector(object,keys,state,offset,seen,match){
-  if(!apply(weakHas,numbers,[object]) || apply(setHas,seen,[object]))return false;
-  apply(setAdd,seen,[object]);
+// The pinned methods only read these own scalar cells. Vector3 and
+// Quaternion allocations are distinct from the witnessed Matrix4 arrays.
+// Snapshot every reader, including shared pivots, in its own row.
+function vector(object,keys,state,offset,match){
+  if(!apply(weakHas,numbers,[object]))return false;
   for(let i=0;i<keys.length;i++){
     const d=own(object,keys[i]);if(!d || typeof d.value!=='number')return false;
     if(match.unchanged){
@@ -272,10 +274,10 @@ function vector(object,keys,state,offset,seen,match){
   }
   return true;
 }
-function hierarchy(record,owner,children,methodName,start,end,partial,prepare,methods,entries=[]){
-  const nodes=new S(),objectClass=record.classes.Object3D;
+function hierarchy(record,owner,children,methodName,start,end,partial,prepare,methods,admission,entries=[]){
+  const objectClass=record.classes.Object3D;
   if(!objectClass || start>=end || (!partial && end-start>record.maxRows))return null;
-  apply(setAdd,nodes,[owner]);
+  apply(mapSet,objects,[owner,admission]);
   const stack=[{owner,children,count:end,index:start,parent:-1}];
   let root=start,checkpoint=0,used=0;
   const stop=()=>{
@@ -289,10 +291,9 @@ function hierarchy(record,owner,children,methodName,start,end,partial,prepare,me
     const frame=stack[stack.length-1];
     if(frame.index===frame.count){stack.length--;continue;}
     if(frame.parent<0){root=frame.index;checkpoint=used;}
-    const child=own(frame.children,frame.index++)?.value;
-    if(used>=record.maxRows || !apply(weakHas,objects,[child]) ||
-      apply(setHas,nodes,[child]) || data(child,'parent')!==frame.owner)return stop();
-    apply(setAdd,nodes,[child]);
+    const child=own(frame.children,frame.index++)?.value,previous=apply(mapGet,objects,[child]);
+    if(used>=record.maxRows || previous===undefined || previous===admission || data(child,'parent')!==frame.owner)return stop();
+    apply(mapSet,objects,[child,admission]);
     if(!method(child,methodName,objectClass[methodName],nodeKinds,methods))return stop();
     const descendants=data(child,'children');
     if(!apply(weakHas,arrays,[descendants]))return stop();
@@ -316,13 +317,11 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   if(end===undefined)end=data(children,'length');
   const objectClass=record.classes.Object3D,matrixClass=record.classes.Matrix4;
   if(!matrixClass)return null;
-  const parent=matrixNumericElements(data(owner,'matrixWorld'),false),local=matrixNumericElements(data(owner,'matrix'),false);
-  if(!parent || !local || parent===local)return null;
-  const references=new S(),methods=new WeakMapType();
-  apply(setAdd,references,[parent]);apply(setAdd,references,[local]);
-  for(let i=0;i<fields.length;i++){
-    const d=own(owner,fields[i]);if(!d)return null;apply(setAdd,references,[d.value]);
-  }
+  // Each attempt (including a partial retry or post-initialization recheck)
+  // has its own identity. Witnesses retain no scene or workspace references.
+  const admission={},methods=new WeakMapType();
+  const parent=matrixNumericElements(data(owner,'matrixWorld'),false,null,0,admission);
+  if(!parent || !matrixNumericElements(data(owner,'matrix'),false,null,0,admission))return null;
   // Partial traversal validates numeric state as it discovers each node. A
   // rejected first child must not rescan the entire suffix on every iteration.
   // Full transactions retain their single, exactly sized typed allocation.
@@ -348,9 +347,9 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
       (entry.parent<0 || entries[entry.parent].reuse);
     state[offset+45]=entry.parent;
     if(automatic){
-      if(!vector(data(child,'position'),xyz,state,offset+3,references,match) ||
-        !vector(data(child,'quaternion'),xyzw,state,offset+6,references,match) ||
-        !vector(data(child,'scale'),xyz,state,offset+10,references,match))return null;
+      if(!vector(data(child,'position'),xyz,state,offset+3,match) ||
+        !vector(data(child,'quaternion'),xyzw,state,offset+6,match) ||
+        !vector(data(child,'scale'),xyz,state,offset+10,match))return null;
       const pivot=own(child,'pivot');
       if(!pivot)return null;
       const hasPivot=pivot.value===null?0:1;
@@ -358,12 +357,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
       state[offset+47]=hasPivot;
       if(hasPivot){
         pivotFree=false;
-        if(!vector(pivot.value,xyz,state,offset+48,references,match))return null;
-      }
-    }else{
-      for(let j=0;j<fields.length;j++){
-        const d=own(child,fields[j]);if(!d || apply(setHas,references,[d.value]))return null;
-        apply(setAdd,references,[d.value]);
+        if(!vector(pivot.value,xyz,state,offset+48,match))return null;
       }
     }
     // Only unchanged rows can reuse the last private matrices. Detect edits
@@ -371,15 +365,13 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
     const matrix=data(child,'matrix'),world=data(child,'matrixWorld');
     const check=match.unchanged?match:null;
     if(check)check.state=state;
-    const elements=matrixNumericElements(matrix,automatic,check,offset+13);
+    const elements=matrixNumericElements(matrix,automatic,check,offset+13,admission);
     if(check)entry.localRepairs=check.mask;
-    const worldElements=matrixNumericElements(world,worldWrite,check,entry.worldOffset);
+    const worldElements=matrixNumericElements(world,worldWrite,check,entry.worldOffset,admission);
     if(check)entry.worldRepairs=check.mask;
-    if(!elements || !worldElements || elements===worldElements ||
-      apply(setHas,references,[elements]) || apply(setHas,references,[worldElements]))return null;
+    if(!elements || !worldElements)return null;
     if(automatic && !method(matrix,'compose',matrixClass.compose,matrixKinds,methods))return null;
     if(worldWrite && !method(world,'multiplyMatrices',matrixClass.multiplyMatrices,matrixKinds,methods))return null;
-    apply(setAdd,references,[elements]);apply(setAdd,references,[worldElements]);
     // compose and multiply each replace the entire destination before the
     // kernel reads it. Manual matrices alone can supply incoming values.
     if(!automatic && worldWrite)for(let j=0;j<16;j++)state[offset+13+j]=elements[j];
@@ -397,7 +389,7 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   }
   // Only reuse record storage. Traversal and prepare refill every field from
   // the current tree, even when the numeric workspace still matches.
-  const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null,methods,
+  const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null,methods,admission,
     partial?undefined:previous?.entries);
   if(!tree || tree.entries.length<2)return null;
   const entries=tree.entries,count=entries.length;
@@ -451,7 +443,7 @@ function kernel(record){
   return record.kernel;
 }
 function transaction(owner,children,force,token,methodName,start,end,partial){
-  if(!apply(weakHas,objects,[owner]) || !apply(weakHas,arrays,[children]) || (!partial && data(children,'length')===0))return 0;
+  if(apply(mapGet,objects,[owner])===undefined || !apply(weakHas,arrays,[children]) || (!partial && data(children,'length')===0))return 0;
   let stats=apply(mapGet,statistics,[owner]);
   if(!stats){stats={__proto__:null,wasmCalls:0,objects:0,fallbackCalls:0,lastFailure:null};apply(mapSet,statistics,[owner,stats]);}
   const fallback=reason=>{
@@ -493,8 +485,8 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
       else runtime.run(prepared.state,prepared.parent,prepared.count,prepared.force,0);
     }
   }catch{return fallback(runtime?.diagnostics?.lastGuardFailure??'TRANSFORM_BATCH_EXECUTION');}
-  // All writes target proven writable own data properties, with no aliases or
-  // callbacks in the borrowed interval. Publish only fields the source writes.
+  // Matrix destinations are disjoint, and all writes target writable own
+  // data properties. Publish only fields the source writes.
   let repaired=0;
   for(let i=0;i<prepared.entries.length;i++){
     const entry=prepared.entries[i],{child,elements,worldElements,offset}=entry;

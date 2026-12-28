@@ -13,6 +13,7 @@
  * StorageTexture bindings continue to use the renderer's shared storage owner.
  */
 import {subscribeGpuDeviceLoss} from './gpu_device_loss.mjs';
+import {isThreeTextureSource as instance} from './three_textures.mjs';
 
 // r186 WGSLNodeBuilder declares a plain 2D depth read as texture_2d<f32>
 // (or its multisampled form) in compatibility mode. Match WebGPUBindingUtils
@@ -34,9 +35,9 @@ const fail = (code, message) => { throw new ThreeComputeTextureError(code, messa
 const positive = n => Number.isSafeInteger(n) && n > 0;
 const componentKind = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;
 const componentTypes = [Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array, Float32Array];
-const instance = (value, name) => typeof globalThis[name] === 'function' && value instanceof globalThis[name];
 const decodedImage = image => instance(image, 'ImageData') || instance(image, 'ImageBitmap');
 const mutableImage = image => instance(image, 'HTMLImageElement') || instance(image, 'HTMLCanvasElement') || instance(image, 'OffscreenCanvas');
+export const isThreeSampledImage = image => decodedImage(image) || mutableImage(image);
 
 /** poolFactory returns the existing createGpuThreeTextures owner, lazily, after
  * renderer initialization. Its inspect/prepare/binding/retain contract is shared
@@ -195,7 +196,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     const mediaExtent = previous?.alive && previous.nativeAllocation !== 'default' ? previous : undefined;
     const shape = sourcePool().inspect(input, {initialize, mediaExtent});
     if (t.isVideoTexture === true && shape.nativeMedia !== true) fail('SOURCE', 'Queued media requires the native WebGPU upload profile');
-    if (!shape.data && !shape.nativeMedia && !shape.nativeAllocation && (!Array.isArray(shape.images) || !shape.images.length || !shape.images.every(image => decodedImage(image) || mutableImage(image))))
+    if (!shape.data && !shape.nativeMedia && !shape.nativeAllocation && (!Array.isArray(shape.images) || !shape.images.length || !shape.images.every(isThreeSampledImage)))
       fail('SOURCE', 'Compute image inputs require ImageData, ImageBitmap, HTML images or canvases');
     updatePlan(t, shape);
     return shape;
@@ -587,15 +588,16 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
         if (images.has(image)) return images.get(image);
         if (mutableImage(image)) {
           const width = image.naturalWidth ?? image.width, height = image.naturalHeight ?? image.height;
-          if ((preload || callback) && shape.nativeUpload) {
-            // Use the same queue copy as r186 before the hook can repaint,
-            // resize or replace this source. Retain only its original extent.
+          const htmlImage = instance(image, 'HTMLImageElement');
+          if (shape.nativeUpload && (preload || callback || sceneRead && htmlImage && shape.native2D && !shape.manual)) {
+            // An HTML image and a bitmap decoded from it can produce different
+            // texels. Use r186's direct queue copy while the source is live.
+            // Keep each authored chain together when staging it asynchronously.
             const captured = {width, height};
             imageSnapshots.set(captured, image); images.set(image, captured);
             (borrowedImages ??= []).push(captured);
             return captured;
           }
-          const htmlImage = instance(image, 'HTMLImageElement');
           const size = width * height * 4;
           if (!positive(width) || !positive(height) || !positive(size) || size > maxSnapshotBytes - snapshotBytes - bytes)
             fail('BUDGET', 'Captured compute image pixels exceed maxSnapshotBytes');
@@ -744,7 +746,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       cube: shape.cube, layered: shape.layered,
       partialRanges: updates && rangeValues.length ? rangeValues.map(({start, count}) => ({start, count})) : null,
       partialLayers: updates && layerValues.length ? layerValues : null,
-      pixels, acknowledge, inlineHook: callback != null && pixels.readyState === 'ready',
+      pixels, acknowledge, inlineImage: !!borrowedImages, inlineHook: callback != null && pixels.readyState === 'ready',
       infoSize, refs: 0, alive: true, binding: null};
   }
   // A rejected dispatch must not make the next use of a sampler look warm.
@@ -940,7 +942,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
             finally { resolving = false; if (poolDirty) syncPool(); }
           }
           if (preload) lease.preloadedLayers = true;
-        } else if (record.element || record.inlineHook || layers) api.resolve(lease);
+        } else if (record.element || record.inlineImage || record.inlineHook || layers) api.resolve(lease);
         // Info counts the selected source lifetime, even when its captured
         // pixels still await a pipeline. Physical versions stay independent.
         if (!record.binding && record.infoSize !== undefined && record.nativeUpload)

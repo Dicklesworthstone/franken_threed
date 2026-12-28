@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {runInNewContext} from 'node:vm';
 import {rollup} from 'rollup';
 import * as THREE from '../../upstream/three.js/build/three.core.js';
-import {captureThreeMaterialState} from './three_material_snapshot.mjs';
+import {captureThreeDataMaps, captureThreeMaterialState} from './three_material_snapshot.mjs';
 import {closeThreeNodeFreeSnapshot, hasThreeNodeProgram} from './three_node_program.mjs';
 
 const sceneWith = (...materials) => {
@@ -14,6 +15,86 @@ const sceneWith = (...materials) => {
 const captureFixed = scene => captureThreeMaterialState(THREE, scene, {
   nodeFrame: {objects: new Set()}, closeNodeFree: closeThreeNodeFreeSnapshot,
 }).materials;
+
+test('a foreign decoded image enters the queued camera snapshot with its intrinsic extent', t => {
+  const image = {naturalWidth: 2, naturalHeight: 3, complete: true, width: 18, height: 27};
+  class LocalImage {
+    get naturalWidth() { if (this !== image) throw new TypeError('not an image'); return 2; }
+  }
+  for (const [name, value] of Object.entries({HTMLImageElement: LocalImage, createImageBitmap() {assert.fail();}})) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name);
+    Object.defineProperty(globalThis, name, {configurable: true, value});
+    t.after(() => {if (old) Object.defineProperty(globalThis, name, old); else delete globalThis[name];});
+  }
+  const map = new THREE.Texture(image), material = new THREE.MeshBasicMaterial({map});
+  map.needsUpdate = true;
+  const frame = captureThreeMaterialState(THREE, sceneWith(material));
+  const nodes = {fixedGeometries: new Map([...frame.objects.keys()].map(object => [object, {}]))};
+  const inputs = captureThreeDataMaps(THREE, frame, nodes, new Map(), 24, true);
+  const {publication} = inputs.get(map);
+  assert.deepEqual(publication.external, {kind: 'image', width: 2, height: 3});
+  assert.equal(publication.input.data, image);
+  assert.equal(publication.bytes, 24);
+});
+
+test('foreign DataTexture subviews freeze only the requested RGBA rows at camera capture', () => {
+  const other = runInNewContext('({Uint8Array, Uint8ClampedArray, Uint16Array, Float32Array})');
+  const map = new THREE.DataTexture(null, 1, 2), material = new THREE.MeshBasicMaterial({map});
+  const frame = captureThreeMaterialState(THREE, sceneWith(material));
+  const nodes = {fixedGeometries: new Map([...frame.objects.keys()].map(object => [object, {}]))};
+  function capture(pixels, capacity = 64) {
+    map.image.data = pixels;
+    map.needsUpdate = true;
+    return captureThreeDataMaps(THREE, frame, nodes, new Map(), capacity, true)?.get(map)?.publication;
+  }
+  for (const Type of [Uint8Array, Uint8ClampedArray, Uint16Array, Float32Array]) {
+    map.type = Type === Float32Array ? THREE.FloatType : Type === Uint16Array ? THREE.HalfFloatType : THREE.UnsignedByteType;
+    map.unpackAlignment = 8;
+    const count = Math.max(4, 8 / Type.BYTES_PER_ELEMENT) + 4, bytes = count * Type.BYTES_PER_ELEMENT;
+    const pixels = new other[Type.name](count + 8).subarray(2);
+    Object.defineProperty(pixels, Symbol.toStringTag, {get() { assert.fail('read public tag'); }});
+    Object.defineProperty(pixels, 'constructor', {get() { assert.fail('read public constructor'); }});
+    pixels.fill(7); pixels[count - 1] = 19;
+    assert.throws(() => capture(pixels, bytes - 1), {code: 'THREE_MATERIAL_SNAPSHOT_LIMIT'});
+    const accepted = capture(pixels, bytes);
+    pixels.fill(8);
+    assert.equal(accepted.bytes, bytes);
+    assert.deepEqual(accepted.input.data.data, new Type(count).fill(7).fill(19, count - 1));
+    assert.equal(map.image.data, pixels);
+  }
+  map.type = THREE.UnsignedByteType;
+  const invalid = runInNewContext(`[new Uint8Array(11), new Uint8Array(new SharedArrayBuffer(16)),
+    new Uint8Array(new ArrayBuffer(16,{maxByteLength:32})), new Uint8Array(16),
+    Object.defineProperty(new Uint16Array(16), Symbol.toStringTag, {value:'Uint8Array'})]`);
+  structuredClone(invalid[3].buffer, {transfer: [invalid[3].buffer]});
+  invalid.push(Object.setPrototypeOf(new Uint8Array(16), null),
+    Object.defineProperty(new other.Uint8Array(16), 'buffer', {get() { assert.fail('read shadowed storage'); }}));
+  for (const pixels of invalid) assert.equal(capture(pixels), undefined);
+});
+
+test('queued WebGL R and RG rows include unpack padding only between rows', () => {
+  for (const [format, channels] of [[THREE.RedFormat, 1], [THREE.RGFormat, 2]]) {
+    const pixels = new Uint8Array(32), map = new THREE.DataTexture(pixels, 3, 3, format);
+    const frame = captureThreeMaterialState(THREE, sceneWith(new THREE.MeshBasicMaterial({map})));
+    const nodes = {fixedGeometries: new Map([...frame.objects.keys()].map(object => [object, {}]))};
+    const capture = bytes => captureThreeDataMaps(THREE, frame, nodes, new Map(), bytes, true);
+    for (const alignment of [1, 2, 4, 8]) {
+      map.unpackAlignment = alignment; map.needsUpdate = true;
+      const row = 3 * channels, pitch = Math.ceil(row / alignment) * alignment;
+      const bytes = 2 * pitch + row;
+      pixels.fill(1); pixels[2 * pitch] = 23;
+      assert.throws(() => capture(bytes - 1), {code: 'THREE_MATERIAL_SNAPSHOT_LIMIT'});
+      const {publication} = capture(bytes).get(map);
+      pixels.fill(9);
+      assert.equal(publication.bytes, bytes);
+      assert.equal(publication.input.data.data.length, bytes);
+      assert.equal(publication.input.data.data[2 * pitch], 23);
+    }
+    map.addUpdateRange(0, 4); map.needsUpdate = true;
+    assert.equal(capture(32), undefined);
+    assert.equal(map.updateRanges.length, 1);
+  }
+});
 
 test('fixed WebGPU copies avoid node scans without hiding new source slots', t => {
   const materials = [new THREE.MeshBasicMaterial(), new THREE.MeshStandardMaterial(),

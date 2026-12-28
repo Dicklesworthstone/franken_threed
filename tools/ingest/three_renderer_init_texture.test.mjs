@@ -443,6 +443,34 @@ function pendingCanvas(t) {
   return {texture, image, gate, Bitmap, get captures() {return captures;}, get closed() {return closed;}};
 }
 
+test('a native draw copies the decoded image directly before the application can replace its pixels', async t => {
+  const f = fixture(t); await f.renderer.init();
+  class Image {
+    width = 2; height = 2; naturalWidth = 2; naturalHeight = 2; complete = true; value = 17;
+  }
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'HTMLImageElement');
+  Object.defineProperty(globalThis, 'HTMLImageElement', {configurable: true, value: Image});
+  t.after(() => {if (old) Object.defineProperty(globalThis, 'HTMLImageElement', old); else delete globalThis.HTMLImageElement;});
+  const image = new Image(), texture = new T.Texture(image), copies = [];
+  t.after(() => texture.dispose());
+  texture.generateMipmaps = false; texture.needsUpdate = true;
+  f.material.colorNode = N.texture(texture).rgb;
+  f.device.queue.copyExternalImageToTexture = ({source}, {texture: gpu}) => {
+    assert.equal(source, image); gpu.value = source.value; copies.push(gpu);
+  };
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(copies.length, 1);
+  image.value = 93;
+  f.renderer.render(f.scene, f.camera);
+  assert.equal(copies.length, 1);
+  texture.needsUpdate = true;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(copies.map(gpu => gpu.value), [17, 93]);
+  await f.renderer.waitForGPU();
+  assert.deepEqual(f.device.snapshots.flat().flatMap(draw => drawViews(draw)
+    .filter(v => copies.includes(v.texture)).map(v => v.texture.value)), [17, 17, 93]);
+});
+
 for (const hook of [false, true]) test(`initTexture uploads a ready canvas once before the first draw (hook=${hook})`, async t => {
   const f = fixture(t); await f.renderer.init();
   const pending = pendingCanvas(t), {texture, image} = pending;

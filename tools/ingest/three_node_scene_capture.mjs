@@ -11,6 +11,7 @@ import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPreci
 import {captureThreeNodeClipping, liveThreeNodeClipping, snapshotThreeNodeClipping} from './three_node_clipping.mjs';
 import {threeSceneRasterKey} from './three_scene_raster.mjs';
 import {sameBundleBindings} from './three_node_bundle_geometry.mjs';
+import {markDirectNodeDraw} from './three_node_program_gpu.mjs';
 import {inspectThreeNativeBatch, captureThreeNativeBatch} from './three_node_batch.mjs';
 import {updateThreeCameraProjection} from './three_pass_snapshot.mjs';
 import {someThreeStudioMap} from './three_material_snapshot.mjs';
@@ -196,9 +197,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (sampledTextureMaterialHistory.get(renderer)?.has(material)) return true;
     if (renderer?.isWebGPURenderer !== true || renderer._shaderEncodedOutput === true) return false;
     const copied = renderer?._sampledTextureInputs?.isCopyDestination;
+    // ExternalTexture borrows the handle selected by initTexture, node draws
+    // and compute. The fixed uploader cannot recover it from texture.image.
     const sampled2D = texture => copied?.(texture) || texture?.isTexture === true &&
       !texture.isRenderTargetTexture && !texture.isStorageTexture && !texture.isDepthTexture &&
-      !texture.isFramebufferTexture && !texture.isExternalTexture && !texture.isVideoTexture &&
+      !texture.isFramebufferTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
     if (!hasThreeNativeTexture(material, sampled2D)) return false;
     // The Studio mesh shader has no textured point or line variant. Keep
@@ -206,7 +209,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (preferFixedVisualPipeline && !material.isPointsMaterial && !material.isLineBasicMaterial &&
         !hasThreeNativeTexture(material, texture =>
         sampled2D(texture) && (
-          copied?.(texture) ||
+          copied?.(texture) || texture.isExternalTexture === true ||
           texture.isHTMLTexture === true ||
           texture.isCompressedTexture === true ||
           texture.source?.dataReady !== true ||
@@ -2065,6 +2068,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       draw.nodeFramebufferCopies = beforeCopies ? Object.freeze(beforeCopies) : NO_RESOURCES;
       draw.nodeFramebufferAfterCopies = copies ? Object.freeze(copies) : NO_RESOURCES;
       Object.freeze(draw.nodeUniforms); Object.freeze(draw);
+      if (shareUniformSnapshots === true && !draw.nodeBundle && !draw.nodeViews)
+        markDirectNodeDraw(draw.nodeUniforms, draw.object);
       // Source renderObjects contains one entry per material-side invocation,
       // not one per generated view or BatchedMesh subdraw. Warm refresh must
       // keep that callback/resource multiplicity while retaining all commands.

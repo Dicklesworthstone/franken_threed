@@ -505,6 +505,7 @@ test('generated shared Rust transform export matches pinned source with synchron
     same(actual,expected);assert.equal(api.diagnostics(actual).rustWasmCalls,2);
     assert.equal(api.diagnostics(actual).rustAutomaticObjects,compact?6:undefined);
   }
+  assert.equal(sharedInputs(api).rustWasmCalls,2);
 });
 
 test('built-core pin remains exact and source modules require their Matrix4 input',()=>{
@@ -886,7 +887,47 @@ test('deep observable hooks refuse the ancestor transaction before effects and r
   }
 });
 
-test('deep and cross-branch aliases and invalid topology preserve source state across separate spans',()=>{
+function sharedInputs(api){
+  const actual=group(api,8),expected=group(reference,8);
+  for(const root of [actual,expected]){
+    const [first,second,third]=root.children;
+    for(const key of ['position','quaternion','scale'])Object.defineProperty(second,key,{value:first[key]});
+    third.pivot=first.position;
+    root.updateMatrixWorld();
+  }
+  same(actual,expected);
+  assert.equal(api.diagnostics(actual).objects,8);
+  for(const root of [actual,expected]){
+    const [first]=root.children;
+    first.position.set(-0,.5,2);first.scale.x=-3;first.quaternion.set(.5,.5,.5,.5);
+    root.updateWorldMatrix(false,true);
+  }
+  same(actual,expected);
+  const stats=api.diagnostics(actual);
+  assert.equal(stats.wasmCalls,2);
+  assert.equal(stats.objects,11,'refresh both readers and the shared pivot');
+  assert.equal(stats.fallbackCalls,0);
+  return stats;
+}
+
+test('read-only transform inputs can share rows, and callbacks separate their snapshots',()=>{
+  const {api}=native;
+  sharedInputs(api);
+  const actual=group(api,5),expected=group(reference,5);
+  for(const root of [actual,expected]){
+    const [first,,middle]=root.children,update=middle.updateMatrixWorld;
+    for(const child of root.children)Object.defineProperty(child,'position',{value:first.position});
+    middle.updateMatrixWorld=function(force){first.position.x+=7;return update.call(this,force);};
+    root.updateMatrixWorld();
+  }
+  same(actual,expected);
+  assert.equal(actual.children[0].matrix.elements[12],0);
+  assert.equal(actual.children[4].matrix.elements[12],7);
+  assert.equal(api.diagnostics(actual).objects,4);
+  assert.equal(api.diagnostics(actual).wasmCalls,2);
+});
+
+test('deep and cross-branch aliases split only for shared destinations or invalid topology',()=>{
   const {api}=native;
   const cases=[
     root=>{root.children[1].children[0].matrixWorld=root.children[0].children[0].matrixWorld;},
@@ -898,20 +939,18 @@ test('deep and cross-branch aliases and invalid topology preserve source state a
   for(const [index,prepare]of cases.entries()){
     const actual=subtree(api),expected=subtree(reference);prepare(actual,api);prepare(expected,reference);
     actual.updateMatrixWorld();expected.updateMatrixWorld();same(actual,expected);
-    assert.equal(api.diagnostics(actual).wasmCalls,[2,1,2,1,1][index]);
+    assert.equal(api.diagnostics(actual).wasmCalls,[2,1,1,1,1][index]);
     assert.equal(api.diagnostics(actual).objects,[6,2,6,2,4][index]);
   }
 });
 
-test('parent/sibling aliases, duplicate children and wrong parents stay outside the same transaction',()=>{
+test('parent/sibling matrix aliases, duplicate children and wrong parents stay outside the same transaction',()=>{
   const {api}=native;
   const cases=[
     p=>{p.children[0].matrixWorld=p.children[0].matrix;},
     p=>{p.children[0].matrix.elements=p.children[1].matrix.elements;},
     p=>{p.children[1].matrixWorld.elements=p.children[0].matrixWorld.elements;},
     p=>{p.children[0].matrixWorld=p.matrixWorld;},
-    p=>{Object.defineProperty(p.children[1],'position',{value:p.children[0].position});},
-    p=>{Object.defineProperty(p.children[1],'quaternion',{value:p.children[0].quaternion});},
     p=>{p.children[1]=p.children[0];},
     p=>{p.children[0].parent=null;}
   ];
@@ -921,6 +960,30 @@ test('parent/sibling aliases, duplicate children and wrong parents stay outside 
     assert.equal(api.diagnostics(actual).wasmCalls,1);
     assert.equal(api.diagnostics(actual).objects,2);
   }
+});
+
+test('a refused destination and partial retries do not mark the next full traversal',()=>{
+  const {api}=native,actual=group(api,5),expected=group(reference,5);
+  for(const root of [actual,expected]){
+    const [first,,,later]=root.children,independent=later.matrixWorld.elements;
+    later.matrixWorld.elements=first.matrix.elements;
+    root.updateMatrixWorld();
+    later.matrixWorld.elements=independent;
+  }
+  same(actual,expected);
+  const partial=api.diagnostics(actual);
+  assert.equal(partial.wasmCalls,2);
+  assert.equal(partial.fallbackCalls,1);
+  for(const root of [actual,expected]){
+    root.position.z++;
+    root.updateMatrixWorld();
+    const local=root.children[0].matrix;
+    local.multiplyMatrices(local,local);
+  }
+  same(actual,expected);
+  assert.equal(api.diagnostics(actual).objects,partial.objects+5);
+  assert.equal(api.diagnostics(actual).wasmCalls,partial.wasmCalls+1);
+  assert.equal(api.matrixDiagnostics(actual.children[0].matrix).wasmCalls,1);
 });
 
 test('kernel budget failure and read-only output preserve original writes and exception order',()=>{
@@ -1074,7 +1137,7 @@ test('selective descendant methods and pivot hooks fall back before observable s
     prepare(actual,api,traces[0]);prepare(expected,reference,traces[1]);
     actual.updateWorldMatrix(true,true);expected.updateWorldMatrix(true,true);
     assert.deepEqual(traces[0],traces[1]);same(actual,expected);
-    assert.equal(api.diagnostics(actual).wasmCalls,index<5?1:2);
+    assert.equal(api.diagnostics(actual).wasmCalls,index<6?1:2);
     assert.equal(api.diagnostics(actual).objects,[2,2,2,4,4,6,6][index]);
   }
   // Only the selected traversal method matters. An unused hook is not read.
