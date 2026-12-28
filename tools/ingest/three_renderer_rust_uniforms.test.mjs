@@ -10,6 +10,7 @@ import * as N from '../../upstream/three.js/src/Three.WebGPU.js';
 import * as G from '../../upstream/three.js/build/three.module.js';
 import {createWebGPURendererClass, createWebGLRendererClass} from './three_renderer.mjs';
 import {createRustUniformPageOwner} from './rust_uniform_pages.mjs';
+import {createProgramUniformArena} from './animation_program_uniforms.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 
 function hostRuntime() {
@@ -101,6 +102,42 @@ function selectedTint(draw) {
   }
   assert.equal(found.length, 1, 'each logical draw selects one accepted uniform color'); return found[0];
 }
+
+test('wide runs cross full pages but keep earlier gaps available for smaller packets', async t => {
+  const rust = createRustUniformPageOwner(await runtime());
+  t.after(() => rust.dispose());
+  function record(createUniformPageAllocator) {
+    const device = geometryDevice();
+    device.limits.maxBufferSize = 2048;
+    const arena = createProgramUniformArena(device, {maxDraws: 12, initialDraws: 1, maxBytes: 6144, label: 'wide',
+      createUniformPageAllocator, fail(code, message) { throw Error(code + message); },
+      scoped: (d, fn) => ({value: fn(), errors: Promise.resolve()})});
+    const full = Array(12).fill(336);
+    // Three wide draws on page two leave 512 bytes. A larger draw must
+    // skip to page three, then its smaller successors can use page two.
+    const mixed = [...full.slice(0, 7), 896, 16, 336, 16];
+    const frames = [];
+    for (const sequence of [full, full, mixed, mixed, full]) {
+      arena.begin();
+      frames.push(sequence.map((size, i) => {
+        const block = arena.registerImmediate(size);
+        arena.reserveAdditional(1);
+        if (!frames.length) assert.equal(device.buffers.length, Math.ceil((i + 1) / 4));
+        const bytes = new Uint8Array(size).fill(16 * frames.length + i + 1);
+        const slice = arena.stage(block, bytes);
+        return [device.buffers.indexOf(slice.resource.buffer), slice.offset];
+      }));
+      arena.write();
+      if (createUniformPageAllocator && frames.length === 1)
+        assert.equal(rust.getTelemetry().runReservations, 3, 'one reservation per full page');
+    }
+    arena.dispose();
+    return {frames, writes: device.writes.map(w => [device.buffers.indexOf(w.buffer), w.offset, w.input])};
+  }
+  const scalar = record(null);
+  assert.deepEqual(scalar.frames[2].slice(7), [[2, 0], [1, 1536], [2, 1024], [1, 1792]]);
+  assert.deepEqual(record(rust.createUniformPageAllocator), scalar);
+});
 
 test('a warm bundle reuses its Rust prefix when a wider instanced group follows ordinary meshes', async t => {
   const f = fixture(t, 'node', runtime), group = new N.BundleGroup();
