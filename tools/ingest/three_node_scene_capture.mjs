@@ -1495,6 +1495,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   let textureOwner = null, storageOwner = null, bytes = 0;
   const textureInputs = () => bundles ? bundles.resources(getTextures()) : getTextures();
   const storageInputs = () => bundles ? bundles.resources(getStorage()) : getStorage();
+  const selectTextures = binding => {
+    const sampled = binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length;
+    if (sampled) {
+      if (typeof getTextures !== 'function') fail('SOURCE', 'Native sampled graphs require the renderer texture owner');
+      textureOwner ??= textureInputs();
+    }
+    return sampled;
+  };
   const compileBindings = (selectedBindings, sceneSelection, asyncBuild = false) => {
     for (const binding of selectedBindings) {
       compiledBindings.add(binding);
@@ -1532,12 +1540,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         // new binding, while warm geometry replacements keep this snapshot.
         if (binding.bundle) binding.bundleRasterKey = threeSceneRasterKey(binding.raster);
         if (shadowPass) binding.shadowState = Object.freeze(captureThreeShadowMaterialState(binding.material));
-        binding.sampled = binding.retained ? programs.sampledBindings(binding.nodeProgram) : programs.textures(binding.nodeProgram).length;
+        // A compile-only selection needs the layout, not the live UV matrix.
+        // Resolve texture references when preparing the actual binding.
+        binding.sampled = !uniforms && programs.sampledBindings
+          ? programs.sampledBindings(binding.nodeProgram) : selectTextures(binding);
         Object.freeze(binding);
-        if (binding.sampled) {
-          if (typeof getTextures !== 'function') fail('SOURCE', 'Native sampled graphs require the renderer texture owner');
-          textureOwner ??= textureInputs();
-        }
         if (programs.storage(binding.nodeProgram).length || programs.vertexStorage?.(binding.nodeProgram).length ||
             binding.geometry.indirect != null && !binding.object.isBatchedMesh) {
           if (typeof getStorage !== 'function') fail('SOURCE', 'Native storage graphs require the renderer storage owner');
@@ -2069,7 +2076,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       draw.nodeFramebufferAfterCopies = copies ? Object.freeze(copies) : NO_RESOURCES;
       Object.freeze(draw.nodeUniforms); Object.freeze(draw);
       if (shareUniformSnapshots === true && !draw.nodeBundle && !draw.nodeViews)
-        markDirectNodeDraw(draw.nodeUniforms, draw.object);
+        markDirectNodeDraw(draw.nodeUniforms, draw.binding);
       // Source renderObjects contains one entry per material-side invocation,
       // not one per generated view or BatchedMesh subdraw. Warm refresh must
       // keep that callback/resource multiplicity while retaining all commands.
@@ -2458,6 +2465,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           indirectSource: binding, captureIndirect,
           ...(bundles ? {captureGeometry} : {})};
         withBinding(binding, () => {
+          if (programs.sampledBindings) selectTextures(binding);
           // Public source compilation executes before -> geometry -> current;
           // raw graph/pipeline preparation remains inert. Keep the immutable
           // geometry upload before current callbacks can mutate its CPU arrays.

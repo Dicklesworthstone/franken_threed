@@ -189,7 +189,7 @@ test('direct uniform capacity refusal happens before submission and leaves the n
   t.after(()=>{r.dispose();gpu.dispose();ordinary.dispose();});
   const object={},capture=value=>{
     const input=draw(node,value);
-    markDirectNodeDraw(Object.freeze(input.nodeUniforms),object);
+    markDirectNodeDraw(Object.freeze(input.nodeUniforms),{object});
     return frame([input]);
   };
   const writes=d.writes.length;

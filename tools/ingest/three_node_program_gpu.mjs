@@ -29,8 +29,8 @@ const EMPTY_SNAPSHOT = Object.freeze({resources: null, buffers: null});
 // Only renderer-owned captures can lend bytes through validation. A caller
 // can reuse the same mutable typed array even in a frozen uniform list.
 const directOwners = new WeakMap();
-export function markDirectNodeDraw(uniforms, object) {
-  directOwners.set(uniforms, object);
+export function markDirectNodeDraw(uniforms, binding) {
+  directOwners.set(uniforms, binding);
 }
 
 export function createThreeNodeProgramMeshes({device, format, colorFormats = format === null ? [] : [format], depthFormat, sampleCount, maxDraws, initialDraws = maxDraws,
@@ -257,27 +257,50 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   function resetPlacement(run) {
     for (let i = 0; i < run.count; i++) {
       const row = run.rows[i];
-      row.owner = row.groups = row.record = row.bytes = row.resources = row.packet = null;
+      row.binding = row.groups = row.record = row.bytes = row.resources = row.packet = null;
       run.order[i] = null;
     }
     run.count = 0;
+  }
+  // The arena writes one dirty span per page. On a cold run of equal-sized
+  // blocks, give each material contiguous slots so a shared edit doesn't
+  // span unrelated objects. Preserve first-use order within each material.
+  function placeByMaterial(rows, order, count) {
+    const slots = new Map();
+    for (let i = 0; i < count; i++) {
+      if (rows[i].bytes.byteLength !== rows[0].bytes.byteLength) return;
+      const {material} = rows[i].binding;
+      slots.set(material, (slots.get(material) ?? 0) + 1);
+    }
+    if (slots.size === 1 || slots.size === count) return;
+    let start = 0;
+    for (const [material, length] of slots) {
+      slots.set(material, start);
+      start += length;
+    }
+    for (let i = 0; i < count; i++) {
+      const row = rows[i], material = row.binding.material, slot = slots.get(material);
+      order[slot] = row;
+      slots.set(material, slot + 1);
+    }
   }
   function place(run, reorder) {
     const {arena, index, count, order, extra, positions} = run;
     try {
       let missing = 0;
       if (reorder) for (let i = 0; i < count; i++) {
-        const row = run.rows[i], slot = positions.get(row.owner);
+        const row = run.rows[i], slot = positions.get(row.binding.object);
         // Duplicate owners, new objects and objects outside this run take
         // distinct holes. Identity is only an address hint, never a byte key.
         if (slot < count && !order[slot]) order[slot] = row;
         else extra[missing++] = row;
       }
+      if (missing === count && count > 1) placeByMaterial(run.rows, order, count);
       let next = 0;
       for (let i = 0; i < count; i++) {
         const row = reorder ? order[i] ?? extra[next++] : run.rows[i];
         row.packet = arena.stage(row.record.uniformBindings[index], row.bytes);
-        if (reorder) positions.set(row.owner, i);
+        if (reorder) positions.set(row.binding.object, i);
       }
       // Only the packet addresses move. Resolve each draw's captured views
       // and samplers in command order, even when an owner appears twice.
@@ -608,16 +631,16 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (buffers) for (const [buffer, uses] of buffers) checkBufferUsage(buffer, uses[0].writable);
     const nodeProgram = availablePrograms.pop() ?? {groups: []}, {groups} = nodeProgram;
     groups.length = record.groups.length;
-    const owner = !cameraViews && directOwners.get(bytes);
+    const binding = !cameraViews && directOwners.get(bytes);
     for (let index = 0; index < groups.length; index++) {
       const group = record.groups[index];
       if (group.arena) {
         let run = placements[index];
-        if (owner && !group.sharedUniforms && group.canPlace) {
+        if (binding && !group.sharedUniforms && group.canPlace) {
           if (!run) placements[index] = run = {index, arena: group.arena,
             positions: new WeakMap(), rows: [], order: [], extra: [], count: 0};
           const row = run.rows[run.count] ??= {};
-          row.record = record; row.groups = groups; row.owner = owner; row.bytes = bytes[index];
+          row.record = record; row.groups = groups; row.binding = binding; row.bytes = bytes[index];
           row.resources = resources?.[index] ?? NO_RESOURCES;
           run.count++;
           continue;

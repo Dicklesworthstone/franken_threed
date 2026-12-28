@@ -230,7 +230,7 @@ for (const visibility of [3, 7]) test(`direct depth sorting retains object bytes
     f.owner.begin(); f.writes.length = 0;
     const commands = rows.map(([object, value, record = small]) => {
       const input = {nodeUniforms: [new Uint8Array(record.groups[0].byteLength).fill(value)]};
-      markDirectNodeDraw(input.nodeUniforms, object);
+      markDirectNodeDraw(input.nodeUniforms, {object});
       const command = {}; f.owner.stage(record, input, command);
       return command;
     });
@@ -258,13 +258,39 @@ for (const visibility of [3, 7]) test(`direct depth sorting retains object bytes
   frame([[b, 7], [a, 5], [c, 6, wide], [c, 8], [a, 4]]);
 });
 
+test('a shared material edit uploads adjacent private slots without reordering the draws', async t => {
+  const f = rig(t), record = await f.add([144]);
+  const objects = Array.from({length: 6}, () => ({})), materials = [{}, {}, {}];
+  function frame(order, edit) {
+    f.owner.begin(); f.writes.length = 0;
+    const commands = order.map(i => {
+      const material = materials[i % 3], value = i + 1 + (material === materials[1] ? edit : 0);
+      const nodeUniforms = [new Uint8Array(144).fill(value)];
+      markDirectNodeDraw(nodeUniforms, {object: objects[i], material});
+      return f.stage(record, [], {nodeUniforms});
+    });
+    f.owner.validateCommands(commands, commands.length);
+    f.owner.prepare(); f.owner.write();
+    for (const [index, command] of commands.entries()) {
+      const i = order[index], value = i + 1 + (i % 3 === 1 ? edit : 0);
+      assert.ok(packet(command, 0).every(byte => byte === value));
+      f.owner.releaseCommand(command);
+    }
+  }
+  frame([0, 1, 2, 3, 4, 5], 0);
+  frame([0, 1, 2, 3, 4, 5], 10);
+  assert.deepEqual(f.writes.map(write => write.bytes.length), [256 + 144]);
+  frame([5, 4, 3, 2, 1, 0], 10);
+  assert.deepEqual(f.writes, []);
+});
+
 test('a tight last page keeps the only fitting source order even with a previous slot hint', async t => {
   const f = rig(t, {maxBindGroups: 1, maxUniformBytes: 400}), small = await f.add([144]), large = await f.add([256]);
   assert.equal(f.owner.drawCapacity, 1);
   const a = {}, b = {};
   function draw(record, object, value) {
     const nodeUniforms = [new Uint8Array(record.groups[0].byteLength).fill(value)];
-    markDirectNodeDraw(nodeUniforms, object);
+    markDirectNodeDraw(nodeUniforms, {object});
     return f.stage(record, [], {nodeUniforms});
   }
   f.owner.begin(); f.owner.validateCommands([draw(small, a, 1)], 1); f.owner.prepare(); f.owner.write();
@@ -279,7 +305,7 @@ test('a tight last page keeps the only fitting source order even with a previous
 test('discarded direct commands cannot borrow the next frame or defer public input reads', async t => {
   const f = rig(t), record = await f.add([144]);
   const privateDraw = Object.freeze([new Uint8Array(144).fill(8)]);
-  markDirectNodeDraw(privateDraw, {});
+  markDirectNodeDraw(privateDraw, {object: {}});
   f.owner.begin();
   const abandoned = f.stage(record, [], {nodeUniforms: privateDraw});
   f.owner.releaseStaging();
@@ -423,7 +449,7 @@ test('sorted sampled draws retain uniform positions and select the current view 
     f.owner.begin(); f.writes.length = 0;
     const commands = rows.map(([owner, value, view, sampler]) => {
       const nodeUniforms = [new Uint8Array(144).fill(value)], nodeResources = sampled(view, sampler);
-      markDirectNodeDraw(nodeUniforms, owner);
+      markDirectNodeDraw(nodeUniforms, {object: owner});
       const command = f.stage(record, [], {nodeUniforms, nodeResources});
       nodeResources[0].resource = {}; nodeResources[1].resource = {};
       return command;

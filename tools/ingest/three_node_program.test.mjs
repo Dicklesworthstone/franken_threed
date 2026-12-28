@@ -2971,6 +2971,150 @@ test(`retained ${Type.name} draws leave unrelated application getters alone`, t 
   assert.equal(owner.retained(material, object, context), false);
 });
 
+function ordinaryMapRig(t, Type, fromFixed = false) {
+  const {owner, object, context, renderer} = rig(t);
+  const material = object.material = new Type({color: new THREE.Color(.125, .25, .375)});
+  const lights = [new THREE.DirectionalLight()];
+  Object.assign(context, {material, lights, sourceLightsNode: N.lights(lights), scenePMREM: null,
+    sourceRenderContext: 'main', sampledFromFixed: new WeakMap()});
+  context.sampledFromFixed.set(material, fromFixed);
+  const draw = (mesh = object) => {
+    context.frameId = context.renderId = ++renderer.info.calls;
+    context.object = mesh; context.material = mesh.material;
+    const descriptor = owner.compile(mesh.material, mesh, context);
+    const packet = owner.captureDraw(descriptor, {...context, retained: owner.retainedHit});
+    return {descriptor, packet};
+  };
+  return {material, owner, object, context, draw};
+}
+
+for (const Type of [THREE.MeshBasicNodeMaterial, THREE.MeshMatcapNodeMaterial, THREE.MeshToonNodeMaterial,
+  THREE.MeshPhongNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshBasicMaterial, THREE.MeshMatcapMaterial,
+  THREE.MeshToonMaterial, THREE.MeshPhongMaterial, THREE.MeshLambertMaterial])
+test(`a scoped ${Type.name} retains the selected UV channel while its color texture stays live`, t => {
+  const {material, object, owner, draw} = ordinaryMapRig(t, Type);
+  object.geometry.setAttribute('uv1', object.geometry.getAttribute('uv').clone());
+  const first = material.map = dataTexture();
+  const cold = draw();
+  assert.ok(cold.descriptor.attributes.some(input => input.name === 'uv'));
+  assert.equal(draw().descriptor, cold.descriptor);
+  assert.equal(owner.retainedHit, true);
+  first.channel = 1;
+  first.needsUpdate = true;
+  assert.equal(draw().descriptor, cold.descriptor);
+  const next = material.map = dataTexture();
+  next.channel = 1;
+  material.needsUpdate = true;
+  const swapped = draw();
+  assert.equal(swapped.descriptor, cold.descriptor);
+  assert.ok(swapped.packet.textures.some(input => input.texture === next));
+  assert.ok(cold.packet.textures.some(input => input.texture === first));
+  material.alphaTest = .5;
+  const changed = draw();
+  assert.ok(changed.descriptor.attributes.some(input => input.name === 'uv1'));
+  assert.ok(!changed.descriptor.attributes.some(input => input.name === 'uv'));
+});
+
+for (const Type of [THREE.MeshBasicNodeMaterial, THREE.MeshBasicMaterial, THREE.MeshMatcapNodeMaterial, THREE.MeshMatcapMaterial])
+test(`a warm ${Type.name} waits for the first map update before sampling`, t => {
+  const {material, draw} = ordinaryMapRig(t, Type);
+  const first = draw(), map = material.map = dataTexture();
+  const warm = draw();
+  assert.equal(warm.descriptor, first.descriptor);
+  assert.ok(!warm.packet.textures.some(input => input.texture === map));
+  material.needsUpdate = true;
+  assert.ok(draw().packet.textures.some(input => input.texture === map));
+});
+
+for (const Type of [THREE.MeshToonNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshPhongNodeMaterial,
+  THREE.MeshToonMaterial, THREE.MeshLambertMaterial, THREE.MeshPhongMaterial])
+test(`a scoped ${Type.name} keeps its shared map binding until the shader key changes`, t => {
+  const {material, object, draw} = ordinaryMapRig(t, Type);
+  const first = material.map = material.emissiveMap = dataTexture();
+  const cold = draw();
+  const second = material.emissiveMap = dataTexture();
+  const split = draw();
+  assert.equal(split.descriptor, cold.descriptor);
+  assert.ok(!split.packet.textures.some(input => input.texture === second));
+  // Scene discovery stops after its first sampled material. A second
+  // material with the same program key still inherits that builder.
+  const companion = new Type({map: second, emissiveMap: first});
+  const other = draw(new THREE.Mesh(object.geometry, companion));
+  assert.equal(other.descriptor.fragment, cold.descriptor.fragment);
+  assert.ok(other.packet.textures.some(input => input.texture === second));
+  assert.ok(!other.packet.textures.some(input => input.texture === first));
+  material.map = second;
+  material.emissiveMap = first;
+  material.needsUpdate = true; // The slot names and types still produce the same source key.
+  const swapped = draw();
+  assert.equal(swapped.descriptor, cold.descriptor);
+  assert.ok(swapped.packet.textures.some(input => input.texture === second));
+  assert.ok(!swapped.packet.textures.some(input => input.texture === first));
+  assert.ok(cold.packet.textures.some(input => input.texture === first));
+  material.alphaTest = .5;
+  const fresh = draw();
+  assert.notEqual(fresh.descriptor, cold.descriptor);
+  assert.ok(fresh.packet.textures.some(input => input.texture === first));
+  assert.ok(fresh.packet.textures.some(input => input.texture === second));
+});
+
+for (const Type of [THREE.MeshToonNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshPhongNodeMaterial,
+  THREE.MeshStandardNodeMaterial, THREE.MeshPhysicalNodeMaterial, THREE.MeshToonMaterial, THREE.MeshLambertMaterial,
+  THREE.MeshPhongMaterial, THREE.MeshStandardMaterial, THREE.MeshPhysicalMaterial])
+for (const fromFixed of [false, true])
+test(`a warm ${Type.name} retains each shader until the first map update (fixed handoff ${fromFixed})`, t => {
+  const {material, owner, object, context, draw} = ordinaryMapRig(t, Type, fromFixed);
+  const first = draw();
+  assert.equal(draw().descriptor, first.descriptor);
+  // Direct draws exercise a nearest textureLoad without a sampler. The
+  // fixed handoff exercises an ordinary filtered textureSample binding.
+  const map = material.map = dataTexture({linear: fromFixed});
+  map.needsUpdate = true;
+  material.color.r = .875;
+  const warm = draw();
+  assert.equal(warm.descriptor, first.descriptor);
+  assert.ok(!warm.packet.textures.some(input => input.texture === map));
+  assert.ok(floats(warm.packet.uniforms).includes(.875));
+  assert.ok(floats(first.packet.uniforms).includes(.125));
+  // New RenderObjects sharing this material already see the live map.
+  const other = new THREE.Mesh(object.geometry, material);
+  assert.ok(draw(other).packet.textures.some(input => input.texture === map));
+  assert.equal(draw().descriptor, first.descriptor);
+  material.needsUpdate = true;
+  const mapped = draw();
+  assert.notEqual(mapped.descriptor, first.descriptor);
+  assert.ok(mapped.packet.textures.some(input => input.texture === map));
+  // Keep the selected color binding live while the second slot is absent
+  // from the compiled shader. Both meshes keep their own construction.
+  const emissive = material.emissiveMap = dataTexture();
+  assert.ok(!draw().packet.textures.some(input => input.texture === emissive));
+  const replacement = material.map = dataTexture({linear: fromFixed});
+  replacement.needsUpdate = true;
+  const swapped = draw();
+  assert.ok(swapped.packet.textures.some(input => input.texture === replacement));
+  assert.ok(!swapped.packet.textures.some(input => input.texture === emissive));
+  assert.ok(mapped.packet.textures.some(input => input.texture === map));
+  material.needsUpdate = true;
+  const both = draw();
+  assert.ok(both.packet.textures.some(input => input.texture === replacement));
+  assert.ok(both.packet.textures.some(input => input.texture === emissive));
+  material.emissiveMap = null;
+  material.map = null;
+  material.needsUpdate = true;
+  const bare = draw();
+  assert.ok(!bare.packet.textures.some(input => input.texture === replacement));
+  material.emissive.g = .625;
+  material.emissiveMap = map;
+  const glow = draw();
+  assert.ok(glow.descriptor === bare.descriptor);
+  assert.ok(!glow.packet.textures.some(input => input.texture === map));
+  assert.ok(floats(glow.packet.uniforms).includes(.625));
+  material.needsUpdate = true;
+  assert.ok(draw().packet.textures.some(input => input.texture === map));
+  material.dispose();
+  assert.equal(owner.retained(material, object, context), false);
+});
+
 test('4000 H1-shaped Toon objects fit the existing shader budget without sharing material state', t => {
   const f = rig(t), light = new THREE.DirectionalLight(0xffffff, 3);
   light.position.set(1, 2, 3); f.scene.add(light); f.scene.updateMatrixWorld();
