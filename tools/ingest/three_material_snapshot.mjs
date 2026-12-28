@@ -135,6 +135,12 @@ function makeValueCopier(three, claim) {
   return copyValue;
 }
 
+// A queued draw may never call a getter or setter on a copied receiver.
+// An unrelated enumerable field on a NodeMaterial need not prevent drawing.
+export function rejectQueuedMaterialAccess() {
+  fail('HOOK', 'Queued fixed draws require data properties for their material inputs');
+}
+
 function copyMaterialState(material, materials, claim, copyValue, fixed = null) {
   const descriptors = Object.getOwnPropertyDescriptors(material);
   const keys = Object.keys(descriptors);
@@ -157,6 +163,8 @@ function copyMaterialState(material, materials, claim, copyValue, fixed = null) 
       if (d.writable && d.enumerable && d.configurable) { state[key] = d.value; continue; }
     } else if (nodeFree && (key !== 'reflectivity' || prototype !== fixed.physical ||
         d.enumerable || d.configurable)) nodeFree = false;
+    else if (fixed?.NodeMaterial && d.enumerable && material instanceof fixed.NodeMaterial)
+      d.get = d.set = rejectQueuedMaterialAccess;
     Object.defineProperty(state, key, d);
   }
   for (const key of Object.getOwnPropertySymbols(descriptors)) {
@@ -661,6 +669,7 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
   const copyValue = makeValueCopier(three, claim);
   const fixed = nodeFrame && closeNodeFree && {
     closeNodeFree,
+    NodeMaterial: data(three, 'NodeMaterial'),
     basic: data(three, 'MeshBasicMaterial')?.prototype,
     standard: data(three, 'MeshStandardMaterial')?.prototype,
     physical: data(three, 'MeshPhysicalMaterial')?.prototype,

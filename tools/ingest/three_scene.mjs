@@ -39,6 +39,7 @@ import {hasThreeDeformation, inspectThreeDeformation, createGpuThreeDeformation,
 import {createThreeSceneRaster,threeSceneRasterKey} from './three_scene_raster.mjs';
 import {threeSpriteCount,threeSpriteWorldMatrix} from './three_sprites.mjs';
 import {hasThreeNodeProgram,isClosedThreeMaterialSnapshot} from './three_node_program.mjs';
+import {rejectQueuedMaterialAccess} from './three_material_snapshot.mjs';
 import {isRetiredBundleGeometry,bundleGeometryBase,isSameResidencyBundleReplacement} from './three_node_bundle_geometry.mjs';
 import {applyThreePassMaterial, applyThreePassClear,
   recordThreePassMaterial, recordThreePassClear} from './three_pass_state.mjs';
@@ -2173,7 +2174,7 @@ export async function createGpuThreeScene(device,scene,{
       const descriptor=Object.getOwnPropertyDescriptor(m,key);
       if(descriptor&&typeof key==='string'&&!Object.hasOwn(descriptor,'value')){
         if(key==='reflectivity')reflectivity=true;
-        else accessor=true;
+        else if(m===source||descriptor.get!==rejectQueuedMaterialAccess||descriptor.set!==rejectQueuedMaterialAccess)accessor=true;
       }
     }
     if(accessor||reflectivity&&!m.isMeshPhysicalMaterial)fail('HOOK','Accessor-backed material fields are not admitted');

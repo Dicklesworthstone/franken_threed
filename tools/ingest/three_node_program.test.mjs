@@ -2920,6 +2920,57 @@ test('a constant-color scene override shares construction while retaining object
   assert.equal(f.owner.diagnostics.programs, 0);
 });
 
+for (const Type of [THREE.MeshToonNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshPhongNodeMaterial,
+  THREE.MeshStandardNodeMaterial, THREE.MeshPhysicalNodeMaterial])
+test(`retained ${Type.name} draws leave unrelated application getters alone`, t => {
+  const {owner, object, context, renderer} = rig(t);
+  const material = object.material = new Type({color: new THREE.Color(.125, .25, .375)});
+  const lights = [new THREE.DirectionalLight()];
+  Object.assign(context, {material, lights, sourceLightsNode: N.lights(lights), scenePMREM: null});
+  const draw = () => {
+    context.frameId = context.renderId = ++renderer.info.calls;
+    const descriptor = owner.compile(material, object, context);
+    const retained = owner.retainedHit;
+    return {descriptor, retained, packet: owner.captureDraw(descriptor, {...context, retained})};
+  };
+  const cold = draw();
+  assert.equal(draw().retained, true);
+  let reads = 0;
+  Object.defineProperty(material, 'applicationOnly', {enumerable: true, configurable: true, get() { reads++; return 1; }});
+  material.color.r = .875;
+  const live = draw();
+  assert.equal(reads, 0);
+  assert.equal(live.retained, true);
+  assert.equal(live.descriptor, cold.descriptor);
+  assert.ok(floats(live.packet.uniforms).includes(.875));
+  assert.ok(floats(cold.packet.uniforms).includes(.125));
+  Object.defineProperty(material, 'applicationOnly', {value: 1});
+  material.side = THREE.DoubleSide;
+  assert.equal(draw().retained, false);
+  assert.equal(draw().retained, true);
+  material.needsUpdate = true;
+  assert.equal(draw().retained, false);
+  assert.equal(draw().retained, true);
+  lights.push(new THREE.AmbientLight());
+  context.sourceLightsNode.setLights(lights);
+  assert.equal(draw().retained, false);
+  assert.equal(draw().retained, true);
+  material.map = new THREE.DataTexture(new Uint8Array([255, 0, 0, 255]), 1, 1);
+  if (material.isMeshStandardNodeMaterial) {
+    assert.equal(owner.retained(material, object, context), false);
+    material.needsUpdate = true;
+  }
+  assert.equal(draw().retained, false);
+  material.map = null;
+  if (material.isMeshStandardNodeMaterial) material.needsUpdate = true;
+  draw();
+  assert.equal(draw().retained, true);
+  material.colorNode = N.color(0x0000ff);
+  assert.equal(draw().retained, false);
+  material.dispose();
+  assert.equal(owner.retained(material, object, context), false);
+});
+
 test('4000 H1-shaped Toon objects fit the existing shader budget without sharing material state', t => {
   const f = rig(t), light = new THREE.DirectionalLight(0xffffff, 3);
   light.position.set(1, 2, 3); f.scene.add(light); f.scene.updateMatrixWorld();

@@ -416,6 +416,35 @@ function texturedProgram(f, byteLength = 16) {
 }
 const sampled = (view = {}, sampler = {}) => [{group: 0, binding: 0, resource: sampler}, {group: 0, binding: 1, resource: view}];
 
+test('sorted sampled draws retain uniform positions and select the current view and sampler per use', async t => {
+  const f = rig(t), record = await f.add([], {nodeProgram: texturedProgram(f, 144)});
+  const a = {}, b = {}, c = {}, red = {}, blue = {}, smooth = {}, nearest = {};
+  function frame(rows) {
+    f.owner.begin(); f.writes.length = 0;
+    const commands = rows.map(([owner, value, view, sampler]) => {
+      const nodeUniforms = [new Uint8Array(144).fill(value)], nodeResources = sampled(view, sampler);
+      markDirectNodeDraw(nodeUniforms, owner);
+      const command = f.stage(record, [], {nodeUniforms, nodeResources});
+      nodeResources[0].resource = {}; nodeResources[1].resource = {};
+      return command;
+    });
+    f.owner.validateCommands(commands, commands.length);
+    f.owner.prepare(); f.owner.write();
+    for (const [i, command] of commands.entries()) {
+      const {entries} = command.nodeProgram.groups[0].group;
+      assert.equal(entries[0].resource, rows[i][3]); assert.equal(entries[1].resource, rows[i][2]);
+      assert.ok(packet(command, 0).every(byte => byte === rows[i][1]));
+      f.owner.releaseCommand(command);
+    }
+  }
+  frame([[a, 1, red, smooth], [b, 2, blue, nearest], [c, 3, red, smooth]]);
+  frame([[b, 2, red, nearest], [c, 3, blue, smooth], [a, 1, red, nearest]]);
+  assert.equal(f.writes.length, 0);
+  frame([[c, 3, blue, nearest], [a, 7, blue, smooth], [b, 2, red, smooth]]);
+  assert.deepEqual(f.writes.map(write => [write.offset, write.bytes.length]), [[0, 144]]);
+  frame([[a, 4, blue, nearest], [a, 8, red, nearest], [b, 2, red, smooth]]);
+});
+
 test('mixed native layouts preserve source visibility/indices and snapshot borrowed resources before preparation', async t => {
   const f = rig(t), program = texturedProgram(f), expected = structuredClone(program.groups[0].entries);
   const pending = f.add([], {nodeProgram: program});

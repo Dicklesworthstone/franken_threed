@@ -178,11 +178,13 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     arena?.checkPacketSize(byteLength);
     const dynamicCount = uniforms.filter(member => member.dynamic).length;
     const resources = entries.filter(entry => entry.buffer?.type !== 'uniform');
+    const canPlace = dynamicCount > 0 && dynamicCount === uniforms.length &&
+      resources.every(entry => entry.sampler || entry.texture);
     // Source bindings need not be dense or arrive in descriptor order.
     const resourceSlots = resources.length ? new Map(resources.map((entry, i) => [entry.binding, i])) : null;
     return {index, byteLength, arena, dynamicCount, offsets: NO_RESOURCES, uniformPage: null,
       sharedUniforms: group.sharedUniforms === true, uniforms: Object.freeze(uniforms), entries,
-      resources, resourceSlots,
+      resources, resourceSlots, canPlace,
       arenaLayout: dynamicCount === 1 && entries.length === 1 && uniforms[0].binding === 0 &&
         uniforms[0].offset === 0 && entries[0].visibility === 3};
   }
@@ -255,7 +257,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
   function resetPlacement(run) {
     for (let i = 0; i < run.count; i++) {
       const row = run.rows[i];
-      row.owner = row.groups = row.record = row.bytes = null;
+      row.owner = row.groups = row.record = row.bytes = row.resources = row.packet = null;
       run.order[i] = null;
     }
     run.count = 0;
@@ -274,9 +276,14 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       let next = 0;
       for (let i = 0; i < count; i++) {
         const row = reorder ? order[i] ?? extra[next++] : run.rows[i];
-        const packet = arena.stage(row.record.uniformBindings[index], row.bytes);
-        bindGroup(row.record, row.groups, index, packet, NO_RESOURCES);
+        row.packet = arena.stage(row.record.uniformBindings[index], row.bytes);
         if (reorder) positions.set(row.owner, i);
+      }
+      // Only the packet addresses move. Resolve each draw's captured views
+      // and samplers in command order, even when an owner appears twice.
+      for (let i = 0; i < count; i++) {
+        const row = run.rows[i];
+        bindGroup(row.record, row.groups, index, row.packet, row.resources);
       }
     } finally { resetPlacement(run); }
   }
@@ -605,14 +612,13 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     for (let index = 0; index < groups.length; index++) {
       const group = record.groups[index];
       if (group.arena) {
-        const direct = owner && !group.sharedUniforms && !group.resources.length &&
-          group.dynamicCount === group.uniforms.length;
         let run = placements[index];
-        if (direct) {
+        if (owner && !group.sharedUniforms && group.canPlace) {
           if (!run) placements[index] = run = {index, arena: group.arena,
             positions: new WeakMap(), rows: [], order: [], extra: [], count: 0};
           const row = run.rows[run.count] ??= {};
           row.record = record; row.groups = groups; row.owner = owner; row.bytes = bytes[index];
+          row.resources = resources?.[index] ?? NO_RESOURCES;
           run.count++;
           continue;
         }

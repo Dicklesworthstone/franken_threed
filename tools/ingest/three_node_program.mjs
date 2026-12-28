@@ -254,8 +254,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     .filter(Boolean).map(Type => Type.prototype);
   const primitiveExtensionPrototypes = [three.SpriteNodeMaterial, three.PointsNodeMaterial,
     three.LineBasicNodeMaterial, three.LineDashedNodeMaterial].filter(Boolean).map(Type => Type.prototype);
-  const litPrototypes = [three.MeshToonNodeMaterial.prototype, three.MeshLambertNodeMaterial.prototype,
-    three.MeshPhongNodeMaterial.prototype, three.ShadowNodeMaterial.prototype, ...standardPrototypes,
+  const plainLitPrototypes = [three.MeshToonNodeMaterial.prototype, three.MeshLambertNodeMaterial.prototype,
+    three.MeshPhongNodeMaterial.prototype];
+  const litPrototypes = [...plainLitPrototypes, three.ShadowNodeMaterial.prototype, ...standardPrototypes,
     ...(three.VolumeNodeMaterial ? [three.VolumeNodeMaterial.prototype] : [])];
   const spotLightClasses = new Set([three.SpotLight, three.IESSpotLight, three.ProjectorLight].filter(Boolean));
   const sharedLightClasses = new Map([
@@ -2376,6 +2377,16 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   const RETAINED_ENUMS = new Set(['side', 'shadowSide', 'blending', 'blendSrc', 'blendDst', 'blendEquation', 'blendSrcAlpha',
     'blendDstAlpha', 'blendEquationAlpha', 'depthFunc', 'stencilFunc', 'stencilFail', 'stencilZFail', 'stencilZPass',
     'normalMapType', 'combine', 'precision', 'colorWrite', 'stencilWrite']);
+  // RenderObjects.get does not re-enumerate a material on a retained draw.
+  // For plain lit NodeMaterials the shared builder already proved there are
+  // no authored nodes, maps or resource aliases. Check those slots and the
+  // remaining render state directly. Uniform values still come from NodeFrame.
+  const plainLitFields = [...SLOTS, ...LIT_SLOTS, ...SHADOW_SLOTS, ...PHONG_SLOTS, 'envNode', 'contextNode',
+    'map', 'gradientMap', 'lightMap', 'aoMap', 'emissiveMap', 'bumpMap', 'normalMap', 'specularMap',
+    'displacementMap', 'alphaMap', 'isShadowPassMaterial', 'toneMapped', 'dithering', 'forceSinglePass',
+    'polygonOffset', 'clipIntersection', 'clipShadows', 'clippingPlanes', ...RETAINED_ENUMS];
+  const ordinaryPBRNode = prototype => prototype === three.MeshStandardNodeMaterial.prototype ||
+    prototype === three.MeshPhysicalNodeMaterial.prototype;
   // Writes a draw's retained token, or compares one with a recorded token in
   // place, without allocating a second token per draw.
   class RetainedToken {
@@ -2432,9 +2443,17 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       const attribute = geometry.attributes[name];
       token.put(name); token.put(attribute); token.put(attribute?.data ?? null);
     }
-    // Map and node slots, sprite/line/volume controls and render state. Any
-    // property change other than a uniform value re-keys, as capture would.
-    for (const key in material) {
+    const shared = entry.sharedBuilder;
+    if (shared && !entry.sourceMaterial && Object.getPrototypeOf(material) === shared.preparedPrototype &&
+        (shared.materialProfile ? ordinaryPBRNode(shared.preparedPrototype) :
+          shared.noResourceAliases && plainLitPrototypes.includes(shared.preparedPrototype))) {
+      token.put(shared.preparedPrototype);
+      for (const key of plainLitFields) token.put(material[key]);
+      if (shared.preparedPrototype === three.MeshPhysicalNodeMaterial.prototype) {
+        token.put(material.useClearcoat); token.put(material.useSheen); token.put(material.useIridescence);
+        token.put(material.useAnisotropy); token.put(material.useRetroreflection); token.put(material.useDispersion);
+      }
+    } else for (const key in material) {
       if (key === 'version') continue; // Compared exactly at the start of the token.
       const value = deferEnvironment && key === 'envMap' ? null : material[key];
       if (value !== null && typeof value === 'object') {
@@ -2537,6 +2556,17 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         renderer.getOutputRenderTarget?.()?.multiview ||
         (renderer._currentSourceMaterial ?? null) !== record.entry.sourceMaterial) return false;
     const prototype = Object.getPrototypeOf(material);
+    if (ordinaryPBRNode(prototype)) {
+      // The public NodeMaterial is already the builder's input. Leave authored
+      // graphs, sampled resources and environment selection on full admission.
+      // Even a map-free surface samples the source DFG table. Its live
+      // binding stays in the texture-node part of retainedToken.
+      if (record.entry.sourceMaterial || record.entry.pmremNodes.length ||
+          context.scenePMREM !== null || material.envMap != null || material.contextNode != null ||
+          material.transmission > 0 || GRAPH_SLOTS.some(key => material[key] != null)) return false;
+      for (const key of MATERIAL_MAPS) if (material[key] != null) return false;
+      return !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material);
+    }
     return (prototype === three.MeshStandardMaterial.prototype || prototype === three.MeshPhysicalMaterial.prototype) &&
       !(material.transmission > 0) && !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material);
   }

@@ -406,6 +406,39 @@ test('fixed draws reuse the private descriptor check without restricting source 
   assert.equal(Reflect.defineProperty(copy, 'opacity', {get() { return 0; }}), false);
 });
 
+test('fixed node draws never evaluate unrelated application getters while draining', async t => {
+  const {renderer, scene, camera, device, material} = fixture(t, T.MeshToonNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  let reads = 0;
+  Object.defineProperty(material, 'applicationOnly', {enumerable: true, get() { reads++; return 7; }});
+  material.color.setRGB(.625, .5, .375);
+  renderer.render(scene, camera);
+  material.color.setRGB(.25, .75, .125);
+  renderer.render(scene, camera);
+  material.color.setRGB(0, 0, 0);
+  await drain(renderer);
+  const packets = fixedPackets(device);
+  assert.equal(reads, 0);
+  assert.deepEqual(packets.map(({words}) => words.slice(16, 19)),
+    [[.125, .375, .625], [.625, .5, .375], [.25, .75, .125]]);
+});
+
+test('a rendered material getter cannot execute in the fixed queue', async t => {
+  const {renderer, scene, camera, device, material} = fixture(t, T.MeshToonNodeMaterial);
+  await renderer.init();
+  let reads = 0;
+  Object.defineProperty(material, 'opacity', {enumerable: true, get() { reads++; return .5; }});
+  await assert.rejects(async () => {
+    renderer.render(scene, camera);
+    await drain(renderer);
+  }, {code: 'THREE_MATERIAL_SNAPSHOT_HOOK'});
+  assert.equal(reads, 0);
+  assert.equal(fixedPackets(device).length, 0);
+});
+
 test('sealed source materials still check accessors and probe later symbol descriptors', async t => {
   for (const Type of [T.MeshBasicMaterial, T.MeshPhysicalMaterial]) {
     const {device, scene, mesh, material} = fixture(t, Type);
