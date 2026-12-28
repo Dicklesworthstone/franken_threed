@@ -1441,3 +1441,26 @@ test('a refused legacy fixed-shadow transition preserves its prior route and GPU
   assert.equal(packets.length, 2); assert.deepEqual(packets.map(vertex), [[.125, .125, .125], [.125, .125, .125]]);
   assert.equal(f.renderer._nodeCaptureBytes, 0); assert.equal(f.renderer.info.f3d.presentedRenders, 2);
 });
+
+test('Studio CSM3 light scan tolerates scene nodes with missing children without throwing TypeError', async t => {
+  const f = fixture(t, T.MeshStandardMaterial, Studio);
+  f.renderer.shadowMap.enabled = true;
+  const sun = new T.DirectionalLight(0xffffff, 2);
+  sun.position.set(2, 4, 3); sun.castShadow = true;
+  // Simulate a lightweight or partially-constructed object whose .children is undefined
+  // (e.g. a non-Object3D child or post-pass node passed alongside real lights).
+  const sparseChild = new T.Object3D();
+  sparseChild.children = undefined;
+  sparseChild.updateMatrixWorld = () => {};
+  f.scene.children.push(sparseChild);
+  f.scene.add(sun);
+  await f.renderer.init();
+  // usesCsm3Shadow and lightProfile must not throw a raw TypeError on undefined .children;
+  // captureThreeNodeScene then rejects the malformed hierarchy with its typed GRAPH code.
+  assert.throws(() => f.renderer.render(f.scene, f.camera), {code: 'THREE_NODE_PROGRAM_GRAPH'});
+  // Removing the malformed child restores normal Studio CSM3 rendering on the same renderer.
+  f.scene.children.splice(f.scene.children.indexOf(sparseChild), 1);
+  assert.doesNotThrow(() => f.renderer.render(f.scene, f.camera));
+  await drain(f.renderer);
+  assert.equal(f.renderer.info.f3d.presentedRenders, 1);
+});

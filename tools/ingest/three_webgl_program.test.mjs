@@ -165,3 +165,23 @@ test('program refresh forwards scene.environmentIntensity and uses the r186 cube
   const customShader = new T.ShaderMaterial({uniforms: {envMapIntensity: {value: 0.77}}});
   assert.equal(support.refresh(customShader, {environmentIntensity: 3.5}).envMapIntensity.value, 0.77);
 });
+
+test('PCFSoftShadowMap normalizes to SHADOWMAP_TYPE_PCF instead of falling through to BASIC', () => {
+  const mat = new T.MeshStandardMaterial();
+  const baseCtx = {
+    lights: lights({dir: 1}),
+    clipping: {numPlanes: 0, numIntersection: 0},
+    shadowMapEnabled: true,
+    toneMapping: T.ACESFilmicToneMapping,
+    outputColorSpace: T.SRGBColorSpace,
+  };
+  const pcf = threeProgramSources(T, mat, object, {...baseCtx, shadowMapType: T.PCFShadowMap});
+  const pcfSoft = threeProgramSources(T, mat, object, {...baseCtx, shadowMapType: T.PCFSoftShadowMap});
+  const basic = threeProgramSources(T, mat, object, {...baseCtx, shadowMapType: T.BasicShadowMap});
+
+  assert.match(pcf.fragment, /#define SHADOWMAP_TYPE_PCF\b/);
+  assert.match(pcfSoft.fragment, /#define SHADOWMAP_TYPE_PCF\b/);
+  assert.doesNotMatch(pcfSoft.fragment, /#define SHADOWMAP_TYPE_BASIC\b/);
+  assert.equal(pcfSoft.key, pcf.key, 'PCFSoftShadowMap shares the compiled PCF program key');
+  assert.match(basic.fragment, /#define SHADOWMAP_TYPE_BASIC\b/);
+});

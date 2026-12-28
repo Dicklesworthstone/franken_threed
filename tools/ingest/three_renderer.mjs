@@ -539,12 +539,26 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     return usesMethod(prototype, 'init', nativeInit) ? null : prototype;
   };
 
+  function walkVisibleObjects(root, visit) {
+    if (!root || typeof root !== 'object') return;
+    const stack = [root], seen = new Set();
+    while (stack.length) {
+      const object = stack.pop();
+      if (!object || typeof object !== 'object' || object.visible === false || seen.has(object)) continue;
+      seen.add(object);
+      visit(object);
+      if (Array.isArray(object.children)) {
+        for (let i = object.children.length - 1; i >= 0; i--) stack.push(object.children[i]);
+      }
+    }
+  }
+
   function usesCsm3Shadow(scene, shadowEnabled, backgroundState) {
     if (forwardStudio || resolvedVisualPreset.isParity || resolvedVisualPreset.shadows.cascades !== 3) return false;
     if (backgroundState?.nativeSceneProfile) return false;
-    if (!scene || typeof scene.traverseVisible !== 'function') return false;
+    if (!scene || typeof scene !== 'object') return false;
     let casting = null, count = 0, hasDirectional = false, hasSpot = false;
-    scene.traverseVisible(object => {
+    walkVisibleObjects(scene, object => {
       if (object.isLight) {
         if (backgroundState?.spotMask !== undefined && !(object.layers.mask & backgroundState.spotMask)) return;
         if (object.castShadow) {
@@ -617,7 +631,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       const roomProfile = layout(renderer._device?.limits);
       background = Object.freeze({...(background ?? captureThreeBackground(THREE, scene)), roomProfile,
         ...(cold ? {pendingRoom: layout} : {})});
-    } else scene.traverseVisible(visit);
+    } else walkVisibleObjects(scene, visit);
     const clustered = bounded && count > 8;
     // A masked sun or spot must not win preparation and then be rejected
     // by the camera on every attempt to draw the same frame.
@@ -1478,8 +1492,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           const lights = [], collect = value => {
             if (value.isLight && value.layers.test(camera.layers)) lights.push(value);
           };
-          object.traverseVisible(collect);
-          if (scene !== object) scene.traverseVisible(collect);
+          walkVisibleObjects(object, collect);
+          if (scene !== object) walkVisibleObjects(scene, collect);
           const target = this._renderTarget || this._outputRenderTarget;
           const programs = this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms,
             three: THREE, renderer: this, snapshotSharedUniform});
@@ -3321,7 +3335,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         lifecycle.hooked ||= scene.onAfterRender !== THREE.Object3D.prototype.onAfterRender;
         lifecycle.extraLights = [];
         if (lifecycle.targetScene && lifecycle.targetScene !== lifecycle.root)
-          lifecycle.targetScene.traverseVisible(object => {
+          walkVisibleObjects(lifecycle.targetScene, object => {
             if (object.isLight && object.layers.test(camera.layers)) lifecycle.extraLights.push(object);
           });
         lifecycle.publicTarget = this._renderTarget;
@@ -3906,7 +3920,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               const meshBounds = [];
               let lightDir = [0.45, 0.85, 0.35], lightIntensity = 1.25;
               let bestLightEnergy = -1;
-              scene.traverseVisible?.(obj => {
+              walkVisibleObjects(scene, obj => {
                 if (obj.isLight && (obj.isDirectionalLight || obj.isSpotLight || obj.isPointLight)) {
                   const e = Number.isFinite(obj.intensity) ? obj.intensity : 0;
                   if (e > bestLightEnergy) {

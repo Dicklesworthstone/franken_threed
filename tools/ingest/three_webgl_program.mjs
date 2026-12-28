@@ -121,7 +121,8 @@ export function webglParameters(T, material, object, ctx) {
     numSunLightShadows: lights.sunShadowMap.length, numDirLightShadows: lights.directionalShadowMap.length, numPointLightShadows: lights.pointShadowMap.length,
     numSpotLightShadows: lights.spotShadowMap.length, numSpotLightShadowsWithMaps: lights.numSpotLightShadowsWithMaps, numLightProbes: lights.numLightProbes,
     numLightProbeGrids: 0, numClippingPlanes: ctx.clipping?.numPlanes ?? 0, numClipIntersection: ctx.clipping?.numIntersection ?? 0,
-    dithering: material.dithering, shadowMapEnabled: !!ctx.shadowMapEnabled, shadowMapType: ctx.shadowMapType ?? T.PCFShadowMap, toneMapping,
+    dithering: material.dithering, shadowMapEnabled: !!ctx.shadowMapEnabled,
+    shadowMapType: T.PCFSoftShadowMap !== undefined && ctx.shadowMapType === T.PCFSoftShadowMap ? T.PCFShadowMap : (ctx.shadowMapType ?? T.PCFShadowMap), toneMapping,
     decodeVideoTexture: HAS_MAP && material.map.isVideoTexture === true && T.ColorManagement.getTransfer(material.map.colorSpace) === T.SRGBTransfer,
     decodeVideoTextureEmissive: HAS_EMISSIVEMAP && material.emissiveMap.isVideoTexture === true && T.ColorManagement.getTransfer(material.emissiveMap.colorSpace) === T.SRGBTransfer,
     premultipliedAlpha: material.premultipliedAlpha, doubleSided: side === T.DoubleSide, flipSided: side === T.BackSide,
@@ -381,7 +382,7 @@ export function webglProgramSources(T, p, {toneMappingChunk} = {}) {
       bucket.chars -= hit.cost;
     }
   }
-  const shadowMapTypeDefine = {[T.PCFShadowMap]: 'SHADOWMAP_TYPE_PCF', [T.VSMShadowMap]: 'SHADOWMAP_TYPE_VSM'}[p.shadowMapType] || 'SHADOWMAP_TYPE_BASIC';
+  const shadowMapTypeDefine = {[T.PCFShadowMap]: 'SHADOWMAP_TYPE_PCF', ...(T.PCFSoftShadowMap !== undefined ? {[T.PCFSoftShadowMap]: 'SHADOWMAP_TYPE_PCF'} : {}), [T.VSMShadowMap]: 'SHADOWMAP_TYPE_VSM'}[p.shadowMapType] || 'SHADOWMAP_TYPE_BASIC';
   const envMapTypeDefine = p.envMap === false ? 'ENVMAP_TYPE_CUBE' : ({[T.CubeReflectionMapping]: 'ENVMAP_TYPE_CUBE', [T.CubeRefractionMapping]: 'ENVMAP_TYPE_CUBE',
     [T.CubeUVReflectionMapping]: 'ENVMAP_TYPE_CUBE_UV'}[p.envMapMode] || 'ENVMAP_TYPE_CUBE');
   const envMapModeDefine = p.envMap === false ? 'ENVMAP_MODE_REFLECTION' : ({[T.CubeRefractionMapping]: 'ENVMAP_MODE_REFRACTION'}[p.envMapMode] || 'ENVMAP_MODE_REFLECTION');
