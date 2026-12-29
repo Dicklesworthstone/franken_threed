@@ -303,10 +303,10 @@ function inspectThreeRenderTargetColor(target, three, texture, cubeMipLevelCount
   if (!Number.isSafeInteger(bytes)) fail('BUDGET', 'Target byte size exceeds safe integer precision');
   const layoutKey = `${cube ? `cube/${webglCube}/${width}/${height}/${depthArray}/` : volume ? `volume/${webglVolume}/${layers}/${depthArray}/` : array ? `array/${webglArray}/${layers}/${depthArray}/` : ''}${target.width}/${target.height}/${format}/${depthFormat}/${depthAttachment}/${sourceSamples}`;
   const mipKey = `${mipLevelCount}${webglCube ? `/authored/${authoredMipLevelCount}` : ''}`;
-  const key = `${layoutKey}/${cube ? texture.version : generateMipmaps}/${mipKey}`;
   // CubeTexture.clone() advances its own version. History layout equality must
   // not equate those independent counters; mipProfiles tracks each one instead.
-  const historyKey = cube ? `${layoutKey}/${mipKey}` : key;
+  const historyKey = cube ? `${layoutKey}/${mipKey}` : `${layoutKey}/${generateMipmaps}/${mipKey}`;
+  const key = cube ? `${historyKey}/${texture.version}` : historyKey;
   const webglSampler = webglArray || webglVolume ? captureWebGLTargetSampler(texture, webglVolume) : null;
   const sourceVersion = texture.version;
   // A shared shadow attachment is checked again at each read. Reuse only
@@ -1010,7 +1010,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
   // object callbacks. The source descriptors belong to this dispose epoch even
   // when the underlying WebGPU allocation outlives it for queued readers.
   function tracksSourceImages(shape) {
-    return !shape.cube && !shape.volume && !shape.array && shape.colors.every(color =>
+    if (shape.cube) return !shape.webglCube && shape.colors.length === 1 && !shape.depthArray &&
+      !shape.depthTexture && shape.mipLevelCount === 1 && !shape.authoredMipLevelCount;
+    return !shape.volume && !shape.array && shape.colors.every(color =>
       !color.generateMipmaps && !color.authoredMipLevelCount && color.mipLevelCount === 1);
   }
   // Before the first render each preloaded attachment has an independent
@@ -1076,6 +1078,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       color.sourceVersion = color.texture.version;
     }
     shape.sourceVersion = colors[0].sourceVersion;
+    // CubeCamera initializes the color once for all six faces. Accept the
+    // version published above without replacing this same image on face 1.
+    if (shape.cube) shape.key = colors[0].key = `${shape.historyKey}/${shape.sourceVersion}`;
     if (sourceTextures) { sourceTextures.samples = shape.sourceSamples; return; }
     // Info counts the source images once, independently of MSAA storage.
     const {memoryMap} = info;
@@ -1089,7 +1094,9 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       info.createTexture(texture, size);
     }
     if (depth) adopt(depth, width * height * (depth.type === three.UnsignedShortType ? 2 : 4));
-    for (const color of colors) adopt(color.texture, color.baseColorBytes);
+    // r186 Info estimates the public cube texture (including its face-array
+    // dimensions), independently of the six physical WebGPU layers.
+    for (const color of colors) adopt(color.texture, shape.cube ? undefined : color.baseColorBytes);
     info.memory.renderTargets++;
     entry.sourceTextures = {memoryMap, depth, samples: shape.sourceSamples};
   }

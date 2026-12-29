@@ -11,6 +11,23 @@
 const generatedViews = new WeakMap();
 export const generatedViewLifetime = view => generatedViews.get(view);
 
+// Upload views are identified by object identity. Calling the public
+// InterleavedBuffer constructor consumes four application randoms for a UUID
+// that these private owners never serialize or expose.
+export function privateInterleavedBuffer(three, array, stride, instanced = false, divisor = 1) {
+  const Type = instanced ? three.InstancedInterleavedBuffer : three.InterleavedBuffer;
+  const owner = Object.create(Type.prototype);
+  owner.isInterleavedBuffer = true;
+  owner.array = array; owner.stride = stride; owner.count = array.length / stride;
+  owner.usage = three.StaticDrawUsage;
+  owner.version = 0; owner.updateRanges = [];
+  if (instanced) {
+    owner.isInstancedInterleavedBuffer = true;
+    owner.meshPerAttribute = divisor;
+  }
+  return owner;
+}
+
 export function inspectThreeNodeStorageAttribute(three, attribute, reject) {
   const arrayType = attribute?.array?.constructor;
   const scalar = arrayType === Int8Array || arrayType === Int16Array ? Int32Array
@@ -172,9 +189,7 @@ export function createThreeNodeAttributes(three, {maxBytes = 64 * 1024 * 1024, f
       let target = privateOwners.get(source.owner);
       if (!target) {
         let owner;
-        if (source.interleaved) owner = source.instanced
-          ? new three.InstancedInterleavedBuffer(source.array, source.stride, 1)
-          : new three.InterleavedBuffer(source.array, source.stride);
+        if (source.interleaved) owner = privateInterleavedBuffer(three, source.array, source.stride, source.instanced);
         else owner = source.instanced
           ? new three.InstancedBufferAttribute(source.array, source.attribute.itemSize, false, 1)
           : new three.BufferAttribute(source.array, source.attribute.itemSize);

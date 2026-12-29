@@ -3400,18 +3400,21 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     _outputQuad(target, layer = 0) {
       let cache = this._outputQuads.get(target);
       if (!cache) {
-        cache = {quads: new Map(), records: new Set(), epoch: 0, sourceTransforms: false, transform: null, dispose: () => {
+        const source = new THREE.QuadMesh(new THREE.NodeMaterial());
+        source.name = 'Output Color Transform'; source.material.name = 'outputColorTransform';
+        cache = {source, quads: new Map(), records: new Set(), epoch: 0, transform: null, dispose: () => {
           if (cache.resizing) return;
           target.removeEventListener('dispose', cache.dispose);
           for (const record of cache.records) { record.retired = true; record.release(); }
+          source.material.dispose();
           this._outputQuads.delete(target);
         }};
         target.addEventListener('dispose', cache.dispose);
         this._outputQuads.set(target, cache);
       }
-      const transform = `${this.toneMapping},${this.currentColorSpace}`;
-      cache.sourceTransforms ||= this._toneMapping() === 'source' || this._workingColorSpace() !== THREE.LinearSRGBColorSpace;
-      if (cache.sourceTransforms && cache.transform !== transform) {
+      const transform = `${this.toneMapping},${this.currentColorSpace},${this.xr.isPresenting}`;
+      const changed = cache.transform !== null && cache.transform !== transform;
+      if (changed) {
         // NodeManager's output key selects one current graph. Switching away
         // and back reconstructs registered functions and working-to-output
         // color conversions. An unchanged key keeps its first construction,
@@ -3423,20 +3426,24 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       const key = `${transform},${layer},${cache.epoch}`;
       let quad = cache.quads.get(key);
       if (!quad) {
-        quad = new THREE.QuadMesh(new THREE.NodeMaterial());
-        quad.name = 'Output Color Transform'; quad.material.name = 'outputColorTransform';
         // Retain the pinned NodeManager.getOutputNode construction, including
         // alpha un/premultiplication, exposure and the source tone operators.
         let output = THREE.TSL.texture(target.texture, THREE.TSL.screenUV);
         if (target.texture.isArrayTexture === true && target.texture.image.depth > 1)
           output = output.depth(THREE.TSL.int(layer));
-        quad.material.fragmentNode = output.renderOutput(this.toneMapping, this.currentColorSpace);
-        // Distinct graph identities keep earlier queued captures valid when a
-        // later call changes the renderer's output transform before preparation.
+        // r186 updates a single public material. A queued pass still needs
+        // its own graph and dispatcher key until its last reader retires.
+        // Private views must not allocate public object IDs or UUIDs.
+        const material = cache.source.material;
+        material.fragmentNode = output.renderOutput(this.toneMapping, this.currentColorSpace);
+        if (changed) material.needsUpdate = true;
+        quad = Object.create(cache.source);
+        quad.material = Object.assign(Object.create(material), {fragmentNode: material.fragmentNode,
+          version: material.version, _listeners: undefined});
         cache.quads.set(key, quad);
         const record = {quad, references: 0, retired: false, destinations: new Set(), release: () => {
           if (!record.retired || record.references !== 0 || !cache.records.delete(record)) return;
-          cache.quads.delete(key); this._outputQuadLeases.delete(quad); quad.material.dispose();
+          cache.quads.delete(key); this._outputQuadLeases.delete(quad);
           for (const destination of record.destinations) {
             if (destination === this) this._canvases.retireScene(quad);
             else destination._dispatcher?.retire(quad);
@@ -3445,8 +3452,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           record.destinations.clear();
         }};
         cache.records.add(record); this._outputQuadLeases.set(quad, record);
+      } else if (cache.current !== quad) {
+        cache.source.material.fragmentNode = quad.material.fragmentNode;
       }
-      return quad;
+      cache.current = quad;
+      return cache.source;
     }
     _retainOutputQuad(quad) {
       const record = this._outputQuadLeases.get(quad);
@@ -3552,19 +3562,26 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           for (let layer = 0; layer < layers; layer++) {
             this._activeCubeFace = layers > 1 ? layer : previousFace;
             const quad = this._outputQuad(internal, layer);
+            const cache = this._outputQuads.get(internal);
             if (captureCameras) {
               if (this._initialized) normalizeNativeShadowMap(this);
               this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
             }
             const captureOutput = () => {
-              const releaseOutputQuad = this._retainOutputQuad(quad);
+              // Inspector.beginRender can render recursively and change the
+              // public quad's material before this call begins dispatch.
+              const graph = cache.current;
+              const releaseOutputQuad = this._retainOutputQuad(graph);
               let output;
               try { output = this._makeRequest(quad, quad.camera, null, captureCameras,
                 this._renderTarget, null, outputTarget === null, outputTarget); }
               catch (error) { releaseOutputQuad(); throw error; }
+              // Inspector and synchronous object dispatch observe the original
+              // quad. Deferred preparation uses the captured graph generation.
+              output.scene = graph;
               output.releaseOutputQuad = releaseOutputQuad;
               requests.push(output);
-              this._outputQuadLeases.get(quad).destinations.add(output.destination);
+              this._outputQuadLeases.get(graph).destinations.add(output.destination);
               output.outputTransform = {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
                 outputColorSpace: this.outputColorSpace};
             };

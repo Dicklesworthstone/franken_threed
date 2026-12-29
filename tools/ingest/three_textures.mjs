@@ -101,6 +101,20 @@ const MIP_SHADER=MIP_VERTEX+`
   let size=max(textureDimensions(source)/2u,vec2<u32>(1u));
   return textureSampleLevel(source,linearSampler,p.xy/vec2<f32>(size),0.0);
 }`;
+// Match r186's triangle order and interpolated UVs on the native WebGPU path.
+// Dividing pixel centers by the target dimensions rounds differently on odd
+// extents, changing stored texels and every subsequent reduction that uses them.
+const NATIVE_MIP_SHADER=`
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var linearSampler: sampler;
+struct Vertex { @builtin(position) position:vec4f, @location(0) uv:vec2f }
+@vertex fn vs(@builtin(vertex_index) i:u32) -> Vertex {
+  let p=array(vec2f(-1,-1),vec2f(-1,3),vec2f(3,-1))[i];
+  return Vertex(vec4f(p,0,1),p*vec2f(0.5,-0.5)+vec2f(0.5));
+}
+@fragment fn fs(v:Vertex) -> @location(0) vec4f {
+  return textureSample(source,linearSampler,v.uv);
+}`;
 const ELEMENT_FLIP=Object.freeze({kind:'html-flip'});
 const ELEMENT_FLIP_SHADER=MIP_VERTEX+`
 @fragment fn fs(@builtin(position) p:vec4f) -> @location(0) vec4f {
@@ -1076,7 +1090,7 @@ export function createGpuThreeTextures(device,{
     let pipeline=pipelines.get(key);
     if(!pipeline){
       const code=normal?roughnessMip(packedRG,separate,meanFormat,readGreen):filter===GPU_CUTOUT?CUTOUT_MIP:
-        filter===ELEMENT_FLIP?ELEMENT_FLIP_SHADER:volume?VOLUME_MIP_SHADER:MIP_SHADER;
+        filter===ELEMENT_FLIP?ELEMENT_FLIP_SHADER:volume?VOLUME_MIP_SHADER:nativeMedia?NATIVE_MIP_SHADER:MIP_SHADER;
       const targets=[{format,writeMask}];
       if(meanFormat)targets.push({format:meanFormat});
       pipeline=native(()=>{

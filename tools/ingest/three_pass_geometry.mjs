@@ -1,6 +1,7 @@
 import {threeMorphTargets, bindThreeMorphTargets, linkThreeMorphTargets} from './three_program.mjs';
 import {linkDracoOcclusion} from './asset_gi_bake.mjs';
 import {liveUploadArray, notifyWebGLAttributeUpload} from './gpu_buffer_geometry.mjs';
+import {privateInterleavedBuffer} from './three_node_attributes.mjs';
 
 /** Private geometry selectors for queued WebGL draws. The shared upload owner
  * supplies GPU-visible raw bytes; these views never read later CPU edits and
@@ -252,7 +253,7 @@ export function createThreePassGeometry(three, history, {maxGeometries = 4096, m
       let storage = owners.get(owner);
       if (!storage) {
         const empty = new array.constructor(0);
-        storage = fields.interleaved ? new three.InterleavedBuffer(empty, fields.stride)
+        storage = fields.interleaved ? privateInterleavedBuffer(three, empty, fields.stride)
           : new three.BufferAttribute(empty, fields.itemSize, fields.normalized);
         if (fields.isInstancedInterleavedBuffer) storage.isInstancedInterleavedBuffer = true;
         if (fields.meshPerAttribute !== undefined) storage.meshPerAttribute = fields.meshPerAttribute;

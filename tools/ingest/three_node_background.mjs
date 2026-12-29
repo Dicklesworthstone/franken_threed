@@ -17,6 +17,7 @@ export function createThreeNodeBackgrounds(three, renderer) {
     const {ref} = selected;
     watched.delete(ref); collected.unregister(ref);
     textureModes.delete(target);
+    selected.cubeNode?.dispose();
   }
   function get(scene) {
     if (disposed) throw new ThreeNodeProgramError('DISPOSED', 'Native node backgrounds are disposed');
@@ -31,7 +32,7 @@ export function createThreeNodeBackgrounds(three, renderer) {
     if (!textured) {
       // Clearing a texture preserves the last blur. A color selects its own.
       if (state) {
-        state.texture = null;
+        state.texture = null; state.cubeNode = null;
         if (texture?.isColor) state.blur = scene.backgroundBlurriness;
       }
       if (!authored) return null;
@@ -69,7 +70,11 @@ export function createThreeNodeBackgrounds(three, renderer) {
         if (texture.mapping === three.CubeUVReflectionMapping || (cube || panoramic) && blur > 0)
           selected.mode = 'pmrem';
         else selected.mode = cube || panoramic ? 'cube' : 'screen';
+        // r186 wraps even a ready cube in CubeMapNode. Its default texture
+        // and UUIDs belong to this shared selection, not each scene mesh.
+        selected.cubeNode = selected.mode === 'cube' && cube ? new three.CubeMapNode(N.cubeTexture(texture)) : null;
       }
+      state.cubeNode = selected.cubeNode;
       state.mode = selected.mode; state.texture = texture; state.blur = blur;
     }
     const byInput = state.byInput ??= new WeakMap(), mode = authored ? 'authored' : state.mode;
@@ -77,13 +82,13 @@ export function createThreeNodeBackgrounds(three, renderer) {
     if (!modes) { modes = new Map(); byInput.set(input, modes); }
     let record = modes.get(mode);
     if (!record) {
-      // A sharp panorama goes through the same six cube faces and renderer
-      // cache as a material using CubeMapNode. Direct cubes need only RGB.
+      // Each private mesh owns its conversion node. The texture cache owns
+      // the direct cube node shared by scenes.
       let node = null;
       if (mode === 'screen') node = N.texture(texture, N.screenUV.flipY()).setUpdateMatrix(true);
       else if (mode === 'pmrem') node = N.pmremTexture(texture);
       else if (mode === 'cube' && !cube) node = new three.CubeMapNode(N.texture(texture));
-      const color = N.vec4(authored ?? node ?? N.cubeTexture(texture).rgb).mul(N.backgroundIntensity).context({
+      const color = N.vec4(authored ?? node ?? state.cubeNode).mul(N.backgroundIntensity).context({
         getUV: () => N.backgroundRotation.mul(N.normalWorldGeometry),
         getTextureLevel: () => N.backgroundBlurriness,
       });
@@ -118,8 +123,9 @@ export function createThreeNodeBackgrounds(three, renderer) {
   return Object.freeze({get, dispose() {
     if (disposed) return; disposed = true;
     for (const ref of watched) {
-      ref.deref()?.removeEventListener('dispose', forgetTexture);
-      collected.unregister(ref);
+      const target = ref.deref();
+      if (target) forgetTexture({target});
+      else collected.unregister(ref);
     }
     watched.clear();
     for (const record of records) record.release();

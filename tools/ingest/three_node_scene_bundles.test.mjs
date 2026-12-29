@@ -358,6 +358,39 @@ test(rerecord ? 're-recorded Toon bundles still validate shadow changes during r
   assert.throws(() => f.capture(), /Native light selection/);
 });
 
+test('moving bundles keep live references to their recorded fog until re-recording', t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshBasicNodeMaterial());
+  f.group.static = false;
+  const draw = () => { mesh.rotation.x += .1; return f.capture().draws[0]; };
+  const values = draw => {
+    const bytes = uniform(draw, 'render');
+    return [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)].slice(32, 37);
+  };
+  const bare = draw(), fog = f.scene.fog = new T.Fog(new T.Color(.125, .25, .5), 1, 9);
+  assert.equal(draw().binding, bare.binding);
+  f.group.needsUpdate = true;
+  const linear = draw();
+  assert.notEqual(linear.binding.nodeProgram.fragment, bare.binding.nodeProgram.fragment);
+  f.scene.fog = new T.FogExp2(0xff0000, .375);
+  let reads = 0;
+  Object.defineProperty(f.scene, 'fogNode', {configurable: true, get() { reads++; return null; }});
+  fog.color.setRGB(.75, .5, .25); fog.near = 2;
+  const replay = draw();
+  assert.equal(reads, 0);
+  assert.equal(replay.binding, linear.binding);
+  assert.deepEqual(values(replay), [.75, .5, .25, 2, 9]);
+  assert.deepEqual(values(linear), [.125, .25, .5, 1, 9]);
+  f.group.needsUpdate = true;
+  const exponential = draw();
+  assert.equal(reads, 2, 'one scene key and one new builder select the fog node');
+  assert.deepEqual(values(exponential).slice(0, 4), [1, 0, 0, .375]);
+  f.scene.fog = null;
+  assert.equal(draw().binding, exponential.binding);
+  assert.equal(reads, 2);
+  f.group.needsUpdate = true;
+  assert.equal(draw().binding.nodeProgram.fragment, bare.binding.nodeProgram.fragment);
+});
+
 test('unchanged bundle draws borrow one context without leaking into later updates or queued frames', t => {
   const f = fixture(t), geometry = new T.BoxGeometry();
   f.renderer.domElement = {width: 720, height: 480};

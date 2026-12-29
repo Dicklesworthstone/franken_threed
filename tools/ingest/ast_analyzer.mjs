@@ -1746,6 +1746,11 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         staticPropertyNames(node.callee)?.every(name => name === "lookAt")) return visit(node.callee.object);
     if (expected === GPGPU && node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
         staticPropertyNames(node.callee)?.every(name => name === "setDataType")) return visit(node.callee.object);
+    if (expected === INSPECTOR_GROUP && consumerContract?.inspectorUI && node.type === "CallExpression" &&
+        node.callee.type === "MemberExpression" && !node.callee.computed) {
+      if (node.callee.property.name === "createParameters") return visit(node.callee.object, INSPECTOR);
+      return node.callee.property.name === "addFolder" && visit(node.callee.object);
+    }
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
         staticPropertyNames(node.callee)?.every(name => name === (expected === INSPECTOR ? "setRenderer" : "getRenderer")) &&
         (expected === INSPECTOR || expected === RENDERER || expected === WEBGPU)) return visit(node.callee.object, INSPECTOR);
@@ -2175,6 +2180,44 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
   ]);
   if (inspectorCanvas && consumerContract.inspectorCompute)
     for (const name of ["compileAsync", "compileComputeAsync", "compute"]) inspectorCanvas.add(name);
+  // The pinned checkbox passes its value to onChange. Require the direct
+  // parameter before any other statement could replace it.
+  function inspectorShadowToggle(write) {
+    const stmt = parents.get(write), block = parents.get(stmt), handler = parents.get(block);
+    if (write.right.type !== "Identifier" || stmt?.type !== "ExpressionStatement" || block?.body?.[0] !== stmt ||
+        !functions.has(handler?.type) || handler.params.length !== 1 || !isClosedGuiCallback(handler) ||
+        binding(handler.params[0]) !== binding(write.right)) return false;
+    const change = parents.get(handler), editor = change?.callee?.object;
+    if (change?.type !== "CallExpression" || parents.get(change)?.type !== "ExpressionStatement" ||
+        change.arguments.length !== 1 || change.arguments[0] !== handler ||
+        change.callee.computed || change.callee.property?.name !== "onChange" ||
+        editor?.type !== "CallExpression" || editor.callee.computed || editor.callee.property?.name !== "add" ||
+        editor.arguments.length !== 2 || !closedConsumerValue(editor.callee.object, INSPECTOR_GROUP)) return false;
+    const [settings, name] = editor.arguments;
+    if (settings.type !== "Identifier" || name.type !== "Literal" || typeof name.value !== "string") return false;
+    const cell = binding(settings), sources = origins.get(cell);
+    if (!cell.consumerVariable || sources?.length !== 1 || sources[0]?.type !== "ObjectExpression") return false;
+    const declaration = parents.get(sources[0]);
+    if (declaration?.type !== "VariableDeclarator" || declaration.id.type !== "Identifier" ||
+        parents.get(parents.get(declaration))?.type === "ExportNamedDeclaration") return false;
+    const fields = sources[0].properties;
+    if (fields.some(p => p.type !== "Property" || p.computed || p.kind !== "init")) return false;
+    const field = fields.findLast(p => (p.key.name ?? p.key.value) === name.value);
+    if (field?.value.type !== "Literal" || typeof field.value.value !== "boolean") return false;
+    // add() chooses its editor from the live property. Only other pinned
+    // controls on distinct keys may share this settings object.
+    for (const ref of nodes) {
+      if (ref.type === "ExportNamedDeclaration" && !ref.source &&
+          ref.specifiers.some(spec => binding(spec.local) === cell)) return false;
+      if (ref.type !== "Identifier" || ref === declaration.id || ref === settings || binding(ref) !== cell) continue;
+      const call = parents.get(ref);
+      if (call?.type !== "CallExpression" || call.arguments[0] !== ref || call.callee.type !== "MemberExpression" ||
+          call.callee.computed || !["add", "addColor"].includes(call.callee.property.name) ||
+          call.arguments[1]?.type !== "Literal" || typeof call.arguments[1].value !== "string" ||
+          call.arguments[1].value === name.value || !closedConsumerValue(call.callee.object, INSPECTOR_GROUP)) return false;
+    }
+    return true;
+  }
   // Only the direct, source-verified registration consumes the library.
   // Detaching it, replacing a method or exposing the shadow map stays opaque.
   function inspectorLightUse(node) {
@@ -2183,14 +2226,25 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     const field = parents.get(node), use = parents.get(field);
     if (field?.type !== "MemberExpression" || field.object !== node || field.computed ||
         !closedConsumerValue(node.object, WEBGPU)) return false;
-    if (node.property.name === "shadowMap" && field.property.name === "enabled")
+    if (node.property.name === "shadowMap" && (field.property.name === "enabled" || field.property.name === "transmitted"))
       return use?.type === "AssignmentExpression" && use.operator === "=" && use.left === field &&
-        use.right.type === "Literal" && typeof use.right.value === "boolean";
+        (use.right.type === "Literal" && typeof use.right.value === "boolean" ||
+          field.property.name === "enabled" && inspectorShadowToggle(use));
     if (node.property.name !== "library" || field.property.name !== "addLight" ||
         use?.type !== "CallExpression" || use.callee !== field || use.arguments.length !== 2 ||
         parents.get(use)?.type !== "ExpressionStatement") return false;
     return use.arguments.every((arg, i) => arg.type === "Identifier" &&
       binding(arg).sunImport === (i ? "SunLight" : "SunLightNode"));
+  }
+  // The panel is owned by the verified Inspector. Only its direct attachment
+  // to a known DOM host with an unused result keeps the element confined.
+  function inspectorPanelAttachment(node) {
+    if (!inspectorCanvas || node.computed || node.property.name !== "domElement" ||
+        !closedConsumerValue(node.object, INSPECTOR)) return false;
+    const call = parents.get(node);
+    return call?.type === "CallExpression" && call.arguments.length === 1 && call.arguments[0] === node &&
+      parents.get(call)?.type === "ExpressionStatement" && isClosedDomAttachCall(call) &&
+      !call.callee.computed && call.callee.property.name === "appendChild";
   }
   if (inspectorCanvas) inspectorMethods.add("createParameters");
   const inspectorViews = new Set([...inspectorSettings, "isRunning", "isAvailable", "isRendererInspector", "fps", "frames",
@@ -2725,6 +2779,20 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     const prop = call.arguments[1];
     if (prop?.type !== "Literal" || typeof prop.value !== "string") return false;
     const bits = kind(argument) & RESOURCE;
+    // ParametersGroup.add selects the pinned numeric slider for two number
+    // bounds. Only the slider may retain the renderer to update exposure.
+    if (inspectorCanvas && kind(call.callee.object) & INSPECTOR_GROUP) {
+      if (bits !== RENDERER || prop.value !== "toneMappingExposure" || call.callee.computed ||
+          call.arguments.length !== 4 || !call.arguments.slice(2).every(v => v.type === "Literal" && Number.isFinite(v.value)) ||
+          !closedConsumerValue(argument, WEBGPU) || !closedConsumerValue(call.callee.object, INSPECTOR_GROUP)) return false;
+      const member = parents.get(call);
+      if (member?.type === "ExpressionStatement") return true;
+      const label = parents.get(member);
+      return member?.type === "MemberExpression" && member.object === call && !member.computed && member.property.name === "name" &&
+        label?.type === "CallExpression" && label.callee === member && label.arguments.length === 1 &&
+        label.arguments[0].type === "Literal" && typeof label.arguments[0].value === "string" &&
+        parents.get(label)?.type === "ExpressionStatement";
+    }
     const validTarget = bits === PASS && closedConsumerValue(argument, PASS) && guiPassScalarSettings.has(prop.value) ||
       bits === CONTROLS && closedConsumerValue(argument, CONTROLS) && guiControlsScalarSettings.has(prop.value) ||
       bits === RENDERER && closedConsumerValue(argument, RENDERER) && guiRendererScalarSettings.has(prop.value);
@@ -3250,7 +3318,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
       else if (kind(node.object) & GPGPU && !names.every(name => computationViews.has(name) ||
           computationMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-gpu-computation-member");
-      else if (kind(node.object) & INSPECTOR && !names.every(name => inspectorViews.has(name) ||
+      else if (kind(node.object) & INSPECTOR && !inspectorPanelAttachment(node) && !names.every(name => inspectorViews.has(name) ||
           inspectorMethods.has(name) && parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-inspector-member");
       else if (kind(node.object) & PIPELINE && (!closedConsumerValue(node.object, PIPELINE) ||

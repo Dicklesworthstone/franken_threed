@@ -109,6 +109,9 @@ const INSPECTOR_TREE = 'f4dbb2ca75896988c04db1076d07e685693be177ad3c43e387e5a39a
 // The r186 capability check requests an adapter without a renderer. The
 // HDR decoder uses its own 2D canvas. Neither owns the application canvas.
 const WEBGPU_CAPABILITY = 'sha256:cdf50407d9fa4ce1af66fd380b030069262ee896eee64dde233bd22339556b5a';
+const SIMPLEX_NOISE = 'sha256:4b1455617135e6b477de76244de07547d95570643379b72f4758e50161b06072';
+// FlakesTexture draws a normal map into its own 2D canvas.
+const FLAKES_TEXTURE = 'sha256:2bb492f2239267428e872940a73b3d548540542762b7a7b423a6c9ffef5b0177';
 const ULTRA_HDR_LOADER = pinnedLoaderContentHash('UltraHDRLoader');
 const HDR_LOADER = pinnedLoaderContentHash('HDRLoader');
 const SUN_LIGHT = 'sha256:b5ac54e816c3e8231c1b52009b950f26f03f5ed28b6119a8e7940e052f417996';
@@ -124,8 +127,11 @@ const threeImport = ['three', WEBGPU];
 const nodeImports = [['three/webgpu', WEBGPU], ['three/tsl', TSL]];
 const INSPECTOR_ADDONS = new Map([
   [WEBGPU_CAPABILITY, []],
+  [SIMPLEX_NOISE, []],
+  [FLAKES_TEXTURE, []],
+  [FFLATE, []],
   ...[ORBIT, TEAPOT_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER, pinnedLoaderContentHash('PLYLoader'),
-    ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
+    pinnedLoaderContentHash('DRACOLoader'), NURBS_UTILS, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
     .map(hash => [hash, [threeImport]]),
   [pinnedLoaderContentHash('HDRCubeTextureLoader'), [threeImport, ['../loaders/HDRLoader.js', HDR_LOADER]]],
   [GLTF_LOADER, [threeImport, ['../utils/BufferGeometryUtils.js', BUFFER_GEOMETRY_UTILS], ['../utils/SkeletonUtils.js', SKELETON_UTILS]]],
@@ -251,6 +257,13 @@ const PURE_ADDON_SOURCES = new Map([
   [CSS2D_RENDERER, {name: 'CSS2DRenderer', maxImports: 1}],
   [CSS3D_RENDERER, {name: 'CSS3DRenderer', maxImports: 1}],
 ]);
+
+// Reuse the audited loader edges, requiring the Inspector's own WebGPU
+// instance wherever an ordinary addon would accept any verified base.
+for (const hash of [NURBS_CURVE, FBX_LOADER, EXR_LOADER]) {
+  INSPECTOR_ADDONS.set(hash, Object.entries(PURE_ADDON_SOURCES.get(hash).deps)
+    .map(([name, target]) => [name, target === 'base' ? WEBGPU : target]));
+}
 
 /** Return contracts only for a completely analyzed graph and verified imports.
  * The analyzer's default remains conservative when this proof is unavailable.

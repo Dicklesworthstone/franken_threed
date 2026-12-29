@@ -406,24 +406,30 @@ test('fixed draws reuse the private descriptor check without restricting source 
   assert.equal(Reflect.defineProperty(copy, 'opacity', {get() { return 0; }}), false);
 });
 
-test('fixed node draws never evaluate unrelated application getters while draining', async t => {
-  const {renderer, scene, camera, device, material} = fixture(t, T.MeshToonNodeMaterial);
+for (const Type of [T.MeshToonNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial,
+  T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
+test(`queued ${Type.name} draws never evaluate unrelated application getters while draining`, async t => {
+  const {renderer, scene, camera, device, material} = fixture(t, Type);
   scene.add(new T.DirectionalLight());
   await renderer.init();
   renderer.render(scene, camera);
   await drain(renderer);
   let reads = 0;
-  Object.defineProperty(material, 'applicationOnly', {enumerable: true, get() { reads++; return 7; }});
+  for (const key of ['applicationOnly', 'specularMap', 'gradientMap', 'roughnessMap', 'shininessNode', 'clearcoatNode'])
+    if (!(key in material)) Object.defineProperty(material, key, {enumerable: true, get() { reads++; return 7; }});
   material.color.setRGB(.625, .5, .375);
   renderer.render(scene, camera);
   material.color.setRGB(.25, .75, .125);
   renderer.render(scene, camera);
   material.color.setRGB(0, 0, 0);
   await drain(renderer);
-  const packets = fixedPackets(device);
   assert.equal(reads, 0);
-  assert.deepEqual(packets.map(({words}) => words.slice(16, 19)),
-    [[.125, .375, .625], [.625, .5, .375], [.25, .75, .125]]);
+  const colors = [[.125, .375, .625], [.625, .5, .375], [.25, .75, .125]];
+  if (Type === T.MeshStandardNodeMaterial || Type === T.MeshPhysicalNodeMaterial) {
+    const packets = nativePackets(device);
+    assert.equal(packets.length, colors.length);
+    colors.forEach((color, i) => assert.ok(colorIn(packets[i], color)));
+  } else assert.deepEqual(fixedPackets(device).map(({words}) => words.slice(16, 19)), colors);
 });
 
 test('a rendered material getter cannot execute in the fixed queue', async t => {

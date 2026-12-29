@@ -160,18 +160,18 @@ const DEPTH_BYTES = new Map([[null, 0], ['depth16unorm', 2], ['depth24plus', 4],
 
 // One source level per pass keeps sampled/attachment subresources disjoint.
 // sRGB textures decode before bilinear filtering and encode in the attachment.
-// Destination pixel centers map to the next floor-halved extent, including NPOT
-// and one-dimensional tails. This is bilinear reduction, not an area-box filter.
+// Interpolate the same UVs as r186. Reconstructing them from fragment centers
+// can change stored bytes for non-power-of-two targets.
 const MIP_WGSL = `
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-  let p = array<vec2f, 3>(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
-  return vec4f(p[i], 0, 1);
+struct Vertex { @builtin(position) position: vec4f, @location(0) uv: vec2f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Vertex {
+  let p = array(vec2f(-1, -1), vec2f(-1, 3), vec2f(3, -1))[i];
+  return Vertex(vec4f(p, 0, 1), p * vec2f(0.5, -0.5) + vec2f(0.5));
 }
-@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-  let size = max(textureDimensions(source) / 2u, vec2u(1u));
-  return textureSampleLevel(source, linearSampler, p.xy / vec2f(size), 0.0);
+@fragment fn fs(v: Vertex) -> @location(0) vec4f {
+  return textureSampleLevel(source, linearSampler, v.uv, 0.0);
 }`;
 
 // Explicit non-filtering layout plus four textureLoad operations avoids silently

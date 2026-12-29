@@ -282,6 +282,32 @@ test('selected native inputs leave unused attributes and their pending ranges fr
   for (const packet of [first, second, inactive, active]) packet.release();
 });
 
+test('private interleaved and instanced views leave the application UUID sequence untouched', t => {
+  const owner = histories(t), source = new T.BufferGeometry();
+  const data = new T.InterleavedBuffer(new Float32Array(12), 6);
+  const offsets = new T.InstancedInterleavedBuffer(new Float32Array(6), 3, 2);
+  source.setAttribute('position', new T.InterleavedBufferAttribute(data, 3, 0));
+  source.setAttribute('normal', new T.InterleavedBufferAttribute(data, 3, 3));
+  source.setAttribute('offset', new T.InterleavedBufferAttribute(offsets, 3, 0));
+  const random = t.mock.method(Math, 'random');
+  const first = owner.capture(source, 1);
+  data.array[0] = 1;
+  data.needsUpdate = true;
+  const next = owner.capture(source, 2);
+  random.mock.restore();
+  assert.equal(random.mock.callCount(), 0);
+  const {position, normal, offset} = first.geometry.attributes;
+  assert.equal(position.data, normal.data);
+  assert.notEqual(position.data, data);
+  assert.ok(position.data instanceof T.InterleavedBuffer);
+  assert.ok(offset.data instanceof T.InstancedInterleavedBuffer);
+  assert.equal(offset.data.meshPerAttribute, 2);
+  assert.notEqual(offset.data.updateRanges, offsets.updateRanges);
+  assert.equal(position.getX(0), 0);
+  assert.equal(next.geometry.attributes.position.getX(0), 1);
+  first.release(); next.release();
+});
+
 test('a selected interleaved input uploads the whole owner and preserves stale bytes for later views', t => {
   const owner = histories(t), source = new T.BufferGeometry();
   const data = new T.InterleavedBuffer(new Float32Array([0,0,0,.25,.5,1,1,0,0,.5,.75,1]), 6);

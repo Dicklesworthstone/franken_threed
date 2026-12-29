@@ -165,6 +165,28 @@ test('wireframe packet and preparation budgets include edges without acknowledgi
   captures.dispose(); history.dispose(); geometry.dispose(); another.dispose(); mesh.material.dispose();
 });
 
+test('a queued interleaved pass preserves the public random sequence and shared layout', t => {
+  const history = createWebGLInstanceHistory({geometry: true}), captures = createThreePassGeometry(T, history);
+  const geometry = new T.BufferGeometry(), owner = new T.InterleavedBuffer(new Float32Array(18), 6);
+  geometry.setAttribute('position', new T.InterleavedBufferAttribute(owner, 3, 0));
+  geometry.setAttribute('normal', new T.InterleavedBufferAttribute(owner, 3, 3));
+  owner.array[3] = .5;
+  const random = t.mock.method(Math, 'random');
+  const shape = captures.inspect(geometry, 128);
+  captures.validate(new Map([[geometry, shape]]));
+  const packet = captures.capture(shape, new Map([[owner, history.capture(owner)]]));
+  owner.array.fill(1);
+  packet.install();
+  random.mock.restore();
+  assert.equal(random.mock.callCount(), 0);
+  const {position, normal} = packet.view.attributes;
+  assert.notEqual(position.data, owner);
+  assert.equal(position.data, normal.data);
+  assert.equal(normal.getX(0), .5);
+  assert.equal(position.getX(0), 0);
+  geometry.dispose(); captures.dispose(); history.dispose();
+});
+
 test('submitting disposed queued wireframes does not resurrect source identities', () => {
   const history = createWebGLInstanceHistory({geometry: true}), captures = createThreePassGeometry(T, history, {maxGeometries: 1});
   for (let i = 0; i < 8; i++) {

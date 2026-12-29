@@ -1,5 +1,6 @@
 import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
 import {fixedTexturePixelType, isThreeTextureSource} from './three_textures.mjs';
+import {unrelatedThreeLitInput} from './three_node_program.mjs';
 
 /** Per-request values for ordinary fixed-path materials.
  * Source identities remain cache/disposal keys; only callback-free value data is
@@ -163,8 +164,12 @@ function copyMaterialState(material, materials, claim, copyValue, fixed = null) 
       if (d.writable && d.enumerable && d.configurable) { state[key] = d.value; continue; }
     } else if (nodeFree && (key !== 'reflectivity' || prototype !== fixed.physical ||
         d.enumerable || d.configurable)) nodeFree = false;
-    else if (fixed?.NodeMaterial && d.enumerable && material instanceof fixed.NodeMaterial)
+    else if (fixed?.NodeMaterial && d.enumerable && material instanceof fixed.NodeMaterial) {
+      // A private fixed draw never consumes another built-in family's
+      // accessor. Its public receiver stays untouched across queued draws.
+      if (unrelatedThreeLitInput(fixed.three, prototype, key)) continue;
       d.get = d.set = rejectQueuedMaterialAccess;
+    }
     Object.defineProperty(state, key, d);
   }
   for (const key of Object.getOwnPropertySymbols(descriptors)) {
@@ -668,7 +673,7 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
   };
   const copyValue = makeValueCopier(three, claim);
   const fixed = nodeFrame && closeNodeFree && {
-    closeNodeFree,
+    three, closeNodeFree,
     NodeMaterial: data(three, 'NodeMaterial'),
     basic: data(three, 'MeshBasicMaterial')?.prototype,
     standard: data(three, 'MeshStandardMaterial')?.prototype,

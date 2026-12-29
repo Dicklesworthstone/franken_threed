@@ -773,6 +773,11 @@ for (const [example, ...addons] of [
   ['lights_spotlight', 'PLYLoader'],
   ['parallax_uv', 'HDRLoader'],
   ['cubemap_mix', 'HDRCubeTextureLoader', 'HDRLoader'],
+  ['tonemapping', 'DRACOLoader'],
+  ['materials_sss', 'FBXLoader', 'NURBSCurve', 'NURBSUtils', 'fflate.module'],
+  ['materials_matcap', 'EXRLoader', 'fflate.module'],
+  ['compute_water', 'SimplexNoise'],
+  ['clearcoat', 'FlakesTexture'],
 ]) test(`Inspector accepts pinned ${addons[0]} only with its shared Three instance and a closed renderer`, async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
   const graph = await buildModuleGraph(file);
@@ -791,6 +796,39 @@ for (const [example, ...addons] of [
   }
 });
 
+test('Inspector binds a closed numeric exposure slider without handing the renderer to arbitrary controls', async () => {
+  const file = path.resolve(upstreamBuild, '../examples/webgpu_cubemap_dynamic.html');
+  const {entry, contract} = inspectorRendererContract(await buildModuleGraph(file));
+  const html = await fs.promises.readFile(file, 'utf8');
+  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
+  const slider = "gui.add( renderer, 'toneMappingExposure', 0, 2 )";
+  const opaque = code => analyzeModuleAst(code, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+  assert.equal(opaque(source), false);
+  assert.equal(opaque(source.replace(slider, "gui.addFolder('Tone')." + slider.slice(4))), false);
+  for (const replacement of [
+    "plugin." + slider.slice(4), "(flag ? gui : plugin)." + slider.slice(4),
+    slider.replace("'toneMappingExposure'", "'backend'"), slider.replace('0, 2', 'range, 2'),
+    slider.replace('0, 2', '0, 2, plugin'), "plugin(" + slider + ")", "const editor = " + slider,
+    "gui.add = plugin; " + slider, slider + ".onChange(plugin)",
+  ]) assert.equal(opaque(source.replace(slider, replacement)), true, replacement);
+});
+
+test('Inspector permits a direct panel attachment to an unchanged DOM host without exposing the element', async () => {
+  const file = path.resolve(upstreamBuild, '../examples/webgpu_tsl_procedural_terrain.html');
+  const {entry, contract} = inspectorRendererContract(await buildModuleGraph(file));
+  const html = await fs.promises.readFile(file, 'utf8');
+  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
+  const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+  assert.equal(opaque(''), false);
+  for (const tail of [
+    'plugin(renderer.inspector.domElement)', 'renderer.inspector.domElement = plugin()',
+    'const panel = renderer.inspector.domElement; document.body.appendChild(panel)',
+    'const panel = document.body.appendChild(renderer.inspector.domElement)',
+    'plugin.appendChild(renderer.inspector.domElement)', 'document.body.appendChild = plugin',
+    'document.body.appendChild(renderer.inspector.renderer)',
+  ]) assert.equal(opaque(tail), true, tail);
+});
+
 test("Inspector SunLight registration requires the original imports, shadow helpers and closed receivers", async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_skinning_instancing_individual.html');
   const graph = await buildModuleGraph(file);
@@ -799,11 +837,33 @@ test("Inspector SunLight registration requires the original imports, shadow help
   const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque('renderer.shadowMap.enabled = false;'), false);
+  assert.equal(opaque('renderer.shadowMap.transmitted = true;'), false);
+  assert.equal(opaque('renderer.shadowMap.transmitted = false;'), false);
+  const toggle = `const settings = {shadows: true};
+    renderer.inspector.createParameters('Light').add(settings, 'shadows').onChange(function (val) {
+      renderer.shadowMap.enabled = val;
+    });`;
+  assert.equal(opaque(toggle), false);
+  for (const tail of [
+    toggle.replace("renderer.inspector.createParameters('Light')", 'plugin'),
+    toggle.replace('shadows: true', 'shadows: plugin()'),
+    toggle.replace('renderer.inspector', 'settings.shadows = 2; renderer.inspector'),
+    toggle.replace('renderer.inspector', 'const other = settings; other.shadows = 2; renderer.inspector'),
+    toggle.replace('renderer.inspector', 'plugin(settings); renderer.inspector'),
+    toggle.replace('renderer.inspector', "renderer.inspector.createParameters('Other').add(settings, 'shadows', [1, 2]); renderer.inspector"),
+    toggle.replace('renderer.inspector', 'const editor = renderer.inspector'),
+    toggle.replace('enabled = val', 'enabled = plugin(val)'),
+    toggle.replace('enabled = val', 'transmitted = val'),
+    toggle.replace('enabled = val', 'enabled = previous'),
+    toggle.replace('renderer.shadowMap', 'val = plugin(); renderer.shadowMap'),
+  ]) assert.equal(opaque(tail), true, tail);
   for (const tail of [
     'plugin(renderer.library)', 'renderer.library.addLight = plugin', 'plugin(renderer.library.addLight)',
     'renderer.library.addLight(Other, SunLight)', 'renderer.library.addLight(SunLight, SunLightNode)',
     'function trap(SunLightNode) { renderer.library.addLight(SunLightNode, SunLight); }',
     'plugin(SunLightNode)', 'renderer.shadowMap.enabled = plugin()', 'plugin(renderer.shadowMap)',
+    'renderer.shadowMap.transmitted = plugin()', 'renderer.shadowMap.transmitted ||= true',
+    'renderer.shadowMap["transmitted"] = true', 'plugin(renderer.shadowMap.transmitted)',
     'renderer.shadowMap.render = plugin', 'renderer.backend.device', 'plugin(renderer)',
   ]) assert.equal(opaque(tail), true, tail);
   for (const filename of ['SunLight.js', 'SunLightNode.js', 'SunShadowNode.js', 'SunLightShadow.js',

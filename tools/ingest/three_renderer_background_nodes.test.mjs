@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
 import SourceNodeManager from '../../upstream/three.js/src/renderers/common/nodes/NodeManager.js';
 import SourcePMREMNode from '../../upstream/three.js/src/nodes/pmrem/PMREMNode.js';
+import {createThreeNodeBackgrounds} from './three_node_background.mjs';
 import {createWebGPURendererClass} from './three_renderer.mjs';
 import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {nativeTSLScenarios} from '../../tests/e2e/webgpu_renderer/scenarios_native_tsl.js';
@@ -268,6 +269,32 @@ test('ordinary cube skies use the source sphere with orthographic cameras and ca
   assert.equal(f.renderer.info.f3d.offscreenRenders, 2, 'only the two source target renders; no PMREM conversion');
   assert.deepEqual(f.scene.children, children); assert.equal(f.scene.background, source);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('sharp cube backgrounds share the pinned CubeMapNode and its default texture until disposal', t => {
+  const texture = cube(), backgrounds = createThreeNodeBackgrounds(THREE, {});
+  t.after(() => { backgrounds.dispose(); texture.dispose(); });
+  const scenes = [new THREE.Scene(), new THREE.Scene(), new THREE.Scene()];
+  for (const scene of scenes) scene.background = texture;
+  const read = scene => {
+    let cubeNode;
+    backgrounds.get(scene).material.colorNode.traverse(node => {
+      if (node instanceof THREE.CubeMapNode) cubeNode = node;
+    });
+    assert.equal(cubeNode?.envNode.value, texture);
+    assert.ok(cubeNode._defaultTexture.isCubeTexture);
+    return cubeNode;
+  };
+  const random = t.mock.method(Math, 'random');
+  const node = read(scenes[0]), cold = random.mock.callCount();
+  assert.equal(read(scenes[1]), node);
+  assert.equal(cold - (random.mock.callCount() - cold), 8, 'only the first selection creates the texture and source UUIDs');
+  random.mock.restore();
+  let disposals = 0;
+  node.addEventListener('dispose', () => disposals++);
+  texture.dispose();
+  assert.equal(disposals, 1);
+  assert.notEqual(read(scenes[2]), node);
 });
 
 test('cube backgrounds retain the r186 mode per scene and share the last texture selection', async t => {

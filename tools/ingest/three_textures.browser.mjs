@@ -2,6 +2,7 @@
  * r186 module. Missing GPU support is failure, never a passing skip. */
 import {createGpuThreeScene} from './three_scene.mjs';
 import {createGpuThreeTextures} from './three_textures.mjs';
+import {createGpuRenderTarget} from './gpu_render_target.mjs';
 export async function runThreeTextureSceneChecks(device,T){
   if(!device?.queue||T?.REVISION!=='186')throw Error('Real WebGPU and pinned Three r186 are required');
   const resources=[],results=[],errors=[];let bridge;
@@ -24,6 +25,41 @@ export async function runThreeTextureSceneChecks(device,T){
       const actual=[...bytes.slice((y*64+x)*4,(y*64+x)*4+4)];
       if(actual.some((v,i)=>Math.abs(v-expected[i])>3))throw Error(`${name}: ${actual} != ${expected}`);
       results.push({name,actual});
+    }
+    // The odd height of the r186 clearcoat normal map exposes rounding in
+    // interpolated UVs. Compare the first reduction on the same GPU and base.
+    {
+      const {default: Passes}=await import('../../upstream/three.js/src/renderers/webgpu/utils/WebGPUTexturePassUtils.js');
+      const passes=new Passes(device),pool=createGpuThreeTextures(device,{three:T,nativeMedia:true});
+      const data=new Uint8Array(1600*799*4);
+      for(let i=0;i<data.length;i++)data[i]=(i*37^(i>>>8))&255;
+      const t=texture(data,1600,799);t.generateMipmaps=true;t.minFilter=T.LinearMipmapLinearFilter;
+      const target=createGpuRenderTarget(device,{width:1600,height:799,format:'rgba8unorm',depthFormat:null,
+        generateMipmaps:true,copyDestination:true});
+      const bytesPerRow=Math.ceil(800*4/256)*256,size=bytesPerRow*399;
+      const buffer=device.createBuffer({size:size*3,usage:GPUBufferUsage.MAP_READ|GPUBufferUsage.COPY_DST});
+      try{
+        pool.prepare([t]);await pool.whenIdle();
+        const gpu=pool.nativeTexture(t),encoder=device.createCommandEncoder();
+        const copy=(texture,offset)=>encoder.copyTextureToBuffer({texture,mipLevel:1},{buffer,offset,bytesPerRow},[800,399]);
+        copy(gpu,0);
+        target.writePixels(data);
+        target.withTexture(texture=>copy(texture,size));
+        await target.whenIdle();
+        passes.generateMipmaps(gpu,encoder);
+        copy(gpu,size*2);
+        device.queue.submit([encoder.finish()]);await buffer.mapAsync(GPUMapMode.READ);
+        const pixels=new Uint8Array(buffer.getMappedRange());
+        for(const [kind,offset] of [['texture',0],['target',size]]){
+          for(let y=0;y<399;y++)for(let x=0;x<800*4;x++){
+            const i=y*bytesPerRow+x,actual=pixels[offset+i],expected=pixels[size*2+i];
+            if(actual!==expected)throw Error(`${kind} mip differs from r186 at row ${y} byte ${x}: ${actual} != ${expected}`);
+          }
+          results.push({name:`native non-power-of-two ${kind} mip matches r186`,pixels:800*399});
+        }
+      }finally{
+        buffer.destroy();target.dispose();pool.dispose();t.dispose();passes.flipUniformBuffer.destroy();passes.noFlipUniformBuffer.destroy();
+      }
     }
     for(const renderBundles of [false,true]){
       const map=texture([255,0,0,255]);material.map=map;

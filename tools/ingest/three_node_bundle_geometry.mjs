@@ -4,7 +4,7 @@
  */
 import {snapshotComputeAttributeView} from './gpu_compute_attributes.mjs';
 import {declareImmutableGeometrySource, firstChangedWord, nativePaddedItemSize} from './gpu_buffer_geometry.mjs';
-import {generatedViewLifetime} from './three_node_attributes.mjs';
+import {generatedViewLifetime, privateInterleavedBuffer} from './three_node_attributes.mjs';
 import {isWireframeIndex} from './three_node_wireframe.mjs';
 
 // A native scene packet owns its draw bounds. Range-only changes must not
@@ -591,12 +591,15 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       let owner = privateOwners.get(source.owner);
       if (!owner) {
         const array = source.generation.array;
-        owner = source.interleaved
-          ? instanceBuffer ? new three.InstancedInterleavedBuffer(array, stride, divisor ?? 1) : new three.InterleavedBuffer(array, stride)
-          : instanceAttribute ? new three.InstancedBufferAttribute(array, itemSize, normalized, divisor ?? 1)
+        if (source.interleaved) {
+          owner = privateInterleavedBuffer(three, array, stride, instanceBuffer, divisor ?? 1);
+        } else {
+          owner = instanceAttribute ? new three.InstancedBufferAttribute(array, itemSize, normalized, divisor ?? 1)
             : new three.BufferAttribute(array, itemSize, normalized);
+          owner.gpuType = gpuType;
+          if (half) owner.isFloat16BufferAttribute = true;
+        }
         owner.count = count; owner.usage = source.usage;
-        if (!source.interleaved) { owner.gpuType = gpuType; if (half) owner.isFloat16BufferAttribute = true; }
         privateOwners.set(source.owner, owner);
       }
       const attribute = source.interleaved ? new three.InterleavedBufferAttribute(owner, itemSize, offset, normalized) : owner;

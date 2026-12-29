@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
+import RenderList from '../../upstream/three.js/src/renderers/common/RenderList.js';
 import {createThreeNodePrograms} from './three_node_program.mjs';
 import {captureThreeNodeScene} from './three_node_scene_capture.mjs';
 import {createThreeNodeBundles} from './three_node_bundles.mjs';
@@ -93,6 +94,36 @@ test('shared transmissive materials retain one back and front draw per source gr
   ]);
   assert.equal(second.material.side, THREE.DoubleSide);
   assert.equal(new Set(result.bindings.map(binding => binding.nodeProgram)).size, 4, 'each object retains both source pass identities');
+});
+test('transmission selection observes each projected group in source order before splitting its sides', t => {
+  const f = rig(t), mesh = f.mesh('changing', {side: THREE.DoubleSide}), {geometry, material} = mesh;
+  geometry.clearGroups(); geometry.addGroup(0, 3, 0); geometry.addGroup(3, 3, 0);
+  mesh.material = [material];
+  f.capture();
+  // One opaque group, then a transmissive group sharing the same material.
+  // Only the latter gets the second read from RenderList.needsDoublePass.
+  let reads = 0;
+  Object.defineProperty(material, 'transmission', {get() { return reads++ === 0 ? 0 : 1; }});
+  const list = new RenderList({getNode: () => null}, f.scene, f.camera);
+  for (const group of geometry.groups) list.push(mesh, geometry, material, 0, 0, group, null);
+  const expectedReads = reads;
+  const expected = [
+    ...list.opaque.map(item => [item.group.start, THREE.DoubleSide]),
+    ...list.transparentDoublePass.map(item => [item.group.start, THREE.BackSide]),
+    ...list.transparent.map(item => [item.group.start, THREE.FrontSide]),
+  ];
+  // Project without dispatch first. Building a new back-side shader also
+  // calls the source customProgramCacheKey, which reads its own properties.
+  reads = 0; f.renderer.info.calls++;
+  f.capture({renderLists: {opaque: false, transparent: false}});
+  assert.equal(reads, expectedReads);
+  reads = 0; f.renderer.info.calls++;
+  const result = f.capture();
+  assert.deepEqual(result.draws.map(draw => [draw.first, draw.binding.raster.side]), expected);
+  assert.equal(material.side, THREE.DoubleSide);
+  reads = 0; f.renderer.info.calls++; mesh.position.x = 1000;
+  f.capture();
+  assert.equal(reads, 0, 'culled groups never reach the render list');
 });
 test('transmission respects forceSinglePass and explicit sides without transparent=true', t => {
   for (const [side, forceSinglePass, expected] of [

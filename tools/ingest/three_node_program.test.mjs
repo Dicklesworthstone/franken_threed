@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from '../../upstream/three.js/build/three.webgpu.js';
-import {createThreeNodePrograms, hasThreeNodeProgram} from './three_node_program.mjs';
+import {createThreeNodePrograms, hasThreeNodeProgram, hasThreeNativeTexture} from './three_node_program.mjs';
 import {SunLight, SunLightNode} from './fixtures/three_sun_light.mjs';
 import {inspectThreeLightingContext} from './three_node_passes.mjs';
 import {createGpuProgramGeometry, programGeometrySnapshot} from './gpu_buffer_geometry.mjs';
@@ -2982,16 +2982,22 @@ test(`retained ${Type.name} draws leave unrelated application getters alone`, t 
   };
   const cold = draw();
   assert.equal(draw().retained, true);
-  let reads = 0;
-  Object.defineProperty(material, 'applicationOnly', {enumerable: true, configurable: true, get() { reads++; return 1; }});
+  // These names are valid inputs on other families. Adding an accessor after
+  // setup must not select a different graph or invoke it on a retained draw.
+  const reads = [], unrelated = ['applicationOnly', 'gradientMap', 'specularMap', 'matcap', 'clearcoatMap',
+    'specularNode', 'shininessNode', 'roughnessNode', 'clearcoatNode', 'combine'].filter(key => !(key in material));
+  for (const key of unrelated) Object.defineProperty(material, key, {
+    enumerable: true, configurable: true, get() { reads.push(key); return key === 'applicationOnly' ? 1 : null; },
+  });
+  assert.equal(hasThreeNativeTexture(material, value => value?.isTexture, THREE), false);
   material.color.r = .875;
   const live = draw();
-  assert.equal(reads, 0);
+  assert.deepEqual(reads, []);
   assert.equal(live.retained, true);
   assert.equal(live.descriptor, cold.descriptor);
   assert.ok(floats(live.packet.uniforms).includes(.875));
   assert.ok(floats(cold.packet.uniforms).includes(.125));
-  Object.defineProperty(material, 'applicationOnly', {value: 1});
+  for (const key of unrelated) Object.defineProperty(material, key, {value: key === 'applicationOnly' ? 1 : null});
   material.side = THREE.DoubleSide;
   assert.equal(draw().retained, false);
   assert.equal(draw().retained, true);

@@ -150,6 +150,64 @@ test('registered output mapping keeps accepted exposures and clear selection sem
   assert.equal(f.acquired(), 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('tone mapping changes keep the same output quad and material while queued draws retain their operators', async t => {
+  const {renderer, scene, camera, device} = fixture(t);
+  const calls = [];
+  renderer.setRenderObjectFunction(function (object, root, view, geometry, material) {
+    if (object.isQuadMesh) calls.push({object, material, version: material.version, node: material.fragmentNode});
+    this.renderObject(...arguments);
+  });
+  await renderer.init();
+  renderer.toneMapping = T.ReinhardToneMapping;
+  renderer.render(scene, camera);
+  const random = t.mock.method(Math, 'random');
+  for (const mapping of [T.ReinhardToneMapping, T.ACESFilmicToneMapping, T.ReinhardToneMapping]) {
+    renderer.toneMapping = mapping;
+    renderer.render(scene, camera);
+  }
+  random.mock.restore();
+  assert.equal(random.mock.callCount(), 0, 'the original output objects already own their UUIDs');
+  assert.equal(calls.length, 4);
+  for (const call of calls) {
+    assert.equal(call.object, calls[0].object);
+    assert.equal(call.material, calls[0].material);
+  }
+  assert.deepEqual(calls.map(c => c.version), [0, 0, 1, 2]);
+  assert.equal(calls[0].node, calls[1].node);
+  assert.notEqual(calls[1].node, calls[2].node);
+  assert.notEqual(calls[0].node, calls[3].node);
+  await drain(renderer);
+  const draws = nativeDraws(device);
+  assert.equal(draws.length, 8);
+  assert.match(code(draws[1]), /reinhardToneMapping/);
+  assert.match(code(draws[5]), /acesFilmicToneMapping/i);
+  assert.match(code(draws[7]), /reinhardToneMapping/);
+});
+
+test('an Inspector render inside output setup can replace the public tone graph before capture', async t => {
+  const {renderer, scene, camera, device} = fixture(t);
+  await renderer.init();
+  renderer.toneMapping = T.ReinhardToneMapping;
+  let outer;
+  const observed = [];
+  renderer.inspector.beginRender = (uid, root) => {
+    if (!root.isQuadMesh) return;
+    observed.push(root);
+    if (outer) return;
+    outer = root;
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.render(scene, camera);
+  };
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(observed.length, 2);
+  assert.equal(observed[1], outer);
+  const draws = nativeDraws(device);
+  assert.equal(draws.length, 4);
+  for (const i of [1, 3]) assert.match(code(draws[i]), /acesFilmicToneMapping/i);
+  assert.equal(renderer._nodeCaptureBytes, 0);
+});
+
 test('registered output graph transitions preserve the source cache and retire accepted older graphs after submission', async t => {
   const f = fixture(t), builds = [];
   const operator = (name, bias) => T.TSL.Fn(([color, exposure]) => {
