@@ -42,7 +42,7 @@ export function createCoreLoaderBuildCheck(readHash, resolveImport) {
     return result;
   };
   function verifyAddon(id, name) {
-    if (readHash(id) !== 'sha256:' + LOADER_HASHES.get(name)) return false;
+    if (readHash(id) !== pinnedLoaderContentHash(name)) return false;
     // The deprecated aliases delegate to a sibling with its own import scope.
     if (name === 'RGBELoader' || name === 'USDZLoader') {
       const target = name === 'RGBELoader' ? 'HDRLoader' : 'USDLoader';
@@ -135,6 +135,13 @@ const LOADER_HASHES = new Map([
   ['KTX2Loader', loaderModuleHash('KTX2Loader')],
   ['3DMLoader', loaderModuleHash('3DMLoader')],
 ]);
+// Share the pinned bytes with graph consumers. Each consumer still has
+// to verify the resolved imports, including the Three instance.
+export function pinnedLoaderContentHash(name) {
+  const digest = LOADER_HASHES.get(name);
+  if (!digest) throw new TypeError(`Missing pinned loader hash for ${name}`);
+  return 'sha256:' + digest;
+}
 const LOADER_IMPORTS = new Map([
   ['HDRCubeTextureLoader', ['../loaders/HDRLoader.js']],
   ['EXRLoader', ['../libs/fflate.module.js']],

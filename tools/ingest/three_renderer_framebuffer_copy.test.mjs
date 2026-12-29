@@ -74,6 +74,35 @@ const sampled = draw => [...draw.groups.values()].flatMap(({group}) => group.ent
 const uniformValues = draw => [...draw.contents.values()].flatMap(bytes => [...new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4)]);
 
 
+test('cold CubeCamera captures share one implicit depth image and one source color version across faces', async t => {
+  const {renderer, scene} = await fixture(t);
+  const source = new SourceInfo();
+  const textures = new SourceTextures({}, {createTexture() {}, destroyTexture() {}, delete() {}}, source);
+  const target = new THREE.CubeRenderTarget(8, {type: THREE.HalfFloatType, generateMipmaps: true});
+  const reference = new THREE.CubeRenderTarget(8, {type: THREE.HalfFloatType});
+  const camera = new THREE.CubeCamera(.1, 10, target);
+  const state = (info, rt) => [rt.texture.version, rt.texture.source.version, info.memory.renderTargets,
+    info.memory.textures, info.memory.texturesSize, info.memoryMap.get(rt.texture)];
+  const compare = () => assert.deepEqual(state(renderer.info, target), state(source, reference));
+  for (let round = 0; round < 2; round++) {
+    for (let face = 0; face < 6; face++) {
+      reference.texture.generateMipmaps = face === 5;
+      textures.updateRenderTarget(reference);
+    }
+    camera.update(renderer, scene);
+    compare();
+    assert.equal(target.depthTexture, null);
+    const entry = renderer._targets.capture(target);
+    assert.ok(entry.sourceTextures.depth instanceof THREE.DepthTexture);
+    assert.equal(entry.sourceTextures.depth.renderTarget, target);
+    assert.equal(entry.shape.mipLevelCount, 1);
+    await renderer.waitForGPU();
+    compare();
+    reference.dispose(); target.dispose();
+    compare();
+  }
+});
+
 test('ordinary target color versions and implicit depth follow pinned Inspector state at render boundaries', async t => {
   const f = await fixture(t), {renderer, scene, camera} = f;
   renderer.outputColorSpace = THREE.LinearSRGBColorSpace;

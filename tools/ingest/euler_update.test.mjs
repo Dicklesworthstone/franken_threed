@@ -403,6 +403,44 @@ test('a late array getter resumes once and preserves the cached bound when it ap
   assert.deepEqual(api.diagnostics(actual.children),{wasmCalls:1,objects:fourPageRows,fallbackCalls:1,lastFailure:'EULER_UPDATE_GUARD'});
 });
 
+for(const rust of [false,true])test('the cached r186 length survives a callback between '+(rust?'Rust':'generated')+' Euler packets',
+  {skip:rust&&!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const loaded=rust?await rustFixture(t,{maxMemoryPages:4,maxIterations:4001}):compiled;
+  if(!loaded)return;
+  const {api,actual,expected}=pair(loaded.api,4000),events=[[],[]];
+  if(rust)api.installRustEulerUpdate(loaded.wasm);
+  for(const [i,root] of [actual,expected].entries()){
+    const rows=root.children,angle=rows[1950].rotation,original=angle._onChangeCallback;
+    angle._onChange(()=>{
+      original();
+      events[i].push([rows[1949].rotation.x,angle.y,rows[1951].rotation.x]);
+      if(events[i].length===1){
+        root.add(group(i?reference:api,1).children[0]);
+        rows[2700].rotation.z+=.25;
+      }
+    });
+    (i?axisReference:api).rotateList(rows);
+  }
+  same(actual,expected);assert.deepEqual(events[0],events[1]);assert.equal(events[0].length,2);
+  assert.equal(actual.children.length,4001);
+  const stats=api.diagnostics(actual.children);
+  assert.equal(stats.wasmCalls,2);assert.equal(stats.objects,3999);assert.equal(stats.fallbackCalls,1);
+  if(rust)assert.equal(stats.rustObjects,3999);
+});
+
+test('cached Euler loops read a throwing length once and still reach a removed last row',()=>{
+  let reads=0;
+  assert.throws(()=>compiled.api.rotateList({get length(){reads++;throw Error('length');}}),/length/);
+  assert.equal(reads,1);
+  const {api,actual,expected}=pair(compiled.api,300);
+  for(const [i,root] of [actual,expected].entries()){
+    const rows=root.children,angle=rows[120].rotation,original=angle._onChangeCallback;
+    angle._onChange(()=>{original();rows.length=299;});
+    assert.throws(()=>(i?axisReference:api).rotateList(rows),TypeError);
+  }
+  same(actual,expected);assert.equal(api.diagnostics(actual.children).objects,120);
+});
+
 test('array admission requires a matching list and an effect-free length initializer',()=>{
   const source='function step(renamed){'+lists[0].loop.replaceAll('objects','renamed')+'}';
   const admit=code=>specializeEulerUpdateLoops(code,{runtimeModule:'./runtime.mjs'}).changed;

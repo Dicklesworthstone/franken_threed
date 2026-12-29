@@ -452,6 +452,18 @@ test('generated shared Rust transform export matches pinned source with synchron
       assert.equal(scenes[0].after[0].matrixWorld.elements[12],12);
       assert.deepEqual(transfers.slice(start),[bases?[n*56,0,n*72]:[n*88,128,n*sharedBytes],[n*88,128,n*replyBytes]],method);
       assert.equal(api.diagnostics(scenes[0].root).rustAutomaticObjects,2*n);
+      // Only one run can own the scratch space. Keep the callback before
+      // the suffix and let the compact path acquire its resident rows.
+      for(const {root,before} of scenes)root.remove(...before);
+      for(let frame=0;frame<2;frame++)for(const {root} of scenes)updateSubtree(root,method);
+      const warm=transfers.length;
+      for(const {root,after} of scenes){
+        after[1].matrix.elements[12]=NaN;
+        updateSubtree(root,method);
+      }
+      same(scenes[0].root,scenes[1].root);
+      assert.equal(transfers.length,warm);
+      assert.equal(api.diagnostics(scenes[0].root).repairedMatrixCells,1);
     }
     const root=subtree(api),ref=subtree(reference);
     function advance(edit,...expectedTransfers){
@@ -659,6 +671,38 @@ test('H1 scene batches its light, BundleGroup, 4000 Mesh children and InstancedM
     for(let j=0;j<current.length;j++)assert.equal(current[j],identities[i][j]);
     assert.equal(api.matrixDiagnostics(child.matrixWorld).wasmCalls,0);
   }
+});
+
+test('a single camera light leaves the scene batch available for matrix repairs and sparse edits',()=>{
+  const {api}=native,actual=group(api,4),expected=group(reference,4),camera=new api.Camera();
+  camera.add(new api.DirectionalLight());
+  actual.updateMatrixWorld();expected.updateMatrixWorld();
+  camera.updateMatrixWorld();
+  for(const root of [actual,expected]){
+    root.children[0].matrixWorld.elements[12]=-17;
+    root.updateMatrixWorld();
+  }
+  same(actual,expected);
+  assert.equal(api.diagnostics(actual).reusedCalls,1);
+  assert.equal(api.diagnostics(actual).repairedMatrixCells,1);
+  camera.updateWorldMatrix(false,true);
+  for(const root of [actual,expected]){
+    root.children[1].position.z+=2;
+    root.updateWorldMatrix(false,true);
+  }
+  same(actual,expected);
+  assert.equal(api.diagnostics(actual).objects,5);
+});
+
+test('a second owner rejected after filling a row invalidates the previous transform inputs',()=>{
+  const {api}=native,actual=group(api,2),expected=group(reference,2),other=group(api,2);
+  actual.updateMatrixWorld();expected.updateMatrixWorld();
+  other.children[0].position.x=73;
+  Object.defineProperty(other.children[1].position,'x',{get:()=>4});
+  other.updateMatrixWorld();
+  // A stale cache would treat 73 from the rejected batch as already applied.
+  for(const root of [actual,expected]){root.children[0].position.x=73;root.updateMatrixWorld();}
+  same(actual,expected);
 });
 
 test('sparse transform indices survive earlier rows, pivot edits and transitions to manual worlds',()=>{
@@ -1257,6 +1301,47 @@ function segmentedTree(library,kind='Object3D',count=4){
   root.add(...before,barrier,...after);
   return {root,before,barrier,after,captured:root.children};
 }
+
+test('camera-adjacent transform spans retain sparse repairs and yield to a newly installed hook',()=>{
+  const {api}=native;
+  for(const method of ['updateMatrixWorld','updateWorldMatrix'])for(const first of [true,false]){
+    const scenes=[segmentedTree(api,'Camera'),segmentedTree(reference,'Camera')],traces=[[],[]];
+    for(const [i,{root,before,after,barrier}]of scenes.entries()){
+      const rows=first?after:before,original=barrier[method];
+      root.remove(...(first?before:after));
+      barrier[method]=function(...args){
+        traces[i].push(['camera',rows[1].matrixWorld.elements[12]]);
+        return original.apply(this,args);
+      };
+      updateSubtree(root,method);
+      rows[0].matrixWorld.elements[12]=-9;
+      updateSubtree(root,method);
+      rows[1].position.x+=10;
+      updateSubtree(root,method);
+      const hook=rows[2][method];
+      rows[2][method]=function(...args){
+        traces[i].push(['hook',rows[1].matrixWorld.elements[12]]);
+        rows[3].position.x+=5;
+        return hook.apply(this,args);
+      };
+      updateSubtree(root,method);
+    }
+    same(scenes[0].root,scenes[1].root);assert.deepEqual(traces[0],traces[1]);
+    assert.equal(traces[0].filter(([name])=>name==='hook').length,1);
+    const stats=api.diagnostics(scenes[0].root);
+    assert.equal(stats.repairedMatrixCells,1);
+    assert.equal(stats.reusedCalls,1);
+    assert.equal(stats.objects,4+1+2);
+    for(const {root,barrier,before,after} of scenes){
+      root.remove(barrier);
+      delete (first?after:before)[2][method];
+      root.children.reverse();
+      updateSubtree(root,method);
+    }
+    same(scenes[0].root,scenes[1].root);
+    assert.equal(api.diagnostics(scenes[0].root).fallbackCalls,stats.fallbackCalls);
+  }
+});
 
 test('segmented batches keep large ordinary spans around Camera and SkinnedMesh source updates',()=>{
   const {api}=native;

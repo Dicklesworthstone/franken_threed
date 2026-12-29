@@ -1284,6 +1284,53 @@ test('same material on two objects captures different object-update values', t =
   assert.ok(floats(first).includes(.25)); assert.ok(floats(second).includes(.75));
   assert.notDeepEqual(first, second);
 });
+test('the r186 numeric alphaTestNode uses source conversion and material invalidation', t => {
+  const f = rig(t), m = f.material;
+  f.context.sourceRenderContext = {id: 1};
+  m.alphaTestNode = .5;
+  const first = f.compile(), key = sourceMorphMaterialKey(f, m);
+  assert.equal(first.fragment, sourceFogBuilder(f).fragmentShader);
+  assert.match(first.fragment, /discard/);
+  m.alphaTestNode = .25; m.needsUpdate = true;
+  assert.equal(sourceMorphMaterialKey(f, m), key);
+  assert.equal(f.compile(), first, 'the original nonzero literal stays in the source shader');
+  let previous = first;
+  for (const threshold of [0, null, .625, N.uniform(.75)]) {
+    m.alphaTestNode = threshold; m.needsUpdate = true;
+    const next = f.compile();
+    assert.notEqual(next, previous);
+    assert.equal(next.fragment, sourceFogBuilder(f).fragmentShader);
+    assert.equal(m.alphaTestNode, threshold);
+    previous = next;
+  }
+  assert.ok(floats(f.owner.capture(previous, f.context)).includes(.75));
+  m.alphaTestNode = {};
+  assert.throws(f.compile, {code: 'THREE_NODE_PROGRAM_GRAPH'});
+});
+test('Basic uses the shared object node once across color and emissive graph slots', t => {
+  const f = rig(t), other = new THREE.Mesh(f.object.geometry, f.material), updates = [];
+  class ObjectColor extends THREE.Node {
+    constructor() {
+      super('vec3');
+      this.updateType = THREE.NodeUpdateType.OBJECT;
+      this.tint = N.uniform(new THREE.Color());
+    }
+    setup() { return this.tint; }
+    update({object}) { updates.push(object); this.tint.value.copy(object.color); }
+  }
+  const tint = new ObjectColor();
+  f.object.color = new THREE.Color(.3125, 0, 0); other.color = new THREE.Color(0, .6875, 0);
+  f.material.colorNode = tint.add(.125);
+  f.material.emissiveNode = tint.mul(.375);
+  const a = f.compile(), context = {...f.context, object: other}, b = f.owner.compile(f.material, other, context);
+  assert.equal(a.fragment, sourceFogBuilder(f).fragmentShader);
+  assert.equal(updates.length, 0);
+  const first = f.owner.capture(a, f.context), saved = first.map(bytes => bytes.slice());
+  const second = f.owner.capture(b, context);
+  assert.deepEqual(updates, [f.object, other]);
+  assert.ok(floats(first).includes(.3125)); assert.ok(floats(second).includes(.6875));
+  assert.deepEqual(first, saved);
+});
 test('pinned sampled graphs preserve mixed binding slots and separate vertex/fragment visibility', t => {
   const f = rig(t), texture = dataTexture();
   f.material.fragmentNode = N.texture(texture).mul(.75);
@@ -2985,8 +3032,250 @@ function ordinaryMapRig(t, Type, fromFixed = false) {
     const packet = owner.captureDraw(descriptor, {...context, retained: owner.retainedHit});
     return {descriptor, packet};
   };
-  return {material, owner, object, context, draw};
+  return {material, owner, object, context, renderer, draw};
 }
+
+for (const [Type, slot, used] of [
+  [THREE.MeshBasicMaterial, 'alphaMap', true], [THREE.MeshBasicNodeMaterial, 'specularMap', false],
+  [THREE.MeshStandardNodeMaterial, 'roughnessMap', true], [THREE.MeshPhysicalMaterial, 'iridescenceMap', false],
+])
+test(`a scoped ${Type.name} only requires a missing ${slot} if its graph reads that map`, t => {
+  for (const alias of [false, true]) {
+    const {material, draw} = ordinaryMapRig(t, Type);
+    if (material.isMeshPhysicalMaterial) material.iridescence = .6;
+    const image = material[slot] = dataTexture();
+    if (alias) material.map = image;
+    const first = draw();
+    assert.equal(draw().descriptor, first.descriptor);
+    material[slot] = null;
+    if (used) assert.throws(draw, TypeError);
+    else assert.equal(draw().descriptor, first.descriptor);
+    material[slot] = image;
+    assert.equal(draw().descriptor, first.descriptor);
+    material[slot] = null;
+    material.needsUpdate = true;
+    assert.equal(draw().packet.textures.some(input => input.texture === image), alias);
+  }
+});
+
+for (const Type of [THREE.MeshMatcapMaterial, THREE.MeshMatcapNodeMaterial])
+test(`a scoped ${Type.name} keeps its cleared map selection until that draw is invalidated`, t => {
+  const {material, object, draw} = ordinaryMapRig(t, Type);
+  const original = material.matcap = dataTexture();
+  const first = draw();
+  material.matcap = null;
+  material.needsUpdate = true;
+  const cleared = draw();
+  assert.ok(!cleared.packet.textures.some(input => input.texture === original));
+  const replacement = material.matcap = dataTexture();
+  const warm = draw();
+  assert.equal(warm.descriptor, cleared.descriptor);
+  assert.ok(!warm.packet.textures.some(input => input.texture === replacement));
+  const companion = draw(new THREE.Mesh(object.geometry, material));
+  assert.ok(companion.packet.textures.some(input => input.texture === replacement));
+  assert.equal(draw().descriptor, cleared.descriptor);
+  material.needsUpdate = true;
+  assert.ok(draw().packet.textures.some(input => input.texture === replacement));
+  assert.ok(first.packet.textures.some(input => input.texture === original));
+});
+
+for (const Type of [THREE.MeshToonNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshPhongNodeMaterial])
+test(`a second plain ${Type.name} mesh uses the admitted graph with its own uniforms`, t => {
+  const {object, context, draw} = ordinaryMapRig(t, Type);
+  const other = new THREE.Mesh(object.geometry.clone(), new Type({color: new THREE.Color(.875, .625, .375)}));
+  other.position.x = 7.125;
+  other.updateMatrixWorld();
+  const build = t.mock.method(THREE.WGSLNodeBuilder.prototype, 'build');
+  const first = draw();
+  const visits = t.mock.method(build.mock.calls[0].this.nodes, Symbol.iterator);
+  const second = draw(other);
+  assert.equal(build.mock.callCount(), 1);
+  assert.equal(visits.mock.callCount(), 0);
+  assert.notEqual(second.descriptor, first.descriptor);
+  assert.ok(floats(second.packet.uniforms).includes(7.125));
+  assert.ok(floats(second.packet.uniforms).includes(.875));
+  assert.ok(!floats(first.packet.uniforms).includes(7.125));
+  assert.ok(floats(first.packet.uniforms).includes(.125));
+  context.lights.push(new THREE.AmbientLight());
+  context.sourceLightsNode.setLights(context.lights);
+  draw(other);
+  assert.equal(build.mock.callCount(), 2);
+});
+
+for (const Type of [THREE.MeshPhongNodeMaterial, THREE.MeshStandardNodeMaterial])
+for (const linear of [false, true])
+test(`a plain ${Type.name} reuses stable map slots and rechecks aliases (linear ${linear})`, t => {
+  const {owner, material, renderer, draw} = ordinaryMapRig(t, Type);
+  renderer.backend.isWebGPUBackend = true;
+  const a = material.map = dataTexture({linear}), b = material.normalMap = dataTexture({linear});
+  if (material.isMeshStandardNodeMaterial) material.roughnessMap = material.metalnessMap = b;
+  const uses = ({packet}, image) => packet.textures.some(input => input.isSampledTexture && input.texture === image);
+  const first = draw();
+  const samples = t.mock.method(renderer.backend.utils, 'getTextureSampleData');
+  assert.equal(draw().descriptor, first.descriptor);
+  assert.equal(owner.retainedHit, true);
+  assert.equal(samples.mock.callCount(), 0);
+  material.normalMap = a;
+  if (material.isMeshStandardNodeMaterial) material.roughnessMap = material.metalnessMap = a;
+  const merged = draw();
+  assert.equal(merged.descriptor, first.descriptor);
+  assert.equal(uses(merged, b), false);
+  assert.equal(draw().descriptor, first.descriptor);
+  assert.equal(owner.retainedHit, true);
+  material.normalMap = b;
+  b.needsUpdate = true;
+  if (material.isMeshStandardNodeMaterial) {
+    // r186's shared second binding follows metalnessMap, even when a
+    // normal or roughness reference that shared it at setup splits off.
+    assert.equal(uses(draw(), b), false);
+    material.roughnessMap = b;
+    assert.equal(uses(draw(), b), false);
+    material.roughnessMap = a;
+    material.metalnessMap = b;
+  }
+  assert.ok(uses(draw(), b));
+  assert.ok(uses(draw(), b));
+  assert.equal(owner.retainedHit, true);
+  assert.ok(uses(first, b));
+  assert.equal(uses(merged, b), false);
+  material.normalMap = new THREE.DepthTexture(2, 2);
+  assert.throws(draw, {code: 'THREE_NODE_PROGRAM_CHANGED'});
+});
+
+for (const Type of [THREE.MeshMatcapMaterial, THREE.MeshPhongNodeMaterial, THREE.MeshStandardNodeMaterial])
+test(`a scoped ${Type.name} selects the normal map mode per program, even across uploads`, t => {
+  const {material, object, draw} = ordinaryMapRig(t, Type);
+  material.normalMap = dataTexture();
+  const tangent = draw().descriptor;
+  material.normalMapType = THREE.ObjectSpaceNormalMap;
+  assert.equal(draw().descriptor, tangent);
+  material.normalMap.needsUpdate = true;
+  assert.equal(draw().descriptor, tangent);
+  const fresh = draw(new THREE.Mesh(object.geometry, material)).descriptor;
+  assert.ok(fresh.fragment !== tangent.fragment);
+  assert.equal(draw().descriptor, tangent);
+  material.needsUpdate = true;
+  const current = draw().descriptor;
+  assert.equal(current.fragment, fresh.fragment);
+  material.normalMapType = THREE.TangentSpaceNormalMap;
+  assert.equal(draw().descriptor, current);
+  material.normalMap = null;
+  material.needsUpdate = true;
+  const empty = draw().descriptor;
+  material.normalMapType = THREE.ObjectSpaceNormalMap;
+  assert.equal(draw().descriptor, empty);
+});
+
+for (const Type of [THREE.MeshBasicMaterial, THREE.MeshBasicNodeMaterial, THREE.MeshPhongNodeMaterial,
+  THREE.MeshStandardMaterial, THREE.MeshStandardNodeMaterial, THREE.MeshPhysicalMaterial, THREE.MeshPhysicalNodeMaterial])
+for (const linear of [false, true])
+test(`a shared ${Type.name} retains ${linear ? 'linear samples' : 'nearest loads'} with a different map per material`, t => {
+  const {material, object, owner, renderer, draw} = ordinaryMapRig(t, Type);
+  renderer.backend.isWebGPUBackend = true;
+  const a = material.map = dataTexture({linear}), b = dataTexture({linear});
+  const other = new THREE.Mesh(object.geometry, new Type({map: b}));
+  const first = draw(), second = draw(other);
+  assert.equal(second.descriptor.fragment, first.descriptor.fragment);
+  const mapOf = ({packet}) => packet.textures.find(input =>
+    input.isSampledTexture && (input.texture === a || input.texture === b))?.texture;
+  const check = (mesh, image) => {
+    const current = draw(mesh);
+    assert.equal(owner.retainedHit, true);
+    assert.equal(mapOf(current), image);
+  };
+  check(object, a);
+  check(other, b);
+  b.needsUpdate = true;
+  check(other, b);
+  other.material.map = a;
+  check(other, a);
+  assert.equal(mapOf(first), a);
+  assert.equal(mapOf(second), b);
+  other.material.map = new THREE.DepthTexture(2, 2);
+  assert.throws(() => draw(other), {code: 'THREE_NODE_PROGRAM_CHANGED'});
+  other.material.dispose();
+  check(object, a);
+});
+
+for (const Type of [THREE.MeshBasicMaterial, THREE.MeshPhongNodeMaterial, THREE.MeshStandardNodeMaterial])
+test(`a scoped ${Type.name} exchanges nearest and linear maps before the sampler key changes`, t => {
+  for (const linear of [false, true]) {
+    const {material, renderer, draw} = ordinaryMapRig(t, Type);
+    renderer.backend.isWebGPUBackend = true;
+    const check = ({packet}, image, sampler) => {
+      const uses = packet.textures.filter(input => input.texture === image);
+      assert.ok(uses.some(input => input.isSampledTexture));
+      assert.equal(uses.some(input => input.isSampler && !input.isSampledTexture), sampler);
+    };
+    const first = material.map = dataTexture({linear});
+    const cold = draw();
+    check(cold, first, linear);
+    const next = material.map = dataTexture({linear: !linear});
+    next.needsUpdate = true;
+    const exchanged = draw();
+    assert.equal(exchanged.descriptor, cold.descriptor);
+    check(exchanged, next, linear);
+    check(draw(), next, linear);
+    material.needsUpdate = true;
+    const rebuilt = draw();
+    assert.notEqual(rebuilt.descriptor, cold.descriptor);
+    check(rebuilt, next, !linear);
+    check(cold, first, linear);
+  }
+});
+
+for (const Type of [THREE.MeshBasicMaterial, THREE.MeshStandardNodeMaterial])
+test(`a scoped ${Type.name} can exchange R8, RG8 and RGBA8 maps with one sampled layout`, t => {
+  for (const linear of [false, true]) {
+    const {material, draw} = ordinaryMapRig(t, Type);
+    const original = material.map = dataTexture({linear});
+    original.colorSpace = THREE.SRGBColorSpace;
+    original.needsUpdate = true;
+    const first = draw();
+    for (const [format, channels] of [[THREE.RedFormat, 1], [THREE.RGFormat, 2], [THREE.RGBAFormat, 4]]) {
+      const next = material.map = new THREE.DataTexture(new Uint8Array(4 * channels), 2, 2, format);
+      if (linear) next.minFilter = next.magFilter = THREE.LinearFilter;
+      next.needsUpdate = true;
+      const current = draw();
+      assert.equal(current.descriptor, first.descriptor);
+      assert.ok(current.packet.textures.some(input => input.isSampledTexture && input.texture === next));
+      material.needsUpdate = true;
+      assert.equal(draw().descriptor, first.descriptor);
+    }
+    assert.ok(first.packet.textures.some(input => input.isSampledTexture && input.texture === original));
+    // The rig has no float32-filterable support. These views cannot use
+    // the previous float binding even with an unchanged sampler key.
+    material.map = dataTexture({linear, type: THREE.FloatType});
+    assert.throws(draw, {code: 'THREE_NODE_PROGRAM_CHANGED'});
+    material.map = new THREE.DepthTexture(2, 2);
+    assert.throws(draw, {code: 'THREE_NODE_PROGRAM_CHANGED'});
+    material.map = new THREE.DataTexture(new Uint32Array(4), 2, 2, THREE.RedIntegerFormat, THREE.UnsignedIntType);
+    assert.throws(draw, {code: 'THREE_NODE_PROGRAM_TEXTURE'});
+  }
+});
+
+for (const Type of [THREE.MeshBasicMaterial, THREE.MeshBasicNodeMaterial, THREE.MeshStandardMaterial, THREE.MeshStandardNodeMaterial])
+test(`a scoped ${Type.name} samples the current RGBA8 color space without changing the shader`, t => {
+  for (const linear of [false, true]) {
+    const {material, draw} = ordinaryMapRig(t, Type);
+    const original = material.map = dataTexture({linear});
+    const first = draw();
+    for (const colorSpace of [THREE.SRGBColorSpace, THREE.LinearSRGBColorSpace, THREE.NoColorSpace]) {
+      const next = material.map = dataTexture({linear});
+      next.colorSpace = colorSpace;
+      next.needsUpdate = true;
+      const current = draw();
+      assert.equal(current.descriptor, first.descriptor);
+      assert.ok(current.packet.textures.some(input => input.texture === next));
+      assert.ok(first.packet.textures.some(input => input.texture === original));
+      material.needsUpdate = true;
+      assert.equal(draw().descriptor, first.descriptor);
+    }
+    material.map = dataTexture({linear});
+    material.map.colorSpace = 'unknown-transfer';
+    assert.throws(draw, {code: 'THREE_NODE_PROGRAM_CHANGED'});
+  }
+});
 
 for (const Type of [THREE.MeshBasicNodeMaterial, THREE.MeshMatcapNodeMaterial, THREE.MeshToonNodeMaterial,
   THREE.MeshPhongNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshBasicMaterial, THREE.MeshMatcapMaterial,

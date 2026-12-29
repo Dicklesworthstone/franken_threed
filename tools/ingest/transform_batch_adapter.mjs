@@ -392,6 +392,9 @@ function input(record,owner,children,force,methodName,start,end,partial,previous
   const tree=hierarchy(record,owner,children,methodName,start,end,partial,partial?prepare:null,methods,admission,
     partial?undefined:previous?.entries);
   if(!tree || tree.entries.length<2)return null;
+  // Another owner's traversal used private entries up to here. Reserving
+  // shared rows can overwrite cached inputs even if a later guard refuses.
+  record.cachedBatch=null;record.cacheOwner=null;
   const entries=tree.entries,count=entries.length;
   if(partial && allAutomatic && pivotFree && record.kernel?.runAutomatic){
     // A source callback bounds this span, but all its rows still overwrite
@@ -462,14 +465,31 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
     record.kernel=rustKernel(record);record.attempted=true;
     record.cachedBatch=null;record.cacheOwner=null;
   }
-  // Keep just the last successful whole automatic batch per kernel. The
-  // diagnostics record identifies the owner without retaining its scene.
-  // A partial run or late refusal can overwrite scratch before returning.
-  const previous=record.cacheOwner===stats?record.cachedBatch:null;
-  record.cachedBatch=null;record.cacheOwner=null;
+  // Reusing the same owner's entries can put live objects back in them
+  // before traversal finishes. Detach those immediately. An unrelated
+  // one-child update (e.g. a camera light) touches neither entries nor rows.
+  const cached=record.cacheOwner===stats?record.cachedBatch:null;
+  // A whole-tree probe can still stop at the camera before reaching
+  // prepare(). Keep the last span available for its own source index.
+  const spanStart=partial?start:null;
+  const previous=cached?.spanStart===spanStart && (!partial || cached.end<=end)?cached:null;
+  if(previous){record.cachedBatch=null;record.cacheOwner=null;}
   let prepared,runtime,rustRows,compact=false,basisOnly=false;
   try{
-    prepared=input(record,owner,children,force,methodName,start,end,partial,previous);
+    // If the prior prefix still ends at a source-only child, avoid building
+    // and throwing away every preceding row in a whole-tree probe.
+    if(!partial && cached?.spanStart===0 && cached.end<data(children,'length')){
+      const next=data(children,cached.end);
+      if(apply(mapGet,objects,[next])===undefined ||
+        !method(next,methodName,record.classes.Object3D[methodName],nodeKinds,new WeakMapType()))
+        return fallback('TRANSFORM_BATCH_GUARD');
+    }
+    // The old end is only a proposed batch boundary. Prove the entire
+    // current interval, including the live parent, before doing any writes.
+    // A new hook or alias retries normal prefix discovery from this index.
+    if(partial && previous)
+      prepared=input(record,owner,children,force,methodName,start,previous.end,false,previous);
+    if(!prepared)prepared=input(record,owner,children,force,methodName,start,end,partial,partial?null:previous);
     if(!prepared)return fallback('TRANSFORM_BATCH_GUARD');
     const initialized=record.attempted;
     runtime=kernel(record);if(!runtime)return fallback(record.failure);
@@ -518,8 +538,12 @@ function transaction(owner,children,force,token,methodName,start,end,partial){
       if(rustRows>prepared.count)stats.rustParentRows=(stats.rustParentRows??0)+rustRows-prepared.count;
       stats.implementationOwner='rust-wasm-f3d-scene';
   }
-  if(!partial && prepared.allAutomatic && prepared.workspace){
-    record.cachedBatch=prepared;record.cacheOwner=stats;
+  if(prepared.allAutomatic && (partial || prepared.workspace)){
+    // Compact Rust spans can publish without a resident workspace. Keep
+    // just their bounds, never the temporary array used around a callback.
+    record.cachedBatch={spanStart,end:prepared.end,workspace:prepared.workspace,
+      entries:prepared.workspace?prepared.entries:undefined};
+    record.cacheOwner=stats;
   }
   stats.lastFailure=null;
   return partial?prepared.end-start:1;

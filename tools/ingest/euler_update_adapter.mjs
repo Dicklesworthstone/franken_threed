@@ -228,7 +228,7 @@ function input(group,bound,plan,scale,start,resume){
   }
   const stopped=i<count;
   if(stopped){
-    // Only indexed loops with a live bound can restart. Amortize repeated
+    // Only indexed loops can restart. Amortize repeated
     // refusals in a dense run of custom rows across at least 32 iterations.
     if(!resume || count<128 || total>root.record.maxIterations)return null;
     if(i<32){resume[3]=start+31;return null;}

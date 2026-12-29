@@ -523,7 +523,7 @@ function textureInspector(T,{
       key:JSON.stringify(['external',width,height,levels,format,sampler]),bytes:0,
       data:false,images:[],uploads:[],manual:true,renderable:(texture.usage&16)!==0};
   }
-  function describe(t,{initialize=false,externalTexture,mediaExtent}={},capturedImage=false,webgpuMaps=false){
+  function describe(t,{initialize=false,externalTexture,mediaExtent,residentColorSpace}={},capturedImage=false,webgpuMaps=false){
     if(typeof initialize!=='boolean')fail('OPTIONS','initialize must be boolean');
     if(t?.isExternalTexture)return describeExternal(t,externalTexture===undefined?t.sourceTexture:externalTexture);
     const nativeTarget=nativeMedia&&nativeTargetDescriptors?.has(t)===true;
@@ -593,7 +593,7 @@ function textureInspector(T,{
     const channels=packed?1:integral?integerChannels.get(t.format):new Map([[T.RedFormat,1],[T.RGFormat,2],[T.RGBAFormat,4]]).get(t.format);
     if(!channels)fail('FORMAT','Expected R, RG or RGBA storage, or packed RGB9E5/RGB11F data');
     if(integral&&t.colorSpace!==T.NoColorSpace)fail('COLOR','Integer textures carry data, not color-space transfers');
-    const srgbColor=srgbTransfer(t.colorSpace),srgbView=channels===4&&bpc===1&&!norm&&!integral;
+    const colorSpace=t.colorSpace,srgbColor=srgbTransfer(colorSpace),srgbView=channels===4&&bpc===1&&!norm&&!integral;
     if(!nativeMedia&&srgbColor&&!srgbView)fail('COLOR','Unsupported transfer function or channel format');
     if(!Number.isSafeInteger(t.version)||t.version<(video||initialize||nativeAllocation?0:1)||!Number.isSafeInteger(t.source?.version)||t.source.version<0||
         !nativeAllocation&&t.source.dataReady!==true)
@@ -782,9 +782,15 @@ function textureInspector(T,{
     // r186's cube default helper constructs an ordinary byte CubeTexture; its
     // format argument keys the cache but is not forwarded to createTexture.
     const cubeDefault=cube&&nativeAllocation==='default';
+    // r186 uploads new pixels into the existing 2D allocation. Only a
+    // default placeholder or disposal allows the next upload to choose
+    // another transfer. Still validate the current public tag above.
+    const allocationColorSpace=nativeMedia&&srgbView&&!video&&!html&&!layered&&!cube&&!nativeTarget&&nativeAllocation!=='default'
+      ?residentColorSpace??colorSpace:undefined;
+    const srgb=allocationColorSpace===undefined||allocationColorSpace===colorSpace?srgbColor:srgbTransfer(allocationColorSpace);
     // External video conversion rounds into the destination format. An sRGB
     // sampling view over linear storage cannot undo that earlier rounding.
-    const viewFormat=cubeDefault?'rgba8unorm':srgbColor&&srgbView?'rgba8unorm-srgb':baseFormat,
+    const viewFormat=cubeDefault?'rgba8unorm':srgb&&srgbView?'rgba8unorm-srgb':baseFormat,
       format=nativeAllocation==='default'||(nativeMedia&&video)?viewFormat:baseFormat;
     const sampler=mapSampler(t,levels,controls,anisotropy,filterable);
     if(layered)sampler.addressModeW=wraps.get(wrapR);
@@ -798,7 +804,7 @@ function textureInspector(T,{
     const key=JSON.stringify([width,height,levels,format,viewFormat,storageSampler,t.flipY,premultiplyAlpha,alignment,generate&&!manual,manual,data,...(nativeAllocation==='default'?['native-default',viewDimension,layers]:layered?[viewDimension,layers,reservedMips]:cube?['cube']:video?['video']:[])]);
     return {source:t.source,width,height,levels,layers,cube,volume,array,layered,layerUpdates,viewDimension,video,videoReady,decoded,smallerFrame,nativeMedia:nativeMedia&&video,nativeAllocation,reservedMips,
       native2D:nativeMedia&&!layered&&!cube,native2DData:nativeMedia&&data&&!layered&&!cube,nativeUpload:nativePixels,fixedMap,
-      imagesPending,bytes,format,viewFormat,sampler,key,data,images,uploads,manual,channels,bpc,
+      imagesPending,bytes,format,viewFormat,allocationColorSpace,sampler,key,data,images,uploads,manual,channels,bpc,
       integral,packed,renderable:cubeDefault||renderable,sampleType:integral?kind.sampleType:filterable?'float':'unfilterable-float',
       nativeData:nativeMedia&&data,flipY:t.flipY,premultiplyAlpha,alignment};
   }

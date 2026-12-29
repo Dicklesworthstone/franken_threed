@@ -3623,7 +3623,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       let captured;
       const previousOcclusion = this._occlusionContext;
       const previousDispatcher = this._currentRenderObjectFunction;
-      const bundleDepth = this._nodeCaptureDepth++;
+      const bundleDepth = captureCameras ? this._nodeCaptureDepth++ : 0;
+      let releaseDepth = captureCameras;
       try {
         // Direct default output and clear() output quads leave the source's
         // public selector null, although their GPU destination is a target.
@@ -3700,8 +3701,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             return remaining;
           })()});
         if (captured) this._occlusionContexts.set(captured, this._occlusionContext);
+      } catch (error) {
+        // r186 decrements _callDepth only after rendering. A source TypeError
+        // (e.g. a missing map's UV matrix) leaves the next draw in a new
+        // RenderContext, including its peers. Admission errors still unwind.
+        if (!this._shaderEncodedOutput && error instanceof TypeError) releaseDepth = false;
+        throw error;
       } finally {
-        this._nodeCaptureDepth--;
+        if (releaseDepth) this._nodeCaptureDepth--;
         this._currentRenderObjectFunction = previousDispatcher;
         this._occlusionContext = previousOcclusion;
         if (sceneLifecycle?.begun) {

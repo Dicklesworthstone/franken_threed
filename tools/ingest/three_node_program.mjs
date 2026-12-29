@@ -95,12 +95,12 @@ function inspectLegacyCompileHook(material) {
     fail('HOOK', 'Custom material hook stringification requires the source program cache-key lifecycle');
 }
 const SLOTS = new Set(['colorNode', 'positionNode', 'vertexNode', 'fragmentNode', 'opacityNode', 'alphaTestNode', 'maskNode', 'outputNode', 'mrtNode', 'aoNode', 'depthNode', 'lightsNode', 'geometryNode',
-  'backdropNode', 'backdropAlphaNode']);
+  // NodeMaterial.setupLighting adds an authored emissive term even on Basic.
+  'backdropNode', 'backdropAlphaNode', 'emissiveNode']);
 const SPRITE_SLOTS = new Set(['rotationNode', 'scaleNode']);
 const POINT_SLOTS = new Set(['sizeNode']);
 const DASH_SLOTS = new Set(['offsetNode', 'dashScaleNode', 'dashSizeNode', 'gapSizeNode']);
 const VOLUME_FUNCTION_SLOTS = new Set(['scatteringNode', 'scatteringEmissiveNode']);
-const LIT_SLOTS = new Set(['normalNode', 'emissiveNode']);
 const PHONG_SLOTS = new Set(['shininessNode', 'specularNode']);
 const STANDARD_SLOTS = new Set(['metalnessNode', 'roughnessNode', 'envNode']);
 const PHYSICAL_SLOTS = new Set(['clearcoatNode', 'clearcoatRoughnessNode', 'clearcoatNormalNode',
@@ -111,7 +111,7 @@ const SSS_SLOTS = new Set(['thicknessColorNode', 'thicknessDistortionNode', 'thi
   'thicknessAttenuationNode', 'thicknessPowerNode', 'thicknessScaleNode']);
 const SHADOW_SLOTS = new Set(['castShadowPositionNode', 'castShadowNode', 'maskShadowNode',
   'receivedShadowPositionNode', 'receivedShadowNode']);
-const GRAPH_SLOTS = [...SLOTS, ...SPRITE_SLOTS, ...POINT_SLOTS, ...DASH_SLOTS, ...LIT_SLOTS, ...PHONG_SLOTS, ...STANDARD_SLOTS, ...PHYSICAL_SLOTS, ...SSS_SLOTS, ...SHADOW_SLOTS];
+const GRAPH_SLOTS = [...SLOTS, ...SPRITE_SLOTS, ...POINT_SLOTS, ...DASH_SLOTS, 'normalNode', ...PHONG_SLOTS, ...STANDARD_SLOTS, ...PHYSICAL_SLOTS, ...SSS_SLOTS, ...SHADOW_SLOTS];
 // Match WebGPUUtils: primitive type belongs to the object, not its material.
 const topologyOf = (object, material) => object.isPoints === true ? 'points'
   : object.isLineSegments === true || object.isMesh === true && material.wireframe === true ? 'lines'
@@ -1443,7 +1443,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     trackLoadingTexture(node, cube);
     loadingCubes.set(node._cubeTextureNode.getBase(), cube);
   }
-  function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null, bindingKeys = null, channels = null) {
+  const imagePrototypes = [three.Texture, three.DataTexture, three.CanvasTexture].filter(Boolean).map(Type => Type.prototype);
+  const materialImage = (texture, format) => !renderer._shaderEncodedOutput && !texture.isRenderTargetTexture &&
+    (format === three.RGBAFormat || format === three.RedFormat || format === three.RGFormat) &&
+    imagePrototypes.includes(Object.getPrototypeOf(texture));
+  const nearestSample = texture => texture.minFilter === three.NearestFilter && texture.magFilter === three.NearestFilter;
+  function textureSignature(nodes, references = null, filtering = null, mappings = null, layeredSamplers = null, bindingKeys = null, selections = null) {
     if (!nodes.length) return '[]';
     const aliases = new Map(), checked = new Map(), samples = new Map();
     // One texture can feed dozens of nodes (a PMREM atlas, a shadow depth map).
@@ -1490,8 +1495,15 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         : node.sampler === true && integerTextureType(texture) ? [texture.wrapS, texture.wrapT] : null;
       // An untagged loading texel and its eventual linear atlas both use
       // the same sample instruction without any transfer conversion.
-      const colorSpace = loadingAtlases.has(texture) ? three.LinearSRGBColorSpace : sampling.colorSpace;
-      return [aliases.get(binding), type, texture.format, colorSpace, channels?.[index] ?? texture.channel,
+      let colorSpace = loadingAtlases.has(texture) ? three.LinearSRGBColorSpace : sampling.colorSpace;
+      // The validated R, RG and RGBA float views all return a vec4f from
+      // texture_2d<f32>. Keep the slot's original format in the program key.
+      // The image owner still selects the live storage format and sRGB view.
+      const selection = selections?.[index], format = texture.format;
+      const image = selection?.format !== undefined && type === 'float-color' && materialImage(texture, format);
+      if (image && (colorSpace === three.SRGBColorSpace || colorSpace === three.LinearSRGBColorSpace))
+        colorSpace = three.NoColorSpace;
+      return [aliases.get(binding), type, image ? selection.format : format, colorSpace, selection?.channel ?? texture.channel,
         sampling.isRenderTargetTexture === true, texture.isFramebufferTexture === true, texture.normalized === true, texture.isCubeTexture === true,
         texture.isDataArrayTexture === true, texture.isStorageTexture === true, texture.isArrayTexture === true,
         texture.isCompressedTexture === true, texture.isCompressedArrayTexture === true, texture.isCompressedCubeTexture === true,
@@ -1503,8 +1515,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         texture.isDepthTexture === true, texture.isDepthTexture === true ? texture.compareFunction : null,
         node.isSampleCompare?.() === true, texture.isDepthTexture === true && texture.compareFunction !== null
           ? renderer.hasCompatibility(three.Compatibility.TEXTURE_COMPARE) : null,
-        filtering?.has(sampling) ? filtering.get(sampling) :
-          sampling.minFilter === three.NearestFilter && sampling.magFilter === three.NearestFilter,
+        // A map exchange can change sampler parameters, but only a new
+        // builder can switch between textureLoad and textureSample.
+        filtering && image ? selection.nearest :
+          filtering?.has(sampling) ? filtering.get(sampling) : nearestSample(sampling),
         node.sampler, node.updateMatrix, node.groupNode?.name];
     }));
   }
@@ -1515,7 +1529,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   function materialMapSignature(material, filtering = null, slots = null, channels = null) {
     let maps;
     for (const key of channels?.keys() ?? MATERIAL_MAPS) if (material[key]?.isTexture) (maps ??= []).push(key);
-    const normal = material.normalMapType;
+    // MaterialNode chooses the normal space at setup. For selected built-in
+    // slots the RenderObject key already owns that choice, even on uploads.
+    const normal = channels ? null : material.normalMapType;
     if (!maps) return normal == null ? noMaps : normal === three.TangentSpaceNormalMap ? noTangentMaps :
       JSON.stringify([[], normal, '[]']);
     return JSON.stringify([maps, normal,
@@ -1760,10 +1776,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           fail('TEXTURE', 'Native material map slots require ordinary 2D textures');
         inspectTexture(value);
       }
-      if (key.endsWith('Node') && value != null && !SLOTS.has(key) && !(sprite && SPRITE_SLOTS.has(key)) && !(lit && LIT_SLOTS.has(key)) &&
+      if (key.endsWith('Node') && value != null && !SLOTS.has(key) && !(sprite && SPRITE_SLOTS.has(key)) &&
           !(points && POINT_SLOTS.has(key)) && !(dashed && DASH_SLOTS.has(key)) &&
           !(volume && (key === 'offsetNode' || VOLUME_FUNCTION_SLOTS.has(key))) &&
-          !(key === 'normalNode' && normalPrototypes.includes(prototype)) &&
+          !(key === 'normalNode' && (lit || normalPrototypes.includes(prototype))) &&
           !(phong && PHONG_SLOTS.has(key)) && !(standard && STANDARD_SLOTS.has(key)) &&
           !(key === 'envNode' && basicEnvironmentMaterial(material)) && !(physical && PHYSICAL_SLOTS.has(key)) &&
           !(sss && SSS_SLOTS.has(key)) &&
@@ -1774,7 +1790,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const mrt = inspectThreeMRT(three, renderer, material);
     const sharedSetup = (customGeometrySetup(sourceMaterial) || lazyGeometrySetup(sourceMaterial)) && sharedConstruction(sourceMaterial, material,
       object, context, lights, inspectRendererContext(), true)?.geometrySetup === true;
-    const seen = new Set(), stack = [...GRAPH_SLOTS.map(key => key === 'lightsNode' ? lightsNode : material[key]).filter(Boolean),
+    const seen = new Set(), stack = [...GRAPH_SLOTS.map(key => {
+      const value = key === 'lightsNode' ? lightsNode : material[key];
+      // setupDiffuseColor wraps a numeric threshold in float() itself.
+      return key === 'alphaTestNode' && typeof value === 'number' ? null : value;
+    }).filter(Boolean),
       ...(extension ? Object.values(material).filter(value => value?.isNode === true) : []),
       ...(volume ? [...VOLUME_FUNCTION_SLOTS].map(key => material[key]).filter(node => typeof node === 'function' && node.isNode === true) : []),
       ...authoredNodes,
@@ -2187,10 +2207,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         namedAttributeId(geometry.attributes[name]) !== namedAttributeId(attribute)))) return;
     initial.retired = true;
   }
-  function requireSelectedMap(material) {
+  function requireSelectedMap(material, slot = 'map') {
     // TextureNode.update still needs the live UV matrix when a material
     // drops its map without invalidating the shader that selected it.
-    if (material.map == null) throw new TypeError('Cannot update the UV matrix of a missing material map');
+    if (material[slot] == null) throw new TypeError('Cannot update the UV matrix of a missing material map');
   }
   function fixedVertexProgram(material, object, context) {
     live();
@@ -2393,11 +2413,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     'normalMapType', 'combine', 'precision', 'colorWrite', 'stencilWrite']);
   // RenderObjects.get does not re-enumerate a material on a retained draw.
   // For plain lit NodeMaterials the shared builder already proved there are
-  // no authored nodes, maps or resource aliases. Check those slots and the
-  // remaining render state directly. Uniform values still come from NodeFrame.
+  // no authored nodes or resource aliases. A direct color map also has a
+  // texture node below that checks its live image. Uniforms come from NodeFrame.
   const plainLitMaps = ['map', 'gradientMap', 'lightMap', 'aoMap', 'emissiveMap', 'bumpMap', 'normalMap',
     'specularMap', 'displacementMap', 'alphaMap'];
-  const plainLitFields = [...SLOTS, ...LIT_SLOTS, ...SHADOW_SLOTS, ...PHONG_SLOTS, 'envNode', 'contextNode',
+  const plainLitFields = [...SLOTS, 'normalNode', ...SHADOW_SLOTS, ...PHONG_SLOTS, 'envNode', 'contextNode',
     'isShadowPassMaterial', 'toneMapped', 'dithering', 'forceSinglePass',
     'polygonOffset', 'clipIntersection', 'clipShadows', 'clippingPlanes', ...RETAINED_ENUMS];
   const ordinaryPBRNode = prototype => prototype === three.MeshStandardNodeMaterial.prototype ||
@@ -2469,8 +2489,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           (shared.noResourceAliases || shared.materialProfile) && plainLitPrototypes.includes(shared.preparedPrototype))) {
       token.put(shared.preparedPrototype);
       for (const key of plainLitMaps) {
-        const map = material[key];
-        token.put(map != null && !deferredMap(entry, key, map) ? map : null);
+        const map = material[key], slot = entry.sampledSlots?.get(key);
+        if (slot && entry.sampledMapNodes.get(slot) !== map) token.checkSlots = true;
+        token.put(slot ?? (map != null && !deferredMap(entry, key, map) ? map : null));
       }
       for (const key of plainLitFields) token.put(material[key]);
       if (shared.preparedPrototype === three.MeshPhysicalNodeMaterial.prototype) {
@@ -2514,6 +2535,13 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           token.put(input.getCacheKey());
         }
       }
+    }
+    // A single binding can represent multiple material slots. A change to
+    // any one of them must reach retainMaterialMaps before the next draw.
+    if (entry.selectedMaps?.size > 1) for (const key of entry.selectedMaps.keys()) {
+      const map = material[key];
+      token.put(map);
+      token.put(map?.uuid);
     }
     for (const node of entry.textureNodes) {
       const texture = textureValue(node, entry.textureReferences);
@@ -2560,7 +2588,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Uploads and sampler changes can reuse the graph, but still validate the
     // current image, layout and aliases before accepting this retained draw.
     if ((entry.layeredSamplers || token.checkMaps) && textureSignature(entry.textureNodes, entry.textureReferences,
-        state.textureFiltering, null, entry.layeredSamplers) !== entry.textureSignature) return null;
+        state.textureFiltering, null, entry.layeredSamplers, null, state.nodeChannels) !== entry.textureSignature) return null;
     if (token.checkMaps) trackSampledMaps(entry, state);
     if (recheckShadow) record.token[0] = material.version;
     return entry;
@@ -2584,19 +2612,22 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         renderer.getOutputRenderTarget?.()?.multiview ||
         (renderer._currentSourceMaterial ?? null) !== record.entry.sourceMaterial) return false;
     const prototype = Object.getPrototypeOf(material);
-    const colorMap = record.entry.selectedMaps?.size === 1 && record.entry.sampledSlots?.has('map') &&
-      sourceMapPrototypes.has(prototype);
-    if (colorMap || ordinaryPBRNode(prototype) ||
+    const pbr = ordinaryPBRNode(prototype), selected = record.entry.selectedMaps;
+    const mapped = selected?.size && (pbr || sourceMapPrototypes.has(prototype));
+    if (mapped || pbr ||
         context.sampledFromFixed?.get(material) && plainLitPrototypes.includes(prototype)) {
-      // A single sampled color map has no other slot to alias. Its live
-      // layout and uploads stay in the texture-node part of retainedToken,
-      // as does the DFG table for map-free PBR draws.
       if (record.entry.sourceMaterial || record.entry.pmremNodes.length ||
           context.scenePMREM !== null || material.envMap != null || material.contextNode != null ||
           material.transmission > 0 || GRAPH_SLOTS.some(key => material[key] != null)) return false;
       for (const key of MATERIAL_MAPS) {
-        if (colorMap && key === 'map') continue;
+        // A lone color sampler has no alias to track. For other direct
+        // slots keep both the selected and current images in the 2D family.
+        if (mapped && selected.size === 1 && key === 'map' && record.entry.sampledSlots?.has(key)) continue;
         const value = material[key];
+        if (mapped && selected.has(key)) {
+          if (selected.get(key).format === undefined || !value?.isTexture || !materialImage(value, value.format)) return false;
+          continue;
+        }
         if (value != null && !deferredMap(record.entry, key, value)) return false;
       }
       return !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material);
@@ -2674,8 +2705,13 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         }
       }
       const prepared = inspect(material, object, context);
+      // Removing the last sampled slot can leave a plain material with no
+      // reason to start sharing. Keep its existing RenderObject profile so
+      // an unmarked re-add still sees the shader built without the map.
+      const keepSelection = record?.entry?.selectedMaps?.size > 0 && material.contextNode == null &&
+        !GRAPH_SLOTS.some(key => material[key] != null);
       if (!sharedConstruction(material, prepared, object, context, sourceLights(prepared, context),
-          inspectRendererContext(), true)) {
+          inspectRendererContext(), true, false, keepSelection)) {
         // A new authored graph (e.g. a UV context) can now require its own
         // builder. Retire only this draw's previous shared reference.
         record?.dispose();
@@ -2996,7 +3032,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const overrideDraw = material.isShadowPassMaterial === true || context.scene?.overrideMaterial === material;
     const splitDraw = context.sidePass === true && !context.compilation && material.transparent &&
       !construction && !extension && !(material instanceof three.NodeMaterial) && !hasThreeCustomProgramCacheKey(three, material);
-    const keyedMaterial = overrideDraw ? preparedMaterial : splitDraw ? material : null;
+    // A literal threshold is baked into WGSL. RenderObject still encodes
+    // numeric material values other than side by zero/nonzero on invalidation.
+    const numericAlphaTest = typeof materialDataProperty(preparedMaterial, 'alphaTestNode') === 'number';
+    const keyedMaterial = overrideDraw || numericAlphaTest ? preparedMaterial : splitDraw ? material : null;
     const sourceKeyRetained = keyedMaterial && !retainedPrecision && morphSignature === null && !previous?.sharedBuilder &&
       previousState?.sourceMaterialKey != null && previousState.materialVersion !== preparedMaterial.version &&
       sourceMaterialKey(keyedMaterial, object) === previousState.sourceMaterialKey;
@@ -3031,14 +3070,16 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       {...context, lightingEnabled: previousState.lightingEnabled}, previousState.lights, environment,
       instanceSignature, skinSignature, morphSignature, fogKey, clippingKey).graph : key.graph;
     const sameKey = previous?.key.graph === selectedGraph && (previous.key.version === key.version ||
-      colorNode?.isUniformNode && previousState.colorNode === colorNode && !preparedMaterial.lightsNode &&
+      colorNode?.isUniformNode && !numericAlphaTest && !previousState.numericAlphaTest &&
+      previousState.colorNode === colorNode && !preparedMaterial.lightsNode &&
       !previous.pmremNodes.length && !previousState.shadowGraphs.roots.size && !previousState.shadowGraphs.replacements.size);
     const normalizeGraph = filtering || side !== preparedMaterial.side || retainedPrecision || retainedAttributeLayout;
     const reusable = sameScene && (sameKey || previous && previous.key.version === version && previous.key.graph ===
       (normalizeGraph ? keyOf(preparedMaterial, object, context, lights, environment,
         instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, version, contextKey, retainedAttributeLayout).graph : key.graph));
     if (reusable && !previous.sharedBuilder && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
-        textureSignature(previous.textureNodes, previous.textureReferences, filtering, null, previous.layeredSamplers) === previous.textureSignature &&
+        textureSignature(previous.textureNodes, previous.textureReferences, filtering, null,
+          previous.layeredSamplers, null, previousState.nodeChannels) === previous.textureSignature &&
         storageSignature(previous.storageNodes) === previous.storageSignature &&
         uniformSignature(previous.uniformNodes, previous.builder, object, previous.skinUniforms) === previous.uniformSignature &&
         attributeSignature(previous.attributeNodes, object) === previous.attributeSignature) {
@@ -3226,7 +3267,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       lightKey = lightingSignature(currentPrepared, lights);
     else if (lightingSignature(currentPrepared, sourceLights(currentPrepared, context, forceSceneLights)) !== lightKey)
       fail('CHANGED', 'Native light selection or registration changed during source graph construction');
-    const pmremNodes = [...builder.nodes].filter(node => node.constructor === three.PMREMNode);
+    // The shader and its internal arithmetic belong to the shared builder.
+    // Only an already admitted plain uniform graph can narrow this walk.
+    const inputs = !construction?.materialProfile && sharedBuilder?.noResourceAliases &&
+      sharedBuilder.nodeCount === builder.nodes.size ? sharedBuilder.liveInputs : null;
+    const inspectNodes = inputs ?? builder.nodes;
+    const pmremNodes = inputs ? [] : [...builder.nodes].filter(node => node.constructor === three.PMREMNode);
     // A reused builder has not run setup again. Only preparePMREM may
     // acknowledge a newer version of a previously generated source.
     for (const node of pmremNodes) rememberPMREM(node);
@@ -3252,7 +3298,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const bindings = sharedBuilder ? cloneThreeNodeBuilderBindings(builder) : builder.getBindings();
     const boundTextures = new Set(bindings.flatMap(group => group.bindings)
       .filter(binding => binding.textureNode?.isTextureNode).map(binding => binding.textureNode.value));
-    const analyticLightNodes = [...builder.nodes].filter(node => checkAnalyticLight(node, lights));
+    const analyticLightNodes = [...inspectNodes].filter(node => checkAnalyticLight(node, lights));
     const shadowGraphs = captureShadowGraphs(analyticLightNodes);
     // Explicit contributors and AO/GI hooks share the retained source context.
     // Their generated graphs still pass every ordinary node/resource check.
@@ -3260,7 +3306,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // AO/GI setup can replace the material's lights before the builder
     // selects them. Keep a context wrapper only for its own selected graph.
     const lightingRoot = authored && authored === authoredState?.lightsNode ? authoredState.root : lightsNode;
-    for (const node of builder.nodes) if (Object.getPrototypeOf(node) === three.LightingContextNode.prototype && node.node === lightingRoot) {
+    for (const node of inspectNodes) if (Object.getPrototypeOf(node) === three.LightingContextNode.prototype && node.node === lightingRoot) {
       for (const lighting of node.materialLightings) {
         if (typeof builder.context.getAO === 'function' && Object.getPrototypeOf(lighting) === three.AONode.prototype &&
             lighting.aoNode === three.TSL.ambientOcclusion ||
@@ -3268,7 +3314,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           contextLightings.add(lighting);
       }
     }
-    for (const node of builder.nodes) {
+    for (const node of inspectNodes) {
       if (!graphicsNode(node)) continue;
       checkNode(node, lightsNode, lights, environmentNode, boundTextures, preparedMaterial, contextLightings, shadowGraphs,
         sharedBuilder?.geometrySetup === true, builder);
@@ -3291,7 +3337,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (bindings.length > Math.min(maxBindGroups, renderer._device?.limits?.maxBindGroups ?? 4))
       fail('LIMIT', 'Native node graph exceeds its bind group budget');
     const preparedPrototype = materialPrototype(preparedMaterial);
-    let uniformBytes = 0, uniformCount = 0, sampledLayers = null, sampledMapNodes = null;
+    let uniformBytes = 0, uniformCount = 0, sampledLayers = null, sampledMapNodes = null, mapLoads = null;
     const alignment = renderer._device?.limits?.minUniformBufferOffsetAlignment ?? 256;
     if (!Number.isSafeInteger(alignment) || alignment < 1 || !Number.isInteger(Math.log2(alignment)))
       fail('LIMIT', 'Native uniform offsets require a valid device alignment');
@@ -3354,12 +3400,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
           (sampledLayers ??= new Set()).add(binding.textureNode.value);
         if (textureLayout.viewDimension === '2d' && textureLayout.sampleType === 'float') {
           const map = binding.textureNode.value;
-          // Nearest-filtered color maps use textureLoad without a sampler,
-          // but their material reference still follows compatible exchanges.
-          const colorLoad = sampled && plainMapPrototypes.includes(preparedPrototype) && map === preparedMaterial.map &&
-            map.minFilter === three.NearestFilter && map.magFilter === three.NearestFilter;
-          if ((!sampled || colorLoad) && !map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture)
-            (sampledMapNodes ??= new Map()).set(binding.textureNode, map);
+          if (!map.isRenderTargetTexture && !map.isFramebufferTexture && !map.isStorageTexture && !map.isExternalTexture) {
+            if (!sampled || plainMapPrototypes.includes(preparedPrototype) && map === preparedMaterial.map && nearestSample(map))
+              (sampledMapNodes ??= new Map()).set(binding.textureNode, map);
+            else if (sharedBuilder?.materialProfile && nearestSample(map))
+              (mapLoads ??= []).push(binding.textureNode);
+          }
         }
         if (!sampled && integerTextureType(binding.textureNode.value))
           fail('BINDING', 'Native integer texel loads must not acquire a sampler binding');
@@ -3437,7 +3483,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // A shared source builder retains its compiled binding layout. After a
     // full walk proved an ordinary builder has no resource aliases, there is
     // nothing to resolve again for another mesh with only scalar/vector/matrix
-    // groups. Keep checking the actual bindings and nodes above on every use.
+    // groups. Keep checking the actual bindings and live inputs on every use.
     const uniformGroupsOnly = sharedBuilder && !sharedBuilder.materialProfile && !construction.materialProfile &&
       !generated.length && bindings.every(group => group.bindings.every(binding =>
         binding.isNodeUniformsGroup === true && !binding.isNodeUniformBuffer));
@@ -3477,14 +3523,25 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       (plainBuilder || !hasThreeCustomProgramCacheKey(three, material) && material.contextNode == null &&
         !GRAPH_SLOTS.some(key => material[key] != null));
     const selectedMaps = ordinarySelection || sharedBuilder?.materialProfile && !extension && sampledBuiltin(material, context);
+    // Only references in the constructed graph update UVs. An unused slot
+    // can even alias a sampled image, so texture identity is insufficient.
+    const referencedMaps = ordinarySelection && textureReferences.size ? new Set() : null;
+    if (referencedMaps) for (const ref of textureReferences.values()) {
+      if (ref.material === material && ref.properties.length === 1) referencedMaps.add(ref.properties[0]);
+    }
     const maps = !plainBuilder && (selectedMaps || sharedBuilder?.materialProfile) &&
-      [...MATERIAL_MAPS].filter(key => (selectedMaps ? setupMaterial : material)[key]?.isTexture);
+      [...MATERIAL_MAPS].filter(key => (!ordinarySelection || referencedMaps?.has(key)) &&
+        (selectedMaps ? setupMaterial : material)[key]?.isTexture);
     // A sampled draw can enter the native owner with a fixed program
     // that predates its map. r186 keeps that slot selection and the UVs from
     // setup until the builder key changes. Still validate live sample types,
     // formats, aliases and every separately authored node.
     const mapChannels = !selectedMaps ? null : maps?.length
-      ? new Map(maps.map(key => [key, setupMaterial[key].channel])) : emptyMapChannels;
+      ? new Map(maps.map(key => {
+        const texture = setupMaterial[key];
+        const channel = texture.channel, format = texture.format;
+        return [key, materialImage(texture, format) ? {channel, format, nearest: nearestSample(texture)} : {channel}];
+      })) : emptyMapChannels;
     const nodeChannels = mapChannels?.size ? textureNodes.map(node => {
       const ref = textureReferences.get(node.getBase());
       if (ref?.material === material && ref.properties.length === 1) return mapChannels.get(ref.properties[0]);
@@ -3497,7 +3554,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       const ref = textureReferences.get(node.getBase());
       if (ref?.material === material && ref.properties.length === 1) return mapSlots.get(ref.properties[0]);
     });
-    const signature = textureSignature(textureNodes, textureReferences, null, null, layeredSamplers, bindingKeys);
+    const signature = textureSignature(textureNodes, textureReferences, null, null, layeredSamplers, bindingKeys, nodeChannels);
     // Cube mappings only choose generated UV arithmetic. A shared source
     // builder retains that arithmetic until its actual cache key changes;
     // compatible texture bindings and uniform values continue to update.
@@ -3507,7 +3564,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const textureFiltering = new WeakMap();
     for (const texture of [...textureNodes.map(node => textureValue(node, textureReferences)),
       ...[...MATERIAL_MAPS].map(key => material[key])]) if (texture?.isTexture === true)
-      textureFiltering.set(texture, texture.minFilter === three.NearestFilter && texture.magFilter === three.NearestFilter);
+      textureFiltering.set(texture, nearestSample(texture));
     const storageNodes = [...graphNodes].filter(node => node.isStorageBufferNode);
     const storageKey = storageSignature(storageNodes);
     const uniformNodes = [...graphNodes].filter(nativeUniformBuffer), uniformKey = uniformSignature(uniformNodes, builder, object, skinUniforms);
@@ -3543,7 +3600,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       integerTextures: textureNodes.some(node => integerTextureType(node.value)),
       storageTextures: textureNodes.some(node => node.isStorageTextureNode),
       textureNodes, textureReferences, textureFiltering, textureMappings, layeredSamplers, materialVersion: material.version,
-      sourceMaterialKey: constructionMaterialKey,
+      sourceMaterialKey: constructionMaterialKey, numericAlphaTest,
       sourceGeometryLayout: constructionGeometryLayout, sourceNamedAttributes: constructionGeometryLayout === null ? null : named,
       materialSide: preparedMaterial.side, sidePass: context.sidePass === true,
       perspective: context.camera?.isPerspectiveCamera === true,
@@ -3560,6 +3617,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // instead of rebuilding that constructor and repeating onInit next frame.
     if (geometryKey !== null) key = keyOf(preparedMaterial, object, context, lights, environment,
       instanceSignature, skinSignature, morphSignature, fogKey, clippingKey);
+    // Nearest loads have no sampler and a shared builder can still hold
+    // another mesh's image. Resolve only the direct slots selected above.
+    if (ordinarySelection && mapLoads) for (const node of mapLoads) {
+      const ref = textureReferences.get(node.getBase());
+      if (ref?.material !== material || ref.properties.length !== 1) continue;
+      const key = ref.properties[0];
+      if (mapChannels.get(key)?.nearest) (sampledMapNodes ??= new Map()).set(node, material[key]);
+    }
     // MaterialColor and other built-in nodes read a live material property.
     // Track only direct references known to feed a sampled 2D binding.
     let sampledSlots = null;
@@ -3597,6 +3662,15 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (sharedBuilder) {
       sharedBuilder.noResourceAliases = uniformGroupsOnly && !textureReferences.size && !textureNodes.length &&
         !storageNodes.length && !uniformNodes.length && !attributeNodes.length;
+      if (!inputs && sharedBuilder.noResourceAliases && !pmremNodes.length && plainLitPrototypes.includes(preparedPrototype)) {
+        // Preserve source order for all update phases and light admission.
+        // Bindings, vertex inputs and uniform packets remain per mesh.
+        const updates = new Set([...builder.updateBeforeNodes, ...builder.updateNodes, ...builder.updateAfterNodes]);
+        sharedBuilder.liveInputs = [...builder.nodes].filter(node => updates.has(node) ||
+          node.isUniformNode || node.isReferenceNode || node.isLightingNode || node.isLightsNode ||
+          node.isLightingContextNode || node.light?.isLight);
+        sharedBuilder.nodeCount = builder.nodes.size;
+      }
       sharedBuilder.references++;
       sharedBuilders.set(sharedBuilder.key, sharedBuilder);
     }
@@ -3889,10 +3963,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     for (const [node, light] of state.shadowGraphs.replacements) inspectThreeNativeShadowGraph(three, node, light);
   }
   function checkMaterialMaps(state) {
-    if (state.mapChannels?.has('map')) requireSelectedMap(state.material);
     const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
-    if (materialMapSignature(state.material, filtering, null, state.mapChannels) !== state.materialMapSignature)
+    if (materialMapSignature(state.material, filtering, null, state.mapChannels) !== state.materialMapSignature) {
+      if (state.mapChannels) for (const key of state.mapChannels.keys()) requireSelectedMap(state.material, key);
       fail('CHANGED', 'Native material map slots, layout, normal mode or aliases changed; compile the graph again');
+    }
   }
   // The compiled layout fixes the kinds of bindings. Their values still
   // follow node updates, and even unbound graph nodes need alias checks.

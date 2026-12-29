@@ -259,7 +259,9 @@ for (const custom of [false, true]) test(custom
   assert.ok(walks > beforeRebuild);
 });
 
-test('dynamic Toon bundles validate both sides of the live update without repeating an empty before phase', t => {
+for (const rerecord of [false, true])
+test(rerecord ? 're-recorded Toon bundles still validate lighting context changes during replay' :
+  'dynamic Toon bundles validate both sides of the live update without repeating an empty before phase', t => {
   const f = fixture(t), frame = f.renderer._nodes.nodeFrame;
   f.scene.add(new T.DirectionalLight());
   const objects = [0xff0000, 0x00ff00].map(color => f.mesh(new T.MeshToonNodeMaterial({color})));
@@ -273,6 +275,10 @@ test('dynamic Toon bundles validate both sides of the live update without repeat
   for (let i = 0; i < live.length; i++) assert.notDeepEqual(uniform(live[i], 'object'), uniform(cold[i], 'object'));
   const dynamicReads = reads;
 
+  if (rerecord) {
+    f.group.needsUpdate = true;
+    assert.deepEqual(f.capture().draws.map(draw => draw.binding.retained), [true, true]);
+  }
   objects[1].rotation.y += .25; // Force a FULL update on the second draw.
   const update = frame.updateNode;
   let changed = false;
@@ -314,7 +320,9 @@ test('full bundle draws share plain material checks but read again after node up
   assert.throws(() => f.capture(), /Native backdrop or alpha graph changed/);
 });
 
-test('warm Toon draws reuse empty and single-light keys while checking live light changes', t => {
+for (const rerecord of [false, true])
+test(rerecord ? 're-recorded Toon bundles still validate shadow changes during replay' :
+  'warm Toon draws reuse empty and single-light keys while checking live light changes', t => {
   const f = fixture(t), frame = f.renderer._nodes.nodeFrame, light = new T.DirectionalLight();
   f.scene.add(light);
   const mesh = f.mesh(new T.MeshToonNodeMaterial()), cold = f.capture().draws[0];
@@ -337,6 +345,10 @@ test('warm Toon draws reuse empty and single-light keys while checking live ligh
   assert.notDeepEqual(uniform(live, 'render'), uniform(cold, 'render'));
   assert.deepEqual(repeated, []);
 
+  if (rerecord) {
+    f.group.needsUpdate = true;
+    assert.equal(f.capture().draws[0].binding.retained, true);
+  }
   mesh.rotation.y += .25;
   const update = frame.updateNode;
   frame.updateNode = function(node) {

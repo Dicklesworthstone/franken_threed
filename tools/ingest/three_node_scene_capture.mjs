@@ -1727,7 +1727,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       updateContext.sceneEnvironment = draw.binding.sceneEnvironment;
       updateContext.lights = draw.binding.lights || frameContext.lights;
       updateContext.clippingContext = draw.binding.clippingContext;
-      updateContext.retained = draw.binding.retained === true;
+      // A replay skips compile(). A hit while recording the bundle says
+      // nothing about inputs changed during this frame's FULL refresh.
+      updateContext.retained = !draw.bundleWarm && draw.binding.retained === true;
       if (draw.nodeBundle) {
         updateContext.bundle = draw.binding.bundle;
         updateContext.bundleToken = draw.binding.bundleToken;

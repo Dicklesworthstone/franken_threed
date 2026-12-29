@@ -742,7 +742,7 @@ export const dispose=()=>renderer.dispose();
 });
 
 test("the pinned Inspector and its caller share the init-aware constructor in the emitted application", async () => {
-  for (const name of ['performance_renderbundle', 'materials_lightmap', 'compute_particles_fluid', 'skinning_instancing_individual']) {
+  for (const name of ['performance_renderbundle', 'materials_lightmap', 'compute_particles_fluid', 'skinning_instancing_individual', 'instance_uniform']) {
     const out = fs.mkdtempSync(path.join(tmpdir(), 'f3d-inspector-route-'));
     const entry = path.resolve(upstreamBuild, '../examples/webgpu_' + name + '.html');
     const bundled = name === 'performance_renderbundle';
@@ -765,6 +765,29 @@ test("the pinned Inspector and its caller share the init-aware constructor in th
     if (name === 'compute_particles_fluid') {
       assert.ok(result.emittedFiles.includes('textures/equirectangular/royal_esplanade_2k.hdr.jpg'));
     }
+  }
+});
+
+for (const [example, ...addons] of [
+  ['instance_uniform', 'TeapotGeometry'],
+  ['lights_spotlight', 'PLYLoader'],
+  ['parallax_uv', 'HDRLoader'],
+  ['cubemap_mix', 'HDRCubeTextureLoader', 'HDRLoader'],
+]) test(`Inspector accepts pinned ${addons[0]} only with its shared Three instance and a closed renderer`, async () => {
+  const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
+  const graph = await buildModuleGraph(file);
+  const {entry, contract} = inspectorRendererContract(graph);
+  const html = await fs.promises.readFile(file, 'utf8');
+  const source = /<script type="module">([\s\S]*?)<\/script>/.exec(html)[1];
+  const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
+  assert.equal(opaque(''), false);
+  assert.equal(opaque('plugin(renderer.domElement)'), true);
+  for (const addon of addons) {
+    const mod = Object.values(graph.modules).find(m => m.id.endsWith('/' + addon + '.js'));
+    const changed = patch => inspectorRendererContract({...graph, modules: {...graph.modules, [mod.id]: {...mod, ...patch}}});
+    assert.equal(changed({content_hash: 'modified'}), null);
+    for (const edge of mod.static_imports)
+      assert.equal(changed({static_imports: mod.static_imports.map(e => e === edge ? {...e, resolved_id: entry.id} : e)}), null);
   }
 });
 

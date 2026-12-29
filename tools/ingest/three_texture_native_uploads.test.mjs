@@ -151,11 +151,16 @@ test('native compressed RGBA mips also ignore unpack padding and use the source 
   assert.equal(pool.binding(texture).sampler.maxAnisotropy, 1); assert.equal(pool.binding(texture).sampler.lodMaxClamp, 32);
 });
 
-test('native ImageBitmap copies preserve source orientation and alpha flags without owning the image', t => {
+function bitmapHost(t) {
   const previous = Object.getOwnPropertyDescriptor(globalThis, 'ImageBitmap');
   class Bitmap { constructor() { this.width = this.height = 2; } close() { assert.fail('caller bitmap must remain open'); } }
   Object.defineProperty(globalThis, 'ImageBitmap', {value: Bitmap, configurable: true});
   t.after(() => { if (previous) Object.defineProperty(globalThis, 'ImageBitmap', previous); else delete globalThis.ImageBitmap; });
+  return Bitmap;
+}
+
+test('native ImageBitmap copies preserve source orientation and alpha flags without owning the image', t => {
+  const Bitmap = bitmapHost(t);
   const {gpu, pool} = nativePool(t), copies = [];
   gpu.queue.copyExternalImageToTexture = (input, output, size) => copies.push({input, output, size});
   for (const flipY of [false, true]) for (const premultiplyAlpha of [false, true]) {
@@ -167,6 +172,38 @@ test('native ImageBitmap copies preserve source orientation and alpha flags with
     assert.equal(actual.output.premultipliedAlpha, expected.output.premultipliedAlpha);
     assert.equal(texture.image, bitmap);
   }
+});
+
+for (const preload of [false, true])
+test(`native ${preload ? 'initTexture' : 'scene'} bitmaps upload once per version without retaining a CPU snapshot`, t => {
+  const Bitmap = bitmapHost(t), gpu = device(), copies = [];
+  gpu.queue.copyExternalImageToTexture = ({source}) => copies.push(source);
+  const owner = createThreeComputeTextures({storage: {}, maxSnapshotBytes: 1,
+    poolFactory: options => createGpuThreeTextures(gpu, {three: T, nativeMedia: true, ...options})});
+  t.after(() => owner.dispose());
+  const bitmap = new Bitmap(), texture = new T.Texture(bitmap);
+  Object.assign(texture, {generateMipmaps: false, minFilter: T.LinearFilter, needsUpdate: true});
+  const binding = {texture, isSampledTexture: true};
+  const read = () => {
+    const lease = owner.captureBinding(binding, {preload, sceneRead: !preload});
+    if (preload) owner.withDispatch([lease], () => owner.resolve(lease), {preload});
+    return lease;
+  };
+  assert.throws(() => owner.captureBinding(binding), /maxSnapshotBytes/, 'queued compute still needs private pixels');
+  const first = read();
+  assert.equal(copies[0], bitmap, 'the queue copy precedes return to the application');
+  bitmap.width = bitmap.height = 0; // ImageBitmap.close()
+  const warm = read();
+  assert.equal(owner.resolve(warm), owner.resolve(first));
+  texture.image = new Bitmap();
+  texture.needsUpdate = true;
+  const next = read();
+  assert.equal(copies.length, 2);
+  assert.equal(copies[1], texture.image);
+  assert.notEqual(owner.resolve(next), owner.resolve(first));
+  assert.equal(owner.diagnostics.snapshotBytes, 0);
+  for (const lease of [first, warm, next]) owner.release(lease);
+  texture.dispose();
 });
 
 test('warm draws leave the texture pool alone and a late rejected upload restores the previous version', t => {

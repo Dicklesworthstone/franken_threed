@@ -6,7 +6,7 @@
  * no source arrays are replaced, and no retained renderer submits GPU work.
  * Partial rows/layers compose a complete immutable image from the preceding
  * captured source version (or zero-initialized storage), not unmarked CPU edits.
- * ImageData/ImageBitmap inputs use synchronous structured-clone snapshots.
+ * Deferred ImageData/ImageBitmap reads use synchronous structured-clone snapshots.
  * Mutable images/canvases start immutable ImageBitmap capture synchronously
  * unless initTexture or a scene upload hook requires a direct copy before return.
  * Only private images are retired; application images are never transferred.
@@ -194,7 +194,8 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       input.mipmaps = t.mipmaps;
     }
     const mediaExtent = previous?.alive && previous.nativeAllocation !== 'default' ? previous : undefined;
-    const shape = sourcePool().inspect(input, {initialize, mediaExtent});
+    const shape = sourcePool().inspect(input, {initialize, mediaExtent,
+      residentColorSpace: accepted?.alive ? accepted.allocationColorSpace : undefined});
     if (t.isVideoTexture === true && shape.nativeMedia !== true) fail('SOURCE', 'Queued media requires the native WebGPU upload profile');
     if (!shape.data && !shape.nativeMedia && !shape.nativeAllocation && (!Array.isArray(shape.images) || !shape.images.length || !shape.images.every(isThreeSampledImage)))
       fail('SOURCE', 'Compute image inputs require ImageData, ImageBitmap, HTML images or canvases');
@@ -441,10 +442,12 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     };
     original.addEventListener('dispose', listener); watches.set(original, listener);
   }
-  function privateDescriptor(original) {
+  function privateDescriptor(original, allocationColorSpace) {
     // No Texture.clone()/Source constructors: those advance public UUID/ID
     // state. Private listener and upload state never aliases the application.
     const descriptors = Object.getOwnPropertyDescriptors(original);
+    if (allocationColorSpace !== undefined)
+      descriptors.colorSpace = {value: allocationColorSpace, writable: true, enumerable: true, configurable: true};
     for (const key of ['source', 'image', 'mipmaps', 'updateRanges', 'layerUpdates', '_listeners', 'onUpdate']) delete descriptors[key];
     const texture = Object.create(Object.getPrototypeOf(original), descriptors);
     if (nativeTargetDescriptors.has(original) || isDetachedColor(original)) nativeTargetDescriptors.add(texture);
@@ -477,7 +480,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     // Queued scene draws can resolve after the application replaces the image.
     const infoSize = captureHook && info?.memoryMap && !info.memoryMap.has(original)
       ? info._getTextureMemorySize(original) : undefined;
-    const texture = privateDescriptor(original);
+    const texture = privateDescriptor(original, shape.allocationColorSpace);
     const updates = updatePlan(original, shape, seeded), imageAtCapture = original.image;
     const rangesAtCapture = shape.nativeUpload ? null : original.updateRanges;
     const rangeValues = (rangesAtCapture ?? []).map(r => ({ref: r, start: r.start, count: r.count}));
@@ -586,13 +589,14 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
       function copyImage(image) {
         if (!image) return image;
         if (images.has(image)) return images.get(image);
-        if (mutableImage(image)) {
+        const directImage = captureHook && shape.nativeUpload && shape.native2D && !shape.manual &&
+          (instance(image, 'HTMLImageElement') || instance(image, 'ImageBitmap'));
+        if (directImage || mutableImage(image)) {
           const width = image.naturalWidth ?? image.width, height = image.naturalHeight ?? image.height;
-          const htmlImage = instance(image, 'HTMLImageElement');
-          if (shape.nativeUpload && (preload || callback || sceneRead && htmlImage && shape.native2D && !shape.manual)) {
-            // An HTML image and a bitmap decoded from it can produce different
-            // texels. Use r186's direct queue copy while the source is live.
-            // Keep each authored chain together when staging it asynchronously.
+          if (directImage || shape.nativeUpload && (preload || callback)) {
+            // Copy the original image before initTexture or render returns. Only its
+            // frozen extent and GPU residency survive a subsequent bitmap.close().
+            // Keep authored chains together when staging them asynchronously.
             const captured = {width, height};
             imageSnapshots.set(captured, image); images.set(image, captured);
             (borrowedImages ??= []).push(captured);
@@ -612,6 +616,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
           // The private self-map admits immutable dimensions during metadata
           // capture. The pool refuses allocation until the bitmap replaces it.
           imageSnapshots.set(captured, captured);
+          const htmlImage = instance(image, 'HTMLImageElement');
           const pending = Promise.resolve(globalThis.createImageBitmap(image,
             {premultiplyAlpha: htmlImage ? 'none' : 'default', colorSpaceConversion: 'default'})).then(bitmap => {
             if (!instance(bitmap, 'ImageBitmap') || bitmap.width !== width || bitmap.height !== height) {
@@ -743,6 +748,7 @@ export function createThreeComputeTextures({storage, poolFactory, targetFactory 
     return record = {original, texture, key: shape.key, source, version, sourceVersion, nativeArray, nativeMedia: shape.nativeMedia === true,
       nativeAllocation: shape.nativeAllocation, nativeUpload: shape.nativeUpload === true, width: shape.width, height: shape.height,
       layers: shape.layers, levels: shape.levels, viewDimension: shape.viewDimension, format: shape.format,
+      allocationColorSpace: shape.allocationColorSpace,
       cube: shape.cube, layered: shape.layered,
       partialRanges: updates && rangeValues.length ? rangeValues.map(({start, count}) => ({start, count})) : null,
       partialLayers: updates && layerValues.length ? layerValues : null,

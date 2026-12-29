@@ -257,7 +257,12 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     }
     if(candidate.direct)witness(candidate.group,'ArrayExpression');
     if(candidate.boundField!==null)witness(candidate.bound,'ObjectExpression');
-    const metadata={boundField:candidate.boundField,childrenBound:candidate.childrenBound===true,path:candidate.path,operations:candidate.operations,scales:candidate.scales,scaleBinding:candidate.scale};
+    const restart=node.type==='ForStatement';
+    const limit=restart && node.init.declarations[1]?.init;
+    const saved=limit?localName('length_'+serial):null;
+    const metadata={boundField:candidate.boundField,childrenBound:candidate.childrenBound===true && !limit,
+      path:candidate.path,operations:candidate.operations,scales:candidate.scales,scaleBinding:candidate.scale};
+    if(limit)metadata.cachedLength=true;
     if(candidate.direct)metadata.direct=true;
     if(node.type==='ForOfStatement')metadata.iterate=true;
     if(candidate.constants)metadata.constants=candidate.constants;
@@ -267,7 +272,6 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     // post-publication exception can never replay source effects.
     const resume=localName('resume_'+serial);
     const cursor=localName('cursor_'+serial);
-    const restart=node.type==='ForStatement' && node.init.declarations.length===1;
     let fallback;
     if(node.type==='ForOfStatement'){
       // Only a witnessed dense prefix under the built-in iterator can have
@@ -280,15 +284,20 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
       const initial=node.init.declarations[0].init;
       const index=node.init.declarations[0].id.name;
       // Finish the refused row in the original body before recapturing the
-      // lexical inputs. A throw exits directly. Cached limits and iterators
-      // retain their single original suffix instead of being initialized twice.
-      fallback=source.slice(node.start,initial.start)+resume+source.slice(initial.end,node.body.start)+
-        (restart?'{'+source.slice(node.body.start,node.end)+'if('+args+'&&'+index+'==='+args+'[3]){'+
-          cursor+'='+index+'+1;break;}}':source.slice(node.body.start,node.end));
+      // lexical inputs. A throw exits directly. Every suffix keeps the
+      // initial length even if the refused row changes list membership.
+      const header=limit?source.slice(initial.end,limit.start)+saved+source.slice(limit.end,node.body.start):
+        source.slice(initial.end,node.body.start);
+      fallback=source.slice(node.start,initial.start)+resume+header+
+        '{'+source.slice(node.body.start,node.end)+'if('+args+'&&'+index+'==='+args+'[3]){'+
+          cursor+'='+index+'+1;break;}}';
     }
     const offset=restart?cursor:'0';
-    edits.push({start:node.start,end:node.end,text:'{'+(restart?'let '+cursor+'=0;do{':'')+
-      'let '+args+';try{'+args+'=['+candidate.group+','+candidate.bound+','+(candidate.scale??'1')+',-1];}catch{}\n'+
+    // The initializer is source work. Its getter or exception must run
+    // once, before any speculative capture and outside the retry loop.
+    const capture=limit?'const '+saved+'='+source.slice(limit.start,limit.end)+';':'';
+    edits.push({start:node.start,end:node.end,text:'{'+capture+(restart?'let '+cursor+'=0;do{':'')+
+      'let '+args+';try{'+args+'=['+candidate.group+','+(saved??candidate.bound)+','+(candidate.scale??'1')+',-1];}catch{}\n'+
       'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]'+
         (restart?','+cursor+','+args:'')+'):'+offset+';'+
       (restart?cursor+'=-1;':'')+'if('+resume+'>=0){'+fallback+'}'+

@@ -120,6 +120,31 @@ test(`an unloaded ${Material.name}.${slot} selects the source material path`, as
   assert.equal(f.material[slot], input); assert.equal(input.version, 0);
 });
 
+test('recovering from a missing UV map selects fresh bindings for the entire render context', async t => {
+  const f = fixture(t, T.MeshBasicMaterial), peer = new T.Mesh(f.object.geometry, f.material.clone());
+  peer.frustumCulled = false; f.scene.add(peer);
+  const a = new T.DataTexture(new Uint8Array([71, 82, 99, 255]), 1, 1);
+  const b = new T.DataTexture(new Uint8Array([116, 34, 58, 255]), 1, 1);
+  t.after(() => {peer.material.dispose(); a.dispose(); b.dispose();});
+  a.needsUpdate = b.needsUpdate = true;
+  for (const material of [f.material, peer.material]) material.map = material.lightMap = a;
+  const samples = () => draws(f).slice(-2).map(draw => views(draw)
+    .filter(view => view.texture.format === 'rgba8unorm').map(view => view.texture.pixels[0]).sort((x, y) => x - y));
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.deepEqual(samples(), [[71], [71]]);
+  f.material.map = peer.material.map = b;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.deepEqual(samples(), [[116], [116]], 'r186 retains its single sampled binding after an unmarked split');
+  f.material.lightMap = null;
+  assert.throws(() => f.renderer.render(f.scene, f.camera), TypeError);
+  f.material.lightMap = a;
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.deepEqual(samples(), [[71, 116], [71, 116]]);
+  const recovered = descriptor(f);
+  await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(descriptor(f), recovered);
+});
+
 test('queued loading and loaded draws retain separate native generations without consuming unrequested pixels', async t => {
   const f = fixture(t), input = new T.DataTexture(null, 2, 2), originalSource = input.source;
   t.after(() => input.dispose()); f.material.normalMap = input; f.material.normalMapType = T.ObjectSpaceNormalMap;
@@ -199,6 +224,43 @@ test('loaded ordinary maps match the source version rule across Source replaceme
   source.update(oracle); await f.renderer.renderAsync(f.scene, f.camera);
   assert.deepEqual([...sampled(draws(f).at(-1)).pixels], Array(16).fill(137));
   assert.deepEqual(events, expectedEvents); assert.deepEqual(events, ['update', 'update', 'update']);
+});
+
+for (const initialSRGB of [false, true])
+test(`in-place RGBA8 uploads retain the initial ${initialSRGB ? 'sRGB' : 'linear'} view until disposal`, async t => {
+  const f = fixture(t, T.MeshBasicMaterial), source = sourceTextures(t, f.device);
+  const make = () => new T.DataTexture(new Uint8Array(16).fill(39), 2, 2);
+  const input = f.material.map = make(), oracle = make(), updates = [];
+  t.after(() => {input.dispose(); oracle.dispose();});
+  const first = initialSRGB ? T.SRGBColorSpace : T.NoColorSpace;
+  const second = initialSRGB ? T.NoColorSpace : T.SRGBColorSpace;
+  input.onUpdate = texture => updates.push(texture.colorSpace);
+  const render = async expectedByte => {
+    source.update(oracle);
+    await f.renderer.renderAsync(f.scene, f.camera);
+    const view = views(draws(f).at(-1)).find(v => v.texture.width === 2);
+    assert.equal(view.format ?? view.texture.format, source.allocation(oracle).format);
+    assert.equal(view.texture.pixels[0], expectedByte);
+    assert.equal(input.colorSpace, oracle.colorSpace);
+  };
+  // A version-zero placeholder must not freeze the first real allocation.
+  input.colorSpace = oracle.colorSpace = second;
+  source.update(oracle); await f.renderer.renderAsync(f.scene, f.camera);
+  assert.equal(source.allocation(oracle).width, 1);
+  input.colorSpace = oracle.colorSpace = first;
+  input.needsUpdate = oracle.needsUpdate = true;
+  await render(39);
+  const original = source.allocation(oracle);
+  input.colorSpace = oracle.colorSpace = second;
+  input.image.data.fill(85); oracle.image.data.fill(85);
+  await render(39);
+  input.needsUpdate = oracle.needsUpdate = true;
+  await render(85);
+  assert.equal(source.allocation(oracle), original);
+  input.dispose(); oracle.dispose();
+  await render(85);
+  assert.notEqual(source.allocation(oracle).format, original.format);
+  assert.deepEqual(updates, [first, second, second]);
 });
 
 test('an ordinary no-data material allocation matches source callbacks and waits for a requested ready version', async t => {
