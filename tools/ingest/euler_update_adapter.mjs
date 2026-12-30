@@ -153,12 +153,17 @@ function rustUpdate({state,count,rust},ops){
 }
 function input(group,bound,plan,scale,start,resume){
   if(typeof scale!=='number')return null;
-  const children=plan.direct?group:data(group,'children');
+  // A direct iterator already holds its list in group. For group.children
+  // retain the iterated array in the otherwise unused bound slot. A callback
+  // can replace the property without redirecting the live iterator.
+  const capture=plan.iterate && resume && !plan.direct;
+  const children=plan.direct?group:capture && start>0?resume[1]:data(group,'children');
   if(!plan.direct && !isTransformChildren(children))return null;
   // Only probe ordinary witnessed lists. An own iterator (even an accessor)
   // or a custom prototype must be observed by the source for-of exactly once.
   if(plan.iterate && (prototype(children)!==arrayPrototype || descriptor(children,iteratorKey) ||
     !numericArrayIterationIntact()))return null;
+  if(capture && start===0)resume[1]=children;
   let count;
   if(plan.childrenBound)count=data(children,'length');
   else if(plan.boundField===null)count=bound;
@@ -168,11 +173,19 @@ function input(group,bound,plan,scale,start,resume){
   }
   if(!isInteger(count) || count<start || count>data(children,'length'))return null;
   if(count===start)return {count:0};
-  // A direct list has no parent to provide the kernel. Use its first
-  // witnessed object and check every row against that same registration.
-  const root=lookup(owners,plan.direct?data(children,0):group);
-  if(!root?.record.stride)return null;
-  const total=count,remaining=total-start;
+  // A callback can replace any committed row. Select a direct list's
+  // registration from the current packet, never from the completed prefix.
+  const total=count,remaining=total-start,retryStride=32,minRetry=128;
+  const root=lookup(owners,plan.direct?data(children,start):group);
+  if(!root?.record.stride){
+    // Keep the same bounded retry for a leading accessor or foreign object.
+    // Only inspect an own data slot and revalidate it after the source runs.
+    if(plan.direct && resume && remaining>=minRetry){
+      const next=lookup(owners,data(children,start+retryStride));
+      if(next?.record.stride && total<=next.record.maxIterations)resume[3]=start+retryStride-1;
+    }
+    return null;
+  }
   count=remaining>root.record.maxRows?root.record.maxRows:remaining;
   const {stride}=root.record;
   let rust=rustEuler && rustWorkspace(root.record,count);
@@ -228,10 +241,9 @@ function input(group,bound,plan,scale,start,resume){
   }
   const stopped=i<count;
   if(stopped){
-    // Only indexed loops can restart. Amortize repeated
-    // refusals in a dense run of custom rows across at least 32 iterations.
-    if(!resume || count<128 || total>root.record.maxIterations)return null;
-    if(i<32){resume[3]=start+31;return null;}
+    // Amortize repeated refusals in a dense run of custom rows.
+    if(!resume || count<minRetry || total>root.record.maxIterations)return null;
+    if(i<retryStride){resume[3]=start+retryStride-1;return null;}
     count=i;
     // The generated loop accepts a prefix count. Rust requires two exact
     // subviews of the already populated packet, with no second admission.

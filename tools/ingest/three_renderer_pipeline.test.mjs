@@ -264,6 +264,16 @@ test('recurrent denoising retains external temporal history and nested source up
     [[64, 48], [64, 48], [32, 24], [32, 24]]);
   assert.equal(new Set(normalCopies.map(copy => copy.destination.texture)).size, 2);
   assert.equal(effect._externalHistoryTexture, denoise.getRenderTarget().texture);
+  const history = new Set(normalCopies.map(copy => copy.destination.texture));
+  const resolves = nativeDraws(f.device).filter(draw => textures(draw).some(view => history.has(view.texture)));
+  assert.deepEqual(resolves.map(draw => uniformWords(draw).slice(0, 2)), [[64, 48], [32, 24], [32, 24]],
+    'each history resolve reads its own accepted resolution across resize');
+  for (const draw of resolves) {
+    const uniforms = [...draw.groups.values()].flatMap(({group}) => group.layout.entries)
+      .filter(entry => entry.buffer?.type === 'uniform');
+    assert.deepEqual(uniforms.map(entry => entry.buffer.hasDynamicOffset), [false],
+      'temporal reprojection binds the packet range at group creation, as in r186');
+  }
   assert.equal(pipeline._contextData.renderPipelineState.viewOffsetOwner, effect);
   assert.equal(pipeline._contextData.onBeforePipelineCallbacks.length, 1);
   assert.equal(pipeline._contextData.onAfterPipelineCallbacks.length, 1);

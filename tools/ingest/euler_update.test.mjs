@@ -77,7 +77,7 @@ const lists=['webgpu_instance_uniform','webgpu_materials','webgpu_materialx_nois
 // Run the original bodies as ESM under the same strict semantics as their pages.
 const axisSource=[...axisExamples,...lists].map(example=>example.code).join('\n')+
   'export function rotateList(objects){'+lists[0].loop+'}'+
-  'export function spin(rows,dt){for(let child of rows){'+scaledLoop.slice(scaledLoop.indexOf('const speed='))+'}';
+  'export function spin(rows,dt,bind){bind?.(value=>dt=value);for(let child of rows){'+scaledLoop.slice(scaledLoop.indexOf('const speed='))+'}';
 const axisReference=await import('data:text/javascript;base64,'+Buffer.from(axisSource).toString('base64'));
 async function fixture(options={}){
   const entry='\0euler-update-fixture',plugin=marchingCubesRollupPlugin(options);
@@ -360,6 +360,48 @@ test('a changed array iterator next runs once per live row plus exhaustion',()=>
   axisReference.spin(expected.children,.5);same(actual,expected);
 });
 
+for(const rust of [false,true])test('one live iterator spans three '+(rust?'Rust':'generated')+' Euler packets',
+  {skip:rust&&!process.env.F3D_TEST_RUNTIME_PACKAGE},async t=>{
+  const loaded=rust?await rustFixture(t,{maxMemoryPages:4,maxIterations:4001}):compiled;
+  if(!loaded)return;
+  const {api,actual,expected}=pair(loaded.api,4000),events=[[],[]];
+  if(rust)api.installRustEulerUpdate(loaded.wasm);
+  for(const [side,root] of [actual,expected].entries()){
+    const rows=root.children,angle=rows[1300].rotation,original=angle._onChangeCallback;
+    const extra=group(side?reference:api,1).children[0],later=rows[2300];
+    let changeStep;
+    angle._onChange(()=>{
+      original();events[side].push(rows[1299].rotation.x);
+      changeStep(-.5);
+      rows[1301].userData.rotationSpeed=rows[1299].rotation;
+      rows.push(extra);
+    });
+    Object.defineProperty(rows,2300,{configurable:true,get(){
+      events[side].push(rows[2299].rotation.z);return later;
+    }});
+    (side?axisReference:api).spin(rows,.25,change=>{changeStep=change;});
+    Object.defineProperty(rows,2300,{value:later,writable:true});
+  }
+  same(actual,expected);assert.deepEqual(events[0],events[1]);assert.equal(events[0].length,2);
+  assert.equal(actual.children.length,4001);
+  const stats=api.diagnostics(actual.children);
+  assert.equal(stats.wasmCalls,3);assert.equal(stats.objects,3999);assert.equal(stats.fallbackCalls,2);
+  if(rust)assert.equal(stats.rustObjects,3999);
+});
+
+test('a caustics callback replacing children cannot redirect the active iterator',()=>{
+  const {api,actual,expected}=pair(compiled.api,400),lists=[];
+  for(const [side,root] of [actual,expected].entries()){
+    const rows=root.children,angle=rows[160].rotation,original=angle._onChangeCallback;
+    const replacement=group(side?reference:api,400).children;
+    angle._onChange(()=>{original();root.children=replacement;});
+    (side?axisReference:api).webgpu_caustics(root);
+    lists.push({children:rows});
+  }
+  same(actual,expected);same(lists[0],lists[1]);
+  assert.equal(api.diagnostics(actual).objects,399);
+});
+
 test('a late for-of getter sees the committed prefix, extends the list and closes the iterator on throw',()=>{
   const {api,actual,expected}=pair(compiled.api,fourPageRows+1),events=[[],[]];
   const proto=Object.getPrototypeOf([].values()),original=Object.getOwnPropertyDescriptor(proto,'return');
@@ -416,6 +458,9 @@ for(const rust of [false,true])test('the cached r186 length survives a callback 
       events[i].push([rows[1949].rotation.x,angle.y,rows[1951].rotation.x]);
       if(events[i].length===1){
         root.add(group(i?reference:api,1).children[0]);
+        // The first row is already committed. It must no longer select the
+        // registration for the next packet, even if replaced by a wrapper.
+        rows[0]=Object.create(rows[0]);
         rows[2700].rotation.z+=.25;
       }
     });
@@ -426,6 +471,23 @@ for(const rust of [false,true])test('the cached r186 length survives a callback 
   const stats=api.diagnostics(actual.children);
   assert.equal(stats.wasmCalls,2);assert.equal(stats.objects,3999);assert.equal(stats.fallbackCalls,1);
   if(rust)assert.equal(stats.rustObjects,3999);
+});
+
+test('a leading list accessor runs once and leaves ordinary indexed rows eligible',()=>{
+  const {api,actual,expected}=pair(compiled.api,400),events=[[],[]];
+  for(const [i,root] of [actual,expected].entries()){
+    const rows=root.children,first=rows[0];
+    Object.defineProperty(rows,0,{configurable:true,get(){
+      events[i].push(rows[32].rotation.x);
+      rows[32].rotation.z+=.25;
+      return first;
+    }});
+    (i?axisReference:api).rotateList(rows);
+    Object.defineProperty(rows,0,{value:first,writable:true});
+  }
+  same(actual,expected);assert.deepEqual(events[0],events[1]);assert.equal(events[0].length,1);
+  const stats=api.diagnostics(actual.children);
+  assert.equal(stats.fallbackCalls,1);assert.equal(stats.wasmCalls,1);assert.equal(stats.objects,368);
 });
 
 test('cached Euler loops read a throwing length once and still reach a removed last row',()=>{

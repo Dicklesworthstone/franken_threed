@@ -272,14 +272,15 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     // post-publication exception can never replay source effects.
     const resume=localName('resume_'+serial);
     const cursor=localName('cursor_'+serial);
+    const dispatch=(start,scale)=>attempt+'('+args+'[0],'+args+'[1],'+token+','+scale+','+start+','+args+')';
     let fallback;
     if(node.type==='ForOfStatement'){
-      // Only a witnessed dense prefix under the built-in iterator can have
-      // committed. Skip its bodies, keeping live length, getters and
-      // IteratorClose in the original loop for the first unpublished row.
+      // Keep the native iterator alive across every packet. Even a completed
+      // suffix must exhaust it normally: breaking would invoke IteratorClose.
       const skip=localName('skip_'+serial);
-      fallback='let '+skip+'='+resume+';'+source.slice(node.start,node.body.start)+
-        '{if('+skip+'>0){--'+skip+';continue;}'+source.slice(node.body.start,node.end)+'}';
+      fallback='let '+cursor+'=0,'+skip+'='+resume+';'+source.slice(node.start,node.body.start)+
+        '{if('+skip+'<0||++'+cursor+'<='+skip+')continue;{'+source.slice(node.body.start,node.end)+'\n}'+
+        'if('+args+'&&'+cursor+'==='+args+'[3]+1)'+skip+'='+dispatch(cursor,candidate.scale??'1')+';}';
     }else{
       const initial=node.init.declarations[0].init;
       const index=node.init.declarations[0].id.name;
@@ -298,8 +299,7 @@ export function specializeEulerUpdateLoops(source,{runtimeModule,maxLoops=32}={}
     const capture=limit?'const '+saved+'='+source.slice(limit.start,limit.end)+';':'';
     edits.push({start:node.start,end:node.end,text:'{'+capture+(restart?'let '+cursor+'=0;do{':'')+
       'let '+args+';try{'+args+'=['+candidate.group+','+(saved??candidate.bound)+','+(candidate.scale??'1')+',-1];}catch{}\n'+
-      'const '+resume+'='+args+'?'+attempt+'('+args+'[0],'+args+'[1],'+token+','+args+'[2]'+
-        (restart?','+cursor+','+args:'')+'):'+offset+';'+
+      'const '+resume+'='+args+'?'+dispatch(offset,args+'[2]')+':'+offset+';'+
       (restart?cursor+'=-1;':'')+'if('+resume+'>=0){'+fallback+'}'+
       (restart?'}while('+cursor+'>=0);':'')+'}'});
   });

@@ -54,7 +54,7 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
     throw new TypeError('Expected native effect limits and an admission error factory');
   let producers = new WeakMap(), sharedContexts = new WeakMap(), pipelineStates = new WeakMap(), contextSerial = 0;
   const frameUpdates = new WeakMap();
-  let reflectors = new WeakSet();
+  let reflectors = new WeakSet(), reprojectionMaterials = new WeakSet();
   const reflectorScopes = new Set();
   // PassTextureNode is intentionally not a public namespace export. Its
   // retained TSL factory supplies the exact constructor/prototype identity.
@@ -153,6 +153,12 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
       if (!targets.includes(target) || !(target.textures.includes(texture) || target.depthTexture === texture))
         fail('PASS', 'An effect output must remain an attachment of its producer-owned target');
     }
+    // TemporalReproject can be nested under a different view-offset owner.
+    // Identify its resolve through the producer's depth and normal history.
+    const resolve = Object.getOwnPropertyDescriptor(node, '_resolveMaterial')?.value;
+    if (resolve instanceof three.NodeMaterial && dataProperty(node, '_previousDepthNode') instanceof three.TextureNode &&
+        dataProperty(node, '_previousNormalNode') instanceof three.TextureNode)
+      reprojectionMaterials.add(resolve);
     return record;
   }
 
@@ -278,7 +284,11 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
     inspectTexture, inspectRenderToTexture: inspectProducer, inspectReflector, installBuilder, contextKey, inspectPipelineState,
     get contextGeneration() { return contextSerial; },
     ownsReflector: node => reflectors.has(node), updateReflector,
+    reprojectsHistory: material => reprojectionMaterials.has(material),
     owns: node => producers.has(node), update,
-    dispose() { producers = new WeakMap(); sharedContexts = new WeakMap(); pipelineStates = new WeakMap(); reflectors = new WeakSet(); },
+    dispose() {
+      producers = new WeakMap(); sharedContexts = new WeakMap(); pipelineStates = new WeakMap();
+      reflectors = new WeakSet(); reprojectionMaterials = new WeakSet();
+    },
   };
 }

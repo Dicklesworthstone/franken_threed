@@ -3722,6 +3722,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const fixedBlendView = materialDataProperty(preparedMaterial, 'transparent') === true &&
       (materialDataProperty(preparedMaterial, 'opacityNode') != null ||
        materialDataProperty(preparedMaterial, 'outputNode') != null);
+    // Safari's temporal resolve diverges with a dynamic uniform binding even
+    // at offset zero. Bind each draw's own packet range as the source does.
+    const fixedReprojection = object instanceof three.QuadMesh && effects.reprojectsHistory(material);
     const groups = bindings.map((group, index) => {
       let byteLength = 0;
       const uniforms = [];
@@ -3737,7 +3740,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
             fail('LIMIT', 'Native node uniform buffer exceeds device binding limits');
           // The dynamic-offset limit is separate from the shader-stage limit.
           // Bind overflow members to the same per-draw packet at group creation.
-          const hasDynamicOffset = !(fixedBlendView && binding.groupNode === three.TSL.renderGroup) &&
+          const hasDynamicOffset = !fixedReprojection && !(fixedBlendView && binding.groupNode === three.TSL.renderGroup) &&
             ++uniformCount <= (renderer._device?.limits?.maxDynamicUniformBuffersPerPipelineLayout ?? 8);
           for (let stage = 0; stage < 2; stage++) if (binding.visibility & (1 << stage))
             if (++uniformCounts[stage] > (renderer._device?.limits?.maxUniformBuffersPerShaderStage ?? 12))

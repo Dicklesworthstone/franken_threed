@@ -816,6 +816,7 @@ for (const [example, ...addons] of [
   ['postprocessing_radial_blur', 'radialBlur'],
   ['backdrop_area', 'hashBlur'],
   ['sky', 'SkyMesh'],
+  ['water', 'Water2Mesh', 'BloomNode', 'FXAANode', 'UltraHDRLoader', 'GLTFLoader', 'DRACOLoader'],
   ['particles_soft', 'SoftParticles'],
   ['compute_texture_3d', 'Raymarching'],
   ['volume_cloud', 'ImprovedNoise', 'Raymarching'],
@@ -875,13 +876,18 @@ for (const [example, ...addons] of [
   if (example === 'postprocessing_ssr_denoise') {
     for (const [before, after] of [
       ['THREE.PhysicalLightingModel', 'plugin.PhysicalLightingModel'],
+      ['function ( builder )', 'function ( builder, extra )'],
       ['builder.context.radiance', 'builder.renderer.radiance'],
       ['vec3( 0 )', 'plugin( builder )'],
+      ['vec3( 0 )', 'otherVec3( 0 )'],
       ['this.clearcoatRadiance.assign', 'plugin.assign'],
       ['_indirectSpecular.call', 'plugin(builder.renderer); _indirectSpecular.call'],
       ['this, builder', 'this, builder.renderer'],
       ['temporalReprojectGui.close();', 'plugin(temporalReprojectGui.close());'],
       ['temporalReprojectGui.close();', 'temporalReprojectGui.close(renderer);'],
+      ['temporalReprojectGui.close();', 'temporalReprojectGui.close?.();'],
+      ['temporalReprojectGui.close();', "temporalReprojectGui['close']();"],
+      ['temporalReprojectGui.close();', 'temporalReprojectGui.close = plugin;'],
       ['temporalReprojectGui.close();', 'const close = temporalReprojectGui.close;'],
       ['lightGui.add(', 'plugin(lightGui); lightGui.add('],
     ]) {
@@ -891,6 +897,10 @@ for (const [example, ...addons] of [
     }
     assert.equal(opaque('plugin(_indirectSpecular)'), true);
     assert.equal(opaque('plugin(THREE.PhysicalLightingModel.prototype.indirectSpecular)'), true);
+    const rename = name => analyzeModuleAst(source.replaceAll(/\bbuilder\b/g, name), entry.id, {}, contract).routing_facts;
+    assert.equal(rename('nodeBuilder').has_opaque_gl_escapes, false);
+    assert.equal(rename('vec3').has_opaque_gl_escapes, true);
+    assert.equal(rename('_indirectSpecular').has_opaque_gl_escapes, true);
   }
   if (example === 'postprocessing_ssaa') {
     assert.equal(opaque('const clear = renderer.setClearColor'), true);
