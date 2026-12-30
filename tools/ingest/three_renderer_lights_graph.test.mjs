@@ -102,20 +102,69 @@ test('authored irradiance, occlusion and environment contributors retain queued 
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
-test('light list edits and replacement graphs keep every previously accepted lighting packet', async t => {
-  const f = fixture(t), first = new T.AmbientLight(new T.Color(.125, .25, .5));
+for (const Material of [T.MeshLambertNodeMaterial, T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
+test(`${Material.name} light list edits and replacement graphs keep every previously accepted lighting packet`, async t => {
+  const f = fixture(t, Material), first = new T.AmbientLight(new T.Color(.125, .25, .5));
   const second = new T.AmbientLight(new T.Color(.625, .75, .875)), list = [first];
-  f.material.lightsNode = N.lights(list);
-  await f.renderer.init(); f.renderer.render(f.scene, f.camera);
-  list.splice(0, 1, second); f.renderer.render(f.scene, f.camera);
+  const root = f.material.lightsNode = N.lights(list);
+  await f.renderer.init();
+  const draw = () => f.renderer.render(f.scene, f.camera);
+  draw();
+  const key = f.material.customProgramCacheKey();
+  list.splice(0, 1, second);
+  draw();
+  // LightsNode caches its key by node version. Invalidating only the
+  // material leaves this RenderObject's original builder in place.
+  f.material.needsUpdate = true;
+  assert.equal(f.material.customProgramCacheKey(), key);
+  draw();
+  root.needsUpdate = true;
+  f.material.needsUpdate = true;
+  assert.notEqual(f.material.customProgramCacheKey(), key);
+  draw();
   f.material.lightsNode = N.lights([new T.IrradianceNode(N.uniform(new T.Color(.1875, .3125, .5625)))]);
-  f.renderer.render(f.scene, f.camera); const selected = programs(f);
+  draw();
+  f.material.needsUpdate = true;
+  draw();
+  const selected = programs(f);
   first.color.setRGB(99, 99, 99); second.color.setRGB(99, 99, 99);
   await f.renderer.waitForGPU();
-  assert.equal(draws(f).length, 3); assert.notEqual(selected[0], selected[1]); assert.notEqual(selected[1], selected[2]);
-  for (const [index, color] of [[0, [.125, .25, .5]], [1, [.625, .75, .875]], [2, [.1875, .3125, .5625]]])
-    assert.ok(contains(uniformValues(draws(f)[index]), color));
-  assertSource(f, selected[2]); assert.equal(f.renderer._nodeCaptureBytes, 0);
+  assert.equal(draws(f).length, 6);
+  assert.equal(selected[1], selected[0]); assert.equal(selected[2], selected[0]);
+  assert.notEqual(selected[3], selected[0]); assert.equal(selected[4], selected[3]);
+  assert.notEqual(selected[5], selected[3]);
+  for (const [index, draw] of draws(f).entries()) {
+    const color = index < 3 ? [.125, .25, .5] : index < 5 ? [.625, .75, .875] : [.1875, .3125, .5625];
+    assert.ok(contains(uniformValues(draw), color), `light packet ${index}`);
+  }
+  assertSource(f, selected[5]); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('selected analytic lights keep updating after the slot is cleared until a scene change', async t => {
+  const f = fixture(t), selected = new T.AmbientLight(new T.Color(.125, .25, .5));
+  f.material.lightsNode = N.lights([selected]);
+  f.scene.add(new T.DirectionalLight());
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera);
+  f.material.lightsNode = null;
+  selected.color.setRGB(.625, .75, .875);
+  f.renderer._nodes.nodeFrame.update();
+  f.renderer.render(f.scene, f.camera);
+  // A new user already sees the scene lights. Moving to a mixed render
+  // list must leave the first object's selection and updates intact.
+  const other = new T.Mesh(f.object.geometry, f.material);
+  f.scene.add(other);
+  f.renderer.render(f.scene, f.camera);
+  f.scene.add(new T.AmbientLight(new T.Color(.1875, .3125, .5625)));
+  f.renderer.render(f.scene, f.camera);
+  await f.renderer.waitForGPU();
+  const packets = draws(f);
+  assert.equal(packets.length, 6);
+  assert.ok(contains(uniformValues(packets[0]), [.125, .25, .5]));
+  assert.ok(contains(uniformValues(packets[1]), [.625, .75, .875]));
+  assert.ok(contains(uniformValues(packets[2]), [.625, .75, .875]));
+  assert.ok(!contains(uniformValues(packets[3]), [.625, .75, .875]));
+  for (const draw of packets.slice(4)) assert.ok(contains(uniformValues(draw), [.1875, .3125, .5625]));
 });
 
 for (const [sceneLighting, materialLighting] of [[false, true], [true, false], [false, false]])

@@ -109,6 +109,7 @@ const INSPECTOR_TREE = 'f4dbb2ca75896988c04db1076d07e685693be177ad3c43e387e5a39a
 // The r186 capability check requests an adapter without a renderer. The
 // HDR decoder uses its own 2D canvas. Neither owns the application canvas.
 const WEBGPU_CAPABILITY = 'sha256:cdf50407d9fa4ce1af66fd380b030069262ee896eee64dde233bd22339556b5a';
+const IMPROVED_NOISE = 'sha256:d3821241e25bf0c8bfc13cec941924573bbaaf8f599a4fa07d60664b97832b39';
 const SIMPLEX_NOISE = 'sha256:4b1455617135e6b477de76244de07547d95570643379b72f4758e50161b06072';
 // FlakesTexture draws a normal map into its own 2D canvas.
 const FLAKES_TEXTURE = 'sha256:2bb492f2239267428e872940a73b3d548540542762b7a7b423a6c9ffef5b0177';
@@ -145,7 +146,7 @@ const INSPECTOR_ADDONS = new Map([
     .map(hash => [hash, nodeImports]),
   ...[RADIAL_BLUR, HASH_BLUR, SOFT_PARTICLES, RAYMARCHING].map(hash => [hash, [['three/tsl', TSL]]]),
   [FFLATE, []],
-  ...[ORBIT, TEAPOT_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER, pinnedLoaderContentHash('PLYLoader'),
+  ...[ORBIT, IMPROVED_NOISE, TEAPOT_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER, pinnedLoaderContentHash('PLYLoader'),
     pinnedLoaderContentHash('IESLoader'), pinnedLoaderContentHash('OBJLoader'),
     pinnedLoaderContentHash('DRACOLoader'), NURBS_UTILS, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
     .map(hash => [hash, [threeImport]]),

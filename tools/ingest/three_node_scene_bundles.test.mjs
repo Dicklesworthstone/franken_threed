@@ -174,6 +174,33 @@ test('bundle raster snapshots follow recorded bindings through replay and rebuil
   assert.equal(cold.bundleRasterKey, JSON.stringify({side: T.FrontSide}));
 });
 
+for (const [flag, expression] of [['alphaHash', /getAlphaHashThreshold/], ['alphaToCoverage', /fwidth/]])
+test(`moving bundles keep recorded alpha state until re-recording (${flag})`, t => {
+  const f = fixture(t), material = new T.MeshLambertNodeMaterial({alphaTest: .375, opacity: .5});
+  const mesh = f.mesh(material);
+  f.renderer.currentSamples = 4;
+  f.group.static = false;
+  f.scene.add(new T.DirectionalLight());
+  const draw = () => { mesh.position.x += .125; return f.capture().draws[0]; };
+  const first = draw(), saved = uniform(first, 'object').slice();
+  assert.doesNotMatch(first.binding.nodeProgram.fragment, expression);
+  material[flag] = true;
+  assert.equal(draw().binding, first.binding);
+  material.needsUpdate = true;
+  const warm = draw();
+  assert.equal(warm.binding, first.binding);
+  assert.notDeepEqual(uniform(warm, 'object'), saved, 'FULL still updates the moving object');
+  f.group.needsUpdate = true;
+  const next = draw();
+  assert.match(next.binding.nodeProgram.fragment, expression);
+  material[flag] = false;
+  material.needsUpdate = true;
+  assert.equal(draw().binding, next.binding);
+  f.group.needsUpdate = true;
+  assert.doesNotMatch(draw().binding.nodeProgram.fragment, expression);
+  assert.deepEqual(uniform(first, 'object'), saved);
+});
+
 test('static source bundles retain local uniforms while shared camera state advances', t => {
   const f = fixture(t), object = f.mesh();
   const first = f.capture().draws[0], local = uniform(first, 'object').slice(), camera = uniform(first, 'render').slice();
@@ -321,8 +348,8 @@ test('full bundle draws share plain material checks but read again after node up
 });
 
 for (const rerecord of [false, true])
-test(rerecord ? 're-recorded Toon bundles still validate shadow changes during replay' :
-  'warm Toon draws reuse empty and single-light keys while checking live light changes', t => {
+test(rerecord ? 're-recorded Toon bundles keep their unshadowed node when an update turns on casting' :
+  'warm Toon draws keep their selected lighting graph and refresh live light values', t => {
   const f = fixture(t), frame = f.renderer._nodes.nodeFrame, light = new T.DirectionalLight();
   f.scene.add(light);
   const mesh = f.mesh(new T.MeshToonNodeMaterial()), cold = f.capture().draws[0];
@@ -355,7 +382,15 @@ test(rerecord ? 're-recorded Toon bundles still validate shadow changes during r
     if (this.object === mesh) light.castShadow = true;
     return update.call(this, node);
   };
-  assert.throws(() => f.capture(), /Native light selection/);
+  const replay = f.capture().draws[0];
+  assert.equal(light.castShadow, true);
+  light.colorNode = T.TSL.color(0x2244ff);
+  light.intensity = 0.25;
+  frame.frameId++;
+  mesh.rotation.y += .25;
+  const changed = f.capture().draws[0];
+  assert.equal(changed.binding, replay.binding);
+  assert.notDeepEqual(uniform(changed, 'render'), uniform(replay, 'render'));
 });
 
 test('moving bundles update selected analytic lights without consulting the registry again', t => {
@@ -917,6 +952,43 @@ test('static bundle draws see shared vertex and index uploads without reading pr
   assert.equal(callbacks, 2);
 });
 
+test('moving bundle draws check a shared vertex and index once per render', t => {
+  const f = fixture(t), material = new T.MeshToonNodeMaterial(), geometry = new T.PlaneGeometry();
+  geometry.setAttribute('normal', geometry.attributes.position);
+  f.scene.add(new T.DirectionalLight());
+  for (let i = 0; i < 8; i++) f.mesh(material, f.group, geometry);
+  f.group.static = false;
+  const capture = () => { f.group.rotation.y += .05; return f.capture().draws; };
+  const first = capture(), reads = [];
+  for (const [name, attribute] of [['position', geometry.attributes.position], ['index', geometry.index]]) {
+    for (const key of ['version', 'usage', 'array', 'updateRanges', 'count', 'itemSize']) {
+      let value = attribute[key];
+      Object.defineProperty(attribute, key, {
+        configurable: true, get() { reads.push(name + '.' + key); return value; }, set(next) { value = next; },
+      });
+    }
+  }
+  const expected = ['position.version', 'position.usage', 'index.version', 'index.usage'];
+  for (let i = 0; i < 2; i++) {
+    const draws = capture();
+    assert.equal(draws.length, 8);
+    assert.deepEqual(reads.splice(0), expected);
+  }
+  const position = geometry.attributes.position;
+  position.setX(0, 2); position.addUpdateRange(0, 1); position.needsUpdate = true;
+  reads.length = 0;
+  for (const draw of capture()) {
+    const attributes = draw.bundleGeometry.geometry.attributes;
+    assert.equal(attributes.position.getX(0), 2);
+    assert.equal(attributes.normal.getX(0), 2);
+  }
+  assert.deepEqual(reads.filter(name => name.startsWith('position.')), [
+    'position.version', 'position.array', 'position.updateRanges', 'position.updateRanges', 'position.version',
+  ]);
+  assert.deepEqual(reads.filter(name => name.startsWith('index.')), ['index.version', 'index.usage']);
+  assert.equal(first[0].bundleGeometry.geometry.attributes.position.getX(0), -.5);
+});
+
 test('dynamic bundles upload cached vertices and the current index while replaying the recorded bindings', t => {
   const f = fixture(t), object = f.mesh(new T.MeshBasicNodeMaterial());
   const {geometry} = object, position = geometry.attributes.position;
@@ -949,6 +1021,44 @@ test('dynamic bundles upload cached vertices and the current index while replayi
   const rebuilt = capture();
   assert.equal(rebuilt.attributes.position.getX(0), 8);
   assert.equal(rebuilt.index.getX(0), 2);
+});
+
+test('wireframe uploads follow the live material while a dynamic bundle keeps its recorded index', t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshBasicNodeMaterial());
+  f.group.static = false;
+  const draw = () => { mesh.rotation.y += .1; return f.capture().draws[0]; };
+  const indices = draw => [...draw.binding.programGeometry.index.array];
+  const position = mesh.geometry.attributes.position;
+  const fill = draw(), first = indices(fill);
+  const index = new T.Uint16BufferAttribute([1, 3, 0, 0, 2, 1], 1);
+  mesh.geometry.setIndex(index);
+  mesh.material.wireframe = true;
+  mesh.material.needsUpdate = true;
+  position.setX(0, 2); position.needsUpdate = true;
+  const replay = draw();
+  assert.equal(replay.binding.nodeProgram, fill.binding.nodeProgram);
+  assert.deepEqual(indices(replay), first);
+  assert.equal(replay.binding.programGeometry.attributes.position.getX(0), 2);
+  assert.equal(fill.binding.programGeometry.attributes.position.getX(0), -.5);
+  assert.ok(index.array instanceof Uint16Array, 'only the generated edges were uploaded');
+  index.setX(0, 3); // The already generated edges must not see this unmarked edit.
+  f.group.needsUpdate = true;
+  const edges = draw();
+  assert.equal(edges.binding.nodeProgram.topology, 'lines');
+  assert.equal(edges.count, 12);
+  assert.deepEqual(indices(edges), [1, 3, 3, 0, 0, 1, 0, 2, 2, 1, 1, 0]);
+  mesh.material.wireframe = false;
+  mesh.material.needsUpdate = true;
+  const lines = draw();
+  assert.ok(index.array instanceof Uint32Array, 'the live fill index was uploaded');
+  assert.deepEqual(indices(lines), indices(edges));
+  assert.equal(lines.count, 12);
+  f.group.needsUpdate = true;
+  const rebuilt = draw();
+  assert.equal(rebuilt.binding.nodeProgram.topology, 'triangles');
+  assert.equal(rebuilt.count, 6);
+  assert.deepEqual(indices(rebuilt), [3, 3, 0, 0, 2, 1]);
+  assert.deepEqual(indices(fill), first);
 });
 
 test('dynamic source bundles refresh vertex bytes while recorded commands remain fixed', t => {
@@ -1131,6 +1241,96 @@ async function gpuFixture(t, {camera: selectedCamera, classOptions} = {}) {
   return {renderer, device, scene, group, camera};
 }
 const gpuDraws = device => device.snapshots.flat().filter(draw => draw.pipeline.vertex.entryPoint === 'main');
+
+for (const Material of [T.MeshToonNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial,
+  T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
+test(`moving ${Material.name} bundles update the recorded lit graph until re-recording`, async t => {
+  const {renderer, device, scene, group, camera} = await gpuFixture(t);
+  const material = new Material(), mesh = new T.Mesh(new T.BoxGeometry(), material);
+  t.after(() => { mesh.geometry.dispose(); material.dispose(); });
+  const light = new T.DirectionalLight();
+  scene.add(light);
+  group.static = false;
+  group.add(mesh);
+  const draw = () => { mesh.rotation.y += .125; renderer.render(scene, camera); };
+  draw();
+  while (renderer._drain) await renderer._drain;
+  const fields = Object.getOwnPropertyDescriptors(material), reads = [];
+  const slots = ['wireframe', 'geometryNode', 'lightsNode', 'envNode', 'side', 'backdropNode', 'backdropAlphaNode'];
+  for (const key of slots) Object.defineProperty(material, key, {
+    configurable: true, get() { reads.push(key); return fields[key]?.value; },
+  });
+  const position = mesh.geometry.attributes.position;
+  const watched = [[light, 'isLight'], [light, 'map'], [light, 'colorNode'], [light, 'castShadow'],
+    [mesh, 'isMesh'], [mesh, 'isSkinnedMesh'], [mesh, 'isBatchedMesh'], [mesh, 'isInstancedMesh'],
+    [mesh, 'geometry'], [mesh.geometry, 'morphAttributes'], [mesh.geometry, 'index'], [mesh.geometry, 'attributes']];
+  for (const [owner, key] of watched) {
+    const value = owner[key];
+    Object.defineProperty(owner, key, {configurable: true, get() { reads.push(key); return value; }});
+  }
+  for (const upload of [false, true]) {
+    if (upload) position.needsUpdate = true;
+    draw();
+    while (renderer._drain) await renderer._drain;
+    assert.deepEqual(reads.splice(0), ['isLight', 'isInstancedMesh', 'castShadow', 'index', 'wireframe'],
+      'only projection, the refresh observer and Geometries.getIndex inspect these slots on replay');
+  }
+  for (const [owner, key] of watched) Object.defineProperty(owner, key, {value: owner[key], writable: true});
+  for (const key of slots) if (fields[key]) Object.defineProperty(material, key, fields[key]);
+  // LightsNode keys a spot light's color graph, but a directional light
+  // keeps the analytic node it selected at construction.
+  light.colorNode = T.TSL.color(0xffdd99);
+  material.needsUpdate = true;
+  group.needsUpdate = true;
+  draw();
+  material.backdropNode = T.TSL.color(0xff8844);
+  material.backdropAlphaNode = T.TSL.float(.5);
+  material.needsUpdate = true;
+  draw();
+  group.needsUpdate = true;
+  draw();
+  while (renderer._drain) await renderer._drain;
+  const shaders = gpuDraws(device).map(draw => draw.pipeline.fragment.module.code);
+  assert.equal(shaders.length, 6);
+  assert.equal(shaders[1], shaders[0]);
+  assert.equal(shaders[2], shaders[0]);
+  assert.equal(shaders[3], shaders[0]);
+  assert.equal(shaders[4], shaders[0]);
+  assert.notEqual(shaders[5], shaders[0]);
+});
+
+for (const Material of [T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
+for (const bundled of [false, true])
+test(`${Material.name} selects authored lights after the source rekeys (bundled ${bundled})`, async t => {
+  const {renderer, device, scene, group, camera} = await gpuFixture(t);
+  const material = new Material(), mesh = new T.Mesh(new T.BoxGeometry(), material);
+  t.after(() => { mesh.geometry.dispose(); material.dispose(); });
+  scene.add(new T.DirectionalLight());
+  group.static = false;
+  (bundled ? group : scene).add(mesh);
+  const draw = () => { mesh.rotation.y += .1; renderer.render(scene, camera); };
+  const rebuild = () => {
+    material.needsUpdate = true;
+    if (bundled) group.needsUpdate = true;
+    draw();
+  };
+  draw();
+  material.lightsNode = T.TSL.lights([new T.AmbientLight(0xff88cc, 4)]);
+  draw();
+  rebuild();
+  draw();
+  material.lightsNode = null;
+  draw();
+  rebuild();
+  while (renderer._drain) await renderer._drain;
+  const shaders = gpuDraws(device).map(draw => draw.pipeline.fragment.module.code);
+  assert.equal(shaders.length, 6);
+  assert.equal(shaders[1], shaders[0]);
+  assert.notEqual(shaders[2], shaders[0]);
+  assert.equal(shaders[3], shaders[2]);
+  assert.equal(shaders[4], shaders[2]);
+  assert.equal(shaders[5], shaders[0]);
+});
 
 for (const textured of [false, true])
 test(`completed Toon frames retire their waits before shutdown (textured=${textured})`, async t => {

@@ -10,6 +10,11 @@ import {isWireframeIndex} from './three_node_wireframe.mjs';
 // A native scene packet owns its draw bounds. Range-only changes must not
 // invalidate the immutable vertex/index view or read the public getter again.
 const FULL_RANGE = Object.freeze({start: 0, count: Infinity});
+function constantNormals(array) {
+  if (!(array instanceof Float32Array) || !ArrayBuffer.isView(array) || !array.length || array.length % 3) return false;
+  for (let i = 3; i < array.length; i++) if (array[i] !== array[i - 3]) return false;
+  return true;
+}
 
 // Each captured view's geometry, so a consumer can tell a retired view (no
 // cache variant or lease holds it) from one a later draw can still select,
@@ -182,6 +187,13 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       },
     };
   }
+  function checkedRanges(owner, array) {
+    const ranges = owner.updateRanges;
+    if (!Array.isArray(ranges) || ranges.some(range => !Number.isSafeInteger(range?.start) || range.start < 0 ||
+        !Number.isSafeInteger(range.count) || range.count < 0 || range.start + range.count > array.length))
+      reject('ATTRIBUTE', 'Bundle attribute update ranges must fit their source array');
+    return ranges;
+  }
   function inspect(attribute) {
     const interleaved = attribute?.isInterleavedBufferAttribute === true;
     const owner = interleaved ? attribute.data : attribute, array = owner?.array;
@@ -205,9 +217,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       reject('ATTRIBUTE', 'Bundle attribute layout exceeds its source storage');
     // Native source uploads do not observe BufferAttribute.onUploadCallback;
     // the private owner must not inherit or invoke an application callback.
-    if (!Array.isArray(owner.updateRanges) || owner.updateRanges.some(range => !Number.isSafeInteger(range?.start) || range.start < 0 ||
-        !Number.isSafeInteger(range.count) || range.count < 0 || range.start + range.count > array.length))
-      reject('ATTRIBUTE', 'Bundle attribute update ranges must fit their source array');
+    checkedRanges(owner, array);
     const half = typeof Float16Array === 'function' && array.constructor === Float16Array;
     const promoted = !interleaved && attribute.normalized === false
       ? array.constructor === Int8Array || array.constructor === Int16Array ? Int32Array
@@ -244,36 +254,70 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     return inspect(view);
   }
   // The common mesh already has the exact immutable selection for its shader.
-  // Match its public layout and upload owners in place. Interleaved, generated,
-  // storage and ranged updates still use the full selection below.
-  function residentView(geometry, names, renderId, held, packetRange) {
+  // Direct draws match the public layout. Replay matches recorded owners and
+  // returns either a resident lease or the inputs needing an upload.
+  function residentView(geometry, names, renderId, held, packetRange, cached, fillIndex) {
     const state = geometries.get(geometry);
     if (!state) return null;
-    const attributes = geometry.attributes, index = geometry.index, range = packetRange ? FULL_RANGE : geometry.drawRange;
+    const attributes = cached ? null : geometry.attributes;
+    const index = fillIndex === undefined ? geometry.index : fillIndex, range = packetRange ? FULL_RANGE : geometry.drawRange;
     if (!range) return null;
+    const vertexCount = cached ? cached.geometry.vertexCount : attributes.position?.count ?? geometry.vertexCount;
     variants: for (const view of state.variants.values()) {
       const prior = view.geometry;
       if (view.selected.length !== names.length + (index ? 1 : 0) ||
           prior.drawRange.start !== range.start || prior.drawRange.count !== range.count ||
           prior.isInstancedBufferGeometry !== (geometry.isInstancedBufferGeometry === true) ||
-          prior.vertexCount !== (attributes.position?.count ?? geometry.vertexCount)) continue;
+          prior.vertexCount !== vertexCount) continue;
       for (let i = 0; i < view.selected.length; i++) {
         const source = view.selected[i], name = i < names.length ? names[i] : null;
-        const a = name === null ? index : attributes[name], shape = source.shape;
-        if (name !== source.name || source.gpu || source.interleaved || a !== source.owner ||
-            a.isInterleavedBufferAttribute || a.isStorageBufferAttribute || a.isStorageInstancedBufferAttribute ||
+        if (cached && name !== null && cached.selected[i]?.name !== name) continue variants;
+        const a = name === null ? index : cached ? cached.selected[i].attribute : attributes[name], shape = source.shape;
+        if (name !== source.name || source.gpu || source.interleaved || a !== source.owner) continue variants;
+        const record = owners.get(a);
+        if (record?.generation !== source.generation || record.provisional) continue variants;
+        if (cached) continue;
+        if (a.isInterleavedBufferAttribute || a.isStorageBufferAttribute || a.isStorageInstancedBufferAttribute ||
             a.array !== source.array || !a.array.byteLength || a.count !== shape[0] || a.itemSize !== shape[1] ||
             a.normalized !== shape[4] || a.gpuType !== shape[5] || (a.isFloat16BufferAttribute === true) !== shape[6] ||
             (a.isInstancedBufferAttribute === true) !== shape[7] || a.isInstancedInterleavedBuffer || a.meshPerAttribute !== shape[9] ||
             !Array.isArray(a.updateRanges) || a.updateRanges.length) continue variants;
-        const record = owners.get(a);
-        if (record?.generation !== source.generation || record.provisional || record.version !== a.version ||
+        if (record.version !== a.version ||
             a.usage === three.DynamicDrawUsage && record.renderId !== renderId ||
             record.type !== a.array.constructor || record.length !== a.array.length) continue variants;
       }
+      // A replay already owns the vertex layout. Geometries.updateAttribute
+      // consults Attributes once per render call, even for dynamic buffers.
+      // Match the complete view first so rejected variants never run getters.
+      // Two shader slots can refer to one public buffer. Keep the slot list
+      // intact and visit each upload owner in first-use order.
+      const inputs = view.selected.length === view.generations.size ? view.selected :
+        view.inputs ??= [...new Map(view.selected.map(source => [source.owner, source])).values()];
+      let updates;
+      if (cached) for (const {owner, generation} of inputs) {
+        const record = owners.get(owner);
+        if (record?.generation !== generation) return null;
+        if (record.renderId === renderId) continue;
+        const version = owner.version;
+        if (record.version < version || owner.usage === three.DynamicDrawUsage) {
+          const array = owner.array;
+          if (!Number.isSafeInteger(version) || version < 0 || !ArrayBuffer.isView(array) ||
+              !(array.buffer instanceof ArrayBuffer) || array.buffer.resizable || array.buffer.detached ||
+              array.constructor !== record.type || array.length !== record.length)
+            reject('CHANGED', 'Replace a bundle attribute when changing its storage layout');
+          (updates ??= new Map()).set(owner, {array, ranges: checkedRanges(owner, array)});
+        }
+        if (record.generation !== generation) return null;
+      }
+      // The upload still goes through the shared budget, range and generation
+      // owner. Never change the descriptors held by earlier queued draws.
+      if (updates) return {selection: view.selected.map(source => ({
+        ...source, acceptedVersion: undefined, ranges: undefined, upload: updates.has(source.owner),
+        ...updates.get(source.owner),
+      }))};
       // Mark the whole selection only after every attribute matched. A later
       // draw in this render must still see this upload if the CPU edits a slot.
-      for (const source of view.selected) owners.get(source.owner).renderId = renderId;
+      for (const source of inputs) owners.get(source.owner).renderId = renderId;
       if (state.variants.size > 1) rememberView(view);
       return held?.geometry === view.geometry ? held : lease(view);
     }
@@ -296,34 +340,16 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const next = new Int32Array(array.buffer, array.byteOffset, count);
     return firstChangedWord(prev, next, 0, count) === count;
   }
-  const ambientNormals = new WeakMap();
-  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null, draw = null, ambientNormal = false,
-      recorded = null, packetRange = false) {
-    live();
-    if (!geometry?.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
-      reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
-    // compileAsync prewarms the output pass. Its QuadMesh shares public
-    // geometry, but r186 first selects those attributes on an actual draw.
-    const privateOutput = draw?.privateOutput === true;
-    // _renderBundle refreshes the recorded RenderObject directly. Its vertex
-    // selection stays cached until RenderObjects.get runs on re-recording.
-    // Geometries.getIndex, in contrast, selects the live index for uploads.
-    const cached = recorded && viewsOf.get(recorded)?.selected;
-    const replaced = cached && cached.some(source => source.name !== null && !source.gpu &&
-      geometry.attributes[source.name] !== source.attribute);
-    if (!replaced && !privateOutput && !ambientNormal && Array.isArray(attributeNames)) {
-      const resident = residentView(geometry, attributeNames, renderId, held, packetRange);
-      if (resident) return resident;
-    }
+  function selectInputs(geometry, attributeNames, captureIndexAttribute, cached, fillIndex) {
     // Geometries.updateAttributes uploads only the RenderObject's shader inputs.
     // An unused attribute must remain fresh until its first selected draw; one
     // selected interleaved view still uploads its complete shared owner.
-    const attributes = replaced ? cached.filter(source => source.name !== null)
+    const attributes = cached ? cached.selected.filter(source => source.name !== null)
       .map(({name, attribute, gpu}) => [name, gpu ? geometry.attributes[name] : attribute])
       : attributeNames === null ? Object.entries(geometry.attributes)
       : [...new Set(attributeNames)].map(name => [name, geometry.attributes[name]]).filter(([, attribute]) => attribute !== undefined);
     const selection = attributes.map(([name, attribute]) => ({name, ...inspect(attribute)}));
-    const index = geometry.index;
+    const index = fillIndex === undefined ? geometry.index : fillIndex;
     if (index) {
       const source = inspectIndex(index, captureIndexAttribute);
       // Source-generated edges have their own INDEX upload. Widen the
@@ -333,6 +359,25 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
           !wireframe && geometry.geometry && geometry.geometry.index !== index) source.promoted = null;
       selection.push({name: null, wireframe, ...source});
     }
+    return selection;
+  }
+  const ambientNormals = new WeakMap();
+  function capture(geometry, renderId, attributeNames = null, captureIndexAttribute = null, held = null, draw = null, ambientNormal = false,
+      recorded = null, packetRange = false, fillIndex) {
+    live();
+    const cached = recorded && viewsOf.get(recorded);
+    if (!geometry || !cached && !geometry.attributes || !Number.isSafeInteger(renderId) || renderId < 0)
+      reject('GEOMETRY', 'Bundle geometry capture needs attributes and a logical render id');
+    // compileAsync prewarms the output pass. Its QuadMesh shares public
+    // geometry, but r186 first selects those attributes on an actual draw.
+    const privateOutput = draw?.privateOutput === true;
+    // _renderBundle refreshes the recorded RenderObject directly. Its vertex
+    // selection stays cached until RenderObjects.get runs on re-recording.
+    // Geometries.getIndex, in contrast, selects the live index for uploads.
+    const resident = !privateOutput && !ambientNormal && Array.isArray(attributeNames)
+      ? residentView(geometry, attributeNames, renderId, held, packetRange, cached, fillIndex) : null;
+    if (resident?.geometry) return resident;
+    const selection = resident?.selection ?? selectInputs(geometry, attributeNames, captureIndexAttribute, cached, fillIndex);
     const unique = new Map();
     for (const source of selection) if (!source.gpu) unique.set(source.owner, source);
     if (ambientNormal) {
@@ -360,11 +405,11 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
       if (record?.generation && record.rangeItemSize !== source.rangeItemSize)
         reject('CHANGED', 'Replace a native attribute when changing its resident padded vertex layout');
       source.previous = record;
-      source.upload = !record?.generation || !privateOutput && (record.provisional || record.renderId !== renderId &&
+      source.upload ??= !record?.generation || !privateOutput && (record.provisional || record.renderId !== renderId &&
         (record.version < source.owner.version || source.owner.usage === three.DynamicDrawUsage));
       if (source.upload && record?.generation && !record.provisional && !record.rangeItemSize &&
-          (source.attribute.normalized === true || source.interleaved || source.half) &&
-          source.array.BYTES_PER_ELEMENT < 4 && source.owner.updateRanges.some(({start, count}) =>
+          source.array.BYTES_PER_ELEMENT < 4 && (source.shape[4] === true || source.interleaved || source.half) &&
+          (source.ranges ?? source.owner.updateRanges).some(({start, count}) =>
             start * source.array.BYTES_PER_ELEMENT % 4 || count * source.array.BYTES_PER_ELEMENT % 4))
         reject('ATTRIBUTE', 'Native unpadded attribute update ranges require four-byte offsets and sizes');
       if (source.upload) addedBytes += !privateOutput && (!record?.generation || record.provisional) && source.promoted
@@ -376,7 +421,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     for (const source of unique.values()) if (source.upload) {
       const record = source.previous;
       if (!record?.generation || !record.provisional && source.usage !== three.DynamicDrawUsage) break;
-      source.ranges = record.provisional ? [] : source.owner.updateRanges;
+      source.ranges ??= record.provisional ? [] : source.owner.updateRanges;
       if (!sameUploadImage(source, record, source.ranges)) break;
       source.acceptedVersion = source.owner.version;
       addedBytes -= source.array.byteLength;
@@ -470,7 +515,7 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const range = packetRange ? FULL_RANGE : geometry.drawRange ?? FULL_RANGE;
     // A vertex-index shader can omit position while source draw counts still
     // come from that attribute. Preserve the count without uploading its bytes.
-    const vertexCount = geometry.attributes.position?.count ?? geometry.vertexCount;
+    const vertexCount = cached ? cached.geometry.vertexCount : geometry.attributes.position?.count ?? geometry.vertexCount;
     const instanced = geometry.isInstancedBufferGeometry === true, {start, count} = range;
     // Reuse a layout key from the bounded set of at most eight views. Owner
     // and generation checks below still apply to every selected attribute.
@@ -624,6 +669,19 @@ export function createThreeNodeBundleGeometry(three, {maxBytes = 64 * 1024 * 102
     const record = owners.get(owner);
     return !!record?.generation && !record.provisional;
   },
+    hasConstantNormals(attribute) {
+      if (!attribute || Object.getOwnPropertyDescriptor(attribute, 'itemSize')?.value !== 3 ||
+          Object.getOwnPropertyDescriptor(attribute, 'usage')?.value !== three.StaticDrawUsage) return false;
+      const record = owners.get(attribute);
+      // First use uploads the whole array. Afterwards only the immutable
+      // uploaded bytes describe the normal field, even after a CPU edit.
+      if (!record?.generation || record.provisional)
+        return constantNormals(Object.getOwnPropertyDescriptor(attribute, 'array')?.value);
+      // A pending range upload can change the gradient. Let the ordered
+      // path capture the ranges once, at the original upload boundary.
+      if (record.version !== Object.getOwnPropertyDescriptor(attribute, 'version')?.value) return false;
+      return record.generation.constantNormals ??= constantNormals(record.generation.array);
+    },
     dispose() {
       if (disposed) return; disposed = true;
       for (const state of [...geometries.values()]) state.onDispose();

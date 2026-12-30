@@ -700,16 +700,19 @@ scene.add(new THREE.Mesh(new THREE.PlaneGeometry(),new THREE.MeshBasicNodeMateri
 const camera=new THREE.PerspectiveCamera(60,1,.1,10); camera.position.z=2;
 await renderer.compileAsync(scene,camera);
 const inspector=new Metrics(); renderer.inspector=inspector; inspector.maxFrames=2;
-inspector.begin(); const rendering=renderer.renderAsync(scene,camera); inspector.finish();
+// compileAsync has initialized the renderer. r186 renderAsync would yield
+// at init() and leave this synchronous Inspector frame empty.
+inspector.begin(); renderer.render(scene,camera); inspector.finish();
 // Observe this completed source frame before an asynchronous host tick starts
 // the next frame. GPU submission and timestamp resolution still finish below.
 const frame=inspector.getFrame();
 export const observed={native:renderer.isF3DRenderer===true, route:renderer.info.f3d?.route,
   attached:renderer.inspector===inspector, owner:inspector.getRenderer()===renderer,
-  type:inspector instanceof Metrics, renders:frame.renders.length,
-  scene:frame.renders[0].scene===scene, camera:frame.renders[0].camera===camera,
+  type:inspector instanceof Metrics,
+  renders:frame.renders.map(pass=>pass.scene===scene ? 'application' : pass.scene.name),
+  camera:frame.renders[0]?.camera===camera,
   frames:inspector.frames.length, running:inspector.isRunning};
-await rendering; await inspector.resolveTimestamp();
+await renderer.waitForGPU(); await inspector.resolveTimestamp();
 export const dispose=()=>renderer.dispose();
 `);
   const result = await buildApplication(a.entry, a.out, {routeWebGPURenderer: true});
@@ -732,7 +735,7 @@ export const dispose=()=>renderer.dispose();
   try {
     emitted = await import(pathToFileURL(path.join(a.out, result.entryFiles[0])).href);
     assert.deepEqual(emitted.observed, {native: true, route: 'general-webgpu', attached: true, owner: true,
-      type: true, renders: 1, scene: true, camera: true, frames: 1, running: false});
+      type: true, renders: ['application', 'Output Color Transform'], camera: true, frames: 1, running: false});
     assert.ok(device.encodedDrawCalls > 0); assert.ok(device.submissions.length > 0);
   } finally {
     await globalThis.__f3d_inspector_host.dispose?.(); globalThis.document = previous.document;
@@ -790,8 +793,10 @@ for (const [example, ...addons] of [
   ['sky', 'SkyMesh'],
   ['particles_soft', 'SoftParticles'],
   ['compute_texture_3d', 'Raymarching'],
+  ['volume_cloud', 'ImprovedNoise', 'Raymarching'],
+  ['volume_perlin', 'ImprovedNoise', 'Raymarching'],
   ['postprocessing_outline', 'OutlineNode'],
-]) test(`Inspector accepts pinned ${addons[0]} only with its shared Three instance and a closed renderer`, async () => {
+]) test(`Inspector accepts pinned ${addons[0]} in ${example} only with its shared Three instance and a closed renderer`, async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
   const graph = await buildModuleGraph(file);
   const {entry, contract} = inspectorRendererContract(graph);

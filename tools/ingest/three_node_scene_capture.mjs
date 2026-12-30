@@ -4,7 +4,8 @@
  * Geometry bytes still follow the bridge's existing upload/version contract.
  */
 import {hasThreeNodeProgram, hasThreeNativeMedia, hasThreeNativeTexture, hasThreeNativeMaterialExtension,
-  threeNativeMaterialExtensionKey, hasThreeCustomProgramCacheKey, ThreeNodeProgramError} from './three_node_program.mjs';
+  threeNativeMaterialExtensionKey, hasThreeCustomProgramCacheKey, hasInactiveMapGetter, hasLitShaderGetter,
+  selectedThreeLightColorNode, ThreeNodeProgramError} from './three_node_program.mjs';
 import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMaterialState,
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
@@ -76,7 +77,8 @@ function studioPixelMap(three, material, texture) {
 // Keep admission separate: every selected material is checked before updates.
 const supportsEnvironment = material => ['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
   material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true);
-const nativeFeatures = (three, material, retained) => hasThreeNodeProgram(material, three, retained) || hasThreeNativeMedia(material, three) || material?.isMaterial === true && (
+const nativeFeatures = (three, material, retained) => hasThreeNodeProgram(material, three, retained && retained.version === material.version) ||
+  !retained?.inactiveMaps && hasThreeNativeMedia(material, three) || material?.isMaterial === true && (
   material.alphaHash === true || material.alphaToCoverage === true ||
   material.isVolumeNodeMaterial === true ||
   material.isPointsNodeMaterial === true || material.isLineBasicNodeMaterial === true ||
@@ -85,11 +87,11 @@ const nativeFeatures = (three, material, retained) => hasThreeNodeProgram(materi
   material.wireframe === true &&
     ['MeshBasic', 'MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical', 'MeshNormal', 'MeshMatcap'].some(name =>
       material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true) ||
-  material.bumpMap != null || material.displacementMap != null || material.lightMap != null ||
+  !retained?.inactiveMaps && (material.bumpMap != null || material.displacementMap != null || material.lightMap != null) ||
   supportsEnvironment(material) && material.envMap != null ||
   (material.isMeshPhysicalMaterial === true || material.isMeshPhysicalNodeMaterial === true) && (
     ['sheen', 'iridescence', 'anisotropy', 'retroreflectivity', 'transmission', 'dispersion'].some(key => material[key] > 0) ||
-    ['sheenColorMap', 'sheenRoughnessMap', 'iridescenceMap', 'iridescenceThicknessMap',
+    !retained?.inactiveMaps && ['sheenColorMap', 'sheenRoughnessMap', 'iridescenceMap', 'iridescenceThicknessMap',
       'anisotropyMap', 'retroreflectivityMap', 'transmissionMap', 'thicknessMap'].some(key => material[key] != null)));
 const litMaterial = material => material?.isMaterial === true && material.lights !== false &&
   (material.isVolumeNodeMaterial === true || ['MeshToon', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
@@ -193,7 +195,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Capture ordinary companions through the same owner instead of sorting a
   // partial native list and replaying callbacks when fixed draws are merged.
   const customSort = sortObjects && !!(opaqueSort || transparentSort);
-  const sampledMaterialFeatures = material => {
+  const sampledMaterialFeatures = (material, selection) => {
     if (sampledTextureMaterialHistory.get(renderer)?.has(material)) return true;
     if (renderer?.isWebGPURenderer !== true || renderer._shaderEncodedOutput === true) return false;
     const copied = renderer?._sampledTextureInputs?.isCopyDestination;
@@ -203,7 +205,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !texture.isRenderTargetTexture && !texture.isStorageTexture && !texture.isDepthTexture &&
       !texture.isFramebufferTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
-    if (!hasThreeNativeTexture(material, sampled2D, three)) return false;
+    // A data assignment still transfers the fixed draw's upload history.
+    // A versioned getter must wait for the ordered builder's key comparison.
+    if (selection?.inactiveMaps) {
+      if (selection.version === material.version &&
+          !selection.inactiveMaps.some(key => sampled2D(Object.getOwnPropertyDescriptor(material, key)?.value))) return false;
+    } else if (!hasThreeNativeTexture(material, sampled2D, three)) return false;
     // The Studio mesh shader has no textured point or line variant. Keep
     // the existing sampled owner, including its fixed-to-native handoff.
     if (preferFixedVisualPipeline && !material.isPointsMaterial && !material.isLineBasicMaterial &&
@@ -263,7 +270,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     retained.add(material); return true;
   };
   const nativeMaterialFeatures = (material, retained) => nativeFeatures(three, material, retained) || nativeMaterialExtension(material) ||
-    environmentMaterialHistory.get(renderer)?.has(material) || sampledMaterialFeatures(material);
+    environmentMaterialHistory.get(renderer)?.has(material) || !retained?.inactiveMaps && sampledMaterialFeatures(material);
   // The facade supplies its source controls. Standalone capture callers retain
   // the complete-list default; each control is observed at its source phase.
   const listEnabled = key => renderLists === null || renderLists[key] === true;
@@ -420,7 +427,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     return native;
   };
   const authoredLight = object => object.isLight === true && (nativeLightRegistration(object) ||
-    object.colorNode || object.isSpotLight === true && object.map);
+    selectedThreeLightColorNode(object) || object.isSpotLight === true && object.map);
   const projectedLights = new Set(activeObjects.filter(object => object.isLight === true &&
     !bundleMembers.has(object) && object.layers.test(camera.layers)));
   for (const object of extraLights) projectedLights.add(object);
@@ -437,14 +444,16 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const fixedLightingContext = () => fixedContext ??= [renderer.contextNode?.id,
     renderer.contextNode?.version, renderer.shadowMap?.enabled, renderer.shadowMap?.type,
     ...Array.from(projectedLights, light => light.id)];
-  const keepFixedProgram = (object, material) => {
+  const fixedSelection = (object, material) => {
     const prior = fixedMaterialHistory.get(renderer)?.get(material)?.get(lightingRoot)?.get(builderRenderContext)?.get(object);
-    return prior && object.material === material &&
-      prior.version === material.version && prior.receiveShadow === object.receiveShadow &&
-      prior.context.length === fixedLightingContext().length && prior.context.every((value, i) => value === fixedContext[i]);
+    if (!prior || object.material !== material || prior.version !== material.version &&
+        !(prior.inactiveMaps && hasInactiveMapGetter(material, prior.inactiveMaps)) ||
+        prior.receiveShadow !== object.receiveShadow || prior.context.length !== fixedLightingContext().length ||
+        !prior.context.every((value, i) => value === fixedContext[i])) return null;
+    return prior;
   };
   const keepFixedEnvironment = (object, material) =>
-    keepFixedProgram(object, material) && Object.getOwnPropertyDescriptor(material, 'envMap')?.value;
+    fixedSelection(object, material) && Object.getOwnPropertyDescriptor(material, 'envMap')?.value;
   // The selected shader's packet capacity is not a source-light cutoff.
   // Select one native owner for the complete material list beyond that size,
   // including unlit companions and lighting-disabled passes. The source graph
@@ -455,7 +464,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   // Disabled source lighting gives the native LightsNode an empty list.
   // Exclude the same lights from fixed snapshots and later scene traversal.
   for (const light of extraLights) lightCandidates.push(light);
-  const nativeLights = new Set(lightCandidates.filter(object =>
+  // A replay-only scene has no fixed draw choosing a new lighting graph.
+  // Keep the projected list for NodeFrame and the queued scene traversal.
+  const replayLights = replayOnly && lightingEnabled && !shadowPass && !renderer.shadowMap?.enabled &&
+    !extraLights.length && !nativeManyLightScene && [...projectedLights].every(light =>
+      fixedLightClasses.has(Object.getPrototypeOf(light))) ? projectedLights : null;
+  const nativeLights = replayLights ? new Set() : new Set(lightCandidates.filter(object =>
     (!lightingEnabled || nativeManyLightScene) && object.isLight === true ||
     object.isLightProbe === true || object.isLightProbeGrid === true || object.isRectAreaLight === true || authoredLight(object)));
   const selectedLight = object => !shadowPass && lightingEnabled && projectedLights.has(object);
@@ -478,10 +492,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const ordinaryLights = ordinaryLighting && sourceLighting && !nativeLights.size && (projectedLights.size || customLighting)
     ? [...projectedLights] : null;
   const indirectPBR = ordinaryLights?.every(light => light.isAmbientLight || light.isHemisphereLight);
-  const directPBR = ordinaryLights && !indirectPBR && !renderer.shadowMap?.enabled && ordinaryLights.every(light =>
+  const directLights = ordinaryLights && !indirectPBR && !renderer.shadowMap?.enabled && ordinaryLights.every(light =>
     light.isAmbientLight || light.isHemisphereLight || light.isDirectionalLight || light.isPointLight || light.isSpotLight);
+  const varyingDirection = directLights && ordinaryLights.some(light => light.isPointLight || light.isSpotLight);
   const nativeEnvironmentMaterial = material => (sceneEnvironmentNode || indirectPBR ||
-      directPBR && !fixedMaterialHistory.get(renderer)?.has(material)) &&
+      directLights && !fixedMaterialHistory.get(renderer)?.has(material)) &&
     ['MeshStandard', 'MeshPhysical'].some(name =>
       material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true) &&
     material.lights !== false && material.fragmentNode == null && !material.envNode && !material.envMap;
@@ -550,9 +565,23 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const nativeGeometryScene = activeObjects.some(object => object.layers.test(camera.layers) && someMaterial(object.material, geometryMaterial));
   // Keep ordinary companions on the same captured attribute owner when 2D
   // maps select native sampling, including aliases that retain their pixels.
-  const visibleSampled = material => material?.visible !== false && sampledMaterialFeatures(material);
+  // A new mesh using this material can already see a map that was absent
+  // when another mesh's shader was built. Only skip the latter draw's scan.
+  const projectedMaps = ordinaryLighting && renderer._nodeProgramSupport?.projectedMaps?.(lightingRoot, builderRenderContext);
+  const visibleSampled = object => {
+    const material = object.material;
+    if (Array.isArray(material)) return someMaterial(material, m => m?.visible !== false && sampledMaterialFeatures(m));
+    if (material?.visible === false) return false;
+    if (ordinaryLighting && material) {
+      const selection = fixedSelection(object, material);
+      if (selection?.inactiveMaps) return sampledMaterialFeatures(material, selection);
+      const active = projectedMaps?.(object, material);
+      if (active !== undefined) return active;
+    }
+    return sampledMaterialFeatures(material);
+  };
   const nativeSampledTextureScene = sampledTextureSceneHistory.get(renderer)?.has(root) === true ||
-    activeObjects.some(object => object.layers.test(camera.layers) && someMaterial(object.material, visibleSampled));
+    activeObjects.some(object => object.layers.test(camera.layers) && visibleSampled(object));
   if (nativeSampledTextureScene && renderer) {
     let scenes = sampledTextureSceneHistory.get(renderer);
     if (!scenes) sampledTextureSceneHistory.set(renderer, scenes = new WeakSet());
@@ -628,11 +657,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     return geometry;
   };
+  // Clearing lightsNode does not evict this RenderObject. Keep the selected
+  // draw on the node path until compile checks its material and scene keys.
+  const selectedLighting = renderer?._nodeProgramSupport?.projectedLighting?.(lightingRoot, builderRenderContext);
   // Once queried, an object's callbacks may keep observing its last completed
   // result after the application disables queries. Retain that capture route.
   const nativeMaterial = (material, object) => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
-    ? material != null : nativeEnvironmentMaterial(material) ||
-      nativeMaterialFeatures(material, ordinaryLighting && keepFixedProgram(object, material)) ||
+    ? material != null : selectedLighting?.(object, material) || nativeEnvironmentMaterial(material) ||
+      nativeMaterialFeatures(material, ordinaryLighting && fixedSelection(object, material)) ||
       nativeLightMaterial(material) || nativeContextMaterial(material) || nativeFogMaterial(material);
   // The enhanced canvas has its own previous-position streams. Only select
   // them for ordinary draws the fixed owner can admit from their first use.
@@ -751,6 +783,25 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     // nativeSelection consumes its input synchronously. Only the accepted
     // bindings below need an independent slot array for each object.
     const preview = [null];
+    let constantNormals;
+    // r186 differentiates interpolated view positions for flat normals and
+    // the signed lighting angle for the Toon ramp. Keep constant directional
+    // ramps grouped. Check a shared stream once before its first upload.
+    const needsSourceShader = (object, material) => {
+      if (!material || material.visible === false) return false;
+      if (directLights && (material.isMeshToonMaterial || material.isMeshToonNodeMaterial)) {
+        if (varyingDirection) return true;
+        const normal = dataProperty(object.geometry?.attributes, 'normal');
+        if (!constantNormals?.has(normal)) {
+          if (!bundles.hasConstantNormals?.(normal)) return true;
+          (constantNormals ??= new Set()).add(normal);
+        }
+      }
+      // A getter can throw or change state. Only the source key comparison
+      // may observe it, after callbacks and only when this draw rekeys.
+      return !fixedSelection(object, material) && (hasLitShaderGetter(three, material) ||
+        Object.getOwnPropertyDescriptor(material, 'flatShading')?.value === true && litMaterial(material));
+    };
     for (const object of activeObjects) {
       if (nativeCompanionScene) break;
       if (independentSky && object === backgroundMesh) continue;
@@ -761,6 +812,12 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       else preview[0] = effectiveMaterial(object, source);
       if (nativeSelection(object, effective)) native = true;
       else {
+        if (ordinaryLighting && object.isMesh && !object.isSkinnedMesh && !object.isInstancedMesh &&
+            !object.morphTargetInfluences && (effective.length === 1 ? needsSourceShader(object, effective[0])
+              : effective.some(material => needsSourceShader(object, material))) && !sharesAttributes(object, fixedAttributeHistory)) {
+          nativeCompanionScene = true;
+          break;
+        }
         // A range accessor can return different bounds for two uses of one
         // upload. Only ordered draw dispatch may invoke it, including when
         // installed after a fixed draw. Ordinary data fields stay fixed.
@@ -925,7 +982,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           material.addEventListener('dispose', dispose);
         }
         if (ordinaryLighting && captured?.get(object) && object.material === material &&
-            (supportsEnvironment(material) || material.isMeshToonNodeMaterial)) {
+            (supportsEnvironment(material) || material.isMeshToonMaterial || material.isMeshToonNodeMaterial)) {
           let roots = materials.get(material);
           if (!roots) materials.set(material, roots = new WeakMap());
           let contexts = roots.get(lightingRoot);
@@ -935,6 +992,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           let draw = draws.get(object);
           if (!draw) draws.set(object, draw = {});
           draw.version = material.version;
+          draw.inactiveMaps = captured.get(object).inactiveMaps;
           draw.receiveShadow = object.receiveShadow;
           draw.context = fixedLightingContext();
         }
@@ -1166,15 +1224,20 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           view = Object.freeze({source, geometry: lease.geometry, inputs, ambientNormal});
           captured.set(source, view);
         }
+        const inactiveMaps = ordinaryLighting && !groupPrograms ? fixedDraw?.inactiveMaps : null;
         if (uniforms && fixedDraw && !fixedDraw.program.observer.hasNode) {
           const {observer} = fixedDraw.program;
           const prior = observer.getGeometryData(source).drawRange, current = view.geometry.drawRange;
-          // Use r186's version update only when the immutable selection has
-          // changed. Other render objects can share the same geometry history.
-          if (prior.start !== current.start || prior.count !== current.count) {
-            const renderObject = {object, geometry: source, material: fixedDraw.material, scene: lightingRoot,
-              lightsNode: inputContext.sourceLightsNode, context: sourceRenderContext, bundle: null};
-            observer.firstInitialization(renderObject);
+          if (inactiveMaps || prior.start !== current.start || prior.count !== current.count) {
+            // An unchanged world matrix lets the source observer compare
+            // public uniform properties once per render. A moving object
+            // takes its earlier exit before those getters can run.
+            const renderObject = fixedDraw.renderObject ?? {object, geometry: source, material: fixedDraw.material,
+              scene: lightingRoot, lightsNode: inputContext.sourceLightsNode, context: sourceRenderContext, bundle: null};
+            if (inactiveMaps) {
+              fixedDraw.renderObject = renderObject;
+              renderObject.geometry = source;
+            } else observer.firstInitialization(renderObject);
             observer.needsRefresh(renderObject, {renderer, renderId});
           }
           fixedDraw.observedGeometry = source;
@@ -1186,7 +1249,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           charge(3 * 8); state.center = object.center.clone(); state.count = object.count;
           Object.freeze(state.center);
         }
-        fixedGeometries.set(object, Object.freeze({...view, groups, z, groupPrograms,
+        fixedGeometries.set(object, Object.freeze({...view, groups, z, groupPrograms, inactiveMaps,
           vertexProgram: groupPrograms ? undefined : fixedDraw?.program, object: Object.freeze(state)}));
       }
       // A complete ordinary fixed scene can also retain list membership and
@@ -1410,7 +1473,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (object.layers.test(camera.layers)) {
         if (object.isGroup) groupOrder = object.renderOrder;
         else if (object.isLOD) { /* Selection was captured before binding admission. */ }
-        else if (object.isLight && !bundleMembers.has(object)) lights.push(object);
+        else if (replayLights ? replayLights.has(object) : object.isLight && !bundleMembers.has(object)) lights.push(object);
         // Fixed draws are selected and merged by the core after this native
         // capture. Their order can precede draws[0], including when sorting is
         // disabled, so that native prefix is not a whole-scene boundary.
@@ -1711,10 +1774,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     lease.recordReads(recordBuffer, uploads);
   };
-  const captureGeometry = bundles ? function (view, attributes, inputs, held, owner) {
+  const captureGeometry = bundles ? function (view, attributes, inputs, held, owner, fillIndex) {
     const draw = this?.indirectSource;
     return bundles.captureGeometry(view, attributes, renderId, inputs, captureVertexAttribute, held, owner, false,
-      draw?.bundleWarm ? draw.bundleGeometry?.geometry : null, true);
+      draw?.bundleWarm ? draw.bundleGeometry?.geometry : null, true, fillIndex);
   } : undefined;
   // captureDraw calls this on its own update context after the before hooks.
   // Keep the selected draw there, so nested updates cannot change the source.
@@ -2555,7 +2618,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (!scenes) nativeSceneHistory.set(renderer, scenes = new WeakSet());
     scenes.add(renderRoot);
   }
-  return Object.freeze({...fixedRoom, objects, materialArrays, excludedObjects, visibility, nativeLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
+  return Object.freeze({...fixedRoom, objects, materialArrays, excludedObjects, visibility, nativeLights, replayLights, bundleObjects, sceneHierarchy, capturedHierarchy: hierarchy,
     get bundleGeometries() { return Object.freeze(bundleGeometries.slice()); },
     sortObjects, sortCaptured: customSort && uniforms, sceneEnvironmentNode, sceneFogNode, occlusionRequested, phases: Object.freeze(phases),
     get bindings() { return preparedBindings ?? acceptedBindings; }, draws: Object.freeze(capturedDraws), countedNativeDraws, bytes, visualSelection: finishVisualSelection(), background: backgroundMesh !== null,

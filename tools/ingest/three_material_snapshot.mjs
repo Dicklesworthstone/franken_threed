@@ -142,11 +142,24 @@ export function rejectQueuedMaterialAccess() {
   fail('HOOK', 'Queued fixed draws require data properties for their material inputs');
 }
 
-function copyMaterialState(material, materials, claim, copyValue, fixed = null) {
+function copyMaterialState(material, materials, claim, copyValue, fixed = null, draw = null) {
   const descriptors = Object.getOwnPropertyDescriptors(material);
   const keys = Object.keys(descriptors);
   claim(keys.length);
   const prototype = Object.getPrototypeOf(material);
+  // Preserve the fixed shader's selection in the private queued copy.
+  // A later getter must neither run on that copy nor change its inputs.
+  const inactiveMaps = draw?.inactiveMaps;
+  if (inactiveMaps) for (const key of ['vertexColors', 'flatShading']) {
+    const field = descriptors[key];
+    if (field && !Object.hasOwn(field, 'value'))
+      descriptors[key] = {value: draw.vertexProgram[key], writable: true, enumerable: field.enumerable, configurable: true};
+  }
+  if (inactiveMaps) for (const key of inactiveMaps) {
+    const field = descriptors[key];
+    if (field && field.value !== null)
+      descriptors[key] = {value: null, writable: true, enumerable: field.enumerable, configurable: true};
+  }
   // Install ordinary fields with stores while the snapshot has no inherited
   // setters (including __proto__). Preserve accessors and attribute flags.
   const state = Object.create(null);
@@ -680,10 +693,10 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
     physical: data(three, 'MeshPhysicalMaterial')?.prototype,
     line: data(three, 'LineBasicMaterial')?.prototype,
   };
-  const captureMaterial = material => {
+  const captureMaterial = (material, draw) => {
     if (material === null || typeof material !== 'object' || materials.has(material)) return;
     if (materials.size >= maxMaterials) fail('LIMIT', 'Material snapshot identity capacity exceeded');
-    copyMaterialState(material, materials, claim, copyValue, fixed);
+    copyMaterialState(material, materials, claim, copyValue, fixed, draw);
   };
   while (stack.length) {
     const object = stack.pop();
@@ -711,7 +724,8 @@ export function captureThreeMaterialState(three, root, {overrideMaterial = null,
     }
     claim(1 + (Array.isArray(selected) ? selected.length : 1));
     objects.set(object, selected);
-    for (const source of Array.isArray(selected) ? selected : [selected]) captureMaterial(source);
+    if (Array.isArray(selected)) for (const source of selected) captureMaterial(source);
+    else captureMaterial(selected, nodeFrame?.fixedGeometries?.get(object));
   }
   if (!objects.size) return null;
   captureMaterial(overrideMaterial);

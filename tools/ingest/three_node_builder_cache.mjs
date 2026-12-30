@@ -4,7 +4,7 @@
  */
 const prototypeKeys = new WeakMap();
 
-export function threeNodeBuilderMaterialKey(three, renderer, object, material, contextId, clippingKey = '') {
+export function threeNodeBuilderMaterialKey(three, renderer, object, material, contextId, clippingKey = '', keyInputs = null) {
   // RenderObject invokes the hook before snapshotting enumerable properties or
   // consulting the constructor's getter cache. A hook may change either.
   let key = material.customProgramCacheKey();
@@ -20,6 +20,8 @@ export function threeNodeBuilderMaterialKey(three, renderer, object, material, c
   for (const property of [...properties, ...getters]) {
     if (/^(is[A-Z]|_)|^(visible|version|uuid|name|opacity|userData)$/.test(property)) continue;
     const value = material[property];
+    // Keep the actual key input for validation without invoking a getter twice.
+    if (keyInputs?.has(property)) keyInputs.set(property, value);
     let part;
     if (value !== null && typeof value === 'number') part = property === 'side' ? String(value) : value !== 0 ? '1' : '0';
     else if (value !== null && typeof value === 'object') {

@@ -179,10 +179,14 @@ test('throwing output inspection unwinds both scopes and releases the failed cap
   assert.equal(r.autoClear, true);
   assert.equal(device.passes.length, 0);
   const quad = inspector.currentFrame.renders[1].scene;
-  assert.equal(r._outputQuadLeases.get(quad).references, 0);
+  const output = r._outputQuads.get(r._frameBufferTargets.get(r.getCanvasTarget()));
+  assert.equal(quad, output.source);
+  assert.notEqual(quad, output.current);
+  assert.equal(r._outputQuadLeases.get(output.current).references, 0);
   inspector.finishRender = finish;
   r.render(scene, camera);
   await flush(r);
+  assert.equal(r._outputQuadLeases.get(output.current).references, 0);
   assert.equal(device.passes.length, 2);
   assert.equal(inspector.currentContext, inspector.currentFrame);
 });

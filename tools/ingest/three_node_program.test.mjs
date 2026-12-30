@@ -3055,7 +3055,10 @@ test(`retained ${Type.name} observes shader construction inputs only when the Re
     return {descriptor, values: floats(packet.uniforms)};
   };
   const first = draw();
-  const slots = ['colorNode', 'positionNode', 'opacityNode', 'aoNode', 'normalNode', 'receivedShadowNode'];
+  const slots = ['colorNode', 'positionNode', 'opacityNode', 'aoNode', 'normalNode', 'receivedShadowNode',
+    'map', 'emissiveMap', 'normalMap', 'lightMap', 'displacementMap', 'vertexColors', 'flatShading',
+    'normalMapType', 'dithering', 'toneMapped', 'precision', 'shadowSide'];
+  const initial = Object.getOwnPropertyDescriptors(material);
   for (const slot of slots) Object.defineProperty(material, slot, {
     configurable: true, get() { assert.fail('warm construction read of ' + slot); },
   });
@@ -3064,7 +3067,7 @@ test(`retained ${Type.name} observes shader construction inputs only when the Re
   const warm = draw();
   assert.equal(warm.descriptor, first.descriptor);
   assert.ok(warm.values.includes(.875));
-  for (const slot of slots) Object.defineProperty(material, slot, {writable: true, value: null});
+  for (const slot of slots) Object.defineProperty(material, slot, initial[slot] ?? {writable: true, value: null});
   material.colorNode = N.color(0x0000ff);
   assert.equal(draw().descriptor, first.descriptor);
   material.needsUpdate = true;

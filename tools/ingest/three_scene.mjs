@@ -1336,7 +1336,7 @@ export async function createGpuThreeScene(device,scene,{
     if(queuedLights&&!programLightMode&&!nativeLightMode)for(const value of queuedLights.values())light(value);
     for(const object of activeNodes){
       if(!nativeLightMode&&!capturedNodeLight(object)&&(object.isLightProbeGrid||object.isLightProbe&&!programRoute()))fail('OBJECT',`Unsupported source renderable: ${object.type}`);
-      if(!queuedLights&&object.isLight&&!programLightMode&&!nativeLightMode&&!capturedNodeLight(object))light(object);
+      if(!queuedLights&&!programLightMode&&!nativeLightMode&&object.isLight&&!capturedNodeLight(object))light(object);
       if(checkFixedCasters&&object.isMesh&&object.castShadow&&!capturedNodeObject(object)){
         if(object.customDepthMaterial!=null||object.customDistanceMaterial!=null||
             object.onBeforeShadow!==three.Object3D.prototype.onBeforeShadow||object.onAfterShadow!==three.Object3D.prototype.onAfterShadow)
@@ -2233,7 +2233,8 @@ export async function createGpuThreeScene(device,scene,{
     }
     const hashedAlphaKind=hashedAlphaKindOf(m);
     const promoteBimodal=hashedAlphaKind==='bimodal-blend';
-    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:vertex?.vertexColors??m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
+    const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:vertex?.vertexColors??m.vertexColors,
+      flatShading:shading!=='unlit'&&((vertex?.flatShading??m.flatShading)===true||implicitFlatOf(source,topology,object,selected)),
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.
       // F3D-VQ2.8: admitted bimodal foliage/hair cards render into opaque Thin-MRT
@@ -3535,7 +3536,7 @@ export async function createGpuThreeScene(device,scene,{
         if(fixedGeometry(object)!==null&&sourceLayers(object,camera)){
           if(object.isGroup)groupOrder=sourceOrder(object);
           else if(object.isLOD){if(object.autoUpdate&&!passNodeFrame?.visibility?.has(object)&&!passMaterialFrame?.instanceFrame?.visibility.has(object))object.update(camera);}
-          else if(object.isLight&&!capturedNodeLight(object)){
+          else if((passNodeFrame?.replayLights?.has(object)??object.isLight)&&!capturedNodeLight(object)){
             if(!queuedLights)addLight(object,object);
           }
           else if(object.isLineLoop&&!programRoute()){

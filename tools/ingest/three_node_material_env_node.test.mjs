@@ -162,6 +162,16 @@ test('authored envNode keeps material-versus-scene intensity changes as live uni
   assert.deepEqual(sampled(first), sampled(second));
 });
 
+test('Toon envNode follows the source lighting-node filter for a procedural color', t => {
+  const f = fixture(t, THREE.MeshToonNodeMaterial, {});
+  let updates = 0;
+  f.material.envNode = N.uniform(new THREE.Color()).onObjectUpdate(() => { updates++; });
+  const descriptor = f.compile();
+  assertSourceGraph(f, descriptor);
+  assert.deepEqual(sampled(f.programs.captureDraw(descriptor, f.context)), []);
+  assert.equal(updates, 0, 'only lighting nodes enter the base material light list');
+});
+
 test('lighting-node injection remains outside envNode admission', t => {
   const f = fixture(t);
   f.material.envNode = new THREE.EnvironmentNode(N.vec3(1));

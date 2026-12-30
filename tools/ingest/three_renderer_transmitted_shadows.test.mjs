@@ -151,6 +151,38 @@ test('queued tint, alpha and shadow resizes retain matching color and depth gene
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('shared receivers replace both shadow bindings after light disposal without a material edit', async t => {
+  const f = fixture(t);
+  const addReceiver = () => {
+    const mesh = new T.Mesh(f.receiver.geometry, f.material.clone());
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    f.scene.add(mesh);
+    t.after(() => mesh.material.dispose());
+  };
+  const render = async count => {
+    f.renderer._nodes.nodeFrame.update();
+    await f.renderer.renderAsync(f.scene, f.camera);
+    const pass = shadowPasses(f.device).at(-1);
+    const color = pass.desc.colorAttachments[0].view.texture;
+    const depth = pass.desc.depthStencilAttachment.view.texture;
+    for (const draw of receiverDraws(f.device).slice(-count)) {
+      assert.ok(textures(draw).some(view => view.texture === color));
+      assert.ok(textures(draw).some(view => view.texture === depth));
+    }
+    return depth;
+  };
+  addReceiver();
+  const old = await render(2);
+  f.light.dispose();
+  const current = await render(2);
+  assert.notEqual(current, old);
+  addReceiver();
+  assert.equal(await render(3), current);
+  assert.equal(receiverDraws(f.device).length, 7);
+  assert.equal(shadowPasses(f.device).length, 3);
+});
+
 test('transmitted mode and map type changes follow the retained shadow graph reset', async t => {
   const f = fixture(t);
   await f.renderer.renderAsync(f.scene, f.camera);
