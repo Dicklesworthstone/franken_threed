@@ -2175,7 +2175,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
   // The Inspector UI can replace init before construction. Keep compute
   // and render calls subject to the ordinary receiver and escape checks.
   const inspectorCanvas = consumerContract?.inspectorUI && new Set([
-    "domElement", "inspector", "setSize", "setPixelRatio", "setAnimationLoop", "render", "init", "dispose",
+    "domElement", "inspector", "setSize", "setPixelRatio", "setAnimationLoop", "setClearColor", "render", "init", "dispose",
     "toneMapping", "toneMappingExposure",
   ]);
   if (inspectorCanvas && consumerContract.inspectorCompute)
@@ -3287,7 +3287,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         report(node, "opaque-inspector-parameters");
       // A detached method no longer has the receiver proved at the call site.
       else if (kind(node.object) & RENDERER && names.some(name => nativeMethods.has(name) ||
-          inspectorCanvas && (name === "compute" || name === "compileAsync")) &&
+          inspectorCanvas && (name === "compute" || name === "compileAsync" || name === "setClearColor")) &&
           !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-renderer-method");
       else if (kind(node.object) & RENDERER && names.includes("setEffects") && recordWrite(node))

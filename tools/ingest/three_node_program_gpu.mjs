@@ -421,7 +421,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     if (!Array.isArray(colorTypes) || colorTypes.length !== colorCount)
       fail('ANIMATION_RENDER_OPTIONS', 'Native fragment output types must match their attachment locations');
     for (let index = 0; index < colorCount; index++) colorTargets[index]?.assertOutput(colorTypes[index]);
-    if (!raster || !['ccw', 'cw'].includes(raster.frontFace) || !['none', 'front', 'back'].includes(raster.cullMode) ||
+    const frontFace = raster?.frontFace;
+    if (!['ccw', 'cw'].includes(frontFace) || !['none', 'front', 'back'].includes(raster.cullMode) ||
         !Number.isSafeInteger(raster.writeMask) || raster.writeMask < 0 || raster.writeMask > 15 ||
         (raster.alphaToCoverageEnabled !== undefined && typeof raster.alphaToCoverageEnabled !== 'boolean') ||
         (depthFormat && (typeof raster.depthWriteEnabled !== 'boolean' ||
@@ -439,7 +440,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     const blendConstant = raster.colorBlends !== undefined && raster.blendConstant !== undefined
       ? raster.blendConstant === null ? null : snapshotAnimationBlendConstant(raster.blendConstant)
       : usesConstant ? snapshotAnimationBlendConstant(raster.blendConstant ?? [0, 0, 0, 0]) : null;
-    const state = Object.freeze({frontFace: raster.frontFace, cullMode: raster.cullMode, writeMask: raster.writeMask,
+    const state = Object.freeze({cullMode: raster.cullMode, writeMask: raster.writeMask,
       depthWriteEnabled: raster.depthWriteEnabled, depthCompare: raster.depthCompare,
       alphaToCoverageEnabled: raster.alphaToCoverageEnabled === true && sampleCount > 1,
       ...snapshotAnimationRaster({...raster, blendConstant: undefined}, {format, depthFormat}), usesConstant,
@@ -461,7 +462,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       targets: colorFormats.map((format, index) => ({format,
         ...(colorStates[index].blend ? {blend: colorStates[index].blend} : {}),
         writeMask: index < colorCount ? state.writeMask : 0})),
-      primitive: {topology: primitiveTopology, cullMode: state.cullMode, frontFace: state.frontFace,
+      primitive: {topology: primitiveTopology, cullMode: state.cullMode,
         ...(nativeStripIndexFormat ? {stripIndexFormat: nativeStripIndexFormat} : {})},
       ...(depthFormat ? {depthStencil: {format: depthFormat, depthWriteEnabled: state.depthWriteEnabled,
         depthCompare: state.depthCompare, ...state.bias, ...(hasAnimationStencil(depthFormat) ? state.stencil : {})}} : {}),
@@ -469,6 +470,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     };
     // Include every attachment, vertex and explicit binding layout in the
     // device-local key. Dynamic values and buffer identities stay per draw.
+    // Every entry owns both windings in CCW/CW order. The material side
+    // selects the normal member of that pair on its own draw record.
     // Adjacent meshes often share several KiB of WGSL. Compare the actual
     // strings and the current descriptor, never mutable program identity.
     const descriptor = JSON.stringify([groups.map(group => [group.entries, group.arenaLayout]), layouts, pipelineState]);
@@ -501,7 +504,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
               ...(pipelineState.depthStencil ? {depthStencil: pipelineState.depthStencil} : {}),
               multisample: pipelineState.multisample});
             const ready = Promise.all([
-              Promise.all(programWindingPair(pipeline, state.frontFace)),
+              Promise.all(programWindingPair(pipeline, 'ccw')),
               vertexModule.ready, fragmentModule.ready,
             ]).then(([pipelines]) => pipelines);
             ready.catch(() => {}); return ready;
@@ -547,7 +550,8 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       shaderSource: {vertex, fragment},
       topology, stripIndexFormat: nativeStripIndexFormat,
       resourceCount: groups.reduce((sum, group) => sum + group.resources.length, 0),
-      pipelines: {normal: pipelines[0], flipped: pipelines[1]},
+      pipelines: frontFace === 'ccw' ? {normal: pipelines[0], flipped: pipelines[1]}
+        : {normal: pipelines[1], flipped: pipelines[0]},
       blended: !!state.blend, alphaMode: state.blend ? 'BLEND' : 'OPAQUE',
       blendConstant: state.blendConstant ?? null, stencilReference: state.stencilReference,
       surfaceBuffer: null, textureGroup: null, lit: false, raster: state, disposed: false};

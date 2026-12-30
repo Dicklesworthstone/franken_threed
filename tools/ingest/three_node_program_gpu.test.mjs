@@ -1245,6 +1245,25 @@ test('pipeline keys use the same shader and layout snapshot that passed validati
   assert.equal(next.pipelines.normal, (await f.add([], {nodeProgram: changed})).pipelines.normal);
 });
 
+test('opposite material sides share both pipelines and still flip independently on reflection', async t => {
+  const f = rig(t), release = f.holdPipelines();
+  const back = f.add([], {raster: {...f.raster, frontFace: 'cw'}});
+  const front = f.add([]);
+  release();
+  const [a, b] = await Promise.all([back, front]);
+  assert.equal(f.pipelines.length, 2);
+  assert.equal(a.pipelines.normal, b.pipelines.flipped);
+  assert.equal(b.pipelines.normal, a.pipelines.flipped);
+  for (const [record, normal, reflected] of [[a, 'cw', 'ccw'], [b, 'ccw', 'cw']]) {
+    assert.equal(f.stage(record).pipeline.primitive.frontFace, normal);
+    assert.equal(f.stage(record, [], {frontFaceCW: true}).pipeline.primitive.frontFace, reflected);
+  }
+  f.owner.remove(a);
+  const peer = await peerTarget(t, f).add(f.gpu, {nodeProgram: f.program([]), raster: {...f.raster, frontFace: 'cw'}});
+  assert.equal(peer.pipelines.normal, b.pipelines.flipped);
+  assert.equal(f.pipelines.length, 2);
+});
+
 test('native pipeline keys normalize binding order but distinguish shader and pipeline state', async t => {
   const f = rig(t, {sampleCount: 4}), base = await f.add([], {nodeProgram: texturedProgram(f)});
   const reordered = texturedProgram(f); reordered.groups[0].entries.reverse();
@@ -1255,7 +1274,6 @@ test('native pipeline keys normalize binding order but distinguish shader and pi
     (p, r) => { p.groups[0].entries[0].visibility = 1; },
     (p, r) => { p.groups[0].entries[1].texture.sampleType = 'unfilterable-float'; },
     (p, r) => { r.cullMode = 'none'; },
-    (p, r) => { r.frontFace = 'cw'; },
     (p, r) => { r.writeMask = 7; },
     (p, r) => { r.depthWriteEnabled = false; },
     (p, r) => { r.depthCompare = 'greater'; },

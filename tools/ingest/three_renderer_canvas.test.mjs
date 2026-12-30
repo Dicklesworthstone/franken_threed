@@ -62,6 +62,13 @@ function fixture(t, options = {}) {
 }
 const presented = device => device.passes.filter(pass => pass.desc.colorAttachments[0]?.view?.texture?.canvasName);
 const drain = async renderer => { while (renderer._drain) await renderer._drain; };
+// r186 disables canvas MSAA for a QuadMesh root. Exercise the ordinary
+// multisampled path with identical geometry and material on a Mesh.
+function ordinaryCanvasDraw({renderer, quad}) {
+  const mesh = new T.Mesh(quad.geometry, quad.material);
+  mesh.frustumCulled = false;
+  return () => renderer.render(mesh, quad.camera);
+}
 function registerOutputSpaces(t) {
   const entries = {[DisplayP3ColorSpace]: DisplayP3ColorSpaceImpl,
     [LinearDisplayP3ColorSpace]: LinearDisplayP3ColorSpaceImpl, [LinearRec2020ColorSpace]: LinearRec2020ColorSpaceImpl,
@@ -285,7 +292,8 @@ test(`native matching P3 working output keeps direct ${antialias ? 4 : 1}-sample
   r.outputColorSpace = LinearDisplayP3ColorSpace;
   assert.equal(r.currentColorSpace, LinearDisplayP3ColorSpace); assert.equal(r.needsFrameBufferTarget, false);
   r.setClearColor(new T.Color(-.25, 2, .5));
-  await r.init(); f.quad.render(r); await assert.doesNotReject(r.waitForGPU(), 'direct P3 canvas rendering');
+  const draw = ordinaryCanvasDraw(f);
+  await r.init(); draw(); await assert.doesNotReject(r.waitForGPU(), 'direct P3 canvas rendering');
   const draws = f.device.snapshots.flat(); assert.equal(draws.length, 1);
   assert.doesNotMatch(draws[0].pipeline.fragment.module.code, /sRGBTransferOETF|sRGBTransferEOTF/);
   assert.equal(draws[0].pipeline.multisample.count, antialias ? 4 : 1);
@@ -296,6 +304,8 @@ test(`native matching P3 working output keeps direct ${antialias ? 4 : 1}-sample
   assert.deepEqual(f.device.passes.at(-1).desc.colorAttachments[0].clearValue, {r: 2, g: -.5, b: .25, a: 1});
   assert.equal(f.device.snapshots.flat().length, 1, 'matching working/output spaces need no conversion draw');
   assert.equal(r._frameBufferTargets?.size ?? 0, 0); assert.equal(r._nodeCaptureBytes, 0);
+  f.quad.render(r); await r.waitForGPU();
+  assert.equal(f.device.passes.at(-1).desc.colorAttachments[0].view.texture.sampleCount, 1);
 });
 
 test('queued direct and converted P3 canvas requests retain their working-space selection', async t => {
@@ -357,8 +367,9 @@ test('unregistered output and unregistered or non-linear working spaces fail bef
 for (const antialias of [false, true])
 test(`half-float linear canvas keeps source output format and ${antialias ? 4 : 1}-sample attachments`, async t => {
   const f = fixture(t, {outputType: T.HalfFloatType, antialias}), r = f.renderer;
+  const draw = ordinaryCanvasDraw(f);
   r.setClearColor(new T.Color(-.25, 2, 4));
-  await r.init(); f.quad.render(r); await r.waitForGPU();
+  await r.init(); draw(); await r.waitForGPU();
   assert.equal(f.main.configuration.format, 'rgba16float');
   assert.deepEqual(f.main.configuration.toneMapping, {mode: 'extended'});
   assert.deepEqual(f.main.configuration.viewFormats, []);
@@ -371,7 +382,10 @@ test(`half-float linear canvas keeps source output format and ${antialias ? 4 : 
     assert.equal(pass.desc.colorAttachments[0].resolveTarget.texture.canvasName, 'main');
     assert.equal(pass.desc.colorAttachments[0].resolveTarget.texture.format, 'rgba16float');
   }
-  r.autoClear = false; f.quad.render(r); await r.waitForGPU();
+  r.autoClear = false; draw(); await r.waitForGPU();
+  assert.equal(f.device.passes.at(-1).desc.colorAttachments[0].loadOp, 'load');
+  f.quad.render(r); await r.waitForGPU();
+  assert.equal(f.device.passes.at(-1).desc.colorAttachments[0].view.texture.sampleCount, 1);
   assert.equal(f.device.passes.at(-1).desc.colorAttachments[0].loadOp, 'load');
 });
 
@@ -666,7 +680,8 @@ test('renderer sizing dispatches the selected r186 CanvasTarget event after view
 
 test('native resize selects attachments on the next draw without repeating DOM setters or deferring a ready pass', async t => {
   const {renderer: r, device, main, quad} = fixture(t, {antialias: true});
-  await r.init(); quad.render(r); await drain(r);
+  const draw = ordinaryCanvasDraw({renderer: r, quad});
+  await r.init(); draw(); await drain(r);
   const create = device.createTexture, images = [], setters = [];
   device.createTexture = descriptor => {
     if (descriptor.label?.startsWith('f3d-canvas-')) images.push(descriptor.size);
@@ -679,7 +694,7 @@ test('native resize selects attachments on the next draw without repeating DOM s
   r.setSize(110, 80); r.setDrawingBufferSize(80, 60, 2);
   assert.deepEqual(images, []);
   const before = main.counts.acquire;
-  quad.render(r);
+  draw();
   assert.equal(main.counts.acquire, before + 1);
   assert.deepEqual(images, [[160, 120], [160, 120]]);
   assert.deepEqual(setters, [['width', 110], ['height', 80], ['width', 160], ['height', 120]]);
@@ -687,12 +702,13 @@ test('native resize selects attachments on the next draw without repeating DOM s
 
 test('alternating direct and converted canvas passes keep prepared programs and acquire fresh presentations', async t => {
   const {renderer: r, main, mainTarget, device, quad} = fixture(t, {antialias: true});
+  const render = ordinaryCanvasDraw({renderer: r, quad});
   let pipelines = 0;
   const build = device.createRenderPipelineAsync;
   device.createRenderPipelineAsync = descriptor => { pipelines++; return build(descriptor); };
   const draw = async space => {
     r.outputColorSpace = space;
-    quad.render(r); await drain(r);
+    render(); await drain(r);
     return r._dispatcher;
   };
   await r.init();

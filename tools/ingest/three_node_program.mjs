@@ -336,7 +336,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   function rememberUniformLightColors(nodes) {
     for (const node of nodes) {
       if (node.light && sharedLightClasses.get(Object.getPrototypeOf(node.light).constructor) === Object.getPrototypeOf(node).constructor &&
-          node.colorNode instanceof three.UniformNode && node.colorNode.value === node.color)
+          node.colorNode instanceof three.UniformNode && materialDataProperty(node.colorNode, 'value') === node.color)
         uniformLightColors.add(node.light);
     }
   }
@@ -2900,11 +2900,16 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     }
     const recheckSampled = record && record.version !== material.version &&
       (context.sampledFromFixed?.get(material) || record.entry?.selectedMaps?.size);
-    // The ordinary shared builder uses scene lighting. Re-enter admission
-    // when this draw selects an authored list, just as for a new UV context.
-    const recheckLights = record?.entry?.selectedMaps === emptyMapChannels && materialDataProperty(material, 'lightsNode') != null;
-    if ((!record || recheckSampled || recheckLights) && !hasThreeCustomProgramCacheKey(three, material) &&
-        !materialExtension(material) && !customGeometrySetup(material)) {
+    // A previously plain shared draw can acquire authored lighting either
+    // through the material or when the scene projects a replacement light.
+    const recheckLights = record?.entry?.selectedMaps === emptyMapChannels &&
+      (materialDataProperty(material, 'lightsNode') != null || !record.materialProfile && context.nativeAuthoredScene);
+    // A versioned context can move a plain lit draw to its own builder.
+    // Leave accessor evaluation to admission at the new recording boundary.
+    const contextSlot = record?.entry?.selectedMaps === emptyMapChannels && record.version !== material.version &&
+      materialProperty(material, 'contextNode');
+    if ((!record || recheckSampled || recheckLights || contextSlot?.get || contextSlot?.value != null) &&
+        !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material) && !customGeometrySetup(material)) {
       if (!record && !lazyGeometrySetup(material)) {
         // The per-object reuse path's only effect is the clipping update.
         const retained = retainedEntry(material, object, context, chain);
@@ -3599,11 +3604,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       fail('LIMIT', 'Native uniform offsets require a valid device alignment');
     const sampledCounts = [0, 0], samplerCounts = [0, 0], storageCounts = [0, 0], storageTextureCounts = [0, 0], uniformCounts = [0, 0];
     let textureIndex = 0, hasStorageBuffer = false;
-    // r186 binds the view at a fixed offset. A dynamic view changes the
-    // blended color by one step on Safari's world-space opacity draws in
-    // webgpu_backdrop_area. Keep each view's own packet and object offsets.
-    const fixedOpacityView = materialDataProperty(preparedMaterial, 'transparent') === true &&
-      materialDataProperty(preparedMaterial, 'opacityNode') != null;
+    // r186 binds the view at a fixed offset. A dynamic view changes blended
+    // colors on Safari for authored opacity (backdrop_area) and full RGBA
+    // output (tsl_vfx_tornado). Object offsets can still be dynamic.
+    const fixedBlendView = materialDataProperty(preparedMaterial, 'transparent') === true &&
+      (materialDataProperty(preparedMaterial, 'opacityNode') != null ||
+       materialDataProperty(preparedMaterial, 'outputNode') != null);
     const groups = bindings.map((group, index) => {
       let byteLength = 0;
       const uniforms = [];
@@ -3619,7 +3625,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
             fail('LIMIT', 'Native node uniform buffer exceeds device binding limits');
           // The dynamic-offset limit is separate from the shader-stage limit.
           // Bind overflow members to the same per-draw packet at group creation.
-          const hasDynamicOffset = !(fixedOpacityView && binding.groupNode === three.TSL.renderGroup) &&
+          const hasDynamicOffset = !(fixedBlendView && binding.groupNode === three.TSL.renderGroup) &&
             ++uniformCount <= (renderer._device?.limits?.maxDynamicUniformBuffersPerPipelineLayout ?? 8);
           for (let stage = 0; stage < 2; stage++) if (binding.visibility & (1 << stage))
             if (++uniformCounts[stage] > (renderer._device?.limits?.maxUniformBuffersPerShaderStage ?? 12))
@@ -4464,7 +4470,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (previous) return reuse ? previous : previous.slice();
     return new Uint8Array(layout.byteLength);
   }
-  function checkPipelineContext(state, object = state.object) {
+  // The bundle key already matched the attachment layout and MRT owner.
+  // A binding refresh runs the selected context's nodes without selecting
+  // new hooks. Keep validating named attachments and independent blends.
+  const recordedPipeline = (state, replay) => replay && state.mrtSignature === null;
+  function checkPipelineContext(state, object, replay) {
+    if (recordedPipeline(state, replay)) return;
     const changed = inspectRendererContext('CHANGED') !== state.rendererContextSignature;
     if (state.sharedBuilder?.materialProfile ? changed ||
         inspectRendererContext('CHANGED', false) !== state.rendererContextCache : changed &&
@@ -4475,8 +4486,8 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if ((inspectThreeMRT(three, renderer, state.material)?.key ?? null) !== state.mrtSignature)
       fail('CHANGED', 'Native MRT graph or attachment layout changed; compile its output graph again');
   }
-  function acceptRendererContext(state) {
-    if (!state.sharedBuilder?.materialProfile) return;
+  function acceptRendererContext(state, replay) {
+    if (!state.sharedBuilder?.materialProfile || recordedPipeline(state, replay)) return;
     const {signature, cache} = rendererContextKeys('CHANGED');
     // Source selects its render object before NodeFrame callbacks. Context
     // edits during a successful update affect the following draw, while this
@@ -4498,21 +4509,25 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (fogSignature(prepareMaterial(state.material, state.preparedPrototype), context.scene ? context : {scene: state.builder.scene}) !== state.fogSignature)
       fail('CHANGED', 'Native scene fog identity, graph, kind or material enable flag changed; compile the graph again');
   }
-  function checkEnvironmentAndTransmission(state, context) {
+  function checkEnvironmentAndTransmission(state, context, replay) {
     let material = prepareMaterial(state.material, state.preparedPrototype);
     const prototype = materialPrototype(material);
     // Only Standard/Physical and Basic/Lambert/Phong admit environments.
     // Transmission is a Physical graph. A family change still needs both checks.
     if (prototype === state.preparedPrototype && !standardPrototypes.includes(prototype) &&
         !basicEnvironmentPrototypes.includes(prototype)) return;
-    const environmentContext = {scene: context.sceneEnvironment ?? context.scene ?? state.builder.scene};
-    const environment = sourceEnvironment(material, environmentContext);
-    if (environment !== state.environment || materialEnvironment(material, environment) !== state.materialEnvironment ||
-        environmentGraphKey(material, environmentContext) !== state.environmentGraph ||
-        basicEnvironmentSignature(material, environment) !== state.basicEnvironmentSignature)
-      fail('CHANGED', 'Native material or scene environment changed; compile the graph again');
-    // An environment node's getCacheKey can change the source material.
-    material = prepareMaterial(state.material, state.preparedPrototype);
+    // Looking for an unselected environment would invoke fragmentNode on
+    // every replay. Keep checking active inputs and the transmission pass.
+    if (!replay || prototype !== state.preparedPrototype || state.environment !== null || state.environmentGraph !== null) {
+      const environmentContext = {scene: context.sceneEnvironment ?? context.scene ?? state.builder.scene};
+      const environment = sourceEnvironment(material, environmentContext);
+      if (environment !== state.environment || materialEnvironment(material, environment) !== state.materialEnvironment ||
+          environmentGraphKey(material, environmentContext) !== state.environmentGraph ||
+          basicEnvironmentSignature(material, environment) !== state.basicEnvironmentSignature)
+        fail('CHANGED', 'Native material or scene environment changed; compile the graph again');
+      // An environment node's getCacheKey can change the source material.
+      material = prepareMaterial(state.material, state.preparedPrototype);
+    }
     // Source side passes retain their construction graph after compileAsync
     // restores DoubleSide. Temporary raster sides must not invalidate that
     // graph; material versions, transmission flags and node identities still do.
@@ -4620,9 +4635,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // A recorded command already owns its topology and strip format.
     if (!replay) checkWireframe(state, object);
     if (!recordedLit) checkMaterialGraphs(state, object);
-    checkPipelineContext(state, object);
+    checkPipelineContext(state, object, replay);
     if (!replay) checkFog(state, context);
-    if (!recordedLit) checkEnvironmentAndTransmission(state, context);
+    if (!recordedLit) checkEnvironmentAndTransmission(state, context, replay);
     checkClipping(state, context, replay);
     updateThreeNodeClipping(state.builder.clippingContext, context, state.sharedBuilder?.sourceClipping);
     checkMaterialMaps(state);
@@ -4642,7 +4657,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     checkAttributes(state, context);
     return object;
   }
-  function runBefore(state) {
+  function runBefore(state, replay) {
     for (const node of state.builder.updateBeforeNodes) {
       if (node instanceof three.ShadowNode) {
         const provenance = state.shadowGraphs.children.get(node);
@@ -4666,7 +4681,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       // recursion runs outside draw-resource capture at its source boundary.
       checkPMREM(state);
     }
-    acceptRendererContext(state);
+    acceptRendererContext(state, replay);
   }
   // A draw whose compile retained its source RenderObject this render (r186
   // RenderObjects.get) keeps that object's keys: capture runs the per-draw
@@ -4690,11 +4705,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const state = beginSelection(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
     if (kind === three.RenderObjectRefreshType.NONE) return;
     if (kind === three.RenderObjectRefreshType.FULL && emptyBundleBefore(state, record, context)) return;
+    const replay = replayingBundle(record, context);
     if (kind === three.RenderObjectRefreshType.FULL) {
       if (context.retained === true) retainedCapture(state, context);
-      else checkCapture(state, context, replayingBundle(record, context));
+      else checkCapture(state, context, replay);
     }
-    return withFrame(state, context, () => runBefore(state));
+    return withFrame(state, context, () => runBefore(state, replay));
   }
   function captureDraw(descriptor, context = {}) {
     const state = beginSelection(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
@@ -4720,14 +4736,15 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (uniforms === previous.uniforms && previous.refreshType === kind) return previous;
       return record.packet = {...previous, uniforms, refreshType: kind};
     }
+    const replay = replayingBundle(record, context);
     if (kind !== three.RenderObjectRefreshType.FULL) return withFrame(state, context, () => {
       // SHARED runs the complete node lifecycle, but only shared uniform
       // bindings reach the GPU. NONE consumes any shared bytes another source
       // render object already refreshed without evaluating nodes or bindings.
       if (kind === three.RenderObjectRefreshType.SHARED) {
-        if (!context.beforeDone) runBefore(state);
+        if (!context.beforeDone) runBefore(state, replay);
         updateNodes(state);
-        acceptRendererContext(state);
+        acceptRendererContext(state, replay);
       }
       const previous = record.packet;
       // SHARED and NONE keep the accepted object bytes. Both ends must
@@ -4746,20 +4763,20 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       return packet;
     });
     const retained = context.retained === true;
-    const replay = replayingBundle(record, context), recordedLit = replay && state.plainLitGraph;
+    const recordedLit = replay && state.plainLitGraph;
     const object = retained ? retainedCapture(state, context) : checkCapture(state, context, replay);
     return withFrame(state, context, () => {
       let bundleGeometry = null, held = null;
       try {
-      if (!context.beforeDone) runBefore(state);
+      if (!context.beforeDone) runBefore(state, replay);
       // checkCapture just validated this draw. Repeat across real before
       // effects, and always recheck below after geometry uploads and updates.
       if (!retained && !(context.beforeDone && emptyBundleBefore(state, record, context))) {
-        checkPipelineContext(state, object);
+        checkPipelineContext(state, object, replay);
         checkObjectInputs(state, object, replay);
         if (!replay) checkFog(state, context);
         if (!recordedLit) {
-          checkEnvironmentAndTransmission(state, context);
+          checkEnvironmentAndTransmission(state, context, replay);
           checkMaterialGraphs(state);
         }
       }
@@ -4789,17 +4806,17 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         attributes, descriptor.attributes, held, state.inputOwner ??= {}, attributes?.indexCount === undefined ? fillIndex : undefined);
       const indirect = context.captureIndirect?.() ?? null;
       updateNodes(state);
-      acceptRendererContext(state);
+      acceptRendererContext(state, replay);
       if (!retained) {
         checkObjectInputs(state, object, replay);
         checkLights(state, recordedLit ? null : undefined, recordedLit);
         checkPMREM(state);
         checkUniformBuffers(state, true);
         checkAttributes(state, context);
-        checkPipelineContext(state, object);
+        checkPipelineContext(state, object, replay);
         if (!replay) checkFog(state, context);
         if (!recordedLit) {
-          checkEnvironmentAndTransmission(state, context);
+          checkEnvironmentAndTransmission(state, context, replay);
           checkMaterialGraphs(state);
         }
         checkClipping(state, context, replay);

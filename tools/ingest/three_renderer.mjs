@@ -1333,6 +1333,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._nodeBundles = null;
       this._nodeCaptureDepth = 0;
       this._nativeRenderDepth = 0;
+      this._fullscreenPass = false;
       this._nativeClearColors = new Map();
       this._occlusionContext = null;
       this._occlusionContexts = new WeakMap();
@@ -1561,7 +1562,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
     get currentColorSpace() { return this.isOutputTarget ? this.outputColorSpace : this._workingColorSpace(); }
     get needsFrameBufferTarget() { return this.currentToneMapping !== NoToneMapping || this.currentColorSpace !== this._workingColorSpace(); }
     get samples() { return this._samples; }
-    get currentSamples() { return this._renderTarget ? this._renderTarget.samples : this.needsFrameBufferTarget ? 0 : this.samples; }
+    get currentSamples() {
+      if (this._renderTarget) return this._renderTarget.samples;
+      return this.needsFrameBufferTarget || this._fullscreenPass ? 0 : this.samples;
+    }
     get backend() { return this._backend; }
 
     init() {
@@ -3481,8 +3485,12 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       } finally { if (cache) cache.resizing = false; }
     }
     _makeOutputRequests(scene, camera, clearOnly = null, captureCameras = true, sceneLifecycle = null, frameBuffer = null) {
-      if (this._shaderEncodedOutput || !this._outputRenderTarget && !this.needsFrameBufferTarget)
-        return [this._makeRequest(scene, camera, clearOnly, captureCameras, this._renderTarget, sceneLifecycle)];
+      if (this._shaderEncodedOutput || !this._outputRenderTarget && !this.needsFrameBufferTarget) {
+        // Like r186's output transform, a direct fullscreen quad writes to
+        // the single-sample canvas. PassNode targets keep their own samples.
+        const fullscreen = !this._shaderEncodedOutput && !this._renderTarget && !clearOnly && scene.isQuadMesh === true;
+        return [this._makeRequest(scene, camera, clearOnly, captureCameras, this._renderTarget, sceneLifecycle, fullscreen)];
+      }
       if (this._usesVisualPipelineCanvas()) {
         // Direct meshes and clear() have no scene hooks to publish these
         // objects. A compile registers its images but never draws the quad.
@@ -3640,12 +3648,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       let captured;
       const previousOcclusion = this._occlusionContext;
       const previousDispatcher = this._currentRenderObjectFunction;
+      const previousFullscreen = this._fullscreenPass;
       const bundleDepth = captureCameras ? this._nodeCaptureDepth++ : 0;
       let releaseDepth = captureCameras;
       try {
         // Direct default output and clear() output quads leave the source's
         // public selector null, although their GPU destination is a target.
         // ScreenNode therefore observes the canvas size on those source paths.
+        this._fullscreenPass = sourceCanvasOutput;
         this._renderTarget = sceneLifecycle?.begun ? sceneLifecycle.publicTarget : sourceTarget; this._mrt = mrt;
         this._activeMipmapLevel = sceneLifecycle?.begun ? sceneLifecycle.publicMip : mipLevel;
         this._activeCubeFace = sceneLifecycle?.begun ? sceneLifecycle.publicFace : sourceFace;
@@ -3726,6 +3736,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         throw error;
       } finally {
         if (releaseDepth) this._nodeCaptureDepth--;
+        this._fullscreenPass = previousFullscreen;
         this._currentRenderObjectFunction = previousDispatcher;
         this._occlusionContext = previousOcclusion;
         if (sceneLifecycle?.begun) {

@@ -899,11 +899,13 @@ test('real pinned node graphs preserve native WGSL groups, attributes and linear
   assert.equal(hasThreeNodeProgram(f.material), true);
   assert.equal(hasThreeNodeProgram(new THREE.MeshBasicNodeMaterial()), false);
 });
-test('world-space opacity binds the view at its packet base, independently of object updates', t => {
+for (const slot of ['opacityNode', 'outputNode'])
+test(`world-space opacity via ${slot} binds the view at its packet base, independently of object updates`, t => {
   const f = rig(t);
   f.material.transparent = true;
   f.material.depthWrite = false;
-  f.material.opacityNode = N.positionWorld.xz.distance(0).oneMinus().clamp();
+  const alpha = N.positionWorld.xz.distance(0).oneMinus().clamp();
+  f.material[slot] = slot === 'outputNode' ? N.vec4(N.positionWorld, alpha) : alpha;
   const d = f.compile();
   const view = d.groups.find(group => group.name === 'render');
   const local = d.groups.find(group => group.name === 'object');

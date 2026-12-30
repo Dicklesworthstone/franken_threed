@@ -902,6 +902,39 @@ test('antialiasing is inherited by source color-only passes without silently red
   assert.equal(source.desc.colorAttachments[0].resolveTarget.texture.sampleCount, 1);
   const output = nativeDraws(f.device).at(-1);
   assert.ok(textures(output).some(view => view.texture === source.desc.colorAttachments[0].resolveTarget.texture));
+  assert.equal(output.pipeline.multisample.count, 1);
+});
+
+test('fullscreen canvas samples are local to the quad and respect explicit targets', async t => {
+  const f = fixture(t, {antialias: true}); await f.renderer.init();
+  f.renderer.outputColorSpace = T.LinearSRGBColorSpace;
+  const material = new T.NodeMaterial(), target = new T.RenderTarget(64, 48, {samples: 4});
+  const quad = new T.QuadMesh(material), seen = [];
+  t.after(() => { target.dispose(); material.dispose(); });
+  let stop = false;
+  material.fragmentNode = N.vec4(N.uniform(1).onObjectUpdate(({renderer}) => {
+    if (stop) throw new Error('quad stopped');
+    seen.push(renderer.currentSamples);
+    if (renderer.getRenderTarget() === null) {
+      renderer.render(f.scene, f.camera);
+      seen.push(renderer.currentSamples);
+    }
+    return 1;
+  }));
+  f.material.colorNode.onRenderUpdate(({renderer}) => {
+    seen.push(renderer.currentSamples);
+    return f.material.colorNode.value;
+  });
+  f.renderer.setRenderTarget(target);
+  quad.render(f.renderer); await drain(f.renderer);
+  f.renderer.setRenderTarget(null);
+  quad.render(f.renderer); await drain(f.renderer);
+  assert.deepEqual(seen, [4, 0, 4, 0]);
+  assert.deepEqual(nativeDraws(f.device).map(draw => draw.pipeline.multisample.count), [4, 4, 1]);
+  assert.equal(f.renderer.currentSamples, 4);
+  stop = true;
+  assert.throws(() => quad.render(f.renderer), /quad stopped/);
+  assert.equal(f.renderer.currentSamples, 4);
 });
 
 test('default antialiased scene passes retain four depth samples and source depth-load shaders', async t => {

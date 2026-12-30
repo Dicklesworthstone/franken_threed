@@ -295,15 +295,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       environment?.isTexture === true && !environment.isF3DSceneEnvironment && !environment.isF3DPMREMSource &&
       (environment.mapping === three.EquirectangularReflectionMapping ||
        environment.mapping === three.EquirectangularRefractionMapping));
-  const lightingContext = inspectThreeLightingContext(three, renderer?.contextNode, 'GRAPH', true, renderer,
-    (state, code) => getPrograms().inspectPipelineState(state, code));
-  const retainedPrecisionScene = highPrecisionSceneHistory.get(renderer)?.has(renderRoot) === true;
-  const precisionRequested = lightingContext !== null && hasThreeHighPrecisionContext(three, renderer?.contextNode);
-  const nativePrecisionScene = retainedPrecisionScene || precisionRequested;
-  const fixedPrecision = fixedPrecisionContexts.get(renderer)?.get(renderRoot);
-  if (precisionRequested && !retainedPrecisionScene && fixedPrecision?.context === renderer?.contextNode &&
-      fixedPrecision.version === renderer.contextNode.version)
-    fail('CONTEXT_CACHE', 'Enabling highPrecision after fixed rendering requires contextNode.needsUpdate or a new contextNode');
   if (backgroundMesh !== null && (!(backgroundMesh instanceof three.Mesh) || backgroundMesh === root ||
       backgroundMesh.parent !== null || backgroundMesh.children.length || Array.isArray(backgroundMesh.material) ||
       !hasThreeNodeProgram(backgroundMesh.material, three)))
@@ -396,10 +387,19 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       suppressed: blocked || !!bundle && (bundle.warm || !uniforms)});
   }
   const renderable = object => object.isMesh || object.isSprite || object.isPoints || object.isLine;
-  // A recorded subtree has no new material selection. Do not invoke a live
-  // fogNode accessor on its behalf. Direct companions still need that choice.
+  // A recorded subtree has no new material selection. Only direct draws or
+  // new recordings need to select the live lighting context and fog graph.
   const replayOnly = bundleSelections.length && bundleSelections.every(selection => selection.warm) &&
     !activeObjects.some(renderable);
+  const lightingContext = replayOnly ? null : inspectThreeLightingContext(three, renderer?.contextNode, 'GRAPH', true, renderer,
+    (state, code) => getPrograms().inspectPipelineState(state, code));
+  const retainedPrecisionScene = highPrecisionSceneHistory.get(renderer)?.has(renderRoot) === true;
+  const precisionRequested = lightingContext !== null && hasThreeHighPrecisionContext(three, renderer?.contextNode);
+  const nativePrecisionScene = retainedPrecisionScene || precisionRequested;
+  const fixedPrecision = fixedPrecisionContexts.get(renderer)?.get(renderRoot);
+  if (precisionRequested && !retainedPrecisionScene && fixedPrecision?.context === renderer?.contextNode &&
+      fixedPrecision.version === renderer.contextNode.version)
+    fail('CONTEXT_CACHE', 'Enabling highPrecision after fixed rendering requires contextNode.needsUpdate or a new contextNode');
   const selectedFogNode = replayOnly ? null : root?.fogNode ?? null;
   const sceneFogNode = !!selectedFogNode;
   // Native owners capture probe/area, authored and many-light selection. The fixed owner must not
@@ -1362,7 +1362,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const frameStamp = {frameId: frame.frameId, time: frame.time, deltaTime: frame.deltaTime,
     renderId};
   let programs = null;
-  const context = {scene: root, selectedFogNode, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
+  const context = {scene: root, selectedFogNode, camera, nativeAuthoredScene,
+    lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
     sampledFromFixed: fixedLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
     studioMesh: fixedLighting && preferFixedVisualPipeline && nativeSampledTextureScene ? supportsEnvironment : null,
     // A null input keeps ordinary PBR construction through a later envMap

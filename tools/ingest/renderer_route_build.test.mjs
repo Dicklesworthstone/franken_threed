@@ -796,6 +796,9 @@ for (const [example, ...addons] of [
   ['volume_cloud', 'ImprovedNoise', 'Raymarching'],
   ['volume_perlin', 'ImprovedNoise', 'Raymarching'],
   ['postprocessing_outline', 'OutlineNode'],
+  ['postprocessing_afterimage', 'AfterImageNode'],
+  ['postprocessing_ssaa', 'SSAAPassNode'],
+  ['materials_alphahash', 'SSAAPassNode', 'RoomEnvironment'],
 ]) test(`Inspector accepts pinned ${addons[0]} in ${example} only with its shared Three instance and a closed renderer`, async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
   const graph = await buildModuleGraph(file);
@@ -805,6 +808,12 @@ for (const [example, ...addons] of [
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
   assert.equal(opaque('plugin(renderer.domElement)'), true);
+  if (example === 'postprocessing_ssaa') {
+    assert.equal(opaque('const clear = renderer.setClearColor'), true);
+    assert.equal(opaque('renderer.setClearColor = plugin'), true);
+    assert.equal(opaque('renderer.setClearColor(renderer.domElement)'), true);
+    assert.equal(opaque('renderer.getContext()'), true);
+  }
   for (const addon of addons) {
     const mod = Object.values(graph.modules).find(m => m.id.endsWith('/' + addon + '.js'));
     const changed = patch => inspectorRendererContract({...graph, modules: {...graph.modules, [mod.id]: {...mod, ...patch}}});

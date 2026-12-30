@@ -890,7 +890,8 @@ test('accepted fixed lighting keeps point radiance, world position and attenuati
 });
 
 for (const Material of [T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial])
-test(`${Material.name} keeps the original directional light when a fixed draw switches to a node material`, async t => {
+for (const mixed of [false, true])
+test(`${Material.name} keeps the original directional light when a node material ${mixed ? 'joins' : 'replaces'} a fixed draw`, async t => {
   const {renderer, device, scene, mesh, camera} = fixture(t, Material);
   const light = new T.DirectionalLight(new T.Color(.25, .5, .75));
   const fresh = new T.DirectionalLight(), standard = new T.MeshStandardNodeMaterial();
@@ -909,18 +910,26 @@ test(`${Material.name} keeps the original directional light when a fixed draw sw
   light.colorNode = tint;
   light.intensity = 2;
   await draw();
-  mesh.material = standard;
+  if (mixed) {
+    mesh.material.needsUpdate = true;
+    scene.add(new T.Mesh(mesh.geometry, standard));
+  } else mesh.material = standard;
   await draw();
   assert.equal(updates, 0);
   assert.equal(fixedPackets(device).length, 2);
-  assert.ok(colorIn(nativePackets(device).at(-1), [.5, 1, 1.5]));
+  const initial = nativePackets(device);
+  assert.equal(initial.length, mixed ? 2 : 1);
+  assert.ok(initial.every(packet => colorIn(packet, [.5, 1, 1.5])));
 
   fresh.colorNode = tint;
   scene.remove(light);
   scene.add(fresh);
+  if (mixed) mesh.material.needsUpdate = true;
   await draw();
   assert.equal(updates, 1);
-  assert.ok(colorIn(nativePackets(device).at(-1), [.625, .375, .125]));
+  const changed = nativePackets(device).slice(initial.length);
+  assert.equal(changed.length, initial.length);
+  assert.ok(changed.every(packet => colorIn(packet, [.625, .375, .125])));
 });
 
 test('fixed directional lights retain target matrices even when the target is outside the accepted tree', async t => {
