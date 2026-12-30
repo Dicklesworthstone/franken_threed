@@ -593,6 +593,7 @@ for (const [name, makeEffect, count] of [['bloom', bloom, 14], ['Gaussian blur',
     t.after(() => { pipeline.dispose(); effect.dispose(); pass.dispose(); });
     pipeline.render(); await drain(f.renderer);
     const draws = nativeDraws(f.device); assert.equal(draws.length, count); assert.equal(updates, 1);
+    assert.equal(pipeline._quadMesh.material.contextNode._uuid, null, 'pipeline admission leaves the source UUID lazy');
     const output = effect.getTextureNode().value.renderTarget;
     const entry = f.renderer._targets.capture(output);
     assert.ok(entry.storage); assert.equal(f.device.textureWrites.length, 0);
@@ -999,6 +1000,8 @@ for (const antialias of [false, true]) test(`named MRT passes preserve attachmen
   mrt.setBlendMode('normal', new T.BlendMode(T.NormalBlending)); pass.setMRT(mrt);
   const pipeline = new T.RenderPipeline(f.renderer, N.vec4(pass.getTextureNode().rgb.add(normal.rgb), 1));
   pipeline.render();
+  assert.equal(mrt._uuid, null, 'keying the pass MRT leaves the source UUID lazy');
+  assert.equal(f.material.mrtNode._uuid, null, 'keying a material MRT leaves the source UUID lazy');
   mrt.setClearColor('normal', new T.Color(.75, .25, .5), .25);
   f.renderer._nodes.nodeFrame.update(); pipeline.render();
   await drain(f.renderer); await f.renderer.waitForGPU();

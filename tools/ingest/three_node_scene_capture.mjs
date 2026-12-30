@@ -25,8 +25,8 @@ const NO_RESOURCES = Object.freeze([]);
 const NO_CHILDREN = Object.freeze([]);
 const mapResources = (list, capture) => list.length ? Object.freeze(list.map(capture)) : NO_RESOURCES;
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const transmissive = material => material.transmission > 0 || material.transmissionNode?.isNode === true;
-const transparent = material => material.transparent === true || transmissive(material) || material.backdropNode?.isNode === true;
+const transmissive = (material, transmission) => transmission > 0 || !!(material.transmissionNode && material.transmissionNode.isNode);
+const transparent = material => material.transparent === true || transmissive(material, material.transmission) || material.backdropNode?.isNode === true;
 const environmentMaterialHistory = new WeakMap();
 const sampledTextureMaterialHistory = new WeakMap();
 const extensionMaterialHistory = new WeakMap();
@@ -76,7 +76,7 @@ function studioPixelMap(three, material, texture) {
 // Keep admission separate: every selected material is checked before updates.
 const supportsEnvironment = material => ['MeshBasic', 'MeshLambert', 'MeshPhong', 'MeshStandard', 'MeshPhysical'].some(name =>
   material[`is${name}Material`] === true || material[`is${name}NodeMaterial`] === true);
-const nativeFeatures = material => hasThreeNodeProgram(material) || hasThreeNativeMedia(material) || material?.isMaterial === true && (
+const nativeFeatures = (three, material, retained) => hasThreeNodeProgram(material, three, retained) || hasThreeNativeMedia(material, three) || material?.isMaterial === true && (
   material.alphaHash === true || material.alphaToCoverage === true ||
   material.isVolumeNodeMaterial === true ||
   material.isPointsNodeMaterial === true || material.isLineBasicNodeMaterial === true ||
@@ -203,7 +203,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       !texture.isRenderTargetTexture && !texture.isStorageTexture && !texture.isDepthTexture &&
       !texture.isFramebufferTexture && !texture.isVideoTexture &&
       !texture.isCubeTexture && !texture.isDataArrayTexture && !texture.isData3DTexture && !texture.isCompressedArrayTexture;
-    if (!hasThreeNativeTexture(material, sampled2D)) return false;
+    if (!hasThreeNativeTexture(material, sampled2D, three)) return false;
     // The Studio mesh shader has no textured point or line variant. Keep
     // the existing sampled owner, including its fixed-to-native handoff.
     if (preferFixedVisualPipeline && !material.isPointsMaterial && !material.isLineBasicMaterial &&
@@ -221,7 +221,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           texture.format === three.RedIntegerFormat ||
           (texture.mipmaps?.length ?? 0) > 0 ||
           (texture.updateRanges?.length ?? 0) > 0 && !(webgpuMaps && studioPixelMap(three, material, texture))
-        ))) {
+        ), three)) {
       return false;
     }
     // Keep ordinary 2D maps, including authored compressed mip chains, on the
@@ -262,7 +262,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     }
     retained.add(material); return true;
   };
-  const nativeMaterialFeatures = material => nativeFeatures(material) || nativeMaterialExtension(material) ||
+  const nativeMaterialFeatures = (material, retained) => nativeFeatures(three, material, retained) || nativeMaterialExtension(material) ||
     environmentMaterialHistory.get(renderer)?.has(material) || sampledMaterialFeatures(material);
   // The facade supplies its source controls. Standalone capture callers retain
   // the complete-list default; each control is observed at its source phase.
@@ -288,9 +288,6 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       environment?.isTexture === true && !environment.isF3DSceneEnvironment && !environment.isF3DPMREMSource &&
       (environment.mapping === three.EquirectangularReflectionMapping ||
        environment.mapping === three.EquirectangularRefractionMapping));
-  // Keep the accepted source selection even when queued preparation observes a
-  // later graph replacement. The fixed adapter must not apply scene.fog again.
-  const sceneFogNode = !!root?.fogNode;
   const lightingContext = inspectThreeLightingContext(three, renderer?.contextNode, 'GRAPH', true, renderer,
     (state, code) => getPrograms().inspectPipelineState(state, code));
   const retainedPrecisionScene = highPrecisionSceneHistory.get(renderer)?.has(renderRoot) === true;
@@ -302,7 +299,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     fail('CONTEXT_CACHE', 'Enabling highPrecision after fixed rendering requires contextNode.needsUpdate or a new contextNode');
   if (backgroundMesh !== null && (!(backgroundMesh instanceof three.Mesh) || backgroundMesh === root ||
       backgroundMesh.parent !== null || backgroundMesh.children.length || Array.isArray(backgroundMesh.material) ||
-      !hasThreeNodeProgram(backgroundMesh.material)))
+      !hasThreeNodeProgram(backgroundMesh.material, three)))
     fail('BACKGROUND', 'Native backgrounds require a separate childless mesh with one authored node material');
   // Compilation may carry a direct renderObject override. The renderer
   // already excluded the render-only setRenderObjectFunction callback.
@@ -391,6 +388,13 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     if (children.length) pendingVisibility.push({children, index: 0, parentVisible: active, parentBundle: bundle,
       suppressed: blocked || !!bundle && (bundle.warm || !uniforms)});
   }
+  const renderable = object => object.isMesh || object.isSprite || object.isPoints || object.isLine;
+  // A recorded subtree has no new material selection. Do not invoke a live
+  // fogNode accessor on its behalf. Direct companions still need that choice.
+  const replayOnly = bundleSelections.length && bundleSelections.every(selection => selection.warm) &&
+    !activeObjects.some(renderable);
+  const selectedFogNode = replayOnly ? null : root?.fogNode ?? null;
+  const sceneFogNode = !!selectedFogNode;
   // Native owners capture probe/area, authored and many-light selection. The fixed owner must not
   // reread or reject these lights, including inactive lights and lights ignored
   // by a material's source lighting model. Their children remain traversable.
@@ -433,12 +437,14 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const fixedLightingContext = () => fixedContext ??= [renderer.contextNode?.id,
     renderer.contextNode?.version, renderer.shadowMap?.enabled, renderer.shadowMap?.type,
     ...Array.from(projectedLights, light => light.id)];
-  const keepFixedEnvironment = (object, material) => {
+  const keepFixedProgram = (object, material) => {
     const prior = fixedMaterialHistory.get(renderer)?.get(material)?.get(lightingRoot)?.get(builderRenderContext)?.get(object);
-    return prior && object.material === material && Object.getOwnPropertyDescriptor(material, 'envMap')?.value &&
+    return prior && object.material === material &&
       prior.version === material.version && prior.receiveShadow === object.receiveShadow &&
       prior.context.length === fixedLightingContext().length && prior.context.every((value, i) => value === fixedContext[i]);
   };
+  const keepFixedEnvironment = (object, material) =>
+    keepFixedProgram(object, material) && Object.getOwnPropertyDescriptor(material, 'envMap')?.value;
   // The selected shader's packet capacity is not a source-light cutoff.
   // Select one native owner for the complete material list beyond that size,
   // including unlit companions and lighting-disabled passes. The source graph
@@ -476,9 +482,9 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     light.isAmbientLight || light.isHemisphereLight || light.isDirectionalLight || light.isPointLight || light.isSpotLight);
   const nativeEnvironmentMaterial = material => (sceneEnvironmentNode || indirectPBR ||
       directPBR && !fixedMaterialHistory.get(renderer)?.has(material)) &&
-    material?.lights !== false && material?.fragmentNode == null &&
-    !material?.envNode && !material?.envMap && ['MeshStandard', 'MeshPhysical'].some(name =>
-      material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true);
+    ['MeshStandard', 'MeshPhysical'].some(name =>
+      material?.[`is${name}Material`] === true || material?.[`is${name}NodeMaterial`] === true) &&
+    material.lights !== false && material.fragmentNode == null && !material.envNode && !material.envMap;
   const nativeFogMaterial = material => sceneFogNode && material?.fog === true;
   // The source renderer reads numbered slots. Calling a material array's
   // methods (including its species constructor) can dispatch application code.
@@ -624,9 +630,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   };
   // Once queried, an object's callbacks may keep observing its last completed
   // result after the application disables queries. Retain that capture route.
-  const nativeMaterial = material => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
-    ? material != null : nativeMaterialFeatures(material) || nativeLightMaterial(material) || nativeContextMaterial(material) || nativeEnvironmentMaterial(material) || nativeFogMaterial(material);
-  const renderable = object => object.isMesh || object.isSprite || object.isPoints || object.isLine;
+  const nativeMaterial = (material, object) => customSort || nativeManyLightScene || nativeShadowScene || nativeMRTScene || nativeClippingScene || nativeDepthScene || nativePrecisionScene || nativeWideLineScene || nativeGeometryScene || nativeSampledTextureScene || nativeOcclusionScene || nativeHookScene
+    ? material != null : nativeEnvironmentMaterial(material) ||
+      nativeMaterialFeatures(material, ordinaryLighting && keepFixedProgram(object, material)) ||
+      nativeLightMaterial(material) || nativeContextMaterial(material) || nativeFogMaterial(material);
   // The enhanced canvas has its own previous-position streams. Only select
   // them for ordinary draws the fixed owner can admit from their first use.
   // Node features, callbacks and existing upload owners keep their precedence.
@@ -716,7 +723,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       attribute.isFloat16BufferAttribute === true && attribute.normalized === false && [2, 4].includes(attribute.itemSize) &&
       [Uint16Array, Uint32Array].includes(attribute.array?.constructor)) &&
       !sharesAttributes(object, fixedAttributeHistory) ||
-    effective.some(nativeMaterial);
+    (effective.length === 1 ? nativeMaterial(effective[0], object) : effective.some(material => nativeMaterial(material, object)));
   // Native node updates can change ordinary companions before or after their
   // source draw. Capture the whole list through the existing ordered owner;
   // taking fixed snapshots before/after all node callbacks would move effects.
@@ -844,8 +851,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       fail('HOOK', 'Native object render callbacks must be callable');
     if (objectHooks(object)) hookedObjects.add(object);
     const geometry = inspectGeometry(object);
-    // One slot already identifies its complete side list. Only multiple
-    // slots need to share variants by effective material (original for shadows).
+    // Color side selection happens at projection. Two groups can observe
+    // different transmission values even when they share this binding.
     const byMaterial = originals.length === 1 ? null : new Map();
     const firstBinding = bindings.length;
     let single;
@@ -866,18 +873,10 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         else single = variants;
       }
     } else for (const material of effective) if (material && !byMaterial?.has(material)) {
-        const doubleSide = (material.transparent === true || transmissive(material)) &&
-          material.side === three.DoubleSide && material.forceSinglePass === false;
-        const transmissionDoublePass = doubleSide && transmissive(material);
-        const variants = [];
-        for (let i = 0; i < (doubleSide ? 2 : 1); i++) {
-          const side = doubleSide ? (i === 0 ? three.BackSide : three.FrontSide) : material.side;
-          if (bindings.length >= maxDraws) fail('LIMIT', 'Native scene program binding capacity exceeded');
-          const binding = {object, geometry, material, nodeProgram: null, raster: null,
-            ...(doubleSide ? {colorSide: side} : {}), transmissionDoublePass,
-            passId: doubleSide && side === three.BackSide ? 'backSide' : null};
-          variants.push(binding); bindings.push(binding);
-        }
+        if (bindings.length >= maxDraws) fail('LIMIT', 'Native scene program binding capacity exceeded');
+        const binding = {object, geometry, material, nodeProgram: null, raster: null, passId: null};
+        bindings.push(binding);
+        const variants = [binding];
         if (byMaterial) byMaterial.set(material, variants);
         else single = variants;
       }
@@ -925,7 +924,8 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
           const dispose = () => { materials.delete(material); material.removeEventListener('dispose', dispose); };
           material.addEventListener('dispose', dispose);
         }
-        if (ordinaryLighting && captured?.get(object) && object.material === material && supportsEnvironment(material)) {
+        if (ordinaryLighting && captured?.get(object) && object.material === material &&
+            (supportsEnvironment(material) || material.isMeshToonNodeMaterial)) {
           let roots = materials.get(material);
           if (!roots) materials.set(material, roots = new WeakMap());
           let contexts = roots.get(lightingRoot);
@@ -1299,7 +1299,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
   const frameStamp = {frameId: frame.frameId, time: frame.time, deltaTime: frame.deltaTime,
     renderId};
   let programs = null;
-  const context = {scene: root, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
+  const context = {scene: root, selectedFogNode, camera, lights: Object.freeze([]), colorAttachmentCount: destination?.textures.length ?? 1,
     sampledFromFixed: fixedLighting ? sampledTextureMaterialHistory.get(renderer) : undefined,
     studioMesh: fixedLighting && preferFixedVisualPipeline && nativeSampledTextureScene ? supportsEnvironment : null,
     // A null input keeps ordinary PBR construction through a later envMap
@@ -1352,22 +1352,42 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
     const center = new three.Vector4();
     // The background is appended separately, so projection starts at the scene root.
     const visible = [{children: roots, index: roots.length - 1, groupOrder: 0}];
+    let splitColors;
     const append = (object, state, index, group, groupOrder, z, background = false) => {
       const original = state.originals[index], material = state.effective[index];
       if (!original?.visible || !material) return;
-      const variants = state.single ?? state.byMaterial.get(shadowPass ? original : material), binding = variants[0];
+      // RenderList.push short-circuits for alpha transparency, then checks
+      // needsDoublePass only for items entering the transparent list.
+      const alpha = original.transparent === true, transmission = original.transmission;
+      const translucentItem = alpha || transmissive(original, transmission) || !!(original.backdropNode && original.backdropNode.isNode);
+      const transmissionDoublePass = translucentItem && transmissive(original, alpha ? transmission : original.transmission) &&
+        original.side === three.DoubleSide && original.forceSinglePass === false;
+      const selection = bundleMembers.get(object);
+      let variants = state.single ?? state.byMaterial.get(shadowPass ? original : material);
+      if (!shadowPass && (transmissionDoublePass || alpha && original.side === three.DoubleSide && original.forceSinglePass === false)) {
+        const base = variants[0];
+        variants = splitColors?.get(base);
+        if (!variants) {
+          if (bindings.length >= maxDraws) fail('LIMIT', 'Native scene program binding capacity exceeded');
+          const back = {...base, colorSide: three.BackSide, passId: 'backSide'};
+          if (selection) back.bundleToken = bundles.token(selection.entry, object, material, back.passId);
+          bindings.push(back);
+          variants = [back, {...base, colorSide: three.FrontSide}];
+          (splitColors ??= new Map()).set(base, variants);
+        }
+      }
+      const binding = variants[0];
       expandedDraws += variants.length;
       if (expandedDraws > maxDraws) fail('LIMIT', 'Native source draw list exceeds its capacity');
       const {geometry} = state;
-      const listMaterial = Object.freeze({id: original.id, transparent: transparent(original), transmission: original.transmission ?? 0});
+      const listMaterial = Object.freeze({id: original.id, transparent: translucentItem, transmission: transmission ?? 0});
       const packet = {binding, object, geometry, material, listMaterial,
         group: null, groupOrder, z: camera.reversedDepth === true ? -z : z, renderOrder: object.renderOrder,
         first: 0, count: 0, frontFaceCW: object.isMesh === true && object.matrixWorld.determinant() < 0,
         nodeRangeCaptured: true, nodeUniforms: null, background, sourceMaterial: original, sourceGroup: group,
-        transmissionDoublePass: transmissive(original) && original.side === three.DoubleSide && original.forceSinglePass === false,
+        transmissionDoublePass,
         ...(shadowPass ? {shadowBindings: variants} : {colorBindings: variants})};
       if (group) packet.materialIndex = index;
-      const selection = bundleMembers.get(object);
       if (selection) {
         packet.nodeBundle = true; packet.bundleSelection = selection; packet.bundleScene = root;
         (listMaterial.transparent ? selection.transparent : selection.opaque).push(packet);
@@ -1733,6 +1753,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       if (draw.nodeBundle) {
         updateContext.bundle = draw.binding.bundle;
         updateContext.bundleToken = draw.binding.bundleToken;
+        updateContext.bundleWarm = draw.bundleWarm === true;
         updateContext.reuseBundleUniforms = true;
       } else if (sourceRenderContext !== undefined && (sceneFogNode && draw.material.fog === true || draw.geometry.indirect != null ||
           root.isScene && draw.binding.nodeProgram.observesObject && renderer?.isWebGPURenderer && !renderer._shaderEncodedOutput &&

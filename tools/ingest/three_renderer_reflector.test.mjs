@@ -57,6 +57,40 @@ function fixture(t, options = {}) {
   return {renderer, device, output, scene, camera, mirror, material, plane, box};
 }
 
+for (const ArrayType of [Uint8Array, Uint16Array])
+test(`reflecting a skinned mesh keeps both builders after ${ArrayType.name} joint upload`, async t => {
+  const f = fixture(t, {depth: true, bounces: false});
+  const light = new T.PointLight();
+  light.colorNode = T.TSL.color(0xffffff);
+  const geometry = f.box.geometry, count = geometry.attributes.position.count;
+  const joints = new T.BufferAttribute(new ArrayType(count * 4), 4);
+  geometry.setAttribute('skinIndex', joints);
+  geometry.setAttribute('skinWeight', new T.Float32BufferAttribute(
+    Array.from({length: count * 4}, (_, i) => i % 4 === 0 ? 1 : 0), 4));
+  const mesh = new T.SkinnedMesh(geometry, new T.MeshPhysicalMaterial());
+  const joint = new T.Bone();
+  mesh.add(joint);
+  mesh.bind(new T.Skeleton([joint]));
+  mesh.position.copy(f.box.position);
+  f.scene.remove(f.box);
+  f.scene.add(mesh, light);
+  t.after(() => { mesh.skeleton.dispose(); mesh.material.dispose(); });
+  await f.renderer.init();
+  const draw = async () => {
+    f.renderer._nodes.nodeFrame.update();
+    f.renderer.render(f.scene, f.camera);
+    await f.renderer.waitForGPU();
+  };
+  await draw();
+  assert.ok(joints.array instanceof Uint32Array);
+  const next = new T.Material().id;
+  joint.position.x = .2;
+  await draw();
+  assert.equal(new T.Material().id, next + 1, 'a warm draw must not repeat fromMaterial()');
+  assert.equal(mesh.skeleton.boneMatrices[12], Math.fround(.2));
+  assert.equal(reflectionPasses(f.device).length, 2);
+});
+
 for (const samples of [0, 4]) test('queued native reflectors retain resized and per-camera targets, samples=' + samples, async t => {
   const f = fixture(t, {samples});
   await f.renderer.init();

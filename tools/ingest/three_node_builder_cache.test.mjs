@@ -156,6 +156,69 @@ test('ordinary Basic draws share the source builder under a changing scene light
   }
 });
 
+for (const Material of [T.MeshLambertMaterial, T.MeshPhongMaterial, T.MeshToonMaterial])
+test(`${Material.name} shadow receivers share the source conversion and retain their own colors`, t => {
+  const f = fixture(t);
+  f.lights.setLights([new T.AmbientLight()]);
+  const items = [.125, .375, .625].map(red => {
+    const item = keyedItem(f, new Material());
+    item.object.receiveShadow = true;
+    item.material.color.setRGB(red, .25, .5);
+    return item;
+  });
+  const draw = item => {
+    const context = {...f.context(item), sourceRenderContext: 'main'};
+    const descriptor = f.programs.compile(item.material, item.object, context);
+    return f.programs.captureDraw(descriptor, context);
+  };
+  const [source, expected] = materialSequence(() => items.map(f.reference));
+  assert.equal(expected.created, 1);
+  assert.ok(source.every(item => item.state === source[0].state));
+  const [packets, actual] = materialSequence(() => items.map(draw));
+  assert.deepEqual(actual, expected);
+  for (const [i, packet] of packets.entries()) assert.ok(values(packet).includes(items[i].material.color.r));
+  items[0].material.dispose();
+  items[1].material.color.r = .6875;
+  items[2].object.receiveShadow = false;
+  f.renderer.info.calls++;
+  const [, changed] = materialSequence(() => items.slice(1).map(f.reference));
+  const [[updated], rebuilt] = materialSequence(() => items.slice(1).map(draw));
+  assert.deepEqual(rebuilt, changed);
+  assert.ok(values(updated).includes(.6875));
+  assert.ok(values(packets[1]).includes(.375));
+});
+
+test('spotlight helper cones share one LineBasic builder and keep their own live colors', t => {
+  const f = fixture(t);
+  const items = [.125, .375, .625, .875].map(red => {
+    const light = new T.SpotLight();
+    light.color.setRGB(red, .25, .5);
+    const helper = new T.SpotLightHelper(light);
+    f.scene.add(helper);
+    t.after(() => helper.dispose());
+    return {object: helper.cone, material: helper.cone.material};
+  });
+  f.scene.updateMatrixWorld();
+  const draw = item => {
+    const context = {...f.context(item), sourceRenderContext: 'main'};
+    const descriptor = f.programs.compile(item.material, item.object, context);
+    return f.programs.captureDraw(descriptor, context);
+  };
+  const [source, expected] = materialSequence(() => items.map(f.reference));
+  assert.equal(expected.created, 1);
+  assert.ok(source.every(item => item.state === source[0].state));
+  const [packets, actual] = materialSequence(() => items.map(draw));
+  assert.deepEqual(actual, expected);
+  for (const [i, packet] of packets.entries()) assert.ok(values(packet).includes(items[i].material.color.r));
+  items[0].material.dispose();
+  items[1].material.color.r = .6875;
+  f.renderer.info.calls++;
+  const [updated, reused] = materialSequence(() => draw(items[1]));
+  assert.equal(reused.created, 0);
+  assert.ok(values(updated).includes(.6875));
+  assert.ok(values(packets[1]).includes(.375));
+});
+
 test('an unlit Basic draw never acquires an unused area light table', t => {
   const f = fixture(t), item = keyedItem(f, new T.MeshBasicMaterial());
   f.lights.setLights([new T.RectAreaLight()]);
@@ -272,6 +335,47 @@ for (const Material of [T.MeshStandardMaterial, T.MeshPhysicalMaterial, T.MeshSt
     assert.deepEqual(first.uniforms, saved, 'shared nodes do not rewrite accepted draw bytes');
   });
 }
+
+for (const Material of [T.MeshStandardMaterial, T.MeshPhysicalMaterial])
+test(`${Material.name} shares scene CubeUV conversions by source key and retains local bindings`, t => {
+  // Initialize the module-wide DFG lookup, then give each renderer its own
+  // cold PMREM cache. Both otherwise affect the next public UUID.
+  const warm = fixture(t);
+  warm.reference(warm.add(0x3c00));
+  const setup = f => {
+    f.scene.environment = environment(0x3800);
+    const items = [.25, .75, .375, .625].map(roughness => keyedItem(f, new Material({roughness})));
+    items[2].object.receiveShadow = items[3].object.receiveShadow = true;
+    return items;
+  };
+  const ref = fixture(t), f = fixture(t), original = setup(ref), items = setup(f);
+  const atlas = f.scene.environment;
+  const draw = item => {
+    const context = {...f.context(item), sourceRenderContext: 'main', scenePMREM: f.scene.environment};
+    const descriptor = f.programs.compile(item.material, item.object, context);
+    return f.programs.captureDraw(descriptor, context);
+  };
+  const [source, expected] = materialSequence(() => original.map(ref.reference));
+  assert.equal(expected.created, 2);
+  assert.equal(source[0].state, source[1].state);
+  assert.notEqual(source[0].state, source[2].state);
+  const [packets, actual] = materialSequence(() => items.map(draw));
+  assert.deepEqual(actual, expected);
+  for (const [i, packet] of packets.entries()) {
+    assert.ok(values(packet).includes(items[i].material.roughness));
+    assert.ok(sampled(packet).includes(atlas));
+  }
+  for (const current of [ref, f]) {
+    current.scene.environment = environment(0x3400);
+    current.renderer.info.calls++;
+  }
+  const [next, changed] = materialSequence(() => original.map(ref.reference));
+  assert.notEqual(next[0].state, source[0].state);
+  const [updated, rebuilt] = materialSequence(() => items.map(draw));
+  assert.deepEqual(rebuilt, changed);
+  assert.ok(updated.every(packet => sampled(packet).includes(f.scene.environment)));
+  assert.ok(packets.every(packet => sampled(packet).includes(atlas)));
+});
 
 test('version-only invalidation and unmarked environment replacement retain the source builder', t => {
   const f = fixture(t), a = f.add(0x3800), b = f.add(0x3400), firstMap = a.material.envMap;

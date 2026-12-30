@@ -899,6 +899,23 @@ test('real pinned node graphs preserve native WGSL groups, attributes and linear
   assert.equal(hasThreeNodeProgram(f.material), true);
   assert.equal(hasThreeNodeProgram(new THREE.MeshBasicNodeMaterial()), false);
 });
+test('world-space opacity binds the view at its packet base, independently of object updates', t => {
+  const f = rig(t);
+  f.material.transparent = true;
+  f.material.depthWrite = false;
+  f.material.opacityNode = N.positionWorld.xz.distance(0).oneMinus().clamp();
+  const d = f.compile();
+  const view = d.groups.find(group => group.name === 'render');
+  const local = d.groups.find(group => group.name === 'object');
+  assert.equal(view.entries.find(entry => entry.buffer)?.buffer.hasDynamicOffset, false);
+  assert.equal(local.entries.find(entry => entry.buffer)?.buffer.hasDynamicOffset, true);
+  const first = f.owner.capture(d, f.context), saved = first.map(bytes => bytes.slice());
+  f.camera.aspect = 1.5;
+  f.camera.updateProjectionMatrix();
+  const second = f.owner.capture(d, {...f.context, renderId: 2});
+  assert.notDeepEqual(second[view.index], first[view.index]);
+  assert.deepEqual(first, saved);
+});
 test('uniform value edits reuse the program while old packets remain immutable', t => {
   const f = rig(t), d = f.compile(), first = f.owner.capture(d, f.context), saved = first.map(b => b.slice());
   f.tint.value.setRGB(.875, .625, .375); f.shift.value = .75;
@@ -3022,6 +3039,36 @@ test(`retained ${Type.name} draws leave unrelated application getters alone`, t 
   assert.equal(draw().retained, false);
   material.dispose();
   assert.equal(owner.retained(material, object, context), false);
+});
+
+for (const Type of [THREE.MeshToonNodeMaterial, THREE.MeshLambertNodeMaterial, THREE.MeshPhongNodeMaterial,
+  THREE.MeshStandardNodeMaterial, THREE.MeshPhysicalNodeMaterial])
+test(`retained ${Type.name} observes shader construction inputs only when the RenderObject rekeys`, t => {
+  const {owner, object, context, renderer} = rig(t);
+  const material = object.material = new Type({color: new THREE.Color(.125, .25, .375)});
+  const lights = [new THREE.DirectionalLight()];
+  Object.assign(context, {material, lights, sourceLightsNode: N.lights(lights), scenePMREM: null, sourceRenderContext: 'main'});
+  const draw = () => {
+    context.frameId = context.renderId = ++renderer.info.calls;
+    const descriptor = owner.compile(material, object, context);
+    const packet = owner.captureDraw(descriptor, {...context, retained: owner.retainedHit});
+    return {descriptor, values: floats(packet.uniforms)};
+  };
+  const first = draw();
+  const slots = ['colorNode', 'positionNode', 'opacityNode', 'aoNode', 'normalNode', 'receivedShadowNode'];
+  for (const slot of slots) Object.defineProperty(material, slot, {
+    configurable: true, get() { assert.fail('warm construction read of ' + slot); },
+  });
+  material.color.r = .875;
+  assert.equal(owner.retained(material, object, context), true);
+  const warm = draw();
+  assert.equal(warm.descriptor, first.descriptor);
+  assert.ok(warm.values.includes(.875));
+  for (const slot of slots) Object.defineProperty(material, slot, {writable: true, value: null});
+  material.colorNode = N.color(0x0000ff);
+  assert.equal(draw().descriptor, first.descriptor);
+  material.needsUpdate = true;
+  assert.notEqual(draw().descriptor.fragment, first.descriptor.fragment);
 });
 
 function ordinaryMapRig(t, Type, fromFixed = false) {

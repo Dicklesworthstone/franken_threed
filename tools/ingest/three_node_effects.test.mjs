@@ -41,7 +41,11 @@ test('a source producer can claim pipeline state after requesting its shared con
   f.effects.inspectTexture(f.texture);
   f.effects.inspectPipelineState(f.state);
   assert.equal(context.value, f.data);
-  assert.match(f.effects.contextKey(context), /source-shared-context/);
+  const key = f.effects.contextKey(context);
+  assert.match(key, /source-shared-context/);
+  assert.equal(f.effects.contextKey(context), key);
+  assert.notEqual(f.effects.contextKey(new T.ContextNode(null, f.data)), key);
+  assert.equal(context._uuid, null, 'keying an effect must not consume application randomness');
 });
 
 test('source producers claiming state before shared-context creation retain their existing lifecycle', t => {

@@ -358,6 +358,59 @@ test(rerecord ? 're-recorded Toon bundles still validate shadow changes during r
   assert.throws(() => f.capture(), /Native light selection/);
 });
 
+test('moving bundles update selected analytic lights without consulting the registry again', t => {
+  const f = fixture(t), light = new T.DirectionalLight(), mesh = f.mesh(new T.MeshToonNodeMaterial());
+  f.scene.add(light); f.group.static = false;
+  const draw = () => {
+    f.renderer._nodes.nodeFrame.frameId++;
+    mesh.rotation.y += .1;
+    return f.capture().draws[0];
+  };
+  const first = draw(), before = uniform(first, 'render').slice();
+  const library = f.renderer.library, lookup = library.getLightNodeClass;
+  let reads = 0;
+  Object.defineProperty(library, 'getLightNodeClass', {get() { reads++; return lookup; }});
+  light.intensity = .375;
+  const second = draw();
+  assert.equal(reads, 0);
+  assert.notDeepEqual(uniform(second, 'render'), before);
+  assert.deepEqual(uniform(first, 'render'), before);
+  library.lightNodes.delete(T.DirectionalLight);
+  assert.equal(draw().binding, first.binding);
+  library.lightNodes.set(T.DirectionalLight, T.DirectionalLightNode);
+  f.group.needsUpdate = true;
+  draw();
+  assert.equal(reads, 0);
+  f.scene.add(new T.AmbientLight());
+  f.group.needsUpdate = true;
+  draw();
+  assert.equal(reads, 2, 'one lookup per analytic light in the new builder');
+});
+
+test('direct PBR inspection keeps a built light after deregistration but still admits new identities separately', t => {
+  const f = fixture(t), light = new T.DirectionalLight();
+  f.renderer.backend.utils = {getTextureSampleData: () => ({samples: 1, primarySamples: 1, isMSAA: false})};
+  const mesh = f.mesh(new T.MeshStandardNodeMaterial(), f.scene);
+  f.scene.add(light);
+  const context = {scene: f.scene, camera: f.camera, lights: [light], scenePMREM: null, sourceRenderContext: 'default'};
+  const draw = () => {
+    f.renderer.info.calls++;
+    f.programs.inspect(mesh.material, mesh, context);
+    return f.programs.compile(mesh.material, mesh, context);
+  };
+  const first = draw();
+  f.renderer.library.lightNodes.delete(T.DirectionalLight);
+  mesh.rotation.x += .1;
+  assert.equal(draw(), first);
+  const fresh = new T.DirectionalLight(), created = [];
+  f.renderer.library.lightNodes.set(T.DirectionalLight, class extends T.DirectionalLightNode {
+    constructor(light) { super(light); created.push(light); }
+  });
+  f.scene.add(fresh); context.lights.push(fresh);
+  assert.notEqual(draw(), first);
+  assert.deepEqual(created, [fresh]);
+});
+
 test('moving bundles keep live references to their recorded fog until re-recording', t => {
   const f = fixture(t), mesh = f.mesh(new T.MeshBasicNodeMaterial());
   f.group.static = false;
@@ -389,6 +442,27 @@ test('moving bundles keep live references to their recorded fog until re-recordi
   assert.equal(reads, 2);
   f.group.needsUpdate = true;
   assert.equal(draw().binding.nodeProgram.fragment, bare.binding.nodeProgram.fragment);
+});
+
+test('re-recording a bundle keeps the material fog switch until the source render object invalidates', t => {
+  const f = fixture(t), material = new T.MeshToonNodeMaterial(), mesh = f.mesh(material);
+  f.scene.fog = new T.Fog(0x22bbe0, .2, 5);
+  f.scene.add(new T.DirectionalLight());
+  const record = () => {
+    f.group.needsUpdate = true;
+    mesh.rotation.y += .1;
+    return f.capture().draws[0].binding.nodeProgram.fragment;
+  };
+  const enabled = record();
+  material.fog = false;
+  assert.equal(record(), enabled);
+  material.needsUpdate = true;
+  const disabled = record();
+  assert.notEqual(disabled, enabled);
+  material.fog = true;
+  assert.equal(record(), disabled);
+  f.scene.add(new T.AmbientLight());
+  assert.notEqual(record(), disabled);
 });
 
 test('unchanged bundle draws borrow one context without leaking into later updates or queued frames', t => {

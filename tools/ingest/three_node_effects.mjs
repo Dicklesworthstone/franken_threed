@@ -237,7 +237,7 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
         record.entries.some(([key, value]) => context.value[key] !== value))
       fail('PASS', 'A generated shared context must retain its source construction values');
     if (context.value.renderPipelineState) inspectPipelineState(context.value.renderPipelineState);
-    return JSON.stringify(['source-shared-context', context.uuid, record.id]);
+    return JSON.stringify(['source-shared-context', context.id, record.id]);
   }
 
   function update(node, frame) {

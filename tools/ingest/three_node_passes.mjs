@@ -222,7 +222,7 @@ export function inspectThreeMRT(three, renderer, material = null) {
       return ['blending', 'blendSrc', 'blendDst', 'blendEquation', 'blendSrcAlpha', 'blendDstAlpha',
         'blendEquationAlpha', 'premultipliedAlpha'].map(key => mode[key]);
     });
-    return [node.uuid, node.getCacheKey(), blends];
+    return [node.id, node.getCacheKey(), blends];
   });
   const pass = nativePasses.get(target);
   const attachmentIdentity = texture => {
@@ -272,7 +272,9 @@ export function inspectThreePipelineContext(three, renderer, material, object, e
   } else if (pipeline.outputColorTransform !== false || data.toneMapping !== pipeline._toneMapping ||
       data.outputColorSpace !== pipeline._outputColorSpace)
     fail('Explicit source output transforms must retain the pipeline tone mapping and color space');
-  return JSON.stringify([context.uuid, pipeline.outputColorTransform, pipeline._toneMapping, pipeline._outputColorSpace]);
+  // Both pipeline and generated effect contexts already have a node ID.
+  // Reading their lazy UUIDs here would advance the application's Math.random.
+  return JSON.stringify([context.id, pipeline.outputColorTransform, pipeline._toneMapping, pipeline._outputColorSpace]);
 }
 
 export function inspectThreeNativePass(three, renderer, node) {

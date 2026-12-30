@@ -642,7 +642,10 @@ export async function createGpuThreeScene(device,scene,{
   const excludedNodeObject=o=>passNodeFrame?.excludedObjects?.has(o)===true||passMaterialFrame?.excludedObjects?.has(o)===true||passExcludedObjects?.has(o)===true;
   const bundledNodeObject=o=>passNodeFrame?.bundleObjects?.has(o)===true;
   const capturedNodeLight=o=>passNodeFrame?.nativeLights?.has(o)===true;
-  const capturedNodeObject=o=>passNodeFrame&&(passNodeFrame.objects.has(o)||colorMaterials(o).some(hasThreeNodeProgram));
+  // A captured fixed vertex program already selected its material. Scanning
+  // the queued copy again can invoke a getter on the wrong receiver.
+  const capturedNodeObject=o=>passNodeFrame&&(passNodeFrame.objects.has(o)||
+    !fixedGeometry(o)?.vertexProgram&&colorMaterials(o).some(hasThreeNodeProgram));
   // Ordinary facade draws can retain raw attribute history before entering the
   // queue. Public geometry identities stay intact; only GPU inputs use the
   // captured view. A null selection was culled or excluded at source capture.
@@ -2197,8 +2200,13 @@ export async function createGpuThreeScene(device,scene,{
         'thicknessMap','iridescenceMap','iridescenceThicknessMap','anisotropyMap'].find(k=>m[k]!=null);
       if(map)fail('MATERIAL',`MeshPhysicalMaterial ${map} is not admitted yet`);
     }
+    const vertex=fixedProgram(object,source);
     if(m.isNodeMaterial){
-      for(const key of Object.keys(m))if(key.endsWith('Node')&&m[key]!==null)fail('MATERIAL',`Custom ${key} on ${m.type} requires the node shader path`);
+      // The source projection already selected the fixed program. Only
+      // live or unselected materials still need graph admission here.
+      if(!vertex||m===source){
+        for(const key of Object.keys(m))if(key.endsWith('Node')&&m[key]!==null)fail('MATERIAL',`Custom ${key} on ${m.type} requires the node shader path`);
+      }
       if(!['unlit','normal','matcap'].includes(shading)&&m.lights!==true)fail('MATERIAL','Node materials with lights disabled are not admitted');
     }
     if(m.onBeforeRender!==three.Material.prototype.onBeforeRender||m.onBeforeCompile!==three.Material.prototype.onBeforeCompile||
@@ -2225,7 +2233,6 @@ export async function createGpuThreeScene(device,scene,{
     }
     const hashedAlphaKind=hashedAlphaKindOf(m);
     const promoteBimodal=hashedAlphaKind==='bimodal-blend';
-    const vertex=fixedProgram(object,source);
     const options={shading,...(topology==='triangles'?{}:{topology}),vertexColors:vertex?.vertexColors??m.vertexColors,flatShading:shading==='unlit'?false:(m.flatShading===true||implicitFlatOf(source,topology,object,selected)),
       // r186 NodeBuilder.isOpaque(): only non-transparent NormalBlending forces
       // output alpha to one; every other blending keeps the diffuse alpha.

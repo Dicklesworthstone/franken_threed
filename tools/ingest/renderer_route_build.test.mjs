@@ -771,6 +771,8 @@ test("the pinned Inspector and its caller share the init-aware constructor in th
 for (const [example, ...addons] of [
   ['instance_uniform', 'TeapotGeometry'],
   ['lights_spotlight', 'PLYLoader'],
+  ['lights_ies_spotlight', 'IESLoader'],
+  ['materials_displacementmap', 'OBJLoader'],
   ['parallax_uv', 'HDRLoader'],
   ['cubemap_mix', 'HDRCubeTextureLoader', 'HDRLoader'],
   ['tonemapping', 'DRACOLoader'],
@@ -778,6 +780,17 @@ for (const [example, ...addons] of [
   ['materials_matcap', 'EXRLoader', 'fflate.module'],
   ['compute_water', 'SimplexNoise'],
   ['clearcoat', 'FlakesTexture'],
+  ['postprocessing_bloom', 'BloomNode'],
+  ['procedural_texture', 'GaussianBlurNode'],
+  ['postprocessing_fxaa', 'FXAANode'],
+  ['postprocessing_ca', 'ChromaticAberrationNode'],
+  ['postprocessing_sobel', 'SobelOperatorNode'],
+  ['postprocessing_radial_blur', 'radialBlur'],
+  ['backdrop_area', 'hashBlur'],
+  ['sky', 'SkyMesh'],
+  ['particles_soft', 'SoftParticles'],
+  ['compute_texture_3d', 'Raymarching'],
+  ['postprocessing_outline', 'OutlineNode'],
 ]) test(`Inspector accepts pinned ${addons[0]} only with its shared Three instance and a closed renderer`, async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
   const graph = await buildModuleGraph(file);

@@ -417,6 +417,10 @@ test(`queued ${Type.name} draws never evaluate unrelated application getters whi
   let reads = 0;
   for (const key of ['applicationOnly', 'specularMap', 'gradientMap', 'roughnessMap', 'shininessNode', 'clearcoatNode'])
     if (!(key in material)) Object.defineProperty(material, key, {enumerable: true, get() { reads++; return 7; }});
+  // r186 has already selected these inputs for this RenderObject. Neither
+  // projecting it again nor draining an earlier draw may replay setup.
+  for (const key of ['colorNode', 'positionNode', 'normalNode', 'outputNode'])
+    Object.defineProperty(material, key, {get() { assert.fail('warm shader input ' + key); }});
   material.color.setRGB(.625, .5, .375);
   renderer.render(scene, camera);
   material.color.setRGB(.25, .75, .125);
@@ -430,6 +434,34 @@ test(`queued ${Type.name} draws never evaluate unrelated application getters whi
     assert.equal(packets.length, colors.length);
     colors.forEach((color, i) => assert.ok(colorIn(packets[i], color)));
   } else assert.deepEqual(fixedPackets(device).map(({words}) => words.slice(16, 19)), colors);
+});
+
+for (const Type of [T.MeshToonNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial])
+test(`a fresh ${Type.name} user cannot change a prior fixed draw's shader`, async t => {
+  const {renderer, scene, camera, geometry, device, material} = fixture(t, Type);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  const frame = async () => { renderer.render(scene, camera); await drain(renderer); };
+  await frame();
+  assert.equal(fixedPackets(device).length, 1);
+
+  // Adding a user moves both meshes to ordered node submission. Only the
+  // new RenderObject constructs its shader with this unmarked assignment.
+  material.colorNode = T.TSL.color(0x2222ff);
+  scene.add(new T.Mesh(geometry, material));
+  await frame();
+  material.color.setRGB(.75, .5, .25);
+  await frame();
+  material.needsUpdate = true;
+  await frame();
+  const draws = nativePackets(device);
+  assert.equal(draws.length, 6);
+  assert.ok(colorIn(draws[0], [.125, .375, .625]));
+  assert.ok(colorIn(draws[2], [.75, .5, .25]));
+  const shaders = draws.map(draw => draw.pipeline.fragment.module.code);
+  assert.notEqual(shaders[0], shaders[1]);
+  assert.equal(shaders[2], shaders[0]);
+  assert.deepEqual(shaders.slice(3), Array(3).fill(shaders[1]));
 });
 
 test('a rendered material getter cannot execute in the fixed queue', async t => {

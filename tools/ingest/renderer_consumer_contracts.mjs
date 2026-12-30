@@ -112,6 +112,17 @@ const WEBGPU_CAPABILITY = 'sha256:cdf50407d9fa4ce1af66fd380b030069262ee896eee64d
 const SIMPLEX_NOISE = 'sha256:4b1455617135e6b477de76244de07547d95570643379b72f4758e50161b06072';
 // FlakesTexture draws a normal map into its own 2D canvas.
 const FLAKES_TEXTURE = 'sha256:2bb492f2239267428e872940a73b3d548540542762b7a7b423a6c9ffef5b0177';
+const BLOOM_NODE = 'sha256:f28a279656a37cf44bc09e45fd2de5df93a17cffad77f6da0a5bcd979cfd6525';
+const GAUSSIAN_BLUR_NODE = 'sha256:b029cad53cd2e208ffe4cee27d8f228dd6233fec5f8774654e90dc3c81496e61';
+const FXAA_NODE = 'sha256:775f4e5b3c9427739b48bea1634045c869bec6e525d572db70f99aab42d1c544';
+const CHROMATIC_ABERRATION_NODE = 'sha256:3926f0b928400eb903e2df708737716db74b4fe813d0e3b1ee2b64a767f04b5c';
+const SOBEL_OPERATOR_NODE = 'sha256:3c054b18ae0ed8839776c31290220fb836fab84b1c9aa9206afc1a9f0202fa28';
+const RADIAL_BLUR = 'sha256:119ca9cc1522349087fb35e44bcfbbe97fcc37cfb5d8449255d7538c2e834b6f';
+const HASH_BLUR = 'sha256:864086dd94d5af61095a2d9b72ea716033b7dd247db43530bdecc548c436ff92';
+const SKY_MESH = 'sha256:453215002329fa8a84920045898fcb7c274795992eb6fba43576f41cfacd8585';
+const SOFT_PARTICLES = 'sha256:e79cc1a2ac697217c8ed9fbb4983fed012fb63848f96fb5fca0869676ee65eb3';
+const RAYMARCHING = 'sha256:712adf6f0a9a51b25ed142b3ca06cc9850fa971325e0c1c3708bfb555f320755';
+const OUTLINE_NODE = 'sha256:1b751d659c39f5ce4326866e92bd7cfe10de58a46aac1cd82eaa7ddc3c3676e0';
 const ULTRA_HDR_LOADER = pinnedLoaderContentHash('UltraHDRLoader');
 const HDR_LOADER = pinnedLoaderContentHash('HDRLoader');
 const SUN_LIGHT = 'sha256:b5ac54e816c3e8231c1b52009b950f26f03f5ed28b6119a8e7940e052f417996';
@@ -129,8 +140,13 @@ const INSPECTOR_ADDONS = new Map([
   [WEBGPU_CAPABILITY, []],
   [SIMPLEX_NOISE, []],
   [FLAKES_TEXTURE, []],
+  // Retained effects must use the application's WebGPU and TSL instances.
+  ...[BLOOM_NODE, GAUSSIAN_BLUR_NODE, FXAA_NODE, CHROMATIC_ABERRATION_NODE, SOBEL_OPERATOR_NODE, SKY_MESH, OUTLINE_NODE]
+    .map(hash => [hash, nodeImports]),
+  ...[RADIAL_BLUR, HASH_BLUR, SOFT_PARTICLES, RAYMARCHING].map(hash => [hash, [['three/tsl', TSL]]]),
   [FFLATE, []],
   ...[ORBIT, TEAPOT_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER, pinnedLoaderContentHash('PLYLoader'),
+    pinnedLoaderContentHash('IESLoader'), pinnedLoaderContentHash('OBJLoader'),
     pinnedLoaderContentHash('DRACOLoader'), NURBS_UTILS, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
     .map(hash => [hash, [threeImport]]),
   [pinnedLoaderContentHash('HDRCubeTextureLoader'), [threeImport, ['../loaders/HDRLoader.js', HDR_LOADER]]],
