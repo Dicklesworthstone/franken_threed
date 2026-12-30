@@ -427,9 +427,11 @@ export const load = () => import('./lazy.js');
   }
 });
 
-for (const [name, startup, order] of [
+for (const [name, startup, order, direct = false] of [
   ['an immediately awaited async setup helper', 'const result=await initialize(renderer);',
     ['before','setup','ready','rendered','after']],
+  ['a mesh rendered without a Scene', 'const result=await initialize(renderer);',
+    ['before','setup','ready','rendered','after'], true],
   ['an observed startup Promise', `const pending=initialize(renderer);host.order.push('pending');
     const result=await pending.then(value=>value);`,
     ['before','setup','pending','ready','rendered','after']],
@@ -441,14 +443,18 @@ renderer.outputColorSpace=THREE.LinearSRGBColorSpace;
 const scene=new THREE.Scene();
 scene.add(new THREE.Mesh(new THREE.PlaneGeometry(),new THREE.MeshBasicMaterial()));
 const camera=new THREE.PerspectiveCamera(60,1,.1,10);camera.position.z=2;
+const root=${direct ? 'scene.children[0]' : 'scene'};
+${direct ? `root.onBeforeRender=(renderer,owner)=>{
+  host.owners.push([owner instanceof THREE.Scene,owner.id,owner.id<scene.id,root.parent===scene]);
+};` : ''}
 async function initialize(r) {
   host.order.push('setup');
   await r.init();
   host.order.push('ready');
   r.setSize(32,24,false);
-  await r.compileAsync(scene,camera);
-  r.render(scene,camera);
-  await r.renderAsync(scene,camera);
+  await r.compileAsync(root,camera);
+  r.render(root,camera);
+  await r.renderAsync(root,camera);
   host.order.push('rendered');
 }
 host.order.push('before');
@@ -458,7 +464,7 @@ export const observed={native:renderer.isF3DRenderer===true,route:renderer.info.
   drawCalls:renderer.info.render.drawCalls,size:renderer.getSize(new THREE.Vector2()).toArray(),voidResult:result===undefined};
 export const dispose=()=>renderer.dispose();
 `);
-  const result=await buildApplication(a.entry,a.out,{routeWebGPURenderer:true});
+  const result=await buildApplication(a.entry,a.out,{routeWebGPURenderer:true,specializeNumeric:direct});
   assert.equal(result.rendererRoute.routed,true);
   assert.deepEqual(result.rendererRoute.decisions.map(site=>site.route),['general-webgpu']);
   const device=geometryDevice();device.features=new Set();device.limits.maxTextureDimension2D=8192;
@@ -472,13 +478,18 @@ export const dispose=()=>renderer.dispose();
     getCurrentTexture:()=>device.createTexture({size:[canvas.width,canvas.height],format:configuration.format,usage:16}),
   })};
   const previous={document:globalThis.document,host:globalThis.__f3d_async_setup_host};
-  const host=globalThis.__f3d_async_setup_host={device,order:[]};
+  const host=globalThis.__f3d_async_setup_host={device,order:[],owners:[]};
   globalThis.document={createElementNS:()=>canvas};
   let emitted;
   try {
     emitted=await import(pathToFileURL(path.join(a.out,result.entryFiles[0])).href);
     assert.deepEqual(emitted.observed,{native:true,route:'general-webgpu',drawCalls:2,size:[32,24],voidResult:true});
     assert.deepEqual(host.order,order);
+    if (direct) {
+      assert.equal(host.owners.length,3);
+      const id=host.owners[0][1];
+      assert.deepEqual(host.owners,Array(3).fill([true,id,true,true]),'callback Scene predates the application');
+    }
     assert.equal(device.snapshots.flat().length,2,'Both renders submit a draw even when its bundle is encoded once');
     assert.ok(device.submissions.length>0);
   } finally {
@@ -786,6 +797,20 @@ for (const [example, ...addons] of [
   ['postprocessing_bloom', 'BloomNode'],
   ['procedural_texture', 'GaussianBlurNode'],
   ['postprocessing_fxaa', 'FXAANode'],
+  ['postprocessing_smaa', 'SMAANode'],
+  ['postprocessing_traa', 'TRAANode', 'TAAUtils'],
+  ['postprocessing_ssgi', 'SSGINode', 'TRAANode', 'TAAUtils'],
+  ['postprocessing_sss', 'SSSNode', 'TRAANode', 'GLTFLoader', 'DRACOLoader'],
+  ['postprocessing_godrays', 'GodraysNode', 'BilateralBlurNode', 'depthAwareBlend'],
+  ['postprocessing_retro', 'RetroPassNode', 'Bayer', 'CRT', 'Shape', 'GLTFLoader', 'HDRLoader'],
+  ['postprocessing_ssr', 'SSRNode', 'RNoise', 'SpecularHelpers', 'boxBlur', 'ImportanceSampledEnvironment', 'SMAANode'],
+  ['postprocessing_ssr_denoise', 'TemporalReprojectNode', 'RecurrentDenoiseNode', 'SharpenNode', 'SSRNode', 'SunLightNode'],
+  ['postprocessing_ao', 'GTAONode', 'SSAONode', 'depthAwareBlur', 'RoundedBoxGeometry', 'TRAANode'],
+  ['postprocessing_lensflare', 'LensflareNode', 'BloomNode', 'GaussianBlurNode', 'UltraHDRLoader'],
+  ['postprocessing_motion_blur', 'MotionBlur', 'GLTFLoader', 'OrbitControls', 'SunLight', 'SunLightNode'],
+  ['postprocessing_3dlut', 'Lut3DNode', 'LUTCubeLoader', 'LUT3dlLoader', 'LUTImageLoader'],
+  ['postprocessing_pixel', 'PixelationPassNode', 'SunLight', 'SunLightNode'],
+  ['shadowmap_vsm', 'OrbitControls'],
   ['postprocessing_ca', 'ChromaticAberrationNode'],
   ['postprocessing_sobel', 'SobelOperatorNode'],
   ['postprocessing_radial_blur', 'radialBlur'],
@@ -798,6 +823,10 @@ for (const [example, ...addons] of [
   ['postprocessing_outline', 'OutlineNode'],
   ['postprocessing_afterimage', 'AfterImageNode'],
   ['postprocessing_ssaa', 'SSAAPassNode'],
+  ['postprocessing', 'DotScreenNode', 'RGBShiftNode'],
+  ['postprocessing_dof', 'DepthOfFieldNode', 'GaussianBlurNode'],
+  ['postprocessing_dof_basic', 'boxBlur', 'FXAANode', 'tween.module', 'DRACOLoader', 'GLTFLoader', 'UltraHDRLoader'],
+  ['postprocessing_transition', 'TransitionNode', 'tween.module'],
   ['materials_alphahash', 'SSAAPassNode', 'RoomEnvironment'],
 ]) test(`Inspector accepts pinned ${addons[0]} in ${example} only with its shared Three instance and a closed renderer`, async () => {
   const file = path.resolve(upstreamBuild, '../examples/webgpu_' + example + '.html');
@@ -808,6 +837,61 @@ for (const [example, ...addons] of [
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
   assert.equal(opaque('plugin(renderer.domElement)'), true);
+  if (addons.includes('tween.module')) {
+    assert.equal(opaque('new TWEEN.Tween(renderer)'), true);
+    assert.equal(opaque('new TWEEN.Tween(renderer.domElement)'), true);
+  }
+  if (example === 'postprocessing_transition') {
+    const mixed = code => !!analyzeModuleAst(PROGRAM + code, entry.id, {}, contract).routing_facts.mixedPipelineOutput;
+    const direct = 'renderer.render(scene, camera);';
+    const pipeline = 'const fx = new THREE.RenderPipeline(renderer); fx.render();';
+    assert.equal(mixed(direct + pipeline), true);
+    assert.equal(mixed(direct + 'new THREE.DirectRenderPipeline(renderer).render(scene, camera);'), false);
+    assert.equal(mixed(pipeline + 'preview.render(scene, camera);'), false);
+    assert.equal(mixed(direct + 'preview.render();'), false);
+  }
+  if (example === 'postprocessing_pixel') {
+    assert.equal(opaque('renderer.shadowMap.type = THREE.PCFShadowMap;'), false);
+    for (const tail of [
+      'renderer.shadowMap.type = plugin.BasicShadowMap', 'renderer.shadowMap.type = THREE.CustomShadowMap',
+      'function set(THREE) { renderer.shadowMap.type = THREE.BasicShadowMap; }',
+      'renderer.shadowMap.type ||= THREE.BasicShadowMap', 'plugin(renderer.shadowMap.type)',
+      'renderer.getSize = plugin', 'plugin(renderer.getSize)', 'renderer.getSize(target)',
+      'renderer.getSize(new THREE.Vector2(), plugin)', 'renderer.getSize(new plugin.Vector2())',
+      'function read(THREE) { return renderer.getSize(new THREE.Vector2()); }',
+    ]) assert.equal(opaque(tail), true, tail);
+  }
+  if (example === 'postprocessing_motion_blur') {
+    const checkbox = "gui.add( controls, 'autoRotate' )";
+    assert.ok(source.includes(checkbox));
+    for (const replacement of [
+      "plugin.add(controls, 'autoRotate')", "gui['add'](controls, 'autoRotate')",
+      "gui.add(controls, 'domElement')", "gui.add(controls, name)",
+      "gui.add(controls, 'autoRotate', options)", "gui.add(flag ? controls : plugin, 'autoRotate')",
+      "gui.add = plugin; " + checkbox, "const controller = " + checkbox, checkbox + ".onChange(plugin)",
+    ]) assert.equal(analyzeModuleAst(source.replace(checkbox, replacement), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, replacement);
+  }
+  if (example === 'postprocessing_ssr_denoise') {
+    for (const [before, after] of [
+      ['THREE.PhysicalLightingModel', 'plugin.PhysicalLightingModel'],
+      ['builder.context.radiance', 'builder.renderer.radiance'],
+      ['vec3( 0 )', 'plugin( builder )'],
+      ['this.clearcoatRadiance.assign', 'plugin.assign'],
+      ['_indirectSpecular.call', 'plugin(builder.renderer); _indirectSpecular.call'],
+      ['this, builder', 'this, builder.renderer'],
+      ['temporalReprojectGui.close();', 'plugin(temporalReprojectGui.close());'],
+      ['temporalReprojectGui.close();', 'temporalReprojectGui.close(renderer);'],
+      ['temporalReprojectGui.close();', 'const close = temporalReprojectGui.close;'],
+      ['lightGui.add(', 'plugin(lightGui); lightGui.add('],
+    ]) {
+      assert.ok(source.includes(before));
+      assert.equal(analyzeModuleAst(source.replace(before, after), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, after);
+    }
+    assert.equal(opaque('plugin(_indirectSpecular)'), true);
+    assert.equal(opaque('plugin(THREE.PhysicalLightingModel.prototype.indirectSpecular)'), true);
+  }
   if (example === 'postprocessing_ssaa') {
     assert.equal(opaque('const clear = renderer.setClearColor'), true);
     assert.equal(opaque('renderer.setClearColor = plugin'), true);
@@ -1219,6 +1303,16 @@ test("served capability reads (getMaxAnisotropy) do not veto the WebGL route", a
   const a = app(GL_PROGRAM + "export const aniso = renderer.capabilities.getMaxAnisotropy();");
   const r = await buildApplication(a.entry, a.out, { routeWebGLRenderer: true });
   assert.equal(r.rendererRoute.routed, true);
+});
+
+test('automatic WebGPU uses the authored grade at both ends of a scene transition', async () => {
+  const entry = path.resolve(upstreamBuild, '../examples/webgpu_postprocessing_transition.html');
+  const {rendererRoute} = await buildApplication(entry, tmpdir(), {inMemory: true});
+  assert.equal(rendererRoute.routed, true);
+  assert.deepEqual(rendererRoute.targets.map(t => t.exportName), ['WebGPURenderer']);
+  assert.equal(rendererRoute.visualFallback, 'authored-postprocessing');
+  assert.equal(rendererRoute.visualPipeline, 'parity');
+  assert.equal(rendererRoute.surfaceEnhancement, undefined);
 });
 
 test("automatic forward lighting and explicit presets reach eligible browser constructors", async t => {

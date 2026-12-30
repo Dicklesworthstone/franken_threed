@@ -1,6 +1,6 @@
 import {isOrdinaryPassDeformation} from './three_pass_deformation.mjs';
 import {fixedTexturePixelType, isThreeTextureSource} from './three_textures.mjs';
-import {unrelatedThreeLitInput} from './three_node_program.mjs';
+import {hasFixedShaderValue, unrelatedThreeLitInput} from './three_node_program.mjs';
 
 /** Per-request values for ordinary fixed-path materials.
  * Source identities remain cache/disposal keys; only callback-free value data is
@@ -150,10 +150,12 @@ function copyMaterialState(material, materials, claim, copyValue, fixed = null, 
   // Preserve the fixed shader's selection in the private queued copy.
   // A later getter must neither run on that copy nor change its inputs.
   const inactiveMaps = draw?.inactiveMaps;
-  if (inactiveMaps) for (const key of ['vertexColors', 'flatShading']) {
+  if (inactiveMaps && draw.alphaTest !== undefined && descriptors.alphaTest?.get)
+    descriptors.alphaTest = {value: draw.alphaTest, writable: true, enumerable: descriptors.alphaTest.enumerable, configurable: true};
+  if (inactiveMaps) for (const key of ['lights', 'fog', 'alphaHash']) {
     const field = descriptors[key];
-    if (field && !Object.hasOwn(field, 'value'))
-      descriptors[key] = {value: draw.vertexProgram[key], writable: true, enumerable: field.enumerable, configurable: true};
+    if (field && Object.hasOwn(field, 'value') && Object.hasOwn(draw.vertexProgram, key))
+      field.value = draw.vertexProgram[key];
   }
   if (inactiveMaps) for (const key of inactiveMaps) {
     const field = descriptors[key];
@@ -175,9 +177,12 @@ function copyMaterialState(material, materials, claim, copyValue, fixed = null, 
     if (Object.hasOwn(d, 'value')) {
       if (key !== 'userData') d.value = copyValue(d.value);
       if (d.writable && d.enumerable && d.configurable) { state[key] = d.value; continue; }
+    } else if (inactiveMaps && hasFixedShaderValue(draw.vertexProgram, key)) {
+      Object.defineProperty(state, key, {value: draw.vertexProgram[key], writable: true, enumerable: d.enumerable, configurable: true});
+      continue;
     } else if (nodeFree && (key !== 'reflectivity' || prototype !== fixed.physical ||
         d.enumerable || d.configurable)) nodeFree = false;
-    else if (fixed?.NodeMaterial && d.enumerable && material instanceof fixed.NodeMaterial) {
+    else if (fixed?.NodeMaterial && (d.enumerable || inactiveMaps) && material instanceof fixed.NodeMaterial) {
       // A private fixed draw never consumes another built-in family's
       // accessor. Its public receiver stays untouched across queued draws.
       if (unrelatedThreeLitInput(fixed.three, prototype, key)) continue;

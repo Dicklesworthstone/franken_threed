@@ -1775,6 +1775,60 @@ test("private LoadingManager closes single-file EXRLoader and non-parser GLTFLoa
   }
 });
 
+test("the r186 retro Inspector model selector packs both the initial GLB and the alternate glTF", async () => {
+  const html = await fs.promises.readFile(new URL("examples/webgpu_postprocessing_retro.html", rootUrl), "utf8");
+  const code = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const models = (source, networkedHtml = true) => discover(source, {networkedHtml,
+    resolveModule: specifier => specifier === "three/webgpu" ? rootUrl + "build/three.webgpu.js" :
+      specifier.replace("three/addons/", rootUrl + "examples/jsm/")})
+    .filter(r => r.loader === "GLTFLoader").map(r => r.url);
+  assert.deepEqual(models(code), ["models/gltf/coffeeMug.glb", "models/gltf/DamagedHelmet/glTF/DamagedHelmet.gltf"]);
+  assert.deepEqual(models(code, false), [], "live Inspector hints do not establish a closed standalone graph");
+  for (const [original, replacement] of [
+    ["loadModel( 'Coffee Mug' )", "loadModel( unknown )"],
+    ["loadModel( 'Coffee Mug' )", "loadModel( 'missing' )"],
+    ["loadModel( 'Coffee Mug' )", "send( loadModel )"],
+    ["loadModel( 'Coffee Mug' )", "models.other = 'changed.glb'"],
+    ["loadModel( 'Coffee Mug' )", "send( models )"],
+    ["function loadModel( name ) {", "function loadModel( name ) { name = choose();"],
+    ["Object.keys( models )", "Object.keys( other )"],
+    ["const models = {", "const Object = plugin; const models = {"],
+    ["onChange( loadModel )", "onChange( loadModel ).setValue( other )"],
+    ["three/addons/inspector/Inspector.js", "./other.js"],
+  ]) {
+    assert.ok(code.includes(original));
+    assert.deepEqual(models(code.replace(original, replacement)), [], replacement);
+  }
+});
+
+test("r186 for-in LUT table resolves each loader through the promise and value replacement loops", async () => {
+  const html = await fs.promises.readFile(new URL("examples/webgpu_postprocessing_3dlut.html", rootUrl), "utf8");
+  const code = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1];
+  const requests = discover(code, {resolveModule: specifier => specifier === "three/webgpu" ? rootUrl + "build/three.webgpu.js" :
+    specifier.replace("three/addons/", rootUrl + "examples/jsm/")});
+  assert.deepEqual(requests.filter(r => r.loader.startsWith("LUT")).map(r => [r.loader, r.url]), [
+    ...["Bourbon 64", "Chemical 168", "Clayton 33", "Cubicle 99", "Remy 24"].map(name => ["LUTCubeLoader", "luts/" + name + ".CUBE"]),
+    ...["NeutralLUT", "B&WLUT", "NightLUT"].map(name => ["LUTImageLoader", "luts/" + name + ".png"]),
+    ["LUT3dlLoader", "luts/Presetpro-Cinematic.3dl"],
+  ]);
+});
+
+test("for-in loader keys stay confined to their original table and binding", () => {
+  const source = `import {TextureLoader} from 'three';
+    const files = { 'map.png': null };
+    for (const key in files) files[key] = new TextureLoader().load('images/' + key);`;
+  assert.deepEqual(discover(source).map(r => r.url), ["images/map.png"]);
+  for (const extra of [
+    "files.other = null", "files[choice] = null", "delete files['map.png']", "export {files}", "use(files)",
+    "const more = {extra: 1}; for (const k in more) files[k] = null",
+    "for (let k in files) { k = 'extra'; files[k] = null; }",
+    "for (const k in files) { { const k = 'extra'; files[k] = null; } }",
+    "const Object = custom; Object.values(files)",
+  ]) assert.deepEqual(discover(source + extra), [], extra);
+  assert.deepEqual(discover(source.replace("const key", "let key")), []);
+  assert.deepEqual(discover(source.replace("const key", "const [key]")), []);
+});
+
 test("confined Object.keys(constObj).forEach with pure regex branch narrowing closes LUT loaders while rejecting key mutations or escapes", () => {
   const cubeUrl = rootUrl + "examples/jsm/loaders/LUTCubeLoader.js";
   const lut3dlUrl = rootUrl + "examples/jsm/loaders/LUT3dlLoader.js";

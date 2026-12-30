@@ -2,7 +2,7 @@
 // Actual WGSL execution is compared with pinned r186 in the browser parity lane.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createThreeNodeProgramMeshes, markDirectNodeDraw} from './three_node_program_gpu.mjs';
+import {createThreeNodeProgramMeshes, markDirectNodeDraw, registerNodePipelineSource, releaseNodePipelineSource} from './three_node_program_gpu.mjs';
 import {createGpuProgramGeometry} from './gpu_buffer_geometry.mjs';
 import {gpuProgramModule} from './gpu_program_modules.mjs';
 const fail = (code, message) => { throw Object.assign(Error(message), {code}); };
@@ -1370,6 +1370,35 @@ function peerTarget(t, f, overrides = {}) {
   t.after(() => owner.dispose());
   return owner;
 }
+
+test('a live source can transfer a validated pair only to a compatible target on its device', async t => {
+  const f = rig(t), other = rig(t, {sampleCount: 4}), program = f.program([32]), options = {nodeProgram: program, raster: f.raster};
+  registerNodePipelineSource(program);
+  const initial = await f.add([], options);
+  const first = f.stage(initial, [11]); f.owner.prepare(); f.owner.write();
+  const buffer = first.nodeProgram.groups[0].group.entries[0].resource.buffer;
+  f.owner.dispose();
+  assert.ok(buffer.dead);
+  const next = peerTarget(t, f), resized = await next.add(f.gpu, options);
+  assert.equal(initial.pipelines.normal, resized.pipelines.normal);
+  const second = {};
+  next.stage(resized, {nodeUniforms: [new Uint8Array(32).fill(23)]}, second); next.prepare(); next.write();
+  const replacement = second.nodeProgram.groups[0].group.entries[0].resource.buffer;
+  assert.notEqual(replacement, buffer);
+  assert.equal(replacement.bytes[0], 23);
+  next.remove(resized);
+  const msaa = peerTarget(t, f, {sampleCount: 4}), changed = await msaa.add(f.gpu, options);
+  assert.notEqual(changed.pipelines.normal, resized.pipelines.normal);
+  assert.equal(changed.pipelines.normal.multisample.count, 4);
+  msaa.dispose();
+  const foreign = await other.add([], options);
+  assert.notEqual(foreign.pipelines.normal, changed.pipelines.normal);
+  const restored = await next.add(f.gpu, options);
+  next.remove(restored);
+  releaseNodePipelineSource(program);
+  assert.notEqual((await next.add(f.gpu, options)).pipelines.normal, restored.pipelines.normal);
+  next.dispose();
+});
 
 test('overlapping successful targets retain one validated pair until the last owner retires', async t => {
   const f = rig(t), peer = peerTarget(t, f), next = peerTarget(t, f);

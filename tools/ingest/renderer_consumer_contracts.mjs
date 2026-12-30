@@ -115,7 +115,37 @@ const SIMPLEX_NOISE = 'sha256:4b1455617135e6b477de76244de07547d95570643379b72f47
 const FLAKES_TEXTURE = 'sha256:2bb492f2239267428e872940a73b3d548540542762b7a7b423a6c9ffef5b0177';
 const BLOOM_NODE = 'sha256:f28a279656a37cf44bc09e45fd2de5df93a17cffad77f6da0a5bcd979cfd6525';
 const GAUSSIAN_BLUR_NODE = 'sha256:b029cad53cd2e208ffe4cee27d8f228dd6233fec5f8774654e90dc3c81496e61';
+const MOTION_BLUR = 'sha256:7646495fb9e43921bf62c660d6b30f881805130b12061d42c98430d79d31ac91';
+const BOX_BLUR = 'sha256:fa6f4ce3c9b1205fa3cc8a9da7783e57405402b6aa62a4bd984a8b0ac5ded115';
+const TRANSITION_NODE = 'sha256:fade6148986bbd06b73c44aaa3a6f6c8ac8b06b15a14dc29b1533e14918ab327';
+const TWEEN = 'sha256:b61c18c59bff9810f43d5750849fde620b225ff4e9013dc51bcece4b027d69a9';
 const FXAA_NODE = 'sha256:775f4e5b3c9427739b48bea1634045c869bec6e525d572db70f99aab42d1c544';
+const SMAA_NODE = 'sha256:7ad82f9b3fa21c8357cf3eb7437ecb1be624169c6e1dc80347d33191dc8bee82';
+const PIXELATION_PASS_NODE = 'sha256:dc2603ac82dbbf52c0baa01d9d3b41af40c59d4869360d47220fff3253bd8716';
+const SSGI_NODE = 'sha256:cb358a39e3afe68191d047376d446eb194ef7bb3e84252f0d9720e781263eae0';
+const SSS_NODE = 'sha256:d489e52900571e211265e12bde7d51c5c5c289a08f5305d38d5c61d97f8e2718';
+const GODRAYS_NODE = 'sha256:db8b464ad8a79b8837e9c092641b1d0cbf66e30afba3fb22fac3097208af1c2a';
+const BILATERAL_BLUR_NODE = 'sha256:b571fbfe62ad7aeeda57867be5605853a173ff1f3d047c1fbd02936bc187d16a';
+const DEPTH_AWARE_BLEND = 'sha256:dcd7ee0e9166c9667bf5ff1dd24a3e4c9e5eec984c913e63b05436c60263accb';
+const RETRO_PASS_NODE = 'sha256:de951eddc8889ed140bba52fd0605641a5705ff23ed178dc5407285e21ccb8de';
+const BAYER = 'sha256:1ceb3621b979abd8467417e4e7afc73547b40381af8d5530c572aec16295c452';
+const CRT = 'sha256:14ab41f50d2db4c12af73c283940aa8633bbf5cad007037a61e569f7ff781aab';
+const SHAPE = 'sha256:92080a3c8f3e348b757ab22360de84d3f83340f8688fefd559df12c9a7f81aea';
+const LENSFLARE_NODE = 'sha256:5359b965f3d5e5517bc902575b0d2dbce27f3fe6b544960e6eed7fc6c0e165c1';
+const GTAO_NODE = 'sha256:0b9caf7f92cc8ad38a796b3060a9e975da43722dffb5e5dfe7709eef9104aa4b';
+const SSAO_NODE = 'sha256:50221225f9f337028e1a2b951962e44dc9a6fbf435f86fb4361d79cc0ca8717a';
+const DEPTH_AWARE_BLUR = 'sha256:63adcf205b903ca202a0a2c3b0ed4d230ddac1e761b580e76e23ab3ed18cf80e';
+const ROUNDED_BOX_GEOMETRY = 'sha256:c5feab96123858ed8823c889b238dc8734adab7e760e3cfd21e7f3f2f3e348e3';
+const TEMPORAL_REPROJECT_NODE = 'sha256:8d286d4e97c88851049add107a3a002184e7ddbcc4490dd2b3673bed4bc72408';
+const RECURRENT_DENOISE_NODE = 'sha256:267343927d5c0faa4dc7404124fff74d01f66294a19a02815a3459515e6e41ce';
+const SHARPEN_NODE = 'sha256:fba22fe00702f3702169291d2722bedb02d024b1b6b1caa0705756a7a58c7684';
+const SSR_NODE = 'sha256:8c326d1c7ce2526cc49e341b6abe49463524dff2c04d3be7dbdb0f8145052153';
+const IMPORTANCE_SAMPLED_ENVIRONMENT = 'sha256:a938b9efb1432628871515c030a069d91694e708c1b6ad2ebaa691aecdbd16ef';
+const R_NOISE = 'sha256:a235650eba39528ff10f987c497552c65a3affc4633591f34aae24b4ae98a20b';
+const SPECULAR_HELPERS = 'sha256:cce8b1cffde0b7f7966a062d0d05b97318ce180f411c76fe3e25ebbef49e4220';
+const LUT_3D_NODE = 'sha256:f2332c4acefd0e64ec37aa2817e6bdface092d9edb9e9afa2f85f7e74e1f21f3';
+const TRAA_NODE = 'sha256:90ba46d5ad3ea4eac467d7c7c6f8b01dcf0892185cdc0324d2eea778fde648be';
+const TAA_UTILS = 'sha256:eb744737027b4e1bc1ddb3168733051d93e12c7ab85c1b365e1726c345fc134d';
 const CHROMATIC_ABERRATION_NODE = 'sha256:3926f0b928400eb903e2df708737716db74b4fe813d0e3b1ee2b64a767f04b5c';
 const SOBEL_OPERATOR_NODE = 'sha256:3c054b18ae0ed8839776c31290220fb836fab84b1c9aa9206afc1a9f0202fa28';
 const RADIAL_BLUR = 'sha256:119ca9cc1522349087fb35e44bcfbbe97fcc37cfb5d8449255d7538c2e834b6f';
@@ -126,6 +156,9 @@ const RAYMARCHING = 'sha256:712adf6f0a9a51b25ed142b3ca06cc9850fa971325e0c1c3708b
 const OUTLINE_NODE = 'sha256:1b751d659c39f5ce4326866e92bd7cfe10de58a46aac1cd82eaa7ddc3c3676e0';
 const AFTER_IMAGE_NODE = 'sha256:58b5b54997cfffb3956487258157c1d15bf678eb6c68fb6c11f7d100ef3f0fb8';
 const SSAA_PASS_NODE = 'sha256:af5a9246db4c2a39b87231484bb92bb20b045694239b36d0cea4aa6cddf17a07';
+const DOT_SCREEN_NODE = 'sha256:8f05aa6cbf59724be69219d7ea7e5752995d31a5c41236a7f5550dbbf550096d';
+const RGB_SHIFT_NODE = 'sha256:c593c1a46d1499c29049eefbf7fadfa26255abc53fad187696c5b414dd5cd68c';
+const DEPTH_OF_FIELD_NODE = 'sha256:75081516df37524dc5f2c4f328c7f6b969f9e6374fec3d0d94fccde74d98be02';
 const ULTRA_HDR_LOADER = pinnedLoaderContentHash('UltraHDRLoader');
 const HDR_LOADER = pinnedLoaderContentHash('HDRLoader');
 const SUN_LIGHT = 'sha256:b5ac54e816c3e8231c1b52009b950f26f03f5ed28b6119a8e7940e052f417996';
@@ -139,18 +172,37 @@ const SKELETON_UTILS = 'sha256:b1632a703206c3d830de9fcbe515696770d04b71a15ee6b50
 // loader's helper imports. The Inspector and the scene must share Three/TSL.
 const threeImport = ['three', WEBGPU];
 const nodeImports = [['three/webgpu', WEBGPU], ['three/tsl', TSL]];
+const tslFirstImports = [['three/tsl', TSL], ['three/webgpu', WEBGPU]];
+const specularHelpers = ['../utils/SpecularHelpers.js', SPECULAR_HELPERS];
 const INSPECTOR_ADDONS = new Map([
   [WEBGPU_CAPABILITY, []],
   [SIMPLEX_NOISE, []],
   [FLAKES_TEXTURE, []],
+  [TWEEN, []],
   // Retained effects must use the application's WebGPU and TSL instances.
-  ...[BLOOM_NODE, GAUSSIAN_BLUR_NODE, FXAA_NODE, CHROMATIC_ABERRATION_NODE, SOBEL_OPERATOR_NODE,
-    SKY_MESH, OUTLINE_NODE, AFTER_IMAGE_NODE, SSAA_PASS_NODE]
+  ...[BLOOM_NODE, GAUSSIAN_BLUR_NODE, FXAA_NODE, SMAA_NODE, CHROMATIC_ABERRATION_NODE, SOBEL_OPERATOR_NODE,
+    SKY_MESH, OUTLINE_NODE, PIXELATION_PASS_NODE, AFTER_IMAGE_NODE, SSAA_PASS_NODE, DOT_SCREEN_NODE, RGB_SHIFT_NODE,
+    TRANSITION_NODE, SSGI_NODE, LUT_3D_NODE, SSS_NODE, GODRAYS_NODE, BILATERAL_BLUR_NODE, RETRO_PASS_NODE,
+    GTAO_NODE, LENSFLARE_NODE]
     .map(hash => [hash, nodeImports]),
-  ...[RADIAL_BLUR, HASH_BLUR, SOFT_PARTICLES, RAYMARCHING].map(hash => [hash, [['three/tsl', TSL]]]),
+  [BAYER, [threeImport, ['three/tsl', TSL]]],
+  [CRT, [['three/tsl', TSL], ['./Shape.js', SHAPE]]],
+  [SSAO_NODE, [...nodeImports, ['./depthAwareBlur.js', DEPTH_AWARE_BLUR]]],
+  [IMPORTANCE_SAMPLED_ENVIRONMENT, [...tslFirstImports, specularHelpers]],
+  [SSR_NODE, [...tslFirstImports, ['../utils/RNoise.js', R_NOISE], specularHelpers,
+    ['./boxBlur.js', BOX_BLUR], ['./ImportanceSampledEnvironment.js', IMPORTANCE_SAMPLED_ENVIRONMENT]]],
+  [TEMPORAL_REPROJECT_NODE, [...tslFirstImports, specularHelpers]],
+  [RECURRENT_DENOISE_NODE, [...tslFirstImports, ['../utils/RNoise.js', R_NOISE], specularHelpers]],
+  [SHARPEN_NODE, nodeImports],
+  [DEPTH_OF_FIELD_NODE, [...nodeImports, ['./GaussianBlurNode.js', GAUSSIAN_BLUR_NODE]]],
+  [TRAA_NODE, [...nodeImports, ['../utils/TAAUtils.js', TAA_UTILS]]],
+  ...[TAA_UTILS, BOX_BLUR, MOTION_BLUR, RADIAL_BLUR, HASH_BLUR, SOFT_PARTICLES, DEPTH_AWARE_BLEND, DEPTH_AWARE_BLUR,
+    SHAPE, R_NOISE, SPECULAR_HELPERS, RAYMARCHING]
+    .map(hash => [hash, [['three/tsl', TSL]]]),
   [FFLATE, []],
-  ...[ORBIT, IMPROVED_NOISE, TEAPOT_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER, pinnedLoaderContentHash('PLYLoader'),
-    pinnedLoaderContentHash('IESLoader'), pinnedLoaderContentHash('OBJLoader'),
+  ...[ORBIT, IMPROVED_NOISE, TEAPOT_GEOMETRY, ROUNDED_BOX_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER,
+    pinnedLoaderContentHash('PLYLoader'), pinnedLoaderContentHash('IESLoader'), pinnedLoaderContentHash('OBJLoader'),
+    pinnedLoaderContentHash('LUTCubeLoader'), pinnedLoaderContentHash('LUT3dlLoader'), pinnedLoaderContentHash('LUTImageLoader'),
     pinnedLoaderContentHash('DRACOLoader'), NURBS_UTILS, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
     .map(hash => [hash, [threeImport]]),
   [pinnedLoaderContentHash('HDRCubeTextureLoader'), [threeImport, ['../loaders/HDRLoader.js', HDR_LOADER]]],
@@ -191,7 +243,10 @@ export function inspectorRendererContract(graph) {
   const shared = new Set([CORE, WEBGPU, TSL]);
   const callers = new Map([[entry.id, entry]]);
   for (const [id, mod] of modules) {
-    if (tree.ids.has(id)) {
+    // Inspector's ColorGrading imports Lut3DNode itself. When the application
+    // shares it, check both resolved imports exactly as for standalone effects.
+    const sharedLut = mod.content_hash === LUT_3D_NODE && imports.some(edge => edge.resolved_id === id);
+    if (tree.ids.has(id) && !sharedLut) {
       if (shared.has(mod.content_hash)) callers.set(id, mod);
     } else if (id !== entry.id) {
       if (mod.analysis_complete === false || mod.dynamic_imports.length) return null;
@@ -221,13 +276,18 @@ export function inspectorRendererContract(graph) {
   // A dynamic forceWebGL choice can still select a GL backend at init.
   // Keep that path confined to the existing forward canvas contract.
   const inspectorCompute = entry.renderer_construction_sites[0].force_webgl === false;
+  const webgpuNamespaces = new Set(), tslVec3 = new Set();
   if (inspectorCompute) for (const edge of imports) {
     const hash = callers.get(edge.resolved_id)?.content_hash;
+    for (const binding of edge.imported_bindings) {
+      if (hash === WEBGPU && binding.type === 'namespace') webgpuNamespaces.add(binding.local);
+      if (hash === TSL && binding.imported === 'vec3') tslVec3.add(binding.local);
+    }
     const name = hash === SUN_LIGHT ? 'SunLight' : hash === SUN_LIGHT_NODE ? 'SunLightNode' : null;
     if (name) for (const binding of edge.imported_bindings)
       if (binding.imported === name) contract.bindings.set(binding.local, name);
   }
-  return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true, inspectorCompute}};
+  return {entry, callers, contract: {...contract, inspectors: true, inspectorUI: true, inspectorCompute, webgpuNamespaces, tslVec3}};
 }
 
 export const RENDER_PIPELINE_EXPORTS = new Set(['RenderPipeline', 'DirectRenderPipeline', 'PostProcessing']);

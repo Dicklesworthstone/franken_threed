@@ -228,9 +228,9 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
     inspectProducer(owner);
   }
 
-  function contextKey(context) {
+  function contextKey(context, after = 0) {
     const record = context && sharedContexts.get(context.value);
-    if (!record) return null;
+    if (!record || record.id <= after) return null;
     if (!(context instanceof three.ContextNode) || Object.getPrototypeOf(context) !== three.ContextNode.prototype ||
         context.node !== null || context.getFlowContextData !== three.ContextNode.prototype.getFlowContextData ||
         Object.keys(context.value).length !== record.entries.length ||
@@ -276,6 +276,7 @@ export function createThreeNodeEffects(three, renderer, {fail, maxTargets = 64} 
 
   return {
     inspectTexture, inspectRenderToTexture: inspectProducer, inspectReflector, installBuilder, contextKey, inspectPipelineState,
+    get contextGeneration() { return contextSerial; },
     ownsReflector: node => reflectors.has(node), updateReflector,
     owns: node => producers.has(node), update,
     dispose() { producers = new WeakMap(); sharedContexts = new WeakMap(); pipelineStates = new WeakMap(); reflectors = new WeakSet(); },

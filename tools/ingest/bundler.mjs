@@ -611,7 +611,7 @@ export function f3dRollupPlugin(options = {}) {
       const resourceSource = resourceWitness?.after === code ? resourceWitness : undefined;
       if (resourceWitness !== undefined) resourceSnapshots.delete(id);
       let loaderHooks = [];
-      if (resourceSource !== undefined) {
+      if (resourceSource !== undefined && options.documentUrl) {
         // Release this AST before parsing the instrumented module below. Large
         // linked sources need only the small unchanged owner anchors afterward.
         let originalAst;
@@ -633,6 +633,17 @@ export function f3dRollupPlugin(options = {}) {
       // Keep notices, token separation and line breaks significant for ASI.
       const pinned = isPinnedRendererSource(id, code);
       const pinnedCore = pinned && ownsInstalledLoaders(id);
+      // Renderer uses this module's private Scene for all non-Scene roots.
+      // Share its identity with the facade without adding a public export or
+      // constructing another Scene (observable IDs, UUIDs and DevTools).
+      // The compiler's numeric pass may already have instrumented the
+      // library. Its original bytes apply only to that exact emitted text.
+      if (/\/three\.webgpu(?:\.nodes)?\.js$/.test(id) &&
+          options.rendererTargets?.some(t => t.url === id && t.exportName === "WebGPURenderer") &&
+          (pinnedCore || resourceSource && isPinnedRendererSource(id, resourceSource.before) && ownsInstalledLoaders(id))) {
+        edits.push({type: "insert", pos: code.length, text:
+          `\nimport { registerThreeDispatchScene } from ${JSON.stringify(THREE_RENDERER_URL)};\nregisterThreeDispatchScene(Renderer, _scene);\n`});
+      }
       const omitDocs = pinned ? (block, body, pos, end) => {
         // r186 annotates module-level mesh, camera, material and texture
         // construction and node factories as pure. These consume public
@@ -1619,7 +1630,8 @@ export async function bundleWithRollup(entryPath, options = {}) {
       // Only the exact inline input has a known offset in the HTML document.
       if (inlineOrigins.has(id) && inlineOrigins.get(id).inlineContent !== code) inlineOrigins.delete(id);
       const preserve = result => {
-        if (isHtml && typeof result?.code === 'string' && result.code !== code)
+        if ((isHtml || options.rendererRoute?.targets.some(t => t.url === id)) &&
+            typeof result?.code === 'string' && result.code !== code)
           resourceSourceSnapshots.set(id, {before: code, after: result.code});
         return result;
       };
@@ -1827,6 +1839,7 @@ export async function bundleWithRollup(entryPath, options = {}) {
         f3dRollupPlugin({
           target,
           preserveRandom: true,
+          rendererTargets: route?.targets,
           rustCoreBinaryPath: rustCoreModule && fileURLToPath(new URL("./f3d_runtime_bg.wasm", rustCoreModule)),
           surfaceModule: options.surfaceModule,
           soleModuleScript,

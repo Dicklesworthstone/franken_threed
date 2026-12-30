@@ -2254,7 +2254,10 @@ export async function createGpuAnimationOutput(device, options = {}, bloomWgsl =
             pass.end();
             device.queue.submit([encoder.finish()]);
           }, gpuError, {throwOnPop:true});
-          next = Promise.all(checks).then(live);
+          // A submitted timestamp can outlive this output pass when the
+          // renderer changes canvas profiles. Retiring the pass cancels its
+          // own waits, but the Inspector still needs the real scope result.
+          next = Promise.all(checks).then(() => { if (terminal) throw terminal; });
         } catch (error) {
           syncError = {error};
           next = Promise.reject(error);

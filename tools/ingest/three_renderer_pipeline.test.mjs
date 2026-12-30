@@ -10,6 +10,7 @@ import {geometryDevice} from './fixtures/gpu_geometry_device.mjs';
 import {bloom} from '../../upstream/three.js/examples/jsm/tsl/display/BloomNode.js';
 import {gaussianBlur} from '../../upstream/three.js/examples/jsm/tsl/display/GaussianBlurNode.js';
 import {ssgi} from '../../upstream/three.js/examples/jsm/tsl/display/SSGINode.js';
+import {sss} from '../../upstream/three.js/examples/jsm/tsl/display/SSSNode.js';
 import {traa} from '../../upstream/three.js/examples/jsm/tsl/display/TRAANode.js';
 import {ssr} from '../../upstream/three.js/examples/jsm/tsl/display/SSRNode.js';
 import {temporalReproject} from '../../upstream/three.js/examples/jsm/tsl/display/TemporalReprojectNode.js';
@@ -80,6 +81,26 @@ function traaPipeline(t, f, Pipeline = T.RenderPipeline) {
   t.after(() => { pipeline.dispose(); effect.dispose(); pass.dispose(); });
   return {pass, effect, pipeline};
 }
+
+function traaCopies(device) {
+  // r186 copies complete depth images natively, without a depth-only draw.
+  assert.ok(commands(device).every(pass => pass.desc.colorAttachments.length > 0));
+  return device.textureCopies.map(({source, destination, size}) => {
+    const {format, width, height} = destination.texture;
+    assert.equal(source.texture.format, format);
+    assert.notEqual(source.texture, destination.texture);
+    assert.deepEqual(size, [width, height, 1]);
+    return [format, width, height];
+  });
+}
+
+// Initial resolve, restart plus resolve, then a warm resolve. Depth history
+// follows a resolve only when the history and drawing buffer sizes agree.
+const initialTraaCopies = [
+  ['rgba16float', 1, 1],
+  ['rgba16float', 64, 48], ['rgba16float', 64, 48], ['depth24plus', 64, 48],
+  ['rgba16float', 64, 48], ['depth24plus', 64, 48],
+];
 
 function temporalPipeline(t, f, feedback = false) {
   const pass = N.pass(f.scene, f.camera);
@@ -405,10 +426,7 @@ test('native TRAA retains source first-frame depth, jitter, velocity and GPU his
   assert.ok(textures(resolve[1]).some(view => view.texture.label === 'f3d-detached-depth'));
   assert.ok(!textures(resolve[2]).some(view => view.texture.label === 'f3d-detached-depth'));
   assert.ok(resolve.every(draw => draw.pipeline.depthStencil === undefined));
-  assert.equal(f.device.textureCopies.length, 4, 'resolve copies plus the source restart copy');
-  const depthCopies = commands(f.device).filter(pass => pass.desc.colorAttachments.length === 0);
-  assert.equal(depthCopies.length, 2);
-  assert.ok(depthCopies.every(pass => pass.desc.depthStencilAttachment.depthLoadOp === 'load'));
+  assert.deepEqual(traaCopies(f.device), initialTraaCopies);
   assert.equal(effect._historyRenderTarget.depthBuffer, false);
   assert.equal(f.renderer._targets.capture(effect._historyRenderTarget).shape.depthAttachment, false);
   assert.equal(f.device.textureWrites.length, 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
@@ -443,7 +461,7 @@ test('direct pipeline samples a TRAA producer inline and retains its source jitt
   const draws = nativeDraws(f.device);
   assert.equal(draws.length, 9, 'one scene producer, temporal resolve, and inline mesh per frame');
   assert.equal(draws.filter(draw => draw.pipeline.fragment.targets.length === 2).length, 3);
-  assert.equal(f.device.textureCopies.length, 4);
+  assert.deepEqual(traaCopies(f.device), initialTraaCopies);
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
@@ -459,6 +477,40 @@ test('an accepted direct temporal pipeline rejects a replaced or cleared produce
     assert.equal(f.camera.view.enabled, false);
     assert.equal(f.device.submissions.length, count);
   }
+});
+
+test('returning to a retained TRAA resolve keeps scene pass samples until the resolve material is invalidated', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const pre = N.pass(f.scene, f.camera), scene = N.pass(f.scene, f.camera);
+  pre.setMRT(N.mrt({output: N.velocity}));
+  const effect = traa(scene, pre.getTextureNode('depth'), pre.getTextureNode('output'), f.camera);
+  const pipeline = new T.RenderPipeline(f.renderer, effect);
+  t.after(() => { pipeline.dispose(); effect.dispose(); scene.dispose(); pre.dispose(); });
+  const draw = async (output, samples) => {
+    scene.options.samples = samples;
+    scene.needsUpdate = true;
+    pipeline.outputNode = output; pipeline.needsUpdate = true;
+    f.renderer._nodes.nodeFrame.update();
+    pipeline.render(); await drain(f.renderer);
+    return scene.renderTarget.samples;
+  };
+  assert.equal(await draw(effect, 0), 0);
+  const material = effect._resolveMaterial, context = material.contextNode, version = material.version;
+  assert.equal(await draw(scene, 4), 4);
+  // TRAANode.setup replaces the resolve context and color graph but does
+  // not set material.needsUpdate. r186 reuses the already built pass.
+  assert.equal(await draw(effect, 0), 4);
+  assert.notEqual(material.contextNode, context);
+  assert.equal(material.version, version);
+  material.needsUpdate = true;
+  assert.equal(await draw(effect, 0), 0);
+  // Copying the current state into an application-created context cannot
+  // make the retained producer accept it.
+  material.contextNode = N.context({...material.contextNode.value});
+  f.renderer._nodes.nodeFrame.update();
+  assert.throws(() => pipeline.render(), /Native material contexts require/);
+  await drain(f.renderer);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('queued TRAA preserves source history lag and accepted images across resize', async t => {
@@ -483,10 +535,12 @@ test('queued TRAA preserves source history lag and accepted images across resize
   assert.deepEqual(resolvePasses.map(pass => {
     const texture = pass.desc.colorAttachments[0].view.texture; return [texture.width, texture.height];
   }), sizes);
-  assert.deepEqual(f.device.textureCopies.map(copy => [copy.destination.texture.width, copy.destination.texture.height]),
-    [[1, 1], [64, 48], [64, 48], [64, 48], [32, 24], [32, 24]]);
-  assert.equal(commands(f.device).filter(pass => pass.desc.colorAttachments.length === 0).length, 2,
-    'depth copies occur only when history and drawing buffer sizes agree');
+  assert.deepEqual(traaCopies(f.device), [
+    ['rgba16float', 1, 1],
+    ['rgba16float', 64, 48], ['rgba16float', 64, 48], ['depth24plus', 64, 48],
+    ['rgba16float', 64, 48], // resize: the old resolve cannot seed new depth
+    ['rgba16float', 32, 24], ['rgba16float', 32, 24], ['depth24plus', 32, 24],
+  ]);
   assert.equal(effect._jitterIndex, 4); assert.equal(f.camera.view.enabled, false);
   assert.equal(f.renderer.getOutputRenderTarget(), output); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
@@ -504,6 +558,79 @@ test('native TRAA rebuilds its source pipeline context without duplicating jitte
   assert.equal(pipeline._contextData.onAfterPipelineCallbacks.length, 1);
   assert.equal(effect._jitterIndex, 2); assert.equal(f.camera.view.enabled, false);
   assert.equal(nativeDraws(f.device).length, 6); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+async function shadowPipeline(t) {
+  const f = fixture(t), light = new T.DirectionalLight();
+  light.castShadow = true; light.shadow.mapSize.set(32, 32);
+  f.scene.add(light);
+  f.mesh.material = new T.MeshPhongMaterial();
+  f.mesh.receiveShadow = true;
+  f.renderer.shadowMap.enabled = true;
+  await f.renderer.init();
+  const pre = N.pass(f.scene, f.camera), scene = N.pass(f.scene, f.camera);
+  pre.setMRT(N.mrt({output: N.velocity}));
+  const effect = sss(pre.getTextureNode('depth'), f.camera, light);
+  scene.contextNode = N.builtinShadowContext(effect.getTextureNode().sample(N.screenUV).r, light);
+  const isolated = N.vec4(N.vec3(effect.r), 1);
+  const pipeline = new T.RenderPipeline(f.renderer, isolated);
+  t.after(() => {
+    pipeline.dispose(); effect.dispose(); pre.dispose(); scene.dispose();
+    light.dispose(); f.mesh.material.dispose();
+  });
+  return {f, scene, effect, pipeline, isolated, pre};
+}
+
+test('shared screen-space shadows draw before setup of the next receiver changes the temporal shader', async t => {
+  const {f, scene, effect, pipeline, pre} = await shadowPipeline(t);
+  const second = new T.Mesh(f.mesh.geometry, new T.MeshStandardMaterial());
+  second.material.map = new T.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  second.material.map.needsUpdate = true;
+  second.receiveShadow = true;
+  f.scene.add(second);
+  effect.useTemporalFiltering = true;
+  const resolve = traa(scene, pre.getTextureNode('depth'), pre.getTextureNode('output'), f.camera);
+  pipeline.outputNode = resolve;
+  t.after(() => { resolve.dispose(); second.material.map.dispose(); second.material.dispose(); });
+  const offsets = [];
+  for (let i = 0; i < 3; i++) {
+    const start = f.device.snapshots.length;
+    f.renderer._nodes.nodeFrame.update();
+    pipeline.render(); await drain(f.renderer);
+    const shadows = f.device.snapshots.slice(start).flat().filter(draw => draw.pipeline.fragment.targets[0]?.format === 'r8unorm');
+    assert.equal(shadows.length, 1);
+    offsets.push(shader(shadows[0]).split('\n').find(line => line.includes('let offset =')));
+  }
+  // r186 sets up the shared material again for the second receiver. Its
+  // new frame-dependent shader first takes effect at the next draw.
+  assert.ok(offsets.every(Boolean));
+  assert.notEqual(offsets[0], offsets[1]);
+  assert.equal(offsets[1], offsets[2]);
+});
+
+test('screen-space shadows can return from an isolated effect to a scene using its shared context', async t => {
+  const {f, scene, effect, pipeline, isolated} = await shadowPipeline(t);
+  let earlier;
+  for (const output of [isolated, scene, isolated, scene]) {
+    const start = f.device.snapshots.length;
+    pipeline.outputNode = output; pipeline.needsUpdate = true;
+    f.renderer._nodes.nodeFrame.update();
+    pipeline.render(); await drain(f.renderer);
+    assert.ok(f.device.snapshots.slice(start).flat().some(draw => draw.pipeline.fragment.targets[0]?.format === 'r8unorm'));
+    assert.equal(f.renderer.getRenderTarget(), null);
+    assert.equal(f.renderer._nodeCaptureBytes, 0);
+    earlier ??= effect._material.contextNode;
+  }
+  // Even a genuine earlier context cannot be substituted by a scene hook.
+  pipeline.outputNode = isolated; pipeline.needsUpdate = true;
+  f.renderer._nodes.nodeFrame.update();
+  f.scene.onBeforeRender = () => {
+    effect._material.contextNode = earlier;
+    effect._material.needsUpdate = true;
+  };
+  assert.throws(() => pipeline.render(), /render-pipeline context changed/);
+  await drain(f.renderer);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 function ssgiPipeline(t, f, {normal = true, compose = true} = {}) {
@@ -602,6 +729,16 @@ for (const [name, makeEffect, count] of [['bloom', bloom, 14], ['Gaussian blur',
     pipeline.render(); await drain(f.renderer);
     assert.equal(nativeDraws(f.device).length, count + 1, 'FRAME producers are not replayed by a second render in the same frame');
     assert.equal(updates, 1);
+    const compiled = f.device.pipelines.length;
+    f.renderer.setSize(128, 96, false);
+    f.renderer._nodes.nodeFrame.update(); pipeline.render(); await f.renderer.waitForGPU();
+    const resized = nativeDraws(f.device).slice(count + 1);
+    assert.equal(resized.length, count);
+    assert.equal(updates, 2);
+    assert.notEqual(f.renderer._targets.capture(output), entry);
+    assert.ok(textures(resized.at(-1)).some(view => view.texture.width === output.width && view.texture.height === output.height));
+    assert.equal(f.device.pipelines.length, compiled, 'a target resize does not change the source pipelines');
+    assert.deepEqual(resized.map((draw, i) => draw.pipeline === draws[i].pipeline), Array(count).fill(true));
   });
 
 for (const [name, makeEffect, count] of [['bloom', bloom, 14], ['Gaussian blur', gaussianBlur, 4]])

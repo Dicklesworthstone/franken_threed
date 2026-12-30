@@ -232,7 +232,7 @@ export function createThreeLoaderDiscovery() {
 }
 
 /** Returns finite load requests, following lexical bindings without guessing names. */
-export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null, workerLoaders = null, onUnresolvedWorkerLoader = null, unconsumedEntry = false } = {}) {
+export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ownsInstalledLoaders, onDefaultManagerExposure, onManagerConstructorExposure, moduleUrl, source, sourceType = "module", resolveImportedString = null, workerLoaders = null, onUnresolvedWorkerLoader = null, unconsumedEntry = false, networkedHtml = false } = {}) {
   const root = packageRootUrl ? canonicalUrl(packageRootUrl).replace(/\/?$/, "/") : PINNED_ROOT;
   const currentModule = moduleUrl ? canonicalUrl(moduleUrl) : null;
   const coreBuild = id => isInternalLibraryModule(id, root) || ownsInstalledLoaders?.(id);
@@ -253,7 +253,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   const loaderValues = new Map([...CORE_LOADERS, ...ADDON_SETTINGS.keys(), "LoadingManager"].map(loader => [loader, {loader}]));
   const md2CharacterValues = new Map([...MD2_CHARACTER_HELPERS].map(name => [name, {md2Character: name}]));
   if (workerLoaders) loaderValues.set("Loader", {loader: "Loader"});
-  const managerValue = {manager: true}, dataTypeValue = {textureDataType: true}, guiValue = {};
+  const managerValue = {manager: true}, dataTypeValue = {textureDataType: true}, guiValue = {}, inspectorValue = {};
   const namespaces = new Map();
   let externalModule = false;
   const namespaceFor = specifier => {
@@ -263,6 +263,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (/^[a-z][a-z0-9+.-]*:/i.test(id) && !id.startsWith("file:")) externalModule = true;
     if (namespaces.has(resolved)) return namespaces.get(resolved);
     const members = new Map();
+    if (networkedHtml && resolved === root + "examples/jsm/inspector/Inspector.js") members.set("Inspector", inspectorValue);
     if (resolved === root + "examples/jsm/libs/lil-gui.module.min.js" || ownsInstalledLoaders?.gui?.(id)) {
       members.set("GUI", guiValue);
       members.set("default", guiValue);
@@ -1042,7 +1043,10 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
           owner?.type === "AssignmentExpression" ? owner.left : null);
         return local?.init === ancestors.at(index + 1) && privatePanel(local, depth + 1);
       }
-      if (method === "add" || method === "addColor") for (const name of ["name", "onChange"]) {
+      // Both name(...).onChange(...) and onChange(...).name(...) return
+      // the same controller. Still require the final result to be discarded.
+      const chain = memberName(ancestors.at(index)) === "onChange" ? ["onChange", "name"] : ["name", "onChange"];
+      if (method === "add" || method === "addColor") for (const name of chain) {
         const member = ancestors.at(index), next = ancestors.at(index - 1);
         if (member?.type !== "MemberExpression" || memberName(member) !== name) continue;
         if (member.object !== ancestors.at(index + 1) || next?.type !== "CallExpression" ||
@@ -1108,7 +1112,21 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const urls = new Set([...initial, ...options]);
     return urls.size <= LIMIT ? [...urls] : null;
   };
-  const changeValues = (call, callback) => {
+  // Networked Inspector menus can supply resource hints. Keep the manager
+  // and its live extension imports in control of any other runtime URLs.
+  const privateInspectorPanel = node => {
+    const gui = privateLocal(node), init = gui?.init;
+    if (init?.type !== "CallExpression" || memberName(init.callee) !== "createParameters" ||
+        memberName(init.callee.object) !== "inspector" || !privatePanel(gui, 0)) return false;
+    const renderer = privateLocal(init.callee.object.object);
+    if (renderer?.init.type !== "NewExpression") return false;
+    const uses = renderer.uses.filter(({parent}) => memberName(parent) === "inspector");
+    if (uses.length !== 2 || uses[1].parent !== init.callee.object) return false;
+    const assignment = uses[0].ancestors.at(-3), ctor = assignment?.right?.callee;
+    return assignment?.type === "AssignmentExpression" && assignment.left === uses[0].parent && assignment.operator === "=" &&
+      assignment.right.type === "NewExpression" && ctor.type === "Identifier" && lookup(ctor.name, ctor)?.value === inspectorValue;
+  };
+  const changeValues = (call, callback, table) => {
     if (call?.type !== "CallExpression" || call.optional || call.arguments[0] !== callback ||
         memberName(call.callee) !== "onChange") return null;
     let add = call.callee.object;
@@ -1116,6 +1134,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     if (add.type !== "CallExpression" || memberName(add.callee) !== "add") return null;
     const menu = menuValues(add.arguments[0], add.arguments[1]?.value, add);
     if (menu) return menu;
+    const options = add.arguments[2], target = options?.arguments?.[0];
+    if (table && add.arguments.length === 3 && target?.type === "Identifier" &&
+        objectEnumeration(options, target, "keys") && lookup(target.name, target) === table.binding &&
+        (privateGui(add.callee.object) || networkedHtml && privateInspectorPanel(add.callee.object)))
+      return Object.keys(table.records);
     // A private discarded lil-gui option dropdown `gui.add(obj, 'prop', ['a', 'b']).onChange(cb)`
     // only ever invokes `cb` with values from its finite options array.
     if (sourceType === "module" && !directEval && !call.callee.optional && !add.optional && !add.callee.optional &&
@@ -1305,17 +1328,24 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     return values.length ? values : null;
   };
-  const isObjectKeysCall = (call, argNode) => call?.type === "CallExpression" && !call.optional &&
+  const objectEnumeration = (call, argNode, method) => call?.type === "CallExpression" && !call.optional &&
     call.arguments.length === 1 && call.arguments[0] === argNode &&
-    call.callee.type === "MemberExpression" && !call.callee.optional && memberName(call.callee) === "keys" &&
+    call.callee.type === "MemberExpression" && !call.callee.optional && memberName(call.callee) === method &&
     call.callee.object.type === "Identifier" && call.callee.object.name === "Object" && !lookup("Object", call.callee.object);
+  const forInTable = binding => {
+    const target = binding?.forIn?.right;
+    return target?.type === "Identifier" && binding.kind === "const" && binding.declaration.id.type === "Identifier"
+      ? lookup(target.name, target) : null;
+  };
   const forEachObjectKeysValues = (call, fn, paramBinding, idNode) => {
     if (call?.type !== "CallExpression" || call.optional || call.arguments.length !== 1 || call.arguments[0] !== fn ||
         call.callee.type !== "MemberExpression" || call.callee.optional || memberName(call.callee) !== "forEach") return null;
     const keysCall = call.callee.object;
     const target = keysCall?.type === "CallExpression" ? keysCall.arguments[0] : null;
-    if (target?.type !== "Identifier" || !isObjectKeysCall(keysCall, target)) return null;
-    const targetBinding = lookup(target.name, target);
+    if (target?.type !== "Identifier" || !objectEnumeration(keysCall, target, "keys")) return null;
+    return tableKeyValues(lookup(target.name, target), fn, paramBinding, idNode);
+  };
+  const tableKeyValues = (targetBinding, iteration, keyBinding, idNode) => {
     if (!targetBinding || exported.has(targetBinding) || targetBinding.kind !== "const" ||
         targetBinding.projection?.length !== 0 || !plainObjectExpr(targetBinding.init)) return null;
     const keys = [...new Set(targetBinding.init.properties.map(p => String(p.key.name ?? p.key.value)))];
@@ -1323,7 +1353,9 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     const keySet = new Set(keys);
     for (const ref of refs.get(targetBinding) ?? []) {
       const p = ref.parent, gp = ref.ancestors.at(-3);
-      if (identityObservation(p) || isObjectKeysCall(p, ref.node)) continue;
+      if (identityObservation(p) || objectEnumeration(p, ref.node, "keys")) continue;
+      if (keyBinding.forIn && (p?.type === "ForInStatement" && p.right === ref.node ||
+          objectEnumeration(p, ref.node, "values"))) continue;
       if (p?.type === "MemberExpression" && p.object === ref.node && !p.optional) {
         const staticName = memberName(p);
         if (staticName !== null && isProtoKey(staticName)) return null;
@@ -1338,9 +1370,11 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
             gp?.type === "ForOfStatement" && gp.left === p) return null;
         if (gp?.type === "AssignmentExpression" && gp.left === p) {
           if (gp.operator !== "=") return null;
-          const sameKeyParam = p.computed && p.property.type === "Identifier" &&
-            lookup(p.property.name, p.property) === paramBinding;
-          if (!(staticName !== null && keySet.has(staticName)) && !sameKeyParam) return null;
+          // A second loop can replace promises with resolved values. Only a
+          // const key from the very same table preserves its set of names.
+          const key = p.computed && p.property.type === "Identifier" && lookup(p.property.name, p.property);
+          if (!keySet.has(staticName) && key !== keyBinding &&
+              !(keyBinding.forIn && forInTable(key) === targetBinding)) return null;
         }
         continue;
       }
@@ -1348,14 +1382,14 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
     }
     let filtered = keys;
     const anc = ancestorsByNode.get(idNode) ?? [];
-    const fnIdx = anc.indexOf(fn);
-    if (fnIdx >= 0) {
-      for (let i = fnIdx + 1; i < anc.length - 1; i++) {
+    const start = anc.indexOf(iteration);
+    if (start >= 0) {
+      for (let i = start + 1; i < anc.length - 1; i++) {
         const st = anc[i], child = anc[i + 1];
         if (st.type !== "IfStatement") continue;
         const t = st.test;
         if (t?.type === "CallExpression" && !t.optional && t.arguments.length === 1 &&
-            t.arguments[0].type === "Identifier" && lookup(t.arguments[0].name, t.arguments[0]) === paramBinding &&
+            t.arguments[0].type === "Identifier" && lookup(t.arguments[0].name, t.arguments[0]) === keyBinding &&
             t.callee.type === "MemberExpression" && !t.callee.optional && memberName(t.callee) === "test" &&
             t.callee.object.type === "Literal" && t.callee.object.regex && !/[gy]/.test(t.callee.object.regex.flags)) {
           let re;
@@ -1494,7 +1528,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
   // rewriting their arguments. One unknown invocation invalidates the set.
   const loadUrls = (argument) => {
     let budget = LIMIT + 1; // The loader argument plus at most LIMIT lookups.
-    const resolve = (node, active) => {
+    const resolve = (node, active, table = null) => {
       if (!node || --budget < 0) return null;
       const known = finite(node);
       if (known || sourceType !== "module" || directEval) return known;
@@ -1539,6 +1573,26 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       if (node.type === "MemberExpression") {
         const menu = menuValues(node.object, memberName(node));
         if (menu) return menu;
+        // A helper may be invoked both by the initial literal selection and
+        // by a dropdown populated from this very table. Require every call
+        // to select an own key and every other table use to be enumeration.
+        if (node.computed && node.object.type === "Identifier" && node.property.type === "Identifier") {
+          const binding = lookup(node.object.name, node.object);
+          if (binding?.kind === "const" && !exported.has(binding) && !binding.projection?.length &&
+              plainObjectExpr(binding.init) && refs.get(binding)?.every(ref =>
+                ref.node === node.object || objectEnumeration(ref.parent, ref.node, "keys"))) {
+            const records = stringRecord(binding.init);
+            const keys = records && resolve(node.property, active, {binding, records});
+            if (keys?.length && keys.every(key => Object.hasOwn(records, key))) {
+              const values = new Set();
+              for (const key of keys) for (const url of records[key]) {
+                values.add(url);
+                if (values.size > LIMIT) return null;
+              }
+              return [...values];
+            }
+          }
+        }
         const forInKeys = forInKeyArrayValues(node);
         if (forInKeys) return forInKeys;
         const nodes = forOfTableNodes(node);
@@ -1558,6 +1612,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
       const next = new Set(active).add(binding);
       if (binding.kind === "const") {
         if (binding.init) return resolve(binding.init, next);
+        if (binding.forIn) return tableKeyValues(forInTable(binding), binding.forIn, binding, node);
         if (binding.forOf) {
           const nodes = forOfTableNodes(node);
           if (!nodes?.length) return null;
@@ -1587,7 +1642,7 @@ export function findThreeLoaderRequests(ast, { resolveModule, packageRootUrl, ow
         let values;
         if (call.callee === ref && !call.arguments.slice(0, index + 1).some(arg => arg.type === "SpreadElement")) {
           values = resolve(call.arguments[index], next);
-        } else if (index === 0) values = changeValues(call, ref);
+        } else if (index === 0) values = changeValues(call, ref, table);
         if (!values) return null;
         for (const url of values) urls.add(url);
         if (urls.size > LIMIT) return null;

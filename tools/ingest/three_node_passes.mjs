@@ -88,7 +88,8 @@ export function inspectThreeNativeCamera(three, camera, code = 'CAMERA') {
  * retained builder; never evaluate them during admission.
  * Hook identity and ContextNode.version are structural, uniform values live.
  */
-export function inspectThreeLightingContext(three, context, code = 'GRAPH', matrixValues = true, renderer = null, inspectPipelineState = null) {
+export function inspectThreeLightingContext(three, context, code = 'GRAPH', matrixValues = true, renderer = null,
+  inspectPipelineState = null, onContextHook = null) {
   const both = matrixValues === 'both';
   if (context == null) return both ? {signature: null, cache: null} : null;
   let seen, signature;
@@ -137,6 +138,7 @@ export function inspectThreeLightingContext(three, context, code = 'GRAPH', matr
       }
       if (!['getAO', 'getGI', 'getUV', 'getTextureLevel', 'getShadow', 'getOutput'].includes(key) || typeof descriptor.value !== 'function')
         fail('Native contexts admit source high-precision matrices, lighting, texture UV/level and output hooks, with a boolean forceUVContext', code);
+      onContextHook?.();
       let id = lightingHooks.get(descriptor.value);
       if (id === undefined) lightingHooks.set(descriptor.value, id = ++lightingHookSerial);
       hooks.push([key, id]); hasHooks = true;

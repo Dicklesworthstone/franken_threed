@@ -118,6 +118,13 @@ const ordinaryHasInstance = Function.prototype[Symbol.hasInstance];
 // Renderer._renderScene supplies a shared Scene to callbacks for roots such
 // as QuadMesh, while projecting the actual root and its camera.
 const dispatchScenes = new WeakMap();
+export function registerThreeDispatchScene(Renderer, scene) { dispatchScenes.set(Renderer, scene); }
+function dispatchScene(three) {
+  let scene = dispatchScenes.get(three.Renderer);
+  // Standalone facade users do not have the pinned module transform.
+  if (!scene) registerThreeDispatchScene(three.Renderer, scene = new three.Scene());
+  return scene;
+}
 
 // r186 reads the depth range from the selected viewport. Vector4.clone()
 // copies only xyzw, so snapshot these extra fields before scene callbacks.
@@ -1334,6 +1341,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       this._nodeCaptureDepth = 0;
       this._nativeRenderDepth = 0;
       this._fullscreenPass = false;
+      this._fullscreenCanvases = new WeakMap();
       this._nativeClearColors = new Map();
       this._occlusionContext = null;
       this._occlusionContexts = new WeakMap();
@@ -3280,17 +3288,18 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (camera.parent === null && camera.matrixWorldAutoUpdate === true) camera.updateMatrixWorld();
     }
     _sceneLifecycle(root, camera, compilation = false, targetScene = null) {
-      const scene = root.isScene === true ? root : targetScene?.isScene === true ? targetScene : null;
-      if (this._shaderEncodedOutput || !scene || !(camera instanceof THREE.Camera)) return null;
+      if (this._shaderEncodedOutput || !(camera instanceof THREE.Camera)) return null;
+      const scene = root.isScene === true ? root : targetScene?.isScene === true ? targetScene : dispatchScene(THREE);
       return {root, scene, camera, compilation, targetScene, backgroundScene: targetScene ?? scene, begun: false, finished: false,
         entrySelection: {target: this._renderTarget, face: this._activeCubeFace, mip: this._activeMipmapLevel}};
     }
     _beginSceneLifecycle(lifecycle, {target, sourceTarget, renderId, sourceFace = this._activeCubeFace, sourceMip = this._activeMipmapLevel}) {
-      if (lifecycle.begun) return;
+      if (lifecycle.begun || lifecycle.outputQuad && lifecycle.compilation) return;
       const {scene, camera, compilation} = lifecycle;
       const frame = this._nodes.nodeFrame;
       lifecycle.previousRenderId = frame.renderId;
       lifecycle.previousDispatcher = this._currentRenderObjectFunction;
+      lifecycle.previousFullscreen = this._fullscreenPass;
       // Select once, before the scene hook. Compilation ignores the explicit
       // dispatcher but still uses a subclass or instance renderObject override.
       lifecycle.renderObjectFunction = (!compilation && this._renderObjectFunction) || this.renderObject;
@@ -3303,7 +3312,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       // Compilation passes that same target as an argument, without changing
       // the public selector. The owned canvas still submits through its session.
       let callbackTarget = target;
-      if (target === null && this.needsFrameBufferTarget && typeof THREE.Renderer?.prototype?._getFrameBufferTarget === 'function') {
+      if (!lifecycle.outputQuad && target === null && this.needsFrameBufferTarget && typeof THREE.Renderer?.prototype?._getFrameBufferTarget === 'function') {
         callbackTarget = lifecycle.visualTarget ?? this._getNativeFrameBufferTarget();
         lifecycle.visualTarget = callbackTarget;
         if (!compilation) {
@@ -3312,6 +3321,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         }
       }
       lifecycle.target = callbackTarget;
+      // The source selects the RenderContext before Scene-before but replaces
+      // its fullscreenPass flag only after projection. Canvas contexts are
+      // distinct by MRT and nesting depth, even on a shared canvas.
+      this._fullscreenPass = !compilation && !callbackTarget &&
+        this._fullscreenCanvases.get(this._mrt ?? this)?.has(this._nativeRenderDepth) === true;
       frame.renderId = compilation ? frame.renderId + 1 : renderId;
       try {
         // r186 compileAsync projects the clipping view before updating
@@ -3351,6 +3365,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       lifecycle.restoreRenderId = false;
       this._nodes.nodeFrame.renderId = lifecycle.previousRenderId;
       this._currentRenderObjectFunction = lifecycle.previousDispatcher;
+      this._fullscreenPass = lifecycle.previousFullscreen;
       if (restoreOutput && lifecycle.outputSelection && !lifecycle.uploadFailed) {
         const {target, face, mip} = lifecycle.outputSelection;
         this._renderTarget = target; this._activeCubeFace = face; this._activeMipmapLevel = mip;
@@ -3484,6 +3499,15 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         return target;
       } finally { if (cache) cache.resizing = false; }
     }
+    _dispatchOutputRequests(requests) {
+      // A callback on the conversion quad can render again or throw. The
+      // source has already accepted the preceding layers at this boundary.
+      while (requests.length) {
+        const request = requests.shift();
+        request.outputPass = true;
+        this._dispatchRequest(request);
+      }
+    }
     _makeOutputRequests(scene, camera, clearOnly = null, captureCameras = true, sceneLifecycle = null, frameBuffer = null) {
       if (this._shaderEncodedOutput || !this._outputRenderTarget && !this.needsFrameBufferTarget) {
         // Like r186's output transform, a direct fullscreen quad writes to
@@ -3576,13 +3600,20 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               this.info.calls++; this.info.render.calls++; this.info.render.frameCalls++;
             }
             const captureOutput = () => {
+              // The output pass keeps the same Scene for prewarming and
+              // drawing. Only _renderScene(quad, camera, false) runs hooks.
+              const lifecycle = dispatchScenes.has(THREE.Renderer)
+                ? this._sceneLifecycle(quad, quad.camera, !captureCameras) : null;
+              if (lifecycle) lifecycle.outputQuad = true;
+              if (captureCameras && this._initialized && lifecycle && Object.hasOwn(lifecycle.scene, 'onBeforeRender'))
+                this._dispatchOutputRequests(requests);
               // Inspector.beginRender can render recursively and change the
               // public quad's material before this call begins dispatch.
               const graph = cache.current;
               const releaseOutputQuad = this._retainOutputQuad(graph);
               let output;
               try { output = this._makeRequest(quad, quad.camera, null, captureCameras,
-                this._renderTarget, null, outputTarget === null, outputTarget); }
+                this._renderTarget, lifecycle, outputTarget === null, outputTarget); }
               catch (error) { releaseOutputQuad(); throw error; }
               // Inspector and synchronous object dispatch observe the original
               // quad. Deferred preparation uses the captured graph generation.
@@ -3592,6 +3623,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               this._outputQuadLeases.get(graph).destinations.add(output.destination);
               output.outputTransform = {toneMapping: this.toneMapping, toneMappingExposure: this.toneMappingExposure,
                 outputColorSpace: this.outputColorSpace};
+              if (lifecycle?.begun && (lifecycle.hooked || Object.hasOwn(lifecycle.scene, 'onAfterRender')))
+                this._dispatchOutputRequests(requests);
+              this._finishSceneLifecycle(lifecycle);
             };
             if (captureCameras) this._inspectRender(quad, quad.camera, outputTarget, captureOutput);
             else captureOutput();
@@ -3656,6 +3690,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         // public selector null, although their GPU destination is a target.
         // ScreenNode therefore observes the canvas size on those source paths.
         this._fullscreenPass = sourceCanvasOutput;
+        if (captureCameras && destination === this) {
+          const key = mrt ?? this;
+          let depths = this._fullscreenCanvases.get(key);
+          if (sourceCanvasOutput) {
+            if (!depths) this._fullscreenCanvases.set(key, depths = new Set());
+            depths.add(this._nativeRenderDepth);
+          } else depths?.delete(this._nativeRenderDepth);
+        }
         this._renderTarget = sceneLifecycle?.begun ? sceneLifecycle.publicTarget : sourceTarget; this._mrt = mrt;
         this._activeMipmapLevel = sceneLifecycle?.begun ? sceneLifecycle.publicMip : mipLevel;
         this._activeCubeFace = sceneLifecycle?.begun ? sceneLifecycle.publicFace : sourceFace;
@@ -3676,10 +3718,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         this._currentRenderObjectFunction = dispatcher;
         const renderObjectFunction = dispatcher === nativeRenderObject ? null : dispatcher;
         let sceneRef = sceneLifecycle?.scene ?? scene;
-        if (renderObjectFunction && !sceneRef.isScene) {
-          sceneRef = dispatchScenes.get(THREE.Renderer);
-          if (!sceneRef) dispatchScenes.set(THREE.Renderer, sceneRef = new THREE.Scene());
-        }
+        if (renderObjectFunction && !sceneRef.isScene) sceneRef = dispatchScene(THREE);
         let roomProfile = backgroundState?.roomProfile;
         if (roomProfile === undefined) roomProfile = destination._dispatcher?.entry(scene)?.room;
         const studioRoom = forwardStudio && destination === this && !overrideMaterial && scene.isScene && !mrt;

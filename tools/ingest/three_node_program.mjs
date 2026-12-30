@@ -45,6 +45,7 @@ import {inspectThreeNodeClipping, updateThreeNodeClipping, threeNodeClippingCach
 import {createThreeNodeEffects} from './three_node_effects.mjs';
 import {inspectThreeNativeBatch} from './three_node_batch.mjs';
 import {createThreeNodeWireframes} from './three_node_wireframe.mjs';
+import {registerNodePipelineSource, releaseNodePipelineSource} from './three_node_program_gpu.mjs';
 import {threeNodeBuilderMaterialKey, cloneThreeNodeBuilderBindings} from './three_node_builder_cache.mjs';
 
 export class ThreeNodeProgramError extends Error {
@@ -147,7 +148,13 @@ const litNodes = [...SLOTS, 'normalNode', ...SHADOW_SLOTS, 'envNode'];
 // and geometry dispatch still inspect their own live slots.
 const constructionSlots = new Set(['colorNode', 'positionNode', 'vertexNode', 'opacityNode', 'alphaTestNode',
   'maskNode', 'outputNode', 'aoNode', 'depthNode', 'lightsNode', 'backdropAlphaNode', 'emissiveNode', 'normalNode', ...SHADOW_SLOTS]);
-const litShaderFlags = new Set(['vertexColors', 'flatShading', 'normalMapType', 'dithering', 'toneMapped', 'precision', 'shadowSide']);
+const litShaderFlags = new Set(['vertexColors', 'flatShading', 'normalMapType', 'dithering', 'toneMapped',
+  'precision', 'shadowSide', 'alphaHash', 'fog', 'lights']);
+const fixedShaderFields = new Set([...litShaderFlags, 'wireframe', 'envMap',
+  'clippingPlanes', 'clipIntersection', 'clipShadows']);
+export function hasFixedShaderValue(program, key) {
+  return key === 'alphaTest' ? program.alphaTest === 0 : fixedShaderFields.has(key) && Object.hasOwn(program, key);
+}
 function litFamily(maps, nodes) {
   // RenderList checks transmissionNode even on non-transmissive families.
   // Only known, unused slots can be skipped. Extension inputs stay visible.
@@ -178,6 +185,7 @@ function litKeyInput(three, prototype, key) {
 }
 export function hasLitShaderGetter(three, material) {
   if (!litInputs(three, Object.getPrototypeOf(material))) return false;
+  if (Object.getOwnPropertyDescriptor(material, 'wireframe')?.get) return true;
   for (const key of litShaderFlags) if (Object.getOwnPropertyDescriptor(material, key)?.get) return true;
   return false;
 }
@@ -321,10 +329,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   const plainLitPrototypes = [three.MeshToonNodeMaterial.prototype, three.MeshLambertNodeMaterial.prototype,
     three.MeshPhongNodeMaterial.prototype];
   const plainMapPrototypes = [...plainLitPrototypes, three.MeshBasicNodeMaterial.prototype, three.MeshMatcapNodeMaterial.prototype];
-  const sourceMapPrototypes = new Set(plainMapPrototypes), classicLitPrototypes = new Set();
+  const sourceMapPrototypes = new Set(plainMapPrototypes), classicReceiverPrototypes = new Set();
   for (const [source, target] of MATERIAL_CONVERSIONS) {
     if (three[source] && plainMapPrototypes.includes(three[target]?.prototype)) sourceMapPrototypes.add(three[source].prototype);
-    if (three[source] && plainLitPrototypes.includes(three[target]?.prototype)) classicLitPrototypes.add(three[source].prototype);
+    if (three[source] && (source === 'MeshBasicMaterial' || plainLitPrototypes.includes(three[target]?.prototype)))
+      classicReceiverPrototypes.add(three[source].prototype);
   }
   const litPrototypes = [...plainLitPrototypes, three.ShadowNodeMaterial.prototype, ...standardPrototypes,
     ...(three.VolumeNodeMaterial ? [three.VolumeNodeMaterial.prototype] : [])];
@@ -1116,11 +1125,15 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   const shareableLight = light => sharedLightClasses.has(light.constructor) &&
     !light.castShadow && selectedThreeLightColorNode(light) == null && light.map == null &&
     sharedLightClasses.get(light.constructor) === sourceLightClass(light);
+  // Admit the scene inputs without evaluating a lit accessor. The source
+  // builder decides whether to consume them in setupLighting.
+  const mayUseLights = material => !!(Object.getOwnPropertyDescriptor(material, 'lights')?.get &&
+    litInputs(three, Object.getPrototypeOf(material))) || material.lights === true;
   function sourceLights(material, {lights = [], lightsNode = null, sourceLightsNode = null, sceneLighting = null,
     lightingEnabled = renderer.lighting?.enabled !== false} = {}, forceScene = false, builtClasses) {
     const authored = authoredLightsNode(material);
     if (!forceScene && !authored) {
-      if (!lightingMaterial(material) || material.lights !== true || material.fragmentNode != null) return [];
+      if (!lightingMaterial(material) || !mayUseLights(material) || material.fragmentNode != null) return [];
       // Basic ignores analytic contributions, but r186 still builds with the
       // selected scene lights. Match this for ordinary shared builders only.
       // Don't acquire shadow, area or custom resources for an unlit draw.
@@ -1160,17 +1173,31 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // conversion when the scene has no sampled texture history.
     if (context.sourceRenderContext !== undefined && Object.getPrototypeOf(material) === three.LineBasicMaterial.prototype &&
         material.map == null) return true;
+    // An authored scene environment participates in the dynamic key even
+    // for materials that do not sample it. Reuse the projection's selection.
+    if (context.selectedEnvironmentNode && context.sourceRenderContext !== undefined) {
+      const inputs = litInputs(three, Object.getPrototypeOf(material));
+      if (inputs && material.contextNode == null && !inputs.nodes.some(slot => material[slot] != null)) return true;
+    }
     // r186 chooses UV channels and deduplicates texture bindings at setup.
     // Even one map needs the source key. Scene discovery can stop at the
     // first sampled mesh, so its history cannot identify all users.
     if (context.sourceRenderContext !== undefined && sourceMapPrototypes.has(Object.getPrototypeOf(material))) {
-      // Plain lit materials also need the full source key for receivers.
-      // Their shared conversion allocates one NodeMaterial per builder.
+      // Even unlit receivers share a single NodeMaterial conversion per
+      // builder. Converting each backdrop mesh would consume extra UUIDs.
       // The scene fog is a dynamic key, but material.fog is selected by
       // RenderObject. Re-recording a bundle alone cannot change that switch.
-      const receiver = classicLitPrototypes.has(Object.getPrototypeOf(material)) &&
+      const receiver = classicReceiverPrototypes.has(Object.getPrototypeOf(material)) &&
         materialDataProperty(object, 'receiveShadow') === true;
-      if ((receiver || selectedFogNode(context) || context.scene?.fog || hasLitShaderGetter(three, material)) &&
+      // DirectRenderPipeline installs its inline output on the renderer context.
+      // r186 shares a conversion across matching objects in that context. Leave
+      // validation of its owner, methods and hooks to inspectRendererContext.
+      const node = materialDataProperty(renderer, 'contextNode');
+      const data = node && Object.getOwnPropertyDescriptor(node, 'value')?.value;
+      if ((receiver || data && Object.hasOwn(data, 'renderPipeline') ||
+          selectedFogNode(context) || context.scene?.fog || hasLitShaderGetter(three, material) ||
+          (materialDataProperty(material, 'wireframe') === true || materialDataProperty(material, 'lights') === false) &&
+          litInputs(three, Object.getPrototypeOf(material))) &&
           material.contextNode == null &&
           !(litInputs(three, Object.getPrototypeOf(material))?.nodes ?? GRAPH_SLOTS).some(slot => material[slot] != null))
         return true;
@@ -1183,7 +1210,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       }
     }
     const map = material.envMap, node = material.envNode;
-    if (map == null && node == null && context.scenePMREM === undefined) return false;
+    if (map == null && node == null && context.scenePMREM === undefined) {
+      // The shadow path also shares a conversion across ordinary PBR
+      // receivers with the same source key. Transmission owns a frame copy.
+      const prototype = Object.getPrototypeOf(material);
+      return context.sourceRenderContext !== undefined && materialDataProperty(object, 'receiveShadow') === true &&
+        (prototype === three.MeshStandardMaterial.prototype ||
+          prototype === three.MeshPhysicalMaterial.prototype && materialDataProperty(material, '_transmission') === 0);
+    }
     if ((map != null || node != null) && (basicEnvironmentMaterial(material) ||
         [three.MeshBasicMaterial, three.MeshLambertMaterial, three.MeshPhongMaterial]
           .some(Type => Object.getPrototypeOf(material) === Type.prototype))) return true;
@@ -1213,7 +1247,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         .some(Type => Object.getPrototypeOf(material) === Type.prototype));
   };
   const environmentEnabled = material => (standardPrototypes.includes(materialPrototype(material)) || basicEnvironmentMaterial(material)) &&
-    material.lights === true && material.fragmentNode == null && renderer.lighting?.enabled !== false;
+    mayUseLights(material) && material.fragmentNode == null && renderer.lighting?.enabled !== false;
   const environmentGraph = (material, {scene, sceneEnvironment = scene} = {}) => environmentEnabled(material)
     ? material.envNode || (!basicEnvironmentMaterial(material) && !material.envMap && sceneEnvironment?.environmentNode?.isNode ? sceneEnvironment.environmentNode : null) : null;
   function basicEnvironmentSignature(material, environment) {
@@ -1846,13 +1880,18 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     inspectSkinning(object);
     inspectMorphs(object);
     if (camera) inspectThreeNativeCamera(three, camera);
-    sourceFog(material, context);
+    // Inspect the scene input conservatively. Only the source key and
+    // NodeMaterial.setupOutput may evaluate an effectful fog switch.
+    const fogInput = context.sourceRenderContext !== undefined && litInputs(three, prototype) &&
+      Object.getOwnPropertyDescriptor(material, 'fog')?.get ? {fog: true} : material;
+    sourceFog(fogInput, context);
     inspectThreeNodeClipping(three, context, maxNodes, fail);
     if (material.clippingPlanes?.length || renderer.clippingPlanes?.length)
       fail('EFFECT', 'Native WebGPU clipping uses source ClippingGroup objects, not legacy material or renderer planes');
     if (typeof material.alphaToCoverage !== 'boolean')
       fail('RASTER', 'Native alpha-to-coverage requires the source boolean flag');
-    if (material.transparent && material.side === three.DoubleSide && !material.forceSinglePass &&
+    const selectedSides = context.sourceRenderContext !== undefined && context.sidePass !== undefined;
+    if (!selectedSides && material.transparent && material.side === three.DoubleSide && !material.forceSinglePass &&
         !(context.compilation === true && context.sidePass === true))
       fail('RASTER', 'Transparent DoubleSide node graphs require captured FrontSide and BackSide draw variants');
     inspectRendererContext();
@@ -1866,6 +1905,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       object, context, lights, inspectRendererContext(), true))
       fail('HOOK', 'Native material extensions and custom program keys require their shared source construction profile');
     for (const key of Object.keys(material)) {
+      if (selectedSides && key === 'forceSinglePass') continue;
+      // Primitive selection owns this scalar. Texture discovery runs during
+      // projection as well as compilation and must not invoke its getter.
+      if (key === 'wireframe' && context.sourceRenderContext !== undefined && litInputs(three, prototype)) continue;
       // Scoped lit getters run in the source key, builder and NodeFrame.
       // The actual texture binding is checked after the builder selects it.
       if (context.sourceRenderContext !== undefined && (MATERIAL_MAPS.has(key) || litShaderFlags.has(key)) &&
@@ -1911,7 +1954,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       ...(extension ? Object.values(material).filter(value => value?.isNode === true) : []),
       ...(volume ? [...VOLUME_FUNCTION_SLOTS].map(key => material[key]).filter(node => typeof node === 'function' && node.isNode === true) : []),
       ...authoredNodes,
-      ...[environmentGraph(material, context), fogGraph(material, context)].filter(Boolean), ...(mrt?.nodes ?? [])];
+      ...[environmentGraph(material, context), fogGraph(fogInput, context)].filter(Boolean), ...(mrt?.nodes ?? [])];
     while (stack.length) {
       const node = stack.pop();
       if (seen.has(node)) continue;
@@ -1926,7 +1969,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     return material;
   }
   function sourceMaterialLighting(node, material) {
-    if (!material || material.lights !== true || material.fragmentNode != null) return false;
+    if (!material || !mayUseLights(material) || material.fragmentNode != null) return false;
     const prototype = Object.getPrototypeOf(node);
     if (prototype === three.EnvironmentNode.prototype && standardPrototypes.includes(materialPrototype(material)) ||
         prototype === three.BasicEnvironmentNode?.prototype && basicEnvironmentMaterial(material)) {
@@ -2233,6 +2276,13 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       for (const name of Object.keys(fields)) {
         const field = fields[name];
         if (!field.enumerable || Object.hasOwn(field, 'value')) continue;
+        // Wireframe is live topology, even when the builder key is unchanged.
+        // It must not be replaced by the previous key's validation input.
+        if ((name === 'wireframe' || name === 'forceSinglePass') && field.get && context.sourceRenderContext !== undefined &&
+            !registeredExtension && !geometrySetup && litInputs(three, Object.getPrototypeOf(material))) {
+          (keyInputs ??= new Map()).set(name, null);
+          continue;
+        }
         if (!field.get || !materialProfile || registeredExtension || geometrySetup ||
             context.sourceRenderContext === undefined || !litKeyInput(three, Object.getPrototypeOf(material), name) ||
             hasThreeCustomProgramCacheKey(three, material) || material.contextNode != null ||
@@ -2263,7 +2313,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         // The instance UUID key keeps weights with their matrix/color owner.
         Object.keys(object.geometry.morphAttributes).length && (!materialProfile ||
           !instanceExtension && object.count > 1 && object.morphTexture != null) || !materialProfile && object.receiveShadow ||
-        prepared.wireframe && (!extension || namedGeometry) || !materialProfile && prepared.useTransmission ||
+        (!extension || namedGeometry) && prepared.wireframe || !materialProfile && prepared.useTransmission ||
         !extension && !geometrySetup && prepared.lights !== true || prepared.isShadowPassMaterial === true ||
         excludedSlots.some(name => {
           const node = prepared[name];
@@ -2352,7 +2402,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (!passes) materials.set(material, passes = new Map());
     const prior = passes.get(chain);
     const slot = object.receiveShadow ? 'receiver' : 'ordinary';
-    const dynamic = context[slot] ??= sharedDynamicKey(object, context, context.lights, false).dynamic;
+    // RenderObject.getDynamicCacheKey omits scene and lighting state for
+    // a shadow pass. The view, receiver and renderer context still apply.
+    const dynamic = material.isShadowPassMaterial === true ? renderObjectKey(object, context.camera, 0) :
+      (context[slot] ??= sharedDynamicKey(object, context, context.lights, false).dynamic);
     if (prior && prior.version === material.version && prior.dynamic === dynamic) {
       if (!context.compilation && prior.program.mapChannel !== undefined) requireSelectedMap(material);
       return prior;
@@ -2387,15 +2440,19 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (converted !== material) for (const name of Object.keys(converted))
         if (!(name in material)) defaults[name] = converted[name];
       program = {references: 0, defaults, unmapped: !hasThreeNativeTexture(converted, value => value != null),
+        materialSide: fields.side?.value, forceSinglePass: fields.forceSinglePass?.value,
         flatShading: converted.flatShading === true,
         vertexColors: converted.vertexColors === true && object.geometry.hasAttribute('color')};
       // A later ordered draw can materialize this shader after an application
       // installs accessors. Keep only the original scalar settings.
-      if (litInputs(three, Object.getPrototypeOf(material))) for (const name of litShaderFlags) {
+      if (litInputs(three, Object.getPrototypeOf(material))) for (const name of fixedShaderFields) {
         const value = fields[name]?.value;
         if (!Object.hasOwn(program, name) && (value === null || ['boolean', 'number', 'string'].includes(typeof value)))
           program[name] = value;
       }
+      // A positive cutoff is a live uniform. With the test disabled there
+      // is no such binding until a new shader key selects it.
+      if (fields._alphaTest?.value === 0) program.alphaTest = 0;
       // TextureNode chooses its UV at construction. The sampler and matrix
       // stay live even when a later texture names a different channel.
       if (converted.map?.isTexture && ![...MATERIAL_MAPS].some(slot => slot !== 'map' && converted[slot] != null)) {
@@ -2440,7 +2497,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     return draw;
   }
   function sharedDynamicKey(object, context, lights, materialProfile) {
-    const {hash, hashArray} = three.NodeUtils;
+    const {hashArray} = three.NodeUtils;
     let lightsNode = context.sourceLightsNode;
     if (lightsNode) inspectSceneLightsNode(lightsNode, context.sceneLighting);
     else {
@@ -2466,13 +2523,13 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (fogNode) values.push(fogNode.getCacheKey());
       callKey.key = hashArray(values);
     }
-    // RenderObject folds the view count into its dynamic key before shadow
-    // and renderer context state, retaining the source's camera reuse rules.
-    const cameraKey = context.camera?.isArrayCamera
-      ? hash(callKey.key, context.camera.cameras.length) : callKey.key;
-    const dynamic = hash(object.receiveShadow ? hash(cameraKey, 1) : cameraKey,
+    return {dynamic: renderObjectKey(object, context.camera, callKey.key), lightsNode};
+  }
+  function renderObjectKey(object, camera, sceneKey) {
+    const {hash} = three.NodeUtils;
+    const cameraKey = camera?.isArrayCamera ? hash(sceneKey, camera.cameras.length) : sceneKey;
+    return hash(object.receiveShadow ? hash(cameraKey, 1) : cameraKey,
       renderer.contextNode.id, renderer.contextNode.version);
-    return {dynamic, lightsNode};
   }
   // WebGPUAttributeUtils widens separate, unnormalized joint indices at
   // first upload. A reflected view can perform that upload before the next
@@ -2495,7 +2552,17 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // builder nodes which close over a particular source object.
     // Retaining a source RenderObject can acknowledge a new material version
     // with the very same graph. Keep that counter out of the serialization.
-    return {version, graph: JSON.stringify([three.NodeMaterial.prototype.customProgramCacheKey.call(material), side,
+    // TRAANode.setup refreshes the resolve quad's context and color node
+    // without invalidating its material. Rebuilding that quad would rerun
+    // PassNode.setup and apply pending sample changes too early. Only this
+    // producer's own material in the current pipeline can retain its graph.
+    const context = object instanceof three.QuadMesh && materialDataProperty(material, 'contextNode');
+    const shared = context && effects.contextKey(context) ? context.value : null;
+    const owner = shared?.renderPipelineState?.viewOffsetOwner;
+    const resolve = owner && materialDataProperty(owner, '_resolveMaterial') === material &&
+      shared.renderPipeline?._contextData?.renderPipelineState === shared.renderPipelineState;
+    const program = resolve ? ['temporal-resolve', sourceId(owner)] : three.NodeMaterial.prototype.customProgramCacheKey.call(material);
+    return {version, resolve, graph: JSON.stringify([program, side,
       material.vertexColors, material.flatShading, material.transparent, material.blending, material.premultipliedAlpha,
       object.isMesh === true && material.wireframe === true ? [object.geometry.index?.array.length ?? null,
         object.geometry.attributes.position?.array.length ?? null, object.geometry.attributes.position?.count >= 65535] : null,
@@ -2508,7 +2575,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       camera?.isPerspectiveCamera === true, object.receiveShadow === true,
       camera?.isArrayCamera === true ? [camera.id, camera.cameras.length] : null,
       instanceSignature, inspectThreeNativeBatch(three, object, fail), skinSignature, morphSignature, fogKey, materialMapSignature(material, filtering),
-      inspectThreePipelineContext(three, renderer, material, object, effects),
+      resolve ? sourceId(shared.renderPipeline) : inspectThreePipelineContext(three, renderer, material, object, effects),
       rendererContextSignature,
       inspectThreeMRT(three, renderer, material)?.key ?? null, environmentGraphKey(material, {scene, sceneEnvironment}),
       basicEnvironmentSignature(material, environment),
@@ -2534,6 +2601,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   }
   function retire(entry, event) {
     if (!entries.delete(entry)) return;
+    releaseNodePipelineSource(entry.descriptor);
     const state = nodeStates.get(entry.descriptor);
     state.retired = true;
     releaseSelection(state);
@@ -2588,6 +2656,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   // The recorded shader already selected these inputs. Shadow draws read
   // shadowSide separately when r186 chooses the shadow override's side.
   const retainedLitFields = plainLitFields.filter(key => !constructionSlots.has(key) && !litShaderFlags.has(key));
+  // A plain RenderObject keeps the shader selected at setup. The backend
+  // still selects raster state on every draw, including a new winding.
+  const retainedRasterFields = retainedLitFields.filter(key =>
+    RETAINED_ENUMS.has(key) || key === 'polygonOffset' || key === 'isShadowPassMaterial');
   const ordinaryPBRNode = prototype => prototype === three.MeshStandardNodeMaterial.prototype ||
     prototype === three.MeshPhysicalNodeMaterial.prototype;
   // RenderObjects.get retains the slots selected by this draw, even when
@@ -2630,14 +2702,21 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const geometry = object.geometry, contextNode = renderer.contextNode ?? null, scene = context.scene ?? null;
     const camera = context.camera ?? null, shadowMap = renderer.shadowMap;
     const selectedLit = entry.selectedMaps && litInputs(three, Object.getPrototypeOf(material));
+    const keepShader = selectedLit && entry.plainLitGraph;
     // The lighting flag already invalidates this token on reactivation.
     // NodeManager skips both environment selectors while lighting is off.
     const environmentScene = context.lightingEnabled === false || renderer.lighting?.enabled === false ? null : context.sceneEnvironment ?? scene;
-    for (const value of [version, material.side, material.transparent, material.blending, material.premultipliedAlpha,
-      selectedLit ? null : material.vertexColors, selectedLit ? null : material.flatShading,
-      material.wireframe, material.alphaTest > 0, material.alphaHash,
-      material.alphaToCoverage, material.depthWrite, material.depthTest, material.lights, material.fog, deferEnvironment ? null : material.envMap ?? null,
-      geometry, geometry.index, geometry.isInstancedBufferGeometry === true, contextNode, contextNode?.version,
+    token.put(version); token.put(material.side); token.put(material.transparent);
+    token.put(material.blending); token.put(material.premultipliedAlpha);
+    if (!selectedLit) { token.put(material.vertexColors); token.put(material.flatShading); }
+    if (!keepShader) token.put(material.wireframe);
+    if (!keepShader) { token.put(material.alphaTest > 0); token.put(material.alphaHash); }
+    token.put(material.alphaToCoverage); token.put(material.depthWrite); token.put(material.depthTest);
+    if (!keepShader) {
+      token.put(material.lights); token.put(material.fog);
+      token.put(deferEnvironment ? null : material.envMap ?? null);
+    }
+    for (const value of [geometry, geometry.index, geometry.isInstancedBufferGeometry === true, contextNode, contextNode?.version,
       scene, environmentScene?.environmentNode ?? null, scene?.fog ?? null, selectedFogNode(context) ?? null,
       renderer.library ?? null, context.sourceRenderContext === undefined ? renderer.library?.getLightNodeClass : null,
       renderer.library?.fromMaterial,
@@ -2652,7 +2731,8 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       renderer.toneMapping, renderer.outputColorSpace, renderer.logarithmicDepthBuffer, renderer.reversedDepthBuffer,
       object.receiveShadow === true, object.instanceMatrix ?? null, object.instanceColor ?? null, object.morphTexture ?? null,
       // checkPipelineContext's MRT and pipeline inputs (both null for ordinary targets).
-      inspectThreeMRT(three, renderer, material)?.key ?? null, inspectThreePipelineContext(three, renderer, material, object, effects)])
+      inspectThreeMRT(three, renderer, keepShader ? null : material)?.key ?? null,
+      keepShader ? null : inspectThreePipelineContext(three, renderer, material, object, effects)])
       token.put(value);
     putTexture(token, environmentScene?.environment);
     for (const name in geometry.attributes) {
@@ -2673,10 +2753,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         if (slot && entry.sampledMapNodes.get(slot) !== map) token.checkSlots = true;
         token.put(slot ?? map ?? null);
       }
-      const fields = context.sourceRenderContext === undefined ? plainLitFields : retainedLitFields;
-      for (const key of fields) token.put(material[key]);
-      if (inputs === phongInputs) for (const key of PHONG_SLOTS) token.put(material[key]);
-      if (inputs === phongInputs || inputs === lambertInputs) token.put(material.combine);
+      const fields = keepShader ? retainedRasterFields :
+        context.sourceRenderContext === undefined ? plainLitFields : retainedLitFields;
+      for (const key of fields) token.put(key === 'isShadowPassMaterial' ? material[key] === true : material[key]);
+      if (!keepShader && inputs === phongInputs) for (const key of PHONG_SLOTS) token.put(material[key]);
+      if (!keepShader && (inputs === phongInputs || inputs === lambertInputs)) token.put(material.combine);
       if (shared.preparedPrototype === three.MeshPhysicalNodeMaterial.prototype) {
         token.put(material.useClearcoat); token.put(material.useSheen); token.put(material.useIridescence);
         token.put(material.useAnisotropy); token.put(material.useRetroreflection); token.put(material.useDispersion);
@@ -2759,7 +2840,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // no reflection sampler. Reuse its original shader until r186 re-keys
     // it, still checking the version, light list and every live binding.
     const state = nodeStates.get(entry.descriptor);
-    const deferEnvironment = context.sourceRenderContext !== undefined &&
+    const deferEnvironment = !entry.plainLitGraph && context.sourceRenderContext !== undefined &&
       basicEnvironmentPrototypes.includes(state.preparedPrototype) && state.environment === null &&
       state.environmentGraph === null && material.envNode == null && materialDataProperty(material, 'envMap')?.isTexture === true;
     // The renderer repeatedly writes different casters' alphaTest values to
@@ -2816,6 +2897,8 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // materials the render list already observed it when selecting sides.
     const physical = prototype === three.MeshPhysicalNodeMaterial.prototype || prototype === three.MeshPhysicalMaterial.prototype;
     const mapped = selected?.size && (pbr || sourceMapPrototypes.has(prototype));
+    if (retained && record.entry.plainLitGraph && prototype === record.entry.sharedBuilder.preparedPrototype)
+      return !hasThreeCustomProgramCacheKey(three, material) && !materialExtension(material);
     if (mapped || pbr ||
         (record.entry.accessorInputs || context.sampledFromFixed?.get(material)) && plainLitPrototypes.includes(prototype)) {
       const inputs = litInputs(three, prototype);
@@ -2868,10 +2951,13 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     retainedHit = false;
     const {chain, attachment} = builderScope(context);
     const priorFixed = fixedObjects.get(object)?.get(material)?.get(chain);
-    if (priorFixed?.inactiveMaps && priorFixed.version !== material.version &&
+    // A scene key change (e.g. adding fog) compares the old fixed key
+    // before constructing a new RenderObject, even at the same version.
+    if (priorFixed?.inactiveMaps &&
         (hasInactiveMapGetter(material, priorFixed.inactiveMaps) || hasLitShaderGetter(three, material)) &&
         !hasThreeCustomProgramCacheKey(three, material) &&
-        !materialExtension(material)) {
+        !materialExtension(material) && (priorFixed.version !== material.version ||
+          priorFixed.dynamic !== sharedDynamicKey(object, context, context.lights, true).dynamic)) {
       const checked = threeNodeBuilderMaterialKey(three, renderer, object, material, builderContextId(attachment));
       if (priorFixed.key === checked + priorFixed.dynamic) priorFixed.version = material.version;
     }
@@ -2881,12 +2967,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const fixedLit = priorFixed?.program.unmapped && priorFixed.version === material.version &&
       plainLitPrototypes.includes(Object.getPrototypeOf(material));
     let materials = customKeyCache.get(object), passes = materials?.get(material), record = passes?.get(chain);
+    let selectedEdges;
     if (record && record.version === material.version && retainedRecord(material, object, chain) &&
         ordinarySharedDraw(material, object, context, record, true)) {
       const retained = retainedEntry(material, object, context, chain);
       if (retained && retained === record.entry && inspectRendererContext() === null &&
           record.dynamic === sharedDynamicKey(object, context, context.lights, true).dynamic &&
-          record.clippingKey === threeNodeClippingCacheKey(context, fail)) {
+          record.clippingKey === threeNodeClippingCacheKey(context, fail) &&
+          (!retained.plainLitGraph || (selectedEdges = material.wireframe === true) === retained.descriptor.wireframe)) {
         const state = nodeStates.get(retained.descriptor);
         // Shadow filter graphs and clipping can change in place without
         // changing a light or ClippingContext identity.
@@ -2913,7 +3001,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (!record && !lazyGeometrySetup(material)) {
         // The per-object reuse path's only effect is the clipping update.
         const retained = retainedEntry(material, object, context, chain);
-        if (retained) {
+        if (retained && (!retained.plainLitGraph || (selectedEdges = material.wireframe === true) === retained.descriptor.wireframe)) {
           updateThreeNodeClipping(retained.builder.clippingContext, context);
           retainedHit = true;
           return retained.descriptor;
@@ -2996,10 +3084,22 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (fixedLit) for (const slot of constructionSlots) {
         if (fields[slot]?.value != null) fields[slot].value = null;
       }
-      if (fields.envMap) fields.envMap.value = null;
+      if (fields.wireframe?.get) {
+        selectedEdges = context.fixedEdges?.get(object) ?? (material.wireframe === true);
+        fields.wireframe = {value: selectedEdges, writable: true, enumerable: true, configurable: true};
+      }
+      // The ordinary pass can reuse the front shader of a previously split
+      // transparent draw. The public side still sets raster culling.
+      if (fixedLit && fields.side && Object.hasOwn(fields.side, 'value')) fields.side.value = fixed.program.materialSide;
+      if (fixedLit && fields.forceSinglePass?.get) {
+        fields.forceSinglePass = {value: fixed.program.forceSinglePass, writable: true, enumerable: true, configurable: true};
+        (keyInputs ??= new Map()).set('forceSinglePass', fixed.program.forceSinglePass);
+      }
+      if (fields.envMap) fields.envMap = {value: null, writable: true, enumerable: true, configurable: true};
       // Conversion must see the old shader's inputs, even after a getter
-      // replaced a data field on the public material.
-      for (const key of litShaderFlags) if (fields[key] && Object.hasOwn(fixed.program, key)) {
+      // replaced a data field on the public material. Wireframe still
+      // selects this draw's topology independently of the retained shader.
+      for (const key of fixedShaderFields) if (key !== 'wireframe' && fields[key] && Object.hasOwn(fixed.program, key)) {
         fields[key] = {value: fixed.program[key], writable: true, enumerable: true, configurable: true};
         if (keyInputs?.has(key)) keyInputs.set(key, fixed.program[key]);
       }
@@ -3069,6 +3169,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     }
     // The validation inputs belong to this construction only. Holding them
     // on the RenderObject would pin a replaced texture until disposal.
+    // A source key can stay fixed while a draw switches to edges. Reuse
+    // the live upload choice for layout validation, never the old key.
+    if (keyInputs?.has('wireframe')) keyInputs.set('wireframe', selectedEdges ?? (material.wireframe === true));
     const sourceKey = keyInputs ? {...record, keyInputs} : record;
     return compileProgram(material, object, context, sourceKey, setupMaterial, descriptor => {
       if (fixed) fixed.dispose();
@@ -3153,7 +3256,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     let {signature: rendererContextSignature, cache: rendererContextCache} = rendererContextKeys();
     const construction = sharedConstruction(material, preparedMaterial, object, context, lights, rendererContextSignature,
       false, sourceKey?.geometrySetup === true, sourceKey?.materialProfile === true);
-    const fogKey = fogSignature(preparedMaterial, context), alphaHash = preparedMaterial.alphaHash === true;
+    // Reuse the key's selections for validation. The source builder still
+    // reads the original material when it constructs a replacement shader.
+    const fogInput = sourceKey?.keyInputs?.has('fog') ? {fog: sourceKey.keyInputs.get('fog')} : null;
+    const fogKey = fogSignature(fogInput ?? preparedMaterial, context);
+    const alphaHash = sourceKey?.keyInputs?.has('alphaHash') ? null : preparedMaterial.alphaHash === true;
     const volumeKey = volumeSignature(preparedMaterial), sssKey = sssSignature(preparedMaterial), geometryKey = geometrySignature(preparedMaterial);
     const backdropKey = backdropSignature(preparedMaterial);
     const clippingKey = inspectThreeNodeClipping(three, context, maxNodes, fail);
@@ -3176,7 +3283,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       previousState.materialVersion === material.version && previousState.sharedDynamic === construction.dynamic &&
         previousState.sharedClippingKey === construction.clippingKey
       ? previous.sharedBuilder.key
-      : threeNodeBuilderMaterialKey(three, renderer, object, material, construction.contextId, construction.clippingKey) + construction.dynamic;
+      : threeNodeBuilderMaterialKey(three, renderer, object, material, construction.contextId,
+        construction.clippingKey, construction.keyInputs) + construction.dynamic;
+    const checkedInputs = sourceKey ? sourceKey.keyInputs : construction?.keyInputs;
+    const primitiveMaterial = checkedInputs?.has('wireframe') ? {wireframe: checkedInputs.get('wireframe')} : preparedMaterial;
     // RenderObjects rechecks material keys only on needsUpdate or a dynamic
     // context change. A version-only change with the same source key retains
     // the very same builder nodes, including their captured PMREM texture.
@@ -3187,7 +3297,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         // The source shader and its material conversion still share their key.
         (!previousState.sidePass || construction.materialProfile ||
           previousState.perspective === (context.camera?.isPerspectiveCamera === true)) &&
-        Object.entries(primitiveLayout(object, preparedMaterial)).every(([key, value]) => previous.descriptor[key] === value) &&
+        Object.entries(primitiveLayout(object, primitiveMaterial)).every(([key, value]) => previous.descriptor[key] === value) &&
         (!previous.descriptor.wireframe || wireframes.matchesLayout(previous.descriptor)) &&
         !previousState.namedGeometryDisposed && namedAttributesMatch(previousState) &&
         (!construction.namedGeometry || previousState.namedAttributes !== null) &&
@@ -3225,9 +3335,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Private layout checks reuse values already observed by the source key.
     // WGSL construction and NodeFrame still receive the original material.
     let inputMaterial = preparedMaterial;
-    if (sourceKey?.keyInputs) {
+    if (checkedInputs) {
       const fields = Object.getOwnPropertyDescriptors(preparedMaterial);
-      for (const [name, value] of sourceKey.keyInputs) fields[name] = {value, enumerable: true, writable: true};
+      for (const [name, value] of checkedInputs) fields[name] = {value, enumerable: true, writable: true};
       inputMaterial = Object.create(Object.getPrototypeOf(preparedMaterial), fields);
     }
     let key = keyOf(inputMaterial, object, context, lights, environment, instanceSignature, skinSignature, morphSignature, fogKey, clippingKey);
@@ -3262,7 +3372,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // rendering the same pass later changes culling, not its cached normals.
     // Limit this normalization to captured side passes and keep every other
     // layout/graph check, so invalidation still builds under the current side.
-    const side = context.sidePass === true && previousState?.sidePass === true &&
+    const side = (context.sidePass === true || previousState?.sidePass === true) && previousState &&
       previousState.materialVersion === material.version ? previousState.materialSide : preparedMaterial.side;
     // A version-only material invalidation keeps the source RenderObject when
     // its shader key is unchanged. Rebuilding a morph graph would repack target
@@ -3324,16 +3434,17 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       previousState.colorNode === colorNode && !preparedMaterial.lightsNode &&
       !previous.pmremNodes.length && !previousState.shadowGraphs.roots.size && !previousState.shadowGraphs.replacements.size);
     const normalizeGraph = filtering || side !== preparedMaterial.side || retainedPrecision || retainedAttributeLayout;
-    const reusable = sameScene && (sameKey || previous && previous.key.version === version && previous.key.graph ===
+    const reusable = sameScene && !previous?.sharedBuilder && (sameKey || previous && previous.key.version === version && previous.key.graph ===
       (normalizeGraph ? keyOf(preparedMaterial, object, context, lights, environment,
         instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, version, contextKey, retainedAttributeLayout).graph : key.graph));
-    if (reusable && !previous.sharedBuilder && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
+    if (reusable && pmremSignature(previous.pmremNodes) === previous.pmremSignature &&
         textureSignature(previous.textureNodes, previous.textureReferences, filtering, null,
           previous.layeredSamplers, null, previousState.nodeChannels) === previous.textureSignature &&
         storageSignature(previous.storageNodes) === previous.storageSignature &&
         uniformSignature(previous.uniformNodes, previous.builder, object, previous.skinUniforms) === previous.uniformSignature &&
         attributeSignature(previous.attributeNodes, object) === previous.attributeSignature) {
       updateThreeNodeClipping(previous.builder.clippingContext, context);
+      if (key.resolve) previousState.pipelineSignature = pipelineSignature;
       if (version !== preparedMaterial.version) {
         previous.key = normalizeGraph ? keyOf(preparedMaterial, object, context, lights, environment,
           instanceSignature, skinSignature, morphSignature, fogKey, clippingKey, filtering, side, preparedMaterial.version, contextKey) : key;
@@ -3507,8 +3618,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if ((inspectThreeMRT(three, renderer, material)?.key ?? null) !== mrtKey)
       fail('CHANGED', 'Native MRT context changed during source graph construction');
     const currentPrepared = prepareMaterial(material, materialPrototype(preparedMaterial));
-    if (fogSignature(currentPrepared, context) !== fogKey) fail('CHANGED', 'Native scene fog changed during source graph construction');
-    if ((material.alphaHash === true) !== alphaHash) fail('CHANGED', 'Native alpha hashing changed during source graph construction');
+    if (fogSignature(fogInput ?? currentPrepared, context) !== fogKey) fail('CHANGED', 'Native scene fog changed during source graph construction');
+    if (alphaHash !== null && (material.alphaHash === true) !== alphaHash)
+      fail('CHANGED', 'Native alpha hashing changed during source graph construction');
     if (volumeSignature(currentPrepared) !== volumeKey)
       fail('CHANGED', 'Native volume graphs changed during source construction');
     if (sssSignature(currentPrepared) !== sssKey)
@@ -3742,7 +3854,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       observesObject: builder.observer?.hasNode === false,
       ...(pmremNodes.length ? {usesPMREM: true} : {}),
       cameraIndex,
-      ...primitiveLayout(object, preparedMaterial),
+      ...primitiveLayout(object, primitiveMaterial),
       attributes: Object.freeze(attributes), attributesKey: JSON.stringify(attributes), groups: Object.freeze(groups), uniformBytes,
       ...(instances ? {instanceCapacity: instances.capacity} : {})});
     // Node.build() deduplicates unsized storage by attribute before addNode().
@@ -3868,6 +3980,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       authored === authoredState?.root && litInputs(three, preparedPrototype)
       ? {...authoredState, key: authored.getCacheKey(), inputs: authored.getBuiltinLights().slice()} : null;
     if (selectedLighting) (lightingMaterials ??= new WeakSet()).add(material);
+    const plainLitGraph = ordinarySelection && !!sharedBuilder && mapChannels === emptyMapChannels &&
+      !environment && !pmremNodes.length && !builder.observer.hasNode && !!litInputs(three, Object.getPrototypeOf(material)) &&
+      (preparedPrototype !== three.MeshPhysicalNodeMaterial.prototype || materialDataProperty(material, '_transmission') === 0);
     nodeStates.set(descriptor, {owner: api, descriptor, builder, bindings, material, colorNode, object, lights, lightSignature: lightKey,
       selectedLighting,
       analyticLightNodes, builtLightClasses, shadowGraphs,
@@ -3876,10 +3991,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         lights.every(light => uniformLightColors.has(light) && builtLightClasses?.has(light)),
       sampledBindings: textureIndex, hasStorageBuffer, sceneKey, lightingEnabled: context.lightingEnabled,
       sharedBuilder, sharedDynamic: construction?.dynamic, sharedClippingKey: construction?.clippingKey,
-      plainLitGraph: ordinarySelection && !!sharedBuilder && mapChannels === emptyMapChannels &&
-        !environment && !pmremNodes.length && !builder.observer.hasNode && !!litInputs(three, Object.getPrototypeOf(material)) &&
-        (preparedPrototype !== three.MeshPhysicalNodeMaterial.prototype || materialDataProperty(material, '_transmission') === 0),
-      preparedPrototype,
+      plainLitGraph, preparedPrototype,
+      topologyChanged: previousState?.plainLitGraph && previous.sharedBuilder === sharedBuilder &&
+        previous.descriptor.wireframe !== descriptor.wireframe,
       environment, materialEnvironment: materialEnvironment(preparedMaterial, environment), environmentGraph: environmentGraphKey(preparedMaterial, context),
       basicEnvironmentSignature: basicEnvironmentSignature(preparedMaterial, environment),
       transmissionSignature: transmissionSignature(preparedMaterial),
@@ -3930,7 +4044,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const entry = {key, passId, descriptor, builder, sharedBuilder, material, selectedLighting, sourceMaterial: renderer._currentSourceMaterial ?? null,
       object, geometry: object.geometry, shaders, pmremNodes, pmremSignature: pmremKey,
       textureNodes, textureReferences, textureSignature: signature, layeredSamplers, sampledMapNodes, sampledSlots,
-      selectedMaps: ordinarySelection ? mapChannels : null, observedMaps, accessorInputs: !!sourceKey?.keyInputs,
+      selectedMaps: ordinarySelection ? mapChannels : null, observedMaps, accessorInputs: !!sourceKey?.keyInputs, plainLitGraph,
       storageNodes, storageSignature: storageKey, uniformNodes, skinUniforms, uniformSignature: uniformKey,
       attributeNodes, attributeSignature: attributeKey};
     entry.onDispose = event => retire(entry, event);
@@ -3976,6 +4090,8 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     else if (fixed && fixed.observedGeometry === object.geometry) {
       const state = nodeStates.get(descriptor);
       state.observedFixed = true;
+      state.pipelineVersion = fixed.pipelineVersion;
+      state.topologyChanged = descriptor.wireframe;
       // Preserve the previous world matrix and material generation across
       // the handoff. Initializing from this frame would replay getters.
       state.fixedObservation = fixed.program.observer.renderObjects.get(fixed.renderObject);
@@ -3995,6 +4111,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     const next = byMaterial ?? new Map(), nextPasses = passes ?? new Map();
     nextPasses.set(passId, entry); next.set(material, nextPasses); cache.set(object, next);
     entries.add(entry);
+    registerNodePipelineSource(descriptor);
     if (extension) {
       materialExtensions.add(material);
       // Native subclasses inherit their family's type. They must not turn an
@@ -4075,6 +4192,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     return withFrame(state, context, () => {
       const kind = state.builder.observer.needsRefresh(record.renderObject, frame);
       // A fixed-to-native handoff has source history but no native packet yet.
+      if (context.livePrimitive) context.primitiveRefresh = kind;
       return record.refreshType = state.observedFixed && !record.packet ? three.RenderObjectRefreshType.FULL : kind;
     });
   }
@@ -4474,14 +4592,16 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   // A binding refresh runs the selected context's nodes without selecting
   // new hooks. Keep validating named attachments and independent blends.
   const recordedPipeline = (state, replay) => replay && state.mrtSignature === null;
-  function checkPipelineContext(state, object, replay) {
+  const rebuiltEffectContexts = new WeakMap();
+  function checkPipelineContext(state, object, replay, context) {
     if (recordedPipeline(state, replay)) return;
     const changed = inspectRendererContext('CHANGED') !== state.rendererContextSignature;
     if (state.sharedBuilder?.materialProfile ? changed ||
         inspectRendererContext('CHANGED', false) !== state.rendererContextCache : changed &&
         inspectRendererContext('CHANGED', false) !== state.rendererContextCache)
       fail('CHANGED', 'Native renderer lighting context changed; compile the material graph again');
-    if (inspectThreePipelineContext(three, renderer, state.material, object, effects) !== state.pipelineSignature)
+    const signature = inspectThreePipelineContext(three, renderer, state.material, object, effects);
+    if (signature !== state.pipelineSignature && signature !== rebuiltEffectContexts.get(context))
       fail('CHANGED', 'Native render-pipeline context changed; compile its output graph again');
     if ((inspectThreeMRT(three, renderer, state.material)?.key ?? null) !== state.mrtSignature)
       fail('CHANGED', 'Native MRT graph or attachment layout changed; compile its output graph again');
@@ -4505,7 +4625,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // RenderObject invalidation owns material-profile fog selection. A
     // replayed bundle also keeps the recorded builder, even on FULL. Its
     // references read the original fog's live fields until re-recording.
-    if (state.sharedBuilder?.materialProfile) return;
+    if (state.sharedBuilder?.materialProfile || state.plainLitGraph) return;
     if (fogSignature(prepareMaterial(state.material, state.preparedPrototype), context.scene ? context : {scene: state.builder.scene}) !== state.fogSignature)
       fail('CHANGED', 'Native scene fog identity, graph, kind or material enable flag changed; compile the graph again');
   }
@@ -4573,7 +4693,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Renderer._renderBundle refreshes bindings even on FULL without
     // selecting another shader or coverage mode. Projected planes and the
     // attachment sample count must still match the recorded layout.
-    if (!replay && (state.material.alphaHash === true) !== state.alphaHash)
+    if (!replay && !state.plainLitGraph && state.alphaHash !== null && (state.material.alphaHash === true) !== state.alphaHash)
       fail('CHANGED', 'Native alpha hashing changed; compile the material graph again');
     if (inspectThreeNodeClipping(three, context, maxNodes, fail) !== state.clippingSignature ||
         state.sharedBuilder && threeNodeClippingCacheKey(context, fail) !== state.sharedClippingKey ||
@@ -4593,6 +4713,30 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     if (!replay || state.batchSignature !== null) assertBatch(object, state.batchSignature);
     if (!replay || state.skinSignature !== null) assertSkinning(object, state.skinSignature);
     if (!replay || state.morphSignature !== null) assertMorphs(object, state.morphSignature);
+  }
+  // A source pipeline gets a cache key on first use. Subsequent draws
+  // check the live topology first. The first check populates the backend's
+  // material/version record, even when it can reuse the same pipeline.
+  function selectMeshPipeline(descriptor, refreshType) {
+    const state = stateOf(descriptor);
+    if (!state.plainLitGraph || !state.object.isMesh) return false;
+    const material = state.material;
+    // Without a geometry refresh the live selection made on admission
+    // belongs to the pipeline itself. No separate upload ran this draw.
+    const edges = refreshType === undefined || refreshType === three.RenderObjectRefreshType.FULL
+      ? material.wireframe === true : descriptor.wireframe;
+    const version = material.version;
+    if (edges !== descriptor.wireframe)
+      fail('CHANGED', 'Native primitive topology changed after geometry upload');
+    // getRenderCacheKey selects the topology again on invalidation. A
+    // replacement pipeline also constructs a fresh primitive descriptor.
+    if ((state.topologyChanged || state.pipelineVersion !== version) && (material.wireframe === true) !== edges)
+      fail('CHANGED', 'Native pipeline key no longer matches the selected primitive');
+    if (state.topologyChanged && (material.wireframe === true) !== edges)
+      fail('CHANGED', 'Native primitive descriptor no longer matches its pipeline key');
+    state.pipelineVersion = state.pipelineVersion === undefined && !state.topologyChanged ? null : version;
+    state.topologyChanged = false;
+    return true;
   }
   function checkWireframe(state, object = state.object) {
     const expected = state.descriptor;
@@ -4633,9 +4777,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // RenderObjects.get may select newly assigned graph inputs.
     const recordedLit = replay && state.plainLitGraph;
     // A recorded command already owns its topology and strip format.
-    if (!replay) checkWireframe(state, object);
+    if (!replay && !(context.livePrimitive && state.plainLitGraph)) checkWireframe(state, object);
     if (!recordedLit) checkMaterialGraphs(state, object);
-    checkPipelineContext(state, object, replay);
+    checkPipelineContext(state, object, replay, context);
     if (!replay) checkFog(state, context);
     if (!recordedLit) checkEnvironmentAndTransmission(state, context, replay);
     checkClipping(state, context, replay);
@@ -4657,7 +4801,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     checkAttributes(state, context);
     return object;
   }
-  function runBefore(state, replay) {
+  function runBefore(state, replay, context) {
+    // A nested pass can run setup() again on the same effect (e.g. SSS).
+    // r186 finishes the selected draw with its original builder. Accept only
+    // a replacement generated during this update, local to this draw.
+    const watch = !replay && state.pipelineSignature !== null && state.object instanceof three.QuadMesh &&
+      effects.contextKey(state.material.contextNode) === state.pipelineSignature;
+    const generation = watch && effects.contextGeneration;
+    const version = watch && state.material.version;
     for (const node of state.builder.updateBeforeNodes) {
       if (node instanceof three.ShadowNode) {
         const provenance = state.shadowGraphs.children.get(node);
@@ -4680,6 +4831,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       // PMREM refresh keeps its separate ordered-prefix contract. Shadow
       // recursion runs outside draw-resource capture at its source boundary.
       checkPMREM(state);
+    }
+    if (watch && state.material.version !== version) {
+      const replacement = effects.contextKey(state.material.contextNode, generation);
+      if (replacement) rebuiltEffectContexts.set(context, replacement);
     }
     acceptRendererContext(state, replay);
   }
@@ -4710,7 +4865,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (context.retained === true) retainedCapture(state, context);
       else checkCapture(state, context, replay);
     }
-    return withFrame(state, context, () => runBefore(state, replay));
+    return withFrame(state, context, () => runBefore(state, replay, context));
   }
   function captureDraw(descriptor, context = {}) {
     const state = beginSelection(descriptor), record = bundleRecord(state, context), kind = bundleRefresh(record, context);
@@ -4742,7 +4897,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       // bindings reach the GPU. NONE consumes any shared bytes another source
       // render object already refreshed without evaluating nodes or bindings.
       if (kind === three.RenderObjectRefreshType.SHARED) {
-        if (!context.beforeDone) runBefore(state, replay);
+        if (!context.beforeDone) runBefore(state, replay, context);
         updateNodes(state);
         acceptRendererContext(state, replay);
       }
@@ -4768,11 +4923,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     return withFrame(state, context, () => {
       let bundleGeometry = null, held = null;
       try {
-      if (!context.beforeDone) runBefore(state, replay);
+      if (!context.beforeDone) runBefore(state, replay, context);
       // checkCapture just validated this draw. Repeat across real before
       // effects, and always recheck below after geometry uploads and updates.
       if (!retained && !(context.beforeDone && emptyBundleBefore(state, record, context))) {
-        checkPipelineContext(state, object, replay);
+        checkPipelineContext(state, object, replay, context);
         checkObjectInputs(state, object, replay);
         if (!replay) checkFog(state, context);
         if (!recordedLit) {
@@ -4784,7 +4939,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       if (retained) { if (state.sharedAttributes.length) context.validateAttributeOwners?.(state.sharedAttributes); }
       else {
         checkAttributes(state, context);
-        if (!replay) checkWireframe(state);
+        if (!replay && !(context.livePrimitive && state.plainLitGraph)) checkWireframe(state);
       }
       // Match Renderer._renderObjectDirect: source geometry uploads occur after
       // updateBefore and before ordinary node updates and uniform uploads.
@@ -4813,14 +4968,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         checkPMREM(state);
         checkUniformBuffers(state, true);
         checkAttributes(state, context);
-        checkPipelineContext(state, object, replay);
+        checkPipelineContext(state, object, replay, context);
         if (!replay) checkFog(state, context);
         if (!recordedLit) {
           checkEnvironmentAndTransmission(state, context, replay);
           checkMaterialGraphs(state);
         }
         checkClipping(state, context, replay);
-        if (!replay) checkWireframe(state);
+        if (!replay && !(context.livePrimitive && state.plainLitGraph)) checkWireframe(state);
       }
       const textures = readTextures(state, false, !retained || !!state.layeredSamplers || state.observedMaps);
       const storage = readStorage(state);
@@ -4860,6 +5015,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   };
   const api = Object.freeze({inspectPipelineState: effects.inspectPipelineState, inspect, compile, select, fixedVertexProgram, preparePMREM, refresh,
     before: (descriptor, context) => guarded(descriptor, () => before(descriptor, context)),
+    selectMeshPipeline,
     capture: (descriptor, context) => guarded(descriptor, () => capture(descriptor, context)),
     captureDraw: (descriptor, context) => guarded(descriptor, () => captureDraw(descriptor, context)), after, retainFogResources,
     inputOwner: descriptor => stateOf(descriptor).inputOwner ??= {},

@@ -1571,11 +1571,12 @@ export async function buildApplication(entryPath, outDir, options = {}) {
     !rendererRoute?.routed ? "source-renderer" :
     rendererRoute.inspectorBundle ? "inspector-bundle-cost" :
     rendererRoute.webglFramebufferCopy ? "framebuffer-copy" :
-    rendererRoute.postprocessingTransforms?.length ? "authored-postprocessing" :
+    rendererRoute.postprocessingTransforms?.length || rendererRoute.mixedPipelineOutput ? "authored-postprocessing" :
     rendererRoute.webglManualComposition ? "manual-composition" : null;
   // A source display transform is independent of material lighting. Never
   // grade a composer's output or route around a native backend requirement.
-  const surfaceLighting = automaticFallback && !options.networkedImports && !retainedModuleUrls.size &&
+  const surfaceLighting = automaticFallback && !rendererRoute.mixedPipelineOutput &&
+    !options.networkedImports && !retainedModuleUrls.size &&
     !rendererRoute.readsImageData &&
     (automaticFallback === "authored-postprocessing" || automaticFallback === "manual-composition" ||
       (automaticFallback === "source-renderer" && rendererRoute.surfaceModule));
@@ -2228,6 +2229,10 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
         ...(grouped && !sourceSelected(decision) ? {connectedGroup: decision.groupId} : {})};
     }) : [];
   const routedWebGL = targets.some(target => target.exportName === 'WebGLRenderer');
+  // Studio lights canvas draws but leaves render-target inputs alone. Keep
+  // the authored look throughout a transition between those two paths.
+  const mixedPipelineOutput = targets.some(target => target.exportName === 'WebGPURenderer') &&
+    Object.values(routingGraph.modules).some(mod => mod.routing_facts?.mixedPipelineOutput);
   const postprocessingTransforms = routedWebGL
     ? Object.entries(graph.modules).filter(([, mod]) => mod.postprocessing_transform)
       .map(([id, mod]) => ({id, ...mod.postprocessing_transform})) : [];
@@ -2251,7 +2256,7 @@ function decideRendererRoutes(graph, entryAbs, packageRootUrl, enabled, moduleSo
       facts?.escapes?.some(e => e.type === 'opaque_gl_method_call' && e.method === 'readPixels');
   });
   return { routed: targets.length > 0, reason: targets.length ? "routed" : reasons.join(","), decisions, targets, exactSites, surfaceModule, readsImageData,
-    inspectorBundle,
+    inspectorBundle, mixedPipelineOutput,
     probeAdapter: enabled.automatic && targets.length === 1 && targets[0].exportName === 'WebGLRenderer' &&
       glUsage.singleEntry === true && !glUsage.observesStartup,
     postprocessingTransforms, gpuComputationTransforms, materialSets: glUsage.materialSets,

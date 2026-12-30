@@ -25,7 +25,7 @@ function blocks(draw) {
 function hasColor(draw, color) {
   return blocks(draw).some(words => words.some((_, i) => color.every((value, j) => words[i + j] === value)));
 }
-function fixture(t, {linear = true} = {}) {
+function fixture(t, {linear = true, antialias = false} = {}) {
   const device = geometryDevice();
   Object.assign(device.limits, {maxTextureDimension2D: 8192, maxBindingsPerBindGroup: 1000});
   device.textures = []; device.textureWrites = [];
@@ -47,7 +47,7 @@ function fixture(t, {linear = true} = {}) {
     configure(value) { configured = value; }, unconfigure() {},
     getCurrentTexture() { return device.createTexture({size: [64, 64], format: configured.format, usage: 16}); },
   })};
-  const renderer = new Renderer({canvas, device});
+  const renderer = new Renderer({canvas, device, antialias});
   if (linear) renderer.outputColorSpace = T.LinearSRGBColorSpace;
   const scene = new T.Scene(), camera = new T.PerspectiveCamera(50, 1, .1, 100);
   camera.position.z = 4;
@@ -1026,6 +1026,105 @@ for (const output of ['canvas', 'target']) test(`Scene hook arguments retain the
   assert.equal(events[1][1], events[0][1]); assert.equal(events[1][2], target);
   await drain(f.renderer);
   assert.equal(events.length, 2); assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('direct mesh, group and quad draws share the source callback Scene without reparenting', async t => {
+  const f = fixture(t), group = new T.Group(), events = [];
+  group.add(f.mesh);
+  const material = new T.NodeMaterial(), quad = new T.QuadMesh(material);
+  material.fragmentNode = T.TSL.vec4(1, 0, 0, 1);
+  t.after(() => material.dispose());
+  let shared, root, camera;
+  for (const object of [f.mesh, quad]) for (const phase of ['onBeforeRender', 'onAfterRender']) {
+    object[phase] = function(renderer, scene, view, geometry, selected, part) {
+      assert.equal(this, object); assert.equal(renderer, f.renderer); assert.equal(view, camera);
+      assert.equal(geometry, object.geometry); assert.equal(selected, object.material); assert.equal(part, null);
+      assert.ok(scene instanceof T.Scene); assert.notEqual(scene, f.scene);
+      shared ??= scene; assert.equal(scene, shared);
+      assert.equal(f.mesh.parent, group); assert.equal(quad.parent, null);
+      events.push(phase);
+    };
+  }
+  await f.renderer.init();
+  root = f.mesh; camera = f.camera;
+  f.renderer.render(root, camera);
+  assert.deepEqual(events.splice(0), ['onBeforeRender', 'onAfterRender']);
+  const before = shared.onBeforeRender, after = shared.onAfterRender;
+  t.after(() => { shared.onBeforeRender = before; shared.onAfterRender = after; });
+  for (const phase of ['onBeforeRender', 'onAfterRender']) shared[phase] = function(renderer, source, view, target) {
+    assert.equal(this, shared); assert.equal(renderer, f.renderer); assert.equal(source, root);
+    assert.equal(view, camera); assert.equal(target, null); events.push('scene.' + phase);
+  };
+  root = group;
+  await f.renderer.compileAsync(root, camera);
+  assert.deepEqual(events.splice(0), ['scene.onBeforeRender', 'onBeforeRender', 'onAfterRender']);
+  for (root of [group, quad]) {
+    camera = root === quad ? quad.camera : f.camera;
+    f.renderer.render(root, camera);
+    assert.deepEqual(events.splice(0), ['scene.onBeforeRender', 'onBeforeRender', 'onAfterRender', 'scene.onAfterRender']);
+  }
+  await drain(f.renderer);
+  assert.equal(draws(f.device).length, 3);
+  assert.ok(hasColor(draws(f.device)[0], [.125, .375, .625]));
+  assert.deepEqual(events, []);
+});
+
+test('shared Scene hooks surround output conversion and see the prior canvas pass before projection', async t => {
+  const f = fixture(t, {antialias: true}), calls = [];
+  let shared;
+  f.mesh.onBeforeRender = (_, scene) => { shared ??= scene; };
+  await f.renderer.init();
+  f.renderer.render(f.mesh, f.camera);
+  const before = shared.onBeforeRender, after = shared.onAfterRender;
+  t.after(() => { shared.onBeforeRender = before; shared.onAfterRender = after; });
+  for (const phase of ['onBeforeRender', 'onAfterRender']) shared[phase] = function(renderer, root, camera, target) {
+    assert.equal(this, shared); assert.equal(target, null);
+    assert.equal(camera, root === f.mesh ? f.camera : root.camera);
+    calls.push([phase, root === f.mesh ? 'mesh' : root.name, renderer.currentSamples, renderer.autoClear]);
+  };
+  f.renderer.outputColorSpace = T.SRGBColorSpace;
+  f.renderer.render(f.scene, f.camera);
+  assert.deepEqual(calls.splice(0), [
+    ['onBeforeRender', 'Output Color Transform', 0, false],
+    ['onAfterRender', 'Output Color Transform', 0, false],
+  ]);
+  f.renderer.outputColorSpace = T.LinearSRGBColorSpace;
+  f.mesh.onBeforeRender = renderer => calls.push(['object', renderer.currentSamples]);
+  f.renderer.render(f.mesh, f.camera);
+  assert.deepEqual(calls, [['onBeforeRender', 'mesh', 0, true], ['object', 4], ['onAfterRender', 'mesh', 4, true]]);
+  await drain(f.renderer);
+});
+
+test('rendering from conversion hooks keeps the accepted input and output ahead of later effects', async t => {
+  const f = fixture(t);
+  let shared;
+  f.mesh.onBeforeRender = (_, scene) => { shared ??= scene; };
+  await f.renderer.init();
+  await f.renderer.compileAsync(f.mesh, f.camera);
+  const before = shared.onBeforeRender, after = shared.onAfterRender;
+  t.after(() => { shared.onBeforeRender = before; shared.onAfterRender = after; });
+  const child = new T.Scene(), childMaterial = new T.MeshBasicMaterial(),
+    target = new T.RenderTarget(24, 24), stops = new Error('output stopped');
+  child.add(new T.Mesh(f.mesh.geometry, childMaterial));
+  t.after(() => { target.dispose(); childMaterial.dispose(); });
+  function renderChild(red) {
+    const previous = f.renderer.getRenderTarget();
+    f.renderer.setRenderTarget(target);
+    childMaterial.color.setRGB(red, .375, .5);
+    f.renderer.render(child, f.camera);
+    f.renderer.setRenderTarget(previous);
+  }
+  shared.onBeforeRender = () => renderChild(.25);
+  shared.onAfterRender = () => { renderChild(.5); throw stops; };
+  f.renderer.outputColorSpace = T.SRGBColorSpace;
+  assert.throws(() => f.renderer.render(f.scene, f.camera), error => error === stops);
+  await drain(f.renderer);
+  const actual = draws(f.device);
+  assert.equal(actual.length, 4);
+  assert.ok(hasColor(actual[0], [.125, .375, .625]));
+  assert.ok(hasColor(actual[1], [.25, .375, .5]));
+  assert.ok(hasColor(actual[3], [.5, .375, .5]));
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
 test('a bare non-renderable Object3D root does not acquire Scene lifecycle callbacks', async t => {

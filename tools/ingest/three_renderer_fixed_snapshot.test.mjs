@@ -60,6 +60,38 @@ function lightWords(draw) {
   return [...new Float32Array(bytes.buffer, bytes.byteOffset + (resource.offset ?? 0), resource.size / 4)];
 }
 
+for (const Material of [T.MeshBasicMaterial, T.MeshBasicNodeMaterial])
+test(`WebGPU ${Material.name} sorts by geometry bounds even when the object supplies culling bounds`, async t => {
+  const {renderer, scene, camera, mesh, material, geometry, device} = fixture(t, Material);
+  if (material.isNodeMaterial) material.colorNode = T.TSL.vec3(.25);
+  await renderer.init();
+  const far = new T.Mesh(geometry.clone(), material);
+  far.geometry.setDrawRange(0, 3);
+  t.after(() => far.geometry.dispose());
+  far.position.z = -.5;
+  scene.add(far);
+  // Projecting the object's sphere instead would put this draw behind far.
+  mesh.boundingSphere = new T.Sphere(new T.Vector3(0, 0, -1), 1);
+  far.frustumCulled = false;
+  mesh.frustumCulled = false;
+  const checkOrder = async expected => {
+    const start = device.snapshots.length;
+    renderer.render(scene, camera);
+    await drain(renderer);
+    const draws = device.snapshots.slice(start).flat().filter(draw => draw.streams.size);
+    assert.deepEqual(draws.map(draw => draw.args[0]), expected);
+  };
+  await checkOrder([6, 3]);
+  mesh.frustumCulled = true;
+  mesh.boundingSphere.center.x = 100;
+  await checkOrder([3]);
+  mesh.frustumCulled = false;
+  renderer.sortObjects = false;
+  geometry.boundingSphere = null;
+  await checkOrder([6, 3]);
+  assert.equal(geometry.boundingSphere, null);
+});
+
 for (const Material of [T.MeshBasicMaterial, T.MeshPhongMaterial])
 test(`queued ${Material.name} draws keep independent world/camera matrices and winding`, async t => {
   const f = fixture(t, Material), expected = [], worlds = [];
@@ -420,11 +452,23 @@ test(`queued ${Type.name} draws never evaluate unrelated application getters whi
   // r186 has already selected these inputs for this RenderObject. Neither
   // projecting it again nor draining an earlier draw may replay setup.
   for (const key of ['colorNode', 'positionNode', 'normalNode', 'outputNode', 'vertexColors', 'flatShading',
-    'normalMapType', 'dithering', 'toneMapped', 'precision', 'shadowSide'])
+    'normalMapType', 'dithering', 'toneMapped', 'precision', 'shadowSide', 'geometryNode', 'alphaHash',
+    'lights', 'fragmentNode', 'envNode'])
     Object.defineProperty(material, key, {get() { assert.fail('warm shader input ' + key); }});
+  const phases = [];
+  let dynamicChecks = 0;
+  Object.defineProperty(material, 'isShadowPassMaterial', {get() {
+    assert.ok(this === material);
+    dynamicChecks++;
+    return false;
+  }});
+  for (const key of ['transmissionNode', 'backdropNode']) Object.defineProperty(material, key, {
+    enumerable: true, get() { assert.equal(this, material); phases.push(key); return null; },
+  });
   // r186's observer returns early for a changed world matrix. The stationary
   // draw compares the public material once, in refreshUniforms order.
   const observed = [], maps = ['alphaMap', 'aoMap', 'bumpMap', 'displacementMap', 'emissiveMap', 'lightMap', 'map', 'normalMap'];
+  if ('envMap' in material) maps.splice(maps.indexOf('lightMap'), 0, 'envMap');
   for (const key of maps) Object.defineProperty(material, key, {
     get() { assert.equal(this, material); observed.push(key); return null; },
   });
@@ -437,6 +481,8 @@ test(`queued ${Type.name} draws never evaluate unrelated application getters whi
   assert.deepEqual(observed, maps);
   material.color.setRGB(0, 0, 0);
   await drain(renderer);
+  assert.deepEqual(phases, ['transmissionNode', 'backdropNode', 'transmissionNode', 'backdropNode']);
+  assert.equal(dynamicChecks, 2);
   assert.deepEqual(observed, maps);
   assert.equal(reads, 0);
   const colors = [[.125, .375, .625], [.625, .5, .375], [.25, .75, .125]];
@@ -445,6 +491,349 @@ test(`queued ${Type.name} draws never evaluate unrelated application getters whi
     assert.equal(packets.length, colors.length);
     colors.forEach((color, i) => assert.ok(colorIn(packets[i], color)));
   } else assert.deepEqual(fixedPackets(device).map(({words}) => words.slice(16, 19)), colors);
+});
+
+for (const Type of [T.MeshToonNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial,
+  T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
+test(`retained ${Type.name} keeps shader inputs selected while updating the live draw`, async t => {
+  const {renderer, scene, camera, device, material, mesh} = fixture(t, Type);
+  scene.add(new T.DirectionalLight());
+  let calls = 0;
+  mesh.onBeforeRender = () => { calls++; };
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const reads = [];
+  for (const key of ['alphaTest', 'alphaHash', 'lights', 'fog', 'fragmentNode', 'mrtNode', 'envNode', 'envMap',
+    'geometryNode', 'clipShadows', 'clipIntersection', 'clippingPlanes', 'contextNode', 'forceSinglePass',
+    'combine', 'shininessNode', 'specularNode', 'metalnessNode', 'roughnessNode']) {
+    const value = material[key];
+    Object.defineProperty(material, key, {configurable: true, get() { reads.push(key); return value; }});
+  }
+  mesh.rotation.y += .1;
+  material.color.setRGB(.625, .5, .375);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(calls, 2);
+  const packets = nativePackets(device);
+  assert.equal(packets.length, 2);
+  assert.ok(colorIn(packets[1], [.625, .5, .375]));
+  assert.deepEqual(reads, []);
+});
+
+test('fixed draws project material phases once even when only one list is enabled', async t => {
+  const {renderer, scene, camera, device, material} = fixture(t, T.MeshLambertNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const reads = [];
+  for (const key of ['transmissionNode', 'backdropNode']) Object.defineProperty(material, key, {
+    enumerable: true, get() { assert.equal(this, material); reads.push(key); return null; },
+  });
+  Object.defineProperty(material, 'forceSinglePass', {get() { assert.fail('opaque draw visited forceSinglePass'); }});
+  for (const opaque of [true, false]) {
+    renderer.opaque = opaque;
+    renderer.transparent = !opaque;
+    renderer.render(scene, camera);
+  }
+  await drain(renderer);
+  assert.deepEqual(reads, ['transmissionNode', 'backdropNode', 'transmissionNode', 'backdropNode']);
+  assert.equal(fixedPackets(device).length, 2);
+});
+
+test('an active fixed cutoff is read on the public material and captured once per moving draw', async t => {
+  const {renderer, scene, camera, material, mesh, device} = fixture(t, T.MeshLambertNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  material.alphaTest = .375;
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  let cutoff, reads = 0;
+  Object.defineProperty(material, 'alphaTest', {get() {
+    assert.ok(this === material);
+    reads++;
+    return cutoff;
+  }});
+  for (cutoff of [.625, .3125]) {
+    mesh.rotation.y += .1;
+    renderer.render(scene, camera);
+  }
+  cutoff = .875;
+  await drain(renderer);
+  assert.equal(reads, 2);
+  assert.deepEqual(fixedPackets(device).map(({words}) => words[20]), [.375, .625, .3125]);
+});
+
+for (const getter of [false, true])
+test(`a change to one transparent pass retains the first front shader (getter ${getter})`, async t => {
+  const {renderer, scene, camera, material, device} = fixture(t, T.MeshPhongNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  Object.assign(material, {transparent: true, opacity: .5, side: T.DoubleSide, forceSinglePass: false});
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  let reads = 0;
+  if (getter) Object.defineProperty(material, 'forceSinglePass', {get() { assert.ok(this === material); reads++; return true; }});
+  else material.forceSinglePass = true;
+  renderer.render(scene, camera);
+  assert.equal(reads, getter ? 1 : 0);
+  material.needsUpdate = true;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(material.side, T.DoubleSide);
+  assert.deepEqual(nativePackets(device).map(draw => draw.pipeline.fragment.module.code.includes('@builtin( front_facing )')),
+    [false, true]);
+});
+
+test('an object callback chooses transparent sides before the pass selector is read', async t => {
+  const {renderer, scene, camera, material, mesh, device} = fixture(t, T.MeshStandardNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  Object.assign(material, {transparent: true, opacity: .5, side: T.DoubleSide, forceSinglePass: false});
+  mesh.onBeforeRender = () => {};
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const events = [];
+  let single = false;
+  mesh.onBeforeRender = () => { events.push('before'); single = !single; };
+  mesh.onAfterRender = () => { events.push('after'); };
+  Object.defineProperty(material, 'forceSinglePass', {get() {
+    assert.ok(this === material);
+    assert.equal(events.at(-1), 'before');
+    events.push('select');
+    return single;
+  }});
+  renderer.render(scene, camera);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.deepEqual(events, ['before', 'select', 'after', 'before', 'select', 'after']);
+  assert.equal(nativePackets(device).length, 5);
+});
+
+for (const Type of [T.MeshToonNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial,
+  T.MeshStandardNodeMaterial, T.MeshPhysicalNodeMaterial])
+for (const [key, initial, changedReads, feature] of [
+  ['alphaHash', false, 7, /getAlphaHashThreshold/],
+  ['fog', true, 6, /\bexp\(/],
+  ['lights', false, 8, /\bdirectDiffuse\b/],
+])
+test(`${Type.name} reads the ${key} getter only at the source key and shader boundaries`, async t => {
+  const {renderer, scene, camera, material, mesh, device} = fixture(t, Type);
+  scene.add(new T.DirectionalLight());
+  if (key === 'fog') scene.fog = new T.FogExp2(0x102030, .125);
+  if (key === 'lights') material.lights = initial;
+  await renderer.init();
+  const draw = () => { mesh.rotation.y += .1; renderer.render(scene, camera); };
+  draw(); await drain(renderer);
+  const error = new Error(`${key} selection`);
+  let enabled = initial, throwing = true, reads = 0;
+  Object.defineProperty(material, key, {configurable: true, get() {
+    assert.equal(this, material);
+    reads++;
+    if (throwing) throw error;
+    return enabled;
+  }});
+  draw();
+  assert.equal(reads, 0);
+  material.needsUpdate = true;
+  assert.throws(draw, value => value === error);
+  assert.equal(reads, 1);
+  throwing = false; reads = 0;
+  draw();
+  assert.equal(reads, 2, 'customProgramCacheKey and getMaterialCacheKey');
+  enabled = !initial;
+  draw();
+  assert.equal(reads, 2);
+  material.needsUpdate = true; reads = 0;
+  draw();
+  assert.equal(reads, changedReads, 'r186 compares, replaces and builds the new shader');
+  throwing = true;
+  draw(); await drain(renderer);
+  const draws = device.snapshots.flat().filter(draw => draw.streams.size);
+  assert.deepEqual(draws.map(draw => feature.test(draw.pipeline.fragment.module.code)),
+    [initial, initial, initial, initial, !initial, !initial]);
+  assert.equal(reads, changedReads);
+});
+
+for (const Type of [T.MeshLambertNodeMaterial, T.MeshStandardNodeMaterial])
+test(`${Type.name} selects the scene environment independently of the retained lights switch`, async t => {
+  const {renderer, scene, camera, material} = fixture(t, Type);
+  const environment = T.TSL.vec3(.04, .42, .2);
+  let selections = 0, reads = 0;
+  Object.defineProperty(scene, 'environmentNode', {configurable: true, get() { selections++; return environment; }});
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  const draw = () => {
+    selections = reads = 0;
+    renderer.render(scene, camera);
+    return [selections, reads];
+  };
+  assert.deepEqual(draw(), [6, 0]);
+  Object.defineProperty(material, 'lights', {configurable: true, get() { reads++; return false; }});
+  assert.deepEqual(draw(), [3, 0], 'only NodeManager selects the scene input');
+  material.needsUpdate = true;
+  assert.deepEqual(draw(), [6, 7], 'a new builder selects the environment again');
+  assert.deepEqual(draw(), [3, 0]);
+  await drain(renderer);
+});
+
+test('a new scene fog rekeys a fixed Lambert draw even without a material version change', async t => {
+  const {renderer, scene, camera, material, device} = fixture(t, T.MeshLambertNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  const draw = () => renderer.render(scene, camera);
+  draw();
+  let reads = 0;
+  Object.defineProperty(material, 'fog', {configurable: true, get() { reads++; return true; }});
+  draw();
+  assert.equal(reads, 0);
+  scene.fog = new T.FogExp2(0x102030, .125);
+  draw();
+  assert.equal(reads, 7, 'compare the fixed key before building the replacement');
+  scene.fog.density *= 2;
+  draw(); await drain(renderer);
+  assert.equal(reads, 7, 'a uniform edit keeps the selected fog shader');
+  assert.equal(fixedPackets(device).length, 2);
+  const native = nativePackets(device);
+  assert.equal(native.length, 2);
+  for (const draw of native) assert.match(draw.pipeline.fragment.module.code, /\bexp\(/);
+});
+
+for (const [key, next] of [['alphaHash', true], ['lights', false]])
+test(`fixed Lambert changes ${key} only at a source shader boundary`, async t => {
+  const {renderer, scene, camera, material, mesh, device} = fixture(t, T.MeshLambertNodeMaterial);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  material[key] = next;
+  mesh.rotation.y += .1;
+  renderer.render(scene, camera);
+  scene.add(new T.Mesh(mesh.geometry, material));
+  renderer.render(scene, camera);
+  material.needsUpdate = true;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const fixed = fixedPackets(device);
+  assert.equal(fixed.length, 2);
+  assert.equal(fixed[0].draw.pipeline, fixed[1].draw.pipeline);
+  const shaders = nativePackets(device).map(draw => draw.pipeline.fragment.module.code);
+  assert.equal(shaders.length, 4);
+  assert.notEqual(shaders[0], shaders[1]);
+  assert.deepEqual(shaders.slice(2), [shaders[1], shaders[1]]);
+  assert.equal(material[key], next);
+});
+
+for (const Type of [T.MeshLambertNodeMaterial, T.MeshStandardNodeMaterial])
+test(`${Type.name} observes wireframe range edits before selecting draw bounds`, async t => {
+  const {renderer, scene, camera, device, material, mesh, geometry} = fixture(t, Type);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  let reads = 0, narrow = 4;
+  Object.defineProperty(material, 'wireframe', {get() {
+    assert.ok(this === material);
+    if (++reads === narrow) geometry.setDrawRange(0, 3);
+    return false;
+  }});
+  mesh.rotation.y += .1;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const draws = device.snapshots.flat().filter(draw => draw.streams.size);
+  assert.deepEqual(draws.map(draw => draw.args[0]), [6, 6, 3]);
+  assert.equal(reads, 5);
+  // The key comparison and pipeline refresh precede getDrawParameters.
+  // The final index binding sees the edit too late to shrink this draw.
+  geometry.setDrawRange(0, 6);
+  reads = 0; narrow = 8;
+  material.needsUpdate = true;
+  mesh.rotation.y += .1;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(device.snapshots.flat().filter(draw => draw.streams.size).at(-1).args[0], 6);
+  assert.equal(reads, 8);
+  assert.equal(geometry.drawRange.count, 3);
+});
+
+test('a fixed index binding can edit the next use of the same geometry', async t => {
+  const {renderer, scene, camera, device, material, mesh, geometry} = fixture(t, T.MeshLambertNodeMaterial);
+  const other = new T.MeshLambertNodeMaterial();
+  t.after(() => other.dispose());
+  scene.add(new T.Mesh(geometry, other), new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  renderer.render(scene, camera);
+  await drain(renderer);
+  let reads = 0;
+  Object.defineProperty(material, 'wireframe', {get() {
+    if (++reads === 4) geometry.setDrawRange(0, 3);
+    if (reads === 5) geometry.setDrawRange(3, 3);
+    return false;
+  }});
+  mesh.rotation.y += .1;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const draws = device.snapshots.flat().filter(draw => draw.streams.size).slice(-2);
+  assert.deepEqual(draws.map(draw => [draw.args[2], draw.args[0]]), [[0, 3], [3, 3]]);
+  assert.equal(reads, 5);
+});
+
+test('wireframe range selection runs on bundle recording and skips replay', async t => {
+  const {renderer, scene, camera, device, material, mesh, geometry} = fixture(t, T.MeshStandardNodeMaterial);
+  const group = new T.BundleGroup();
+  scene.add(group); group.add(mesh); scene.add(new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  let reads = 0;
+  Object.defineProperty(material, 'wireframe', {get() {
+    if (++reads === 5) geometry.setDrawRange(0, 3);
+    return false;
+  }});
+  renderer.render(scene, camera);
+  assert.equal(reads, 0);
+  group.needsUpdate = true;
+  mesh.rotation.y += .1;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(device.snapshots.flat().filter(draw => draw.streams.size).at(-1).args[0], 3);
+  assert.equal(reads, 6);
+});
+
+for (const Type of [T.MeshLambertNodeMaterial, T.MeshStandardNodeMaterial])
+test(`${Type.name} accepts a live wireframe getter across key and topology changes`, async t => {
+  const {renderer, scene, camera, device, material} = fixture(t, Type);
+  scene.add(new T.DirectionalLight());
+  await renderer.init();
+  renderer.render(scene, camera);
+  await drain(renderer);
+  const error = new Error('application wireframe getter');
+  let wireframe = false, queued = false, throwing = false;
+  Object.defineProperty(material, 'wireframe', {get() {
+    assert.ok(this === material && !queued, 'wireframe must be read on the public material during render');
+    if (throwing) throw error;
+    return wireframe;
+  }});
+  // Exercise both unmarked directions before the first material rekey.
+  const changes = [[true, false], [false, false], [false, true], [true, false], [false, true], [true, false], [true, true]];
+  for (const [wire, update] of changes) {
+    wireframe = wire;
+    if (update) material.needsUpdate = true;
+    renderer.render(scene, camera);
+  }
+  queued = true;
+  await drain(renderer);
+  const draws = device.snapshots.flat().filter(draw => draw.streams.size);
+  assert.deepEqual(draws.map(draw => [draw.pipeline.primitive.topology, draw.args[0]]),
+    [false, ...changes.map(([wire]) => wire)].map(wire => wire ? ['line-list', 12] : ['triangle-list', 6]));
+  queued = false;
+  throwing = true;
+  assert.throws(() => renderer.render(scene, camera), reason => reason === error);
+  throwing = false;
+  renderer.render(scene, camera);
+  await drain(renderer);
+  assert.equal(device.snapshots.flat().filter(draw => draw.streams.size).length, changes.length + 2);
 });
 
 for (const Type of [T.MeshToonNodeMaterial, T.MeshLambertNodeMaterial, T.MeshPhongNodeMaterial])

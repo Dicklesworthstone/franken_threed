@@ -626,6 +626,62 @@ function pointFixture(t) {
   return {...f, light};
 }
 
+test('unlit point shadow backdrops share one conversion and keep their individual transforms', async t => {
+  const f = pointFixture(t);
+  const material = new T.MeshBasicMaterial({color: new T.Color(.8125, .25, .5), side: T.DoubleSide});
+  t.after(() => material.dispose());
+  const addWall = x => {
+    const mesh = new T.Mesh(f.receiver.geometry, material);
+    mesh.receiveShadow = true;
+    mesh.position.x = x;
+    f.scene.add(mesh);
+  };
+  addWall(-.875);
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  addWall(.625);
+  addWall(1.125);
+  const start = f.device.snapshots.length, before = new T.Material().id;
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  assert.equal(new T.Material().id - before - 1, 0, 'matching walls reuse the first NodeMaterial conversion');
+  const walls = f.device.snapshots.slice(start).flat().map(uniformValues).filter(values => values.at(-20) === .8125);
+  assert.deepEqual(walls.map(values => values.slice(-16)),
+    [-.875, .625, 1.125].map(x => new T.Matrix4().makeTranslation(x, 0, 0).elements));
+});
+
+for (const Type of [T.MeshStandardMaterial, T.MeshPhysicalMaterial])
+test(`point shadow receivers share a ${Type.name} conversion while keeping per-draw colors`, async t => {
+  const f = pointFixture(t), reds = [.125, .625, .875];
+  const materials = reds.map(red => {
+    const material = new Type();
+    material.color.setRGB(red, .25, .5);
+    t.after(() => material.dispose());
+    return material;
+  });
+  f.receiver.material = materials[0];
+  await f.renderer.init();
+  f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+  for (const material of materials.slice(1)) {
+    const mesh = new T.Mesh(f.receiver.geometry, material);
+    mesh.receiveShadow = true;
+    f.scene.add(mesh);
+  }
+  const check = async conversions => {
+    const start = f.device.snapshots.length, before = new T.Material().id;
+    f.renderer.render(f.scene, f.camera); await drain(f.renderer);
+    assert.equal(new T.Material().id - before - 1, conversions);
+    const receivers = f.device.snapshots.slice(start).flat().filter(draw => shader(draw).includes('directSpecular'));
+    assert.equal(receivers.length, 3);
+    const colors = receivers.map(uniformValues);
+    for (const red of reds) assert.ok(colors.some(values => values.some((value, i) =>
+      value === red && values[i + 1] === .25 && values[i + 2] === .5)));
+  };
+  await check(0);
+  materials[1].color.r = reds[1] = .8125;
+  materials[1].flatShading = true; materials[1].needsUpdate = true;
+  await check(1);
+});
+
 for (const point of [false, true]) {
   test(`first renderAsync submits ${point ? 'all six point faces' : 'directional shadow'} before its parent and already queued later work`, async t => {
     const f = point ? pointFixture(t) : fixture(t), faces = [];

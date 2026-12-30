@@ -133,6 +133,36 @@ test(`direct pipeline retains source material output ${mask ? 'null masking' : '
   if (!mask) assert.match(source.fragment, /materialOutput/);
 });
 
+test('direct pipeline shares one Phong conversion per source key and keeps per-draw colors', async t => {
+  const f = fixture(t); await f.renderer.init();
+  const reds = [.125, .625, .875], materials = reds.map(red => {
+    const material = new T.MeshPhongMaterial({flatShading: true});
+    material.color.setRGB(red, .25, .5); t.after(() => material.dispose());
+    return material;
+  });
+  f.mesh.material = materials[0];
+  f.scene.add(new T.AmbientLight(), new T.DirectionalLight(),
+    ...materials.slice(1).map(material => new T.Mesh(f.mesh.geometry, material)));
+  // Each extra source conversion advances public material IDs and consumes
+  // four calls to Math.random for its UUID, observable by the application.
+  async function checkFrame(expected) {
+    const before = new T.Material().id;
+    render(f); await drain(f.renderer);
+    assert.equal(new T.Material().id - before - 1, expected);
+    const submitted = draws(f.device).slice(-3);
+    assert.equal(submitted.length, 3);
+    for (const [i, draw] of submitted.entries()) {
+      assert.match(shader(draw), /inlineOutputGain/);
+      assert.ok(uniformWords(draw).includes(reds[i]));
+    }
+  }
+  await checkFrame(1);
+  materials[1].color.r = reds[1] = .8125;
+  await checkFrame(0);
+  materials[1].flatShading = false; materials[1].needsUpdate = true;
+  await checkFrame(1);
+});
+
 test('direct pipeline first-observation authored output hooks use the ordinary validated graph boundary', async t => {
   const f = fixture(t); await f.renderer.init(); f.pipeline._update();
   f.pipeline._contextNode.value.getOutput = node => node.mul(N.uniform(.625).setName('observedOutputHook'));

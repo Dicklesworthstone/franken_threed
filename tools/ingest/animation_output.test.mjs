@@ -563,6 +563,23 @@ for (const stage of ["push", "pop"]) test("output preserves an outer scope on fa
   await pop(); out.dispose();
 });
 
+test("submitted timestamp validation outlives output replacement and still reports GPU errors", async () => {
+  for (const error of [null, { message: "invalid output" }]) {
+    const scopes = [], scope = later(), g = gpu({ scopes });
+    const out = await createGpuAnimationOutput(g.device);
+    let validation;
+    scopes.push(scope.promise);
+    out.render({ source: g.texture(), target: g.texture("bgra8unorm"),
+      timestamp: { writes() {}, validate(work) { validation = work; } } });
+    const waiting = out.whenValidated();
+    out.dispose();
+    await assert.rejects(waiting, { code: "ANIMATION_OUTPUT_DISPOSED" });
+    scope.resolve(error);
+    if (error) await assert.rejects(validation, { code: "ANIMATION_OUTPUT_GPU" });
+    else await assert.doesNotReject(validation);
+  }
+});
+
 test("the output timestamp writer runs outside the output owner's device scopes", async () => {
   const g = gpu(), out = await createGpuAnimationOutput(g.device), depths = [];
   g.device.pushErrorScope("validation");

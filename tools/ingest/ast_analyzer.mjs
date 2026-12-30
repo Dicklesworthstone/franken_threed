@@ -939,6 +939,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
   const GUI_CTOR = 1n << 41n, GUI_NAMESPACE = 1n << 42n;
   const CSS_RENDERER_CTOR = 1n << 43n, CSS_RENDERER_NAMESPACE = 1n << 44n;
   const INSPECTOR_GROUP = 1n << 45n;
+  const closesParameters = call => call?.type === "CallExpression" && !call.optional && !call.arguments.length &&
+    call.callee.type === "MemberExpression" && !call.callee.computed && !call.callee.optional && call.callee.property.name === "close";
   // These aliases alone never expose the renderer. A WebGL upload hook
   // can synchronously release the source image before render() returns.
   const IMAGE_CTOR = 1n << 46n, IMAGE_TEXTURE = 1n << 47n;
@@ -955,6 +957,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
   const canvasMethods = node => staticPropertyNames(node) ??
     (node.type === "MemberExpression" && node.computed ? classifyKey(node.property).candidates : null);
   let readsCanvasImage = false, usesVideoFrameTexture = false;
+  let drawsScene = false, drawsPipeline = false;
   const attributeSetters = new Set(["setUsage", "set", "copy", "copyArray", "copyAt", "setX", "setY", "setZ", "setW",
     "setXY", "setXYZ", "setXYZW", "setComponent", "onUpload"]);
   const drawConstructors = new Set(["Mesh", "SkinnedMesh", "InstancedMesh", "BatchedMesh", "Sprite", "Points", "Line", "LineSegments", "LineLoop"]);
@@ -1319,10 +1322,10 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           else if (names?.every(name => name === "setRenderer")) value = INSPECTOR;
           else if (consumerContract?.inspectorUI && names?.includes("createParameters")) value = INSPECTOR_GROUP;
         }
-        // ParametersGroup.addFolder returns another group with the same
-        // path to Inspector settings. Keep tracking it through local aliases.
+        // addFolder returns a child group and close returns the receiver.
+        // Both retain a path to Inspector settings through local aliases.
         if (callee.type === "MemberExpression" && child(callee.object) & INSPECTOR_GROUP &&
-            staticPropertyNames(callee)?.includes("addFolder")) value = INSPECTOR_GROUP;
+            (staticPropertyNames(callee)?.includes("addFolder") || closesParameters(node))) value = INSPECTOR_GROUP;
         break;
       }
     }
@@ -1749,7 +1752,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     if (expected === INSPECTOR_GROUP && consumerContract?.inspectorUI && node.type === "CallExpression" &&
         node.callee.type === "MemberExpression" && !node.callee.computed) {
       if (node.callee.property.name === "createParameters") return visit(node.callee.object, INSPECTOR);
-      return node.callee.property.name === "addFolder" && visit(node.callee.object);
+      return (node.callee.property.name === "addFolder" || closesParameters(node)) && visit(node.callee.object);
     }
     if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
         staticPropertyNames(node.callee)?.every(name => name === (expected === INSPECTOR ? "setRenderer" : "getRenderer")) &&
@@ -2218,6 +2221,18 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     }
     return true;
   }
+  // Pixelation reads the logical canvas size into a fresh Three vector.
+  // A caller-supplied target can run arbitrary code in its set() method.
+  function inspectorSizeQuery(node) {
+    if (!consumerContract.inspectorCompute || node.computed || node.property.name !== "getSize" ||
+        !closedConsumerValue(node.object, WEBGPU)) return false;
+    const call = parents.get(node);
+    if (call?.type !== "CallExpression" || call.callee !== node || call.arguments.length !== 1) return false;
+    const [target] = call.arguments;
+    return target.type === "NewExpression" && !target.arguments.length && target.callee.type === "MemberExpression" &&
+      !target.callee.computed && target.callee.property.name === "Vector2" &&
+      closedConsumerValue(target.callee.object, BASE_NAMESPACE);
+  }
   // Only the direct, source-verified registration consumes the library.
   // Detaching it, replacing a method or exposing the shadow map stays opaque.
   function inspectorLightUse(node) {
@@ -2230,6 +2245,13 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
       return use?.type === "AssignmentExpression" && use.operator === "=" && use.left === field &&
         (use.right.type === "Literal" && typeof use.right.value === "boolean" ||
           field.property.name === "enabled" && inspectorShadowToggle(use));
+    if (node.property.name === "shadowMap" && field.property.name === "type" &&
+        use?.type === "AssignmentExpression" && use.operator === "=" && use.left === field) {
+      const value = use.right;
+      return value.type === "MemberExpression" && !value.computed && value.object.type === "Identifier" &&
+        closedConsumerValue(value.object, BASE_NAMESPACE) &&
+        ["BasicShadowMap", "PCFShadowMap", "VSMShadowMap"].includes(value.property.name);
+    }
     if (node.property.name !== "library" || field.property.name !== "addLight" ||
         use?.type !== "CallExpression" || use.callee !== field || use.arguments.length !== 2 ||
         parents.get(use)?.type !== "ExpressionStatement") return false;
@@ -2270,7 +2292,47 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
   const quadMeshMethods = new Set(["render", "renderAsync", "updateMatrix", "updateMatrixWorld", "updateWorldMatrix"]);
   const quadMeshSettings = new Set(["material", "visible", "name", "renderOrder"]);
   const quadMeshViews = new Set([...quadMeshSettings, "camera", "geometry", "isQuadMesh", "isMesh", "position", "rotation", "quaternion", "scale", "layers", "matrixWorld"]);
-  const privatePrototypes = consumerContract && freshPrototypeInstallations(nodes);
+  const checkedPrototypes = consumerContract && freshPrototypeInstallations(nodes);
+  // Screen-space reflections can replace the environment specular term. The
+  // retained light model sees a builder with access to the renderer, so prove
+  // the entire wrapper, including the one call back to the original method.
+  if (consumerContract?.webgpuNamespaces?.size && consumerContract.tslVec3.size) {
+    const member = (node, key) => node?.type === "MemberExpression" && !node.computed && !node.optional &&
+      node.property.type === "Identifier" && node.property.name === key && node.object;
+    const model = proto => member(member(proto, "prototype"), "PhysicalLightingModel");
+    const coat = expr => member(expr, "clearcoatRadiance")?.type === "ThisExpression";
+    const call = (expr, arity) => expr?.type === "CallExpression" && !expr.optional && expr.arguments.length === arity;
+    const zero = expr => call(expr, 1) && expr.callee.type === "Identifier" &&
+      consumerContract.tslVec3.has(expr.callee.name) && binding(expr.callee) === scopes.get(ast).get(expr.callee.name) &&
+      expr.arguments[0].type === "Literal" && expr.arguments[0].value === 0;
+    for (const [index, declaration] of ast.body.entries()) {
+      if (declaration.type !== "VariableDeclaration" || declaration.kind !== "const" || declaration.declarations.length !== 1) continue;
+      const [{id, init}] = declaration.declarations;
+      const read = member(init, "indirectSpecular"), namespace = model(read);
+      if (id.type !== "Identifier" || namespace?.type !== "Identifier" || !consumerContract.webgpuNamespaces.has(namespace.name)) continue;
+      const install = ast.body[index + 1]?.expression;
+      if (install?.type !== "AssignmentExpression" || install.operator !== "=") continue;
+      const write = member(install.left, "indirectSpecular"), target = model(write), fn = install.right;
+      if (target?.type !== "Identifier" || binding(target) !== binding(namespace) || fn.type !== "FunctionExpression" ||
+          fn.id || fn.generator || fn.async || fn.params.length !== 1 || fn.params[0].type !== "Identifier" || fn.body.body.length !== 3) continue;
+      const [set, guard, forward] = fn.body.body, builder = fn.params[0].name;
+      const radiance = set.expression, context = member(member(radiance?.left, "radiance"), "context");
+      if (radiance?.type !== "AssignmentExpression" || radiance.operator !== "=" || context?.type !== "Identifier" ||
+          context.name !== builder || !zero(radiance.right)) continue;
+      if (guard.type !== "IfStatement" || !coat(guard.test) || guard.alternate ||
+          guard.consequent.type !== "BlockStatement" || guard.consequent.body.length !== 1) continue;
+      const assign = guard.consequent.body[0].expression, invoke = forward.expression;
+      if (!call(assign, 1) || !coat(member(assign.callee, "assign")) || !zero(assign.arguments[0]) ||
+          !call(invoke, 2) || invoke.arguments[0].type !== "ThisExpression" ||
+          invoke.arguments[1].type !== "Identifier" || invoke.arguments[1].name !== builder) continue;
+      const saved = member(invoke.callee, "call");
+      if (saved?.type !== "Identifier" || binding(saved) !== binding(id) ||
+          nodes.some(n => n.type === "Identifier" && n !== id && n !== saved && binding(n) === binding(id))) break;
+      checkedPrototypes.add(read);
+      checkedPrototypes.add(write);
+      break;
+    }
+  }
   const reflection = new Set(["prototype", "__proto__", "constructor", "getPrototypeOf", "setPrototypeOf",
     "defineProperty", "defineProperties", "getOwnPropertyDescriptor", "getOwnPropertyDescriptors",
     "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__", "eval", "Function", "Reflect"]);
@@ -2779,9 +2841,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     const prop = call.arguments[1];
     if (prop?.type !== "Literal" || typeof prop.value !== "string") return false;
     const bits = kind(argument) & RESOURCE;
-    // ParametersGroup.add selects the pinned numeric slider for two number
-    // bounds. Only the slider may retain the renderer to update exposure.
     if (inspectorCanvas && kind(call.callee.object) & INSPECTOR_GROUP) {
+      // The unchained two-argument form binds a checkbox to OrbitControls.
+      if (bits === CONTROLS && prop.value === "autoRotate")
+        return !call.callee.computed && call.arguments.length === 2 && parents.get(call)?.type === "ExpressionStatement" &&
+          closedConsumerValue(argument, CONTROLS) && closedConsumerValue(call.callee.object, INSPECTOR_GROUP);
+      // Only the pinned numeric slider may retain the renderer to update exposure.
       if (bits !== RENDERER || prop.value !== "toneMappingExposure" || call.callee.computed ||
           call.arguments.length !== 4 || !call.arguments.slice(2).every(v => v.type === "Literal" && Number.isFinite(v.value)) ||
           !closedConsumerValue(argument, WEBGPU) || !closedConsumerValue(call.callee.object, INSPECTOR_GROUP)) return false;
@@ -3045,7 +3110,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     // that intrinsic helper is a boundary when an alias invokes it later. Pattern
     // reads can extract those helpers or native prototypes without producing a
     // MemberExpression, including nested and computed destructuring.
-    if (consumerContract && (node.type === "MemberExpression" && !privatePrototypes.has(node) &&
+    if (consumerContract && (node.type === "MemberExpression" && !checkedPrototypes.has(node) &&
         staticPropertyNames(node)?.some(name => reflection.has(name)) ||
         node.type === "MemberExpression" && (!staticPropertyNames(node) || staticPropertyNames(node).includes("assign")) &&
           objectIntrinsic(node.object) ||
@@ -3131,6 +3196,15 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)) && !isEffectsCall(node))
         report(node, "opaque-renderer-method");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
+        // A scene transition can skip its full-screen pass at either endpoint.
+        // DirectRenderPipeline.render(scene, camera) stays in the scene shader.
+        const receiver = kind(node.callee.object);
+        if (receiver & (RENDERER | PIPELINE) &&
+            staticPropertyNames(node.callee)?.some(name => name === "render" || name === "renderAsync")) {
+          if (receiver & PIPELINE && node.arguments.length === 0) drawsPipeline = true;
+          if (receiver & RENDERER && node.arguments.length >= 2 && closedConsumerValue(node.callee.object, WEBGPU))
+            drawsScene = true;
+        }
         if (kind(node.callee.object) & CONTROLS && (!closedConsumerValue(node.callee.object, CONTROLS) ||
             !staticPropertyNames(node.callee)?.every(name => controlsMethods.has(name)) && !closedControlsListener(node)))
           report(node, "opaque-controls-method");
@@ -3280,10 +3354,12 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     } else if (node.type === "MemberExpression" && kind(node.object) & RESOURCE) {
       const names = staticPropertyNames(node);
       if (!names) report(node, "unresolved-resource-member");
-      else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)) && !inspectorLightUse(node))
+      else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)) &&
+          !inspectorLightUse(node) && !inspectorSizeQuery(node))
         report(node, "unsupported-inspector-renderer-member");
-      else if (kind(node.object) & INSPECTOR_GROUP && !(names.every(name => name === "add" || name === "addColor" || name === "addFolder") &&
-          parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
+      else if (kind(node.object) & INSPECTOR_GROUP && !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node &&
+          (names.every(name => name === "add" || name === "addColor" || name === "addFolder") ||
+            closesParameters(parents.get(node)) && closedConsumerValue(node.object, INSPECTOR_GROUP))))
         report(node, "opaque-inspector-parameters");
       // A detached method no longer has the receiver proved at the call site.
       else if (kind(node.object) & RENDERER && names.some(name => nativeMethods.has(name) ||
@@ -3358,6 +3434,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     escapes,
     readsCanvasImage,
     usesVideoFrameTexture,
+    mixedPipelineOutput: drawsScene && drawsPipeline,
     isGpuComputationTextureCall(node) {
       return node?.type === "MemberExpression" && staticPropertyNames(node)?.every(name => name === "createTexture") &&
         closedConsumerValue(node.object, GPGPU);
@@ -3899,6 +3976,7 @@ export function analyzeModuleAst(code, moduleUrl, offsets = {}, consumerContract
   const routingFacts = {
     ...(constructsBundleGroup ? {constructsBundleGroup} : {}),
     ...(rendererResources.readsCanvasImage ? {readsCanvasImage: true} : {}),
+    ...(rendererResources.mixedPipelineOutput ? {mixedPipelineOutput: true} : {}),
     ...(rendererResources.usesVideoFrameTexture ? {usesVideoFrameTexture: true} : {}),
     has_opaque_gl_escapes: hasOpaqueGLEscapes,
     has_native_context_access: hasNativeContextAccess,

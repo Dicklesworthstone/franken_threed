@@ -627,14 +627,19 @@ export async function createGpuThreeScene(device,scene,{
   const roomMaterial=o=>materialState(passMaterialFrame?.instanceFrame?.roomOnly?.get(o)??sourceMaterial(o));
   const sourceMaterials=o=>{const m=sourceMaterial(o);return Array.isArray(m)?m:[m];};
   const colorMaterial=m=>m&&materialState(m).allowOverride===true&&passOverride!==null?passOverride:m;
-  const colorPhaseEnabled=original=>{
-    if(!passNodeFrame?.phases)return true;
+  const colorPhaseEnabled=(original,object)=>{
+    const phases=passNodeFrame?.phases;
+    if(!phases)return true;
+    // Projection has already visited the public material. When both lists
+    // agree, a queued copy needs no second transmission or backdrop lookup.
+    if(phases.opaque===phases.transparent)return phases.opaque!==false;
+    if(fixedGeometry(object)?.vertexProgram)return true;
     const state=materialState(original);
     const bimodalHashed=hashedAlphaKindOf(state)==='bimodal-blend';
     const transparent=!bimodalHashed&&(state?.transparent===true||state?.transmission>0||state?.transmissionNode?.isNode===true||state?.backdropNode?.isNode===true);
-    return passNodeFrame?.phases?.[transparent?'transparent':'opaque']!==false;
+    return phases[transparent?'transparent':'opaque']!==false;
   };
-  const colorMaterials=o=>sourceMaterials(o).filter(m=>colorPhaseEnabled(m)||shadowEnabled&&o.castShadow).map(colorMaterial).map(materialState);
+  const colorMaterials=o=>sourceMaterials(o).filter(m=>colorPhaseEnabled(m,o)||shadowEnabled&&o.castShadow).map(colorMaterial).map(materialState);
   // Pinned AO passes restore hidden points/lines immediately after render(), and
   // offscreen target passes (e.g. Reflector/Refractor/CubeCamera) hide self-sampling
   // meshes before invoking render(). Their accepted exclusions follow the same
@@ -1207,7 +1212,7 @@ export async function createGpuThreeScene(device,scene,{
       // Suppressed color lists retain hierarchy traversal and shadow casters,
       // but acquire no color material, geometry or upload work for this pass.
       const material=sourceMaterial(object);
-      if(material&&!(Array.isArray(material)?material.some(colorPhaseEnabled):colorPhaseEnabled(material))&&!(shadowEnabled&&object.castShadow))continue;
+      if(material&&!(Array.isArray(material)?material.some(m=>colorPhaseEnabled(m,object)):colorPhaseEnabled(material,object))&&!(shadowEnabled&&object.castShadow))continue;
       if(!fixedGeometry(object)&&(object.onBeforeRender!==three.Object3D.prototype.onBeforeRender||object.onAfterRender!==three.Object3D.prototype.onAfterRender)){
         // WebGL surface: program draws run the callbacks around each draw, in
         // draw order, as renderObject does; the core path never could.
@@ -2219,8 +2224,10 @@ export async function createGpuThreeScene(device,scene,{
     if(![0,1,2].includes(m.side)||!Number.isInteger(m.depthFunc)||!DEPTH[m.depthFunc])fail('MATERIAL','Unsupported side/depth state');
     if(finite(m.alphaTest,'alpha test')<0||m.alphaTest>1)fail('MATERIAL','Invalid source alpha test');
     if(shadowEnabled&&m.shadowSide!=null&&![0,1,2].includes(m.shadowSide))fail('SHADOW','Invalid source shadowSide');
-    for(const key of ['transparent','vertexColors','depthTest','depthWrite','colorWrite','forceSinglePass'])
+    for(const key of ['transparent','vertexColors','depthTest','depthWrite','colorWrite'])
       if(typeof m[key]!=='boolean')fail('MATERIAL',`Expected boolean ${key}`);
+    if((!vertex||m===source||m.transparent&&m.side===three.DoubleSide)&&typeof m.forceSinglePass!=='boolean')
+      fail('MATERIAL','Expected boolean forceSinglePass');
     if(fogEnabled&&typeof m.fog!=='boolean')fail('MATERIAL','Expected boolean fog');
     let clipped=null;
     if(clippingEnabled){
@@ -2571,7 +2578,7 @@ export async function createGpuThreeScene(device,scene,{
       const hidden=prop||(captured?.staging&&stagingPlan?.synthesized&&stagingPlan.casters.has(object)&&captured.staging.offCamera.get(object));
       const source=hidden?[hidden]:sourceMaterials(object);
       for(const original of source){
-        if(!original||!colorPhaseEnabled(original)&&!(shadowEnabled&&object.castShadow))continue;
+        if(!original||!colorPhaseEnabled(original,object)&&!(shadowEnabled&&object.castShadow))continue;
         // The original controls list admission, not the selected program. Do not
         // compile its shader or upload its maps when an override suppresses them.
         const m=colorMaterial(original);
@@ -3478,7 +3485,7 @@ export async function createGpuThreeScene(device,scene,{
               // before a later object changes its public visibility.
               const frame=passMaterialFrame?.instanceFrame;
               const projected=frame?.deformations?.has(object)||!shadowPass&&frame?.projectedMaterials?.has(object);
-              if(!originalState||!projected&&!originalState.visible||!shadowPass&&!colorPhaseEnabled(original))return;
+              if(!originalState||!projected&&!originalState.visible||!shadowPass&&!colorPhaseEnabled(original,object))return;
               const originalHashedKind=originalState.transparent?hashedAlphaKindOf(originalState):null;
               if(shadowPass&&originalState.transparent&&originalHashedKind!=='bimodal-blend'){
                 if(shadowBlend==='skip')return;

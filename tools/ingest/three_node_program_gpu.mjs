@@ -23,6 +23,12 @@ import {subscribeGpuDeviceLoss, waitForGpuWork} from './gpu_device_loss.mjs';
 // Only completed, explicitly laid-out pipelines can cross target owners.
 // Keep pending work, cancellation, resource groups and uniform pages local.
 const validatedByDevice = new WeakMap(), maxSharedPipelines = 256;
+// A resize can retire the last target before its replacement is ready.
+// The live source program can retain one validated pair and its layouts
+// across that gap. Targets, bind groups and draw bytes stay with each owner.
+const sourcePairs = new WeakMap();
+export function registerNodePipelineSource(program) { sourcePairs.set(program, null); }
+export function releaseNodePipelineSource(program) { sourcePairs.delete(program); }
 const NO_RESOURCES = Object.freeze([]);
 const EMPTY_SNAPSHOT = Object.freeze({resources: null, buffers: null});
 
@@ -364,8 +370,15 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     }
     pendingGroups = [];
   }
-  function retainShared(entry) {
-    const shared = validated.get(entry.key);
+  function retainShared(entry, program) {
+    let shared = validated.get(entry.key);
+    if (!shared && program && validated.size < maxSharedPipelines) {
+      const previous = sourcePairs.get(program);
+      if (previous?.device === device && previous.key === entry.key) {
+        shared = previous;
+        validated.set(entry.key, shared);
+      }
+    }
     if (!shared) return null;
     shared.owners++;
     entry.shared = shared;
@@ -486,7 +499,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
       pipelineEntry = {key, refs: 1, ready: null, shared: null};
       pipelineEntries.set(key, pipelineEntry);
       pipelineEntry.ready = (async () => {
-        const cached = retainShared(pipelineEntry);
+        const cached = retainShared(pipelineEntry, nodeProgram);
         if (cached) return cached;
         let issued;
         try {
@@ -518,7 +531,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
           if (concurrent) return concurrent;
           const prepared = Object.freeze({pipelines: Object.freeze(pipelines), bindGroupLayouts: Object.freeze(bindGroupLayouts)});
           if (validated.size < maxSharedPipelines) {
-            pipelineEntry.shared = {prepared, owners: 1};
+            pipelineEntry.shared = {device, key, prepared, owners: 1};
             validated.set(key, pipelineEntry.shared);
           }
           return prepared;
@@ -535,6 +548,7 @@ export function createThreeNodeProgramMeshes({device, format, colorFormats = for
     // avoids retaining one shutdown reaction for every mesh using this layout.
     try { prepared = await pipelineEntry.ready; live(); }
     catch (error) { releasePipeline(pipelineEntry); throw error; }
+    if (pipelineEntry.shared && sourcePairs.has(nodeProgram)) sourcePairs.set(nodeProgram, pipelineEntry.shared);
     const {pipelines, bindGroupLayouts} = prepared;
     // Explicit all-dynamic uniform layouts are group-equivalent across
     // shaders when each binding, stage mask and minBindingSize matches.
