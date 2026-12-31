@@ -37,6 +37,7 @@ const imports = {three: '/upstream/three.js/build/three.module.js',
 const server = http.createServer(async (request, response) => {
   try {
     const pathname = new URL(request.url, 'http://localhost').pathname;
+    if (pathname === '/favicon.ico') { response.writeHead(204).end(); return; }
     if (pathname === '/') {
       response.setHeader('Content-Type', 'text/html');
       response.end('<!doctype html><script type="importmap">' + JSON.stringify({imports}) + '</script>'); return;
@@ -55,7 +56,7 @@ await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 async function capture(mode, name) {
   const browser = await chromium.launch({headless: true,
     executablePath: process.env.CHROMIUM_PATH ?? '/opt/pw-browsers/chromium',
-    args: ['--no-sandbox', '--no-zygote', '--single-process', '--renderer-process-limit=1', '--in-process-gpu',
+    args: ['--no-sandbox', '--no-zygote', '--renderer-process-limit=1',
       '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-vulkan=swiftshader',
       '--use-angle=swiftshader', '--enable-unsafe-swiftshader']});
   try {
@@ -91,6 +92,9 @@ async function capture(mode, name) {
         const {scene, camera} = nativeFogScenarios[name](T, renderer);
         await renderer.compileAsync(scene, camera);
         for (let frame = 1; frame <= checkpoints.at(-1); frame++) {
+          // r186 updates a point shadow once per camera per animation frame.
+          // A queue fence alone can leave two different poses on the same tick.
+          await new Promise(resolve => requestAnimationFrame(resolve));
           renderer.render(scene, camera); if (mode === 'candidate') await renderer.waitForGPU();
           await device.queue.onSubmittedWorkDone();
           if (checkpoints.includes(frame)) {
