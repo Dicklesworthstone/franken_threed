@@ -291,7 +291,11 @@ export function inspectThreeNativePass(three, renderer, node) {
         .some(key => node[key] !== three.Node.prototype[key]) ||
       node.updateBeforeType !== 'frame' || node.updateType !== 'none' || node.updateAfterType !== 'none')
     fail('Native scene passes require the source PassNode texture lifecycle and bounded prototype methods');
-  if (!(node.scene instanceof three.Scene)) fail('Native scene passes require an ordinary source scene');
+  // r186 PassNode forwards its root directly to renderer.render(). A mesh
+  // pass keeps its existing parent transform and excludes its siblings.
+  if (!(node.scene instanceof three.Scene) &&
+      !(prototype === source && node.scene instanceof three.Mesh && Object.getPrototypeOf(node.scene) === three.Mesh.prototype))
+    fail('Native scene passes require a source scene or a direct mesh root');
   inspectThreeNativeCamera(three, node.camera, 'PASS');
   if (node.scope !== three.PassNode.COLOR && node.scope !== three.PassNode.DEPTH)
     fail('Native scene passes require color or depth output');

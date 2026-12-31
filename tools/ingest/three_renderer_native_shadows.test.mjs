@@ -89,6 +89,74 @@ function fixture(t) {
     light, deformation, acquired: () => acquired};
 }
 
+function instanceStreams(device, stride) {
+  const streams = [];
+  for (const {pipeline, contents, streams: slots} of nativeDraws(device)) {
+    const {buffers} = pipeline.vertex;
+    const slot = buffers.findIndex(v => v.stepMode === 'instance' && v.arrayStride === stride);
+    if (slot < 0) continue;
+    const packet = contents.get(slots.get(slot));
+    streams.push(new Float32Array(packet.buffer, packet.byteOffset, packet.byteLength / 4));
+  }
+  return streams;
+}
+
+test('native shadow and camera draws share each uploaded instance matrix generation', async t => {
+  const f = fixture(t), mesh = new T.InstancedMesh(f.caster.geometry, f.casterMaterial, 2048);
+  mesh.castShadow = true; mesh.frustumCulled = false;
+  f.scene.remove(f.caster); f.scene.add(mesh);
+  const matrices = mesh.instanceMatrix, bytes = matrices.array.byteLength;
+  matrices.array[12] = .25; matrices.array[28] = .5;
+  await f.renderer.init();
+  const render = () => { f.renderer._advanceAnimationFrame(); f.renderer.render(f.scene, f.camera); };
+  render();
+  const first = f.renderer._nodeCaptureBytes;
+  matrices.array[12] = 99; matrices.array[28] = .75;
+  matrices.addUpdateRange(28, 1); matrices.needsUpdate = true;
+  render();
+  matrices.array.fill(77);
+  await drain(f.renderer);
+  const seen = instanceStreams(f.device, 64).map(values => [values[12], values[28]]);
+  assert.deepEqual(seen, [[.25, .5], [.25, .5], [.25, .75], [.25, .75]]);
+  assert.ok(first >= bytes && first < 2 * bytes, `one matrix stream plus uniforms and geometry: ${first}`);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
+test('native instance colors share one upload per owner and keep partial edits local to that owner', async t => {
+  const f = fixture(t), mesh = new T.InstancedMesh(f.caster.geometry, f.casterMaterial, 2048);
+  mesh.castShadow = true;
+  mesh.setColorAt(0, new T.Color(.25, .5, .625));
+  const colors = mesh.instanceColor, bytes = colors.array.byteLength;
+  const second = new T.InstancedMesh(mesh.geometry, new T.MeshStandardNodeMaterial(), mesh.count);
+  const alias = new T.InstancedMesh(mesh.geometry, new T.MeshStandardNodeMaterial(), mesh.count);
+  second.instanceColor = colors;
+  alias.instanceColor = new T.InstancedBufferAttribute(colors.array, 3);
+  f.scene.remove(f.caster);
+  for (const object of [mesh, second, alias]) {
+    object.instanceMatrix = mesh.instanceMatrix;
+    object.frustumCulled = false;
+    f.scene.add(object);
+  }
+  await f.renderer.init();
+  const render = () => { f.renderer._advanceAnimationFrame(); f.renderer.render(f.scene, f.camera); };
+  render();
+  const first = f.renderer._nodeCaptureBytes;
+  colors.array[0] = .875; colors.array[1] = .75;
+  colors.addUpdateRange(1, 1); colors.needsUpdate = true;
+  render();
+  const next = f.renderer._nodeCaptureBytes - first;
+  colors.array.fill(77);
+  await drain(f.renderer);
+  const seen = instanceStreams(f.device, 12).map(values => Array.from(values.subarray(0, 3)));
+  const before = [.25, .5, .625], after = [.25, .75, .625];
+  assert.deepEqual(seen, [before, before, before, before, after, after, after, before]);
+  const {instanceMatrix} = mesh;
+  const initial = first - instanceMatrix.array.byteLength;
+  assert.ok(initial >= 2 * bytes && initial < 3 * bytes, `two distinct color uploads plus uniforms and geometry: ${initial}`);
+  assert.ok(next >= bytes && next < 2 * bytes, `one changed color upload plus uniforms: ${next}`);
+  assert.equal(f.renderer._nodeCaptureBytes, 0);
+});
+
 for (const scope of ['renderer', 'material'])
 test(`native ${scope} shadow contexts retain real caster passes and queued shadow uniforms`, async t => {
   const f = fixture(t), updates = [];

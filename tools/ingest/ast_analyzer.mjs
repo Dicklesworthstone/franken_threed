@@ -1031,6 +1031,7 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           const cell = scopes.get(ast).get(spec.local.name);
           const role = consumerContract?.bindings.get(spec.local.name);
           if (role === "pure-loader") cell.pureLoader = true;
+          if (role === "tsl-" + spec.imported.name) cell.tsl = spec.imported.name;
           if ((role === "SunLight" || role === "SunLightNode") && spec.imported.name === role) cell.sunImport = role;
           cell.consumerSource = consumerKind(role);
           cell.kind |= trackedKind(spec.imported.name ?? spec.imported.value) | (role === "gui" || role === "css-renderer" ? 0n : cell.consumerSource);
@@ -2221,17 +2222,235 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     }
     return true;
   }
-  // Pixelation reads the logical canvas size into a fresh Three vector.
-  // A caller-supplied target can run arbitrary code in its set() method.
+  // Canvas size queries write through target.set(). Admit a fresh Three
+  // vector, including a local declared immediately before the standalone call.
   function inspectorSizeQuery(node) {
-    if (!consumerContract.inspectorCompute || node.computed || node.property.name !== "getSize" ||
+    if (!consumerContract.inspectorCompute || node.computed || node.optional || node.property.type !== "Identifier" ||
+        !["getSize", "getDrawingBufferSize", "getPixelRatio"].includes(node.property.name) ||
         !closedConsumerValue(node.object, WEBGPU)) return false;
     const call = parents.get(node);
-    if (call?.type !== "CallExpression" || call.callee !== node || call.arguments.length !== 1) return false;
+    if (call?.type !== "CallExpression" || call.optional || call.callee !== node) return false;
+    if (node.property.name === "getPixelRatio") return call.arguments.length === 0;
+    if (call.arguments.length !== 1) return false;
+    let [target] = call.arguments;
+    if (target.type === "Identifier" && node.object.type === "Identifier") {
+      const statement = parents.get(call), block = parents.get(statement);
+      if (statement?.type !== "ExpressionStatement" || block?.type !== "BlockStatement") return false;
+      const declaration = block.body[block.body.indexOf(statement) - 1];
+      if (declaration?.type !== "VariableDeclaration" || declaration.kind !== "const" ||
+          declaration.declarations.length !== 1) return false;
+      const [local] = declaration.declarations;
+      if (local.id.type !== "Identifier" || binding(local.id) !== binding(target)) return false;
+      target = local.init;
+    }
+    const ctor = target?.callee;
+    return target?.type === "NewExpression" && !target.arguments.length && ctor.type === "MemberExpression" &&
+      !ctor.computed && ctor.property.type === "Identifier" && ctor.property.name === "Vector2" &&
+      closedConsumerValue(ctor.object, BASE_NAMESPACE);
+  }
+  // The public target setter can be overridden and observes internal output
+  // switches in r186. Admit only direct calls on the closed renderer, with
+  // a locally owned 2D target or an explicit return to the canvas.
+  function inspectorTargetSelection(node) {
+    const name = node.property.name;
+    if (!consumerContract.inspectorCompute || node.computed || node.optional || node.property.type !== "Identifier" ||
+        !["setRenderTarget", "setMRT", "readRenderTargetPixelsAsync"].includes(name) ||
+        !closedConsumerValue(node.object, WEBGPU)) return false;
+    const call = parents.get(node);
+    if (call?.type !== "CallExpression" || call.optional || call.callee !== node) return false;
     const [target] = call.arguments;
-    return target.type === "NewExpression" && !target.arguments.length && target.callee.type === "MemberExpression" &&
-      !target.callee.computed && target.callee.property.name === "Vector2" &&
-      closedConsumerValue(target.callee.object, BASE_NAMESPACE);
+    if (name === "readRenderTargetPixelsAsync")
+      return call.arguments.length === 6 && parents.get(call)?.type === "AwaitExpression" &&
+        inspectorLocalTarget(target, node.object, call);
+    if (call.arguments.length !== 1 || parents.get(call)?.type !== "ExpressionStatement") return false;
+    if (target.type === "Literal") return target.value === null;
+    if (name === "setMRT") return inspectorMRT(target);
+    if (target.type === "ConditionalExpression")
+      return [target.consequent, target.alternate].every(value => inspectorLocalTarget(value, node.object));
+    return inspectorLocalTarget(target, node.object);
+  }
+  function localInitialization(ref, use, init) {
+    return use?.type === "VariableDeclarator" && use.id === ref &&
+      parents.get(parents.get(use))?.type !== "ExportNamedDeclaration" ||
+      use?.type === "AssignmentExpression" && use.left === ref && use.right === init &&
+      use.operator === "=" && parents.get(use)?.type === "ExpressionStatement";
+  }
+  function inspectorMRT(target) {
+    if (target.type !== "Identifier") return false;
+    const cell = binding(target), sources = origins.get(cell);
+    if (!cell.consumerVariable || sources?.length !== 1) return false;
+    const [init] = sources;
+    if (init?.type !== "CallExpression" || init.optional || init.callee.type !== "Identifier" ||
+        binding(init.callee).tsl !== "mrt" || init.arguments.length !== 1 ||
+        init.arguments[0].type !== "ObjectExpression") return false;
+    const fields = init.arguments[0].properties;
+    if (fields.length !== 2 || ![["output", "output"], ["normal", "normalWorld"]].every(([name, role]) =>
+        fields.some(p => p.type === "Property" && !p.computed && p.kind === "init" &&
+          (p.key.name ?? p.key.value) === name && p.value.type === "Identifier" && binding(p.value).tsl === role))) return false;
+    return nodes.every(ref => ref.type !== "Identifier" || ref === target || binding(ref) !== cell ||
+      localInitialization(ref, parents.get(ref), init));
+  }
+  function inspectorLocalTarget(target, receiver, read = null) {
+    if (target.type !== "Identifier") return false;
+    const cell = binding(target), sources = origins.get(cell);
+    if (!cell.consumerVariable || sources?.length !== 1) return false;
+    const [init] = sources, ctor = init?.callee;
+    if (init?.type !== "NewExpression" || ctor.type !== "MemberExpression" || ctor.computed ||
+        ctor.property.type !== "Identifier" || ctor.property.name !== "RenderTarget" ||
+        !closedConsumerValue(ctor.object, BASE_NAMESPACE) || init.arguments.length < 2 || init.arguments.length > 3 ||
+        init.arguments.some(arg => arg.type === "SpreadElement")) return false;
+    const samples = value => value.type === "ConditionalExpression" &&
+      [value.consequent, value.alternate].every(v => v.type === "Literal" && [1, 4].includes(v.value));
+    const options = init.arguments[2];
+    const nearest = v => v.type === "MemberExpression" && !v.computed && v.property.name === "NearestFilter" &&
+      closedConsumerValue(v.object, BASE_NAMESPACE);
+    if (options && (options.type !== "ObjectExpression" || !options.properties.every(p =>
+        p.type === "Property" && !p.computed && p.kind === "init" &&
+        (p.key.name === "samples" && samples(p.value) ||
+         p.key.name === "count" && p.value.type === "Literal" && p.value.value === 2 ||
+         ["minFilter", "magFilter"].includes(p.key.name) && nearest(p.value) ||
+         p.key.name === "depthBuffer" && p.value.type === "Literal" && typeof p.value.value === "boolean")))) return false;
+    const pair = options?.properties.some(p => p.key.name === "count");
+    const attachment = index => index.type === "Literal" && (index.value === 0 || index.value === 1);
+    if (read) {
+      const [, x, y, width, height, index] = read.arguments;
+      const dimension = (value, name) => {
+        const source = value.type === "Identifier" && recordSources.get(binding(value));
+        return source?.type === "MemberExpression" && !source.computed && source.property.name === name &&
+          source.object.type === "Identifier" && binding(source.object) === cell;
+      };
+      if (!pair || !attachment(index) || ![x, y].every(v => v.type === "Literal" && v.value === 0) ||
+          !dimension(width, "width") || !dimension(height, "height")) return false;
+    }
+    // Each setter/read is checked at its own call site. Only the same
+    // renderer may see this target, including both arms of a selection.
+    function targetArgument(ref, use) {
+      const arg = use?.type === "ConditionalExpression" && (ref === use.consequent || ref === use.alternate) ? use : ref;
+      const call = parents.get(arg), method = call?.callee;
+      return call?.type === "CallExpression" && call.arguments[0] === arg && method.type === "MemberExpression" &&
+        !method.computed && ["setRenderTarget", "readRenderTargetPixelsAsync"].includes(method.property.name) &&
+        method.object.type === "Identifier" && receiver.type === "Identifier" && binding(method.object) === binding(receiver);
+    }
+    // An ordinary RenderTarget already owns an image. Recognize the
+    // guarded size fallback without permitting a replacement of a live one.
+    function guardedImage(image, use) {
+      const branch = use?.type === "UnaryExpression" ? parents.get(use) : parents.get(parents.get(use));
+      if (branch?.type !== "IfStatement" || branch.test.type !== "UnaryExpression" ||
+          branch.test.operator !== "!" || branch.consequent.type !== "ExpressionStatement") return false;
+      const write = branch.consequent.expression;
+      if (write.type !== "AssignmentExpression" || write.operator !== "=" || write.right.type !== "ObjectExpression" ||
+          image !== branch.test.argument && image !== write.left) return false;
+      const fields = write.right.properties;
+      if (fields.length !== 2) return false;
+      for (const field of [branch.test.argument, write.left]) {
+        const texture = field.object;
+        if (field.type !== "MemberExpression" || field.computed || field.property.name !== "image" ||
+            texture.type !== "MemberExpression" || texture.computed || texture.property.name !== "texture" ||
+            texture.object.type !== "Identifier" || binding(texture.object) !== cell) return false;
+      }
+      return ["width", "height"].every((name, i) => fields.some(p =>
+        p.type === "Property" && !p.computed && p.kind === "init" && p.key.name === name &&
+        p.value.type === "Literal" && Number.isSafeInteger(p.value.value) && p.value.value === init.arguments[i].value));
+    }
+    for (const ref of nodes) {
+      if (ref.type !== "Identifier" || ref === target || binding(ref) !== cell) continue;
+      const use = parents.get(ref);
+      if (localInitialization(ref, use, init) || pair && targetArgument(ref, use)) continue;
+      if (use?.type !== "MemberExpression" || use.object !== ref || use.computed ||
+          use.property.type !== "Identifier") return false;
+      const outer = parents.get(use);
+      if (pair && ["width", "height"].includes(use.property.name) && outer?.type === "VariableDeclarator" &&
+          outer.id.type === "Identifier" && recordSources.get(binding(outer.id)) === use) continue;
+      if (pair && use.property.name === "textures" && outer?.type === "MemberExpression" && outer.object === use &&
+          outer.computed && attachment(outer.property)) {
+        const member = parents.get(outer), write = parents.get(member);
+        if (member?.type === "CallExpression" && member.arguments[0] === outer && member.callee.type === "Identifier" &&
+            binding(member.callee).tsl === "texture") continue;
+        if (member?.type === "MemberExpression" && member.object === outer && !member.computed &&
+            member.property.name === "name" && write?.type === "AssignmentExpression" && write.left === member &&
+            write.operator === "=" && parents.get(write)?.type === "ExpressionStatement" &&
+            write.right.type === "Literal" && write.right.value === ["output", "normal"][outer.property.value]) continue;
+        return false;
+      }
+      if (use.property.name === "texture") {
+        if (outer?.type === "CallExpression" && outer.arguments[0] === use && outer.callee.type === "Identifier" &&
+            binding(outer.callee).tsl === "texture") continue;
+        // Collision passes configure the sampled image before computing.
+        const write = parents.get(outer);
+        if (outer?.type === "MemberExpression" && outer.property.name === "image" && guardedImage(outer, write)) continue;
+        if (outer?.type !== "MemberExpression" || outer.object !== use || outer.computed ||
+            write?.type !== "AssignmentExpression" || write.operator !== "=" || write.left !== outer ||
+            parents.get(write)?.type !== "ExpressionStatement") return false;
+        const key = outer.property.name, value = write.right;
+        if (key === "generateMipmaps" && value.type === "Literal" && value.value === false) continue;
+        const expected = key === "type" ? "HalfFloatType" : key === "format" ? "RedFormat" :
+          key === "magFilter" || key === "minFilter" ? "NearestFilter" : null;
+        if (expected && value.type === "MemberExpression" && !value.computed && value.property.name === expected &&
+            closedConsumerValue(value.object, BASE_NAMESPACE)) continue;
+        return false;
+      }
+      if (use.property.name === "setSize" && outer?.type === "CallExpression" && outer.callee === use &&
+          outer.arguments.length === 2 && outer.arguments.every(arg => arg.type !== "SpreadElement")) continue;
+      if (use.property.name === "samples" && outer?.type === "AssignmentExpression" && outer.left === use &&
+          outer.operator === "=" && samples(outer.right)) continue;
+      return false;
+    }
+    return true;
+  }
+  // Resize handlers store scalar dimensions for a later inset draw. Keep
+  // object overloads, unknown writes and user coercions on the source path.
+  function inspectorDimension(value, depth = 0) {
+    if (depth > 6) return false;
+    if (value.type === "Literal") return Number.isFinite(value.value);
+    if (value.type === "MemberExpression")
+      return !value.computed && !value.optional && value.object.type === "Identifier" &&
+        value.object.name === "window" && !binding(value.object).local &&
+        ["innerWidth", "innerHeight"].includes(value.property.name);
+    if (value.type === "BinaryExpression" && ["-", "/", "+", "*"].includes(value.operator))
+      return inspectorDimension(value.left, depth + 1) && inspectorDimension(value.right, depth + 1);
+    if (value.type !== "Identifier") return false;
+    const cell = binding(value), sources = origins.get(cell);
+    if (!cell.consumerVariable || sources?.length !== 1 || !sources[0]) return false;
+    return nodes.every(ref => ref.type !== "Identifier" || binding(ref) !== cell || !recordWrite(ref) ||
+      localInitialization(ref, parents.get(ref), sources[0])) && inspectorDimension(sources[0], depth + 1);
+  }
+  function inspectorCanvasState(node) {
+    const name = node.property.name;
+    if (!consumerContract.inspectorCompute || node.computed || node.optional || node.property.type !== "Identifier" ||
+        !["autoClear", "getClearAlpha", "setClearAlpha", "clear", "clearDepth", "setViewport",
+          "setScissor", "setScissorTest"].includes(name) ||
+        !closedConsumerValue(node.object, WEBGPU)) return false;
+    const use = parents.get(node);
+    const same = (field, key) => field?.type === "MemberExpression" && !field.computed && !field.optional &&
+      field.property.name === key && field.object.type === "Identifier" && node.object.type === "Identifier" &&
+      binding(field.object) === binding(node.object);
+    const saved = arg => arg.type === "Identifier" ? recordSources.get(binding(arg)) : null;
+    if (name === "autoClear") {
+      if (use?.type === "VariableDeclarator" && use.init === node && use.id.type === "Identifier")
+        return recordSources.get(binding(use.id)) === node;
+      if (use?.type !== "AssignmentExpression" || use.left !== node || use.operator !== "=" ||
+          parents.get(use)?.type !== "ExpressionStatement") return false;
+      return use.right.type === "Literal" && typeof use.right.value === "boolean" ||
+        use.right.type === "BinaryExpression" && ["===", "!=="].includes(use.right.operator) ||
+        same(saved(use.right), name);
+    }
+    // A source feature check may test this method, but cannot detach it
+    // or restore an arbitrary value obtained through another receiver.
+    const alpha = call => call?.type === "CallExpression" && !call.optional && !call.arguments.length &&
+      same(call.callee, "getClearAlpha");
+    const guarded = expr => expr?.type === "ConditionalExpression" && same(expr.test, "getClearAlpha") &&
+      alpha(expr.consequent) && expr.alternate.type === "Identifier" && expr.alternate.name === "undefined" &&
+      !binding(expr.alternate).local;
+    if (name === "getClearAlpha") return alpha(use) || use?.test === node && guarded(use);
+    if (use?.type !== "CallExpression" || use.callee !== node || use.optional ||
+        parents.get(use)?.type !== "ExpressionStatement") return false;
+    if (name === "clear" || name === "clearDepth") return use.arguments.length === 0;
+    if (name === "setViewport" || name === "setScissor")
+      return use.arguments.length === 4 && use.arguments.every(arg => inspectorDimension(arg));
+    if (use.arguments.length !== 1) return false;
+    const [value] = use.arguments, init = saved(value);
+    if (name === "setScissorTest") return value.type === "Literal" && typeof value.value === "boolean";
+    return value.type === "Literal" && Number.isFinite(value.value) || alpha(init) || guarded(init);
   }
   // Only the direct, source-verified registration consumes the library.
   // Detaching it, replacing a method or exposing the shadow map stays opaque.
@@ -3088,6 +3307,19 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
     }
     return false;
   })();
+  // r186 resolves init() with the renderer. A local Inspector callback that
+  // ignores that argument can consume the direct promise without publishing
+  // it. Keep the ordinary resource checks on captures and the callback body.
+  const inspectorInitThen = member => {
+    if (!consumerContract?.inspectorCompute || replacedPromiseAll || member.computed || member.optional ||
+        member.property.type !== "Identifier" || member.property.name !== "then") return false;
+    const init = member.object, method = init.callee, call = parents.get(member);
+    return init.type === "CallExpression" && !init.optional && init.arguments.length === 0 &&
+      method.type === "MemberExpression" && !method.optional && !method.computed &&
+      method.property.type === "Identifier" && method.property.name === "init" && isDirectWebGPURenderer(method.object) &&
+      call?.type === "CallExpression" && call.callee === member && !call.optional && call.arguments.length === 1 &&
+      parents.get(call)?.type === "ExpressionStatement" && isClosedGuiCallback(call.arguments[0], true);
+  };
   const isDiscardedInitPromiseAllArray = node => {
     if (replacedPromiseAll || node.type !== "ArrayExpression" || node.elements.length === 0) return false;
     if (!node.elements.every(element => element && element.type !== "SpreadElement" && closedInitPromise(element))) return false;
@@ -3193,12 +3425,17 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
         report(node, "unclosed-quad-mesh-constructor");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression" &&
           kind(node.callee.object) & RENDERER &&
-          !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)) && !isEffectsCall(node))
+          !staticPropertyNames(node.callee)?.every(name => admittedRendererMethod(node.callee.object, name)) &&
+          !isEffectsCall(node) && !inspectorInitThen(node.callee))
         report(node, "opaque-renderer-method");
       if (node.type === "CallExpression" && node.callee.type === "MemberExpression") {
         // A scene transition can skip its full-screen pass at either endpoint.
         // DirectRenderPipeline.render(scene, camera) stays in the scene shader.
         const receiver = kind(node.callee.object);
+        // An Inspector app can also compose a fullscreen quad with direct
+        // scene draws. Preserve the same display transform on both paths.
+        if (consumerContract?.inspectorCompute && receiver & QUAD_MESH && isQuadMeshInput(node, node.arguments[0], 0))
+          drawsPipeline = true;
         if (receiver & (RENDERER | PIPELINE) &&
             staticPropertyNames(node.callee)?.some(name => name === "render" || name === "renderAsync")) {
           if (receiver & PIPELINE && node.arguments.length === 0) drawsPipeline = true;
@@ -3355,7 +3592,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
       const names = staticPropertyNames(node);
       if (!names) report(node, "unresolved-resource-member");
       else if (inspectorCanvas && kind(node.object) & RENDERER && names.some(name => !inspectorCanvas.has(name)) &&
-          !inspectorLightUse(node) && !inspectorSizeQuery(node))
+          !inspectorLightUse(node) && !inspectorSizeQuery(node) && !inspectorTargetSelection(node) &&
+          !inspectorCanvasState(node) && !inspectorInitThen(node))
         report(node, "unsupported-inspector-renderer-member");
       else if (kind(node.object) & INSPECTOR_GROUP && !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node &&
           (names.every(name => name === "add" || name === "addColor" || name === "addFolder") ||
@@ -3366,7 +3604,8 @@ function analyzeRendererResourceEscapes(ast, offsets, consumerContract, classify
           inspectorCanvas && (name === "compute" || name === "compileAsync" || name === "setClearColor")) &&
           !(parents.get(node)?.type === "CallExpression" && parents.get(node).callee === node))
         report(node, "opaque-renderer-method");
-      else if (kind(node.object) & RENDERER && names.includes("setEffects") && recordWrite(node))
+      else if (kind(node.object) & RENDERER && (names.includes("setEffects") ||
+          inspectorCanvas && names.includes("init")) && recordWrite(node))
         report(node, "renderer-method-replacement");
       else if (drawHook && names.includes("info") && kind(node.object) & RENDERER &&
           !isDirectWebGPURenderer(node.object) && usesInfoField(node, renderInfo))

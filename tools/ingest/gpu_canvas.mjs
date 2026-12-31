@@ -23,12 +23,21 @@ export class GpuCanvasError extends Error {
   }
 }
 const fail = (code, message) => { throw new GpuCanvasError(code, message); };
-// Deferred WebGL draws in one animation callback can span browser turns.
+// Deferred draws in one animation callback can span browser turns.
 // Only the owned drawing buffer survives a turn. The last display request
 // acquires and presents a fresh canvas texture for the completed image.
 export class GpuCanvasFrame {
   pending = 0;
   present = null;
+  static capture(session) {
+    const frameToken = new GpuCanvasFrame();
+    // The borrow itself imports the current color into the session's owned
+    // image. Neither the token nor the callback keeps a swapchain texture.
+    frameToken.importCanvas = true;
+    try { session.withFramebufferTexture(() => {}, {frameToken}); }
+    finally { frameToken.importCanvas = false; }
+    return frameToken;
+  }
   flush() {
     const present = this.present;
     this.present = null;
@@ -186,7 +195,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   const display = displaySized && requestedBytes === undefined;
   const depthBytes = depthFormat === 'depth24plus-stencil8' ? 8 : depthFormat ? 4 : 0;
   const sampleBytes = sampleCount * (depthBytes + (sampleCount > 1 ? colorBytes : 0));
-  const fullBytes = sampleBytes + (preserveDrawingBuffer || frameHistory || directConversion ? colorBytes : 0);
+  const outputHistory = !!contextOwner && !frameHistory && sampleCount === 1;
+  const fullBytes = sampleBytes + (preserveDrawingBuffer || frameHistory || directConversion || outputHistory ? colorBytes : 0);
   const peakBytes = display ? 2 * Math.max(maxBytes, DISPLAY_CANVAS_PIXELS * fullBytes) : maxBytes;
   const fitsSurface = (pixels, cost) => cost <= maxBytes || display && pixels <= DISPLAY_CANVAS_PIXELS;
   // getCurrentTexture returns the same object until browser presentation or
@@ -247,7 +257,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   function allocatePreserved(allocation, w, h) {
     allocation.preserved = device.createTexture({size: [w, h], sampleCount: 1,
       format: canvasFormat, viewFormats: srgbView ? [format] : [],
-      usage: RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING, label: 'f3d-canvas-preserved'});
+      usage: RENDER_ATTACHMENT | COPY_SRC | TEXTURE_BINDING | (outputHistory ? COPY_DST : 0),
+      label: 'f3d-canvas-preserved'});
     allocation.preservedView = allocation.preserved.createView({format});
   }
   function resize(w, h) {
@@ -302,7 +313,8 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
     if (canvas.width !== width || canvas.height !== height)
       fail('SIZE_CHANGED', 'Canvas dimensions changed outside the target; call resize() first');
     if (!width || !height) return false;
-    const history = preserveDrawingBuffer || frameHistory && frameToken !== null || directConversion;
+    const nativeOutput = outputHistory && frameToken instanceof GpuCanvasFrame;
+    const history = nativeOutput || preserveDrawingBuffer || frameHistory && frameToken !== null || directConversion;
     let presentation, canvasTexture, views = null, historyToken = frameToken, borrowing = true;
     const checkBorrow = () => {
       if (!borrowing) fail('FRAME_EXPIRED', 'Canvas frame accessors are valid only inside their synchronous draw callback');
@@ -331,7 +343,14 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       checked(() => {
         if (!current.preserved) { allocatePreserved(current, width, height); current.bytes += extra; }
         const encoder = device.createCommandEncoder({label: 'f3d-canvas-initialize'});
-        const depth = current.depthView ? {view: current.depthView, depthLoadOp: 'clear',
+        if (nativeOutput && frameToken.importCanvas) {
+          encoder.copyTextureToTexture({texture: context.getCurrentTexture()}, {texture: current.preserved}, [width, height, 1]);
+          device.queue.submit([encoder.finish()]);
+          current.initialized = true; current.frameToken = historyToken;
+          return;
+        }
+        // Native output quads retain their own depth/stencil history.
+        const depth = !nativeOutput && current.depthView ? {view: current.depthView, depthLoadOp: 'clear',
           depthStoreOp: 'store', depthClearValue: 1,
           ...(depthFormat === 'depth24plus-stencil8'
             ? {stencilLoadOp: 'clear', stencilStoreOp: 'store', stencilClearValue: 0} : {})} : undefined;
@@ -411,7 +430,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
       // only the compositor conversion here, after source blending/quantization;
       // its owned drawing buffer and framebuffer copies remain unmodified.
       // Issued partial draws remain visible if a later source callback throws.
-      if (views && history && current?.preserved && !terminal) {
+      if (views && history && current?.preserved && !terminal && !(nativeOutput && frameToken.importCanvas)) {
         if (frameToken instanceof GpuCanvasFrame && frameToken.pending > 0) {
           const image = current;
           frameToken.present = () => {
@@ -427,8 +446,12 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
   function present(canvasTexture, historyToken) {
     checked(() => {
       const target = canvasTexture ?? context.getCurrentTexture(), encoder = device.createCommandEncoder({label: 'f3d-canvas-present'});
-      if (premultiplyPresentation || glHistoryRows) {
-        const label = premultiplyPresentation ? 'f3d-canvas-premultiply' : 'f3d-canvas-gl-rows';
+      // The native canvas exposes RENDER_ATTACHMENT | COPY_SRC. Use a
+      // same-format load and store of the already encoded color, keeping
+      // that observable configuration and avoiding a second sRGB transfer.
+      if (premultiplyPresentation || glHistoryRows || !(configuration.usage & COPY_DST)) {
+        const label = premultiplyPresentation ? 'f3d-canvas-premultiply' :
+          glHistoryRows ? 'f3d-canvas-gl-rows' : 'f3d-canvas-output';
         if (!presentationPipeline) {
           const module = device.createShaderModule({code: presentationShader(glHistoryRows, premultiplyPresentation), label});
           presentationPipeline = device.createRenderPipeline({label, layout: 'auto',
@@ -436,7 +459,7 @@ export function createGpuCanvasTarget(device, canvas, options = {}) {
             primitive: {topology: 'triangle-list'}});
         }
         current.presentationGroup ??= device.createBindGroup({layout: presentationPipeline.getBindGroupLayout(0),
-          entries: [{binding: 0, resource: current.preservedView}]});
+          entries: [{binding: 0, resource: srgbView ? current.preserved.createView({format: canvasFormat}) : current.preservedView}]});
         const pass = encoder.beginRenderPass({label, colorAttachments: [{
           view: target.createView({format: canvasFormat}), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0]}]});
         pass.setPipeline(presentationPipeline); pass.setBindGroup(0, current.presentationGroup); pass.draw(3); pass.end();

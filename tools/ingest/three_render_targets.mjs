@@ -1241,7 +1241,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
     entry.depthSetupSampler = next;
     return next.parameters;
   }
-  function ensure(entry) {
+  function ensure(entry, discardColor = false) {
     assertCurrent(entry);
     if (entry.resetColors) {
       replaceColors(entry, entry.shape, [...entry.resetColors]);
@@ -1282,6 +1282,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       initializeHistory(group);
     } else if (!entry.storage) {
       entry.storage = gpuTargets.createGpuRenderTarget(device, {width, height, format, colorFormats, depthFormat, sampleCount,
+        transientColor: !flipY && discardColor,
         maxBytes: pixels ? maxBytes + needed : maxBytes, generateMipmaps: cube || capturedMips ? false : generateMipmaps, mipLevelCount, ...mipOptions,
         sampleDepth: entry.shape.depthTexture !== null, copyDestination: true, cube, depthArray, ...depthOptions, ...(array ? {arrayLayers: layers} : volume ? {volumeDepth: layers} : {})});
       if (pixels) {
@@ -2053,14 +2054,15 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
       for (const entry of entries.values()) if (entry.sourceTextures || entry.storage) count++;
       return count;
     },
-    render(entry, callback, {mipLevel = 0, face = 0, generateMipmaps = false, generateColorMipmaps = null, resolveColor = captureResolvePolicy(entry, {mipLevel, face})} = {}) {
+    render(entry, callback, {mipLevel = 0, face = 0, generateMipmaps = false, generateColorMipmaps = null,
+      discardColor = false, resolveColor = captureResolvePolicy(entry, {mipLevel, face})} = {}) {
       assertCurrent(entry); inspectThreeRenderTargetMip(entry.shape, mipLevel, face);
       if (typeof resolveColor !== 'boolean') fail('OPTIONS', 'Color resolution requires a captured boolean');
       if (generateColorMipmaps !== null && (!Array.isArray(generateColorMipmaps) ||
           generateColorMipmaps.some(index => !Number.isSafeInteger(index) || index < 0 || index >= entry.shape.textures.length) ||
           new Set(generateColorMipmaps).size !== generateColorMipmaps.length))
         fail('MIP', 'MRT generation requires distinct captured color attachment indices');
-      ensure(entry);
+      ensure(entry, discardColor);
       const group = entry.historyGroup;
       const borrowed = group?.readBorrow;
       if (entry.busy || group?.busy && !borrowed || group?.frame) fail('REENTRANT', 'Cannot reenter a target submission');
@@ -2102,7 +2104,7 @@ export function createThreeRenderTargets(three, {getDevice, maxTargets = 256, ma
             assertCurrent(entry); return result;
           }
           finally { if (group) group.frame = null; }
-        }, {mipLevel, face});
+        }, {mipLevel, face, discardColor});
         // Finish the source render before filtering. Sampling and manual clear
         // do not infer generation from a later mutable public texture flag.
         if (entry.shape.cube && generateMipmaps && generateColorMipmaps === null) {

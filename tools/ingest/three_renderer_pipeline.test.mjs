@@ -73,6 +73,32 @@ function fixture(t, options = {}) {
   return {renderer, device, canvas, configurations, scene, camera, material, mesh};
 }
 
+test('native PassNode renders a parented mesh alone with the accepted world transform', async t => {
+  const {renderer, scene, mesh, material, camera, device} = fixture(t);
+  await renderer.init();
+  mesh.name = 'foreground';
+  mesh.position.x = .625;
+  scene.add(new T.Mesh(mesh.geometry, material));
+  const pass = N.pass(mesh, camera), pipeline = new T.RenderPipeline(renderer, pass.getTextureNode());
+  pass.name = 'isolated';
+  t.after(() => { pipeline.dispose(); pass.dispose(); });
+  for (const x of [.15625, -.25]) {
+    scene.position.x = x;
+    scene.updateMatrixWorld();
+    renderer._advanceAnimationFrame();
+    pipeline.render();
+    assert.equal(mesh.name, 'foreground');
+    assert.equal(mesh.parent, scene);
+    assert.equal(renderer.getRenderTarget(), null);
+  }
+  mesh.position.x = 99; scene.updateMatrixWorld();
+  await drain(renderer);
+  const draws = nativeDraws(device);
+  assert.deepEqual(draws.map(draw => shader(draw).includes('pipelineSceneColor')), [true, false, true, false]);
+  assert.ok(uniformWords(draws[0]).includes(.78125));
+  assert.ok(uniformWords(draws[2]).includes(.375));
+});
+
 function traaPipeline(t, f, Pipeline = T.RenderPipeline) {
   const pass = N.pass(f.scene, f.camera);
   pass.setMRT(N.mrt({output: N.output, velocity: N.velocity}));

@@ -199,6 +199,45 @@ test('fromScene submits six captured face matrices and preserves its temporary n
     'restoring the source Color must not clear over earlier cube faces');
 });
 
+test('a PMREM update between animation ticks leaves the next frame available to consume it', async t => {
+  const {renderer, device} = fixture(t), frames = [];
+  let next;
+  renderer.domElement.ownerDocument = {defaultView: {
+    requestAnimationFrame(callback) { next = callback; return 1; }, cancelAnimationFrame() { next = null; },
+  }};
+  await renderer.setAnimationLoop(time => frames.push(time));
+  const generator = new PMREMGenerator(renderer), scene = new THREE.Scene();
+  scene.background = new THREE.Color(.125, .25, .5);
+  const output = generator.fromScene(scene, 0, .1, 100, {size: 16}), box = generator._backgroundBox;
+  t.after(() => { generator.dispose(); output.dispose(); });
+  next(16);
+  await renderer.waitForGPU();
+  assert.deepEqual(frames, [16]);
+  scene.background.setRGB(.75, .625, .25);
+  generator.fromScene(scene, .1, .1, 100, {size: 16, renderTarget: output});
+  next(32);
+  assert.deepEqual(frames, [16, 32]);
+  assert.equal(generator._backgroundBox, box, 'a drained bake can reuse the source background');
+  await renderer.waitForGPU();
+  // A normal render to the very same PMREM target still blocks the next tick.
+  const ordinary = new THREE.Scene(), material = new THREE.NodeMaterial();
+  material.fragmentNode = N.vec4(1, 0, 0, 1);
+  ordinary.add(new THREE.Mesh(new THREE.PlaneGeometry(), material));
+  const camera = new THREE.PerspectiveCamera(); camera.position.z = 3;
+  renderer.setRenderTarget(output); renderer.render(ordinary, camera);
+  assert.ok(renderer._pending.some(request => request.scene === ordinary));
+  scene.background.setRGB(.5, .125, .25);
+  generator.fromScene(scene, 0, .1, 100, {size: 16, renderTarget: output});
+  assert.ok(generator._backgroundBox === box, 'the unrelated draw does not hold the background');
+  next(48);
+  assert.deepEqual(frames, [16, 32]);
+  await renderer.waitForGPU();
+  next(64);
+  assert.deepEqual(frames, [16, 32, 64]);
+  assert.deepEqual(fixedDraws(device).map(draw => Array.from(packet(draw).slice(16, 19))),
+    [[.125, .25, .5], [.75, .625, .25], [.5, .125, .25]]);
+});
+
 test('repeated fromScene captures keep private background colors and retire both boxes safely', async t => {
   const {renderer, device} = fixture(t); await renderer.init();
   const generator = new PMREMGenerator(renderer), scene = new THREE.Scene();

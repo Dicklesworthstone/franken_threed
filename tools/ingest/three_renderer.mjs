@@ -103,6 +103,7 @@ const PARAMETERS = new Set(['outputType', 'canvas', 'antialias', 'alpha', 'depth
 // yield: even LightProbeGrid's default 2x2x2 bake submits 84 render operations.
 // Keep a bounded FIFO; captured uniform/material bytes have separate limits.
 const MAX_PENDING = 1024;
+const discardsColor = frame => frame?.storeOp === 'discard' && frame.loadOp === 'clear';
 const NODE_PROGRAM_LIMITS = Object.freeze(['maxPrograms', 'maxNodes', 'maxShaderBytes', 'maxUniformBytes', 'maxAttributeBytes',
   'maxBindGroups']);
 // Only the retained PMREM helper's own conversion/filter meshes use the
@@ -378,17 +379,22 @@ class Animation {
       if (this.#tick !== tick || renderer._disposed) return;
       this._requestId = null;
       // Wait for accepted draws and image kernels to submit before admitting
-      // another user update. Compilation, readbacks and the passive node clock
-      // do not stall. A stopped loop cannot be revived by a stale completion.
+      // another user update. A PMREM bake triggered between frames is input
+      // to the next draw and remains ahead of it in the submission FIFO.
       if (!initial && this._animationLoop !== null && renderer._drain && renderer._pending.some(request =>
-        request.animationBarrier === true || !request.transfer && !request.readback)) {
+        request.animationBarrier === true || !request.transfer && !request.readback && !request.pmremBake)) {
         renderer._drain.then(schedule, schedule);
         return;
       }
       initial = false;
       schedule();
       renderer._advanceAnimationFrame(this.nodes, this.info);
-      if (this._animationLoop !== null) this._animationLoop(time, xrFrame);
+      if (this._animationLoop !== null) {
+        const previous = renderer._canvasOutputs;
+        renderer._canvasOutputs = null;
+        try { this._animationLoop(time, xrFrame); }
+        finally { renderer._canvasOutputs = previous; }
+      }
     };
     this.#tick = tick;
     tick();
@@ -403,6 +409,35 @@ class Animation {
     }
   }
   dispose() { this.stop(); }
+}
+
+// Cold pipeline preparation can cross a presentation boundary between the
+// main view and an inset. The FIFO awaits init before submitting, so queued
+// outputs can still share one image. A ready prefix is already on the canvas
+// and must be copied before leaving this synchronous animation callback.
+function trackCanvasOutput(renderer, request, deferred) {
+  if (renderer._canvasOutputs === undefined || request.destination !== renderer) return;
+  const {canvas, canvasSize, outputProfile} = request;
+  if (!request.sourceCanvasOutput) {
+    renderer._canvasOutputs?.delete(canvas);
+    return;
+  }
+  const outputs = renderer._canvasOutputs ??= new Map(), previous = outputs.get(canvas);
+  if (!deferred) request.issuedSession = renderer._session;
+  else if (previous && previous.outputProfile.key === outputProfile.key &&
+      previous.canvasSize[0] === canvasSize[0] && previous.canvasSize[1] === canvasSize[1]) {
+    if (previous.issuedSession) {
+      if (request.frame.scissor || request.frame.viewport)
+        request.canvasFrameToken = GpuCanvasFrame.capture(previous.issuedSession);
+    } else {
+      if (!previous.canvasFrameToken) {
+        previous.canvasFrameToken = new GpuCanvasFrame();
+        previous.canvasFrameToken.pending = 1;
+      }
+      request.canvasFrameToken = previous.canvasFrameToken;
+    }
+  }
+  outputs.set(canvas, request);
 }
 
 // A public async draw may submit several passes, throw after acceptance or
@@ -758,6 +793,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
   function createDispatcher(owner, destination = owner) {
     return (device, attachments, {signal}) => {
       const entries = new Map();
+      let depthClears;
       // The optional fixed draw table is visible to both shader stages.
       // Compatibility devices can expose storage to compute alone. Keep
       // source InstancedMesh draws independent of automatic draw grouping.
@@ -777,7 +813,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         },
         entry(scene) { return entries.get(scene) ?? null; },
         retire(scene) { const entry = entries.get(scene); if (entry) { entries.delete(scene); entry.bridge.dispose(); } },
-        render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, excludedObjects, sortState, onDrawCallbacks}, frame, framebuffer, depthbuffer, taaJitter = null, phase = 'all', temporalShadow = null) {
+        render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, excludedObjects, sortState, onDrawCallbacks, clearOnly, frameReversedZ}, frame, framebuffer, depthbuffer, taaJitter = null, phase = 'all', temporalShadow = null) {
           const entry = entries.get(scene);
           if (!entry) fail('PREPARE', 'Scene has not been prepared');
           entry.surfaceLight?.setFramePressure(temporalShadow?.roomPressure === true);
@@ -789,6 +825,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             if (frame.viewport) frame.viewport = reflect(frame.viewport);
             if (frame.scissor) frame.scissor = reflect(frame.scissor);
           }
+          // Studio can reverse depth for a fixed pass but a native node
+          // shader still uses source depth. An explicit clear was already
+          // submitted. If its first consumer changes convention, express
+          // the same accepted value at pass start, before viewport/scissor.
+          const trackDepth = destination === owner && owner._internalReversedZ && depthbuffer && phase !== 'transparent';
+          const clear = trackDepth && !clearOnly && depthClears?.get(depthbuffer);
+          if (clear && clear.reversed !== frameReversedZ && frame.depthLoadOp === 'load')
+            frame = {...frame, depthLoadOp: 'clear', clearDepth: clear.value};
           entry.bridge.render(camera, frame, {overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, excludedObjects, sortState, framebuffer, depthbuffer, onDrawCallbacks,
             rendererShadowMapEnabled: Boolean(backgroundState?.shadowMapEnabled ?? owner.shadowMap.enabled),
             ...(taaJitter ? {taaJitter} : {}), ...(phase && phase !== 'all' ? {phase} : {}),
@@ -804,6 +848,11 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               } : {}),
               isCompositedAlpha: temporalShadow.isCompositedAlpha === true,
             } : {})}, temporalShadow?.continueScene, temporalShadow);
+          if (trackDepth) {
+            if (!clearOnly) depthClears?.delete(depthbuffer);
+            else if (frame.depthLoadOp === 'clear')
+              (depthClears ??= new WeakMap()).set(depthbuffer, {reversed: frameReversedZ, value: frame.clearDepth});
+          }
           entry.lastDiagnostics = entry.bridge.diagnostics;
           // Split HDR phases share one private frame. The source submitted
           // both sets of primitives in the same render call.
@@ -1505,7 +1554,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           if (scene !== object) walkVisibleObjects(scene, collect);
           const target = this._renderTarget || this._outputRenderTarget;
           const programs = this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms,
-            three: THREE, renderer: this, snapshotSharedUniform});
+            three: THREE, renderer: this, snapshotSharedUniform, shareInstanceAttributes: true});
           const program = programs.compile(material, object, {scene, camera, lights,
             colorAttachmentCount: target?.textures.length ?? 1, lightingEnabled: this.lighting?.enabled !== false,
             // As in compileAsync, build the default transparent pass with the
@@ -1870,7 +1919,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             ...(resolvedDof ? {dof: resolvedDof} : {}),
             ...(resolvedVisualStaging === 'ground' ? {studioGround: true} : {}),
           }),
-          sourceOutput: extended || outputProfile?.sourceOutput === true,
+          sourceOutput: extended || outputProfile?.sourceTransform === true,
           output: {toneMapping: this._toneMapping(this._programFrame?.toneMapping ?? this.toneMapping),
             exposure: this._programFrame?.toneMappingExposure ?? this.toneMappingExposure}})
         : await createGpuCanvasRenderer(canvas, !webgl && resolvedVisualPreset.isParity
@@ -2053,7 +2102,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         const canvasColorSpace = this._drawingBufferColorSpace ?? 'srgb';
         const canvasKey = JSON.stringify([canvasColorSpace, this._drawingBufferVersion ?? 0]);
         return Object.freeze({space, canvasColorSpace, canvasKey,
-          transfer: space === THREE.LinearSRGBColorSpace ? 'linear' : 'srgb', matrix: null, sourceOutput: false,
+          transfer: space === THREE.LinearSRGBColorSpace ? 'linear' : 'srgb', matrix: null, sourceOutput: false, sourceTransform: false,
           key: JSON.stringify([space, canvasKey])});
       }
       const management = THREE.ColorManagement, workingColorSpace = this._workingColorSpace();
@@ -2085,6 +2134,10 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           matrix = Object.freeze(Array.from(elements));
         }
       } else if (!standard) fail('UNSUPPORTED', `Native output color space is not registered: ${space}`);
+      // An explicitly selected source transform owns the entire output curve.
+      // Automatic P3 presentation only changes the final primaries. It needs
+      // the same plain canvas view, while studio keeps its exposure and tone map.
+      const sourceTransform = !standard || !enabled || matrix !== null;
       const autoDisplayP3 = !resolvedVisualPreset.isParity &&
         resolvedVisualPreset.output.preferDisplayP3 === true &&
         Boolean(resolvedVisualPreset.output.outputColorMatrix) &&
@@ -2097,8 +2150,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       if (autoDisplayP3) {
         matrix = resolvedVisualPreset.output.outputColorMatrix;
       }
-      const sourceOutput = !standard || !enabled || matrix !== null;
-      return Object.freeze({space, workingColorSpace, canvasColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput,
+      const sourceOutput = sourceTransform || autoDisplayP3;
+      return Object.freeze({space, workingColorSpace, canvasColorSpace, transfer, matrix, sourceOutput, sourceTransform, sourceCanvasOutput,
         ...(this._shaderEncodedOutput ? {canvasKey: JSON.stringify([canvasColorSpace, this._drawingBufferVersion ?? 0])} : {}),
         key: JSON.stringify([space, workingColorSpace, canvasColorSpace, transfer, matrix, sourceOutput, sourceCanvasOutput])});
     }
@@ -2987,7 +3040,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       let backgroundState = !this._shaderEncodedOutput || passCameraRequired ? captureThreeBackground(THREE, sceneLifecycle?.backgroundScene ?? scene) : undefined;
       if (passCameraRequired) backgroundState = Object.freeze({background: null, ...backgroundState, shadowMapEnabled: this.shadowMap.enabled});
       if (!clearOnly && !passCameraRequired) backgroundState = lightProfile(this, scene, camera, destination, mrt, backgroundState);
-      const pmremScope = this._shaderEncodedOutput && PMREM_CAPTURES.get(this), pmrem = pmremScope?.generator;
+      const capture = PMREM_CAPTURES.get(this);
+      const pmremScope = this._shaderEncodedOutput && capture, pmrem = pmremScope?.generator;
       const pmremDraw = pmrem && pmrem._lodMeshes.includes(scene) &&
         [pmrem._cubemapMaterial, pmrem._equirectMaterial, pmrem._ggxMaterial, pmrem._blurMaterial].includes(scene.material);
       const pmremScene = pmremScope?.scene && (scene === pmremScope.scene || scene === pmrem._backgroundBox);
@@ -3036,6 +3090,14 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
       const nodeCaptureDeferred = native && !this._initialized;
       const request = {frame, nativeRenderDepth, depthClearValue, stencilClearValue,
         resolveColor: !(this._shaderEncodedOutput && clearOnly && destination.shape?.sampleCount > 1)};
+      // A returned PMREM target is also a legal application draw destination.
+      // Classify only the helper's own operations while it holds the target.
+      if (!this._shaderEncodedOutput && capture && target &&
+          (target === capture.target || target === capture.generator._pingPongRenderTarget)) {
+        request.pmremBake = capture.scene
+          ? !!clearOnly || scene === capture.scene || scene === capture.generator._backgroundBox
+          : capture.generator._lodMeshes.includes(scene);
+      }
       // Queued poses and pass snapshots can be fresh objects even when
       // the source scene and camera still share the same visual history.
       if (destination === this && !resolvedVisualPreset.isParity) {
@@ -3750,7 +3812,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             ? () => { sceneLifecycle.uploadFailed = true; } : null,
           info: this.info,
           getPrograms: () => this._nodeProgramSupport ??= createThreeNodePrograms({maxPrograms: maxBindings, ...nodePrograms,
-            three: THREE, renderer: this, snapshotSharedUniform}),
+            three: THREE, renderer: this, snapshotSharedUniform, shareInstanceAttributes: true}),
           getTextures: () => this._getSampledTextureInputs(), getStorage: () => this._getStorageInputs(), destination: target,
           withFramebufferCopies: (record, run) => {
             const previous = this._nodeFramebufferCopyRecorder;
@@ -3907,7 +3969,9 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         if (request.snapshot?.preparation?.()) return this._defer(request);
         if (request.materialFrame?.shadowFrame?.preparation()) return this._defer(request);
         if (captured?.textureOwner?.preparation(captured.textureUses)) return this._defer(request);
-        this._submit(request); request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
+        this._submit(request);
+        trackCanvasOutput(this, request, false);
+        request.materialFrame?.instanceFrame?.publishLod(); request.materialFrame?.shadowFrame?.publish(); this._releaseRequest(request);
       }
       catch (error) {
         if (isPrepareBoundary(error) || (error?.code === 'THREE_SCENE_MATERIAL' && !entry.clipping && needsClipping(scene, request.overrideMaterial, request.nodeFrame, request.materialFrame, request.hiddenObjects)))
@@ -4138,7 +4202,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             if (this._governorQueries && this._hdr && !frame.timestamp && !clearOnly && !materialFrame?.shadowOnly)
               governorSample = this._beginGovernorSample();
             this._session.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, sortState,
-              frameReversedZ,
+              frameReversedZ, clearOnly,
               ...(forwardStudio ? {automaticTone: programFrame?.toneMapping === THREE.NoToneMapping} : {}),
               renderScale: this._renderScale ?? resolvedRenderScale,
               ...(this._governor?.enabled ? {governorKnobs: this._governor.knobs} : {}),
@@ -4172,7 +4236,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
             } : undefined;
             this._targets.render(destination, (attachments, framebuffer, depthbuffer) => destination._dispatcher.render({scene, camera, overrideMaterial, matricesUpdated, nodeFrame, backgroundState, materialFrame, excludedObjects: hiddenObjects, sortState, onDrawCallbacks}, {...targetFrame, ...attachments}, framebuffer, depthbuffer),
               {mipLevel, face, generateMipmaps: generateCubeMipmaps, generateColorMipmaps: colorMipmaps,
-                resolveColor});
+                resolveColor, discardColor: discardsColor(targetFrame)});
             // Pinned Renderer tracks this per target, including color-only
             // manual clears; selecting another mip does not reset the flag.
             if (!this._shaderEncodedOutput && sourceDepth && (!destination.shape.sharedDepth || !clearOnly))
@@ -4489,6 +4553,8 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
         }
         this._countWebGLRender(request.programFrame, request.materialFrame?.instanceFrame?.primitives);
       }
+      if (request.framebufferCopy) this._canvasOutputs?.clear();
+      trackCanvasOutput(this, request, true);
       if (request.destination === this && request.canvasFrameToken) request.canvasFrameToken.pending++;
       this._pending.push(request);
       request.materialFrame?.instanceFrame?.publishLod();
@@ -4804,7 +4870,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
           const prepare = async () => {
           captured?.installAttributes?.();
           if (destination !== this) {
-            this._targets.ensure(destination);
+            this._targets.ensure(destination, discardsColor(request?.frame));
             if (!destination._dispatcher) createDispatcher(this, destination)(this._device,
               {...destination.storage.rendererOptions, depthFormat: destination.shape.depthAttachment ? destination.shape.depthFormat : null},
               {signal: (destination.dispatchLifetime ??= new AbortController()).signal});
@@ -4854,7 +4920,7 @@ function createRendererClass(THREE, classOptions, {webgl = false} = {}) {
               await this._session.prepare(changeOutput ? {
                 outputColorSpace: outputProfile.transfer,
                 outputColorMatrix: outputProfile.matrix ?? undefined,
-                sourceOutput: this._preferredFormat === 'rgba16float' || outputProfile.sourceOutput,
+                sourceOutput: this._preferredFormat === 'rgba16float' || outputProfile.sourceTransform,
               } : undefined);
               this._outputProfileKey = outputProfile?.key ?? null;
               this._canvases.save();
@@ -5591,6 +5657,14 @@ export function createWebGLRendererClass(THREE, classOptions = {}) {
 export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
   const nativeGenerator = renderer => {
     const generator = new THREE.PMREMGenerator(renderer), source = THREE.PMREMGenerator.prototype;
+    const capture = (method, args, target, scene) => {
+      const previous = PMREM_CAPTURES.get(renderer);
+      PMREM_CAPTURES.set(renderer, {generator, target, scene});
+      try { return source[method].apply(generator, args); }
+      finally {
+        if (previous) PMREM_CAPTURES.set(renderer, previous); else PMREM_CAPTURES.delete(renderer);
+      }
+    };
     const releaseWhenReady = release => {
       const retire = () => {
         if (renderer._gpuWaiters > 0) (renderer._pmremIdleReleases ??= []).push(release);
@@ -5638,9 +5712,10 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
       _dispose: {configurable: true, writable: true, value() { retire('_dispose', false); }},
       dispose: {configurable: true, writable: true, value() { retire('dispose', true); }},
       _sceneToCubeUV: {configurable: true, writable: true, value(...args) {
-        // WebGL-authored faces already snapshot each background color, so keep
-        // r186's box across bakes. Native node draws still use the live material.
-        if (!renderer._shaderEncodedOutput && generator._backgroundBox) {
+        // Only outstanding native node draws can still read the live color.
+        // Reuse r186's box once submitted, including its object and UUID history.
+        if (!renderer._shaderEncodedOutput && generator._backgroundBox &&
+            renderer._pending.some(request => request.scene === generator._backgroundBox)) {
           const previous = generator._backgroundBox; generator._backgroundBox = null;
           releaseWhenReady(() => { retireRoot(previous); previous.geometry.dispose(); previous.material.dispose(); });
         }
@@ -5654,14 +5729,7 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
           finally { renderer.setClearDepth(depth); renderer.setRenderTarget(target, face, mip); }
         }
         if (renderer._shaderEncodedOutput) return source._sceneToCubeUV.apply(generator, args);
-        // Identify only the generator's own solid background draw, including
-        // its first lazy construction inside the pinned helper.
-        const previous = PMREM_CAPTURES.get(renderer);
-        PMREM_CAPTURES.set(renderer, {generator});
-        try { return source._sceneToCubeUV.apply(generator, args); }
-        finally {
-          if (previous) PMREM_CAPTURES.set(renderer, previous); else PMREM_CAPTURES.delete(renderer);
-        }
+        return capture('_sceneToCubeUV', args, args[3], args[0]);
       }},
     });
     if (renderer._shaderEncodedOutput) {
@@ -5670,6 +5738,12 @@ export function createPMREMGeneratorClass(THREE, {exactBackend = null} = {}) {
       generator._compileMaterial = material => source._compileMaterial.call({
         _renderer: {compile: object => renderer._compilePMREM(object)},
       }, material);
+    } else {
+      for (const method of ['_textureToCubeUV', '_blur', '_applyPMREM']) {
+        Object.defineProperty(generator, method, {configurable: true, writable: true, value(...args) {
+          return capture(method, args, method === '_textureToCubeUV' ? args[1] : args[0]);
+        }});
+      }
     }
     return generator;
   };

@@ -289,7 +289,15 @@ export function hasThreeNativeTexture(material, matches, three) {
   return false;
 }
 
-export function createThreeNodePrograms({three, renderer, snapshotSharedUniform, maxPrograms = 4096, maxNodes = 8192,
+// Only the original frozen API consumes a replay context synchronously.
+// A wrapper may retain it, and a rebuilt effect keys its replacement by it.
+const effectRebuildsByOwner = new WeakMap();
+export function canReuseThreeBundleContext(programs, context) {
+  return effectRebuildsByOwner.get(programs)?.has(context) === false;
+}
+
+export function createThreeNodePrograms({three, renderer, snapshotSharedUniform, shareInstanceAttributes = false,
+  maxPrograms = 4096, maxNodes = 8192,
   maxShaderBytes = 16 * 1024 * 1024, maxUniformBytes = 256 * 1024, maxAttributeBytes = 64 * 1024 * 1024, maxBindGroups = 4} = {}) {
   if (three?.REVISION !== '186' || typeof three.WGSLNodeBuilder !== 'function' ||
       typeof renderer?._nodes?.nodeFrame?.updateNode !== 'function')
@@ -603,7 +611,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       return;
     }
     if ([Float32Array, Int32Array, Uint32Array, Int8Array, Uint8Array, Int16Array, Uint16Array].includes(node.value?.constructor)) return;
-    const inputs = object?.isInstancedMesh ? [object.instanceMatrix, object.instanceColor].filter(Boolean) : [];
+    const inputs = object?.isInstancedMesh ? [object.instanceMatrix, object.instanceColor] : [];
     const value = node.value;
     // Raw arrays receive a private owner from BufferAttributeNode. Instance.js
     // also constructs separate color/interleaved owners from admitted CPU
@@ -618,7 +626,14 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       (value instanceof three.InstancedBufferAttribute || value instanceof three.InstancedInterleavedBuffer) &&
       inputs.some(input => input instanceof three.InstancedBufferAttribute && !input.isStorageInstancedBufferAttribute &&
         value.array === input.array);
-    if (derivedInstance) return false;
+    // Instance.js caches the interleaved matrix and RGB attributes by public
+    // owner across shadow and camera programs. Capture each derived owner's
+    // versions and ranges through the scene uploader. Two wrappers over the
+    // same array still have independent histories. Standalone captures keep
+    // their own packets when there is no scene uploader.
+    if (derivedInstance) return shareInstanceAttributes && (value instanceof three.InstancedInterleavedBuffer
+      ? node.attribute === null || node.attribute?.data === value
+      : node.attribute === value && value.itemSize === 3 && value.array === inputs[1]?.array);
     // Public BufferAttributeNode inputs retain their original upload owner.
     // The scene's geometry capture already shares version/range history with
     // ordinary attributes and other render objects; a private generated copy
@@ -1169,6 +1184,10 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Sampled draws sharing a material can initially select different source
     // keys. When their keys converge, both reuse the same NodeBuilderState.
     if (context.sampledFromFixed?.get(material) || sampledBuiltin(material, context)) return true;
+    // Ordinary normal visualization converts once per RenderObject key.
+    // Distinct meshes with matching layouts still bind their own streams.
+    if (context.sourceRenderContext !== undefined && Object.getPrototypeOf(material) === three.MeshNormalMaterial.prototype &&
+        Object.getPrototypeOf(object) === three.Mesh.prototype) return true;
     // Untextured LineSegments (including light helpers) also share a
     // conversion when the scene has no sampled texture history.
     if (context.sourceRenderContext !== undefined && Object.getPrototypeOf(material) === three.LineBasicMaterial.prototype &&
@@ -2546,7 +2565,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     a.normalized, a.gpuType, vertexArrayName(name, a),
     a.isInterleavedBufferAttribute, a.data?.array?.constructor.name, a.data?.stride, a.offset,
     a.isInstancedBufferAttribute === true, a.data?.isInstancedInterleavedBuffer === true]);
-  function keyOf(material, object, {camera, scene, sceneEnvironment, colorAttachmentCount = renderer.getRenderTarget?.()?.textures.length ?? 1, lightsNode = null, lightingEnabled = renderer.lighting?.enabled !== false} = {}, lights = [], environment = null, instanceSignature = null, skinSignature = null, morphSignature = null, fogKey = null, clippingKey = '0/0', filtering = null, side = material.side, version = material.version, rendererContextSignature = inspectRendererContext(), attributeLayout = geometryAttributeLayout(object.geometry)) {
+  function keyOf(material, object, {camera, scene, sceneEnvironment, sourceRenderContext,
+    colorAttachmentCount = renderer.getRenderTarget?.()?.textures.length ?? 1,
+    lightsNode = null, lightingEnabled = renderer.lighting?.enabled !== false} = {},
+    lights = [], environment = null, instanceSignature = null, skinSignature = null, morphSignature = null,
+    fogKey = null, clippingKey = '0/0', filtering = null, side = material.side, version = material.version,
+    rendererContextSignature = inspectRendererContext(), attributeLayout = geometryAttributeLayout(object.geometry)) {
     // Match the source's graph cache key. Uniform values never participate.
     // Object/material references remain separate cache dimensions, preserving
     // builder nodes which close over a particular source object.
@@ -2577,7 +2601,11 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       instanceSignature, inspectThreeNativeBatch(three, object, fail), skinSignature, morphSignature, fogKey, materialMapSignature(material, filtering),
       resolve ? sourceId(shared.renderPipeline) : inspectThreePipelineContext(three, renderer, material, object, effects),
       rendererContextSignature,
-      inspectThreeMRT(three, renderer, material)?.key ?? null, environmentGraphKey(material, {scene, sceneEnvironment}),
+      // RenderContexts already keys the MRT node and attachment layout.
+      // Output names select locations at construction. Switching to a
+      // compatible unnamed readback target retains those same locations.
+      sourceRenderContext ?? (inspectThreeMRT(three, renderer, material)?.key ?? null),
+      environmentGraphKey(material, {scene, sceneEnvironment}),
       basicEnvironmentSignature(material, environment),
       environment ? [environment.id, environment.mapping, environment.isRenderTargetTexture === true,
         environment.isPMREMTexture === true, materialEnvironment(material, environment)] : null,
@@ -3444,6 +3472,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
         uniformSignature(previous.uniformNodes, previous.builder, object, previous.skinUniforms) === previous.uniformSignature &&
         attributeSignature(previous.attributeNodes, object) === previous.attributeSignature) {
       updateThreeNodeClipping(previous.builder.clippingContext, context);
+      // Bind capture validation to this draw's actual attachments, including
+      // their order and names, before running effectful node updates.
+      previousState.mrtSignature = mrtKey;
       if (key.resolve) previousState.pipelineSignature = pipelineSignature;
       if (version !== preparedMaterial.version) {
         previous.key = normalizeGraph ? keyOf(preparedMaterial, object, context, lights, environment,
@@ -3995,6 +4026,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       sampledBindings: textureIndex, hasStorageBuffer, sceneKey, lightingEnabled: context.lightingEnabled,
       sharedBuilder, sharedDynamic: construction?.dynamic, sharedClippingKey: construction?.clippingKey,
       plainLitGraph, preparedPrototype,
+      // Only re-recording can add object inputs to a bundle's node graph.
+      hasObjectInputs: instanceSignature !== null || batchSignature !== null ||
+        skinSignature !== null || morphSignature !== null,
       topologyChanged: previousState?.plainLitGraph && previous.sharedBuilder === sharedBuilder &&
         previous.descriptor.wireframe !== descriptor.wireframe,
       environment, materialEnvironment: materialEnvironment(preparedMaterial, environment), environmentGraph: environmentGraphKey(preparedMaterial, context),
@@ -4392,6 +4426,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
   }
   function checkMaterialMaps(state) {
     const filtering = state.materialVersion === state.material.version ? state.textureFiltering : null;
+    // The version read above is observable. The private empty selection has
+    // no map slots or normal mode to inspect, even after a version change.
+    if (state.mapChannels === emptyMapChannels) return;
     if (materialMapSignature(state.material, filtering, null, state.mapChannels) !== state.materialMapSignature) {
       if (state.mapChannels) for (const key of state.mapChannels.keys()) requireSelectedMap(state.material, key);
       fail('CHANGED', 'Native material map slots, layout, normal mode or aliases changed; compile the graph again');
@@ -4772,6 +4809,16 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       install() { generated?.install(); wireframe.install(); }});
   }
   const replayingBundle = (record, context) => context.bundleWarm === true && !!record?.packet && !record.fog;
+  function checkBindingInputs(state, context, recordedLit, updated) {
+    if (!recordedLit) checkPMREM(state);
+    // Reject stale storage before observable updates. The actual readStorage
+    // after updates also validates changes made by the callbacks themselves.
+    if (!updated && state.storageNodes.length) readStorage(state);
+    if (state.uniformNodes.length) checkUniformBuffers(state, updated);
+    // Disposal or a first selection after updateBefore can change which
+    // attributes are generated, independently of the compiled node list.
+    if (state.generated || state.attributeNodes.length) checkAttributes(state, context);
+  }
   function checkCapture(state, context, replay) {
     if (state.sharedAttributes.length && typeof context.captureGeometry !== 'function')
       fail('ATTRIBUTE', 'Native public attribute inputs require the shared source geometry capture owner');
@@ -4791,17 +4838,12 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
     // Catch stale signedness, aliases and newly sampled integer reads before
     // observable callbacks. Live material references are read without updates;
     // readTextures also revalidates mutations made by the actual node updates.
-    if (state.integerTextures || state.storageTextures || state.textureNodes.some(node =>
+    if (state.integerTextures || state.storageTextures || state.textureNodes.length && state.textureNodes.some(node =>
       node.isStorageTextureNode || integerTextureType(textureValue(node, state.textureReferences))))
       readTextures(state, true);
     checkLights(state, recordedLit ? null : undefined, recordedLit);
-    checkObjectInputs(state, object, replay);
-    checkPMREM(state);
-    // Reject a stale or newly atomic schema before observable NodeFrame updates;
-    // readStorage below also catches mutations performed by those updates.
-    if (state.storageNodes.length) readStorage(state);
-    checkUniformBuffers(state);
-    checkAttributes(state, context);
+    if (!replay || state.hasObjectInputs) checkObjectInputs(state, object, replay);
+    checkBindingInputs(state, context, recordedLit, false);
     return object;
   }
   function runBefore(state, replay, context) {
@@ -4941,7 +4983,7 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       selectGeometryAttributes(state);
       if (retained) { if (state.sharedAttributes.length) context.validateAttributeOwners?.(state.sharedAttributes); }
       else {
-        checkAttributes(state, context);
+        if (state.generated || state.attributeNodes.length) checkAttributes(state, context);
         if (!replay && !(context.livePrimitive && state.plainLitGraph)) checkWireframe(state);
       }
       // Match Renderer._renderObjectDirect: source geometry uploads occur after
@@ -4966,11 +5008,9 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       updateNodes(state);
       acceptRendererContext(state, replay);
       if (!retained) {
-        checkObjectInputs(state, object, replay);
+        if (!replay || state.hasObjectInputs) checkObjectInputs(state, object, replay);
         checkLights(state, recordedLit ? null : undefined, recordedLit);
-        checkPMREM(state);
-        checkUniformBuffers(state, true);
-        checkAttributes(state, context);
+        checkBindingInputs(state, context, recordedLit, true);
         checkPipelineContext(state, object, replay, context);
         if (!replay) checkFog(state, context);
         if (!recordedLit) {
@@ -5087,5 +5127,6 @@ export function createThreeNodePrograms({three, renderer, snapshotSharedUniform,
       for (const record of fogResourceRecords) releaseFogResources(record);
       generatedAttributes.dispose(); wireframes.dispose(); effects.dispose(); },
     get diagnostics() { return Object.freeze({programs: entries.size, shaderBytes, maxPrograms, maxShaderBytes}); }});
+  effectRebuildsByOwner.set(api, rebuiltEffectContexts);
   return api;
 }

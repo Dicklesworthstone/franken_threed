@@ -76,6 +76,13 @@ const NURBS_CURVE = 'sha256:bef2607618a7778455e71a1f0bd206951c382d313e2e245808cc
 const FBX_LOADER = 'sha256:7fb8586158a2cf98477b2ee40a82ebec10a81040c70369bb177043375c355322';
 const EXR_LOADER = 'sha256:1355b32a2ee1226bffd0f96558f3d21e300832813ab70d51ec971025ebc34d5d';
 const BUFFER_GEOMETRY_UTILS = 'sha256:9fb63427ce6641fa14fd0baff9cc4d1b5f9c3d85fd084bf2e90e803c44ec1797';
+const GEOMETRY_UTILS = 'sha256:649f315d948f16bf32f43b86b3d96f05c9ffe36304ca6c94cf45ea35084d9864';
+const LINE_SEGMENTS_GEOMETRY = 'sha256:471f0a954a0c9c59d3d151392f424142a9164a722802f63b371971378a84a1b1';
+const LINE_GEOMETRY = 'sha256:b7ec6b0011e3b09dc72e17cfd8e8945295cb2bc8c8aa9aa19e47119680bdad7e';
+const LINE_SEGMENTS2 = 'sha256:b9f84e92c97c23ebd6b9fe216b5a1946a2d4f965ef817a459afa7f38c25ca6d2';
+const LINE2 = 'sha256:3169cb8dc3d5db876f59907851dfd5e50235585d7b4b8ff127823f9a54f7a56b';
+const WIREFRAME_GEOMETRY = 'sha256:b540ca152b38de6197849e9cc51a669f93b3ae4822c6030c589e9914320ced50';
+const WIREFRAME = 'sha256:ae2ac3aaaa7cc00e68075e21a34663cee9ea84231eec84edb2021ceb1d438061';
 const EDGE_SPLIT_MODIFIER = 'sha256:d0a1fbdf5e3bb63e585d51a0867290ef4dc4a1118747b6790c5d2b16d48ff518';
 const TEAPOT_GEOMETRY = 'sha256:05dfda4e24db0b48a3cc9c10b54c37ca4017921bd123175b0e57d72403227cd1';
 const PCD_LOADER = 'sha256:776232b808ba62d660cbbd78b5661c8418d26479a1cdf58d66f465e21e594a1b';
@@ -110,6 +117,9 @@ const INSPECTOR_TREE = 'f4dbb2ca75896988c04db1076d07e685693be177ad3c43e387e5a39a
 // HDR decoder uses its own 2D canvas. Neither owns the application canvas.
 const WEBGPU_CAPABILITY = 'sha256:cdf50407d9fa4ce1af66fd380b030069262ee896eee64dde233bd22339556b5a';
 const IMPROVED_NOISE = 'sha256:d3821241e25bf0c8bfc13cec941924573bbaaf8f599a4fa07d60664b97832b39';
+const TERRAIN_GENERATOR = 'sha256:4d07eb4b8cbe5034a9b2ae9bdb7f2c4e30fec226f126f56513f15533f766079f';
+const FOREST_GENERATOR = 'sha256:5c24c04b5ad2f99aec89a2ed98a200bd5662668f7d2ad7e0c7636323e3923ca4';
+const TREE_GENERATOR = 'sha256:489e54ec07b870e3902c922e603e153298c85c7d178ac52bb25cc9417c5d7b52';
 const SIMPLEX_NOISE = 'sha256:4b1455617135e6b477de76244de07547d95570643379b72f4758e50161b06072';
 // FlakesTexture draws a normal map into its own 2D canvas.
 const FLAKES_TEXTURE = 'sha256:2bb492f2239267428e872940a73b3d548540542762b7a7b423a6c9ffef5b0177';
@@ -151,6 +161,7 @@ const SOBEL_OPERATOR_NODE = 'sha256:3c054b18ae0ed8839776c31290220fb836fab84b1c9a
 const RADIAL_BLUR = 'sha256:119ca9cc1522349087fb35e44bcfbbe97fcc37cfb5d8449255d7538c2e834b6f';
 const HASH_BLUR = 'sha256:864086dd94d5af61095a2d9b72ea716033b7dd247db43530bdecc548c436ff92';
 const SKY_MESH = 'sha256:453215002329fa8a84920045898fcb7c274795992eb6fba43576f41cfacd8585';
+const WATER_MESH = 'sha256:e2f5d0a50ac00b1c1817ea68ea43697cfb168ce30bbb9e4cc4a2b44fca23c92b';
 const WATER_2_MESH = 'sha256:c42decb79f2a73d8cd4e2c629db109f9837e5ad2d28d4ef1b5afd9998ea5e849';
 const SOFT_PARTICLES = 'sha256:e79cc1a2ac697217c8ed9fbb4983fed012fb63848f96fb5fca0869676ee65eb3';
 const RAYMARCHING = 'sha256:712adf6f0a9a51b25ed142b3ca06cc9850fa971325e0c1c3708bfb555f320755';
@@ -182,8 +193,8 @@ const INSPECTOR_ADDONS = new Map([
   [TWEEN, []],
   // Retained effects must use the application's WebGPU and TSL instances.
   ...[BLOOM_NODE, GAUSSIAN_BLUR_NODE, FXAA_NODE, SMAA_NODE, CHROMATIC_ABERRATION_NODE, SOBEL_OPERATOR_NODE,
-    SKY_MESH, WATER_2_MESH, OUTLINE_NODE, PIXELATION_PASS_NODE, AFTER_IMAGE_NODE, SSAA_PASS_NODE, DOT_SCREEN_NODE, RGB_SHIFT_NODE,
-    TRANSITION_NODE, SSGI_NODE, LUT_3D_NODE, SSS_NODE, GODRAYS_NODE, BILATERAL_BLUR_NODE, RETRO_PASS_NODE,
+    SKY_MESH, WATER_MESH, WATER_2_MESH, OUTLINE_NODE, PIXELATION_PASS_NODE, AFTER_IMAGE_NODE, SSAA_PASS_NODE, DOT_SCREEN_NODE,
+    RGB_SHIFT_NODE, TRANSITION_NODE, SSGI_NODE, LUT_3D_NODE, SSS_NODE, GODRAYS_NODE, BILATERAL_BLUR_NODE, RETRO_PASS_NODE,
     GTAO_NODE, LENSFLARE_NODE]
     .map(hash => [hash, nodeImports]),
   [BAYER, [threeImport, ['three/tsl', TSL]]],
@@ -201,7 +212,16 @@ const INSPECTOR_ADDONS = new Map([
     SHAPE, R_NOISE, SPECULAR_HELPERS, RAYMARCHING]
     .map(hash => [hash, [['three/tsl', TSL]]]),
   [FFLATE, []],
-  ...[ORBIT, IMPROVED_NOISE, TEAPOT_GEOMETRY, ROUNDED_BOX_GEOMETRY, BUFFER_GEOMETRY_UTILS, ULTRA_HDR_LOADER, HDR_LOADER,
+  [TERRAIN_GENERATOR, [threeImport, ...nodeImports, ['../math/ImprovedNoise.js', IMPROVED_NOISE]]],
+  [FOREST_GENERATOR, [threeImport, ...nodeImports, ['../math/ImprovedNoise.js', IMPROVED_NOISE],
+    ['../utils/BufferGeometryUtils.js', BUFFER_GEOMETRY_UTILS]]],
+  [TREE_GENERATOR, [threeImport, ...nodeImports]],
+  // LineSegments2.onBeforeRender reads the renderer viewport for raycasting.
+  [LINE_GEOMETRY, [['./LineSegmentsGeometry.js', LINE_SEGMENTS_GEOMETRY]]],
+  [LINE_SEGMENTS2, [['three/webgpu', WEBGPU], ['../LineSegmentsGeometry.js', LINE_SEGMENTS_GEOMETRY]]],
+  [LINE2, [['three/webgpu', WEBGPU], ['./LineSegments2.js', LINE_SEGMENTS2], ['../LineGeometry.js', LINE_GEOMETRY]]],
+  ...[ORBIT, FIRST_PERSON, IMPROVED_NOISE, TEAPOT_GEOMETRY, ROUNDED_BOX_GEOMETRY, BUFFER_GEOMETRY_UTILS,
+    ULTRA_HDR_LOADER, HDR_LOADER,
     pinnedLoaderContentHash('PLYLoader'), pinnedLoaderContentHash('IESLoader'), pinnedLoaderContentHash('OBJLoader'),
     pinnedLoaderContentHash('LUTCubeLoader'), pinnedLoaderContentHash('LUT3dlLoader'), pinnedLoaderContentHash('LUTImageLoader'),
     pinnedLoaderContentHash('DRACOLoader'), NURBS_UTILS, ROOM_ENVIRONMENT, SKELETON_UTILS, SUN_LIGHT_SHADOW]
@@ -283,6 +303,8 @@ export function inspectorRendererContract(graph) {
     for (const binding of edge.imported_bindings) {
       if (hash === WEBGPU && binding.type === 'namespace') webgpuNamespaces.add(binding.local);
       if (hash === TSL && binding.imported === 'vec3') tslVec3.add(binding.local);
+      if (hash === TSL && ['texture', 'mrt', 'output', 'normalWorld'].includes(binding.imported))
+        contract.bindings.set(binding.local, 'tsl-' + binding.imported);
     }
     const name = hash === SUN_LIGHT ? 'SunLight' : hash === SUN_LIGHT_NODE ? 'SunLightNode' : null;
     if (name) for (const binding of edge.imported_bindings)
@@ -315,6 +337,10 @@ const PURE_ADDON_SOURCES = new Map([
   [EXR_LOADER, {name: 'EXRLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE}}],
   [FBX_LOADER, {name: 'FBXLoader', deps: {three: 'base', '../libs/fflate.module.js': FFLATE, '../curves/NURBSCurve.js': NURBS_CURVE}}],
   [BUFFER_GEOMETRY_UTILS, {name: 'BufferGeometryUtils', maxImports: 1}],
+  [GEOMETRY_UTILS, {name: 'GeometryUtils', deps: {three: 'base'}}],
+  [LINE_SEGMENTS_GEOMETRY, {name: 'LineSegmentsGeometry', deps: {three: 'base'}}],
+  [WIREFRAME_GEOMETRY, {name: 'WireframeGeometry2', deps: {three: 'base', './LineSegmentsGeometry.js': LINE_SEGMENTS_GEOMETRY}}],
+  [WIREFRAME, {name: 'Wireframe', deps: {'three/webgpu': 'base', '../LineSegmentsGeometry.js': LINE_SEGMENTS_GEOMETRY}}],
   [EDGE_SPLIT_MODIFIER, {name: 'EdgeSplitModifier', deps: {three: 'base', '../utils/BufferGeometryUtils.js': BUFFER_GEOMETRY_UTILS}}],
   [TEAPOT_GEOMETRY, {name: 'TeapotGeometry', maxImports: 1}],
   [PCD_LOADER, {name: 'PCDLoader', maxImports: 1}],
@@ -339,9 +365,9 @@ const PURE_ADDON_SOURCES = new Map([
   [CSS3D_RENDERER, {name: 'CSS3DRenderer', maxImports: 1}],
 ]);
 
-// Reuse the audited loader edges, requiring the Inspector's own WebGPU
+// Reuse the audited addon edges, requiring the Inspector's own WebGPU
 // instance wherever an ordinary addon would accept any verified base.
-for (const hash of [NURBS_CURVE, FBX_LOADER, EXR_LOADER]) {
+for (const hash of [NURBS_CURVE, FBX_LOADER, EXR_LOADER, GEOMETRY_UTILS, LINE_SEGMENTS_GEOMETRY, WIREFRAME_GEOMETRY, WIREFRAME]) {
   INSPECTOR_ADDONS.set(hash, Object.entries(PURE_ADDON_SOURCES.get(hash).deps)
     .map(([name, target]) => [name, target === 'base' ? WEBGPU : target]));
 }

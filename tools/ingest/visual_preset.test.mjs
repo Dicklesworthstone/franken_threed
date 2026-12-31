@@ -292,6 +292,15 @@ test("F3D-VQ2.1: probed Display-P3 pairs canvas colorSpace and outputColorMatrix
     assert.equal(p3Prof.canvasColorSpace, "display-p3");
     assert.deepEqual(p3Prof.matrix, LINEAR_SRGB_TO_DISPLAY_P3_MATRIX);
     assert.equal(p3Prof.sourceOutput, true);
+    assert.equal(p3Prof.sourceTransform, false, "the preset owns the P3 conversion and retains its daylight curve");
+    const output = buildAnimationOutputWgsl({format: "bgra8unorm", outputColorSpace: p3Prof.transfer,
+      outputColorMatrix: p3Prof.matrix, autoExposure: true, sourceOutput: p3Prof.sourceTransform});
+    assert.match(output, /auto_exposure\.x <= 0\.75/);
+    assert.match(output, /info\.output_matrix\*color/);
+    const unmanaged = sr._captureOutputProfile(THREE.NoColorSpace);
+    assert.equal(unmanaged.sourceTransform, true);
+    assert.equal(unmanaged.canvasColorSpace, "srgb");
+    assert.equal(unmanaged.matrix, null);
 
     // 1b. LinearSRGBColorSpace on a P3 monitor stays srgb + null matrix (lockstep when switching outputColorSpace!)
     const linProf = sr._captureOutputProfile(THREE.LinearSRGBColorSpace, false);
@@ -304,6 +313,7 @@ test("F3D-VQ2.1: probed Display-P3 pairs canvas colorSpace and outputColorMatrix
     const srgbProf = sr._captureOutputProfile(THREE.SRGBColorSpace, false);
     assert.equal(srgbProf.canvasColorSpace, "srgb");
     assert.equal(srgbProf.matrix, null);
+    assert.equal(srgbProf.sourceTransform, p3Prof.sourceTransform);
 
     // 3. P3-capable display + parity preset => ALWAYS srgb + null matrix
     globalThis.matchMedia = (q) => ({ matches: q === "(color-gamut: p3)" });

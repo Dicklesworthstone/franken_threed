@@ -817,7 +817,21 @@ for (const [example, ...addons] of [
   ['backdrop_area', 'hashBlur'],
   ['sky', 'SkyMesh'],
   ['water', 'Water2Mesh', 'BloomNode', 'FXAANode', 'UltraHDRLoader', 'GLTFLoader', 'DRACOLoader'],
+  ['ocean', 'WaterMesh', 'SkyMesh', 'BloomNode', 'OrbitControls'],
+  ['custom_fog', 'TerrainGenerator', 'ForestGenerator', 'FirstPersonControls', 'ImprovedNoise', 'SkyMesh', 'BufferGeometryUtils'],
+  ['custom_fog_scattering', 'TreeGenerator', 'FirstPersonControls', 'GaussianBlurNode'],
+  ['lights_sunlight', 'SunLight', 'SunLightNode', 'SunShadowNode', 'SunLightShadow', 'SkyMesh', 'FirstPersonControls'],
   ['particles_soft', 'SoftParticles'],
+  ['rtt', 'Inspector'],
+  ['multisampled_renderbuffers', 'Inspector'],
+  ['multiple_rendertargets_readback', 'OrbitControls'],
+  ['instance_points', 'GeometryUtils', 'OrbitControls'],
+  ['lines_fat_wireframe', 'Wireframe', 'LineSegmentsGeometry', 'WireframeGeometry2', 'OrbitControls'],
+  ['lines_fat_raycasting', 'LineSegments2', 'LineSegmentsGeometry', 'Line2', 'LineGeometry', 'OrbitControls'],
+  ['compute_particles_rain', 'OrbitControls', 'BufferGeometryUtils'],
+  ['compute_particles_snow', 'TeapotGeometry', 'GaussianBlurNode'],
+  ['shadow_contact', 'GaussianBlurNode', 'OrbitControls'],
+  ['compute_rasterizer', 'TeapotGeometry', 'FirstPersonControls', 'WebGPU'],
   ['compute_texture_3d', 'Raymarching'],
   ['volume_cloud', 'ImprovedNoise', 'Raymarching'],
   ['volume_perlin', 'ImprovedNoise', 'Raymarching'],
@@ -838,9 +852,110 @@ for (const [example, ...addons] of [
   const opaque = tail => analyzeModuleAst(source + '\n' + tail, entry.id, {}, contract).routing_facts.has_opaque_gl_escapes;
   assert.equal(opaque(''), false);
   assert.equal(opaque('plugin(renderer.domElement)'), true);
+  if (example === 'lights_sunlight') {
+    const init = 'renderer.init().then( updateSun );';
+    assert.ok(source.includes(init));
+    for (const use of [
+      'renderer.init().then(plugin);', 'renderer.init().then(r => plugin(r));',
+      'renderer.init().then(function () { plugin(arguments[0]); });',
+      'renderer.init().then(() => renderer);', 'renderer.init().then(() => plugin(renderer));',
+      'renderer.init().then(updateSun, plugin);', 'renderer.init().then(updateSun).then(plugin);',
+      'updateSun = plugin; ' + init, 'renderer.init = plugin; ' + init,
+      '({init: renderer.init} = plugin); ' + init,
+      'Promise.prototype.then = plugin; ' + init, 'const result = ' + init,
+      'renderer.then(updateSun);', 'const promise = renderer.init(); promise.then(updateSun);',
+    ]) assert.equal(analyzeModuleAst(source.replace(init, use), entry.id, {}, contract)
+      .routing_facts.has_opaque_gl_escapes, true, use);
+  }
   if (addons.includes('tween.module')) {
     assert.equal(opaque('new TWEEN.Tween(renderer)'), true);
     assert.equal(opaque('new TWEEN.Tween(renderer.domElement)'), true);
+  }
+  if (example === 'rtt') {
+    for (const tail of [
+      'renderer.setRenderTarget = plugin', 'plugin(renderer.setRenderTarget)',
+      'renderer.setRenderTarget(target)', 'renderer.setRenderTarget(renderTarget, 1)',
+      'renderer.setRenderTarget(...args)', 'renderer["setRenderTarget"](renderTarget)',
+      'plugin(renderer.setRenderTarget(null))', 'renderer.setRenderTarget(unknown ? renderTarget : null)',
+      'renderTarget = plugin()', '({renderTarget} = plugin)', 'for (renderTarget of foreign) {}',
+      'plugin(renderTarget)', 'const escape = renderTarget', 'renderTarget.setSize = plugin',
+      'plugin(renderTarget.texture)', 'function set(texture) { texture(renderTarget.texture); }',
+      'renderTarget.texture.type = plugin.HalfFloatType', 'renderTarget.texture.minFilter = THREE.HalfFloatType',
+      'renderTarget.texture.generateMipmaps = true', 'renderTarget.samples = flag ? 4 : 8',
+      '{ const t = new THREE.RenderTarget(1,1,options); renderer.setRenderTarget(t); }',
+      '{ const t = new THREE.RenderTarget(1,1,{ ...options }); renderer.setRenderTarget(t); }',
+      'function set(THREE) { const t = new THREE.RenderTarget(1,1); renderer.setRenderTarget(t); }',
+      '{ const t = new THREE.WebGLRenderTarget(1,1); renderer.setRenderTarget(t); }',
+    ]) assert.equal(opaque(tail), true, tail);
+  }
+  if (example === 'instance_points') {
+    for (const tail of [
+      'renderer.clearDepth = plugin', 'renderer.clearDepth(true)', 'renderer.clearDepth?.()',
+      'const depth = renderer.clearDepth()', 'plugin(renderer.setScissor)', 'renderer.setScissorTest(flag)',
+      'renderer.setScissorTest(1)', 'renderer.setScissor(...rect)', 'renderer["setViewport"](0,0,1,1)',
+      'renderer.setViewport(view)', 'renderer.setViewport(0, 0, 1, 1, 0, 1)',
+      'renderer.setViewport(0, 0, plugin(), 1)', 'renderer.setViewport(0, 0, window[name], 1)',
+      'function view(window) { renderer.setScissor(0, 0, window.innerWidth, 1); }',
+      'plugin(renderer.setViewport(0, 0, 10, 10))', 'insetWidth = plugin()',
+      'for (insetWidth of foreign) {}', '({insetHeight} = foreign)', 'insetHeight++',
+    ]) assert.equal(opaque(tail), true, tail);
+  }
+  if (example === 'multiple_rendertargets_readback') {
+    for (const tail of [
+      'renderer.getPixelRatio = plugin', 'plugin(renderer.getPixelRatio)', 'renderer.getPixelRatio(other)',
+      'renderer.setMRT = plugin', 'const expose = renderer.setMRT(null)', 'renderer.setMRT(graph)',
+      'plugin(sceneMRT)', 'sceneMRT.outputNodes.output = plugin', 'sceneMRT = mrt({output})',
+      'plugin(readbackTarget)', 'const leak = readbackTarget.textures', 'plugin(renderTarget.textures[1])',
+      'renderTarget.textures[2].name = "third"', 'renderTarget.textures[1].name = plugin()',
+      'renderer.setRenderTarget(cond ? readbackTarget : other)', 'other.setRenderTarget(readbackTarget)',
+      'renderer.readRenderTargetPixelsAsync = plugin', 'plugin(renderer.readRenderTargetPixelsAsync)',
+      'renderer.readRenderTargetPixelsAsync(readbackTarget, 0, 0, 512, 512, 0)',
+    ]) assert.equal(opaque(tail), true, tail);
+    for (const [before, after] of [
+      ['{ count: 2 }', '{ count: 1 }'], ['{ count: 2 }', '{ count: 2, ...opts }'],
+      ['minFilter: THREE.NearestFilter', 'minFilter: foreign.NearestFilter'],
+      ["'normal': normalWorld", "'normal': plugin()"], ['sceneMRT = mrt(', 'sceneMRT = plugin('],
+      ['const width = readbackTarget.width', 'const width = renderTarget.width'],
+      ['width, height, 1 );', 'width, height, 2 );'], ['width, height, 1 );', 'width, height, n );'],
+      ['width, height, 1 );', 'width, height, 1, 0 );'],
+    ]) {
+      assert.ok(source.includes(before), before);
+      assert.equal(analyzeModuleAst(source.replace(before, after), entry.id, {}, contract)
+        .routing_facts.has_opaque_gl_escapes, true, after);
+    }
+  }
+  if (example === 'shadow_contact') {
+    for (const tail of [
+      'renderer.clear = plugin', 'plugin(renderer.clear)', 'renderer.clear(...args)', 'plugin(renderer.clear())',
+      'renderer.getClearAlpha = plugin', 'plugin(renderer.getClearAlpha)', 'renderer.getClearAlpha(0)',
+      'renderer.getClearAlpha ? plugin() : undefined', 'renderer["getClearAlpha"]()',
+      'const save = renderer.autoClear; renderer.autoClear = plugin(save)',
+      'let save = renderer.autoClear; renderer.autoClear = save', 'renderer.autoClear = other.autoClear',
+      'renderer.setClearAlpha = plugin', 'plugin(renderer.setClearAlpha)', 'renderer.setClearAlpha(0, plugin)',
+      'const alpha = other.getClearAlpha(); renderer.setClearAlpha(alpha)',
+      'const a = renderer.getClearAlpha ? plugin() : undefined; renderer.setClearAlpha(a)',
+      'plugin(renderTarget.texture.image)', 'renderTarget.texture.image = {width: 512, height: 512}',
+      'if (!renderTarget.texture.image) renderTarget.texture.image = plugin()',
+      'if (!other.texture.image) renderTarget.texture.image = {width: 512, height: 512}',
+    ]) assert.equal(opaque(tail), true, tail);
+  }
+  if (example === 'compute_rasterizer') {
+    const mixed = code => !!analyzeModuleAst(code, entry.id, {}, contract).routing_facts.mixedPipelineOutput;
+    assert.equal(mixed(source), true);
+    assert.equal(mixed(source.replace('quadMesh.render( renderer );', '')), false);
+    assert.equal(mixed(source.replace('renderer.render( hwScene, camera );', '')), false);
+    assert.equal(opaque('renderer.getDrawingBufferSize(new THREE.Vector2());'), false);
+    for (const tail of [
+      'renderer.autoClear = plugin()', 'plugin(renderer.autoClear)', 'renderer.autoClear ||= true',
+      'const v = renderer.autoClear = true', 'renderer.getDrawingBufferSize(target)',
+      'renderer.getDrawingBufferSize = plugin', 'plugin(renderer.getDrawingBufferSize)',
+      'renderer.getDrawingBufferSize(new plugin.Vector2())', 'renderer.getDrawingBufferSize(new THREE.Vector2(), plugin)',
+      '{ const n = new THREE.Vector2(); n.set = plugin; renderer.getDrawingBufferSize(n); }',
+      '{ const n = new THREE.Vector2(), e = plugin(n); renderer.getDrawingBufferSize(n); }',
+      '{ const n = new THREE.Vector2(); (plugin(n), renderer).getDrawingBufferSize(n); }',
+      '{ const n = new THREE.Vector2(); renderer.getDrawingBufferSize(other); }',
+      'function read(THREE) { const n = new THREE.Vector2(); renderer.getDrawingBufferSize(n); }',
+    ]) assert.equal(opaque(tail), true, tail);
   }
   if (example === 'postprocessing_transition') {
     const mixed = code => !!analyzeModuleAst(PROGRAM + code, entry.id, {}, contract).routing_facts.mixedPipelineOutput;

@@ -30,6 +30,9 @@
  * Frames expose colorViews/resolveTargets, retaining their primary aliases.
  * withAttachments borrows all resolved colors and optional sampled depth at once;
  * withTexture's colorIndex selects one color. Every attachment shares retirement.
+ * transientColor permits a private 2D MSAA color on supported devices. Pass
+ * discardColor to withFrame only for a pass that clears and discards color.
+ * The first other use promotes it permanently without replacing the resolve.
  * reserveColorHistory adds one persistent alternate image for selected colors;
  * captured colorSlots choose their resolved and MSAA images independently.
  * Each physical color retains its own complete pyramid and generation state.
@@ -261,14 +264,14 @@ export function createGpuRenderTarget(device, options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options))
     fail('OPTIONS', 'Expected render target options');
   for (const key of Object.keys(options))
-    if (!['width', 'height', 'format', 'colorFormats', 'colorMipLevelCounts', 'colorGenerateMipmaps', 'depthFormat', 'sampleCount', 'maxBytes', 'label', 'generateMipmaps', 'mipLevelCount', 'sampleDepth', 'copyDestination', 'cube', 'arrayLayers', 'volumeDepth', 'depthArray', 'depthSource'].includes(key))
+    if (!['width', 'height', 'format', 'colorFormats', 'colorMipLevelCounts', 'colorGenerateMipmaps', 'depthFormat', 'sampleCount', 'maxBytes', 'label', 'generateMipmaps', 'mipLevelCount', 'sampleDepth', 'copyDestination', 'cube', 'arrayLayers', 'volumeDepth', 'depthArray', 'depthSource', 'transientColor'].includes(key))
       fail('OPTIONS', `Unknown target option: ${key}`);
   const {
     width: initialWidth = 1, height: initialHeight = 1,
     format = options.colorFormats?.[0] ?? 'rgba16float', depthFormat = 'depth24plus', sampleCount = 1,
     maxBytes = 256 * 1024 * 1024, label = 'Offscreen render target', generateMipmaps = false,
     mipLevelCount: requestedMipLevels, sampleDepth = false, copyDestination = false, cube = false,
-    arrayLayers, volumeDepth, depthArray = cube, depthSource = null,
+    arrayLayers, volumeDepth, depthArray = cube, depthSource = null, transientColor = false,
   } = options;
   const colorFormats = inspectGpuRenderTargetColors(device, options.colorFormats ?? [format]), multiple = colorFormats.length > 1;
   const colorOptions = (value, fallback, valid, name) => {
@@ -299,6 +302,11 @@ export function createGpuRenderTarget(device, options = {}) {
   if (typeof generateMipmaps !== 'boolean') fail('OPTIONS', 'generateMipmaps must be boolean');
   if (typeof cube !== 'boolean') fail('OPTIONS', 'cube must be boolean');
   const array = arrayLayers !== undefined, volume = volumeDepth !== undefined;
+  if (typeof transientColor !== 'boolean') fail('OPTIONS', 'transientColor must be boolean');
+  // A layered pass may resume with load after a framebuffer copy. Only the
+  // private MSAA image of a single 2D color can use the clear/discard path.
+  const transientBit = transientColor && sampleCount === 4 && !cube && !array && !volume && !multiple
+    ? globalThis.GPUTextureUsage?.TRANSIENT_ATTACHMENT ?? 0 : 0;
   if (array && (!Number.isSafeInteger(arrayLayers) || arrayLayers < 1) ||
       volume && (!Number.isSafeInteger(volumeDepth) || volumeDepth < 1) ||
       typeof depthArray !== 'boolean' || depthArray && !(cube || array || volume))
@@ -467,7 +475,7 @@ export function createGpuRenderTarget(device, options = {}) {
             // each layer's load/store history in its own persistent attachment.
             const multisample = device.createTexture({label: `${label} MSAA ${index}${layers > 1 ? `/${layer}` : ''}`,
               size: {width: w, height: h, depthOrArrayLayers: 1}, format: attachmentFormat,
-              dimension: '2d', sampleCount, mipLevelCount: 1, usage: 16});
+              dimension: '2d', sampleCount, mipLevelCount: 1, usage: 16 | (historyIndices.size ? 0 : transientBit)});
             pair.multisamples.push(multisample);
             pair.multisampleViews.push(multisample.createView());
           }
@@ -530,6 +538,21 @@ export function createGpuRenderTarget(device, options = {}) {
       pair.historyMultisamples.set(key, multisample); pair.historyMultisampleViews.set(key, multisample.createView());
     }
   }
+  function keepMultisampleColor() {
+    if (!transientBit || !(current?.multisample?.usage & transientBit)) return;
+    // The earlier clear/discard passes have already submitted. No samples
+    // survive to copy. Keep the resolved image and depth, and replace only
+    // this private attachment before the first load, store or manual clear.
+    checked(() => {
+      current.multisamples.pop().destroy();
+      const texture = device.createTexture({label: label + ' MSAA 0', size: {width, height, depthOrArrayLayers: 1},
+        format: colorFormats[0], dimension: '2d', sampleCount, mipLevelCount: 1, usage: 16});
+      current.multisample = current.multisamples[0] = texture;
+      current.multisampleView = current.multisampleViews[0] = texture.createView();
+      current.frame = current.layerFrames[0] = Object.freeze({...current.frame, colorView: current.multisampleView});
+      current.frames.set(0, current.frame);
+    });
+  }
   function reserveColorHistory(indices) {
     exclusive();
     if (!Array.isArray(indices) || indices.some(index => !Number.isSafeInteger(index) || index < 0 || index >= colorFormats.length))
@@ -540,6 +563,7 @@ export function createGpuRenderTarget(device, options = {}) {
     if (bytes > maxBytes - allocated()) fail('BUDGET', 'History colors exceed maxBytes');
     busy = true;
     try {
+      keepMultisampleColor();
       if (current) checked(() => { for (const index of additions) allocateHistory(current, index, width, height); });
       for (const index of additions) historyIndices.add(index);
       if (current) current.bytes += bytes;
@@ -821,7 +845,7 @@ export function createGpuRenderTarget(device, options = {}) {
     }
     return current.frames.get(key);
   }
-  function borrow(callback, kind, mipLevel = 0, face = 0, colorIndex = 0, colorSlots = null, dependency) {
+  function borrow(callback, kind, mipLevel = 0, face = 0, colorIndex = 0, colorSlots = null, dependency, discardColor = false) {
     exclusive();
     if (!Number.isSafeInteger(colorIndex) || colorIndex < 0 || colorIndex >= colorFormats.length)
       fail('ATTACHMENT', 'Color attachment index is out of range');
@@ -840,6 +864,7 @@ export function createGpuRenderTarget(device, options = {}) {
     if (extraBytes > maxBytes - allocated()) fail('BUDGET', 'Mip depth allocation exceeds maxBytes');
     busy = true; let active = true;
     try {
+      if (kind === 'frame' && discardColor !== true) keepMultisampleColor();
       const selected = frameDepth ? frameAt(mipLevel, extraBytes, face) : null;
       const frame = kind === 'frame' ? selectedFrame(selected, slots, mipLevel, face) : null;
       // Each nonzero color mip has its own one-level depth image. Copies use
@@ -1007,7 +1032,9 @@ export function createGpuRenderTarget(device, options = {}) {
         borrow: (callback, colorIndex = 0) => borrow(callback, 'color', 0, 0, colorIndex, selected)});
       return view;
     },
-    withFrame(callback, {mipLevel = 0, face = 0, colorSlots = null} = {}) { return borrow(callback, 'frame', mipLevel, face, 0, colorSlots); },
+    withFrame(callback, {mipLevel = 0, face = 0, colorSlots = null, discardColor = false} = {}) {
+      return borrow(callback, 'frame', mipLevel, face, 0, colorSlots, undefined, discardColor);
+    },
     withTexture(callback, {colorIndex = 0, colorSlots = null} = {}) { return borrow(callback, 'color', 0, 0, colorIndex, colorSlots); },
     withColorDestination(callback, {colorIndex = 0, colorSlots = null, validation} = {}) {
       return borrow(callback, 'destination', 0, 0, colorIndex, colorSlots, validation);

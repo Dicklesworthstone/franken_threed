@@ -311,6 +311,40 @@ function setStoreFlags(output, values) {
   storeProperties.forEach((name, index) => { output[name] = values[index]; });
 }
 
+test('native discarded MSAA color can be transient until a queued load or manual clear', async t => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'GPUTextureUsage');
+  Object.defineProperty(globalThis, 'GPUTextureUsage', {configurable: true, value: {TRANSIENT_ATTACHMENT: 32}});
+  t.after(() => previous ? Object.defineProperty(globalThis, 'GPUTextureUsage', previous)
+    : Reflect.deleteProperty(globalThis, 'GPUTextureUsage'));
+  const f = await make(t);
+  for (const manual of [false, true]) {
+    const output = target(t, true), start = f.draws.length;
+    const first = scene('initial-discard', 11), gate = deferred();
+    first.gate = gate.promise; t.after(() => gate.resolve());
+    f.renderer.autoClear = false;
+    f.renderer.setRenderTarget(output);
+    output.storeMultisampledColorBuffer = false;
+    f.renderer.render(first, f.camera);
+    f.renderer.render(scene('second-discard', 23), f.camera);
+    if (manual) f.renderer.clear();
+    output.storeMultisampledColorBuffer = true;
+    f.renderer.render(scene('keep-color', 35), f.camera);
+    gate.resolve(); await flush(f.renderer);
+    const frames = f.draws.slice(start).map(command => command.frame);
+    assert.equal(frames.length, manual ? 4 : 3);
+    const [a, b, persistent] = frames;
+    assert.equal(a.colorView.texture.usage, 16 | 32);
+    assert.equal(a.colorView, b.colorView);
+    assert.equal(a.loadOp, 'clear'); assert.equal(b.storeOp, 'discard');
+    assert.equal(persistent.colorView.texture.usage, 16);
+    assert.notEqual(persistent.colorView, b.colorView);
+    assert.equal(frames.at(-1).colorView, persistent.colorView);
+    assert.equal(frames.at(-1).loadOp, 'load');
+    assert.ok(frames.every(frame => frame.resolveTarget === a.resolveTarget && frame.depthView === a.depthView));
+    await readMarker(f, output, 35);
+  }
+});
+
 test('native MSAA storage controls match live pinned backend load/store/clear operations', async t => {
   const f = await make(t), output = target(t, true);
   output.stencilBuffer = true;

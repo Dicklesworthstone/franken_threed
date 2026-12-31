@@ -707,6 +707,33 @@ test('queued working-space output changes retain the source intermediate tag and
   assert.equal(f.acquired(), 0); assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('Studio depth-only clears preserve the accepted value under the next native node inset', async t => {
+  const Studio = createWebGPURendererClass(T, {visualPreset: 'studio', forwardStudio: true});
+  const {renderer: r, device, scene, camera} = fixture(t, {antialias: true}, Studio);
+  await r.init();
+  r.render(scene, camera);
+  r.setClearDepth(.75);
+  r.clearDepth();
+  r.setClearDepth(.125);
+  r.setViewport(4, 4, 16, 16);
+  r.setScissor(4, 4, 16, 16);
+  r.setScissorTest(true);
+  r.autoClear = false;
+  r.render(scene, camera);
+  r.render(scene, camera);
+  await drain(r);
+  const passes = device.passes.filter(pass => pass.desc.depthStencilAttachment);
+  assert.equal(passes.length, 4);
+  assert.equal(passes[1].desc.depthStencilAttachment.depthClearValue, .25, 'fixed clear uses reversed depth');
+  assert.equal(passes[2].draws[0].pipeline.depthStencil.depthCompare, 'less-equal');
+  const depth = passes[2].desc.depthStencilAttachment;
+  assert.equal(depth.depthLoadOp, 'clear');
+  assert.equal(depth.depthClearValue, .75, 'the native draw uses the captured clear in its own convention');
+  assert.equal(passes[2].desc.colorAttachments[0].loadOp, 'load');
+  assert.equal(passes[3].desc.depthStencilAttachment.depthLoadOp, 'load', 'never overwrite depth from a draw');
+  assert.equal(r.getClearDepth(), .125);
+});
+
 test('Studio canvas preserves source target and quad lifetime without a second scene submission', async t => {
   const Studio = createWebGPURendererClass(T, {visualPreset: 'studio', forwardStudio: true});
   const {renderer: r, scene, camera, acquired} = fixture(t, {}, Studio);
@@ -870,6 +897,56 @@ test('queued output requests retain their accepted transform uniforms through as
   const draws = nativeDraws(f.device); assert.equal(draws.length, 4);
   assert.ok(uniformWords(draws[1]).includes(.375)); assert.ok(uniformWords(draws[3]).includes(1.875));
   assert.equal(f.renderer.toneMappingExposure, 3.5); assert.equal(f.acquired(), 0);
+});
+
+test('deferred canvas output keeps the main view across clearDepth and a scissored inset in one tick', async t => {
+  const {renderer, device, scene, camera, acquired} = fixture(t, {antialias: true});
+  let step;
+  renderer.domElement.ownerDocument = {defaultView: {
+    requestAnimationFrame(callback) { step = callback; return 1; }, cancelAnimationFrame() {},
+  }};
+  const inset = camera.clone(), added = new T.Scene();
+  added.add(scene.children[0].clone());
+  await renderer.setAnimationLoop(time => {
+    renderer.autoClear = true;
+    renderer.setViewport(0, 0, 64, 64);
+    renderer.render(scene, camera);
+    if (time === 32) return;
+    renderer.clearDepth();
+    renderer.setScissorTest(true);
+    renderer.setScissor(4, 4, 16, 16);
+    renderer.setViewport(4, 4, 16, 16);
+    renderer.autoClear = false;
+    renderer.render(time === 48 ? added : scene, inset);
+    renderer.setScissorTest(false);
+  });
+  step(16);
+  assert.equal(acquired(), 0);
+  await drain(renderer);
+  assert.equal(acquired(), 1, 'only present the completed image after cold pipeline preparation');
+  const passes = drawPasses(device), color = pass => pass.desc.colorAttachments[0].view.texture;
+  const history = color(passes[1]);
+  assert.equal(history.label, 'f3d-canvas-preserved');
+  assert.equal(passes.filter(pass => color(pass) === history).length, 3);
+  assert.equal(passes.at(-1).draws[0].pipeline.label, 'f3d-canvas-output');
+  assert.equal(nativeDraws(device).length, 5, 'both scene draws and all three conversion draws still run');
+  step(32);
+  await drain(renderer);
+  assert.equal(acquired(), 2);
+  assert.notEqual(color(drawPasses(device).at(-1)), history, 'the next single draw goes straight to the canvas');
+  assert.equal(drawPasses(device).length, passes.length + 2);
+
+  const encode = device.createCommandEncoder.bind(device), copies = [];
+  device.createCommandEncoder = (...args) => Object.assign(encode(...args), {
+    copyTextureToTexture(source, target, size) { copies.push([source.texture, target.texture, size]); },
+  });
+  step(48);
+  assert.equal(copies.length, 1, 'a ready main view is saved before preparation of a new inset can yield');
+  assert.notEqual(copies[0][0], history);
+  assert.equal(copies[0][1], history);
+  assert.deepEqual(copies[0][2], [64, 64, 1]);
+  await drain(renderer);
+  assert.equal(color(drawPasses(device).at(-2)), history);
 });
 
 test('both output passes capture physical viewport and scissor independent of canvas pixel ratio', async t => {

@@ -405,6 +405,34 @@ test(rerecord ? 're-recorded Toon bundles keep their unshadowed node when an upd
   assert.notDeepEqual(uniform(changed, 'render'), uniform(replay, 'render'));
 });
 
+test('moving Toon bundles keep ordered version reads and validate instanced neighbors after node updates', t => {
+  const f = fixture(t), mesh = f.mesh(new T.MeshToonNodeMaterial()), frame = f.renderer._nodes.nodeFrame;
+  const neighbor = new T.InstancedMesh(mesh.geometry, new T.MeshToonNodeMaterial(), 2);
+  f.group.static = false;
+  f.scene.add(new T.DirectionalLight());
+  f.group.add(neighbor);
+  const cold = f.capture(), original = uniform(cold.draws.find(d => d.object === mesh), 'object').slice();
+  const version = mesh.material.version, update = frame.updateNode, order = [];
+  Object.defineProperty(mesh.material, 'version', {get() { order.push('version'); return version; }});
+  let replace = false;
+  frame.updateNode = function(node) {
+    if (this.object === mesh && order.at(-1) !== 'update') order.push('update');
+    if (this.object === neighbor && replace) {
+      replace = false;
+      neighbor.instanceMatrix = neighbor.instanceMatrix.clone();
+    }
+    return update.call(this, node);
+  };
+  mesh.rotation.y += .25;
+  const moved = f.capture();
+  assert.deepEqual(order, ['version', 'update', 'version']);
+  assert.notDeepEqual(uniform(moved.draws.find(d => d.object === mesh), 'object'), original);
+  assert.deepEqual(uniform(cold.draws.find(d => d.object === mesh), 'object'), original);
+  neighbor.rotation.x += .25;
+  replace = true;
+  assert.throws(() => f.capture(), /instance matrix\/color identity/);
+});
+
 test('moving bundles update selected analytic lights without consulting the registry again', t => {
   const f = fixture(t), light = new T.DirectionalLight(), mesh = f.mesh(new T.MeshToonNodeMaterial());
   f.scene.add(light); f.group.static = false;
@@ -531,10 +559,13 @@ test('unchanged bundle draws borrow one context without leaking into later updat
       assert.equal(context.bundleToken, draw.binding.bundleToken);
       assert.equal(context.refreshType, undefined);
       assert.equal(context.beforeDone, undefined);
+      assert.equal(context.indirectSource, undefined);
+      assert.equal(context.captureIndirect, undefined);
       contexts.push(context); sizes.push(context.renderContext);
       const kind = f.programs.refresh(descriptor, context);
       kinds.push(kind); return kind;
     }};
+    Object.freeze(observe);
     const draws = f.capture({getPrograms: () => observe}).draws;
     assert.equal(new Set(sizes).size, draws.length);
     assert.equal(indirect.size, 1, 'one indirect upload callback per capture, including dynamic bundles');
@@ -551,6 +582,10 @@ test('unchanged bundle draws borrow one context without leaking into later updat
   const moving = capture();
   assert.deepEqual(moving.kinds, Array(5).fill(FULL));
   assert.equal(new Set([...warm.contexts, ...moving.contexts]).size, 7);
+  for (const [i, context] of moving.contexts.entries()) {
+    assert.equal(context.indirectSource, moving.draws[i], 'a wrapper can keep a completed update');
+    assert.equal(context.refreshType, FULL);
+  }
   assert.ok(moving.sizes.every((size, i) => size === warm.sizes[i]));
   f.renderer.domElement.width = 320;
   const resized = capture();

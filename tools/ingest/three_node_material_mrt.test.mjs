@@ -42,7 +42,7 @@ function materialExtension(renderer, {family = 'Basic', registered = false, trac
   if (registered) renderer.library.addMaterial(Extension, `MRT${family}Application`);
   return new (registered ? Application : Extension)();
 }
-function sourceFixture(t) {
+function sourceFixture(t, {scoped = false} = {}) {
   let selected = null, mrt = null;
   const renderer = {library: new T.StandardNodeLibrary(), contextNode: N.context(),
     debug: {diagnostics: {keywords: false}, onNodeBuilderCreated: null}, depth: true, lighting: {enabled: true},
@@ -68,6 +68,7 @@ function sourceFixture(t) {
     return {object, material};
   };
   const context = item => ({...item, scene, camera, lights: [], sourceLightsNode: lights,
+    sourceRenderContext: scoped ? contexts.get(selected, mrt).id : undefined,
     renderId: renderer.info.calls, frameId: renderer.info.calls, colorAttachmentCount: selected?.textures.length ?? 1});
   const referenceObject = item => source.get(item.object, item.material, scene, camera, lights,
     contexts.get(selected, mrt), null);
@@ -225,6 +226,41 @@ test(`${registered ? 'registered' : 'inherited'} material MRT overrides retain t
   }
   const changed = check(); assert.notEqual(changed.reference, first.reference);
   assert.match(changed.descriptor.fragment, /materialMRTReplacement/); assert.ok(words(changed.packet).includes(.75));
+});
+
+test('ordinary node shading retains named MRT outputs on the unnamed readback target in the same context', t => {
+  const f = sourceFixture(t, {scoped: true}), material = new T.NodeMaterial();
+  const color = new T.Color(.25, .5, .75);
+  material.colorNode = N.uniform(color);
+  const item = f.add(material), graph = N.mrt({output: N.output, normal: N.normalWorld});
+  const main = target(t), readback = target(t, {width: 8, height: 8});
+  for (const texture of readback.textures) texture.name = '';
+  function draw(destination) {
+    f.select(destination, graph);
+    const reference = f.reference(item), descriptor = f.compile(item);
+    assert.equal(descriptor.colorCount, 2);
+    shadersEqual(descriptor, reference);
+    assert.deepEqual(f.capture(item, descriptor).uniforms, f.referenceDraw(item));
+    return {reference, descriptor};
+  }
+  const first = draw(main);
+  color.r = .875;
+  const second = draw(readback);
+  assert.equal(second.reference, first.reference);
+  assert.equal(second.descriptor, first.descriptor);
+  readback.textures[0].name = 'changed-after-selection';
+  assert.throws(() => f.capture(item, second.descriptor), {code: 'THREE_NODE_PROGRAM_CHANGED'});
+  const multisampled = target(t);
+  multisampled.samples = 4;
+  const separate = draw(multisampled);
+  assert.notEqual(separate.reference, first.reference);
+  assert.notEqual(separate.descriptor, first.descriptor);
+  assert.equal(draw(main).descriptor, first.descriptor);
+  material.dispose();
+  [main.textures[0].name, main.textures[1].name] = ['normal', 'output'];
+  const fresh = draw(main);
+  assert.notEqual(fresh.reference, first.reference);
+  assert.notEqual(fresh.descriptor.fragment, first.descriptor.fragment);
 });
 
 test('MRT changes made by node updates still reject before a draw packet is accepted', t => {

@@ -5,7 +5,7 @@
  */
 import {hasThreeNodeProgram, hasThreeNativeMedia, hasThreeNativeTexture, hasThreeNativeMaterialExtension,
   threeNativeMaterialExtensionKey, hasThreeCustomProgramCacheKey, hasInactiveMapGetter, hasLitShaderGetter,
-  selectedThreeLightColorNode, ThreeNodeProgramError} from './three_node_program.mjs';
+  selectedThreeLightColorNode, canReuseThreeBundleContext, ThreeNodeProgramError} from './three_node_program.mjs';
 import {getThreeNativeShadowPass, withThreeShadowMaterial, captureThreeShadowMaterialState,
   withThreeNativeCapture, markThreeNativeDrawCaptured, withThreeNativeObjectHooks} from './three_node_shadows.mjs';
 import {inspectThreeLightingContext, inspectThreeNativeCamera, hasThreeHighPrecisionContext} from './three_node_passes.mjs';
@@ -1930,6 +1930,7 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       }
       const beforeDone = !unchanged && typeof programs.before === 'function';
       if (beforeDone) programs.before(draw.binding.nodeProgram, updateContext);
+      const privateReplay = unchanged || (draw.bundleWarm && canReuseThreeBundleContext(programs, updateContext));
       const capture = () => {
       markThreeNativeDrawCaptured(renderer, true);
       const vertexStart = vertexStorageUses.length;
@@ -1972,17 +1973,22 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
         draw.binding = Object.freeze({...previous, programGeometry: capturedGeometry});
         compiledBindings.delete(previous); compiledBindings.add(draw.binding);
       }
-      // NONE cannot change the recorded command. A plain bundle draw with no
-      // external leases needs only this frame's uniforms and geometry hold.
-      // Keep the compute read barrier and logical draw accounting in order.
-      if (unchanged && draw.bundleGeometry && !draw.hookCapture && !copies && !textureOwner && !storageOwner &&
-          !captured.textures.length && !captured.storage.length &&
+      // A replay keeps the validated count, capacity and range. After the
+      // current uploads and node updates, a plain draw can keep its empty
+      // binding lists. The read barrier and after hooks still run in order.
+      if (privateReplay && draw.bundleGeometry && !draw.hookCapture && !copies && !textureOwner && !storageOwner &&
+          !captured.textures.length && !captured.storage.length && !captured.indirect && !captured.fogResources &&
+          vertexStorageUses.length === vertexStart &&
           !draw.nodeIndirect && !draw.nodeViews && !draw.bundleRanges &&
           !draw.nodeTextures.length && !draw.nodeStorage.length && !draw.nodeVertexStorage?.length &&
           !draw.nodeFramebufferCopies.length && !draw.nodeFramebufferAfterCopies.length) {
         recordBundleReads(draw.bundleGeometry, null);
         if (capturedDraws.length >= maxDraws) fail('LIMIT', 'Native source draw list exceeds its capacity');
         if (uniforms && info && draw.instanceCount !== 0) countedNativeDraws++;
+        if (!unchanged) {
+          programs.after(draw.binding.nodeProgram, updateContext);
+          if (copies) draw.nodeFramebufferAfterCopies = Object.freeze(copies);
+        }
         Object.freeze(draw.nodeUniforms); Object.freeze(draw);
         capturedBundleDraws.push(draw);
         capturedDraws.push(draw);
@@ -2277,10 +2283,11 @@ export function captureThreeNodeScene(three, root, camera, {getPrograms, rendere
       const captureStorage = () => storageOwner ? storageOwner.captureDispatch(capture) : capture();
       if (textureOwner) textureOwner.captureDispatch(captureStorage);
       else captureStorage();
-      // NONE ran no node hooks. Its per-frame packet keeps the accepted
-      // bytes and leases, never this synchronous observer context.
-      if (unchanged) {
+      // NONE ran no node hooks. Return other private contexts only after
+      // the final update and resource capture, never across nested draws.
+      if (privateReplay) {
         updateContext.refreshType = updateContext.beforeDone = undefined;
+        if (!unchanged) updateContext.indirectSource = updateContext.captureIndirect = undefined;
         idleBundleContext = updateContext;
       }
     };

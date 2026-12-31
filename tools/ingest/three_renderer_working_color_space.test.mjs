@@ -99,6 +99,36 @@ test(`ordinary MeshNormalMaterial uses the pinned normal-to-${space} conversion`
   assert.equal(f.renderer._nodeCaptureBytes, 0);
 });
 
+test('ordinary normal conversions follow the source layout key and retain independent mesh streams', async t => {
+  const f = await fixture(t), oracle = sourceRenderObject(f);
+  const geometries = [f.geometry, new T.IcosahedronGeometry(.3), new T.TorusKnotGeometry(.4, .05, 32, 8)];
+  for (const geometry of geometries.slice(1)) {
+    f.scene.add(new T.Mesh(geometry, f.material));
+    t.after(() => geometry.dispose());
+  }
+  const keys = geometries.map(geometry => {
+    oracle.geometry = geometry;
+    return oracle.getGeometryCacheKey();
+  });
+  assert.equal(keys[0], keys[2]);
+  assert.notEqual(keys[0], keys[1]);
+  async function frame(conversions) {
+    // Each conversion consumes a public material ID and four random UUID words.
+    const before = new T.Material().id;
+    f.renderer.render(f.scene, f.camera);
+    await drain(f.renderer);
+    assert.equal(new T.Material().id - before - 1, conversions);
+    const draws = submitted(f).slice(-3);
+    assert.deepEqual(draws.map(d => [d.indexed, d.args[0]]),
+      geometries.map(g => [!!g.index, (g.index ?? g.attributes.position).count]));
+    assert.equal(new Set(draws.map(d => d.streams.get(0))).size, 3);
+  }
+  await frame(2);
+  await frame(0);
+  f.material.dispose();
+  await frame(2);
+});
+
 for (const Material of [T.MeshStandardMaterial, T.MeshPhysicalMaterial])
 test(`${Material.name} preserves P3 working colors, source lighting and native sampled bytes`, async t => {
   const f = await fixture(t, Material); T.ColorManagement.workingColorSpace = LinearDisplayP3ColorSpace;

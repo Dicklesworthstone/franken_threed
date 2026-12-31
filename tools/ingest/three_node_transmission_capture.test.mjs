@@ -146,6 +146,28 @@ test('transmissive variants preflight draw budgets and compile without source up
   assert.throws(() => f.capture({maxDraws: 1}), {code: 'THREE_NODE_PROGRAM_LIMIT'});
   assert.equal(updates, 0); assert.equal(object.material.side, THREE.DoubleSide);
 });
+test('a plain bundle refresh can request its first framebuffer copy in updateAfter', t => {
+  const f = rig(t), bundles = createThreeNodeBundles(THREE), group = new THREE.BundleGroup();
+  t.after(() => bundles.dispose());
+  const texture = new THREE.FramebufferTexture(8, 4), value = N.uniform(.25);
+  const first = f.mesh('first'), next = f.mesh('next');
+  first.material.colorNode = N.vec3(value);
+  group.static = false; group.add(first, next); f.scene.add(group);
+  let updates = 0;
+  value.updateAfterType = 'object';
+  value.updateAfter = frame => {
+    if (++updates === 2) frame.renderer.copyFramebufferToTexture(texture);
+  };
+  const cold = f.capture({bundles, renderId: 1});
+  const warm = f.capture({bundles, renderId: 2});
+  assert.equal(updates, 2);
+  assert.equal(warm.draws[0].bundleWarm, true);
+  assert.deepEqual(cold.draws[0].nodeFramebufferAfterCopies, []);
+  assert.deepEqual(warm.draws.map(draw => draw.nodeFramebufferAfterCopies), [[f.created[0]], []]);
+  assert.deepEqual(warm.textureUses, [f.created[0].lease]);
+  for (const frame of [cold, warm]) for (const lease of frame.bundleGeometries) lease.release();
+  warm.textureOwner.release(warm.textureUses[0]);
+});
 test('copies from before/current/after updates stay attached to their exact physical draw', t => {
   const f = rig(t), texture = new THREE.FramebufferTexture(8, 4), object = f.mesh('glass', {transmission: 1, side: THREE.DoubleSide});
   const value = N.uniform(.25).onObjectUpdate(frame => {

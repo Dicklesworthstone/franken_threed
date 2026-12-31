@@ -11,7 +11,7 @@
  * the native r186 RenderOutputNode profile. Alpha is not tone mapped.
  */
 import {checkedGpuOperation, scopedGpuOperation, subscribeGpuDeviceLoss, waitForGpuWork} from "./gpu_device_loss.mjs";
-import {AGX_LOOK_MODES, AGX_LOOK_PARAMS, AGX_PUNCHY_SHADOW_WGSL} from "./visual_preset.mjs";
+import {AGX_LOOK_MODES, AGX_LOOK_PARAMS, AGX_PUNCHY_SHADOW_WGSL, LINEAR_SRGB_TO_DISPLAY_P3_MATRIX} from "./visual_preset.mjs";
 import {BILATERAL_LOCAL_EXPOSURE_WGSL} from "./gpu_auto_exposure.mjs";
 
 export class AnimationOutputError extends Error {
@@ -1674,6 +1674,16 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
     ? "if (info.input_premultiplied != 0u && info.output_alpha == 1u && alpha == 0.0) { return vec4f(0.0); }"
     : "";
   const applyDither = dither === "blue-noise-triangular" && quantizes8Bit;
+  // Alpha-to-coverage can resolve more RGB than alpha. When the straight
+  // color overflows P3 too, clipping after the matrix leaks other primaries
+  // into saturated edges. Bound the source in that case only.
+  const automaticP3 = !sourceOutput && !extendedHdr && quantizes8Bit && outputColorSpace === "srgb" &&
+    outputColorMatrix?.length === 9 && LINEAR_SRGB_TO_DISPLAY_P3_MATRIX.every((x, i) =>
+      Math.fround(outputColorMatrix[i]) === Math.fround(x));
+  const gamut = automaticP3 ? `let p3=info.output_matrix*color;
+  if (info.input_premultiplied != 0u && info.output_alpha == 1u && alpha < 1.0 && any(p3 > vec3f(1.0))) {
+    color=info.output_matrix*min(color,vec3f(1.0));
+  } else { color=p3; }` : outputColorMatrix ? "color=info.output_matrix*color;" : "";
   const transferChunk = [
     outputColorSpace === "srgb" ? "color=linear_to_srgb(color);" : "",
     applyDither ? "color=f3d_blue_noise_triangular_dither(color, position.xy);" : "",
@@ -1694,7 +1704,7 @@ fn f3d_sdr_shoulder(input_rgb: vec3f) -> vec3f {
           (contactSamples ? ", surface: mat3x4f, sweep_clear: vec4f, lifts: vec4f, supports: array<mat2x4f,4>" : "") + " }",
       )
       .replace("// TRANSPARENT_OUTPUT", transparentOutput)
-      .replace("// OUTPUT_GAMUT", outputColorMatrix ? "color=info.output_matrix*color;" : "")
+      .replace("// OUTPUT_GAMUT", gamut)
       .replace("// OUTPUT_TRANSFER", transferChunk)
       .replace("// ATTACHMENT_TRANSFER:", format.endsWith("-srgb") ? "color=srgb_to_linear(color); //" : "//");
 }

@@ -6,6 +6,22 @@ import {
   buildAnimationOutputWgsl,
   createGpuAnimationOutput,
 } from "./animation_output.mjs";
+import { LINEAR_SRGB_TO_DISPLAY_P3_MATRIX } from "./visual_preset.mjs";
+
+test("automatic SDR P3 bounds only overflowing premultiplied coverage before transfer", () => {
+  const outputColorMatrix = Float32Array.from(LINEAR_SRGB_TO_DISPLAY_P3_MATRIX);
+  const options = { outputColorMatrix, autoExposure: true, contactSamples: 4 };
+  const shader = buildAnimationOutputWgsl(options);
+  const gamut = shader.indexOf("let p3=info.output_matrix*color;");
+  const transfer = shader.indexOf("color=linear_to_srgb(color);", gamut);
+  assert.ok(gamut > shader.indexOf("color/=alpha;") && transfer > gamut);
+  const conversion = shader.slice(gamut, transfer);
+  assert.match(conversion, /info.input_premultiplied != 0u && info.output_alpha == 1u && alpha < 1.0 && any\(p3 > vec3f\(1.0\)\)/);
+  assert.ok(conversion.includes("info.output_matrix*min(color,vec3f(1.0))"));
+  for (const patch of [{sourceOutput: true}, {format: "rgba16float"}, {outputColorSpace: "linear"},
+    {outputColorMatrix: [1,0,0,0,1,0,0,0,1]}])
+    assert.doesNotMatch(buildAnimationOutputWgsl({...options, ...patch}), /let p3=info.output_matrix/);
+});
 
 test("auto-exposed SDR applies the same highlight shoulder after ACES and AgX", () => {
   const studio = buildAnimationOutputWgsl({ autoExposure: true });
